@@ -55,6 +55,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from fastapi import HTTPException
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -65,6 +66,7 @@ from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.models.ownership import Customer, Site
 from app.models.vlans import VLAN, Router
 from app.models.vrf import VRF
+from app.services import locks as lock_svc
 from app.services.import_savepoint import entity_savepoint as _entity_savepoint
 from app.services.router_naming import pick_unique_router_name
 
@@ -576,6 +578,15 @@ async def _block_overlap_reparent(
             raise ValueError(f"Block {network} already exists at this level")
         if _contained(sibling_net, new_net):
             # new block is a strict supernet of the sibling — reparent it.
+            # #3361 — adopting a sibling moves it; an edit-locked one is not.
+            sibling = await db.get(IPBlock, sibling_id)
+            if sibling is not None:
+                try:
+                    lock_svc.assert_editable("ip_block", sibling, None)
+                except HTTPException as exc:
+                    raise ValueError(
+                        f"Block {network} would adopt {sibling_net}: {lock_svc.refusal_message(exc)}"
+                    ) from exc
             reparent.append(sibling_id)
             continue
         if _contained(new_net, sibling_net):
@@ -1268,7 +1279,12 @@ async def _commit_subnet(
         existing.imported_at = now
         if imported.custom_fields:
             existing.custom_fields = {**(existing.custom_fields or {}), **imported.custom_fields}
-        if vlan_id is not None and existing.vlan_ref_id is None:
+        if (
+            vlan_id is not None
+            and existing.vlan_ref_id is None
+            # #3361 — an edit-locked subnet keeps its VLAN binding.
+            and lock_svc.skip_edit("subnet", existing, {"vlan_ref_id": vlan_id}) is None
+        ):
             existing.vlan_ref_id = vlan_id
         _audit(
             db,
@@ -1401,6 +1417,29 @@ async def _commit_address(
         if action == "skip":
             return CommitEntityResult(
                 kind="ip_address", key=key, action_taken="skipped", entity_id=str(existing.id)
+            )
+        # #3361 — an edit-locked address is left as it is and reported, as the
+        # IPAM importers do. The name is folded first: it is what would be stored.
+        _locked_name, _locked_fqdn = _address_name(imported)
+        locked_hit = lock_svc.skip_edit(
+            "ip_address",
+            existing,
+            {
+                "status": imported.status or existing.status,
+                "role": imported.role or existing.role,
+                "hostname": _locked_name or existing.hostname,
+                "fqdn": _locked_fqdn if _locked_name else existing.fqdn,
+            },
+        )
+        if locked_hit is not None:
+            return CommitEntityResult(
+                kind="ip_address",
+                key=key,
+                action_taken="skipped",
+                entity_id=str(existing.id),
+                error=(
+                    f"Locked ({locked_hit.level}) by {locked_hit.locked_by}: {locked_hit.reason}"
+                ),
             )
         existing.status = imported.status or existing.status
         existing.role = imported.role or existing.role

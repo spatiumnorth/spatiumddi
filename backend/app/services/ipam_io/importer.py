@@ -867,9 +867,14 @@ class AddressImportResult:
     dhcp_synced: int = 0
     dhcp_warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+    # #3361 — addresses an ``overwrite`` left alone because they are edit-locked.
+    locked: list[dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
-        return self.__dict__
+        out = dict(self.__dict__)
+        if not out["locked"]:
+            del out["locked"]
+        return out
 
 
 def _canon_ip(value: str) -> str:
@@ -1308,6 +1313,12 @@ async def commit_address_import(
                 result_obj.skipped += 1
                 continue
             if strategy == "overwrite":
+                # #3361 — an edit-locked address is left as it is and reported,
+                # like a locked subnet in the CSV import above.
+                locked_hit = lock_svc.skip_edit("ip_address", existing_ip, fields)
+                if locked_hit is not None:
+                    result_obj.locked.append(locked_hit.as_dict())
+                    continue
                 old_snapshot = {
                     "hostname": existing_ip.hostname,
                     "status": existing_ip.status,

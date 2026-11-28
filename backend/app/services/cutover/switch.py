@@ -48,6 +48,7 @@ from app.models.auth import User
 from app.models.cutover import CutoverEvent, CutoverItem, CutoverPlan
 from app.models.dhcp import DHCPScope, DHCPServer
 from app.models.dns import DNSZone
+from app.services import locks as lock_svc
 from app.services.cutover.canonical import BLOCKER_POOL_CLASS_UNAVAILABLE, Blocker, blocking
 
 logger = structlog.get_logger(__name__)
@@ -268,6 +269,10 @@ async def _cutover_dhcp(
     which hands two clients the same address.
     """
     scope = await _require_scope(db, item)
+    # #3361 — activating the managed scope is an edit of it; refused (423) for an
+    # edit-locked scope before the Windows scope is touched, so the subnet never
+    # ends up with no DHCP server because the lock refused the second step.
+    lock_svc.assert_editable("dhcp_scope", scope, {"is_active": True})
     source_server = await _require_source_dhcp_server(db, plan)
     driver = WindowsDHCPReadOnlyDriver()
     actions: list[str] = []

@@ -776,6 +776,32 @@ async def assert_ip_mirror_unlocked(
         )
 
 
+async def assert_static_target_unlocked(
+    db: AsyncSession, subnet_id: uuid.UUID, ip_address: str
+) -> None:
+    """Refuse a reservation created at, or moved to, an address whose IPAM row
+    is edit-locked.
+
+    The DHCP -> IPAM mirror (``upsert_ipam_for_static``) takes over the row at
+    the reservation's address: it sets the hostname, MAC and status. A
+    reservation that lands on a row the lock freezes would bypass the lock from
+    the DHCP side, exactly as an edit of an existing reservation would
+    (:func:`assert_ip_mirror_unlocked`).
+    """
+    row = (
+        await db.execute(
+            select(IPAddress)
+            .where(IPAddress.subnet_id == subnet_id, IPAddress.address == str(ip_address))
+            .where(active_lock_where(IPAddress), IPAddress.lock_level == LEVEL_EDIT)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if row is not None:
+        info = active_lock(row)
+        if info is not None:
+            raise refuse("ip_address", row, info, "taken over by a DHCP reservation")
+
+
 async def sync_blocked_by_locked_records(
     db: AsyncSession, ip: IPAddress, action: str
 ) -> list[LockedChild]:

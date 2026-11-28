@@ -30,6 +30,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.ipam import IPAMTemplate, IPBlock, Subnet
+from app.services import locks as lock_svc
 
 
 class TemplateError(Exception):
@@ -202,6 +203,8 @@ def _apply_to_carrier(
     """Stamp ``template`` onto an existing block or subnet per the apply
     policy. Returns the column names that were actually written, the DDNS
     lock's ``ddns_inherit_settings`` included. Caller commits.
+
+    Raises 423 when an edit lock freezes a field the stamp would change (#3361).
     """
     lock_ddns = _locks_ddns(target, template)
     written: list[str] = []
@@ -217,6 +220,20 @@ def _apply_to_carrier(
         target.ddns_inherit_settings = False
         written.append("ddns_inherit_settings")
     target.applied_template_id = template.id
+    # #3361 — a template stamps operative fields (DNS / DHCP bindings, DDNS,
+    # ...) and an edit lock freezes those, whoever applies the template.
+    # Annotations it stamps (description, tags, custom fields) stay allowed.
+    # Raised after the stamp: nothing has been committed, the single apply
+    # discards the pending change with the request and the reapply loop's
+    # savepoint rolls it back.
+    frozen = [f for f in written if f not in lock_svc.ANNOTATION_FIELDS]
+    info = lock_svc.active_lock(target)
+    if frozen and info is not None and info.level == lock_svc.LEVEL_EDIT:
+        resource_type = "ip_block" if isinstance(target, IPBlock) else "subnet"
+        exc = lock_svc.refuse(resource_type, target, info, "changed")
+        exc.detail["fields"] = sorted(frozen)  # type: ignore[index]
+        exc.detail["message"] += f" Locked fields: {', '.join(sorted(frozen))}."  # type: ignore[index]
+        raise exc
     return written
 
 

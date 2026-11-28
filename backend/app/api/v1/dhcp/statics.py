@@ -247,6 +247,8 @@ async def create_static(
             address_family=scope.address_family or "ipv4",
         )
     await _conflict_check(db, scope, body.ip_address, body.mac_address)
+    # #3361 — the reservation's IPAM mirror takes over the row at its address.
+    await lock_svc.assert_static_target_unlocked(db, scope.subnet_id, str(body.ip_address))
     st = DHCPStaticAssignment(
         scope_id=scope_id,
         created_by_user_id=user.id,
@@ -310,6 +312,10 @@ async def update_static(
     changes = {k: v for k, v in changes.items() if not _same_value(k, getattr(st, k), v)}
     lock_svc.assert_editable("dhcp_static", st, changes)  # #3361
     await lock_svc.assert_ip_mirror_unlocked(db, st, scope.subnet_id, changes)
+    if "ip_address" in changes:
+        await lock_svc.assert_static_target_unlocked(
+            db, scope.subnet_id, str(changes["ip_address"])
+        )
     new_ip = changes.get("ip_address", str(st.ip_address))
     new_mac = changes.get("mac_address", str(st.mac_address))
     if "ip_address" in changes or "mac_address" in changes:

@@ -5893,6 +5893,33 @@ async def create_block(body: IPBlockCreate, current_user: CurrentUser, db: DB) -
         db, body.space_id, canonical, body.parent_block_id
     )
 
+    # #3361 — adopting a block or subnet moves it under the new parent, which an
+    # edit lock refuses. Checked before the block is written, so a refusal
+    # leaves nothing behind.
+    for adopted_id in reparent_ids:
+        adopted = await db.get(IPBlock, adopted_id)
+        if adopted is not None:
+            lock_svc.assert_editable("ip_block", adopted, None)
+    if body.parent_block_id is not None:
+        new_net = _parse_network(canonical)
+        for adopted_subnet in (
+            (
+                await db.execute(
+                    select(Subnet).where(
+                        Subnet.space_id == body.space_id,
+                        Subnet.block_id == body.parent_block_id,
+                        Subnet.deleted_at.is_(None),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        ):
+            if ipaddress.ip_network(str(adopted_subnet.network), strict=False).subnet_of(
+                new_net  # type: ignore[arg-type]
+            ):
+                lock_svc.assert_editable("subnet", adopted_subnet, None)
+
     block_payload = body.model_dump()
     block_payload.pop("template_id", None)
     block = IPBlock(**block_payload)
@@ -11638,6 +11665,8 @@ async def delete_alias(
             status_code=409,
             detail="Can't delete the address's own DNS record — change the IP's hostname, its extra zones, or delete the IP instead.",
         )
+    # #3361 — a locked alias record is not removed through the address.
+    lock_svc.assert_deletable("dns_record", rec)
     zone = await db.get(DNSZone, rec.zone_id)
     if zone is not None:
         await _enqueue_dns_op(

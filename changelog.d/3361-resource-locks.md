@@ -38,3 +38,15 @@
 - `a3361c0de1f7` — #3361, adds the lock columns to `ip_space`,
   `ip_block`, `subnet`, `ip_address`, `dns_server_group`, `dns_view`,
   `dns_zone`, `dns_record`, `dhcp_scope` and `dhcp_static_assignment`.
+
+- The lock now reaches the write paths that went around the plain edit and
+  delete routes (#3361): deleting an alias that is a locked record; the
+  Copilot DNSSEC sign / unsign and dynamic-update ACL proposals on an
+  edit-locked zone; applying an IPAM template or a DHCP option template to
+  an edit-locked block, subnet or scope; a DHCP reservation (REST or
+  proposal) created at, or moved to, an edit-locked address; the DHCP and
+  DNS importers' `overwrite` over a locked scope or zone (reported as
+  failed, left as it was); the per-subnet address CSV import and the NetBox
+  import over a locked address (reported, not rewritten); a new block
+  adopting an edit-locked block or subnet; and the Windows cutover's scope
+  activation and TTL pre-flight.

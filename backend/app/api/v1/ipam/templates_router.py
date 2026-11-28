@@ -25,6 +25,7 @@ from app.api.v1.dhcp._audit import write_audit
 from app.core.permissions import require_resource_permission, user_has_permission
 from app.models.dns import DNS_TTL_MAX
 from app.models.ipam import IPAMTemplate, IPBlock, Subnet
+from app.services import locks as lock_svc
 from app.services.ipam.templates import (
     TemplateError,
     apply_template_to_block,
@@ -612,13 +613,17 @@ async def reapply_all(
                     if template.child_layout is not None:
                         await carve_children(db, template, block_target)
                 processed += 1
-            except TemplateError as exc:
+            except (TemplateError, HTTPException) as exc:
                 await db.refresh(block_target)
                 skipped_rows.append(
                     TemplateReapplySkip(
                         target_id=block_target.id,
                         network=str(block_target.network),
-                        reason=str(exc),
+                        reason=(
+                            lock_svc.refusal_message(exc)
+                            if isinstance(exc, HTTPException)
+                            else str(exc)
+                        ),
                     )
                 )
     else:
@@ -630,13 +635,17 @@ async def reapply_all(
                 async with db.begin_nested():
                     apply_template_to_subnet(template, subnet_target, force=True)
                 processed += 1
-            except TemplateError as exc:
+            except (TemplateError, HTTPException) as exc:
                 await db.refresh(subnet_target)
                 skipped_rows.append(
                     TemplateReapplySkip(
                         target_id=subnet_target.id,
                         network=str(subnet_target.network),
-                        reason=str(exc),
+                        reason=(
+                            lock_svc.refusal_message(exc)
+                            if isinstance(exc, HTTPException)
+                            else str(exc)
+                        ),
                     )
                 )
     write_audit(
