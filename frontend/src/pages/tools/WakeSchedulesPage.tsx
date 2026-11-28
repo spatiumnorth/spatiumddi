@@ -1,3 +1,4 @@
+import { copyOrAlert } from "@/lib/clipboard";
 import { countNoun, pluralize } from "@/lib/count-noun";
 import { useMemo, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -3744,7 +3745,8 @@ function RouterSnippet({
 }) {
   const [copied, setCopied] = useState(false);
   const copy = () => {
-    navigator.clipboard?.writeText(code).then(() => {
+    void copyOrAlert(code).then((ok) => {
+      if (!ok) return;
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     });

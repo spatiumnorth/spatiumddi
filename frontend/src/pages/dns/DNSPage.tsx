@@ -2739,13 +2739,14 @@ function DnssecCard({
     signMut.isPending || unsignMut.isPending || rolloverMut.isPending;
 
   function copyDs(idx: number, value: string) {
-    navigator.clipboard.writeText(value).then(
-      () => {
-        setCopiedIdx(idx);
-        setTimeout(() => setCopiedIdx((c) => (c === idx ? null : c)), 1500);
-      },
-      () => setError("Copy to clipboard failed"),
-    );
+    void copyToClipboard(value).then((ok) => {
+      if (!ok) {
+        setError("Copy to clipboard failed");
+        return;
+      }
+      setCopiedIdx(idx);
+      setTimeout(() => setCopiedIdx((c) => (c === idx ? null : c)), 1500);
+    });
   }
 
   return (
