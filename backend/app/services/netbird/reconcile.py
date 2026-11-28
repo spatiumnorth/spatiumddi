@@ -305,7 +305,9 @@ async def _apply_addresses(
     if desired_addrs:
         # #2577 — adoption candidates come from this target's own space
         # only. The same address in another space is a different host.
-        existing = await addresses_in_space(db, instance.ipam_space_id, desired_addrs)
+        existing = await addresses_in_space(
+            db, instance.ipam_space_id, desired_addrs, warnings=summary.warnings
+        )
         for row in existing:
             if row.netbird_instance_id == instance.id:
                 continue  # already ours

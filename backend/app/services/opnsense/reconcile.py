@@ -44,6 +44,7 @@ from app.services._mirror_hostname import normalize_desired_hostname
 from app.services.dns.record_ops import retract_address_dns
 from app.services.integration_ownership import (
     SpaceRelease,
+    address_taken,
     addresses_in_space,
     drop_wrapper_block,
     gateway_changed,
@@ -525,7 +526,9 @@ async def _apply_addresses(
         # both the claim and the unclaimable guard inside our space.
         # The shared helper is the one every reconciler uses since #2577,
         # which found this fix had been applied here and nowhere else.
-        existing = await addresses_in_space(db, router.ipam_space_id, desired_addrs)
+        existing = await addresses_in_space(
+            db, router.ipam_space_id, desired_addrs, warnings=summary.warnings
+        )
         for row in existing:
             if row.opnsense_router_id == router.id:
                 continue  # already ours
@@ -633,6 +636,11 @@ async def _apply_addresses(
                 dirty_subnets.add(subnet.id)
                 summary.addresses_updated += 1
         else:
+            # A row still at this (subnet, address) after the claim pass is not
+            # ours to take (another owner, or locked #3361): inserting beside it
+            # would hit ``uq_ip_address_subnet_address``.
+            if await address_taken(db, subnet.id, d.address):
+                continue
             db.add(
                 IPAddress(
                     subnet_id=subnet.id,

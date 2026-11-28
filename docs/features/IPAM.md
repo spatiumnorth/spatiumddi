@@ -1199,7 +1199,10 @@ Lock and unlock with `PUT /api/v1/locks/{resource_type}/{id}` and
 `GET /api/v1/locks` lists what is locked. Both need `lock` on the type
 ([PERMISSIONS.md](../PERMISSIONS.md)). Integration-owned rows (an integration
 mirror, a dynamic-lease mirror) cannot be locked: the integration would
-overwrite them. The Copilot has `find_locked_resources`, and its delete
+overwrite them. The reverse also holds: an integration mirror leaves a locked
+operator row alone. It does not adopt a row that carries a lock (of either
+level), so the row is never rewritten, re-parented or removed by a sync; the
+sync reports it as skipped (locked) in its warnings. The Copilot has `find_locked_resources`, and its delete
 proposals are refused on a locked target; it has no way to unlock.
 
 In the UI each space, block, subnet and address shows a padlock (level, who and why in its tooltip) and a Lock / Unlock action behind the `lock` grant, which asks for the reason. Delete is disabled on a locked row with the reason as its tooltip; Edit stays on for an edit lock, since annotations stay editable. The lists that have filters have a Locked filter (all / locked / unlocked).

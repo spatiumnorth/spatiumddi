@@ -40,6 +40,7 @@ from app.models.cutover import CutoverItem, CutoverPlan
 from app.models.dhcp import DHCPScope, DHCPServer
 from app.models.dns import DNSServer, DNSZone
 from app.models.ipam import Subnet
+from app.services import locks as lock_svc
 from app.services.cutover.canonical import (
     BLOCKER_AD_NONSECURE_DDNS,
     BLOCKER_AD_SECURE_DDNS,
@@ -52,6 +53,7 @@ from app.services.cutover.canonical import (
     BLOCKER_PARITY_DIFFERENCES,
     BLOCKER_PARITY_NOT_VERIFIED,
     BLOCKER_POOL_CLASS_UNAVAILABLE,
+    BLOCKER_RESOURCE_LOCKED,
     BLOCKER_SOURCE_SCOPE_INACTIVE,
     BLOCKER_SOURCE_SCOPE_MISSING,
     BLOCKER_SOURCE_ZONE_MISSING,
@@ -464,6 +466,22 @@ async def evaluate_dhcp_item(
         )
 
     if not cut_over and not scope.is_active:
+        # #3361 — the switch activates the managed scope, which an edit lock
+        # freezes. A blocker, like the others, so the refusal is the standard
+        # one and nothing (plan status included) has moved.
+        hit = lock_svc.blocked_edit("dhcp_scope", scope, {"is_active": True})
+        if hit is not None:
+            info = hit[0]
+            who = f" by {info.locked_by}" if info.locked_by else ""
+            why = f": {info.reason}" if info.reason else ""
+            blockers.append(
+                Blocker(
+                    BLOCKER_RESOURCE_LOCKED,
+                    "block",
+                    f"The managed scope is edit-locked{who}{why}, and the switch activates "
+                    "it. Unlock it (Locks) before cutting over.",
+                )
+            )
         # #4376 — the switch turns the managed scope on, which brings its
         # class-restricted pools into the rendered config. Same activation
         # rule as the scope update (#4367): refuse before Windows is touched.

@@ -775,7 +775,9 @@ async def _apply_addresses(
     if desired_addrs:
         # #2577 — adoption candidates come from the controller's own space
         # only. The same address in another space is a different host.
-        existing = await addresses_in_space(db, controller.ipam_space_id, desired_addrs)
+        existing = await addresses_in_space(
+            db, controller.ipam_space_id, desired_addrs, warnings=summary.warnings
+        )
         # Group by address so we can detect "multiple operator-owned
         # rows at this address" before adopting any of them. Adopting
         # both would re-create the duplicate we just cleaned up.

@@ -50,3 +50,9 @@
   import over a locked address (reported, not rewritten); a new block
   adopting an edit-locked block or subnet; and the Windows cutover's scope
   activation and TTL pre-flight.
+
+- Integration mirrors (Docker, Kubernetes, UniFi, Proxmox, Tailscale, NetBird,
+  OPNsense, cloud) leave a locked IPAM address alone (#3361): they do not
+  adopt an operator row that carries a lock, and the sync reports it as
+  skipped (locked). The Windows cutover refuses an edit-locked managed scope
+  as a blocker, before anything is changed on either server.
