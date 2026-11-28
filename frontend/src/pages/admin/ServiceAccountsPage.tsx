@@ -15,6 +15,7 @@ import { Field } from "@/components/ui/field";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { FormError } from "@/components/ui/form-error";
 import {
   NEEDS_SUPERADMIN,
   permissionGate,
@@ -94,11 +95,11 @@ const GROUPS_HINT =
   "Its permissions are its groups' roles, as for a user. A group granting superadmin is refused: give it a role carrying only what the external system needs.";
 
 function ErrorBox({ error }: { error: string | null }) {
-  if (!error) return null;
+  // FormError is role="alert", so a refused save is announced (#4970 guard).
   return (
-    <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+    <FormError className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2">
       {error}
-    </div>
+    </FormError>
   );
 }
 
