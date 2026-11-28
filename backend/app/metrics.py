@@ -62,6 +62,21 @@ AGENT_BUNDLE_INLINE_FAILURES = Counter(
     ["family"],
 )
 
+# #4545 — DNS query log / DHCP activity log forwarding to syslog targets.
+# ``dropped`` is what the ``log_forward_dropping`` alert is about (its
+# persisted twin is ``audit_forward_target.log_stream_dropped_total``: this
+# registry is the api's, the alert is evaluated by the worker).
+LOG_STREAM_SENT = Counter(
+    "spatiumddi_log_stream_sent_total",
+    "Log-stream events delivered to a forward target",
+    ["stream", "target"],
+)
+LOG_STREAM_DROPPED = Counter(
+    "spatiumddi_log_stream_dropped_total",
+    "Log-stream events dropped because a forward target could not keep up",
+    ["stream", "target"],
+)
+
 # #2242 — every full DNS agent bundle render, by why it was needed. Measures
 # the cost of a record change in a split-horizon group (one render per server)
 # against the flat-group path. ``reason`` is a closed set decided in
