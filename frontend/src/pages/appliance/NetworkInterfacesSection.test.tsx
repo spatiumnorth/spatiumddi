@@ -323,6 +323,41 @@ describe("Network interfaces section", () => {
     expect(alert.getAttribute("role")).toBe("alert");
   });
 
+  it("refuses to save over an interface someone else changed meanwhile", async () => {
+    get
+      .mockResolvedValueOnce(response({ interfaces: [iface({})] }))
+      .mockResolvedValue(
+        response({ interfaces: [iface({ addresses: ["10.9.0.9/24"] })] }),
+      );
+    mount();
+    fireEvent.click(await screen.findByText("Edit"));
+    fireEvent.click(await screen.findByText("Save"));
+    const alert = await screen.findByText(/was changed by someone else/);
+    expect(alert.getAttribute("role")).toBe("alert");
+    expect(put).not.toHaveBeenCalled();
+  });
+
+  it("keeps another admin's new interface when saving an edit", async () => {
+    const vlan = iface({
+      name: "ens20.30",
+      kind: "vlan",
+      parent: "ens20",
+      vlan_id: 30,
+      addresses: ["10.30.0.2/24"],
+      routes: [],
+    });
+    get
+      .mockResolvedValueOnce(response({ interfaces: [iface({})] }))
+      .mockResolvedValue(response({ interfaces: [iface({}), vlan] }));
+    put.mockResolvedValue(response());
+    mount();
+    fireEvent.click(await screen.findByText("Edit"));
+    fireEvent.click(await screen.findByText("Save"));
+    await waitFor(() => expect(put).toHaveBeenCalled());
+    const sent = put.mock.calls[0][1] as { name: string }[];
+    expect(sent.map((i) => i.name).sort()).toEqual(["ens19", "ens20.30"]);
+  });
+
   it("refuses a route line it cannot parse before calling the server", async () => {
     get.mockResolvedValue(response());
     mount();

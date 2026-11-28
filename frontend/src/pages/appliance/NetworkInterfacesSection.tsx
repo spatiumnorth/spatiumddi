@@ -68,6 +68,9 @@ function toInput(i: NetworkInterface): NetworkInterfaceInput {
   };
 }
 
+/** A save refused because the set changed under the dialog (see `save`). */
+class StaleEditError extends Error {}
+
 function InterfaceModal({
   applianceId,
   existing,
@@ -126,8 +129,29 @@ function InterfaceModal({
   const [error, setError] = useState<string | null>(null);
 
   const save = useMutation({
-    mutationFn: (entry: NetworkInterfaceInput) => {
-      const others = current
+    // The API replaces the whole set, so build it from the set as it is NOW,
+    // not from the list this dialog opened on: re-read it, merge only the
+    // entry being edited, and refuse rather than overwrite when that entry
+    // changed (or a new name was taken) since the dialog opened.
+    mutationFn: async (entry: NetworkInterfaceInput) => {
+      const fresh = (await applianceApi.getNetworkInterfaces(applianceId))
+        .interfaces;
+      if (existing) {
+        const now = fresh.find((i) => i.name === existing.name);
+        if (!now)
+          throw new StaleEditError(
+            `${existing.name} was removed by someone else since you opened this dialog. Close it to see the current interfaces.`,
+          );
+        if (JSON.stringify(toInput(now)) !== JSON.stringify(toInput(existing)))
+          throw new StaleEditError(
+            `${existing.name} was changed by someone else since you opened this dialog. Close it and open it again to edit the current settings.`,
+          );
+      } else if (fresh.some((i) => i.name === entry.name)) {
+        throw new StaleEditError(
+          `An interface named ${entry.name} was added by someone else since you opened this dialog.`,
+        );
+      }
+      const others = fresh
         .filter((i) => i.name !== existing?.name)
         .map(toInput);
       return applianceApi.putNetworkInterfaces(applianceId, [...others, entry]);
@@ -140,7 +164,11 @@ function InterfaceModal({
     // Matched on the FastAPI detail, never on err.message — on an
     // AxiosError that is always "Request failed with status code 422".
     onError: (err: unknown) =>
-      setError(formatApiError(err, "Could not save the interface.")),
+      setError(
+        err instanceof StaleEditError
+          ? err.message
+          : formatApiError(err, "Could not save the interface."),
+      ),
   });
 
   function submit() {
