@@ -21,7 +21,7 @@ from sqlalchemy import Select, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.logs import DHCPLogEntry, DNSQueryLogEntry
-from app.services.e911.exports import csv_safe
+from app.services.ipam_io.export import sanitize_cell
 from app.services.logs.agent_logs import log_row_server_name
 
 ExportFormat = Literal["csv", "jsonl"]
@@ -132,7 +132,7 @@ async def stream_export(
     async for row in result:
         rec = to_record(row)
         if fmt == "csv":
-            writer.writerow([csv_safe(rec[c]) for c in columns])
+            writer.writerow([sanitize_cell(rec[c]) for c in columns])
         else:
             buf.write(json.dumps(rec, ensure_ascii=False) + "\n")
         if buf.tell() >= 64 * 1024:
