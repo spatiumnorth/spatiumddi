@@ -436,11 +436,14 @@ async def load_reverse_candidates(
         out[z.id] = ReverseCandidate(z, subnet.space_id, subnet.network, False)
     # A stored entry that is not a UUID names no group (#2923): skip it
     # rather than hand the database a value it cannot compare to a uuid.
-    if own_groups:
+    # Effective groups win when there are any: a stale stored binding must not
+    # widen the search once an ancestor's settings have taken over.
+    wide_groups = stored_uuid_list(group_ids) or own_groups
+    if wide_groups:
         rows = await db.execute(
             select(DNSZone, Subnet.space_id, Subnet.network)
             .outerjoin(Subnet, Subnet.id == DNSZone.linked_subnet_id)
-            .where(DNSZone.group_id.in_(own_groups), reverse_owner_candidates())
+            .where(DNSZone.group_id.in_(wide_groups), reverse_owner_candidates())
         )
         for z, space_id, network in rows.all():
             out[z.id] = ReverseCandidate(z, space_id, network, True)
