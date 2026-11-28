@@ -33,6 +33,7 @@ from app.core.permissions import require_permission
 from app.models.appliance import APPLIANCE_STATE_APPROVED, Appliance
 from app.models.audit import AuditLog
 from app.models.settings import PlatformSettings
+from app.services.api_token_scopes import token_write
 from app.services.appliance import netif as netif_svc
 from app.services.appliance.netif import NetifError
 
@@ -312,6 +313,9 @@ async def get_network_interfaces(appliance_id: uuid.UUID, db: DB) -> NetworkInte
     response_model=ValidationResponse,
     dependencies=[Depends(require_permission("admin", "appliance"))],
     summary="Dry-run a network interface change (#4428)",
+)
+@token_write(
+    "Dry run of a host network change, no write; kept write-scoped as the preview half of the appliance network write flow, so a read-scoped token never reaches host networking"
 )
 async def validate_network_interfaces(
     appliance_id: uuid.UUID, body: InterfacesRequest, db: DB
