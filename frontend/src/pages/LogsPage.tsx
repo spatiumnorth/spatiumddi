@@ -52,6 +52,7 @@ import {
 } from "@/lib/agent-log-scope";
 import { copyToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
+import { pluralize } from "@/lib/count-noun";
 import { DNSThreatTab } from "./logs/DNSThreatTab";
 
 /**
@@ -1234,8 +1235,8 @@ export function LogExportButtons({
       const r = await onExport(format);
       setNote(
         r.capped
-          ? `Export capped at ${r.rowCap.toLocaleString()} rows. Narrow the filter to get the rest.`
-          : `Exported ${r.rows.toLocaleString()} rows.`,
+          ? `Export capped at ${r.rowCap.toLocaleString()} ${pluralize(r.rowCap, "row")}. Narrow the filter to get the rest.`
+          : `Exported ${r.rows.toLocaleString()} ${pluralize(r.rows, "row")}.`,
       );
     } catch {
       setNote("Export failed.");
