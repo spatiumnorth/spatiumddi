@@ -19,7 +19,13 @@ def _scope(cidr: str = ULA, **extra) -> dict:
         "address_family": "ipv6",
         "v6_address_mode": "stateful",
         "lease_time": 3600,
-        "pools": [{"start_ip": "fd00:55::100", "end_ip": "fd00:55::1ff", "pool_type": "dynamic"}],
+        "pools": [
+            {
+                "start_ip": "fd00:55::100",
+                "end_ip": "fd00:55::1ff",
+                "pool_type": "dynamic",
+            }
+        ],
         "options": {},
     }
     s.update(extra)
@@ -29,7 +35,11 @@ def _scope(cidr: str = ULA, **extra) -> dict:
 def _subnets6(scopes, v6_unicast, **server_extra) -> list[dict]:
     server = {"name": "dhcp1", "interfaces": ["*"]}
     server.update(server_extra)
-    bundle = {"server": server, "global_options": {"lease_time": 3600}, "scopes": scopes}
+    bundle = {
+        "server": server,
+        "global_options": {"lease_time": 3600},
+        "scopes": scopes,
+    }
     return render(bundle, v6_unicast=v6_unicast)["Dhcp6"]["subnet6"]
 
 
@@ -46,7 +56,9 @@ def test_global_unicast_prefix_renders_interface() -> None:
 def test_relayed_scope_on_own_link_still_binds_interface() -> None:
     # Kea uses ``interface`` only for messages with no relay link-address,
     # so binding does not change relayed selection and serves direct clients.
-    (sn,) = _subnets6([_scope(relay_addresses=["fd00:55::1"])], [("eth1", "fd00:55::10")])
+    (sn,) = _subnets6(
+        [_scope(relay_addresses=["fd00:55::1"])], [("eth1", "fd00:55::10")]
+    )
     assert sn["interface"] == "eth1"
     assert sn["relay"] == {"ip-addresses": ["fd00:55::1"]}
 
@@ -105,5 +117,7 @@ def test_v4_subnet_unaffected() -> None:
 
 
 def test_interface_list_with_address_suffix_entry_binds() -> None:
-    (sn,) = _subnets6([_scope()], [("eth1", "fd00:55::10")], interfaces=["eth1/fd00:55::10"])
+    (sn,) = _subnets6(
+        [_scope()], [("eth1", "fd00:55::10")], interfaces=["eth1/fd00:55::10"]
+    )
     assert sn["interface"] == "eth1"
