@@ -1,0 +1,116 @@
+#!/bin/sh
+# Patch 004 — drop the live installer's login banner and root hash from
+# installs made before the installer scrubbed them.
+#
+# Until now the installer carried the live session's /etc/motd (its
+# log-capture banner, with the session's root password) and its root hash
+# into the installed system, and snapshotted both into /usr/lib/etc.image,
+# the lower layer of every slot's /etc overlay. `passwd -l root` ran after
+# the overlay was mounted, so the lock sits in the upper layer only.
+#
+# For each reachable /etc layer this patch
+#   * replaces a motd carrying the "LIVE INSTALL MODE" marker with the
+#     image's own (/usr/share/spatiumddi/motd), and
+#   * replaces root's hash with the locked entry `!*`, but ONLY when the
+#     merged /etc has root locked. A root password the operator set on
+#     purpose makes the merged /etc unlocked, and then no hash is touched.
+#
+# Layers: the merged /etc; the running slot's own /etc and etc.image (the
+# root filesystem bind-mounted without the overlay on top); the other slot
+# (by partition label, mounted for the duration). A layer that cannot be
+# reached or written is logged in one line and skipped; that is never a
+# failure, so it cannot hold back the slot commit.
+#
+# Idempotent. Env overrides exist for the tests.
+
+set -u
+
+MERGED_ETC=${SPATIUM_MERGED_ETC:-/etc}
+IMAGE_MOTD=${SPATIUM_IMAGE_MOTD:-/usr/share/spatiumddi/motd}
+MARKER='LIVE INSTALL MODE'
+
+say() { echo "live-banner-root-lock: $*"; }
+
+root_locked() {
+    # Field 2 of root's shadow line starts with ! or *
+    [ -f "$1/shadow" ] && grep -q '^root:[!*]' "$1/shadow" 2>/dev/null
+}
+
+if root_locked "$MERGED_ETC"; then
+    LOCK=1
+else
+    LOCK=0
+fi
+
+# fix_etc DIR — one /etc-shaped directory.
+fix_etc() {
+    _d=$1
+    [ -d "$_d" ] || { say "skip $_d: not reachable"; return 0; }
+    if [ -f "$_d/motd" ] && grep -q "$MARKER" "$_d/motd" 2>/dev/null; then
+        if [ -f "$IMAGE_MOTD" ] && cp "$IMAGE_MOTD" "$_d/motd.new" 2>/dev/null \
+            && mv -f "$_d/motd.new" "$_d/motd" 2>/dev/null; then
+            say "$_d/motd restored to the image's own"
+        else
+            rm -f "$_d/motd.new" 2>/dev/null
+            say "skip $_d/motd: could not replace it"
+        fi
+    fi
+    if [ "$LOCK" -eq 1 ] && [ -f "$_d/shadow" ] \
+        && grep -q '^root:[^!*]' "$_d/shadow" 2>/dev/null; then
+        if sed -i 's/^root:[^:]*:/root:!*:/' "$_d/shadow" 2>/dev/null; then
+            say "$_d/shadow: root locked"
+        else
+            say "skip $_d/shadow: could not write it"
+        fi
+    fi
+    return 0
+}
+
+# fix_tree ROOT — ROOT/etc and ROOT/usr/lib/etc.image.
+fix_tree() {
+    fix_etc "$1/etc"
+    fix_etc "$1/usr/lib/etc.image"
+}
+
+if [ -n "${SPATIUM_LAYER_TREES:-}" ]; then
+    # Test hook: colon-separated roots replace the live discovery.
+    OLDIFS=$IFS; IFS=:
+    for _t in $SPATIUM_LAYER_TREES; do
+        IFS=$OLDIFS
+        fix_tree "$_t"
+    done
+    IFS=$OLDIFS
+    fix_etc "$MERGED_ETC"
+    exit 0
+fi
+
+fix_etc "$MERGED_ETC"
+fix_etc /usr/lib/etc.image
+
+_tmp=$(mktemp -d 2>/dev/null) || { say "skip slots: no temp dir"; exit 0; }
+trap 'umount "$_tmp/self" 2>/dev/null; umount "$_tmp/other" 2>/dev/null; rm -rf "$_tmp"' EXIT
+mkdir -p "$_tmp/self" "$_tmp/other"
+
+# Running slot's own /etc: the root filesystem without the overlay on /etc.
+if mount --bind / "$_tmp/self" 2>/dev/null; then
+    fix_etc "$_tmp/self/etc"
+else
+    say "skip the running slot's own /etc: bind mount failed"
+fi
+
+# The other slot, by partition label. A software-RAID slot has no such
+# label on a plain partition, and is skipped by the same test.
+_here=$(findmnt -n -o SOURCE / 2>/dev/null || true)
+_here=$(readlink -f "$_here" 2>/dev/null || echo "$_here")
+for _l in root_A root_B; do
+    _dev=$(readlink -f "/dev/disk/by-partlabel/$_l" 2>/dev/null || true)
+    [ -n "$_dev" ] && [ -b "$_dev" ] || continue
+    [ "$_dev" = "$_here" ] && continue
+    if mount "$_dev" "$_tmp/other" 2>/dev/null; then
+        fix_tree "$_tmp/other"
+        umount "$_tmp/other" 2>/dev/null || say "skip: could not unmount $_dev"
+    else
+        say "skip $_l: could not mount $_dev"
+    fi
+done
+exit 0
