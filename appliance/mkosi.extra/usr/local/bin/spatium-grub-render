@@ -10,7 +10,7 @@ could never reach an installed box — only a reinstall would pick it up.
 
 This renderer closes that gap. It emits the FULL grub.cfg deterministically
 from live data, so a new slot's first-boot reconcile (spatium-host-migrate →
-001-grub-render.sh) can re-render the ESP grub.cfg with whatever structure
+001-grub-render.sh, and `--if-changed` on every boot, #5045) can re-render the ESP grub.cfg with whatever structure
 the new slot ships. It is the same renderer spatium-install calls, so there
 is one source of truth for the menu.
 
@@ -66,7 +66,7 @@ from pathlib import Path
 # ESP path (live mode). grub.cfg + grubenv live on the ESP, shared between
 # both slots, mounted at /boot/efi on the installed system (matches
 # spatium-upgrade-slot's GRUB_BOOT_DIR).
-GRUB_CFG = "/boot/efi/grub/grub.cfg"
+GRUB_CFG = os.environ.get("SPATIUM_GRUB_CFG") or "/boot/efi/grub/grub.cfg"
 
 # Per-slot version sidecar written by `spatium-upgrade-slot sync-versions`
 # (and on every boot by spatiumddi-firstboot). Shape: {"slot_a": ver,
@@ -367,8 +367,10 @@ def render_text(uuid_a: str, uuid_b: str,
         "terminal_output console serial",
         "",
         "insmod part_gpt",
+        # ext2 reads ext2, ext3 and ext4: GRUB has no `ext4` module, and
+        # `insmod ext4` printed "file `/grub/i386-pc/ext4.mod' not found"
+        # before every boot menu (#5036).
         "insmod ext2",
-        "insmod ext4",
         "insmod search_fs_uuid",
         # #999 Part C2 — a mirrored install puts BOTH slot roots on
         # /dev/md/root_*, and grub reaches them with `search --fs-uuid`
@@ -553,6 +555,12 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     p.add_argument("--ver-a", help="DRY-RUN: slot A version label")
     p.add_argument("--ver-b", help="DRY-RUN: slot B version label")
     p.add_argument("--machine-id", help="DRY-RUN: machine-id for systemd.machine_id=")
+    p.add_argument(
+        "--if-changed",
+        action="store_true",
+        help="LIVE mode: leave grub.cfg (and the mirror ESP) alone when it "
+        "already holds exactly what this renderer would write (#5045).",
+    )
     return p.parse_args(argv)
 
 
@@ -620,6 +628,17 @@ def main(argv: list[str] | None = None) -> int:
         vers.get("slot_b"),
         live_machine_id(),
     )
+    # #5045: spatium-host-migrate calls this with --if-changed on every boot.
+    # A slot upgrade writes grub.cfg with the OLD slot's renderer, so the
+    # first boot of the new slot compares what ITS renderer would write with
+    # what is on the ESP; whatever differs (a template change, a stale
+    # UUID or label) is fixed once, and the next boot finds them equal.
+    if args.if_changed:
+        try:
+            if Path(GRUB_CFG).read_text(encoding="utf-8") == text:
+                return 0
+        except (OSError, ValueError):
+            pass  # unreadable or absent -> render it
     rc = write_atomic(GRUB_CFG, text)
     if rc == 0:
         _sync_mirror_esp()
