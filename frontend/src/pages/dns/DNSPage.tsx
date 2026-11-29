@@ -1,3 +1,4 @@
+import { isNameTargetType, resolveTarget } from "@/lib/dns-target";
 import { armRemovalFocus } from "@/components/ui/focus-return";
 import { useOwnershipModules } from "@/hooks/useOwnershipModules";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
@@ -2739,13 +2740,14 @@ function DnssecCard({
     signMut.isPending || unsignMut.isPending || rolloverMut.isPending;
 
   function copyDs(idx: number, value: string) {
-    navigator.clipboard.writeText(value).then(
-      () => {
-        setCopiedIdx(idx);
-        setTimeout(() => setCopiedIdx((c) => (c === idx ? null : c)), 1500);
-      },
-      () => setError("Copy to clipboard failed"),
-    );
+    void copyToClipboard(value).then((ok) => {
+      if (!ok) {
+        setError("Copy to clipboard failed");
+        return;
+      }
+      setCopiedIdx(idx);
+      setTimeout(() => setCopiedIdx((c) => (c === idx ? null : c)), 1500);
+    });
   }
 
   return (
@@ -3795,6 +3797,10 @@ function RecordModalForm({
   const recordTypes = canWriteLua
     ? RECORD_TYPES
     : RECORD_TYPES.filter((t) => t !== "LUA" || type === "LUA");
+  // #5021 — what a name target (CNAME / MX / ...) resolves to in this zone.
+  const nameTarget = isNameTargetType(type)
+    ? resolveTarget(value, zoneName)
+    : null;
   // Owner-name check — permits `_`, a leftmost `*`, and empty/`@` (apex).
   const nameErr = recordOwnerError(name, type, zoneName);
 
@@ -4001,6 +4007,32 @@ function RecordModalForm({
               secondary receives the record as an opaque type and cannot answer
               it.
             </p>
+          )}
+          {nameTarget && (
+            <div role="status" className="mt-1 space-y-1">
+              <p className="text-[11px] text-muted-foreground">
+                Points to{" "}
+                <code className="font-mono">
+                  {nameTarget.fqdn ?? value.trim()}
+                </code>
+              </p>
+              {nameTarget.looksLikeOutsideName && (
+                <p className="flex flex-wrap items-center gap-2 text-xs text-amber-600 dark:text-amber-400">
+                  <span>
+                    No trailing dot, so this is relative to the zone. Add a dot
+                    for an outside name.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setValue(`${value.trim()}.`)}
+                    aria-label="Add the trailing dot to the value"
+                    className="rounded border px-1.5 py-0.5 text-[11px] hover:bg-accent"
+                  >
+                    Add the dot
+                  </button>
+                </p>
+              )}
+            </div>
           )}
           {isSrv && (
             <p className="mt-1 text-[11px] text-muted-foreground">
@@ -13719,6 +13751,11 @@ export function SyncWithServersResultModal({
   serverCount?: number;
   onClose: () => void;
 }) {
+  // Zones whose own sync failed, across every server (#4953).
+  const failedZones = (result?.items ?? []).reduce(
+    (n, srv) => n + (srv.result?.items ?? []).filter((it) => it.error).length,
+    0,
+  );
   return (
     <Modal title={`Sync result — ${group.name}`} onClose={onClose} wide>
       <div className="space-y-3 text-sm">
@@ -13788,6 +13825,11 @@ export function SyncWithServersResultModal({
                 />
               )}
               <SyncStat
+                label="Zones failed"
+                value={failedZones}
+                accent={failedZones ? "bad" : undefined}
+              />
+              <SyncStat
                 label="Push errors"
                 value={result.total_push_errors}
                 accent={result.total_push_errors ? "bad" : undefined}
@@ -13819,7 +13861,7 @@ export function SyncWithServersResultModal({
                   (srv.result?.zones_imported?.length ?? 0) > 0 ||
                   (srv.result?.zones_push_to_server_errors?.length ?? 0) > 0 ||
                   (srv.result?.items ?? []).some(
-                    (it) => (it.push_errors?.length ?? 0) > 0,
+                    (it) => (it.push_errors?.length ?? 0) > 0 || !!it.error,
                   )
                 }
               >
@@ -13839,7 +13881,11 @@ export function SyncWithServersResultModal({
                     {srv.error
                       ? "failed"
                       : srv.result
-                        ? `${srv.result.zones_attempted} zone${srv.result.zones_attempted === 1 ? "" : "s"}`
+                        ? `${srv.result.zones_attempted} zone${srv.result.zones_attempted === 1 ? "" : "s"}${
+                            srv.result.items.some((it) => it.error)
+                              ? `, ${srv.result.items.filter((it) => it.error).length} failed`
+                              : ""
+                          }`
                         : "—"}
                   </span>
                 </summary>
