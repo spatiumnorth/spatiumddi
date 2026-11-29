@@ -109,6 +109,8 @@ Kea 3.0 (CVE-2025-32801/2/3) refuses to start if hook libraries, unix control so
 
 The IPv6 path renders a `Dhcp6` tree in parallel to `Dhcp4`. Dhcp6 option-name translation lands via `_KEA_OPTION_NAMES_V6` in both `backend/app/drivers/dhcp/kea.py` and the agent's `render_kea._options_from_mapping_v6`; v4-only options (`routers`, `broadcast-address`, `mtu`, `time-offset`, tftp-*) are dropped from v6 scopes with a warning.
 
+**Direct DHCPv6 clients (#5063).** Kea selects an unrelayed DHCPv6 client's subnet by the interface the message arrived on (the client sends from a link-local address, so there is no prefix to match, unlike DHCPv4). `render_kea._scope_to_subnet6` therefore writes `"interface": "<name>"` on a `subnet6` when exactly one host interface holds a global address (ULA included) inside the subnet's prefix, read from the same live `/proc/net/if_inet6` list as the #1140 unicast sockets. It writes none when no interface or more than one matches, when Kea's `interfaces-config` is an explicit list that omits the interface, when the scope has relay addresses, or when the group is in relay socket mode (`dhcp_socket_type: udp`); relayed scopes are selected by relay as before. The address list is host state, so a change re-renders through `sync._recheck_v6_unicast`, not through the bundle ETag.
+
 ### Wire shape from control plane → renderer
 
 The HTTP envelope returned by `GET /api/v1/dhcp/agents/config` is:
