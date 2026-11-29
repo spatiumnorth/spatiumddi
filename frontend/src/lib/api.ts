@@ -6380,6 +6380,57 @@ export interface ZoneTemplate {
   description: string;
   parameters: ZoneTemplateParameter[];
   record_count: number;
+  version?: string | null;
+  source?: string | null;
+}
+
+// Applying a template to an existing zone (#2183).
+export type ApplyTemplateStatus =
+  | "add"
+  | "present"
+  | "conflict"
+  | "unsupported";
+
+export interface ApplyTemplateItem {
+  name: string;
+  record_type: string;
+  value: string;
+  ttl: number | null;
+  priority: number | null;
+  weight: number | null;
+  port: number | null;
+  status: ApplyTemplateStatus;
+  reason: string | null;
+  existing_id: string | null;
+}
+
+export interface ApplyTemplatePreview {
+  zone_id: string;
+  zone_name: string;
+  template_id: string;
+  template_name: string;
+  template_version: string | null;
+  source: string | null;
+  items: ApplyTemplateItem[];
+  add: number;
+  present: number;
+  conflict: number;
+  unsupported: number;
+}
+
+export interface ApplyTemplateRequest {
+  template_id: string;
+  params: Record<string, string>;
+  skip_conflicts?: boolean;
+}
+
+export interface ApplyTemplateResult {
+  zone_id: string;
+  template_id: string;
+  created: number;
+  present: number;
+  skipped: ApplyTemplateItem[];
+  target_serial: number | null;
 }
 
 export interface ZoneTemplateCatalog {
@@ -7078,6 +7129,29 @@ export const dnsApi = {
   createZoneFromTemplate: (groupId: string, body: FromTemplateRequest) =>
     api
       .post<DNSZone>(`/dns/groups/${groupId}/zones/from-template`, body)
+      .then((r) => r.data),
+
+  previewApplyTemplate: (
+    groupId: string,
+    zoneId: string,
+    body: ApplyTemplateRequest,
+  ) =>
+    api
+      .post<ApplyTemplatePreview>(
+        `/dns/groups/${groupId}/zones/${zoneId}/apply-template/preview`,
+        body,
+      )
+      .then((r) => r.data),
+  applyTemplate: (
+    groupId: string,
+    zoneId: string,
+    body: ApplyTemplateRequest,
+  ) =>
+    api
+      .post<ApplyTemplateResult>(
+        `/dns/groups/${groupId}/zones/${zoneId}/apply-template`,
+        body,
+      )
       .then((r) => r.data),
 
   // TSIG keys (operator-managed named keys for RFC 2136 / AXFR auth)
@@ -22002,7 +22076,78 @@ export interface E911Location {
   evidence: E911Evidence[];
 }
 
+// The resolution trail (#3598): who looked up which device's location.
+// Behind its own permission, `e911_resolution_log`, not `e911_location`.
+export interface E911ResolutionRow {
+  id: string;
+  kind: "lookup" | "counter";
+  queried_at: string;
+  identity_kind: string;
+  identity_value: string;
+  actor_kind: "user" | "api_token" | "device_self";
+  actor_id: string | null;
+  actor_label: string | null;
+  source_ip: string | null;
+  erl_id: string | null;
+  erl_name: string | null;
+  rule_matched: string | null;
+  confidence: string;
+  degraded_reason: string | null;
+  evidence_age_seconds: number | null;
+  window_start: string | null;
+  suppressed_count: number | null;
+}
+
+export interface E911ResolutionList {
+  items: E911ResolutionRow[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface E911ResolutionQuery {
+  identity?: string;
+  identity_kind?: "ip" | "mac" | "chassis_port";
+  since?: string;
+  until?: string;
+  actor_id?: string;
+  actor_kind?: "user" | "api_token" | "device_self";
+  confidence?: "observed" | "degraded" | "none";
+  erl_id?: string;
+  kind?: "lookup" | "counter";
+}
+
 export const e911Api = {
+  listResolutionLog: (
+    params?: E911ResolutionQuery & { limit?: number; offset?: number },
+  ) =>
+    api
+      .get<E911ResolutionList>("/e911/resolution-log", { params })
+      .then((r) => r.data),
+  downloadResolutionLog: async (params?: E911ResolutionQuery) => {
+    const res = await api
+      .get("/e911/resolution-log/export.csv", {
+        params,
+        responseType: "blob",
+      })
+      .catch(rethrowBlobError);
+    const disp = String(res.headers["content-disposition"] ?? "");
+    const match = disp.match(/filename="?([^"]+)"?/);
+    const ts = new Date()
+      .toISOString()
+      .slice(0, 19)
+      .replace(/[-:]/g, "")
+      .replace("T", "-");
+    const blob = new Blob([res.data as BlobPart]);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = match ? match[1] : `e911-resolution-log-${ts}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  },
   listErls: (params?: ERLListQuery) =>
     api.get<ERLListResponse>("/e911/erls", { params }).then((r) => r.data),
   getErl: (id: string) => api.get<ERL>(`/e911/erls/${id}`).then((r) => r.data),
