@@ -1,3 +1,4 @@
+import { copyOrAlert } from "@/lib/clipboard";
 import { countNoun } from "@/lib/count-noun";
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
@@ -5052,7 +5053,7 @@ function RevealKubeconfigModal({
                 <div className="flex items-center justify-end gap-2">
                   <button
                     type="button"
-                    onClick={() => navigator.clipboard.writeText(shown)}
+                    onClick={() => void copyOrAlert(shown)}
                     className="rounded-md border bg-background px-3 py-1.5 text-xs hover:bg-muted"
                   >
                     Copy
