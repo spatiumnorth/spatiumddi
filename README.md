@@ -42,7 +42,7 @@
 
 ---
 
-> **1.0.0 release candidate.** `1.0.0-rc.3` is the release candidate for SpatiumDDI 1.0.0: the code is frozen, and only fixes for serious issues land before 1.0.0 ships after a clean soak. Upgrading from CalVer? Read [Upgrading to 1.0.0](docs/deployment/APPLIANCE.md#upgrading-to-100) first. Install the [latest release](https://github.com/spatiumnorth/spatiumddi/releases/latest), take a Postgres backup before every upgrade, and consider [commercial support](https://www.spatiumnorth.com/spatiumddi/pricing) for a production rollout. Feedback is very welcome: open an issue or start a discussion on GitHub.
+> **SpatiumDDI 1.0.0 is released.** Upgrading from CalVer? Read [Upgrading to 1.0.0](docs/deployment/APPLIANCE.md#upgrading-to-100) first. Install the [latest release](https://github.com/spatiumnorth/spatiumddi/releases/latest), take a Postgres backup before every upgrade, and consider [commercial support](https://www.spatiumnorth.com/spatiumddi/pricing) for a production rollout. Feedback is very welcome: open an issue or start a discussion on GitHub.
 
 ---
 
@@ -481,7 +481,7 @@ register with the control plane. Two ways to provide it:
 **Pairing code (recommended).** Easy to type, even over an
 IPMI / serial console.
 
-1. On the control plane, open **Appliance → Pairing** and
+1. On the control plane, open **Appliance → Fleet → Pairing codes** and
    click **New pairing code**. Pick the agent kind (DNS /
    DHCP / DNS + DHCP for combined boxes), an optional server
    group, and an expiry (15 min default).
@@ -939,6 +939,7 @@ Full docs at **[www.spatiumddi.com](https://www.spatiumddi.com)** — republishe
 | [BGP Looking Glass](docs/features/LOOKING_GLASS.md) | Receive-only GoBGP collector, Sessions + Routes grids, IPAM / ASN / VRF linkage, `bgp_lg_*` alerts |
 | [E911 dispatchable location](docs/features/E911.md) | SpatiumDDI as a Location Information Server — ERLs, bindings, HELD / PIDF-LO, DHCP options 99 / 123 |
 | [Operator Copilot](docs/features/COPILOT.md) | Provider failover, per-provider prompts and tool allowlists, the tool registry, MCP endpoint, chat surface, reliability guards, token caps |
+| [Verifying a release](docs/deployment/RELEASE_VERIFICATION.md) | `cosign verify` for images and the Helm chart, signed SBOMs, build provenance — keyless, with the exact certificate identity |
 | [Privacy](docs/PRIVACY.md) | The privacy statement, and the normative table of every outbound connection the software can make — its default and what it sends |
 
 ---
