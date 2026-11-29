@@ -275,6 +275,7 @@
     },
 
     "nginx": {
+      "network_facing": true,
       "version": "1.31.9-alpine",
       "pinned_in": [
         { "path": "frontend/Dockerfile", "match": "FROM nginx:{version}", "count": 1 },

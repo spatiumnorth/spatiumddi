@@ -92,16 +92,6 @@ from app.services.ipam.subnet_placeholders import (
     registry_referenced_ip_ids,
     untouched_gateway_row,
 )
-from app.services.ipam.subnet_dependents import (
-    carry_for_merge,
-    load_dependents,
-    merge_conflicts,
-    merge_warnings,
-)
-from app.services.ipam.subnet_placeholders import (
-    registry_referenced_ip_ids,
-    untouched_gateway_row,
-)
 
 logger = structlog.get_logger(__name__)
 
