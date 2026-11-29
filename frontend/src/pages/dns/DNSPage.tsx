@@ -13797,6 +13797,12 @@ export function SyncWithServersResultModal({
                 value={failedZones}
                 accent={failedZones ? "bad" : undefined}
               />
+              {(result.total_queued ?? 0) > 0 && (
+                <SyncStat
+                  label="Queued for delivery"
+                  value={result.total_queued ?? 0}
+                />
+              )}
               <SyncStat
                 label="Push errors"
                 value={result.total_push_errors}
