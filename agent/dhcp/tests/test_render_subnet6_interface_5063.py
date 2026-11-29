@@ -43,9 +43,11 @@ def test_global_unicast_prefix_renders_interface() -> None:
     assert sn["interface"] == "eth1"
 
 
-def test_relayed_scope_has_no_interface() -> None:
+def test_relayed_scope_on_own_link_still_binds_interface() -> None:
+    # Kea uses ``interface`` only for messages with no relay link-address,
+    # so binding does not change relayed selection and serves direct clients.
     (sn,) = _subnets6([_scope(relay_addresses=["fd00:55::1"])], [("eth1", "fd00:55::10")])
-    assert "interface" not in sn
+    assert sn["interface"] == "eth1"
     assert sn["relay"] == {"ip-addresses": ["fd00:55::1"]}
 
 
@@ -100,3 +102,8 @@ def test_v4_subnet_unaffected() -> None:
     }
     out = render(bundle, v6_unicast=[("eth1", "fd00:55::10")])
     assert "interface" not in out["Dhcp4"]["subnet4"][0]
+
+
+def test_interface_list_with_address_suffix_entry_binds() -> None:
+    (sn,) = _subnets6([_scope()], [("eth1", "fd00:55::10")], interfaces=["eth1/fd00:55::10"])
+    assert sn["interface"] == "eth1"

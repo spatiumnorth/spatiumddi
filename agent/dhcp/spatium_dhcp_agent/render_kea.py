@@ -705,7 +705,9 @@ def _subnet6_interface(
             _log.warning("dhcp6_subnet_interface_ambiguous", subnet=cidr, interfaces=matches)
         return None
     ifname = matches[0]
-    if "*" not in interfaces and ifname not in interfaces:
+    # ``"iface/addr"`` entries name the same interface as ``"iface"``.
+    listened = {str(i).split("/", 1)[0] for i in interfaces}
+    if "*" not in listened and ifname not in listened:
         _log.info("dhcp6_subnet_interface_not_listened", subnet=cidr, interface=ifname)
         return None
     return ifname
@@ -796,10 +798,13 @@ def _scope_to_subnet6(
     if relay:
         out["relay"] = {"ip-addresses": list(relay)}
     # #5063 — a subnet on one of the host's own links is bound to that
-    # interface so direct clients (no relay) get it. Not for a relayed scope
-    # (Kea selects those by relay address / link-address, so they are left
-    # exactly as before) and not when the group is in relay socket mode.
-    if bind_interface and not relay:
+    # interface so direct clients (no relay) get it. A scope WITH relay
+    # addresses is bound too: Kea consults ``interface`` only for a message
+    # that carries no relay link-address, so relayed selection (link-address /
+    # relay address) is unchanged, while a scope that is on the appliance's own
+    # link AND fronted by a relay would otherwise still fail its direct
+    # clients. Not bound in relay socket mode.
+    if bind_interface:
         ifname = _subnet6_interface(cidr, host_addrs, interfaces)
         if ifname:
             out["interface"] = ifname
