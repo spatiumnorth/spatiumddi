@@ -553,10 +553,10 @@
       "version": "3.2.1-r0",
       "pinned_in": [
         { "path": "agent/dhcp/images/kea/Dockerfile", "match": "'kea={version}'", "count": 1 },
-        { "path": "docs/THIRD_PARTY.md", "match": "[ISC Kea DHCP](https://www.isc.org/kea/) | `{version}` (Alpine edge, pinned), v4 + v6", "count": 1 }
+        { "path": "docs/THIRD_PARTY.md", "match": "[ISC Kea DHCP](https://www.isc.org/kea/) | `{version}` (Alpine v3.25 branch, pinned), v4 + v6", "count": 1 }
       ],
       "upstream": { "kind": "alpine-package", "repo": "main/kea" },
-      "note": "Alpine-packaged daemon (#1240), installed at EXACTLY this version from the pinned edge/main repository (#5054): alpine 3.24 ships only Kea 3.0.3, whose raw (LPF) socket also answers 802.1Q-tagged requests meant for a NIC's VLANs; ISC fixed that in 3.2.0. The Kea packages (kea, kea-dhcp4, kea-dhcp6, kea-admin, kea-hook-lease-cmds, kea-hook-ha) are installed by their own `apk add` with `--repository .../edge/main`, separate from every other package so python3, libpcap and openssl stay on the stable branch; the only extra packages edge supplies are libgcc and libstdc++. The upstream check reads the stable `alpine` branch, so it reports this pin as ahead of Alpine until a stable release ships Kea >= 3.2.1; at that point drop the edge repository and the `=` pins from the Dockerfile."
+      "note": "Alpine-packaged daemon (#1240), installed at EXACTLY this version from the pinned v3.25/main repository (#5054): alpine 3.24 ships only Kea 3.0.3, whose raw (LPF) socket also answers 802.1Q-tagged requests meant for a NIC's VLANs; ISC fixed that in 3.2.0. The Kea packages (kea, kea-dhcp4, kea-dhcp6, kea-admin, kea-hook-lease-cmds, kea-hook-ha) are installed by their own `apk add` with `--repository .../v3.25/main` (a package branch, not edge: edge keeps only its newest build, so an exact pin on it would stop resolving), separate from every other package so python3, libpcap and openssl stay on the stable branch; v3.25 supplies nothing else in the built image (libgcc and libstdc++ stay at the 3.24 build). The upstream check reads the stable `alpine` branch, an `ahead` pin is not reported as behind; drop the v3.25 repository and the `=` pins from the Dockerfile when the base moves to alpine:3.25."
     },
     "swagger-ui": {
       "version": "5.34.0",
@@ -659,13 +659,13 @@
     },
 
     "kea-ubi": {
-      "version": "3.0.5",
+      "version": "3.2.1",
       "pinned_in": [
         { "path": "agent/dhcp/images/kea/Dockerfile.ubi", "match": "ARG KEA_VERSION={version}", "count": 1 },
         { "path": "docs/THIRD_PARTY.md", "match": "ISC Kea DHCP](https://www.isc.org/kea/) | {version} (built from source, UBI image)", "count": 1 }
       ],
       "upstream": {"kind": "none"},
-      "note": "Kea built from the ISC source tarball in the UBI dhcp-kea image (#3913): RHEL 9 has no Kea, and ISC's RPMs need log4cplus from EPEL. Stays on the 3.0 LTS line: unlike the Alpine image (Kea 3.2.1, #5054) it still carries the 3.0 raw-socket behaviour with tagged frames. ARG KEA_SHA256 pins the tarball. https://downloads.isc.org/isc/kea/"
+      "note": "Kea built from the ISC source tarball in the UBI dhcp-kea image (#3913): RHEL 9 has no Kea, and ISC's RPMs need log4cplus from EPEL. Same release as the Alpine image's `kea` pin (#5054), kept in step by hand: both carry the 3.2 raw socket that ignores 802.1Q-tagged frames. ARG KEA_SHA256 pins the tarball; ARG KEA_PGP_FPR is the 3.2.1 signing key. https://downloads.isc.org/isc/kea/"
     },
 
     "boost-headers": {
@@ -771,12 +771,12 @@
     },
 
     "isc-signing-key-kea": {
-      "version": "DA6A3508E672A49DD382AFD95B8F4D91B88ED909",
+      "version": "090A2A07923F925B5767803A42E5DF78C83271DB",
       "pinned_in": [
         { "path": "agent/dhcp/images/kea/Dockerfile.ubi", "match": "ARG KEA_PGP_FPR={version}", "count": 1 }
       ],
       "upstream": {"kind": "none"},
-      "note": "Fingerprint of the OpenPGP key that signs ISC's Kea tarballs, pinned in the UBI dhcp-kea build (same check as BIND's). Key block: https://www.isc.org/docs/isc-keyblock.asc."
+      "note": "Fingerprint of the OpenPGP key that signs ISC's Kea tarballs, pinned in the UBI dhcp-kea build (same check as BIND's). The 3.2.1 tarball is signed by this key (the Code-Signing key 090A...71DB); 3.0.5 was signed by DA6A3508E672A49DD382AFD95B8F4D91B88ED909, which is in the same block. Key block: https://www.isc.org/docs/isc-keyblock.asc."
     },
 
     "libuv-signing-key": {
