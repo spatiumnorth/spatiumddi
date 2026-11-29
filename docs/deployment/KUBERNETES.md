@@ -199,19 +199,17 @@ ship radvd, for platforms where you grant it). `restricted-v3` (4.22+) also requ
 false`; set the per-workload `hostUsers` values where the chart offers them
 (api, worker, beat, redis).
 
-**Red Hat certification status.** The chart and images are **not yet** Red Hat
-certified. Partner Connect certification components exist for the four `-ubi`
-images, and when the repository secret `PYXIS_API_TOKEN` is set the release
-submits `preflight` results for each image and architecture against the published
-`ghcr.io/spatiumnorth/<image>:<version>-ubi` (the `submit-ubi-preflight` job; it is
-non-gating and skipped without the secret). Certification stays pending until Red
-Hat reviews and publishes them. What exists is everything short of it. Every image carries `name`,
-`vendor`, `version`, `release`, `summary`, `description`, `maintainer` and `url`
-labels (plus the `org.opencontainers.image.*` set) and the project `LICENSE` and
-`NOTICE` under `/licenses`; the chart has a `values.schema.json`,
-`charts.openshift.io/*` annotations in `Chart.yaml` and a `helm test` hook
-(`helm test <release>` checks the api and the frontend answer); and four of the
-images have Red Hat UBI 9 variants, described next.
+**Red Hat certification status.** From 1.0.1 the chart is a Red Hat certified
+Helm chart and the four `-ubi` images are Red Hat certified and published (see
+"Red Hat Ecosystem Catalog" above). The release submits `preflight` results for
+each `-ubi` image and architecture against the published
+`ghcr.io/spatiumnorth/<image>:<version>-ubi` (the `submit-ubi-preflight` job;
+non-gating, and skipped without the `PYXIS_API_TOKEN` repository secret). Every
+image carries `name`, `vendor`, `version`, `release`, `summary`, `description`,
+`maintainer` and `url` labels (plus the `org.opencontainers.image.*` set) and the
+project `LICENSE` and `NOTICE` under `/licenses`; the chart has a
+`values.schema.json`, `charts.openshift.io/*` annotations in `Chart.yaml` and a
+`helm test` hook (`helm test <release>` checks the api and the frontend answer).
 
 **UBI image variants and the certified profile (#3913).** The api, frontend,
 `dns-bind9` and `dhcp-kea` images are also published on `ubi9` as
