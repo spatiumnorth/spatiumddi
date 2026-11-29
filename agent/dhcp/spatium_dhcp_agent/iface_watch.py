@@ -46,6 +46,8 @@ POLL_INTERVAL_SECONDS = 5.0
 #: to reload, so an interface that is flapping, or a profile being rewritten
 #: address by address, costs one reload rather than several.
 DEBOUNCE_SECONDS = 10.0
+#: Longest wait between retries of a reload Kea keeps refusing.
+MAX_RETRY_SECONDS = 300.0
 
 Snapshot = frozenset[tuple[str, int, str | None]]
 
@@ -53,9 +55,7 @@ Snapshot = frozenset[tuple[str, int, str | None]]
 def _primary_ipv4(name: str) -> str | None:
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        res = fcntl.ioctl(
-            sock.fileno(), _SIOCGIFADDR, struct.pack("256s", name.encode()[:15])
-        )
+        res = fcntl.ioctl(sock.fileno(), _SIOCGIFADDR, struct.pack("256s", name.encode()[:15]))
     except OSError:
         return None
     finally:
@@ -100,6 +100,7 @@ class InterfaceAddressWatcher:
         self._baseline: Snapshot | None = None
         self._candidate: Snapshot | None = None
         self._since = 0.0
+        self._failures = 0
         self._stop = threading.Event()
 
     def stop(self) -> None:
@@ -119,9 +120,12 @@ class InterfaceAddressWatcher:
             return False
         now = self._clock()
         if snap != self._candidate:
-            self._candidate, self._since = snap, now
+            self._candidate, self._since, self._failures = snap, now, 0
             return False
-        if now - self._since < self._debounce:
+        # A reload Kea keeps refusing is retried at doubling intervals (capped),
+        # not every window forever.
+        wait = min(self._debounce * 2 ** max(self._failures - 1, 0), MAX_RETRY_SECONDS)
+        if now - self._since < wait:
             return False
         log.info(
             "dhcp_interface_addresses_changed",
@@ -130,8 +134,9 @@ class InterfaceAddressWatcher:
         )
         ok = self._reopen("interface_addresses_changed") is True
         if ok:
-            self._baseline, self._candidate = snap, None
+            self._baseline, self._candidate, self._failures = snap, None, 0
         else:
+            self._failures += 1
             # Kea did not take it (restarting, refused): ask again after
             # another settled window rather than every poll.
             self._since = now

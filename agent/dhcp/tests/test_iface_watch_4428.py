@@ -128,9 +128,7 @@ def test_no_dhcp4_config_means_nothing_to_watch() -> None:
 
 
 def _write_kea(path: Path, interfaces: list[str]) -> None:
-    path.write_text(
-        json.dumps({"Dhcp4": {"interfaces-config": {"interfaces": interfaces}}})
-    )
+    path.write_text(json.dumps({"Dhcp4": {"interfaces-config": {"interfaces": interfaces}}}))
 
 
 def test_the_snapshot_covers_only_the_interfaces_the_config_names(
@@ -148,14 +146,10 @@ def test_the_snapshot_covers_only_the_interfaces_the_config_names(
     _write_kea(conf, ["eth1"])
     assert interface_snapshot(conf) == frozenset({("eth1", 3, None)})
     _write_kea(conf, ["*"])
-    assert interface_snapshot(conf) == frozenset(
-        {("eth0", 2, "10.0.0.2"), ("eth1", 3, None)}
-    )
+    assert interface_snapshot(conf) == frozenset({("eth0", 2, "10.0.0.2"), ("eth1", 3, None)})
     # eth1 gaining an address is a different snapshot.
     monkeypatch.setattr(iface_watch, "_primary_ipv4", lambda n: "10.9.0.1")
-    assert interface_snapshot(conf) != frozenset(
-        {("eth0", 2, "10.0.0.2"), ("eth1", 3, None)}
-    )
+    assert interface_snapshot(conf) != frozenset({("eth0", 2, "10.0.0.2"), ("eth1", 3, None)})
     assert interface_snapshot(tmp_path / "absent") is None
 
 
@@ -179,9 +173,7 @@ def test_reopen_sockets_reloads_the_unchanged_document(
 ) -> None:
     reloads: list[Path] = []
     monkeypatch.setattr(sync_mod, "config_check", lambda daemon, path: None)
-    monkeypatch.setattr(
-        sync_mod, "config_reload", lambda s: reloads.append(s) or {"result": 0}
-    )
+    monkeypatch.setattr(sync_mod, "config_reload", lambda s: reloads.append(s) or {"result": 0})
     monkeypatch.setattr(sync_mod, "config_hash_get", lambda s: "same-hash")
     ensure_layout(agent_cfg.state_dir)
     loop = SyncLoop(agent_cfg, token_ref=[""], heartbeat=_Heartbeat())
@@ -203,3 +195,24 @@ class _Heartbeat:
         self.daemon_status: dict[str, Any] = {}
         self.pending_acks: list[dict[str, Any]] = []
         self.config_apply = ApplyStatus()
+
+
+def test_a_reload_kea_keeps_refusing_is_retried_at_growing_intervals() -> None:
+    h = _Host()
+    w = h.watcher()
+    w.check()
+    h.snap = frozenset({("eth0", 2, "10.0.0.9")})
+    h.now = 5
+    w.check()
+    h.answer = False
+    h.now = 16
+    w.check()  # attempt 1
+    h.now = 27
+    w.check()  # attempt 2, after one window
+    assert len(h.reloads) == 2
+    h.now = 40  # 13 s later: the wait is now 20 s
+    w.check()
+    assert len(h.reloads) == 2
+    h.now = 48
+    w.check()  # attempt 3
+    assert len(h.reloads) == 3
