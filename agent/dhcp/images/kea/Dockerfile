@@ -38,25 +38,28 @@ FROM alpine:3.24 AS runtime
 # raises NET_RAW into the *ambient* set via setpriv (survives the
 # setuid + execve into ``spatium``). See entrypoint.sh (#383).
 #
-# Kea 3.2.1 from Alpine edge, pinned (#5054). alpine 3.24 ships only Kea
-# 3.0.3, whose raw (LPF) socket on a NIC also receives DHCP requests that
+# Kea 3.2.1 from the Alpine v3.25 package branch, pinned (#5054). alpine 3.24
+# ships only Kea 3.0.3, whose raw (LPF) socket on a NIC also receives DHCP requests that
 # arrive 802.1Q-tagged for that NIC's VLANs and answers them from the NIC's own
 # subnet, untagged. ISC fixed it in 3.2.0 (Gitlab #1738, ChangeLog 2448: the
 # LPF filter drops tagged frames and the socket reads the tag from
 # PACKET_AUXDATA); there is no setting for it in 3.0.x, and a filter outside
-# Kea runs too late to hide the frame from Kea's socket. No Alpine stable
-# release carries 3.2 yet (no 3.25), so the image stays on alpine:3.24 and
-# installs ONLY the Kea packages, each at exactly ``=3.2.1-r0``, from the
-# edge/main repository named on that one ``apk add`` line. Everything else is
-# installed by a first ``apk add`` that sees only the stable repositories:
+# Kea runs too late to hide the frame from Kea's socket. alpine:3.25 is not
+# published yet, but its package branch already is, so the image stays on
+# alpine:3.24 and installs ONLY the Kea packages, each at exactly ``=3.2.1-r0``,
+# from the v3.25/main repository named on that one ``apk add`` line. v3.25 and
+# not edge on purpose: edge keeps only its newest build of a package, so an
+# exact ``=`` pin on it stops resolving the day edge moves to the next Kea. Everything
+# else is installed by a first ``apk add`` that sees only the 3.24 repositories:
 # apk picks the highest version across every repository it is given, so a
-# single command with the edge repository would also move python3 (the agent's
-# PYTHONPATH is tied to 3.14), libpcap and openssl to edge. Measured on amd64
-# and arm64, the Kea step pulls exactly two extra packages from edge, libgcc
-# and libstdc++ (15.2.0-r5 -> 15.2.0-r9); log4cplus 2.1.2-r0 is the stable one
-# already. The exact pin means a rebuild can never silently take a newer edge
-# Kea. Drop the edge repository and the ``=`` pins when an Alpine stable
-# release carries Kea >= 3.2.1 (versions.json ``kea``). ``kea-dhcp6`` is named
+# single command with the v3.25 repository would also move python3 (the agent's
+# PYTHONPATH is tied to 3.14), libpcap and openssl to 3.25. Measured on
+# amd64 in this image, the Kea step pulls NO other package from v3.25: libgcc and
+# libstdc++ (15.2.0-r5) are already installed by the first step and satisfy
+# Kea's dependencies, and log4cplus 2.1.2-r0 is the 3.24 one. (On a bare
+# alpine:3.24 the same line would add libgcc and libstdc++ 15.2.0-r9 from v3.25.) The exact pin means a rebuild can never silently take a newer
+# Kea. Drop the v3.25 repository and the ``=`` pins when the base moves to
+# alpine:3.25 (versions.json ``kea``, ``alpine``). ``kea-dhcp6`` is named
 # explicitly (the ``kea`` meta-package pulls it in too) so it is obvious the v6
 # daemon is part of the always-on dual-stack image.
 #
@@ -110,7 +113,7 @@ RUN echo "apk snapshot ${APK_SNAPSHOT}" >/dev/null \
       radvd \
       ca-certificates tzdata \
  && apk add --no-cache \
-      --repository https://dl-cdn.alpinelinux.org/alpine/edge/main \
+      --repository https://dl-cdn.alpinelinux.org/alpine/v3.25/main \
       'kea=3.2.1-r0' 'kea-dhcp4=3.2.1-r0' 'kea-dhcp6=3.2.1-r0' 'kea-admin=3.2.1-r0' \
       'kea-hook-lease-cmds=3.2.1-r0' 'kea-hook-ha=3.2.1-r0' \
  && setcap cap_net_bind_service,cap_net_raw=+ep /usr/sbin/kea-dhcp4 \

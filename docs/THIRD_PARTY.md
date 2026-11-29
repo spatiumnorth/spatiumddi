@@ -77,7 +77,7 @@ to their control channels, it does not link against them.
 | [PowerDNS Authoritative Server](https://www.powerdns.com/) | `>= 5.0.7-r0` (Alpine) | GPL v2 | DNS agent image | `agent/dns/images/powerdns/Dockerfile` |
 | [Technitium DNS Server](https://technitium.com/dns/) | 15.6.2 (digest-pinned) | GPL v3 | DNS agent image | `agent/dns/images/technitium/Dockerfile` |
 | [PowerDNS dnsdist](https://dnsdist.org/) | `>= 2.0.8-r0` (Alpine) | GPL v2 | DNS agent image | `agent/dns/images/dnsdist/Dockerfile` |
-| [ISC Kea DHCP](https://www.isc.org/kea/) | `3.2.1-r0` (Alpine edge, pinned), v4 + v6 | MPL 2.0 | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
+| [ISC Kea DHCP](https://www.isc.org/kea/) | `3.2.1-r0` (Alpine v3.25 branch, pinned), v4 + v6 | MPL 2.0 | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
 | [radvd](https://radvd.litech.org/) | Alpine `radvd` | BSD-style | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
 | [GoBGP](https://github.com/osrg/gobgp) | 4.10.0 (built from source) | Apache 2.0 | Looking Glass image | `agent/looking-glass/images/gobgp/Dockerfile` |
 | [BIND `dig` / `nsupdate`](https://www.isc.org/bind/) | `bind-tools` | MPL 2.0 | DNS + supervisor + API images | several Dockerfiles |
@@ -90,12 +90,12 @@ Notes worth carrying:
 - **dnsdist is not a general DNS server here.** It exists to give PowerDNS
   inbound DoT/DoH, which pdns-auth does not speak natively. See
   [DNS](features/DNS.md).
-- **Kea comes from Alpine edge, pinned to 3.2.1-r0** ([#5054](https://github.com/spatiumnorth/spatiumddi/issues/5054)):
+- **Kea comes from the Alpine v3.25 package branch, pinned to 3.2.1-r0** ([#5054](https://github.com/spatiumnorth/spatiumddi/issues/5054)):
   Alpine 3.24 ships only Kea 3.0.3, and 3.2 is the first release whose raw
-  socket ignores 802.1Q-tagged frames. Only the Kea packages come from edge
-  (plus libgcc and libstdc++, which they depend on); the rest of the image is
-  Alpine 3.24. The Dockerfile drops the edge repository once an Alpine stable
-  release carries Kea 3.2.
+  socket ignores 802.1Q-tagged frames. Only the Kea packages come from v3.25
+  (libgcc and libstdc++ stay at the 3.24 build, which satisfies them); the rest of the image is
+  Alpine 3.24. The Dockerfile drops the v3.25 repository once the base image
+  moves to alpine:3.25.
 - **Kea 3.0 and later impose path restrictions** on hook libraries and socket paths as a
   result of CVE-2025-32801/2/3. The Dockerfile carries a prominent warning
   about this; the paths in it are load-bearing, not stylistic.
@@ -354,7 +354,7 @@ from checksummed upstream source tarballs in a builder stage (each
 | [ISC BIND 9](https://www.isc.org/bind/) | 9.20.30 (built from source, UBI image) | MPL 2.0 | `dns-bind9` UBI image |
 | [libuv](https://libuv.org/) | 1.52.1 (built from source, UBI image) | MIT | `dns-bind9` UBI image |
 | [Userspace RCU](https://liburcu.org/) | 0.15.6 (built from source, UBI image) | LGPL v2.1 (dynamically linked) | `dns-bind9` UBI image |
-| [ISC Kea DHCP](https://www.isc.org/kea/) | 3.0.5 (built from source, UBI image) | MPL 2.0 | `dhcp-kea` UBI image |
+| [ISC Kea DHCP](https://www.isc.org/kea/) | 3.2.1 (built from source, UBI image) | MPL 2.0 | `dhcp-kea` UBI image |
 | [log4cplus](https://github.com/log4cplus/log4cplus) | 2.2.1 (built from source, UBI image) | BSD-2-Clause / Apache 2.0 | `dhcp-kea` UBI image |
 | [jemalloc](https://jemalloc.net/) | 5.3.0 (built from source, UBI image) | BSD-2-Clause | Allocator `named` is linked to in the `dns-bind9` UBI image (#4192) |
 | [radvd](https://radvd.litech.org/) | 2.21 (built from source, UBI image) | BSD-style | `dhcp-kea` UBI image (opt-in `RADVD_MANAGED=1`) |

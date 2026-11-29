@@ -53,18 +53,17 @@ surfaced in the create/edit modal as **Client reachability**:
 
 **VLAN-tagged requests on a `direct` NIC (#5054).** A raw socket reads every
 frame that reaches its NIC, including DHCP requests that arrive 802.1Q-tagged
-for a VLAN carried on that NIC. Kea 3.0.x, which the Alpine-based `dhcp-kea`
-image shipped before this release, handles such a frame as if it came from the
+for a VLAN carried on that NIC. Kea 3.0.x, which the `dhcp-kea` images
+shipped before this release, handles such a frame as if it came from the
 NIC's own segment: it offers from the NIC's subnet and replies untagged, so a
 client on a VLAN the NIC also serves through a sub-interface gets two offers,
 and a client on a VLAN it does not serve gets an offer from the wrong subnet.
-The image now ships Kea 3.2.1 (pinned from Alpine edge until an Alpine stable
-release carries 3.2), whose raw socket ignores frames that arrive tagged;
+The image now ships Kea 3.2.1 (pinned from the Alpine v3.25 package branch until the base image
+moves to alpine:3.25), whose raw socket ignores frames that arrive tagged;
 a request for a VLAN is answered only on that VLAN's own sub-interface, and a
 VLAN with no sub-interface gets no answer. Measured with a tagged `DISCOVER`
 on a veth pair whose server side held the NIC and a `.53` sub-interface, each
-with its own scope. Releases before this one, and the Red Hat UBI image,
-which still builds Kea 3.0, need the DHCP NIC on an **access port** rather than
+with its own scope. Releases before this one need the DHCP NIC on an **access port** rather than
 a trunk when serving direct clients in `direct` mode.
 
 The value flows to every deploy path (k8s / compose / appliance) through
