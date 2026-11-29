@@ -47,6 +47,8 @@ def host(tmp_path, monkeypatch):
         [("netif", state / "netif-config-pending", state / "netif-config-hash")],
     )
     monkeypatch.setattr(st, "detect_deployment_kind", lambda: "appliance")
+    # No boot id by default: the older tests describe a runner that records none.
+    monkeypatch.setattr(st, "_BOOT_ID_FILE", tmp_path / "no-boot-id")
     return state
 
 
@@ -229,3 +231,45 @@ def test_the_heartbeat_wires_fire_then_confirm_from_the_response_block():
     assert fire < confirm
     # Folded into cluster_health so the control plane stores it verbatim.
     assert '_extra["netif"] = _netif' in Path(st.__file__).read_text()
+
+
+# ── a reboot inside the window reverts (#4428) ───────────────────────
+
+
+def boot(host, current, armed=None):
+    (host.parent / "boot_id").write_text(current + "\n")
+    if armed is not None:
+        (host / "netif-revert-deadline").write_text(f"{int(time.time()) + 100}\n{armed}\n")
+
+
+def test_a_heartbeat_in_a_later_boot_than_the_arm_confirms_nothing(host, monkeypatch):
+    arm(host)
+    monkeypatch.setattr(st, "_BOOT_ID_FILE", host.parent / "boot_id")
+    boot(host, "boot-B", armed="boot-A")
+    assert st.maybe_confirm_netif(block([IFACE]), sent_after()) is False
+    assert not (host / "netif-confirm").exists()
+
+
+def test_a_heartbeat_in_the_arming_boot_confirms_and_names_the_boot(host, monkeypatch):
+    arm(host)
+    monkeypatch.setattr(st, "_BOOT_ID_FILE", host.parent / "boot_id")
+    boot(host, "boot-A", armed="boot-A")
+    assert st.maybe_confirm_netif(block([IFACE]), sent_after()) is True
+    assert (host / "netif-confirm").read_text().split() == [H1, "boot-A"]
+
+
+def test_the_status_reads_reverted_with_the_reason_after_a_reboot_in_the_window(
+    host, monkeypatch
+):
+    monkeypatch.setattr(st, "_BOOT_ID_FILE", host.parent / "boot_id")
+    boot(host, "boot-B", armed="boot-A")
+    (host / "netif-status.json").write_text(json.dumps({"state": "pending-confirm", "hash": H1}))
+    got = st.read_netif_state()["apply_status"]
+    assert got["state"] == "reverted"
+    assert got["error"] == (
+        "The node rebooted before the change was confirmed, so the previous "
+        "network configuration was restored."
+    )
+    # Same boot: still confirming.
+    boot(host, "boot-A", armed="boot-A")
+    assert st.read_netif_state()["apply_status"]["state"] == "pending-confirm"

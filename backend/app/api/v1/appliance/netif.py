@@ -213,10 +213,7 @@ def _response(row: Appliance) -> NetworkInterfacesResponse:
     ch = row.cluster_health
     ctx = context_for(row, {str(e.get("name")) for e in (row.desired_network_interfaces or [])})
     managed = {str(e.get("name")) for e in (row.desired_network_interfaces or [])}
-    status_block = netif_svc.apply_status(ch)
-    err = None
-    if status_block and status_block.get("state") in ("failed", "reverted"):
-        err = str(status_block.get("error") or "")[:500] or None
+    apply_state, err = netif_svc.apply_state_for(row.desired_network_interfaces, ch)
     nics = [
         NicOut(
             **n,
@@ -233,9 +230,7 @@ def _response(row: Appliance) -> NetworkInterfacesResponse:
             InterfaceOut(**m) for m in netif_svc.merge_state(row.desired_network_interfaces, ch)
         ],
         nics=nics,
-        apply_state=(
-            str(status_block["state"])[:32] if status_block and status_block.get("state") else None
-        ),
+        apply_state=apply_state,
         apply_error=err,
     )
 

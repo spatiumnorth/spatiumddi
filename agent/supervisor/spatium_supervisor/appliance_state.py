@@ -738,6 +738,31 @@ _NETIF_DEADLINE_FILE = Path(
 _NETIF_CONFIRM_FILE = Path(
     "/var/lib/spatiumddi-host/release-state/netif-confirm"
 )
+#: The kernel's id for THIS boot. Not namespaced, so the pod reads the host's.
+#: The runner records it in the deadline when it arms the window; a confirm
+#: from a later boot than the arm is refused (the node went down inside the
+#: window, which is a revert, not a confirmation).
+_BOOT_ID_FILE = Path("/proc/sys/kernel/random/boot_id")
+_NETIF_REBOOT_REVERT_REASON = (
+    "The node rebooted before the change was confirmed, so the previous "
+    "network configuration was restored."
+)
+
+
+def _netif_boot_ids() -> tuple[str, str]:
+    """``(boot that armed the revert window, current boot)``; ``""`` for one
+    that is unknown (a window armed by a runner that does not record it, or
+    no boot id readable)."""
+    try:
+        parts = _NETIF_DEADLINE_FILE.read_text(encoding="utf-8").split()
+    except OSError:
+        parts = []
+    armed = parts[1] if len(parts) > 1 else ""
+    try:
+        current = _BOOT_ID_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        current = ""
+    return armed, current
 #: An inventory older than this is the timer being dead, not the network
 #: being quiet: reporting it would validate changes against a stale picture.
 _NETIF_INVENTORY_MAX_AGE_S = 180.0
@@ -2402,9 +2427,19 @@ def maybe_confirm_netif(bundle_block: object, sent_at: float | None = None) -> b
         return False
     if _NETIF_CONFIRM_FILE.exists():
         return False
+    armed_boot, current_boot = _netif_boot_ids()
+    if armed_boot and current_boot and armed_boot != current_boot:
+        # Armed in an earlier boot and never confirmed there: the node went
+        # down inside the window. The runner's first tick after boot reverts
+        # it; a heartbeat that gets through now must not win that race.
+        return False
     try:
         tmp = _NETIF_CONFIRM_FILE.with_suffix(".new")
-        _write_owner_only(tmp, config_hash + "\n")
+        # The boot id travels with the confirm so the runner can tell which
+        # boot it was written in.
+        _write_owner_only(
+            tmp, config_hash + (f" {current_boot}" if current_boot else "") + "\n"
+        )
         tmp.replace(_NETIF_CONFIRM_FILE)
     except OSError:
         return False
@@ -2439,6 +2474,21 @@ def read_netif_state() -> dict[str, object] | None:
     except (OSError, ValueError):
         status = None
     if isinstance(status, dict):
+        armed_boot, current_boot = _netif_boot_ids()
+        if (
+            status.get("state") == "pending-confirm"
+            and armed_boot
+            and current_boot
+            and armed_boot != current_boot
+            and not _NETIF_CONFIRM_FILE.exists()
+        ):
+            # The runner's first tick after boot will make this official;
+            # until then say what is about to be true, not "confirming".
+            status = {
+                **status,
+                "state": "reverted",
+                "error": _NETIF_REBOOT_REVERT_REASON,
+            }
         out["apply_status"] = status
     return out or None
 

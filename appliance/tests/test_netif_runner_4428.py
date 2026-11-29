@@ -55,6 +55,9 @@ esac
 
 _NMCLI = r"""#!/bin/sh
 echo "nmcli $*" >> "$STUB_CALLS"
+case "$*" in
+  *"connection show --active"*) cat "$STUB_DIR/active.txt"; exit 0 ;;
+esac
 if [ -n "$STUB_NMCLI_FAIL" ]; then
   case "$*" in
     *"$STUB_NMCLI_FAIL"*) echo "Error: $STUB_NMCLI_MSG" >&2; exit 3 ;;
@@ -118,6 +121,12 @@ def host(tmp_path):
         )
     )
     (stub / "route6.json").write_text("[]")
+    (stub / "active.txt").write_text("")
+    # The trigger guard the tick consults before applying a waiting trigger.
+    (stub / "guard-ok").write_text("#!/bin/sh\nexit 0\n")
+    (stub / "guard-ok").chmod(0o755)
+    (stub / "guard-refuse").write_text("#!/bin/sh\necho refused >&2\nexit 1\n")
+    (stub / "guard-refuse").chmod(0o755)
     calls = tmp_path / "calls.txt"
     calls.write_text("")
     root = tmp_path / "root"
@@ -128,6 +137,8 @@ def host(tmp_path):
     (root / "etc/spatiumddi").mkdir(parents=True)
     (root / "etc/spatiumddi/network-status").write_text("INTERFACE=ens18\nMODE=static\n")
     (root / "run").mkdir()
+    (root / "proc/sys/kernel/random").mkdir(parents=True)
+    (root / "proc/sys/kernel/random/boot_id").write_text("boot-A\n")
     # The installer-owned profile: the runner must never touch it.
     (nm / "10-spatium-static.nmconnection").write_text("[connection]\nid=spatium-static\n")
     return {
@@ -148,6 +159,8 @@ def run(host, *args, env_extra=None):
         "PATH": f"{host['stub']}:{os.environ.get('PATH', '')}",
         "STUB_CALLS": str(host["calls"]),
         "STUB_DIR": str(host["stub"]),
+        "SPATIUM_NETIF_GUARD": str(host["stub"] / "guard-ok"),
+        "SPATIUM_NETIF_LOCK_WAIT": "0.2",
         **(env_extra or {}),
     }
     return subprocess.run(
@@ -285,7 +298,7 @@ def test_apply_arms_a_deadline_records_the_hash_and_consumes_the_trigger(host):
     assert st["state"] == "pending-confirm"
     assert st["hash"] == "abc"
     assert st["interfaces"] == {"ens19": "active"}
-    deadline = int((host["state"] / "netif-revert-deadline").read_text())
+    deadline = int((host["state"] / "netif-revert-deadline").read_text().split()[0])
     assert before + 119 <= deadline <= time.time() + 121
     assert (host["state"] / "netif-config-hash").read_text().strip() == "abc"
     assert not (host["state"] / "netif-config-pending").exists()
@@ -710,7 +723,7 @@ def test_a_clock_that_stepped_back_does_not_leave_the_window_open_for_hours(host
     apply(host, [eth()], hash_="h1")
     (host["state"] / "netif-revert-deadline").write_text(f"{int(time.time()) + 86400}\n")
     run(host, "--tick")
-    left = int((host["state"] / "netif-revert-deadline").read_text()) - int(time.time())
+    left = int((host["state"] / "netif-revert-deadline").read_text().split()[0]) - int(time.time())
     assert 0 < left <= 180
     assert keyfile(host, "ens19").exists()
 
@@ -752,3 +765,168 @@ def test_a_second_apply_inside_the_window_keeps_the_first_ones_baseline(host):
     run(host, "--tick")
     assert (host["state"] / "netif-revert-deadline").exists()
     assert status(host)["state"] == "pending-confirm"
+
+
+# ── a reboot inside the window reverts (#4428) ───────────────────────
+
+
+def set_boot(host, boot):
+    (host["root"] / "proc/sys/kernel/random/boot_id").write_text(boot + "\n")
+
+
+def test_the_deadline_records_the_boot_that_armed_it(host):
+    apply(host, [eth()], hash_="h1")
+    lines = (host["state"] / "netif-revert-deadline").read_text().split()
+    assert lines[1] == "boot-A"
+
+
+def test_a_reboot_inside_the_window_reverts_even_with_time_left(host):
+    _confirmed(host, [eth(addresses=["10.9.0.2/24"])], "h1")
+    good = keyfile(host, "ens19").read_text()
+    apply(host, [eth(addresses=["10.9.0.99/24"])], hash_="h2", revert=900)
+    set_boot(host, "boot-B")
+    proc = run(host, "--tick")
+    assert proc.returncode == 0
+    assert keyfile(host, "ens19").read_text() == good
+    st = status(host)
+    assert st["state"] == "reverted"
+    assert st["error"] == (
+        "The node rebooted before the change was confirmed, so the previous "
+        "network configuration was restored."
+    )
+    assert not (host["state"] / "netif-revert-deadline").exists()
+
+
+@pytest.mark.parametrize("text", ["h1\n", "h1 boot-B\n"])
+def test_a_confirm_that_arrives_in_a_later_boot_does_not_keep_the_change(host, text):
+    """The first heartbeat after boot used to win the race against the first
+    tick: a confirm with no boot, or from the boot after the arm, is refused."""
+    apply(host, [eth()], hash_="h1", revert=900)
+    set_boot(host, "boot-B")
+    (host["state"] / "netif-confirm").write_text(text)
+    run(host, "--tick")
+    assert status(host)["state"] == "reverted"
+    assert not keyfile(host, "ens19").exists()
+
+
+def test_a_confirm_written_in_the_arming_boot_survives_a_reboot(host):
+    apply(host, [eth()], hash_="h1", revert=900)
+    (host["state"] / "netif-confirm").write_text("h1 boot-A\n")
+    set_boot(host, "boot-B")
+    run(host, "--tick")
+    assert keyfile(host, "ens19").exists()
+    assert status(host)["state"] == "applied"
+    assert not (host["state"] / "netif-revert-deadline").exists()
+
+
+def test_a_confirm_from_the_same_boot_still_keeps_the_change(host):
+    apply(host, [eth()], hash_="h1", revert=900)
+    (host["state"] / "netif-confirm").write_text("h1 boot-A\n")
+    run(host, "--tick")
+    assert status(host)["state"] == "applied"
+
+
+# ── a trigger is never stranded behind the lock (#4428) ──────────────
+
+
+def _hold_lock(host, seconds):
+    import fcntl
+    import threading
+
+    path = host["root"] / "run/spatiumddi-netif-reload.lock"
+    fh = open(path, "w")
+    fcntl.flock(fh, fcntl.LOCK_EX)
+
+    def release():
+        time.sleep(seconds)
+        fh.close()
+
+    t = threading.Thread(target=release)
+    t.start()
+    return t
+
+
+def test_a_run_that_finds_the_lock_held_waits_for_it_and_applies(host):
+    t = _hold_lock(host, 1.0)
+    proc = apply(host, [eth()], hash_="h1", env_extra={"SPATIUM_NETIF_LOCK_WAIT": "20"})
+    t.join()
+    assert proc.returncode == 0, proc.stderr
+    assert keyfile(host, "ens19").exists()
+    assert status(host)["state"] == "pending-confirm"
+    assert not (host["state"] / "netif-config-pending").exists()
+
+
+def test_a_run_that_gives_up_on_the_lock_leaves_the_trigger_for_the_tick(host):
+    t = _hold_lock(host, 1.5)
+    proc = apply(host, [eth()], hash_="h1", env_extra={"SPATIUM_NETIF_LOCK_WAIT": "0.2"})
+    t.join()
+    assert "deferring" in proc.stdout
+    assert (host["state"] / "netif-config-pending").exists()
+    assert not keyfile(host, "ens19").exists()
+    # ...and the tick, which takes the same lock, applies what was left.
+    proc = run(host, "--tick")
+    assert proc.returncode == 0, proc.stderr
+    assert keyfile(host, "ens19").exists()
+    assert status(host)["state"] == "pending-confirm"
+    assert not (host["state"] / "netif-config-pending").exists()
+
+
+def test_the_tick_does_not_apply_a_trigger_the_guard_refuses(host):
+    trigger(host, [eth()], hash_="h1")
+    run(host, "--tick", env_extra={"SPATIUM_NETIF_GUARD": str(host["stub"] / "guard-refuse")})
+    assert (host["state"] / "netif-config-pending").exists()
+    assert not keyfile(host, "ens19").exists()
+    run(host, "--tick", env_extra={"SPATIUM_NETIF_GUARD": str(host["stub"] / "missing")})
+    assert not keyfile(host, "ens19").exists()
+
+
+def test_at_boot_the_tick_reverts_first_and_then_applies_the_waiting_trigger(host):
+    _confirmed(host, [eth(addresses=["10.9.0.2/24"])], "h1")
+    good = keyfile(host, "ens19").read_text()
+    apply(host, [eth(addresses=["10.9.0.99/24"])], hash_="h2", revert=900)
+    set_boot(host, "boot-B")
+    trigger(host, [eth(addresses=["10.9.0.50/24"])], hash_="h3")
+    run(host, "--tick")
+    # The reboot's revert was recorded, then the waiting change was applied.
+    assert "10.9.0.50/24" in keyfile(host, "ens19").read_text()
+    assert good != keyfile(host, "ens19").read_text()
+    assert status(host)["hash"] == "h3"
+    assert status(host)["state"] == "pending-confirm"
+
+
+# ── only what changed is brought up again (#4428) ────────────────────
+
+
+def ups(host):
+    return [c for c in nm_calls(host) if " up id " in c]
+
+
+def test_an_unchanged_active_interface_is_not_brought_up_again(host):
+    _confirmed(host, [eth(), vlan()], "h1")
+    (host["stub"] / "active.txt").write_text("spatium-netif-ens19\nspatium-netif-ens19.200\n")
+    host["calls"].write_text("")
+    apply(host, [eth(), vlan(addresses=["10.10.0.3/24"])], hash_="h2")
+    assert [c.split()[-1] for c in ups(host)] == ["spatium-netif-ens19.200"]
+    assert status(host)["interfaces"] == {"ens19": "active", "ens19.200": "active"}
+
+
+def test_an_unchanged_interface_that_is_not_active_is_brought_up(host):
+    _confirmed(host, [eth(), vlan()], "h1")
+    (host["stub"] / "active.txt").write_text("spatium-netif-ens19.200\n")
+    host["calls"].write_text("")
+    apply(host, [eth(), vlan(addresses=["10.10.0.3/24"])], hash_="h2")
+    assert {c.split()[-1] for c in ups(host)} == {
+        "spatium-netif-ens19",
+        "spatium-netif-ens19.200",
+    }
+
+
+def test_a_changed_parent_brings_its_vlan_up_again_too(host):
+    _confirmed(host, [eth(), vlan()], "h1")
+    (host["stub"] / "active.txt").write_text("spatium-netif-ens19\nspatium-netif-ens19.200\n")
+    host["calls"].write_text("")
+    apply(host, [eth(addresses=["10.9.0.3/24"]), vlan()], hash_="h2")
+    assert {c.split()[-1] for c in ups(host)} == {
+        "spatium-netif-ens19",
+        "spatium-netif-ens19.200",
+    }

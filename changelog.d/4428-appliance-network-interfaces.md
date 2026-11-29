@@ -12,6 +12,22 @@
   `find_appliance_network_interfaces` (on) and
   `propose_appliance_network_interfaces` (off by default).
 
+- **Appliance network interfaces: reboots, busy runs, unchanged
+  interfaces and DHCP sockets (#4428).** A reboot inside the confirm
+  window now always reverts the change: the window remembers which boot
+  armed it, a confirmation from a later boot does not count, and the node
+  reports `reverted` with the reason. A change saved while another run
+  holds the node's lock is no longer left waiting: the run waits for the
+  lock, and the node's periodic check applies anything still waiting,
+  including right after boot. Applying a change only brings up the
+  interfaces whose configuration changed (or that are down), so the
+  others no longer drop a packet. The overall apply state reads `pending`
+  while the current set has not been applied. The DHCP agent now watches
+  the addresses on the interfaces Kea serves and has Kea re-open its
+  sockets when they change, so a scope on an interface or VLAN added or
+  re-addressed after Kea last loaded its configuration starts answering
+  without another DHCP change.
+
 ### Migrations
 
 - `f4a7d2c81e59` — #4428, adds `appliance.desired_network_interfaces`.

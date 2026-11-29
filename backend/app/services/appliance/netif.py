@@ -740,6 +740,30 @@ def apply_status(cluster_health: Any) -> dict[str, Any] | None:
     return status if isinstance(status, dict) else None
 
 
+def apply_state_for(desired: Any, cluster_health: Any) -> tuple[str | None, str | None]:
+    """``(state, error)`` the node last reported, for the desired set NOW.
+
+    A status recorded against an older hash is not this set's status: the node
+    has not applied the current set yet, so it reads ``pending`` (the same word
+    its rows carry) and the older failure is not shown against it.
+    """
+    block = report(cluster_health)
+    status = apply_status(cluster_health)
+    if not status or not status.get("state"):
+        return None, None
+    try:
+        current = desired_hash(desired or [])
+    except NetifError:
+        current = ""
+    if block is not None and status.get("hash") != current:
+        return "pending", None
+    state = str(status["state"])[:32]
+    err = None
+    if state in ("failed", "reverted"):
+        err = _s(status.get("error"), 500) or None
+    return state, err
+
+
 def merge_state(desired: Any, cluster_health: Any) -> list[dict[str, Any]]:
     """Join the desired set with what the node reports (#4428).
 
@@ -812,6 +836,7 @@ def merge_state(desired: Any, cluster_health: Any) -> list[dict[str, Any]]:
 
 
 __all__ = [
+    "apply_state_for",
     "KINDS",
     "MAX_ADDRESSES",
     "MAX_INTERFACES",

@@ -503,6 +503,26 @@ def test_merge_state_covers_every_state() -> None:
     assert set(states(h).values()) == {"pending"}
 
 
+def test_the_overall_apply_state_reads_pending_while_the_current_set_waits() -> None:
+    """A status the node recorded for an OLDER set is not this set's status:
+    the rows read pending, so the overall state must too (the node had a
+    waiting trigger, so it still said "applied" for the set before)."""
+    rows = [_eth()]
+    old = [_eth(addresses=["10.9.0.9/24"])]
+    h = _applied(old, "applied")
+    assert [r["state"] for r in netif.merge_state(rows, h)] == ["pending"]
+    assert netif.apply_state_for(rows, h) == ("pending", None)
+    h = _applied(old, "failed", error="old failure")
+    assert netif.apply_state_for(rows, h) == ("pending", None)
+    # Against the set it was recorded for, the node's own word stands.
+    assert netif.apply_state_for(old, _applied(old, "applied")) == ("applied", None)
+    assert netif.apply_state_for(rows, _applied(rows, "reverted", error="lost contact")) == (
+        "reverted",
+        "lost contact",
+    )
+    assert netif.apply_state_for(rows, {}) == (None, None)
+
+
 def test_a_link_with_no_carrier_reports_inactive_with_the_reason() -> None:
     rows = netif.normalise_desired([_eth()])
     h = _applied(rows, "applied")

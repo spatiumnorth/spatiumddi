@@ -1989,13 +1989,25 @@ files as stray nmtui edits.
    plane can be on this very node. No confirm by the deadline (a heartbeat that
    cannot get through never reaches the confirm) and the previous profiles are
    restored, the state is **`reverted`**, and the UI says the configuration shown
-   is *not* what the node is running. The deadline lives on `/var`, so a reboot
-   inside the window reverts too. A rolled-back hash is recorded as settled so it
+   is *not* what the node is running. The deadline lives on `/var` and records the
+   boot that armed it, so a reboot inside the window reverts too: a confirm from
+   a later boot does not count, and the first tick after boot restores the
+   previous profiles (status `reverted`, "The node rebooted before the change was
+   confirmed, so the previous network configuration was restored."). A rolled-back hash is recorded as settled so it
    is not re-applied every backoff window; edit the config to try again. If the
    snapshot cannot be taken the change is refused (`failed`, nothing installed); if
    the previous profiles cannot be restored the deadline stays armed and the next
    30 s tick tries again. A clock that stepped back (boot before NTP) re-arms a
    fresh window instead of leaving the net open for hours.
+
+A change saved while the runner is busy is not lost: a run that finds the lock
+held waits for it (up to 60 s), and the 30 s tick applies a trigger it finds
+waiting, including at boot. Only profiles whose keyfile changed, or that are not
+active, are brought up again, so an unchanged interface does not drop a packet
+when another one is edited. The DHCP agent also watches the addresses on the
+interfaces Kea serves and asks Kea to re-open its sockets when they change, so a
+scope on an interface or VLAN added after Kea last loaded its configuration
+starts answering without another DHCP change.
 
 A node that has not reported its interface inventory (offline, or an older
 supervisor) is **unknown**, never "no interfaces": a write is a `409` rather than

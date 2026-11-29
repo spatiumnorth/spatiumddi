@@ -4,8 +4,9 @@ Documentation=https://github.com/spatiumnorth/spatiumddi/issues/4428
 ConditionKernelCommandLine=!boot=live
 
 [Timer]
-# Shortly after boot, so an apply armed before a reboot is enforced on the
-# way back up, then every 30 s: the supervisor reports the inventory this
+# Shortly after boot, so an apply armed in an earlier boot and not confirmed
+# there is reverted on the way back up (the deadline records its boot id), and
+# a trigger left waiting is applied, then every 30 s: the supervisor reports the inventory this
 # writes, and the rollback deadline is measured in minutes, not seconds.
 OnBootSec=30s
 OnUnitActiveSec=30s
