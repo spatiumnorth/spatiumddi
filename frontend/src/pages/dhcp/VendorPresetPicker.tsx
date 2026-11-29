@@ -130,7 +130,7 @@ export function VendorPresetPicker({
                 {preview.data.value}
               </code>
             ) : preview.error ? (
-              <span className="text-destructive">
+              <span role="alert" className="text-destructive">
                 {formatApiError(preview.error)}
               </span>
             ) : (
