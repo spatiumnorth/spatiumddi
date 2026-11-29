@@ -189,7 +189,7 @@ What the table drives:
 
 | Operation | Mechanism | Notes |
 |---|---|---|
-| Add/update/delete record | RFC 2136 `nsupdate` (via `dnspython`) | Incremental, instant, TSIG-signed |
+| Add/update/delete record | RFC 2136 `nsupdate` (via `dnspython`) | Incremental, instant, TSIG-signed; consecutive ops of a zone share one message ([batching](#batched-record-ops-5025)) |
 | Create zone | A `zone` stanza in the rendered `named.conf`, then `rndc reconfig` | No restart; no `rndc addzone` |
 | Delete zone | The stanza is dropped from the rendered `named.conf`, then `rndc reconfig` | No restart; no `rndc delzone` |
 | Update zone options (SOA, TTL) | `nsupdate` SOA record replacement | Incremental |
@@ -198,6 +198,33 @@ What the table drives:
 | Update RPZ (blocking), small change | RFC 2136 update of the added / removed names to the RPZ zone ([#4191](https://github.com/spatiumnorth/spatiumddi/issues/4191)) | No reload, no second copy of the zone in memory |
 | Update RPZ (blocking), large change | `rndc reload <rpz-zone>` after writing RPZ zone file | Zone-level reload only |
 | **Full daemon restart** | ❌ NEVER for normal operations | Only for: initial install, major version upgrade |
+
+### Batched record ops (#5025)
+
+The agent drains the op queue a page (5,000 ops) at a time. For each page the
+BIND9 driver's `plan_op_batches` groups **consecutive** ops of the same zone
+into runs (never reordering across zones), and `apply_record_op_batch` sends a
+run as **one** RFC 2136 UPDATE: each op's whole-RRset write (delete the RRset,
+add its members) in order, one SOA serial (the latest `target_serial`), one
+connection and one pair of SOA reads for the run, instead of one of each per
+op. A message applies in order and all-or-nothing, so the zone ends as it
+would after the ops one by one. A run is at most 200 ops and about 40 KB.
+
+An op applies on its own, exactly as before, when it is a DNSSEC op, carries
+the older per-value payload (no `rrset`), or can change the zone's apex (an
+apex NS RRset, or the address of the placeholder or `primary_ns` name server):
+the apex bookkeeping reads what `named` serves between ops. A run that fails
+(named refuses the message, a value will not parse, the message is too large)
+is not reported as failed: its ops are applied one at a time, so each op's ack,
+error text and order are what they always were. Other drivers keep the per-op
+path (`plan_op_batches` on the driver base returns one run per op). The TSIG key
+file is parsed once and re-read only when it changes.
+
+The served-serial sweep (every 60 s, one SOA read per primary zone, #2835) no
+longer holds the next page back: while ops are being drained it waits, for at
+most 10 minutes, and the sweep that then runs leaves out the zones an op
+touched since the last one, whose serial the op already read back and
+reported.
 
 ### RPZ zones are updated incrementally ([#4191](https://github.com/spatiumnorth/spatiumddi/issues/4191))
 
@@ -1039,7 +1066,7 @@ The apply **reads the live set with `blocked/export` / `allowed/export`** and le
 
 The difference from those is the record shape. PowerDNS hands back `content` strings that parse straight into a value; Technitium hands back structured `rData` whose field names do not match its own *write* API and which renders numeric rdata as enum names. `_rdata_to_value` is the inverse of the agent's `_normalize_rdata` — `{"certificateUsage": "DANE-EE", "selector": "SPKI", "matchingType": "SHA2-256"}` becomes `3 1 1 <hex>`. Unknown enum members pass through unchanged so a future Technitium release degrades to one odd record rather than an exception mid-import.
 
-Only `Primary` zones are imported. Secondary / Stub / Forwarder / Catalog are reported as warnings — a secondary is a copy of someone else's data, and importing it would mint rows SpatiumDDI then serves authoritatively. Disabled records are skipped too, since importing one would resurrect something the operator had turned off. And because Technitium answers HTTP 200 even on failure, `_unwrap` checks the body's `status` — that is the only place an expired token surfaces.
+Technitium's own `internal: true` zones (`localhost`, the loopback reverse zones) are never offered, `zones/list` is followed across `totalPages`, the console URL is normalised like the `technitium_api` driver's (`…/api` accepted, a scheme-less URL refused) and `verify_tls` can be turned off for a self-signed server (#1777). The SOA `responsiblePerson` arrives in email form (`hostmaster@example.com`) and is converted to domain form with the local part's dots escaped; one BIND9 cannot serve is dropped with a preview warning. A preview may carry the managed `technitium_api` server it came from (`source_server_id`) so the commit does not push the records back to it. Only `Primary` zones are imported. Secondary / Stub / Forwarder / Catalog are reported as warnings — a secondary is a copy of someone else's data, and importing it would mint rows SpatiumDDI then serves authoritatively. Disabled records are skipped too, since importing one would resurrect something the operator had turned off. And because Technitium answers HTTP 200 even on failure, `_unwrap` checks the body's `status` — that is the only place an expired token surfaces.
 
 ### 4B.3e Config drift (issue #61)
 

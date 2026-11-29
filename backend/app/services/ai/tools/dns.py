@@ -141,7 +141,7 @@ async def list_dns_zones(db: AsyncSession, user: User, args: ListZonesArgs) -> l
     zone_ids = token_zone_ids(user)
     if zone_ids is not None:
         stmt = stmt.where(DNSZone.id.in_(zone_ids))
-    stmt = stmt.order_by(DNSZone.name.asc())
+    stmt = stmt.order_by(DNSZone.name.asc(), DNSZone.view_id.asc(), DNSZone.id.asc())
 
     wanted = args.name_scope  # already normalised + validated
     stmt = stmt.limit(_ZONE_SCOPE_SCAN_CAP if wanted else args.limit)
@@ -1543,6 +1543,11 @@ class FindDNSQueriesArgs(BaseModel):
             "UNKNOWN for queries whose outcome was never recorded."
         ),
     )
+    view: str | None = Field(
+        default=None,
+        max_length=255,
+        description="Exact DNS view name (split-horizon), as listed on the server group.",
+    )
     server_id: str | None = Field(default=None, description="Filter to one DNS server UUID.")
     group_id: str | None = Field(
         default=None,
@@ -1622,6 +1627,7 @@ async def find_dns_queries(
             qname_contains=args.qname_contains,
             qtype=args.qtype,
             rcode=args.rcode,
+            view=args.view,
             limit=args.limit,
             include_orphans=include_orphaned_logs(user, **scope),
         )
