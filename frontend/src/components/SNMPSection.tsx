@@ -1,3 +1,4 @@
+import { copyOrAlert } from "@/lib/clipboard";
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, Copy, Eye, EyeOff, Plus, Trash2 } from "lucide-react";
@@ -230,7 +231,7 @@ function CommunityField({
             <span className="font-mono text-xs">{revealed}</span>
             <button
               type="button"
-              onClick={() => navigator.clipboard.writeText(revealed)}
+              onClick={() => void copyOrAlert(revealed)}
               className="rounded p-1 hover:bg-accent"
               title="Copy to clipboard"
             >

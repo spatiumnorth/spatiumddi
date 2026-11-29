@@ -1,3 +1,4 @@
+import { copyOrAlert } from "@/lib/clipboard";
 import { useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import {
@@ -66,12 +67,9 @@ export function AgentBootstrapKeysSection() {
   });
 
   const copy = async (which: "dns" | "dhcp", value: string) => {
-    try {
-      await navigator.clipboard.writeText(value);
+    if (await copyOrAlert(value)) {
       setCopied(which);
       setTimeout(() => setCopied(null), 1500);
-    } catch {
-      /* clipboard not available — operator can still select+copy */
     }
   };
 
