@@ -1,3 +1,4 @@
+import { copyOrAlert } from "@/lib/clipboard";
 import { useMemo, useState } from "react";
 import { Field } from "@/components/ui/field";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -1004,7 +1005,7 @@ function RevealModal({
                     <span className="break-all font-mono text-xs">{v}</span>
                     <button
                       type="button"
-                      onClick={() => navigator.clipboard.writeText(v)}
+                      onClick={() => void copyOrAlert(v)}
                       className="ml-auto rounded p-1 hover:bg-accent"
                       title="Copy to clipboard"
                     >
