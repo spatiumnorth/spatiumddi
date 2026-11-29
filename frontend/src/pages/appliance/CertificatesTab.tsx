@@ -1,3 +1,4 @@
+import { copyOrAlert } from "@/lib/clipboard";
 import { useEffect, useId, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -916,12 +917,9 @@ function ViewCsrModal({
   const csr = cert.csr_pem ?? "";
 
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(csr);
+    if (await copyOrAlert(csr)) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
-    } catch {
-      /* clipboard not available — operator can still select+copy */
     }
   };
 
@@ -1245,12 +1243,9 @@ function ManualChallengePanel({
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyOrAlert(text)) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
-    } catch {
-      /* clipboard unavailable — operator can still select+copy */
     }
   };
   return (
