@@ -165,7 +165,7 @@ structlog==26.1.0
 tacacs-plus==2.6
 truststore==0.10.5
 types-croniter==6.2.4.20261006
-types-paramiko==5.1.0.20261030
+types-paramiko==5.1.0.20261125
 typing-extensions==4.16.0
 typing-inspection==0.4.5
 tzdata==2026.6
