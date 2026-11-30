@@ -58,6 +58,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from app.config import settings
+from app.db import task_connect_args
 from app.services.backup import archive
 from app.services.backup.migrations import _alembic_ini, _is_ancestor
 
@@ -153,7 +154,9 @@ def _prune(directory: Path, keep: str) -> None:
 
 async def _database_head() -> str | None:
     """The single ``alembic_version`` row, or None for a fresh database."""
-    engine = create_async_engine(str(settings.database_url), poolclass=NullPool)
+    engine = create_async_engine(
+        str(settings.database_url), poolclass=NullPool, connect_args=task_connect_args()
+    )
     try:
         async with engine.connect() as conn:
             exists = (await conn.execute(text("SELECT to_regclass('alembic_version')"))).scalar()
@@ -190,7 +193,11 @@ async def _take(directory: Path, doc: dict[str, Any]) -> dict[str, Any]:
     # A temp name that no listing matches: a partial file is never a snapshot.
     tmp = directory / f".{final}.{secrets.token_hex(3)}.partial"
     timeout = int(os.environ.get(TIMEOUT_ENV) or DEFAULT_TIMEOUT_SECONDS)
-    engine = create_async_engine(str(settings.database_url), poolclass=NullPool)
+    engine = create_async_engine(
+        str(settings.database_url),
+        poolclass=NullPool,
+        connect_args=task_connect_args(command_timeout=float(timeout)),
+    )
     saved = archive._PG_DUMP_TIMEOUT_SECONDS
     archive._PG_DUMP_TIMEOUT_SECONDS = timeout  # the dump is killed, not just abandoned
     try:
