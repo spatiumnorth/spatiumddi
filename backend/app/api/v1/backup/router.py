@@ -671,6 +671,9 @@ class PutBackResponse(BaseModel):
 
 
 @router.post("/pre-upgrade-snapshot/put-back", response_model=PutBackResponse)
+@token_write(
+    "Replaces the whole database with the pre-upgrade snapshot after a schema rollback; a write by any measure, SuperAdmin only, never for a read token"
+)
 async def put_back_pre_upgrade_snapshot(
     body: PutBackRequest, db: DB, current_user: SuperAdmin
 ) -> PutBackResponse:
