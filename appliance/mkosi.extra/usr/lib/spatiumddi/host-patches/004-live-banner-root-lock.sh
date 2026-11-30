@@ -12,7 +12,11 @@
 #   * replaces a motd carrying the "LIVE INSTALL MODE" marker with the
 #     image's own (/usr/share/spatiumddi/motd), and
 #   * replaces root's hash with the locked entry `!*` when the merged /etc
-#     has root locked. When the operator set a root password on purpose
+#     has root locked. The merged /etc is done last: `passwd -l` left it as
+#     `!` followed by the live hash, so a `!`-prefixed hash there that equals
+#     a hash one of the copied layers held becomes `!*` too, and `passwd -u`
+#     can never bring the live password back. An operator's own locked
+#     password (a hash no copied layer holds) stays as it is. When the operator set a root password on purpose
 #     (merged /etc unlocked, real hash), a layer holding some other real
 #     hash gets the operator's hash instead; nothing is ever locked then.
 #
@@ -42,6 +46,7 @@ root_locked() {
 # holding a DIFFERENT real hash can only be the live session's: it is
 # overwritten with the operator's hash, never with a lock.
 OPHASH=
+LIVE_HASHES=
 if root_locked "$MERGED_ETC"; then
     LOCK=1
 else
@@ -64,6 +69,9 @@ fix_etc() {
     fi
     if [ "$LOCK" -eq 1 ] && [ -f "$_d/shadow" ] \
         && grep -q '^root:[^!*]' "$_d/shadow" 2>/dev/null; then
+        _h=$(sed -n 's/^root:\(\$[^:]*\):.*/\1/p' "$_d/shadow" 2>/dev/null | head -n 1)
+        [ -n "$_h" ] && LIVE_HASHES="$LIVE_HASHES
+$_h"
         if sed -i 's/^root:[^:]*:/root:!*:/' "$_d/shadow" 2>/dev/null; then
             say "$_d/shadow: root locked"
         else
@@ -82,6 +90,28 @@ fix_etc() {
     return 0
 }
 
+# fix_merged — the merged /etc, after every copied layer: fix_etc, then a
+# `!`-prefixed live hash (what `passwd -l` made of it) becomes `!*`.
+fix_merged() {
+    fix_etc "$MERGED_ETC"
+    [ "$LOCK" -eq 1 ] && [ -n "$LIVE_HASHES" ] && [ -f "$MERGED_ETC/shadow" ] || return 0
+    _old=$IFS; IFS='
+'
+    for _h in $LIVE_HASHES; do
+        IFS=$_old
+        if grep -qF "root:!$_h:" "$MERGED_ETC/shadow" 2>/dev/null; then
+            if sed -i 's/^root:[^:]*:/root:!*:/' "$MERGED_ETC/shadow" 2>/dev/null; then
+                say "$MERGED_ETC/shadow: locked live hash replaced with !*"
+            else
+                say "skip $MERGED_ETC/shadow: could not write it"
+            fi
+            break
+        fi
+    done
+    IFS=$_old
+    return 0
+}
+
 # fix_tree ROOT — ROOT/etc and ROOT/usr/lib/etc.image.
 fix_tree() {
     fix_etc "$1/etc"
@@ -96,11 +126,10 @@ if [ -n "${SPATIUM_LAYER_TREES:-}" ]; then
         fix_tree "$_t"
     done
     IFS=$OLDIFS
-    fix_etc "$MERGED_ETC"
+    fix_merged
     exit 0
 fi
 
-fix_etc "$MERGED_ETC"
 fix_etc /usr/lib/etc.image
 
 _tmp=$(mktemp -d 2>/dev/null) || { say "skip slots: no temp dir"; exit 0; }
@@ -132,4 +161,5 @@ for _l in root_A root_B; do
         say "skip $_l: could not mount $_dev"
     fi
 done
+fix_merged
 exit 0

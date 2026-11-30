@@ -153,3 +153,18 @@ def test_patch_cleanup_never_recurses_into_mounts():
     # failed umount followed by rm -rf would delete them.
     body = PATCH.read_text()
     assert "rm -rf" not in body
+
+
+def test_patch_replaces_locked_live_hash_in_merged_etc(tmp_path):
+    # An upgraded install: `passwd -l` left the merged /etc as `!` + the live
+    # hash, which a copied layer still holds unlocked. `passwd -u` would bring
+    # the live password back, so the merged field becomes `!*` too.
+    _run_patch(tmp_path, "!$6$live$h", {"a": (BANNER, "$6$live$h")})
+    assert (tmp_path / "merged/shadow").read_text().startswith("root:!*:")
+    assert (tmp_path / "a/etc/shadow").read_text().startswith("root:!*:")
+
+
+def test_patch_keeps_operator_locked_hash_in_merged_etc(tmp_path):
+    # A locked hash no copied layer holds is the operator's own: left as it is.
+    _run_patch(tmp_path, "!$6$mine$h", {"a": (BANNER, "$6$live$h")})
+    assert (tmp_path / "merged/shadow").read_text().startswith("root:!$6$mine$h:")
