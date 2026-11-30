@@ -607,6 +607,23 @@ async def last_restore_outcome(db: DB, current_user: SuperAdmin) -> LastRestoreR
     )
 
 
+# ── /backup/pre-upgrade-snapshot ─────────────────────────────────────
+
+
+@router.get("/pre-upgrade-snapshot")
+async def pre_upgrade_snapshot(current_user: SuperAdmin) -> dict[str, Any]:
+    """The database snapshot the migrate step took before the last upgrade
+    (#5101), and what that step did: ``status`` is the last run's record
+    (``ok`` / ``failed`` / ``skipped``, with the reason) and ``snapshots`` the
+    archive on disk with its heads and releases. Read-only.
+    """
+    import asyncio  # noqa: PLC0415
+
+    from app.services.backup.pre_upgrade import read_status  # noqa: PLC0415
+
+    return await asyncio.to_thread(read_status)
+
+
 # ── /backup/manifest-preview ─────────────────────────────────────────
 
 

@@ -259,9 +259,16 @@ services:
     image: ghcr.io/spatiumnorth/spatiumddi-api:${SPATIUMDDI_VERSION:-latest}
     networks:
       - spatiumddi
-    command: alembic upgrade head
+    # #5101 — takes a database snapshot first when migrations are pending
+    # (into the shared backups volume, so it survives the upgrade), then
+    # execs ``alembic upgrade head``. A failed snapshot never stops it.
+    command: python -m app.services.backup.pre_upgrade
+    volumes:
+      - spatium_backups:/var/lib/spatiumddi/backups
     env_file: .env
     environment:
+      # Recorded in the pre-upgrade snapshot as the release it was taken for (#5101).
+      VERSION: ${SPATIUMDDI_VERSION:-dev}
       DATABASE_URL: postgresql+asyncpg://spatiumddi:${POSTGRES_PASSWORD:-changeme}@postgres:5432/spatiumddi
     depends_on:
       postgres:

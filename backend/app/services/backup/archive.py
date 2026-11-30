@@ -471,6 +471,8 @@ async def build_backup_archive(
     exclude_secrets: bool = False,
     run_target_id: str | None = None,
     run_claimed_at: datetime | None = None,
+    manifest_extra: dict[str, Any] | None = None,
+    out_path: Path | None = None,
 ) -> tuple[bytes, str]:
     """Build a complete backup zip in memory and return
     ``(archive_bytes, suggested_filename)``.
@@ -499,6 +501,12 @@ async def build_backup_archive(
     ``run_claimed_at`` is the ``last_run_at`` the claim stamped; the
     restore matches it exactly, so recognising the claim does not
     depend on two clock readings agreeing.
+
+    ``manifest_extra`` is merged into the manifest (the pre-upgrade
+    snapshot of #5101 records its heads and releases there). ``out_path``
+    writes the zip to disk instead of building it in memory and returns
+    ``(b"", filename)``: the migrate Job that takes the snapshot has a
+    small memory limit and no business holding a whole database in RAM.
     """
     if not passphrase:
         raise BackupArchiveError("passphrase is required to build a backup")
@@ -560,6 +568,8 @@ async def build_backup_archive(
         # auth-provider creds and reset local passwords by hand.
         "secrets_excluded": bool(exclude_secrets),
     }
+    if manifest_extra:
+        manifest.update(manifest_extra)
     if run_target_id is not None:
         # #2097 — which backup target's run wrote this archive. Read
         # back by ``reconcile_restored_run_claims``; absent on a manual
@@ -616,10 +626,10 @@ async def build_backup_archive(
             dump_path = Path(tmpdir) / "database.dump"
             await _run_pg_dump(dump_path)
             dump_member = "database.dump"
-        # Building the zip in memory keeps the StreamingResponse
+        # Building the zip in memory (unless ``out_path`` is given) keeps the StreamingResponse
         # path simple — install sizes that legitimately need
         # disk-backed assembly are well past Phase 1's target.
-        buf = io.BytesIO()
+        buf: io.BytesIO | Path = io.BytesIO() if out_path is None else out_path
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr(
                 "manifest.json",
@@ -628,11 +638,12 @@ async def build_backup_archive(
             zf.write(dump_path, arcname=dump_member)
             zf.writestr("secrets.enc", secrets_envelope)
             zf.writestr("README.txt", _readme_text(manifest))
-        archive_bytes = buf.getvalue()
+        archive_bytes = buf.getvalue() if isinstance(buf, io.BytesIO) else b""
+        archive_size = len(archive_bytes) or (out_path.stat().st_size if out_path else 0)
 
     logger.info(
         "backup_archive_built",
-        bytes=len(archive_bytes),
+        bytes=archive_size,
         hostname=hostname,
         schema_version=schema_head,
     )

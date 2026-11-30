@@ -3421,8 +3421,30 @@ Pods of a release older than 1.0.1 do not have that check.
 
 **What is not covered.** The trial-boot auto-revert (step 8 above)
 happens on the host with no operator involved, so nothing can refuse
-it. No database snapshot is taken before an upgrade yet, so there is
-nothing to restore automatically. The rolling-upgrade preflight's
+it. Nothing restores the database automatically yet.
+
+**The pre-upgrade snapshot (#5101).** Before the migrate Job runs
+`alembic upgrade head` against a database at an older schema head, it
+writes a backup archive of that database to
+`/var/lib/spatiumddi/backups/pre-upgrade/` on the node, the same host
+directory the backup service uses, so it survives the upgrade and a
+rollback to the older slot. It is an ordinary backup archive (the restore
+code reads it) named `pre-upgrade-<schema head>-<UTC time>.zip`, and its
+manifest records the schema head it holds, the schema head it was taken
+for, the release that wrote it (when known) and the target release.
+Its `secrets.enc` uses the public passphrase `pre-upgrade-snapshot`,
+like a pre-restore safety dump; the directory is 0700 and the files
+0600. Only the newest snapshot is kept: the older one is deleted after
+the new one is complete and checked. A fresh install, and a database
+already at head, get none. The snapshot never stops an upgrade: if it
+fails (no space, `pg_dump` error, more than
+`PRE_UPGRADE_SNAPSHOT_TIMEOUT_SECONDS`, default 600) the migrate Job logs
+one `pre_upgrade_snapshot_failed` warning, records the failure in
+`status.json` beside the snapshots, and migrates anyway. A superadmin can
+read both at `GET /api/v1/backup/pre-upgrade-snapshot`. On a multi-node
+cluster the snapshot is on the node that ran the migrate Job. Putting a
+snapshot back is not built yet, so a snapshot alone does not make the
+rollback above safe. The rolling-upgrade preflight's
 `pre_upgrade_backup` row warns when no backup target has succeeded in
 the last 24 hours. Run one before starting.
 
