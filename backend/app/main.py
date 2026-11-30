@@ -519,6 +519,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await _seed_default_admin()
     await _seed_builtin_roles()
     _log_backup_section_catalog_gap()
+    # #5111 — an assigned DNS / DHCP role with an empty agent key stays off.
+    from app.services.appliance.agent_key_gap import log_agent_key_gaps  # noqa: PLC0415
+
+    await log_agent_key_gaps()
     # Standard / well-known BGP communities (RFC 1997 / 7611 / 7999).
     # Idempotent; failure-tolerant.
     try:
