@@ -1,3 +1,0 @@
-### Fixed
-
-- After an acknowledged rollback to the previous release, a superadmin can now put the pre-upgrade snapshot back with `POST /api/v1/backup/pre-upgrade-snapshot/put-back`, so the older release takes over whole with the data it had before the upgrade. It needs a typed confirmation (the snapshot's filename and an acknowledgement that every change since the snapshot is lost), replays the snapshot in one transaction under the restore lock, runs no migration or key rewrap afterwards, and is refused with a coded 409 unless the database is at the snapshot's head and the host has booted the release that head belongs to. The rollback's `schema_rollback_unsafe` 409 now names the matching snapshot. See "Rolling back" in the appliance guide. (#5101)

@@ -23,6 +23,18 @@ the formatter handles the rest.
 
 ---
 
+## 1.0.2-rc.2 — 2026-11-30
+
+### Fixed
+
+- After an acknowledged rollback to 1.0.1 and a second boot into 1.0.2, the API and worker could start with empty DNS and DHCP agent keys and leave both roles off until something restarted them. The agent-key Secrets now survive a boot into a chart that does not render them, the API and worker wait for the Secret instead of starting without the key, and the API logs an error at start-up naming `DNS_AGENT_KEY` or `DHCP_AGENT_KEY` when an assigned role has no key. (#5111)
+
+- After an acknowledged rollback to the previous release, a superadmin can now put the pre-upgrade snapshot back with `POST /api/v1/backup/pre-upgrade-snapshot/put-back`, so the older release takes over whole with the data it had before the upgrade. It needs a typed confirmation (the snapshot's filename and an acknowledgement that every change since the snapshot is lost), replays the snapshot in one transaction under the restore lock, runs no migration or key rewrap afterwards, and is refused with a coded 409 unless the database is at the snapshot's head and the host has booted the release that head belongs to. The rollback's `schema_rollback_unsafe` 409 now names the matching snapshot. See "Rolling back" in the appliance guide. (#5101)
+
+- The migrate step now takes a database snapshot before it migrates, so an upgrade that adds migrations leaves a copy of the database as the older release last saw it. It runs only when migrations are pending (not on a fresh install or a database already at head), writes an ordinary backup archive to `/var/lib/spatiumddi/backups/pre-upgrade/` (the appliance hostPath and the Compose backups volume; plain Helm and the base manifests have no persistent backup mount and skip it), keeps only the newest, carries none of the install's keys, and never stops the upgrade: a failure (or a crash in the snapshot step) is logged, recorded in `status.json`, and the migration runs anyway. A superadmin can read it at `GET /api/v1/backup/pre-upgrade-snapshot`. Putting the snapshot back is a later step. (#5101)
+
+- Appliance: the live installer's login banner and root password were carried into the installed system, and root's live hash stayed in the slot's own `/etc`. The installer now leaves the banner behind, restores the image's own login banner, and locks root before the `/etc` baseline is snapshotted; a host patch cleans up installs that already exist.
+
 ## 1.0.2-rc.1 — 2026-11-30
 
 ### Added
