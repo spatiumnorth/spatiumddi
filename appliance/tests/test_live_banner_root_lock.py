@@ -121,3 +121,35 @@ def test_patch_skips_unreachable_layer(tmp_path):
     p = _run_patch(tmp_path, "!*", {"a": (BANNER, LIVE_HASH)})
     # a tree with no usr/lib/etc.image is logged and skipped, not an error
     assert "skip" in p.stdout
+
+
+def test_patch_gives_layers_the_operator_hash_not_the_live_one(tmp_path):
+    _run_patch(tmp_path, "$6$op$erator", {"a": (IMAGE, LIVE_HASH), "b": (IMAGE, "*")})
+    assert (tmp_path / "a/etc/shadow").read_text().startswith("root:$6$op$erator:")
+    assert (tmp_path / "b/etc/shadow").read_text().startswith("root:*:")  # untouched
+
+
+def test_patch_second_run_changes_nothing(tmp_path):
+    _run_patch(tmp_path, "!*", {"a": (BANNER, LIVE_HASH)})
+    d = tmp_path / "a/etc"
+    before = ((d / "motd").read_bytes(), (d / "shadow").read_bytes())
+    _run_patch_again(tmp_path)
+    assert ((d / "motd").read_bytes(), (d / "shadow").read_bytes()) == before
+
+
+def _run_patch_again(tmp: Path):
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "SPATIUM_MERGED_ETC": str(tmp / "merged"),
+        "SPATIUM_IMAGE_MOTD": str(tmp / "image-motd"),
+        "SPATIUM_LAYER_TREES": str(tmp / "a"),
+    }
+    p = subprocess.run(["sh", str(PATCH)], capture_output=True, text=True, env=env)
+    assert p.returncode == 0, p.stderr
+
+
+def test_patch_cleanup_never_recurses_into_mounts():
+    # The temp dir holds the running root and the other slot as mounts; a
+    # failed umount followed by rm -rf would delete them.
+    body = PATCH.read_text()
+    assert "rm -rf" not in body

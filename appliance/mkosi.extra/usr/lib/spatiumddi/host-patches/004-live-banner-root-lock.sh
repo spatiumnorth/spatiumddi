@@ -11,9 +11,10 @@
 # For each reachable /etc layer this patch
 #   * replaces a motd carrying the "LIVE INSTALL MODE" marker with the
 #     image's own (/usr/share/spatiumddi/motd), and
-#   * replaces root's hash with the locked entry `!*`, but ONLY when the
-#     merged /etc has root locked. A root password the operator set on
-#     purpose makes the merged /etc unlocked, and then no hash is touched.
+#   * replaces root's hash with the locked entry `!*` when the merged /etc
+#     has root locked. When the operator set a root password on purpose
+#     (merged /etc unlocked, real hash), a layer holding some other real
+#     hash gets the operator's hash instead; nothing is ever locked then.
 #
 # Layers: the merged /etc; the running slot's own /etc and etc.image (the
 # root filesystem bind-mounted without the overlay on top); the other slot
@@ -36,10 +37,16 @@ root_locked() {
     [ -f "$1/shadow" ] && grep -q '^root:[!*]' "$1/shadow" 2>/dev/null
 }
 
+# LOCK=1: merged root is locked, lock the layers too. Otherwise, when the
+# operator set a root password (a real hash in the merged /etc), a layer
+# holding a DIFFERENT real hash can only be the live session's: it is
+# overwritten with the operator's hash, never with a lock.
+OPHASH=
 if root_locked "$MERGED_ETC"; then
     LOCK=1
 else
     LOCK=0
+    OPHASH=$(sed -n 's/^root:\(\$[^:]*\):.*/\1/p' "$MERGED_ETC/shadow" 2>/dev/null | head -n 1)
 fi
 
 # fix_etc DIR — one /etc-shaped directory.
@@ -59,6 +66,15 @@ fix_etc() {
         && grep -q '^root:[^!*]' "$_d/shadow" 2>/dev/null; then
         if sed -i 's/^root:[^:]*:/root:!*:/' "$_d/shadow" 2>/dev/null; then
             say "$_d/shadow: root locked"
+        else
+            say "skip $_d/shadow: could not write it"
+        fi
+    fi
+    if [ -n "$OPHASH" ] && [ -f "$_d/shadow" ] \
+        && grep -q '^root:\$' "$_d/shadow" 2>/dev/null \
+        && ! grep -qF "root:$OPHASH:" "$_d/shadow" 2>/dev/null; then
+        if sed -i "s|^root:[^:]*:|root:$OPHASH:|" "$_d/shadow" 2>/dev/null; then
+            say "$_d/shadow: root set to the operator's hash"
         else
             say "skip $_d/shadow: could not write it"
         fi
@@ -88,7 +104,10 @@ fix_etc "$MERGED_ETC"
 fix_etc /usr/lib/etc.image
 
 _tmp=$(mktemp -d 2>/dev/null) || { say "skip slots: no temp dir"; exit 0; }
-trap 'umount "$_tmp/self" 2>/dev/null; umount "$_tmp/other" 2>/dev/null; rm -rf "$_tmp"' EXIT
+# rmdir, never a recursive remove: rm descends into a mount that failed to unmount, and
+# the mounts here are the running root and the other slot.
+trap 'umount "$_tmp/self" 2>/dev/null; umount "$_tmp/other" 2>/dev/null
+      rmdir "$_tmp/self" "$_tmp/other" "$_tmp" 2>/dev/null' EXIT
 mkdir -p "$_tmp/self" "$_tmp/other"
 
 # Running slot's own /etc: the root filesystem without the overlay on /etc.
