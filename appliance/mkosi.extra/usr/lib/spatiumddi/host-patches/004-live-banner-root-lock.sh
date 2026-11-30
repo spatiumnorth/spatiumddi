@@ -47,6 +47,7 @@ root_locked() {
 # overwritten with the operator's hash, never with a lock.
 OPHASH=
 LIVE_HASHES=
+SLOT_SKIPPED=0
 if root_locked "$MERGED_ETC"; then
     LOCK=1
 else
@@ -65,6 +66,15 @@ fix_etc() {
         else
             rm -f "$_d/motd.new" 2>/dev/null
             say "skip $_d/motd: could not replace it"
+        fi
+    fi
+    # `passwd -l` keeps the previous file as shadow-, with root unlocked.
+    if [ "$LOCK" -eq 1 ] && [ -f "$_d/shadow-" ] \
+        && grep -q '^root:[^!*]' "$_d/shadow-" 2>/dev/null; then
+        if sed -i 's/^root:[^:]*:/root:!*:/' "$_d/shadow-" 2>/dev/null; then
+            say "$_d/shadow-: root locked"
+        else
+            say "skip $_d/shadow-: could not write it"
         fi
     fi
     if [ "$LOCK" -eq 1 ] && [ -f "$_d/shadow" ] \
@@ -94,7 +104,20 @@ $_h"
 # `!`-prefixed live hash (what `passwd -l` made of it) becomes `!*`.
 fix_merged() {
     fix_etc "$MERGED_ETC"
-    [ "$LOCK" -eq 1 ] && [ -n "$LIVE_HASHES" ] && [ -f "$MERGED_ETC/shadow" ] || return 0
+    [ "$LOCK" -eq 1 ] && [ -f "$MERGED_ETC/shadow" ] || return 0
+    # A slot that could not be read (a mirrored install has no plain
+    # partition label) may have held the live hash, so a `!`-prefixed hash
+    # cannot be told from it: lock it as `!*`. Root stays locked either way;
+    # an operator who locked a password of their own sets a new one.
+    if [ "$SLOT_SKIPPED" -eq 1 ] && grep -q '^root:!\$' "$MERGED_ETC/shadow" 2>/dev/null; then
+        if sed -i 's/^root:[^:]*:/root:!*:/' "$MERGED_ETC/shadow" 2>/dev/null; then
+            say "$MERGED_ETC/shadow: a slot was not readable, locked hash replaced with !*"
+        else
+            say "skip $MERGED_ETC/shadow: could not write it"
+        fi
+        return 0
+    fi
+    [ -n "$LIVE_HASHES" ] || return 0
     _old=$IFS; IFS='
 '
     for _h in $LIVE_HASHES; do
@@ -119,7 +142,9 @@ fix_tree() {
 }
 
 if [ -n "${SPATIUM_LAYER_TREES:-}" ]; then
-    # Test hook: colon-separated roots replace the live discovery.
+    # Test hook: colon-separated roots replace the live discovery;
+    # SPATIUM_SLOT_SKIPPED=1 stands in for a slot that could not be read.
+    SLOT_SKIPPED=${SPATIUM_SLOT_SKIPPED:-0}
     OLDIFS=$IFS; IFS=:
     for _t in $SPATIUM_LAYER_TREES; do
         IFS=$OLDIFS
@@ -152,13 +177,17 @@ _here=$(findmnt -n -o SOURCE / 2>/dev/null || true)
 _here=$(readlink -f "$_here" 2>/dev/null || echo "$_here")
 for _l in root_A root_B; do
     _dev=$(readlink -f "/dev/disk/by-partlabel/$_l" 2>/dev/null || true)
-    [ -n "$_dev" ] && [ -b "$_dev" ] || continue
+    if [ -z "$_dev" ] || [ ! -b "$_dev" ]; then
+        SLOT_SKIPPED=1
+        continue
+    fi
     [ "$_dev" = "$_here" ] && continue
     if mount "$_dev" "$_tmp/other" 2>/dev/null; then
         fix_tree "$_tmp/other"
         umount "$_tmp/other" 2>/dev/null || say "skip: could not unmount $_dev"
     else
         say "skip $_l: could not mount $_dev"
+        SLOT_SKIPPED=1
     fi
 done
 fix_merged

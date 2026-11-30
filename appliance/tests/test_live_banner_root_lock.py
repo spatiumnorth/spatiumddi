@@ -168,3 +168,46 @@ def test_patch_keeps_operator_locked_hash_in_merged_etc(tmp_path):
     # A locked hash no copied layer holds is the operator's own: left as it is.
     _run_patch(tmp_path, "!$6$mine$h", {"a": (BANNER, "$6$live$h")})
     assert (tmp_path / "merged/shadow").read_text().startswith("root:!$6$mine$h:")
+
+
+
+def _run_raw(tmp: Path, merged_root: str, tree_files: dict[str, str], **extra: str):
+    """tree_files: relative path under tmp/a -> content; merged shadow given."""
+    merged = tmp / "merged"
+    merged.mkdir()
+    (merged / "shadow").write_text(_shadow(merged_root))
+    img = tmp / "image-motd"
+    img.write_text(IMAGE)
+    for rel, text in tree_files.items():
+        f = tmp / "a" / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text)
+    (tmp / "a" / "etc").mkdir(parents=True, exist_ok=True)
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "SPATIUM_MERGED_ETC": str(merged),
+        "SPATIUM_IMAGE_MOTD": str(img),
+        "SPATIUM_LAYER_TREES": str(tmp / "a"),
+        **extra,
+    }
+    p = subprocess.run(["sh", str(PATCH)], capture_output=True, text=True, env=env)
+    assert p.returncode == 0, p.stderr
+    return p
+
+
+def test_patch_locks_shadow_backup_too(tmp_path):
+    # `passwd -l` leaves the previous file as shadow-, with root unlocked.
+    _run_raw(tmp_path, "!*", {"etc/shadow-": _shadow("$6$live$h")})
+    assert (tmp_path / "a/etc/shadow-").read_text().startswith("root:!*:")
+
+
+def test_patch_unreadable_slot_locks_merged_hash(tmp_path):
+    # A mirrored install: the other slot cannot be read, so the live hash is
+    # unknown and a `!`-prefixed hash in the merged /etc becomes `!*`.
+    _run_raw(tmp_path, "!$6$live$h", {}, SPATIUM_SLOT_SKIPPED="1")
+    assert (tmp_path / "merged/shadow").read_text().startswith("root:!*:")
+
+
+def test_patch_readable_slots_keep_operator_locked_hash(tmp_path):
+    _run_raw(tmp_path, "!$6$mine$h", {})
+    assert (tmp_path / "merged/shadow").read_text().startswith("root:!$6$mine$h:")
