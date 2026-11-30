@@ -4,8 +4,8 @@
 once it has, the previous release cannot take the database back (#1227).
 So the migrate step (the Kubernetes / appliance Job and the Compose
 ``migrate`` service both run ``python -m app.services.backup.pre_upgrade``
-instead of bare ``alembic``) first writes an ordinary backup archive of the
-database as it stands, then execs ``alembic upgrade head``.
+through ``sh``, then ``exec alembic upgrade head``) first writes an ordinary
+backup archive of the database as it stands.
 
 A snapshot is taken only when the database is at an OLDER alembic head than
 this image's: a fresh database (no ``alembic_version`` row), a database
@@ -26,8 +26,10 @@ The archive is the backup service's own: ``manifest.json`` + ``database.dump``
 (``pg_dump --format=custom``) + ``secrets.enc`` + ``README.txt``, readable by
 the restore code. Its manifest carries a ``pre_upgrade`` block with
 ``from_head`` / ``to_head`` / ``from_version`` / ``to_version`` / ``created_at``.
-``secrets.enc`` is wrapped with the public constant :data:`PASSPHRASE`, like a
-pre-restore safety dump, so a restore needs no operator-held secret; the
+``secrets.enc`` is wrapped with the fixed constant :data:`PASSPHRASE`, so a
+restore needs no operator-held secret, and for that reason it carries none of
+the install's keys (``omit_keys``): the dump's encrypted rows open under the
+key already in the install, which is the one this snapshot goes back to. The
 directory is 0700 and the files 0600.
 
 The directory only counts when it is a mountpoint (a volume, a hostPath): a
@@ -61,8 +63,8 @@ from app.services.backup.migrations import _alembic_ini, _is_ancestor
 
 logger = structlog.get_logger(__name__)
 
-#: Public on purpose, like ``pre-restore-safety``: the file is 0600 in a 0700
-#: directory and step 2 of #5101 has to open it without asking anyone.
+#: Fixed on purpose: step 2 of #5101 has to open the archive without asking
+#: anyone. Safe only because the archive's ``secrets.enc`` holds no keys.
 PASSPHRASE = "pre-upgrade-snapshot"
 SNAPSHOT_DIR = Path("/var/lib/spatiumddi/backups/pre-upgrade")
 SNAPSHOT_PREFIX = "pre-upgrade-"
@@ -137,6 +139,10 @@ def _verify(path: Path) -> dict[str, Any]:
 
 def _prune(directory: Path, keep: str) -> None:
     for name in os.listdir(directory):
+        if name.startswith(".") and name.endswith(".partial"):
+            # Left by a run that was killed mid-write (a live one has no peer).
+            (directory / name).unlink(missing_ok=True)
+            continue
         if name != keep and name.startswith(SNAPSHOT_PREFIX) and name.endswith(".zip"):
             try:
                 (directory / name).unlink()
@@ -194,7 +200,8 @@ async def _take(directory: Path, doc: dict[str, Any]) -> dict[str, Any]:
             await archive.build_backup_archive(
                 db,
                 passphrase=PASSPHRASE,
-                passphrase_hint="auto pre-upgrade snapshot (public passphrase, see #5101)",
+                passphrase_hint="auto pre-upgrade snapshot (see #5101)",
+                omit_keys=True,
                 manifest_extra={"pre_upgrade": doc},
                 out_path=tmp,
             )
@@ -243,7 +250,13 @@ async def maybe_snapshot(directory: Path | None = None, *, require_mount: bool =
                 "survive the pod",
             }
         last = _read_json(d / LAST_RUN_FILE) or {}
-        result["from_version"] = last.get("version")
+        # The release that last migrated this database. A retry runs as the
+        # target release already, so its record carries the answer forward.
+        result["from_version"] = (
+            last.get("from_version")
+            if last.get("version") == settings.version
+            else last.get("version")
+        )
         prior = _read_json(d / STATUS_FILE) or {}
         have = {s["filename"] for s in read_status(d)["snapshots"]}
         if (
@@ -251,9 +264,13 @@ async def maybe_snapshot(directory: Path | None = None, *, require_mount: bool =
             and prior.get("snapshot") in have
             and prior.get("to_head") == to_head
             and prior.get("to_version") == settings.version
+            and prior.get("from_head") != from_head
         ):
-            # A retry of the same migration: the database may be part way up
-            # the chain now, and the good snapshot must not be replaced by it.
+            # A retry of the same migration: the database is part way up the
+            # chain now (its head moved off the snapshot's), and the good
+            # snapshot must not be replaced by it. A database still at the
+            # snapshot's head (a rollback put it back, or the first revision
+            # failed) is snapshotted again: that is a good copy, and newer.
             return {
                 **result,
                 "state": "skipped",
@@ -285,7 +302,14 @@ def _record(directory: Path, result: dict[str, Any]) -> None:
         if not directory.parent.is_dir():
             return
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        _write_json(directory / LAST_RUN_FILE, {"version": settings.version, "at": result["at"]})
+        _write_json(
+            directory / LAST_RUN_FILE,
+            {
+                "version": settings.version,
+                "from_version": result.get("from_version"),
+                "at": result["at"],
+            },
+        )
         # A skip must not hide the record of the last good snapshot.
         prior = _read_json(directory / STATUS_FILE) or {}
         if result["state"] == "skipped" and prior.get("state") == "ok":
@@ -295,13 +319,24 @@ def _record(directory: Path, result: dict[str, Any]) -> None:
         logger.warning("pre_upgrade_snapshot_status_unwritable", error=str(exc))
 
 
+async def _bounded() -> dict[str, Any]:
+    """``maybe_snapshot`` under one ceiling that covers the database reads too."""
+    timeout = int(os.environ.get(TIMEOUT_ENV) or DEFAULT_TIMEOUT_SECONDS)
+    try:
+        return await asyncio.wait_for(maybe_snapshot(), timeout=timeout + 120)
+    except TimeoutError:
+        logger.warning("pre_upgrade_snapshot_failed", error="timed out")
+        return {"at": _now().isoformat(), "state": "failed", "error": "timed out"}
+
+
 def main() -> None:
-    """The migrate command: snapshot if due, then ``alembic upgrade head``."""
-    result = asyncio.run(maybe_snapshot())
+    """Snapshot if due. Always returns normally: the migrate command is
+    ``sh -c 'python -m ...pre_upgrade || true; exec alembic upgrade head'``, so
+    nothing here, an import error included, can stop the migration."""
+    result = asyncio.run(_bounded())
     _record(SNAPSHOT_DIR, result)
     logger.info("pre_upgrade_snapshot_done", **{k: v for k, v in result.items() if k != "at"})
     sys.stdout.flush()
-    os.execvp("alembic", ["alembic", "upgrade", "head"])
 
 
 if __name__ == "__main__":

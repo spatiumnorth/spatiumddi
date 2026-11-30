@@ -141,3 +141,70 @@ async def test_api_reads_the_snapshot_superadmin_only(client, db_session, snap_d
     body = res.json()
     assert body["status"]["state"] == "ok"
     assert body["snapshots"][0]["from_head"] == "aaa"
+
+
+async def test_secrets_enc_carries_no_keys_but_the_dump_is_whole(snap_dir, monkeypatch):
+    """The passphrase is a fixed constant, so what it opens must not be a key."""
+    from app.services.backup.crypto import decrypt_secrets
+
+    monkeypatch.setattr(pre_upgrade.settings, "secret_key", "sentinel-secret-key-5101")
+    monkeypatch.setattr(pre_upgrade.settings, "credential_encryption_key", "sentinel-cred-5101")
+    _heads(monkeypatch, "aaa")
+    out = await pre_upgrade.maybe_snapshot(snap_dir, require_mount=False)
+    assert out["state"] == "ok"
+    with zipfile.ZipFile(snap_dir / out["snapshot"]) as zf:
+        payload = decrypt_secrets(zf.read("secrets.enc"), passphrase=pre_upgrade.PASSPHRASE)
+        assert not any(b"sentinel-" in zf.read(n) for n in zf.namelist() if n != "secrets.enc")
+        manifest = json.loads(zf.read("manifest.json"))
+    assert "platform_secret_key" not in payload
+    assert "platform_credential_encryption_key" not in payload
+    assert "sentinel-" not in json.dumps(payload)
+    # Whole, not scrubbed: a put-back needs the rows as they were.
+    assert manifest["dump_format"] == "custom" and not manifest["secrets_excluded"]
+    assert manifest["keys_omitted"] is True
+
+
+async def test_retry_at_the_snapshot_head_snapshots_again(snap_dir, monkeypatch):
+    """After a rollback put the database back (or the first revision failed),
+    the head equals the snapshot's: a fresh copy, not a stale one kept."""
+    _heads(monkeypatch, "aaa")
+    first = await pre_upgrade.maybe_snapshot(snap_dir, require_mount=False)
+    pre_upgrade._record(snap_dir, first)
+    again = await pre_upgrade.maybe_snapshot(snap_dir, require_mount=False)
+    assert again["state"] == "ok"
+    assert _zips(snap_dir) == [again["snapshot"]]
+
+
+async def test_retry_keeps_from_version(snap_dir, monkeypatch):
+    monkeypatch.setattr(pre_upgrade.settings, "version", "1.0.1", raising=False)
+    _heads(monkeypatch, "bbb")
+    pre_upgrade._record(snap_dir, await pre_upgrade.maybe_snapshot(snap_dir, require_mount=False))
+    monkeypatch.setattr(pre_upgrade.settings, "version", "1.0.2", raising=False)
+    _heads(monkeypatch, "bbb", image="ccc")
+    first = await pre_upgrade.maybe_snapshot(snap_dir, require_mount=False)
+    pre_upgrade._record(snap_dir, first)
+    retry = await pre_upgrade.maybe_snapshot(snap_dir, require_mount=False)
+    assert first["from_version"] == retry["from_version"] == "1.0.1"
+
+
+async def test_stale_partial_file_is_removed(snap_dir, monkeypatch):
+    _heads(monkeypatch, "aaa")
+    snap_dir.mkdir()
+    (snap_dir / ".pre-upgrade-old.zip.abc.partial").write_bytes(b"x")
+    out = await pre_upgrade.maybe_snapshot(snap_dir, require_mount=False)
+    assert out["state"] == "ok" and not list(snap_dir.glob(".*partial"))
+
+
+async def test_copilot_tool_is_superadmin_only(snap_dir, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.services.ai.tools.backup import PreUpgradeSnapshotArgs, get_pre_upgrade_snapshot
+
+    _heads(monkeypatch, "aaa")
+    pre_upgrade._record(snap_dir, await pre_upgrade.maybe_snapshot(snap_dir, require_mount=False))
+    plain = SimpleNamespace(is_active=True, is_superadmin=False, id=None, groups=[])
+    denied = await get_pre_upgrade_snapshot(None, plain, PreUpgradeSnapshotArgs())  # type: ignore[arg-type]
+    assert "error" in denied
+    root = SimpleNamespace(is_active=True, is_superadmin=True, id=None, groups=[])
+    ok = await get_pre_upgrade_snapshot(None, root, PreUpgradeSnapshotArgs())  # type: ignore[arg-type]
+    assert ok["status"]["state"] == "ok" and ok["snapshots"][0]["from_head"] == "aaa"

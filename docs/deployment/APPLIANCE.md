@@ -3432,9 +3432,10 @@ rollback to the older slot. It is an ordinary backup archive (the restore
 code reads it) named `pre-upgrade-<schema head>-<UTC time>.zip`, and its
 manifest records the schema head it holds, the schema head it was taken
 for, the release that wrote it (when known) and the target release.
-Its `secrets.enc` uses the public passphrase `pre-upgrade-snapshot`,
-like a pre-restore safety dump; the directory is 0700 and the files
-0600. Only the newest snapshot is kept: the older one is deleted after
+Its `secrets.enc` uses a fixed passphrase so a restore needs nothing
+from the operator, and it holds no keys: the dump's encrypted rows open
+under the key already on the install, which is the install the snapshot
+goes back to. The directory is 0700 and the files 0600. Only the newest snapshot is kept: the older one is deleted after
 the new one is complete and checked. A fresh install, and a database
 already at head, get none. The snapshot never stops an upgrade: if it
 fails (no space, `pg_dump` error, more than

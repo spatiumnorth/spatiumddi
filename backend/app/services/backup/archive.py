@@ -208,7 +208,13 @@ def _readme_text(manifest: dict[str, Any]) -> str:
         if dump_format == "custom"
         else "pg_dump --format=plain (no-owner, no-privileges)"
     )
-    if manifest.get("secrets_excluded"):
+    if manifest.get("keys_omitted") and not manifest.get("secrets_excluded"):
+        secrets_summary = (
+            "passphrase-wrapped envelope of archive metadata only. The\n"
+            "                     dump is whole, but this install's keys are NOT\n"
+            "                     included: restore it on the install that wrote it."
+        )
+    elif manifest.get("secrets_excluded"):
         secrets_summary = (
             "passphrase-wrapped envelope of archive metadata only. This is\n"
             "                     an exclude-secrets archive: credentials, keys and\n"
@@ -473,6 +479,7 @@ async def build_backup_archive(
     run_claimed_at: datetime | None = None,
     manifest_extra: dict[str, Any] | None = None,
     out_path: Path | None = None,
+    omit_keys: bool = False,
 ) -> tuple[bytes, str]:
     """Build a complete backup zip in memory and return
     ``(archive_bytes, suggested_filename)``.
@@ -507,6 +514,11 @@ async def build_backup_archive(
     writes the zip to disk instead of building it in memory and returns
     ``(b"", filename)``: the migrate Job that takes the snapshot has a
     small memory limit and no business holding a whole database in RAM.
+
+    ``omit_keys`` leaves the install's keys out of ``secrets.enc`` while the
+    dump stays whole (unlike ``exclude_secrets``, which scrubs it): for an
+    archive whose passphrase is not a secret, restored onto the install that
+    wrote it, where the rows decrypt under the key already in place.
     """
     if not passphrase:
         raise BackupArchiveError("passphrase is required to build a backup")
@@ -568,6 +580,8 @@ async def build_backup_archive(
         # auth-provider creds and reset local passwords by hand.
         "secrets_excluded": bool(exclude_secrets),
     }
+    if omit_keys:
+        manifest["keys_omitted"] = True
     if manifest_extra:
         manifest.update(manifest_extra)
     if run_target_id is not None:
@@ -590,7 +604,7 @@ async def build_backup_archive(
     # and agent tokens. The envelope stays, since restore verifies the
     # passphrase against it.
     secrets_payload: dict[str, Any] = {}
-    if not exclude_secrets:
+    if not exclude_secrets and not omit_keys:
         secrets_payload["platform_secret_key"] = settings.secret_key
         secrets_payload["platform_credential_encryption_key"] = (
             settings.credential_encryption_key or ""

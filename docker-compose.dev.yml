@@ -276,8 +276,12 @@ services:
       - spatiumddi
     # #5101 — takes a database snapshot first when migrations are pending
     # (into the shared backups volume, so it survives the upgrade), then
-    # execs ``alembic upgrade head``. A failed snapshot never stops it.
-    command: python -m app.services.backup.pre_upgrade
+    # execs ``alembic upgrade head``. Nothing in the snapshot step, a crash
+    # included, stops the migration (``|| true``).
+    command:
+      - sh
+      - -c
+      - python -m app.services.backup.pre_upgrade || true; exec alembic upgrade head
     volumes:
       - spatium_backups:/var/lib/spatiumddi/backups
     env_file: .env

@@ -88,7 +88,10 @@ spec:
           # then execs ``alembic upgrade head``. The snapshot only counts when
           # the backups dir below is a persistent mount, so a plain-Kubernetes
           # install (no host mounts) records ``skipped`` and migrates as before.
-          command: ["python", "-m", "app.services.backup.pre_upgrade"]
+          command:
+            - sh
+            - -c
+            - python -m app.services.backup.pre_upgrade || true; exec alembic upgrade head
           env:
             {{- include "spatiumddi.commonEnv" . | nindent 12 }}
           {{- if .Values.api.applianceHostMounts.enabled }}

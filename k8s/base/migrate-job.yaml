@@ -29,7 +29,10 @@ spec:
           # (only if /var/lib/spatiumddi/backups is a persistent mount, which
           # this base does not provide: add the same volume the api and
           # worker use, see k8s/README.md), then execs `alembic upgrade head`.
-          command: ["python", "-m", "app.services.backup.pre_upgrade"]
+          command:
+            - sh
+            - -c
+            - python -m app.services.backup.pre_upgrade || true; exec alembic upgrade head
           env:
             - name: POSTGRES_PASSWORD
               valueFrom:
