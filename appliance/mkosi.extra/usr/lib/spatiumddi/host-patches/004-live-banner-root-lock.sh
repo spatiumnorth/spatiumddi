@@ -182,6 +182,13 @@ for _l in root_A root_B; do
         continue
     fi
     [ "$_dev" = "$_here" ] && continue
+    # A member of a software mirror is never mounted on its own: a write would
+    # reach one half of the mirror only. The slot counts as not readable.
+    if [ "$(blkid -o value -s TYPE "$_dev" 2>/dev/null)" = linux_raid_member ]; then
+        say "skip $_l: $_dev is a mirror member"
+        SLOT_SKIPPED=1
+        continue
+    fi
     if mount "$_dev" "$_tmp/other" 2>/dev/null; then
         fix_tree "$_tmp/other"
         umount "$_tmp/other" 2>/dev/null || say "skip: could not unmount $_dev"

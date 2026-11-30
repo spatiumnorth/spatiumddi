@@ -211,3 +211,10 @@ def test_patch_unreadable_slot_locks_merged_hash(tmp_path):
 def test_patch_readable_slots_keep_operator_locked_hash(tmp_path):
     _run_raw(tmp_path, "!$6$mine$h", {})
     assert (tmp_path / "merged/shadow").read_text().startswith("root:!$6$mine$h:")
+
+
+def test_patch_never_mounts_a_mirror_member():
+    # Mounting one member of a software mirror would write to half of it.
+    src = PATCH.read_text()
+    guard = src.index("linux_raid_member")
+    assert guard < src.index('mount "$_dev"'), "the member check must come before the mount"
