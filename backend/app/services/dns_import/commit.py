@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
+from fastapi import HTTPException
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -31,6 +32,7 @@ from app.drivers.dns import is_agentless
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dns import DNSRecord, DNSServer, DNSServerGroup, DNSView, DNSZone, servable_ttl
+from app.services import locks as lock_svc
 from app.services.dns.named_conf_validation import split_zone_forwarders
 from app.services.dns.new_object_defaults import load_dns_defaults
 from app.services.dns.powerdns_alias import group_can_resolve_alias
@@ -681,6 +683,16 @@ async def _commit_one_zone(
                 source_server_id=source_server_id,
                 overwrote_records=0,
                 audit_action="create",
+            )
+        # #3361 — overwrite deletes the zone and every record in it: a lock on
+        # the zone, or on a record it holds, leaves the zone as it is.
+        try:
+            await lock_svc.assert_tree_deletable(db, "dns_zone", existing)
+        except HTTPException as exc:
+            return CommitZoneResult(
+                zone_name=parsed.name,
+                action_taken="failed",
+                error=lock_svc.refusal_message(exc),
             )
         records_deleted = await _delete_zone(db, existing)
         return await _create_zone_at(

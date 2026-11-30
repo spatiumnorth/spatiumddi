@@ -45,6 +45,7 @@ from sqlalchemy.orm import Session, SessionTransaction, aliased
 from app.db import exists_including_deleted
 from app.models.audit import AuditLog
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
+from app.services import locks as lock_svc
 
 logger = structlog.get_logger(__name__)
 
@@ -718,18 +719,40 @@ def scope_addresses_to_space(stmt: Select[Any], space_ids: Any | Iterable[Any]) 
 
 
 async def addresses_in_space(
-    db: AsyncSession, space_ids: Any | Iterable[Any], addresses: Iterable[str]
+    db: AsyncSession,
+    space_ids: Any | Iterable[Any],
+    addresses: Iterable[str],
+    *,
+    warnings: list[str] | None = None,
 ) -> list[IPAddress]:
     """Every row at one of ``addresses`` inside ``space_ids`` — the adoption
     candidates for a reconciler. Rows at the same address in any OTHER space
-    are not returned, so they cannot be claimed, moved or deleted."""
+    are not returned, so they cannot be claimed, moved or deleted.
+
+    A row under an active resource lock (#3361) is not returned either: a
+    claim would make it the mirror's row, to be rewritten, re-parented or
+    deleted by the next sync, and a mirror-owned row cannot be locked. It is
+    left as it is and named in ``warnings`` (the sync summary's) so the sync
+    reports it as skipped."""
     addrs = list(addresses)
     if not addrs:
         return []
     stmt = scope_addresses_to_space(select(IPAddress), space_ids).where(
         IPAddress.address.in_(addrs)
     )
-    return list((await db.execute(stmt)).scalars().all())
+    out: list[IPAddress] = []
+    for row in (await db.execute(stmt)).scalars().all():
+        info = lock_svc.active_lock(row)
+        if info is not None:
+            if warnings is not None:
+                who = f" by {info.locked_by}" if info.locked_by else ""
+                warnings.append(
+                    f"address {row.address} is {info.level}-locked{who}; skipped (locked), "
+                    "not claiming"
+                )
+            continue
+        out.append(row)
+    return out
 
 
 def ownership_target_model(own_fk: str) -> Any:

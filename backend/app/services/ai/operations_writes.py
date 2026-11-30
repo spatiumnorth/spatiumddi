@@ -45,6 +45,7 @@ from app.core import maintenance_mode
 from app.core.config_text import has_control_chars, reject_control_chars
 from app.core.permissions import is_effective_superadmin
 from app.models.auth import User
+from app.services import locks as lock_svc
 from app.services.ai.operations import (
     Operation,
     PreviewResult,
@@ -1032,10 +1033,13 @@ async def _dnssec_lookup(
     try:
         zone = await dns_router._require_zone(group_id, zone_id, db)  # noqa: SLF001
         dns_router._reject_if_synthesised_zone(zone, op)  # noqa: SLF001
+        # #3361 — DNSSEC state is zone config; the REST sign / unsign / rollover
+        # endpoints refuse an edit-locked zone, so a proposal does too.
+        lock_svc.assert_editable("dns_zone", zone, None)
         if op == "dnssec_sign":
             await dns_router._check_driver_gated_operation(op, group_id, db)  # noqa: SLF001
     except HTTPException as exc:
-        raise ValueError(str(exc.detail)) from exc
+        raise ValueError(lock_svc.refusal_message(exc)) from exc
     return zone
 
 
@@ -1258,8 +1262,9 @@ async def _preview_set_zone_update_acl(
     try:
         zone = await dns_router._require_zone(args.group_id, args.zone_id, db)  # noqa: SLF001
         dns_router._reject_if_synthesised_zone(zone, "edit")  # noqa: SLF001
+        lock_svc.assert_editable("dns_zone", zone, None)  # #3361 — ACL is zone config
     except HTTPException as exc:
-        return PreviewResult(ok=False, detail=str(exc.detail))
+        return PreviewResult(ok=False, detail=lock_svc.refusal_message(exc))
     try:
         body = _build_acl_replace(args)
     except ValueError as exc:
@@ -1330,6 +1335,7 @@ async def _apply_set_zone_update_acl(
     try:
         zone = await dns_router._require_zone(args.group_id, args.zone_id, db)  # noqa: SLF001
         dns_router._reject_if_synthesised_zone(zone, "edit")  # noqa: SLF001
+        lock_svc.assert_editable("dns_zone", zone, None)  # #3361 — ACL is zone config
         # #3381 — serialised with every other ACL writer, and refused if the
         # ACL moved since the proposal was previewed (its pinned version).
         await dns_router._lock_acl_and_check_version(  # noqa: SLF001
@@ -1345,7 +1351,7 @@ async def _apply_set_zone_update_acl(
                 "The zone's dynamic-update ACL has changed since this was proposed. "
                 "Propose it again against the current ACL."
             ) from exc
-        raise ValueError(str(detail)) from exc
+        raise ValueError(lock_svc.refusal_message(exc)) from exc
     write_audit(
         db,
         user=user,

@@ -29,6 +29,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
+from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.exc import StatementError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -44,6 +45,7 @@ from app.models.dhcp import (
     DHCPStaticAssignment,
 )
 from app.models.ipam import IPBlock, IPSpace, Subnet
+from app.services import locks as lock_svc
 from app.services.dhcp.class_refs import reserved_name_reason
 from app.services.dhcp.option_spelling import group_raw_codes
 from app.services.dhcp.option_validation import (
@@ -542,6 +544,23 @@ async def _commit_one_scope(
                 subnet_id=str(subnet.id),
                 subnet_created=subnet_created,
             )
+    # #3361 — the import deletes the scope it overwrites (with its pools and
+    # reservations) and binds the subnet to the target group; a lock on either
+    # refuses the scope, which stays as it is and is reported as failed.
+    try:
+        if existing is not None:
+            await lock_svc.assert_tree_deletable(db, "dhcp_scope", existing)
+        if not subnet_created:
+            lock_svc.assert_editable("subnet", subnet, {"dhcp_server_group_id": target_group_id})
+    except HTTPException as exc:
+        return CommitScopeResult(
+            subnet_cidr=cidr,
+            action_taken="failed",
+            subnet_id=str(subnet.id),
+            subnet_created=subnet_created,
+            error=lock_svc.refusal_message(exc),
+        )
+    if existing is not None:
         # overwrite — hard-delete the existing scope (cascades pools +
         # statics, and purges it from Trash if it was soft-deleted),
         # freeing the unique slot before the recreate flush.
