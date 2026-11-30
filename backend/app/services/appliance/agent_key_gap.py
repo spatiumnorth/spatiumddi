@@ -7,6 +7,8 @@ every agent registration with 503, and the supervisor holds the role back
 
 from __future__ import annotations
 
+import asyncio
+
 import structlog
 from sqlalchemy import select
 
@@ -15,6 +17,8 @@ from app.models.appliance import Appliance
 from app.services.appliance.cluster_dns_group import DNS_ROLES
 
 logger = structlog.get_logger(__name__)
+
+_TIMEOUT_SECONDS = 5.0
 
 
 async def log_agent_key_gaps() -> list[str]:
@@ -25,8 +29,13 @@ async def log_agent_key_gaps() -> list[str]:
 
     gaps: list[str] = []
     try:
-        async with AsyncSessionLocal() as db:
-            rows = (await db.execute(select(Appliance.assigned_roles))).scalars().all()
+
+        async def _read() -> list[list[str] | None]:
+            async with AsyncSessionLocal() as db:
+                return list((await db.execute(select(Appliance.assigned_roles))).scalars().all())
+
+        # Bounded: a read-only courtesy must never hold api start-up.
+        rows = await asyncio.wait_for(_read(), timeout=_TIMEOUT_SECONDS)
         roles = {r for assigned in rows for r in (assigned or [])}
         for env, empty, wanted in (
             ("DNS_AGENT_KEY", not settings.dns_agent_key, roles & DNS_ROLES),

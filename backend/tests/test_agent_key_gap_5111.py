@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import uuid
 
 import pytest
@@ -63,3 +64,30 @@ async def test_set_key_or_unassigned_role_is_silent(
         gaps = await log_agent_key_gaps()
     assert gaps == []
     assert not [e for e in logs if e["event"] == "agent_key_missing_for_assigned_role"]
+
+
+async def test_slow_or_failing_read_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    from app.services.appliance import agent_key_gap
+
+    class _Hang:
+        async def __aenter__(self) -> _Hang:
+            await asyncio.sleep(30)
+            return self
+
+        async def __aexit__(self, *a: object) -> None:
+            return None
+
+    monkeypatch.setattr("app.db.AsyncSessionLocal", lambda: _Hang())
+    monkeypatch.setattr(agent_key_gap, "_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(settings, "dns_agent_key", "")
+    started = time.monotonic()
+    assert await agent_key_gap.log_agent_key_gaps() == []
+    assert time.monotonic() - started < 5  # the 30 s hang was cut at the bound
+
+    def _boom() -> None:
+        raise RuntimeError("relation does not exist")
+
+    monkeypatch.setattr("app.db.AsyncSessionLocal", _boom)
+    assert await agent_key_gap.log_agent_key_gaps() == []
