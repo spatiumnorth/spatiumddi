@@ -24,7 +24,7 @@
 # Build context is the REPO ROOT, as for the Alpine Dockerfile.
 ARG PYTHON_VERSION=3.12
 
-FROM registry.access.redhat.com/ubi9/ubi:9.9@sha256:1e9f0ed9fceafb40878bc1705ff124aa150e3fed873f18c42cdc2dded319e0a8 AS builder
+FROM registry.access.redhat.com/ubi9/ubi:9.9@sha256:6636b79fba9e5044360366f189333c30b5ce528efd92c40c68b074592b971fcd AS builder
 # CodeReady Builder is part of UBI. meson itself comes from PyPI below: Kea 3.0
 # needs meson >= 1.3 and UBI's CRB has 0.63.
 RUN dnf install -y --setopt=install_weak_deps=0 --setopt=tsflags=nodocs \
