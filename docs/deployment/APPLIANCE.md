@@ -3419,6 +3419,15 @@ the `wait-for-migrate` init container of api, worker and beat keeps
 waiting while it is held, even if the schema already reads their head.
 Pods of a release older than 1.0.1 do not have that check.
 
+**Agent keys across a rollback (#5111).** A release before 1.0.2 does not
+render the DNS and DHCP agent-key Secrets. They now carry
+`helm.sh/resource-policy: keep`, so a boot into such a release leaves them in
+place and the next boot of the newer release adopts them again. If the
+Secrets were already deleted by an earlier rollback, the api and worker wait
+for them rather than starting without a key. An api that does start with an
+empty key while a DNS or DHCP role is assigned logs
+`agent_key_missing_for_assigned_role`; restart the api and worker pods.
+
 **What is not covered.** The trial-boot auto-revert (step 8 above)
 happens on the host with no operator involved, so nothing can refuse
 it. Nothing restores the database automatically yet.
