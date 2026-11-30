@@ -190,6 +190,29 @@ async def test_refused_when_the_booted_release_is_not_the_snapshots(
     assert d["booted_head"] == "zzz999" and d["snapshot_from_head"] == FROM
 
 
+async def test_booted_head_falls_back_to_the_release_recorded_row(
+    client, db_session, rolled_back, monkeypatch
+):
+    """A release cut after this build's bundle (1.0.1 was absent from it) is
+    known by the row it recorded itself; with neither, the put-back refuses."""
+    from app.models.release_schema import ReleaseSchemaHead
+
+    monkeypatch.setattr(sr, "_bundled_heads", lambda: {"1.0.2": TO})
+    await _refused(client, db_session, "booted_release_unknown")
+
+    db_session.add(ReleaseSchemaHead(version="1.0.1", alembic_head=FROM))
+    await db_session.commit()
+
+    async def fake_apply(db: Any, **kw: Any) -> restore.RestoreOutcome:
+        return restore.RestoreOutcome(
+            manifest={}, pre_restore_path="/x", secrets_payload_keys=[], duration_ms=1
+        )
+
+    monkeypatch.setattr(pre_upgrade_putback, "apply_backup_restore", fake_apply)
+    r = await client.post(URL, headers=await _admin(db_session), json=_body())
+    assert r.status_code == 200, r.text
+
+
 async def test_refused_during_an_upgrade(client, db_session, rolled_back, monkeypatch):
     from fastapi import HTTPException
 

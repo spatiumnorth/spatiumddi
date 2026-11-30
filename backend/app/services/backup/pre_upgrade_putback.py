@@ -144,7 +144,11 @@ async def check_preconditions(
             booted_slot_version=booted,
             serving_version=settings.version,
         )
-    booted_head = sr._bundled_heads().get(booted)
+    # Bundled first (generated from the release tags); a release the bundle
+    # does not list yet, such as one cut after this build, is answered by the
+    # row that release recorded itself, which a release only writes against
+    # its own head (see schema_rollback's module docstring).
+    booted_head, _source = await sr._target_head(db, booted)
     if booted_head is None:
         raise PutBackRefused(
             "booted_release_unknown",
