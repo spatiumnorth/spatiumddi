@@ -21,7 +21,7 @@
 # MALLOC_CONF and LD_PRELOAD (AT_SECURE).
 ARG PYTHON_VERSION=3.12
 
-FROM registry.access.redhat.com/ubi9/ubi:9.9@sha256:1e9f0ed9fceafb40878bc1705ff124aa150e3fed873f18c42cdc2dded319e0a8 AS bind-build
+FROM registry.access.redhat.com/ubi9/ubi:9.9@sha256:6636b79fba9e5044360366f189333c30b5ce528efd92c40c68b074592b971fcd AS bind-build
 ARG BIND_VERSION=9.20.30
 ARG BIND_SHA256=9e1443a40a72a30272cbc3196d020a6b2e26937111c83e59e101e82e1e3b4fef
 ARG LIBUV_VERSION=1.52.1
@@ -116,7 +116,7 @@ RUN mkdir -p /stage/licenses \
  && cp jemalloc/COPYING /stage/licenses/jemalloc-COPYING \
  && printf 'bind=%s\nlibuv=%s\nuserspace-rcu=%s\njemalloc=%s\ntini=%s\n' "$BIND_VERSION" "$LIBUV_VERSION" "$URCU_VERSION" "$JEMALLOC_VERSION" "$TINI_VERSION" > /stage/bind-versions
 
-FROM registry.access.redhat.com/ubi9/ubi:9.9@sha256:1e9f0ed9fceafb40878bc1705ff124aa150e3fed873f18c42cdc2dded319e0a8 AS agent-build
+FROM registry.access.redhat.com/ubi9/ubi:9.9@sha256:6636b79fba9e5044360366f189333c30b5ce528efd92c40c68b074592b971fcd AS agent-build
 RUN dnf -y install --setopt=install_weak_deps=0 python3.12 python3.12-pip && dnf clean all
 WORKDIR /src
 COPY agent/dns/pyproject.toml /src/pyproject.toml
