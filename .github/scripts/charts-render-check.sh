@@ -188,6 +188,10 @@ render() { # name chart [helm --set args...]
     # checked on the RENDER so a value typo or a false condition cannot hide it.
     python3 "$ROOT/.github/scripts/chart-credential-secrets-kept.py" "$file" \
         || failures=$((failures + 1))
+    # #5111 — the api / worker agent-key refs must match the Secrets rendered:
+    # required (and the Secret kept) where the chart makes it, optional where not.
+    python3 "$ROOT/.github/scripts/chart-agent-keys.py" "$file" \
+        || failures=$((failures + 1))
     # shellcheck disable=SC2086  # POSTURE_ARGS is a deliberate flag list
     python3 "$ROOT/.github/scripts/chart-pod-posture.py" $POSTURE_ARGS "$file" \
         || failures=$((failures + 1))
@@ -1975,6 +1979,27 @@ else
     printf '%s\n' "$neg_out" | tail -5 >&2
     failures=$((failures + 1))
 fi
+
+# #5111 — dedicated passes: the appliance's value-supplied keys render required
+# refs + kept Secrets; a render with no cluster and no key renders optional refs;
+# negative controls flip each half and must be refused.
+echo "── agent keys (#5111)"
+python3 "$ROOT/.github/scripts/chart-agent-keys.py" --require "$OUT/umbrella-shared-env.yaml" \
+    || failures=$((failures + 1))
+helm template ak-none "$UMBRELLA" --kube-version "$K8S_VERSION" > "$OUT/umbrella-agent-keys-none.yaml"
+python3 "$ROOT/.github/scripts/chart-agent-keys.py" --require "$OUT/umbrella-agent-keys-none.yaml" \
+    || failures=$((failures + 1))
+grep -c 'optional: true' "$OUT/umbrella-agent-keys-none.yaml" >/dev/null || failures=$((failures + 1))
+for neg in "s/^\( *\)key: SPATIUM_AGENT_KEY$/&\n\1optional: true/" \
+           "/helm.sh\/resource-policy/d"; do
+    sed "$neg" "$OUT/umbrella-shared-env.yaml" > "$OUT/neg-agent-keys.yaml"
+    if python3 "$ROOT/.github/scripts/chart-agent-keys.py" "$OUT/neg-agent-keys.yaml" >/dev/null 2>&1; then
+        echo "   FAIL: chart-agent-keys.py accepted a render altered by: $neg" >&2
+        failures=$((failures + 1))
+    else
+        echo "   ok: refused a render altered by: $neg"
+    fi
+done
 
 if [ "$failures" -ne 0 ]; then
     echo "charts: $failures gate(s) failed" >&2
