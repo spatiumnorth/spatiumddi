@@ -3383,7 +3383,8 @@ When the older release cannot run on the database, the request is
 refused with a 409 whose `detail.code` is `schema_rollback_unsafe`,
 naming both revisions. The Fleet UI shows that as a confirmation. To go
 ahead anyway, resend with `acknowledge_schema_rollback: true`. That is
-**not** a way back to the older release: restoring a pre-upgrade backup
+**not** a way back to the older release on its own (the snapshot's put-back,
+below, completes it): restoring a pre-upgrade backup
 afterwards is refused (below), because the older release's worker and
 beat would pass their migration wait while the restore is replaying and
 stay up on a schema they do not match, and no DNS change would reach the
@@ -3452,11 +3453,50 @@ fails (no space, `pg_dump` error, more than
 one `pre_upgrade_snapshot_failed` warning, records the failure in
 `status.json` beside the snapshots, and migrates anyway. A superadmin can
 read both at `GET /api/v1/backup/pre-upgrade-snapshot`. On a multi-node
-cluster the snapshot is on the node that ran the migrate Job. Putting a
-snapshot back is not built yet, so a snapshot alone does not make the
-rollback above safe. The rolling-upgrade preflight's
-`pre_upgrade_backup` row warns when no backup target has succeeded in
-the last 24 hours. Run one before starting.
+cluster the snapshot is on the node that ran the migrate Job. The
+rolling-upgrade preflight's `pre_upgrade_backup` row warns when no backup
+target has succeeded in the last 24 hours. Run one before starting.
+
+**Going back with the snapshot: the put-back (#5101).** When the
+`schema_rollback_unsafe` 409 finds a snapshot that was taken from the
+release you are going back to, it carries a `pre_upgrade_snapshot` field
+(`filename`, `created_at`, `from_head`, `to_head`). With it there is a way
+back to the older release that keeps the appliance:
+
+1. **Take a console backup first.** The put-back replaces the database,
+   and everything written since the snapshot is gone. A backup taken now
+   keeps the way forward open.
+2. Roll back with the acknowledgement, as above
+   (`acknowledge_schema_rollback: true`). The older slot boots, and its
+   api, worker and beat wait for a schema they can read.
+3. Once the older slot has booted, call
+   `POST /api/v1/backup/pre-upgrade-snapshot/put-back` as a superadmin
+   from the console that is still serving, with
+   `{"confirm_filename": "<the snapshot's filename>",
+   "acknowledge_changes_lost": true}`. Both are required.
+4. The snapshot is replayed in one transaction under the restore lock.
+   Nothing migrates afterwards. The older release's pods start on the
+   finished schema within about a minute, and the console you called it
+   from stops answering as the older release takes over.
+
+**What is lost:** every change made after the snapshot's `created_at`
+(the response and the 409 give it), in IPAM, DNS, DHCP, users, settings
+and the audit log. Sessions are ended: sign in again. The install's own
+keys and appliance identity are kept. DNS data on the servers follows the
+database within minutes, and Kea's own lease file is not rolled back.
+
+The put-back answers 409 with a `code` unless every one of these holds:
+`no_pre_upgrade_snapshot`, `pre_upgrade_snapshot_incomplete`,
+`database_not_at_snapshot_head` (it goes back only over the migration the
+snapshot was taken before), `not_rolled_back` (the host booted the release
+this console serves), `booted_release_unknown` (the booted release or its
+schema head cannot be told, which includes nightly and dev builds and any
+install that is not an appliance), `booted_release_mismatch`, and
+`put_back_failed`. A wrong `confirm_filename` is a 422
+`confirmation_mismatch`. It is the one restore allowed while the host and
+the console are different releases, and it is allowed only there. The
+audit row `pre_upgrade_put_back` is written after the put-back into the
+restored database; the same facts are logged as `pre_upgrade_put_back_applied`.
 
 **Coming from 2026.09.04-1 or earlier: do not go back to it.** Take a
 backup before the upgrade. 2026.10.02-1 adds 22 migrations that
