@@ -23,7 +23,278 @@ the formatter handles the rest.
 
 ---
 
-## Unreleased
+## 1.0.2-rc.1 — 2026-11-30
+
+### Added
+
+- Docs: a "Join an appliance agent node to a Helm or OpenShift control plane" section in `docs/deployment/KUBERNETES.md`, with a pointer from `docs/deployment/APPLIANCE.md`. It covers the steps in order, including the two that are off by default on a Helm install (supervisor registration and the DNS / DHCP agent keys), the hostname the appliance must resolve, the 60 minute pairing code, the verification, and the first-contact certificate pinning behaviour. (#4649)
+
+- The DNS query log and the DHCP activity log can now be forwarded to syslog / SIEM collectors through the existing Audit Event Forwarding targets: two per-target switches (off by default) with filters by server group, server, response code, query type and DHCP message code, optional query sampling, and the RFC 5424 JSON, RFC 3164 and JSON-lines formats. Delivery never slows agent ingest; a collector that cannot keep up causes counted drops and a `log_forward_dropping` alert (#4545).
+
+### Fixed
+
+- A deleted subnet's auto-generated reverse zone is now handed to a surviving subnet only when that subnet is in the zone's DNS group and view and is not an overlapping subnet of another IP space; otherwise the zone is retired with the subnet. The PTR pick also ignores a linked zone in a DNS group the subnet is not bound to (its effective groups, or the group or zone set on the subnet itself). (#5004)
+
+- The DHCP agent's passive fingerprint sniffer, MAC-sighting sniffer and Router-Advertisement sniffer reported "started" but decoded no frames (every packet was read as raw bytes), so no fingerprints, sightings or RA observations were recorded unless another agent feature happened to load scapy's protocol layers first. They now load the layers before opening their socket and listen on named interfaces. (#5001)
+
+- Settings → ASN Refresh now shows the RPKI ROA refresh interval as 1-168 h and lets the number box go up to 168, matching what the API accepts; the description no longer mentions sub-hour values. (#4967)
+
+- On Settings, a failed Test of an InfluxDB Export target or an Audit Event Forwarding target is now announced to screen readers and stays on the row until the next Test, instead of disappearing after a few seconds (#4966).
+
+- The Backup restore card's Selective restore refusal for a plain-SQL archive, its Build + download and Apply restore refusals, and the refused Reveal keys on Agent bootstrap keys are now announced to screen readers (`role="alert"`) instead of drawn in a silent red box, and the form-error guard now reads files that hold no dialog (#4965).
+
+- Appliance boot menu: the verbose and recovery entries now boot the active slot, with its UUID and release title, instead of always booting slot A (the previous release after an upgrade into slot B); the verbose entry's id is now `verbose`. (#4961)
+
+- Appliance: after a slot upgrade `journalctl -b` was empty because journald started before the `/etc` overlay carried the persisted machine ID and wrote the journal under a second ID; `spatium-grub-render` now passes the persisted ID as `systemd.machine_id=` on every kernel command line, so it is in effect from PID 1 on each boot (#4954). A new host patch (003) re-renders the menu on appliances that already ran patch 001, so the first boot after upgrading to this build may still write the split directory and later boots do not. A journal directory already split by an earlier upgrade is left in place and stays readable with `journalctl -D`.
+
+- The DNS group "Sync with servers" result now opens a server's section when one of its zones failed, says "N failed" in that server's summary, and shows a "Zones failed" figure, so a failed zone's error is no longer hidden behind a closed section. (#4953)
+
+- Appliance: `chronyd-restricted.service` is masked in the image, so `chrony.service` (the unit the NTP apply path manages) is the daemon at boot instead of conflicting with it (#4951).
+
+- Block Sync: a failed Reconcile preview now shows its error inside the dialog with a Retry button, instead of sitting on "Reading device…" with the error hidden behind it (#4949).
+
+- DNS Sync with server and Sync with servers now announce the records and zones the server refused (`role="alert"`), and the form-error guard also catches tinted refusal boxes whose red is on the box rather than on a text class (#4942).
+- DNS Sync with servers now opens a server's section and announces the individual records a server refused inside an otherwise synced zone (#4942).
+
+- A subnet's reverse zone is now looked for in its own DNS group and the forward zone's view, so a zone of that name held by another group (Sync DNS backfill) or pinned to another view (subnet create) no longer stands in for it; the zone is made where the PTRs go (#4941).
+
+- An RFC 2136 dynamic update (Windows DNS without credentials, BIND9) that the server answered REFUSED, NOTAUTH or any other non-NOERROR code was counted as applied: the API returned no provider warning and the sync reported it pushed on every pass. The reply is now checked and the failure surfaces like any other provider error ([#4939](https://github.com/spatiumnorth/spatiumddi/issues/4939)).
+
+- An open expiry alert (decommission date, domain, TLS certificate, circuit or service term, k3s API certificate, secret, RPKI ROA) now rewrites its whole message as the date nears, so the current day count and date read clearly instead of a trailing "[now: 3 / 11 / 29]" (#4934).
+
+- `GET /settings`, `GET /groups` and `GET /roles` no longer answer every signed-in account in full: the complete settings document needs `read` on `settings` (anyone else gets only the fields the console shell and ordinary pages use), and groups and roles need `read` on `group` / `role`. The Copilot settings tools carry the same requirement, and a grant scoped to one IP space can no longer change the install-wide default-space flag (#4933).
+
+- Sending a DHCP scope (or its subnet) to the Trash and restoring it no longer erases its reservations' MAC history: the history is saved with the Trash batch and put back on the restored address with its first-seen and last-seen times; purging the scope discards it.
+
+- A TTL of 0, or a blank TTL, in the approval policy dialog was silently saved as 168 hours. The dialog now refuses it with a message and says the TTL runs from 1 to 8760 hours (#4911).
+
+- The approval policy dialog offered five actions (bulk delete, bulk edit, bulk allocate, factory reset, import commit) that the server refuses as "not gateable yet", and left out `admin`, so a block sync policy showed the wrong action. The Action list and the resource type hint now come from the server (`GET /change-requests/policies/gateable`), and the page header names only what a policy can queue (#4910).
+
+- An approval policy saved with a Threshold (min rows) now gates the deletes it names: a single-target delete counts as one row, so a threshold of 1 queues a change request instead of the delete running inline (#4909).
+
+- The Audit Log no longer shows the `secret_changes` list (for example `password_set`, `token_cleared`) as "[redacted]" on InfluxDB target changes; it lists field names, never values, so it is shown as stored. Real secret values stay redacted.
+
+- IPAM: Edit IP Address no longer names a writable zone as the address's DNS Zone when the record sits in a zone the role cannot read; the dialog shows the record's own zone, or says that zone is not visible to the role (#4893)
+
+- The Webhooks page header no longer says the generic audit-forward webhook "ships every audit row"; it now says it ships the rows that pass the target's own minimum severity and resource type filters, as Settings → Audit Event Forwarding does (#4890).
+
+- An InfluxDB export target now keeps only the secret its version uses: the v1 password or the v2/v3 token. Every create and edit drops the other one, which the form neither showed nor could clear. That covers a version switch, an Add that carried both, and a target saved before this release, which is cleaned on its next save. A changed Base URL asks only for the secret in use. ([#4889](https://github.com/spatiumnorth/spatiumddi/issues/4889))
+
+- A count of one is no longer read in the plural on the Wake schedules list, detail and editor preview ("1 hosts"), the DHCP import preview ("1 pools", "1 reservations", "1 classes") and the DNS threat tab ("1 windows", "1 subdomains", "1 samples") (#4888).
+
+- The Overview's DNS tab and zone counts no longer say "No DNS servers registered" or "0 zones" when a DNS group's server or zone read fails; they say the read could not be loaded and show "—" for the count.
+
+- Sixteen fields whose caption was a paragraph, span or summary above the control (the DNS / DHCP server group and primary zone selects on IP space, block and subnet forms, the DNS view match textareas, the bulk blocklist domain list, the 2FA setup code and password inputs, the appliance VIP, BGP peer and kubeapi range fields, and the multicast attach role select) now name their control, so a screen reader announces the caption instead of a placeholder or nothing (#4886).
+
+- Copilot Tool Catalog: switching one tool now changes only that tool. The page used to re-send the whole list as it last read it, which put back another admin's change and left the tools of a switched-off feature module off after the module came back; `PUT /ai/tools/catalog` now takes `changes` and merges it into the stored list (#4885).
+
+- The "Threshold (days)" hint on the seven expiry alert rule types no longer promises a soft fire at the threshold; it now says the rule's Severity is the floor and the alert rises to warning and critical as the date nears ([#4884](https://github.com/spatiumnorth/spatiumddi/issues/4884)).
+
+- Alert rules now honour their Severity for every rule type: twelve types (appliance /var filling, node pressure, cluster DNS degraded, agent spool trimmed, DNS memory pressure, DNSSEC multi-signer, uncoordinated DHCP scope, stale blocklist feed, stale DNS pool health, agent bundle render failed, appliance heartbeat stale, Postgres instance unhealthy) ignored it and always opened at their own fixed level. The rule's Severity is now the floor of its alerts; a type that escalates still can, but never below it (#4883).
+
+- The Trash's "Delete permanently" now follows the approval policies for subnets, blocks, spaces, zones and scopes the same way the object's own permanent delete does: a matching enabled `delete` policy (including one that applies to superadmins) queues a change request and answers 202, and approving it removes the row for good (#4877).
+
+- The Trash page reads its list every time it is opened, so a zone, subnet, scope or record deleted on its own page is listed at once instead of after up to 30 s (#4872).
+
+- A permanent delete of a subnet, block or IP space through the API is now refused (409) while a DHCP scope, block or subnet of it sits in the Trash, instead of silently destroying it with no audit row; the approval preview counts trashed scopes too.
+
+- A DHCP scope (or its subnet, block or space) moved to the Trash now keeps a reservation's address when it carries DNS aliases or an OT descriptor, so a Restore brings them back instead of deleting them for good (#4870).
+
+- Keyboard focus is no longer dropped onto the page body when a list row's own Remove, Acknowledge, Resolve, Revoke or Snooze button removes the row with no confirm dialog (DNS blocklist entries and exceptions, IPAM aggregation suggestions, alerts, DHCP rogue responders, diagnostics errors, multicast ports and memberships, sessions, firewall aliases): focus moves to the next row's same control, the previous one, or the list.
+
+- Dismiss and Retry on a failed Copilot answer now move keyboard focus to the question box instead of dropping it to the page body when the error block removes itself (#4863).
+
+- Pressing a selection bar's Clear, a filter's own Clear (IP space tree, subnet role, Logs "since", Services) or a tag filter chip's Remove from the keyboard no longer drops focus onto the page body: it moves to the filter's textbox or the list's check box (#4862).
+
+- Allocate IP no longer shows "Requires a DNS zone on this subnet." or offers Allocate while the subnet's DNS is still loading on first open; Bulk Allocate waits the same way (#4860).
+
+- New Token: a resource picker whose list the user may not read (subnets, DNS groups, DNS zones) now says so instead of showing an empty list, and a held Create button says why (#4858)
+
+- API tokens: New Token keeps Create disabled while "Bind to a resource" names a type and no resource is picked, instead of minting a token with no binding. (#4857)
+
+- The Wake Schedules Calendars tab now says you do not have permission to see calendars when the read is refused, instead of "No calendars subscribed yet." (#4856)
+
+- The Dashboard's IPAM tab no longer shows "0 targets" and "No clusters registered." for integration lists a user may not read, or an all-clear "0" on the New devices tile; each says the read is refused (#4855)
+
+- A user whose role is scoped to one subnet and one DNS zone can now pick that zone in Allocate IP, bulk allocate and the address editor. The zone picker used to read the group's full zone list, which that role is refused, so it offered no zone; it now falls back to the zones the user may write (#4854).
+
+- The per-IP NAT mappings dialog now says the reader may not see NAT mappings when the read is refused, instead of claiming no mapping references the IP (#4853)
+
+- IPAM's MAC history now records the MAC a DHCP reservation gives an address, and a MAC changed on the reservation, instead of listing nothing for a reserved address (#4848).
+
+- A count of one is no longer read in the plural in eight places: "Bulk edit 1 IP address", "Delete 1 IP address", "1 distinct tag key", Bulk allocate "Preview (1 IP total)" / "Allocate 1 IP", Resize subnet "1 pool, 1 static", the domain expiry tooltip ("Expires in 1 day", "Expired 3 days ago"), and the agentless DHCP sync result (#4847).
+
+- API tokens: the resource-binding access select now starts at "read" and disables write/admin when the user does not hold them on the chosen resource type, instead of pre-selecting "write" and refusing it only after the name and password were filled in. (#4846)
+
+- DNS: a zone name held in two views of one server group is now drawn once per view in the Zones tab and the sidebar zone tree, with the view's name beside it, instead of one copy hiding the other.
+
+- DNS views: Sub-zone, and the zone tree's "Create zone … here", now open Add Zone on the parent zone's view instead of "No view". Before, a child zone saved with the dialog's defaults was stored with no view, and a zone with no view is served in every view of the group. The tree uses the nearest zone above the folder, and opens on "No view" when that name exists in more than one view. The "No view" option and the field's hint now say that it serves the zone in every view. (#4842)
+
+- The DNS server group Options tab now shows a stored Notify mode of `primary-only` and a stored query log Severity of `dynamic` or `debug N` as themselves, instead of showing "yes" and "info".
+
+- A select custom field whose stored value was later removed from the field's options showed the empty choice (or, for a Required field, the first option) in the IPAM dialogs instead of the stored value. The dialog now offers the stored value as a choice of its own. (#4840)
+
+- The frontend's own 400 response for a request whose headers cannot be parsed now carries the same page-policy header as every other response and no longer logs an uninitialized-variable warning; the policy is an nginx `map` instead of a `set` in both frontend configs (#4839).
+
+- The request metadata cleaner now also drops C1 control characters (U+0080 to U+009F) from the User-Agent stored on sessions and audit rows, and from the Host and `X-Forwarded-Prefix` values it logs. It already dropped C0 controls and DEL; this matches the DNS record value check fixed in #4483.
+
+- Docs: 31 lines on 18 pages named console places that do not exist ("Settings → Features", "Fleet → Network & Host", the "OS Versions" tab, "Appliance → Pairing", "Settings → General", "Slot images") now name the real ones, and INTEGRATIONS.md gains the heading its two "Active block sync" links target (#4837).
+
+- Docs: THIRD_PARTY.md now says Alpine is pinned at 3.24 with the agents on Python 3.14, and names `backend/requirements.txt` as the pinned Python set; LOOKING_GLASS.md no longer lists the shipped Query tab, IPAM chips, vantage tools, alert rules and Dashboard card as still to come (#4837).
+
+- The SSH lockout warning sent operators to "Fleet → Firewall → Web UI access", which is the Appliance page's Firewall tab, and the role-assignment refusals (API and Copilot) pointed at "Administration > Features & Integrations", a footer page. Both now name the real place. (#4836)
+
+- The Stale IPs report drew "No stale IPs in this window. Address space looks healthy." when its read failed (for example a window over 3650 days, which the server refuses with a 422); it now shows the read error through `ListEmpty` and disables "Deprecate all". (#4833)
+
+- IPAM dialogs now announce failures to screen readers: the Split, Merge and Resize preview conflicts, Import IP addresses' preview errors and commit errors, and Sync DNS's per-row errors after Apply. The form-error guard test now catches these shapes ([#4832](https://github.com/spatiumnorth/spatiumddi/issues/4832)).
+
+- IPAM Merge preview names the values the sources disagree on as plain text (ISO dates, compact JSON for custom fields and tags, "none" for no value) instead of Python syntax such as `datetime.date(2031, 6, 30)` and `{'k': 'v'}` (#4831).
+
+- The worker's event outbox and periodic sweeps no longer stall behind DHCP health checks of unreachable Windows servers: agentless servers are now probed concurrently in one task, so N dead hosts cost one connect timeout, not N.
+
+- Appliance NTP: the chrony sync state shown on the NTP tab is now refreshed every minute by a host timer, instead of only when a config was applied, so it no longer sticks on a stale "No time source" (#4825).
+- Appliance NTP: the sync-status timer reads chrony over its Unix socket first and records `unknown` (exit 0) when no read works, so it no longer fails every minute when `chronyd-restricted.service` is the running daemon (#4825).
+
+- DNS pool member health no longer reads stale between on-time checks when the check timeout is long next to its interval; the stale mark is now three intervals plus the timeout.
+
+- A scheduled zone pull from a Windows DNS server that answers nothing now gives up after 5 seconds of connecting instead of waiting about 135 seconds, so one dead server no longer holds the worker for most of every pass (#4823).
+
+- A Windows DNS server driven without WinRM credentials now has its zone pulls (AXFR) and RFC 2136 record updates sent to the server's DNS Port, as its health check already was, instead of the API Port field or 53 (#4822).
+
+- DNS: a disabled Edit or Delete on a server group's Records tab now shows its reason on hover, carried on a wrapper that takes the pointer (#4820).
+
+- A refused archive preview on the Backup restore card and a failed Test connection on a destination row are now announced to screen readers (`role="alert"`) instead of drawn in a silent red box (#4819).
+
+- The scheduled DNS server sync no longer holds a database transaction while it pushes missing records to a Windows or cloud DNS server; it commits what the pull wrote, then sends the batch, so a slow provider cannot pin a pooled connection `idle in transaction` ([#4808](https://github.com/spatiumnorth/spatiumddi/issues/4808)).
+
+- The scheduled DNS server sync, DNS server health check, DNS pool health check and cloud sync no longer hold a database transaction (the pool check no longer holds the pool's row lock) while they wait on a server or provider; each reads, commits, makes the network call, then writes in a fresh transaction and drops the result for a row deleted, disabled or changed meanwhile (#4808).
+- The scheduled DNS server sync still pushes DB-only records to the server inside its apply transaction; that write-side call is tracked as a follow-up (#4808).
+
+- Appliance: k3s now starts on a network with no default route (an isolated or air-gapped segment) instead of exiting every 5 s so first boot never converged; with no route it binds to the management interface's current address and adds a link-scope route for the service CIDR on that interface (removed once a default route exists, re-applied by a NetworkManager dispatcher hook), so the web UI can reach the api through cluster DNS. The systemd journal is now persistent, so a first-boot failure's logs survive a reboot. `chrony-wait.service` is masked, so an unreachable time source no longer leaves the system `degraded` 3 minutes after every boot, and Appliance → NTP now shows the node's NTP sync state with a calm "no time source reachable" message.
+
+- Offline installs now say what is wrong: the Fleet APT chip reads "APT: sources unreachable" when the last `apt-get update` is over three days old or never succeeded; a failed MAC vendor refresh is a failed task, retried once a day instead of hourly, with "last refresh failed at …" on the settings card; a failed TLD Registry refresh closes the confirm dialog and shows its error; and the release check waits for the settings row on a fresh install instead of sitting out the 24 h tick.
+
+- An install with no internet no longer reads as faulty: the appliance self-test asks the configured resolver about the host's own name instead of resolving `registry-1.docker.io`, the daily release check shows a neutral grey "GitHub unreachable" (amber stays for real HTTP errors), and Rolling Upgrade → Releases says GitHub isn't reachable instead of blaming rate limiting, logging the failed fetch once a minute rather than on every page view (#4799).
+
+- The DNS server group's Records tab shows a DNS pool's row as read-only (a "pool" source pill, Edit and Delete disabled with the reason) instead of offering a Delete that moves it to the Trash and a Save the record API refuses with a 422 (#4798).
+
+- IPAM: an address's PTR record now goes into the reverse zone in the same view as the forward zone its A record is in. Before, a group holding the same reverse zone in two views could take it into either view's zone depending on row order; when the forward zone's view has no reverse zone, no PTR is written. ([#4797](https://github.com/spatiumnorth/spatiumddi/issues/4797))
+
+- IPAM no longer writes an address's PTR beside a CNAME in the reverse zone (RFC 2317 puts one at an address's label): the PTR is skipped and the skip logged, as for the forward record. A PTR an earlier release wrote there is retracted on the next address sync, and DNS Sync now lists it as stale so committing the preview deletes it (BIND no longer holds the reverse zone on its last good copy). DNS Sync and the drift count also stop reporting the skipped PTR as missing ([#4796](https://github.com/spatiumnorth/spatiumddi/issues/4796)).
+
+- A DHCP reservation request's preview, refusal and stored summary no longer name the scope's subnet network to a requester who can read the scope but not its subnet; the wording says "the scope's subnet" and an unnamed scope shows its id. A user who can read the subnet sees the network as before.
+
+- A queued permanent delete (subnet, block, space, DNS zone, DHCP scope, DHCP server group) approved by a Change Approver who is not a superadmin no longer ends the request `failed` with "Superadmin required". The refusal now leaves it pending for a superadmin approver with the reason spelled out, and the queue no longer offers Approve to an approver who is not a superadmin on those rows.
+
+- The Requests page no longer offers Approve on an IP address request for a static DHCP address to an approver who cannot write DHCP reservations; the button is disabled with the reason instead of answering 403 when pressed.
+
+- The request portal's New request resource picker, its request type list and the admin Change Requests queue, history and policy lists now say when their read failed (or was refused) instead of "No matches you can read", a bare "Select…" or an empty-list sentence; the picker's search is capped at the route's 200 characters (#4788).
+
+- Authentication providers: the group mapping editor reads the mapping fresh when Edit opens and sends only the field you changed, so a mapping changed from another session is no longer overwritten by a Save that only touched the other field.
+
+- A count of one now reads in the singular across the console, not just on the Overview: "of 1 subnet", "of 1 token", "1 node", "1 container", "1 policy", "1 scope", "1 host" and about 40 more lines that said "1 subnets", "1 tokens" and the like. A guard test scans the console source and fails any new count glued to a fixed plural word (#4780).
+
+- The alert rule editor's Delivery channels text no longer says an alert fans out to every enabled forwarding target (a target's own minimum severity and resource type filters can drop it), and the InfluxDB Export header no longer says every enabled target receives the DNS and DHCP counter deltas (each target selects its own metrics). (#4779)
+
+- About 400 inline form labels across the console (AI prompts and providers, authentication providers, wake schedules, DNS and DHCP importers, circuits, multicast, NAT, IPAM dialogs and more) now name the field they sit over, so a screen reader or voice control reaches each field by its visible label instead of its placeholder, and a guard test fails any new label that names nothing (#4778).
+
+- Edit firewall feed and Edit AI prompt now read the row when the dialog opens and save only the fields you changed, so a description, `enabled` flag, prompt text or share setting another admin stored is no longer put back by an unrelated edit (#4777).
+
+- The agentless DHCP lease pull no longer holds a database transaction while it waits on an unreachable Windows DHCP server. It reads the server first with no transaction open, fails within 10 seconds when the WinRM port accepts no connection, and then writes the result.
+
+- An agentless Windows DHCP server that does not answer no longer holds a database transaction open for ~135 s per health check and MAC-block sync (which stalled a migration's `ALTER TABLE dhcp_server`). The tasks now close their session before the WinRM call and write the result in a new one, and the health probe and MAC-block sync fail within 10 s when the WinRM port does not accept a connection.
+
+- `GET /api/v1/backup/restore/last` now reports `sessions_ended`, the number of sessions the restore ended, instead of always answering `null` after a Full restore (#4767).
+
+- Screen readers now announce the remaining error and refusal boxes (Fleet, cluster upgrade, certificates, network, packet capture, tools and other pages); stored state such as a node's port conflicts or the last run's failure stays unannounced on page load, and a test now fails on any new unannounced box (#4765).
+
+- The DHCP health sweep and the MAC-block sync ran every 60 seconds against every agentless DHCP server (one WinRM session each), and could not be slowed down, which loaded Windows DHCP hosts. Both intervals are now settings (Settings, DHCP, Lease Sync: 60 to 3600 s, default 60 so nothing changes until you raise them); Kea servers are still checked from the agent heartbeat every minute. The MAC-block sync also skips a server with no applicable blocks and nothing pushed before, and still syncs once to clear the filter list after the last block is removed. (#4759)
+
+- Restoring an ALIAS record from the Trash into a PowerDNS group whose plain-DNS (Do53) forwarders were cleared meanwhile is now refused, as creating one is; it used to come back live and answer nothing.
+
+- Restoring an IPAM-managed DNS record from the Trash is refused (a bulk restore reports it as skipped) when its address has since moved to another DNS zone, instead of bringing the record back into the zone the address left beside the live one in its new zone.
+
+- A DHCP scope restored from the Trash now publishes each reservation in the DNS zone and extra zones its address was put in, instead of moving the host to the subnet's zone. A zone that no longer exists or is no longer in the subnet's DNS group falls back to the subnet's zone, and the restore response lists a warning for it (#4754).
+
+- Appliance: the "Control plane not converged" flag in Fleet is now cleared once the api converges. A steady reboot that finds the flag waits up to five minutes for the api to come back on the slot's image and removes the flag when it does (the flag stays if it does not, and the boot never fails). The wait for the control chart before a trial slot is committed is now measured against the clock, so "Waiting up to 900s" is 900 s and the unit keeps its margin. A stale comment about how long finished migrate Jobs are kept is corrected (#4749).
+
+- Operator Copilot history: pressing "Select all" from the keyboard no longer drops focus to the page body when the header swaps to the bulk bar; focus moves to the bar's Cancel (#4746).
+
+- A refused "Apply this plan?" in the IPAM Subnet planner and the blockers shown by the DNS Move zone preview (name collision, DNSSEC, ACL and key names lost, and the driver refusals) are now announced to screen readers: each is drawn in a `role="alert"` box instead of a plain one. (#4745)
+
+- A refused "Delete DNS Server" (for example 404 "Server not found" when the server was removed elsewhere while the confirm was open) left the second step open, unchanged and silent. It now shows the server's reason inside the confirm, in an announced alert. (#4744)
+
+- An open `log_forward_dropping` alert now shows the target's current dropped count and latest drop time instead of a cryptic `[now: …]` suffix on its first message, without opening a new event or notifying again. The rule's description, the alert message and the docs now name both ways an entry is dropped: the target's queue is full, or its sends failed three times.
+
+- A request refused on a DNS server group or DHCP server group route is now written to the Audit Log under the same resource type as that group's changes (`dns_server_group`, `dhcp_server_group`), so one Resource filter lists both; the DHCP responder, phone/PXE profile, device policy and IP plan routes get the same treatment. The refusal reason still names the permission.
+
+- Restoring a forward or stub zone from the Trash into a DNS group that runs PowerDNS is now refused with the reason, like every other path; PowerDNS cannot serve those zone types.
+
+- Appliance slot upgrade: a trial slot is no longer committed before its control chart has applied. firstboot now holds the commit until the api runs the slot's image. If the chart never applies, a slot whose migrate Job has not run is left uncommitted (a reboot reverts it, and Fleet "Approve trial" keeps it), while one whose migrate Job has run is committed and flagged "Control plane not converged" in the Fleet drilldown, since a revert would put the old api on a newer schema. Stale comments claiming the commit waits for `/health/live` are corrected The migrate Job is kept for an hour on the appliance and remembered across the wait, so its garbage collection cannot hide that the schema moved (#4707).
+
+- A backup restore now ends every session, as its notice says. The archive's copy of the session table replaced the live one, so a session revoked after the archive was made, and every session live when it was made, was accepted again, access and refresh tokens alike. Full restores, and selective restores that reach the auth data, now revoke every restored session, from an uploaded archive or a backup target, and the answer and the audit entry record how many live sessions were ended. Sign in again after a restore.
+
+- Password-policy refusals now agree in number: a history of 1 reads "Password matches your last password" and a minimum length of 1 reads "at least 1 character" (#4688).
+
+- The Copilot's certificate tool now names both labels of the Fleet certificate entry, "Web UI Certificate" on an appliance and "TLS certificates" on Docker and Kubernetes (#4687).
+
+- Helm chart: setting `storageClass` on an existing install now refuses once and lists a `kubectl delete sts ... --cascade=orphan` line for every DNS and DHCP agent StatefulSet that needs it, instead of naming one StatefulSet per upgrade attempt (#4682).
+
+- Changing an appliance's DNS engine to PowerDNS (Fleet or the Copilot) is now refused when its kept DNS group holds a forward or stub zone, naming the group and the zone, instead of leaving a zone that is accepted and never answers (#4681).
+
+- A console restore no longer loses its result when it signs you out. The outcome (duration, warnings, the pre-restore safety dump path) is now recorded with the restore and shown on the Backup page after you sign in again (`GET /backup/restore/last`, superadmin), and the sign-in page says the restore was applied instead of showing a bare sign-in prompt. (#4676)
+
+- Docs: a secondary allowed by address in Allow Transfer is not NOTIFY-ed on PowerDNS or BIND9 alike; list it under Also Notify to have it follow zone changes within seconds instead of at the SOA refresh (#4671).
+
+- The Helm chart's post-install notes now describe the Postgres the release actually uses (CloudNativePG, the in-chart StatefulSet or an external database) and the right Secret for its password, instead of always saying "Bitnami-managed".
+
+- Docs: `DOCKER.md` and the agent compose files now say that agents on another host must use the frontend URL (or a reverse proxy) as `CONTROL_PLANE_URL` / `SPATIUM_API_URL`, because the Compose API listens on `127.0.0.1:8000` only (#4662).
+
+- The appliance installer now logs a warning when a headless (preseed) control-plane install targets a disk below the recommended 40 GiB, instead of installing silently and hitting kubelet DiskPressure on first boot. Interactive installs already prompted; agent-only nodes keep the 32 GiB floor. (#4661)
+
+- Standalone DNS / DHCP agents against an appliance control plane can now be given the certificate to trust: **Appliance → Web UI Certificate** has a Download cert button on each certificate (`GET /api/v1/appliance/tls/active/pem` and `/{id}/pem`, public certificate only), and the agent deployment docs say how to use it, how to cover the name or address agents connect to (operator, CSR or ACME certificate), and that skipping verification is lab-only (#4660).
+
+- Minting an appliance pairing code while appliance registration is off now warns, in the UI and in the API response, that appliances using it cannot register yet. A fresh Compose install (`INITIAL_SUPERVISOR_REGISTRATION=true`) or Helm install (`supervisorRegistration.initiallyEnabled: true`) can start with registration on; it stays off by default and the value never overrides a later choice.
+
+- The SNMP device inventory is now listed as "Network Devices (SNMP)" under Integrations in the sidebar and command palette instead of "Devices" under Network, where it read as a generic device list next to the BACnet, OT and DICOM registries. The page, route and `network.device` feature module are unchanged. (#4656)
+
+- On the appliance, the control chart's api Deployment was refused ("duplicate entries for key DNS_AGENT_KEY") once the chart began supplying the agent keys itself, so a fresh install never created the api and an upgrade never applied the control chart. The appliance now passes its own `.env` agent keys as `dnsAgents.agentKey.value` / `dhcpAgents.agentKey.value` instead of repeating them under `api.env`, so the api, worker and DNS/DHCP role pods share one set of keys and an upgrade keeps them. CI now fails any chart render that lists an env name twice. (#4648)
+
+- On a Helm install, an appliance agent node joined as a DNS or DHCP worker never started its role pods unless the chart's own in-cluster agents were enabled, because the chart only gave the api and worker `DNS_AGENT_KEY` / `DHCP_AGENT_KEY` when `dnsAgents.enabled` / `dhcpAgents.enabled` was true. The keys are now always injected; with no `agentKey.existingSecret` or `value` the chart generates them once into `<release>-agent-keys` and keeps them across upgrades, and the in-cluster agents read the same Secret. A render with no cluster access (`helm template`, GitOps) generates nothing, so set `agentKey.existingSecret` there. (#4648)
+
+- An appliance supervisor joined to a control plane published behind an OpenShift Route, Kubernetes Ingress or reverse proxy no longer logs `supervisor.tls.pin_not_vouched` at error level for the router's certificate, which the appliance CA cannot vouch for. It is now a warning that names both that topology and an interception at pairing, and the refusal to adopt a rotated router certificate now spells out the manual re-pin. Behaviour is unchanged: verification is not weakened.
+
+- An appliance assigned a DNS or DHCP role while the control plane has no agent key for it now says so: the supervisor reports the held-back roles in its heartbeat, and the Fleet row marks them "needs key" while the appliance drilldown shows a warning naming the missing agent key and how to set it. Before, the node started nothing and the row looked healthy (#4646).
+
+- The subnet's DHCP Pools tab told the built-in Auditor and Compliance Editor that every scope had "0 pools" and "Pools (0)", because both roles could read DHCP scopes but not pools and the card drew the refused pool list as empty. Both roles now also get `read` on DHCP pools (existing installs pick it up at the next restart, which refreshes built-in role permissions), so the tab shows the real count. A custom role that can read scopes but not pools now sees the card say it may not see the pools, with no count, instead of "0 pools". (#4637)
+
+- A VRF's page and an ASN's page no longer tell a role that cannot read IP spaces and blocks (the built-in Network Editor) that the VRF or ASN is linked to none. A refused list now says "You don't have permission to see IP spaces / IP blocks", and the VRF's tabs show the server's own space and block counts instead of "(0)" (#4636).
+
+- The built-in Network Editor can now finish a multicast group, AV reserved range, Purdue zone, OT descriptor or BACnet device: the role gains read on IP spaces, subnets and IP addresses, the lists those dialogs pick from. Where a custom role still lacks one, the dialog now says it may not see that list instead of offering an empty choice (#4635).
+
+- The group's Blocking Lists tab now says why an Apply was refused (row and bulk, with each refused list named), the scope dialog no longer adds the "does not render RPZ blocking" note under the red "cannot apply a blocklist" notice, and a list's "unapplied" warning shows on the tab and the list detail (#4624).
+
+- A custom DNSSEC policy is now refused on every path into a PowerDNS group, not only the zone update and Sign: the Copilot `sign_zone_dnssec` proposal (preview and apply), a zone move into the group, and a server joining a group whose zones hold one are all refused with the reason. A zone that still holds a custom policy on a PowerDNS group (stored before the upgrade, or restored from a backup) now reports `unapplied_warning` on its DNSSEC info and shows it in the zone's DNSSEC card. (#4623)
+
+- The PowerDNS, dnsdist and Technitium images ran as ids (101 / 102) that the appliance host gives to its own system accounts, and their state lives on the host. They now use dedicated ids (PowerDNS and dnsdist 10002:10002, Technitium 10003:10003); existing state is re-owned on the first start after upgrade.
+
+- Factory Reset: the Auth + RBAC card now lists all of the built-in roles it keeps (read from the role seed) and says every login session ends, the preview reports the live sessions that end (the ones Administration > Sessions lists) and the stored session rows deleted, and the Observability logs card and the docs now name the DNS Threat mutes and captured errors that reset deletes (#4615).
+
+- Six hand-typed place names now point where the thing is: the Copilot support-bundle and certificate tool descriptions, the break-glass MFA refusal (enrol under Account → Two-factor authentication), the backup archive README, the off-appliance Appliance page tooltip and intro, and the SSO External URL log hint (#4614).
+
+- Fleet: the appliance details' Delete is now disabled, with the same "Demote this node from the control-plane cluster first" reason as the table's Revoke, on a control-plane node, instead of opening a revoke dialog the server refuses with 409 (#4613).
+
+- A count of one now reads in the singular where the console glued it to a fixed plural: the VRFs bulk delete dialog ("Delete 1 VRF?", "1 space · 0 blocks"), a webhook's "1 type", DNS blocklist "1 entry" / "1 exception", the backup section picker's "1 table", the password-history note ("your last password"), the Copilot "Delete all chats" prompt, and a few similar lines ("1 rule", "1 file", "1 list", "1 record") (#4612).
+
+- The appliance's database role is now a member of PostgreSQL's read-only `pg_monitor` role (granted through CloudNativePG `managed.roles`, so existing clusters pick it up on upgrade), so the rolling-upgrade preflight's `replication_lag` check can read each replica's streaming state instead of warning that it is unverifiable. Where the grant is withheld (`postgresql.cnpg.appRoleMonitor=false`) or not yet reconciled, the check now says plainly that it could not verify, not measured lag, and names the remedy.
+
+- Assigning a blocklist to a group (or a view in it) with no BIND9 or agent-managed Technitium server is now refused with a 422. Only those two drivers render a blocklist, so on a group of PowerDNS, Windows DNS or cloud DNS servers (Route 53, Azure DNS, Cloudflare, Google Cloud DNS and the rest) the list blocked nothing while the console showed it as applied. Existing assignments stay readable and removable and carry an `unapplied_warning`; the blocklist scope dialog shows the same warning. Which drivers apply a blocklist is now a single `blocklist` driver capability.
+
+- **A signed PowerDNS zone's DNSSEC info now lists its keys.** The PowerDNS agent reports each key's tag, type, algorithm and active / published state (read from PowerDNS's cryptokeys) alongside the DS records, on signing, unsigning and the periodic refresh, so `GET .../dnssec/info` no longer returns an empty key list for a zone that has DS records (#4604).
+
+- PowerDNS: Sync with Servers no longer counts a server whose every zone failed as succeeded, and the button is disabled for PowerDNS-only groups; the `pdns.conf` preview now matches the agent's fixed settings (LUA records, dual-stack listen address, ALIAS resolver, query logging) and is labelled a template; the PowerDNS importer now imports SVCB / HTTPS / DNAME always and ALIAS / LUA into a PowerDNS group (an ALIAS is dropped, with a warning, when the group has no plain-DNS forwarders to resolve it); and the agent no longer reads a log-level option the bundle never carries (#4604).
+
+- Kea on the appliance dropped DHCP requests at the socket whenever its receive thread stalled for even a fraction of a second, because the socket took the kernel's stock 208 KiB default receive buffer (Kea never sets its own). The appliance now sets `net.core.rmem_default` and `rmem_max` to 1 MiB at boot, enough to ride out a 1 to 2 second stall without the late answers a larger buffer causes. Docker Compose and plain Kubernetes installs cannot set this from the container; the DHCP guide now says how to set it on the host. (#4544)
 
 ## 1.0.1 — 2026-11-27
 

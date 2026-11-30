@@ -42,7 +42,7 @@ mkosi bakes everything the appliance needs to come up fully air-gapped:
 - **Helm chart tarballs** at `/usr/lib/spatiumddi/charts/`. The appliance chart drives Appliance installs (and the supervisor on the Control plane); the umbrella chart drives the Control plane. Built at release time + signed.
 - **bash-completion + `k` alias** for kubectl — operator SSHing in for triage drops straight into a usable shell.
 
-A fresh appliance boot never reaches out to ghcr.io or any external registry. The first time it does is when an operator explicitly applies a new release through `/appliance → OS Versions` or `/appliance → Releases`.
+A fresh appliance boot never reaches out to ghcr.io or any external registry. The first time it does is when an operator explicitly applies a new release through `/appliance → Fleet` (an appliance's row under Appliances, Rolling Upgrade, or Upgrade images).
 
 ### HelmChart CRs
 
@@ -205,7 +205,7 @@ answered ~5 % of the queries the load generator sent — the control plane
 had failed over, the data plane had nothing to serve with. Assign the DNS
 and DHCP roles on every node you expect to keep serving during a failover.
 
-The installer's **hard disk floor is 32 GiB** for every role (raised from 24 GiB — issue #312: a 24 GiB disk left `/var` only ~7 GiB, and the Control plane's first boot tipped the kubelet DiskPressure threshold into an eviction storm). RAM has a hard floor as well, and the installer does not enforce it: the kubelet sets aside 2 GiB on every node (`kube-reserved` 1 GiB, `system-reserved` 512 MiB and the 512 MiB `memory.available` eviction threshold — #1124) and schedules pods only into what is left. A single-node control plane requests about 1.6 GiB, so it needs **at least 4 GiB of RAM** to start at all, and a DNS / DHCP appliance **at least 3 GiB**; below that the pods stay `Pending` on `Insufficient memory`. The serving roles add their own requests on top of that: BIND and Technitium 256Mi (BIND's is an eighth of its RAM-sized memory limit, so 256Mi up to a ~10 GB node and more above, #2223), Kea, PowerDNS and the looking-glass collector 128Mi each. They are sized above the pods' idle working sets because the kubelet evicts a pod running over its memory request before any pod within its request, whatever the PriorityClasses say (#1828). A single node with the control plane plus the DNS and DHCP roles therefore requests about 2 GiB, which uses up all the allocatable memory a 4 GiB node has. That includes an existing install: a slot upgrade to a release carrying #1124 on a smaller box comes back with nothing schedulable. 8 GiB remains the comfortable recommendation for a control plane. When the operator picks the **Control plane** role on a box below the recommended 40 GiB disk / 8 GiB RAM, `spatium-install` shows a soft sizing warning before proceeding (the lighter Appliance/agent role is fine at the 32 GiB floor and gets no warning). Each control-plane **HA member** sizes the same as a standalone control plane (4 vCPU / 8 GiB) — every member runs a full api / worker / Postgres replica / Redis. SSD is strongly preferred for the etcd + Postgres write path; the installer's disk floor assumes the baked image set lands on the slots, not RAM.
+The installer's **hard disk floor is 32 GiB** for every role (raised from 24 GiB — issue #312: a 24 GiB disk left `/var` only ~7 GiB, and the Control plane's first boot tipped the kubelet DiskPressure threshold into an eviction storm). RAM has a hard floor as well, and the installer does not enforce it: the kubelet sets aside 2 GiB on every node (`kube-reserved` 1 GiB, `system-reserved` 512 MiB and the 512 MiB `memory.available` eviction threshold — #1124) and schedules pods only into what is left. A single-node control plane requests about 1.6 GiB, so it needs **at least 4 GiB of RAM** to start at all, and a DNS / DHCP appliance **at least 3 GiB**; below that the pods stay `Pending` on `Insufficient memory`. The serving roles add their own requests on top of that: BIND and Technitium 256Mi (BIND's is an eighth of its RAM-sized memory limit, so 256Mi up to a ~10 GB node and more above, #2223), Kea, PowerDNS and the looking-glass collector 128Mi each. They are sized above the pods' idle working sets because the kubelet evicts a pod running over its memory request before any pod within its request, whatever the PriorityClasses say (#1828). A single node with the control plane plus the DNS and DHCP roles therefore requests about 2 GiB, which uses up all the allocatable memory a 4 GiB node has. That includes an existing install: a slot upgrade to a release carrying #1124 on a smaller box comes back with nothing schedulable. 8 GiB remains the comfortable recommendation for a control plane. When the operator picks the **Control plane** role on a box below the recommended 40 GiB disk / 8 GiB RAM, `spatium-install` shows a soft sizing warning before proceeding (the lighter Appliance/agent role is fine at the 32 GiB floor and gets no warning). A headless preseed install skips that screen, so the same shortfall is a `WARN:` line in the install log instead of a refusal (#4661). Each control-plane **HA member** sizes the same as a standalone control plane (4 vCPU / 8 GiB) — every member runs a full api / worker / Postgres replica / Redis. SSD is strongly preferred for the etcd + Postgres write path; the installer's disk floor assumes the baked image set lands on the slots, not RAM.
 
 ### Appliance management surfaces (k3s-aware)
 
@@ -216,7 +216,7 @@ The `/appliance` section in the SpatiumDDI UI talks to k3s directly via the api 
 - **Logs & Diagnostics → Self-test**. Five-check battery: external DNS resolution, kubeapi reachability via the ServiceAccount, every spatium pod's health (Running + healthy / Succeeded Jobs OK), informational DHCP + DNS role presence (OK when not assigned).
 - **Log text needs `admin` on `appliance`**. The host log viewer, a pod's logs (one-shot and streamed) and the Cluster live log pane take `admin` on `appliance`, the same permission as the diagnostic bundle, because a log line can carry whatever a process printed. A role with only `read` on `appliance` keeps the pod list, the cluster health view and the self-test, and the console does not draw the log panes for it. A running log stream re-checks the permission, so cutting a role back to `read` ends it. Every line is passed through the same credential sweep as the bundle before it is sent.
 - **Diagnostic bundle**. Per-pod log tails (last 500 lines via kubeapi) + host logs + system info + redacted env, zipped for support tickets. Environment values appear only for known non-secret settings (every other variable is listed with its value replaced), and every file is swept for credential-shaped values such as keys, tokens and passwords embedded in URLs. That sweep is best effort, so review the bundle before sharing it.
-- **OS Versions**. Atomic A/B slot upgrades — same machinery as pre-#183 (Phase 8); the slot raw.xz carries a complete rootfs with k3s + baked images + chart tarballs. A slot upgrade is also an effective container upgrade because images are baked. For an upgrade scheduled from an imported/uploaded image (#199), the download is **verified by the stored sha256** (the integrity guarantee), which lets the host runner relax TLS cert-verify *only* for the appliance's own self-served URL behind the self-signed web cert — external public-CA URLs stay fully verified (#386). The Fleet drilldown shows a **live per-phase progress stepper** (download % → verify → write → bootloader → reboot-pending) with an expandable `slot-upgrade.log` tail and an honest failure card, and a stuck apply re-fires once per distinct desired-state rather than looping (#386). Uploaded/imported image bytes are persisted on a host-path mount so they survive an api restart (#386).
+- **Fleet → Upgrade images**. Atomic A/B slot upgrades — same machinery as pre-#183 (Phase 8); the slot raw.xz carries a complete rootfs with k3s + baked images + chart tarballs. A slot upgrade is also an effective container upgrade because images are baked. For an upgrade scheduled from an imported/uploaded image (#199), the download is **verified by the stored sha256** (the integrity guarantee), which lets the host runner relax TLS cert-verify *only* for the appliance's own self-served URL behind the self-signed web cert — external public-CA URLs stay fully verified (#386). The Fleet drilldown shows a **live per-phase progress stepper** (download % → verify → write → bootloader → reboot-pending) with an expandable `slot-upgrade.log` tail and an honest failure card, and a stuck apply re-fires once per distinct desired-state rather than looping (#386). Uploaded/imported image bytes are persisted on a host-path mount so they survive an api restart (#386).
 
 The api pod's ServiceAccount keeps minimal RBAC: namespace-scoped pods + pods/log read, the specific `spatium-appliance-tls` Secret patch, and the frontend Deployment annotation patch. The only cluster-scoped grant is **read-only** `nodes` + `nodes/proxy [get]` (added in #402) so the Cluster Overview dashboard can read per-node kubelet stats. Nothing destructive.
 
@@ -538,6 +538,8 @@ single-node appliance restarting cluster DNS is a footgun.
 5. Operator browses to `https://<appliance-ip>/`. Until the api is serving, the frontend nginx answers every page with the **"SpatiumDDI is initialising"** page (`frontend/public/_starting.html`, auto-refreshing every 5 s) instead of the SPA shell — `location /` gates on an `auth_request` probe of the api Service, so a cold boot reads as "still coming up" rather than a wall of failed XHRs (#767).
 6. Operator accepts the self-signed cert **once** and signs in. On a first node whose installer collected a web UI password (below) that is `admin` with that password; otherwise it is `admin / admin`, followed by a forced change to a real password. The cert firstboot minted in step 3 is the only one the operator ever sees: the api's startup bootstrap *adopts* it as the active `appliance_certificate` row rather than generating a rival (#767), so the fingerprint doesn't change mid-boot and the frontend isn't rolled underneath the operator.
 7. (Appliance role, or a Control-plane node enabling DNS/DHCP) Operator approves the appliance from the control plane's `/appliance → Fleet` tab + picks roles. DaemonSet schedules role pods within ~30 s.
+
+**Joining a control plane that runs from the Helm chart** (plain Kubernetes or OpenShift) needs two control-plane settings first, supervisor registration and the agent keys; see [Join an appliance agent node to a Helm or OpenShift control plane](KUBERNETES.md#join-an-appliance-agent-node-to-a-helm-or-openshift-control-plane).
 
 For a step-by-step user-facing version, see the README's
 ["Quick start with the OS appliance ISO" section](https://github.com/spatiumnorth/spatiumddi/blob/main/README.md#quick-start-with-the-os-appliance-iso-recommended).
@@ -1471,7 +1473,7 @@ trigger-file → `spatium-firewall-reload` plane. Full design + risk register:
 
 **Dark by default — two independent gates.** Nothing here touches a node until
 *both* are on:
-1. the `appliance.firewall` **feature module** (Settings → Features; the
+1. the `appliance.firewall` **feature module** (Features & Integrations; the
    `/appliance/firewall/*` API 404s when off), and
 2. the `platform_settings.firewall_enabled` **enforcement master switch**
    (default off). While off, the supervisor keeps rendering in-pod (the #5
@@ -3916,7 +3918,12 @@ so a first-time operator never gets stuck looking for the upload.
 3. Picks source (Uploaded or URL — see above).
 4. Clicks **Run preflight**. Verdict surfaces inline as a checklist:
    `inflight_conflict` (or `kubeapi_unreachable` when the API did not answer the
-   lease read, #2779), `replication_lag`, `disk_headroom` (each
+   lease read, #2779), `replication_lag` (a replica visibly not
+   streaming fails; if the app's database role cannot see the replicas'
+   state it warns "could not verify" and the run may proceed. The chart
+   makes the role a member of `pg_monitor` through CNPG's
+   `managed.roles` so the check can measure lag; CNPG reverts a GRANT
+   made by hand, #1445, #4610), `disk_headroom` (each
    node's reported `/var`; a missing or stale report warns; a node
    already on the target stages nothing and is named instead of
    judged), `mirror_disk_headroom` (mirror PVC; skipped if not
@@ -3984,7 +3991,7 @@ so a first-time operator never gets stuck looking for the upload.
    mixed-version window and patches the control chart's `image.tag`
    at the end as before.
 9. Run flips to `state='succeeded'` (or `failed` / `halted` /
-   `aborted`). Lease is released. The OS Versions tab shows the new
+   `aborted`). Lease is released. The Fleet tab shows the new
    default slot on every node.
 
 **The shared image tags (#1710).** A cluster shares three k3s
@@ -4122,7 +4129,7 @@ it is not available and the console is the only vantage.
 restore has to be performed by the k3s binary you intend to keep
 running, and the pre-upgrade snapshot was written by the older one:
 
-1. Revert the slot: **OS Versions → set the previous slot as default**,
+1. Revert the slot: **Fleet → the appliance's row → set the previous slot as default**,
    or from the console `spatiumddi-slot-rollback`, then reboot.
 2. The node comes up on the older k3s against a datastore the newer one
    wrote. Expect k3s to be unhealthy here — that is the state you are
@@ -4363,7 +4370,25 @@ the operator installing a CA anywhere:
    `supervisor.tls.pin_refresh_satisfied_by_repin` if a repin got there first.
 3. **Once approved, the first-contact pin is checked.** When the CA arrives,
    the supervisor checks that the certificate it pinned at first contact is on
-   the CA's list, and logs `supervisor.tls.pin_not_vouched` if not.
+   the CA's list, and logs `supervisor.tls.pin_not_vouched` (a warning) if not.
+
+**Control plane behind an OpenShift Route, Kubernetes Ingress or your own
+reverse proxy (#4647).** The certificate the supervisor sees is the router's,
+which the appliance CA has never seen, so no CA list can vouch for it. The
+appliance still pairs and works, the pin is the router's certificate, and the
+`supervisor.tls.pin_not_vouched` warning is expected and harmless there; the
+**Web UI Certificate** fingerprint comparison does not apply (compare with
+`openssl s_client -connect <host>:443 | openssl x509 -noout -fingerprint
+-sha256` instead). The same property means a router certificate rotation is
+not adopted automatically: the supervisor keeps the old pin, heartbeats fail
+verification, and it logs `supervisor.tls.certificate_not_vouched`. To
+re-pin, confirm the new certificate's fingerprint, then on the appliance
+delete `tls/control-plane.pem` under the supervisor state directory
+(`/var/persist/spatium-supervisor/`) and restart `spatium-supervisor`; it
+pins whatever the URL presents next. A router that keeps its certificate
+across renewals (same key) never needs this. Verification is not weakened
+for any other topology: an appliance-to-appliance control plane is still
+rotated only through the CA's signed list.
 
 An `http://` control-plane URL (acceptable for labs, per the installer) is
 probed once with a bare `GET /` to learn the `https://` it redirects to; that
@@ -4422,6 +4447,12 @@ the long ``DNS_AGENT_KEY`` / ``DHCP_AGENT_KEY`` hex string.
 > ``POST /api/v1/appliance/supervisor/register`` returns 404 and the
 > supervisor idles (#407).
 >
+> To start a fresh install with it on, set `INITIAL_SUPERVISOR_REGISTRATION=true`
+> in the Compose `.env`, or `supervisorRegistration.initiallyEnabled: true` in
+> the Helm values (#4659). It is read only when the settings row is first
+> created and never overrides a later choice. Minting a pairing code while the
+> flag is off returns a `warning` and the UI shows it.
+>
 > The flag refuses **new** pairings only. Appliances already registered
 > keep heartbeating and serving while it is off: `/supervisor/heartbeat`
 > and `/supervisor/poll` are not behind it (#2798). Before that fix,
@@ -4441,7 +4472,7 @@ and nothing is torn down: the node keeps serving its last applied roles.
 For a control plane that predates the header, the supervisor also accepts
 the two 403 details it answered for the same refusals.
 
-1. On the control plane, open **Appliance → Pairing**.
+1. On the control plane, open **Appliance → Fleet → Pairing codes**.
 2. Click **New pairing code**. Codes are now kind-agnostic (the
    per-role ``deployment_kind`` coupling was dropped under #170
    Wave A3 — roles are assigned post-approval from the Fleet tab,
