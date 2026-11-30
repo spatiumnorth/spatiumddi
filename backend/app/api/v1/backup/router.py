@@ -29,7 +29,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from app.api.deps import DB, SuperAdmin
 from app.api.pre_body_auth import PreBodyAuthRoute
@@ -610,7 +610,28 @@ async def last_restore_outcome(db: DB, current_user: SuperAdmin) -> LastRestoreR
 # ── /backup/pre-upgrade-snapshot ─────────────────────────────────────
 
 
-@router.get("/pre-upgrade-snapshot")
+class PreUpgradeSnapshotEntry(BaseModel):
+    """One snapshot archive on disk, with its manifest's ``pre_upgrade`` block."""
+
+    model_config = ConfigDict(extra="allow")
+
+    filename: str
+    bytes: int
+    from_head: str | None = None
+    to_head: str | None = None
+    from_version: str | None = None
+    to_version: str | None = None
+    created_at: str | None = None
+
+
+class PreUpgradeSnapshotResponse(BaseModel):
+    """What the migrate step's last run did, and the snapshot it left."""
+
+    status: dict[str, Any] | None = None
+    snapshots: list[PreUpgradeSnapshotEntry] = []
+
+
+@router.get("/pre-upgrade-snapshot", response_model=PreUpgradeSnapshotResponse)
 async def pre_upgrade_snapshot(current_user: SuperAdmin) -> dict[str, Any]:
     """The database snapshot the migrate step took before the last upgrade
     (#5101), and what that step did: ``status`` is the last run's record
