@@ -9603,6 +9603,30 @@ export interface VoIPVendor {
   options: VoIPVendorOption[];
 }
 
+// ── DHCP option 43 vendor presets (#4490) ───────────────────────────────
+
+export interface VendorPreset {
+  id: string;
+  vendor: string;
+  product: string;
+  description: string;
+  option_code: number;
+  min_controllers: number;
+  max_controllers: number;
+  controller_label: string;
+  vendor_class_match: string | null;
+  vendor_class_note: string;
+  source: string;
+}
+
+export interface VendorPresetEncoded {
+  preset_id: string;
+  option_code: number;
+  value: string;
+  byte_length: number;
+  vendor_class_match: string | null;
+}
+
 export interface PhoneOption {
   code: number;
   name?: string | null;
@@ -9997,6 +10021,13 @@ export const dhcpApi = {
       .then((r) => r.data),
   // Fleet-wide, fullest first (#942) — one round trip whose cost does not
   // grow with the number of scopes. Same dynamic-only filter as above.
+  // Free ranges to extend or add to a nearly-full pool (#4489). Read-only.
+  poolExpansionSuggestions: (poolId: string, limit = 5) =>
+    api
+      .get<DHCPPoolExpansion>(`/dhcp/pools/${poolId}/expansion-suggestions`, {
+        params: { limit },
+      })
+      .then((r) => r.data),
   fleetPoolOccupancy: (limit = 10) =>
     api
       .get<DHCPFleetPoolOccupancy>("/dhcp/pools/occupancy", {
@@ -10187,6 +10218,15 @@ export const dhcpApi = {
   // ── VoIP phone profiles (issue #112 phase 1) ────────────────────────
   listVoipVendors: () =>
     api.get<VoIPVendor[]>(`/dhcp/voip-options`).then((r) => r.data),
+  listVendorPresets: () =>
+    api.get<VendorPreset[]>(`/dhcp/vendor-presets`).then((r) => r.data),
+  encodeVendorPreset: (presetId: string, controllers: string[]) =>
+    api
+      .get<VendorPresetEncoded>(`/dhcp/vendor-presets/${presetId}/encode`, {
+        params: { controller: controllers },
+        paramsSerializer: { indexes: null },
+      })
+      .then((r) => r.data),
   listPhoneProfiles: (groupId: string) =>
     api
       .get<PhoneProfile[]>(`/dhcp/server-groups/${groupId}/phone-profiles`)
@@ -10376,6 +10416,26 @@ export interface DHCPPoolOccupancy {
   percent: number;
   /** Derived from mirrored lease rows, so its freshness follows the last lease pull. */
   computed_at: string;
+}
+
+/** One candidate range for a nearly-full pool (#4489). */
+export interface DHCPPoolExpansionSuggestion {
+  start_ip: string;
+  end_ip: string;
+  size: number;
+  /** extends_* touch the pool (merge into it); separate is a new pool. */
+  kind: "extends_after" | "extends_before" | "separate";
+  resulting_start: string | null;
+  resulting_end: string | null;
+  seen_answering: string[];
+  seen_answering_count: number;
+}
+
+export interface DHCPPoolExpansion {
+  pool_id: string;
+  scope_id: string;
+  subnet: string;
+  suggestions: DHCPPoolExpansionSuggestion[];
 }
 
 /** One row of the fleet-wide occupancy rollup (#942) — a pool plus the
@@ -12827,6 +12887,34 @@ export const applianceApi = {
         `/appliance/appliances/${applianceId}/removable/${encodeURIComponent(name)}`,
       )
       .then((r) => r.data),
+  /**
+   * #4428 — additional network interfaces on one appliance (addresses,
+   * 802.1Q VLANs, static routes). Desired state lives on the appliance
+   * row; the node applies it with a rollback if it loses the control
+   * plane, and reports the verdict on its heartbeat.
+   */
+  getNetworkInterfaces: (applianceId: string) =>
+    api
+      .get<NetworkInterfacesResponse>(
+        `/appliance/appliances/${applianceId}/network-interfaces`,
+      )
+      .then((r) => r.data),
+  putNetworkInterfaces: (
+    applianceId: string,
+    interfaces: NetworkInterfaceInput[],
+  ) =>
+    api
+      .put<NetworkInterfacesResponse>(
+        `/appliance/appliances/${applianceId}/network-interfaces`,
+        { interfaces },
+      )
+      .then((r) => r.data),
+  deleteNetworkInterface: (applianceId: string, name: string) =>
+    api
+      .delete<NetworkInterfacesResponse>(
+        `/appliance/appliances/${applianceId}/network-interfaces/${encodeURIComponent(name)}`,
+      )
+      .then((r) => r.data),
 };
 
 // ── Fleet firewall (issue #285 Phase 3) ──────────────────────────────
@@ -14068,6 +14156,9 @@ export interface ApplianceRow {
     // is added by the cluster-health merge and is absent here, so the
     // wider type would let a caller read `undefined` and type-check.
     storage?: NodeStorageReading;
+    // #4731 — per-disk SMART / wear reading. Absent = the supervisor shipped
+    // none (old, or no collector): UNKNOWN, never healthy.
+    disk_health?: DiskHealthReading;
   };
   // #999 Part A — storage redundancy, classified server-side by the same
   // function that backs the `appliance_storage_degraded` alert and the
@@ -14078,6 +14169,16 @@ export interface ApplianceRow {
   // False = the supervisor never looked (too old to collect it), which is
   // UNKNOWN — distinct from "looked and found no arrays".
   storage_reported: boolean;
+  // #4731 — per-disk SMART / wear verdict, classified server-side by the
+  // function behind the `appliance_disk_smart_failing` and
+  // `appliance_disk_wear_high` alerts. `disk_reported` false = no current
+  // reading (UNKNOWN); a reported node with `disk_smart_available_count`
+  // 0 has only disks that hide SMART ("not available").
+  disk_findings: DiskFinding[];
+  disk_worst_severity: string | null;
+  disk_reported: boolean;
+  disk_smart_available_count: number;
+  disk_count: number;
   // #2400 — /var low or under the kubelet eviction headroom. Null = fine
   // or unknown (no reading, or a stale one).
   var_disk_finding?: VarDiskFinding | null;
@@ -14554,7 +14655,31 @@ export interface AvailableUpgradeImages {
   fleet: FleetArchitectures;
 }
 
+// #4727 — an upgrade image on a mounted removable disk (USB stick).
+export interface MediaUpgradeImage {
+  mount: string;
+  filename: string;
+  size_bytes: number;
+  appliance_version: string | null;
+  architecture: string | null;
+  sha256: string | null;
+  // Empty when importable; otherwise why it cannot be.
+  problems: string[];
+}
+
 export const applianceUpgradeImagesApi = {
+  // Images on the removable disks mounted on the node serving the request.
+  listMedia: () =>
+    api
+      .get<{ images: MediaUpgradeImage[] }>("/appliance/upgrade-images/media")
+      .then((r) => r.data.images),
+  importFromMedia: (mount: string, filename: string) =>
+    api
+      .post<UpgradeImage>("/appliance/upgrade-images/import-from-media", {
+        mount,
+        filename,
+      })
+      .then((r) => r.data),
   list: () =>
     api
       .get<{ images: UpgradeImage[] }>("/appliance/upgrade-images")
@@ -14801,6 +14926,89 @@ export interface RemovableMountRequest {
   name: string;
 }
 
+/** #4428 — one static route on an additional interface. */
+export interface NetworkRoute {
+  destination: string;
+  gateway: string | null;
+  metric: number | null;
+}
+
+/** #4428 — what the operator submits for one additional interface. */
+export interface NetworkInterfaceInput {
+  kind: "ethernet" | "vlan";
+  name?: string | null;
+  parent?: string | null;
+  vlan_id?: number | null;
+  addresses: string[];
+  mtu?: number | null;
+  up: boolean;
+  routes: { destination: string; gateway: string; metric?: number | null }[];
+  description?: string | null;
+}
+
+/**
+ * `active` — applied and up. `inactive` — applied, link down (no cable).
+ * `confirming` — applied; the node rolls back unless the control plane is
+ * still reachable. `pending` — not applied yet. `reverted` — the node lost
+ * contact after applying and restored the previous config, so the desired
+ * set is NOT in force. `failed` — the runner refused or failed it.
+ * `unreported` — the node has not said.
+ */
+export type NetworkInterfaceState =
+  | "active"
+  | "inactive"
+  | "confirming"
+  | "pending"
+  | "reverted"
+  | "failed"
+  | "unreported";
+
+export interface NetworkInterface {
+  name: string;
+  kind: "ethernet" | "vlan";
+  parent: string | null;
+  vlan_id: number | null;
+  addresses: string[];
+  mtu: number | null;
+  up: boolean;
+  routes: NetworkRoute[];
+  description: string | null;
+  state: NetworkInterfaceState;
+  detail: string | null;
+  live_addresses: string[];
+  live_state: string | null;
+  live_carrier: boolean | null;
+}
+
+/** One interface the node reports, managed or not. */
+export interface NetworkNic {
+  name: string;
+  kind: string;
+  parent: string | null;
+  vlan_id: number | null;
+  master: string | null;
+  state: string;
+  carrier: boolean | null;
+  mtu: number | null;
+  mac: string | null;
+  addresses: string[];
+  managed: boolean;
+  /** Why this one cannot be managed here (primary, default route …). */
+  protected_reason: string | null;
+}
+
+export interface NetworkInterfacesResponse {
+  /** False = the node has not reported its interfaces: unknown, not "none". */
+  reported: boolean;
+  hostname: string;
+  interfaces: NetworkInterface[];
+  nics: NetworkNic[];
+  /** `applied` | `pending-confirm` | `reverted` | `failed` | null. */
+  apply_state: string | null;
+  apply_error: string | null;
+  revert_seconds: number;
+}
+
 /** #999 Part B — an md / multipath management action. */
 export interface StorageActionRequest {
   action:
@@ -14842,6 +15050,39 @@ export interface StorageFinding {
  * rides in an `ApplianceRow`'s `cluster_health` JSONB — no verdict, and
  * the row carries the classification in its own `storage_findings`.
  */
+export interface DiskReading {
+  name: string;
+  model: string | null;
+  serial: string | null;
+  firmware: string | null;
+  protocol: string | null;
+  size_bytes: number | null;
+  // False = the disk hides SMART (virtual disk, RAID volume).
+  smart_available: boolean;
+  smart_passed: boolean | null;
+  temperature_c: number | null;
+  power_on_hours: number | null;
+  percentage_used: number | null;
+  available_spare: number | null;
+  available_spare_threshold: number | null;
+  media_errors: number | null;
+  reallocated_sectors: number | null;
+  pending_sectors: number | null;
+}
+
+export interface DiskHealthReading {
+  smartctl_available: boolean;
+  collected_at: number;
+  disks: DiskReading[];
+}
+
+export interface DiskFinding {
+  severity: string;
+  kind: string;
+  disk: string;
+  detail: string;
+}
+
 export interface NodeStorageReading {
   md_supported: boolean;
   md_arrays: MdArray[];

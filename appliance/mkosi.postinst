@@ -58,6 +58,7 @@ for unit in chrony.service ssh.service \
             spatiumddi-apt-reload.path \
             spatiumddi-chrony-reload.path \
             spatiumddi-chrony-status.timer \
+            spatiumddi-smart-collect.timer \
             spatiumddi-lldp-reload.path \
             spatiumddi-syslog-reload.path \
             spatiumddi-ssh-reload.path \
@@ -68,6 +69,8 @@ for unit in chrony.service ssh.service \
             spatiumddi-storage-action.path \
             spatiumddi-removable-reload.path \
             spatiumddi-removable-boot.service \
+            spatiumddi-netif-reload.path \
+            spatiumddi-netif-tick.timer \
             spatiumddi-optin-services-boot.service \
             spatium-firewall-reload.path \
             spatiumddi-firewall-revert.timer \
@@ -351,6 +354,13 @@ chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-removable-reload.service"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-removable-prepare.service"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-removable-boot.service"
 chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-removable-reload"
+# #4428 — additional network interfaces: runner, its .path trigger, and the
+# tick timer that refreshes the inventory + enforces the rollback.
+chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-netif-reload"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-netif-reload.path"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-netif-reload.service"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-netif-tick.service"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-netif-tick.timer"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-storage-action.path"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-storage-action.service"
 chmod 0755 "$BUILDROOT/usr/local/bin/spatium-host-migrate"
@@ -396,6 +406,9 @@ chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-chrony-reload.path"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-chrony-reload.service"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-chrony-status.timer"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-chrony-status.service"
+chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-smart-collect"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-smart-collect.service"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-smart-collect.timer"
 chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-lldp-reload"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-lldp-reload.path"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-lldp-reload.service"
