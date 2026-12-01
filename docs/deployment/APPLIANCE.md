@@ -233,7 +233,7 @@ Which profile depends on how the box was installed:
 | `network_mode=dhcp` **with** a pinned interface | `10-spatium-dhcp.nmconnection` | regenerated at the next boot |
 | `network_mode=dhcp`, no pinned interface | none | survives — it is NetworkManager's own auto profile |
 
-A *separate* profile you add — a VLAN, a bond, a bridge — is never deleted,
+Additional interfaces (a second NIC, a VLAN, static routes) are managed from the Fleet UI instead — see [Additional network interfaces](#additional-network-interfaces--issue-4428). A *separate* profile you add by hand — a bond, a bridge — is never deleted,
 since etc-render only rewrites its own two files. But it does not win
 either: both managed keyfiles carry `autoconnect-priority=100` and a fresh
 nmtui profile defaults to `0`, so re-pointing the appliance's primary
@@ -1926,6 +1926,118 @@ routed: on an N-node control plane a run lands on the right node roughly 1 in N
 times, and the others refuse naming the node the disk is on. Routing is a
 tracked follow-up; on a cluster prefer `nfs` / `s3` / `smb`.
 
+### Additional network interfaces — issue #4428
+
+The install configures **one** connection: the primary interface (the
+[reconfiguration notes above](#reconfiguring-the-network-after-install) cover it).
+Anything else a deployment needs is now managed from **Appliance → Fleet → the
+node → Network interfaces**, or the API:
+
+- static IPv4 / IPv6 addresses on a physical port;
+- **802.1Q VLAN sub-interfaces** (on a port, a bond or a bridge);
+- **static routes**, for example back to a DHCP relay's `giaddr` subnet;
+- MTU, and whether the link is up.
+
+The reason it exists: Kea on the appliance runs with `hostNetwork`, so it answers
+broadcasts on **every** interface the node has. Serving DHCP or DNS on another
+VLAN needs that interface to exist with an address and the route back to the
+relay, which used to mean `nmcli` by hand. Note that the per-appliance
+[fleet firewall](#fleet-firewall--declarative-per-role-policy-285) is not scoped
+by interface: its rules are by port and source CIDR, and apply to every
+interface the node has, so a new interface inherits exactly the policy the
+primary one has — open the ports a relay needs through a firewall policy, not
+here.
+
+**How it is applied.** Same desired-state path as the other host planes, rendered
+from the **appliance row** (`appliance.desired_network_interfaces`, migration
+`f4a7d2c81e59`) because a NIC exists on one box: the REST call validates and
+audits, the heartbeat carries `netif_settings`, the supervisor writes
+`release-state/netif-config-pending`, and `spatiumddi-netif-reload.path` runs the
+host runner, which renders one NetworkManager keyfile per interface
+(`/etc/NetworkManager/system-connections/20-spatium-netif-<name>.nmconnection`,
+which persists across slot upgrades with the rest of `/etc`) and brings it up.
+Every profile is `never-default`: an additional interface can never become the
+node's way out. The primary profile (`10-spatium-static` / `10-spatium-dhcp`) is
+never touched, and the console's F4 / `spatium-network-adopt` do not report these
+files as stray nmtui edits.
+
+**It cannot cut the node off — three layers.**
+
+1. *The primary interface cannot be managed.* It is identified from three
+   independent signals (the interface STATE configured, the interface carrying the
+   default route, the interface carrying the node's k3s address) plus whatever it
+   is stacked on or made of (a bond's members, a VLAN's parent). The host runner
+   re-checks this itself and refuses regardless of what the control plane said,
+   and also refuses an address or route that overlaps a network the host already
+   uses (the management network, another unmanaged interface).
+2. *Nothing may overlap, shadow or hijack.* A 422 (with the reason) for: an address
+   overlapping another interface's subnet, the pod CIDR or the service CIDR; two
+   interfaces in one subnet; a VLAN on a parent that does not exist; a route
+   touching the node's own or a cluster peer's address, the control-plane virtual
+   address, the pod / service CIDR (the k3s defaults when the cluster has not
+   reported its own), any part of the management network (a more specific route
+   to the gateway or a peer included) or another connected subnet; a gateway that is not inside one of the
+   interface's own subnets; an MTU above the VLAN parent's; and **any default
+   route** — refused outright rather than reasoned about; add the specific networks
+   instead.
+3. *A rollback on the node itself.* After an apply the host keeps the previous
+   profiles and arms a deadline (`revert_seconds`, 180 s). The supervisor confirms
+   once a heartbeat that was **sent after** the deadline was armed round-trips with
+   the applied hash — the one answering at that moment left over the old network
+   and proves nothing — and the host keeps the change only if the default routes
+   and the primary's address it had before are still there, because the control
+   plane can be on this very node. No confirm by the deadline (a heartbeat that
+   cannot get through never reaches the confirm) and the previous profiles are
+   restored, the state is **`reverted`**, and the UI says the configuration shown
+   is *not* what the node is running. The deadline lives on `/var` and records the
+   boot that armed it, so a reboot inside the window reverts too: a confirm from
+   a later boot does not count, and the first tick after boot restores the
+   previous profiles (status `reverted`, "The node rebooted before the change was
+   confirmed, so the previous network configuration was restored."). A rolled-back hash is recorded as settled so it
+   is not re-applied every backoff window; edit the config to try again. If the
+   snapshot cannot be taken the change is refused (`failed`, nothing installed); if
+   the previous profiles cannot be restored the deadline stays armed and the next
+   30 s tick tries again. A clock that stepped back (boot before NTP) re-arms a
+   fresh window instead of leaving the net open for hours.
+
+A change saved while the runner is busy is not lost: a run that finds the lock
+held waits for it (up to 60 s), and the 30 s tick applies a trigger it finds
+waiting, including at boot. Only profiles whose keyfile changed, or that are not
+active, are brought up again, so an unchanged interface does not drop a packet
+when another one is edited. The DHCP agent also watches the addresses on the
+interfaces Kea serves and asks Kea to re-open its sockets when they change, so a
+scope on an interface or VLAN added after Kea last loaded its configuration
+starts answering without another DHCP change.
+
+A node that has not reported its interface inventory (offline, or an older
+supervisor) is **unknown**, never "no interfaces": a write is a `409` rather than
+being validated against nothing. Removing configuration (`interfaces: []`) needs
+no inventory.
+
+**Interface states.** `active`; `inactive` (applied, link down — usually no cable;
+NetworkManager raises it when a carrier arrives); `confirming` (applied, waiting
+for the control plane to be reachable); `pending` (not applied yet); `reverted`;
+`failed`; `unreported`.
+
+**API** (`/api/v1/appliance/appliances/{id}/network-interfaces`): `GET` (needs
+`read` on `appliance`) joins desired with the node's reported NICs and says why a
+NIC cannot be managed; `POST …/validate` dry-runs every check; `PUT` replaces the
+whole set (needs `admin` on `appliance`; audit action `appliance.network.update`);
+`DELETE …/{name}` removes one (`appliance.network.remove`). A revoked appliance is
+a 409. The runner logs to `/var/log/spatiumddi/netif-reload.log`, and a stuck
+apply shows as **Network interfaces** under the Fleet drilldown's host-config
+health.
+
+**Copilot.** `find_appliance_network_interfaces` (read, on by default) reports
+desired vs. actual, including `reverted`. `propose_appliance_network_interfaces`
+runs the same validation and returns a proposal for a human to apply; it never
+writes, and ships **off** (non-negotiable #13: it edits host networking).
+
+**Not in this phase:** DHCP-addressed extra interfaces, bonds and bridges,
+default routes through a second gateway (policy routing), and per-interface
+firewall scoping. Each needs a model for which interface owns the default path,
+which this feature deliberately does not have.
+
 ### Misc
 
 - `spatiumddi-firstboot` writes `/etc/spatiumddi/.env` mode 644 (was 600) so the supervisor's unprivileged user can read it through the `/etc/spatiumddi:/etc/spatiumddi-host:ro` bind mount. `service_lifecycle.py` passes the host `.env` as an additional `--env-file` to `docker compose` so service containers' `${SPATIUMDDI_VERSION}` / `${DOCKER_GID}` interpolation resolves without re-emitting every var into the role env.
@@ -2451,6 +2563,33 @@ trigger: release tag push (CalVer up to the bridge, SemVer from 1.0.0)
 >   abort, because the install *is* complete and an operator who sees
 >   "the ESP has no bootloader" before rebooting is far better off than
 >   one who reboots into a grub prompt.
+
+### Disk health — SMART and wear (#4731)
+
+A node on a single disk has no RAID to absorb a failure, and a disk that is
+about to fail says so well beforehand. `spatiumddi-smart-collect.timer` runs
+`smartctl --json -a` (smartmontools ships in the image) against every
+physical disk two minutes after boot and then hourly, at idle I/O priority
+(`-n standby` leaves a spun-down disk asleep), and writes the result to
+`release-state/disk-smart.json`. The supervisor reduces it into
+`cluster_health["disk_health"]` on its heartbeat; the field is optional, so
+an older supervisor or control plane simply never sees it. Nothing leaves the
+node.
+
+| Surface | What you see |
+|---|---|
+| Fleet row | A chip beside the cluster chip: `disk: ok`, `disk: attention`, `disk: failing`, or `disk: n/a`. No chip on a node that has not reported. |
+| Fleet drilldown | A **Disk health** block: the findings, then a per-disk table (model / serial, SMART status, temperature, percentage used, reallocated / pending sectors, media errors, power-on hours). |
+| Alerts | `appliance_disk_smart_failing` (SMART overall-health failed, pending or reallocated sectors, media errors, exhausted NVMe spare) and `appliance_disk_wear_high` (percentage of rated life used, threshold default 90%, critical at 100%). Both are seeded **disabled**. |
+| Copilot | `find_appliance_disk_health` (read-only, superadmin). |
+
+**A disk that hides SMART is "not available", never healthy.** A VM's
+virtual disk and a RAID controller's volume give smartctl nothing to report;
+the chip reads `disk: n/a` and the table says "not available". A reading
+older than about three hours (the timer stopped) is treated as no reading,
+and an open alert is held rather than resolved. The reallocated-sector alert
+fires while the count is above zero; it does not track growth between
+readings.
 
 ### Storage redundancy monitoring (#999 Part A)
 
@@ -4181,6 +4320,42 @@ minor (the target is a release tag; the k3s it bakes is not known until
 the image boots). Read the release notes.
 
 Same-minor bumps are unaffected — revert the slot and you are done.
+
+**Applying from a USB stick (no browser upload, #4727).** The same two
+files can travel on a stick and be imported on the appliance itself:
+
+1. Copy the versioned `spatiumddi-appliance-slot-<version>-<arch>.raw.xz`
+   and its `.sha256` to the top level of the stick, or into a
+   `spatiumddi-upgrade/` directory on it. Format the stick ext4 or exFAT
+   (the removable-storage plane does not mount FAT32).
+2. Plug it into the node you are signed in to, then mount it under Fleet →
+   the appliance → Removable storage (the backup-disk mount, #989). The host
+   mounts it `noexec,nosuid,nodev`; SpatiumDDI only reads from it.
+3. Fleet → Upgrade images → **From USB…** lists what is on the mounted
+   disks (`GET /api/v1/appliance/upgrade-images/media`) and **Import** stores
+   the image (`POST …/import-from-media`) through the same verified store as
+   an upload: size cap, fleet-architecture check, free-space check, and the
+   sha256 from the sidecar compared to the bytes as they are stored. Then
+   schedule it as usual (Schedule OS upgrade, or Rolling Upgrade with source
+   "Uploaded"); the host runner, the architecture gate (#1026), the
+   version-direction checks and the A/B rollback are unchanged.
+
+What it refuses, each with a message: a directory that is not a live mount,
+a symlink or non-regular file, a name that is not a versioned release asset
+name, a version that is not a release version, a file over the 4 GiB limit,
+a missing, unreadable or wrong-file `.sha256`, and an architecture no
+approved node runs. **Release slot images are not signed**: the release
+publishes only the `.sha256` sidecar, so that is the sole check; compare it
+with the one on the release page (over a channel you trust) before you
+carry the stick in. Nothing is removed from the stick, and the staged copy
+on the appliance is cleaned up by the usual upgrade-image retention.
+
+On a multi-node cluster, a removable disk is per node: import on the node the
+stick is in. The image mirror then serves it to every node, and the rolling
+upgrade applies it per node as for any uploaded image. Not covered yet: a
+console (TUI) screen that does the import, and verifying a release signature
+(none is published). The host runner still accepts a local path directly:
+`spatium-upgrade-slot apply /path/to/image.raw.xz --expected-sha256 <hex>`.
 
 **Air-gap operator workflow (TL;DR):**
 
