@@ -19,9 +19,10 @@ What's covered today:
 
 What's deferred to Phase F follow-ups (noted with TODO comments):
 
-* Pre-start etcd + pg snapshots — needs supervisor endpoint work for
-  etcd-snapshot save and existing-backup-system integration for
-  pg_dump. Tracked in the Phase F section of #296.
+* Pre-start etcd snapshot — needs supervisor endpoint work for
+  etcd-snapshot save. Tracked in the Phase F section of #296. The pg
+  half exists: the migrate step snapshots the database before it
+  migrates (``app.services.backup.pre_upgrade``, #5101).
 * Auto-resolve based on a successful follow-up run — the alert stays
   open until the operator clicks resolve in the UI or 7 days elapse,
   same as other transition-once rules.
