@@ -56,7 +56,7 @@
   <rect x="68" y="360" width="336" height="32" rx="6" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
   <text x="84" y="381" font-size="12" fill="#334155">Collector (artifacts)</text>
 
-  <text x="68" y="420" font-size="13" font-weight="600" fill="#334155">WORKERS — local child processes of the controller</text>
+  <text x="68" y="420" font-size="13" font-weight="600" fill="#334155">WORKERS — the controller's local processes</text>
 
   <rect x="68" y="430" width="336" height="32" rx="6" fill="url(#perft-agent)"/>
   <text x="84" y="451" font-size="12" fill="#ffffff">perfdhcp shards</text>
