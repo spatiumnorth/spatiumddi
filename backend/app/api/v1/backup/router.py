@@ -18,7 +18,7 @@ prefix.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 import structlog
 from fastapi import (
@@ -29,7 +29,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.deps import DB, SuperAdmin
 from app.api.pre_body_auth import PreBodyAuthRoute
@@ -604,6 +604,159 @@ async def last_restore_outcome(db: DB, current_user: SuperAdmin) -> LastRestoreR
         sessions_ended=v.get("sessions_ended"),
         performed_at=row.timestamp,
         performed_by=row.user_display_name,
+    )
+
+
+# ── /backup/pre-upgrade-snapshot ─────────────────────────────────────
+
+
+class PreUpgradeSnapshotEntry(BaseModel):
+    """One snapshot archive on disk, with its manifest's ``pre_upgrade`` block."""
+
+    model_config = ConfigDict(extra="allow")
+
+    filename: str
+    bytes: int
+    from_head: str | None = None
+    to_head: str | None = None
+    from_version: str | None = None
+    to_version: str | None = None
+    created_at: str | None = None
+
+
+class PreUpgradeSnapshotResponse(BaseModel):
+    """What the migrate step's last run did, and the snapshot it left."""
+
+    status: dict[str, Any] | None = None
+    snapshots: list[PreUpgradeSnapshotEntry] = []
+
+
+@router.get("/pre-upgrade-snapshot", response_model=PreUpgradeSnapshotResponse)
+async def pre_upgrade_snapshot(current_user: SuperAdmin) -> dict[str, Any]:
+    """The database snapshot the migrate step took before the last upgrade
+    (#5101), and what that step did: ``status`` is the last run's record
+    (``ok`` / ``failed`` / ``skipped``, with the reason) and ``snapshots`` the
+    archive on disk with its heads and releases. Read-only.
+    """
+    import asyncio  # noqa: PLC0415
+
+    from app.services.backup.pre_upgrade import read_status  # noqa: PLC0415
+
+    return await asyncio.to_thread(read_status)
+
+
+class PutBackRequest(BaseModel):
+    """The typed confirmation. Both parts are required."""
+
+    confirm_filename: str = Field(
+        ..., min_length=1, max_length=255, description="The snapshot's filename, exactly."
+    )
+    acknowledge_changes_lost: Literal[True] = Field(
+        ...,
+        description="Must be true: every change made since the snapshot's created_at is lost.",
+    )
+
+
+class PutBackResponse(BaseModel):
+    snapshot: str
+    snapshot_created_at: str | None = None
+    from_head: str
+    to_head: str
+    from_version: str | None = None
+    to_version: str | None = None
+    duration_ms: int
+    warnings: list[str] = []
+    #: False when the audit row could not be written into the put-back database.
+    audit_recorded: bool = True
+
+
+@router.post("/pre-upgrade-snapshot/put-back", response_model=PutBackResponse)
+@token_write(
+    "Replaces the whole database with the pre-upgrade snapshot after a schema rollback; a write by any measure, SuperAdmin only, never for a read token"
+)
+async def put_back_pre_upgrade_snapshot(
+    body: PutBackRequest, db: DB, current_user: SuperAdmin
+) -> PutBackResponse:
+    """Replace the database with the pre-upgrade snapshot (#5101).
+
+    Only for the state after an acknowledged schema rollback: the database is
+    at the snapshot's ``to_head`` and the host has booted the release built
+    with its ``from_head``. Anything else is a 409 with a ``code``. The
+    snapshot is replayed in one transaction under the restore lock, and no
+    migration runs afterwards, so the older release's waiting pods start on
+    the finished schema. **Every change made since the snapshot's
+    ``created_at`` is lost**; take a backup first to keep the way forward.
+    """
+    from app.services.backup.pre_upgrade_putback import (  # noqa: PLC0415
+        PutBackRefused,
+        check_preconditions,
+        put_back,
+    )
+
+    try:
+        plan = await check_preconditions(db, confirm_filename=body.confirm_filename)
+    except PutBackRefused as exc:
+        logger.warning("pre_upgrade_put_back_refused", code=exc.code, message=exc.message)
+        raise HTTPException(status_code=exc.status, detail=exc.detail()) from exc
+    try:
+        outcome = await put_back(db, plan)
+    except (BackupArchiveError, BackupCryptoError, BackupRestoreError) as exc:
+        logger.warning(
+            "pre_upgrade_put_back_failed", error=str(exc), error_class=type(exc).__name__
+        )
+        raise HTTPException(
+            status_code=409, detail={"code": "put_back_failed", "message": str(exc)}
+        ) from exc
+
+    # The replay replaced ``audit_log`` with the snapshot's, so the row goes in
+    # after the commit, into the database that is now live. The structured line
+    # is the record that does not depend on that table.
+    summary = {
+        "snapshot": plan.filename,
+        "snapshot_created_at": plan.created_at,
+        "from_head": plan.from_head,
+        "to_head": plan.to_head,
+        "from_version": plan.from_version,
+        "to_version": plan.to_version,
+        "booted_slot_version": plan.booted_version,
+        "duration_ms": outcome.duration_ms,
+        "pre_restore_safety_path": outcome.pre_restore_path,
+        "warnings": outcome.warnings,
+    }
+    logger.warning("pre_upgrade_put_back_applied", performed_by=current_user.username, **summary)
+    from app.db import AsyncSessionLocal  # noqa: PLC0415
+
+    audit_recorded = True
+    try:
+        async with AsyncSessionLocal() as fresh:
+            fresh.add(
+                AuditLog(
+                    action="pre_upgrade_put_back",
+                    resource_type="platform",
+                    resource_id="backup",
+                    resource_display=plan.filename,
+                    user_id=current_user.id,
+                    user_display_name=current_user.username,
+                    result="success",
+                    new_value=summary,
+                )
+            )
+            await fresh.commit()
+    except Exception as exc:  # noqa: BLE001 — the put-back is done; the log line stands
+        # The api serving this request may be newer than the schema it just
+        # wrote, so the insert can fail on a column the older schema lacks.
+        audit_recorded = False
+        logger.error("pre_upgrade_put_back_audit_failed", error=str(exc))
+    return PutBackResponse(
+        snapshot=plan.filename,
+        snapshot_created_at=plan.created_at,
+        from_head=plan.from_head,
+        to_head=plan.to_head,
+        from_version=plan.from_version,
+        to_version=plan.to_version,
+        duration_ms=outcome.duration_ms,
+        warnings=outcome.warnings,
+        audit_recorded=audit_recorded,
     )
 
 
