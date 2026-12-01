@@ -1119,8 +1119,8 @@ DDNS is safe to call repeatedly. If the resolved hostname matches what's already
 1. **Pick a subnet** with a DNS forward + reverse zone already assigned.
 2. Open the subnet editor → **Dynamic DNS (from DHCP)** section → toggle **Enabled**, pick a policy, optionally set a domain override or TTL. Save.
 3. Make sure the subnet's DNS group has at least one healthy server (BIND9 via agent, or Windows DNS — Path A or B).
-4. Ensure **Settings → DHCP Lease Sync** is enabled (the agentless poll loop — currently the only lease source that fires DDNS).
-5. Issue a lease on the Windows DHCP scope covering the subnet. Wait for the next poll (default 5 min) or hit **Sync Leases** on the server detail page.
+4. For an agentless DHCP source (Windows DHCP, FortiGate), ensure **Settings → DHCP Lease Sync** is enabled — that poll loop is how their leases arrive. A Kea agent needs nothing here: it reports leases itself (`POST /api/v1/dhcp/agents/lease-events`) and those fire DDNS too.
+5. Issue a lease on a scope covering the subnet. For a Windows scope, wait for the next poll (default 5 min) or hit **Sync Leases** on the server detail page; a Kea lease is published as soon as the agent reports it.
 6. The IPAM subnet page shows the IP with its hostname; the DNS zone shows the matching A + PTR.
 
 ### Not-yet (planned follow-ups)
