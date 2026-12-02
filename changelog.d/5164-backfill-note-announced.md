@@ -1,3 +1,3 @@
 ### Fixed
 
-- The IPAM Sync DNS "Reverse-zone backfill skipped" note is now announced to screen readers (`role="alert"`). (#5164)
+- The IPAM Sync DNS dialog now announces to screen readers when Apply skips the reverse-zone backfill, and when it leaves stale records undeleted. (#5164)

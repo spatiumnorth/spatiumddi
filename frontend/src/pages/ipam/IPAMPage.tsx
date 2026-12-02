@@ -8324,7 +8324,10 @@ export function DnsSyncModal({
                   Applied: {result.created} created · {result.updated} updated ·{" "}
                   {result.deleted} deleted
                   {(result.skipped_stale_record_ids?.length ?? 0) > 0 && (
-                    <div className="mt-1 text-amber-700 dark:text-amber-400">
+                    <div
+                      role="status"
+                      className="mt-1 text-amber-700 dark:text-amber-400"
+                    >
                       {result.skipped_stale_record_ids!.length} stale record
                       {result.skipped_stale_record_ids!.length === 1
                         ? " was"
