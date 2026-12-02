@@ -58,6 +58,13 @@ class CustomFieldResponse(BaseModel):
         )
 
 
+# An IP space keeps no custom fields, so a new definition for one would do
+# nothing (#5180). ``ip_space`` stays in ``_VALID_RESOURCE_TYPES`` because a
+# definition made before the refusal still exists and stays readable and
+# deletable; only creating one is refused.
+_CREATABLE_RESOURCE_TYPES = _VALID_RESOURCE_TYPES - {"ip_space"}
+
+
 class CustomFieldCreate(BaseModel):
     resource_type: str
     name: str
@@ -73,9 +80,14 @@ class CustomFieldCreate(BaseModel):
     @field_validator("resource_type")
     @classmethod
     def validate_resource_type(cls, v: str) -> str:
-        if v not in _VALID_RESOURCE_TYPES:
+        if v == "ip_space":
             raise ValueError(
-                f"resource_type must be one of: {', '.join(sorted(_VALID_RESOURCE_TYPES))}"
+                "an IP space has no custom fields; define the field for ip_block, "
+                "subnet or ip_address"
+            )
+        if v not in _CREATABLE_RESOURCE_TYPES:
+            raise ValueError(
+                f"resource_type must be one of: {', '.join(sorted(_CREATABLE_RESOURCE_TYPES))}"
             )
         return v
 
