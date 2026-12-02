@@ -10106,7 +10106,7 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   });
 
   // Aliases live in the DNS zone but are owned by this IP (auto-deleted on purge).
-  const { data: existingAliases = [] } = useQuery({
+  const { data: existingAliases = [], error: existingAliasesError } = useQuery({
     queryKey: ["ip-aliases", address.id],
     queryFn: () => ipamApi.listAliases(address.id),
   });
@@ -10659,9 +10659,18 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
                 they are deleted when the IP is purged.
               </p>
               {existingAliases.length === 0 ? (
-                <p className="text-xs text-muted-foreground/60 italic">
-                  No aliases.
-                </p>
+                existingAliasesError ? (
+                  <p role="alert" className="text-xs">
+                    <ListReadError
+                      error={existingAliasesError}
+                      what="aliases"
+                    />
+                  </p>
+                ) : (
+                  <p className="text-xs text-muted-foreground/60 italic">
+                    No aliases.
+                  </p>
+                )
               ) : (
                 <div className="space-y-1">
                   {existingAliases.map((a) => (
@@ -10777,14 +10786,18 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   );
 }
 
-function MacHistoryModal({
+export function MacHistoryModal({
   address,
   onClose,
 }: {
   address: IPAddress;
   onClose: () => void;
 }) {
-  const { data: history = [], isLoading } = useQuery<MacHistoryEntry[]>({
+  const {
+    data: history = [],
+    isLoading,
+    error: historyError,
+  } = useQuery<MacHistoryEntry[]>({
     queryKey: ["mac-history", address.id],
     queryFn: () => ipamApi.listMacHistory(address.id),
   });
@@ -10799,6 +10812,10 @@ function MacHistoryModal({
         </p>
         {isLoading ? (
           <p className="text-sm text-muted-foreground">Loading…</p>
+        ) : historyError ? (
+          <p role="alert" className="text-sm">
+            <ListReadError error={historyError} what="MAC history" />
+          </p>
         ) : history.length === 0 ? (
           <p className="text-sm text-muted-foreground">
             No MAC observations recorded for this IP yet.
@@ -11076,7 +11093,11 @@ export function AliasesSubnetPanel({
 }) {
   const qc = useQueryClient();
   const perms = usePermissions();
-  const { data: aliases = [], isLoading } = useQuery({
+  const {
+    data: aliases = [],
+    isLoading,
+    error: aliasesError,
+  } = useQuery({
     queryKey: ["subnet-aliases", subnetId],
     queryFn: () => ipamApi.listSubnetAliases(subnetId),
   });
@@ -11102,6 +11123,13 @@ export function AliasesSubnetPanel({
   if (isLoading) {
     return (
       <p className="p-6 text-sm text-muted-foreground">Loading aliases…</p>
+    );
+  }
+  if (aliasesError) {
+    return (
+      <p role="alert" className="p-6 text-sm">
+        <ListReadError error={aliasesError} what="aliases" />
+      </p>
     );
   }
   if (aliases.length === 0) {
