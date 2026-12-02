@@ -142,9 +142,9 @@ Only one connection is on by default. The rest are off until you enable them.
 
 | Feature | Default | What to do |
 |---|---|---|
-| Daily GitHub release check | **On** | Turn it off under **Settings → Application → Updates → Check for GitHub Releases** (the `github_release_check_enabled` setting, superadmin). Left on, it fails once a day, shows an amber "check failed" chip in the sidebar and a banner on the Updates page, and does nothing else. |
-| Rolling Upgrade release list (appliance) | Reads GitHub | Shows "No releases found" with a rate-limit hint when GitHub is unreachable. That is the offline state; use **Upload image...** instead. The Upgrade images table says so plainly. |
-| MAC vendor list (OUI) | Off | Leave **Settings → IPAM → OUI Vendor Lookup** off. If you turn it on, the download from the IEEE fails and the vendor count stays 0; the worker logs a warning about hourly. There is no way to load the list by hand today. |
+| Daily GitHub release check | **On** | Turn it off under **Settings → Application → Updates → Check for GitHub Releases** (the `github_release_check_enabled` setting, superadmin). Left on, it fails once a day and does nothing else. From 1.0.2 it shows a grey "GitHub unreachable" chip in the sidebar and a neutral note on the Updates page; amber is kept for a real HTTP error from GitHub. Earlier releases show an amber "check failed" chip and banner. |
+| Rolling Upgrade release list (appliance) | Reads GitHub | Shows "No releases found" when GitHub is unreachable. From 1.0.2 the hint reads "GitHub isn't reachable from the control plane, so no releases can be listed" (earlier releases blame rate limiting). That is the offline state; use **Upload image...** instead. The Upgrade images table says so plainly. |
+| MAC vendor list (OUI) | Off | Leave **Settings → IPAM → OUI Vendor Lookup** off. If you turn it on, the download from the IEEE fails and the vendor count stays 0. From 1.0.2 a failed download is not retried by the schedule for 24 hours, so the worker logs one warning a day (earlier releases retry, and warn, about hourly); **Refresh now** still tries at once. There is no way to load the list by hand today. |
 | TLD registry | Bundled copy | The IANA root-zone list ships with each release and is used as is. **Settings → DNS → TLD Registry → Refresh now** fails with a message that nothing was stored and the previous list is still in effect. It never refreshes on a schedule. |
 | DNS blocklist feeds | None subscribed | Do not subscribe URL feeds from the catalog; each fetches from the internet. Host a feed on an internal web server and subscribe to that URL instead. |
 | Operator Copilot | No provider | Add only providers you can reach: an on-prem Ollama or vLLM server through an OpenAI-compatible provider on the AI Providers page (`/admin/ai/providers`). Cloud providers call off-site. |
@@ -172,27 +172,37 @@ not affected. Pick one:
 
 A fresh isolated install works end to end: login, IPAM, DNS zones and records,
 DHCP scopes, the Fleet and Cluster pages, and support and diagnostics bundles.
-The messages below are normal offline. Some read as faults; 1.0.2 work
+The messages below are normal offline. On releases before 1.0.2 some read as
+faults; 1.0.2
 ([#4799](https://github.com/spatiumnorth/spatiumddi/issues/4799),
 [#4800](https://github.com/spatiumnorth/spatiumddi/issues/4800),
-[#4801](https://github.com/spatiumnorth/spatiumddi/issues/4801)) covers part
-of that, so treat them as known rather than as breakage.
+[#4801](https://github.com/spatiumnorth/spatiumddi/issues/4801)) changes them
+as noted per item. Treat them as known rather than as breakage.
 
-- **Update check failed** chip and banner, until the check is turned off.
-  This is being addressed in 1.0.2
-  ([#4799](https://github.com/spatiumnorth/spatiumddi/issues/4799),
-  [#4800](https://github.com/spatiumnorth/spatiumddi/issues/4800)); turning
-  the check off removes the message today.
+Suggested PR: `docs(airgap): describe the 1.0.2 offline messages (#5168)`,
+body `Fixes #5168` once the release/1.0.3 PR (Refs #5168) is merged, or
+`Refs #5168` if it lands first.
+
+- **GitHub unreachable** chip (grey) and a note on the Updates page, until
+  the check is turned off; on releases before 1.0.2 it is an amber
+  **Update check failed** chip and banner
+  ([#4799](https://github.com/spatiumnorth/spatiumddi/issues/4799)). Turning
+  the check off removes the message.
 - **No default route** on the appliance: covered in section 2. Being fixed in 1.0.2
   ([#4801](https://github.com/spatiumnorth/spatiumddi/issues/4801)); until
   then give the network a router address.
-- **Appliance self-test** (Logs & Diagnostics) reports a DNS resolution
-  failure for a public registry name while the other checks pass. It is a
-  public-name lookup, not a sign the host is unhealthy.
+- **Appliance self-test** (Logs & Diagnostics): from 1.0.2 the DNS check
+  asks the configured resolver about the host's own name and passes on any
+  reply, so it passes offline; its detail says "external DNS is not tested".
+  It fails only when no configured nameserver answers. Releases before 1.0.2
+  look up a public registry name instead and report a DNS resolution failure
+  offline, which is not a sign the host is unhealthy.
 - **Time not synchronised.** With no reachable time source the node reports
-  NTP as unsynchronised in the fleet data, and Debian's `chrony-wait` unit
-  times out after three minutes at each boot and shows as failed in
-  `systemctl --failed`. Nothing observed depends on it.
+  NTP as unsynchronised in the fleet data. From 1.0.2 the appliance masks
+  Debian's `chrony-wait` unit
+  ([#4801](https://github.com/spatiumnorth/spatiumddi/issues/4801)); on
+  earlier releases it times out after three minutes at each boot and shows
+  as failed in `systemctl --failed`. Nothing observed depends on it.
 - **TLD Refresh** and **OUI refresh** failures, as in section 5.
 - **Rolling Upgrade releases** empty, as in section 5.
 - **Recursive DNS** `SERVFAIL`, as in section 6.
