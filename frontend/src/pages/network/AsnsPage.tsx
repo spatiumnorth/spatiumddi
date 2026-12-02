@@ -21,6 +21,7 @@ import {
   type ASNWhoisState,
 } from "@/lib/api";
 import { HeaderButton } from "@/components/ui/header-button";
+import { FormError } from "@/components/ui/form-error";
 import { Modal } from "@/components/ui/modal";
 import { TagFilterChips } from "@/components/TagFilterChips";
 import { cn } from "@/lib/utils";
@@ -161,11 +162,13 @@ function ConfirmBulkDeleteModal({
   onConfirm,
   onClose,
   pending,
+  error,
 }: {
   count: number;
   onConfirm: () => void;
   onClose: () => void;
   pending: boolean;
+  error?: string | null;
 }) {
   return (
     <Modal title="Delete ASNs" onClose={onClose}>
@@ -178,6 +181,7 @@ function ConfirmBulkDeleteModal({
           VRFs, routers, providers and Looking Glass peers and routes that carry
           it are kept and have their ASN cleared.
         </p>
+        <FormError>{error}</FormError>
         <div className="flex justify-end gap-2 pt-2">
           <button
             onClick={onClose}
@@ -495,7 +499,10 @@ export function AsnsPage() {
           <div className="mt-3 flex flex-wrap items-center gap-2 rounded-md border bg-muted/20 px-3 py-2">
             <span className="text-xs font-medium">Bulk:</span>
             <button
-              onClick={() => setConfirmDelete(true)}
+              onClick={() => {
+                setBulkError(null);
+                setConfirmDelete(true);
+              }}
               className="inline-flex items-center gap-1 rounded-md bg-destructive px-2 py-1 text-xs text-destructive-foreground hover:bg-destructive/90 disabled:cursor-not-allowed disabled:opacity-50"
               {...deleteGate}
             >
@@ -511,7 +518,7 @@ export function AsnsPage() {
             >
               Clear
             </button>
-            {bulkError && (
+            {bulkError && !confirmDelete && (
               <span role="alert" className="ml-2 text-xs text-red-600">
                 {bulkError}
               </span>
@@ -620,6 +627,7 @@ export function AsnsPage() {
         <ConfirmBulkDeleteModal
           count={selected.size}
           pending={bulkDelete.isPending}
+          error={bulkError}
           onConfirm={() => bulkDelete.mutate()}
           onClose={() => setConfirmDelete(false)}
         />

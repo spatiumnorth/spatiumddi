@@ -10,6 +10,7 @@ import {
 } from "@/lib/api";
 import { Modal } from "@/components/ui/modal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { FormError } from "@/components/ui/form-error";
 import { HeaderButton } from "@/components/ui/header-button";
 import { cn } from "@/lib/utils";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
@@ -106,7 +107,6 @@ export function BgpMonitorTab({
       setErr(null);
       invalidate();
     },
-    onError: (e) => setErr(errMsg(e, "Could not add prefix")),
   });
 
   const delM = useMutation({
@@ -285,6 +285,7 @@ export function BgpMonitorTab({
             variant="primary"
             onClick={() => {
               setErr(null);
+              addM.reset();
               setAddOpen(true);
             }}
             {...writeGate}
@@ -375,6 +376,11 @@ export function BgpMonitorTab({
               Manually tracked prefixes are never auto-removed by the reconcile
               sweep. The expected origin is this ASN's number.
             </p>
+            {addM.isError && (
+              <FormError>
+                {errMsg(addM.error, "Could not add prefix")}
+              </FormError>
+            )}
             <div className="flex justify-end gap-2">
               <HeaderButton
                 variant="secondary"
