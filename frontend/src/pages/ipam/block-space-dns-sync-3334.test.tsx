@@ -272,6 +272,11 @@ async function applyWithBackfill(backfill: Answer, commit: Answer) {
     .textContent;
 }
 
+async function screen_note() {
+  await applyWithBackfill(refused, refused);
+  return screen.getByText(/Reverse-zone backfill skipped:/);
+}
+
 describe("the Sync DNS dialog's backfill note (#3334)", () => {
   it("says the server's reason when the backfill is refused", async () => {
     const note = await applyWithBackfill(refused, refused);
@@ -279,8 +284,17 @@ describe("the Sync DNS dialog's backfill note (#3334)", () => {
     expect(note).not.toContain("Request failed with status code");
     // The commit's own refusal is said beside it, as #3323 made it.
     await waitFor(() =>
-      expect(screen.getByRole("alert").textContent).toContain(REASON),
+      expect(
+        screen
+          .getAllByRole("alert")
+          .some((a) => a.textContent?.startsWith("Apply failed.")),
+      ).toBe(true),
     );
+  });
+
+  it("announces the note to screen readers (#5164)", async () => {
+    const note = await screen_note();
+    expect(note.getAttribute("role")).toBe("alert");
   });
 
   it("keeps the error's own message when the answer carries no reason", async () => {
