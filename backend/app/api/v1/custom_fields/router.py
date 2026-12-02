@@ -41,11 +41,24 @@ def _definition_read_types(user: User, resource_type: str | None) -> list[str]:
         rt
         for rt in types
         if rt in _VALID_RESOURCE_TYPES
-        and any(
-            has_any_grant_for(user, a, rt) and _token_covers_type(user, (a,), rt)
-            for a in ("read", "write")
+        and (
+            any(_holds(user, a, rt) for a in ("read", "write"))
+            or any(_holds(user, "write", w) for w in _ADDRESS_WRITER_TYPES.get(rt, ()))
         )
     ]
+
+
+# An address is written under a ``write`` grant on its subnet, or on an address
+# set covering it (#103), with no ``ip_address`` grant at all (PERMISSIONS.md),
+# so those writers' Allocate IP / Edit Address need the address definitions.
+_ADDRESS_WRITER_TYPES: dict[str, tuple[str, ...]] = {"ip_address": ("subnet", "address_set")}
+
+
+def _holds(user: User, action: str, resource_type: str) -> bool:
+    """Any grant, scoped or not, that a resource-scoped API token also covers."""
+    return has_any_grant_for(user, action, resource_type) and _token_covers_type(
+        user, (action,), resource_type
+    )
 
 
 async def _custom_field_gate(
