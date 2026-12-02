@@ -330,9 +330,9 @@ node*) can serve DNS and DHCP for a control plane that runs from this chart,
 on plain Kubernetes or on OpenShift. This was tested on OpenShift 4.22 with a
 1.0.0 chart and a 1.0.0 appliance: the appliance registered, took the
 `dns-bind9` and `dhcp` roles, answered a zone made on the control plane and
-handed out a relayed DHCP lease. Two steps below (2 and 3) are off by default
-on a Helm install, and skipping either leaves the appliance idle with no error
-in the UI, so do them in this order.
+handed out a relayed DHCP lease. Step 2 below is off by default on a Helm
+install, and skipping it leaves the appliance idle with no error in the UI, so
+do the steps in this order.
 
 1. **Make the API reachable from the appliance.** Expose the frontend with
    the chart's Ingress (see [Exposing the UI](#exposing-the-ui)) or, on
@@ -360,8 +360,10 @@ in the UI, so do them in this order.
    carry `DNS_AGENT_KEY` and `DHCP_AGENT_KEY` whatever `dnsAgents.enabled` /
    `dhcpAgents.enabled` say ([#4648](https://github.com/spatiumnorth/spatiumddi/issues/4648)),
    so the roles you assign later get their keys with no `dnsAgents` /
-   `dhcpAgents` values set. See [Managed DNS / DHCP agents](#3-managed-dns--dhcp-agents) for where they come
-   from and how to supply your own.
+   `dhcpAgents` values set. The chart generates them on an install that can
+   see the cluster; a render that cannot (`helm template`, Argo CD / Flux)
+   must pin them. See [Managed DNS / DHCP agents](#3-managed-dns--dhcp-agents)
+   for both.
 
 4. **Mint a pairing code.** In **Appliance → Fleet → Pairing codes** create a
    code. An ephemeral code (the default) expires within 60 minutes at most, so mint
