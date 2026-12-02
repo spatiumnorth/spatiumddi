@@ -87,8 +87,8 @@ function SelfTestCard() {
             Self-test
           </h3>
           <p className="mt-0.5 text-[11px] text-muted-foreground">
-            Runs five checks: the configured DNS resolver answers (external
-            names are not tested, so an air-gapped install passes), kubeapi
+            Runs five checks: the configured DNS resolver answers for this
+            host's own name (external names are not tested), kubeapi
             reachability via the api pod's ServiceAccount, every spatium pod's
             health (Running + healthy, Succeeded Jobs OK), and informational
             role presence (DHCP / DNS — OK when not assigned to this appliance).
