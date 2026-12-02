@@ -467,6 +467,7 @@ function ProviderEditor({
 
         {tab === "connection" && testResult && (
           <div
+            role={testResult.ok ? "status" : "alert"}
             className={`rounded-md border px-3 py-2 text-sm ${
               testResult.ok
                 ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
@@ -750,6 +751,7 @@ export function AIProvidersPage() {
         options: payload.options ?? {},
       });
     },
+    onMutate: () => setTestResult(null),
     onSuccess: (r) => setTestResult(r),
     onError: (err: unknown) =>
       setTestResult({
@@ -769,6 +771,7 @@ export function AIProvidersPage() {
         setRowTestId(null);
       }
     },
+    onMutate: () => setTestResult(null),
     onSuccess: (r) => setTestResult(r),
     onError: (err: unknown) =>
       setTestResult({
@@ -998,6 +1001,7 @@ export function AIProvidersPage() {
 
         {testResult && !editor && (
           <div
+            role={testResult.ok ? "status" : "alert"}
             className={`rounded-md border px-3 py-2 text-sm ${
               testResult.ok
                 ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"

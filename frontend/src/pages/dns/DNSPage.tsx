@@ -2421,6 +2421,7 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
               )}
               {testResult && (
                 <span
+                  role={testResult.ok ? "status" : "alert"}
                   className={`text-xs ${testResult.ok ? "text-emerald-600 dark:text-emerald-400" : "text-destructive"}`}
                 >
                   {testResult.ok ? "✓ " : "✗ "}
@@ -2605,6 +2606,7 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
             )}
             {testResult && (
               <p
+                role={testResult.ok ? "status" : "alert"}
                 className={`text-xs ${testResult.ok ? "text-emerald-600 dark:text-emerald-400" : "text-destructive"}`}
               >
                 {testResult.ok ? "✓ " : "✗ "}
