@@ -127,6 +127,23 @@ async def test_archive_keeps_an_ordinary_hint(no_pg_dump: None):
         assert json.loads(zf.read("secrets.enc"))["hint"] == "vault entry 7"
 
 
+@pytest.mark.asyncio
+async def test_readme_does_not_tell_operator_to_copy_secret_key(no_pg_dump: None):
+    """#5150: the restore rewraps secrets under the destination's keys, so the
+    README must not instruct a manual SECRET_KEY copy, and names the real dump."""
+    data, _name = await archive_mod.build_backup_archive(
+        None, passphrase=_PASS  # type: ignore[arg-type]
+    )
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        readme = zf.read("README.txt").decode()
+        dump_member = "database.dump" if "database.dump" in zf.namelist() else "database.sql"
+    assert "Apply the recovered SECRET_KEY" not in readme
+    assert "Cross-install caveat" not in readme
+    assert "re-encrypts it under the destination's" in readme
+    assert "NOT copy any key" in readme
+    assert f"credentials in {dump_member} " in readme
+
+
 # ── API ───────────────────────────────────────────────────────────────
 
 

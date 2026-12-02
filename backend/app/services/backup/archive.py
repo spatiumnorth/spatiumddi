@@ -12,12 +12,11 @@ Layout (matches the spec in the issue body):
 
 Phase 1a deliberately does **not** re-encrypt every Fernet-encrypted
 column at backup time. Encrypted-at-rest fields stay encrypted with
-the source install's ``SECRET_KEY`` inside ``database.sql``; the key
-itself ships separately inside ``secrets.enc``, wrapped with the
-operator's passphrase. Same-install restores are seamless;
-cross-install restores require the operator to apply the recovered
-``SECRET_KEY`` to the destination's environment before secret-bearing
-rows decrypt cleanly.
+the source install's ``SECRET_KEY`` inside the dump; the key itself
+ships separately inside ``secrets.enc``, wrapped with the operator's
+passphrase. On a cross-install restore, the restore decrypts each
+secret with that key and re-encrypts it under the destination's own
+keys (``rewrap.py``), so the operator copies no key by hand.
 
 The whole flow is sync-friendly — ``pg_dump`` is the bottleneck and
 it's invoked via a subprocess with the right ``PGPASSWORD`` env. We
@@ -247,18 +246,17 @@ go to Administration -> Backup, on the Manual tab click "Restore from file",
 upload this zip, supply your passphrase, type the confirmation phrase,
 and click Apply. Restoring overwrites the destination install's data.
 
-Cross-install caveat (Phase 1a):
-  Fernet-encrypted columns inside database.sql were encrypted with the
-  source install's SECRET_KEY. After restoring on a different install:
-    1. Decrypt secrets.enc with your passphrase (the SpatiumDDI restore
-       UI does this for you; or run a Python one-liner using
-       cryptography's PBKDF2HMAC + AESGCM).
-    2. Apply the recovered SECRET_KEY (and, if present,
-       credential_encryption_key) to the destination's .env / secret
-       store and restart the api / worker / beat containers.
-    3. Encrypted-at-rest rows (auth provider creds, agent PSKs, etc.)
-       will read cleanly.
-  Same-install restores (matching SECRET_KEY) skip step 2 entirely.
+Secrets and cross-install restores:
+  Stored credentials in {dump_member} are encrypted with the source
+  install's keys. When you restore onto a different install, the restore
+  decrypts each one with the key recovered from secrets.enc (using your
+  passphrase) and re-encrypts it under the destination's own keys. You do
+  NOT copy any key into the destination's .env or secret store, and you
+  should not: replacing the destination's keys afterwards would make the
+  re-encrypted credentials unreadable.
+  If the restore reports that the rewrap stopped part-way, run the restore
+  again or re-enter the affected credentials.
+  Same-install restores (matching SECRET_KEY) need no rewrap.
 """
 
 
