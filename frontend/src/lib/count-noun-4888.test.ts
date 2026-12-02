@@ -12,6 +12,7 @@ const SITES: [string, RegExp][] = [
   // #5195
   ["pages/logs/DNSThreatTab.tsx", /payload-bearing qtypes/],
   ["components/ipam/FreeSpaceBand.tsx", /more free ranges/],
+  ["components/ipam/FreeSpaceTreemap.tsx", /more free ranges/],
   ["pages/network/BgpFootprintTab.tsx", /peering ports at/],
 ];
 
