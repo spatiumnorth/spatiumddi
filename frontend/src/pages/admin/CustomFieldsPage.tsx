@@ -15,7 +15,10 @@ import { useModalDialog } from "@/components/ui/use-draggable-modal";
 import { FormError } from "@/components/ui/form-error";
 import { hasOptions } from "@/lib/customFieldValues";
 
-const RESOURCE_TYPES = ["ip_space", "ip_block", "subnet", "ip_address"];
+// An IP space keeps no custom fields (#5180): a new definition is not offered
+// for it, but one that already exists stays listed so it can be deleted.
+const CREATABLE_TYPES = ["ip_block", "subnet", "ip_address"];
+const RESOURCE_TYPES = ["ip_space", ...CREATABLE_TYPES];
 const FIELD_TYPES = [
   "text",
   "number",
@@ -165,7 +168,7 @@ function FieldModal({
                 disabled={mode === "edit"}
                 className="w-full rounded-md border bg-background px-3 py-1.5 text-sm disabled:opacity-60"
               >
-                {RESOURCE_TYPES.map((t) => (
+                {CREATABLE_TYPES.map((t) => (
                   <option key={t} value={t}>
                     {RESOURCE_LABELS[t]}
                   </option>
@@ -548,7 +551,10 @@ export function CustomFieldsPage() {
         >
           All
         </button>
-        {RESOURCE_TYPES.map((rt) => (
+        {RESOURCE_TYPES.filter(
+          (rt) =>
+            rt !== "ip_space" || fields.some((f) => f.resource_type === rt),
+        ).map((rt) => (
           <button
             key={rt}
             onClick={() => setFilterType(rt)}

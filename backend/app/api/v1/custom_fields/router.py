@@ -19,7 +19,10 @@ from app.models.ipam import CustomFieldDefinition
 logger = structlog.get_logger(__name__)
 router = APIRouter(dependencies=[Depends(require_resource_permission("custom_field"))])
 
-_VALID_RESOURCE_TYPES = {"ip_space", "ip_block", "subnet", "ip_address"}
+# ``ip_space`` is deliberately absent: an IP space keeps no custom fields, so a
+# new definition for one would do nothing (#5180). Definitions that already
+# exist stay readable and deletable; only creating one is refused.
+_VALID_RESOURCE_TYPES = {"ip_block", "subnet", "ip_address"}
 _VALID_FIELD_TYPES = {"text", "number", "boolean", "date", "select", "multi_select", "url", "email"}
 
 
@@ -73,6 +76,11 @@ class CustomFieldCreate(BaseModel):
     @field_validator("resource_type")
     @classmethod
     def validate_resource_type(cls, v: str) -> str:
+        if v == "ip_space":
+            raise ValueError(
+                "an IP space has no custom fields; define the field for ip_block, "
+                "subnet or ip_address"
+            )
         if v not in _VALID_RESOURCE_TYPES:
             raise ValueError(
                 f"resource_type must be one of: {', '.join(sorted(_VALID_RESOURCE_TYPES))}"
