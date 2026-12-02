@@ -8262,7 +8262,10 @@ export function DnsSyncModal({
             </p>
           )}
           {backfillError && (
-            <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs">
+            <div
+              role="alert"
+              className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs"
+            >
               Reverse-zone backfill skipped: {backfillError}
             </div>
           )}
@@ -8321,7 +8324,10 @@ export function DnsSyncModal({
                   Applied: {result.created} created · {result.updated} updated ·{" "}
                   {result.deleted} deleted
                   {(result.skipped_stale_record_ids?.length ?? 0) > 0 && (
-                    <div className="mt-1 text-amber-700 dark:text-amber-400">
+                    <div
+                      role="status"
+                      className="mt-1 text-amber-700 dark:text-amber-400"
+                    >
                       {result.skipped_stale_record_ids!.length} stale record
                       {result.skipped_stale_record_ids!.length === 1
                         ? " was"
