@@ -55,4 +55,24 @@ describe("Operator Daily Digest copy (#5194)", () => {
     expect(desc.textContent).toMatch(/enabled audit-forward targets/);
     expect(desc.textContent).toMatch(/minimum severity/);
   });
+
+  it("names every transport in the section description", async () => {
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <SettingsPage />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(
+      await screen.findByRole("button", { name: /^Operator Daily Digest/ }),
+    );
+    const section = await screen.findByText(/^Once-per-day rollup/);
+    expect(section.textContent).toMatch(/syslog/);
+    expect(section.textContent).toMatch(
+      /whose minimum severity and resource type filters accept/,
+    );
+  });
 });

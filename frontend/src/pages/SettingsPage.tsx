@@ -1318,7 +1318,7 @@ const SECTIONS: SectionDef[] = [
     title: "Operator Daily Digest",
     group: "AI",
     description:
-      "Once-per-day rollup of audit events, alert activity, and DHCP lease churn — summarised by the highest-priority enabled AI provider and pushed through the enabled audit-forward targets (Slack / Teams / Discord / SMTP) whose minimum severity and resource type filters accept an info event of type ai.digest. Default off; flip on once you have at least one such target wired in Audit-forward and at least one AI provider enabled.",
+      "Once-per-day rollup of audit events, alert activity, and DHCP lease churn — summarised by the highest-priority enabled AI provider and pushed through the enabled audit-forward targets (syslog, webhook — generic, Slack, Teams or Discord — or SMTP) whose minimum severity and resource type filters accept an info event of type ai.digest. Default off; flip on once you have at least one such target wired in Audit-forward and at least one AI provider enabled.",
     keywords: [
       "ai",
       "copilot",
