@@ -5688,7 +5688,10 @@ export function ZoneDetailView({
               Clear
             </button>
             <button
-              onClick={() => setConfirmBulkDelete(true)}
+              onClick={() => {
+                bulkDeleteRecords.reset();
+                setConfirmBulkDelete(true);
+              }}
               className="flex items-center gap-1 rounded-md border border-destructive/40 px-2 py-1 text-destructive hover:bg-destructive/10 disabled:cursor-not-allowed disabled:opacity-50"
               {...permissionGate(canDeleteRecords, NEEDS_DNS_DELETE)}
             >
@@ -6247,6 +6250,11 @@ export function ZoneDetailView({
             bulkDeleteRecords.isPending &&
             !!bulkDeleteRecords.variables?.permanent
           }
+          error={
+            bulkDeleteRecords.isError
+              ? formatApiError(bulkDeleteRecords.error, "Delete failed")
+              : null
+          }
           onSoft={() =>
             bulkDeleteRecords.mutate({
               ids: Array.from(selectedRecords),
@@ -6259,7 +6267,10 @@ export function ZoneDetailView({
               permanent: true,
             })
           }
-          onClose={() => setConfirmBulkDelete(false)}
+          onClose={() => {
+            bulkDeleteRecords.reset();
+            setConfirmBulkDelete(false);
+          }}
         />
       )}
       {showMoveZone && (
