@@ -143,6 +143,26 @@ export function plainRedChips(source: string): string[] {
   return out;
 }
 
+// A Test result line whose red is built in an expression, under a condition
+// that holds a result rather than an error: `className={`text-xs ${r.ok ?
+// "text-emerald-600" : "text-destructive"}`}`. No scan above reads a class
+// that is not a literal, so every Test Connection dialog drew its failure
+// unannounced (#5123). Such a line needs a role (status when ok, alert not).
+const RESULT_OPENING =
+  /<(?<tag>span|p|div)\b(?<attrs>[^<>]*?\bclassName=(?:\{`|\{cn\()[^<>]*?)>/g;
+
+export function plainResultLines(source: string): string[] {
+  const out: string[] = [];
+  for (const m of source.matchAll(RESULT_OPENING)) {
+    const attrs = (m.groups as { attrs: string }).attrs;
+    if (!/\.ok\s*\?|status\s*===\s*"ok"\s*\?/.test(attrs)) continue;
+    if (!/(?:text|border)-(destructive|red-|rose-)/.test(attrs)) continue;
+    if (/role=/.test(attrs)) continue;
+    out.push(`line ${source.slice(0, m.index).split("\n").length}`);
+  }
+  return out;
+}
+
 // Boxes that are stored or passive state, shown on page load rather than in
 // response to something the operator just did. A role="alert" there would be
 // announced on every load (FleetTab and ClusterUpgradeTab render many rows), so
@@ -189,6 +209,7 @@ for (const f of files(SRC)) {
     ...plainTintedBoxes(text, rel),
     ...plainAmberBlockingBoxes(text),
     ...plainRedChips(text),
+    ...plainResultLines(text),
   ];
   const skip = [...(STANDING_STATE[rel]?.names ?? [])];
   const hits = all.filter((h) => !skip.includes(h));
@@ -270,6 +291,21 @@ describe("dialog refusals are announced (#3821)", () => {
     expect(
       plainRedChips(chip.replace("<span ", '<span role="alert" ')),
     ).toEqual([]);
+  });
+
+  it("detects a Test result line whose red class is built in an expression (#5123)", () => {
+    const line = `function XModal(){ return <Modal>{testResult && (<span className={\`text-xs \${testResult.ok ? "text-emerald-600" : "text-destructive"}\`}>{testResult.message}</span>)}</Modal>; }`;
+    expect(plainResultLines(line)).toEqual(["line 1"]);
+    expect(
+      plainResultLines(
+        line.replace(
+          "<span ",
+          '<span role={testResult.ok ? "status" : "alert"} ',
+        ),
+      ),
+    ).toEqual([]);
+    const cnBox = `function X(){ return <div className={cn("p-2", r.ok ? "bg-emerald-50" : "bg-rose-50 text-rose-800")}>x</div>; }`;
+    expect(plainResultLines(cnBox)).toEqual(["line 1"]);
   });
 
   it("no error or refusal box is drawn without a role", () => {

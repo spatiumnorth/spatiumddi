@@ -289,6 +289,7 @@ export function UnifiPage() {
                           </button>
                           {tr && (
                             <div
+                              role={tr.ok ? "status" : "alert"}
                               className={`mt-1 max-w-xs truncate text-[11px] ${
                                 tr.ok
                                   ? "text-emerald-600 dark:text-emerald-400"
@@ -837,6 +838,7 @@ export function ControllerModal({
           </button>
           {testResult && (
             <span
+              role={testResult.ok ? "status" : "alert"}
               className={`text-xs ${
                 testResult.ok
                   ? "text-emerald-600 dark:text-emerald-400"

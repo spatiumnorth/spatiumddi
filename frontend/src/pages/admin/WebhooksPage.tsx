@@ -830,6 +830,7 @@ export function WebhooksPage() {
 
                 {testFlash[s.id] && (
                   <div
+                    role={testFlash[s.id]!.status === "ok" ? "status" : "alert"}
                     className={cn(
                       "border-b px-3 py-2 text-xs",
                       testFlash[s.id]!.status === "ok"

@@ -207,6 +207,7 @@ export function UnifiControllerDetailPage() {
         </div>
         {testResult && (
           <p
+            role={testResult.ok ? "status" : "alert"}
             className={`mt-2 text-xs ${
               testResult.ok
                 ? "text-emerald-600 dark:text-emerald-400"

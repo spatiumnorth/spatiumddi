@@ -3430,6 +3430,7 @@ function StorageActionModal({
         )}
         {result && (
           <div
+            role={result.ok ? "status" : "alert"}
             className={cn(
               "rounded-md border px-2 py-1.5 text-xs",
               result.ok
