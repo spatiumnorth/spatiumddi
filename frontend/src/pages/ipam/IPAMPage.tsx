@@ -10106,7 +10106,7 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   });
 
   // Aliases live in the DNS zone but are owned by this IP (auto-deleted on purge).
-  const { data: existingAliases = [] } = useQuery({
+  const { data: existingAliases = [], error: existingAliasesError } = useQuery({
     queryKey: ["ip-aliases", address.id],
     queryFn: () => ipamApi.listAliases(address.id),
   });
@@ -10659,9 +10659,18 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
                 they are deleted when the IP is purged.
               </p>
               {existingAliases.length === 0 ? (
-                <p className="text-xs text-muted-foreground/60 italic">
-                  No aliases.
-                </p>
+                existingAliasesError ? (
+                  <p role="alert" className="text-xs">
+                    <ListReadError
+                      error={existingAliasesError}
+                      what="aliases"
+                    />
+                  </p>
+                ) : (
+                  <p className="text-xs text-muted-foreground/60 italic">
+                    No aliases.
+                  </p>
+                )
               ) : (
                 <div className="space-y-1">
                   {existingAliases.map((a) => (

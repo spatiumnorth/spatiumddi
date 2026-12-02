@@ -119,3 +119,39 @@ describe.each(cases)("%s (#5161)", (_n, method, emptyText, ui, what) => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 });
+
+// The Edit IP Address dialog lists the address's own aliases with the same
+// "nothing here" sentence; a failed read there must not read as "No aliases."
+// either, or the operator adds an alias that already exists.
+const { EditAddressModal } = await import("./IPAMPage");
+
+describe("Edit IP Address aliases (#5161)", () => {
+  function openEdit(listAliases: Answer) {
+    const addr = {
+      id: "ip-1",
+      subnet_id: "sub-1",
+      address: "10.1.0.5",
+      hostname: "host-a",
+      description: "",
+      mac_address: null,
+      status: "allocated",
+      custom_fields: {},
+      tags: {},
+    };
+    answer("ipamApi", "getAddress", () => Promise.resolve(addr));
+    answer("ipamApi", "listAliases", listAliases);
+    open(<EditAddressModal address={addr as never} onClose={() => {}} />);
+  }
+
+  it("says the read failed, not that there are none", async () => {
+    openEdit(fails);
+    expect(await screen.findByText(/Couldn't load aliases/)).toBeTruthy();
+    expect(screen.queryByText("No aliases.")).toBeNull();
+  });
+
+  it("a real empty answer still says so", async () => {
+    openEdit(() => Promise.resolve([]));
+    expect(await screen.findByText("No aliases.")).toBeTruthy();
+    expect(screen.queryByText(/Couldn't load aliases/)).toBeNull();
+  });
+});
