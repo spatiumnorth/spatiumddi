@@ -1645,7 +1645,7 @@ export function DashboardPage() {
   });
   // Single groups fetch — drives both the DHCP server-row group-name
   // lookup and the HA panel (groups with >= 2 Kea members).
-  const { data: dhcpGroups = [] } = useQuery({
+  const { data: dhcpGroups = [], error: dhcpGroupsError } = useQuery({
     queryKey: ["dhcp-groups"],
     queryFn: dhcpApi.listGroups,
     refetchInterval: pollUnlessRefused(30_000),
@@ -2857,13 +2857,28 @@ export function DashboardPage() {
                   DHCP Servers ({dhcpServers.length})
                 </h3>
                 <span className="text-[11px] text-muted-foreground">
-                  {dhcpGroups.length} group
-                  {dhcpGroups.length === 1 ? "" : "s"}
-                  {haGroups.length > 0 &&
-                    ` · ${haGroups.length} HA pair${haGroups.length === 1 ? "" : "s"}`}
+                  {dhcpGroupsError ? (
+                    "groups unavailable"
+                  ) : (
+                    <>
+                      {dhcpGroups.length} group
+                      {dhcpGroups.length === 1 ? "" : "s"}
+                      {haGroups.length > 0 &&
+                        ` · ${haGroups.length} HA pair${haGroups.length === 1 ? "" : "s"}`}
+                    </>
+                  )}
                 </span>
               </div>
             </div>
+            {dhcpGroupsError && (
+              <div
+                role="alert"
+                className="border-b px-4 py-2 text-xs"
+                data-testid="dhcp-groups-error"
+              >
+                <ListReadError error={dhcpGroupsError} what="DHCP groups" />
+              </div>
+            )}
             <div className="overflow-x-auto">
               <div className="min-w-[520px] divide-y">
                 {dhcpServers.map((s) => {
@@ -2879,7 +2894,9 @@ export function DashboardPage() {
                       status={
                         !s.agent_approved ? "pending" : (s.status ?? "unknown")
                       }
-                      groupName={group?.name ?? "ungrouped"}
+                      groupName={
+                        group?.name ?? (dhcpGroupsError ? "—" : "ungrouped")
+                      }
                       lastSeen={s.last_health_check_at}
                       maintenance={s.maintenance_mode}
                       configApplyStatus={s.config_apply_status}
