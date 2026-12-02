@@ -1,3 +1,4 @@
+import { armRemovalFocus } from "@/components/ui/focus-return";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -1025,8 +1026,10 @@ export function IPAMTemplatesPage() {
                           confirm(
                             `Delete template "${t.name}"? Applied instances are not removed; their applied_template_id is cleared.`,
                           )
-                        )
+                        ) {
+                          armRemovalFocus();
                           deleteMut.mutate(t.id);
+                        }
                       }}
                       className="rounded-md border px-2 py-1 text-xs text-muted-foreground hover:text-destructive hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
                       aria-label={`Delete template ${t.name}`}

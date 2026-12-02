@@ -1,3 +1,4 @@
+import { armRemovalFocus } from "@/components/ui/focus-return";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -370,6 +371,7 @@ function TargetRow({
                   `Delete target "${target.name}"? Archives stored at the destination are NOT deleted.`,
                 )
               ) {
+                armRemovalFocus();
                 deleteMut.mutate();
               }
             }}
@@ -593,6 +595,7 @@ function ArchiveList({
                     type="button"
                     onClick={() => {
                       if (confirm(`Delete archive ${a.filename}?`)) {
+                        armRemovalFocus();
                         deleteMut.mutate(a.filename);
                       }
                     }}

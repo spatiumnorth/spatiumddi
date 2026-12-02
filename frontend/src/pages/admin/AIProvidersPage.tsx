@@ -1,3 +1,4 @@
+import { armRemovalFocus } from "@/components/ui/focus-return";
 import { pluralize } from "@/lib/count-noun";
 import { useState } from "react";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
@@ -973,8 +974,10 @@ export function AIProvidersPage() {
                       aria-label="Delete provider"
                       title="Delete provider"
                       onClick={() => {
-                        if (confirm(`Delete provider "${p.name}"?`))
+                        if (confirm(`Delete provider "${p.name}"?`)) {
+                          armRemovalFocus();
                           deleteMut.mutate(p.id);
+                        }
                       }}
                       className="rounded-md border px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-destructive"
                     >
