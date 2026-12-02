@@ -383,8 +383,10 @@ page's whois / traceroute report the missing binary). Dropped from the UBI `dhcp
 | [su-exec](https://github.com/ncopa/su-exec) / [gosu](https://github.com/tianon/gosu) | Alpine / Debian pkg | MIT / Apache 2.0 | Privilege drop at entrypoint |
 
 Alpine is pinned at **3.24** (#1037 moved it from 3.23). Alpine 3.24 ships
-Python 3.14, so every agent Dockerfile declares `ARG PYTHON_VERSION=3.14` and
-installs its agent into `/usr/local/lib/python${PYTHON_VERSION}/site-packages`;
+Python 3.14, so the Alpine agent Dockerfiles that declare it (BIND9, Kea,
+PowerDNS, GoBGP and the supervisor) carry `ARG PYTHON_VERSION=3.14` and
+install their agent into `/usr/local/lib/python${PYTHON_VERSION}/site-packages`
+(the Technitium image and the BIND9 and Kea `-ubi` images declare 3.12);
 that `ARG` and the Alpine package set must move together, or the image
 crashloops with a `ModuleNotFoundError` rather than failing the build.
 Dependabot ignores Alpine minor and major updates, so the pin only moves by a
