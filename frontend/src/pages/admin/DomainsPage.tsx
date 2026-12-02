@@ -3,6 +3,7 @@ import { useOwnershipModules } from "@/hooks/useOwnershipModules";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
 import {
@@ -543,12 +544,14 @@ export function DomainsPage() {
                 {bulkRefresh.isPending ? "Refreshing…" : "Bulk refresh WHOIS"}
               </button>
               <button
-                onClick={() => {
+                onClick={(e) => {
                   if (
                     confirm(
                       `Delete ${selected.size} selected domain(s)? This cannot be undone.`,
                     )
                   ) {
+                    // The bar goes when the selection clears (#5121).
+                    handOffFocusOnRemove(e.currentTarget);
                     bulkDel.mutate(Array.from(selected));
                   }
                 }}
