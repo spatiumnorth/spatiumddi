@@ -1358,7 +1358,12 @@ async def commit_subnet_resize(
             f"with {placeholders_created} new one(s)"
         )
     if move_gateway_to_first_usable and subnet.gateway != old_gateway:
-        summary.append(f"Gateway moved {old_gateway} → {subnet.gateway}")
+        # A subnet that never had a gateway (every Split child but one) has
+        # nothing to "move from" (#5163); never print Python's None.
+        if old_gateway:
+            summary.append(f"Gateway moved {old_gateway} → {subnet.gateway}")
+        else:
+            summary.append(f"Gateway set to {subnet.gateway}")
     elif old_gateway:
         summary.append(f"Gateway unchanged ({old_gateway}) — still inside new CIDR")
     if dhcp_servers_notified:
