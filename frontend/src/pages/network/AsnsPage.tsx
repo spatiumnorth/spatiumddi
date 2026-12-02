@@ -396,6 +396,8 @@ export function AsnsPage() {
 
   const bulkDelete = useMutation({
     mutationFn: () => asnsApi.bulkDelete(Array.from(selected)),
+    // A retry from inside the confirm drops the last refusal while it runs.
+    onMutate: () => setBulkError(null),
     onSuccess: () => {
       setBulkError(null);
       setSelected(new Set());

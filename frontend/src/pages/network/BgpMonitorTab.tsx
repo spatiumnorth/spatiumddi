@@ -135,15 +135,23 @@ export function BgpMonitorTab({
 
   const prefixes = prefixesQ.data ?? [];
   const hijacks = hijacksQ.data ?? [];
+  // A refused Add is said inside Track a prefix while it is open (#5124);
+  // once it is closed (Cancel, or Esc while the Add was in flight) the tab
+  // says it, so the reason is never dropped.
+  const tabErr =
+    err ??
+    (!addOpen && addM.isError
+      ? errMsg(addM.error, "Could not add prefix")
+      : null);
 
   return (
     <div className="space-y-6">
-      {err && (
+      {tabErr && (
         <div
           role="alert"
           className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-400"
         >
-          {err}
+          {tabErr}
         </div>
       )}
 
