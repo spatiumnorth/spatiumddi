@@ -1,3 +1,4 @@
+import { armRemovalFocus } from "@/components/ui/focus-return";
 import { countNoun } from "@/lib/count-noun";
 import { useOwnershipModules } from "@/hooks/useOwnershipModules";
 import { ListEmpty } from "@/components/ui/list-read-error";
@@ -637,6 +638,7 @@ export function DomainsPage() {
                         `Delete domain "${d.name}"? This cannot be undone.`,
                       )
                     ) {
+                      armRemovalFocus();
                       del.mutate(d.id);
                     }
                   }}
