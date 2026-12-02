@@ -621,6 +621,7 @@ function AttentionAgentsPanel({
   servers,
   dnsGroups,
   dhcpGroups,
+  dhcpGroupsFailed = false,
 }: {
   servers: {
     id: string;
@@ -637,6 +638,9 @@ function AttentionAgentsPanel({
   }[];
   dnsGroups: DNSServerGroup[];
   dhcpGroups: DHCPServerGroup[];
+  /** The DHCP groups read failed (#5138): a server that names a group we
+   *  could not read is unknown, not "ungrouped". */
+  dhcpGroupsFailed?: boolean;
 }) {
   function groupFor(s: (typeof servers)[number]): {
     id: string | null;
@@ -647,6 +651,8 @@ function AttentionAgentsPanel({
       return { id: g?.id ?? null, name: g?.name ?? "ungrouped" };
     }
     const g = dhcpGroups.find((x) => x.id === s.server_group_id);
+    if (!g && dhcpGroupsFailed && s.server_group_id)
+      return { id: s.server_group_id, name: "—" };
     return { id: g?.id ?? null, name: g?.name ?? "ungrouped" };
   }
 
@@ -2336,6 +2342,7 @@ export function DashboardPage() {
               servers={attentionServers}
               dnsGroups={dnsGroups}
               dhcpGroups={dhcpGroups}
+              dhcpGroupsFailed={!!dhcpGroupsError}
             />
           </WidgetErrorBoundary>
         )}
@@ -2895,7 +2902,10 @@ export function DashboardPage() {
                         !s.agent_approved ? "pending" : (s.status ?? "unknown")
                       }
                       groupName={
-                        group?.name ?? (dhcpGroupsError ? "—" : "ungrouped")
+                        group?.name ??
+                        (dhcpGroupsError && s.server_group_id
+                          ? "—"
+                          : "ungrouped")
                       }
                       lastSeen={s.last_health_check_at}
                       maintenance={s.maintenance_mode}

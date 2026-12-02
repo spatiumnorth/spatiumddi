@@ -50,22 +50,25 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-async function draw(groups: () => Promise<unknown>) {
-  calls["dhcpApi.listServers"] = () =>
-    Promise.resolve([
-      {
-        id: "s1",
-        name: "kea1",
-        host: "10.0.0.1",
-        port: 8000,
-        driver: "kea",
-        agent_approved: true,
-        status: "active",
-        server_group_id: "g1",
-      },
-    ]);
+const kea1 = {
+  id: "s1",
+  name: "kea1",
+  host: "10.0.0.1",
+  port: 8000,
+  driver: "kea",
+  agent_approved: true,
+  status: "active",
+  server_group_id: "g1",
+};
+
+async function draw(
+  groups: () => Promise<unknown>,
+  servers: unknown[] = [kea1],
+  tab = "dhcp",
+) {
+  calls["dhcpApi.listServers"] = () => Promise.resolve(servers);
   calls["dhcpApi.listGroups"] = groups;
-  localStorage.setItem("dashboard-tab", "dhcp");
+  localStorage.setItem("dashboard-tab", tab);
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -103,5 +106,27 @@ describe("failed DHCP groups read (#5138)", () => {
     ).toBeNull();
     expect(text).toMatch(/0 groups/);
     expect(text).toContain("ungrouped");
+  });
+
+  it("a server with no group still reads ungrouped when the read failed", async () => {
+    const text = await draw(
+      () => Promise.reject(new Error("Network Error")),
+      [kea1, { ...kea1, id: "s2", name: "kea2", server_group_id: null }],
+    );
+    expect(text).toContain("kea2");
+    // kea1 names a group the failed read cannot name; kea2 names none.
+    expect(text.match(/ungrouped/g)?.length).toBe(1);
+    expect(text).toContain("—");
+  });
+
+  it("the attention panel does not call a grouped server ungrouped", async () => {
+    const text = await draw(
+      () => Promise.reject(new Error("Network Error")),
+      [{ ...kea1, status: "unreachable" }],
+      "overview",
+    );
+    expect(text).toMatch(/Agents needing attention \(1\)/);
+    expect(text).toContain("kea1");
+    expect(text).not.toContain("ungrouped");
   });
 });
