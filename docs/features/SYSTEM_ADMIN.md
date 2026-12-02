@@ -815,7 +815,7 @@ Same code path is hit whether the archive comes from an upload or a destination 
 
 The restore endpoint is superadmin-only. Operators must type the literal phrase `RESTORE-FROM-BACKUP` server-side to confirm, so accidental drag-and-drops don't nuke the install. Selective restore is opt-in via the section checklist on the restore modal.
 
-A restore replaces the auth tables, so it revokes every session: the browser that applied it is signed out and the `POST /backup/restore` response (duration, pre-restore safety dump path, warnings) usually never reaches it. The restore's audit row (`backup_restored`, written after the replay) stores the same outcome, and `GET /backup/restore/last` (superadmin) returns it, with `performed_at` / `performed_by`, or 404 when none is recorded. The sign-in page says a restore was applied, and **Administration → Backup** shows it as a *Last restore* card after you sign in again. The audit row holds the names of the archive's secret keys, never their values.
+A restore replaces the auth tables, so it revokes every session: the browser that applied it is signed out and the `POST /backup/restore` response (duration, pre-restore safety dump path, warnings) usually never reaches it. The restore's audit row (`backup_restored`, written after the replay) stores the same outcome, and `GET /backup/restore/last` (superadmin) returns it, with `performed_at` / `performed_by`, or `null` (200) when none is recorded. The sign-in page says a restore was applied, and **Administration → Backup** shows it as a *Last restore* card after you sign in again. The audit row holds the names of the archive's secret keys, never their values.
 
 #### Confirmation phrase + selective restore
 
