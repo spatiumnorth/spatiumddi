@@ -751,6 +751,7 @@ export function AIProvidersPage() {
         options: payload.options ?? {},
       });
     },
+    onMutate: () => setTestResult(null),
     onSuccess: (r) => setTestResult(r),
     onError: (err: unknown) =>
       setTestResult({
@@ -770,6 +771,7 @@ export function AIProvidersPage() {
         setRowTestId(null);
       }
     },
+    onMutate: () => setTestResult(null),
     onSuccess: (r) => setTestResult(r),
     onError: (err: unknown) =>
       setTestResult({

@@ -447,6 +447,7 @@ function HostModal({
         client_cert_pem: clientCertPem || undefined,
         client_key_pem: clientKeyPem || undefined,
       }),
+    onMutate: () => setTestResult(null),
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({

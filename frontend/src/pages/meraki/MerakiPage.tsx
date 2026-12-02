@@ -606,6 +606,7 @@ function OrgModal({ org, onClose }: { org?: MerakiOrg; onClose: () => void }) {
         org_id: orgId || undefined,
         api_key: apiKey || undefined,
       }),
+    onMutate: () => setTestResult(null),
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({

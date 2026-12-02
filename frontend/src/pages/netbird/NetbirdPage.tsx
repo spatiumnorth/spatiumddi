@@ -414,6 +414,7 @@ function InstanceModal({
         verify_tls: verifyTls,
         api_key: apiKey || undefined,
       }),
+    onMutate: () => setTestResult(null),
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({

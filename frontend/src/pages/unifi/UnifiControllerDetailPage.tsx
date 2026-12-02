@@ -65,6 +65,7 @@ export function UnifiControllerDetailPage() {
 
   const testMut = useMutation({
     mutationFn: () => unifiApi.testConnection({ controller_id: id }),
+    onMutate: () => setTestResult(null),
     onSuccess: (r) => setTestResult(r),
     onError: (e) =>
       setTestResult({

@@ -651,6 +651,7 @@ export function FirewallModal({
         username: authMode === "keygen" && username ? username : undefined,
         password: authMode === "keygen" && password ? password : undefined,
       }),
+    onMutate: () => setTestResult(null),
     onSuccess: (result) => {
       setTestResult(result);
       // A keygen test mints and returns a fresh API key — capture it into the

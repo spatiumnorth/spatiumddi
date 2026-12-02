@@ -1,3 +1,3 @@
 ### Fixed
 
-- A failed or refused Test Connection in the integration, DHCP/DNS server, AI provider and auth provider dialogs, and on the integration list rows, is now announced to screen readers (`role="alert"`; a passing test is a polite `role="status"`). The form-error guard now also catches a Test result line whose red class is built in an expression (#5123).
+- A failed or refused Test Connection in the integration, DHCP/DNS server, AI provider and auth provider dialogs, and on the integration list rows, is now announced to screen readers (`role="alert"`; a passing test is a polite `role="status"`). Each new Test clears the previous answer first, so a failure after a pass, or the same failure twice, is read out again; a failed webhook Test now stays until the next one instead of vanishing after 6 seconds, and a failed backup Run now is announced too. The form-error guard now also catches a result line whose red class is built in an expression (#5123).

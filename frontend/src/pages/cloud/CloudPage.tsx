@@ -536,6 +536,7 @@ function EndpointModal({
         provider_config: buildProviderConfig(),
         regions: parseCsv(regions),
       }),
+    onMutate: () => setTestResult(null),
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({

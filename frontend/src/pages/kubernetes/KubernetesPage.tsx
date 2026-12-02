@@ -478,6 +478,7 @@ function ClusterModal({
         ca_bundle_pem: caBundlePem || undefined,
         token: token || undefined,
       }),
+    onMutate: () => setTestResult(null),
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({

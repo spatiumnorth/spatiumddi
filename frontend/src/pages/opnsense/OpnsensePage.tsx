@@ -472,6 +472,7 @@ function RouterModal({
         api_key: apiKey || undefined,
         api_secret: apiSecret || undefined,
       }),
+    onMutate: () => setTestResult(null),
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({

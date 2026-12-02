@@ -3331,6 +3331,10 @@ function StorageActionModal({
         device: effectiveDevice || null,
         confirm: destructive ? typed : undefined,
       }),
+    onMutate: () => {
+      setResult(null);
+      setError(null);
+    },
     onSuccess: (r) => {
       setResult(r);
       setError(null);

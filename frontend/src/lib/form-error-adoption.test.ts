@@ -155,7 +155,7 @@ export function plainResultLines(source: string): string[] {
   const out: string[] = [];
   for (const m of source.matchAll(RESULT_OPENING)) {
     const attrs = (m.groups as { attrs: string }).attrs;
-    if (!/\.ok\s*\?|status\s*===\s*"ok"\s*\?/.test(attrs)) continue;
+    if (!/\.(?:ok|success)\s*\?|status\s*===\s*"ok"\s*\?/.test(attrs)) continue;
     if (!/(?:text|border)-(destructive|red-|rose-)/.test(attrs)) continue;
     if (/role=/.test(attrs)) continue;
     out.push(`line ${source.slice(0, m.index).split("\n").length}`);
@@ -304,6 +304,8 @@ describe("dialog refusals are announced (#3821)", () => {
         ),
       ),
     ).toEqual([]);
+    const run = `function X(){ return <div className={\`text-xs \${d.success ? "text-emerald-700" : "text-destructive"}\`}>{d.error}</div>; }`;
+    expect(plainResultLines(run)).toEqual(["line 1"]);
     const cnBox = `function X(){ return <div className={cn("p-2", r.ok ? "bg-emerald-50" : "bg-rose-50 text-rose-800")}>x</div>; }`;
     expect(plainResultLines(cnBox)).toEqual(["line 1"]);
   });
