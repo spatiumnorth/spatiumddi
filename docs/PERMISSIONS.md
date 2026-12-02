@@ -62,7 +62,7 @@ Each entry in `Role.permissions` (JSONB) is an object with this shape:
 | `group`           | Groups — `read` lists them, `admin` creates, edits and deletes them |
 | `role`            | Roles — `read` lists them, `admin` creates, edits, clones and deletes them |
 | `auth_provider`   | LDAP/OIDC/SAML providers — superadmin only            |
-| `custom_field`    | Custom field definitions                              |
+| `custom_field`    | Custom field definitions. `GET /custom-fields` (the list the IPAM dialogs draw their custom-field sections from) also answers a caller without it, for the IPAM types it holds a `read` or `write` grant on, scoped grants included; the address definitions also for a `write` grant on `subnet` or `address_set`, which is what writing an address takes. A resource-scoped API token must cover the type too (#5162). A single definition by id, and every change, still need `custom_field` |
 | `manage_ipam_templates` | IPAM template classes (#26)                     |
 | `settings`        | Platform settings                                     |
 | `api_token`       | API tokens                                            |
