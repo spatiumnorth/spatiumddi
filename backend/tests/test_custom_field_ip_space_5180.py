@@ -63,3 +63,18 @@ async def test_existing_ip_space_definition_stays_deletable(
     assert any(f["name"] == "legacy" for f in got.json())
     r = await client.delete(f"/api/v1/custom-fields/{row.id}", headers=h)
     assert r.status_code in (200, 204), r.text
+
+
+async def test_update_cannot_move_a_definition_to_ip_space(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _headers(db_session)
+    r = await client.post("/api/v1/custom-fields", headers=h, json=_body("subnet"))
+    assert r.status_code == 201, r.text
+    fid = r.json()["id"]
+    r = await client.put(
+        f"/api/v1/custom-fields/{fid}", headers=h, json={"resource_type": "ip_space"}
+    )
+    assert r.status_code < 500, r.text
+    got = await client.get(f"/api/v1/custom-fields/{fid}", headers=h)
+    assert got.json()["resource_type"] == "subnet"

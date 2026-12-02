@@ -26,7 +26,10 @@ vi.mock("@/lib/api", () => ({
   authApi: {
     myPermissions: () => Promise.resolve({ is_superadmin: true, grants: [] }),
   },
-  customFieldsApi: { list: () => Promise.resolve([legacy]) },
+  customFieldsApi: {
+    list: () => Promise.resolve([legacy]),
+    get: () => Promise.resolve(legacy),
+  },
   formatApiError: (e: unknown) => String(e),
 }));
 
@@ -51,5 +54,24 @@ describe("Custom Fields, IP Space (#5180)", () => {
     )) as HTMLSelectElement;
     const values = Array.from(sel.options).map((o) => o.value);
     expect(values).toEqual(["ip_block", "subnet", "ip_address"]);
+  });
+
+  it("shows IP Space, not IP Block, when an existing IP Space field is edited", async () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <CustomFieldsPage />
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText("legacy")).toBeTruthy();
+    fireEvent.click(await screen.findByTitle("Edit"));
+    const sel = (await screen.findByLabelText(
+      "Resource Type",
+    )) as HTMLSelectElement;
+    expect(sel.disabled).toBe(true);
+    expect(sel.value).toBe("ip_space");
+    expect(sel.selectedOptions[0]?.textContent).toBe("IP Space");
   });
 });

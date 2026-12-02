@@ -168,11 +168,15 @@ function FieldModal({
                 disabled={mode === "edit"}
                 className="w-full rounded-md border bg-background px-3 py-1.5 text-sm disabled:opacity-60"
               >
-                {CREATABLE_TYPES.map((t) => (
-                  <option key={t} value={t}>
-                    {RESOURCE_LABELS[t]}
-                  </option>
-                ))}
+                {/* Edit keeps the field's own type, IP Space included, so the
+                    locked select shows what the field is (#5180). */}
+                {(mode === "edit" ? RESOURCE_TYPES : CREATABLE_TYPES).map(
+                  (t) => (
+                    <option key={t} value={t}>
+                      {RESOURCE_LABELS[t]}
+                    </option>
+                  ),
+                )}
               </select>
             </div>
             <div>
