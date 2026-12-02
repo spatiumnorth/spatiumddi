@@ -482,9 +482,11 @@ register with the control plane. Two ways to provide it:
 IPMI / serial console.
 
 1. On the control plane, open **Appliance → Fleet → Pairing codes** and
-   click **New pairing code**. Pick the agent kind (DNS /
-   DHCP / DNS + DHCP for combined boxes), an optional server
-   group, and an expiry (15 min default).
+   click **New pairing code**. Pick a flavour (Ephemeral or
+   Persistent), an expiry (15 min default for ephemeral), and for
+   persistent codes a max-claims limit, plus an optional note.
+   Codes carry no agent kind or server group; assign roles from
+   the Fleet tab after the node is approved.
 2. The UI shows an 8-digit code with a live countdown.
 3. On the agent appliance's installer, pick "Pairing code"
    at the **Bootstrap method** prompt and type the 8 digits.

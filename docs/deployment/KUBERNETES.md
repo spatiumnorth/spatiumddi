@@ -356,35 +356,17 @@ in the UI, so do them in this order.
      -d '{"supervisor_registration_enabled": true}'
    ```
 
-3. **Make the DNS and DHCP agent keys reach the api and worker.** The chart
-   sets `DNS_AGENT_KEY` and `DHCP_AGENT_KEY` on the api and worker only while
-   `dnsAgents.enabled` / `dhcpAgents.enabled` is true. With them off, the
-   roles you assign later stay at `roles_awaiting_key` in the supervisor's
-   log and no role pod starts. Until [#4648](https://github.com/spatiumnorth/spatiumddi/issues/4648)
-   makes the keys an independent value, set both with an empty server list,
-   which injects the keys and starts **no** in-cluster agent pods:
-
-   ```yaml
-   # values.yaml
-   dnsAgents:
-     enabled: true
-     servers: []            # no in-cluster DNS agents
-     agentKey:
-       existingSecret: ddi-dns-agent-key   # or value: <random string>
-   dhcpAgents:
-     enabled: true
-     servers: []            # no in-cluster DHCP agents
-     agentKey:
-       existingSecret: ddi-dhcp-agent-key  # or value: <random string>
-   ```
-
-   Apply it with `helm upgrade`. The api and worker roll, and the supervisor
-   picks the keys up on its next heartbeat. This section will change when
-   #4648 lands.
+3. **Nothing to do for the DNS and DHCP agent keys.** The api and worker
+   carry `DNS_AGENT_KEY` and `DHCP_AGENT_KEY` whatever `dnsAgents.enabled` /
+   `dhcpAgents.enabled` say ([#4648](https://github.com/spatiumnorth/spatiumddi/issues/4648)),
+   so the roles you assign later get their keys with no `dnsAgents` /
+   `dhcpAgents` values set. See [Managed DNS / DHCP agents](#3-managed-dns--dhcp-agents) for where they come
+   from and how to supply your own.
 
 4. **Mint a pairing code.** In **Appliance → Fleet → Pairing codes** create a
-   code. Codes expire within 60 minutes at most, so mint it just before the
-   install.
+   code. An ephemeral code (the default) expires within 60 minutes at most, so mint
+   it just before the install; a persistent code lasts 30 days by default (0
+   means no expiry).
 
 5. **Install the appliance in the agent role.** In the installer pick
    *Additional node* and enter the control-plane URL (`https://<host>`, the
@@ -412,14 +394,15 @@ in the UI, so do them in this order.
 **TLS.** The supervisor pins the certificate the control plane serves on first
 contact (`supervisor.tls.pinned_on_first_contact` in its log), and it does not
 match the hostname against it, so the router's default certificate works and
-no insecure flag is needed. Known caveat, tracked in
-[#4647](https://github.com/spatiumnorth/spatiumddi/issues/4647): the pin is
+no insecure flag is needed. Known caveat
+([#4647](https://github.com/spatiumnorth/spatiumddi/issues/4647)): the pin is
 not one the control plane's appliance CA vouches for, so the supervisor logs
 `supervisor.tls.pin_not_vouched` once after approval and everything still
 works, but Fleet cannot show that certificate's fingerprint for an
 out-of-band comparison, and after the router's certificate is replaced the
-supervisor may not re-pin on its own (re-pair the appliance if it loses
-contact).
+supervisor keeps the old pin until you re-pin it: delete `tls/control-plane.pem`
+under `/var/persist/spatium-supervisor/` and restart `spatium-supervisor`
+(see [APPLIANCE.md](APPLIANCE.md), "Control plane behind an OpenShift Route").
 
 
 ---
@@ -543,7 +526,7 @@ externalRedis:
 Appliance registration (`supervisor_registration_enabled`) is **off** on a
 Helm install, on OpenShift too. An appliance that joins with a pairing code
 while it is off cannot register and idles, with nothing in Fleet. Turn it on
-before the first pairing, either from the UI (**Appliance → Fleet → Pairing →
+before the first pairing, either from the UI (**Appliance → Fleet → Pairing codes →
 Enable registration**) or at install time:
 
 ```yaml

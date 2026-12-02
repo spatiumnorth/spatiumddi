@@ -59,8 +59,8 @@ Each entry in `Role.permissions` (JSONB) is an object with this shape:
 | `audit_log`       | Audit log read                                        |
 | `alert`           | Alert rules and alert events — `read` gates `GET /alerts/rules`, `/alerts/rules/{id}`, `/alerts/rule-types` and `/alerts/events` (they carry resource names). Writing rules, resolving events and forcing an evaluation stay superadmin-only |
 | `user`            | Users — **superadmin only** in practice               |
-| `group`           | Groups — admin required                               |
-| `role`            | Roles — admin required                                |
+| `group`           | Groups — `read` lists them, `admin` creates, edits and deletes them |
+| `role`            | Roles — `read` lists them, `admin` creates, edits, clones and deletes them |
 | `auth_provider`   | LDAP/OIDC/SAML providers — superadmin only            |
 | `custom_field`    | Custom field definitions                              |
 | `manage_ipam_templates` | IPAM template classes (#26)                     |
