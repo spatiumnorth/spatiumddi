@@ -228,6 +228,39 @@ def _readme_text(manifest: dict[str, Any]) -> str:
             "                     restores to be able to read Fernet-encrypted rows.\n"
             "                     DO NOT lose your passphrase — there is no recovery."
         )
+    # #5150: the restore note says what the restore does with THIS archive's
+    # credentials. Only an archive that carries the source keys is rewrapped
+    # (restore.py Phase 7 gates on ``platform_secret_key`` in secrets.enc).
+    if manifest.get("secrets_excluded"):
+        secrets_note = (
+            "Secrets:\n"
+            f"  Credentials, keys and credential digests were scrubbed from {dump_member}\n"
+            "  and this archive carries no key. After restoring, re-enter the\n"
+            "  integration and auth-provider credentials and reset local passwords.\n"
+            "  There is no key to copy anywhere.\n"
+        )
+    elif manifest.get("keys_omitted"):
+        secrets_note = (
+            "Secrets:\n"
+            f"  Stored credentials in {dump_member} are encrypted with the keys of the\n"
+            "  install that wrote this archive, and the archive does not carry them.\n"
+            "  They open only on that install. Restored onto any other install they\n"
+            "  cannot be re-encrypted and must be re-entered by hand.\n"
+        )
+    else:
+        secrets_note = (
+            "Secrets and cross-install restores:\n"
+            f"  Stored credentials in {dump_member} are encrypted with the source\n"
+            "  install's keys. When you restore onto a different install, the restore\n"
+            "  decrypts each one with the key recovered from secrets.enc (using your\n"
+            "  passphrase) and re-encrypts it under the destination's own keys. You do\n"
+            "  NOT copy any key into the destination's .env or secret store, and you\n"
+            "  should not: replacing the destination's keys afterwards would make the\n"
+            "  re-encrypted credentials unreadable.\n"
+            "  If the restore reports that the rewrap stopped part-way, run the restore\n"
+            "  again or re-enter the affected credentials.\n"
+            "  Same-install restores (the same keys) need no rewrap.\n"
+        )
     return f"""SpatiumDDI backup — {manifest.get("created_at", "(unknown time)")}
 
 This archive contains a snapshot of one SpatiumDDI install:
@@ -246,18 +279,7 @@ go to Administration -> Backup, on the Manual tab click "Restore from file",
 upload this zip, supply your passphrase, type the confirmation phrase,
 and click Apply. Restoring overwrites the destination install's data.
 
-Secrets and cross-install restores:
-  Stored credentials in {dump_member} are encrypted with the source
-  install's keys. When you restore onto a different install, the restore
-  decrypts each one with the key recovered from secrets.enc (using your
-  passphrase) and re-encrypts it under the destination's own keys. You do
-  NOT copy any key into the destination's .env or secret store, and you
-  should not: replacing the destination's keys afterwards would make the
-  re-encrypted credentials unreadable.
-  If the restore reports that the rewrap stopped part-way, run the restore
-  again or re-enter the affected credentials.
-  Same-install restores (matching SECRET_KEY) need no rewrap.
-"""
+{secrets_note}"""
 
 
 async def _run_pg_dump_plain(out_path: Path) -> None:
