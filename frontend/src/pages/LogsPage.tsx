@@ -1371,7 +1371,8 @@ function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
           {(q || qtype || clientIp || view || rcode || since) && (
             <button
               type="button"
-              onClick={() => {
+              onClick={(e) => {
+                handOffFocusOnRemove(e.currentTarget);
                 setQ("");
                 setQtype("");
                 setClientIp("");

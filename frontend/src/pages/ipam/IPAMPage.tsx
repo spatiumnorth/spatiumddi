@@ -7007,7 +7007,8 @@ export function SubnetDetail({
                       <th className="px-4 py-2 text-right">
                         {hasActiveFilter && (
                           <button
-                            onClick={() => {
+                            onClick={(e) => {
+                              handOffFocusOnRemove(e.currentTarget);
                               setColFilters({
                                 address: "",
                                 hostname: "",
@@ -15623,15 +15624,16 @@ export function BlockDetailView({
                     <th className="px-4 py-2 text-right">
                       {Object.values(blockFilter).some(Boolean) && (
                         <button
-                          onClick={() =>
+                          onClick={(e) => {
+                            handOffFocusOnRemove(e.currentTarget);
                             setBlockFilter({
                               network: "",
                               name: "",
                               router: "",
                               vlan: "",
                               status: "",
-                            })
-                          }
+                            });
+                          }}
                           title="Clear all filters"
                           className="rounded p-0.5 text-primary hover:text-destructive"
                         >
@@ -16687,15 +16689,16 @@ export function SpaceTableView({
                   <th className="px-4 py-2 text-right">
                     {hasSpaceFilter && (
                       <button
-                        onClick={() =>
+                        onClick={(e) => {
+                          handOffFocusOnRemove(e.currentTarget);
                           setSpaceFilter({
                             network: "",
                             name: "",
                             router: "",
                             vlan: "",
                             status: "",
-                          })
-                        }
+                          });
+                        }}
                         title="Clear all filters"
                         className="rounded p-0.5 text-primary hover:text-destructive"
                       >

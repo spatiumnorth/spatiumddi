@@ -1,3 +1,4 @@
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { pluralize } from "@/lib/count-noun";
 import { Fragment, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
@@ -276,7 +277,10 @@ export function AuditPage() {
                 <th className="px-2 py-2 text-right">
                   {hasActiveFilter && (
                     <button
-                      onClick={clearFilters}
+                      onClick={(e) => {
+                        handOffFocusOnRemove(e.currentTarget);
+                        clearFilters();
+                      }}
                       title="Clear all filters"
                       className="rounded p-0.5 text-primary hover:text-destructive"
                     >
