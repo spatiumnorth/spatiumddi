@@ -347,6 +347,21 @@ def test_it_selects_the_pods_a_shutdown_left_and_nothing_else() -> None:
     assert _names(mod.leftovers(LEFT + STAYS, NODE)) == _names(LEFT)
 
 
+def test_a_pod_refused_at_admission_during_shutdown_is_selected() -> None:
+    """#5255: Failed, status.reason NodeShutdown, no DisruptionTarget condition."""
+    mod = _module()
+    refused = _pod("spatium-control-spatiumddi-api-64554b86fc-rf1sd", phase="Failed")
+    refused["status"]["reason"] = "NodeShutdown"
+    refused["status"]["message"] = "Pod was rejected as the node is shutting down."
+    other = _pod("spatium-control-spatiumddi-api-64554b86fc-ot2he", phase="Failed")
+    other["status"]["reason"] = "Evicted"
+    running = _pod("spatium-control-spatiumddi-api-64554b86fc-ru3ng", phase="Running")
+    running["status"]["reason"] = "NodeShutdown"
+    elsewhere = _pod("coredns-84f99c5dfc-el5ew", node="ddipg-member-1", phase="Failed")
+    elsewhere["status"]["reason"] = "NodeShutdown"
+    assert _names(mod.leftovers([refused, other, running, elsewhere], NODE)) == _names([refused])
+
+
 def test_the_kubelets_shutdown_message_is_what_it_matches() -> None:
     mod = _module()
     assert mod.shutdown_condition(_pod("a", cond=_shutdown())) is not None
