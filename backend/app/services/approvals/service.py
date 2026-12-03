@@ -1010,6 +1010,35 @@ async def approval_refusal_at_target(
     return DecisionForbidden(str(target)) if target is not None else None
 
 
+async def scope_drift_refusal(
+    db: AsyncSession, approver: User, cr: ChangeRequest
+) -> DecisionError | None:
+    """The scope-drift refusal the approve press would answer, read without pressing (#5142).
+
+    The queue's per-row ``can_approve`` asks only who the approver is, so a row
+    whose preview no longer matches what was queued read as approvable on every
+    reload and for every other approver until a press was refused. This re-runs
+    the preview and applies step 5b's rule (gate rows only, an idempotent or
+    unsuccessful preview is not drift), so the list can say so. Read-only; any
+    failure of the preview answers ``None`` and leaves the press to decide.
+    """
+    from app.services.ai import operations  # noqa: PLC0415
+
+    if cr.origin != "gate" or cr.state != "pending":
+        return None
+    op = operations.get_operation(cr.operation)
+    if op is None:
+        return None
+    try:
+        args = op.args_model.model_validate(cr.args or {})
+        preview = await op.preview(db, approver, args)
+    except Exception:  # noqa: BLE001 — the press answers a failing preview itself
+        return None
+    if not preview.ok or preview.idempotent or preview.preview_text == cr.preview_text:
+        return None
+    return DecisionConflict(SCOPE_CHANGED_MESSAGE)
+
+
 async def approve_change_request(
     db: AsyncSession,
     cr_id: UUID,

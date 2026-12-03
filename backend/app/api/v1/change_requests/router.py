@@ -70,6 +70,7 @@ from app.services.approvals.service import (
     list_change_requests,
     mark_cancelled,
     reject_change_request,
+    scope_drift_refusal,
 )
 
 router = APIRouter()
@@ -347,7 +348,16 @@ async def list_requests(
         limit=max(1, min(limit, 500)),
         offset=max(0, offset),
     )
-    return [_cr_to_response(r, current_user) for r in rows]
+    out = [_cr_to_response(r, current_user) for r in rows]
+    # #5142: a pending row whose scope drifted since it was queued reads as
+    # approvable to every approver until a press is refused. Say so on the row.
+    for r, item in zip(rows, out, strict=True):
+        if item.can_approve:
+            drift = await scope_drift_refusal(db, current_user, r)
+            if drift is not None:
+                item.can_approve = False
+                item.approve_blocked_reason = str(drift)
+    return out
 
 
 # ── Approval policies (operator-tunable rules) ─────────────────────────────

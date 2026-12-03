@@ -314,7 +314,7 @@ function RequestRow({
   cr,
   canApprove,
   canCancel,
-  scopeChanged,
+  scopeChanged: scopeChangedHere,
   onDecide,
   onCancel,
 }: {
@@ -326,6 +326,11 @@ function RequestRow({
   onCancel: (cr: ChangeRequest) => void;
 }) {
   const isPending = cr.state === "pending";
+  // The server reads the drift on every list (#5142), so a reload or another
+  // approver sees it too; the page's own memory still covers the press itself.
+  const scopeChanged =
+    scopeChangedHere ||
+    (cr.approve_blocked_reason ?? "").startsWith(SCOPE_CHANGED_PREFIX);
   return (
     <tr className="border-b align-top">
       <td className="px-3 py-2">
