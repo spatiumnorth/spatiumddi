@@ -13260,7 +13260,7 @@ export function BlocklistDetail({
           </div>
           <FormError>
             {newTooLong
-              ? `Add: the name is too long (${newDomain.trim().length} characters; the maximum is ${BLOCKLIST_DOMAIN_MAX})`
+              ? `Add: the name is too long (over the ${BLOCKLIST_DOMAIN_MAX}-character limit)`
               : refusal(addEntry, "Add", "Could not add the domain")}
           </FormError>
           {bulkResult && (
