@@ -151,3 +151,31 @@ async def test_azure_same_account_name_needs_no_key(client: AsyncClient, db_sess
         client, db_session, "azure_blob", _AZURE, {"account_name": "acctone", "container": "d"}
     )
     assert res.status_code == 200, res.text
+
+
+@pytest.mark.asyncio
+async def test_azure_move_to_account_key_drops_connection_string(
+    client: AsyncClient, db_session: AsyncSession
+):
+    """A new account name with a new account key, on a destination that
+    stored a connection string, switches auth mode: the connection string is
+    taken away, not kept, so it is not asked for (#5151)."""
+    stored = {"account_name": "", "container": "c", "connection_string": _enc("cs")}
+    t, _, res = await _patch(
+        client, db_session, "azure_blob", stored, {"account_name": "acctwo", "account_key": "k2"}
+    )
+    assert res.status_code == 200, res.text
+    await db_session.refresh(t)
+    assert t.config["account_name"] == "acctwo"
+    assert t.config.get("account_key")
+    assert not t.config.get("connection_string")
+
+
+@pytest.mark.asyncio
+async def test_azure_connection_string_kept_on_account_name_change_is_refused(
+    client: AsyncClient, db_session: AsyncSession
+):
+    stored = {"account_name": "acctone", "container": "c", "connection_string": _enc("cs")}
+    _, _, res = await _patch(client, db_session, "azure_blob", stored, {"account_name": "acctwo"})
+    assert res.status_code == 422, res.text
+    assert "connection_string" in res.json()["detail"]
