@@ -526,7 +526,7 @@ async def preview_subnet_merge(
     trashed = (
         (
             await db.execute(
-                select(DHCPScope.id)
+                select(DHCPScope.id, DHCPScope.name)
                 .where(
                     DHCPScope.subnet_id.in_([s.id for s in sources]),
                     DHCPScope.deleted_at.is_not(None),
@@ -534,17 +534,18 @@ async def preview_subnet_merge(
                 .execution_options(include_deleted=True)
             )
         )
-        .scalars()
+        .tuples()
         .all()
     )
-    for trashed_id in trashed:
+    for trashed_id, trashed_name in trashed:
         conflicts.append(
             MergeConflict(
                 type="dhcp_scope_in_trash",
                 detail=(
-                    f"DHCP scope {trashed_id} is in the Trash on a source subnet and "
-                    "would be permanently deleted with it. Restore it (Administration, "
-                    "Trash) or delete it permanently there first."
+                    f"DHCP scope {trashed_name!r} ({trashed_id}) is in the Trash on "
+                    "a source subnet and would be permanently deleted with it. "
+                    "Restore it (Administration, Trash) or delete it "
+                    "permanently there first."
                 ),
             )
         )

@@ -400,22 +400,23 @@ async def preview_subnet_split(
     trashed = (
         (
             await db.execute(
-                select(DHCPScope.id)
+                select(DHCPScope.id, DHCPScope.name)
                 .where(DHCPScope.subnet_id == subnet.id, DHCPScope.deleted_at.is_not(None))
                 .execution_options(include_deleted=True)
             )
         )
-        .scalars()
+        .tuples()
         .all()
     )
-    for trashed_id in trashed:
+    for trashed_id, trashed_name in trashed:
         conflicts.append(
             SplitConflict(
                 type="dhcp_scope_in_trash",
                 detail=(
-                    f"DHCP scope {trashed_id} is in the Trash on this subnet and would be "
-                    "permanently deleted with it. Restore it (Administration, Trash) or "
-                    "delete it permanently there first."
+                    f"DHCP scope {trashed_name!r} ({trashed_id}) is in the Trash on "
+                    "this subnet and would be permanently deleted with it. "
+                    "Restore it (Administration, Trash) or delete it "
+                    "permanently there first."
                 ),
             )
         )

@@ -70,6 +70,7 @@ async def test_split_refuses_trashed_scope(db_session: AsyncSession) -> None:
     preview = await preview_subnet_split(db_session, subnet, 25)
     assert [c.type for c in preview.conflicts] == ["dhcp_scope_in_trash"]
     assert str(scope_id) in preview.conflicts[0].detail
+    assert "'trashed'" in preview.conflicts[0].detail
 
     with pytest.raises(SplitError) as exc:
         await commit_subnet_split(db_session, subnet, 25, confirm_cidr="10.0.0.0/24")
@@ -87,6 +88,7 @@ async def test_merge_refuses_trashed_scope(db_session: AsyncSession) -> None:
     preview = await preview_subnet_merge(db_session, a, [b.id])
     assert [c.type for c in preview.conflicts] == ["dhcp_scope_in_trash"]
     assert str(scope_id) in preview.conflicts[0].detail
+    assert "'trashed'" in preview.conflicts[0].detail
 
     with pytest.raises(MergeError) as exc:
         await commit_subnet_merge(db_session, a, [b.id], confirm_cidr="10.0.0.0/24")
