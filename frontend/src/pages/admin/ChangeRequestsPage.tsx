@@ -1083,7 +1083,10 @@ export function ChangeRequestsPage() {
               request — a different operator holding{" "}
               <span className="font-mono">approve,change_request</span> plus the
               operation's own permission approves, and it executes under the
-              approver's identity after a stale-state re-check.
+              approver's identity after a stale-state re-check. A permanent
+              delete (subnet, block, space, DNS zone, DHCP scope), a DHCP server
+              group delete or a Trash purge needs an approver who is a
+              superadmin; the row's Approve says so when it is disabled.
             </p>
           </div>
         </div>
