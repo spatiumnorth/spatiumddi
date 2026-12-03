@@ -1246,13 +1246,14 @@ function LogStreamsSection({
         Filter column and raised by the <code>log_forward_dropping</code>{" "}
         alert).
         {!formatOk &&
-          " Streams need the RFC 5424 + JSON, RFC 3164 or JSON lines format."}
+          " Streams need the RFC 5424 + JSON, RFC 3164 or JSON lines format; saving in this format turns them off."}
       </p>
       <label className="flex items-center gap-2 text-xs">
         <input
           type="checkbox"
           disabled={!formatOk}
-          checked={!!form.stream_dns_query_log}
+          // A format that cannot carry a stream turns it off on save (#5136).
+          checked={formatOk && !!form.stream_dns_query_log}
           onChange={(e) =>
             setForm({ ...form, stream_dns_query_log: e.target.checked })
           }
@@ -1330,7 +1331,8 @@ function LogStreamsSection({
         <input
           type="checkbox"
           disabled={!formatOk}
-          checked={!!form.stream_dhcp_activity_log}
+          // A format that cannot carry a stream turns it off on save (#5136).
+          checked={formatOk && !!form.stream_dhcp_activity_log}
           onChange={(e) =>
             setForm({ ...form, stream_dhcp_activity_log: e.target.checked })
           }

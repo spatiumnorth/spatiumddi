@@ -4007,6 +4007,29 @@ def _apply_body(t: AuditForwardTarget, body: AuditTargetBody) -> None:
         setattr(t, col, None)
 
 
+def _drop_streams_on_switch(t: AuditForwardTarget, body: AuditTargetUpdate) -> None:
+    """Turn the log streams off when a switch moves the target off them.
+
+    A kind other than syslog, or a format that cannot carry a stream, is
+    refused while a stream is on (#4545), and the dialog hides the stream
+    boxes for any other kind and disables them for such a format, so a
+    switch could only be saved by switching back first (#5136). A switch the
+    body makes now also turns off each stored stream the body does not name;
+    a stream the body itself turns on is still refused. Only the body is
+    changed here: the row is written by :func:`_apply_body`, after the check.
+    """
+    sent = body.model_fields_set
+    if not {"kind", "format"} & sent:
+        return
+    kind = body.kind if "kind" in sent else t.kind
+    fmt = body.format if "format" in sent else t.format
+    if kind == "syslog" and fmt in log_stream_forward.STREAM_FORMATS:
+        return
+    for field in ("stream_dns_query_log", "stream_dhcp_activity_log"):
+        if field not in sent and getattr(t, field):
+            setattr(body, field, False)
+
+
 def _check_merged_target(t: AuditForwardTarget, body: AuditTargetUpdate) -> None:
     """422 when the target as it would be stored is incomplete (#3926).
 
@@ -4225,6 +4248,7 @@ async def update_audit_target(
     if row is None:
         raise HTTPException(status_code=404, detail="Target not found")
     old_value = _forward_snapshot(row)
+    _drop_streams_on_switch(row, body)
     _check_merged_target(row, body)
     _apply_body(row, body)
     _audit_forward_target(db, current_user, "update", row, old_value=old_value)

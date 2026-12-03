@@ -735,7 +735,8 @@ async def update_controller(
     changes = body.model_dump(exclude_unset=True)
     # The move check asks only for the credential the post-change auth kind
     # uses; the other kind's is dropped below (#5136, #5137).
-    unused = _unused_credentials(changes.get("auth_kind", c.auth_kind))
+    # ``or``: an explicit ``auth_kind: null`` is no switch.
+    unused = _unused_credentials(changes.get("auth_kind") or c.auth_kind)
     require_secret_with_destination_change(
         c,
         changes,
@@ -798,9 +799,11 @@ async def update_controller(
                 c.password_encrypted = encrypt_str(v)
         else:
             setattr(c, k, v)
+    dropped = [col.removesuffix("_encrypted") for col in unused if getattr(c, col)]
     for col in unused:
-        if getattr(c, col):
-            setattr(c, col, b"")
+        setattr(c, col, b"")
+    if dropped:
+        changes["credentials_cleared"] = dropped
 
     if block_sync_cleared:
         changes["block_sync_credentials_cleared"] = True

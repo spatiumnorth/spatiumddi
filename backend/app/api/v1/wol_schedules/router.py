@@ -907,7 +907,9 @@ async def update_calendar(
     # Only a CalDAV calendar authenticates; an iCal feed is fetched with no
     # credential, so a switch to it drops the password and the move check
     # does not ask for one the dialog no longer draws (#5136, #5137).
-    uses_password = fields.get("kind", row.kind) == "caldav"
+    # ``or``: an explicit ``kind: null`` keeps the kind (see below), so it
+    # must not read as a switch away from CalDAV.
+    uses_password = (fields.get("kind") or row.kind) == "caldav"
     require_secret_with_destination_change(
         row,
         fields,
