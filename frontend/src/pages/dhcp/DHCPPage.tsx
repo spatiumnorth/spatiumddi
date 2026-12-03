@@ -6,6 +6,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { humanTime } from "../network/_shared";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useStickyLocation } from "@/lib/stickyLocation";
+import { useAutoSelectOnly } from "@/lib/useAutoSelectOnly";
 import {
   useMutation,
   useQueries,
@@ -147,10 +148,13 @@ function GroupSidebar({
   selection,
   onSelect,
   onCreateGroup,
+  autoExpandGroupId,
 }: {
   selection: Selection;
   onSelect: (s: Selection) => void;
   onCreateGroup: () => void;
+  // #5069 — a group the page just auto-selected; open it like a click would.
+  autoExpandGroupId?: string | null;
 }) {
   // #1339 — every DHCP server group, server and Kea-tab write takes a
   // superadmin (the DHCP routers' handlers take SuperAdmin).
@@ -176,6 +180,12 @@ function GroupSidebar({
     queryFn: () => dhcpApi.listServers(),
   });
   const ungrouped = serversData ?? [];
+
+  useEffect(() => {
+    if (autoExpandGroupId)
+      setExpanded((prev) => new Set([...prev, autoExpandGroupId]));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoExpandGroupId]);
 
   function toggle(id: string) {
     setExpanded((prev) => {
@@ -3677,6 +3687,9 @@ export function DHCPPage() {
   // standalone ServerDetailView is still reachable via the sidebar tree
   // and from the modal's "Open full view" button.
   const [modalServer, setModalServer] = useState<DHCPServer | null>(null);
+  const [autoExpandGroupId, setAutoExpandGroupId] = useState<string | null>(
+    null,
+  );
   const urlRestored = useRef(false);
 
   // Pull cached group + server lists (populated by the sidebar query) so we
@@ -3746,6 +3759,19 @@ export function DHCPPage() {
       if (group) setSelectionState({ type: "group", group });
     }
   }, [allGroups, allServers, searchParams]);
+
+  // #5069 — a lone server group opens selected and expanded, as if clicked.
+  useAutoSelectOnly({
+    ready: allGroups !== undefined,
+    entries: allGroups ?? [],
+    hasSelection: selection != null,
+    urlParams: ["group", "server"],
+    stickyKey: "spatium.lastUrl.dhcp",
+    onSelect: (g: DHCPServerGroup) => {
+      setSelection({ type: "group", group: g });
+      setAutoExpandGroupId(g.id);
+    },
+  });
 
   const deleteGroupMut = useMutation({
     mutationFn: (id: string) => dhcpApi.deleteGroup(id),
@@ -3826,6 +3852,7 @@ export function DHCPPage() {
         selection={selection}
         onSelect={setSelection}
         onCreateGroup={() => setShowCreateGroup(true)}
+        autoExpandGroupId={autoExpandGroupId}
       />
 
       <div className="flex-1 overflow-hidden">
