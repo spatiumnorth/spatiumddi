@@ -279,6 +279,20 @@ Default ruleset (enforced, cannot be deleted):
 - Allow: all established/related
 - Deny: all other inbound
 
+### 2.10 Certificates (`/admin/certificates`)
+
+The TLS certificate store has its own page in the left menu, under
+Administration → Identity next to Auth Providers (#5071). It lists, uploads,
+generates CSRs for, issues from Let's Encrypt (when the `security.certificates`
+module is on), activates and deletes certificates, and is the same on Docker
+Compose, Kubernetes and the appliance. Activating a certificate as the Web UI
+certificate is appliance-only. The entry shows to anyone who can read
+`certificate_store` (or `appliance`); the module gates only the Let's Encrypt
+client inside the page. DNS server groups pick their DoT / DoH / DoQ
+certificate from this store. Appliance → Fleet → Web UI Certificate keeps a
+card with the served certificate, its fingerprint and expiry, and a link here;
+the older `/appliance?tab=tls` link redirects to the page.
+
 ### 2.4 Users and Groups (Platform-Level)
 
 Separate from IP-range-scoped permissions — this section manages:

@@ -16,6 +16,7 @@
 import { describe, expect, it } from "vitest";
 import {
   baseMainNav,
+  adminIdentityNav,
   coreIpamNav,
   dnsSectionNav,
   filterNav,
@@ -97,5 +98,39 @@ describe("Network Devices (SNMP) lives under Integrations (#4656)", () => {
     expect(ls).toEqual(
       [...ls].sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base" })),
     );
+  });
+});
+
+describe("Certificates nav entry (#5071)", () => {
+  const entry = () => adminIdentityNav.find((e) => e.label === "Certificates")!;
+  const grants =
+    (...g: string[]) =>
+    (a: string, r: string) =>
+      g.includes(`${a}:${r}`);
+
+  it("sits in the Identity group, right after Auth Providers", () => {
+    const names = adminIdentityNav.map((e) => e.label);
+    expect(names.indexOf("Certificates")).toBe(
+      names.indexOf("Auth Providers") + 1,
+    );
+    expect(entry().to).toBe("/admin/certificates");
+  });
+
+  it("shows for anyone who can read the store, with the module on or off", () => {
+    for (const mods of [
+      new Set<string>(),
+      new Set(["security.certificates"]),
+    ]) {
+      const on = (id: string) => mods.has(id);
+      for (const g of ["read:certificate_store", "read:appliance"]) {
+        expect(filterNav([entry()], on, grants(g))).toHaveLength(1);
+      }
+    }
+  });
+
+  it("is hidden from a caller who cannot read the store", () => {
+    expect(
+      filterNav([entry()], () => true, grants("read:dns_zone")),
+    ).toHaveLength(0);
   });
 });

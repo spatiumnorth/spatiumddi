@@ -3013,11 +3013,13 @@ on :53 stays up, so turning DoT on never cuts off existing clients.
 The listeners serve a certificate from the existing
 `appliance_certificate` store — the same one behind the Web UI cert and
 the embedded ACME client (#438). Issue or upload once under
-Appliance → Fleet → Web UI Certificate, then point the group at it
-(`dns_server_options.tls_certificate_id`). On Docker Compose or Kubernetes
-the same store is on Fleet as **TLS certificates** (upload / CSR / Let's
-Encrypt; only activating a certificate as the Web UI certificate is
-appliance-specific), and it is also reachable through the API —
+**Certificates** (left menu, Administration → Identity; the page is
+`/admin/certificates`), then point the group at it
+(`dns_server_options.tls_certificate_id`; the group's certificate picker has a
+**Manage certificates** link to the page). The page is the same on every
+install type — Docker Compose and Kubernetes included — and offers upload /
+CSR / Let's Encrypt; only activating a certificate as the Web UI certificate is
+appliance-specific. The store is also reachable through the API —
 `POST /api/v1/appliance/tls/upload` (PEM + key),
 `POST /api/v1/appliance/tls/csr`, or `POST /api/v1/appliance/acme/issue`
 for Let's Encrypt. The group's certificate picker lists whatever is stored

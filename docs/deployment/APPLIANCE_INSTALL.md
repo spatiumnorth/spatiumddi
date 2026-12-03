@@ -185,7 +185,7 @@ a real password when prompted.
 
 Two things worth doing straight away:
 
-- **Replace the certificate** under **Appliance → Fleet → Web UI Certificate** —
+- **Replace the certificate** on the **Certificates** page (**Appliance → Fleet → Web UI Certificate** shows the served certificate and links to it) —
   paste a PEM and key, generate a CSR on the server, or issue one from
   Let's Encrypt with the built-in ACME client. The web tier reloads on its
   own.
