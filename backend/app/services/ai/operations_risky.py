@@ -2106,7 +2106,44 @@ def _purge_trashed_preview(trash_type: str) -> Any:
                     .execution_options(include_deleted=True)
                 )
             ).scalar_one()
-            text += f"; cascades {scope_count} DHCP scope(s) + {ip_count} IP row(s)"
+            # The purge also withdraws the DNS records IPAM published for those
+            # addresses and the reverse zones it auto-created, worded as the
+            # subnet's own permanent delete words it.
+            text += (
+                f"; cascades {scope_count} DHCP scope(s) + {ip_count} IP row(s)"
+                " + auto DNS cleanup"
+            )
+        elif trash_type == "dhcp_scope":
+            # A scope's purge takes its pools and reservations (trashed with it).
+            from app.models.dhcp import DHCPPool, DHCPStaticAssignment  # noqa: PLC0415
+
+            pool_count = (
+                await db.execute(
+                    select(func.count(DHCPPool.id))
+                    .where(DHCPPool.scope_id == target.id)
+                    .execution_options(include_deleted=True)
+                )
+            ).scalar_one()
+            static_count = (
+                await db.execute(
+                    select(func.count(DHCPStaticAssignment.id))
+                    .where(DHCPStaticAssignment.scope_id == target.id)
+                    .execution_options(include_deleted=True)
+                )
+            ).scalar_one()
+            text += f"; cascades {pool_count} DHCP pool(s) + {static_count} reservation(s)"
+        elif trash_type == "dns_zone":
+            # A zone's purge takes its records, the trashed ones included.
+            from app.models.dns import DNSRecord  # noqa: PLC0415
+
+            record_count = (
+                await db.execute(
+                    select(func.count(DNSRecord.id))
+                    .where(DNSRecord.zone_id == target.id)
+                    .execution_options(include_deleted=True)
+                )
+            ).scalar_one()
+            text += f"; cascades {record_count} DNS record(s)"
         return PreviewResult(ok=True, detail="ready", preview_text=text + "; it cannot be restored")
 
     return _preview
