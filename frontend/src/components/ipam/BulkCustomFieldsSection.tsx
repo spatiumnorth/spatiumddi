@@ -6,8 +6,9 @@ import type { CustomField } from "@/lib/api";
 // Bulk edit dialogs (#4304). A field is written only when its own box is
 // ticked; a ticked field left empty is sent as null, which the bulk-edit
 // APIs read as "remove this key". A ticked boolean has no empty state: it
-// starts as false (No), the value its unchecked box shows (#5159). The dialog builds the payload from
-// `optIn` + `values` (see `bulkCustomFieldChanges` in ./bulk-custom-fields).
+// starts as false (No), the value its unchecked box shows (#5159). The dialog
+// builds the payload from `optIn` + `values` (see `bulkCustomFieldChanges` in
+// ./bulk-custom-fields).
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-inset focus:ring-ring";
@@ -48,7 +49,8 @@ export function BulkCustomFieldsSection({
           <p className="text-[11px] text-muted-foreground -mt-1">
             Tick the box next to each field you want to change — only ticked
             fields are written to {target}. Leaving a ticked field empty clears
-            it on every one of the {target}.
+            it on every one of the {target}; a ticked yes/no field writes the
+            value its box shows.
           </p>
           <div className="space-y-3">
             {definitions.map((def) => {

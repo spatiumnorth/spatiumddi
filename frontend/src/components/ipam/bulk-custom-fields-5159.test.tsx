@@ -31,11 +31,37 @@ function Harness() {
   );
 }
 
+/** The value checkbox drawn under a ticked field. */
+function valueBox(label: string): HTMLInputElement {
+  const row = screen.getByLabelText(label).closest("div");
+  const box = row?.querySelector<HTMLInputElement>(
+    '.pl-5 input[type="checkbox"]',
+  );
+  if (!box) throw new Error(`no value box under ${label}`);
+  return box;
+}
+
 describe("bulk custom fields boolean (#5159)", () => {
   it("a ticked boolean left as drawn is written false, not removed", () => {
     render(<Harness />);
     fireEvent.click(screen.getByLabelText("Flag"));
     expect(latest).toEqual({ flag: false });
+  });
+
+  it("the value box draws the stored value, and clicks change it", () => {
+    render(<Harness />);
+    fireEvent.click(screen.getByLabelText("Flag"));
+    const box = valueBox("Flag");
+    expect(box.checked).toBe(false);
+    fireEvent.click(box);
+    expect(valueBox("Flag").checked).toBe(true);
+    expect(latest).toEqual({ flag: true });
+    // Unticking the field and ticking it again keeps the value it showed.
+    fireEvent.click(screen.getByLabelText("Flag"));
+    expect(latest).toEqual({});
+    fireEvent.click(screen.getByLabelText("Flag"));
+    expect(valueBox("Flag").checked).toBe(true);
+    expect(latest).toEqual({ flag: true });
   });
 
   it("an unticked field is not in the payload", () => {
