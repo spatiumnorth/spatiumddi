@@ -1,0 +1,65 @@
+import { describe, expect, it, vi } from "vitest";
+import { StaleKeysError, mergeKeyedMap, mergeMapsIntoDiff } from "./keyedMerge";
+
+describe("mergeKeyedMap (#5084)", () => {
+  it("keeps another client's change to a key the operator left alone", () => {
+    const out = mergeKeyedMap(
+      { ta: "one", tb: "two" },
+      { ta: "one-second", tb: "two" },
+      { ta: "one", tb: "two-second" },
+      "The tag",
+    );
+    expect(out).toEqual({ ta: "one-second", tb: "two-second" });
+  });
+
+  it("applies an added and a removed key onto the stored map", () => {
+    const out = mergeKeyedMap(
+      { a: 1, b: 2 },
+      { b: 2, c: 3 },
+      { a: 1, b: 2, d: 4 },
+      "The tag",
+    );
+    expect(out).toEqual({ b: 2, c: 3, d: 4 });
+  });
+
+  it("refuses a key both changed, naming it", () => {
+    expect(() =>
+      mergeKeyedMap({ ta: "1" }, { ta: "2" }, { ta: "3" }, "The tag"),
+    ).toThrow(StaleKeysError);
+    expect(() =>
+      mergeKeyedMap({ ta: "1" }, { ta: "2" }, { ta: "3" }, "The tag"),
+    ).toThrow(/The tag ta was changed by someone else/);
+  });
+
+  it("accepts a key both changed to the same value", () => {
+    expect(mergeKeyedMap({ ta: "1" }, { ta: "2" }, { ta: "2" }, "x")).toEqual({
+      ta: "2",
+    });
+  });
+});
+
+describe("mergeMapsIntoDiff (#5084)", () => {
+  it("rewrites a changed map and drops one the merge leaves as stored", async () => {
+    const diff: Record<string, unknown> = {
+      tags: { ta: "one-second", tb: "two" },
+      custom_fields: { f: "x" },
+    };
+    const load = vi.fn().mockResolvedValue({
+      tags: { ta: "one", tb: "two-second" },
+      custom_fields: { f: "x" },
+    });
+    await mergeMapsIntoDiff(
+      diff,
+      { tags: { ta: "one", tb: "two" }, custom_fields: { f: "x" } },
+      { tags: { ta: "one-second", tb: "two" }, custom_fields: { f: "x" } },
+      load,
+    );
+    expect(diff).toEqual({ tags: { ta: "one-second", tb: "two-second" } });
+  });
+
+  it("does not re-read the row when no map is sent", async () => {
+    const load = vi.fn();
+    await mergeMapsIntoDiff({ name: "n" }, {}, {}, load);
+    expect(load).not.toHaveBeenCalled();
+  });
+});

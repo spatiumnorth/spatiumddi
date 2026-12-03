@@ -156,6 +156,7 @@ import { useSessionState } from "@/lib/useSessionState";
 import { resolveShowFreeRanges } from "@/lib/ipam-free-ranges";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { changedFields, useFreshRow } from "@/hooks/useFreshRow";
+import { mergeMapsIntoDiff } from "@/lib/keyedMerge";
 import {
   useUtilizationThresholds,
   utilizationColor,
@@ -9008,7 +9009,7 @@ function EditSubnetModalForm({
   }
 
   const mutation = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
       const manageAuto =
         autoAddresses !== null && autoAddresses !== hasAutoAddresses
           ? !autoAddresses // True = remove, False = add
@@ -9119,9 +9120,14 @@ function EditSubnetModalForm({
         site_id: subnet.site_id ?? null,
       };
       const diff = changedFields(was, body);
+      // The API replaces the whole map it is sent: apply only the keys this
+      // dialog changed onto what is stored now (#5084).
+      await mergeMapsIntoDiff(diff, was, body, () =>
+        ipamApi.getSubnet(subnet.id),
+      );
       if (manageAuto !== undefined)
         Object.assign(diff, { manage_auto_addresses: manageAuto });
-      if (Object.keys(diff).length === 0) return Promise.resolve(subnet);
+      if (Object.keys(diff).length === 0) return subnet;
       return ipamApi.updateSubnet(subnet.id, diff);
     },
     onSuccess: (updated) => {
@@ -10296,6 +10302,17 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
               : null,
         },
         now,
+      );
+      // The API replaces the whole map it is sent: apply only the keys this
+      // dialog changed onto what is stored now (#5084).
+      await mergeMapsIntoDiff(
+        diff,
+        {
+          custom_fields: address.custom_fields ?? {},
+          tags: address.tags ?? {},
+        },
+        now,
+        () => ipamApi.getAddress(address.id),
       );
       // Send the zone only on a deliberate pick that moves it: a real zone
       // moves the record, "" (the None option) sends null to remove it, and
@@ -14059,6 +14076,9 @@ function EditBlockModalForm({
         do_not_probe_reason: block.do_not_probe_reason ?? "",
       };
       const diff = changedFields(was, now);
+      // The API replaces the whole map it is sent: apply only the keys this
+      // dialog changed onto what is stored now (#5084).
+      await mergeMapsIntoDiff(diff, was, now, () => ipamApi.getBlock(block.id));
       // A blanked name is dropped from the body as it always was (a block
       // keeps its name); it is not a change to send.
       if (diff.name === undefined) delete diff.name;
