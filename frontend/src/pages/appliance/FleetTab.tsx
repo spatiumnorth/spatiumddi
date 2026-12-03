@@ -58,6 +58,7 @@ import {
 import { Modal } from "@/components/ui/modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { CaKeyUnreadableNotice } from "./CaKeyUnreadableNotice";
 import { ReauthFields } from "@/components/ReauthFields";
 import { useSessionState } from "@/lib/useSessionState";
 import { safeLocalStorage } from "@/lib/safeStorage";
@@ -1591,6 +1592,14 @@ export function FleetTab({
                   </div>
                 </div>
               )}
+
+              <CaKeyUnreadableNotice
+                error={approve.error ?? rekey.error}
+                isSuperadmin={isSuperadmin}
+                onRegenerated={() =>
+                  qc.invalidateQueries({ queryKey: ["appliance", "fleet"] })
+                }
+              />
 
               {error ? (
                 <div

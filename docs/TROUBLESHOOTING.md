@@ -698,3 +698,42 @@ kubectl get pods -A                     # pods leave ErrImageNeverPull
 ```
 
 **When this does not apply.** Step 1's `ls` must list tarballs. A slot written by a slot upgrade carries its images in its own filesystem. A slot laid down by an installer from before [#3169](https://github.com/spatiumnorth/spatiumddi/issues/3169)'s fix does not: it mounted `/var` before it copied the live root, so the tarballs landed on `/var` and the slot's own `/var` directory is empty. Newer installers also place them on the slot's own filesystem. If the `ls` is empty, do not copy anything from the *other* slot's partition: those are the wrong version's images. Instead, get that release's slot image, boot the other slot, and apply the image to the inactive slot with `spatium-upgrade-slot`, which writes a root filesystem that does carry them, then switch back. The same recipe does not help a node whose pods are already pulling at the *current* slot's tag; this is only for images that belong to the slot that is running.
+
+## Appliance CA key unreadable {#appliance-ca-key-unreadable}
+
+**Symptom.** Fleet → Approve or Re-key answers *"The appliance CA private key cannot be decrypted with this install's keys"* (HTTP 409, `code: appliance_ca_key_unreadable`), and `GET /api/v1/appliance/supervisor/tls-pins` answers 503 with the same code. Approved appliances keep heartbeating, but their 90-day certificates cannot be renewed.
+
+**Cause.** The CA private key is stored encrypted. It was written under a credential key (or `SECRET_KEY`) that this install no longer holds, typically because the pods read a different key Secret than the one the CA was written with, or a restore changed the keys.
+
+**1. Find out which columns are affected** (counts only, no values). As a superadmin, `GET /api/v1/diagnostics/undecryptable-secrets`, or on the seed node:
+
+```sh
+sudo k3s kubectl -n spatium exec deploy/spatium-control-spatiumddi-api -c api -- python -c "
+import asyncio; from app.db import AsyncSessionLocal as S
+from app.services.encrypted_health import undecryptable_secrets
+async def m():
+    async with S() as d: print(await undecryptable_secrets(d))
+asyncio.run(m())"
+```
+
+**2. Try to restore the original key first (no data loss).** Print which Secret the api reads and a short hash of each key:
+
+```sh
+sudo k3s kubectl -n spatium get deploy spatium-control-spatiumddi-api -o jsonpath='{range .spec.template.spec.containers[0].env[?(@.name=="SECRET_KEY")]}{.valueFrom.secretKeyRef.name}{"\n"}{end}'
+for s in spatium-control-app-keys spatium-control-spatiumddi-app; do for k in secret-key credential-key; do
+  v=$(sudo k3s kubectl -n spatium get secret $s -o jsonpath="{.data.$k}" 2>/dev/null)
+  printf '%s %s ' $s $k; if [ -n "$v" ]; then printf '%s' "$v" | base64 -d | sha256sum | cut -c1-12; else echo absent; fi; done; done
+```
+
+If the api reads `spatium-control-spatiumddi-app` and its `secret-key` hash differs from `spatium-control-app-keys`, the original key still exists. Point the api, worker and beat Deployments' `SECRET_KEY`, `CREDENTIAL_ENCRYPTION_KEY` and `CREDENTIAL_KEY_SINCE` env refs back at `spatium-control-app-keys`, wait for the pods to roll, and re-run step 1 (every column should be gone from the list). A later `helm upgrade` can revert this until the root cause is fixed, so re-check after upgrades.
+
+**3. Only if no key opens the CA: regenerate the appliance CA.** Take a backup with secrets first. Then Fleet → *Regenerate appliance CA…* (superadmin; confirm), or:
+
+```sh
+curl -sk -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"confirm":"REGENERATE CA"}' https://<control-plane>/api/v1/appliance/ca/regenerate
+```
+
+This creates a new CA and re-signs every approved appliance's certificate in one commit (audit action `appliance.ca_regenerated`, with the old and new CA fingerprints and the counts, never key material). Tested on a three-node rig: every supervisor held the new certificate and CA chain within one heartbeat (under 40 s), nodes stayed Ready, and nothing needed re-pairing. Expect a few seconds of refused Kubernetes-proxy-channel calls. An appliance that is offline during the swap must be re-paired.
+
+**What stays broken.** Regenerating fixes the CA only. Other unreadable values listed in step 1 (the Web UI certificate key, pairing codes, password history) stay unreadable until re-entered: re-upload the Web UI certificate and mint new pairing codes.

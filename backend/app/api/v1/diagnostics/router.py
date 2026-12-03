@@ -22,6 +22,7 @@ from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.diagnostics import InternalError
 from app.services.dns_names_report import scan_name_conformance
+from app.services.encrypted_health import undecryptable_secrets
 
 router = APIRouter()
 
@@ -296,3 +297,26 @@ async def name_conformance(
     so an operator can fix them deliberately. Nothing is mutated.
     """
     return NameConformanceReport.model_validate(await scan_name_conformance(db))
+
+
+class UndecryptableColumn(BaseModel):
+    column: str
+    unreadable: int
+    total: int
+
+
+class UndecryptableSecretsReport(BaseModel):
+    ok: bool
+    columns: list[UndecryptableColumn]
+
+
+@router.get("/undecryptable-secrets", response_model=UndecryptableSecretsReport)
+async def undecryptable_secrets_report(
+    db: DB, current_user: SuperAdmin
+) -> UndecryptableSecretsReport:
+    """Encrypted columns holding rows this install's keys cannot decrypt
+    (#5169). Counts per ``table.column`` only; no value is read out."""
+    cols = await undecryptable_secrets(db)
+    return UndecryptableSecretsReport(
+        ok=not cols, columns=[UndecryptableColumn(**c) for c in cols]  # type: ignore[arg-type]
+    )

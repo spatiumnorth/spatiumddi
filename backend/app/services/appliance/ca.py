@@ -151,12 +151,38 @@ async def ensure_ca(db: AsyncSession) -> ApplianceCA:
     return row
 
 
+class ApplianceCAKeyUnreadable(Exception):
+    """The stored CA private key cannot be decrypted with this install's keys.
+
+    Raised by :func:`_load_ca_private_key` so callers can answer a coded 409 /
+    503 (``appliance_ca_key_unreadable``) instead of a 500 (#5169). Carries no
+    key material.
+    """
+
+    code = "appliance_ca_key_unreadable"
+    message = (
+        "The appliance CA private key cannot be decrypted with this install's "
+        "keys. Existing appliances keep working until their certificates "
+        "expire; Approve and Re-key are blocked. An administrator can restore "
+        "the original keys or regenerate the appliance CA (Fleet, superadmin)."
+    )
+    docs = "/TROUBLESHOOTING#appliance-ca-key-unreadable"
+
+    def __init__(self) -> None:
+        super().__init__(self.message)
+
+    def detail(self) -> dict[str, str]:
+        return {"code": self.code, "message": self.message, "docs": self.docs}
+
+
 def _load_ca_private_key(row: ApplianceCA) -> rsa.RSAPrivateKey:
-    """Decrypt + parse the CA's RSA private key. Raises on Fernet
-    failure (means SECRET_KEY changed between CA generation + use —
-    same operator-painful scenario as every other Fernet column in
-    the schema)."""
-    pem = decrypt_str(row.key_encrypted).encode("ascii")
+    """Decrypt + parse the CA's RSA private key. Raises
+    :class:`ApplianceCAKeyUnreadable` on Fernet failure (the credential key /
+    SECRET_KEY changed between CA generation and use, #5169)."""
+    try:
+        pem = decrypt_str(row.key_encrypted).encode("ascii")
+    except ValueError as exc:
+        raise ApplianceCAKeyUnreadable() from exc
     key = load_pem_private_key(pem, password=None)
     if not isinstance(key, rsa.RSAPrivateKey):
         raise RuntimeError(

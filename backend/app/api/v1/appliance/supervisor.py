@@ -132,11 +132,13 @@ from app.services.agents.container_oom import (
 from app.services.api_token_scopes import token_outbound
 from app.services.appliance.apt import apt_bundle
 from app.services.appliance.ca import (
+    ApplianceCAKeyUnreadable,
     ensure_ca,
     generate_session_token,
     sign_supervisor_cert,
     verify_session_token,
 )
+from app.services.appliance.ca_regenerate import regenerate_ca
 from app.services.appliance.cert_auth import (
     RegisterProofRefused,
     RegisterProofUnavailable,
@@ -1050,7 +1052,10 @@ async def supervisor_tls_pins(db: DB) -> SupervisorTlsPinsResponse:
     503 until a CA exists, since until then no supervisor holds one to verify
     with.
     """
-    pin_set = await signed_pin_set(db)
+    try:
+        pin_set = await signed_pin_set(db)
+    except ApplianceCAKeyUnreadable as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, exc.detail()) from exc
     if pin_set is None:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -5103,6 +5108,71 @@ async def rekey_appliance(
         user=current_user.username,
     )
     return _row_to_schema(row)
+
+
+class RegenerateCARequest(BaseModel):
+    confirm: str = Field(..., description='Must be exactly "REGENERATE CA".')
+
+
+class RegenerateCAResponse(BaseModel):
+    old_fingerprint: str | None
+    new_fingerprint: str
+    resigned: int
+    skipped: int
+
+
+REGENERATE_CA_CONFIRMATION = "REGENERATE CA"
+
+
+@router.post(
+    "/ca/regenerate",
+    response_model=RegenerateCAResponse,
+    summary="Regenerate the appliance CA and re-sign every approved appliance (superadmin)",
+)
+async def regenerate_appliance_ca(
+    body: RegenerateCARequest, current_user: SuperAdmin, db: DB
+) -> RegenerateCAResponse:
+    """#5169 recovery for an undecryptable CA key. One transaction: new CA,
+    every approved appliance re-signed. Supervisors take the new certificate
+    and CA chain on their next heartbeat; appliances offline meanwhile must be
+    re-paired. Audited with fingerprints and counts, never key material."""
+    if body.confirm != REGENERATE_CA_CONFIRMATION:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f'Type "{REGENERATE_CA_CONFIRMATION}" to confirm.',
+        )
+    result = await regenerate_ca(db)
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            user_display_name=current_user.display_name,
+            auth_source=current_user.auth_source,
+            action="appliance.ca_regenerated",
+            resource_type="appliance_ca",
+            resource_id="1",
+            resource_display="Appliance CA",
+            result="success",
+            old_value={"ca_fingerprint_sha256": result.old_fingerprint},
+            new_value={
+                "ca_fingerprint_sha256": result.new_fingerprint,
+                "appliances_resigned": result.resigned,
+                "appliances_skipped": result.skipped,
+            },
+        )
+    )
+    await db.commit()
+    logger.info(
+        "appliance_ca_regenerated",
+        resigned=result.resigned,
+        skipped=result.skipped,
+        user=current_user.username,
+    )
+    return RegenerateCAResponse(
+        old_fingerprint=result.old_fingerprint,
+        new_fingerprint=result.new_fingerprint,
+        resigned=result.resigned,
+        skipped=result.skipped,
+    )
 
 
 # ── Admin: role assignment + tags (#170 Wave C2) ──────────────────
