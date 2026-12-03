@@ -763,6 +763,39 @@ async def restore_row(
             # push_scope_restore re-creates the device scope and the next poll
             # re-populates them.
             await remirror_scope_statics(db, obj, restore_warnings)
+            # #5216: IPAM may have handed out addresses inside the scope's
+            # dynamic pools while it sat in the Trash (Next available keeps
+            # out of live pools only). New Pool / Edit Pool say so; so does this.
+            from app.api.v1.dhcp.pools import _existing_ips_in_range  # noqa: PLC0415
+
+            pool_rows = (
+                (
+                    await db.execute(
+                        select(DHCPPool).where(
+                            DHCPPool.scope_id == obj.id, DHCPPool.pool_type == "dynamic"
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for pool in pool_rows:
+                hits = await _existing_ips_in_range(
+                    db, obj.subnet_id, str(pool.start_ip), str(pool.end_ip)
+                )
+                if hits:
+                    listed = ", ".join(
+                        f"{h['address']} ({h['status']}"
+                        + (f", {h['hostname']}" if h["hostname"] else "")
+                        + ")"
+                        for h in hits
+                    )
+                    restore_warnings.append(
+                        f"{len(hits)} existing IPs in the restored dynamic pool "
+                        f"{pool.start_ip}-{pool.end_ip}: {listed}. These IPs may "
+                        "conflict with dynamic DHCP leases. Edit the pool, or mark "
+                        "them as excluded or reserved."
+                    )
         elif isinstance(obj, DNSRecord) and obj.zone_id not in restored_zone_ids:
             records_by_zone.setdefault(obj.zone_id, []).append(obj)
         audit_rows.append(
