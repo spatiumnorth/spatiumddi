@@ -160,3 +160,37 @@ describe("zone records bulk delete refusal (#5120)", () => {
     );
   });
 });
+
+describe("zone records bulk delete outcome bar (#5264)", () => {
+  it("a skipped record is an alert, announced again on a repeat", async () => {
+    bulkDeleteRecords.mockResolvedValueOnce({
+      deleted: 1,
+      skipped: [{ id: "r2", reason: "not found" }],
+    });
+    await openConfirm();
+    fireEvent.click(screen.getByRole("button", { name: "Move to Trash" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("1 skipped");
+    expect(alert.textContent).toContain("not found");
+
+    // The next bulk delete clears the old bar while it runs.
+    fireEvent.click(screen.getAllByRole("checkbox")[0]);
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Delete selected/ }),
+    );
+    await screen.findByText(/^Delete 2 records$/);
+    bulkDeleteRecords.mockImplementationOnce(pending);
+    fireEvent.click(screen.getByRole("button", { name: "Move to Trash" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("a clean multi-batch outcome is a status, not an alert", async () => {
+    bulkDeleteRecords.mockResolvedValueOnce({ deleted: 2, skipped: [] });
+    await openConfirm();
+    fireEvent.click(screen.getByRole("button", { name: "Move to Trash" }));
+    await waitFor(() =>
+      expect(screen.queryByText(/^Delete 2 records$/)).toBeNull(),
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});

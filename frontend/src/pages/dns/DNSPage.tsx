@@ -4902,7 +4902,15 @@ export function ZoneDetailView({
   // from what the server did (pool-managed or synthesised rows, wire
   // failures). Shown above the records table until dismissed.
   const [bulkDeleteNotice, setBulkDeleteNotice] = useState<string | null>(null);
+  // #5264 — a skipped record or a provider that still serves the records is
+  // an alert; a clean "moved to the trash across N batches" is a status.
+  const [bulkDeleteNoticeIsAlert, setBulkDeleteNoticeIsAlert] = useState(false);
   const bulkDeleteRecords = useMutation({
+    // #5264 — drop the last outcome while a new delete runs so a repeat
+    // outcome is a fresh live region and is announced again.
+    onMutate: () => {
+      setBulkDeleteNotice(null);
+    },
     // Server-side bulk endpoint: one WinRM round trip for agentless
     // drivers + a single zone-serial bump instead of N. Replaces the
     // old Promise.allSettled fan-out. The server caps a call at
@@ -4952,6 +4960,7 @@ export function ZoneDetailView({
         providerWarnings.length > 0
           ? ` The DNS provider has not removed them yet and will be retried: ${providerWarnings[0]}`
           : "";
+      setBulkDeleteNoticeIsAlert(skipped.length > 0 || provider !== "");
       if (skipped.length > 0) {
         const reasons = Array.from(new Set(skipped.map((s) => s.reason)));
         setBulkDeleteNotice(
@@ -5661,7 +5670,10 @@ export function ZoneDetailView({
       )}
 
       {bulkDeleteNotice && (
-        <div className="flex items-center justify-between border-b bg-amber-50 px-5 py-1.5 text-xs dark:bg-amber-900/10">
+        <div
+          role={bulkDeleteNoticeIsAlert ? "alert" : "status"}
+          className="flex items-center justify-between border-b bg-amber-50 px-5 py-1.5 text-xs dark:bg-amber-900/10"
+        >
           <span>{bulkDeleteNotice}</span>
           <button
             onClick={(e) => {
@@ -11091,6 +11103,8 @@ export function ZonesTab({
   const [bulkDeleteError, setBulkDeleteError] = useState<string | null>(null);
   const [bulkDeleteNotice, setBulkDeleteNotice] = useState<string | null>(null);
   const bulkDeleteZones = useMutation({
+    // #5264 — a repeat notice is a fresh live region, so it is announced.
+    onMutate: () => setBulkDeleteNotice(null),
     mutationFn: (ids: string[]) =>
       Promise.allSettled(ids.map((id) => dnsApi.deleteZone(group.id, id))),
     onSuccess: (results, ids) => {
@@ -11452,7 +11466,10 @@ export function ZonesTab({
       )}
 
       {bulkDeleteNotice && (
-        <div className="mb-2 flex items-center justify-between rounded-md border bg-amber-50 px-3 py-1.5 text-xs dark:bg-amber-900/10">
+        <div
+          role="status"
+          className="mb-2 flex items-center justify-between rounded-md border bg-amber-50 px-3 py-1.5 text-xs dark:bg-amber-900/10"
+        >
           <span>{bulkDeleteNotice}</span>
           <button
             onClick={(e) => {
