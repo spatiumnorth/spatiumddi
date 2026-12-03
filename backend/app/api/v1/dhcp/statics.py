@@ -249,7 +249,7 @@ async def create_static(
     await _conflict_check(db, scope, body.ip_address, body.mac_address)
     # #5258 — the zone rules Allocate IP applies; the mirror's publish would
     # otherwise skip the name with no word.
-    name_err = await static_hostname_zone_error(db, scope, body.hostname, None)
+    name_err = await static_hostname_zone_error(db, scope, body.hostname, body.ip_address)
     if name_err is not None:
         raise HTTPException(status_code=422, detail=name_err)
     st = DHCPStaticAssignment(
@@ -318,9 +318,7 @@ async def update_static(
     if "ip_address" in changes or "mac_address" in changes:
         await _conflict_check(db, scope, new_ip, new_mac, exclude_id=st.id)
     if "hostname" in changes:
-        name_err = await static_hostname_zone_error(
-            db, scope, changes["hostname"], st.ip_address_id
-        )
+        name_err = await static_hostname_zone_error(db, scope, changes["hostname"], new_ip)
         if name_err is not None:
             raise HTTPException(status_code=422, detail=name_err)
     before = snapshot(st, changes)

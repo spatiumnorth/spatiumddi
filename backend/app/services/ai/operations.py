@@ -3893,6 +3893,13 @@ async def _preview_create_dhcp_static(
         named = f"scope subnet {subnet.network}" if shows_network else "the scope's subnet"
         return PreviewResult(ok=False, detail=f"IP {args.ip_address} is outside {named}.")
 
+    # #5258 — a name the zone cannot hold is refused at apply, as by REST.
+    from app.services.dhcp.static_ipam import static_hostname_zone_error  # noqa: PLC0415
+
+    name_err = await static_hostname_zone_error(db, scope, args.hostname, args.ip_address)
+    if name_err is not None:
+        return PreviewResult(ok=False, detail=name_err)
+
     # Conflict probe — do NOT reject in preview; surface as a hint so
     # the operator can decide whether to abort or replace.
     existing = (
@@ -3939,6 +3946,20 @@ async def _validate_submit_create_dhcp_static(
     await check_static_conflicts(
         db, scope, args.ip_address, args.mac_address.lower(), name_other_scope=False
     )
+    await _assert_static_hostname_fits_zone(db, scope, args)
+
+
+async def _assert_static_hostname_fits_zone(
+    db: AsyncSession, scope: Any, args: CreateDHCPStaticArgs
+) -> None:
+    """422 for a hostname the reservation's zone cannot hold, as REST create (#5258)."""
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.services.dhcp.static_ipam import static_hostname_zone_error  # noqa: PLC0415
+
+    name_err = await static_hostname_zone_error(db, scope, args.hostname, args.ip_address)
+    if name_err is not None:
+        raise HTTPException(status_code=422, detail=name_err)
 
 
 async def _apply_create_dhcp_static(
@@ -3976,6 +3997,7 @@ async def _apply_create_dhcp_static(
     # back on it. An approve records the request ``failed`` with the detail
     # (#2911); a proposal apply reports it as the proposal's error.
     await check_static_conflicts(db, scope, args.ip_address, args.mac_address.lower())
+    await _assert_static_hostname_fits_zone(db, scope, args)
 
     row = DHCPStaticAssignment(
         scope_id=scope.id,

@@ -329,16 +329,18 @@ def _audit_mirror(
 
 
 async def static_hostname_zone_error(
-    db: AsyncSession, scope: DHCPScope, hostname: str | None, ip_address_id: uuid.UUID | None
+    db: AsyncSession, scope: DHCPScope, hostname: str | None, ip_address: str
 ) -> str | None:
     """Why a reservation's hostname cannot be published in its zone, or None (#5258).
 
     The rule Allocate IP applies (``host_in_zone_error``): ``<hostname>.<zone>``
     past 253 characters, or a zone label BIND's check-names refuses. The
     mirror's DNS publish is best-effort and skips such a name with no word, so
-    the reservation's create / edit refuses it up front. The zone is the one the
-    mirror row is already published in, else the subnet's. No zone, no name:
-    nothing to check.
+    every door that creates or renames a reservation (REST, the Copilot and the
+    request portal) refuses it up front. The zone is the one the publish will
+    use: that of the IPAM row at ``ip_address`` in the scope's subnet (the row
+    ``upsert_ipam_for_static`` takes over, which keeps its zone, #2104), else
+    the subnet's. No zone, no name: nothing to check.
     """
     if not (hostname or "").strip():
         return None
@@ -346,10 +348,13 @@ async def static_hostname_zone_error(
     from app.services.dns.sync_check import address_own_forward_zone_id  # noqa: PLC0415
 
     zone_id = None
-    if ip_address_id is not None:
-        row = await db.get(IPAddress, ip_address_id)
-        if row is not None:
-            zone_id = await address_own_forward_zone_id(db, row)
+    row = await db.scalar(
+        select(IPAddress).where(
+            IPAddress.subnet_id == scope.subnet_id, IPAddress.address == str(ip_address)
+        )
+    )
+    if row is not None:
+        zone_id = await address_own_forward_zone_id(db, row)
     subnet = await db.get(Subnet, scope.subnet_id)
     if zone_id is None and subnet is not None:
         zone_id = await _resolve_effective_zone(db, subnet)

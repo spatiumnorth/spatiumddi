@@ -114,3 +114,149 @@ async def test_update_refuses_name_the_zone_cannot_hold(
         f"/api/v1/dhcp/statics/{sid}", headers=headers, json={"hostname": "renamed"}
     )
     assert fine.status_code == 200, fine.text
+
+
+# ── validation-pass additions ─────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_create_checks_the_zone_of_the_row_it_takes_over(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The mirror keeps the zone of the IPAM row at the address (#2104); the
+    name is checked against that zone, not the subnet's."""
+    from sqlalchemy import select
+
+    from app.models.ipam import IPAddress
+
+    scope_id, headers = await _setup(db_session)
+    scope = await db_session.get(DHCPScope, scope_id)
+    subnet = await db_session.get(Subnet, scope.subnet_id)
+    dgrp = (await db_session.execute(select(DNSServerGroup))).scalars().first()
+    long_zone = DNSZone(
+        group_id=dgrp.id,
+        name=("b" * 63) + f".z{uuid.uuid4().hex[:6]}.example.",
+        zone_type="primary",
+        kind="forward",
+        primary_ns="ns1.example.",
+        admin_email="admin.example.",
+    )
+    db_session.add(long_zone)
+    await db_session.flush()
+    db_session.add(
+        IPAddress(
+            subnet_id=subnet.id,
+            address="10.61.0.30",
+            status="allocated",
+            forward_zone_id=long_zone.id,
+        )
+    )
+    await db_session.commit()
+    # Three 60-character labels: fits the subnet's short zone, not the row's.
+    name = ".".join(["a" * 60] * 3)
+    resp = await client.post(
+        f"/api/v1/dhcp/scopes/{scope_id}/statics",
+        headers=headers,
+        json={"ip_address": "10.61.0.30", "mac_address": "02:00:00:00:52:30", "hostname": name},
+    )
+    assert resp.status_code == 422, resp.text
+    assert "253" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_copilot_and_portal_refuse_name_the_zone_cannot_hold(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The Copilot's create_dhcp_static and the request portal's reservation
+    share the REST create's rule (#5258)."""
+    from fastapi import HTTPException
+    from sqlalchemy import func, select
+
+    from app.models.change_request import ChangeRequest
+    from app.models.dhcp import DHCPStaticAssignment
+    from app.services.ai import operations
+    from tests.test_self_service_requests import (
+        MODULE,
+        REQUESTER_PERMS,
+        _auth,
+        _enable_module,
+        _user,
+    )
+
+    scope_id, _ = await _setup(db_session)
+    op = operations.get_operation("create_dhcp_static")
+    admin, _ = await _user(db_session, name="adm", superadmin=True)
+    args = op.args_model(
+        scope_id=str(scope_id),
+        ip_address="10.61.0.40",
+        mac_address="02:00:00:00:52:40",
+        hostname=_long_name(),
+    )
+    preview = await op.preview(db_session, admin, args)
+    assert not preview.ok and "253" in preview.detail
+    with pytest.raises(HTTPException) as exc:
+        await op.apply(db_session, admin, args)
+    assert exc.value.status_code == 422
+    assert await db_session.scalar(select(func.count()).select_from(DHCPStaticAssignment)) == 0
+
+    await _enable_module(db_session, MODULE)
+    _, tok = await _user(db_session, name="req", permissions=REQUESTER_PERMS)
+    resp = await client.post(
+        "/api/v1/requests",
+        headers=_auth(tok),
+        json={
+            "kind": "dhcp_reservation",
+            "args": {
+                "scope_id": str(scope_id),
+                "ip_address": "10.61.0.41",
+                "mac_address": "02:00:00:00:52:41",
+                "hostname": _long_name(),
+            },
+            "justification": "please",
+        },
+    )
+    # The portal runs the preview first, and answers its refusal with 400.
+    assert resp.status_code == 400, resp.text
+    assert "253" in resp.json()["detail"]
+    assert await db_session.scalar(select(func.count()).select_from(ChangeRequest)) == 0
+
+
+@pytest.mark.asyncio
+async def test_unrelated_edit_and_zoneless_subnet_are_not_refused(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A reservation stored before the rule keeps editing its other fields, and
+    a subnet with no zone has no name rule to apply."""
+    from app.models.dhcp import DHCPStaticAssignment
+
+    scope_id, headers = await _setup(db_session)
+    legacy = DHCPStaticAssignment(
+        scope_id=scope_id,
+        ip_address="10.61.0.50",
+        mac_address="02:00:00:00:52:50",
+        hostname=_long_name(),
+    )
+    db_session.add(legacy)
+    await db_session.commit()
+    resp = await client.put(
+        f"/api/v1/dhcp/statics/{legacy.id}",
+        headers=headers,
+        json={"hostname": _long_name(), "description": "rack 4"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["description"] == "rack 4"
+
+    scope = await db_session.get(DHCPScope, scope_id)
+    subnet = await db_session.get(Subnet, scope.subnet_id)
+    subnet.dns_zone_id = None
+    await db_session.commit()
+    resp = await client.post(
+        f"/api/v1/dhcp/scopes/{scope_id}/statics",
+        headers=headers,
+        json={
+            "ip_address": "10.61.0.51",
+            "mac_address": "02:00:00:00:52:51",
+            "hostname": _long_name(),
+        },
+    )
+    assert resp.status_code == 201, resp.text
