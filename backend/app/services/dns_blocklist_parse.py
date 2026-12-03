@@ -583,7 +583,7 @@ def parse_feed_detailed(content: str, feed_format: str) -> ParsedFeed:
 
 # ``DNSBlockListEntry.domain`` is ``String(512)``: a longer name cannot be
 # stored, and adding one failed the whole bulk add at commit (#5211).
-_MAX_STORED_DOMAIN = 512
+MAX_STORED_DOMAIN = 512
 
 
 def dedupe_domains(domains: list[str]) -> list[str]:
@@ -596,7 +596,7 @@ def dedupe_domains(domains: list[str]) -> list[str]:
     out: list[str] = []
     for d in domains:
         dd = d.strip().lower().strip(".")
-        if not dd or "." not in dd or len(dd) > _MAX_STORED_DOMAIN or dd in seen:
+        if not dd or "." not in dd or len(dd) > MAX_STORED_DOMAIN or dd in seen:
             continue
         seen.add(dd)
         out.append(dd)

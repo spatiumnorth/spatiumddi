@@ -637,3 +637,21 @@ async def test_toggling_the_flag_restamps_existing_feed_rows(
         .all()
     )
     assert all(r.is_wildcard for r in rows2)
+
+
+@pytest.mark.asyncio
+async def test_over_long_domain_422_names_the_limit(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#5211: an Add of a name over 512 characters says it is too long."""
+    _, token = await _make_user(db_session, superadmin=True, username="bllongadd")
+    headers = {"Authorization": f"Bearer {token}"}
+    resp = await client.post("/api/v1/dns/blocklists", json={"name": "add-long"}, headers=headers)
+    bl_id = resp.json()["id"]
+    name = ".".join(["a" * 60] * 9) + ".com"
+    for path in ("entries", "exceptions"):
+        resp = await client.post(
+            f"/api/v1/dns/blocklists/{bl_id}/{path}", json={"domain": name}, headers=headers
+        )
+        assert resp.status_code == 422, resp.text
+        assert "too long" in resp.json()["detail"] and "512" in resp.json()["detail"]

@@ -12964,6 +12964,9 @@ function EditExceptionModal({
   );
 }
 
+/** DNSBlockListEntry.domain is stored in 512 characters (#5211). */
+const BLOCKLIST_DOMAIN_MAX = 512;
+
 export function BlocklistDetail({
   list,
   onBack,
@@ -12984,6 +12987,12 @@ export function BlocklistDetail({
   const [showBulk, setShowBulk] = useState(false);
   // A refused Add Domains is said inside the dialog (#5211).
   const [bulkErr, setBulkErr] = useState<string | null>(null);
+  // What the last Bulk Add Domains did; it stays beside the Bulk add control
+  // until the operator's next action on the list (#5211).
+  const [bulkResult, setBulkResult] = useState<{
+    added: number;
+    skipped: number;
+  } | null>(null);
   const [excDomain, setExcDomain] = useState("");
   const [excReason, setExcReason] = useState("");
 
@@ -13003,6 +13012,7 @@ export function BlocklistDetail({
   const exceptions = exceptionsData ?? [];
 
   const addEntry = useMutation({
+    onMutate: () => setBulkResult(null),
     // is_wildcard defaults to true server-side (Pi-hole semantics); toggle
     // per-entry via the Subdomains column after adding.
     mutationFn: () =>
@@ -13026,8 +13036,12 @@ export function BlocklistDetail({
           .filter(Boolean),
       ),
     // A retry drops the last refusal while it runs.
-    onMutate: () => setBulkErr(null),
-    onSuccess: () => {
+    onMutate: () => {
+      setBulkErr(null);
+      setBulkResult(null);
+    },
+    onSuccess: (r) => {
+      setBulkResult({ added: r.added, skipped: r.skipped });
       setBulkText("");
       setShowBulk(false);
       qc.invalidateQueries({ queryKey: ["dns-blocklist-entries", list.id] });
@@ -13037,6 +13051,7 @@ export function BlocklistDetail({
   });
   const deleteEntry = useMutation({
     mutationFn: (id: string) => dnsBlocklistApi.deleteEntry(list.id, id),
+    onMutate: () => setBulkResult(null),
     onSuccess: () =>
       qc.invalidateQueries({ queryKey: ["dns-blocklist-entries", list.id] }),
   });
@@ -13073,9 +13088,27 @@ export function BlocklistDetail({
   });
   // A refused add, remove or toggle is said beside the control that sent
   // it; the mutation's own error resets when it is sent again (#5211).
-  const refusal = (m: { error: unknown }, fallback: string) =>
-    m.error != null ? formatApiError(m.error, fallback) : null;
+  // Labelled, so lines from different controls read apart.
+  const refusal = (
+    m: { error: unknown },
+    label: string,
+    fallback: string,
+  ): string | null =>
+    m.error != null ? `${label}: ${formatApiError(m.error, fallback)}` : null;
+  // A row action's refusal is drawn in the row it was pressed on.
+  const rowRefusal = (
+    m: { error: unknown; variables?: unknown },
+    id: string,
+    label: string,
+    fallback: string,
+  ): string | null => {
+    const v = m.variables;
+    const vid =
+      typeof v === "string" ? v : (v as { id?: string } | undefined)?.id;
+    return vid === id ? refusal(m, label, fallback) : null;
+  };
 
+  const newTooLong = newDomain.trim().length > BLOCKLIST_DOMAIN_MAX;
   const total = page?.total ?? 0;
   const items = page?.items ?? [];
 
@@ -13113,7 +13146,9 @@ export function BlocklistDetail({
           </button>
         )}
       </div>
-      <FormError>{refusal(refresh, "Could not queue a refresh")}</FormError>
+      <FormError>
+        {refusal(refresh, "Refresh from feed", "Could not queue a refresh")}
+      </FormError>
 
       {list.last_synced_at && (
         <p className="text-xs text-muted-foreground">
@@ -13179,7 +13214,8 @@ export function BlocklistDetail({
                   e.preventDefault();
                   // Enter is a second path to Add: a Viewer's disabled
                   // button must not be bypassed by it (#3103).
-                  if (can("write", "dns_blocklist")) addEntry.mutate();
+                  if (can("write", "dns_blocklist") && !newTooLong)
+                    addEntry.mutate();
                 }
               }}
             />
@@ -13200,7 +13236,7 @@ export function BlocklistDetail({
             <button
               className="flex-shrink-0 rounded-md border px-2 py-1 text-xs hover:bg-accent"
               onClick={() => addEntry.mutate()}
-              disabled={!newDomain}
+              disabled={!newDomain || newTooLong}
               {...permissionGate(
                 can("write", "dns_blocklist"),
                 NEEDS_BLOCKLIST_WRITE,
@@ -13222,13 +13258,18 @@ export function BlocklistDetail({
               Bulk add
             </button>
           </div>
-          <FormError>{refusal(addEntry, "Could not add the domain")}</FormError>
           <FormError>
-            {refusal(deleteEntry, "Could not remove the entry")}
+            {newTooLong
+              ? `Add: the name is too long (${newDomain.trim().length} characters; the maximum is ${BLOCKLIST_DOMAIN_MAX})`
+              : refusal(addEntry, "Add", "Could not add the domain")}
           </FormError>
-          <FormError>
-            {refusal(toggleEntryWildcard, "Could not change the entry")}
-          </FormError>
+          {bulkResult && (
+            <p role="status" className="text-xs text-muted-foreground">
+              Bulk add: {bulkResult.added} added, {bulkResult.skipped} skipped
+              {bulkResult.skipped > 0 &&
+                " (not a valid name, already listed, or longer than 512 characters)"}
+            </p>
+          )}
         </div>
         <div className="overflow-x-auto">
           <table className="w-full min-w-[720px] text-sm">
@@ -13265,7 +13306,25 @@ export function BlocklistDetail({
                 )}
               {items.map((e: DNSBlockListEntry) => (
                 <tr key={e.id} className="border-t hover:bg-accent/30">
-                  <td className="px-3 py-1 font-mono text-xs">{e.domain}</td>
+                  <td className="px-3 py-1 font-mono text-xs">
+                    {e.domain}
+                    <FormError className="font-sans">
+                      {rowRefusal(
+                        deleteEntry,
+                        e.id,
+                        "Remove",
+                        "Could not remove the entry",
+                      )}
+                    </FormError>
+                    <FormError className="font-sans">
+                      {rowRefusal(
+                        toggleEntryWildcard,
+                        e.id,
+                        "Subdomains",
+                        "Could not change the entry",
+                      )}
+                    </FormError>
+                  </td>
                   <td className="px-3 py-1 text-xs">{e.entry_type}</td>
                   <td className="px-3 py-1">
                     <input
@@ -13407,10 +13466,11 @@ export function BlocklistDetail({
           </button>
         </div>
         <FormError className="px-2 pt-2">
-          {refusal(addException, "Could not add the exception")}
-        </FormError>
-        <FormError className="px-2 pt-2">
-          {refusal(deleteException, "Could not remove the exception")}
+          {refusal(
+            addException,
+            "Add exception",
+            "Could not add the exception",
+          )}
         </FormError>
         <div className="overflow-x-auto">
           <table className="w-full min-w-[480px] text-sm">
@@ -13443,7 +13503,17 @@ export function BlocklistDetail({
                 )}
               {exceptions.map((ex: DNSBlockListException) => (
                 <tr key={ex.id} className="border-t hover:bg-accent/30">
-                  <td className="px-3 py-1 font-mono text-xs">{ex.domain}</td>
+                  <td className="px-3 py-1 font-mono text-xs">
+                    {ex.domain}
+                    <FormError className="font-sans">
+                      {rowRefusal(
+                        deleteException,
+                        ex.id,
+                        "Remove",
+                        "Could not remove the exception",
+                      )}
+                    </FormError>
+                  </td>
                   <td className="px-3 py-1 text-xs">{ex.reason}</td>
                   <td className="px-3 py-1 text-right">
                     <div className="flex items-center justify-end gap-1">

@@ -165,7 +165,7 @@ describe("blocking list Bulk Add Domains (#5211)", () => {
       name: "Add",
     });
     await userEvent.click(addBlocked);
-    await screen.findByText("Domain already in this blocklist");
+    await screen.findByText("Add: Domain already in this blocklist");
     // The typed domain is kept, so the operator can correct it.
     expect(screen.getByPlaceholderText("Domain to block")).toHaveProperty(
       "value",
@@ -174,18 +174,79 @@ describe("blocking list Bulk Add Domains (#5211)", () => {
 
     await userEvent.type(screen.getByPlaceholderText("Domain to allow"), "x");
     await userEvent.click(addAllowed);
-    await screen.findByText("Invalid domain");
+    await screen.findByText("Add exception: Invalid domain");
 
     await userEvent.click(
       await screen.findByRole("button", { name: "Remove entry" }),
     );
-    await screen.findByText("Entry not found");
+    await screen.findByText("Remove: Entry not found");
     for (const t of [
-      "Domain already in this blocklist",
-      "Invalid domain",
-      "Entry not found",
+      "Add: Domain already in this blocklist",
+      "Add exception: Invalid domain",
+      "Remove: Entry not found",
     ]) {
       expect(screen.getByText(t).getAttribute("role")).toBe("alert");
     }
+  });
+});
+
+describe("blocking list walk follow-up (#5211)", () => {
+  const refused = (status: number, detail: string) =>
+    Object.assign(new Error(String(status)), {
+      response: { status, data: { detail } },
+    });
+  const open = async () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <BlocklistsTab group={{ id: "g1", name: "G" } as never} />
+      </QueryClientProvider>,
+    );
+    await userEvent.click(await screen.findByText("my-list"));
+  };
+
+  it("keeps the Bulk add counts on the page until the next action", async () => {
+    bulk.mockResolvedValueOnce({ added: 3, skipped: 1, total: 4 });
+    await open();
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Bulk add" }),
+    );
+    await userEvent.type(screen.getByLabelText(/One domain per line/), "a.com");
+    await userEvent.click(screen.getByRole("button", { name: "Add Domains" }));
+    const status = await screen.findByRole("status");
+    expect(status.textContent).toContain("3 added, 1 skipped");
+    expect(status.textContent).toContain("512");
+    // The next action on the list clears it.
+    deleteEntry.mockRejectedValueOnce(refused(404, "Entry not found"));
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Remove entry" }),
+    );
+    await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+  });
+
+  it("draws a Remove refusal in its row, labelled", async () => {
+    deleteEntry.mockRejectedValueOnce(refused(404, "Entry not found"));
+    await open();
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Remove entry" }),
+    );
+    const line = await screen.findByText("Remove: Entry not found");
+    expect(line.closest("tr")).not.toBeNull();
+    expect(line.closest("tr")?.textContent).toContain("held.example.com");
+  });
+
+  it("says a name over 512 characters is too long before sending", async () => {
+    await open();
+    const box = await screen.findByPlaceholderText("Domain to block");
+    await userEvent.click(box);
+    await userEvent.paste("a".repeat(520) + ".com");
+    expect((await screen.findByRole("alert")).textContent).toMatch(
+      /too long.*512/,
+    );
+    const [addBlocked] = screen.getAllByRole("button", { name: "Add" });
+    expect((addBlocked as HTMLButtonElement).disabled).toBe(true);
+    expect(addEntry).not.toHaveBeenCalled();
   });
 });
