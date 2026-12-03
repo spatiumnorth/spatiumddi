@@ -622,15 +622,26 @@ async def _ensure_zone_named(
     return zone
 
 
-async def auto_reverse_zones_in_view_of(db: AsyncSession, zone: DNSZone) -> list[DNSZone]:
+async def auto_reverse_zones_in_view_of(
+    db: AsyncSession, zone: DNSZone, new_view_id: uuid.UUID | None
+) -> tuple[list[DNSZone], list[tuple[DNSZone, DNSZone]]]:
     """The reverse zones IPAM made that sit in ``zone``'s view because ``zone`` is
-    their subnet's forward zone (#5147): auto-made, linked to a live subnet whose
-    effective forward zone is ``zone``, in ``zone``'s group and pinned to the same
-    view (#4941 pins them there, so the PTRs are served where the names are).
-    Read-only; empty for a zone pinned to no view (its reverse zones follow no
-    pin) and for IPAM's own reverse zones."""
+    the forward zone of a subnet writing its PTRs there (#5147): auto-made, in
+    ``zone``'s group and pinned to the same view (#4941 pins them there, so the
+    PTRs are served where the names are), and covering a live subnet bound to
+    the group whose effective forward zone is ``zone``. Whichever subnet the
+    zone is linked to: an aggregated /24 is shared by the subnets of its range.
+
+    Returns ``(zones, conflicts)``. A conflict is ``(reverse zone, other forward
+    zone)``: the reverse zone also takes the PTRs of a subnet whose forward zone
+    is another one pinned to the same view, so a move to ``new_view_id`` (a
+    view) would take that subnet's PTRs out of the view serving its names, and
+    leaving it would strand ``zone``'s. A move to no view conflicts with
+    nothing: an unpinned zone is served in every view. Read-only; empty for a
+    zone pinned to no view (its reverse zones follow no pin) and for IPAM's own
+    reverse zones."""
     if zone.view_id is None or zone.is_auto_generated:
-        return []
+        return [], []
     candidates = (
         (
             await db.execute(
@@ -640,7 +651,6 @@ async def auto_reverse_zones_in_view_of(db: AsyncSession, zone: DNSZone) -> list
                     DNSZone.view_id == zone.view_id,
                     DNSZone.is_auto_generated.is_(True),
                     DNSZone.kind == "reverse",
-                    DNSZone.linked_subnet_id.is_not(None),
                     DNSZone.id != zone.id,
                 )
                 .order_by(DNSZone.name)
@@ -650,14 +660,43 @@ async def auto_reverse_zones_in_view_of(db: AsyncSession, zone: DNSZone) -> list
         .all()
     )
     out: list[DNSZone] = []
+    conflicts: list[tuple[DNSZone, DNSZone]] = []
     for rev in candidates:
-        subnet = await db.get(Subnet, rev.linked_subnet_id)
-        if subnet is None:
+        covered = reverse_zone_network(rev.name)
+        if covered is None:
             continue
-        _, forward_id = await _effective_dns(db, subnet)
-        if forward_id == zone.id:
+        writer_ids = (
+            await db.execute(
+                text(
+                    "SELECT id FROM subnet WHERE deleted_at IS NULL "
+                    "AND network <<= CAST(:covered AS cidr) ORDER BY network, id"
+                ),
+                {"covered": str(covered)},
+            )
+        ).scalars()
+        moves = False
+        other: DNSZone | None = None
+        for sid in list(writer_ids):
+            subnet = await db.get(Subnet, sid)
+            if subnet is None:
+                continue
+            groups, forward = await bound_dns_groups(db, subnet)
+            if rev.group_id not in groups or forward is None:
+                continue
+            if forward.id == zone.id:
+                moves = True
+            elif (
+                other is None
+                and new_view_id is not None
+                and forward.group_id == rev.group_id
+                and forward.view_id == rev.view_id
+            ):
+                other = forward
+        if moves:
             out.append(rev)
-    return out
+            if other is not None:
+                conflicts.append((rev, other))
+    return out, conflicts
 
 
 async def rehome_auto_reverse_zones(

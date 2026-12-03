@@ -1024,8 +1024,8 @@ operators chase the full list, including never-seen, from the report.
 A subnet's reverse zone is made where its PTRs are written:
 
 - **In its forward zone's view** (#4941), whether the subnet names that zone itself or inherits it from its block or space (#5145). A zone of the same name pinned to another view is not the subnet's.
-- **Never inside a wider reverse zone of the group** (#5146). A server answers a name from the deepest zone it holds, so a `/24` zone made inside a `/16` reverse zone (or inside a forwarder, secondary or stub of the group) would silently take the range over. The covering zone owns the names: no zone is made, and the PTRs go into it when it is a primary.
-- **With its forward zone** (#5147). Edit Zone moving a forward zone to another view, or to no view, re-pins the auto reverse zones of its subnets the same way, each with its own audit row. The move is refused whole (409) if a reverse zone of that name already stands in the target view.
+- **Never inside a wider reverse zone of the group** (#5146). A server answers a name from the deepest zone it holds, so a `/24` zone made inside a `/16` reverse zone (or inside a forwarder, secondary or stub of the group) would silently take the range over. The covering zone owns the names: no zone is made, and the PTRs go into it when it is a primary. Under a forwarder, secondary or stub no PTR is written, and the subnet's Sync DNS preview names the zone that owns the names.
+- **With its forward zone** (#5147). Edit Zone moving a forward zone to another view, or to no view, re-pins the auto reverse zones of its subnets the same way, each with its own audit row. The move is refused whole (409), naming the zone, if a zone of that name already stands in the target view, or if an aggregated reverse zone it would carry also holds the PTRs of a subnet whose forward zone stays in the old view (move that zone too, or move to no view, which serves the shared zone in every view).
 
 ### Reverse-DNS auto-population (issue #41)
 

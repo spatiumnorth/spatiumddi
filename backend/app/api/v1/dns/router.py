@@ -7479,7 +7479,46 @@ async def update_zone(
     # onto a reverse zone already there is refused whole.
     rehome: list[DNSZone] = []
     if "view_id" in changes and changes["view_id"] != zone.view_id:
-        rehome = await auto_reverse_zones_in_view_of(db, zone)
+        rehome, shared = await auto_reverse_zones_in_view_of(db, zone, changes["view_id"])
+        if shared:
+            rev, other = shared[0]
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Reverse zone {rev.name} moves with this zone, but it also holds "
+                    f"the PTR records of subnets whose forward zone {other.name} stays "
+                    "in this view. Move that zone too, or move this one to no view."
+                ),
+            )
+        if rehome:
+            target = changes["view_id"]
+            taken = (
+                (
+                    await db.execute(
+                        select(DNSZone.name).where(
+                            DNSZone.group_id == zone.group_id,
+                            DNSZone.name.in_([r.name for r in rehome]),
+                            DNSZone.id.not_in([r.id for r in rehome]),
+                            (
+                                DNSZone.view_id.is_(None)
+                                if target is None
+                                else DNSZone.view_id == target
+                            ),
+                        )
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if taken is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Reverse zone {taken} moves with this zone, and the target "
+                        f"{'(no view)' if target is None else 'view'} already holds a zone "
+                        f"named {taken}. Delete or move that zone first."
+                    ),
+                )
         for rev in rehome:
             if changes["view_id"] is None:
                 continue
