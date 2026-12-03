@@ -163,6 +163,7 @@ import {
 import { FreshRowError } from "@/components/FreshRowError";
 import { useRowHighlight } from "@/lib/useRowHighlight";
 import { Modal, ModalTabs } from "@/components/ui/modal";
+import { tabListProps, tabProps } from "@/components/ui/tabs";
 import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { isRefused } from "@/lib/refusal";
 import { AsnPicker } from "@/components/ipam/asn-picker";
@@ -6570,8 +6571,16 @@ export function SubnetDetail({
 
       {/* Tabs: Addresses | DHCP | Aliases — bulk actions appear inline when IPs selected */}
       <div className="border-b bg-card px-4">
-        <div className="flex items-center gap-1">
+        <div
+          className="flex items-center gap-1"
+          {...tabListProps("Subnet sections")}
+        >
           <button
+            {...tabProps(
+              "ipam-subnet",
+              "addresses",
+              activeSubnetTab === "addresses",
+            )}
             onClick={() => setActiveSubnetTab("addresses")}
             className={cn(
               "px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors",
@@ -6584,6 +6593,7 @@ export function SubnetDetail({
           </button>
           {dhcpOn && (
             <button
+              {...tabProps("ipam-subnet", "dhcp", activeSubnetTab === "dhcp")}
               onClick={() => setActiveSubnetTab("dhcp")}
               className={cn(
                 "px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors",
@@ -6597,6 +6607,11 @@ export function SubnetDetail({
           )}
           {dnsOn && (
             <button
+              {...tabProps(
+                "ipam-subnet",
+                "aliases",
+                activeSubnetTab === "aliases",
+              )}
               onClick={() => setActiveSubnetTab("aliases")}
               className={cn(
                 "px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors",
@@ -6624,6 +6639,7 @@ export function SubnetDetail({
           )}
           {natOn && (
             <button
+              {...tabProps("ipam-subnet", "nat", activeSubnetTab === "nat")}
               onClick={() => setActiveSubnetTab("nat")}
               className={cn(
                 "px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors",
@@ -6637,6 +6653,7 @@ export function SubnetDetail({
             </button>
           )}
           <button
+            {...tabProps("ipam-subnet", "trend", activeSubnetTab === "trend")}
             onClick={() => setActiveSubnetTab("trend")}
             className={cn(
               "px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors",
@@ -6650,6 +6667,7 @@ export function SubnetDetail({
           </button>
           {featureEnabled("network.looking_glass") && (
             <button
+              {...tabProps("ipam-subnet", "bgp", activeSubnetTab === "bgp")}
               onClick={() => setActiveSubnetTab("bgp")}
               className={cn(
                 "px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors",
@@ -10400,9 +10418,13 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
 
   return (
     <Modal title={`Edit ${address.address}`} onClose={onClose}>
-      <div className="-mt-1 mb-3 flex gap-1 border-b">
+      <div
+        className="-mt-1 mb-3 flex gap-1 border-b"
+        {...tabListProps("Address sections")}
+      >
         <button
           type="button"
+          {...tabProps("ipam-address", "details", activeIpTab === "details")}
           onClick={() => setActiveIpTab("details")}
           className={cn(
             "-mb-px border-b-2 px-3 py-1.5 text-sm",
@@ -10415,6 +10437,7 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
         </button>
         <button
           type="button"
+          {...tabProps("ipam-address", "network", activeIpTab === "network")}
           onClick={() => setActiveIpTab("network")}
           className={cn(
             "-mb-px border-b-2 px-3 py-1.5 text-sm",

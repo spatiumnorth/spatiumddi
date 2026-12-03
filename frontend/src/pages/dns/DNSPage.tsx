@@ -103,6 +103,7 @@ import {
   usePermissions,
 } from "@/hooks/usePermissions";
 import { Modal } from "@/components/ui/modal";
+import { tabListProps, tabPanelProps, tabProps } from "@/components/ui/tabs";
 import { DeleteChoiceModal } from "@/components/ui/delete-choice-modal";
 import { Field } from "@/pages/dhcp/_shared";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
@@ -5536,9 +5537,13 @@ export function ZoneDetailView({
 
       {/* Records / Pools tab strip — primary zones only. */}
       {!isForward && !zone.tailscale_tenant_id && (
-        <div className="flex gap-1 border-b px-5">
+        <div
+          className="flex gap-1 border-b px-5"
+          {...tabListProps("Zone sections")}
+        >
           <button
             type="button"
+            {...tabProps("dns-zone", "records", zoneView === "records")}
             onClick={() => setZoneView("records")}
             className={
               "border-b-2 px-3 py-2 text-xs font-medium transition-colors " +
@@ -5553,6 +5558,7 @@ export function ZoneDetailView({
           </button>
           <button
             type="button"
+            {...tabProps("dns-zone", "pools", zoneView === "pools")}
             onClick={() => setZoneView("pools")}
             className={
               "border-b-2 px-3 py-2 text-xs font-medium transition-colors " +
@@ -5568,6 +5574,7 @@ export function ZoneDetailView({
           {(!modulesReady || tlsCertsOn) && (
             <button
               type="button"
+              {...tabProps("dns-zone", "certs", zoneView === "certs")}
               onClick={() => setZoneView("certs")}
               className={
                 "border-b-2 px-3 py-2 text-xs font-medium transition-colors " +
@@ -5586,6 +5593,7 @@ export function ZoneDetailView({
               it's only fetched once the operator opens the tab (#61). */}
           <button
             type="button"
+            {...tabProps("dns-zone", "drift", zoneView === "drift")}
             onClick={() => setZoneView("drift")}
             title="Compare what each server is actually serving against the database"
             className={
@@ -13706,10 +13714,11 @@ function GroupDetailView({
         )}
       </div>
 
-      <div className="flex border-b">
+      <div className="flex border-b" {...tabListProps("DNS group sections")}>
         {tabs.map((t) => (
           <button
             key={t.id}
+            {...tabProps("dns-group", t.id, tab === t.id, { panel: true })}
             onClick={() => setTab(t.id)}
             className={`flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium border-b-2 transition-colors ${tab === t.id ? "border-primary text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"}`}
           >
@@ -13719,7 +13728,10 @@ function GroupDetailView({
         ))}
       </div>
 
-      <div className="flex-1 overflow-auto p-5">
+      <div
+        className="flex-1 overflow-auto p-5"
+        {...tabPanelProps("dns-group", tab)}
+      >
         {tab === "zones" && (
           <ZonesTab group={group} onSelectZone={onSelectZone} />
         )}

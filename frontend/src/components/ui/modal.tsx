@@ -1,7 +1,8 @@
-import { type ReactNode } from "react";
+import { type ReactNode, useId } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { tabListProps, tabProps } from "./tabs";
 import { MODAL_BACKDROP_CLS, useModalDialog } from "./use-draggable-modal";
 
 /** Tab strip for breaking long modals into themed sub-sections.
@@ -10,7 +11,8 @@ import { MODAL_BACKDROP_CLS, useModalDialog } from "./use-draggable-modal";
  * Templates editor had a one-off implementation; the IPAM
  * Space / Block / Subnet modals now reuse this so every tabbed
  * modal in the app reads the same. Active tab gets a primary-coloured
- * underline; disabled tabs grey out + reject clicks.
+ * underline; disabled tabs grey out + reject clicks. Carries the
+ * WAI-ARIA tab semantics (#5261, see ./tabs).
  *
  * Place above the per-tab content blocks; render content with a
  * ``{tab === "..." && <div>…</div>}`` guard. The shared Modal above
@@ -21,17 +23,25 @@ export function ModalTabs<T extends string>({
   tabs,
   active,
   onChange,
+  label = "Sections",
 }: {
   tabs: ReadonlyArray<{ key: T; label: string; disabled?: boolean }>;
   active: T;
   onChange: (key: T) => void;
+  /** Accessible name of the tab list. */
+  label?: string;
 }) {
+  const prefix = useId();
   return (
-    <div className="mb-4 flex flex-wrap gap-1 border-b">
+    <div
+      className="mb-4 flex flex-wrap gap-1 border-b"
+      {...tabListProps(label)}
+    >
       {tabs.map(({ key, label, disabled }) => (
         <button
           key={key}
           type="button"
+          {...tabProps(prefix, key, active === key)}
           onClick={() => !disabled && onChange(key)}
           disabled={disabled}
           className={cn(
