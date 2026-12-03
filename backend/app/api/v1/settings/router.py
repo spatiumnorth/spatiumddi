@@ -3957,6 +3957,27 @@ _AUDIT_NULLABLE_FIELDS = {
 }
 
 
+def _unused_audit_credentials(kind: str, flavor: str | None) -> tuple[str, ...]:
+    """The stored-credential columns a target's kind and flavor never use.
+
+    Syslog uses none. A webhook uses the URL, and the Authorization header
+    only under the generic flavor (Slack / Teams / Discord send none, see
+    ``audit_forward``). SMTP uses the password alone. The form draws a
+    credential only under the variant that uses it, so one left behind by a
+    switch could be neither seen, removed nor re-entered (#5137, #5136).
+    """
+    if kind == "webhook":
+        used = {"url_encrypted"}
+        if (flavor or "generic") == "generic":
+            used.add("auth_header_encrypted")
+    elif kind == "smtp":
+        used = {"smtp_password_encrypted"}
+    else:
+        used = set()
+    all_cols = ("url_encrypted", "auth_header_encrypted", "smtp_password_encrypted")
+    return tuple(c for c in all_cols if c not in used)
+
+
 def _apply_body(t: AuditForwardTarget, body: AuditTargetBody) -> None:
     """Apply ``body`` to ``t``.
 
@@ -3979,6 +4000,11 @@ def _apply_body(t: AuditForwardTarget, body: AuditTargetBody) -> None:
     t.auth_header_encrypted = apply_write_only(t.auth_header_encrypted, body.auth_header)
     if body.smtp_password is not None:
         t.smtp_password_encrypted = encrypt_str(body.smtp_password) if body.smtp_password else None
+    # A target never keeps a credential its kind / flavor does not use
+    # (#5137): a switch drops it here, so the destination-move check below
+    # asks only for the credential the dialog still draws (#5136).
+    for col in _unused_audit_credentials(t.kind, t.webhook_flavor):
+        setattr(t, col, None)
 
 
 def _check_merged_target(t: AuditForwardTarget, body: AuditTargetUpdate) -> None:
@@ -3999,6 +4025,7 @@ def _check_merged_target(t: AuditForwardTarget, body: AuditTargetUpdate) -> None
             raise HTTPException(status_code=422, detail=f"{field} may not be null")
     to_addrs = merged("smtp_to_addresses")
     kind = merged("kind")
+    flavor = merged("webhook_flavor")
     try:
         _check_kind_config(
             kind,
@@ -4034,7 +4061,13 @@ def _check_merged_target(t: AuditForwardTarget, body: AuditTargetUpdate) -> None
             carried,
             destination=(),
             replaced=("url",),
-            secrets={"auth_header": t.auth_header_encrypted},
+            secrets={
+                "auth_header": (
+                    t.auth_header_encrypted
+                    if "auth_header_encrypted" not in _unused_audit_credentials(kind, flavor)
+                    else None
+                )
+            },
         )
     elif kind == "smtp":
         # Dropping to ``none`` sends the stored password unprotected, so it is

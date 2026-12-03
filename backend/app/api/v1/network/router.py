@@ -316,15 +316,21 @@ async def update_device(
         if (await db.get(IPSpace, changes["ip_space_id"])) is None:
             raise HTTPException(status_code=422, detail="ip_space_id not found")
 
+    # The move check asks only for the secrets the post-change SNMP version
+    # uses; the other version's are dropped below (#5136, #5137).
+    is_v3 = changes.get("snmp_version", dev.snmp_version) == "v3"
     require_secret_with_destination_change(
         dev,
         changes,
         destination=("ip_address", "snmp_port"),
-        secrets={
-            "community": dev.community_encrypted,
-            "v3_auth_key": dev.v3_auth_key_encrypted,
-            "v3_priv_key": dev.v3_priv_key_encrypted,
-        },
+        secrets=(
+            {
+                "v3_auth_key": dev.v3_auth_key_encrypted,
+                "v3_priv_key": dev.v3_priv_key_encrypted,
+            }
+            if is_v3
+            else {"community": dev.community_encrypted}
+        ),
     )
 
     secret_keys = {"community", "v3_auth_key", "v3_priv_key"}
@@ -345,6 +351,11 @@ async def update_device(
             # ``None`` (not provided) → keep existing.
         else:
             setattr(dev, k, v)
+    unused_attrs = (
+        ("community_encrypted",) if is_v3 else ("v3_auth_key_encrypted", "v3_priv_key_encrypted")
+    )
+    for attr in unused_attrs:
+        setattr(dev, attr, None)
 
     await _audit(
         db,

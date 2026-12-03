@@ -311,6 +311,18 @@ def _validate_mode_consistency(
             )
 
 
+def _unused_credentials(auth_kind: str) -> tuple[str, ...]:
+    """Credential columns the auth kind never uses (#5137).
+
+    API key auth sends the key alone; username and password auth sends the
+    pair alone. The dialog draws only the used ones, so a stored credential
+    of the other kind could be neither seen, removed nor re-entered.
+    """
+    if auth_kind == "api_key":
+        return ("username_encrypted", "password_encrypted")
+    return ("api_key_encrypted",)
+
+
 def _audit(
     db: Any,
     *,
@@ -721,11 +733,17 @@ async def update_controller(
         raise HTTPException(status_code=404, detail="UniFi controller not found")
 
     changes = body.model_dump(exclude_unset=True)
+    # The move check asks only for the credential the post-change auth kind
+    # uses; the other kind's is dropped below (#5136, #5137).
+    unused = _unused_credentials(changes.get("auth_kind", c.auth_kind))
     require_secret_with_destination_change(
         c,
         changes,
         destination=["mode", "host", "port", "cloud_host_id"],
-        secrets={"api_key": c.api_key_encrypted, "password": c.password_encrypted},
+        secrets={
+            "api_key": None if "api_key_encrypted" in unused else c.api_key_encrypted,
+            "password": None if "password_encrypted" in unused else c.password_encrypted,
+        },
         blank_keeps=("api_key", "password"),
     )
     new_ipam = changes.get("ipam_space_id", c.ipam_space_id)
@@ -780,6 +798,9 @@ async def update_controller(
                 c.password_encrypted = encrypt_str(v)
         else:
             setattr(c, k, v)
+    for col in unused:
+        if getattr(c, col):
+            setattr(c, col, b"")
 
     if block_sync_cleared:
         changes["block_sync_credentials_cleared"] = True
