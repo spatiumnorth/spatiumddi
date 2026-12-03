@@ -137,7 +137,9 @@ describe("Wake result line is announced (#5213)", () => {
     await opened();
     fireEvent.click(wakeButton());
     await waitFor(() =>
-      expect(document.querySelector('[role="alert"]')).toBeTruthy(),
+      expect(document.querySelector('[role="alert"]')?.textContent).toContain(
+        "no route",
+      ),
     );
     expect(document.querySelector('[role="status"]')).toBeNull();
     // Repeat: the old line goes away while the request is in flight.
@@ -152,7 +154,9 @@ describe("Wake result line is announced (#5213)", () => {
     await opened();
     fireEvent.click(wakeButton());
     await waitFor(() =>
-      expect(document.querySelector('[role="status"]')).toBeTruthy(),
+      expect(document.querySelector('[role="status"]')?.textContent).toContain(
+        "Magic packet sent to aa:bb",
+      ),
     );
     expect(document.querySelector('[role="alert"]')).toBeNull();
   });
