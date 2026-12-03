@@ -123,3 +123,18 @@ def test_rated_none_entry_is_not_reported(chk) -> None:
     ancient = [e for e in entries if e.affected == "all" and e.fixed == "none"]
     assert ancient and ancient[0].severity == "none"
     assert ancient[0] not in chk.affecting((1, 31, 8), entries)
+
+
+def test_entry_with_no_fixed_release_is_skipped_but_listed(chk, tmp_path, capsys) -> None:
+    # The live page carries no "Severity:" for this entry, so the rating cannot
+    # be what excludes it: the fixed list reading "none" must.
+    page = tmp_path / "page.html"
+    page.write_text(
+        "<ul><li><p>Old unfixable entry<br>Not vulnerable: none<br>Vulnerable: all</p></li>"
+        "<li><p>Fixed entry<br>Not vulnerable: 1.31.10+<br>Vulnerable: 1.0.0-1.31.9</p></li></ul>"
+    )
+    entries = chk.parse_page(page.read_text(encoding="utf-8"))
+    assert [e.title for e in chk.affecting((1, 31, 10), entries)] == []
+    assert _run(chk, tmp_path, "1.31.10-alpine", page) == 0
+    out = capsys.readouterr().out
+    assert "skipped (upstream lists no fixed release): Old unfixable entry" in out

@@ -145,13 +145,23 @@ def is_fixed(pin: Version, text: str) -> bool:
     return False
 
 
+def unfixable(entries: list[Entry]) -> list[Entry]:
+    """Entries no release fixes: a version bump can never clear them.
+
+    nginx lists a 2009 entry with no fixed release at all, and rated it
+    "none" on the saved page but leaves the rating off on the live one, so
+    the fixed list itself is the reliable signal. Counting such an entry
+    would make the check report every pin, every week, and refile forever.
+    """
+    return [e for e in entries if e.severity == "none" or e.fixed.strip().lower() == "none"]
+
+
 def affecting(pin: Version, entries: list[Entry]) -> list[Entry]:
-    # nginx rates one 2009 entry "none" with no fixed release at all; counting
-    # it would make the check report every pin, every week.
+    skip = unfixable(entries)
     return [
         e
         for e in entries
-        if e.severity != "none" and in_affected(pin, e.affected) and not is_fixed(pin, e.fixed)
+        if e not in skip and in_affected(pin, e.affected) and not is_fixed(pin, e.fixed)
     ]
 
 
@@ -180,6 +190,9 @@ def run(manifest: pathlib.Path, url: str, page_file: pathlib.Path | None) -> int
 
     pin_s = ".".join(str(p) for p in pin)
     hits = affecting(pin, entries)
+    skipped = [e for e in unfixable(entries) if in_affected(pin, e.affected)]
+    for e in skipped:
+        print(f"skipped (upstream lists no fixed release): {e.title}")
     if not hits:
         print(f"nginx {pin_s}: none of {len(entries)} entries on {PAGE_URL} affect it.")
         print(f"RESULT affected=0 entries={len(entries)}")
