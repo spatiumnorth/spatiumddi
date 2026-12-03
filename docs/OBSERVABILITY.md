@@ -15,9 +15,9 @@ container streams.
 > not shipped code** and are flagged inline as planned: a centralized
 > log store + collector (Loki / Grafana / Vector / Promtail — § 2), a
 > generic control-plane log-explorer API (§ 3), the IPAM / DHCP / DNS /
-> Celery / Database Prometheus metric families (§ 6), and the product
-> Grafana dashboard bundle (§ 8). No Loki / Grafana / Vector / Promtail
-> service ships in any `docker-compose*.yml` or in `charts/`.
+> Celery / Database Prometheus metric families (§ 6). The Grafana dashboard
+> bundle (§ 8) ships, limited to the metrics that exist. No Loki / Grafana /
+> Vector / Promtail service ships in any `docker-compose*.yml` or in `charts/`.
 
 ### Native admin surfaces (since `2026.04.26-1`)
 
@@ -706,6 +706,48 @@ window. The outbox write happens after the audit row commits, so a
 process crash between the two drops the event. Receivers should
 de-duplicate on `event_id` (= `AuditLog.id`).
 
+**Alert events (`alert.fired` / `alert.resolved`, #2145).** Alerts write no
+audit row, so these two are published from the `alert_event` row itself:
+an insert is `alert.fired`, `resolved_at` going from NULL to a timestamp
+is `alert.resolved` (including a rule being disabled, which closes its
+open events). They use the same outbox, retry, dead-letter and
+HMAC + timestamp signing as every other type, and are subscribed to by
+name like any other type. The existing alert-forwarding targets
+(Alerts → Forwarding: syslog / webhook / SMTP) are unchanged. There is no
+new outbound host: deliveries go only to the subscription URLs an
+operator configured.
+
+Body, schema version 1 (adding a field does not bump it; removing or
+re-typing one does):
+
+| Field | Notes |
+|---|---|
+| `schema_version` | `1` |
+| `event_id` | The `alert_event` row id. The **same** for the fired and the resolved event of one alert: dedupe on `(event_id, event_type)`; `X-SpatiumDDI-Delivery` is unique per delivery |
+| `event_type` | `alert.fired` or `alert.resolved` |
+| `occurred_at` | `fired_at` for fired, `resolved_at` for resolved (ISO 8601 UTC) |
+| `rule_id`, `rule_name`, `rule_type` | The alert rule |
+| `severity` | `info` / `warning` / `critical` (at the moment of the transition) |
+| `subject_type`, `subject_id`, `subject_display` | What fired |
+| `message` | The alert message |
+| `fired_at`, `resolved_at` | `resolved_at` is `null` on `alert.fired` |
+| `url` | Link to the Alerts page: the External URL (Settings → Platform) plus `/admin/alerts`, or just `/admin/alerts` when no External URL is set |
+
+Subscriptions filter by event type only; filter on `severity` /
+`rule_type` in the receiver. Some one-shot "something changed" rules open
+an already-resolved event: those publish `alert.fired` only. Delivery is
+at-least-once and a rule's own resolution is silent for alert forwarding
+but not for this surface.
+
+**Home Assistant.** Create an automation with a *Webhook* trigger
+(`/api/webhook/<id>`), subscribe a SpatiumDDI webhook to `alert.fired` and
+`alert.resolved` pointed at that URL, and read `trigger.json.severity`,
+`trigger.json.message`, etc. Home Assistant cannot verify the HMAC
+natively, so leave the secret unset or treat the long random webhook id
+as the credential and keep the URL on a trusted network; to verify the
+signature, put a small proxy in front that recomputes
+`hmac(secret, <X-SpatiumDDI-Timestamp> + "." + <body>)`.
+
 **Operator controls.**
 - One-time secret reveal on subscription create (also rotatable on
   edit). Stored Fernet-encrypted; the response only reveals
@@ -757,16 +799,70 @@ chart's Secret. `PROMETHEUS_METRICS_REQUIRE_AUTH=false` serves `/metrics`
 to anyone again; it isn't recommended for any deployment whose web port
 or API port is reachable.
 
-> **Implemented today:** only the **API-request family** below, defined
-> and emitted in `backend/app/metrics.py` via a Starlette middleware on
-> every request. The IPAM / DHCP / DNS / Celery / Database families that
-> follow are **planned, not emitted** — no collector or exporter
-> populates them, and scraping `/metrics` returns the request family
-> (plus the default `prometheus_client` process / GC metrics) only. The
-> two `spatiumddi_auth_*` counters are *declared* in `metrics.py` but
-> not yet incremented by any call site, so they read zero. For the
-> shipped, agent-driven dashboard metrics path, see
-> **Built-in Dashboard Time-Series** below — that one is real.
+> **Implemented today:** the **API-request family** below, defined and
+> emitted in `backend/app/metrics.py` via a Starlette middleware on every
+> request, plus the **DNS / DHCP / IPAM business families** (#2146) in the
+> next section. The `spatiumddi_auth_*` counters are *declared* in
+> `metrics.py` but not yet incremented by any call site, so they read zero,
+> and the families under "planned" further down are not emitted. For the
+> agent-driven dashboard metrics path, see **Built-in Dashboard
+> Time-Series** below.
+
+### DNS / DHCP / IPAM business metrics (implemented, #2146)
+
+Rendered at scrape time by `backend/app/services/business_metrics.py`,
+cached for 15 s, and a constant number of queries per scrape however large
+the estate. The subnet and scope families come from the collectors the
+InfluxDB push (#889) uses (`services/influxdb/collect.py`), so both
+exporters report the same numbers: utilization is the stored
+`allocated_ips` / `total_ips` counters, and the lease gauge counts
+**distinct addresses**, so a Kea HA pair's mirrored lease is counted once.
+Pool occupancy is `services/dhcp/pool_occupancy.py`, the source of the
+`dhcp_pool_exhaustion` alert. Server state, the DNS query rate and the RPZ
+count use the definitions `GET /summary` uses (#2143). Items in the Trash
+are not reported.
+
+| Series | Labels | Value | Read permission |
+|---|---|---|---|
+| `spatiumddi_subnet_allocated_ips` / `_total_ips` / `_utilization_percent` | `subnet_id, subnet, space` | per live subnet | `ip_space` + `subnet` |
+| `spatiumddi_dhcp_scope_active_leases` | `scope_id, scope, group, subnet` | distinct leased addresses | `dhcp_server` + `dhcp_scope` |
+| `spatiumddi_dhcp_scope_active` | same | 1 enabled, 0 disabled | `dhcp_server` + `dhcp_scope` |
+| `spatiumddi_dhcp_pool_occupancy_ratio` | `pool_id, pool, scope_id, scope, group` | 0..1, dynamic pools only | + `dhcp_pool` |
+| `spatiumddi_dhcp_server_up` | `server_id, server, group` | 1 when the health sweep says `active` | `dhcp_server` |
+| `spatiumddi_dhcp_server_config_apply_ok` | same | 1 `ok`, 0 reverted / failed; absent when never reported (#882) | `dhcp_server` |
+| `spatiumddi_dhcp_packets_dropped_5m` | same | kernel socket drops in the last 5 min; absent when unmeasured (#980) | `dhcp_server` |
+| `spatiumddi_dns_server_up` | `server_id, server, group` | 1 when the health sweep says `active` | `dns_group` |
+| `spatiumddi_dns_server_config_apply_ok` | same | as for DHCP | `dns_group` |
+| `spatiumddi_dns_queries_per_second` | `server_id, server, group, rcode` | 5-min average; `rcode` is `all`, `nxdomain` or `servfail` | `dns_group` |
+| `spatiumddi_dns_rpz_blocked_24h` | `group` | RPZ rewrites in the last 24 h, PASSTHRU excluded | `dns_group` + `server` |
+| `spatiumddi_alerts_open` | `severity` | unresolved alert events | `alert` |
+| `spatiumddi_business_metrics_truncated` | | 1 when a family in this scrape hit the cap | |
+
+**Traffic is a windowed gauge, not a counter.** The source is the agents'
+60 s bucket deltas, kept for `metric_retention_days`; cumulating them into a
+`_total` counter would make one that goes backwards when old buckets are
+pruned and resets on every api restart. Graph the series directly; `rate()`
+on them is wrong.
+
+**Cardinality:** one series per live subnet, scope, dynamic pool or server
+per family (three per DNS server for the query rate), capped at 10,000
+series per family. There are never per-IP, per-lease or per-client labels.
+
+**Who sees what.** The labels carry subnet CIDRs and space, group, scope,
+pool and server names, so:
+
+- the series are served **only on an authenticated scrape**: with
+  `PROMETHEUS_METRICS_REQUIRE_AUTH=false` they are omitted entirely;
+- **the scrape token** reads every family: it is the operator's grant to a
+  monitoring system;
+- **an API token** reads only the families its owner holds a type-wide read
+  grant for (the "Read permission" column), the way `GET /summary` gates its
+  sections. A role scoped to one subnet or one DNS group is not type-wide.
+  The process metrics stay readable by any valid token. A token bound to
+  specific resources is refused at `/metrics`, as before.
+
+Set `PROMETHEUS_BUSINESS_METRICS_ENABLED=false` to drop the business series
+altogether.
 
 ### API Service Metrics (implemented)
 
@@ -792,32 +888,20 @@ spatiumddi_auth_login_total{method, result}   # planned — method=local/ldap/oi
 spatiumddi_auth_token_usage_total{scope}       # planned
 ```
 
-### IPAM Metrics (planned — not emitted)
+### IPAM / DHCP / DNS Metrics (planned — not emitted)
+
+The business families above cover utilization, leases, pool occupancy and
+server state. These remain planned:
 
 ```
-spatiumddi_subnet_utilization_percent{subnet_id, subnet_network, space_id}
 spatiumddi_ip_addresses_total{subnet_id, status}
 spatiumddi_subnets_total{space_id, status}
-```
-
-### DHCP Metrics (planned — not emitted)
-
-```
-spatiumddi_dhcp_leases_active{server_id, scope_id}
-spatiumddi_dhcp_pool_utilization_percent{server_id, scope_id, pool_id}
 spatiumddi_dhcp_sync_last_success_timestamp{server_id}
 spatiumddi_dhcp_sync_duration_seconds{server_id}
-spatiumddi_dhcp_server_status{server_id}   # 1=online, 0=offline
-```
-
-### DNS Metrics (planned — not emitted)
-
-```
 spatiumddi_dns_sync_last_success_timestamp{server_id}
 spatiumddi_dns_records_total{server_id, zone_id, record_type}
 spatiumddi_dns_zones_total{server_id, view_id}
 spatiumddi_dns_blocklist_entries_total{list_id}
-spatiumddi_dns_server_status{server_id}
 ```
 
 ### Built-in Dashboard Time-Series (agent-driven) — shipped
@@ -1104,34 +1188,62 @@ All services expose:
 
 ## 8. Bundled Grafana Dashboards
 
-> **Status: planned / not shipped as a product bundle.** No
-> operator-facing Grafana dashboard set ships with the product, and
-> the dashboards below depend on the planned (un-emitted) metric
-> families in § 6. What *does* exist is a single **perf-testing**
-> "war room" dashboard at
-> [`perf/dashboards/grafana/dashboards/warroom.json`](https://github.com/spatiumnorth/spatiumddi/blob/main/perf/dashboards/grafana/dashboards/warroom.json)
-> (with provisioning under `perf/dashboards/grafana/provisioning/` and
-> a matching scrape config at `perf/dashboards/prometheus/prometheus.yml`).
-> That stack is for the load/soak test harness under `perf/`, not for
-> production observability, and it scrapes the perf exporters rather
-> than the product `/metrics` endpoint's request family.
+Four importable dashboards ship in
+[`charts/spatiumddi/dashboards/`](https://github.com/spatiumnorth/spatiumddi/tree/main/charts/spatiumddi/dashboards)
+(Grafana 10+, schema 39). They live under the chart so the Helm
+`.Files` loader can render them; the same files are what you import by
+hand. Each has a **Data source** variable (any Prometheus, no pinned UID)
+and a **Job** variable (the scrape job name).
 
-The intended product dashboard bundle, once the § 6 metric families
-are emitted, would be:
+| Dashboard | File | Panels |
+|---|---|---|
+| **SpatiumDDI Overview** | `spatiumddi-overview.json` | request rate, 5xx ratio, p95 latency, in-flight requests; requests by method and status; p50/p95/p99; 4xx/5xx; busiest, slowest and failing routes (latency panels leave out the agents' `/agents/config` long-poll, held open ~10 s by design) |
+| **SpatiumDDI IPAM** | `spatiumddi-ipam.json` | the same API panels filtered to `/api/v1/ipam` |
+| **SpatiumDDI DNS** | `spatiumddi-dns.json` | API panels for `/api/v1/dns`; DNS agent config long-poll outcomes; inline bundle renders and failures; DNS query-log forwarding sent / dropped by target |
+| **SpatiumDDI DHCP** | `spatiumddi-dhcp.json` | API panels for `/api/v1/dhcp`; DHCP activity-log forwarding sent / dropped by target |
 
-| Dashboard | Contents |
-|---|---|
-| **SpatiumDDI Overview** | API request rate, error rate, p95 latency, active users |
-| **IP Utilization** | Top subnets by utilization, space-wide heatmap, trending |
-| **DHCP Health** | Server status, lease counts, pool utilization, sync lag |
-| **DNS Health** | Server status, zone counts, sync lag, blocklist hit rate |
-| **System Health** | DB connections, replication lag, Redis memory, Celery queues |
-| **Audit Activity** | Actions per hour, top users, failed auth attempts |
+**Metric families used** (so an InfluxDB user, § 6 and
+[#889](https://github.com/spatiumnorth/spatiumddi/issues/889), can map
+them): `spatiumddi_api_requests_total`,
+`spatiumddi_api_request_duration_seconds`,
+`spatiumddi_api_active_requests`, `spatiumddi_agent_bundle_*`, and
+`spatiumddi_log_stream_{sent,dropped}_total`.
 
-Until then, the **shipped** in-product equivalents are the Dashboard
-sub-tabs and Platform Insights surfaces described in the Overview.
+> **What the dashboards do not show yet.** Login and API-token use:
+> `spatiumddi_auth_login_total` and `spatiumddi_auth_token_usage_total` are
+> registered but nothing increments them, so no panel is built on them. Subnet utilisation, DHCP pool
+> utilisation, lease counts, zone and record counts and per-server
+> status need the IPAM / DHCP / DNS metric families listed in § 6 as
+> planned ([#2146](https://github.com/spatiumnorth/spatiumddi/issues/2146)).
+> Until `/metrics` emits them the dashboards stay on API, agent-delivery
+> and log-forwarding signals, and there are no server / group / scope
+> variables because no emitted metric carries those labels.
+> `backend/tests/test_grafana_dashboards.py` fails if a dashboard queries
+> a metric `backend/app` does not register, so a panel cannot be added
+> ahead of its metric. The in-product Dashboard tabs (see the Overview)
+> remain the source for those figures.
 
----
+**Import by hand.** In Grafana: Dashboards, New, Import, upload the JSON
+file, pick your Prometheus data source. Or provision the files from a
+directory with a standard
+[dashboard provider](https://grafana.com/docs/grafana/latest/administration/provisioning/#dashboards).
+The scrape job needs the bearer token described in § 6.
+
+**Import with Helm (Grafana sidecar).** Off by default:
+
+```yaml
+grafanaDashboards:
+  enabled: true
+  namespace: monitoring        # a namespace the sidecar watches
+  annotations:
+    grafana_folder: SpatiumDDI  # optional; needs sidecar folderAnnotation
+```
+
+This renders one ConfigMap per dashboard with the label
+`grafana_dashboard: "1"` (change it with `grafanaDashboards.label` if your
+sidecar uses another). The perf-testing "war room" dashboard at
+`perf/dashboards/grafana/dashboards/warroom.json` is separate and is for
+the load-test harness only.
 
 ## 9. Alerting
 
@@ -1197,6 +1309,8 @@ threat-analytics rules.
 | `postgres_instance_unhealthy` | An instance of the appliance's CNPG PostgreSQL cluster has not been Ready, or a standby has not been streaming WAL from the current primary, for 5 minutes; **critical** after 15 (#2856). Subject is the **instance** (its pod name), and the message names its node. CNPG's readiness probe passes for a standby that is up but not replicating, so CNPG reports "Cluster in healthy state" 3/3 while a standby loops on removed WAL: in a three-node failover drill that held for more than 10 minutes with every alert quiet. Streaming is read from `pg_stat_replication` on the primary, which the api and worker already connect to: a standby with no WAL sender there is not streaming. The app's role is not in `pg_monitor`, so it sees each sender's name but not its `state`; a connected sender whose state is hidden is unverified and not flagged, a visible state other than `streaming` is. A supervisor `looping` / `stuck` verdict (#2765), when a supervisor ships one in `cluster_health.postgres_instances`, counts too. The verdict is the one the Cluster → Overview database row uses, so a degraded row and this rule describe the same fact. No streaming verdict is made mid-switchover (`targetPrimary` differs from `currentPrimary`). The 5-minute clock is kept per instance in Redis, so it survives the finding changing (not Ready, then Ready but looping); a not-Ready pod's own Ready transition time is used when it is earlier. Pods that cannot be listed, a `pg_stat_replication` that cannot be read while standbys exist, or an unreadable clock are UNKNOWN and hold open events rather than resolving them. Inert off the appliance and on a Postgres that is not a CNPG cluster; a single-node appliance can only match on its one instance not being Ready. Auto-resolves when the instance recovers. Seeded **enabled**. |
 | `cluster_dns_degraded` | The k3s cluster's DNS (CoreDNS) is down, thinner than the appliance targets, co-located on one node, or not answering (#985). Subject is the **cluster** — CoreDNS is cluster-scoped, and which node a replica sits on is already in the message. Every pod resolves `*.svc.cluster.local` through it (the api reaches Postgres and Redis that way), so a failure here surfaces later as unrelated components failing to start. Reads the same cluster-health snapshot the Cluster → Overview card renders, so there is no new collector and no new RBAC. **Warning** when fewer replicas are ready than `ensure_coredns_ha` targets (`min(nodes, 2)`), or when the ready replicas share a node — two replicas on one node is not HA, and Kubernetes never rebalances running pods (#633). **Critical** when no replica is ready, or when the live resolve probe fails. The probe is the load-bearing half: replica counts say the pods exist, the probe says the path works, and `ready 2 / spread ok / probe failed` is a real and distinct state pointing at kube-proxy or the CNI rather than at CoreDNS. It needs no RBAC (it is a DNS query from the pod) and therefore runs even in the **worker**, whose ServiceAccount deliberately cannot list pods cluster-wide — so the rule still fires there on a probe failure, and the worker is a genuine second vantage rather than a claimed one. A replica view that cannot be read is UNKNOWN and holds open events rather than resolving them; null is never treated as zero. Seeded **enabled**, and inert off the appliance. |
 | `appliance_storage_degraded` | An appliance's software RAID (md) array or multipath map has lost redundancy (#999 Part A). Subject is the **appliance**. The supervisor reads `/proc/mdstat` + `/sys/block` out of the host through its privileged / `hostPID` window and folds the reading into the same `cluster_health` JSONB the #402 host partitions ride, so there is no new heartbeat field, no column and no migration. **Severity keys off redundancy remaining, never off the state string** — `2 of 3` in a three-way mirror and `1 of 2` in a pair both report `degraded`, and only the second has nothing left to lose. **Critical** when an array is down to the members it needs to serve at all, when it has failed outright, or when a multipath map has no paths at all. A map with exactly ONE path is deliberately **not** alarmed on: nothing knows whether it ever had more, and the installer explicitly permits installing to a single-path LUN — so a count-based alarm there would be critical forever, turn the console verdict red forever, and be clearable by no action, which is how an alarm gets muted before the night it matters. The count is on every screen for an operator who knows what it should be. **Warning** when redundancy is reduced but a further loss is survivable, or when some SCSI paths report a fault while others remain. A **scrub or resync on an intact array is deliberately not an event** — it is shown on all three screens with its progress, and nothing more. #999 asked for it as "informational, auto-clears", which would be right if `info` were quiet BY DEFAULT; it is not, because `min_severity` is nullable and NULL forwards everything — so on a stock install an `info` event notifies exactly like a critical one. (#999 originally gave a second reason that no longer holds: delivery filtered `min_severity` against `payload["result"]`, a key alert payloads never carry, so a target with a threshold received *nothing* and `info` could not be muted at all. #1031 fixed that. What has not changed is the default, and a finding that is quiet only for operators who went and configured it is not quiet.) Debian runs `checkarray` monthly by cron, so that row would mail every operator with an array, every month, about their array working correctly, which is how an alarm gets muted before the night it matters. The rebuild that DOES matter never reaches that branch anyway: an array with a member out of sync reports `degraded` and is classified on redundancy like any other. An assembled array that will not report its member count is a **warning**, one that failed to *assemble* (`array_state=inactive`) is **critical** whatever its member count says, and an IMSM/DDF metadata `container` is skipped entirely — it is permanently inactive on a healthy box and would raise an alert nothing could clear. A reading that **disappears** is not a recovery either: an appliance with an open event and no current reading is re-matched at its existing severity, so an A/B rollback to a pre-#999 supervisor holds the alarm instead of resolving it. **Multipath is under-sensitive by construction and says so**: the only per-path signal available without the device-mapper ioctl is the path's SCSI `device/state`, which stays `running` when multipathd's checker fails a path, so a map that has quietly lost half its paths produces no finding — which is why every surface renders a finding-less multipath map in a NEUTRAL style rather than the green an md array earns. Revoked appliances are skipped; so are supervisors too old to report storage, because no `storage` key is UNKNOWN and not a clean bill of health. Classified by one function (`services/appliance/storage_health.evaluate_storage`) shared with the `find_appliance_storage` copilot tool and both dashboard surfaces, so a chip cannot read "clean" while the alert reads "degraded". Seeded **enabled** — it is silent on an appliance with no arrays, which is every appliance until somebody builds one. |
+| `appliance_disk_smart_failing` | A disk on an appliance reports SMART overall-health FAILED (critical), pending or reallocated sectors, media errors (warning), or an exhausted NVMe spare (critical) (#4731). Subject is the **appliance**. Read hourly on the host by `spatiumddi-smart-collect`, reported in `cluster_health["disk_health"]`, classified by `services/appliance/disk_health.evaluate_disks` (shared with the Fleet chip and the `find_appliance_disk_health` copilot tool). Disks that hide SMART (VMs, RAID volumes) are "not available" and never a finding; a supervisor that never reported is unknown, not an alarm; a stale or vanished reading holds an open event instead of resolving it. Seeded **disabled**. |
+| `appliance_disk_wear_high` | An SSD / NVMe disk has used at least `threshold_percent` of its rated endurance (default 90; critical at 100) (#4731). Same reading, subject and holds as `appliance_disk_smart_failing`. Seeded **disabled**. |
 | `appliance_disk_usage` | An appliance's `/var` data partition is filling (#2240). Subject is the **appliance**. `/var` holds Postgres, the container images and the logs. Reads the `host_disk_partitions` every supervisor already reports inside `cluster_health` (#402), the reading behind the Cluster overview's node cards and the upgrade pre-flight's headroom check, so there is no new collector, field or migration. **Warning** at `threshold_percent` (default 80); **critical** at a fixed 87% used, whatever the threshold. The two do not share a knob on purpose: `/var` is ext4 with the default 5% reserved for root, and the supervisor counts that reserve as free (`blocks - bfree`), so in those terms the kubelet's `nodefs.available<5%` (`eviction-hard` in the appliance's k3s config) and `image-gc-high-threshold=95` both begin at about 89.8% used, where the kubelet starts evicting pods, the control plane's among them. The critical sits a few points before that line rather than on it: the evaluator runs every 60 s on 30 s heartbeats, so a critical on the line would arrive after the first evictions. A seven-node cluster loaded towards a million devices filled `/var` (23 GiB of a 40 GiB disk) to 88 to 91% on every node with no alert raised. Only `/var` is judged: the root slot is a read-only image and the ESP a fixed boot partition. A supervisor that reports no usable `/var` never matches (UNKNOWN, not healthy). A reading that **disappears**, or one older than 10 minutes (the node stopped heartbeating; `appliance_heartbeat_stale` reports that), opens nothing new and holds an open event at its severity rather than resolving it. Revoked and unapproved appliances are skipped. Auto-resolves once usage is 5 points below the threshold (the #2778 resolve margin). Seeded **enabled** at 80% at startup, like the other infrastructure rules: disable it rather than delete it, because a deleted seeded rule is created again at the next restart. |
 | `agent_spool_trimmed` | A DNS or DHCP agent's durable push spool (#1077) hit its size cap (`AGENT_SPOOL_MAX_BYTES`, default 256 MiB) during a control-plane outage and discarded its **oldest** queued batches — part of the outage's logs, metrics or lease events will never arrive. Subject is `agent` with a `dns_server:<id>` / `dhcp_server:<id>` subject id, the same shape as `agent_config_rejected`. Reads the `spool_status` the heartbeat stored; no probing. Fires while the reported `last_trim_at` is within the last 24 h and auto-resolves after that (trim counters are cumulative, so there is no "recovered" report to key off). **Critical** when `lease_events` were among the streams trimmed — Kea lease events are the only way the control plane learns about agent-managed leases, so a trimmed one is a lease with no IPAM mirror and no DDNS record until the client renews or the agent's lease snapshot reconciles it; **warning** otherwise. NULL (an agent too old to report a spool, or an agentless driver) never matches. Seeded **enabled**. |
 | `dns_memory_pressure` | A BIND9 server group's estimated named memory has reached 80 % of the smallest memory limit its agents report (#3551) — or of the shipped 2 GiB DNS pod limit when none has reported one. Each DNS view that applies a blocklist loads its own copy of it (BIND cannot share a response-policy zone between views), so adding a view to a group subscribed to a large list can OOM-kill every agent in it. Subject is the `dns_server_group`. The estimate is the one the group, view and blocking-list responses carry ([`DNS.md` §2](features/DNS.md#what-a-view-costs-in-memory-3551)), so the alert and the banner agree. **Warning** from 80 %, **critical** from 100 %. Seeded **enabled**. |

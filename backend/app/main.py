@@ -519,6 +519,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await _seed_default_admin()
     await _seed_builtin_roles()
     _log_backup_section_catalog_gap()
+    # #5111 — an assigned DNS / DHCP role with an empty agent key stays off.
+    from app.services.appliance.agent_key_gap import log_agent_key_gaps  # noqa: PLC0415
+
+    await log_agent_key_gaps()
     # Standard / well-known BGP communities (RFC 1997 / 7611 / 7999).
     # Idempotent; failure-tolerant.
     try:
@@ -764,6 +768,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # no PSI at all, so enabling it everywhere is silent until it is real.
     try:
         from app.services.alerts import (  # noqa: PLC0415
+            seed_appliance_disk_health_alert_rules,
             seed_appliance_disk_usage_alert_rule,
             seed_appliance_heartbeat_alert_rule,
             seed_appliance_storage_alert_rule,
@@ -780,6 +785,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         # /var filling (#2240): silent below 80%, and on a supervisor that
         # does not report /var.
         await seed_appliance_disk_usage_alert_rule()
+        # Disk SMART / wear (#4731) — seeded DISABLED.
+        await seed_appliance_disk_health_alert_rules()
         # Silent supervisor (#2259) — cannot fire with no appliances.
         await seed_appliance_heartbeat_alert_rule()
         # PostgreSQL instance not Ready / not streaming (#2856) — inert off

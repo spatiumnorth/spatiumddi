@@ -1318,7 +1318,7 @@ const SECTIONS: SectionDef[] = [
     title: "Operator Daily Digest",
     group: "AI",
     description:
-      "Once-per-day rollup of audit events, alert activity, and DHCP lease churn — summarised by the highest-priority enabled AI provider and pushed through the existing audit-forward targets (Slack / Teams / Discord / SMTP). Default off; flip on once you have at least one target wired in Audit-forward and at least one AI provider enabled.",
+      "Once-per-day rollup of audit events, alert activity, and DHCP lease churn — summarised by the highest-priority enabled AI provider and pushed through the enabled audit-forward targets (syslog, webhook — generic, Slack, Teams or Discord — or SMTP) whose minimum severity and resource type filters accept an info event of type ai.digest. Default off; flip on once you have at least one such target wired in Audit-forward and at least one AI provider enabled.",
     keywords: [
       "ai",
       "copilot",
@@ -2476,13 +2476,13 @@ export function SettingsPage() {
                 </Field>
                 <Field
                   label="RPKI ROA refresh interval"
-                  description="How often the global ROA dump is re-pulled and per-ASN rows are reconciled (INSERT / UPDATE / DELETE + state transitions). The source service caches the dump in-memory for 5 min, so values below 1 h still hit cache where possible. 1–24 h range."
+                  description="How often the global ROA dump is re-pulled and per-ASN rows are reconciled (INSERT / UPDATE / DELETE + state transitions). 1–168 h range."
                 >
                   <div className="flex items-center gap-2">
                     <input
                       type="number"
                       min={1}
-                      max={24}
+                      max={168}
                       value={values.rpki_roa_refresh_interval_hours ?? 4}
                       onChange={(e) =>
                         set(
@@ -2542,7 +2542,7 @@ export function SettingsPage() {
             {activeId === "ai-digest" && (
               <Field
                 label="Daily Operator Digest"
-                description="Fires daily at 08:00 UTC. Picks the highest-priority enabled AI provider, summarises the last 24 h of activity, and dispatches the result through every audit-forward target as a `kind=digest` payload (filter on `resource_types: ['ai.digest']` on a target to route digests separately from alerts). Default OFF — turn ON once you have an AI provider and at least one audit-forward target wired up."
+                description="Fires daily at 08:00 UTC. Picks the highest-priority enabled AI provider, summarises the last 24 h of activity, and dispatches the result as an info-severity `kind=digest` payload of resource type `ai.digest` to the enabled audit-forward targets whose own minimum severity and resource type filters accept it. A target set to warn and above, or one whose resource types leave out `ai.digest`, never receives the digest (filter on `resource_types: ['ai.digest']` on a target to route digests separately from alerts). Default OFF — turn ON once you have an AI provider and at least one such audit-forward target wired up."
               >
                 <div className="flex items-center gap-3">
                   <Toggle

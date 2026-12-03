@@ -1,3 +1,4 @@
+import { copyOrAlert } from "@/lib/clipboard";
 import { pluralize } from "@/lib/count-noun";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -1283,7 +1284,7 @@ function ConfigTab({ serverId }: { serverId: string }) {
   );
 }
 
-function FileViewer({ file }: { file: DNSRenderedConfigFile }) {
+export function FileViewer({ file }: { file: DNSRenderedConfigFile }) {
   const [copied, setCopied] = useState(false);
   return (
     <div className="rounded-md border bg-card">
@@ -1292,7 +1293,8 @@ function FileViewer({ file }: { file: DNSRenderedConfigFile }) {
         <button
           type="button"
           onClick={() => {
-            navigator.clipboard.writeText(file.content).then(() => {
+            void copyOrAlert(file.content).then((ok) => {
+              if (!ok) return;
               setCopied(true);
               setTimeout(() => setCopied(false), 1500);
             });
