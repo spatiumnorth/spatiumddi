@@ -63,6 +63,6 @@ describe("401 interceptor (#2960)", () => {
     };
     await expect(api.get("/x")).rejects.toBeInstanceOf(AxiosError);
     expect(urls).toEqual(["/x", "/auth/refresh"]);
-    expect(getAccessToken()).not.toBe("null");
+    expect(getAccessToken()).toBeNull();
   });
 });

@@ -9,7 +9,8 @@ HttpOnly + SameSite=Strict cookie the browser manages. This pins the contract:
     to /api/v1/auth.
   * /auth/refresh reads the cookie (not a body field), rotates it, and returns
     a fresh access token with no refresh_token in the body.
-  * /auth/refresh with no cookie is a clean 401, not a 422/500.
+  * /auth/refresh with no cookie is 200 with a null access token ("no
+    session", #5204); a cookie that is presented but unknown is 401.
 """
 
 from __future__ import annotations
