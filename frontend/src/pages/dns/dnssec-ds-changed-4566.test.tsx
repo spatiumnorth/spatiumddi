@@ -23,7 +23,7 @@ import type { DNSZone, ZoneDnssecInfo } from "@/lib/api";
 
 const pending = () => new Promise<never>(() => {});
 let dnssecInfo: ZoneDnssecInfo | null = null;
-let superadmin = true;
+let superadmin: boolean | "unanswered" = true;
 const ack = vi.fn(() => Promise.resolve(null));
 
 vi.mock("@/lib/api", async () => {
@@ -33,7 +33,9 @@ vi.mock("@/lib/api", async () => {
     authApi: {
       ...actual.authApi,
       myPermissions: () =>
-        Promise.resolve({ is_superadmin: superadmin, grants: [] }),
+        superadmin === "unanswered"
+          ? pending()
+          : Promise.resolve({ is_superadmin: superadmin, grants: [] }),
     },
     dnsApi: {
       ...actual.dnsApi,
@@ -64,6 +66,8 @@ vi.mock("@/hooks/useFeatureModules", async () => {
 });
 
 const { ZoneModal } = await import("./DNSPage");
+const { queryClient: appQueryClient } = await import("@/lib/queryClient");
+const { PERMISSIONS_CHECKING } = await import("@/hooks/usePermissions");
 
 const ZONE = {
   id: "zone-1",
@@ -104,13 +108,16 @@ afterEach(() => {
   dnssecInfo = null;
   superadmin = true;
   ack.mockClear();
+  appQueryClient.clear();
 });
 
-async function dsSection(info: ZoneDnssecInfo): Promise<string> {
-  dnssecInfo = info;
-  const qc = new QueryClient({
+async function dsSection(
+  info: ZoneDnssecInfo,
+  qc: QueryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
-  });
+  }),
+): Promise<string> {
+  dnssecInfo = info;
   render(
     <QueryClientProvider client={qc}>
       <ZoneModal groupId="grp-1" views={[]} zone={ZONE} onClose={() => {}} />
@@ -147,9 +154,11 @@ describe("acknowledging the DS change (#4566)", () => {
       dnssec_ds_changed_at: "2026-11-19T05:51:40Z",
     });
 
-    fireEvent.click(
-      screen.getByRole("button", { name: /I have published it/ }),
-    );
+    const btn = screen.getByRole("button", {
+      name: /I have published it/,
+    }) as HTMLButtonElement;
+    await waitFor(() => expect(btn.disabled).toBe(false));
+    fireEvent.click(btn);
 
     await waitFor(() => expect(ack).toHaveBeenCalledWith("grp-1", "zone-1"));
   });
@@ -166,5 +175,22 @@ describe("acknowledging the DS change (#4566)", () => {
     }) as HTMLButtonElement;
     await waitFor(() => expect(btn.disabled).toBe(true));
     expect(btn.getAttribute("title")).toBe("Requires superadmin");
+  });
+
+  it("says the permissions are being read, not a missing role, until they are (#5114)", async () => {
+    // The card's other controls go through permissionGate, which words the
+    // tooltip for a permissions read that has not answered (#3546); the
+    // acknowledgement must not tell a superadmin "Requires superadmin" then.
+    superadmin = "unanswered";
+    await dsSection(
+      { ...INFO, dnssec_ds_changed_at: "2026-11-19T05:51:40Z" },
+      appQueryClient,
+    );
+
+    const btn = screen.getByRole("button", {
+      name: /I have published it/,
+    }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(true);
+    expect(btn.getAttribute("title")).toBe(PERMISSIONS_CHECKING);
   });
 });
