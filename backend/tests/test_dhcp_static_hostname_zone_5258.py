@@ -374,3 +374,97 @@ async def test_portal_refusal_names_zone_only_to_a_reader(
     )
     assert resp.status_code == 400, resp.text
     assert (zone in resp.json()["detail"]) is can_read_zone
+
+
+_IPAM_WRITER = [
+    {"action": "write", "resource_type": "ip_address"},
+    {"action": "read", "resource_type": "ip_address"},
+    {"action": "write", "resource_type": "subnet"},
+    {"action": "read", "resource_type": "subnet"},
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("can_read_zone", [False, True])
+async def test_ipam_create_and_edit_refusal_names_zone_only_to_a_reader(
+    client: AsyncClient, db_session: AsyncSession, can_read_zone: bool
+) -> None:
+    from tests.test_self_service_requests import _auth, _user
+
+    scope_id, admin_headers = await _setup(db_session)
+    zone = await _zone_name(db_session, scope_id)
+    scope = await db_session.get(DHCPScope, scope_id)
+    perms = _IPAM_WRITER + (_READ_ZONES if can_read_zone else [])
+    _, tok = await _user(db_session, name="ipam", permissions=perms)
+    await db_session.commit()
+    url = f"/api/v1/ipam/subnets/{scope.subnet_id}/addresses"
+    bad = await client.post(
+        url, headers=_auth(tok), json={"address": "10.61.0.70", "hostname": _long_name()}
+    )
+    assert bad.status_code == 422, bad.text
+    assert "253" in bad.json()["detail"]
+    assert (zone in bad.json()["detail"]) is can_read_zone
+
+    made = await client.post(
+        url, headers=admin_headers, json={"address": "10.61.0.71", "hostname": "ok"}
+    )
+    assert made.status_code == 201, made.text
+    bad = await client.put(
+        f"/api/v1/ipam/addresses/{made.json()['id']}",
+        headers=_auth(tok),
+        json={"hostname": _long_name()},
+    )
+    assert bad.status_code == 422, bad.text
+    assert "253" in bad.json()["detail"]
+    assert (zone in bad.json()["detail"]) is can_read_zone
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("can_read_zone", [False, True])
+async def test_portal_ip_request_refusal_names_zone_only_to_a_reader(
+    client: AsyncClient, db_session: AsyncSession, can_read_zone: bool
+) -> None:
+    from app.services.ai import operations
+    from tests.test_self_service_requests import (
+        BARE_REQUESTER_PERMS,
+        MODULE,
+        _auth,
+        _enable_module,
+        _user,
+    )
+
+    scope_id, _ = await _setup(db_session)
+    zone = await _zone_name(db_session, scope_id)
+    scope = await db_session.get(DHCPScope, scope_id)
+    perms = [
+        *BARE_REQUESTER_PERMS,
+        {"action": "read", "resource_type": "subnet"},
+        *(_READ_ZONES if can_read_zone else []),
+    ]
+    await _enable_module(db_session, MODULE)
+    user, tok = await _user(db_session, name="req", permissions=perms)
+    await db_session.refresh(user, ["groups"])
+    await db_session.commit()
+    payload = {
+        "subnet_id": str(scope.subnet_id),
+        "address": "10.61.0.72",
+        "hostname": _long_name(),
+    }
+    from fastapi import HTTPException
+
+    from app.services.ai.operations import _validate_submit_create_ip_address
+
+    op = operations.get_operation("create_ip_address")
+    with pytest.raises(HTTPException) as exc:
+        await _validate_submit_create_ip_address(db_session, user, op.args_model(**payload))
+    assert exc.value.status_code == 422 and "253" in exc.value.detail
+    assert (zone in exc.value.detail) is can_read_zone
+
+    resp = await client.post(
+        "/api/v1/requests",
+        headers=_auth(tok),
+        json={"kind": "ip_address", "args": payload, "justification": "please"},
+    )
+    assert resp.status_code in (400, 422), resp.text
+    assert "253" in resp.json()["detail"]
+    assert (zone in resp.json()["detail"]) is can_read_zone

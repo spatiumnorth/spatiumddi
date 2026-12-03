@@ -778,7 +778,7 @@ async def _static_dhcp_scope_error(
 
 
 async def _address_request_refusal(
-    db: AsyncSession, subnet: Subnet, args: CreateIPAddressArgs
+    db: AsyncSession, subnet: Subnet, args: CreateIPAddressArgs, user: User
 ) -> Exception | None:
     """The REST create's collision / pool / name-length refusals, for a request.
 
@@ -791,13 +791,17 @@ async def _address_request_refusal(
         _resolve_effective_zone,
         address_create_warnings,
     )
-    from app.core.dns_names import host_in_zone_error  # noqa: PLC0415
+    from app.core.dns_names import host_in_zone_error_for_user  # noqa: PLC0415
     from app.models.dns import DNSZone  # noqa: PLC0415
 
     zone_id = await _resolve_effective_zone(db, subnet) if args.hostname else None
     zone = await db.get(DNSZone, zone_id) if zone_id else None
     if args.hostname and zone is not None:
-        err = host_in_zone_error(args.hostname, zone.name.rstrip("."), field="hostname")
+        err = host_in_zone_error_for_user(
+            args.hostname,
+            zone.name.rstrip("."),
+            name_zone=_can_read_target(user, "dns_zone", zone.id),
+        )
         if err is not None:
             return HTTPException(status_code=422, detail=err)
     warnings = await address_create_warnings(
@@ -840,7 +844,7 @@ async def _validate_submit_create_ip_address(
     reason = await _static_dhcp_scope_error(db, subnet, args)
     if reason is not None:
         raise HTTPException(status_code=422, detail=reason)
-    refusal = await _address_request_refusal(db, subnet, args)
+    refusal = await _address_request_refusal(db, subnet, args, user)
     if refusal is not None:
         raise refusal
 
@@ -939,7 +943,7 @@ async def _apply_create_ip_address(
         # #3248 — the create's collision / pool checks. A named address meets
         # them inside ``create_address``; this path inserts directly, and the
         # approver cannot force past them.
-        refusal = await _address_request_refusal(db, subnet, args)
+        refusal = await _address_request_refusal(db, subnet, args, user)
         if refusal is not None:
             raise ValueError(str(refusal.detail))  # type: ignore[attr-defined]
 

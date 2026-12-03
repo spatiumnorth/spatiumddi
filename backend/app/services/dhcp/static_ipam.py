@@ -47,7 +47,7 @@ from sqlalchemy import or_, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.dns_names import MAX_NAME_LEN, host_in_zone_error
+from app.core.dns_names import host_in_zone_error_for_user
 from app.core.mac import canonicalize_mac
 from app.core.permissions import user_has_permission
 from app.models.audit import AuditLog
@@ -367,19 +367,11 @@ async def static_hostname_zone_error(
     zone = await db.get(DNSZone, zone_id)
     if zone is None or zone.deleted_at is not None:
         return None
-    host = (hostname or "").strip()
-    zone_name = zone.name.rstrip(".")
-    err = host_in_zone_error(host, zone_name, field="hostname")
-    if err is None or user_has_permission(user, "read", "dns_zone", str(zone.id)):
-        return err
-    full_len = len(host.rstrip(".")) + 1 + len(zone_name)
-    if full_len > MAX_NAME_LEN:
-        return (
-            f"hostname: '{host}' makes a {full_len}-character name in its DNS zone; a "
-            f"DNS name holds at most {MAX_NAME_LEN} characters, and BIND refuses a "
-            "zone that holds one longer. Shorten the hostname or choose another zone."
-        )
-    return f"hostname: '{host}' is not a name its DNS zone can publish. " "Choose another hostname."
+    return host_in_zone_error_for_user(
+        (hostname or "").strip(),
+        zone.name.rstrip("."),
+        name_zone=user_has_permission(user, "read", "dns_zone", str(zone.id)),
+    )
 
 
 async def upsert_ipam_for_static(
