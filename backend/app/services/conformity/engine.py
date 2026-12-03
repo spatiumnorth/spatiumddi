@@ -305,12 +305,11 @@ async def _maybe_fire_alert(
         return
 
     subject_id = _subject_id(policy.id, target.kind, target.row_id)
-    if (
-        previous_status == STATUS_FAIL
-        and not rewired
-        and not await _last_event_cleared_by_engine(db, rule_id=rule.id, subject_id=subject_id)
-    ):
-        return  # already failing — don't re-page
+    message = (
+        f"Conformity policy {policy.name!r} ({policy.framework}) "
+        f"newly failing on {target.kind} {target.display}: {outcome.detail}"
+    )
+    subject_display = f"{policy.name} :: {target.display}"
     existing = (
         await db.execute(
             select(AlertEvent).where(
@@ -322,18 +321,30 @@ async def _maybe_fire_alert(
         )
     ).scalar_one_or_none()
     if existing is not None:
+        # #5222 — the subnet or the policy may have been renamed since the
+        # event opened (as #3930 does on the central path). Follow it; the
+        # event stays open and nobody is re-paged.
+        if existing.subject_display != subject_display:
+            existing.subject_display = subject_display
+            existing.message = message
+            existing.last_observed_value = {
+                **(existing.last_observed_value or {}),
+                "policy_name": policy.name,
+            }
         return
+    if (
+        previous_status == STATUS_FAIL
+        and not rewired
+        and not await _last_event_cleared_by_engine(db, rule_id=rule.id, subject_id=subject_id)
+    ):
+        return  # already failing — don't re-page
 
     targets = await audit_forward._load_targets()  # noqa: SLF001
-    message = (
-        f"Conformity policy {policy.name!r} ({policy.framework}) "
-        f"newly failing on {target.kind} {target.display}: {outcome.detail}"
-    )
     event = AlertEvent(
         rule_id=rule.id,
         subject_type="conformity",
         subject_id=subject_id,
-        subject_display=f"{policy.name} :: {target.display}",
+        subject_display=subject_display,
         severity=policy.severity,
         message=message,
         fired_at=now,

@@ -503,3 +503,31 @@ async def test_clearing_the_alert_rule_resolves_and_does_not_page(
     events = await _events(db_session, policy)
     assert _open(events) == [] and _resolution(events[0]) == "alert_rule_changed"
     assert len(harness.paged) == 1
+
+
+@pytest.mark.asyncio
+async def test_open_event_follows_subnet_and_policy_rename(
+    db_session: AsyncSession, harness: _Harness
+) -> None:
+    """#5222: an open event names its subnet and policy as they are now,
+    without paging again."""
+    subnet = await _subnet(db_session)
+    policy = await _policy(db_session)
+    old_subnet_name = subnet.name
+    harness.verdicts[subnet.id] = "fail"
+    await _evaluate(db_session, policy)
+    event = (await _events(db_session, policy))[0]
+    assert old_subnet_name in event.subject_display
+
+    subnet.name = "renamed-subnet"
+    policy.name = "renamed-policy"
+    await _evaluate(db_session, policy)
+
+    events = await _events(db_session, policy)
+    assert len(events) == 1 and events[0].resolved_at is None
+    assert events[0].subject_display == "renamed-policy :: 10.0.1.0/24 (renamed-subnet)"
+    assert "renamed-subnet" in events[0].message
+    assert "renamed-policy" in events[0].message
+    assert old_subnet_name not in events[0].message
+    assert events[0].last_observed_value["policy_name"] == "renamed-policy"
+    assert len(harness.paged) == 1
