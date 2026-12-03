@@ -565,7 +565,7 @@ class SupervisorRegisterRequest(BaseModel):
     pairing_code: str = Field(
         min_length=_CODE_LENGTH,
         max_length=_CODE_LENGTH,
-        description="8-digit pairing code minted by an admin in the Pairing tab.",
+        description="8-digit pairing code minted by an admin in Appliance → Fleet → Pairing codes.",
     )
     hostname: str = Field(
         min_length=1,

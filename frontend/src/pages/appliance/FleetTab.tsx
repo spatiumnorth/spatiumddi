@@ -2048,7 +2048,8 @@ export function ReplacementCodeModal({
           </div>
           <p className="text-xs text-muted-foreground">
             Expires {new Date(result.pairing_expires_at).toLocaleString()}.
-            Shown once — regenerate from the Pairing tab if you lose it.
+            Shown once — regenerate from Appliance → Fleet → Pairing codes if
+            you lose it.
           </p>
           <div className="flex justify-end">
             <button
