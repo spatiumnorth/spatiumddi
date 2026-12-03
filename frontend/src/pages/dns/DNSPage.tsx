@@ -94,7 +94,12 @@ import {
 } from "@/pages/network/CertificatesPage";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
-import { changedFields, refetchRow, useFreshRow } from "@/hooks/useFreshRow";
+import {
+  changedFields,
+  listsMovedMessage,
+  refetchRow,
+  useFreshRow,
+} from "@/hooks/useFreshRow";
 import { FreshRowError } from "@/components/FreshRowError";
 import {
   NEEDS_SUPERADMIN,
@@ -1937,27 +1942,35 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
       const rest = Object.fromEntries(
         Object.entries(payload).filter(([k]) => !baseKeys.includes(k)),
       );
+      const serverWas = (s: DNSServer) => ({
+        name: s.name,
+        driver: s.driver,
+        host: s.host,
+        port: s.port,
+        api_port: s.api_port ?? null,
+        roles: s.roles ?? [],
+        notes: s.notes ?? "",
+        is_enabled: s.is_enabled,
+      });
       const out = {
-        ...changedFields(
-          {
-            name: server.name,
-            driver: server.driver,
-            host: server.host,
-            port: server.port,
-            api_port: server.api_port ?? null,
-            roles: server.roles ?? [],
-            notes: server.notes ?? "",
-            is_enabled: server.is_enabled,
-          },
-          base,
-        ),
+        ...changedFields(serverWas(server), base),
         ...rest,
       };
       if (Object.keys(out).length === 0) {
         onClose();
         return;
       }
-      mut.mutate(out);
+      // roles goes whole: refuse when another client changed it (#5179).
+      void listsMovedMessage(
+        serverWas(server),
+        out,
+        () =>
+          dnsApi.listServers(groupId).then((rows) => {
+            const r = rows.find((x) => x.id === server.id);
+            return r && serverWas(r);
+          }),
+        { roles: "Roles" },
+      ).then((msg) => (msg ? setError(msg) : mut.mutate(out)));
       return;
     }
     mut.mutate(payload);
@@ -3320,28 +3333,40 @@ function ZoneModalForm({
     // on an out-of-date zone cannot write the old values back. The name is
     // locked on edit and never rides an update.
     const { name: _name, ...fields } = payload;
-    const was: Record<string, unknown> = {
-      zone_type: zone.zone_type,
-      kind: zone.kind,
-      view_id: zone.view_id ?? null,
-      primary_ns: zone.primary_ns ?? "",
-      admin_email: zone.admin_email ?? "",
-      ttl: zone.ttl ?? 3600,
-      color: zone.color ?? null,
-      domain_id: zone.domain_id ?? null,
-      customer_id: zone.customer_id ?? null,
-      forwarders: zone.forwarders ?? [],
-      forward_only: zone.forward_only ?? true,
-      forward_transport: zone.forward_transport ?? "do53",
-      forward_tls_hostname: zone.forward_tls_hostname ?? null,
-      masters: zone.masters ?? [],
-    };
+    const zoneWas = (z: DNSZone): Record<string, unknown> => ({
+      zone_type: z.zone_type,
+      kind: z.kind,
+      view_id: z.view_id ?? null,
+      primary_ns: z.primary_ns ?? "",
+      admin_email: z.admin_email ?? "",
+      ttl: z.ttl ?? 3600,
+      color: z.color ?? null,
+      domain_id: z.domain_id ?? null,
+      customer_id: z.customer_id ?? null,
+      forwarders: z.forwarders ?? [],
+      forward_only: z.forward_only ?? true,
+      forward_transport: z.forward_transport ?? "do53",
+      forward_tls_hostname: z.forward_tls_hostname ?? null,
+      masters: z.masters ?? [],
+    });
+    const was = zoneWas(zone);
     const diff = changedFields(was, fields);
     if (Object.keys(diff).length === 0) {
       onClose();
       return;
     }
-    mut.mutate(diff);
+    // forwarders and masters go whole: refuse when another client changed
+    // them since this dialog opened (#5179).
+    void listsMovedMessage(
+      was,
+      diff,
+      () =>
+        dnsApi.listZones(groupId).then((zones) => {
+          const r = zones.find((x) => x.id === zone.id);
+          return r && zoneWas(r);
+        }),
+      { forwarders: "Forwarders", masters: "Masters" },
+    ).then((msg) => (msg ? setError(msg) : mut.mutate(diff)));
   }
 
   return (
@@ -7767,22 +7792,34 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
       return;
     }
     // Edit sends only what the operator changed (#3269).
-    const diff = changedFields(
-      {
-        name: view.name,
-        description: view.description ?? "",
-        order: view.order ?? 0,
-        recursion: view.recursion ?? true,
-        match_clients: view.match_clients ?? ["any"],
-        match_destinations: view.match_destinations ?? [],
-      },
-      body,
-    );
+    const viewWas = (v: DNSView) => ({
+      name: v.name,
+      description: v.description ?? "",
+      order: v.order ?? 0,
+      recursion: v.recursion ?? true,
+      match_clients: v.match_clients ?? ["any"],
+      match_destinations: v.match_destinations ?? [],
+    });
+    const diff = changedFields(viewWas(view), body);
     if (Object.keys(diff).length === 0) {
       onClose();
       return;
     }
-    saveMut.mutate(diff);
+    // The match lists go whole: refuse when another client changed them since
+    // this dialog opened (#5179).
+    void listsMovedMessage(
+      viewWas(view),
+      diff,
+      () =>
+        dnsApi.listViews(groupId).then((views) => {
+          const r = views.find((x) => x.id === view.id);
+          return r && viewWas(r);
+        }),
+      {
+        match_clients: "Match clients",
+        match_destinations: "Match destinations",
+      },
+    ).then((msg) => (msg ? setError(msg) : saveMut.mutate(diff)));
   }
 
   return (
@@ -8949,6 +8986,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   // refetch is about to replace), and again when a later read arrives
   // (header Refresh, own Save) unless the operator has unsaved edits.
   const [filledFrom, setFilledFrom] = useState<DNSServerOptions | null>(null);
+  const [staleMsg, setStaleMsg] = useState<string | null>(null);
 
   if (opts && !isFetching && opts !== filledFrom && (!dirty || !filledFrom)) {
     setForwardersEnabled(opts.forwarders.length > 0);
@@ -9182,52 +9220,49 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     // Send only what changed (#3739). The baseline is the fill-time read run
     // through the same shaping, so a field left alone compares equal.
     if (!filledFrom) return;
-    const o = filledFrom;
-    const diff = changedFields(
-      {
-        forwarders: o.forwarders,
-        forward_policy: o.forward_policy,
-        recursion_enabled: o.recursion_enabled,
-        allow_recursion: o.allow_recursion,
-        dnssec_validation: o.dnssec_validation,
-        notify_enabled: o.notify_enabled,
-        allow_query: o.allow_query,
-        allow_transfer: o.allow_transfer,
-        query_log_enabled: o.query_log_enabled,
-        response_log_enabled: o.query_log_enabled && o.response_log_enabled,
-        query_log_channel: o.query_log_channel,
-        query_log_file: o.query_log_file,
-        query_log_severity: o.query_log_severity,
-        rrl_enabled: o.rrl_enabled,
-        rrl_responses_per_second: o.rrl_responses_per_second,
-        rrl_window: o.rrl_window,
-        rrl_slip: o.rrl_slip,
-        rrl_qps_scale: o.rrl_qps_scale ?? null,
-        rrl_exempt_clients: o.rrl_exempt_clients,
-        rrl_log_only: o.rrl_log_only,
-        minimal_responses: o.minimal_responses,
-        tcp_clients: o.tcp_clients ?? null,
-        clients_per_query: o.clients_per_query ?? null,
-        max_clients_per_query: o.max_clients_per_query ?? null,
-        dnsdist_enabled: o.dnsdist_enabled,
-        dnsdist_max_qps_per_client: o.dnsdist_max_qps_per_client ?? null,
-        dnsdist_action: o.dnsdist_action,
-        dnsdist_dynblock_qps: o.dnsdist_dynblock_qps ?? null,
-        dnsdist_dynblock_seconds: o.dnsdist_dynblock_seconds,
-        dot_enabled: o.dot_enabled,
-        dot_port: o.dot_port,
-        doh_enabled: o.doh_enabled,
-        doh_port: o.doh_port,
-        doh_path: o.doh_path.trim() || "/dns-query",
-        doq_enabled: o.doq_enabled ?? false,
-        doq_port: o.doq_port ?? 853,
-        tls_certificate_id: o.tls_certificate_id ?? null,
-        forward_transport: o.forward_transport,
-        forward_tls_hostname: o.forward_tls_hostname?.trim() || null,
-        forward_tls_verify: o.forward_tls_verify,
-      },
-      body,
-    );
+    const optsWas = (o: DNSServerOptions) => ({
+      forwarders: o.forwarders,
+      forward_policy: o.forward_policy,
+      recursion_enabled: o.recursion_enabled,
+      allow_recursion: o.allow_recursion,
+      dnssec_validation: o.dnssec_validation,
+      notify_enabled: o.notify_enabled,
+      allow_query: o.allow_query,
+      allow_transfer: o.allow_transfer,
+      query_log_enabled: o.query_log_enabled,
+      response_log_enabled: o.query_log_enabled && o.response_log_enabled,
+      query_log_channel: o.query_log_channel,
+      query_log_file: o.query_log_file,
+      query_log_severity: o.query_log_severity,
+      rrl_enabled: o.rrl_enabled,
+      rrl_responses_per_second: o.rrl_responses_per_second,
+      rrl_window: o.rrl_window,
+      rrl_slip: o.rrl_slip,
+      rrl_qps_scale: o.rrl_qps_scale ?? null,
+      rrl_exempt_clients: o.rrl_exempt_clients,
+      rrl_log_only: o.rrl_log_only,
+      minimal_responses: o.minimal_responses,
+      tcp_clients: o.tcp_clients ?? null,
+      clients_per_query: o.clients_per_query ?? null,
+      max_clients_per_query: o.max_clients_per_query ?? null,
+      dnsdist_enabled: o.dnsdist_enabled,
+      dnsdist_max_qps_per_client: o.dnsdist_max_qps_per_client ?? null,
+      dnsdist_action: o.dnsdist_action,
+      dnsdist_dynblock_qps: o.dnsdist_dynblock_qps ?? null,
+      dnsdist_dynblock_seconds: o.dnsdist_dynblock_seconds,
+      dot_enabled: o.dot_enabled,
+      dot_port: o.dot_port,
+      doh_enabled: o.doh_enabled,
+      doh_port: o.doh_port,
+      doh_path: o.doh_path.trim() || "/dns-query",
+      doq_enabled: o.doq_enabled ?? false,
+      doq_port: o.doq_port ?? 853,
+      tls_certificate_id: o.tls_certificate_id ?? null,
+      forward_transport: o.forward_transport,
+      forward_tls_hostname: o.forward_tls_hostname?.trim() || null,
+      forward_tls_verify: o.forward_tls_verify,
+    });
+    const diff = changedFields(optsWas(filledFrom), body);
     if (Object.keys(diff).length === 0) {
       // Nothing differs from what is stored: say so rather than look broken.
       setDirty(false);
@@ -9235,7 +9270,21 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       setTimeout(() => setSaved(false), 2000);
       return;
     }
-    saveMut.mutate(diff);
+    // The lists go whole: refuse when another client changed one since the
+    // form was filled (#5179).
+    setStaleMsg(null);
+    void listsMovedMessage(
+      optsWas(filledFrom),
+      diff,
+      () => dnsApi.getOptions(groupId).then(optsWas),
+      {
+        forwarders: "Forwarders",
+        allow_recursion: "Allow recursion",
+        allow_query: "Allow query",
+        allow_transfer: "Allow transfer",
+        rrl_exempt_clients: "RRL exempt clients",
+      },
+    ).then((msg) => (msg ? setStaleMsg(msg) : saveMut.mutate(diff)));
   }
 
   // No editable form until the form has been filled from a settled read
@@ -9301,6 +9350,11 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       {saveMut.isError && (
         <FormError className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2">
           {formatApiError(saveMut.error, "Save failed")}
+        </FormError>
+      )}
+      {staleMsg && (
+        <FormError className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2">
+          {staleMsg}
         </FormError>
       )}
 
