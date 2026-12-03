@@ -38,5 +38,14 @@ describe("HA Hook Tuning default wording (#5105)", () => {
     );
     expect(text).toContain("5 Max Unacked Clients (Kea documents 10)");
     expect(text).not.toMatch(/Max Unacked\s+Clients defaults are Kea/);
+    // Kea counts clients left unanswered past max-ack-delay, not pending
+    // lease updates (hooks-ha.rst, Kea 3.0.3).
+    expect(text).not.toContain("pending lease-updates");
+    expect(text).toContain(
+      "Unacked clients allowed before the peer is considered down.",
+    );
+    expect(text).toContain(
+      "how long a client may retry before it counts as unacked",
+    );
   });
 });

@@ -399,7 +399,10 @@ function ServerGroupModalForm({ group, onClose }: CreateServerGroupModalProps) {
                   onChange={(e) => setMaxResponse(e.target.value)}
                 />
               </Field>
-              <Field label="Max Ack Delay (ms)">
+              <Field
+                label="Max Ack Delay (ms)"
+                hint="Once comms are interrupted, how long a client may retry before it counts as unacked."
+              >
                 <input
                   type="number"
                   min={100}
@@ -411,7 +414,7 @@ function ServerGroupModalForm({ group, onClose }: CreateServerGroupModalProps) {
               </Field>
               <Field
                 label="Max Unacked Clients"
-                hint="Clients with pending lease-updates before peer is considered down."
+                hint="Unacked clients allowed before the peer is considered down. 0 declares it down as soon as comms are interrupted."
               >
                 <input
                   type="number"
