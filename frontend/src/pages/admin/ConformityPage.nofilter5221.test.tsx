@@ -138,5 +138,17 @@ describe(
         target_filter: { classification: "pci_scope", subnet_role: "guest" },
       });
     });
+
+    it("choosing Any removes only the classification key", async () => {
+      h.filter = { classification: "hipaa_scope", subnet_role: "guest" };
+      await openEdit();
+      fireEvent.change(screen.getByDisplayValue("HIPAA scope"), {
+        target: { value: "" },
+      });
+      await save();
+      expect(h.update).toHaveBeenCalledWith("p1", {
+        target_filter: { subnet_role: "guest" },
+      });
+    });
   },
 );
