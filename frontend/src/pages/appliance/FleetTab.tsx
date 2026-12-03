@@ -3340,6 +3340,10 @@ function StorageActionModal({
         device: effectiveDevice || null,
         confirm: destructive ? typed : undefined,
       }),
+    onMutate: () => {
+      setResult(null);
+      setError(null);
+    },
     onSuccess: (r) => {
       setResult(r);
       setError(null);
@@ -3439,6 +3443,7 @@ function StorageActionModal({
         )}
         {result && (
           <div
+            role={result.ok ? "status" : "alert"}
             className={cn(
               "rounded-md border px-2 py-1.5 text-xs",
               result.ok

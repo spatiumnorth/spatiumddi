@@ -1326,6 +1326,7 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
         <label className="flex items-center gap-1.5 text-xs">
           <span className="text-muted-foreground">QType</span>
           <input
+            id="dns-queries-qtype"
             value={qtype}
             onChange={(e) => setQtype(e.target.value.toUpperCase())}
             placeholder="A / AAAA / MX…"
@@ -1407,7 +1408,12 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
           {(q || qtype || clientIp || view || rcode || since) && (
             <button
               type="button"
-              onClick={() => {
+              onClick={(e) => {
+                // This tab draws no table, so hand focus to the first
+                // filter box rather than to the bar around Clear (#5121).
+                handOffFocusOnRemove(e.currentTarget, () =>
+                  document.getElementById("dns-queries-qtype"),
+                );
                 setQ("");
                 setQtype("");
                 setClientIp("");

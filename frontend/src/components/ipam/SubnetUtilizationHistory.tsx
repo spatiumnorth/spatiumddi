@@ -18,13 +18,14 @@ import {
 import { TrendingUp } from "lucide-react";
 
 import { ipamApi } from "@/lib/api";
+import { ListReadError } from "@/components/ui/list-read-error";
 
 const WINDOWS = [30, 90] as const;
 
 export function SubnetUtilizationHistory({ subnetId }: { subnetId: string }) {
   const [days, setDays] = useState<(typeof WINDOWS)[number]>(90);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ["subnet-utilization-history", subnetId, days],
     queryFn: () => ipamApi.getUtilizationHistory(subnetId, days),
   });
@@ -67,6 +68,13 @@ export function SubnetUtilizationHistory({ subnetId }: { subnetId: string }) {
         {isLoading ? (
           <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
             Loading…
+          </div>
+        ) : error ? (
+          <div
+            role="alert"
+            className="flex h-full items-center justify-center text-center text-xs"
+          >
+            <ListReadError error={error} what="utilization history" />
           </div>
         ) : points.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-1 text-center text-xs text-muted-foreground">
