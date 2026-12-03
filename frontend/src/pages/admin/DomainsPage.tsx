@@ -559,9 +559,12 @@ export function DomainsPage() {
                       `Delete ${selected.size} selected domain(s)? This cannot be undone.`,
                     )
                   ) {
-                    // The bar goes when the selection clears (#5121).
-                    handOffFocusOnRemove(e.currentTarget);
-                    bulkDel.mutate(Array.from(selected));
+                    // The bar goes when the selection clears (#5121), once
+                    // the request answers, however long that takes (#5208).
+                    const settled = bulkDel
+                      .mutateAsync(Array.from(selected))
+                      .catch(() => {});
+                    handOffFocusOnRemove(e.currentTarget, undefined, settled);
                   }
                 }}
                 aria-disabled={bulkDel.isPending}

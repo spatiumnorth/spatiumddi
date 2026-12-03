@@ -2,7 +2,8 @@
  * @vitest-environment jsdom
  *
  * Bulk delete stays focusable while its request runs (#5208): a disabled
- * button drops keyboard focus to the page body until the answer.
+ * button drops keyboard focus to the page body until the answer. And the
+ * hand-off to Select all still happens when that answer is slow.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -114,6 +115,48 @@ describe(
       fireEvent.click(btn);
       expect(window.confirm).toHaveBeenCalledTimes(1);
       release({ deleted: 1 });
+    });
+
+    it("hands focus to Select all when the answer takes over 5 s", async () => {
+      h.gate.promise = new Promise((r) => {
+        release = r;
+      });
+      vi.spyOn(window, "confirm").mockReturnValue(true);
+      render(
+        <QueryClientProvider
+          client={
+            new QueryClient({ defaultOptions: { queries: { retry: false } } })
+          }
+        >
+          <MemoryRouter>
+            <DomainsPage />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+      const row = await screen.findByText(
+        "example.com",
+        {},
+        { timeout: 10000 },
+      );
+      const box = row.closest("tr")!.querySelector("input[type=checkbox]")!;
+      fireEvent.click(box);
+      const btn = await screen.findByRole("button", { name: /bulk delete/i });
+      btn.focus();
+      fireEvent.click(btn);
+      // Longer than the hand-off's 5-second watch (#5208).
+      await new Promise((r) => setTimeout(r, 5500));
+      expect(document.activeElement).toBe(btn);
+      release({ deleted: 1 });
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("button", { name: /bulk delete/i }),
+        ).toBeNull(),
+      );
+      await waitFor(() =>
+        expect(document.activeElement).toBe(
+          screen.getByRole("checkbox", { name: /select all/i }),
+        ),
+      );
     });
   },
 );
