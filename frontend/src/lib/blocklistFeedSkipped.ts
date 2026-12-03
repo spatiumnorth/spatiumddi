@@ -20,19 +20,37 @@ const MALFORMED_REASONS: [keyof DNSBlockListFeedSkipped, string][] = [
   ["other", "of some other shape (a path, or a character a name cannot carry)"],
 ];
 
+function appliedNowhere(l: DNSBlockList): boolean {
+  return (
+    (l.applied_group_ids?.length ?? 0) + (l.applied_view_ids?.length ?? 0) === 0
+  );
+}
+
 /** "enforced" only for a list a server can render: enabled, applied to a
  *  group or a view, and with no group that cannot render it (#5108). The
- *  row says nothing else about the list, so anything less must not claim it. */
+ *  row says nothing else about the list, so anything less must not claim it.
+ *  ``unapplied_warning`` is set when ANY of the list's groups renders no
+ *  blocklist, which may be some of them or all, so its wording holds for
+ *  both. */
 function enforcedWord(l: DNSBlockList): string {
   if (!l.enabled) return "in the list, which is disabled and blocks nothing";
-  if (
-    (l.applied_group_ids?.length ?? 0) + (l.applied_view_ids?.length ?? 0) ===
-    0
-  )
+  if (appliedNowhere(l))
     return "in the list, which is applied to no group or view and blocks nothing yet";
   if (l.unapplied_warning)
-    return "in the list, which no server of its groups renders";
+    return "in the list, which not every one of its groups can apply";
   return "enforced";
+}
+
+/** Caption of a list's Blocked Domains table (#5108): a promise to block
+ *  only for a list that is enabled and applied somewhere. */
+export function blockedDomainsCaption(l: DNSBlockList): string {
+  if (!l.enabled)
+    return "This list is disabled: domains added here are kept but not blocked until it is enabled.";
+  if (appliedNowhere(l))
+    return "This list is applied to no group or view: domains added here are blocked once it is.";
+  if (l.unapplied_warning)
+    return "Domains added here are blocked by the servers of this list's groups that render a blocklist.";
+  return "Domains added here are blocked by the DNS server.";
 }
 
 /** What the refresh enforced and what it set aside, in plain words (#4037).

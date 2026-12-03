@@ -6,7 +6,11 @@
 
 import { describe, expect, it } from "vitest";
 import type { DNSBlockList } from "@/lib/api";
-import { feedSkippedTitle, feedSkippedTotal } from "@/lib/blocklistFeedSkipped";
+import {
+  blockedDomainsCaption,
+  feedSkippedTitle,
+  feedSkippedTotal,
+} from "@/lib/blocklistFeedSkipped";
 
 const list = (skipped: Record<string, number>) =>
   ({ feed_parse_skipped: skipped }) as unknown as DNSBlockList;
@@ -121,6 +125,46 @@ describe("feedSkippedTitle", () => {
     );
     const nr = t({ unapplied_warning: "No server renders it." });
     expect(nr).not.toContain("entry enforced");
-    expect(nr).toContain("no server of its groups renders");
+    expect(nr).toContain("not every one of its groups can apply");
+  });
+
+  // #5108: the warning is set when ANY group renders no blocklist, so a list
+  // on one BIND9 group and one PowerDNS group still blocks on the first; the
+  // note must not say that no server of its groups renders it.
+  it("does not say a partly-renderable list is rendered by no server (#5108)", () => {
+    const t = feedSkippedTitle({
+      entry_count: 3,
+      enabled: true,
+      applied_group_ids: ["bind", "pdns"],
+      applied_view_ids: [],
+      unapplied_warning:
+        "No server in these groups renders a blocklist, so this list blocks nothing on: pdns.",
+      feed_parse_skipped: { regex: 1, modifier: 0, badfilter: 0, malformed: 0 },
+    } as unknown as DNSBlockList);
+    expect(t).not.toMatch(/no server/i);
+    expect(t).not.toContain("entries enforced");
+  });
+});
+
+describe("blockedDomainsCaption (#5108)", () => {
+  const base = {
+    enabled: true,
+    applied_group_ids: ["g1"],
+    applied_view_ids: [],
+  };
+  const c = (o: Record<string, unknown>) =>
+    blockedDomainsCaption({ ...base, ...o } as unknown as DNSBlockList);
+  it("promises a block only for an enabled list applied somewhere", () => {
+    expect(c({})).toBe("Domains added here are blocked by the DNS server.");
+    expect(c({ enabled: false })).toContain("not blocked");
+    expect(c({ applied_group_ids: [] })).toContain(
+      "applied to no group or view",
+    );
+    expect(c({ applied_group_ids: [], applied_view_ids: ["v1"] })).toBe(
+      "Domains added here are blocked by the DNS server.",
+    );
+    expect(c({ unapplied_warning: "x" })).not.toBe(
+      "Domains added here are blocked by the DNS server.",
+    );
   });
 });
