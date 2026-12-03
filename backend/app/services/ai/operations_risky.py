@@ -2073,6 +2073,7 @@ def _purge_trashed_preview(trash_type: str) -> Any:
             f"Permanently delete trashed {PURGE_TRASHED_TYPES[trash_type]} "
             f"`{_row_label(target)}` from the Trash"
         )
+        subnet_ids: list[UUID] = []
         if trash_type in ("ip_block", "ip_space"):
             # Counts move as the subtree grows, so the approve-time drift check
             # catches a Trash that gained rows under it since the request.
@@ -2081,6 +2082,31 @@ def _purge_trashed_preview(trash_type: str) -> Any:
                 f"; also removes {len(subnets)} subnet(s) and "
                 f"{max(len(blocks) - (1 if trash_type == 'ip_block' else 0), 0)} block(s) under it"
             )
+            subnet_ids = [sn.id for sn in subnets]
+        elif trash_type == "subnet":
+            subnet_ids = [target.id]
+        if subnet_ids:
+            # The purge takes the DHCP scopes (trashed ones included) and the
+            # addresses of every subnet with it, as the subnet's own permanent
+            # delete says (#5217).
+            from app.models.dhcp import DHCPScope  # noqa: PLC0415
+            from app.models.ipam import IPAddress  # noqa: PLC0415
+
+            scope_count = (
+                await db.execute(
+                    select(func.count(DHCPScope.id))
+                    .where(DHCPScope.subnet_id.in_(subnet_ids))
+                    .execution_options(include_deleted=True)
+                )
+            ).scalar_one()
+            ip_count = (
+                await db.execute(
+                    select(func.count(IPAddress.id))
+                    .where(IPAddress.subnet_id.in_(subnet_ids))
+                    .execution_options(include_deleted=True)
+                )
+            ).scalar_one()
+            text += f"; cascades {scope_count} DHCP scope(s) + {ip_count} IP row(s)"
         return PreviewResult(ok=True, detail="ready", preview_text=text + "; it cannot be restored")
 
     return _preview
