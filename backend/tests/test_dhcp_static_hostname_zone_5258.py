@@ -260,3 +260,117 @@ async def test_unrelated_edit_and_zoneless_subnet_are_not_refused(
         },
     )
     assert resp.status_code == 201, resp.text
+
+
+# ── the refusal names the zone only to a user who can read it ────────────
+
+
+_WRITER = [
+    {"action": "write", "resource_type": "dhcp_static"},
+    {"action": "read", "resource_type": "dhcp_static"},
+    {"action": "read", "resource_type": "dhcp_scope"},
+]
+_READ_ZONES = [{"action": "read", "resource_type": "dns_zone"}]
+
+
+async def _zone_name(db: AsyncSession, scope_id: uuid.UUID) -> str:
+    scope = await db.get(DHCPScope, scope_id)
+    subnet = await db.get(Subnet, scope.subnet_id)
+    zone = await db.get(DNSZone, uuid.UUID(str(subnet.dns_zone_id)))
+    return zone.name.rstrip(".")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("can_read_zone", [False, True])
+async def test_rest_refusal_names_zone_only_to_a_reader(
+    client: AsyncClient, db_session: AsyncSession, can_read_zone: bool
+) -> None:
+    from tests.test_self_service_requests import _auth, _user
+
+    scope_id, admin_headers = await _setup(db_session)
+    zone = await _zone_name(db_session, scope_id)
+    perms = _WRITER + (_READ_ZONES if can_read_zone else [])
+    _, tok = await _user(db_session, name="w", permissions=perms)
+    await db_session.commit()
+    url = f"/api/v1/dhcp/scopes/{scope_id}/statics"
+    bad = await client.post(
+        url,
+        headers=_auth(tok),
+        json={
+            "ip_address": "10.61.0.60",
+            "mac_address": "02:00:00:00:52:60",
+            "hostname": _long_name(),
+        },
+    )
+    assert bad.status_code == 422, bad.text
+    detail = bad.json()["detail"]
+    assert "253" in detail
+    assert (zone in detail) is can_read_zone
+
+    ok = await client.post(
+        url,
+        headers=admin_headers,
+        json={"ip_address": "10.61.0.61", "mac_address": "02:00:00:00:52:61", "hostname": "ok"},
+    )
+    sid = ok.json()["id"]
+    bad = await client.put(
+        f"/api/v1/dhcp/statics/{sid}", headers=_auth(tok), json={"hostname": _long_name()}
+    )
+    assert bad.status_code == 422, bad.text
+    assert (zone in bad.json()["detail"]) is can_read_zone
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("can_read_zone", [False, True])
+async def test_portal_refusal_names_zone_only_to_a_reader(
+    client: AsyncClient, db_session: AsyncSession, can_read_zone: bool
+) -> None:
+    from fastapi import HTTPException
+
+    from app.services.ai import operations
+    from app.services.ai.operations import _validate_submit_create_dhcp_static
+    from tests.test_self_service_requests import (
+        BARE_REQUESTER_PERMS,
+        MODULE,
+        _auth,
+        _enable_module,
+        _user,
+    )
+
+    scope_id, _ = await _setup(db_session)
+    zone = await _zone_name(db_session, scope_id)
+    perms = [
+        *BARE_REQUESTER_PERMS,
+        {"action": "read", "resource_type": "subnet"},
+        {"action": "read", "resource_type": "dhcp_scope"},
+        *(_READ_ZONES if can_read_zone else []),
+    ]
+    await _enable_module(db_session, MODULE)
+    user, tok = await _user(db_session, name="req", permissions=perms)
+    await db_session.refresh(user, ["groups"])
+    await db_session.commit()
+    payload = {
+        "scope_id": str(scope_id),
+        "ip_address": "10.61.0.62",
+        "mac_address": "02:00:00:00:52:62",
+        "hostname": _long_name(),
+    }
+    op = operations.get_operation("create_dhcp_static")
+    args = op.args_model(**payload)
+
+    preview = await op.preview(db_session, user, args)
+    assert not preview.ok and "253" in preview.detail
+    assert (zone in preview.detail) is can_read_zone
+
+    with pytest.raises(HTTPException) as exc:
+        await _validate_submit_create_dhcp_static(db_session, user, args)
+    assert exc.value.status_code == 422
+    assert (zone in exc.value.detail) is can_read_zone
+
+    resp = await client.post(
+        "/api/v1/requests",
+        headers=_auth(tok),
+        json={"kind": "dhcp_reservation", "args": payload, "justification": "please"},
+    )
+    assert resp.status_code == 400, resp.text
+    assert (zone in resp.json()["detail"]) is can_read_zone
