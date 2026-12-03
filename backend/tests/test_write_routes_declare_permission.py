@@ -68,6 +68,7 @@ NO_PERMISSION_DEPENDENCY: dict[str, str] = {
     "POST /api/v1/dns/agents/heartbeat": _AGENT_JWT,
     "POST /api/v1/dns/agents/ops/{op_id}/ack": _AGENT_JWT,
     "POST /api/v1/dns/agents/zone-state": _AGENT_JWT,
+    "POST /api/v1/dns/agents/secondary-state": _AGENT_JWT,
     "POST /api/v1/dns/agents/ingested-records": _AGENT_JWT,
     "POST /api/v1/dns/agents/dnssec-state": _AGENT_JWT,
     "POST /api/v1/dns/agents/metrics": _AGENT_JWT,
