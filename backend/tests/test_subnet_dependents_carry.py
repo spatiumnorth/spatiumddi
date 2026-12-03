@@ -226,3 +226,52 @@ async def test_merge_moves_service_attachment_onto_merged(db_session: AsyncSessi
     merged = res.merged_subnet.id
     assert await _attached(db_session, both) == {merged}
     assert await _attached(db_session, one) == {merged}
+    assert any("network service" in line for line in res.summary)
+
+
+@pytest.mark.asyncio
+async def test_split_summary_names_service_attachments(db_session: AsyncSession) -> None:
+    # The summary is what the split's audit row records.
+    (p,) = await _subnets(db_session, "10.0.0.0/24")
+    await _service_on(db_session, p)
+    res = await commit_subnet_split(db_session, p, 25, confirm_cidr="10.0.0.0/24")
+    assert any("network service" in line for line in res.summary)
+
+
+@pytest.mark.asyncio
+async def test_merge_keeps_target_attachment_role(db_session: AsyncSession) -> None:
+    # Each source is the target once, so neither table nor index order can
+    # pick the target's row by luck.
+    for target_first in (True, False):
+        a, b = await _subnets(db_session, "10.0.0.0/25", "10.0.0.128/25")
+        cust = Customer(name=f"c-{uuid.uuid4().hex[:6]}")
+        db_session.add(cust)
+        await db_session.flush()
+        svc = NetworkService(name=f"svc-{uuid.uuid4().hex[:6]}", kind="custom", customer_id=cust.id)
+        db_session.add(svc)
+        await db_session.flush()
+        target, sibling = (a, b) if target_first else (b, a)
+        for sn, role in ((target, "primary"), (sibling, "backup")):
+            db_session.add(
+                NetworkServiceResource(
+                    service_id=svc.id, resource_kind="subnet", resource_id=sn.id, role=role
+                )
+            )
+            await db_session.flush()
+        res = await commit_subnet_merge(
+            db_session, target, [sibling.id], confirm_cidr="10.0.0.0/24"
+        )
+        merged, svc_id = res.merged_subnet.id, svc.id
+        db_session.expire_all()
+        rows = (
+            (
+                await db_session.execute(
+                    select(NetworkServiceResource).where(
+                        NetworkServiceResource.service_id == svc_id
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        assert [(r.resource_id, r.role) for r in rows] == [(merged, "primary")]

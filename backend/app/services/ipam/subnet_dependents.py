@@ -295,7 +295,12 @@ def split_warnings(dep: Dependents, child_nets: list[Any]) -> list[str]:
 
 async def carry_for_split(
     db: AsyncSession, parent_id: uuid.UUID, child_nets: list[Any], children: list[Any]
-) -> None:
+) -> int:
+    """Carry the parent's dependents onto the children.
+
+    Returns how many network-service attachments were carried, for the
+    split's summary (and so its audit row).
+    """
     dep = await load_dependents(db, [parent_id])
     set_copies: dict[str, list[str]] = {}
     for aset in dep.address_sets:
@@ -367,6 +372,7 @@ async def carry_for_split(
     # child part of the parent's, so the holder keeps what they had.
     await grant_also_to(db, "address_set", set_copies)
     await grant_also_to(db, "subnet", {str(parent_id): [str(c.id) for c in children]})
+    return len(dep.service_attachments)
 
 
 async def _repoint_links(db: AsyncSession, old_ids: list[uuid.UUID], new_id: uuid.UUID) -> None:
@@ -457,7 +463,12 @@ def merge_warnings(dep: Dependents) -> list[str]:
 
 async def carry_for_merge(
     db: AsyncSession, source_ids: list[uuid.UUID], target_id: uuid.UUID, merged_id: uuid.UUID
-) -> None:
+) -> int:
+    """Carry the sources' dependents onto the merged subnet.
+
+    Returns how many services keep an attachment on the merged subnet, for
+    the merge's summary (and so its audit row).
+    """
     dep = await load_dependents(db, source_ids)
     for aset in dep.address_sets:
         aset.subnet_id = merged_id
@@ -483,13 +494,17 @@ async def carry_for_merge(
     if kept is not None:
         kept.subnet_id = merged_id
     await db.flush()
-    # One attachment per service (uq on service/kind/resource): the first wins.
-    seen: set[uuid.UUID] = set()
+    # One attachment per service (uq on service/kind/resource): keep the
+    # target's, so its role survives, else the first; drop the duplicates.
+    kept_att: dict[uuid.UUID, NetworkServiceResource] = {}
+    for att in sorted(dep.service_attachments, key=lambda a: a.resource_id != target_id):
+        kept_att.setdefault(att.service_id, att)
     for att in dep.service_attachments:
-        if att.service_id in seen:
+        if kept_att[att.service_id] is not att:
             await db.delete(att)
-        else:
-            seen.add(att.service_id)
-            att.resource_id = merged_id
+    await db.flush()
+    for att in kept_att.values():
+        att.resource_id = merged_id
     await db.flush()
     await _repoint_links(db, source_ids, merged_id)
+    return len(kept_att)
