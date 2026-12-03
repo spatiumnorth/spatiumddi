@@ -134,11 +134,27 @@ async def test_refresh_reads_cookie_rotates_and_returns_access_only(
 
 
 @pytest.mark.asyncio
-async def test_refresh_without_cookie_is_401(db_session: AsyncSession, client: AsyncClient) -> None:
+async def test_refresh_without_cookie_is_no_session_not_an_error_5204(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    """No cookie = no session to renew: 200 with a null token, no Set-Cookie.
+    A 401 here is a failed request in the browser console on every first visit
+    to the sign-in page (#5204)."""
     client.cookies.clear()
     resp = await client.post("/api/v1/auth/refresh")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["access_token"] is None
+    assert not resp.headers.get_list("set-cookie")
+
+
+@pytest.mark.asyncio
+async def test_refresh_with_unknown_cookie_stays_401_5204(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    client.cookies.clear()
+    client.cookies.set("spatium_refresh", "not-a-real-token")
+    resp = await client.post("/api/v1/auth/refresh")
     assert resp.status_code == 401, resp.text
-    assert "refresh" in resp.json()["detail"].lower()
 
 
 @pytest.mark.asyncio

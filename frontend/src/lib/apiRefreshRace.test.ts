@@ -44,4 +44,25 @@ describe("401 interceptor (#2960)", () => {
     expect(urls).toEqual(["/x Bearer T1", "/x Bearer T2"]);
     expect(getAccessToken()).toBe("T2");
   });
+
+  it("treats a 200 refresh with no token as signed out, not as a new token (#5204)", async () => {
+    setAccessToken("T1");
+    const urls: string[] = [];
+    api.defaults.adapter = async (config) => {
+      urls.push(String(config.url));
+      if (config.url === "/auth/refresh") {
+        return {
+          data: { access_token: null, token_type: "bearer" },
+          status: 200,
+          statusText: "OK",
+          headers: {},
+          config,
+        };
+      }
+      throw unauthorized(config);
+    };
+    await expect(api.get("/x")).rejects.toBeInstanceOf(AxiosError);
+    expect(urls).toEqual(["/x", "/auth/refresh"]);
+    expect(getAccessToken()).not.toBe("null");
+  });
 });

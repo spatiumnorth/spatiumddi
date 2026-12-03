@@ -158,6 +158,8 @@ function createClient(): AxiosInstance {
               ).data,
             staleToken,
           );
+          // 200 with no token = the cookie is gone (#5204): signed out.
+          if (!access_token) throw new Error("no session to refresh");
           setAccessToken(access_token);
           setMustChangePassword(!!force_password_change);
           refreshQueue.forEach(({ resolve }) => resolve(access_token));
@@ -2589,7 +2591,8 @@ export interface LoginResponse {
 // fields. Typed separately so a refresh caller can't accidentally depend on
 // `mfa_required` / `mfa_token`.
 export interface RefreshResponse {
-  access_token: string;
+  /** null when the request carried no refresh cookie: no session (#5204). */
+  access_token: string | null;
   token_type: string;
   force_password_change: boolean;
 }

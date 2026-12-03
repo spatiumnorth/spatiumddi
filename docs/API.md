@@ -388,8 +388,10 @@ password-recovery allowlist (`/auth/change-password`, `/auth/logout`,
 `POST /api/v1/auth/refresh`
 
 takes no body: the refresh token is read from the `spatium_refresh` cookie
-the login set. Without the cookie the answer is 401 "Missing refresh token".
-It returns a fresh `{ access_token, token_type, force_password_change }`
+the login set. Without the cookie there is no session to renew, and the answer is
+`200 {"access_token": null, ...}` rather than an error, so a first visit to the
+sign-in page logs no failed request; a cookie that is presented but invalid,
+expired, idle or revoked is still 401. It returns a fresh `{ access_token, token_type, force_password_change }`
 and sets the rotated
 refresh token as the cookie again. Refresh is **rotating**: the presented
 refresh token's session is revoked and a new session (and new refresh
