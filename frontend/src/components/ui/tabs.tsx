@@ -8,8 +8,14 @@ import { type KeyboardEvent } from "react";
  * + ``aria-selected`` + roving ``tabIndex`` on each button (``tabProps``),
  * Left / Right / Home / End moving between enabled tabs, and
  * ``role="tabpanel"`` + ``aria-labelledby`` on the content
- * (``tabPanelProps``). Tabs activate on focus (automatic activation),
- * which is what a click on the focused tab does.
+ * (``tabPanelProps``). By default a tab activates when the arrow keys
+ * focus it (automatic activation); a strip whose panels fetch on open
+ * passes ``{ manual: true }`` so the arrows only move focus and Enter /
+ * Space (the button's own click) opens the tab, which keeps arrowing
+ * past e.g. the DNS zone's Drift tab from firing its AXFR fan-out.
+ *
+ * Only the shown panel is rendered, so ``aria-controls`` is set on the
+ * selected tab alone: on the others it would name an id not in the DOM.
  */
 
 /** DOM id of a tab button. */
@@ -22,7 +28,7 @@ export function tabPanelId(prefix: string, key: string): string {
   return `${prefix}-panel-${key}`;
 }
 
-function onTabListKeyDown(e: KeyboardEvent<HTMLElement>) {
+function onTabListKeyDown(e: KeyboardEvent<HTMLElement>, manual: boolean) {
   const keys = ["ArrowLeft", "ArrowRight", "Home", "End"];
   if (!keys.includes(e.key)) return;
   const tabs = Array.from(
@@ -38,15 +44,16 @@ function onTabListKeyDown(e: KeyboardEvent<HTMLElement>) {
   else next = tabs.length - 1;
   e.preventDefault();
   tabs[next].focus();
-  tabs[next].click();
+  if (!manual) tabs[next].click();
 }
 
 /** Spread on the element wrapping the tab buttons. */
-export function tabListProps(label: string) {
+export function tabListProps(label: string, opts: { manual?: boolean } = {}) {
+  const manual = !!opts.manual;
   return {
     role: "tablist" as const,
     "aria-label": label,
-    onKeyDown: onTabListKeyDown,
+    onKeyDown: (e: KeyboardEvent<HTMLElement>) => onTabListKeyDown(e, manual),
   };
 }
 
@@ -61,7 +68,8 @@ export function tabProps(
     role: "tab" as const,
     id: tabId(prefix, key),
     "aria-selected": selected,
-    "aria-controls": opts.panel ? tabPanelId(prefix, key) : undefined,
+    "aria-controls":
+      opts.panel && selected ? tabPanelId(prefix, key) : undefined,
     tabIndex: selected ? 0 : -1,
   };
 }

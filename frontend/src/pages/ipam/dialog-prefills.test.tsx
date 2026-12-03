@@ -415,7 +415,7 @@ async function pickTemplate(id: string) {
 }
 
 function tab(name: string) {
-  fireEvent.click(screen.getByRole("button", { name }));
+  fireEvent.click(screen.getByRole("tab", { name }));
 }
 
 /** The `<select>` under a section's caption (`<p>DHCP Server Group</p>`). */

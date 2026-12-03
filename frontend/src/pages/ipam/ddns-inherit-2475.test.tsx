@@ -146,7 +146,7 @@ describe("Edit Subnet's DDNS tab (#2475)", () => {
 
   it("shows an inheriting subnet as inheriting, with the parent's setting", async () => {
     edit({ ...subnet, ddns_enabled: false });
-    fireEvent.click(await screen.findByRole("button", { name: "DDNS" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "DDNS" }));
     expect(inheritBox().checked).toBe(true);
     await screen.findByText(
       /Inheriting from block ddns-block: DDNS is enabled/,
@@ -161,7 +161,7 @@ describe("Edit Subnet's DDNS tab (#2475)", () => {
   it("an untouched Save keeps inheritance: nothing is sent (#3269)", async () => {
     const onClose = vi.fn();
     const updateSubnet = edit(subnet, onClose);
-    await screen.findByRole("button", { name: "DDNS" });
+    await screen.findByRole("tab", { name: "DDNS" });
     await press("Save");
     await waitFor(() => expect(onClose).toHaveBeenCalled());
     expect(updateSubnet).not.toHaveBeenCalled();
@@ -179,7 +179,7 @@ describe("Edit Subnet's DDNS tab (#2475)", () => {
 
   it("opting out sends the subnet's own settings with inheritance off", async () => {
     const updateSubnet = edit({ ...subnet, ddns_enabled: false });
-    fireEvent.click(await screen.findByRole("button", { name: "DDNS" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "DDNS" }));
     fireEvent.click(inheritBox());
     expect(enabledBox().checked).toBe(false);
     await press("Save");
@@ -218,7 +218,7 @@ describe("New Subnet's DDNS tab (#2475)", () => {
     fireEvent.change(await findControl("Network (CIDR)"), {
       target: { value: "10.1.20.0/24" },
     });
-    fireEvent.click(await screen.findByRole("button", { name: "DDNS" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "DDNS" }));
     await screen.findByText(
       /Inheriting from block ddns-block: DDNS is enabled/,
     );

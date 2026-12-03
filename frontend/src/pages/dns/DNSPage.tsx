@@ -3,7 +3,14 @@ import { armRemovalFocus } from "@/components/ui/focus-return";
 import { useOwnershipModules } from "@/hooks/useOwnershipModules";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { ServerDeleteAgentNote } from "@/pages/serverDeleteAgentNote";
-import { useState, useEffect, useMemo, useRef, type ReactNode } from "react";
+import {
+  useState,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  type ReactNode,
+} from "react";
 import { useSharedSessionSet } from "./zoneTreeState";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { FormError } from "@/components/ui/form-error";
@@ -5049,6 +5056,7 @@ export function ZoneDetailView({
           ? "drift"
           : "records";
   const [zoneView, _setZoneView] = useState<ZoneSubtab>(initialSubtab);
+  const zoneTabsId = useId();
   const setZoneView = (v: ZoneSubtab) => {
     _setZoneView(v);
     // Keep the URL in sync so a refresh / back-navigation lands on
@@ -5539,11 +5547,11 @@ export function ZoneDetailView({
       {!isForward && !zone.tailscale_tenant_id && (
         <div
           className="flex gap-1 border-b px-5"
-          {...tabListProps("Zone sections")}
+          {...tabListProps("Zone sections", { manual: true })}
         >
           <button
             type="button"
-            {...tabProps("dns-zone", "records", zoneView === "records")}
+            {...tabProps(zoneTabsId, "records", zoneView === "records")}
             onClick={() => setZoneView("records")}
             className={
               "border-b-2 px-3 py-2 text-xs font-medium transition-colors " +
@@ -5558,7 +5566,7 @@ export function ZoneDetailView({
           </button>
           <button
             type="button"
-            {...tabProps("dns-zone", "pools", zoneView === "pools")}
+            {...tabProps(zoneTabsId, "pools", zoneView === "pools")}
             onClick={() => setZoneView("pools")}
             className={
               "border-b-2 px-3 py-2 text-xs font-medium transition-colors " +
@@ -5574,7 +5582,7 @@ export function ZoneDetailView({
           {(!modulesReady || tlsCertsOn) && (
             <button
               type="button"
-              {...tabProps("dns-zone", "certs", zoneView === "certs")}
+              {...tabProps(zoneTabsId, "certs", zoneView === "certs")}
               onClick={() => setZoneView("certs")}
               className={
                 "border-b-2 px-3 py-2 text-xs font-medium transition-colors " +
@@ -5593,7 +5601,7 @@ export function ZoneDetailView({
               it's only fetched once the operator opens the tab (#61). */}
           <button
             type="button"
-            {...tabProps("dns-zone", "drift", zoneView === "drift")}
+            {...tabProps(zoneTabsId, "drift", zoneView === "drift")}
             onClick={() => setZoneView("drift")}
             title="Compare what each server is actually serving against the database"
             className={
@@ -13584,6 +13592,7 @@ function GroupDetailView({
 
   const [searchParams, setSearchParams] = useSearchParams();
   const tab = (searchParams.get("tab") as GroupTab) || "servers";
+  const groupTabsId = useId();
   const setTab = (t: GroupTab) =>
     setSearchParams(
       (prev: URLSearchParams) => {
@@ -13714,11 +13723,14 @@ function GroupDetailView({
         )}
       </div>
 
-      <div className="flex border-b" {...tabListProps("DNS group sections")}>
+      <div
+        className="flex border-b"
+        {...tabListProps("DNS group sections", { manual: true })}
+      >
         {tabs.map((t) => (
           <button
             key={t.id}
-            {...tabProps("dns-group", t.id, tab === t.id, { panel: true })}
+            {...tabProps(groupTabsId, t.id, tab === t.id, { panel: true })}
             onClick={() => setTab(t.id)}
             className={`flex items-center gap-1.5 px-4 py-2.5 text-xs font-medium border-b-2 transition-colors ${tab === t.id ? "border-primary text-foreground" : "border-transparent text-muted-foreground hover:text-foreground"}`}
           >
@@ -13730,7 +13742,7 @@ function GroupDetailView({
 
       <div
         className="flex-1 overflow-auto p-5"
-        {...tabPanelProps("dns-group", tab)}
+        {...tabPanelProps(groupTabsId, tab)}
       >
         {tab === "zones" && (
           <ZonesTab group={group} onSelectZone={onSelectZone} />

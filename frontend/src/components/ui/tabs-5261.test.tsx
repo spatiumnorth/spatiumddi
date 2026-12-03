@@ -2,7 +2,8 @@
 import { useState } from "react";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { ModalTabs } from "./modal";
+import { Modal, ModalTabs } from "./modal";
+import { tabListProps, tabPanelProps, tabProps } from "./tabs";
 
 function Harness() {
   const [tab, setTab] = useState("general");
@@ -72,5 +73,81 @@ describe("ModalTabs semantics (#5261)", () => {
     fireEvent.keyDown(document.activeElement!, { key: "End" });
     expect(sel()).toBe("Danger zone");
     expect(document.activeElement?.textContent).toBe("Danger zone");
+  });
+
+  it("is named by the enclosing Modal's title when no label is passed", () => {
+    render(
+      <Modal title="Edit Subnet" onClose={() => {}}>
+        <ModalTabs
+          tabs={[
+            { key: "general", label: "General" },
+            { key: "dns", label: "DNS" },
+          ]}
+          active="general"
+          onChange={() => {}}
+        />
+      </Modal>,
+    );
+    expect(screen.getByRole("tablist", { name: "Edit Subnet" })).toBeTruthy();
+  });
+});
+
+function PageStrip({ onOpen }: { onOpen: (k: string) => void }) {
+  const [tab, setTab] = useState("records");
+  const open = (k: string) => {
+    onOpen(k);
+    setTab(k);
+  };
+  return (
+    <>
+      <div {...tabListProps("Zone sections", { manual: true })}>
+        {["records", "pools", "drift"].map((k) => (
+          <button
+            key={k}
+            type="button"
+            {...tabProps("z", k, tab === k, { panel: true })}
+            onClick={() => open(k)}
+          >
+            {k}
+          </button>
+        ))}
+      </div>
+      <div {...tabPanelProps("z", tab)}>{tab} panel</div>
+    </>
+  );
+}
+
+describe("page tab strips (#5261)", () => {
+  it("manual strips move focus on arrows without opening the tab", () => {
+    const opened: string[] = [];
+    render(<PageStrip onOpen={(k) => opened.push(k)} />);
+    const records = screen.getByRole("tab", { name: "records" });
+    records.focus();
+    // Left wraps to Drift, whose panel AXFRs every server: must not open.
+    fireEvent.keyDown(records, { key: "ArrowLeft" });
+    expect(document.activeElement?.textContent).toBe("drift");
+    fireEvent.keyDown(document.activeElement!, { key: "Home" });
+    expect(document.activeElement?.textContent).toBe("records");
+    expect(opened).toEqual([]);
+    expect(
+      screen
+        .getByRole("tab", { name: "records" })
+        .getAttribute("aria-selected"),
+    ).toBe("true");
+  });
+
+  it("aria-controls names only the rendered panel", () => {
+    render(<PageStrip onOpen={() => {}} />);
+    for (const t of screen.getAllByRole("tab")) {
+      const ctl = t.getAttribute("aria-controls");
+      if (t.getAttribute("aria-selected") === "true") {
+        expect(ctl).toBeTruthy();
+        const panel = document.getElementById(ctl!);
+        expect(panel?.getAttribute("role")).toBe("tabpanel");
+        expect(panel?.getAttribute("aria-labelledby")).toBe(t.id);
+      } else {
+        expect(ctl).toBeNull();
+      }
+    }
   });
 });

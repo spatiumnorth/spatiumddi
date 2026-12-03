@@ -5658,6 +5658,7 @@ export function SubnetDetail({
   const [activeSubnetTab, setActiveSubnetTab] = useState<
     "addresses" | "dhcp" | "aliases" | "nat" | "trend" | "address-sets" | "bgp"
   >("addresses");
+  const subnetTabsId = useId();
   const { enabled: featureEnabled } = useFeatureModules();
   // #2100 — NAT mappings are a feature module; while it is off the subnet's
   // NAT tab, the per-address NAT badges and the mappings modal all go.
@@ -6571,115 +6572,122 @@ export function SubnetDetail({
 
       {/* Tabs: Addresses | DHCP | Aliases — bulk actions appear inline when IPs selected */}
       <div className="border-b bg-card px-4">
-        <div
-          className="flex items-center gap-1"
-          {...tabListProps("Subnet sections")}
-        >
-          <button
-            {...tabProps(
-              "ipam-subnet",
-              "addresses",
-              activeSubnetTab === "addresses",
-            )}
-            onClick={() => setActiveSubnetTab("addresses")}
-            className={cn(
-              "px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors",
-              activeSubnetTab === "addresses"
-                ? "border-primary text-foreground"
-                : "border-transparent text-muted-foreground hover:text-foreground",
-            )}
+        <div className="flex items-center gap-1">
+          <div
+            className="flex items-center gap-1"
+            {...tabListProps("Subnet sections", { manual: true })}
           >
-            IP Addresses
-          </button>
-          {dhcpOn && (
-            <button
-              {...tabProps("ipam-subnet", "dhcp", activeSubnetTab === "dhcp")}
-              onClick={() => setActiveSubnetTab("dhcp")}
-              className={cn(
-                "px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors",
-                activeSubnetTab === "dhcp"
-                  ? "border-primary text-foreground"
-                  : "border-transparent text-muted-foreground hover:text-foreground",
-              )}
-            >
-              DHCP Pools
-            </button>
-          )}
-          {dnsOn && (
             <button
               {...tabProps(
-                "ipam-subnet",
-                "aliases",
-                activeSubnetTab === "aliases",
+                subnetTabsId,
+                "addresses",
+                activeSubnetTab === "addresses",
               )}
-              onClick={() => setActiveSubnetTab("aliases")}
+              onClick={() => setActiveSubnetTab("addresses")}
               className={cn(
                 "px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors",
-                activeSubnetTab === "aliases"
+                activeSubnetTab === "addresses"
                   ? "border-primary text-foreground"
                   : "border-transparent text-muted-foreground hover:text-foreground",
               )}
             >
-              Aliases
+              IP Addresses
             </button>
-          )}
-          {addressSetsOn && (
-            <button
-              onClick={() => setActiveSubnetTab("address-sets")}
-              className={cn(
-                "px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors",
-                activeSubnetTab === "address-sets"
-                  ? "border-primary text-foreground"
-                  : "border-transparent text-muted-foreground hover:text-foreground",
-              )}
-              title="Named, RBAC-scoped slices of this subnet's address space"
-            >
-              Address Sets
-            </button>
-          )}
-          {natOn && (
-            <button
-              {...tabProps("ipam-subnet", "nat", activeSubnetTab === "nat")}
-              onClick={() => setActiveSubnetTab("nat")}
-              className={cn(
-                "px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors",
-                activeSubnetTab === "nat"
-                  ? "border-primary text-foreground"
-                  : "border-transparent text-muted-foreground hover:text-foreground",
-              )}
-              title="NAT mappings whose internal or external IP falls inside this subnet"
-            >
-              NAT
-            </button>
-          )}
-          <button
-            {...tabProps("ipam-subnet", "trend", activeSubnetTab === "trend")}
-            onClick={() => setActiveSubnetTab("trend")}
-            className={cn(
-              "px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors",
-              activeSubnetTab === "trend"
-                ? "border-primary text-foreground"
-                : "border-transparent text-muted-foreground hover:text-foreground",
+            {dhcpOn && (
+              <button
+                {...tabProps(subnetTabsId, "dhcp", activeSubnetTab === "dhcp")}
+                onClick={() => setActiveSubnetTab("dhcp")}
+                className={cn(
+                  "px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors",
+                  activeSubnetTab === "dhcp"
+                    ? "border-primary text-foreground"
+                    : "border-transparent text-muted-foreground hover:text-foreground",
+                )}
+              >
+                DHCP Pools
+              </button>
             )}
-            title="Utilization over time"
-          >
-            Trend
-          </button>
-          {featureEnabled("network.looking_glass") && (
+            {dnsOn && (
+              <button
+                {...tabProps(
+                  subnetTabsId,
+                  "aliases",
+                  activeSubnetTab === "aliases",
+                )}
+                onClick={() => setActiveSubnetTab("aliases")}
+                className={cn(
+                  "px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors",
+                  activeSubnetTab === "aliases"
+                    ? "border-primary text-foreground"
+                    : "border-transparent text-muted-foreground hover:text-foreground",
+                )}
+              >
+                Aliases
+              </button>
+            )}
+            {addressSetsOn && (
+              <button
+                {...tabProps(
+                  subnetTabsId,
+                  "address-sets",
+                  activeSubnetTab === "address-sets",
+                )}
+                onClick={() => setActiveSubnetTab("address-sets")}
+                className={cn(
+                  "px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors",
+                  activeSubnetTab === "address-sets"
+                    ? "border-primary text-foreground"
+                    : "border-transparent text-muted-foreground hover:text-foreground",
+                )}
+                title="Named, RBAC-scoped slices of this subnet's address space"
+              >
+                Address Sets
+              </button>
+            )}
+            {natOn && (
+              <button
+                {...tabProps(subnetTabsId, "nat", activeSubnetTab === "nat")}
+                onClick={() => setActiveSubnetTab("nat")}
+                className={cn(
+                  "px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors",
+                  activeSubnetTab === "nat"
+                    ? "border-primary text-foreground"
+                    : "border-transparent text-muted-foreground hover:text-foreground",
+                )}
+                title="NAT mappings whose internal or external IP falls inside this subnet"
+              >
+                NAT
+              </button>
+            )}
             <button
-              {...tabProps("ipam-subnet", "bgp", activeSubnetTab === "bgp")}
-              onClick={() => setActiveSubnetTab("bgp")}
+              {...tabProps(subnetTabsId, "trend", activeSubnetTab === "trend")}
+              onClick={() => setActiveSubnetTab("trend")}
               className={cn(
                 "px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors",
-                activeSubnetTab === "bgp"
+                activeSubnetTab === "trend"
                   ? "border-primary text-foreground"
                   : "border-transparent text-muted-foreground hover:text-foreground",
               )}
-              title="BGP routes learned for this subnet's CIDR"
+              title="Utilization over time"
             >
-              BGP
+              Trend
             </button>
-          )}
+            {featureEnabled("network.looking_glass") && (
+              <button
+                {...tabProps(subnetTabsId, "bgp", activeSubnetTab === "bgp")}
+                onClick={() => setActiveSubnetTab("bgp")}
+                className={cn(
+                  "px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors",
+                  activeSubnetTab === "bgp"
+                    ? "border-primary text-foreground"
+                    : "border-transparent text-muted-foreground hover:text-foreground",
+                )}
+                title="BGP routes learned for this subnet's CIDR"
+              >
+                BGP
+              </button>
+            )}
+          </div>
           {activeSubnetTab === "addresses" && selectedIpIds.size > 0 && (
             <div className="ml-auto flex items-center gap-2 py-1">
               <span className="text-xs font-medium text-muted-foreground">
@@ -10407,6 +10415,7 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   const [activeIpTab, setActiveIpTab] = useState<"details" | "network">(
     "details",
   );
+  const addressTabsId = useId();
   const { data: networkRows } = useNetworkContext(address.id);
   const networkCount = networkRows?.length ?? 0;
   const [nmapOpen, setNmapOpen] = useState(false);
@@ -10424,7 +10433,7 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
       >
         <button
           type="button"
-          {...tabProps("ipam-address", "details", activeIpTab === "details")}
+          {...tabProps(addressTabsId, "details", activeIpTab === "details")}
           onClick={() => setActiveIpTab("details")}
           className={cn(
             "-mb-px border-b-2 px-3 py-1.5 text-sm",
@@ -10437,7 +10446,7 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
         </button>
         <button
           type="button"
-          {...tabProps("ipam-address", "network", activeIpTab === "network")}
+          {...tabProps(addressTabsId, "network", activeIpTab === "network")}
           onClick={() => setActiveIpTab("network")}
           className={cn(
             "-mb-px border-b-2 px-3 py-1.5 text-sm",
