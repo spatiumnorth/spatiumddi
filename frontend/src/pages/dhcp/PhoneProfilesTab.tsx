@@ -23,6 +23,7 @@ import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, useFreshRow } from "@/hooks/useFreshRow";
 import { FormError } from "@/components/ui/form-error";
+import { UngroupedServerNote } from "./UngroupedServerNote";
 
 const PROFILE_KEY_BASE = "dhcp-phone-profiles";
 
@@ -71,12 +72,7 @@ export function PhoneProfilesTab({ groupId }: { groupId: string }) {
   });
 
   if (!groupId) {
-    return (
-      <p className="p-6 text-center text-sm text-muted-foreground">
-        Phone profiles are configured on the server group — attach this server
-        to a group first.
-      </p>
-    );
+    return <UngroupedServerNote what="Phone profiles" />;
   }
 
   return (

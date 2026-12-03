@@ -103,6 +103,7 @@ import {
   CHANGE_REQUEST_QUERY_KEY,
   handleApprovalQueued,
 } from "@/lib/approvalQueue";
+import { UngroupedServerNote } from "./UngroupedServerNote";
 
 // #1861 — the DHCP data surfaces (scopes, statics, client classes, option
 // templates) gate each control on the route's own resource permission; the
@@ -2007,7 +2008,15 @@ export function ServerPoolsOrStaticsTab({
             ) : kind === "pools" ? (
               "No pools yet."
             ) : allScopes.length === 0 ? (
-              "No DHCP scopes in this group yet — create a scope first, then add reservations here."
+              // #5099 — the steps are a scope (write on dhcp_scope) then a
+              // reservation (write on dhcp_static); only a user who may take
+              // both is told to.
+              perms.can("write", "dhcp_scope") &&
+              perms.can("write", "dhcp_static") ? (
+                "No DHCP scopes in this group yet — create a scope first, then add reservations here."
+              ) : (
+                "No DHCP scopes in this group yet. Reservations are added to a scope."
+              )
             ) : (
               "No static assignments yet."
             )}
@@ -2275,12 +2284,7 @@ export function ClientClassesTab({ groupId }: { groupId: string }) {
   });
 
   if (!groupId) {
-    return (
-      <p className="p-6 text-center text-sm text-muted-foreground">
-        Client classes are configured on the server group — attach this server
-        to a group first.
-      </p>
-    );
+    return <UngroupedServerNote what="Client classes" />;
   }
 
   return (
@@ -2417,12 +2421,7 @@ export function OptionTemplatesTab({ groupId }: { groupId: string }) {
   });
 
   if (!groupId) {
-    return (
-      <p className="p-6 text-center text-sm text-muted-foreground">
-        Option templates are configured on the server group — attach this server
-        to a group first.
-      </p>
-    );
+    return <UngroupedServerNote what="Option templates" />;
   }
 
   return (
