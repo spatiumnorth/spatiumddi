@@ -4,17 +4,8 @@
  * #5212: the BIND and Kea import tabs drew a refused preview in a red box
  * with no role, so a screen reader said nothing. The box is an alert.
  *
- * (Harness copied from ImportUpload3038.test.tsx.)
- *
- * The BIND9 / Kea import tabs upload a file (#3038).
- *
- * The API client defaults to `Content-Type: application/json`, and axios
- * turns a FormData into JSON under that header (a File becomes `{}`), so
- * the preview reached a route that reads form fields and answered 422. The
- * page then rendered the 422's `detail` — an array of objects — as a React
- * child and the error boundary replaced it. These drive the real pages
- * through the real client with only the transport stubbed, so they see the
- * request as the server would.
+ * (Harness copied from ImportUpload3038.test.tsx: the real pages through
+ * the real client, with only the transport stubbed.)
  */
 import {
   act,
