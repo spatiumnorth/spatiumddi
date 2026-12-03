@@ -5664,7 +5664,10 @@ export function ZoneDetailView({
         <div className="flex items-center justify-between border-b bg-amber-50 px-5 py-1.5 text-xs dark:bg-amber-900/10">
           <span>{bulkDeleteNotice}</span>
           <button
-            onClick={() => setBulkDeleteNotice(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setBulkDeleteNotice(null);
+            }}
             className="rounded-md border px-2 py-1 hover:bg-muted"
           >
             Dismiss
@@ -5840,9 +5843,10 @@ export function ZoneDetailView({
                     <th className="py-2 pr-3 text-right">
                       {hasRecFilter && (
                         <button
-                          onClick={() =>
-                            setRecFilter({ name: "", type: "", value: "" })
-                          }
+                          onClick={(e) => {
+                            handOffFocusOnRemove(e.currentTarget);
+                            setRecFilter({ name: "", type: "", value: "" });
+                          }}
                           title="Clear filters"
                           className="rounded p-0.5 text-primary hover:text-destructive"
                         >
@@ -11432,7 +11436,8 @@ export function ZonesTab({
           </select>
           {hasZoneFilter && (
             <button
-              onClick={() => {
+              onClick={(e) => {
+                handOffFocusOnRemove(e.currentTarget);
                 setZoneNameFilter("");
                 setZoneTypeFilter("");
                 setZoneScopeFilter("");
@@ -11450,7 +11455,10 @@ export function ZonesTab({
         <div className="mb-2 flex items-center justify-between rounded-md border bg-amber-50 px-3 py-1.5 text-xs dark:bg-amber-900/10">
           <span>{bulkDeleteNotice}</span>
           <button
-            onClick={() => setBulkDeleteNotice(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setBulkDeleteNotice(null);
+            }}
             className="rounded-md border px-2 py-1 hover:bg-muted"
           >
             Dismiss
