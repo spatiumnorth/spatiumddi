@@ -1107,13 +1107,31 @@ function formatTime(iso: string): string {
 
 // ── Agent server picker ───────────────────────────────────────────
 
-function EmptyAgentTab({
+export function EmptyAgentTab({
   kind,
   drivers,
 }: {
   kind: "DNS" | "DHCP";
   drivers: string;
 }) {
+  const { can, hasAnyGrantFor } = usePermissions();
+  // A grant scoped to some servers narrows /logs/agent-sources to those
+  // servers, so an empty list for this kind means "none you may read", not
+  // "none exist" (#5113).
+  const narrowed = !can("read", "server") && hasAnyGrantFor("read", "server");
+  if (narrowed) {
+    return (
+      <div className="m-6 rounded-lg border border-dashed p-8 text-center">
+        <p className="text-sm font-medium">
+          Your access does not cover any {kind} server with a SpatiumDDI agent.
+        </p>
+        <p className="mt-2 text-xs text-muted-foreground">
+          Your server permission is limited to specific servers, and none of
+          them is a {kind} server. Ask an administrator for read access to one.
+        </p>
+      </div>
+    );
+  }
   return (
     <div className="m-6 rounded-lg border border-dashed p-8 text-center">
       <p className="text-sm font-medium">
