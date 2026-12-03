@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from cryptography.fernet import Fernet
@@ -49,9 +50,12 @@ def _pub() -> tuple[bytes, str]:
     return der, hashlib.sha256(der).hexdigest()
 
 
-async def _appliance(db: AsyncSession, *, state: str) -> Appliance:
+async def _appliance(
+    db: AsyncSession, *, state: str, last_seen_at: datetime | None = None
+) -> Appliance:
     der, fp = _pub()
     row = Appliance(
+        last_seen_at=last_seen_at,
         id=uuid.uuid4(),
         hostname=f"h-{uuid.uuid4().hex[:6]}",
         public_key_der=der,
@@ -145,7 +149,12 @@ async def test_health_counts_unreadable_rows_without_values(
     assert await undecryptable_secrets(db_session) == []
     await _break_ca(db_session)
     found = await undecryptable_secrets(db_session)
-    assert {"column": "appliance_ca.key_encrypted", "unreadable": 1, "total": 1} in found
+    assert {
+        "column": "appliance_ca.key_encrypted",
+        "unreadable": 1,
+        "total": 1,
+        "truncated": False,
+    } in found
     resp = await client.get("/api/v1/diagnostics/undecryptable-secrets", headers=headers)
     assert resp.status_code == 200
     data = resp.json()
@@ -165,3 +174,92 @@ async def test_copilot_approve_reports_the_code(db_session: AsyncSession) -> Non
         await _apply_approve_appliance(
             db_session, user, ApproveApplianceArgs(appliance_id=str(row.id))
         )
+
+
+async def test_regenerate_refuses_a_readable_ca_unless_forced(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers = await _admin(db_session)
+    ca = await ensure_ca(db_session)
+    await db_session.commit()
+    old_pem = ca.cert_pem
+    resp = await client.post(
+        f"{_BASE}/ca/regenerate", json={"confirm": "REGENERATE CA"}, headers=headers
+    )
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"]["code"] == "appliance_ca_key_readable"
+    db_session.expire_all()
+    assert (await db_session.execute(select(ApplianceCA.cert_pem))).scalar_one() == old_pem
+
+    forced = await client.post(
+        f"{_BASE}/ca/regenerate",
+        json={"confirm": "REGENERATE CA", "force": True},
+        headers=headers,
+    )
+    assert forced.status_code == 200, forced.text
+    db_session.expire_all()
+    assert (await db_session.execute(select(ApplianceCA.cert_pem))).scalar_one() != old_pem
+
+
+async def test_regenerate_lists_offline_appliances(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers = await _admin(db_session)
+    await _break_ca(db_session)
+    online = await _appliance(
+        db_session, state=APPLIANCE_STATE_APPROVED, last_seen_at=datetime.now(UTC)
+    )
+    stale = await _appliance(
+        db_session,
+        state=APPLIANCE_STATE_APPROVED,
+        last_seen_at=datetime.now(UTC) - timedelta(hours=2),
+    )
+    resp = await client.post(
+        f"{_BASE}/ca/regenerate", json={"confirm": "REGENERATE CA"}, headers=headers
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["resigned"] == 2
+    assert body["offline"] == [stale.hostname]
+    assert online.hostname not in body["offline"]
+    audit = (
+        await db_session.execute(
+            select(AuditLog).where(AuditLog.action == "appliance.ca_regenerated")
+        )
+    ).scalar_one()
+    assert audit.new_value["appliances_offline"] == [stale.hostname]
+
+
+async def test_regenerate_failure_leaves_the_old_ca(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services.appliance import ca as ca_mod
+    from app.services.appliance.ca_regenerate import regenerate_ca
+
+    await _break_ca(db_session)
+    old_pem = (await db_session.execute(select(ApplianceCA.cert_pem))).scalar_one()
+    await _appliance(db_session, state=APPLIANCE_STATE_APPROVED)
+
+    def boom(**_: object) -> None:
+        raise RuntimeError("sign failed")
+
+    monkeypatch.setattr(ca_mod, "sign_supervisor_cert", boom)
+    with pytest.raises(RuntimeError):
+        await regenerate_ca(db_session)
+    await db_session.rollback()
+    assert (await db_session.execute(select(ApplianceCA.cert_pem))).scalar_one() == old_pem
+
+
+async def test_health_scan_is_bounded_per_column(db_session: AsyncSession) -> None:
+    junk = Fernet(Fernet.generate_key()).encrypt(b"x")
+    for _ in range(2):
+        row = await _appliance(db_session, state=APPLIANCE_STATE_APPROVED)
+        row.kubeconfig_encrypted = junk
+    await db_session.commit()
+    found = await undecryptable_secrets(db_session, limit=1)
+    assert {
+        "column": "appliance.kubeconfig_encrypted",
+        "unreadable": 1,
+        "total": 1,
+        "truncated": True,
+    } in found

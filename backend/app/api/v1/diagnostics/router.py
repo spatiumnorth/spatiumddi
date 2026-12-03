@@ -303,6 +303,7 @@ class UndecryptableColumn(BaseModel):
     column: str
     unreadable: int
     total: int
+    truncated: bool
 
 
 class UndecryptableSecretsReport(BaseModel):
@@ -315,7 +316,8 @@ async def undecryptable_secrets_report(
     db: DB, current_user: SuperAdmin
 ) -> UndecryptableSecretsReport:
     """Encrypted columns holding rows this install's keys cannot decrypt
-    (#5169). Counts per ``table.column`` only; no value is read out."""
+    (#5169). Counts per ``table.column`` only; no value is read out. At most
+    ``SAMPLE_LIMIT`` rows per column are checked (``truncated`` says when)."""
     cols = await undecryptable_secrets(db)
     return UndecryptableSecretsReport(
         ok=not cols, columns=[UndecryptableColumn(**c) for c in cols]  # type: ignore[arg-type]

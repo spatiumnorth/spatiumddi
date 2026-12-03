@@ -129,7 +129,7 @@ from app.services.agents.container_oom import (
     carry_restart_history,
     verdict_needs_write,
 )
-from app.services.api_token_scopes import token_outbound
+from app.services.api_token_scopes import token_outbound, token_write
 from app.services.appliance.apt import apt_bundle
 from app.services.appliance.ca import (
     ApplianceCAKeyUnreadable,
@@ -138,7 +138,7 @@ from app.services.appliance.ca import (
     sign_supervisor_cert,
     verify_session_token,
 )
-from app.services.appliance.ca_regenerate import regenerate_ca
+from app.services.appliance.ca_regenerate import CAKeyStillReadable, regenerate_ca
 from app.services.appliance.cert_auth import (
     RegisterProofRefused,
     RegisterProofUnavailable,
@@ -5112,6 +5112,13 @@ async def rekey_appliance(
 
 class RegenerateCARequest(BaseModel):
     confirm: str = Field(..., description='Must be exactly "REGENERATE CA".')
+    force: bool = Field(
+        False,
+        description=(
+            "Regenerate even though the current CA key is readable. Without it "
+            "the request is refused (409 appliance_ca_key_readable)."
+        ),
+    )
 
 
 class RegenerateCAResponse(BaseModel):
@@ -5119,6 +5126,14 @@ class RegenerateCAResponse(BaseModel):
     new_fingerprint: str
     resigned: int
     skipped: int
+    offline: list[str] = Field(
+        description=(
+            "Re-signed appliances not heard from recently. They receive the new "
+            "certificate on their next heartbeat; any that cannot reconnect "
+            "must be re-paired."
+        )
+    )
+    skipped_hostnames: list[str]
 
 
 REGENERATE_CA_CONFIRMATION = "REGENERATE CA"
@@ -5129,19 +5144,26 @@ REGENERATE_CA_CONFIRMATION = "REGENERATE CA"
     response_model=RegenerateCAResponse,
     summary="Regenerate the appliance CA and re-sign every approved appliance (superadmin)",
 )
+@token_write("Replaces the appliance CA and re-signs every approved appliance certificate")
 async def regenerate_appliance_ca(
     body: RegenerateCARequest, current_user: SuperAdmin, db: DB
 ) -> RegenerateCAResponse:
     """#5169 recovery for an undecryptable CA key. One transaction: new CA,
     every approved appliance re-signed. Supervisors take the new certificate
-    and CA chain on their next heartbeat; appliances offline meanwhile must be
-    re-paired. Audited with fingerprints and counts, never key material."""
+    and CA chain on their next heartbeat; ``offline`` lists the appliances
+    that have not heartbeated recently, which must be re-paired if they cannot
+    reconnect. Refused (409) while the current CA key still decrypts unless
+    ``force`` is set. Audited with fingerprints and counts, never key
+    material."""
     if body.confirm != REGENERATE_CA_CONFIRMATION:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             f'Type "{REGENERATE_CA_CONFIRMATION}" to confirm.',
         )
-    result = await regenerate_ca(db)
+    try:
+        result = await regenerate_ca(db, force=body.force)
+    except CAKeyStillReadable as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, exc.detail()) from exc
     db.add(
         AuditLog(
             user_id=current_user.id,
@@ -5157,6 +5179,8 @@ async def regenerate_appliance_ca(
                 "ca_fingerprint_sha256": result.new_fingerprint,
                 "appliances_resigned": result.resigned,
                 "appliances_skipped": result.skipped,
+                "appliances_offline": result.offline,
+                "forced": body.force,
             },
         )
     )
@@ -5165,6 +5189,8 @@ async def regenerate_appliance_ca(
         "appliance_ca_regenerated",
         resigned=result.resigned,
         skipped=result.skipped,
+        offline=len(result.offline),
+        forced=body.force,
         user=current_user.username,
     )
     return RegenerateCAResponse(
@@ -5172,6 +5198,8 @@ async def regenerate_appliance_ca(
         new_fingerprint=result.new_fingerprint,
         resigned=result.resigned,
         skipped=result.skipped,
+        offline=result.offline,
+        skipped_hostnames=result.skipped_hostnames,
     )
 
 

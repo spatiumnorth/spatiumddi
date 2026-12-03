@@ -705,7 +705,7 @@ kubectl get pods -A                     # pods leave ErrImageNeverPull
 
 **Cause.** The CA private key is stored encrypted. It was written under a credential key (or `SECRET_KEY`) that this install no longer holds, typically because the pods read a different key Secret than the one the CA was written with, or a restore changed the keys.
 
-**1. Find out which columns are affected** (counts only, no values). As a superadmin, `GET /api/v1/diagnostics/undecryptable-secrets`, or on the seed node:
+**1. Find out which columns are affected** (counts only, no values; at most 2,000 rows are checked per column, and `truncated` says when a column had more). As a superadmin, `GET /api/v1/diagnostics/undecryptable-secrets`, or on the seed node:
 
 ```sh
 sudo k3s kubectl -n spatium exec deploy/spatium-control-spatiumddi-api -c api -- python -c "
@@ -734,6 +734,8 @@ curl -sk -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application
   -d '{"confirm":"REGENERATE CA"}' https://<control-plane>/api/v1/appliance/ca/regenerate
 ```
 
-This creates a new CA and re-signs every approved appliance's certificate in one commit (audit action `appliance.ca_regenerated`, with the old and new CA fingerprints and the counts, never key material). Tested on a three-node rig: every supervisor held the new certificate and CA chain within one heartbeat (under 40 s), nodes stayed Ready, and nothing needed re-pairing. Expect a few seconds of refused Kubernetes-proxy-channel calls. An appliance that is offline during the swap must be re-paired.
+This creates a new CA and re-signs every approved appliance's certificate in one commit (audit action `appliance.ca_regenerated`, with the old and new CA fingerprints and the counts, never key material). Tested on a three-node rig: every supervisor held the new certificate and CA chain within one heartbeat (under 40 s), nodes stayed Ready, and nothing needed re-pairing. Expect a few seconds of refused Kubernetes-proxy-channel calls. The response's `offline` list names the approved appliances that had not heartbeated recently: they get the new certificate only when they next reconnect, and any that cannot must be re-paired (`skipped_hostnames` lists rows with no stored public key, which also need re-pairing).
+
+The request is refused (409, `appliance_ca_key_readable`) while the current CA key still decrypts, because replacing a working CA gains nothing and risks re-pairing every appliance that misses the swap. Add `"force": true` only if you mean to replace a working CA.
 
 **What stays broken.** Regenerating fixes the CA only. Other unreadable values listed in step 1 (the Web UI certificate key, pairing codes, password history) stay unreadable until re-entered: re-upload the Web UI certificate and mint new pairing codes.

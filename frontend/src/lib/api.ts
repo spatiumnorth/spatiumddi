@@ -14078,6 +14078,8 @@ export const applianceApprovalApi = {
         new_fingerprint: string;
         resigned: number;
         skipped: number;
+        offline: string[];
+        skipped_hostnames: string[];
       }>("/appliance/ca/regenerate", { confirm: "REGENERATE CA" })
       .then((r) => r.data),
   // Issue #170 Wave E follow-up — soft-delete. Row flips to

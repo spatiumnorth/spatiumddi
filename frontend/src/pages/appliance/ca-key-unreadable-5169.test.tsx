@@ -14,6 +14,8 @@ const regenerateCa = vi.fn(() =>
     new_fingerprint: "b",
     resigned: 3,
     skipped: 0,
+    offline: ["node-c"],
+    skipped_hostnames: [] as string[],
   }),
 );
 vi.mock("@/lib/api", async () => {
@@ -24,8 +26,8 @@ vi.mock("@/lib/api", async () => {
   };
 });
 
-const { CaKeyUnreadableNotice, caKeyUnreadable } =
-  await import("./CaKeyUnreadableNotice");
+const { CaKeyUnreadableNotice } = await import("./CaKeyUnreadableNotice");
+const { caKeyUnreadable } = await import("./caKeyUnreadable");
 
 afterEach(cleanup);
 
@@ -67,8 +69,11 @@ describe("CaKeyUnreadableNotice", () => {
     fireEvent.click(screen.getByText("Regenerate appliance CA…"));
     fireEvent.click(screen.getByLabelText(/I understand/));
     fireEvent.click(screen.getByText("Regenerate CA"));
-    expect(await screen.findByRole("status")).toBeTruthy();
+    const status = await screen.findByRole("status");
     expect(regenerateCa).toHaveBeenCalledTimes(1);
+    // Appliances that missed the swap are named, so the operator knows which
+    // may need re-pairing.
+    expect(status.textContent).toContain("node-c");
   });
 
   it("offers no button to a non-superadmin", () => {

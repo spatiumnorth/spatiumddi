@@ -3,23 +3,7 @@ import { useMutation } from "@tanstack/react-query";
 
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { applianceApprovalApi, formatApiError } from "@/lib/api";
-
-const CODE = "appliance_ca_key_unreadable";
-
-/** The coded refusal (#5169) Approve / Re-key answer when the stored CA key
- * cannot be decrypted, or null for any other error. */
-export function caKeyUnreadable(
-  err: unknown,
-): { message: string; docs?: string } | null {
-  const detail = (err as { response?: { data?: { detail?: unknown } } })
-    ?.response?.data?.detail as
-    | { code?: string; message?: string; docs?: string }
-    | undefined;
-  if (detail && typeof detail === "object" && detail.code === CODE) {
-    return { message: detail.message ?? CODE, docs: detail.docs };
-  }
-  return null;
-}
+import { caKeyUnreadable } from "./caKeyUnreadable";
 
 /** Banner for an unreadable CA key, with the superadmin "Regenerate appliance
  * CA" recovery behind a confirm. Renders nothing for other errors. */
@@ -48,9 +32,24 @@ export function CaKeyUnreadableNotice({
         role="status"
         className="rounded-md border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm"
       >
-        Appliance CA regenerated and {regen.data.resigned} appliance
-        certificate(s) re-signed. Supervisors pick up the new certificate on
-        their next heartbeat.
+        <p>
+          Appliance CA regenerated and {regen.data.resigned} appliance
+          certificate(s) re-signed. Supervisors pick up the new certificate on
+          their next heartbeat.
+        </p>
+        {regen.data.offline.length > 0 && (
+          <p className="mt-2">
+            Not heard from recently, so they get the new certificate only when
+            they next reconnect; re-pair any that do not:{" "}
+            <strong>{regen.data.offline.join(", ")}</strong>
+          </p>
+        )}
+        {regen.data.skipped_hostnames.length > 0 && (
+          <p className="mt-2">
+            Skipped (no stored public key), re-pair these:{" "}
+            <strong>{regen.data.skipped_hostnames.join(", ")}</strong>
+          </p>
+        )}
       </div>
     );
   }

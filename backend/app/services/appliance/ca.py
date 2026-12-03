@@ -85,6 +85,16 @@ async def ensure_ca(db: AsyncSession) -> ApplianceCA:
     if row is not None:
         return row
 
+    row = ApplianceCA(id=1, **mint_ca_fields())
+    db.add(row)
+    await db.flush()
+    return row
+
+
+def mint_ca_fields() -> dict[str, object]:
+    """A fresh self-signed CA as ``ApplianceCA`` column values (key encrypted).
+    Shared by :func:`ensure_ca` and the #5169 regenerate, which rewrites row 1
+    in place."""
     now = datetime.now(UTC)
     expires = now + timedelta(days=CA_VALIDITY_DAYS)
 
@@ -137,18 +147,14 @@ async def ensure_ca(db: AsyncSession) -> ApplianceCA:
     ).decode("ascii")
     key_encrypted = encrypt_str(key_pem)
 
-    row = ApplianceCA(
-        id=1,
-        subject_cn=CA_SUBJECT_CN,
-        algorithm=f"rsa-{CA_KEY_SIZE_BITS}",
-        cert_pem=cert_pem,
-        key_encrypted=key_encrypted,
-        created_at=now,
-        expires_at=expires,
-    )
-    db.add(row)
-    await db.flush()
-    return row
+    return {
+        "subject_cn": CA_SUBJECT_CN,
+        "algorithm": f"rsa-{CA_KEY_SIZE_BITS}",
+        "cert_pem": cert_pem,
+        "key_encrypted": key_encrypted,
+        "created_at": now,
+        "expires_at": expires,
+    }
 
 
 class ApplianceCAKeyUnreadable(Exception):
