@@ -101,17 +101,30 @@ async def _refuse_orphaned_pools(db: DB, cc: DHCPClientClass, family: str) -> No
         return
     rows = (
         await db.execute(
-            select(DHCPPool.start_ip, DHCPPool.end_ip, DHCPScope.address_family)
+            select(
+                DHCPPool.start_ip,
+                DHCPPool.end_ip,
+                DHCPScope.address_family,
+                DHCPScope.deleted_at.label("scope_deleted_at"),
+                DHCPPool.deleted_at.label("pool_deleted_at"),
+            )
             .join(DHCPScope, DHCPPool.scope_id == DHCPScope.id)
             .where(
                 DHCPScope.group_id == cc.group_id,
                 DHCPScope.address_family.in_(dropped),
                 DHCPPool.class_restriction == cc.name,
             )
+            # Trash too (#5130): a restore brings the pool back restricted to
+            # a class its daemon no longer defines, and refuses.
+            .execution_options(include_deleted=True)
         )
     ).all()
     if rows:
-        pools = ", ".join(f"{r.start_ip}-{r.end_ip}" for r in rows[:5])
+        pools = ", ".join(
+            f"{r.start_ip}-{r.end_ip}"
+            + (" in Trash" if r.scope_deleted_at or r.pool_deleted_at else "")
+            for r in rows[:5]
+        )
         more = f" and {len(rows) - 5} more" if len(rows) > 5 else ""
         raise HTTPException(
             status_code=409,
