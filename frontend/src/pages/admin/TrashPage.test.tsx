@@ -184,7 +184,7 @@ describe("a restore that warns without leaving a row behind (#5215)", () => {
       skipped: [],
       held_back: [],
       warnings: [
-        "10.108.0.20: its DNS zone z-9 is gone or no longer in the subnet's DNS group, so the address is published in the subnet's zone instead",
+        "10.108.0.20: its DNS zone zb.example. is in the Trash, so the address is published in the subnet's zone instead",
       ],
     });
     render(
@@ -199,7 +199,9 @@ describe("a restore that warns without leaving a row behind (#5215)", () => {
     fireEvent.click(await screen.findByText("Restore"));
     const buttons = await screen.findAllByRole("button", { name: "Restore" });
     fireEvent.click(buttons[buttons.length - 1]);
-    await screen.findByText(/10\.108\.0\.20: its DNS zone z-9 is gone/);
+    await screen.findByText(
+      /10\.108\.0\.20: its DNS zone zb\.example\. is in the Trash/,
+    );
     expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
     expect(screen.queryByText(/left in the Trash/)).toBeNull();
   });
@@ -400,6 +402,22 @@ describe("a parent still in the Trash (#1957)", () => {
       screen.getByText(/2 IPAM records of 10\.198\.136\.0\/24 \(name\) — /),
     ).toBeTruthy();
     expect(restore).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps the dialog open and lists the parent restore's warnings (#5215)", async () => {
+    await openParentFirst("dhcp_scope", "sc-1", "scope-a");
+    restore.mockResolvedValueOnce({
+      batch_id: "b",
+      restored: 2,
+      skipped: [],
+      held_back: [],
+      warnings: ["10.108.0.20: its DNS zone zb.example. is in the Trash, so"],
+    });
+    restore.mockResolvedValueOnce({ batch_id: "b", restored: 1, skipped: [] });
+    fireEvent.click(screen.getByText("Restore scope-a first"));
+    await screen.findByText(/10\.108\.0\.20: its DNS zone zb\.example\./);
+    expect(restore).toHaveBeenCalledTimes(3);
+    expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
   });
 
   it("still lists the parent's leftovers when the row's retry then fails (#3505)", async () => {
