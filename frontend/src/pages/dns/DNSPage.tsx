@@ -12982,6 +12982,8 @@ export function BlocklistDetail({
   const [newReason, setNewReason] = useState("");
   const [bulkText, setBulkText] = useState("");
   const [showBulk, setShowBulk] = useState(false);
+  // A refused Add Domains is said inside the dialog (#5211).
+  const [bulkErr, setBulkErr] = useState<string | null>(null);
   const [excDomain, setExcDomain] = useState("");
   const [excReason, setExcReason] = useState("");
 
@@ -13023,11 +13025,15 @@ export function BlocklistDetail({
           .map((s) => s.trim())
           .filter(Boolean),
       ),
+    // A retry drops the last refusal while it runs.
+    onMutate: () => setBulkErr(null),
     onSuccess: () => {
       setBulkText("");
       setShowBulk(false);
       qc.invalidateQueries({ queryKey: ["dns-blocklist-entries", list.id] });
     },
+    onError: (e: unknown) =>
+      setBulkErr(formatApiError(e, "Could not add domains")),
   });
   const deleteEntry = useMutation({
     mutationFn: (id: string) => dnsBlocklistApi.deleteEntry(list.id, id),
@@ -13199,7 +13205,10 @@ export function BlocklistDetail({
             </button>
             <button
               className="flex-shrink-0 rounded-md border px-2 py-1 text-xs hover:bg-accent"
-              onClick={() => setShowBulk(true)}
+              onClick={() => {
+                setBulkErr(null);
+                setShowBulk(true);
+              }}
               {...permissionGate(
                 can("write", "dns_blocklist"),
                 NEEDS_BLOCKLIST_WRITE,
@@ -13494,6 +13503,7 @@ export function BlocklistDetail({
               value={bulkText}
               onChange={(e) => setBulkText(e.target.value)}
             />
+            <FormError>{bulkErr}</FormError>
             <Btns
               onClose={() => setShowBulk(false)}
               pending={bulkAdd.isPending}
