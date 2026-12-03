@@ -1,7 +1,7 @@
 """Optional built-in icons on IP addresses and DNS records (#5022).
 
 Revision ID: d7b3a95c1e48
-Revises: c4d8e1a7b9f2
+Revises: f4a7d2c81e59
 Create Date: 2026-11-27 12:00:00
 
 * ``ip_address.icon`` and ``dns_record.icon``: nullable, the operator's
@@ -19,7 +19,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "d7b3a95c1e48"
-down_revision: str | None = "c4d8e1a7b9f2"
+down_revision: str | None = "f4a7d2c81e59"
 branch_labels = None
 depends_on = None
 
