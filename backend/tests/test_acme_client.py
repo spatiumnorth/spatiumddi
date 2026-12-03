@@ -1751,3 +1751,80 @@ async def test_put_account_directory_change_drops_eab_hmac_5303(
     # Same directory, no HMAC sent: still kept (write-only).
     r = await client.put(url, json={"directory_url": old_dir, "eab_kid": "k2"}, headers=_hdr(token))
     assert r.json()["eab_hmac_set"] is True
+
+
+@pytest.mark.asyncio
+async def test_put_account_same_directory_respelled_keeps_eab_5303(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    # Host case, a trailing slash and an explicit :443 are the same CA: the
+    # stored HMAC and the CA-side account URL stay.
+    _, token = await _superadmin(db_session)
+    await db_session.commit()
+    url = "/api/v1/appliance/acme/account"
+    saved = "https://acme.example.net/directory"
+    await client.put(
+        url,
+        json={"directory_url": saved, "eab_kid": "kid", "eab_hmac_b64": "c2VjcmV0"},
+        headers=_hdr(token),
+    )
+    row = (await db_session.execute(select(ACMEClientAccount))).scalar_one()
+    row.account_url = "https://acme.example.net/acct/1"
+    await db_session.commit()
+    for spelling in (
+        "https://ACME.Example.NET/directory/",
+        "https://acme.example.net:443/directory",
+    ):
+        r = await client.put(
+            url, json={"directory_url": spelling, "eab_kid": "kid"}, headers=_hdr(token)
+        )
+        assert r.status_code == 200
+        assert r.json()["eab_kid"] == "kid"
+        assert r.json()["eab_hmac_set"] is True
+    await db_session.refresh(row)
+    assert row.account_url == "https://acme.example.net/acct/1"
+
+
+@pytest.mark.asyncio
+async def test_put_account_directory_change_drops_resent_kid_5303(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    # A client that re-sends the account it read, with only the directory
+    # changed, does not leave the old CA's key ID behind without its HMAC.
+    _, token = await _superadmin(db_session)
+    await db_session.commit()
+    url = "/api/v1/appliance/acme/account"
+    await client.put(
+        url,
+        json={
+            "directory_url": "https://acme.example.net/directory",
+            "eab_kid": "old-kid",
+            "eab_hmac_b64": "c2VjcmV0",
+        },
+        headers=_hdr(token),
+    )
+    r = await client.put(
+        url,
+        json={"directory_url": "https://acme.example.org/directory", "eab_kid": "old-kid"},
+        headers=_hdr(token),
+    )
+    assert r.status_code == 200
+    assert r.json()["eab_kid"] is None
+    assert r.json()["eab_hmac_set"] is False
+    audit = (
+        (
+            await db_session.execute(
+                select(AuditLog)
+                .where(AuditLog.resource_type == "acme_client_account", AuditLog.action == "update")
+                .order_by(AuditLog.timestamp.desc())
+            )
+        )
+        .scalars()
+        .first()
+    )
+    assert audit is not None
+    assert audit.new_value["eab_kid_cleared"] is True
+    assert audit.new_value["eab_hmac_cleared"] is True
+    # Null for the directory is refused, not read as a switch.
+    r = await client.put(url, json={"directory_url": None}, headers=_hdr(token))
+    assert r.status_code == 422
