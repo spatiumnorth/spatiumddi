@@ -149,6 +149,7 @@ from app.services.appliance.cluster_dns_group import (
 from app.services.appliance.firewall import firewall_bundle
 from app.services.appliance.group_names import group_name_problem
 from app.services.appliance.lldp import lldp_bundle
+from app.services.appliance.netif import netif_bundle_safe
 from app.services.appliance.network_mtu import (
     evaluate_node as evaluate_node_mtu,
 )
@@ -2337,6 +2338,12 @@ class SupervisorHeartbeatResponse(BaseModel):
     # mount a disk it cannot see. Empty-shape block still sent, because
     # an empty desired set is how an EJECT reaches the host.
     removable_settings: dict[str, Any] = Field(default_factory=dict)
+    # #4428 — additional network interfaces this node should carry.
+    # ``{enabled, config_hash, interfaces: [...]|None, revert_seconds}``.
+    # Per-appliance like ``removable_settings``; ``interfaces`` is null
+    # ("no instruction") when the stored set stops validating, because an
+    # empty list is this plane's teardown command.
+    netif_settings: dict[str, Any] = Field(default_factory=dict)
     # #1710 — a rolling upgrade holds the cluster's shared charts on the tag
     # it runs until every node reports ``target_version``: ``{"run_id",
     # "from_tag", "target_version"}`` while it does, for each node of the
@@ -3888,6 +3895,7 @@ async def _supervisor_heartbeat(
         apt_settings=apt_block,
         firewall_settings=firewall_block,
         removable_settings=removable_bundle_safe(row.desired_removable_mounts),
+        netif_settings=netif_bundle_safe(row.desired_network_interfaces),
         long_poll=long_poll,
         # Only a settled member shares the charts: a node demoted out of the
         # cluster after a failed run runs its own, and must not defer to a
@@ -4175,6 +4183,18 @@ class ApplianceRow(BaseModel):
     storage_findings: list[dict[str, str]] = []
     storage_worst_severity: str | None = None
     storage_reported: bool = False
+    # #4731 — per-disk SMART / wear, CLASSIFIED server-side from
+    # ``cluster_health["disk_health"]`` by the function the two disk alert
+    # rules and the copilot tool also call. ``disk_reported`` False = the
+    # supervisor shipped no reading (old, or the host has no collector);
+    # a reported node whose disks hide SMART has ``disk_smart_available_count``
+    # 0 and renders "not available", never healthy. The per-disk table reads
+    # ``cluster_health.disk_health.disks``.
+    disk_findings: list[dict[str, str]] = []
+    disk_worst_severity: str | None = None
+    disk_reported: bool = False
+    disk_smart_available_count: int = 0
+    disk_count: int = 0
     # #2400 — /var headroom against kubelet eviction, judged by the function
     # behind the ``appliance_disk_usage`` alert. ``None`` = fine or unknown.
     # The raw numbers are in ``cluster_health.host_disk_partitions``.
@@ -4263,6 +4283,29 @@ def _storage_findings(row: Appliance) -> list[StorageFinding]:
     """Classified storage findings for one appliance row (#999 Part A)."""
     ch = row.cluster_health if isinstance(row.cluster_health, dict) else {}
     return evaluate_storage(ch.get("storage"))
+
+
+def _disk_health_fields(row: Appliance) -> dict[str, Any]:
+    """The #4731 disk-health verdict for one appliance row."""
+    from app.services.appliance import disk_health  # noqa: PLC0415
+
+    ch = row.cluster_health if isinstance(row.cluster_health, dict) else {}
+    block = ch.get("disk_health")
+    # A stale reading is not a verdict about now: reported, but judged on
+    # nothing, which the UI shows as "not available".
+    current = disk_health.is_current(block)
+    findings = disk_health.evaluate_disks(block) if current else []
+    summary = disk_health.summarise(block if current else None)
+    return {
+        "disk_findings": [
+            {"severity": f.severity, "kind": f.kind, "disk": f.disk, "detail": f.detail}
+            for f in findings
+        ],
+        "disk_worst_severity": disk_health.worst_severity(findings),
+        "disk_reported": current,
+        "disk_smart_available_count": summary["smart_available_count"],
+        "disk_count": summary["disk_count"],
+    }
 
 
 def _storage_worst_severity(row: Appliance) -> str | None:
@@ -4389,6 +4432,7 @@ def _row_to_schema(row: Appliance) -> ApplianceRow:
         ],
         storage_worst_severity=_storage_worst_severity(row),
         storage_reported=has_storage_report(row.cluster_health),
+        **_disk_health_fields(row),
         var_disk_finding=_var_disk_finding(row),
         **mtu_fields(row.cluster_health),
         k3s_version=row.k3s_version,

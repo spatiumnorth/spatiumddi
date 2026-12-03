@@ -60,10 +60,10 @@ Each entry in `Role.permissions` (JSONB) is an object with this shape:
 | `audit_log`       | Audit log read                                        |
 | `alert`           | Alert rules and alert events — `read` gates `GET /alerts/rules`, `/alerts/rules/{id}`, `/alerts/rule-types` and `/alerts/events` (they carry resource names). Writing rules, resolving events and forcing an evaluation stay superadmin-only |
 | `user`            | Users — **superadmin only** in practice               |
-| `group`           | Groups — admin required                               |
-| `role`            | Roles — admin required                                |
+| `group`           | Groups — `read` lists them, `admin` creates, edits and deletes them |
+| `role`            | Roles — `read` lists them, `admin` creates, edits, clones and deletes them |
 | `auth_provider`   | LDAP/OIDC/SAML providers — superadmin only            |
-| `custom_field`    | Custom field definitions                              |
+| `custom_field`    | Custom field definitions. `GET /custom-fields` (the list the IPAM dialogs draw their custom-field sections from) also answers a caller without it, for the IPAM types it holds a `read` or `write` grant on, scoped grants included; the address definitions also for a `write` grant on `subnet` or `address_set`, which is what writing an address takes. A resource-scoped API token must cover the type too (#5162). A single definition by id, and every change, still need `custom_field` |
 | `manage_ipam_templates` | IPAM template classes (#26)                     |
 | `settings`        | Platform settings                                     |
 | `api_token`       | API tokens                                            |
@@ -115,6 +115,7 @@ Each entry in `Role.permissions` (JSONB) is an object with this shape:
 | `nat_mapping`     | NAT mappings (1:1, PAT, hide) recorded against IPAM addresses and subnets |
 | `dnsbl`           | DNS blocklist (DNSBL) reputation checks — the `/api/v1/dnsbl/` routes, behind the `security.dnsbl` module |
 | `e911_location`   | E911 dispatchable location (#972) — Emergency Response Locations, bindings, resolver lookups and the HELD / provisioning surfaces (`/api/v1/e911/`), behind the `network.e911` module |
+| `e911_resolution_log` | The E911 lookup trail (#3598) — who looked up which device's location, and what they were told (`/api/v1/e911/resolution-log`, the Trail tab, the `find_e911_resolutions` copilot tool). Per-person location history, so it is **separate from `e911_location`** and granted to no builtin role. Reading it needs a superadmin or a grant that names `e911_resolution_log` itself: a wildcard `read` on `*` (the Viewer) does not reach it, because the trail holds per-call location history. Read-only; every read is audited |
 | `use_network_tools` | The Tools page (ping / traceroute / dig / whois and the rest), plus Wake-on-LAN sends and, alongside `wol_schedule` / `wol_calendar`, the Wake Scheduler |
 | `*`               | Wildcard — match any resource type                    |
 
@@ -348,7 +349,7 @@ classified.
 |---|---|
 | `/groups`, `/groups/{id}`, servers, server options and trust anchors, forwarder presets, DNSSEC policies, views, ACLs, TSIG keys, dynamic-update capabilities, a server's events / rendered config / `rndc status` (except `POST /servers/{server_id}/apply-record`, which is superadmin-only: its handler takes `SuperAdmin`, so no grant reaches it) | `dns_group` |
 | `/groups/{id}/zones`, a zone and its settings (DNSSEC, move), zone templates, the TLD registry | `dns_zone` |
-| `/groups/{id}/records`, a zone's records (list, create, edit, delete, bulk), zone-file and spreadsheet import, sync with server, the import template, `/tools/propagation-check`, `/tools/default-resolvers` | `dns_record` |
+| `/groups/{id}/records`, a zone's records (list, create, edit, delete, bulk), zone-file and spreadsheet import, apply a template to a zone (preview and apply), sync with server, the import template, `/tools/propagation-check`, `/tools/default-resolvers` | `dns_record` |
 
 A route whose answer carries several types needs each of them:
 

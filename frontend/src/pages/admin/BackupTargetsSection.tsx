@@ -1,3 +1,4 @@
+import { armRemovalFocus } from "@/components/ui/focus-return";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -115,7 +116,7 @@ function transportReask(
 ): string {
   const weaker = transportLevel(kind, edited) < transportLevel(kind, stored);
   const keys =
-    kind === "scp" &&
+    (kind === "scp" || kind === "git") &&
     String(edited.known_hosts ?? "") !== String(stored?.known_hosts ?? "");
   return weaker || keys ? "changed" : "";
 }
@@ -130,6 +131,7 @@ const NUMERIC_CONFIG_FIELDS = new Set([
   "uid",
   "gid",
   "timeout_s",
+  "max_archive_mb",
 ]);
 
 function typedConfig(config: Record<string, string>): Record<string, unknown> {
@@ -370,6 +372,7 @@ function TargetRow({
                   `Delete target "${target.name}"? Archives stored at the destination are NOT deleted.`,
                 )
               ) {
+                armRemovalFocus();
                 deleteMut.mutate();
               }
             }}
@@ -420,6 +423,7 @@ function TargetRow({
       )}
       {runMut.data && (
         <div
+          role={runMut.data.success ? "status" : "alert"}
           className={`border-t px-3 py-1.5 text-xs ${
             runMut.data.success
               ? "bg-emerald-500/5 text-emerald-700 dark:text-emerald-300"
@@ -593,6 +597,7 @@ function ArchiveList({
                     type="button"
                     onClick={() => {
                       if (confirm(`Delete archive ${a.filename}?`)) {
+                        armRemovalFocus();
                         deleteMut.mutate(a.filename);
                       }
                     }}

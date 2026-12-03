@@ -1,3 +1,4 @@
+import { copyOrAlert } from "@/lib/clipboard";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -87,7 +88,7 @@ const STATUS_COLORS: Record<string, string> = {
 };
 
 function copy(text: string) {
-  void navigator.clipboard.writeText(text);
+  void copyOrAlert(text);
 }
 
 function fmtTs(ts?: string | null): string {
