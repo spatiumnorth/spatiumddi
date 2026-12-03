@@ -7761,7 +7761,8 @@ async def deprecate_stale_ips(
     status flips to ``deprecated`` and ``user_modified_at`` is stamped so a
     later discovery / integration sweep won't silently un-deprecate it.
     Each row is also held to the caller's write grants (subnet-wide write
-    or a covering address set); rows outside them are returned in
+    or a covering address set); rows outside them, including every
+    matching row of a subnet the caller cannot write, are returned in
     ``skipped``.
     """
     from app.services.ipam.stale_ips import MAX_BULK_DEPRECATE, select_stale_ip_ids
@@ -7793,6 +7794,7 @@ async def deprecate_stale_ips(
         return set_gate_cache[sid]
 
     capped = False
+    unwritable_ids: list[uuid.UUID] = []
     if body.all_matching:
         # Fetch one past the cap so "exactly at cap, no remainder" doesn't
         # read as capped — a false "re-run to finish" prompt otherwise.
@@ -7808,9 +7810,25 @@ async def deprecate_stale_ips(
         )
         capped = len(ids) > MAX_BULK_DEPRECATE
         ids = ids[:MAX_BULK_DEPRECATE]
+        if writable_subnets is not None:
+            # Rows of subnets the caller cannot write are counted by the
+            # report (and the page's "Deprecate all N") but never selected
+            # above; report them in ``skipped`` so every counted row is
+            # accounted for (#5160).
+            unwritable_ids = await select_stale_ip_ids(
+                db,
+                stale_days=stale_days,
+                include_never_seen=body.include_never_seen,
+                space_id=body.space_id,
+                block_id=body.block_id,
+                subnet_id=body.subnet_id,
+                subnet_ids=scoped_subnets,
+                exclude_subnet_ids=writable_subnets,
+                cap=MAX_BULK_DEPRECATE,
+            )
     else:
         ids = list(body.ip_ids or [])
-    if not ids:
+    if not ids and not unwritable_ids:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Provide ip_ids or set all_matching=true with a filter that matches rows",
@@ -7823,7 +7841,7 @@ async def deprecate_stale_ips(
         .all()
     )
     deprecated = 0
-    skipped: list[uuid.UUID] = []
+    skipped: list[uuid.UUID] = list(unwritable_ids)
     for ip in rows:
         if ip.status != "allocated" or ip.auto_from_lease:
             skipped.append(ip.id)

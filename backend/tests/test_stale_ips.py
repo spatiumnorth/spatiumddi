@@ -270,3 +270,62 @@ async def test_stale_ip_count_alert_fires_over_threshold(db_session: AsyncSessio
     # threshold 3 → quiet (only 2 stale)
     rule.threshold_percent = 3
     assert await _matching_stale_ip_count_subjects(db_session, rule) == []
+
+
+async def test_deprecate_all_matching_names_rows_of_unwritable_subnets_5160(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    # A caller who may write one subnet sees the rows of every subnet in the
+    # report; the rows of the others must come back in ``skipped`` rather
+    # than vanish from both counts.
+    from app.models.auth import Group, Role
+
+    own = await _make_subnet(db_session, "192.0.2.0/24")
+    other = Subnet(
+        space_id=own.space_id, block_id=own.block_id, network="198.51.100.0/24", name="o"
+    )
+    db_session.add(other)
+    await db_session.flush()
+    mine = IPAddress(subnet_id=own.id, address="192.0.2.10", status="allocated")
+    theirs = IPAddress(subnet_id=other.id, address="198.51.100.10", status="allocated")
+    db_session.add_all([mine, theirs])
+    from app.models.address_set import AddressSet
+
+    aset = AddressSet(
+        name="slice",
+        subnet_id=own.id,
+        range_kind="contiguous",
+        start_address="192.0.2.10",
+        end_address="192.0.2.19",
+    )
+    db_session.add(aset)
+    await db_session.flush()
+    role = Role(
+        name=f"r-{uuid.uuid4().hex[:6]}",
+        permissions=[
+            {"action": "write", "resource_type": "address_set", "resource_id": str(aset.id)},
+            {"action": "read", "resource_type": "*"},
+        ],
+    )
+    group = Group(name=f"g-{uuid.uuid4().hex[:6]}")
+    group.roles = [role]
+    user = User(
+        username=f"u-{uuid.uuid4().hex[:8]}",
+        email=f"{uuid.uuid4().hex[:8]}@example.com",
+        display_name="Scoped",
+        hashed_password=hash_password("x"),
+    )
+    user.groups = [group]
+    db_session.add_all([role, group, user])
+    await db_session.commit()
+    h = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+
+    r = await client.post(
+        "/api/v1/ipam/reports/stale-ips/deprecate",
+        headers=h,
+        json={"all_matching": True, "include_never_seen": True, "space_id": str(own.space_id)},
+    )
+    assert r.status_code == 200, r.text
+    res = r.json()
+    assert res["deprecated_count"] == 1
+    assert res["skipped"] == [str(theirs.id)]

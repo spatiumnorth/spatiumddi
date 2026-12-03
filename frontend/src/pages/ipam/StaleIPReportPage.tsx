@@ -26,7 +26,8 @@ const BULK_CAP = 5000;
 
 // The route's gate (#2521, #3058, #3906): write on subnets, or a write grant
 // on an address set (#103), whose delegate the route admits and holds to each
-// row its set covers (the rest come back in ``skipped``).
+// row its set covers; every other counted row, including those of subnets
+// it cannot write, comes back in ``skipped`` (#5160).
 const DEPRECATE_DENIED = "Requires write permission on subnets";
 
 const inputCls =

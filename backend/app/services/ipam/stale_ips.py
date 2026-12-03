@@ -67,6 +67,7 @@ def _stale_stmt(
     block_id: uuid.UUID | None,
     subnet_id: uuid.UUID | None,
     subnet_ids: Collection[uuid.UUID] | None = None,
+    exclude_subnet_ids: Collection[uuid.UUID] | None = None,
 ) -> Select[Any]:
     """Base SELECT over stale IPAddress rows, scope filters applied.
 
@@ -88,6 +89,8 @@ def _stale_stmt(
         stmt = stmt.where(IPAddress.subnet_id == subnet_id)
     if subnet_ids is not None:
         stmt = stmt.where(IPAddress.subnet_id.in_(list(subnet_ids)))
+    if exclude_subnet_ids:
+        stmt = stmt.where(IPAddress.subnet_id.not_in(list(exclude_subnet_ids)))
     if block_id is not None:
         stmt = stmt.where(Subnet.block_id == block_id)
     if space_id is not None:
@@ -197,6 +200,7 @@ async def select_stale_ip_ids(
     block_id: uuid.UUID | None = None,
     subnet_id: uuid.UUID | None = None,
     subnet_ids: Collection[uuid.UUID] | None = None,
+    exclude_subnet_ids: Collection[uuid.UUID] | None = None,
     cap: int = MAX_BULK_DEPRECATE,
 ) -> list[uuid.UUID]:
     """Resolve the full set of stale IP ids matching the filter (capped).
@@ -214,6 +218,7 @@ async def select_stale_ip_ids(
         block_id=block_id,
         subnet_id=subnet_id,
         subnet_ids=subnet_ids,
+        exclude_subnet_ids=exclude_subnet_ids,
     )
     rows = (await db.execute(base.with_only_columns(IPAddress.id).limit(max(1, cap)))).all()
     return [row[0] for row in rows]
