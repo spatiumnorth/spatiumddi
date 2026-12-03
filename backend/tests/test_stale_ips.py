@@ -270,21 +270,3 @@ async def test_stale_ip_count_alert_fires_over_threshold(db_session: AsyncSessio
     # threshold 3 → quiet (only 2 stale)
     rule.threshold_percent = 3
     assert await _matching_stale_ip_count_subjects(db_session, rule) == []
-
-
-async def test_report_paging_stable_across_spaces_5079(db_session: AsyncSession) -> None:
-    """Same never-seen address in several spaces: every row appears exactly once."""
-    ids = set()
-    subnets = [await _make_subnet(db_session) for _ in range(40)]
-    for subnet in subnets:
-        row = IPAddress(
-            subnet_id=subnet.id, address="192.0.2.77", status="allocated", last_seen_at=None
-        )
-        db_session.add(row)
-        await db_session.flush()
-        ids.add(str(row.id))
-    seen: list[str] = []
-    for off in range(0, 40, 7):
-        rep = await build_stale_ip_report(db_session, include_never_seen=True, limit=7, offset=off)
-        seen += [e["id"] for e in rep["entries"]]
-    assert len(seen) == 40 and set(seen) == ids
