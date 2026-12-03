@@ -372,7 +372,9 @@ describe("Settings sections", () => {
 
   function settings() {
     answer("authApi", "me", () => Promise.resolve({ is_superadmin: true }));
-    answer("settingsApi", "get", () => Promise.resolve({}));
+    answer("settingsApi", "get", () =>
+      Promise.resolve({ delegate_writable_fields: [] }),
+    );
     answer("settingsApi", "getDefaults", () => Promise.resolve({}));
     open(<SettingsPage />);
   }

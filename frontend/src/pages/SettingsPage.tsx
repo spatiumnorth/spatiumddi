@@ -1518,6 +1518,28 @@ export function SettingsPage() {
     );
   }
 
+  // A caller without `read`/`write` on `settings` is answered only the public
+  // subset (#4933), which never carries `delegate_writable_fields` while the
+  // full document always does. Drawing that subset would show every omitted
+  // field as off / empty / a hard-coded default as if it were the install's
+  // value (#5209), so say the settings may not be seen instead.
+  if (data && data.delegate_writable_fields === undefined) {
+    return (
+      <div className="p-8">
+        <div
+          role="alert"
+          className="mx-auto max-w-2xl rounded-lg border bg-card px-5 py-4 text-sm text-muted-foreground"
+        >
+          <h1 className="mb-1 text-sm font-semibold text-foreground">
+            Settings
+          </h1>
+          You don&apos;t have permission to see the platform settings (needs
+          read on settings).
+        </div>
+      </div>
+    );
+  }
+
   const dirty = Object.keys(form).length > 0;
   const q = search.trim().toLowerCase();
   const filteredSections = q
