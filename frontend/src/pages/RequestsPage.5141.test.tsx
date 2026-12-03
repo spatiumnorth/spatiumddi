@@ -113,4 +113,43 @@ describe("the Approve dialog when the re-check cannot be read (#5141)", () => {
     await screen.findAllByText(/publishes A h\.z1\.test/);
     await vi.waitFor(() => expect(confirm().disabled).toBe(false));
   });
+
+  it("offers Retry after a failure that may heal", async () => {
+    listPage.mockResolvedValue({ items: [REQ], total: 1 });
+    currentPreview.mockRejectedValue(new Error("network down"));
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    await screen.findByText(/Couldn't re-check/);
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+  });
+
+  it("says a refused re-check is final, with no Retry, and holds Approve", async () => {
+    listPage.mockResolvedValue({ items: [REQ], total: 1 });
+    currentPreview.mockRejectedValue({
+      isAxiosError: true,
+      message: "Request failed with status code 404",
+      response: { status: 404, data: { detail: "Request not found" } },
+    });
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
+    expect(
+      await screen.findByText(/cannot be approved from here/),
+    ).toBeTruthy();
+    expect(screen.getByText(/Request not found/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(confirm().disabled).toBe(true);
+  });
+
+  it("keeps Reject usable whatever the re-check does", async () => {
+    listPage.mockResolvedValue({ items: [REQ], total: 1 });
+    currentPreview.mockRejectedValue(new Error("network down"));
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "Reject" }));
+    const reject = (await screen.findByRole("button", {
+      name: "Reject request",
+    })) as HTMLButtonElement;
+    expect(reject.disabled).toBe(false);
+    expect(screen.queryByText(/Couldn't re-check|Checking what/)).toBeNull();
+    expect(currentPreview).not.toHaveBeenCalled();
+  });
 });
