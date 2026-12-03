@@ -126,7 +126,7 @@ its PSK for a rotating JWT, then long-polls forever. See
 > `SPATIUM_AGENT_KEY` recipe above is the raw-Docker route. If your
 > agents are SpatiumDDI OS appliances, install the **Appliance** role
 > and onboard them with an **8-digit pairing code** from `/appliance →
-> Pairing` — no hex key to copy. The agent's supervisor registers, the
+> Fleet → Pairing codes` — no hex key to copy. The agent's supervisor registers, the
 > operator approves it on `/appliance → Fleet`, and roles are assigned
 > from the UI. See the README's
 > ["Joining DNS / DHCP agents"](https://github.com/spatiumnorth/spatiumddi/blob/main/README.md#joining-dns--dhcp-agents)
