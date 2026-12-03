@@ -1,5 +1,5 @@
 import { AxiosError, type InternalAxiosRequestConfig } from "axios";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { api } from "./api";
 import { getAccessToken, setAccessToken } from "./authToken";
@@ -17,6 +17,7 @@ function unauthorized(config: InternalAxiosRequestConfig): AxiosError {
 afterEach(() => {
   setAccessToken(null);
   api.defaults.adapter = undefined;
+  vi.unstubAllGlobals();
 });
 
 describe("401 interceptor (#2960)", () => {
@@ -46,6 +47,10 @@ describe("401 interceptor (#2960)", () => {
   });
 
   it("treats a 200 refresh with no token as signed out, not as a new token (#5204)", async () => {
+    // The default node environment has no ``window``; the sign-out path
+    // redirects through it.
+    const location = { pathname: "/dashboard", href: "/dashboard" };
+    vi.stubGlobal("window", { location });
     setAccessToken("T1");
     const urls: string[] = [];
     api.defaults.adapter = async (config) => {
@@ -64,5 +69,6 @@ describe("401 interceptor (#2960)", () => {
     await expect(api.get("/x")).rejects.toBeInstanceOf(AxiosError);
     expect(urls).toEqual(["/x", "/auth/refresh"]);
     expect(getAccessToken()).toBeNull();
+    expect(location.href).toBe("/login");
   });
 });
