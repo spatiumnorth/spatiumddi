@@ -150,7 +150,8 @@ class SpatiumCelery(Celery):
     own dispatch rate. Workers were never affected (``task_join_will_block``
     already skips the subscribe inside a worker).
 
-    Results are still stored by the worker and read the same way. A ``.get()``
+    Results a task stores (only those that opt in since #5068) are still
+    stored by the worker and read the same way. A ``.get()``
     still works: it subscribes on demand (``add_pending_result``) and checks
     the stored meta first, so a result published before it subscribed is not
     missed. Only the Redis backend (and its Sentinel subclass) is changed; other
