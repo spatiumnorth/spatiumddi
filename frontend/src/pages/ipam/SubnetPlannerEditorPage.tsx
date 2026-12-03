@@ -35,6 +35,7 @@ import {
 } from "@/lib/api";
 import { newNodeId } from "@/lib/uuid";
 import { suggestChildCidr } from "@/lib/plan-suggest";
+import { hydrationAction } from "@/lib/plan-hydration";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { Modal } from "@/components/ui/modal";
@@ -45,16 +46,6 @@ import { Modal } from "@/components/ui/modal";
  * After every drop or edit, validation runs server-side and conflicts
  * surface as red badges next to offending nodes + a banner above the tree.
  */
-/** What the hydration effect does with a freshly read plan tree (#5139). */
-export function hydrationAction(
-  dirty: boolean,
-  lastSynced: string,
-  incoming: PlanNode,
-): "none" | "replace" | "defer" {
-  if (lastSynced === JSON.stringify(incoming)) return "none";
-  return dirty ? "defer" : "replace";
-}
-
 export function PlanChangedBanner({ onReload }: { onReload: () => void }) {
   return (
     <p role="alert" className="mt-3 text-xs text-amber-600">
@@ -105,6 +96,8 @@ export function SubnetPlannerEditorPage() {
   const [remoteTree, setRemoteTree] = useState<PlanNode | null>(null);
   const dirtyRef = useRef(false);
   dirtyRef.current = dirty;
+  const treeRef = useRef<PlanNode | null>(null);
+  treeRef.current = tree;
 
   // Hydrate local state once the plan loads. A re-read that carries a
   // different tree replaces the page's tree only when nothing is unsaved.
@@ -157,15 +150,18 @@ export function SubnetPlannerEditorPage() {
   }, [tree, plan?.space_id]);
 
   const saveMut = useMutation({
-    mutationFn: () => {
-      if (!tree) throw new Error("No tree");
-      return ipamApi.updateSubnetPlan(id, { tree });
-    },
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["subnet-plan", id] });
-      setDirty(false);
-      // Our save is now the stored plan; the pending newer copy is superseded.
+    mutationFn: (t: PlanNode) => ipamApi.updateSubnetPlan(id, { tree: t }),
+    onSuccess: (saved, sent) => {
+      // Our save is now the stored plan: record it as the tree last copied,
+      // so the re-read it triggers is not taken for another session's save
+      // (#5139), and drop the pending newer copy it superseded. An edit made
+      // while the save was in flight stays unsaved.
+      if (saved.tree) lastSyncedTreeRef.current = JSON.stringify(saved.tree);
       setRemoteTree(null);
+      if (JSON.stringify(treeRef.current) === JSON.stringify(sent)) {
+        setDirty(false);
+      }
+      qc.invalidateQueries({ queryKey: ["subnet-plan", id] });
     },
   });
 
@@ -286,7 +282,7 @@ export function SubnetPlannerEditorPage() {
               disabled={
                 !dirty || saveMut.isPending || applied || validateMut.isError
               }
-              onClick={() => saveMut.mutate()}
+              onClick={() => tree && saveMut.mutate(tree)}
               className="inline-flex items-center gap-1 rounded border px-3 py-1.5 text-sm hover:bg-muted/50 disabled:opacity-50"
               {...writeGate}
             >
