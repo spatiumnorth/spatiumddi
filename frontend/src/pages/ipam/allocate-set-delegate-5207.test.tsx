@@ -7,7 +7,13 @@
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import type { Subnet } from "@/lib/api";
@@ -64,7 +70,18 @@ const refused = () =>
     }),
   );
 
-async function openAs(grants: [string, string, string | null][]) {
+const failed = () =>
+  Promise.reject(
+    Object.assign(new Error("server error"), {
+      isAxiosError: true,
+      response: { status: 500, data: { detail: "boom" } },
+    }),
+  );
+
+async function openAs(
+  grants: [string, string, string | null][],
+  setList: Answer = refused,
+) {
   answers.authApi = {
     myPermissions: () =>
       Promise.resolve({
@@ -76,8 +93,14 @@ async function openAs(grants: [string, string, string | null][]) {
         })),
       }),
   };
-  answers.addressSetsApi = { list: refused };
-  answers.ipamApi = { listAddresses: () => Promise.resolve([]) };
+  answers.addressSetsApi = { list: setList };
+  answers.ipamApi = {
+    listAddresses: () => Promise.resolve([]),
+    // The server hands a set delegate only addresses inside its sets; in a
+    // subnet holding none of them there is no candidate.
+    previewNextIp: () =>
+      Promise.resolve({ address: null, strategy: "sequential" }),
+  };
   answers.dhcpApi = { listScopesBySubnet: () => Promise.resolve([]) };
   const subnet = {
     id: "sub-1",
@@ -119,5 +142,31 @@ describe("Allocate IP for an address-set delegate (#5207)", () => {
     expect(btn.getAttribute("title")).toBe(
       "Requires write permission on this subnet or on an address set in it",
     );
+  });
+
+  it("stays disabled when the set list fails for a reason other than a refusal", async () => {
+    const btn = await openAs(
+      [
+        ["read", "subnet", "sub-1"],
+        ["write", "address_set", "set-1"],
+      ],
+      failed,
+    );
+    expect((btn as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("says an empty Next available is about the delegate's sets, not a full subnet", async () => {
+    const btn = await openAs([
+      ["read", "subnet", "sub-1"],
+      ["write", "address_set", "set-1"],
+    ]);
+    fireEvent.click(btn);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 80));
+    });
+    expect(
+      screen.getByText(/No free IP in an address set you may write/),
+    ).toBeTruthy();
+    expect(screen.queryByText(/No free IPs in this subnet/)).toBeNull();
   });
 });
