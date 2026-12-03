@@ -187,6 +187,25 @@ def _cr_to_response(cr: ChangeRequest, viewer: User) -> ChangeRequestResponse:
     )
 
 
+async def _cr_to_response_with_drift(
+    db: DB, cr: ChangeRequest, viewer: User
+) -> ChangeRequestResponse:
+    """:func:`_cr_to_response`, plus the scope-drift refusal the press would give (#5142).
+
+    Without it a pending row whose scope drifted since it was queued reads as
+    approvable to every approver, and on every reload, until a press is
+    refused. Only rows the viewer may otherwise approve re-run the preview, so
+    a list costs one read-only preview per approvable row on its page.
+    """
+    item = _cr_to_response(cr, viewer)
+    if item.can_approve:
+        drift = await scope_drift_refusal(db, viewer, cr)
+        if drift is not None:
+            item.can_approve = False
+            item.approve_blocked_reason = str(drift)
+    return item
+
+
 def _policy_to_response(p: ApprovalPolicy) -> ApprovalPolicyResponse:
     return ApprovalPolicyResponse(
         id=p.id,
@@ -348,16 +367,7 @@ async def list_requests(
         limit=max(1, min(limit, 500)),
         offset=max(0, offset),
     )
-    out = [_cr_to_response(r, current_user) for r in rows]
-    # #5142: a pending row whose scope drifted since it was queued reads as
-    # approvable to every approver until a press is refused. Say so on the row.
-    for r, item in zip(rows, out, strict=True):
-        if item.can_approve:
-            drift = await scope_drift_refusal(db, current_user, r)
-            if drift is not None:
-                item.can_approve = False
-                item.approve_blocked_reason = str(drift)
-    return out
+    return [await _cr_to_response_with_drift(db, r, current_user) for r in rows]
 
 
 # ── Approval policies (operator-tunable rules) ─────────────────────────────
@@ -577,7 +587,7 @@ async def get_request(cr_id: uuid.UUID, current_user: CurrentUser, db: DB) -> Ch
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Change request not found"
         )
-    return _cr_to_response(cr, current_user)
+    return await _cr_to_response_with_drift(db, cr, current_user)
 
 
 async def _assert_gate_row(db: DB, cr_id: uuid.UUID) -> None:
