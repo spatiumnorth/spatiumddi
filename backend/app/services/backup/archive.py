@@ -12,12 +12,11 @@ Layout (matches the spec in the issue body):
 
 Phase 1a deliberately does **not** re-encrypt every Fernet-encrypted
 column at backup time. Encrypted-at-rest fields stay encrypted with
-the source install's ``SECRET_KEY`` inside ``database.sql``; the key
-itself ships separately inside ``secrets.enc``, wrapped with the
-operator's passphrase. Same-install restores are seamless;
-cross-install restores require the operator to apply the recovered
-``SECRET_KEY`` to the destination's environment before secret-bearing
-rows decrypt cleanly.
+the source install's ``SECRET_KEY`` inside the dump; the key itself
+ships separately inside ``secrets.enc``, wrapped with the operator's
+passphrase. On a cross-install restore, the restore decrypts each
+secret with that key and re-encrypts it under the destination's own
+keys (``rewrap.py``), so the operator copies no key by hand.
 
 The whole flow is sync-friendly — ``pg_dump`` is the bottleneck and
 it's invoked via a subprocess with the right ``PGPASSWORD`` env. We
@@ -208,7 +207,13 @@ def _readme_text(manifest: dict[str, Any]) -> str:
         if dump_format == "custom"
         else "pg_dump --format=plain (no-owner, no-privileges)"
     )
-    if manifest.get("secrets_excluded"):
+    if manifest.get("keys_omitted") and not manifest.get("secrets_excluded"):
+        secrets_summary = (
+            "passphrase-wrapped envelope of archive metadata only. The\n"
+            "                     dump is whole, but this install's keys are NOT\n"
+            "                     included: restore it on the install that wrote it."
+        )
+    elif manifest.get("secrets_excluded"):
         secrets_summary = (
             "passphrase-wrapped envelope of archive metadata only. This is\n"
             "                     an exclude-secrets archive: credentials, keys and\n"
@@ -222,6 +227,39 @@ def _readme_text(manifest: dict[str, Any]) -> str:
             "                     if separately set). Required for cross-install\n"
             "                     restores to be able to read Fernet-encrypted rows.\n"
             "                     DO NOT lose your passphrase — there is no recovery."
+        )
+    # #5150: the restore note says what the restore does with THIS archive's
+    # credentials. Only an archive that carries the source keys is rewrapped
+    # (restore.py Phase 7 gates on ``platform_secret_key`` in secrets.enc).
+    if manifest.get("secrets_excluded"):
+        secrets_note = (
+            "Secrets:\n"
+            f"  Credentials, keys and credential digests were scrubbed from {dump_member}\n"
+            "  and this archive carries no key. After restoring, re-enter the\n"
+            "  integration and auth-provider credentials and reset local passwords.\n"
+            "  There is no key to copy anywhere.\n"
+        )
+    elif manifest.get("keys_omitted"):
+        secrets_note = (
+            "Secrets:\n"
+            f"  Stored credentials in {dump_member} are encrypted with the keys of the\n"
+            "  install that wrote this archive, and the archive does not carry them.\n"
+            "  They open only on that install. Restored onto any other install they\n"
+            "  cannot be re-encrypted and must be re-entered by hand.\n"
+        )
+    else:
+        secrets_note = (
+            "Secrets and cross-install restores:\n"
+            f"  Stored credentials in {dump_member} are encrypted with the source\n"
+            "  install's keys. When you restore onto a different install, the restore\n"
+            "  decrypts each one with the key recovered from secrets.enc (using your\n"
+            "  passphrase) and re-encrypts it under the destination's own keys. You do\n"
+            "  NOT copy any key into the destination's .env or secret store, and you\n"
+            "  should not: replacing the destination's keys afterwards would make the\n"
+            "  re-encrypted credentials unreadable.\n"
+            "  If the restore reports that the rewrap stopped part-way, run the restore\n"
+            "  again or re-enter the affected credentials.\n"
+            "  Same-install restores (the same keys) need no rewrap.\n"
         )
     return f"""SpatiumDDI backup — {manifest.get("created_at", "(unknown time)")}
 
@@ -241,19 +279,7 @@ go to Administration -> Backup, on the Manual tab click "Restore from file",
 upload this zip, supply your passphrase, type the confirmation phrase,
 and click Apply. Restoring overwrites the destination install's data.
 
-Cross-install caveat (Phase 1a):
-  Fernet-encrypted columns inside database.sql were encrypted with the
-  source install's SECRET_KEY. After restoring on a different install:
-    1. Decrypt secrets.enc with your passphrase (the SpatiumDDI restore
-       UI does this for you; or run a Python one-liner using
-       cryptography's PBKDF2HMAC + AESGCM).
-    2. Apply the recovered SECRET_KEY (and, if present,
-       credential_encryption_key) to the destination's .env / secret
-       store and restart the api / worker / beat containers.
-    3. Encrypted-at-rest rows (auth provider creds, agent PSKs, etc.)
-       will read cleanly.
-  Same-install restores (matching SECRET_KEY) skip step 2 entirely.
-"""
+{secrets_note}"""
 
 
 async def _run_pg_dump_plain(out_path: Path) -> None:
@@ -471,6 +497,9 @@ async def build_backup_archive(
     exclude_secrets: bool = False,
     run_target_id: str | None = None,
     run_claimed_at: datetime | None = None,
+    manifest_extra: dict[str, Any] | None = None,
+    out_path: Path | None = None,
+    omit_keys: bool = False,
 ) -> tuple[bytes, str]:
     """Build a complete backup zip in memory and return
     ``(archive_bytes, suggested_filename)``.
@@ -499,6 +528,17 @@ async def build_backup_archive(
     ``run_claimed_at`` is the ``last_run_at`` the claim stamped; the
     restore matches it exactly, so recognising the claim does not
     depend on two clock readings agreeing.
+
+    ``manifest_extra`` is merged into the manifest (the pre-upgrade
+    snapshot of #5101 records its heads and releases there). ``out_path``
+    writes the zip to disk instead of building it in memory and returns
+    ``(b"", filename)``: the migrate Job that takes the snapshot has a
+    small memory limit and no business holding a whole database in RAM.
+
+    ``omit_keys`` leaves the install's keys out of ``secrets.enc`` while the
+    dump stays whole (unlike ``exclude_secrets``, which scrubs it): for an
+    archive whose passphrase is not a secret, restored onto the install that
+    wrote it, where the rows decrypt under the key already in place.
     """
     if not passphrase:
         raise BackupArchiveError("passphrase is required to build a backup")
@@ -560,6 +600,10 @@ async def build_backup_archive(
         # auth-provider creds and reset local passwords by hand.
         "secrets_excluded": bool(exclude_secrets),
     }
+    if omit_keys:
+        manifest["keys_omitted"] = True
+    if manifest_extra:
+        manifest.update(manifest_extra)
     if run_target_id is not None:
         # #2097 — which backup target's run wrote this archive. Read
         # back by ``reconcile_restored_run_claims``; absent on a manual
@@ -580,7 +624,7 @@ async def build_backup_archive(
     # and agent tokens. The envelope stays, since restore verifies the
     # passphrase against it.
     secrets_payload: dict[str, Any] = {}
-    if not exclude_secrets:
+    if not exclude_secrets and not omit_keys:
         secrets_payload["platform_secret_key"] = settings.secret_key
         secrets_payload["platform_credential_encryption_key"] = (
             settings.credential_encryption_key or ""
@@ -616,10 +660,10 @@ async def build_backup_archive(
             dump_path = Path(tmpdir) / "database.dump"
             await _run_pg_dump(dump_path)
             dump_member = "database.dump"
-        # Building the zip in memory keeps the StreamingResponse
+        # Building the zip in memory (unless ``out_path`` is given) keeps the StreamingResponse
         # path simple — install sizes that legitimately need
         # disk-backed assembly are well past Phase 1's target.
-        buf = io.BytesIO()
+        buf: io.BytesIO | Path = io.BytesIO() if out_path is None else out_path
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr(
                 "manifest.json",
@@ -628,11 +672,12 @@ async def build_backup_archive(
             zf.write(dump_path, arcname=dump_member)
             zf.writestr("secrets.enc", secrets_envelope)
             zf.writestr("README.txt", _readme_text(manifest))
-        archive_bytes = buf.getvalue()
+        archive_bytes = buf.getvalue() if isinstance(buf, io.BytesIO) else b""
+        archive_size = len(archive_bytes) or (out_path.stat().st_size if out_path else 0)
 
     logger.info(
         "backup_archive_built",
-        bytes=len(archive_bytes),
+        bytes=archive_size,
         hostname=hostname,
         schema_version=schema_head,
     )
