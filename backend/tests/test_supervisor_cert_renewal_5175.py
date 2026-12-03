@@ -108,9 +108,7 @@ async def test_cert_outside_the_window_is_left_alone(
     assert await _renewal_audits(db_session, sup) == []
 
 
-async def test_concurrent_renewals_renew_once(
-    db_session: AsyncSession
-) -> None:
+async def test_concurrent_renewals_renew_once(db_session: AsyncSession) -> None:
     """Two api pods read the same expiring cert; only the first to write wins."""
     sup = await _supervisor(db_session)
     await _give_cert(db_session, sup, 10)
@@ -168,3 +166,67 @@ async def test_forged_cert_is_not_given_the_expired_code(
     r = await _beat(client, sup)
     assert r.status_code == 403
     assert "X-Spatium-Cert-Error" not in r.headers
+
+
+def _after_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Move cert_auth's clock past a 1-day cert's expiry."""
+    real = datetime.now(UTC)
+
+    class _Later(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:  # type: ignore[override]
+            return real + timedelta(days=2)
+
+    monkeypatch.setattr(cert_auth, "datetime", _Later)
+
+
+async def test_expired_cert_with_its_session_token_is_renewed(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An appliance whose cert ran out while it was offline recovers on its
+    first heartbeat back: the supervisor always sends its session token too,
+    the heartbeat accepts it, and the cert is renewed and shipped."""
+    sup = await _supervisor(db_session)
+    await _give_cert(db_session, sup, 1)
+    old_serial = sup.row.cert_serial
+    sup.row.cert_expires_at = datetime.now(UTC) - timedelta(days=1)
+    await db_session.commit()
+    _after_expiry(monkeypatch)
+
+    body = _hb_body(sup, session_token=sup.session_token)
+    r = await client.post(HEARTBEAT, content=body, headers=sup.headers(HEARTBEAT, body))
+    assert r.status_code == 200, r.text
+
+    await db_session.refresh(sup.row)
+    assert sup.row.cert_serial != old_serial
+    assert sup.row.cert_expires_at - datetime.now(UTC) > timedelta(days=80)
+    assert r.json()["cert_pem"] == sup.row.cert_pem
+    assert len(await _renewal_audits(db_session, sup)) == 1
+
+
+@pytest.mark.parametrize("fate", ["deleted", "revoked"])
+async def test_expired_cert_of_a_gone_row_keeps_the_revocation_marker(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    fate: str,
+) -> None:
+    """The expired code must not stand in for the revocation answer: a
+    supervisor whose row was deleted or revoked has to count its strikes and
+    tear down, whatever state its certificate is in."""
+    sup = await _supervisor(db_session)
+    await _give_cert(db_session, sup, 1)
+    if fate == "deleted":
+        await db_session.delete(sup.row)
+    else:
+        sup.row.state = "revoked"
+    await db_session.commit()
+    _after_expiry(monkeypatch)
+
+    r = await _beat(client, sup)
+    assert r.status_code == 403
+    assert "X-Spatium-Cert-Error" not in r.headers
+    assert not r.json()["detail"].startswith("supervisor_cert_expired")
+    assert r.headers["X-Spatium-Revocation"] in ("unknown", "revoked")

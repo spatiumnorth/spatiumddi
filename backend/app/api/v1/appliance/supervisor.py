@@ -2720,6 +2720,9 @@ async def _supervisor_heartbeat(
         # #5175 — an expired cert is remembered so that, when the session
         # token below does not rescue the request, the refusal carries the
         # ``supervisor_cert_expired`` code instead of the bare "unknown" one.
+        # When the token does rescue it, the heartbeat renews the cert below,
+        # so an appliance whose cert ran out while it was offline recovers on
+        # its first heartbeat back.
         if isinstance(exc, CertAuthExpired):
             cert_expired = exc
         # #411 — a cert-auth FAILURE no longer hard-403s. The mTLS verifier
@@ -2775,10 +2778,16 @@ async def _supervisor_heartbeat(
         )
         if not valid:
             await asyncio.sleep(_CONSUME_FAILURE_DELAY_S)
-            if cert_expired is not None:
+            if (
+                cert_expired is not None
+                and row is not None
+                and row.id == cert_expired.appliance_id
+                and _heartbeat_refusal(row) is None
+            ):
                 # Still a 403, but NOT the revocation marker: the row is fine,
                 # its certificate is not, so the supervisor must not count a
-                # revocation strike.
+                # revocation strike. A deleted or revoked row keeps the marker
+                # below, so an expired cert never stops a teardown.
                 raise HTTPException(
                     status.HTTP_403_FORBIDDEN,
                     cert_expired.detail,

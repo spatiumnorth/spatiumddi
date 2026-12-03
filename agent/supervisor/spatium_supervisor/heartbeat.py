@@ -1317,8 +1317,10 @@ def drain_housekeeping(timeout_s: float) -> bool:
 # ``unknown`` when no row accepts the credential). Mirrors
 # ``REVOCATION_HEADER`` in ``backend/app/api/v1/appliance/supervisor.py``.
 REVOCATION_HEADER = "X-Spatium-Revocation"
-# #5175 — a 403 whose certificate has expired. Not a revocation (no strike):
-# the node keeps serving, and the operator is told in the log what to do.
+# #5175 — a 403 whose certificate has expired and whose session token did not
+# verify either (with a valid token the control plane renews the cert on the
+# heartbeat instead). Not a revocation (no strike): the node keeps serving, and
+# the operator is told in the log what to do.
 CERT_ERROR_HEADER = "X-Spatium-Cert-Error"
 CERT_EXPIRED_CODE = "supervisor_cert_expired"
 # The 403 details a control plane from before the header answered for the
@@ -1629,7 +1631,11 @@ def heartbeat_once(
             code=CERT_EXPIRED_CODE,
             detail=_refusal_detail(resp),
             appliance_id=str(appliance_id),
-            action="re-key this appliance from the Fleet page; role services keep serving",
+            action=(
+                "the session token was not accepted either, so the control plane "
+                "cannot renew the certificate; revoke this appliance on the Fleet "
+                "page so it registers again. Role services keep serving"
+            ),
         )
         return False
     if revocation is None and resp.status_code in (403, 404):

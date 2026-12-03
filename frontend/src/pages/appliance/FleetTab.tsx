@@ -2066,27 +2066,27 @@ export function ReplacementCodeModal({
   );
 }
 
-// Compact "what's actually running on this appliance" cell rendered
-// in the Appliances list. Empty assigned_roles → ``—``; non-empty
-// renders one chip per role with colour driven by the supervisor's
-// last ``role_switch_state`` heartbeat.
 // The supervisor mTLS cert is renewed automatically on a heartbeat once it is
-// inside SUPERVISOR_CERT_RENEWAL_DAYS (#5175). Still inside the window means
-// the appliance is not heartbeating (or the CA is unreadable), so warn;
-// past expiry the supervisor is locked out until it is re-keyed.
+// inside SUPERVISOR_CERT_RENEWAL_DAYS (#5175), and also once it has expired,
+// since the heartbeat falls back to the appliance's session token. Still
+// inside the window, or expired, means the appliance is not heartbeating (or
+// the CA cannot sign), so warn. Re-key does not help an expired one that has
+// lost its session token too: nothing can reach it, it has to register again.
 export const SUPERVISOR_CERT_RENEWAL_DAYS = 30;
 
 export function SupervisorCertChip({ iso }: { iso: string }) {
   const expiresAt = new Date(iso);
-  const days = Math.floor((expiresAt.getTime() - Date.now()) / 86_400_000);
+  const remainingMs = expiresAt.getTime() - Date.now();
+  const days = Math.floor(remainingMs / 86_400_000);
   let cls: string;
   let label: string;
   let title = `Supervisor certificate expires ${expiresAt.toLocaleString()}`;
-  if (days < 0) {
+  if (remainingMs < 0) {
     cls = "bg-rose-500/10 text-rose-700 dark:text-rose-300";
     label = `expired ${-days}d ago`;
-    title += ". The supervisor can no longer authenticate; re-key it.";
-  } else if (days <= SUPERVISOR_CERT_RENEWAL_DAYS) {
+    title +=
+      ". It renews on the appliance's next heartbeat. If the supervisor logs supervisor_cert_expired, it has no valid session token either: revoke the appliance so it registers again.";
+  } else if (remainingMs <= SUPERVISOR_CERT_RENEWAL_DAYS * 86_400_000) {
     cls = "bg-amber-500/10 text-amber-700 dark:text-amber-300";
     label = `renewal due · ${days}d`;
     title +=
@@ -2108,6 +2108,10 @@ export function SupervisorCertChip({ iso }: { iso: string }) {
   );
 }
 
+// Compact "what's actually running on this appliance" cell rendered
+// in the Appliances list. Empty assigned_roles → ``—``; non-empty
+// renders one chip per role with colour driven by the supervisor's
+// last ``role_switch_state`` heartbeat.
 export function ServiceChipList({ row }: { row: ApplianceRow }) {
   const services = serviceChips(row);
   if (services.length === 0) {
