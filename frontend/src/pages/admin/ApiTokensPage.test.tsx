@@ -142,6 +142,27 @@ describe("API token Re-enable", () => {
     );
   });
 
+  it("Revoke's confirm promises no re-enable of an expired token (#5098)", async () => {
+    myPermissions.mockResolvedValue({ is_superadmin: true, grants: [] });
+    list.mockResolvedValue([
+      token("t-exp", "expired-token", true, "2020-01-01T00:00:00.000Z"),
+    ]);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <ApiTokensPage />
+      </QueryClientProvider>,
+    );
+    await screen.findByText("expired-token");
+    await act(async () => {});
+    fireEvent.click(screen.getByTitle("Revoke"));
+    const text = (await screen.findByRole("dialog")).textContent;
+    expect(text).toMatch(/cannot be re-enabled/);
+    expect(text).not.toMatch(/you can re-enable it later/);
+  });
+
   it("revokes without a step-up", async () => {
     await show(false);
     fireEvent.click(screen.getByTitle("Revoke"));
@@ -178,6 +199,14 @@ describe("API token of a disabled owner (#3431)", () => {
     await showDisabledOwner(true);
     expect(screen.getByText("Owner disabled")).toBeTruthy();
     expect(screen.queryByText("Active")).toBeNull();
+  });
+
+  it("Revoke's confirm makes re-enabling wait on the owner (#5098)", async () => {
+    await showDisabledOwner(true);
+    fireEvent.click(screen.getByTitle("Revoke"));
+    const text = (await screen.findByRole("dialog")).textContent;
+    expect(text).toMatch(/only after re-enabling the owner/);
+    expect(text).not.toMatch(/you can re-enable it later/);
   });
 
   it("disables Re-enable and says why", async () => {
