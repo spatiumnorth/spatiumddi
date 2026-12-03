@@ -513,6 +513,7 @@ function EnrolmentQr({
         <div className="inline-flex rounded-md border p-0.5 text-xs">
           <button
             type="button"
+            aria-pressed={mode === "enrol"}
             onClick={() => setMode("enrol")}
             className={cn(
               "rounded px-2 py-1",
@@ -525,6 +526,7 @@ function EnrolmentQr({
           </button>
           <button
             type="button"
+            aria-pressed={mode === "token"}
             onClick={() => setMode("token")}
             className={cn(
               "rounded px-2 py-1",

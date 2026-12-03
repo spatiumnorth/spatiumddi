@@ -692,6 +692,7 @@ export function PropertiesPanel({
           <button
             type="button"
             disabled={readOnly || cannotChangeKind}
+            aria-pressed={node.kind === "block"}
             onClick={() => onChange({ kind: "block" })}
             className={
               node.kind === "block"
@@ -704,6 +705,7 @@ export function PropertiesPanel({
           <button
             type="button"
             disabled={readOnly || cannotChangeKind}
+            aria-pressed={node.kind === "subnet"}
             onClick={() => onChange({ kind: "subnet" })}
             className={
               node.kind === "subnet"
