@@ -27,4 +27,22 @@ describe("CustomFieldMultiSelect (#4288)", () => {
     fireEvent.click(screen.getByLabelText("a"));
     expect(onChange).toHaveBeenLastCalledWith([]);
   });
+
+  it("offers a stored item that is no longer an option, untickable (#5083)", () => {
+    const onChange = vi.fn();
+    render(
+      <CustomFieldMultiSelect
+        label="Tier"
+        options={["gold", "silver"]}
+        value={["gold", "copper"]}
+        onChange={onChange}
+      />,
+    );
+    const copper = screen.getByLabelText(/copper/) as HTMLInputElement;
+    expect(copper.checked).toBe(true);
+    fireEvent.click(screen.getByLabelText("silver"));
+    expect(onChange).toHaveBeenLastCalledWith(["gold", "copper", "silver"]);
+    fireEvent.click(copper);
+    expect(onChange).toHaveBeenLastCalledWith(["gold"]);
+  });
 });
