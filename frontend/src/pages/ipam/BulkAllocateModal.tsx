@@ -701,7 +701,16 @@ export function BulkAllocateModal({
       )}
 
       {phase === "previewed" && previewData && (
-        <PreviewResults data={previewData} onCollision={onCollision} />
+        <>
+          <PreviewResults data={previewData} onCollision={onCollision} />
+          {/* The commit's refusal is said where the press was made (#5165). */}
+          {serverError && (
+            <FormError className="flex items-start gap-2 rounded border border-red-300 bg-red-50 p-3 dark:border-red-900 dark:bg-red-900/20 dark:text-red-200">
+              <AlertCircle className="mt-0.5 h-4 w-4 flex-shrink-0" />
+              <span>{serverError}</span>
+            </FormError>
+          )}
+        </>
       )}
 
       {phase === "committed" && commitData && (
