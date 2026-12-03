@@ -36,8 +36,9 @@ single node the api, worker and frontend pods, three a reboot), and anything
 that lists pods without reading their phase counted them. Once the API
 answers, this deletes exactly those: the pods bound to this node that are
 terminal, not already being deleted, owned by a ReplicaSet, and whose
-DisruptionTarget condition says the kubelet ended them for a node shutdown. Also those the kubelet refused at
-admission during the shutdown (Failed, reason NodeShutdown, no condition; #5255). A
+DisruptionTarget condition says the kubelet ended them for a node shutdown,
+and those the kubelet refused at admission while the node was shutting down
+(Failed, status.reason NodeShutdown, no such condition; #5255). A
 pod the kubelet evicted under node pressure carries the same reason with the
 eviction's message, and stays for the operator to read. Each delete carries
 the pod's UID as a precondition, so a pod created since the list under the
@@ -77,6 +78,11 @@ TERMINAL = ("Succeeded", "Failed")
 #: with its own message.
 SHUTDOWN_WORDS = "node shutdown"
 NOT_READY_REASON = "NodeShutdown"
+#: status.reason of a pod the kubelet refused at admission while its node shut
+#: down (k8s pkg/kubelet/nodeshutdown, NodeShutdownNotAdmittedReason; its
+#: message "Pod was rejected as the node is shutting down."). The same word as
+#: NOT_READY_REASON, in another field.
+REFUSED_REASON = "NodeShutdown"
 NOT_READY_MESSAGE = "The node is shutting down."
 
 
@@ -157,7 +163,7 @@ def refused_at_shutdown(pod: dict) -> bool:
     (the not-ready NoSchedule taint failed), so a ReplicaSet bound its
     replacement here."""
     status = pod.get("status") or {}
-    return status.get("phase") == "Failed" and status.get("reason") == NOT_READY_REASON
+    return status.get("phase") == "Failed" and status.get("reason") == REFUSED_REASON
 
 
 def ready_condition(pod: dict) -> dict | None:
@@ -298,10 +304,14 @@ def mark_not_ready(pod: dict, now: str, timeout: float) -> tuple[str, str]:
 
 def describe(pod: dict) -> str:
     meta, owner = pod["metadata"], controller_of(pod)
-    cond = shutdown_condition(pod) or {}
+    cond = shutdown_condition(pod)
+    if cond is None and refused_at_shutdown(pod):
+        how = "refused at admission during the shutdown"
+    else:
+        how = f"ended {(cond or {}).get('lastTransitionTime', '?')}"
     return (
         f"{meta['namespace']}/{meta['name']} ({pod['status']['phase']}, "
-        f"{owner.get('kind')}/{owner.get('name')}, ended {cond.get('lastTransitionTime', '?')})"
+        f"{owner.get('kind')}/{owner.get('name')}, {how})"
     )
 
 

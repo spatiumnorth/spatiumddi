@@ -362,6 +362,57 @@ def test_a_pod_refused_at_admission_during_shutdown_is_selected() -> None:
     assert _names(mod.leftovers([refused, other, running, elsewhere], NODE)) == _names([refused])
 
 
+def _refused(name: str, **kw) -> dict:
+    """A pod the kubelet refused at admission while its node shut down (k8s
+    pkg/kubelet/nodeshutdown, NodeShutdownNotAdmittedReason): Failed, status
+    reason NodeShutdown, no DisruptionTarget condition."""
+    pod = _pod(name, phase="Failed", **kw)
+    pod["status"]["reason"] = "NodeShutdown"
+    pod["status"]["message"] = "Pod was rejected as the node is shutting down."
+    return pod
+
+
+# #5255: refused pods whose controller deletes its own failed pods, or that
+# nothing replaces, stay, exactly as the shutdown-ended ones in STAYS do.
+REFUSED_STAYS = [
+    _refused("dns-bind9-rf4ds", owner="DaemonSet"),
+    _refused("spatium-control-spatiumddi-redis-1", owner="StatefulSet"),
+    _refused("spatium-control-spatiumddi-postgresql-2", owner="Cluster"),
+    _refused("helm-install-spatium-control-rf5jb", ns="kube-system", owner="Job"),
+    _refused("debug-shell-rf6x", owner=None),
+    _refused("spatium-control-spatiumddi-frontend-676c9d5975-rf7tz", deleting=True),
+]
+
+
+def test_a_refused_pod_is_only_taken_from_a_replicaset() -> None:
+    mod = _module()
+    assert mod.leftovers(REFUSED_STAYS, NODE) == []
+
+
+def test_it_deletes_the_refused_pods_by_their_uid(tmp_path: Path) -> None:
+    """#5255, through the real runner: a reboot whose not-ready taint failed
+    leaves both kinds; each is deleted by its UID and named in the log."""
+    refused = [
+        _refused("spatium-control-spatiumddi-api-64554b86fc-rf8a1"),
+        _refused("cnpg-cloudnative-pg-7c9d8f6b5d-rf9b2", ns="cnpg-system"),
+    ]
+    res, st = _run(tmp_path, LEFT + refused + STAYS + REFUSED_STAYS)
+    assert res.returncode == 0, res.stderr
+    deleted = {d["path"]: d["body"]["preconditions"]["uid"] for d in st["deletes"]}
+    assert deleted == {
+        f"/api/v1/namespaces/{p['metadata']['namespace']}/pods/{p['metadata']['name']}":
+            p["metadata"]["uid"]
+        for p in LEFT + refused
+    }
+    assert _names(st["pods"]) == _names(STAYS + REFUSED_STAYS)
+    assert "5 pod(s) a shutdown left: 5 deleted" in res.stdout, res.stdout
+    assert (
+        "deleted spatium/spatium-control-spatiumddi-api-64554b86fc-rf8a1 (Failed, "
+        "ReplicaSet/spatium-control-spatiumddi-api-64554b86fc, refused at admission during "
+        "the shutdown)"
+    ) in res.stdout, res.stdout
+
+
 def test_the_kubelets_shutdown_message_is_what_it_matches() -> None:
     mod = _module()
     assert mod.shutdown_condition(_pod("a", cond=_shutdown())) is not None
