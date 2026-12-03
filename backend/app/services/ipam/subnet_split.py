@@ -393,6 +393,33 @@ async def preview_subnet_split(
             )
         )
 
+    # A scope in the Trash on the parent is not re-bound (the soft-delete
+    # filter hides it above), so the parent's delete would take it by the
+    # FK cascade with its pools and reservations, past any Restore (#5131).
+    # Refuse and name it rather than lose it.
+    trashed = (
+        (
+            await db.execute(
+                select(DHCPScope.id)
+                .where(DHCPScope.subnet_id == subnet.id, DHCPScope.deleted_at.is_not(None))
+                .execution_options(include_deleted=True)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for trashed_id in trashed:
+        conflicts.append(
+            SplitConflict(
+                type="dhcp_scope_in_trash",
+                detail=(
+                    f"DHCP scope {trashed_id} is in the Trash on this subnet and would be "
+                    "permanently deleted with it. Restore it (Administration, Trash) or "
+                    "delete it permanently there first."
+                ),
+            )
+        )
+
     # Conflict pass — every scope must fit into exactly one child.
     for scope in scope_rows:
         # Find which children this scope fits into.

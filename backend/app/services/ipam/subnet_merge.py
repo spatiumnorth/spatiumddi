@@ -520,6 +520,35 @@ async def preview_subnet_merge(
             )
         )
 
+    # A scope in the Trash on a source is not carried (the soft-delete
+    # filter hides it above), so the source's delete would take it by the
+    # FK cascade with its pools and reservations, past any Restore (#5131).
+    trashed = (
+        (
+            await db.execute(
+                select(DHCPScope.id)
+                .where(
+                    DHCPScope.subnet_id.in_([s.id for s in sources]),
+                    DHCPScope.deleted_at.is_not(None),
+                )
+                .execution_options(include_deleted=True)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for trashed_id in trashed:
+        conflicts.append(
+            MergeConflict(
+                type="dhcp_scope_in_trash",
+                detail=(
+                    f"DHCP scope {trashed_id} is in the Trash on a source subnet and "
+                    "would be permanently deleted with it. Restore it (Administration, "
+                    "Trash) or delete it permanently there first."
+                ),
+            )
+        )
+
     if scopes:
         # Even with a single survivor, surface a warning so operators
         # know what's happening.
