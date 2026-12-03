@@ -5490,7 +5490,7 @@ export function SubnetDetail({
   // #3762 — address sets are a feature module; while it is off the list route
   // answers 404, the tab goes, and "no sets" (nothing widens write access).
   const addressSetsOn = useModuleOn("ipam.address_sets");
-  const { data: addressSetsData } = useQuery({
+  const { data: addressSetsData, isError: addressSetsRefused } = useQuery({
     queryKey: ["address-sets", subnet.id],
     queryFn: () => addressSetsApi.list({ subnet_id: subnet.id }),
     enabled: addressSetsOn,
@@ -5587,9 +5587,20 @@ export function SubnetDetail({
   // scoped to this one subnet (#2438, #2569). The reshaping tools below keep
   // the type-level ask: the server still refuses them to a scoped holder.
   const canEditSubnet = perms.can("write", "subnet", subnet.id);
-  const canAllocate = subnetWritable || writableSets.length > 0;
+  // #5207 — the set list answers 403 to a delegate holding ``write`` (not
+  // ``admin``) on its set: the list route asks ``read`` on address sets. Its
+  // sets cannot be found then, but the allocation routes still admit it
+  // (``_ADDRESS_SET_ROUTES``) and check each address against its set, so the
+  // grant itself opens the control and the server refuses an IP outside it.
+  const setDelegateUnlisted =
+    addressSetsOn &&
+    addressSetsRefused &&
+    perms.hasAnyGrantFor("write", "address_set");
+  const canAllocate =
+    subnetWritable || writableSets.length > 0 || setDelegateUnlisted;
   // Next available, Bulk allocate and Import: not on a scoped grant's list.
-  const canAllocateBulk = subnetTypeWritable || writableSets.length > 0;
+  const canAllocateBulk =
+    subnetTypeWritable || writableSets.length > 0 || setDelegateUnlisted;
   const canScan =
     perms.can("write", "manage_nmap_scans") &&
     perms.can("read", "manage_nmap_scans");
