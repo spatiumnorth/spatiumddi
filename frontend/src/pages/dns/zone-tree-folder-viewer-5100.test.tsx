@@ -6,38 +6,37 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  act,
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-} from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import type { DNSZone } from "@/lib/api";
 
 const ZONES = [{ id: "z", name: "a.b.example.test" } as unknown as DNSZone];
-const myPermissions = vi.fn();
 
 vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
   return {
     ...actual,
-    authApi: { ...actual.authApi, myPermissions: () => myPermissions() },
+    settingsApi: { ...actual.settingsApi, get: () => Promise.resolve({}) },
     dnsApi: {
       ...actual.dnsApi,
       listZones: () => Promise.resolve(ZONES),
       listViews: () => Promise.resolve([]),
+      listGroups: () => Promise.resolve([]),
     },
   };
 });
 
 const { ZoneTreeRows } = await import("./DNSPage");
 
-function signInAs(grants: string[][]) {
-  myPermissions.mockResolvedValue({
+// The user's permissions are already read when the tree draws, as they are
+// on the page (the sidebar and Zones tab read them first). Seeded into the
+// query cache rather than waited for, so the setup does not depend on the
+// tree itself asking for them: on the unfixed tree the can-write case passes
+// and the read-only case fails at its assertion, not in setup.
+async function openFolder(grants: string[][]) {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  qc.setQueryData(["my-permissions"], {
     is_superadmin: false,
     grants: grants.map(([action, resource_type]) => ({
       action,
@@ -45,10 +44,6 @@ function signInAs(grants: string[][]) {
       resource_id: null,
     })),
   });
-}
-
-async function openFolder() {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={qc}>
       <MemoryRouter>
@@ -60,30 +55,25 @@ async function openFolder() {
       </MemoryRouter>
     </QueryClientProvider>,
   );
-  await waitFor(() => expect(myPermissions).toHaveBeenCalled());
-  await act(async () => {});
   fireEvent.click(await screen.findByRole("button", { name: "Expand test" }));
   fireEvent.click(screen.getByRole("button", { name: "Expand example.test" }));
   fireEvent.click(await screen.findByText("b.example.test"));
 }
 
 beforeEach(() => sessionStorage.clear());
-afterEach(() => {
-  cleanup();
-  myPermissions.mockReset();
-});
+afterEach(cleanup);
 
 describe("zone tree folder (#5100)", () => {
   it("opens no Add Zone for a read-only user", async () => {
-    signInAs([["read", "dns_zone"]]);
-    await openFolder();
+    await openFolder([["read", "dns_zone"]]);
+    // The click expanded the folder instead.
+    expect(await screen.findByText("a.b.example.test")).toBeTruthy();
     expect(screen.queryByText("Add Zone")).toBeNull();
     expect(screen.queryByTitle(/Create zone/)).toBeNull();
   });
 
   it("opens Add Zone for a user who may write zones", async () => {
-    signInAs([["write", "dns_zone"]]);
-    await openFolder();
+    await openFolder([["write", "dns_zone"]]);
     expect((await screen.findAllByText("Add Zone")).length).toBeGreaterThan(0);
   });
 });
