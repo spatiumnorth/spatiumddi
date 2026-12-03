@@ -1,6 +1,7 @@
 import { copyOrAlert } from "@/lib/clipboard";
 import { useEffect, useId, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
 import {
   AlertCircle,
   CheckCircle2,
@@ -103,6 +104,7 @@ export function CertificatesTab() {
   // feature module; hide the Issue button (and its modal) when it's off.
   const { enabled: moduleEnabled } = useFeatureModules();
   const acmeModuleOn = moduleEnabled("security.certificates");
+  const { isSuperadmin } = usePermissions();
 
   // #3067 — what the store's routes check. Making a cert the Web UI cert
   // (Activate, "Activate immediately", or an ACME issue that activates)
@@ -159,11 +161,13 @@ export function CertificatesTab() {
               The certificate store. DNS server groups pick a certificate from
               here for DNS-over-TLS / DNS-over-HTTPS / DNS-over-QUIC. Upload a
               PEM cert + private key, generate a CSR locally (key stays on the
-              server), or issue one with Let's Encrypt. This install does not
-              terminate TLS itself, so certificates here are not served as a Web
-              UI certificate; put one on your own reverse proxy or ingress.
+              server){acmeModuleOn ? ", or issue one with Let's Encrypt" : ""}.
+              This install does not terminate TLS itself, so certificates here
+              are not served as a Web UI certificate; put one on your own
+              reverse proxy or ingress.
             </p>
           )}
+          <AcmeNote on={acmeModuleOn} canToggle={isSuperadmin} />
         </div>
         <div className="flex shrink-0 flex-wrap justify-end gap-2">
           {acmeModuleOn && (
@@ -210,7 +214,10 @@ export function CertificatesTab() {
           Loading…
         </div>
       ) : !data || data.length === 0 ? (
-        <EmptyState isApplianceHost={isApplianceHost} />
+        <EmptyState
+          isApplianceHost={isApplianceHost}
+          acmeModuleOn={acmeModuleOn}
+        />
       ) : (
         <div className="space-y-3">
           {data.map((cert) => (
@@ -333,7 +340,43 @@ export function CertificatesTab() {
   );
 }
 
-function EmptyState({ isApplianceHost }: { isApplianceHost: boolean }) {
+/** #5070 — what Let's Encrypt needs (module on) or how to get it (off). */
+function AcmeNote({ on, canToggle }: { on: boolean; canToggle: boolean }) {
+  if (!on) {
+    return (
+      <p className="mt-1 text-xs text-muted-foreground">
+        To issue a certificate from Let's Encrypt, turn on{" "}
+        {canToggle ? (
+          <Link to="/admin/features" className="underline">
+            Settings → Features → Certificates (ACME / Let's Encrypt)
+          </Link>
+        ) : (
+          <strong>
+            Settings → Features → Certificates (ACME / Let's Encrypt)
+          </strong>
+        )}
+        .
+      </p>
+    );
+  }
+  return (
+    <p className="mt-1 text-xs text-muted-foreground">
+      Let's Encrypt only issues for names under a domain you own in public DNS:
+      either SpatiumDDI serves that zone publicly, or the public zone delegates{" "}
+      <code>_acme-challenge.&lt;name&gt;</code> to SpatiumDDI with a CNAME. For
+      an internal-only name (<code>.lan</code>, <code>.internal</code>, a domain
+      you don't own), generate a CSR here and sign it with your own CA.
+    </p>
+  );
+}
+
+function EmptyState({
+  isApplianceHost,
+  acmeModuleOn,
+}: {
+  isApplianceHost: boolean;
+  acmeModuleOn: boolean;
+}) {
   return (
     <div className="rounded-lg border border-dashed bg-muted/30 px-6 py-12 text-center">
       <ShieldCheck className="mx-auto h-8 w-8 text-muted-foreground/50" />
@@ -341,7 +384,7 @@ function EmptyState({ isApplianceHost }: { isApplianceHost: boolean }) {
       <p className="mt-1 text-xs text-muted-foreground">
         {isApplianceHost
           ? "Use the buttons above to upload an existing cert + key, or generate a CSR so a CA can sign a fresh cert for this appliance. Until you activate something, nginx serves the self-signed default the appliance generated on first boot."
-          : "Use the buttons above to upload an existing cert + key, generate a CSR so a CA can sign one, or issue one with Let's Encrypt."}
+          : `Use the buttons above to upload an existing cert + key, generate a CSR so a CA can sign one${acmeModuleOn ? ", or issue one with Let's Encrypt" : ""}.`}
       </p>
     </div>
   );

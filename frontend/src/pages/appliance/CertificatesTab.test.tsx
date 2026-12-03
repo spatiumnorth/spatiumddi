@@ -93,10 +93,12 @@ vi.mock("@/hooks/usePermissions", async (importOriginal) => ({
     isLoading: false,
   }),
 }));
+const acmeModule = vi.hoisted(() => ({ on: true }));
 vi.mock("@/hooks/useFeatureModules", () => ({
-  useFeatureModules: () => ({ enabled: () => true }),
+  useFeatureModules: () => ({ enabled: () => acmeModule.on }),
 }));
 
+import { MemoryRouter } from "react-router-dom";
 import { CertificatesTab } from "./CertificatesTab";
 
 beforeEach(() => {
@@ -112,6 +114,7 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   grants.current = new Set(["*"]);
+  acmeModule.on = true;
 });
 
 function renderTab(isApplianceHost: boolean) {
@@ -119,7 +122,9 @@ function renderTab(isApplianceHost: boolean) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
-      <CertificatesTab />
+      <MemoryRouter>
+        <CertificatesTab />
+      </MemoryRouter>
     </QueryClientProvider>,
   );
 }
@@ -333,4 +338,33 @@ describe("CertificatesTab, a CSR-pending row's Paste signed cert (#3419)", () =>
     const paste = screen.getByText("Paste signed cert").closest("button")!;
     expect(paste.disabled).toBe(false);
   });
+});
+
+describe("CertificatesTab Let's Encrypt offer (#5070)", () => {
+  it.each([true, false])(
+    "module off: no button, names the Features toggle (appliance=%s)",
+    async (isAppliance) => {
+      acmeModule.on = false;
+      renderTab(isAppliance);
+      await screen.findByText("issued-cert");
+      expect(screen.queryByText("Issue via Let's Encrypt")).toBeNull();
+      expect(
+        screen.getByText(/Settings → Features → Certificates/),
+      ).toBeTruthy();
+      expect(screen.queryByText(/or issue one with Let's Encrypt/)).toBeNull();
+    },
+  );
+
+  it.each([true, false])(
+    "module on: button plus the public-domain note (appliance=%s)",
+    async (isAppliance) => {
+      renderTab(isAppliance);
+      await screen.findByText("issued-cert");
+      expect(screen.getByText("Issue via Let's Encrypt")).toBeTruthy();
+      expect(
+        screen.getByText(/only issues for names under a domain/),
+      ).toBeTruthy();
+      expect(screen.queryByText(/Settings → Features/)).toBeNull();
+    },
+  );
 });
