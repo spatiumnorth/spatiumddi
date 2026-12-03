@@ -72,6 +72,7 @@ const BACKUP_DESTINATION_KEYS = [
   "server",
   "url",
   "endpoint_url",
+  "account_name",
 ];
 
 const TRANSPORT_REASK_HINT =

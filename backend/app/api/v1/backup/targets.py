@@ -491,8 +491,9 @@ async def create_target(
     return _to_response(row)
 
 
-# Config keys that decide where the stored credentials are sent.
-_DESTINATION_KEYS = ("host", "port", "server", "url", "endpoint_url")
+# Config keys that decide where the stored credentials are sent. Azure Blob
+# builds its endpoint from ``account_name`` (#5151), so that counts too.
+_DESTINATION_KEYS = ("host", "port", "server", "url", "endpoint_url", "account_name")
 
 
 def _text(config: dict[str, Any], key: str, default: str) -> str:
