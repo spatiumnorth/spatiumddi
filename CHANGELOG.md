@@ -23,7 +23,42 @@ the formatter handles the rest.
 
 ---
 
-## 1.0.2-rc.2 — 2026-11-30
+## 1.0.2 — 2026-12-03
+
+SpatiumDDI 1.0.2, the second patch release on 1.0. It is built from
+1.0.2-rc.2 after a 48-hour soak; since rc.2 only a date-bound test has
+changed. It adds a database snapshot before every upgrade that
+migrates, a way to put that snapshot back after a schema rollback,
+keeps the DNS and DHCP agent keys across a rollback, and carries the
+fixes listed below.
+
+### Upgrading
+
+- **Take a Full backup before upgrading** and copy the archive off
+  the appliance. From 1.0.2 the migrate step also writes its own
+  pre-upgrade snapshot (#5101).
+- **After an acknowledged rollback to 1.0.1,** a superadmin can put
+  the pre-upgrade snapshot back with
+  `POST /api/v1/backup/pre-upgrade-snapshot/put-back`, so 1.0.1 takes
+  over with the data it had before the upgrade. See "Rolling back" in
+  `docs/deployment/APPLIANCE.md`.
+
+### Known issues
+
+- **Appliance certificates are not renewed automatically (#5175).**
+  A supervisor certificate lasts 90 days. Once it expires, the
+  appliance keeps serving DNS and DHCP but stops taking config, role
+  and upgrade changes. Until 1.0.3, use Appliance → Fleet → Re-key on
+  each approved appliance before its certificate expires.
+- **Re-key or Approve can fail with an error when the appliance CA's
+  stored key cannot be read (#5169).** The issue has the checks and
+  the recovery.
+
+### Added
+
+- Docs: a "Join an appliance agent node to a Helm or OpenShift control plane" section in `docs/deployment/KUBERNETES.md`, with a pointer from `docs/deployment/APPLIANCE.md`. It covers the steps in order, including the two that are off by default on a Helm install (supervisor registration and the DNS / DHCP agent keys), the hostname the appliance must resolve, the 60 minute pairing code, the verification, and the first-contact certificate pinning behaviour. (#4649)
+
+- The DNS query log and the DHCP activity log can now be forwarded to syslog / SIEM collectors through the existing Audit Event Forwarding targets: two per-target switches (off by default) with filters by server group, server, response code, query type and DHCP message code, optional query sampling, and the RFC 5424 JSON, RFC 3164 and JSON-lines formats. Delivery never slows agent ingest; a collector that cannot keep up causes counted drops and a `log_forward_dropping` alert (#4545).
 
 ### Fixed
 
@@ -34,16 +69,6 @@ the formatter handles the rest.
 - The migrate step now takes a database snapshot before it migrates, so an upgrade that adds migrations leaves a copy of the database as the older release last saw it. It runs only when migrations are pending (not on a fresh install or a database already at head), writes an ordinary backup archive to `/var/lib/spatiumddi/backups/pre-upgrade/` (the appliance hostPath and the Compose backups volume; plain Helm and the base manifests have no persistent backup mount and skip it), keeps only the newest, carries none of the install's keys, and never stops the upgrade: a failure (or a crash in the snapshot step) is logged, recorded in `status.json`, and the migration runs anyway. A superadmin can read it at `GET /api/v1/backup/pre-upgrade-snapshot`. Putting the snapshot back is a later step. (#5101)
 
 - Appliance: the live installer's login banner and root password were carried into the installed system, and root's live hash stayed in the slot's own `/etc`. The installer now leaves the banner behind, restores the image's own login banner, and locks root before the `/etc` baseline is snapshotted; a host patch cleans up installs that already exist.
-
-## 1.0.2-rc.1 — 2026-11-30
-
-### Added
-
-- Docs: a "Join an appliance agent node to a Helm or OpenShift control plane" section in `docs/deployment/KUBERNETES.md`, with a pointer from `docs/deployment/APPLIANCE.md`. It covers the steps in order, including the two that are off by default on a Helm install (supervisor registration and the DNS / DHCP agent keys), the hostname the appliance must resolve, the 60 minute pairing code, the verification, and the first-contact certificate pinning behaviour. (#4649)
-
-- The DNS query log and the DHCP activity log can now be forwarded to syslog / SIEM collectors through the existing Audit Event Forwarding targets: two per-target switches (off by default) with filters by server group, server, response code, query type and DHCP message code, optional query sampling, and the RFC 5424 JSON, RFC 3164 and JSON-lines formats. Delivery never slows agent ingest; a collector that cannot keep up causes counted drops and a `log_forward_dropping` alert (#4545).
-
-### Fixed
 
 - A deleted subnet's auto-generated reverse zone is now handed to a surviving subnet only when that subnet is in the zone's DNS group and view and is not an overlapping subnet of another IP space; otherwise the zone is retired with the subnet. The PTR pick also ignores a linked zone in a DNS group the subnet is not bound to (its effective groups, or the group or zone set on the subnet itself). (#5004)
 
