@@ -175,6 +175,36 @@ describe("a zone restore that holds records back (#3188)", () => {
   });
 });
 
+describe("a restore that warns without leaving a row behind (#5215)", () => {
+  it("keeps the dialog open and lists the warning", async () => {
+    list.mockResolvedValue({ items: [entry(2)], total: 1 });
+    restore.mockResolvedValue({
+      batch_id: "b-1",
+      restored: 2,
+      skipped: [],
+      held_back: [],
+      warnings: [
+        "10.108.0.20: its DNS zone z-9 is gone or no longer in the subnet's DNS group, so the address is published in the subnet's zone instead",
+      ],
+    });
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TrashPage />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByText("Restore"));
+    const buttons = await screen.findAllByRole("button", { name: "Restore" });
+    fireEvent.click(buttons[buttons.length - 1]);
+    await screen.findByText(/10\.108\.0\.20: its DNS zone z-9 is gone/);
+    expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
+    expect(screen.queryByText(/left in the Trash/)).toBeNull();
+  });
+});
+
 describe("a restore that leaves nothing behind", () => {
   it("still closes the dialog", async () => {
     list.mockResolvedValue({ items: [entry(2)], total: 1 });
