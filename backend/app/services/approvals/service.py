@@ -782,24 +782,17 @@ async def _relock_after_failed_apply(
     )
 
 
-async def _recorded_preview_text(db: AsyncSession, cr: ChangeRequest, fresh: str) -> str:
-    """The text to store on ``cr`` once the approval's re-run preview is in.
-
-    ``fresh`` was rendered under the approver's reads, so it may name parents
-    (a scope's subnet network) that a portal requester cannot read, and the
-    requester reads the stored text back on every read of their own request.
-    A portal row is therefore re-rendered under the requester's own reads, as
-    at submit; if that cannot be done the text stored at submit stays. A gate
-    row's requester is an operator who is shown the approver-side text."""
-    if cr.origin == "gate":
-        return fresh
+async def requester_preview_text(db: AsyncSession, cr: ChangeRequest) -> str | None:
+    """``cr``'s preview re-rendered now under its requester's own reads, as at
+    submit; ``None`` when that cannot be done (requester gone, operation
+    unregistered, args no longer valid, the preview refused or raised)."""
     from app.services.ai.operations import (  # noqa: PLC0415 — avoid cycle
         get_operation,
         previewing_for_requester,
     )
 
     if cr.requested_by_user_id is None:
-        return cr.preview_text
+        return None
     try:
         requester = (
             await db.execute(
@@ -811,14 +804,30 @@ async def _recorded_preview_text(db: AsyncSession, cr: ChangeRequest, fresh: str
         ).scalar_one_or_none()
         op = get_operation(cr.operation)
         if requester is None or op is None:
-            return cr.preview_text
+            return None
         args = op.args_model.model_validate(cr.args or {})
         with previewing_for_requester():
             again = await op.preview(db, requester, args)
-    except Exception as exc:  # noqa: BLE001 — keep the submit-time text
+    except Exception as exc:  # noqa: BLE001 — the caller keeps what it has
         logger.warning("change_request.requester_preview_failed", error=str(exc))
-        return cr.preview_text
-    return again.preview_text if again.ok and again.preview_text else cr.preview_text
+        return None
+    return again.preview_text if again.ok and again.preview_text else None
+
+
+async def _recorded_preview_text(db: AsyncSession, cr: ChangeRequest, fresh: str) -> str:
+    """The text to store on ``cr`` once the approval's re-run preview is in.
+
+    ``fresh`` was rendered under the approver's reads, so it may name parents
+    (a scope's subnet network) that a portal requester cannot read, and the
+    requester reads the stored text back on every read of their own request.
+    A portal row is therefore re-rendered under the requester's own reads, as
+    at submit; if that cannot be done the text stored at submit stays, never
+    ``fresh``. A gate row's requester is an operator who is shown the
+    approver-side text."""
+    if cr.origin == "gate":
+        return fresh
+    again = await requester_preview_text(db, cr)
+    return again if again is not None else cr.preview_text
 
 
 async def _requester_error(
@@ -1459,4 +1468,5 @@ __all__ = [
     "mark_failed",
     "mark_rejected",
     "reject_change_request",
+    "requester_preview_text",
 ]
