@@ -102,9 +102,9 @@ async def _refuse_orphaned_pools(db: DB, cc: DHCPClientClass, family: str) -> No
     rows = (
         await db.execute(
             select(
+                DHCPScope.name,
                 DHCPPool.start_ip,
                 DHCPPool.end_ip,
-                DHCPScope.address_family,
                 DHCPScope.deleted_at.label("scope_deleted_at"),
                 DHCPPool.deleted_at.label("pool_deleted_at"),
             )
@@ -114,25 +114,31 @@ async def _refuse_orphaned_pools(db: DB, cc: DHCPClientClass, family: str) -> No
                 DHCPScope.address_family.in_(dropped),
                 DHCPPool.class_restriction == cc.name,
             )
+            .order_by(DHCPScope.name, DHCPPool.start_ip)
             # Trash too (#5130): a restore brings the pool back restricted to
             # a class its daemon no longer defines, and refuses.
             .execution_options(include_deleted=True)
         )
     ).all()
     if rows:
-        pools = ", ".join(
-            f"{r.start_ip}-{r.end_ip}"
-            + (" in Trash" if r.scope_deleted_at or r.pool_deleted_at else "")
-            for r in rows[:5]
-        )
-        more = f" and {len(rows) - 5} more" if len(rows) > 5 else ""
+        # Same (scope, start, end) shape as ``pools_restricted_to``, so a
+        # trashed pool reads "(scope, in Trash)" and gets the Trash way out:
+        # its own edit answers 404 while it sits there.
+        pools = [
+            (
+                (r.name or "") + (", in Trash" if r.scope_deleted_at or r.pool_deleted_at else ""),
+                str(r.start_ip),
+                str(r.end_ip),
+            )
+            for r in rows
+        ]
         raise HTTPException(
             status_code=409,
             detail=(
                 f"Client class '{cc.name}' restricts {len(rows)} pool(s) in "
-                f"{'/'.join(sorted(dropped))} scopes ({pools}{more}); after this "
+                f"{'/'.join(sorted(dropped))} scopes ({describe_pools(pools)}); after this "
                 "change their daemon would not define the class and those pools "
-                "would match no client. Clear or change the pools' class first."
+                "would match no client. Clear or change the pools' class first." + trash_hint(pools)
             ),
         )
 
