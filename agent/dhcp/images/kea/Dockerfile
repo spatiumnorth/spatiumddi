@@ -38,18 +38,30 @@ FROM alpine:3.24 AS runtime
 # raises NET_RAW into the *ambient* set via setpriv (survives the
 # setuid + execve into ``spatium``). See entrypoint.sh (#383).
 #
-# ``kea>=3.0.3-r0`` (issue #637) — alpine 3.24 ships Kea 3.0.3, ISC's first
-# LTS. The explicit ``>=`` lower-bound is what makes the major EXPLICIT: the
-# old ``>=2.6.5-r0`` bound was *satisfied* by 3.0.3-r0, so flipping the base
-# tag alone would have silently pulled a major version bump. 3.0.3 (not
-# 3.0.0-3.0.2) is also the CVE floor — it carries the CVE-2026-3608 fix
-# (deeply-nested-JSON stack overflow, reachable on every control endpoint and
-# explicitly noted upstream to bypass the HA command filters) plus the
-# 3.0.0/3.0.2 crafted-packet crash fixes. The bound additionally busts the
-# BuildKit ``cache-from`` layer so a stale ``apk add`` layer can't serve a
-# vulnerable version. ``kea-dhcp6`` is named explicitly (the ``kea``
-# meta-package pulls it in too) so it is obvious the v6 daemon is part of the
-# always-on dual-stack image.
+# Kea 3.2.1 from the Alpine v3.25 package branch, pinned (#5054). alpine 3.24
+# ships only Kea 3.0.3, whose raw (LPF) socket on a NIC also receives DHCP requests that
+# arrive 802.1Q-tagged for that NIC's VLANs and answers them from the NIC's own
+# subnet, untagged. ISC fixed it in 3.2.0 (Gitlab #1738, ChangeLog 2448: the
+# LPF filter drops tagged frames and the socket reads the tag from
+# PACKET_AUXDATA); there is no setting for it in 3.0.x, and a filter outside
+# Kea runs too late to hide the frame from Kea's socket. alpine:3.25 is not
+# published yet, but its package branch already is, so the image stays on
+# alpine:3.24 and installs ONLY the Kea packages, each at exactly ``=3.2.1-r0``,
+# from the v3.25/main repository named on that one ``apk add`` line. v3.25 and
+# not edge on purpose: edge keeps only its newest build of a package, so an
+# exact ``=`` pin on it stops resolving the day edge moves to the next Kea. Everything
+# else is installed by a first ``apk add`` that sees only the 3.24 repositories:
+# apk picks the highest version across every repository it is given, so a
+# single command with the v3.25 repository would also move python3 (the agent's
+# PYTHONPATH is tied to 3.14), libpcap and openssl to 3.25. Measured on
+# amd64 in this image, the Kea step pulls NO other package from v3.25: libgcc and
+# libstdc++ (15.2.0-r5) are already installed by the first step and satisfy
+# Kea's dependencies, and log4cplus 2.1.2-r0 is the 3.24 one. (On a bare
+# alpine:3.24 the same line would add libgcc and libstdc++ 15.2.0-r9 from v3.25.) The exact pin means a rebuild can never silently take a newer
+# Kea. Drop the v3.25 repository and the ``=`` pins when the base moves to
+# alpine:3.25 (versions.json ``kea``, ``alpine``). ``kea-dhcp6`` is named
+# explicitly (the ``kea`` meta-package pulls it in too) so it is obvious the v6
+# daemon is part of the always-on dual-stack image.
 #
 # ⚠️ KEA 3.0 PATH RESTRICTIONS — DO NOT "TIDY" THE PATHS BELOW.
 # Kea 3.0 (CVE-2025-32801/2/3) refuses to start if hook libraries, unix
@@ -67,8 +79,8 @@ FROM alpine:3.24 AS runtime
 # refuse to start (or log an unrecoverable error if already running). Verify
 # with ``kea-dhcp4 -W`` ("Hooks directory") and ``kea-dhcp4 -T <conf>``.
 #
-# ``kea-ctrl-agent`` is deliberately NOT installed (#637). Kea 3.0 deprecates
-# it, and nothing in SpatiumDDI ever spoke to it: the agent drives kea-dhcp4 /
+# ``kea-ctrl-agent`` is deliberately NOT installed (#637). Kea 3.0 deprecated
+# it and 3.2 removed it (ChangeLog 2458), and nothing in SpatiumDDI ever spoke to it: the agent drives kea-dhcp4 /
 # kea-dhcp6 over their unix control sockets (spatium_dhcp_agent/kea_ctrl.py —
 # config-reload, status-get, statistic-get-all) and the backend
 # KeaDriver.apply_config is a no-op. It was dead weight whose supervise loop
@@ -95,13 +107,15 @@ ARG APK_SNAPSHOT=dev
 RUN echo "apk snapshot ${APK_SNAPSHOT}" >/dev/null \
  && apk upgrade --no-cache \
  && apk add --no-cache \
-      'kea>=3.0.3-r0' kea-dhcp4 kea-dhcp6 kea-admin \
-      kea-hook-lease-cmds kea-hook-ha \
       tini su-exec setpriv \
       python3 py3-pip libpcap \
       libcap \
       radvd \
       ca-certificates tzdata \
+ && apk add --no-cache \
+      --repository https://dl-cdn.alpinelinux.org/alpine/v3.25/main \
+      'kea=3.2.1-r0' 'kea-dhcp4=3.2.1-r0' 'kea-dhcp6=3.2.1-r0' 'kea-admin=3.2.1-r0' \
+      'kea-hook-lease-cmds=3.2.1-r0' 'kea-hook-ha=3.2.1-r0' \
  && setcap cap_net_bind_service,cap_net_raw=+ep /usr/sbin/kea-dhcp4 \
  && setcap cap_net_bind_service,cap_net_raw=+ep /usr/sbin/kea-dhcp6 \
  # radvd (issue #524) — opt-in IPv6 Router Advertisement daemon, started

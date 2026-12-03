@@ -855,8 +855,12 @@ function Row({
             <p className="mt-2 text-xs text-muted-foreground">
               Longest label {countNoun(w.max_label_length, "char")} · mean
               entropy {w.mean_label_entropy.toFixed(2)} bits/char ·{" "}
-              {w.payload_qtype_count} payload-bearing qtypes · seen by{" "}
-              {w.server_count} server(s)
+              {countNoun(
+                w.payload_qtype_count,
+                "payload-bearing query",
+                "payload-bearing queries",
+              )}{" "}
+              · seen by {w.server_count} server(s)
             </p>
           </td>
         </tr>

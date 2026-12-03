@@ -144,6 +144,36 @@ async def _effective_dns(db: AsyncSession, subnet: Subnet) -> tuple[list[str], u
     return ([], None)
 
 
+async def bound_dns_groups(
+    db: AsyncSession, subnet: Subnet
+) -> tuple[set[uuid.UUID], DNSZone | None]:
+    """The DNS groups ``subnet`` is bound to, and its effective forward zone.
+
+    "Bound to" is every group subnet create can put the subnet's own reverse
+    zone in (``reverse_zone.ensure_reverse_zones_for_subnet`` resolves it from
+    the same fields): the effective groups, the group of the effective forward
+    zone, and the subnet's OWN stored ``dns_group_ids`` and ``dns_zone_id``.
+    The stored ones matter for a subnet created with a ``dns_group_id`` that
+    still inherits: its effective DNS is empty, yet create made its reverse
+    zone in that group (#5004 walk). The PTR pick and the reverse-zone hand-off
+    both read this, so the two rules cannot drift apart.
+    """
+    group_ids, forward_zone_id = await _effective_dns(db, subnet)
+    groups = set(stored_uuid_list(group_ids))
+    groups.update(stored_uuid_list(getattr(subnet, "dns_group_ids", None) or []))
+    forward_zone = await db.get(DNSZone, forward_zone_id) if forward_zone_id else None
+    if forward_zone is not None:
+        groups.add(forward_zone.group_id)
+    stored_zone_id = stored_zone_uuid(getattr(subnet, "dns_zone_id", None))
+    if stored_zone_id is not None and stored_zone_id != forward_zone_id:
+        stored_group = (
+            await db.execute(select(DNSZone.group_id).where(DNSZone.id == stored_zone_id))
+        ).scalar_one_or_none()
+        if stored_group is not None:
+            groups.add(stored_group)
+    return groups, forward_zone
+
+
 async def _effective_forward_zone_id(db: AsyncSession, subnet: Subnet) -> uuid.UUID | None:
     """Return the effective forward DNS zone UUID for a subnet, whatever the
     zone's type: it names the subnet's hosts. IPAM writes their A/AAAA records
@@ -375,29 +405,45 @@ async def load_reverse_candidates(
     db: AsyncSession, subnet: Subnet, group_ids: Sequence[object]
 ) -> list[ReverseCandidate]:
     """Every zone that could own a reverse name of ``subnet``'s addresses:
-    the zones linked to the subnet, plus the reverse-owner zones of its
-    effective DNS group(s). Load once per subnet and :func:`pick_reverse_zone`
+    the zones linked to the subnet that sit in a group it is bound to, plus
+    the reverse-owner zones of those groups (the effective ``group_ids`` and
+    ``bound_dns_groups``: a stored binding counts while the effective groups
+    are empty, #5052). Load once per subnet and :func:`pick_reverse_zone`
     per address (spatiumddi#1840: a subnet wider than a /24 can span more than
     one zone, so the zone is a property of the ADDRESS, not of the subnet)."""
     out: dict[uuid.UUID, ReverseCandidate] = {}
+    # A zone linked to the subnet counts only while it sits in a group the
+    # subnet is bound to (see bound_dns_groups): a zone left linked to the
+    # subnet in a group it is not bound to takes no PTR.
+    own_groups, _ = await bound_dns_groups(db, subnet)
+    own_groups.update(stored_uuid_list(group_ids))
+    # The same bound groups feed the group-wide query below: a subnet that
+    # keeps a stored binding while its effective groups are empty (created
+    # with ``dns_group_id`` and still inheriting) finds its reverse zone in
+    # that group even when the zone is linked to another subnet (#5052).
     linked = (
         await db.execute(
-            select(DNSZone).where(
+            select(DNSZone)
+            .where(
                 DNSZone.linked_subnet_id == subnet.id,
                 DNSZone.kind == "reverse",
+                DNSZone.group_id.in_(own_groups),
             )
+            .order_by(DNSZone.name, DNSZone.id)
         )
     ).scalars()
     for z in linked:
         out[z.id] = ReverseCandidate(z, subnet.space_id, subnet.network, False)
     # A stored entry that is not a UUID names no group (#2923): skip it
     # rather than hand the database a value it cannot compare to a uuid.
-    valid_group_ids = stored_uuid_list(group_ids)
-    if valid_group_ids:
+    # Effective groups win when there are any: a stale stored binding must not
+    # widen the search once an ancestor's settings have taken over.
+    wide_groups = stored_uuid_list(group_ids) or own_groups
+    if wide_groups:
         rows = await db.execute(
             select(DNSZone, Subnet.space_id, Subnet.network)
             .outerjoin(Subnet, Subnet.id == DNSZone.linked_subnet_id)
-            .where(DNSZone.group_id.in_(valid_group_ids), reverse_owner_candidates())
+            .where(DNSZone.group_id.in_(wide_groups), reverse_owner_candidates())
         )
         for z, space_id, network in rows.all():
             out[z.id] = ReverseCandidate(z, space_id, network, True)
@@ -777,6 +823,8 @@ async def compute_subnet_dns_drift(
     # so the zone is resolved per address below; the header lists every zone
     # the subnet's addresses resolve to.
     rev_group_ids, _ = await _effective_dns(db, subnet)
+    # Bound groups, not only effective ones (#5052): see load_reverse_candidates.
+    bound_groups, _ = await bound_dns_groups(db, subnet)
     rev_cands = await load_reverse_candidates(db, subnet, rev_group_ids)
     subnet_rev_zones = _subnet_reverse_zones(
         subnet, rev_cands, forward_zone.view_id if forward_zone else None
@@ -809,6 +857,11 @@ async def compute_subnet_dns_drift(
         report.reverse_zone_skipped_reason = await _cloud_reverse_optout_reason(
             db, forward_zone, rev_group_ids
         )
+        if report.reverse_zone_skipped_reason is None and bound_groups:
+            report.reverse_zone_skipped_reason = (
+                "No reverse zone covers this subnet in the DNS groups it is bound to, "
+                "so its PTR records are not written."
+            )
 
     # All live IPs in the subnet (batched by the caller, else loaded here).
     if preloaded_ips is not None:
