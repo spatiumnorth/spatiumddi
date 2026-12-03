@@ -905,6 +905,7 @@ async def edit_pool(
 
     rrset_changed = _apply_pool_update(pool, body.pool)
     removed = [by_id[i] for i in body.remove_member_ids]
+    removed_addresses = [m.address for m in removed]
     if removed:
         await withdraw_member_records(db, pool, removed)
         for m in removed:
@@ -929,7 +930,10 @@ async def edit_pool(
     if rrset_changed or removed:
         await db.refresh(pool, ["members"])
         await apply_pool_state(db, pool)
-    elif geo_changed:
+    if geo_changed:
+        # Not ``elif``: the reconcile above wakes the group only when it
+        # queues a record op, and a weight-only change queues none (see
+        # update_member, which wakes for a geo change on its own).
         collect_wake(dns_group_channel(pool.group_id))
     # #3503: audited after the reconcile (see update_pool).
     db.add(
@@ -942,10 +946,12 @@ async def edit_pool(
             resource_id=str(pool.id),
             resource_display=pool.name,
             result="success",
+            # One row stands for what used to be a row per member, so it
+            # names the members by address.
             new_value={
-                "members_added": len(body.add_members),
-                "members_removed": len(removed),
-                "members_updated": len(body.update_members),
+                "members_added": [a.address for a in body.add_members],
+                "members_removed": removed_addresses,
+                "members_updated": [by_id[u.id].address for u in body.update_members],
             },
         )
     )
