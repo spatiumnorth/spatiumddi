@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { StaleKeysError, mergeKeyedMap, mergeMapsIntoDiff } from "./keyedMerge";
+import {
+  StaleKeysError,
+  mergeKeyedMap,
+  mergeMapsIntoDiff,
+  mergeMemberList,
+} from "./keyedMerge";
 
 describe("mergeKeyedMap (#5084)", () => {
   it("keeps another client's change to a key the operator left alone", () => {
@@ -61,5 +66,42 @@ describe("mergeMapsIntoDiff (#5084)", () => {
     const load = vi.fn();
     await mergeMapsIntoDiff({ name: "n" }, {}, {}, load);
     expect(load).not.toHaveBeenCalled();
+  });
+});
+
+describe("custom fields: an empty value is no value (#5084)", () => {
+  it("does not read a stored empty value the form leaves out as a removal", () => {
+    expect(
+      mergeKeyedMap(
+        { a: "", b: "1" },
+        { b: "1" },
+        { a: "", b: "2" },
+        "x",
+        true,
+      ),
+    ).toEqual({ a: "", b: "2" });
+  });
+
+  it("sets a value on a key stored empty without calling it a conflict", () => {
+    expect(mergeKeyedMap({ a: "" }, { a: "v" }, { a: "" }, "x", true)).toEqual({
+      a: "v",
+    });
+  });
+});
+
+describe("mergeMemberList (#5084)", () => {
+  it("applies only the members the operator added and removed", () => {
+    expect(mergeMemberList(["a", "b"], ["a", "c"], ["a", "b", "d"])).toEqual([
+      "a",
+      "d",
+      "c",
+    ]);
+  });
+
+  it("does not add a member twice or bring back one another client removed", () => {
+    expect(mergeMemberList(["a", "b"], ["a", "b", "c"], ["b", "c"])).toEqual([
+      "b",
+      "c",
+    ]);
   });
 });

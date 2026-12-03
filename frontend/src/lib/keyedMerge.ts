@@ -12,6 +12,11 @@ const same = (a: unknown, b: unknown) =>
 const has = (m: Record<string, unknown>, k: string) =>
   Object.prototype.hasOwnProperty.call(m, k);
 
+// A custom field stored as "" or null holds no value of its own, and the
+// edit forms leave such a key out of what they send (withoutEmptyValues), so
+// for custom fields an empty value and an absent key are the same thing.
+const isEmpty = (v: unknown) => v === "" || v == null;
+
 /** A key the operator changed was also changed by another client. */
 export class StaleKeysError extends Error {
   constructor(
@@ -40,13 +45,16 @@ export function mergeKeyedMap(
   mine: Record<string, unknown>,
   fresh: Record<string, unknown>,
   what: string,
+  emptyIsAbsent = false,
 ): Record<string, unknown> {
+  const holds = (m: Record<string, unknown>, k: string) =>
+    has(m, k) && !(emptyIsAbsent && isEmpty(m[k]));
   const out: Record<string, unknown> = { ...fresh };
   const conflicts: string[] = [];
   for (const k of new Set([...Object.keys(was), ...Object.keys(mine)])) {
-    const inW = has(was, k);
-    const inM = has(mine, k);
-    const inF = has(fresh, k);
+    const inW = holds(was, k);
+    const inM = holds(mine, k);
+    const inF = holds(fresh, k);
     const mineChanged = inW !== inM || (inW && !same(was[k], mine[k]));
     if (!mineChanged) continue;
     const freshChanged = inW !== inF || (inW && !same(was[k], fresh[k]));
@@ -54,7 +62,9 @@ export function mergeKeyedMap(
       if (inM !== inF || (inM && !same(mine[k], fresh[k]))) conflicts.push(k);
       continue;
     }
-    if (inM) out[k] = mine[k];
+    // A cleared value goes out as the form spelled it ("" / null) when the
+    // form sends the key, and as a removed key when it leaves the key out.
+    if (has(mine, k)) out[k] = mine[k];
     else delete out[k];
   }
   if (conflicts.length) throw new StaleKeysError(conflicts, what);
@@ -97,8 +107,34 @@ export async function mergeMapsIntoDiff(
       mine[f] ?? {},
       fresh,
       what === "tag" ? "The tag" : "The custom field",
+      f === "custom_fields",
     );
     if (same(merged, fresh)) delete diff[f];
     else diff[f] = merged;
   }
+}
+
+/**
+ * Three-way merge of a member list (an address set's explicit addresses):
+ * the members the operator added are added to what is stored now, and the
+ * ones the operator removed are removed from it, so a member another client
+ * added or removed since the dialog opened stays as that client left it.
+ */
+export function mergeMemberList(
+  was: readonly string[],
+  mine: readonly string[],
+  fresh: readonly string[],
+): string[] {
+  const w = new Set(was);
+  const m = new Set(mine);
+  const removed = new Set(was.filter((x) => !m.has(x)));
+  const out = fresh.filter((x) => !removed.has(x));
+  const kept = new Set(out);
+  for (const x of mine) {
+    if (!w.has(x) && !kept.has(x)) {
+      out.push(x);
+      kept.add(x);
+    }
+  }
+  return out;
 }
