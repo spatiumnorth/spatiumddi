@@ -117,7 +117,8 @@ async def build_stale_ip_report(
 
     Stalest rows first — NULL ``last_seen_at`` sorts before any timestamp
     (PostgreSQL ``NULLS FIRST`` on ascending), so never-seen rows lead when
-    ``include_never_seen`` is on, then oldest-seen, then by address.
+    ``include_never_seen`` is on, then oldest-seen, then by address, then by row id (a unique tiebreaker so
+    pages never repeat or drop a row, #5079).
     """
     now = datetime.now(UTC)
     stale_cutoff = now - timedelta(days=max(1, stale_days))
@@ -139,6 +140,10 @@ async def build_stale_ip_report(
                 base.order_by(
                     IPAddress.last_seen_at.asc().nullsfirst(),
                     IPAddress.address.asc(),
+                    # Unique tiebreaker: two IP spaces can hold the same
+                    # address with the same last_seen_at (e.g. NULL), and
+                    # without it LIMIT/OFFSET pages repeat one and drop its twin.
+                    IPAddress.id.asc(),
                 )
                 .limit(max(1, min(limit, 1000)))
                 .offset(max(0, offset))
