@@ -210,6 +210,15 @@ connection and one pair of SOA reads for the run, instead of one of each per
 op. A message applies in order and all-or-nothing, so the zone ends as it
 would after the ops one by one. A run is at most 200 ops and about 40 KB.
 
+A page never ends inside one zone's change (#5251): when it is full, the ops
+that follow its last op for the same zone and the same `target_serial` ride
+with it. The agent puts that serial in an update only while it is later than the
+one `named` serves, so a change split over two updates leaves the zone one
+serial past the control plane's. A change of more than 200 ops or about 40 KB
+in one zone still goes in more than one update, and so does a failed run
+replayed op by op; those zones serve a later serial and read as drift until
+the next change.
+
 An op applies on its own, exactly as before, when it is a DNSSEC op, carries
 the older per-value payload (no `rrset`), or can change the zone's apex (an
 apex NS RRset, or the address of the placeholder or `primary_ns` name server):

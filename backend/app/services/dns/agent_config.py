@@ -2559,6 +2559,8 @@ async def page_pending_ops(
     ops_to_dispatch = list(op_res.scalars().all())
     if not ops_to_dispatch:
         return [], 0
+    if len(ops_to_dispatch) == batch:
+        ops_to_dispatch.extend(await _page_tail_of_change(db, conds, ops_to_dispatch, batch))
     remaining = 0
     if len(ops_to_dispatch) == batch:
         remaining = int((await db.execute(select(func.count()).where(*conds))).scalar_one()) - len(
@@ -2611,6 +2613,37 @@ async def page_pending_ops(
     if ops_to_dispatch:
         await db.flush()
     return page, remaining
+
+
+async def _page_tail_of_change(
+    db: AsyncSession, conds: list[Any], page: list[DNSRecordOp], limit: int
+) -> list[DNSRecordOp]:
+    """The rest of the change the full page ends inside of (#5251).
+
+    The agent numbers a zone's update with the change's ``target_serial`` only
+    while that serial is later than the one named serves, so a change that
+    reaches named in two updates leaves the zone one serial past the one the
+    control plane assigned. A plain ``LIMIT`` can cut a change of one zone in
+    two polls, so the ops that follow the page's last op for the same zone and
+    the same target serial ride with it. Only that unbroken run: a later op of
+    the zone for another serial stops it, so a zone's ops never reorder. At
+    most ``limit`` more; a change that large splits again, as it must."""
+    last = page[-1]
+    if last.zone_name is None or last.target_serial is None:
+        return []
+    shipped = {op.id for op in page}
+    res = await db.execute(
+        select(DNSRecordOp)
+        .where(*conds, DNSRecordOp.zone_name == last.zone_name, DNSRecordOp.id.not_in(shipped))
+        .order_by(DNSRecordOp.created_at, DNSRecordOp.seq, DNSRecordOp.id)
+        .limit(limit)
+    )
+    tail: list[DNSRecordOp] = []
+    for op in res.scalars().all():
+        if op.target_serial != last.target_serial:
+            break
+        tail.append(op)
+    return tail
 
 
 async def _backed_off_candidates(
