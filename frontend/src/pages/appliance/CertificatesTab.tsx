@@ -1363,6 +1363,19 @@ function AcmeIssueModal({
     }
   }, [account]);
 
+  // The stored EAB values belong to the CA the account was registered at
+  // (#5303): pointing the form at another directory drops them from the form
+  // and the server drops the stored HMAC, so the new CA's values (or none)
+  // are entered fresh. Going back to the saved directory restores the key ID.
+  const pickDirectory = (url: string) => {
+    setDirectoryUrl(url);
+    const sameCa = !account || url.trim() === account.directory_url;
+    setEabKid(sameCa ? (account?.eab_kid ?? "") : "");
+    setEabHmac("");
+  };
+  const directoryChanged =
+    !!account && directoryUrl.trim() !== account.directory_url;
+
   // Prefill the appliance hostname the first time it resolves (until
   // the operator edits the field themselves). Host IPs are deliberately
   // NOT prefilled — Let's Encrypt only signs FQDNs, never bare IPs; they
@@ -1514,7 +1527,7 @@ function AcmeIssueModal({
                   <button
                     key={p.url}
                     type="button"
-                    onClick={() => setDirectoryUrl(p.url)}
+                    onClick={() => pickDirectory(p.url)}
                     className={`rounded-md border px-2 py-1 text-[11px] ${
                       directoryUrl === p.url
                         ? "border-primary bg-primary/10 text-primary"
@@ -1529,7 +1542,7 @@ function AcmeIssueModal({
                 id="certificates-tab-acme-directory-url"
                 type="text"
                 value={directoryUrl}
-                onChange={(e) => setDirectoryUrl(e.target.value)}
+                onChange={(e) => pickDirectory(e.target.value)}
                 className="mt-1.5 w-full rounded-md border bg-background px-2 py-1.5 font-mono text-xs"
               />
               <p className="mt-0.5 text-[10px] text-muted-foreground">
@@ -1553,6 +1566,8 @@ function AcmeIssueModal({
                 Leave both blank for Let's Encrypt. Only CAs like ZeroSSL or a
                 private CA require EAB. The HMAC is write-only — it's never
                 returned.
+                {directoryChanged &&
+                  " Changing the directory drops the stored EAB values: enter the new CA's, or leave both blank."}
               </p>
               <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
                 <FieldText
@@ -1566,7 +1581,7 @@ function AcmeIssueModal({
                   value={eabHmac}
                   onChange={setEabHmac}
                   placeholder={
-                    account?.eab_hmac_set
+                    account?.eab_hmac_set && !directoryChanged
                       ? "•••••• (set — leave blank to keep)"
                       : ""
                   }

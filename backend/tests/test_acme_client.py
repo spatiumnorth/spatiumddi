@@ -1709,3 +1709,45 @@ def test_nginx_proxies_acme_challenge_in_both_templates() -> None:
         pytest.skip("nginx templates are outside the api image; run from a checkout")
     for t in templates:
         assert "location /.well-known/acme-challenge/" in t.read_text(), str(t)
+
+
+@pytest.mark.asyncio
+async def test_put_account_directory_change_drops_eab_hmac_5303(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    _, token = await _superadmin(db_session)
+    await db_session.commit()
+    url = "/api/v1/appliance/acme/account"
+    old_dir = "https://acme-staging-v02.api.letsencrypt.org/directory"
+    new_dir = "https://acme.example.net/directory"
+    await client.put(
+        url,
+        json={"directory_url": old_dir, "eab_kid": "old-kid", "eab_hmac_b64": "c2VjcmV0"},
+        headers=_hdr(token),
+    )
+    # A different CA with no EAB values: the old CA's key ID and HMAC go.
+    r = await client.put(url, json={"directory_url": new_dir}, headers=_hdr(token))
+    assert r.status_code == 200
+    assert r.json()["eab_kid"] is None
+    assert r.json()["eab_hmac_set"] is False
+    audit = (
+        await db_session.execute(
+            select(AuditLog)
+            .where(AuditLog.resource_type == "acme_client_account", AuditLog.action == "update")
+            .order_by(AuditLog.timestamp.desc())
+        )
+    ).scalars()
+    assert next(iter(audit)).new_value["eab_hmac_cleared"] is True
+
+    # The new CA's own EAB values sent with the change are kept.
+    await client.put(
+        url,
+        json={"directory_url": old_dir, "eab_kid": "k2", "eab_hmac_b64": "bmV3"},
+        headers=_hdr(token),
+    )
+    r = await client.get(url, headers=_hdr(token))
+    assert r.json()["eab_kid"] == "k2"
+    assert r.json()["eab_hmac_set"] is True
+    # Same directory, no HMAC sent: still kept (write-only).
+    r = await client.put(url, json={"directory_url": old_dir, "eab_kid": "k2"}, headers=_hdr(token))
+    assert r.json()["eab_hmac_set"] is True

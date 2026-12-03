@@ -314,11 +314,15 @@ async def upsert_account(
     (Fernet-encrypted at rest); the CA-side ``account_url`` is left NULL
     and filled lazily by the orchestrator's ``ensure_account`` on the
     first order. Changing ``directory_url`` on an existing row clears the
-    cached ``account_url`` so the next order re-registers at the new CA.
+    cached ``account_url`` so the next order re-registers at the new CA,
+    and drops the stored EAB HMAC: it was issued by the old CA, and the
+    dialog asks for the new CA's values (or none) instead (#5303). A new
+    ``eab_hmac_b64`` sent with the change is kept.
     """
     directory_url = await _require_https(body.directory_url)
 
     row = await _get_account(db)
+    hmac_cleared = False
     action = "update" if row is not None else "create"
     if row is not None and (
         row.directory_url != directory_url or row.eab_kid != body.eab_kid or body.eab_hmac_b64
@@ -344,6 +348,9 @@ async def upsert_account(
         if row.directory_url != directory_url:
             # Re-pointed at a different CA — force re-registration.
             row.account_url = None
+            hmac_cleared = row.eab_hmac_encrypted is not None and not body.eab_hmac_b64
+            if hmac_cleared:
+                row.eab_hmac_encrypted = None
         row.directory_url = directory_url
         row.email = body.email
         row.eab_kid = body.eab_kid
@@ -373,6 +380,7 @@ async def upsert_account(
                 "email": row.email,
                 "eab_kid": row.eab_kid,
                 "eab_hmac_set": row.eab_hmac_encrypted is not None,
+                **({"eab_hmac_cleared": True} if hmac_cleared else {}),
             },
             result="success",
         )
