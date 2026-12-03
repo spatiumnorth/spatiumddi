@@ -64,6 +64,9 @@ describe("feedSkippedTitle", () => {
   it("leads with what was enforced and reads as information (#4037)", () => {
     const l = {
       entry_count: 190144,
+      enabled: true,
+      applied_group_ids: ["g1"],
+      applied_view_ids: [],
       feed_parse_skipped: {
         regex: 22,
         modifier: 0,
@@ -94,5 +97,30 @@ describe("feedSkippedTitle", () => {
     );
     expect(t).not.toContain("enforced");
     expect(t).toContain("2 rule(s) in the feed were set aside");
+  });
+
+  // #5108: "enforced" is only true for a list a server renders.
+  it("does not say entries are enforced for a list that blocks nothing (#5108)", () => {
+    const base = {
+      entry_count: 1,
+      enabled: true,
+      applied_group_ids: ["g1"],
+      applied_view_ids: [],
+      feed_parse_skipped: { regex: 1, modifier: 0, badfilter: 0, malformed: 0 },
+    };
+    const t = (o: Record<string, unknown>) =>
+      feedSkippedTitle({ ...base, ...o } as unknown as DNSBlockList);
+    expect(t({})).toContain("1 entry enforced.");
+    expect(t({ enabled: false })).not.toContain("enforced");
+    expect(t({ enabled: false })).toContain("disabled");
+    const none = t({ applied_group_ids: [] });
+    expect(none).not.toContain("entry enforced");
+    expect(none).toContain("applied to no group or view");
+    expect(t({ applied_view_ids: ["v1"], applied_group_ids: [] })).toContain(
+      "entry enforced.",
+    );
+    const nr = t({ unapplied_warning: "No server renders it." });
+    expect(nr).not.toContain("entry enforced");
+    expect(nr).toContain("no server of its groups renders");
   });
 });

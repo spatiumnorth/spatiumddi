@@ -20,6 +20,21 @@ const MALFORMED_REASONS: [keyof DNSBlockListFeedSkipped, string][] = [
   ["other", "of some other shape (a path, or a character a name cannot carry)"],
 ];
 
+/** "enforced" only for a list a server can render: enabled, applied to a
+ *  group or a view, and with no group that cannot render it (#5108). The
+ *  row says nothing else about the list, so anything less must not claim it. */
+function enforcedWord(l: DNSBlockList): string {
+  if (!l.enabled) return "in the list, which is disabled and blocks nothing";
+  if (
+    (l.applied_group_ids?.length ?? 0) + (l.applied_view_ids?.length ?? 0) ===
+    0
+  )
+    return "in the list, which is applied to no group or view and blocks nothing yet";
+  if (l.unapplied_warning)
+    return "in the list, which no server of its groups renders";
+  return "enforced";
+}
+
 /** What the refresh enforced and what it set aside, in plain words (#4037).
  *  Leads with the list's entry count (all that the row carries; it includes
  *  any entries added by hand), then the skipped total and why. Information,
@@ -29,7 +44,7 @@ export function feedSkippedTitle(l: DNSBlockList): string {
   if (!s) return "";
   const enforced =
     typeof l.entry_count === "number"
-      ? `${l.entry_count.toLocaleString("en-US")} ${pluralize(l.entry_count, "entry", "entries")} enforced. `
+      ? `${l.entry_count.toLocaleString("en-US")} ${pluralize(l.entry_count, "entry", "entries")} ${enforcedWord(l)}. `
       : "";
   if (!s.regex && !s.modifier && !s.badfilter && !s.malformed && s.invalid_name)
     return (
