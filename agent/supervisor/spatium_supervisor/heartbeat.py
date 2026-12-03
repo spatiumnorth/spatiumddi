@@ -1317,6 +1317,10 @@ def drain_housekeeping(timeout_s: float) -> bool:
 # ``unknown`` when no row accepts the credential). Mirrors
 # ``REVOCATION_HEADER`` in ``backend/app/api/v1/appliance/supervisor.py``.
 REVOCATION_HEADER = "X-Spatium-Revocation"
+# #5175 — a 403 whose certificate has expired. Not a revocation (no strike):
+# the node keeps serving, and the operator is told in the log what to do.
+CERT_ERROR_HEADER = "X-Spatium-Cert-Error"
+CERT_EXPIRED_CODE = "supervisor_cert_expired"
 # The 403 details a control plane from before the header answered for the
 # same two refusals. Recognised so a supervisor upgraded ahead of its
 # control plane still stops when it is revoked or deleted.
@@ -1332,6 +1336,14 @@ def _refusal_detail(resp: httpx.Response) -> str | None:
     except (ValueError, AttributeError):
         return None
     return detail if isinstance(detail, str) else None
+
+
+def _cert_expired(resp: httpx.Response) -> bool:
+    """True when the control plane refused with the expired-certificate code
+    (#5175): the header, or the code leading the detail."""
+    if resp.headers.get(CERT_ERROR_HEADER, "").strip().lower() == CERT_EXPIRED_CODE:
+        return True
+    return (_refusal_detail(resp) or "").startswith(CERT_EXPIRED_CODE)
 
 
 def revocation_reason(resp: httpx.Response) -> str | None:
@@ -1611,6 +1623,15 @@ def heartbeat_once(
     if resp is None:
         return None
     revocation = revocation_reason(resp)
+    if revocation is None and resp.status_code == 403 and _cert_expired(resp):
+        log.error(
+            "supervisor.heartbeat.cert_expired",
+            code=CERT_EXPIRED_CODE,
+            detail=_refusal_detail(resp),
+            appliance_id=str(appliance_id),
+            action="re-key this appliance from the Fleet page; role services keep serving",
+        )
+        return False
     if revocation is None and resp.status_code in (403, 404):
         # #2798 — a refusal that is NOT the control plane's revocation
         # answer: a 404 (a proxy, an api whose router is not mounted, an

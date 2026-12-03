@@ -2070,6 +2070,44 @@ export function ReplacementCodeModal({
 // in the Appliances list. Empty assigned_roles → ``—``; non-empty
 // renders one chip per role with colour driven by the supervisor's
 // last ``role_switch_state`` heartbeat.
+// The supervisor mTLS cert is renewed automatically on a heartbeat once it is
+// inside SUPERVISOR_CERT_RENEWAL_DAYS (#5175). Still inside the window means
+// the appliance is not heartbeating (or the CA is unreadable), so warn;
+// past expiry the supervisor is locked out until it is re-keyed.
+export const SUPERVISOR_CERT_RENEWAL_DAYS = 30;
+
+export function SupervisorCertChip({ iso }: { iso: string }) {
+  const expiresAt = new Date(iso);
+  const days = Math.floor((expiresAt.getTime() - Date.now()) / 86_400_000);
+  let cls: string;
+  let label: string;
+  let title = `Supervisor certificate expires ${expiresAt.toLocaleString()}`;
+  if (days < 0) {
+    cls = "bg-rose-500/10 text-rose-700 dark:text-rose-300";
+    label = `expired ${-days}d ago`;
+    title += ". The supervisor can no longer authenticate; re-key it.";
+  } else if (days <= SUPERVISOR_CERT_RENEWAL_DAYS) {
+    cls = "bg-amber-500/10 text-amber-700 dark:text-amber-300";
+    label = `renewal due · ${days}d`;
+    title +=
+      ". Renews automatically on the next heartbeat; if this persists the appliance is not heartbeating.";
+  } else {
+    cls = "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+    label = `${days}d remaining`;
+  }
+  return (
+    <span
+      className={cn(
+        "whitespace-nowrap rounded-full px-1.5 py-0.5 font-mono text-[10px]",
+        cls,
+      )}
+      title={title}
+    >
+      {label}
+    </span>
+  );
+}
+
 export function ServiceChipList({ row }: { row: ApplianceRow }) {
   const services = serviceChips(row);
   if (services.length === 0) {
@@ -2327,6 +2365,7 @@ function ApplianceTableSection({
                 <th className="px-4 py-3 text-left font-medium">Slots</th>
                 <th className="px-4 py-3 text-left font-medium">Fingerprint</th>
                 <th className="px-4 py-3 text-left font-medium">Paired</th>
+                <th className="px-4 py-3 text-left font-medium">Cert</th>
                 <th className="px-4 py-3 text-left font-medium">Last seen</th>
                 <th className="px-4 py-3 text-right font-medium">Actions</th>
               </tr>
@@ -2524,6 +2563,13 @@ export function ApplianceTableRow({
         {relativeTime(row.paired_at)}
         {row.paired_from_ip && (
           <div className="font-mono">{row.paired_from_ip}</div>
+        )}
+      </td>
+      <td className="px-4 py-3 text-xs">
+        {row.state === "approved" && row.cert_expires_at ? (
+          <SupervisorCertChip iso={row.cert_expires_at} />
+        ) : (
+          <span className="text-muted-foreground">—</span>
         )}
       </td>
       <td className="px-4 py-3 text-xs text-muted-foreground">
@@ -2908,9 +2954,14 @@ export function ApplianceDrilldownModal({
               </dd>
               <dt className="text-muted-foreground">Expires</dt>
               <dd>
-                {row.cert_expires_at
-                  ? new Date(row.cert_expires_at).toLocaleString()
-                  : "—"}
+                {row.cert_expires_at ? (
+                  <>
+                    {new Date(row.cert_expires_at).toLocaleString()}{" "}
+                    <SupervisorCertChip iso={row.cert_expires_at} />
+                  </>
+                ) : (
+                  "—"
+                )}
               </dd>
             </dl>
           </div>

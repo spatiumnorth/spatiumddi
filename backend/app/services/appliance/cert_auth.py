@@ -177,6 +177,26 @@ class CertAuthFailed(HTTPException):
         self.reason = reason
 
 
+# #5175 — the code a supervisor can read off a refusal caused by an expired
+# certificate. It rides in the ``X-Spatium-Cert-Error`` header and leads the
+# 403's ``detail``; the status stays 403 so an older supervisor behaves as before.
+CERT_ERROR_HEADER = "X-Spatium-Cert-Error"
+CERT_EXPIRED_CODE = "supervisor_cert_expired"
+
+
+class CertAuthExpired(CertAuthFailed):
+    """403 — the cert chains to our CA and names this row, but its validity
+    window has passed (or not yet begun). Raised only after the chain
+    verified, so the code is never offered for a forged certificate."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.detail = (
+            f"{CERT_EXPIRED_CODE}: the appliance certificate has expired; re-key it from Fleet."
+        )
+        self.headers = {CERT_ERROR_HEADER: CERT_EXPIRED_CODE}
+
+
 class CertAuthReplayed(CertAuthFailed):
     """401 — a valid signature that has already been accepted once. Not a
     reason to fall back to another credential: the request is a repeat."""
@@ -370,7 +390,7 @@ async def authenticate_cert(
     not_before = cert.not_valid_before_utc
     not_after = cert.not_valid_after_utc
     if now < not_before or now > not_after:
-        raise CertAuthFailed(f"cert expired or not yet valid (window {not_before} → {not_after})")
+        raise CertAuthExpired(f"cert expired or not yet valid (window {not_before} → {not_after})")
 
     # ── 4. Subject CN → appliance row. ────────────────────────────
     try:
