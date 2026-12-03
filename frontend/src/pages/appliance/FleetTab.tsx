@@ -838,6 +838,8 @@ export function FleetTab({
   const { can } = usePermissions();
   const canReadCertStore =
     can("read", "certificate_store") || can("read", "appliance");
+  // #5070 — Let's Encrypt is offered only while security.certificates is on.
+  const acmeOn = useModuleOn("security.certificates");
 
   const { data, isLoading, isFetching, refetch, error } = useQuery({
     queryKey: ["appliance", "fleet"],
@@ -1204,9 +1206,7 @@ export function FleetTab({
         {
           key: "web-ui-certificate" as const,
           label: isApplianceHost ? "Web UI Certificate" : "TLS certificates",
-          summary: isApplianceHost
-            ? "TLS upload / CSR / Let's Encrypt."
-            : "Certificate store: upload / CSR / Let's Encrypt.",
+          summary: `${isApplianceHost ? "TLS" : "Certificate store:"} upload / CSR${acmeOn ? " / Let's Encrypt" : ""}.`,
         },
       ],
     },

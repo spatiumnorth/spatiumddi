@@ -343,29 +343,42 @@ export function CertificatesTab() {
 /** #5070 — what Let's Encrypt needs (module on) or how to get it (off). */
 function AcmeNote({ on, canToggle }: { on: boolean; canToggle: boolean }) {
   if (!on) {
+    // The page is /admin/features; the sidebar calls it "Features &
+    // Integrations", and toggling a module takes a superadmin.
+    const where =
+      "Features & Integrations → Certificates (ACME / Let's Encrypt)";
     return (
       <p className="mt-1 text-xs text-muted-foreground">
-        To issue a certificate from Let's Encrypt, turn on{" "}
+        To issue a certificate from Let's Encrypt,{" "}
         {canToggle ? (
-          <Link to="/admin/features" className="underline">
-            Settings → Features → Certificates (ACME / Let's Encrypt)
-          </Link>
+          <>
+            turn on{" "}
+            <Link to="/admin/features" className="underline">
+              {where}
+            </Link>
+          </>
         ) : (
-          <strong>
-            Settings → Features → Certificates (ACME / Let's Encrypt)
-          </strong>
+          <>
+            a superadmin has to turn on <strong>{where}</strong>
+          </>
         )}
         .
       </p>
     );
   }
+  // The built-in client writes the challenge TXT at _acme-challenge.<name>
+  // in the SpatiumDDI or cloud-driver zone that covers <name>; it does not
+  // follow a CNAME (services/acme_client/dns01.py), so a delegated
+  // _acme-challenge is the manual-TXT case, not an automatic one.
   return (
     <p className="mt-1 text-xs text-muted-foreground">
       Let's Encrypt only issues for names under a domain you own in public DNS:
-      either SpatiumDDI serves that zone publicly, or the public zone delegates{" "}
-      <code>_acme-challenge.&lt;name&gt;</code> to SpatiumDDI with a CNAME. For
-      an internal-only name (<code>.lan</code>, <code>.internal</code>, a domain
-      you don't own), generate a CSR here and sign it with your own CA.
+      it checks the challenge from the internet. SpatiumDDI publishes the{" "}
+      <code>_acme-challenge</code> TXT record itself when it serves that zone
+      publicly or manages it through a cloud DNS provider; otherwise you publish
+      it yourself (manual challenge). For an internal-only name (
+      <code>.lan</code>, <code>.internal</code>, a domain you don't own),
+      generate a CSR here and sign it with your own CA.
     </p>
   );
 }

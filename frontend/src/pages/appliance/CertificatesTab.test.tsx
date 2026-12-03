@@ -341,19 +341,45 @@ describe("CertificatesTab, a CSR-pending row's Paste signed cert (#3419)", () =>
 });
 
 describe("CertificatesTab Let's Encrypt offer (#5070)", () => {
+  const WHERE =
+    /Features & Integrations → Certificates \(ACME \/ Let's Encrypt\)/;
+
   it.each([true, false])(
-    "module off: no button, names the Features toggle (appliance=%s)",
+    "module off: no button, links the Features toggle (appliance=%s)",
     async (isAppliance) => {
       acmeModule.on = false;
       renderTab(isAppliance);
       await screen.findByText("issued-cert");
       expect(screen.queryByText("Issue via Let's Encrypt")).toBeNull();
-      expect(
-        screen.getByText(/Settings → Features → Certificates/),
-      ).toBeTruthy();
+      const link = screen.getByRole("link", { name: WHERE });
+      expect(link.getAttribute("href")).toBe("/admin/features");
       expect(screen.queryByText(/or issue one with Let's Encrypt/)).toBeNull();
     },
   );
+
+  it("module off, not a superadmin: names the toggle without a link", async () => {
+    acmeModule.on = false;
+    grants.current = new Set([
+      "write:certificate_store",
+      "read:certificate_store",
+    ]);
+    renderTab(false);
+    await screen.findByText("issued-cert");
+    expect(screen.getByText(WHERE)).toBeTruthy();
+    expect(screen.queryByRole("link", { name: WHERE })).toBeNull();
+    expect(screen.getByText(/a superadmin has to turn on/)).toBeTruthy();
+  });
+
+  it("module off, empty store: the empty state does not offer Let's Encrypt", async () => {
+    acmeModule.on = false;
+    vi.mocked(applianceTlsApi.list).mockResolvedValueOnce([]);
+    renderTab(false);
+    await screen.findByText("No certificates yet");
+    expect(screen.queryByText(/Let's Encrypt\./)).toBeNull();
+    expect(
+      screen.getByText(/generate a CSR so a CA can sign one\.$/),
+    ).toBeTruthy();
+  });
 
   it.each([true, false])(
     "module on: button plus the public-domain note (appliance=%s)",
@@ -362,9 +388,11 @@ describe("CertificatesTab Let's Encrypt offer (#5070)", () => {
       await screen.findByText("issued-cert");
       expect(screen.getByText("Issue via Let's Encrypt")).toBeTruthy();
       expect(
-        screen.getByText(/only issues for names under a domain/),
+        screen.getByText(/only issues for names under a domain you own/),
       ).toBeTruthy();
-      expect(screen.queryByText(/Settings → Features/)).toBeNull();
+      expect(screen.getByText(/sign it with your own CA/)).toBeTruthy();
+      expect(screen.queryByText(/CNAME/)).toBeNull();
+      expect(screen.queryByText(/Features & Integrations/)).toBeNull();
     },
   );
 });
