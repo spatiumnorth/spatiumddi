@@ -148,8 +148,11 @@ export function plainRedChips(source: string): string[] {
 // "text-emerald-600" : "text-destructive"}`}`. No scan above reads a class
 // that is not a literal, so every Test Connection dialog drew its failure
 // unannounced (#5123). Such a line needs a role (status when ok, alert not).
+// Any `className={...}` expression counts, not just a template or cn(): the IP
+// detail Wake line built its class as `{"a " + (msg.ok ? "x" : "y")}` and a
+// scan keyed on `{\`` / `{cn(` walked past it (#5213).
 const RESULT_OPENING =
-  /<(?<tag>span|p|div)\b(?<attrs>[^<>]*?\bclassName=(?:\{`|\{cn\()[^<>]*?)>/g;
+  /<(?<tag>span|p|div)\b(?<attrs>[^<>]*?\bclassName=\{[^<>]*?)>/g;
 
 export function plainResultLines(source: string): string[] {
   const out: string[] = [];
@@ -308,6 +311,11 @@ describe("dialog refusals are announced (#3821)", () => {
     expect(plainResultLines(run)).toEqual(["line 1"]);
     const cnBox = `function X(){ return <div className={cn("p-2", r.ok ? "bg-emerald-50" : "bg-rose-50 text-rose-800")}>x</div>; }`;
     expect(plainResultLines(cnBox)).toEqual(["line 1"]);
+    const concat = `<div className={"a " + (m.ok ? "text-emerald-700" : "text-destructive")}>x</div>`;
+    expect(plainResultLines(concat)).toEqual(["line 1"]);
+    expect(
+      plainResultLines(concat.replace("<div ", '<div role="alert" ')),
+    ).toEqual([]);
   });
 
   it("no error or refusal box is drawn without a role", () => {
