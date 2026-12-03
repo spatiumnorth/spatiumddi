@@ -5,7 +5,8 @@ import type { CustomField } from "@/lib/api";
 // Bulk-edit "Custom fields (merge)" section shared by the address and subnet
 // Bulk edit dialogs (#4304). A field is written only when its own box is
 // ticked; a ticked field left empty is sent as null, which the bulk-edit
-// APIs read as "remove this key". The dialog builds the payload from
+// APIs read as "remove this key". A ticked boolean has no empty state: it
+// starts as false (No), the value its unchecked box shows (#5159). The dialog builds the payload from
 // `optIn` + `values` (see `bulkCustomFieldChanges` in ./bulk-custom-fields).
 
 const inputCls =
@@ -59,12 +60,21 @@ export function BulkCustomFieldsSection({
                     <input
                       type="checkbox"
                       checked={checked}
-                      onChange={(e) =>
+                      onChange={(e) => {
                         onOptInChange((prev) => ({
                           ...prev,
                           [def.name]: e.target.checked,
-                        }))
-                      }
+                        }));
+                        // A boolean's box is drawn unchecked, which reads as
+                        // No: store that so Apply writes false, not null (#5159).
+                        if (e.target.checked && def.field_type === "boolean") {
+                          onValuesChange((prev) =>
+                            typeof prev[def.name] === "boolean"
+                              ? prev
+                              : { ...prev, [def.name]: false },
+                          );
+                        }
+                      }}
                     />
                     {def.label}
                   </label>
