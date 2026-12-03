@@ -523,6 +523,10 @@ function PolicyEditor({
     queryKey: ["change-requests", "policies", "gateable"],
     queryFn: () => changeRequestsApi.gateablePairs(),
   });
+  // A failed read with no earlier answer leaves the list unknown (#5228): say
+  // so, and hold Save for a new policy. A failed refetch over an answer
+  // already held keeps that answer, so it neither warns nor holds Save.
+  const gateableUnread = gateable.data === undefined;
   const actionOptions = [
     ...new Set([
       ...(gateable.data ?? []).map((p) => p.action),
@@ -711,7 +715,7 @@ function PolicyEditor({
           </span>
         </label>
 
-        {gateable.isError && (
+        {gateable.isError && gateableUnread && (
           <FormError>
             <ListReadError
               error={gateable.error}
@@ -728,7 +732,7 @@ function PolicyEditor({
           </HeaderButton>
           <HeaderButton
             variant="primary"
-            disabled={mutation.isPending || (!existing && !gateable.isSuccess)}
+            disabled={mutation.isPending || (!existing && gateableUnread)}
             onClick={() => {
               setError(null);
               // Never swap a TTL the server would refuse for a default (#4911).

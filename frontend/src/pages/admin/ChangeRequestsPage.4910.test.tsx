@@ -56,13 +56,11 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-async function openNew() {
+async function openNew(
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+) {
   render(
-    <QueryClientProvider
-      client={
-        new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      }
-    >
+    <QueryClientProvider client={client}>
       <MemoryRouter>
         <ChangeRequestsPage />
       </MemoryRouter>
@@ -102,6 +100,38 @@ describe("Approval policy dialog", { timeout: 30000 }, () => {
       (screen.getByRole("button", { name: "Save" }) as HTMLButtonElement)
         .disabled,
     ).toBe(true);
+  });
+
+  it("keeps an answer already held when a refetch fails (#5228)", async () => {
+    h.failGateable = true;
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    client.setQueryData(
+      ["change-requests", "policies", "gateable"],
+      [
+        { action: "admin", resource_type: "manage_block_sync" },
+        { action: "delete", resource_type: "subnet" },
+      ],
+    );
+    await openNew(client);
+    await waitFor(
+      () =>
+        expect(
+          client.getQueryState(["change-requests", "policies", "gateable"])
+            ?.status,
+        ).toBe("error"),
+      { timeout: 10000 },
+    );
+    const opts = Array.from(
+      (screen.getByLabelText("Action") as HTMLSelectElement).options,
+    ).map((o) => o.value);
+    expect(opts).toEqual(["admin", "delete"]);
+    expect(screen.queryByText(/couldn't load/i)).toBeNull();
+    expect(
+      (screen.getByRole("button", { name: "Save" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(false);
   });
 
   it("refuses a TTL of 0 or blank without saving 168", async () => {
