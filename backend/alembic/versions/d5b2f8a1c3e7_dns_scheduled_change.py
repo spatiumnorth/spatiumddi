@@ -1,7 +1,7 @@
 """Scheduled DNS record changes (#4830).
 
 Revision ID: d5b2f8a1c3e7
-Revises: c4d8e1a7b9f2
+Revises: f4a7d2c81e59
 Create Date: 2026-11-27 12:00:00
 
 Adds ``dns_scheduled_change``: a record create / update / delete held until a
@@ -17,7 +17,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "d5b2f8a1c3e7"
-down_revision: str | None = "c4d8e1a7b9f2"
+down_revision: str | None = "f4a7d2c81e59"
 branch_labels = None
 depends_on = None
 
