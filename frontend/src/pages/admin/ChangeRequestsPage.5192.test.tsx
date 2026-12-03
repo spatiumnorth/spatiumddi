@@ -1,8 +1,9 @@
 /**
  * @vitest-environment jsdom
  *
- * The approval-policy dialog offers only what the server gates (#4910) and
- * refuses a TTL the server would refuse instead of saving 168 (#4911).
+ * The Threshold hint and the Policies list say what a threshold above 1 does
+ * today: nothing, because every gated operation is counted one row at a time
+ * (#5192).
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
