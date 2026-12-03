@@ -94,57 +94,160 @@ const same = (a: unknown, b: unknown) =>
   JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
 
 /**
+ * An entry the operator changed in the dialog was also changed by another
+ * client while the dialog was open (#5178). The Save is refused rather than
+ * putting one of the two values over the other with no word.
+ */
+export class StaleEntriesError extends Error {
+  constructor(readonly entries: string[]) {
+    super(
+      `${entries.join(", ")} ${entries.length === 1 ? "was" : "were"} ` +
+        "changed by someone else since this dialog opened, and you changed " +
+        (entries.length === 1 ? "it" : "them") +
+        " too. Nothing was saved. Close the dialog and open it again to see " +
+        "the stored values, then make your change.",
+    );
+    this.name = "StaleEntriesError";
+  }
+}
+
+/**
  * Three-way merge of a keyed collection (#5178). `was` is what the dialog read
  * when it opened, `mine` what the operator left in the form, `fresh` what is
  * stored now. Only the entries the operator changed (added, edited, removed)
  * are applied onto `fresh`; every other entry stays as stored, so a change
- * another client made while the dialog was open is not put back.
+ * another client made while the dialog was open is not put back. An entry
+ * both sides changed, to different results, throws `StaleEntriesError`
+ * naming it (`label` turns a key into the name the operator sees).
  */
 export function mergeKeyed<T>(
   was: Record<string, T>,
   mine: Record<string, T>,
   fresh: Record<string, T>,
+  label: (key: string) => string = (k) => k,
 ): Record<string, T> {
+  const has = (m: Record<string, T>, k: string) =>
+    Object.prototype.hasOwnProperty.call(m, k);
   const out: Record<string, T> = { ...fresh };
-  for (const k of Object.keys(mine)) {
-    if (!(k in was) || !same(was[k], mine[k])) out[k] = mine[k];
+  const conflicts: string[] = [];
+  for (const k of new Set([...Object.keys(was), ...Object.keys(mine)])) {
+    const inW = has(was, k);
+    const inM = has(mine, k);
+    const inF = has(fresh, k);
+    const mineChanged = inW !== inM || (inW && !same(was[k], mine[k]));
+    if (!mineChanged) continue;
+    const freshChanged = inW !== inF || (inW && !same(was[k], fresh[k]));
+    if (freshChanged) {
+      // Both changed it: fine only when they agree.
+      if (inM !== inF || (inM && !same(mine[k], fresh[k])))
+        conflicts.push(label(k));
+      continue;
+    }
+    if (inM) out[k] = mine[k];
+    else delete out[k];
   }
-  for (const k of Object.keys(was)) {
-    if (!(k in mine)) delete out[k];
+  if (conflicts.length) throw new StaleEntriesError(conflicts);
+  return out;
+}
+
+/**
+ * `mergeKeyed` over a list whose entries each carry a key. Stored order is
+ * kept and entries new to the list go last; an entry whose key is null (a
+ * row not stored yet) is always new. A list with two entries under one key
+ * has no per-entry merge, so it is applied whole only when nothing else
+ * changed it since the dialog opened, and refused otherwise.
+ */
+export function mergeList<T>(
+  was: T[],
+  mine: T[],
+  fresh: T[],
+  key: (e: T) => string | null,
+  label: (e: T) => string,
+  whole: string,
+): T[] {
+  const index = (l: T[]): Record<string, T> | null => {
+    const m: Record<string, T> = {};
+    for (const e of l) {
+      const k = key(e);
+      if (k === null) continue;
+      if (Object.prototype.hasOwnProperty.call(m, k)) return null;
+      m[k] = e;
+    }
+    return m;
+  };
+  const w = index(was);
+  const m = index(mine);
+  const f = index(fresh);
+  if (!w || !m || !f) {
+    if (!same(was, fresh)) throw new StaleEntriesError([whole]);
+    return mine;
+  }
+  // An entry is named as it is stored now, the name the operator finds
+  // when the dialog is opened again.
+  const labels: Record<string, string> = {};
+  for (const e of [...fresh, ...was, ...mine]) {
+    const k = key(e);
+    if (k !== null && !Object.prototype.hasOwnProperty.call(labels, k))
+      labels[k] = label(e);
+  }
+  const merged = mergeKeyed(w, m, f, (k) => labels[k] ?? k);
+  const out: T[] = [];
+  const seen = new Set<string>();
+  for (const e of fresh) {
+    const k = key(e);
+    if (k !== null && Object.prototype.hasOwnProperty.call(merged, k)) {
+      out.push(merged[k]);
+      seen.add(k);
+    }
+  }
+  for (const e of mine) {
+    const k = key(e);
+    if (k === null) out.push(e);
+    else if (!seen.has(k) && Object.prototype.hasOwnProperty.call(merged, k)) {
+      out.push(merged[k]);
+      seen.add(k);
+    }
   }
   return out;
 }
 
-const optionListKey = (o: DHCPOption): string =>
-  o.code > 0 ? `#${o.code}` : (o.name ?? "");
+/** The name an option key is shown under in a refusal. */
+export function optionLabel(key: string): string {
+  const code = optionKeyCode(key);
+  return code > 0 && !key.endsWith(String(code))
+    ? `${key} (option ${code})`
+    : key;
+}
 
-/** `mergeKeyed` over a scope's option list (keyed by code, else name). */
+/** An option as the merge compares and returns it (a stored `name: null`
+ *  and a missing name are the same option). */
+export const canonOption = (o: DHCPOption): DHCPOption => ({
+  code: o.code,
+  name: o.name ?? undefined,
+  value: o.value,
+});
+
+/** `mergeList` over a scope's option list (keyed by code, else name). */
 export function mergeOptionList(
   was: DHCPOption[],
   mine: DHCPOption[],
   fresh: DHCPOption[],
 ): DHCPOption[] {
-  const index = (l: DHCPOption[]): Record<string, DHCPOption> =>
-    Object.fromEntries(
-      l.map((o): [string, DHCPOption] => [optionListKey(o), o]),
-    );
-  const merged = mergeKeyed(index(was), index(mine), index(fresh));
-  // Keep the stored order; entries new to the list go last.
-  const out: DHCPOption[] = [];
-  const seen = new Set<string>();
-  for (const o of fresh) {
-    const k = optionListKey(o);
-    const kept = merged[k];
-    if (kept !== undefined) {
-      out.push(kept);
-      seen.add(k);
-    }
-  }
-  for (const [k, o] of Object.entries(merged)) if (!seen.has(k)) out.push(o);
-  return out;
+  return mergeList(
+    was.map(canonOption),
+    mine.map(canonOption),
+    fresh.map(canonOption),
+    (o) => (o.code > 0 ? `#${o.code}` : (o.name ?? "")),
+    (o) =>
+      o.code > 0
+        ? `${o.name ? `${o.name} ` : ""}(option ${o.code})`
+        : o.name || "a custom option",
+    "the DHCP options",
+  );
 }
 
-/** Set-style merge of a plain string list (relay addresses). */
+/** Set-style merge of a plain string list (relay addresses): an address is
+ *  either in the list or not, so the two sides cannot disagree on one. */
 export function mergeStringList(
   was: string[],
   mine: string[],

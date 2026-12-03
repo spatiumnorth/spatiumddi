@@ -13,6 +13,7 @@ import { Modal, Field, Btns, inputCls, errMsg } from "./_shared";
 import { DHCPOptionsEditor } from "./DHCPOptionsEditor";
 import {
   mergeKeyed,
+  optionLabel,
   optionsFromMap,
   optionsToMap,
   rawPrefixFor,
@@ -97,7 +98,8 @@ function OptionTemplateModalForm({
       if (diff.options) {
         // The API stores the map it is sent, so re-read the template and apply
         // only the options the operator changed onto what is stored now
-        // (#5178); another client's change to a different option stays.
+        // (#5178); another client's change to a different option stays, and
+        // one to the same option refuses the Save (StaleEntriesError).
         const stored = (await dhcpApi.listOptionTemplates(groupId)).find(
           (t) => t.id === template!.id,
         );
@@ -110,6 +112,7 @@ function OptionTemplateModalForm({
             optionsToMap(optionsFromMap(template!.options), rawPrefix),
             optionsDict,
             storedMap,
+            optionLabel,
           );
           if (JSON.stringify(merged) === JSON.stringify(storedMap))
             delete diff.options;

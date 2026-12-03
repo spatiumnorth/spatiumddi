@@ -6,7 +6,12 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { dhcpApi, type DHCPClientClass, type DHCPOption } from "@/lib/api";
 import { Modal, Field, Btns, inputCls, errMsg } from "./_shared";
 import { DHCPOptionsEditor } from "./DHCPOptionsEditor";
-import { mergeKeyed, optionsFromMap, optionsToMap } from "./dhcpOptionKeys";
+import {
+  mergeKeyed,
+  optionLabel,
+  optionsFromMap,
+  optionsToMap,
+} from "./dhcpOptionKeys";
 
 type CreateClientClassModalProps = {
   klass?: DHCPClientClass;
@@ -80,7 +85,8 @@ function ClientClassModalForm({
       if (diff.options) {
         // The API stores the map it is sent, so re-read the class and apply
         // only the options the operator changed onto what is stored now
-        // (#5178); another client's change to a different option stays.
+        // (#5178); another client's change to a different option stays, and
+        // one to the same option refuses the Save (StaleEntriesError).
         const stored = (await dhcpApi.listClientClasses(groupId)).find(
           (c) => c.id === klass!.id,
         );
@@ -89,6 +95,7 @@ function ClientClassModalForm({
             optionsToMap(optionsFromMap(klass!.options)),
             optionsDict,
             optionsToMap(optionsFromMap(stored.options)),
+            optionLabel,
           );
           if (
             JSON.stringify(merged) ===

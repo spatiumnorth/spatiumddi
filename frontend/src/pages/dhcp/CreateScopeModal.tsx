@@ -19,6 +19,7 @@ import {
 } from "./_shared";
 import { DHCPOptionsEditor } from "./DHCPOptionsEditor";
 import {
+  canonOption,
   mergeOptionList,
   mergeStringList,
   optionKeyCode,
@@ -645,7 +646,8 @@ function ScopeModalForm({
         if (diff.options || diff.relay_addresses) {
           // The API stores each list as sent, so re-read the scope and apply
           // only the entries the operator changed onto what is stored now
-          // (#5178); another client's change to a different entry stays.
+          // (#5178); another client's change to a different entry stays, and
+          // one to the same option refuses the Save (StaleEntriesError).
           const stored = await dhcpApi.getScope(scope!.id);
           if (diff.options) {
             const merged = mergeOptionList(
@@ -653,7 +655,10 @@ function ScopeModalForm({
               options,
               stored.options ?? [],
             );
-            if (JSON.stringify(merged) === JSON.stringify(stored.options ?? []))
+            if (
+              JSON.stringify(merged) ===
+              JSON.stringify((stored.options ?? []).map(canonOption))
+            )
               delete diff.options;
             else diff.options = merged;
           }
