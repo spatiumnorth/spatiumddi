@@ -46,7 +46,7 @@ describe("Reapply dialog (#3895)", () => {
     error: "",
   };
 
-  it("lists each skipped instance with its reason and the cap", () => {
+  it("lists each skipped instance with its reason and no rerun promise", () => {
     render(
       <ReapplyConfirmModal
         {...base}
@@ -56,7 +56,6 @@ describe("Reapply dialog (#3895)", () => {
           instances_total: 201,
           instances_processed: 199,
           instances_skipped: 1,
-          cap_reached: true,
           skipped: [
             {
               target_id: "b1",
@@ -70,7 +69,7 @@ describe("Reapply dialog (#3895)", () => {
     expect(screen.getByRole("status").textContent).toMatch(/skipped 1/);
     expect(screen.getByText(/child overlaps/)).toBeTruthy();
     expect(screen.getByText(/10\.46\.0\.0\/16/)).toBeTruthy();
-    expect(screen.getByText(/200 handled per call/)).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/run Reapply again/);
   });
 
   it("says before the press that tags and custom fields are merged", () => {

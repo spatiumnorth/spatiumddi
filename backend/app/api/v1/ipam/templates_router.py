@@ -270,16 +270,12 @@ class TemplateReapplyAllResponse(BaseModel):
     instances_total: int
     instances_processed: int
     instances_skipped: int
-    cap_reached: bool
     # #3895 — one row per skipped instance with the reason it was left as it
     # was (each instance is reapplied whole or not at all).
     skipped: list[TemplateReapplySkip] = []
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────
-
-
-_REAPPLY_CAP = 200
 
 
 async def _serialize(db: Any, row: IPAMTemplate) -> IPAMTemplateResponse:
@@ -579,9 +575,10 @@ async def reapply_all(
     template_id: uuid.UUID, current_user: CurrentUser, db: DB
 ) -> TemplateReapplyAllResponse:
     """Stamp the template across every recorded instance with
-    ``force=True``. Capped at 200 instances/call — for templates with
-    a wider blast radius the operator should run multiple calls or
-    fall back to per-row ``/apply``.
+    ``force=True``. Every instance is taken in one call (#5106) — a
+    cap would leave the rest to a second run that takes the same list
+    again. Each instance runs in its own savepoint, so one refused
+    instance never undoes the others.
     """
     template = await db.get(IPAMTemplate, template_id)
     if template is None:
@@ -601,8 +598,7 @@ async def reapply_all(
     if template.applies_to == "block":
         block_instances = await find_block_instances(db, template.id)
         total = len(block_instances)
-        cap_reached = total > _REAPPLY_CAP
-        for block_target in block_instances[:_REAPPLY_CAP]:
+        for block_target in block_instances:
             # Whole-or-nothing per instance (#3895): the stamp and the carve
             # share a savepoint, so a refused carve leaves the block's own
             # fields as they were instead of committing the stamp alone.
@@ -624,8 +620,7 @@ async def reapply_all(
     else:
         subnet_instances = await find_subnet_instances(db, template.id)
         total = len(subnet_instances)
-        cap_reached = total > _REAPPLY_CAP
-        for subnet_target in subnet_instances[:_REAPPLY_CAP]:
+        for subnet_target in subnet_instances:
             try:
                 async with db.begin_nested():
                     apply_template_to_subnet(template, subnet_target, force=True)
@@ -651,7 +646,6 @@ async def reapply_all(
             "instances_total": total,
             "instances_processed": processed,
             "instances_skipped": len(skipped_rows),
-            "cap_reached": cap_reached,
             "skipped": [r.model_dump(mode="json") for r in skipped_rows],
         },
     )
@@ -662,6 +656,5 @@ async def reapply_all(
         instances_total=total,
         instances_processed=processed,
         instances_skipped=len(skipped_rows),
-        cap_reached=cap_reached,
         skipped=skipped_rows,
     )

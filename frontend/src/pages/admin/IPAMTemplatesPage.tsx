@@ -659,12 +659,6 @@ export function ReapplyConfirmModal({
               : ""}
             .
           </p>
-          {result.cap_reached && (
-            <p className="text-amber-600">
-              More instances exist than the 200 handled per call; run Reapply
-              again for the rest.
-            </p>
-          )}
           {result.skipped.length > 0 && (
             <ul className="list-disc space-y-1 pl-5">
               {result.skipped.map((sk) => (
@@ -695,7 +689,7 @@ export function ReapplyConfirmModal({
           <code className="mx-1">force=True</code>, overwriting any operator
           overrides of the template&apos;s fields. Tags and custom fields are
           merged: the template&apos;s keys are set, and keys the template does
-          not hold are kept. Capped at 200 instances per call. An instance whose
+          not hold are kept. Every instance is handled in one run. An instance whose
           child layout cannot be carved is skipped and left as it was.
         </p>
         <p>
