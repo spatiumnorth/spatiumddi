@@ -10,6 +10,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const bulk = vi.fn();
+const addEntry = vi.fn();
+const addException = vi.fn();
+const deleteEntry = vi.fn();
 
 vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
@@ -44,9 +47,28 @@ vi.mock("@/lib/api", async () => {
             modified_at: "2026-01-01T00:00:00Z",
           },
         ]),
-      listEntries: () => Promise.resolve({ items: [], total: 0 }),
+      listEntries: () =>
+        Promise.resolve({
+          items: [
+            {
+              id: "e1",
+              list_id: "l1",
+              domain: "held.example.com",
+              entry_type: "block",
+              target: null,
+              is_wildcard: true,
+              reason: "",
+              source: "manual",
+              created_at: "2026-01-01T00:00:00Z",
+            },
+          ],
+          total: 1,
+        }),
       listExceptions: () => Promise.resolve([]),
       bulkAddEntries: (...a: unknown[]) => bulk(...a),
+      addEntry: (...a: unknown[]) => addEntry(...a),
+      addException: (...a: unknown[]) => addException(...a),
+      deleteEntry: (...a: unknown[]) => deleteEntry(...a),
     },
     dnsApi: {
       ...actual.dnsApi,
@@ -114,5 +136,56 @@ describe("blocking list Bulk Add Domains (#5211)", () => {
     await waitFor(() =>
       expect(screen.queryByText("Bulk Add Domains")).toBeNull(),
     );
+  });
+
+  it("says a refused Add, Add exception and Remove beside them", async () => {
+    const refused = (status: number, detail: string) =>
+      Object.assign(new Error(String(status)), {
+        response: { status, data: { detail } },
+      });
+    addEntry.mockRejectedValueOnce(
+      refused(409, "Domain already in this blocklist"),
+    );
+    addException.mockRejectedValueOnce(refused(422, "Invalid domain"));
+    deleteEntry.mockRejectedValueOnce(refused(404, "Entry not found"));
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <BlocklistsTab group={{ id: "g1", name: "G" } as never} />
+      </QueryClientProvider>,
+    );
+    await userEvent.click(await screen.findByText("my-list"));
+    await userEvent.type(
+      await screen.findByPlaceholderText("Domain to block"),
+      "held.example.com",
+    );
+    const [addBlocked, addAllowed] = screen.getAllByRole("button", {
+      name: "Add",
+    });
+    await userEvent.click(addBlocked);
+    await screen.findByText("Domain already in this blocklist");
+    // The typed domain is kept, so the operator can correct it.
+    expect(screen.getByPlaceholderText("Domain to block")).toHaveProperty(
+      "value",
+      "held.example.com",
+    );
+
+    await userEvent.type(screen.getByPlaceholderText("Domain to allow"), "x");
+    await userEvent.click(addAllowed);
+    await screen.findByText("Invalid domain");
+
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Remove entry" }),
+    );
+    await screen.findByText("Entry not found");
+    for (const t of [
+      "Domain already in this blocklist",
+      "Invalid domain",
+      "Entry not found",
+    ]) {
+      expect(screen.getByText(t).getAttribute("role")).toBe("alert");
+    }
   });
 });

@@ -13071,6 +13071,10 @@ export function BlocklistDetail({
     mutationFn: () => dnsBlocklistApi.refresh(list.id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["dns-blocklists"] }),
   });
+  // A refused add, remove or toggle is said beside the control that sent
+  // it; the mutation's own error resets when it is sent again (#5211).
+  const refusal = (m: { error: unknown }, fallback: string) =>
+    m.error != null ? formatApiError(m.error, fallback) : null;
 
   const total = page?.total ?? 0;
   const items = page?.items ?? [];
@@ -13109,6 +13113,7 @@ export function BlocklistDetail({
           </button>
         )}
       </div>
+      <FormError>{refusal(refresh, "Could not queue a refresh")}</FormError>
 
       {list.last_synced_at && (
         <p className="text-xs text-muted-foreground">
@@ -13217,6 +13222,13 @@ export function BlocklistDetail({
               Bulk add
             </button>
           </div>
+          <FormError>{refusal(addEntry, "Could not add the domain")}</FormError>
+          <FormError>
+            {refusal(deleteEntry, "Could not remove the entry")}
+          </FormError>
+          <FormError>
+            {refusal(toggleEntryWildcard, "Could not change the entry")}
+          </FormError>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full min-w-[720px] text-sm">
@@ -13394,6 +13406,12 @@ export function BlocklistDetail({
             Add
           </button>
         </div>
+        <FormError className="px-2 pt-2">
+          {refusal(addException, "Could not add the exception")}
+        </FormError>
+        <FormError className="px-2 pt-2">
+          {refusal(deleteException, "Could not remove the exception")}
+        </FormError>
         <div className="overflow-x-auto">
           <table className="w-full min-w-[480px] text-sm">
             <thead>
