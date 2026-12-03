@@ -11,7 +11,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.address_set import AddressSet
 from app.models.ipam import IPBlock, IPSpace, NATMapping, Subnet
+from app.models.network_service import NetworkService, NetworkServiceResource
 from app.models.ot import OTZone
+from app.models.ownership import Customer
 from app.services.ipam.subnet_merge import commit_subnet_merge, preview_subnet_merge
 from app.services.ipam.subnet_split import commit_subnet_split, preview_subnet_split
 
@@ -173,3 +175,54 @@ async def test_split_copies_delegations_merge_does_not_widen(db_session: AsyncSe
         if e["resource_type"] == "subnet"
     }
     assert str(merged_id) not in subnets
+
+
+async def _service_on(db: AsyncSession, *subnets: Subnet) -> uuid.UUID:
+    cust = Customer(name=f"c-{uuid.uuid4().hex[:6]}")
+    db.add(cust)
+    await db.flush()
+    svc = NetworkService(name=f"svc-{uuid.uuid4().hex[:6]}", kind="custom", customer_id=cust.id)
+    db.add(svc)
+    await db.flush()
+    for sn in subnets:
+        db.add(
+            NetworkServiceResource(
+                service_id=svc.id, resource_kind="subnet", resource_id=sn.id, role="r"
+            )
+        )
+    await db.flush()
+    return svc.id
+
+
+async def _attached(db: AsyncSession, svc_id: uuid.UUID) -> set[uuid.UUID]:
+    db.expire_all()
+    rows = await db.execute(
+        select(NetworkServiceResource.resource_id).where(
+            NetworkServiceResource.service_id == svc_id
+        )
+    )
+    return set(rows.scalars().all())
+
+
+@pytest.mark.asyncio
+async def test_split_moves_service_attachment_onto_children(db_session: AsyncSession) -> None:
+    (p,) = await _subnets(db_session, "10.0.0.0/24")
+    svc = await _service_on(db_session, p)
+    preview = await preview_subnet_split(db_session, p, 25)
+    assert "network service" in " ".join(preview.warnings).lower()
+    res = await commit_subnet_split(db_session, p, 25, confirm_cidr="10.0.0.0/24")
+    child_ids = {c.id for c in res.children}
+    assert await _attached(db_session, svc) == child_ids
+
+
+@pytest.mark.asyncio
+async def test_merge_moves_service_attachment_onto_merged(db_session: AsyncSession) -> None:
+    a, b = await _subnets(db_session, "10.0.0.0/25", "10.0.0.128/25")
+    both = await _service_on(db_session, a, b)
+    one = await _service_on(db_session, b)
+    preview = await preview_subnet_merge(db_session, a, [b.id])
+    assert "network service" in " ".join(preview.warnings).lower()
+    res = await commit_subnet_merge(db_session, a, [b.id], confirm_cidr="10.0.0.0/24")
+    merged = res.merged_subnet.id
+    assert await _attached(db_session, both) == {merged}
+    assert await _attached(db_session, one) == {merged}
