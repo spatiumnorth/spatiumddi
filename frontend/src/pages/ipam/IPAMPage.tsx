@@ -3041,7 +3041,7 @@ export function CreateSubnetModal({
     }
   }, [blockId, blockIsV6]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const { data: cfDefs = [] } = useQuery({
+  const { data: cfDefs = [], isFetching: cfDefsFetching } = useQuery({
     queryKey: ["custom-fields", "subnet"],
     queryFn: () => customFieldsApi.list("subnet"),
     // Defaults are pre-filled and sent: re-read them on open, so a default
@@ -3051,7 +3051,7 @@ export function CreateSubnetModal({
   });
   // Values the new subnet inherits from its block chain count towards a
   // Required field (#2478).
-  const { data: parentFields } = useQuery({
+  const { data: parentFields, isFetching: parentFieldsFetching } = useQuery({
     queryKey: ["block-effective-fields", blockId],
     queryFn: () => ipamApi.effectiveBlockFields(blockId),
     enabled: !!blockId,
@@ -3562,7 +3562,16 @@ export function CreateSubnetModal({
             }
             mutation.mutate();
           }}
-          disabled={!effectiveNetwork || !blockId || mutation.isPending}
+          // Held until the custom-field reads answer: the request sends the
+          // defaults, so an early press would store a field's default over
+          // the value the block chain gives (#5082).
+          disabled={
+            !effectiveNetwork ||
+            !blockId ||
+            mutation.isPending ||
+            cfDefsFetching ||
+            parentFieldsFetching
+          }
           className="rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
         >
           {mutation.isPending ? "Creating…" : "Create"}
@@ -13550,7 +13559,7 @@ export function CreateBlockModal({
     queryFn: () => ipamApi.listBlocks(spaceId),
   });
 
-  const { data: cfDefs = [] } = useQuery({
+  const { data: cfDefs = [], isFetching: cfDefsFetching } = useQuery({
     queryKey: ["custom-fields", "ip_block"],
     queryFn: () => customFieldsApi.list("ip_block"),
     // Defaults are pre-filled and sent: re-read them on open, so a default
@@ -13560,7 +13569,7 @@ export function CreateBlockModal({
   });
   // Values inherited from the parent block chain count towards a Required
   // field (#2478).
-  const { data: parentFields } = useQuery({
+  const { data: parentFields, isFetching: parentFieldsFetching } = useQuery({
     queryKey: ["block-effective-fields", parentBlockId],
     queryFn: () => ipamApi.effectiveBlockFields(parentBlockId),
     enabled: !!parentBlockId,
@@ -13853,7 +13862,13 @@ export function CreateBlockModal({
             }
             mutation.mutate();
           }}
-          disabled={!network || mutation.isPending}
+          // Held until the custom-field reads answer (#5082), as New Subnet.
+          disabled={
+            !network ||
+            mutation.isPending ||
+            cfDefsFetching ||
+            parentFieldsFetching
+          }
           className="rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
         >
           {mutation.isPending ? "Creating…" : "Create Block"}

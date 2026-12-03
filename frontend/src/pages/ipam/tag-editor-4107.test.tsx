@@ -37,7 +37,12 @@ vi.mock("@/lib/api", async () => {
               typeof method === "symbol"
                 ? undefined
                 : (...args: unknown[]) =>
-                    (answers[name]?.[method] ?? pending)(...args),
+                    (
+                      answers[name]?.[method] ??
+                      (method === "effectiveBlockFields"
+                        ? () => Promise.resolve({ custom_fields: {} })
+                        : pending)
+                    )(...args),
           },
         ),
       ]),
@@ -320,11 +325,19 @@ describe("IPAM dialogs carry a tag editor (#4107)", () => {
         listBlocks: () => Promise.resolve([]),
         listTemplates: () => Promise.resolve([]),
       };
+      answers.customFieldsApi = { list: () => Promise.resolve([]) };
       open(<CreateBlockModal spaceId="sp-1" onClose={() => {}} />);
       await addTag(1, "env", "lab");
       fireEvent.change(screen.getByPlaceholderText(/10\.0\.0\.0\/8/), {
         target: { value: "10.0.0.0/8" },
       });
+      // Create is held until the custom-field reads answer (#5082).
+      await waitFor(() =>
+        expect(
+          (screen.getByRole("button", { name: /^Create/ }) as HTMLButtonElement)
+            .disabled,
+        ).toBe(false),
+      );
       save(/^Create/);
       await waitFor(() => expect(createBlock).toHaveBeenCalled());
       expect(
