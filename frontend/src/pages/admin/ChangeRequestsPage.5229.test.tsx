@@ -47,5 +47,8 @@ describe("Change Requests header", { timeout: 30000 }, () => {
     expect(p.textContent).toMatch(
       /permanent delete.*DHCP server group delete.*Trash purge needs an approver who is a superadmin/s,
     );
+    expect(p.textContent).toMatch(
+      /superadmin, as does a change to the approval workflow itself/,
+    );
   });
 });

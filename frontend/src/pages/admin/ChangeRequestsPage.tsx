@@ -1086,7 +1086,8 @@ export function ChangeRequestsPage() {
               approver's identity after a stale-state re-check. A permanent
               delete (subnet, block, space, DNS zone, DHCP scope), a DHCP server
               group delete or a Trash purge needs an approver who is a
-              superadmin; the row's Approve says so when it is disabled.
+              superadmin, as does a change to the approval workflow itself; the
+              row's Approve says so when it is disabled.
             </p>
           </div>
         </div>
