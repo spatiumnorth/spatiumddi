@@ -1353,7 +1353,11 @@ export function SettingsPage() {
   const { can, isError: permsFailed, unanswered } = usePermissions();
   const canWrite = isSuperadmin || can("write", "settings");
 
-  const { data, isLoading } = useQuery({
+  const {
+    data,
+    isLoading,
+    isError: settingsFailed,
+  } = useQuery({
     queryKey: ["settings"],
     queryFn: settingsApi.get,
   });
@@ -1515,6 +1519,24 @@ export function SettingsPage() {
   if (isLoading) {
     return (
       <div className="p-8 text-sm text-muted-foreground">Loading settings…</div>
+    );
+  }
+
+  // With no answer at all the page would draw every field off / empty, the
+  // same false face as the public subset below (#5209).
+  if (!data && settingsFailed) {
+    return (
+      <div className="p-8">
+        <div
+          role="alert"
+          className="mx-auto max-w-2xl rounded-lg border bg-card px-5 py-4 text-sm text-muted-foreground"
+        >
+          <h1 className="mb-1 text-sm font-semibold text-foreground">
+            Settings
+          </h1>
+          The platform settings could not be read. Reload to try again.
+        </div>
+      </div>
     );
   }
 

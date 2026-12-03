@@ -9,7 +9,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
-const reply = vi.hoisted(() => ({ value: {} as Record<string, unknown> }));
+const reply = vi.hoisted(() => ({
+  value: {} as Record<string, unknown> | Error,
+}));
 
 vi.mock("@/lib/api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/api")>();
@@ -22,7 +24,10 @@ vi.mock("@/lib/api", async (importOriginal) => {
     },
     settingsApi: {
       ...actual.settingsApi,
-      get: async () => reply.value,
+      get: async () => {
+        if (reply.value instanceof Error) throw reply.value;
+        return reply.value;
+      },
       getDefaults: async () => ({}),
     },
   };
@@ -66,5 +71,13 @@ describe("Settings for a user who may not read them (#5209)", () => {
       await screen.findByRole("button", { name: /^Password Policy/ }),
     ).toBeTruthy();
     expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("says the settings could not be read when the read fails", async () => {
+    reply.value = new Error("Request failed with status code 500");
+    draw();
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toMatch(/could not be read/);
+    expect(screen.queryByText(/Require uppercase letter/)).toBeNull();
   });
 });
