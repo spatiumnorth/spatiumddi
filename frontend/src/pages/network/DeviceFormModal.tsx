@@ -506,22 +506,23 @@ function DeviceForm({
                     tabIndex={snmpVersion === v ? 0 : -1}
                     onClick={() => setSnmpVersion(v)}
                     onKeyDown={(e) => {
-                      const step =
+                      const n = SNMP_VERSIONS.length;
+                      const to =
                         e.key === "ArrowRight" || e.key === "ArrowDown"
-                          ? 1
+                          ? (i + 1) % n
                           : e.key === "ArrowLeft" || e.key === "ArrowUp"
-                            ? -1
-                            : 0;
-                      if (!step) return;
+                            ? (i - 1 + n) % n
+                            : e.key === "Home"
+                              ? 0
+                              : e.key === "End"
+                                ? n - 1
+                                : -1;
+                      if (to < 0) return;
                       e.preventDefault();
-                      const next =
-                        SNMP_VERSIONS[
-                          (i + step + SNMP_VERSIONS.length) %
-                            SNMP_VERSIONS.length
-                        ];
+                      const next = SNMP_VERSIONS[to];
                       setSnmpVersion(next);
                       const sib = e.currentTarget.parentElement?.children[
-                        SNMP_VERSIONS.indexOf(next)
+                        to
                       ] as HTMLElement | undefined;
                       sib?.focus();
                     }}
@@ -531,7 +532,10 @@ function DeviceForm({
                         : "hover:bg-muted"
                     }`}
                   >
-                    {snmpVersion === v ? "\u2713 " : ""}
+                    {/* The check is drawn, not read: aria-checked already
+                        says which one is chosen, and the radio's name stays
+                        "v1" / "v2c" / "v3" whether it is chosen or not. */}
+                    {snmpVersion === v && <span aria-hidden="true">✓ </span>}
                     {v}
                   </button>
                 ))}

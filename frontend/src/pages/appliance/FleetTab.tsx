@@ -6296,6 +6296,7 @@ function ApplianceOsUpgradeSection({
           <div className="flex gap-1 text-xs">
             <button
               type="button"
+              aria-pressed={sourceKind === "uploaded"}
               onClick={() => setSourceKind("uploaded")}
               className={cn(
                 "rounded-md border px-2 py-1",
@@ -6308,6 +6309,7 @@ function ApplianceOsUpgradeSection({
             </button>
             <button
               type="button"
+              aria-pressed={sourceKind === "url"}
               onClick={() => setSourceKind("url")}
               className={cn(
                 "rounded-md border px-2 py-1",

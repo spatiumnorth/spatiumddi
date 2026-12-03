@@ -99,4 +99,49 @@ describe("SNMP version radio group (#5220)", { timeout: 30000 }, () => {
         .map((r) => r.getAttribute("aria-checked")),
     ).toEqual(["true", "false", "false"]);
   });
+
+  it("keeps each radio's name, wraps, and answers Home / End", async () => {
+    open();
+    const group = await screen.findByRole(
+      "radiogroup",
+      { name: "SNMP version" },
+      { timeout: 10000 },
+    );
+    // The drawn check mark is not part of the name a screen reader reads.
+    expect(
+      within(group).getByRole("radio", { name: "v2c", checked: true }),
+    ).toBeTruthy();
+    const community = screen.getByPlaceholderText("public");
+    fireEvent.change(community, { target: { value: "s3cret-ro" } });
+
+    const checked = () =>
+      within(group)
+        .getAllByRole("radio")
+        .map((r) => r.getAttribute("aria-checked"));
+    const radio = (name: string) => within(group).getByRole("radio", { name });
+
+    fireEvent.keyDown(radio("v2c"), { key: "ArrowLeft" });
+    expect(checked()).toEqual(["true", "false", "false"]);
+    fireEvent.keyDown(radio("v1"), { key: "ArrowLeft" });
+    expect(checked()).toEqual(["false", "false", "true"]);
+    expect(document.activeElement).toBe(radio("v3"));
+    fireEvent.keyDown(radio("v3"), { key: "Home" });
+    expect(checked()).toEqual(["true", "false", "false"]);
+    expect(document.activeElement).toBe(radio("v1"));
+    fireEvent.keyDown(radio("v1"), { key: "End" });
+    expect(checked()).toEqual(["false", "false", "true"]);
+    expect(document.activeElement).toBe(radio("v3"));
+    fireEvent.keyDown(radio("v3"), { key: "ArrowRight" });
+    expect(checked()).toEqual(["true", "false", "false"]);
+    // Only the chosen radio is in the tab order.
+    expect(
+      within(group)
+        .getAllByRole("radio")
+        .map((r) => r.getAttribute("tabindex")),
+    ).toEqual(["0", "-1", "-1"]);
+    // Moving through the choices keeps what was typed for v1 / v2c.
+    expect(
+      (screen.getByPlaceholderText("public") as HTMLInputElement).value,
+    ).toBe("s3cret-ro");
+  });
 });
