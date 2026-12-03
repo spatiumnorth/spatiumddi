@@ -1090,7 +1090,11 @@ export function ApiTokensPage() {
           title="Revoke API token?"
           message={
             revokeTarget
-              ? `Revoke ${revokeTarget.name}? Calls using this token fail at once; you can re-enable it later.`
+              ? `Revoke ${revokeTarget.name}? Calls using this token fail at once; ${
+                  isSuperadmin
+                    ? "you can re-enable it later."
+                    : "only a superadmin can re-enable it, so you would have to create a new token."
+                }`
               : null
           }
           confirmLabel="Revoke"

@@ -128,6 +128,20 @@ describe("API token Re-enable", () => {
     expect(btn.disabled).toBe(true);
   });
 
+  it("Revoke's confirm only promises re-enabling to a superadmin (#5098)", async () => {
+    await show(false);
+    fireEvent.click(screen.getByTitle("Revoke"));
+    const dlg = await screen.findByRole("dialog");
+    expect(dlg.textContent).toMatch(/only a superadmin can re-enable/);
+    expect(dlg.textContent).not.toMatch(/you can re-enable it later/);
+    cleanup();
+    await show(true);
+    fireEvent.click(screen.getByTitle("Revoke"));
+    expect((await screen.findByRole("dialog")).textContent).toMatch(
+      /you can re-enable it later/,
+    );
+  });
+
   it("revokes without a step-up", async () => {
     await show(false);
     fireEvent.click(screen.getByTitle("Revoke"));
