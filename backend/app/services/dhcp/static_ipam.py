@@ -47,6 +47,7 @@ from sqlalchemy import or_, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.dns_names import host_in_zone_error
 from app.core.mac import canonicalize_mac
 from app.models.audit import AuditLog
 from app.models.auth import User
@@ -325,6 +326,39 @@ def _audit_mirror(
         new_value=new,
         result="success",
     )
+
+
+async def static_hostname_zone_error(
+    db: AsyncSession, scope: DHCPScope, hostname: str | None, ip_address_id: uuid.UUID | None
+) -> str | None:
+    """Why a reservation's hostname cannot be published in its zone, or None (#5258).
+
+    The rule Allocate IP applies (``host_in_zone_error``): ``<hostname>.<zone>``
+    past 253 characters, or a zone label BIND's check-names refuses. The
+    mirror's DNS publish is best-effort and skips such a name with no word, so
+    the reservation's create / edit refuses it up front. The zone is the one the
+    mirror row is already published in, else the subnet's. No zone, no name:
+    nothing to check.
+    """
+    if not (hostname or "").strip():
+        return None
+    from app.api.v1.ipam.router import _resolve_effective_zone  # noqa: PLC0415
+    from app.services.dns.sync_check import address_own_forward_zone_id  # noqa: PLC0415
+
+    zone_id = None
+    if ip_address_id is not None:
+        row = await db.get(IPAddress, ip_address_id)
+        if row is not None:
+            zone_id = await address_own_forward_zone_id(db, row)
+    subnet = await db.get(Subnet, scope.subnet_id)
+    if zone_id is None and subnet is not None:
+        zone_id = await _resolve_effective_zone(db, subnet)
+    if zone_id is None:
+        return None
+    zone = await db.get(DNSZone, zone_id)
+    if zone is None or zone.deleted_at is not None:
+        return None
+    return host_in_zone_error((hostname or "").strip(), zone.name.rstrip("."), field="hostname")
 
 
 async def upsert_ipam_for_static(
