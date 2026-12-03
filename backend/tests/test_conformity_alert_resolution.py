@@ -42,12 +42,13 @@ class _Harness:
         self.verdicts: dict[uuid.UUID, str] = {}
         self.crash: set[uuid.UUID] = set()
         self.paged: list[str] = []
+        self.details: dict[uuid.UUID, str] = {}
 
     async def check(self, db: AsyncSession, *, target: Any, **_: Any) -> CheckOutcome:
         if target.id in self.crash:
             raise RuntimeError("boom")
         status = self.verdicts.get(target.id, "pass")
-        return CheckOutcome(status, f"verdict {status}", {})
+        return CheckOutcome(status, self.details.get(target.id, f"verdict {status}"), {})
 
     async def deliver(
         self, rule: AlertRule, event: AlertEvent, targets: list[dict[str, Any]]
@@ -530,4 +531,28 @@ async def test_open_event_follows_subnet_and_policy_rename(
     assert "renamed-policy" in events[0].message
     assert old_subnet_name not in events[0].message
     assert events[0].last_observed_value["policy_name"] == "renamed-policy"
+    assert len(harness.paged) == 1
+
+
+@pytest.mark.asyncio
+async def test_renamed_open_event_keeps_the_detail_it_opened_with(
+    db_session: AsyncSession, harness: _Harness
+) -> None:
+    """#5222: a rename moves the names in the message, not its reading —
+    the detail that paged stays, as on the central path (#3930)."""
+    subnet = await _subnet(db_session)
+    policy = await _policy(db_session)
+    harness.verdicts[subnet.id] = "fail"
+    harness.details[subnet.id] = "3 of 9 IP(s) older than 30 d"
+    await _evaluate(db_session, policy)
+
+    subnet.name = "renamed-subnet"
+    harness.details[subnet.id] = "5 of 9 IP(s) older than 30 d"
+    await _evaluate(db_session, policy)
+
+    event = (await _events(db_session, policy))[0]
+    assert event.message == (
+        f"Conformity policy {policy.name!r} (custom) newly failing on subnet "
+        "10.0.1.0/24 (renamed-subnet): 3 of 9 IP(s) older than 30 d"
+    )
     assert len(harness.paged) == 1
