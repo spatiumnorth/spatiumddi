@@ -566,6 +566,13 @@ export function DomainsPage() {
             </div>
           </div>
         )}
+        {/* A refused or failed bulk delete says why (#5274); the mutation's
+            own error resets when the operator presses it again. */}
+        <FormError>
+          {bulkDel.error != null
+            ? formatApiError(bulkDel.error, "Bulk delete failed")
+            : null}
+        </FormError>
 
         {/* Table */}
         <div className="rounded-lg border bg-card">
