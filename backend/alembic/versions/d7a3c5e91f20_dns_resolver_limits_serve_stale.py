@@ -6,7 +6,7 @@ no-ops by default (NULL / false), so existing groups render byte-identical
 named.conf until an operator opts in.
 
 Revision ID: d7a3c5e91f20
-Revises: c4d8e1a7b9f2
+Revises: f4a7d2c81e59
 Create Date: 2026-11-27 12:00:00
 """
 
@@ -17,7 +17,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "d7a3c5e91f20"
-down_revision: str | None = "c4d8e1a7b9f2"
+down_revision: str | None = "f4a7d2c81e59"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
