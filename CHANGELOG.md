@@ -23,7 +23,7 @@ the formatter handles the rest.
 
 ---
 
-## 1.0.2 — 2026-12-04
+## 1.0.2 — 2026-12-03
 
 SpatiumDDI 1.0.2, the second patch release on 1.0. It is built from
 1.0.2-rc.2 after a 48-hour soak; since rc.2 only a date-bound test has
