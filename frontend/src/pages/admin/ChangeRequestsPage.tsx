@@ -66,7 +66,7 @@ import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { ShieldAlert, AlertTriangle } from "lucide-react";
 import { BreakGlassModal } from "./BreakGlassModal";
-import { ListEmpty } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { FormError } from "@/components/ui/form-error";
 
 const inputCls =
@@ -523,6 +523,10 @@ function PolicyEditor({
     queryKey: ["change-requests", "policies", "gateable"],
     queryFn: () => changeRequestsApi.gateablePairs(),
   });
+  // A failed read with no earlier answer leaves the list unknown (#5228): say
+  // so, and hold Save for a new policy. A failed refetch over an answer
+  // already held keeps that answer, so it neither warns nor holds Save.
+  const gateableUnread = gateable.data === undefined;
   const actionOptions = [
     ...new Set([
       ...(gateable.data ?? []).map((p) => p.action),
@@ -711,6 +715,15 @@ function PolicyEditor({
           </span>
         </label>
 
+        {gateable.isError && gateableUnread && (
+          <FormError>
+            <ListReadError
+              error={gateable.error}
+              what="the actions a policy can gate"
+              className="text-inherit"
+            />
+          </FormError>
+        )}
         {error && <FormError>{error}</FormError>}
 
         <div className="flex justify-end gap-2">
@@ -719,7 +732,7 @@ function PolicyEditor({
           </HeaderButton>
           <HeaderButton
             variant="primary"
-            disabled={mutation.isPending}
+            disabled={mutation.isPending || (!existing && gateableUnread)}
             onClick={() => {
               setError(null);
               // Never swap a TTL the server would refuse for a default (#4911).
