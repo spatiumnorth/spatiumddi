@@ -669,9 +669,10 @@ function PolicyEditor({
               onChange={(e) => setMinCount(e.target.value)}
             />
             <p className="text-[11px] text-muted-foreground/80">
-              Blank = require approval regardless of count. A single delete
-              counts as 1 row, so a threshold above 1 only applies to bulk
-              operations.
+              Blank = require approval regardless of count. Every operation is
+              gated one row at a time, so a threshold of 1 holds every operation
+              and a threshold above 1 holds nothing yet; bulk operations do not
+              pass a row count.
             </p>
           </div>
           <div className="space-y-1">
@@ -863,7 +864,17 @@ function PoliciesTab() {
                     {p.resource_type}
                   </td>
                   <td className="px-3 py-2 font-mono text-xs">{p.action}</td>
-                  <td className="px-3 py-2">{p.min_count ?? "always"}</td>
+                  <td className="px-3 py-2">
+                    {p.min_count ?? "always"}
+                    {p.min_count != null && p.min_count > 1 && (
+                      <span
+                        className="ml-1.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-400"
+                        title="Operations are gated one row at a time, so a threshold above 1 matches nothing."
+                      >
+                        matches nothing
+                      </span>
+                    )}
+                  </td>
                   <td className="px-3 py-2">{p.ttl_hours}h</td>
                   <td className="px-3 py-2">
                     {p.enabled ? (
