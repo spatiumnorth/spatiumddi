@@ -1008,7 +1008,12 @@ hand-picked set, or `all_matching=true` with the report filter to
 deprecate every matching row in one shot (capped at `MAX_BULK_DEPRECATE`
 = 5000; the response `capped` flag tells the operator to re-run for the
 remainder). System placeholders and DHCP mirrors are skipped even if an
-id slips through. **Deprecating does not free the address (#2421):** a
+id slips through. Each row is held to the caller's write grants; a caller
+who may write only some subnets or an address set gets every other
+matching row back as skipped (#5160): `skipped_count` counts all of them,
+`skipped_not_permitted` those outside the caller's write grants, and
+`skipped` lists by id (at most 5000) only the rows of subnets the caller
+may read. **Deprecating does not free the address (#2421):** a
 `deprecated` row is a retained record, so it still counts as allocated on
 its subnet and Next available never offers it. Delete the row to give the
 address back. The page lives at **Stale IPs** in the sidebar.

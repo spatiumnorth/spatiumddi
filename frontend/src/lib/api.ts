@@ -871,7 +871,12 @@ export interface StaleIPDeprecateRequest {
 export interface StaleIPDeprecateResponse {
   batch_id: string;
   deprecated_count: number;
+  /** Skipped rows the caller may read, by id (bounded). */
   skipped: string[];
+  /** Every skipped row, named or not (#5160). */
+  skipped_count?: number;
+  /** Of those, the rows the caller's write grants do not cover. */
+  skipped_not_permitted?: number;
   capped: boolean;
 }
 
