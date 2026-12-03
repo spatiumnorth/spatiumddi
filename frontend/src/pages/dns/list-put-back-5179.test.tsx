@@ -19,7 +19,7 @@ import {
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import type { ReactNode } from "react";
-import type { DNSServer, DNSView, DNSZone } from "@/lib/api";
+import type { DNSServer, DNSServerOptions, DNSView, DNSZone } from "@/lib/api";
 
 type Answer = (...args: unknown[]) => unknown;
 const answers: Record<string, Record<string, Answer>> = {};
@@ -65,7 +65,7 @@ vi.mock("@/hooks/useFeatureModules", () => ({
   useFeatureModules: () => ({ ready: true, enabled: () => true }),
 }));
 
-const { ServerModal, ZoneModal, ViewModal } =
+const { ServerModal, ZoneModal, ViewModal, OptionsTab } =
   await import("@/pages/dns/DNSPage");
 
 afterEach(() => {
@@ -216,5 +216,140 @@ describe("Edit zone (#5179)", () => {
     save();
     expect(await screen.findByText(/Forwarders changed since/)).toBeTruthy();
     expect(updateZone).not.toHaveBeenCalled();
+  });
+});
+
+describe("Edit zone, masters (#5179)", () => {
+  const opened = {
+    id: "z-2",
+    group_id: "g-1",
+    name: "sec.example.",
+    zone_type: "secondary",
+    kind: "forward",
+    view_id: null,
+    primary_ns: "",
+    admin_email: "",
+    ttl: 3600,
+    forwarders: [],
+    masters: ["10.1.0.1", "10.1.0.2"],
+  } as unknown as DNSZone;
+  const later = {
+    ...opened,
+    masters: ["10.1.0.1", "10.1.0.2", "10.1.0.3"],
+  } as DNSZone;
+
+  it("refuses a masters Save when another client changed the list", async () => {
+    const updateZone = vi.fn(() => Promise.resolve(later));
+    answers.dnsApi = {
+      listZones: reads(opened, later),
+      listViews: () => Promise.resolve([]),
+      listGroups: () => Promise.resolve([]),
+      updateZone,
+    };
+    open(
+      <ZoneModal groupId="g-1" views={[]} zone={opened} onClose={() => {}} />,
+    );
+    const m = await screen.findByDisplayValue(/10\.1\.0\.1/);
+    fireEvent.change(m, { target: { value: "10.1.0.9\n10.1.0.2" } });
+    save();
+    expect(await screen.findByText(/Masters changed since/)).toBeTruthy();
+    expect(updateZone).not.toHaveBeenCalled();
+  });
+});
+
+describe("Group Options tab (#5179)", () => {
+  const stored = {
+    forwarders: ["192.0.2.53"],
+    forward_policy: "first",
+    recursion_enabled: false,
+    allow_recursion: ["localhost"],
+    dnssec_validation: "auto",
+    notify_enabled: "yes",
+    allow_query: ["any"],
+    allow_transfer: ["none"],
+    query_log_enabled: false,
+    response_log_enabled: false,
+    query_log_channel: "file",
+    query_log_file: "/var/log/named/queries.log",
+    query_log_severity: "info",
+    rrl_enabled: false,
+    rrl_responses_per_second: 15,
+    rrl_window: 15,
+    rrl_slip: 2,
+    rrl_exempt_clients: [],
+    rrl_log_only: false,
+    minimal_responses: false,
+    dnsdist_enabled: false,
+    dnsdist_action: "truncate",
+    dnsdist_dynblock_seconds: 60,
+    dot_enabled: false,
+    dot_port: 853,
+    doh_enabled: false,
+    doh_port: 443,
+    doh_path: "/dns-query",
+    forward_transport: "do53",
+    forward_tls_verify: true,
+    trust_anchors: [],
+  } as unknown as DNSServerOptions;
+  const pending = () => new Promise<never>(() => {});
+
+  /** getOptions answers each call in turn; the last answer repeats. */
+  function sequence(...steps: (() => Promise<DNSServerOptions>)[]) {
+    let n = 0;
+    return () => steps[Math.min(n++, steps.length - 1)]();
+  }
+  const ok = (o: DNSServerOptions) => () => Promise.resolve({ ...o });
+
+  async function editForwarders(from: RegExp, to: string) {
+    const f = await screen.findByDisplayValue(from);
+    fireEvent.change(f, { target: { value: to } });
+  }
+  const saveOptions = () =>
+    fireEvent.click(screen.getByRole("button", { name: /^Save/ }));
+
+  it("refuses a forwarders Save when another client changed the list, and reloads on request", async () => {
+    const later = {
+      ...stored,
+      forwarders: ["192.0.2.53", "192.0.2.54"],
+    } as DNSServerOptions;
+    const updateOptions = vi.fn(() => Promise.resolve(later));
+    answers.dnsApi = {
+      getOptions: sequence(ok(stored), ok(later)),
+      updateOptions,
+    };
+    open(<OptionsTab groupId="g-1" />);
+    await editForwarders(/^192\.0\.2\.53$/, "192.0.2.99");
+    saveOptions();
+    expect(await screen.findByText(/Forwarders changed since/)).toBeTruthy();
+    expect(updateOptions).not.toHaveBeenCalled();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Load current options" }),
+    );
+    expect(
+      await screen.findByDisplayValue(/192\.0\.2\.53\s+192\.0\.2\.54/),
+    ).toBeTruthy();
+    expect(screen.queryByText(/Forwarders changed since/)).toBeNull();
+  });
+
+  it("does not refuse a Save whose list moved only by this tab's own earlier Save", async () => {
+    const mine = { ...stored, forwarders: ["192.0.2.99"] } as DNSServerOptions;
+    const updateOptions = vi.fn(() => Promise.resolve({ ...mine }));
+    answers.dnsApi = {
+      // fill, first Save's re-read, the refetch after it (still pending when
+      // the operator edits again), the second Save's re-read.
+      getOptions: sequence(ok(stored), ok(stored), pending, ok(mine)),
+      updateOptions,
+    };
+    open(<OptionsTab groupId="g-1" />);
+    await editForwarders(/^192\.0\.2\.53$/, "192.0.2.99");
+    saveOptions();
+    await waitFor(() => expect(updateOptions).toHaveBeenCalledTimes(1));
+    await editForwarders(/^192\.0\.2\.99$/, "192.0.2.99\n192.0.2.98");
+    saveOptions();
+    await waitFor(() => expect(updateOptions).toHaveBeenCalledTimes(2));
+    expect(updateOptions).toHaveBeenLastCalledWith("g-1", {
+      forwarders: ["192.0.2.99", "192.0.2.98"],
+    });
+    expect(screen.queryByText(/changed since/)).toBeNull();
   });
 });

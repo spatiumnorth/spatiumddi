@@ -132,13 +132,15 @@ export async function refetchRow<T extends { id: string }>(
  * the row again, shaped like `was`. Resolves with a message to show (nothing
  * was sent) when a list in `diff` moved since open, or when the re-read failed
  * (an unverified Save is not sent); resolves null when it is safe to send.
- * `labels` names each list key for the message.
+ * `labels` names each list key for the message, and `reopen` says how to get
+ * the current list (a dialog is closed and opened again; a tab is reloaded).
  */
 export async function listsMovedMessage(
   was: Record<string, unknown>,
   diff: object,
   now: () => Promise<Record<string, unknown> | undefined>,
   labels: Record<string, string>,
+  reopen = "Close this dialog and open it again to see the current list, then make your change.",
 ): Promise<string | null> {
   const keys = Object.keys(diff).filter((k) => Array.isArray(was[k]));
   if (keys.length === 0) return null;
@@ -154,5 +156,5 @@ export async function listsMovedMessage(
   );
   if (moved.length === 0) return null;
   const names = moved.map((k) => labels[k] ?? k).join(", ");
-  return `${names} changed since this dialog opened (another client saved a change). Nothing was saved. Close this dialog and open it again to see the current list, then make your change.`;
+  return `${names} changed since this dialog opened (another client saved a change). Nothing was saved. ${reopen}`;
 }

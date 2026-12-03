@@ -8837,6 +8837,9 @@ export function RevealedSecretModal({
 
 // ── Options Tab ───────────────────────────────────────────────────────────────
 
+const OPTIONS_RELOAD_HINT =
+  "Press Load current options to see the stored lists (your unsaved changes here are dropped), then make your change again.";
+
 export function OptionsTab({ groupId }: { groupId: string }) {
   const qc = useQueryClient();
   // Server options take a superadmin (dns/router.py).
@@ -8986,7 +8989,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   // refetch is about to replace), and again when a later read arrives
   // (header Refresh, own Save) unless the operator has unsaved edits.
   const [filledFrom, setFilledFrom] = useState<DNSServerOptions | null>(null);
+  // A Save refused because a list it would send moved since the fill (#5179),
+  // and whether that check's re-read is still in flight.
   const [staleMsg, setStaleMsg] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
 
   if (opts && !isFetching && opts !== filledFrom && (!dirty || !filledFrom)) {
     setForwardersEnabled(opts.forwarders.length > 0);
@@ -9036,7 +9042,16 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   const saveMut = useMutation({
     mutationFn: (d: Record<string, unknown>) =>
       dnsApi.updateOptions(groupId, d),
-    onSuccess: () => {
+    onSuccess: (stored) => {
+      // The stored options are the next Save's baseline, so an edit made
+      // before the refetch lands is not refused as another client's change
+      // to a list this Save wrote (#5179).
+      // The cache gets the same object, so the fill does not run again from
+      // the pre-save read while the refetch is pending.
+      setFilledFrom(
+        qc.setQueryData<DNSServerOptions>(["dns-options", groupId], stored) ??
+          stored,
+      );
       qc.invalidateQueries({ queryKey: ["dns-options", groupId] });
       setDirty(false);
       setSaved(true);
@@ -9273,6 +9288,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     // The lists go whole: refuse when another client changed one since the
     // form was filled (#5179).
     setStaleMsg(null);
+    setChecking(true);
     void listsMovedMessage(
       optsWas(filledFrom),
       diff,
@@ -9284,7 +9300,17 @@ export function OptionsTab({ groupId }: { groupId: string }) {
         allow_transfer: "Allow transfer",
         rrl_exempt_clients: "RRL exempt clients",
       },
-    ).then((msg) => (msg ? setStaleMsg(msg) : saveMut.mutate(diff)));
+      OPTIONS_RELOAD_HINT,
+    )
+      .then((msg) => (msg ? setStaleMsg(msg) : saveMut.mutate(diff)))
+      .finally(() => setChecking(false));
+  }
+
+  // Drop the unsaved edits and refill the form from a fresh read.
+  function loadCurrent() {
+    setStaleMsg(null);
+    setDirty(false);
+    qc.invalidateQueries({ queryKey: ["dns-options", groupId] });
   }
 
   // No editable form until the form has been filled from a settled read
@@ -9326,7 +9352,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
           Zone/view overrides take precedence over server defaults.
         </p>
         <button
-          disabled={!dirty || saveMut.isPending}
+          disabled={!dirty || saveMut.isPending || checking}
           onClick={save}
           className={`flex items-center gap-1.5 rounded-md px-3 py-1.5 text-sm disabled:opacity-50 ${saved ? "border text-emerald-600" : "bg-primary text-primary-foreground hover:bg-primary/90"}`}
           {...permissionGate(isSuperadmin, NEEDS_SUPERADMIN)}
@@ -9354,7 +9380,16 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       )}
       {staleMsg && (
         <FormError className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2">
-          {staleMsg}
+          {staleMsg}{" "}
+          {staleMsg.endsWith(OPTIONS_RELOAD_HINT) && (
+            <button
+              type="button"
+              onClick={loadCurrent}
+              className="ml-1 underline"
+            >
+              Load current options
+            </button>
+          )}
         </FormError>
       )}
 
