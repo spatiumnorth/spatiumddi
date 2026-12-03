@@ -658,6 +658,11 @@ function DecisionModal({
     action === "approve" && current.data?.ok
       ? current.data.preview_text
       : request.preview_text;
+  // The stored text is only what the requester read at submit. While the
+  // re-check is unanswered, or when it failed, say so and hold the approval
+  // (#5141): the press runs against the estate as it is then, not as stored.
+  const recheckLoading = action === "approve" && current.isLoading;
+  const recheckFailed = action === "approve" && current.isError;
 
   return (
     <Modal title={title} onClose={onClose} wide>
@@ -668,6 +673,30 @@ function DecisionModal({
           </p>
           <TemplateLine request={request} />
         </div>
+        {recheckLoading ? (
+          <p className="text-xs text-muted-foreground">
+            Checking what approving does now… The text above is what the
+            requester read at submit.
+          </p>
+        ) : null}
+        {recheckFailed ? (
+          <p
+            role="alert"
+            className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1.5 text-xs text-rose-600 dark:text-rose-400"
+          >
+            Couldn't re-check what approving does now:{" "}
+            {errMessage(current.error, "the check failed")}. The text above is
+            what the requester read at submit, not necessarily what approving
+            does now.{" "}
+            <button
+              type="button"
+              className="underline"
+              onClick={() => void current.refetch()}
+            >
+              Retry
+            </button>
+          </p>
+        ) : null}
         {action === "approve" && current.data?.changed ? (
           <p className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-700 dark:text-amber-300">
             This request changed since it was submitted. Approving does what is
@@ -726,7 +755,9 @@ function DecisionModal({
           </HeaderButton>
           <HeaderButton
             variant={action === "approve" ? "primary" : "destructive"}
-            disabled={mutation.isPending || failed}
+            disabled={
+              mutation.isPending || failed || recheckLoading || recheckFailed
+            }
             onClick={() => {
               setError(null);
               mutation.mutate();
