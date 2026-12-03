@@ -248,6 +248,12 @@ celery_app.conf.update(
     result_serializer="json",
     timezone="UTC",
     enable_utc=True,
+    # #5068 — store no task result by default. Nothing reads a beat sweep's
+    # return value, and a result-backend outage (Redis Sentinel with no master)
+    # otherwise fails every no-op run with BackendStoreError. A task whose
+    # result IS polled opts back in with ``ignore_result=False``
+    # (``update_oui_database_now``, read by ``GET /settings/oui/refresh/{id}``).
+    task_ignore_result=True,
     task_acks_late=True,  # Required for idempotency — task not acked until complete
     task_reject_on_worker_lost=True,
     worker_prefetch_multiplier=1,
