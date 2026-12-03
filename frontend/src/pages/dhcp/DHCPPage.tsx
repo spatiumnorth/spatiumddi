@@ -845,7 +845,7 @@ export function RespondersTab({ groupId }: { groupId: string }) {
 // RA-enabled scopes render to (M/O flags, lifetimes, RDNSS/DNSSL) plus the
 // routers the passive RA sniffer has observed, with an acknowledge action
 // that allowlists an expected router so the rogue_ra alert auto-resolves.
-function RouterAdvertisementsTab({ groupId }: { groupId: string }) {
+export function RouterAdvertisementsTab({ groupId }: { groupId: string }) {
   const qc = useQueryClient();
   // Acknowledging allowlists the source: a POST the router gates as
   // write on dhcp_server (no SuperAdmin on the handler).
@@ -945,8 +945,9 @@ function RouterAdvertisementsTab({ groupId }: { groupId: string }) {
           IPv6 routers seen advertising on this group's segments by the passive
           RA sniffer (enable <code>DHCP_RA_SNIFFER_ENABLED=1</code> on the
           agent). Unknown routers classify{" "}
-          <span className="text-rose-600">rogue</span> and fire the Rogue IPv6
-          router alert
+          <span className="text-rose-600">rogue</span>, and fire the Rogue IPv6
+          router alert once that rule is enabled (Alerts → Rules; it ships
+          disabled)
           {!ackGate.disabled &&
             " — acknowledge an expected one to allowlist it"}
           .
