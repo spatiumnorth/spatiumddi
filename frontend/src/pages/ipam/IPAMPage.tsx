@@ -3041,7 +3041,12 @@ export function CreateSubnetModal({
     }
   }, [blockId, blockIsV6]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const { data: cfDefs = [], isFetching: cfDefsFetching } = useQuery({
+  const {
+    data: cfDefs = [],
+    isFetching: cfDefsFetching,
+    isError: cfDefsFailed,
+    refetch: refetchCfDefs,
+  } = useQuery({
     queryKey: ["custom-fields", "subnet"],
     queryFn: () => customFieldsApi.list("subnet"),
     // Defaults are pre-filled and sent: re-read them on open, so a default
@@ -3051,7 +3056,12 @@ export function CreateSubnetModal({
   });
   // Values the new subnet inherits from its block chain count towards a
   // Required field (#2478).
-  const { data: parentFields, isFetching: parentFieldsFetching } = useQuery({
+  const {
+    data: parentFields,
+    isFetching: parentFieldsFetching,
+    isError: parentFieldsFailed,
+    refetch: refetchParentFields,
+  } = useQuery({
     queryKey: ["block-effective-fields", blockId],
     queryFn: () => ipamApi.effectiveBlockFields(blockId),
     enabled: !!blockId,
@@ -3060,14 +3070,16 @@ export function CreateSubnetModal({
     refetchOnMount: "always",
   });
   const cfInherited = parentFields?.custom_fields ?? {};
+  // Create waits for both reads (#5082); one that failed leaves no basis for
+  // the defaults, so the request then sends only what was typed.
+  const cfPending = cfDefsFetching || parentFieldsFetching;
+  const cfFailed = cfDefsFailed || parentFieldsFailed;
   // What the Custom Fields section shows, defaults included, is what the
   // request sends (#1303); a value the block chain gives wins over the
   // default and is left to inherit (#4556).
-  const shownCustomFields = withCustomFieldDefaults(
-    cfDefs,
-    customFields,
-    cfInherited,
-  );
+  const shownCustomFields = cfFailed
+    ? customFields
+    : withCustomFieldDefaults(cfDefs, customFields, cfInherited);
 
   // Available subnets query (only active when in size mode and block + prefix are set)
   const {
@@ -3537,6 +3549,25 @@ export function CreateSubnetModal({
       )}
 
       <FormError className="mt-3">{error}</FormError>
+      {cfFailed && !cfPending && (
+        <p
+          role="alert"
+          className="mt-3 text-xs text-amber-600 dark:text-amber-400"
+        >
+          Custom field defaults could not be loaded, so Create sends only the
+          values typed here.{" "}
+          <button
+            type="button"
+            className="underline"
+            onClick={() => {
+              void refetchCfDefs();
+              void refetchParentFields();
+            }}
+          >
+            Retry
+          </button>
+        </p>
+      )}
       <div className="mt-6 flex justify-end gap-2 border-t pt-3">
         <button
           onClick={onClose}
@@ -3566,11 +3597,10 @@ export function CreateSubnetModal({
           // defaults, so an early press would store a field's default over
           // the value the block chain gives (#5082).
           disabled={
-            !effectiveNetwork ||
-            !blockId ||
-            mutation.isPending ||
-            cfDefsFetching ||
-            parentFieldsFetching
+            !effectiveNetwork || !blockId || mutation.isPending || cfPending
+          }
+          title={
+            cfPending ? "Waiting for the custom fields to load" : undefined
           }
           className="rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
         >
@@ -3919,7 +3949,11 @@ export function AddAddressModal({
     gcTime: 0,
   });
 
-  const { data: cfDefs = [] } = useQuery({
+  const {
+    data: cfDefs = [],
+    isFetching: cfDefsFetching,
+    isError: cfDefsFailed,
+  } = useQuery({
     queryKey: ["custom-fields", "ip_address"],
     queryFn: () => customFieldsApi.list("ip_address"),
     // Defaults are pre-filled and sent: re-read them on open, so a default
@@ -3928,8 +3962,11 @@ export function AddAddressModal({
     refetchOnMount: "always",
   });
   // What the Custom Fields section shows, defaults included, is what the
-  // request sends (#1303).
-  const shownCustomFields = withCustomFieldDefaults(cfDefs, customFields);
+  // request sends (#1303). Allocate waits for the re-read (#5082); if it
+  // failed, the copy held may be stale, so only typed values are sent.
+  const shownCustomFields = cfDefsFailed
+    ? customFields
+    : withCustomFieldDefaults(cfDefs, customFields);
 
   // Fetch effective DNS for this subnet to know which zones are available
   // Always re-read on open: Edit Subnet can have moved the primary zone since
@@ -4144,6 +4181,7 @@ export function AddAddressModal({
     !!hostname.trim() &&
     !hostnameErr &&
     !zonesPending &&
+    !cfDefsFetching &&
     (mode === "next" ? !!nextPreview?.address : !!address);
 
   // Compute preview FQDN
@@ -4634,7 +4672,9 @@ export function AddAddressModal({
                 title={
                   zonesPending
                     ? "Waiting for the subnet's DNS zones to load"
-                    : undefined
+                    : cfDefsFetching
+                      ? "Waiting for the custom fields to load"
+                      : undefined
                 }
                 className="rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
               >
@@ -13559,7 +13599,12 @@ export function CreateBlockModal({
     queryFn: () => ipamApi.listBlocks(spaceId),
   });
 
-  const { data: cfDefs = [], isFetching: cfDefsFetching } = useQuery({
+  const {
+    data: cfDefs = [],
+    isFetching: cfDefsFetching,
+    isError: cfDefsFailed,
+    refetch: refetchCfDefs,
+  } = useQuery({
     queryKey: ["custom-fields", "ip_block"],
     queryFn: () => customFieldsApi.list("ip_block"),
     // Defaults are pre-filled and sent: re-read them on open, so a default
@@ -13569,7 +13614,12 @@ export function CreateBlockModal({
   });
   // Values inherited from the parent block chain count towards a Required
   // field (#2478).
-  const { data: parentFields, isFetching: parentFieldsFetching } = useQuery({
+  const {
+    data: parentFields,
+    isFetching: parentFieldsFetching,
+    isError: parentFieldsFailed,
+    refetch: refetchParentFields,
+  } = useQuery({
     queryKey: ["block-effective-fields", parentBlockId],
     queryFn: () => ipamApi.effectiveBlockFields(parentBlockId),
     enabled: !!parentBlockId,
@@ -13578,14 +13628,16 @@ export function CreateBlockModal({
     refetchOnMount: "always",
   });
   const cfInherited = parentFields?.custom_fields ?? {};
+  // Create waits for both reads (#5082); one that failed leaves no basis for
+  // the defaults, so the request then sends only what was typed.
+  const cfPending = cfDefsFetching || parentFieldsFetching;
+  const cfFailed = cfDefsFailed || parentFieldsFailed;
   // What the Custom Fields section shows, defaults included, is what the
   // request sends (#1303); a value the block chain gives wins over the
   // default and is left to inherit (#4556).
-  const shownCustomFields = withCustomFieldDefaults(
-    cfDefs,
-    customFields,
-    cfInherited,
-  );
+  const shownCustomFields = cfFailed
+    ? customFields
+    : withCustomFieldDefaults(cfDefs, customFields, cfInherited);
 
   // Re-read on open, and hold the picker until it answers: applying a
   // template copies its DHCP group and tags into the form, and another client
@@ -13841,6 +13893,25 @@ export function CreateBlockModal({
       )}
 
       <FormError className="mt-3">{error}</FormError>
+      {cfFailed && !cfPending && (
+        <p
+          role="alert"
+          className="mt-3 text-xs text-amber-600 dark:text-amber-400"
+        >
+          Custom field defaults could not be loaded, so Create sends only the
+          values typed here.{" "}
+          <button
+            type="button"
+            className="underline"
+            onClick={() => {
+              void refetchCfDefs();
+              void refetchParentFields();
+            }}
+          >
+            Retry
+          </button>
+        </p>
+      )}
       <div className="mt-6 flex justify-end gap-2 border-t pt-3">
         <button
           onClick={onClose}
@@ -13863,11 +13934,9 @@ export function CreateBlockModal({
             mutation.mutate();
           }}
           // Held until the custom-field reads answer (#5082), as New Subnet.
-          disabled={
-            !network ||
-            mutation.isPending ||
-            cfDefsFetching ||
-            parentFieldsFetching
+          disabled={!network || mutation.isPending || cfPending}
+          title={
+            cfPending ? "Waiting for the custom fields to load" : undefined
           }
           className="rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
         >
