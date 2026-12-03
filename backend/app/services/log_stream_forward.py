@@ -120,6 +120,37 @@ def normalize_filters(raw: dict[str, Any] | None) -> dict[str, list[str]] | None
     return out or None
 
 
+async def prune_filter_ids(db: Any, key: str, ids: list[uuid.UUID]) -> int:
+    """Take deleted group / server ids out of every target's stream filters (#5219).
+
+    ``log_stream_filters`` is JSONB with no foreign key, so a deleted group or
+    server left its id behind: the forwarder kept applying a filter that
+    matches nothing and the Edit dialog drew no box for it. Called from each
+    group / server delete before commit. A list left empty drops its key, so
+    the dimension reads "none = all" again. Returns the targets changed.
+    """
+    from sqlalchemy import select  # noqa: PLC0415
+
+    from app.models.audit_forward import AuditForwardTarget  # noqa: PLC0415
+
+    if key not in ID_FILTER_KEYS or not ids:
+        return 0
+    gone = {str(i) for i in ids}
+    changed = 0
+    for t in (await db.execute(select(AuditForwardTarget))).scalars().all():
+        cur = t.log_stream_filters or {}
+        held = cur.get(key)
+        if not held or not gone.intersection(held):
+            continue
+        nxt = {k: v for k, v in cur.items() if k != key}
+        kept = [v for v in held if v not in gone]
+        if kept:
+            nxt[key] = kept
+        t.log_stream_filters = nxt or None
+        changed += 1
+    return changed
+
+
 # ── Event construction (called by the ingest handlers) ─────────────────────
 
 

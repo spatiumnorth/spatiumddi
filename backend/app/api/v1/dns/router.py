@@ -331,6 +331,7 @@ from app.services.lock_order import (
     lock_addresses_before,
     lock_zone_rows,
 )
+from app.services.log_stream_forward import prune_filter_ids
 from app.services.soft_delete import (
     SoftDeleteBatch,
     add_to_batch,
@@ -2765,6 +2766,8 @@ async def delete_group(group_id: uuid.UUID, db: DB, current_user: SuperAdmin) ->
     # Its Trash zones go with it by FK cascade; IPAM names zones with no
     # foreign key, so their ids are pruned here too (#3443).
     await prune_zone_ids(db, [z.id for z in trashed_zones])
+    # Target stream filters name groups / servers by id with no FK (#5219).
+    await prune_filter_ids(db, "dns_server_group_ids", [group.id])
     collect_wake(dns_group_channel(group.id))
     await db.delete(group)
     await db.commit()

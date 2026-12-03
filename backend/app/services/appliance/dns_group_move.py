@@ -51,6 +51,7 @@ from app.services.dns.server_move import (
     lock_server_row,
     move_server_to_group,
 )
+from app.services.log_stream_forward import prune_filter_ids
 
 logger = structlog.get_logger(__name__)
 
@@ -220,6 +221,7 @@ async def retire_stale_engine_rows(
             group_id=str(srv.group_id),
         )
         retired.append(srv.name)
+        await prune_filter_ids(db, "dns_server_ids", [srv.id])  # #5219
         await db.delete(srv)
     if retired:
         # The move's name-clash / single-driver / primary checks query the
