@@ -28,7 +28,7 @@ describe("CustomFieldMultiSelect (#4288)", () => {
     expect(onChange).toHaveBeenLastCalledWith([]);
   });
 
-  it("offers a stored item that is no longer an option, untickable (#5083)", () => {
+  it("offers a stored item that is no longer an option, ticked and removable (#5083)", () => {
     const onChange = vi.fn();
     render(
       <CustomFieldMultiSelect
