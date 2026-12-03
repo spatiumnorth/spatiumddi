@@ -2107,7 +2107,10 @@ columns; ``force=True`` overwrites unconditionally, except that
 tags and custom fields are merged (the template's keys win, keys the
 template does not hold stay, #4420), and is the path
 ``/reapply-all`` uses to refresh drift across every recorded
-instance (one call takes every instance, #5106). ``IPBlockCreate.template_id`` /
+instance (at most 200 changed per call; instances come in a fixed
+order and one that already matches the template does not count, so a
+rerun reaches the rest and ``instances_remaining`` says how many,
+#5106). ``IPBlockCreate.template_id`` /
 ``SubnetCreate.template_id`` add optional pre-fill on the create
 paths; carrier rows now carry an ``applied_template_id`` SET-NULL
 FK so a "reapply across instances" sweep can find every row touched.

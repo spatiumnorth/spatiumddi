@@ -270,12 +270,24 @@ class TemplateReapplyAllResponse(BaseModel):
     instances_total: int
     instances_processed: int
     instances_skipped: int
+    # #5106 — instances this run did not reach because it had already
+    # changed ``_REAPPLY_CAP`` of them. Instances are taken in a fixed order
+    # and one that already matches the template costs no part of the cap, so
+    # the next run passes over what this one stamped and reaches these.
+    instances_remaining: int = 0
+    # True exactly when ``instances_remaining`` is above zero.
+    cap_reached: bool = False
     # #3895 — one row per skipped instance with the reason it was left as it
     # was (each instance is reapplied whole or not at all).
     skipped: list[TemplateReapplySkip] = []
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────
+
+
+# Most instances one /reapply-all call changes; the rest wait for the next
+# call. Bounds one request's transaction and the rows it holds locked.
+_REAPPLY_CAP = 200
 
 
 async def _serialize(db: Any, row: IPAMTemplate) -> IPAMTemplateResponse:
@@ -574,11 +586,13 @@ async def apply_template(
 async def reapply_all(
     template_id: uuid.UUID, current_user: CurrentUser, db: DB
 ) -> TemplateReapplyAllResponse:
-    """Stamp the template across every recorded instance with
-    ``force=True``. Every instance is taken in one call (#5106) — a
-    cap would leave the rest to a second run that takes the same list
-    again. Each instance runs in its own savepoint, so one refused
-    instance never undoes the others.
+    """Stamp the template across its recorded instances with
+    ``force=True``, changing at most ``_REAPPLY_CAP`` of them per call.
+    Instances come in a fixed order and one that already matches the
+    template does not count, so a rerun reaches the ones an earlier run
+    left (#5106); ``instances_remaining`` says how many that is. Each
+    instance runs in its own savepoint, so one refused instance never
+    undoes the others.
     """
     template = await db.get(IPAMTemplate, template_id)
     if template is None:
@@ -593,47 +607,54 @@ async def reapply_all(
     else:
         _require_target_write(current_user, "subnet")
 
-    processed = 0
-    skipped_rows: list[TemplateReapplySkip] = []
+    instances: list[IPBlock | Subnet] = []
     if template.applies_to == "block":
-        block_instances = await find_block_instances(db, template.id)
-        total = len(block_instances)
-        for block_target in block_instances:
-            # Whole-or-nothing per instance (#3895): the stamp and the carve
-            # share a savepoint, so a refused carve leaves the block's own
-            # fields as they were instead of committing the stamp alone.
-            try:
-                async with db.begin_nested():
-                    apply_template_to_block(template, block_target, force=True)
-                    if template.child_layout is not None:
-                        await carve_children(db, template, block_target)
-                processed += 1
-            except TemplateError as exc:
-                await db.refresh(block_target)
-                skipped_rows.append(
-                    TemplateReapplySkip(
-                        target_id=block_target.id,
-                        network=str(block_target.network),
-                        reason=str(exc),
-                    )
-                )
+        instances.extend(await find_block_instances(db, template.id))
     else:
-        subnet_instances = await find_subnet_instances(db, template.id)
-        total = len(subnet_instances)
-        for subnet_target in subnet_instances:
-            try:
-                async with db.begin_nested():
-                    apply_template_to_subnet(template, subnet_target, force=True)
-                processed += 1
-            except TemplateError as exc:
-                await db.refresh(subnet_target)
-                skipped_rows.append(
-                    TemplateReapplySkip(
-                        target_id=subnet_target.id,
-                        network=str(subnet_target.network),
-                        reason=str(exc),
-                    )
+        instances.extend(await find_subnet_instances(db, template.id))
+    total = len(instances)
+
+    async def _stamp_one(target: IPBlock | Subnet) -> bool:
+        """Stamp one instance; True when that changed anything."""
+        if isinstance(target, IPBlock):
+            written = apply_template_to_block(template, target, force=True)
+            if template.child_layout is not None:
+                carved = await carve_children(db, template, target)
+                return bool(written) or any(not c.skipped for c in carved)
+            return bool(written)
+        return bool(apply_template_to_subnet(template, target, force=True))
+
+    # #5106 — at most ``_REAPPLY_CAP`` instances are changed per call.
+    # The lists come in a fixed order and an instance that already matches
+    # the template is not counted, so every run moves on to the next ones
+    # and the last run says none is left. A skipped instance is not counted
+    # either, so instances that cannot be stamped never stall the rest.
+    processed = 0
+    changed = 0
+    remaining = 0
+    skipped_rows: list[TemplateReapplySkip] = []
+    for idx, target in enumerate(instances):
+        if changed >= _REAPPLY_CAP:
+            remaining = total - idx
+            break
+        # Whole-or-nothing per instance (#3895): the stamp and the carve
+        # share a savepoint, so a refused carve leaves the block's own
+        # fields as they were instead of committing the stamp alone.
+        try:
+            async with db.begin_nested():
+                did_change = await _stamp_one(target)
+            processed += 1
+            if did_change:
+                changed += 1
+        except TemplateError as exc:
+            await db.refresh(target)
+            skipped_rows.append(
+                TemplateReapplySkip(
+                    target_id=target.id,
+                    network=str(target.network),
+                    reason=str(exc),
                 )
+            )
     write_audit(
         db,
         user=current_user,
@@ -646,6 +667,8 @@ async def reapply_all(
             "instances_total": total,
             "instances_processed": processed,
             "instances_skipped": len(skipped_rows),
+            "instances_changed": changed,
+            "instances_remaining": remaining,
             "skipped": [r.model_dump(mode="json") for r in skipped_rows],
         },
     )
@@ -656,5 +679,7 @@ async def reapply_all(
         instances_total=total,
         instances_processed=processed,
         instances_skipped=len(skipped_rows),
+        instances_remaining=remaining,
+        cap_reached=remaining > 0,
         skipped=skipped_rows,
     )
