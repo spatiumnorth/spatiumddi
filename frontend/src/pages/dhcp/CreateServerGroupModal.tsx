@@ -365,11 +365,12 @@ function ServerGroupModalForm({ group, onClose }: CreateServerGroupModalProps) {
             </p>
             <p className="text-[11px] text-muted-foreground">
               Rendered into <code>libdhcp_ha.so</code> on every Kea peer in this
-              group. The Max Response Delay, Max Ack Delay and Max Unacked
-              Clients defaults are Kea&apos;s documented ones. The 2 s Heartbeat
-              Delay is SpatiumDDI&apos;s own choice (Kea documents 10 s): it
-              keeps a config reload down to seconds. Only tweak these if your
-              environment genuinely needs it.
+              group. The Max Response Delay and Max Ack Delay defaults are
+              Kea&apos;s documented ones. Two defaults are SpatiumDDI&apos;s own
+              choice: the 2 s Heartbeat Delay (Kea documents 10 s) keeps a
+              config reload down to seconds, and the 5 Max Unacked Clients (Kea
+              documents 10) declares a peer down sooner. Only tweak these if
+              your environment genuinely needs it.
             </p>
             <div className="grid grid-cols-2 gap-3">
               <Field
