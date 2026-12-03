@@ -10644,7 +10644,10 @@ export function RecordsTab({
           />
           {hasActiveFilter && (
             <button
-              onClick={clearFilters}
+              onClick={(e) => {
+                handOffFocusOnRemove(e.currentTarget);
+                clearFilters();
+              }}
               className="flex items-center gap-1 rounded-md border px-2 py-1 text-xs text-muted-foreground hover:bg-accent"
             >
               <X className="h-3 w-3" />
@@ -11477,7 +11480,10 @@ export function ZonesTab({
               No zones match the selected tags.{" "}
               <button
                 type="button"
-                onClick={() => setTagFilters([])}
+                onClick={(e) => {
+                  handOffFocusOnRemove(e.currentTarget);
+                  setTagFilters([]);
+                }}
                 className="not-italic text-primary underline hover:no-underline"
               >
                 Clear filters
