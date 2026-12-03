@@ -4,8 +4,9 @@ import { makeZoneLabeler, ambiguousZoneNames } from "@/lib/zoneLabels";
 import { useModuleOn } from "@/hooks/useModuleOn";
 
 /** Label function for a zone picker (#5148). Group and view names are only
- *  fetched when two zones in `zones` share a name; a refused read just leaves
- *  the plain name. */
+ *  read when two zones in `zones` share a name. Both lists take read on
+ *  "dns_group"; a role refused them (a 4xx is not retried) gets short ids in
+ *  the label instead, which still tell the copies apart. */
 export function useZoneLabeler(zones: DNSZone[]): (z: DNSZone) => string {
   const dnsOn = useModuleOn("core.dns");
   const ambiguous = ambiguousZoneNames(zones);

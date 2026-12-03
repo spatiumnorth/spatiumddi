@@ -22,7 +22,20 @@ describe("makeZoneLabeler (#5148)", () => {
     ];
     const l = makeZoneLabeler(zs, groups, views);
     expect(l(zs[0])).toBe("corp.example. (Internal / inside)");
-    expect(l(zs[1])).toBe("corp.example. (Edge)");
+    expect(l(zs[1])).toBe("corp.example. (Edge / no view)");
+  });
+  it("tells copies apart when no group or view name can be read", () => {
+    const zs = [
+      z("zone-aaaa-1", "fa.test.", "g1", "view-in-1"),
+      z("zone-bbbb-2", "fa.test.", "g1", "view-out-2"),
+      z("zone-cccc-3", "fb.test.", "g1", undefined as unknown as null),
+      z("zone-dddd-4", "fb.test.", "g1", undefined as unknown as null),
+    ];
+    const l = makeZoneLabeler(zs, new Map(), new Map());
+    expect(l(zs[0])).toBe("fa.test. (view view-in-)");
+    expect(l(zs[1])).toBe("fa.test. (view view-out)");
+    // writable-zones rows carry no view id: the zone's own id is left.
+    expect(l(zs[2])).not.toBe(l(zs[3]));
   });
   it("leaves a unique name plain", () => {
     const zs = [

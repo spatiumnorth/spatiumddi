@@ -3977,6 +3977,9 @@ export function AddAddressModal({
     explicitZoneIds.length > 0
       ? allGroupZones.filter((z: DNSZone) => explicitZoneIds.includes(z.id))
       : allGroupZones;
+  // The extra-zones list labels a twin of the chosen zone apart from it
+  // (#5148); ZoneOptions labels the select the same way.
+  const extraZoneLabel = useZoneLabeler(availableZones);
 
   // Pre-select the primary zone (dns_zone_id), or the first zone when the
   // subnet pins no primary. The zones of a subnet can come from several DNS
@@ -4389,7 +4392,7 @@ export function AddAddressModal({
                       />
                       <Globe2 className="h-3 w-3 text-muted-foreground" />
                       <span className="font-mono">
-                        {z.name.replace(/\.$/, "")}
+                        {extraZoneLabel(z).replace(/\.(?= \(|$)/, "")}
                       </span>
                     </label>
                   );
