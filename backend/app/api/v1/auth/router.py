@@ -1313,7 +1313,7 @@ def _enrol_window_minutes() -> int:
 
 @router.get("/mfa/status", response_model=MfaStatusResponse)
 async def mfa_status(current_user: CurrentUser, request: Request, db: DB) -> MfaStatusResponse:
-    """Surface current MFA state for the Settings panel. ``enrolment_pending``
+    """Surface current MFA state for the Account page (Account → Two-factor authentication). ``enrolment_pending``
     is True when the operator has called ``begin`` but not ``verify`` —
     handy for the UI to render a "Resume enrolment" affordance."""
     kind, provider = await resolve_enrol_stepup(db, current_user)

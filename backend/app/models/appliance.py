@@ -234,7 +234,7 @@ class PairingCode(Base):
     # the cert-signing + state-flip path inline so the operator
     # doesn't have to manually approve their own local supervisor.
     # Stays False for every operator-typed pairing code minted via
-    # the Fleet → Pairing tab (those keep the manual-approve flow).
+    # the Appliance → Fleet → Pairing codes (those keep the manual-approve flow).
     auto_approve: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=sa.text("false")
     )

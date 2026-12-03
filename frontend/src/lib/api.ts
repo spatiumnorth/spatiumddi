@@ -4081,7 +4081,7 @@ export interface PlatformSettings {
    *  When false, a remote supervisor cannot pair (register 404s).
    *  OS-appliance control-plane installs self-enable this on first boot;
    *  generic Kubernetes/Helm control planes must flip it on (here or via
-   *  the Fleet → Pairing toggle) before an appliance can register. */
+   *  the Appliance → Fleet → Pairing codes toggle) before an appliance can register. */
   supervisor_registration_enabled: boolean;
   /** Maintenance mode (issue #57). System-wide read-only switch.
    *  ``maintenance_started_at`` is server-managed (stamped on enable /

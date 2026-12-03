@@ -565,7 +565,7 @@ class SupervisorRegisterRequest(BaseModel):
     pairing_code: str = Field(
         min_length=_CODE_LENGTH,
         max_length=_CODE_LENGTH,
-        description="8-digit pairing code minted by an admin in the Pairing tab.",
+        description="8-digit pairing code minted by an admin in Appliance → Fleet → Pairing codes.",
     )
     hostname: str = Field(
         min_length=1,
@@ -1470,8 +1470,8 @@ async def supervisor_register(
     # local supervisor on full-stack / frontend-core). The operator
     # has no other choice but to approve themselves; doing it inline
     # here saves a click + makes the Fleet row green from the first
-    # render. Operator-typed pairing codes from the Fleet → Pairing
-    # tab keep ``auto_approve=False`` so manual approval stays the
+    # render. Operator-typed pairing codes from the Appliance → Fleet → Pairing
+    # codes section keep ``auto_approve=False`` so manual approval stays the
     # norm for any remote pairing.
     restore_not_applied: str | None = None
     if code_row.auto_approve:
