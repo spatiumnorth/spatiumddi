@@ -42,8 +42,8 @@ vi.mock("@/hooks/usePermissions", async (orig) => ({
 
 const { GlobalSearch } = await import("@/components/GlobalSearch");
 
-// The store's row, not Network → Certificates (the TLS endpoint monitor,
-// a different page that is also labelled "Certificates").
+// The store's row, not Network → Certificate monitor (the TLS endpoint monitor,
+// a different page).
 const isStoreRow = (o: HTMLElement) =>
   !!o.textContent?.includes("Certificates") &&
   !!o.textContent?.includes("Administration");
@@ -82,14 +82,14 @@ describe("palette Certificates command (#5071)", () => {
 
   it("is not offered to a caller who cannot", async () => {
     state.grants = ["read:dns_zone"];
-    const dialog = await search("certificates");
+    const dialog = await search("certificate");
     // Wait past the 250 ms debounce for the command list to settle.
     await new Promise((r) => setTimeout(r, 600));
     const opts = within(dialog).queryAllByRole("option");
-    // The palette did answer (Network → Certificates is a match) ...
-    expect(opts.some((o) => o.textContent?.includes("Certificates"))).toBe(
-      true,
-    );
+    // The palette did answer (Network → Certificate monitor is a match) ...
+    expect(
+      opts.some((o) => o.textContent?.includes("Certificate monitor")),
+    ).toBe(true);
     // ... just not with the store.
     expect(opts.some(isStoreRow)).toBe(false);
   });

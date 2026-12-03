@@ -214,7 +214,7 @@ export const networkInfrastructureNav: NavEntry[] = [
     module: "network.bacnet",
   },
   {
-    label: "Certificates",
+    label: "Certificate monitor",
     icon: ShieldCheck,
     to: "/network/certificates",
     module: "security.tls_certs",
