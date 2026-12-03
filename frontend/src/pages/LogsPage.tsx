@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { isAxiosError } from "axios";
-import { ListEmpty } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { useSearchParams } from "react-router-dom";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -300,10 +300,10 @@ export function LogsPage() {
         <DHCPActivityTab sources={dhcpAgentSources} />
       )}
       {tab === "events" && !awaitingModules && (
-        <EventLogTab sources={tabSources} />
+        <EventLogTab sources={tabSources} error={sourcesError} />
       )}
       {tab === "audit" && dhcpOn && !awaitingModules && (
-        <DhcpAuditTab sources={tabSources} />
+        <DhcpAuditTab sources={tabSources} error={sourcesError} />
       )}
     </div>
   );
@@ -381,7 +381,14 @@ function EmptyLogsState({ error }: { error?: unknown }) {
 
 // ── Event Log tab ───────────────────────────────────────────────────────────
 
-function EventLogTab({ sources }: { sources: LogSource[] }) {
+function EventLogTab({
+  sources,
+  error,
+}: {
+  sources: LogSource[];
+  /** The Windows source read's error: a refused read is not "none configured" (#5113). */
+  error?: unknown;
+}) {
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [logName, setLogName] = useState<string | null>(null);
   const [maxEvents, setMaxEvents] = useState(100);
@@ -462,15 +469,26 @@ function EventLogTab({ sources }: { sources: LogSource[] }) {
       <div className="flex flex-1 items-center justify-center p-10">
         <div className="max-w-md rounded-lg border border-dashed p-10 text-center">
           <ScrollText className="mx-auto mb-3 h-10 w-10 text-muted-foreground/30" />
-          <p className="text-sm font-medium">No Windows servers configured</p>
-          <p className="mt-2 text-xs text-muted-foreground">
-            The Event Log tab is the Windows Event Viewer surface for the DNS
-            Server / DHCP Server roles — admin + operational events like zone
-            load, scope activation, and AD integration warnings. It requires a
-            Windows DNS or DHCP server registered with WinRM credentials. For
-            BIND9 / PowerDNS / Kea use the <strong>DNS Queries</strong> or{" "}
-            <strong>DHCP Activity</strong> tab instead.
-          </p>
+          {error ? (
+            <p className="text-sm font-medium">
+              <ListReadError error={error} what="Windows log sources" />
+            </p>
+          ) : (
+            <>
+              <p className="text-sm font-medium">
+                No Windows servers configured
+              </p>
+              <p className="mt-2 text-xs text-muted-foreground">
+                The Event Log tab is the Windows Event Viewer surface for the
+                DNS Server / DHCP Server roles — admin + operational events like
+                zone load, scope activation, and AD integration warnings. It
+                requires a Windows DNS or DHCP server registered with WinRM
+                credentials. For BIND9 / PowerDNS / Kea use the{" "}
+                <strong>DNS Queries</strong> or <strong>DHCP Activity</strong>{" "}
+                tab instead.
+              </p>
+            </>
+          )}
         </div>
       </div>
     );
@@ -597,7 +615,14 @@ const WEEKDAYS: DhcpAuditDay[] = [
   "Sun",
 ];
 
-export function DhcpAuditTab({ sources }: { sources: LogSource[] }) {
+export function DhcpAuditTab({
+  sources,
+  error,
+}: {
+  sources: LogSource[];
+  /** The Windows source read's error: a refused read is not "none configured" (#5113). */
+  error?: unknown;
+}) {
   // Add Server on a DHCP server group is a superadmin's (#4314).
   const { isSuperadmin } = usePermissions();
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
@@ -673,16 +698,24 @@ export function DhcpAuditTab({ sources }: { sources: LogSource[] }) {
       <div className="flex flex-1 items-center justify-center p-10">
         <div className="max-w-md rounded-lg border border-dashed p-10 text-center">
           <FileClock className="mx-auto mb-3 h-10 w-10 text-muted-foreground/30" />
-          <p className="text-sm font-medium">
-            No Windows DHCP servers configured
-          </p>
-          <p className="mt-2 text-xs text-muted-foreground">
-            DHCP Audit reads the audit logs of Windows DHCP servers that have
-            WinRM credentials.
-            {isSuperadmin &&
-              " Register one under DHCP → Server Groups first."}{" "}
-            Kea servers&apos; lease events are on the DHCP Activity tab.
-          </p>
+          {error ? (
+            <p className="text-sm font-medium">
+              <ListReadError error={error} what="Windows DHCP servers" />
+            </p>
+          ) : (
+            <>
+              <p className="text-sm font-medium">
+                No Windows DHCP servers configured
+              </p>
+              <p className="mt-2 text-xs text-muted-foreground">
+                DHCP Audit reads the audit logs of Windows DHCP servers that
+                have WinRM credentials.
+                {isSuperadmin &&
+                  " Register one under DHCP → Server Groups first."}{" "}
+                Kea servers&apos; lease events are on the DHCP Activity tab.
+              </p>
+            </>
+          )}
         </div>
       </div>
     );
