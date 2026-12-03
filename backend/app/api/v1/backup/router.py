@@ -563,8 +563,8 @@ class LastRestoreResponse(RestoreOutcomeResponse):
     performed_by: str | None = None
 
 
-@router.get("/restore/last", response_model=LastRestoreResponse)
-async def last_restore_outcome(db: DB, current_user: SuperAdmin) -> LastRestoreResponse:
+@router.get("/restore/last", response_model=LastRestoreResponse | None)
+async def last_restore_outcome(db: DB, current_user: SuperAdmin) -> LastRestoreResponse | None:
     """The outcome of the most recent restore, read from its audit row.
 
     A restore replaces the auth tables, which revokes every session,
@@ -572,8 +572,9 @@ async def last_restore_outcome(db: DB, current_user: SuperAdmin) -> LastRestoreR
     ``POST /backup/restore`` response (duration, warnings, the
     pre-restore safety dump path) can be shown (#4676). The audit row is
     written after the replay and survives it, so the same outcome is
-    fetchable here after signing in again. 404 when no restore has been
-    recorded.
+    fetchable here after signing in again. ``null`` (200) when no restore
+    has been recorded, so a never-restored install does not log a failed
+    request on every visit to the Backup page (#5149).
     """
     from sqlalchemy import select  # noqa: PLC0415
 
@@ -586,7 +587,7 @@ async def last_restore_outcome(db: DB, current_user: SuperAdmin) -> LastRestoreR
         )
     ).scalar_one_or_none()
     if row is None:
-        raise HTTPException(status_code=404, detail="no restore has been recorded")
+        return None
     v: dict[str, Any] = row.new_value or {}
     return LastRestoreResponse(
         success=True,

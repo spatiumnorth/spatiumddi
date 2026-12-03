@@ -220,7 +220,9 @@ class SettingsResponse(BaseModel):
     # Operator Copilot daily digest (issue #90 Phase 2). When True,
     # a Celery cron at 08:00 UTC rolls up the prior 24 h, sends to
     # the highest-priority enabled AIProvider for an executive
-    # summary, and pushes through audit-forward targets.
+    # summary, and sends it to the enabled audit-forward targets whose
+    # own min_severity / resource_types filters accept an info ai.digest
+    # payload (#5194).
     ai_daily_digest_enabled: bool = False
     # Password policy (issue #70). 0 disables history / max-age; the
     # complexity flags are independently toggleable.
