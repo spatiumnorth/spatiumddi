@@ -305,7 +305,12 @@ const SITES: Site[] = [
     keys: ["dhcp-servers"],
     open: async (mode) => {
       answers.dhcpApi = {
-        listGroups: ok([{ id: "dg1", name: "dhcp1", description: "" }]),
+        // Two groups: a lone one is opened on arrival (#5069), and this
+        // case reaches the servers by expanding the group itself.
+        listGroups: ok([
+          { id: "dg1", name: "dhcp1", description: "" },
+          { id: "dg2", name: "dhcp2", description: "" },
+        ]),
         listServers: reply(mode, []),
       };
       return open(<DHCPPage />);
@@ -313,7 +318,7 @@ const SITES: Site[] = [
     // The count is drawn beside the group's name; its servers, once expanded.
     reach: async () => {
       await screen.findByText("dhcp1");
-      fireEvent.click(screen.getByTitle("Expand"));
+      fireEvent.click(screen.getAllByTitle("Expand")[0]!);
     },
     reached: () => screen.findByTitle("Collapse"),
     count: () => {
