@@ -2971,7 +2971,8 @@ function DnssecCard({
                   <button
                     type="button"
                     className="underline"
-                    disabled={ackDsMut.isPending}
+                    disabled={ackDsMut.isPending || !isSuperadmin}
+                    title={isSuperadmin ? undefined : NEEDS_SUPERADMIN}
                     onClick={() => ackDsMut.mutate()}
                   >
                     I have published it

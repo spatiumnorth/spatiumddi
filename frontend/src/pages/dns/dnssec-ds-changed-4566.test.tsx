@@ -23,13 +23,18 @@ import type { DNSZone, ZoneDnssecInfo } from "@/lib/api";
 
 const pending = () => new Promise<never>(() => {});
 let dnssecInfo: ZoneDnssecInfo | null = null;
+let superadmin = true;
 const ack = vi.fn(() => Promise.resolve(null));
 
 vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
   return {
     ...actual,
-    authApi: { ...actual.authApi, myPermissions: pending },
+    authApi: {
+      ...actual.authApi,
+      myPermissions: () =>
+        Promise.resolve({ is_superadmin: superadmin, grants: [] }),
+    },
     dnsApi: {
       ...actual.dnsApi,
       classifyZoneName: pending,
@@ -97,6 +102,8 @@ const INFO: ZoneDnssecInfo = {
 afterEach(() => {
   cleanup();
   dnssecInfo = null;
+  superadmin = true;
+  ack.mockClear();
 });
 
 async function dsSection(info: ZoneDnssecInfo): Promise<string> {
@@ -145,5 +152,19 @@ describe("acknowledging the DS change (#4566)", () => {
     );
 
     await waitFor(() => expect(ack).toHaveBeenCalledWith("grp-1", "zone-1"));
+  });
+
+  it("is not offered to a user the server refuses (#5114)", async () => {
+    superadmin = false;
+    await dsSection({
+      ...INFO,
+      dnssec_ds_changed_at: "2026-11-19T05:51:40Z",
+    });
+
+    const btn = screen.getByRole("button", {
+      name: /I have published it/,
+    }) as HTMLButtonElement;
+    await waitFor(() => expect(btn.disabled).toBe(true));
+    expect(btn.getAttribute("title")).toBe("Requires superadmin");
   });
 });
