@@ -221,7 +221,7 @@ async def retire_stale_engine_rows(
             group_id=str(srv.group_id),
         )
         retired.append(srv.name)
-        await prune_filter_ids(db, "dns_server_ids", [srv.id])  # #5219
+        await prune_filter_ids(db, "dns_server_ids", [srv.id], user=user, deleted=srv.name)  # #5219
         await db.delete(srv)
     if retired:
         # The move's name-clash / single-driver / primary checks query the

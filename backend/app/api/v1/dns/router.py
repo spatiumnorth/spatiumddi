@@ -2767,7 +2767,9 @@ async def delete_group(group_id: uuid.UUID, db: DB, current_user: SuperAdmin) ->
     # foreign key, so their ids are pruned here too (#3443).
     await prune_zone_ids(db, [z.id for z in trashed_zones])
     # Target stream filters name groups / servers by id with no FK (#5219).
-    await prune_filter_ids(db, "dns_server_group_ids", [group.id])
+    await prune_filter_ids(
+        db, "dns_server_group_ids", [group.id], user=current_user, deleted=group.name
+    )
     collect_wake(dns_group_channel(group.id))
     await db.delete(group)
     await db.commit()

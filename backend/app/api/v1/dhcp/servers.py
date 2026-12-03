@@ -943,7 +943,7 @@ async def delete_server(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> None:
         resource_id=str(s.id),
         resource_display=s.name,
     )
-    await prune_filter_ids(db, "dhcp_server_ids", [s.id])  # #5219
+    await prune_filter_ids(db, "dhcp_server_ids", [s.id], user=user, deleted=s.name)  # #5219
     await db.delete(s)
     if gid is not None:
         collect_wake(dhcp_group_channel(gid))

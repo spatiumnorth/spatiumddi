@@ -116,7 +116,7 @@ async def remove_server_with_session(
         counts[table] = await _delete_operational(db, table, server_id, batch_size)
     # The detached rows above are what ``ON DELETE SET NULL`` would have
     # touched, so this delete only cascades what arrived since.
-    await prune_filter_ids(db, "dns_server_ids", [server_id])  # #5219
+    await prune_filter_ids(db, "dns_server_ids", [server_id], deleted=name)  # #5219
     await db.execute(delete(DNSServer).where(DNSServer.id == server_id))
     await db.commit()
     return {"status": "removed", "rows": counts}

@@ -1199,7 +1199,7 @@ function CheckList({
               checked
               onChange={() => onChange(selected.filter((x) => x !== id))}
             />
-            {id} (deleted)
+            {id} (deleted) — matches no entry
           </label>
         ))}
       </div>
@@ -1265,7 +1265,9 @@ function LogStreamsSection({
         never slows the agents; entries are dropped and counted when a target's
         queue is full or when sending a batch fails three times (shown in the
         Filter column and raised by the <code>log_forward_dropping</code>{" "}
-        alert).
+        alert). Deleting the only server group or server a stream is filtered by
+        turns that stream off for the target rather than widening it to every
+        entry; the audit log names the change.
         {!formatOk &&
           " Streams need the RFC 5424 + JSON, RFC 3164 or JSON lines format."}
       </p>

@@ -1872,7 +1872,7 @@ async def _apply_delete_group(
             "trashed_scopes_deleted": len(group_scopes),
         },
     )
-    await prune_filter_ids(db, "dhcp_server_group_ids", [g.id])  # #5219
+    await prune_filter_ids(db, "dhcp_server_group_ids", [g.id], user=user, deleted=g.name)  # #5219
     await db.delete(g)
     await recount_subnets_and_blocks(db, touched)
     await db.commit()
