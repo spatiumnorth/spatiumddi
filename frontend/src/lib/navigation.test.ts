@@ -27,7 +27,11 @@ import {
 } from "./navigation";
 
 const labels = (items: NavEntry[], on: Set<string>) =>
-  filterNav(items, (id) => on.has(id)).map((i) => i.label);
+  filterNav(
+    items,
+    (id) => on.has(id),
+    () => true,
+  ).map((i) => i.label);
 
 const ALL_ON = new Set(["core.dhcp", "core.dns", "governance.requests"]);
 

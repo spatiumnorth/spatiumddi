@@ -553,17 +553,15 @@ export const ALL_NAV_DESTINATIONS: NavDestination[] = NAV_SECTIONS.flatMap(
   ({ section, items }) => items.map((item) => ({ ...item, section })),
 );
 
-/** Shared module-gating predicate for a nav entry. */
+/** Shared module- and permission-gating predicate for a nav entry. ``can``
+ *  is required so no caller (sidebar, command palette, the 404 page's quick
+ *  links) can list an ``anyPermission`` entry without checking it. */
 export function navEntryVisible(
   entry: Pick<NavEntry, "module" | "anyModule" | "anyPermission">,
   moduleEnabled: (id: string) => boolean,
-  can?: (action: string, resource: string) => boolean,
+  can: (action: string, resource: string) => boolean,
 ): boolean {
-  if (
-    entry.anyPermission &&
-    can &&
-    !entry.anyPermission.some(([a, r]) => can(a, r))
-  )
+  if (entry.anyPermission && !entry.anyPermission.some(([a, r]) => can(a, r)))
     return false;
   if (entry.module && !moduleEnabled(entry.module)) return false;
   if (entry.anyModule && !entry.anyModule.some((m) => moduleEnabled(m)))
@@ -577,7 +575,7 @@ export function filterNav<
 >(
   items: T[],
   moduleEnabled: (id: string) => boolean,
-  can?: (action: string, resource: string) => boolean,
+  can: (action: string, resource: string) => boolean,
 ): T[] {
   return items.filter((it) => navEntryVisible(it, moduleEnabled, can));
 }
