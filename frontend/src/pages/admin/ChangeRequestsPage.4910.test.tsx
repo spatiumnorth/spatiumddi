@@ -15,7 +15,7 @@ import {
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 
-const h = vi.hoisted(() => ({ create: vi.fn() }));
+const h = vi.hoisted(() => ({ create: vi.fn(), failGateable: false }));
 
 vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
@@ -26,10 +26,13 @@ vi.mock("@/lib/api", async () => {
       ...actual.changeRequestsApi,
       list: async () => [],
       listPolicies: async () => [],
-      gateablePairs: async () => [
-        { action: "admin", resource_type: "manage_block_sync" },
-        { action: "delete", resource_type: "subnet" },
-      ],
+      gateablePairs: async () => {
+        if (h.failGateable) throw new Error("boom");
+        return [
+          { action: "admin", resource_type: "manage_block_sync" },
+          { action: "delete", resource_type: "subnet" },
+        ];
+      },
       createPolicy: (...a: unknown[]) => {
         h.create(...a);
         return Promise.resolve({});
@@ -48,6 +51,7 @@ vi.mock("@/hooks/usePermissions", () => ({
 const { ChangeRequestsPage } = await import("./ChangeRequestsPage");
 
 afterEach(() => {
+  h.failGateable = false;
   cleanup();
   vi.clearAllMocks();
 });
@@ -87,6 +91,17 @@ describe("Approval policy dialog", { timeout: 30000 }, () => {
       },
       { timeout: 10000 },
     );
+  });
+
+  it("says so and holds Save when the actions cannot be read (#5228)", async () => {
+    h.failGateable = true;
+    await openNew();
+    const alert = await screen.findByRole("alert", {}, { timeout: 10000 });
+    expect(alert.textContent).toMatch(/Couldn't load|couldn't load/i);
+    expect(
+      (screen.getByRole("button", { name: "Save" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
   });
 
   it("refuses a TTL of 0 or blank without saving 168", async () => {

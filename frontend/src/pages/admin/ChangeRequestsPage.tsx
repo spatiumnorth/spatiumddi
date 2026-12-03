@@ -66,7 +66,7 @@ import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { ShieldAlert, AlertTriangle } from "lucide-react";
 import { BreakGlassModal } from "./BreakGlassModal";
-import { ListEmpty } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { FormError } from "@/components/ui/form-error";
 
 const inputCls =
@@ -711,6 +711,15 @@ function PolicyEditor({
           </span>
         </label>
 
+        {gateable.isError && (
+          <FormError>
+            <ListReadError
+              error={gateable.error}
+              what="the actions a policy can gate"
+              className="text-inherit"
+            />
+          </FormError>
+        )}
         {error && <FormError>{error}</FormError>}
 
         <div className="flex justify-end gap-2">
@@ -719,7 +728,7 @@ function PolicyEditor({
           </HeaderButton>
           <HeaderButton
             variant="primary"
-            disabled={mutation.isPending}
+            disabled={mutation.isPending || (!existing && !gateable.isSuccess)}
             onClick={() => {
               setError(null);
               // Never swap a TTL the server would refuse for a default (#4911).
