@@ -184,7 +184,22 @@ describe("zone records bulk delete outcome bar (#5264)", () => {
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
   });
 
-  it("a clean multi-batch outcome is a status, not an alert", async () => {
+  it("a provider that still serves the records is an alert, with its words", async () => {
+    bulkDeleteRecords.mockResolvedValueOnce({
+      deleted: 2,
+      skipped: [],
+      provider_warning: "Route 53 refused the change",
+    });
+    await openConfirm();
+    fireEvent.click(screen.getByRole("button", { name: "Move to Trash" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("2 records moved to the trash");
+    expect(alert.textContent).toContain(
+      "The DNS provider has not removed them yet and will be retried: Route 53 refused the change",
+    );
+  });
+
+  it("a clean single-batch delete draws no bar at all", async () => {
     bulkDeleteRecords.mockResolvedValueOnce({ deleted: 2, skipped: [] });
     await openConfirm();
     fireEvent.click(screen.getByRole("button", { name: "Move to Trash" }));
@@ -192,5 +207,6 @@ describe("zone records bulk delete outcome bar (#5264)", () => {
       expect(screen.queryByText(/^Delete 2 records$/)).toBeNull(),
     );
     expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
   });
 });
