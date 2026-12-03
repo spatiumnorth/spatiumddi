@@ -57,6 +57,7 @@ import {
   handleApprovalQueued,
 } from "@/lib/approvalQueue";
 import { featureModulesApi } from "@/lib/api";
+import { plainText } from "@/lib/requestWords";
 import { usePermissions } from "@/hooks/usePermissions";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
@@ -198,14 +199,30 @@ function DecisionModal({
   const [note, setNote] = useState("");
   const [confirmed, setConfirmed] = useState(mode === "reject");
   const [error, setError] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
 
   const mutation = useMutation({
     mutationFn: () =>
       mode === "approve"
         ? changeRequestsApi.approve(cr.id, note || undefined)
         : changeRequestsApi.reject(cr.id, note || undefined),
-    onSuccess: () => {
+    onSuccess: (done) => {
       qc.invalidateQueries({ queryKey: ["change-requests"] });
+      // An approval that could not run answers 200 with the request in state
+      // "failed" (#2911). Say so, with the reason, instead of closing as if it
+      // had executed (#5140; the Requests page does the same, #3246).
+      if (mode === "approve" && done.state === "failed") {
+        const reason = done.error?.trim()
+          ? plainText(done.error.trim())
+          : "no reason was recorded";
+        setError(
+          `Approved, but it could not be executed: ${reason}${
+            /[.!?]$/.test(reason) ? "" : "."
+          } The request is now marked failed.`,
+        );
+        setFailed(true);
+        return;
+      }
       onClose();
     },
     onError: (err) => {
@@ -285,12 +302,12 @@ function DecisionModal({
 
         <div className="flex justify-end gap-2">
           <HeaderButton variant="secondary" onClick={onClose}>
-            Cancel
+            {failed ? "Close" : "Cancel"}
           </HeaderButton>
           <HeaderButton
             variant={mode === "approve" ? "primary" : "destructive"}
             icon={mode === "approve" ? Check : ThumbsDown}
-            disabled={!confirmed || mutation.isPending}
+            disabled={!confirmed || mutation.isPending || failed}
             onClick={() => {
               setError(null);
               mutation.mutate();
