@@ -18,7 +18,11 @@ import {
   isAdoptionRequired,
 } from "./_shared";
 import { DHCPOptionsEditor } from "./DHCPOptionsEditor";
-import { optionKeyCode } from "./dhcpOptionKeys";
+import {
+  mergeOptionList,
+  mergeStringList,
+  optionKeyCode,
+} from "./dhcpOptionKeys";
 import { GROUP_FAILOVER_QUERY_KEY, useGroupFailover } from "./windowsFailover";
 import { v6ScopeLacksHa, v6ScopeNoHaNote } from "@/lib/dhcpHa";
 import { FormError } from "@/components/ui/form-error";
@@ -638,6 +642,35 @@ function ScopeModalForm({
         // field changed.
         if (data.windows_placement)
           diff.windows_placement = data.windows_placement;
+        if (diff.options || diff.relay_addresses) {
+          // The API stores each list as sent, so re-read the scope and apply
+          // only the entries the operator changed onto what is stored now
+          // (#5178); another client's change to a different entry stays.
+          const stored = await dhcpApi.getScope(scope!.id);
+          if (diff.options) {
+            const merged = mergeOptionList(
+              scope!.options ?? [],
+              options,
+              stored.options ?? [],
+            );
+            if (JSON.stringify(merged) === JSON.stringify(stored.options ?? []))
+              delete diff.options;
+            else diff.options = merged;
+          }
+          if (diff.relay_addresses) {
+            const merged = mergeStringList(
+              scope!.relay_addresses ?? [],
+              data.relay_addresses ?? [],
+              stored.relay_addresses ?? [],
+            );
+            if (
+              JSON.stringify(merged) ===
+              JSON.stringify(stored.relay_addresses ?? [])
+            )
+              delete diff.relay_addresses;
+            else diff.relay_addresses = merged;
+          }
+        }
         if (Object.keys(diff).length === 0) return scope!;
         return dhcpApi.updateScope(
           scope!.id,

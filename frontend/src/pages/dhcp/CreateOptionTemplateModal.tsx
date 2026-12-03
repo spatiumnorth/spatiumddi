@@ -11,7 +11,12 @@ import {
 } from "@/lib/api";
 import { Modal, Field, Btns, inputCls, errMsg } from "./_shared";
 import { DHCPOptionsEditor } from "./DHCPOptionsEditor";
-import { optionsFromMap, optionsToMap, rawPrefixFor } from "./dhcpOptionKeys";
+import {
+  mergeKeyed,
+  optionsFromMap,
+  optionsToMap,
+  rawPrefixFor,
+} from "./dhcpOptionKeys";
 
 type CreateOptionTemplateModalProps = {
   template?: DHCPOptionTemplate;
@@ -89,6 +94,28 @@ function OptionTemplateModalForm({
         },
         { ...data },
       );
+      if (diff.options) {
+        // The API stores the map it is sent, so re-read the template and apply
+        // only the options the operator changed onto what is stored now
+        // (#5178); another client's change to a different option stays.
+        const stored = (await dhcpApi.listOptionTemplates(groupId)).find(
+          (t) => t.id === template!.id,
+        );
+        if (stored) {
+          const storedMap = optionsToMap(
+            optionsFromMap(stored.options),
+            rawPrefix,
+          );
+          const merged = mergeKeyed(
+            optionsToMap(optionsFromMap(template!.options), rawPrefix),
+            optionsDict,
+            storedMap,
+          );
+          if (JSON.stringify(merged) === JSON.stringify(storedMap))
+            delete diff.options;
+          else diff.options = merged;
+        }
+      }
       if (Object.keys(diff).length === 0) return template!;
       return dhcpApi.updateOptionTemplate(groupId, template!.id, diff);
     },
