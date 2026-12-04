@@ -24,13 +24,13 @@ For the per-platform install steps, see:
 |---|---|---|
 | **Control plane API** (`api`) | FastAPI process | Stateless — run N copies behind a load balancer |
 | **Async work** (`worker`) | Celery worker process | N copies, sharded by queue (`ipam`, `dns`, `dhcp`, `default`) |
-| **Scheduler** (`beat`) | Celery beat | Exactly **one** instance — not horizontally scalable. Run two with leader-election (`celery-beat-leader`) only if you need HA |
+| **Scheduler** (`beat`) | Celery beat | Exactly **one** instance by design — not horizontally scalable, and SpatiumDDI ships no beat leader election. Its availability is restart / reschedule (on the chart: a `Recreate` Deployment with short tolerations) |
 | **Frontend** (`frontend`) | nginx + static Vite build | Stateless — horizontally scalable, often co-located with the API behind the same LB |
-| **PostgreSQL** | Stateful, primary write source | Patroni (bare-metal/VM), CloudNativePG (K8s + the OS appliance) for HA. On the appliance, CNPG instances scale automatically with the promoted control-plane member count (#272). Read replicas optional — SpatiumDDI doesn't currently route reads to replicas |
+| **PostgreSQL** | Stateful, primary write source | CloudNativePG (K8s + the OS appliance) for HA. Patroni off Kubernetes is build-your-own and unsupported in 1.0 (#1236). On the appliance, CNPG instances scale automatically with the promoted control-plane member count (#272). Read replicas optional — SpatiumDDI doesn't currently route reads to replicas |
 | **Redis** | Cache + Celery broker + factory-reset lock | Sentinel for HA; single-node fine until you need >1 worker host. On the appliance, Sentinel replicas scale with the member count |
 | **Appliance control plane** (k3s) | Single-binary k3s on each OS-appliance node | Promote Appliances in the Fleet UI → embedded-etcd quorum (3/5/7) + a MetalLB control-plane VIP. Self-contained — no external DCS / load balancer to run (Topology 7) |
-| **DNS agents** (BIND9 + sidecar) | Per DNS server | One agent per DNS server. 2-node HA via primary/secondary or split-horizon view |
-| **DHCP agents** (Kea + sidecar) | Per DHCP server | One agent per DHCP server. Group-centric Kea HA across 2+ peers |
+| **DNS agents** (BIND9 + agent, one container) | Per DNS server | One agent per DNS server. HA = 2+ servers in one group, each serving every zone and view of the group |
+| **DHCP agents** (Kea + agent, one container) | Per DHCP server | One agent per DHCP server. Group-centric Kea HA across 2+ peers |
 | **Backup destinations** | External (S3/SCP/Azure/SMB/FTP/GCS/WebDAV) | Out-of-band — operator's responsibility. SpatiumDDI just writes archives there |
 
 **DNS serving pod memory.** Each DNS server's container (agent and daemon
@@ -63,8 +63,10 @@ config locally — non-negotiable #5 in `CLAUDE.md`.
 
 ## Topology 1 — Single VM (dev / homelab)
 
-Everything in one Docker Compose stack. This is the default
-`make up` target and what most homelab installs run.
+Everything in one Docker Compose stack, and what most homelab installs
+run. `make up` alone starts only the control plane; the DNS and DHCP
+services are behind Compose profiles, so bring this whole picture up
+with `COMPOSE_PROFILES=dns,dhcp make up`.
 
 <p align="center">
   <img src="../assets/topologies/topology-1-single-vm.svg" alt="Topology 1 — Single VM" width="900"/>
@@ -137,7 +139,8 @@ its PSK for a rotating JWT, then long-polls forever. See
 ## Topology 3 — DNS + DHCP HA pairs
 
 Production-grade availability. Multiple DNS servers in a server group
-(independent authoritative copies, or split-horizon views), Kea DHCP HA across
+(independent authoritative copies; views are a group setting, so every
+member serves every view), Kea DHCP HA across
 two peers. Each DNS or DHCP host is its own VM.
 
 <p align="center">
@@ -167,13 +170,14 @@ continues operating against its peer regardless of control-plane state.
 
 ---
 
-## Topology 4 — HA control plane (Patroni + Redis Sentinel)
+## Topology 4 — HA control plane (Patroni + Redis Sentinel; build-your-own, unsupported in 1.0)
 
 Removes the control plane as a single point of failure. Two or more
 API hosts behind a load balancer; PostgreSQL via Patroni (3 nodes is
 the standard quorum); Redis via Sentinel. Beat stays single-instance
-(see the table at the top — it's not horizontally scalable without
-leader-election).
+(see the table at the top). SpatiumDDI ships no working Patroni setup
+for this shape — the Compose overlay below does not work (#1236) — so
+the database HA here is yours to build and run.
 
 > **Running the OS appliance? See [Topology 7](#topology-7--appliance-multi-node-control-plane-ha-272)
 > instead** — it gives you this same HA shape self-contained (bundled
@@ -208,11 +212,11 @@ list); the LB just needs to keep the connection on the same backend
 once it's open.
 
 **Beat HA caveat.** Celery beat is intentionally single-instance.
-Running two beats without leader-election double-fires every
-scheduled task. If you need beat HA, use `celery-beat-leader` (Redis-
-based leader election) and configure each beat instance with the
-same lock key. We don't ship that today — for most installs the
-"recreate beat from a healthy backup" recovery path is fine.
+Running two beats double-fires every scheduled task, and SpatiumDDI
+ships no leader election to prevent it (a Redis-lock scheduler such as
+celery-redbeat was considered and deferred — see the comment in
+`charts/spatiumddi/templates/beat.yaml`). Run exactly one beat and
+recover it by restarting or rescheduling it.
 
 ---
 
@@ -230,8 +234,9 @@ domain as its clients or one relay hop from them.
 
 **Why this works:**
 
-1. The control plane's only outbound dependency is the database. Cloud
-   provides better postgres HA than most on-prem racks.
+1. The control plane's only stateful dependencies are PostgreSQL and
+   Redis, and both are available as managed services. Cloud provides
+   better postgres HA than most on-prem racks.
 2. The agents don't need a persistent control-plane connection. They
    long-poll over HTTPS; the connection can drop for hours and they
    keep serving from cache.
@@ -403,7 +408,7 @@ Replacing a BIND9 group with a PowerDNS group on the same zones is a four-step r
 
 **Pre-flight check.** Inventory zones with PowerDNS-incompatible features: classic views (PowerDNS does views via tags — no auto-translation today), RPZ blocklists (recursor-only, not authoritative). If any zone in the group uses these, leave that zone on BIND9 and only migrate the others. The control plane allows mixed installs precisely so you can split the unmigratable zones off into a separate group.
 
-**1. Stand up the PowerDNS group alongside BIND9.** Deploy a PowerDNS agent (Compose `--profile dns-powerdns`, Helm `dnsAgents.servers[].flavor: powerdns`, or a standalone-VM `docker-compose.agent-dns-powerdns.yml`) and let it auto-register. In the SpatiumDDI UI, create a new `DNSServerGroup` with `driver=powerdns` and the registered server as its primary. Both groups are now live; the BIND group still serves all zones.
+**1. Stand up the PowerDNS group alongside BIND9.** Deploy a PowerDNS agent (Compose `--profile dns-powerdns`, Helm `dnsAgents.servers[].flavor: powerdns`, or a standalone-VM `docker-compose.agent-dns-powerdns.yml`) and let it auto-register. In the SpatiumDDI UI, create a new server group, then move the auto-registered PowerDNS server into it (or set `AGENT_GROUP` on the agent before it registers) and mark it primary. A group has no driver setting of its own: its driver is its servers' driver, and a group mixing drivers is refused. Both groups are now live; the BIND group still serves all zones.
 
 **2. Secondary-zone copy via AXFR.** For each zone you're migrating, create a matching `zone_type=secondary` zone in the PowerDNS group with its per-zone `masters` list pointing at the BIND primary (an `ip` or `ip@port` string, issue #336). PowerDNS loads each as a slave and AXFRs the current contents from BIND. Wait one sync cycle (~60 s), then verify `dig +short SOA <zone> @<powerdns-pod>` matches the BIND primary's serial. **No record edits should land during this window** — schedule the migration for a low-write period.
 
@@ -432,11 +437,14 @@ Replacing a BIND9 group with a PowerDNS group on the same zones is a four-step r
 | Need DNS-over-QUIC, or encrypted upstream forwarding over DoH / DoQ | Add a Technitium group to any of the above |
 
 You can move between topologies without re-installing. Going from
-Topology 1 → 2 → 3 → 4 is purely additive: new VMs join the existing
+Topology 1 → 2 → 3 is purely additive: new VMs join the existing
 control plane via the agent-key bootstrap. The database doesn't
 move; you just point more agents at the same API URL with the
 bootstrap key from **Settings → Security → Agent bootstrap keys**,
-and each agent registers itself on first boot. On the OS appliance, the
+and each agent registers itself on first boot. Going on to Topology 4
+is not additive: the database has to move off the single Compose
+`postgres` service onto an HA cluster you build yourself (unsupported
+in 1.0, #1236). On the OS appliance, the
 1 → 3 → 5 control-plane scale (Topology 7) is likewise additive — you
 **promote** more appliances from the Fleet UI, no reinstall and no
 database move.
@@ -472,9 +480,11 @@ stateless. A few shape notes:
 ## Fleet firewall posture across topologies (#285)
 
 The declarative fleet firewall (full operator story in the "Fleet firewall"
-section of [`APPLIANCE.md`](APPLIANCE.md)) applies to the **appliance**
-topologies (1, 2, 3, 7) — Docker-Compose / generic
-K8s control planes (4, 5, 6) manage host firewalling with their own tooling.
+section of [`APPLIANCE.md`](APPLIANCE.md)) applies only where the nodes are
+OS appliances, since the appliance supervisor renders it: topology 7, and
+the shapes of topologies 1, 2 and 3 when their roles run on appliances.
+Docker Compose installs of 1–3 and the generic control planes of 4, 5
+and 6 manage host firewalling with their own tooling.
 It's dark by default (the `appliance.firewall` module + the `firewall_enabled`
 master switch); when enabled, each node's drop-in is compiled server-side from
 the fleet → role → appliance policy layers:
@@ -522,7 +532,7 @@ only if you understand a still-LAN-wide node won't actually apply the policy).
 - **Multi-tenant control plane.** Coming as Phase 5 per the
   CLAUDE.md roadmap. Today, "tenants" = separate installs.
 - **Read replicas as query routes.** All reads currently go to the
-  primary. The Patroni cluster's replicas exist for failover, not
+  primary. The CNPG cluster's replicas exist for failover, not
   read scaling.
 - **PostgreSQL on AWS Aurora-Postgres compatibility.** Should work
   in theory (Aurora speaks the same wire protocol) but isn't on

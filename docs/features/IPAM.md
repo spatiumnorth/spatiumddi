@@ -54,7 +54,7 @@ Both IP blocks and subnets are displayed in a **tree view** in the UI, mirroring
 
 ```
 Subnet
-  id, space_id, block_id (nullable)
+  id, space_id, block_id (required, ON DELETE RESTRICT)
   network: cidr              -- e.g., 10.1.2.0/24
   name, description
   
