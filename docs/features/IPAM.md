@@ -163,6 +163,10 @@ IPAddress
   created_at, modified_at, created_by_user_id
 ```
 
+### Hostname case (#5335)
+
+An address's `hostname` (and a DHCP reservation's) keeps the case it was typed in: `Web-01` stays `Web-01` in the UI, the API, exports and the Kea reservation. DNS names are case-insensitive, so everything derived from the hostname is lower-case: the A / AAAA owner, the record FQDN and the PTR target. Duplicate-name checks, the FQDN collision warning, DDNS name matching and the drift check all compare case-insensitively, so `WEB-01` and `web-01` are one name. Hostnames learned from a DHCP client, from bulk allocate templates and from integration mirrors are still folded to lower-case. Names stored before this change are already lower-case and are not touched.
+
 ### Next Available IP Allocation
 
 `POST /api/v1/ipam/subnets/{id}/next`

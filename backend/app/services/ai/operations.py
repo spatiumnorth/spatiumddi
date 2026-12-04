@@ -534,7 +534,7 @@ class CreateIPAddressArgs(BaseModel):
     @field_validator("hostname")
     @classmethod
     def _hostname(cls, v: str | None) -> str | None:
-        return validate_optional_hostname(v) or None
+        return validate_optional_hostname(v, preserve_case=True) or None
 
     @field_validator("fqdn")
     @classmethod
@@ -3837,7 +3837,7 @@ class CreateDHCPStaticArgs(BaseModel):
     @field_validator("hostname")
     @classmethod
     def _hostname(cls, v: str | None) -> str | None:
-        return validate_optional_hostname(v)
+        return validate_optional_hostname(v, preserve_case=True)
 
     @field_validator("mac_address")
     @classmethod

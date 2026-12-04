@@ -45,7 +45,7 @@ def _validate_optional_hostname(v: str | None) -> str | None:
     whitespace-only value becomes ``""`` (no hostname) rather than being kept
     verbatim, where the IPAM mirror would publish it as a record owner.
     """
-    return validate_optional_hostname(v)
+    return validate_optional_hostname(v, preserve_case=True)
 
 
 def _no_scope_move(v: uuid.UUID | None) -> uuid.UUID | None:
