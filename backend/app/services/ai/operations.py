@@ -740,9 +740,12 @@ def _describe_address_warnings(warnings: list[dict[str, Any]], subnet: Subnet) -
             # Not the pool's bounds: the requester may hold no read on the scope.
             parts.append(f"{w.get('address')} is inside a DHCP dynamic pool")
         elif kind == "public_facing_private_ip":
+            # The warning already names only what the caller can read (the
+            # portal passes no caller, so it names neither zone nor group).
+            zone = f" zone '{w['zone']}'" if w.get("zone") else " DNS zone"
             parts.append(
-                f"{w.get('address') or 'a private address'} would be published into zone "
-                f"'{w.get('zone')}', which is in a public-facing DNS server group"
+                f"{w.get('address') or 'a private address'} would be published into the"
+                f"{zone}, which is served by a public-facing DNS server group"
             )
         else:
             parts.append(str(w.get("message") or kind))

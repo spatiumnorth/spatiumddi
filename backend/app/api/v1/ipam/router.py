@@ -1199,6 +1199,7 @@ async def _check_public_facing_warnings(
     address: str,
     forward_zone_id: uuid.UUID | None,
     extra_zone_ids: list[str] | None,
+    user: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Issue #25 safety guard. Return warnings when a private IP is
     being published into a zone whose group is flagged
@@ -1209,6 +1210,12 @@ async def _check_public_facing_warnings(
     as MAC / FQDN collisions so the frontend's existing
     ``requires_confirmation`` path lights up automatically — operator
     types the CIDR to confirm and re-submits with ``force=True``.
+
+    The warning names only what ``user`` can read: the zone needs ``read`` on
+    that ``dns_zone``, the server group ``read`` on that ``dns_group``. For
+    anything unreadable the wording is generic and the ``zone`` / ``group``
+    key is ``None``. ``user=None`` (no caller to check, e.g. the request
+    portal) names neither.
     """
     from app.services.ipam.classify import is_private_ip
 
@@ -1235,20 +1242,35 @@ async def _check_public_facing_warnings(
     ).all()
 
     warnings: list[dict[str, Any]] = []
-    for _, zone_name, _, group_name in rows:
+    for zone_id, zone_name, group_id, group_name in rows:
+        zone_shown = user is not None and user_has_permission(
+            user, "read", "dns_zone", str(zone_id)
+        )
+        group_shown = user is not None and user_has_permission(
+            user, "read", "dns_group", str(group_id)
+        )
+        if zone_shown and group_shown:
+            message = (
+                f"{address} is a private (RFC 1918 / CGNAT / ULA / "
+                f"link-local) address; publishing it into zone "
+                f"'{zone_name}' in group '{group_name}' (marked "
+                f"public-facing) would expose internal IPs through a "
+                f"publicly reachable resolver."
+            )
+        else:
+            where = f"its DNS zone '{zone_name}'" if zone_shown else "its DNS zone"
+            message = (
+                f"{address} is a private (RFC 1918 / CGNAT / ULA / "
+                f"link-local) address but {where} is served by a "
+                f"public-facing server group."
+            )
         warnings.append(
             {
                 "type": "public_facing_private_ip",
                 "field": "extra_zone_ids",
-                "message": (
-                    f"{address} is a private (RFC 1918 / CGNAT / ULA / "
-                    f"link-local) address; publishing it into zone "
-                    f"'{zone_name}' in group '{group_name}' (marked "
-                    f"public-facing) would expose internal IPs through a "
-                    f"publicly reachable resolver."
-                ),
-                "zone": zone_name,
-                "group": group_name,
+                "message": message,
+                "zone": zone_name if zone_shown else None,
+                "group": group_name if group_shown else None,
             }
         )
     return warnings
@@ -10651,6 +10673,7 @@ async def address_create_warnings(
     role: str | None,
     forward_zone_id: uuid.UUID | None,
     extra_zone_ids: list[str] | None = None,
+    user: Any | None = None,
 ) -> list[dict[str, Any]]:
     """The confirm-or-force warnings the address create refuses with a 409.
 
@@ -10686,6 +10709,7 @@ async def address_create_warnings(
             address=address,
             forward_zone_id=forward_zone_id,
             extra_zone_ids=extra_zone_ids,
+            user=user,
         )
     )
     # Allocating inside a dynamic DHCP pool is allowed but flagged (#631):
@@ -10783,6 +10807,7 @@ async def create_address(
             role=body.role,
             forward_zone_id=effective_zone,
             extra_zone_ids=body.extra_zone_ids,
+            user=current_user,
         )
         if warnings:
             if scoped_writer:
@@ -11244,6 +11269,7 @@ async def update_address(
                 address=str(ip.address),
                 forward_zone_id=new_zone_id,
                 extra_zone_ids=new_extras,
+                user=current_user,
             )
         )
         if warnings:
@@ -12794,6 +12820,7 @@ async def allocate_next_ip(
             address=str(chosen),
             forward_zone_id=effective_zone,
             extra_zone_ids=body.extra_zone_ids,
+            user=current_user,
         )
         if public_warnings:
             raise _collision_http_exc(public_warnings)
