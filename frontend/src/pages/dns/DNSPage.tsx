@@ -2155,8 +2155,9 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
                 : (server?.roles ?? []).join(", ")}
             </div>
             <p className="mt-1 text-xs text-muted-foreground">
-              Reported by the server&apos;s agent (AGENT_ROLES), so not edited
-              here. Recursion is set on the server group and its options.
+              Reported by the server&apos;s agent; set AGENT_ROLES on the agent
+              to change them. Recursion is set on the server group and its
+              options.
             </p>
           </Field>
         ) : (

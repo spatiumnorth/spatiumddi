@@ -3058,17 +3058,20 @@ async def update_server(
     # carries them, so an edit would be stored, change nothing the server does,
     # and be undone without notice. Refuse a different value; an unchanged one
     # still passes so a GET body can be sent back as it is. Agentless drivers
-    # have no agent to report them, so there the operator's value stands.
+    # have no agent to report them, so there the operator's value stands. The
+    # driver the row will have after this PUT decides, so a request that also
+    # changes the driver is judged by the new one.
     if (
         body.roles is not None
-        and not is_agentless(server.driver)
+        and not is_agentless(body.driver or server.driver)
         and sorted(body.roles) != sorted(server.roles or [])
     ):
         raise HTTPException(
             status_code=422,
             detail=(
-                "roles are reported by the server's agent (AGENT_ROLES) and cannot be "
-                "edited here; recursion is set on the server group and its options."
+                "roles of an agent-managed server are reported by its agent when it "
+                "registers and cannot be edited here; set AGENT_ROLES on the agent to "
+                "change them. Recursion is set on the server group and its options."
             ),
         )
     # #1563 — explicit null clears api_port; null for a NOT NULL column

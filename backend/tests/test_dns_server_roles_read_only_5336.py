@@ -82,3 +82,32 @@ async def test_agentless_server_roles_stay_editable(client: AsyncClient, db_sess
     r = await client.put(_url(s), json={"roles": ["authoritative"]}, headers=h)
     assert r.status_code == 200, r.text
     assert r.json()["roles"] == ["authoritative"]
+
+
+async def test_driver_change_to_agentless_judged_by_new_driver(
+    client: AsyncClient, db_session: AsyncSession
+):
+    # The row is agentless once this PUT lands, so its roles are the
+    # operator's to set in the same request.
+    h = await _headers(db_session)
+    s = await _server(db_session, "bind9", ["authoritative"])
+    r = await client.put(
+        _url(s),
+        json={"driver": "windows_dns", "roles": ["authoritative", "recursive"]},
+        headers=h,
+    )
+    assert r.status_code == 200, r.text
+    assert sorted(r.json()["roles"]) == ["authoritative", "recursive"]
+
+
+async def test_driver_change_to_agent_managed_refuses_new_roles(
+    client: AsyncClient, db_session: AsyncSession
+):
+    h = await _headers(db_session)
+    s = await _server(db_session, "windows_dns", ["authoritative"])
+    r = await client.put(_url(s), json={"driver": "bind9", "roles": ["recursive"]}, headers=h)
+    assert r.status_code == 422, r.text
+    assert "AGENT_ROLES" in r.json()["detail"]
+    await db_session.refresh(s)
+    assert s.driver == "windows_dns"
+    assert s.roles == ["authoritative"]
