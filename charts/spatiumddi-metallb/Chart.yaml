@@ -56,8 +56,8 @@ dependencies:
 # false``) and the speaker is pointed at this release's frr-k8s instead
 # (``metallb.frrk8s.external: true``); the ``condition`` below is that same
 # flag, so ONE switch brings the dependency up and wires the speaker to it.
-# The chart is carried in vendor/frr-k8s (upstream 0.0.27 plus a Recreate
-# strategy on the status cleaner, see vendor/README.md), not pulled from
+# The chart is carried in vendor/frr-k8s (upstream 0.0.27 plus a retire-first
+# rollout on the status cleaner, see vendor/README.md), not pulled from
 # https://metallb.github.io/frr-k8s.
   - name: frr-k8s
     version: 0.0.27

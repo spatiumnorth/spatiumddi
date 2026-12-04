@@ -139,7 +139,10 @@ assume from their presence:
   ([#2245](https://github.com/spatiumnorth/spatiumddi/issues/2245)), not the
   0.0.21 subchart vendored in the MetalLB 0.15.3 chart, so it follows its own
   releases; from v0.0.23 it serves metrics over native TLS and the
-  kube-rbac-proxy sidecar is gone.
+  kube-rbac-proxy sidecar is gone. Its Helm chart (Apache 2.0) is carried in
+  `charts/spatiumddi-metallb/vendor/frr-k8s` with one marked change, a
+  retire-first rollout (`maxSurge: 0`) for the status cleaner, which upstream exposes no value
+  for; see `vendor/README.md` there.
 
 ## Data services
 

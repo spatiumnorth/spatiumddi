@@ -1699,17 +1699,31 @@ render metallb-bgp "$METALLB" "${METALLB_ALL_ON[@]}" "${METALLB_BGP[@]}"
 # #2245 — the frr-k8s status cleaner is a hostNetwork single-replica Deployment
 # that binds the webhook port, so a surge rollout never schedules on one node
 # and ``helm upgrade --wait`` times out. --retire-first fails closed if the
-# render has no status cleaner; the negative control strips the strategy.
+# render has no status cleaner. The negative control turns exactly the
+# status cleaner's ``maxSurge: 0`` into a surge (a ``/a/,/b/d`` range would
+# re-open at the next Deployment's ``strategy:`` and eat the rest of the
+# render), and runs WITHOUT --retire-first, so the refusal has to come from
+# the hostNetwork rule itself rather than from the component allowlist.
 echo "── frr-k8s status cleaner retires first (metallb, #2245)"
 python3 "$ROOT/.github/scripts/chart-rollout-strategy.py" --retire-first statuscleaner \
     "$OUT/metallb-bgp.yaml" || failures=$((failures + 1))
-sed '/^  strategy:$/,/^    type: Recreate$/d' "$OUT/metallb-bgp.yaml" > "$OUT/neg-statuscleaner-strategy.yaml"
-if python3 "$ROOT/.github/scripts/chart-rollout-strategy.py" --retire-first statuscleaner \
-    "$OUT/neg-statuscleaner-strategy.yaml" >/dev/null 2>&1; then
-    echo "   FAIL: chart-rollout-strategy.py accepted a status cleaner with no strategy" >&2
+sed 's/^      maxSurge: 0$/      maxSurge: 1/' "$OUT/metallb-bgp.yaml" \
+    > "$OUT/neg-statuscleaner-strategy.yaml"
+if [ "$(grep -c '^kind: ' "$OUT/neg-statuscleaner-strategy.yaml")" != \
+    "$(grep -c '^kind: ' "$OUT/metallb-bgp.yaml")" ] \
+    || cmp -s "$OUT/metallb-bgp.yaml" "$OUT/neg-statuscleaner-strategy.yaml"; then
+    echo "   FAIL: the negative control did not change only the status cleaner's strategy" >&2
     failures=$((failures + 1))
+elif neg_out="$(python3 "$ROOT/.github/scripts/chart-rollout-strategy.py" \
+    "$OUT/neg-statuscleaner-strategy.yaml" 2>&1)"; then
+    echo "   FAIL: chart-rollout-strategy.py accepted a hostNetwork status cleaner that surges" >&2
+    failures=$((failures + 1))
+elif grep -q 'statuscleaner: a hostNetwork Deployment' <<<"$neg_out"; then
+    echo "   ok: refused a hostNetwork status cleaner that surges"
 else
-    echo "   ok: refused a status cleaner with no strategy"
+    echo "   FAIL: the status cleaner was refused, but not by the hostNetwork rule:" >&2
+    echo "$neg_out" >&2
+    failures=$((failures + 1))
 fi
 POSTURE_ARGS=""
 coverage "$METALLB" "${METALLB_ALL_ON[@]}" "${METALLB_BGP[@]}"

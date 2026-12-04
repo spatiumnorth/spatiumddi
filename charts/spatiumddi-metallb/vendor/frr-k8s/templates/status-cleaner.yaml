@@ -13,11 +13,18 @@ spec:
   # SpatiumDDI patch (#2245): upstream 0.0.27 sets no strategy, so a rollout
   # surges (25 %), but this pod is hostNetwork and binds the webhook port: on a
   # single node the new pod stays Pending ("didn't have free ports") while the
-  # old one holds it, and ``helm upgrade --wait`` times out. Recreate retires
-  # the old pod first; the only cost is a few seconds without the status
-  # cleaner. Re-apply on every chart bump (vendor/README.md).
+  # old one holds it, and ``helm upgrade --wait`` times out. maxSurge 0 /
+  # maxUnavailable 1 retires the old pod first; the only cost is a few seconds
+  # without the status cleaner. NOT ``type: Recreate``: an existing Deployment
+  # carries the defaulted ``rollingUpdate`` block, so an upgrade that switches
+  # the type is refused ("rollingUpdate: Forbidden: may not be specified when
+  # strategy type is 'Recreate'") under both server-side apply and a 3-way
+  # merge. Re-apply on every chart bump (vendor/README.md).
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       app.kubernetes.io/component: statuscleaner
