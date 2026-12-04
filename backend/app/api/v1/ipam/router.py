@@ -32,6 +32,7 @@ from app.core.dns_names import (
     MAX_NAME_LEN,
     bind_check_names_error,
     host_in_zone_error,
+    host_in_zone_error_for_user,
     publishable_host_owner_error,
     validate_fqdn,
     validate_host_label,
@@ -2954,23 +2955,43 @@ async def _operator_ptr_twin(
     return None
 
 
-def _name_too_long_for_zone(ip: IPAddress, zone_domain: str, strict: bool) -> bool:
+def _name_too_long_for_zone(
+    ip: IPAddress,
+    zone_domain: str,
+    strict: bool,
+    *,
+    user: User | None = None,
+    zone_id: uuid.UUID | None = None,
+) -> bool:
     """True when ``<hostname>.<zone>`` is not a publishable DNS name (#2072, #2918).
 
     Past 253 characters, or an owner the record API's check-names rule refuses
     in that zone (an underscore label in the zone's own name).
 
     ``strict`` raises the 422 instead (the request paths); otherwise the
-    caller skips the zone, and this logs why.
+    caller skips the zone, and this logs why. The 422 names the zone only to a
+    ``user`` who can read it.
     """
     err = host_in_zone_error(ip.hostname or "", zone_domain, field="hostname")
     if err is None:
         return False
-    # Read by importers that report what they published (#2921); not a
-    # mapped column, lives for this request.
-    ip._dns_skip_reason = err  # type: ignore[attr-defined]
+    # What the caller is told (the 422, and the reason an importer reports,
+    # #2921) names the zone only if ``user`` can read it. ``err`` keeps the
+    # full text for the server log below.
+    told = err
+    if user is not None and zone_id is not None:
+        told = (
+            host_in_zone_error_for_user(
+                ip.hostname or "",
+                zone_domain,
+                name_zone=user_has_permission(user, "read", "dns_zone", str(zone_id)),
+            )
+            or err
+        )
+    # Not a mapped column, lives for this request.
+    ip._dns_skip_reason = told  # type: ignore[attr-defined]
     if strict:
-        raise HTTPException(status_code=422, detail=err)
+        raise HTTPException(status_code=422, detail=told)
     logger.warning(
         "ipam_dns_name_too_long",
         ip=str(ip.address),
@@ -3116,6 +3137,7 @@ async def _sync_dns_record(
     *,
     backfill_reverse_zone: bool = True,
     strict: bool = False,
+    refusal_user: User | None = None,
     skip_own_alias: bool = False,
     skip_create: frozenset[tuple[str, uuid.UUID]] = frozenset(),
     skip_existing: frozenset[uuid.UUID] = frozenset(),
@@ -3307,7 +3329,9 @@ async def _sync_dns_record(
     primary_too_long = (
         bool(zone_domain)
         and not primary_unpublishable
-        and _name_too_long_for_zone(ip, zone_domain, strict)
+        and _name_too_long_for_zone(
+            ip, zone_domain, strict, user=refusal_user, zone_id=effective_zone_id
+        )
     )
     fqdn = (
         f"{ip.hostname}.{zone_domain}"
@@ -3363,7 +3387,9 @@ async def _sync_dns_record(
                     continue  # #2072 / unpublishable owner — logged above
             elif owner_err is not None:
                 continue  # unpublishable owner — logged above
-            elif _name_too_long_for_zone(ip, target.name.rstrip("."), strict):
+            elif _name_too_long_for_zone(
+                ip, target.name.rstrip("."), strict, user=refusal_user, zone_id=desired_zone_id
+            ):
                 continue  # #2072 — an extra zone the name does not fit in
             authored_zone_ids.append(desired_zone_id)
     desired_zone_ids = authored_zone_ids
@@ -10818,7 +10844,15 @@ async def create_address(
 
     # Sync DNS A record
     if not no_dns:
-        await _sync_dns_record(db, ip, subnet, zone_id=explicit_zone, action="create", strict=True)
+        await _sync_dns_record(
+            db,
+            ip,
+            subnet,
+            zone_id=explicit_zone,
+            action="create",
+            strict=True,
+            refusal_user=current_user,
+        )
     # User-specified alias records (CNAME / A) tied to this IP
     if body.aliases and not no_dns:
         await _create_alias_records(db, ip, subnet, body.aliases, zone_id=explicit_zone)
@@ -11352,7 +11386,15 @@ async def update_address(
         # UUID; otherwise preserve the IP's current forward zone (#493).
         zone_id = uuid.UUID(body.dns_zone_id) if dns_zone_explicit else ip.forward_zone_id
         try:
-            await _sync_dns_record(db, ip, subnet, zone_id=zone_id, action="update", strict=True)
+            await _sync_dns_record(
+                db,
+                ip,
+                subnet,
+                zone_id=zone_id,
+                action="update",
+                strict=True,
+                refusal_user=current_user,
+            )
         except HTTPException as exc:
             # The Edit dialog sends its hostname on every Save, so the sync
             # runs on an edit of an unrelated field too. A name a later rule
@@ -11370,7 +11412,13 @@ async def update_address(
             )
     elif subnet and restoring:
         await _sync_dns_record(
-            db, ip, subnet, zone_id=ip.forward_zone_id, action="create", strict=True
+            db,
+            ip,
+            subnet,
+            zone_id=ip.forward_zone_id,
+            action="create",
+            strict=True,
+            refusal_user=current_user,
         )
     if aliases_back:
         await _restore_aliases_after_orphan(db, current_user, ip, aliases_back)
@@ -12385,7 +12433,13 @@ async def bulk_allocate_preview(
             for i in items:
                 if i.in_use or i.in_dynamic_pool or i.fqdn_collision or _no_perm(i.address):
                     continue
-                name_err = host_in_zone_error(i.hostname, zone_domain, field="hostname")
+                name_err = host_in_zone_error_for_user(
+                    i.hostname,
+                    zone_domain,
+                    name_zone=user_has_permission(
+                        current_user, "read", "dns_zone", str(preview_zone_id)
+                    ),
+                )
                 if name_err is not None:
                     raise HTTPException(status_code=422, detail=name_err)
     in_use = sum(1 for i in items if i.in_use)
@@ -12518,7 +12572,13 @@ async def bulk_allocate_commit(
 
             if body.create_dns_records:
                 await _sync_dns_record(
-                    db, ip, subnet, zone_id=explicit_zone, action="create", strict=True
+                    db,
+                    ip,
+                    subnet,
+                    zone_id=explicit_zone,
+                    action="create",
+                    strict=True,
+                    refusal_user=current_user,
                 )
 
             db.add(
@@ -12829,7 +12889,15 @@ async def allocate_next_ip(
 
     # Sync DNS A record
     if not no_dns:
-        await _sync_dns_record(db, ip, subnet, zone_id=explicit_zone, action="create", strict=True)
+        await _sync_dns_record(
+            db,
+            ip,
+            subnet,
+            zone_id=explicit_zone,
+            action="create",
+            strict=True,
+            refusal_user=current_user,
+        )
     # User-specified alias records (CNAME / A) tied to this IP
     if body.aliases and not no_dns:
         await _create_alias_records(db, ip, subnet, body.aliases, zone_id=explicit_zone)
@@ -13892,7 +13960,13 @@ async def bulk_edit_addresses(
                             dns_cleared.append(ip.id)
                     else:
                         await _sync_dns_record(
-                            db, ip, subnet, zone_id=new_zone_id, action="update", strict=True
+                            db,
+                            ip,
+                            subnet,
+                            zone_id=new_zone_id,
+                            action="update",
+                            strict=True,
+                            refusal_user=current_user,
                         )
 
             audit_rows.append(

@@ -47,7 +47,9 @@ from sqlalchemy import or_, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.dns_names import host_in_zone_error_for_user
 from app.core.mac import canonicalize_mac
+from app.core.permissions import user_has_permission
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dhcp import DHCPLease, DHCPScope, DHCPStaticAssignment
@@ -324,6 +326,51 @@ def _audit_mirror(
         old_value=old,
         new_value=new,
         result="success",
+    )
+
+
+async def static_hostname_zone_error(
+    db: AsyncSession, scope: DHCPScope, hostname: str | None, ip_address: str, *, user: User
+) -> str | None:
+    """Why a reservation's hostname cannot be published in its zone, or None (#5258).
+
+    The rule Allocate IP applies (``host_in_zone_error``): ``<hostname>.<zone>``
+    past 253 characters, or a zone label BIND's check-names refuses. The
+    mirror's DNS publish is best-effort and skips such a name with no word, so
+    every door that creates or renames a reservation (REST, the Copilot and the
+    request portal) refuses it up front. The zone is the one the publish will
+    use: that of the IPAM row at ``ip_address`` in the scope's subnet (the row
+    ``upsert_ipam_for_static`` takes over, which keeps its zone, #2104), else
+    the subnet's. No zone, no name: nothing to check.
+
+    The refusal names the zone only to a *user* who can read it; anyone else
+    gets the same reason worded for "its DNS zone".
+    """
+    if not (hostname or "").strip():
+        return None
+    from app.api.v1.ipam.router import _resolve_effective_zone  # noqa: PLC0415
+    from app.services.dns.sync_check import address_own_forward_zone_id  # noqa: PLC0415
+
+    zone_id = None
+    row = await db.scalar(
+        select(IPAddress).where(
+            IPAddress.subnet_id == scope.subnet_id, IPAddress.address == str(ip_address)
+        )
+    )
+    if row is not None:
+        zone_id = await address_own_forward_zone_id(db, row)
+    subnet = await db.get(Subnet, scope.subnet_id)
+    if zone_id is None and subnet is not None:
+        zone_id = await _resolve_effective_zone(db, subnet)
+    if zone_id is None:
+        return None
+    zone = await db.get(DNSZone, zone_id)
+    if zone is None or zone.deleted_at is not None:
+        return None
+    return host_in_zone_error_for_user(
+        (hostname or "").strip(),
+        zone.name.rstrip("."),
+        name_zone=user_has_permission(user, "read", "dns_zone", str(zone.id)),
     )
 
 

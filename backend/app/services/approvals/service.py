@@ -124,11 +124,13 @@ async def create_change_request(
     ttl_hours: int,
     origin: str = "gate",
     justification: str | None = None,
+    audit_extra: dict[str, Any] | None = None,
 ) -> ChangeRequest:
     """Persist a new ``pending`` change request + its ``requested`` audit row.
 
     The caller (the gate) owns the commit. ``ttl_hours`` comes from the
-    matched policy; ``expires_at`` is stamped now + ttl.
+    matched policy; ``expires_at`` is stamped now + ttl. ``audit_extra`` adds
+    keys to that audit row only (see :func:`submitted_audit_value`).
 
     #8: refuses (429) when the requester already holds ``_MAX_PENDING_PER_USER``
     pending requests — a per-user cap that bounds table + sweep growth.
@@ -194,6 +196,7 @@ async def create_change_request(
             "risk_reason": risk_reason,
             "origin": origin,
             "state": "pending",
+            **(audit_extra or {}),
         },
     )
     logger.info(
@@ -204,6 +207,32 @@ async def create_change_request(
         requested_by=str(user.id),
     )
     return cr
+
+
+AUDIT_KEY_MISSING = object()
+
+
+async def submitted_audit_value(db: AsyncSession, cr: ChangeRequest, key: str) -> Any:
+    """``key`` from the request's ``requested`` audit row (``audit_extra``).
+
+    Answers ``AUDIT_KEY_MISSING`` when the row or the key is absent (a request
+    submitted before the key was recorded, or a pruned audit log).
+    """
+    new_value = (
+        await db.execute(
+            select(AuditLog.new_value)
+            .where(
+                AuditLog.resource_type == "change_request",
+                AuditLog.resource_id == str(cr.id),
+                AuditLog.action == _ACTION_REQUESTED,
+            )
+            .order_by(AuditLog.timestamp)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if not isinstance(new_value, dict) or key not in new_value:
+        return AUDIT_KEY_MISSING
+    return new_value[key]
 
 
 async def get_change_request(
@@ -687,7 +716,13 @@ def _refusal_text(detail: Any, *, requester_safe: bool = False) -> str:
                 parts.append(str(w))
                 continue
             kind = w.get("kind")
-            if requester_safe and kind in _SAFE_WARNING_TEXT:
+            if requester_safe and w.get("type") == "public_facing_private_ip":
+                # Its own message names the zone and its server group.
+                parts.append(
+                    "The private address would be published into a DNS zone in a"
+                    " public-facing DNS server group."
+                )
+            elif requester_safe and kind in _SAFE_WARNING_TEXT:
                 parts.append(_SAFE_WARNING_TEXT[kind].format(**{k: w.get(k) for k in _SAFE_KEYS}))
             elif requester_safe and not (isinstance(w.get("message"), str) and w["message"]):
                 parts.append(_SAFE_FALLBACK)
@@ -827,7 +862,8 @@ async def _requester_error(
             # (:mod:`app.services.refusal`); ``error`` keeps the full one.
             return requester_text
         if rerun_preview:
-            with previewing_for_requester():
+            # Stored on the request, so read by every approver: no zone named.
+            with previewing_for_requester(zone_free=True):
                 again = await op.preview(db, requester, args)
             if not again.ok:
                 return again.detail or _SAFE_FALLBACK
@@ -838,6 +874,43 @@ async def _requester_error(
     if detail is not None:
         return _refusal_text(detail, requester_safe=True)
     return error
+
+
+async def _preview_text_to_store(
+    db: AsyncSession, cr: ChangeRequest, op: Any, args: Any, approver_text: str
+) -> str:
+    """The ``preview_text`` to record on an approved request.
+
+    Only a portal row is re-worded: any other keeps the approver's text. A portal row is read back by its
+    requester (by id, in the list, and as its current preview once decided),
+    and the approver's wording may name objects the requester cannot read (a
+    DNS zone), so the preview is re-run as the requester, as for a failed
+    request, and that text is stored, worded without any zone name (every
+    approver reads it, whatever they can read). If the requester's own preview is
+    refused or cannot run, the text composed at submit stays.
+    """
+    if cr.origin != "portal" or cr.requested_by_user_id is None:
+        return approver_text
+    from app.services.ai.operations import previewing_for_requester  # noqa: PLC0415
+
+    try:
+        requester = (
+            await db.execute(
+                select(User)
+                .where(User.id == cr.requested_by_user_id)
+                .options(selectinload(User.groups).selectinload(Group.roles))
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if requester is None:
+            return cr.preview_text
+        with previewing_for_requester(zone_free=True):
+            again = await op.preview(db, requester, args)
+        if again.ok and again.preview_text:
+            return again.preview_text
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("change_request.requester_preview_failed", error=str(exc))
+    return cr.preview_text
 
 
 async def _stamp_apply_failed(
@@ -1193,7 +1266,7 @@ async def approve_change_request(
     #     of band, instead of leaving it stuck pending / marking it failed.
     if preview.idempotent:
         requester_id = cr.requested_by_user_id
-        cr.preview_text = preview.preview_text
+        cr.preview_text = await _preview_text_to_store(db, cr, op, args, preview.preview_text)
         await mark_approved(db, cr, approver=approver, request=request, note=note)
         await mark_executed(
             db,
@@ -1267,7 +1340,7 @@ async def approve_change_request(
     # drift guard is skipped there — and this write-back is what records the
     # answer the allocator actually chose rather than the one previewed at
     # submit time.
-    cr.preview_text = preview.preview_text
+    cr.preview_text = await _preview_text_to_store(db, cr, op, args, preview.preview_text)
 
     # Stamp the approval (pending → approved) but do NOT add its audit row
     # yet. apply() commits, so the stamp persists with the change and a retry

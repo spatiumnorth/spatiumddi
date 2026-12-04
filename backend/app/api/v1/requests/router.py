@@ -58,6 +58,7 @@ from app.models.dns import DNSView, DNSZone
 from app.models.ipam import IPAMTemplate, IPBlock, Subnet
 from app.services.api_token_scopes import enforce_operation_token_scope
 from app.services.approvals.service import (
+    AUDIT_KEY_MISSING,
     ChangeRequestStateError,
     DecisionError,
     _refusal_text,
@@ -68,6 +69,7 @@ from app.services.approvals.service import (
     list_change_requests,
     mark_cancelled,
     reject_change_request,
+    submitted_audit_value,
 )
 from app.services.requests.catalog import all_kinds, resolve_operation
 from app.services.requests.service import MAX_JUSTIFICATION_CHARS, submit_request
@@ -640,7 +642,10 @@ async def get_current_preview(
     if cr.state != "pending":
         return stored
     from app.services.ai import operations  # noqa: PLC0415
-    from app.services.ai.operations import previewing_for_requester  # noqa: PLC0415
+    from app.services.ai.operations import (  # noqa: PLC0415
+        previewing_for_requester,
+        previewing_zone_free,
+    )
 
     op = operations.get_operation(cr.operation)
     if op is None:
@@ -658,6 +663,23 @@ async def get_current_preview(
             # The requester re-reads their own request: same view as at submit.
             with previewing_for_requester():
                 preview = await op.preview(db, current_user, args)
+        # The stored text names no zone, so "changed" compares like with like:
+        # the viewer's text above may name one they can read. It is re-run in
+        # the same view as above, zone-free.
+        compare = preview.preview_text
+        zone_moved = False
+        if cr.origin == "portal" and preview.ok:
+            with (
+                previewing_zone_free()
+                if _can_see_all(current_user)
+                else previewing_for_requester(zone_free=True)
+            ):
+                compare = (await op.preview(db, current_user, args)).preview_text
+            # A subnet bound to another zone since changes no zone-free word,
+            # so the zone the record lands in is compared by id (#3934). The
+            # id is never answered.
+            submitted = await submitted_audit_value(db, cr, "forward_zone_id")
+            zone_moved = submitted is not AUDIT_KEY_MISSING and submitted != preview.zone_id
     except HTTPException as exc:
         await db.rollback()
         return CurrentPreviewResponse(
@@ -681,7 +703,7 @@ async def get_current_preview(
     return CurrentPreviewResponse(
         preview_text=preview.preview_text,
         ok=True,
-        changed=preview.preview_text != cr.preview_text,
+        changed=zone_moved or compare != cr.preview_text,
     )
 
 
