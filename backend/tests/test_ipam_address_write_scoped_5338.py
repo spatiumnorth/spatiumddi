@@ -75,7 +75,7 @@ async def test_scoped_writer_edits_own_subnet_address_only(
     r = await client.put(
         f"/api/v1/ipam/addresses/{theirs_id}", json={"description": "no"}, headers=h
     )
-    assert r.status_code == 403, r.text
+    assert r.status_code == 404, r.text
     await db_session.refresh(theirs)
     assert theirs.description != "no"
 
@@ -93,7 +93,7 @@ async def test_scoped_writer_deletes_own_subnet_address_only(
     await db_session.commit()
 
     r = await client.delete(f"/api/v1/ipam/addresses/{theirs_id}?permanent=true", headers=h)
-    assert r.status_code == 403, r.text
+    assert r.status_code == 404, r.text
     assert await _exists(db_session, theirs_id)
     r = await client.delete(f"/api/v1/ipam/addresses/{mine_id}?permanent=true", headers=h)
     assert r.status_code == 204, r.text
@@ -293,7 +293,7 @@ async def test_scoped_writer_adds_alias_only_on_its_subnet_in_its_zone(
         json={"name": "nope", "record_type": "CNAME"},
         headers=writer,
     )
-    assert r.status_code == 403, r.text
+    assert r.status_code == 404, r.text
     r = await client.post(
         f"/api/v1/ipam/addresses/{mine_id}/aliases",
         json={"name": "www", "record_type": "CNAME"},
@@ -351,3 +351,78 @@ async def test_scoped_token_deletes_only_inside_its_subnet(
     assert r.status_code == 200, r.text
     assert await _exists(db_session, in_y_id)
     assert not await _exists(db_session, in_x_id)
+
+
+async def _expect_unknown(client: AsyncClient, h: dict[str, str], foreign: IPAddress) -> None:
+    """Every address write answers a foreign row exactly as it answers an
+    unknown id, and the answer carries no address."""
+    real, ghost = foreign.id, uuid.uuid4()
+    addr = str(foreign.address)
+    calls = [
+        ("put", "/api/v1/ipam/addresses/{}", {"json": {"description": "x"}}),
+        ("delete", "/api/v1/ipam/addresses/{}", {}),
+        ("post", "/api/v1/ipam/addresses/{}/aliases", {"json": {"name": "a", "record_type": "A"}}),
+        ("delete", "/api/v1/ipam/addresses/{}/aliases/" + str(uuid.uuid4()), {}),
+    ]
+    for method, path, kw in calls:
+        a = await getattr(client, method)(path.format(real), headers=h, **kw)
+        b = await getattr(client, method)(path.format(ghost), headers=h, **kw)
+        assert (a.status_code, a.json()) == (b.status_code, b.json()), (method, path, a.text)
+        # A route's own coarse gate refuses before it looks at the id, so it
+        # cannot differ between the two; every other answer is the 404.
+        assert a.status_code == 404 or "Permission denied" in a.text, (method, path, a.text)
+        assert addr not in a.text, (method, path, a.text)
+    for route, body in (
+        ("bulk-edit", {"changes": {"description": "x"}}),
+        ("bulk-delete", {"permanent": True}),
+    ):
+        r = await client.post(
+            f"/api/v1/ipam/addresses/{route}",
+            json={"ip_ids": [str(real), str(ghost)], **body},
+            headers=h,
+        )
+        if r.status_code == 403:  # the delete route's coarse gate, id-independent
+            assert "Permission denied" in r.text and addr not in r.text, r.text
+            continue
+        assert r.status_code == 200, r.text
+        got = r.json()
+        assert sorted(got["not_found"]) == sorted([str(real), str(ghost)]), r.text
+        assert got["skipped"] == [] and addr not in r.text, r.text
+
+
+@pytest.mark.asyncio
+async def test_foreign_address_is_not_found_not_forbidden(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    x, y, _o = await _two_subnets(db_session)
+    mine = await _addr(db_session, x, "10.0.5.50")
+    mine_id = mine.id
+    theirs = await _addr(db_session, y, "10.0.6.50")
+    writer = await _user(db_session, _rw(x))
+    deleter = await _user(db_session, [*_rw(x), _g("delete", x)])
+    await db_session.commit()
+
+    for h in (writer, deleter):
+        await _expect_unknown(client, h, theirs)
+    r = await client.put(
+        f"/api/v1/ipam/addresses/{mine_id}", json={"description": "ok"}, headers=writer
+    )
+    assert r.status_code == 200, r.text
+
+
+@pytest.mark.asyncio
+async def test_reader_of_other_subnet_gets_a_clear_refusal(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    x, y, _o = await _two_subnets(db_session)
+    theirs = await _addr(db_session, y, "10.0.6.51")
+    theirs_id = theirs.id
+    h = await _user(db_session, [*_rw(x), _g("read", y)])
+    await db_session.commit()
+
+    r = await client.put(
+        f"/api/v1/ipam/addresses/{theirs_id}", json={"description": "no"}, headers=h
+    )
+    assert r.status_code == 403, r.text
+    r = await client.delete(f"/api/v1/ipam/addresses/{theirs_id}", headers=h)
+    assert r.status_code == 403, r.text
