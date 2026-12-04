@@ -1345,6 +1345,7 @@ function TestConnectionPanel({
 
       {result && (
         <div
+          role={result.ok ? "status" : "alert"}
           className={cn(
             "rounded-md border px-3 py-2 text-xs",
             result.ok

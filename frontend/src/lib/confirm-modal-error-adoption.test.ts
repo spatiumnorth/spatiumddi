@@ -86,12 +86,15 @@ function files(dir: string): string[] {
   );
 }
 
-/** Count `<ConfirmModal ...>` elements with neither `error=` nor
- *  `passwordError=` among their own props (a prop buried inside another
- *  prop's `{...}` expression does not count). */
-export function confirmModalsWithoutError(source: string): number {
+/** Count `<ConfirmModal ...>` (or `<tag ...>`) elements with neither
+ *  `error=` nor `passwordError=` among their own props (a prop buried inside
+ *  another prop's `{...}` expression does not count). */
+export function confirmModalsWithoutError(
+  source: string,
+  tag = "ConfirmModal",
+): number {
   let missing = 0;
-  for (const m of source.matchAll(/<ConfirmModal\b/g)) {
+  for (const m of source.matchAll(new RegExp(`<${tag}\\b`, "g"))) {
     let i = (m.index ?? 0) + m[0].length;
     let depth = 0;
     let own = "";
@@ -143,5 +146,23 @@ describe("confirm dialogs show a refusal (#4358)", () => {
       found,
       "pass error={m.error ? formatApiError(m.error, '…') : null} and m.reset() in onClose to the ConfirmModal, as #4357 does; only a confirm whose refusal is announced elsewhere belongs in ALLOWED",
     ).toEqual(expected);
+  });
+
+  // #5120: the two-choice delete shell (#4078) draws the same role="alert"
+  // line for its `error` prop, and every caller has a mutation that can be
+  // refused, so none is allowed to leave it out.
+  it("every DeleteChoiceModal passes error", () => {
+    const found: Record<string, number> = {};
+    for (const f of files(SRC)) {
+      const n = confirmModalsWithoutError(
+        readFileSync(f, "utf8"),
+        "DeleteChoiceModal",
+      );
+      if (n) found[relative(SRC, f)] = n;
+    }
+    expect(
+      found,
+      "pass error={m.isError ? formatApiError(m.error, '…') : null} and m.reset() in onClose to the DeleteChoiceModal, as #5120 does",
+    ).toEqual({});
   });
 });
