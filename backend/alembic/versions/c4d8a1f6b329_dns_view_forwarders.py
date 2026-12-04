@@ -5,7 +5,7 @@ Adds ``dns_view.forwarders`` / ``forward_policy`` / ``forward_transport`` /
 is what every existing row does, so every rendered config is unchanged.
 
 Revision ID: c4d8a1f6b329
-Revises: c4d8e1a7b9f2
+Revises: d7a3c5e91f20
 Create Date: 2026-11-13
 """
 
@@ -17,7 +17,7 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 revision = "c4d8a1f6b329"
-down_revision = "c4d8e1a7b9f2"
+down_revision = "d7a3c5e91f20"
 branch_labels = None
 depends_on = None
 
