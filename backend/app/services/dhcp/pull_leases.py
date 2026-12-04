@@ -69,7 +69,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.core.dns_names import sanitize_hostname
+from app.core.dns_names import sanitize_hostname, sanitize_hostname_keep_case
 from app.core.redis_client import make_async_redis
 from app.drivers.dhcp import get_driver, is_agentless
 from app.models.dhcp import (
@@ -1607,7 +1607,7 @@ async def _merge_statics(
             ip_address=str(wstatic["ip_address"]),
             mac_address=str(wstatic["mac_address"]),
             client_id=wstatic.get("client_id"),
-            hostname=sanitize_hostname(wstatic.get("hostname")) or "",
+            hostname=sanitize_hostname_keep_case(wstatic.get("hostname")) or "",
             description=wstatic.get("description") or "",
         )
         db.add(st)
@@ -1657,8 +1657,11 @@ def _apply_wire_fields(st: DHCPStaticAssignment, wstatic: dict[str, Any]) -> tup
     address change is mirrored too, and its caller always upserts.
     """
     changed = mirrored = False
-    hostname = sanitize_hostname(wstatic.get("hostname")) or ""
-    if (st.hostname or "") != hostname:
+    hostname = sanitize_hostname_keep_case(wstatic.get("hostname")) or ""
+    # Case-insensitive, as DNS compares names (#5335): a reservation typed
+    # ``WEB1`` that the server reports back as ``web1`` (or the other way
+    # round) is unchanged, so no poll rewrites the case an operator chose.
+    if (st.hostname or "").lower() != hostname.lower():
         st.hostname = hostname
         changed = mirrored = True
     for attr, value in (

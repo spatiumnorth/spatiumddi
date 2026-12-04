@@ -163,6 +163,10 @@ IPAddress
   created_at, modified_at, created_by_user_id
 ```
 
+### Hostname case (#5335)
+
+An address's `hostname` (and a DHCP reservation's) keeps the case it was typed in: `Web-01` stays `Web-01` in the UI, the API, exports, the Kea reservation and a reservation pushed to Windows DHCP (a Windows poll that reports the name back in another case does not rewrite it). DNS names stay lowercase: DNS compares names without regard to case, so IPAM writes every name it derives from the hostname in lowercase, which covers the A / AAAA owner, the address's FQDN, the PTR target and a CNAME alias's target. Duplicate-name checks, the FQDN collision warning, DDNS name matching and the drift check all compare without regard to case, so `WEB-01` and `web-01` are one name, and renaming `web-01` to `WEB-01` changes the IPAM row only, with no DNS update. A record already published in another case (an integration mirror's name, which keeps its case when it is a legal host name) is left as it is. Hostnames learned from a DHCP client and from bulk-allocate templates are still folded to lowercase. The forward-record skip for the default gateway name matches the stored name exactly: `gateway` is skipped, `Gateway` is a name of its own and is published.
+
 ### Next Available IP Allocation
 
 `POST /api/v1/ipam/subnets/{id}/next`

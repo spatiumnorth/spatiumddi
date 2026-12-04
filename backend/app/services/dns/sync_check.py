@@ -619,8 +619,12 @@ async def address_own_forward_zone_id(db: AsyncSession, ip: IPAddress) -> uuid.U
 
 
 def _expected_a(hostname: str, addr: str, zone_name: str) -> tuple[str, str]:
-    """Returns (record_name, record_value) for the A record IPAM would create."""
-    return hostname, addr
+    """Returns (record_name, record_value) for the A record IPAM would create.
+
+    The owner is the lower-cased hostname: IPAM keeps the case as typed
+    (#5335) and ``_sync_dns_record`` folds it when it writes the record.
+    """
+    return hostname.lower(), addr
 
 
 def _own_alias_serves(recs: Sequence[DNSRecord], zone_id: uuid.UUID, name: str, rtype: str) -> bool:
@@ -650,7 +654,7 @@ def _expected_ptr(addr: str, hostname: str, zone_name: str) -> tuple[str, str]:
         label = "@"
     else:
         label = rev_full[: -(len(z) + 1)]
-    return label, hostname  # value rendered with trailing dot at apply time
+    return label, hostname.lower()  # value rendered with trailing dot at apply time
 
 
 async def compute_block_dns_drift(
@@ -1188,7 +1192,7 @@ async def compute_subnet_dns_drift(
                     if (
                         r.record_type != forward_rtype
                         or r.zone_id != ip_zone.id
-                        or r.name != exp_name
+                        or r.name.lower() != exp_name
                         or r.value != exp_value
                     ):
                         report.mismatched.append(
@@ -1266,7 +1270,11 @@ async def compute_subnet_dns_drift(
                         )
                     )
                 for r in x_recs:
-                    if r.record_type != forward_rtype or r.name != x_name or r.value != x_value:
+                    if (
+                        r.record_type != forward_rtype
+                        or r.name.lower() != x_name
+                        or r.value != x_value
+                    ):
                         report.mismatched.append(
                             MismatchItem(
                                 record_id=r.id,
@@ -1306,7 +1314,7 @@ async def compute_subnet_dns_drift(
         elif rz and ip_zone:
             try:
                 exp_label, _ = _expected_ptr(str(ip.address), ip.hostname, rz.name)
-                exp_value = (ip.hostname + "." + ip_zone.name.rstrip(".")).rstrip(".") + "."
+                exp_value = (ip.hostname.lower() + "." + ip_zone.name.rstrip(".")).rstrip(".") + "."
             except ValueError:
                 continue
 
@@ -1342,7 +1350,7 @@ async def compute_subnet_dns_drift(
                 )
             else:
                 for r in ip_ptr_records:
-                    if r.zone_id != rz.id or r.name != exp_label or r.value != exp_value:
+                    if r.zone_id != rz.id or r.name != exp_label or r.value.lower() != exp_value:
                         report.mismatched.append(
                             MismatchItem(
                                 record_id=r.id,

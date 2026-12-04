@@ -133,8 +133,11 @@ def _strip_root(name: str) -> tuple[str, bool]:
     return name, False
 
 
-def validate_host_label(label: str, *, field: str = "hostname") -> str:
+def validate_host_label(label: str, *, field: str = "hostname", preserve_case: bool = False) -> str:
     """Validate a single RFC 1123 host label; return it lower-cased.
+
+    ``preserve_case`` keeps the label's case as typed (#5335); DNS is
+    case-insensitive, so the rule it is held to is unchanged.
 
     Non-ASCII input is normalized to its IDNA A-label first, so a unicode
     label is accepted and canonicalized rather than rejected.
@@ -149,17 +152,20 @@ def validate_host_label(label: str, *, field: str = "hostname") -> str:
             f"{field} label '{ascii_label}' is not a valid host label "
             "(letters, digits and hyphens only; no leading or trailing hyphen)"
         )
-    return ascii_label.lower()
+    return ascii_label if preserve_case else ascii_label.lower()
 
 
-def validate_hostname(name: str, *, field: str = "hostname") -> str:
+def validate_hostname(name: str, *, field: str = "hostname", preserve_case: bool = False) -> str:
     """Validate a dotted RFC 1123 host name; return the normalized form.
 
     Accepts a single label (``web01``) or a multi-label host name
     (``web01.corp.example.com``). Internationalized labels are converted to
     their ``xn--`` A-label form and the whole name is lower-cased. A single
     trailing root dot is tolerated on input but stripped from the result.
-    Raises ``ValueError`` on anything that is not a legal host name.
+    ``preserve_case`` leaves the case as typed (#5335): IPAM and DHCP
+    reservation names use it, everything derived into DNS is folded where the
+    record is written. Raises ``ValueError`` on anything that is not a legal
+    host name.
     """
     raw = name.strip()
     if not raw:
@@ -167,7 +173,10 @@ def validate_hostname(name: str, *, field: str = "hostname") -> str:
     body, _ = _strip_root(raw)
     if not body:
         raise ValueError(f"{field} must not be the root domain")
-    labels = [validate_host_label(lbl, field=field) for lbl in body.split(".")]
+    labels = [
+        validate_host_label(lbl, field=field, preserve_case=preserve_case)
+        for lbl in body.split(".")
+    ]
     normalized = ".".join(labels)
     if len(normalized) > MAX_NAME_LEN:
         raise ValueError(f"{field} '{normalized}' exceeds {MAX_NAME_LEN} characters")
@@ -778,6 +787,20 @@ def sanitize_hostname(raw: str | None) -> str:
     return ".".join(labels)
 
 
+def sanitize_hostname_keep_case(raw: str | None) -> str:
+    """:func:`sanitize_hostname`, but a name that is already a legal host name
+    keeps its case (#5335).
+
+    For a reservation a DHCP server reports back: the server holds the name
+    the operator typed, and folding it would lower-case the reservation on the
+    next poll. Anything that needs repair is folded exactly as before.
+    """
+    name = (raw or "").strip()
+    if _is_host_name(name):
+        return name
+    return sanitize_hostname(raw)
+
+
 # ── Integration-mirrored names (#1459) ────────────────────────────────────
 # A read-only integration (UniFi, Docker, Proxmox, Meraki, the cloud
 # providers, OPNsense, the firewall mirrors, ...) copies an upstream display
@@ -870,7 +893,9 @@ def structured_rdata_error(
     return None
 
 
-def validate_optional_hostname(v: str | None, *, field: str = "hostname") -> str | None:
+def validate_optional_hostname(
+    v: str | None, *, field: str = "hostname", preserve_case: bool = False
+) -> str | None:
     """An optional host name: ``None`` stays ``None``, blank becomes ``""``.
 
     A whitespace-only value is "no hostname", not a hostname of spaces: kept
@@ -882,7 +907,7 @@ def validate_optional_hostname(v: str | None, *, field: str = "hostname") -> str
         return None
     if v.strip() == "":
         return ""
-    return validate_hostname(v, field=field)
+    return validate_hostname(v, field=field, preserve_case=preserve_case)
 
 
 def host_in_zone_error(hostname: str, zone_name: str, *, field: str = "hostname") -> str | None:
