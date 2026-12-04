@@ -11536,6 +11536,7 @@ export function ZonesTab({
       {showFromTemplate && (
         <ZoneTemplateModal
           groupId={group.id}
+          views={views}
           onClose={() => setShowFromTemplate(false)}
           onCreated={(zone) => {
             setShowFromTemplate(false);
