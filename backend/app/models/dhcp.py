@@ -990,8 +990,9 @@ class DHCPStaticAssignment(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin,
     # DHCPv6 DUID identifier (issue #368). When set on a v6 scope's
     # reservation, the Kea driver keys the host reservation on ``duid``
     # instead of ``hw-address`` (DHCPv6 clients are identified by DUID).
-    # Stored in canonical colon-hex form (``canonical_duid``).
-    duid: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Stored in canonical colon-hex form (``canonical_duid``); 400 wide like
+    # ``dhcp_lease.duid``, since RFC 8415's 130 octets are 389 characters (#3900).
+    duid: Mapped[str | None] = mapped_column(String(400), nullable=True)
     hostname: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     options_override: Mapped[dict | None] = mapped_column(JSONB, nullable=True)

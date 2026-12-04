@@ -563,6 +563,8 @@ re-create it under the target scope.
 
 A DUID is hex octets (`:`, `-` or `.` separators allowed), 3 to 130 octets per RFC 8415 §11.1 (DUID-LLT, -EN, -LL and -UUID all fit), and is stored lowercase with colons, the form Kea reports on a lease. It must be unique within a scope (409). A MAC must be unique within the group **per address family**, so one dual-stack host can hold a v4 reservation and a v6 one under the same MAC; they are two reservations in two scopes, linked by the shared hostname (so the A and AAAA records share one FQDN). Windows DHCP and FortiGate render MAC-keyed reservations only, so a DUID-only reservation is skipped there.
 
+On upgrade, migration `f3a7c1d94e52` rewrites a DUID stored before validation in the canonical form when it parses, clears a blank one, and, where two live reservations of one scope share a DUID, keeps it on the oldest and leaves the others keyed on their MAC. An IPAM address linked to a reservation that carries a DUID gets that DUID too.
+
 ### Static Assignment UI Workflow
 
 Static assignments are **created from the IPAM side**, at IP-allocation time. A

@@ -11,4 +11,7 @@
   address family, so one dual-stack host no longer 409s when it holds
   a v4 and a v6 reservation under the same MAC. Migration
   `f3a7c1d94e52` makes the reservation MAC nullable (a CHECK still
-  demands a MAC or a DUID) and adds `ip_address.duid`.
+  demands a MAC or a DUID) and adds `ip_address.duid`. On upgrade it
+  rewrites stored DUIDs in canonical form, keeps a DUID shared by two
+  reservations of one scope on the oldest only, and copies each linked
+  reservation's DUID to its IPAM address.
