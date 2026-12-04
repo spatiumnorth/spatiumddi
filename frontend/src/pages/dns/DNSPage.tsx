@@ -10669,7 +10669,10 @@ export function RecordsTab({
           />
           {hasActiveFilter && (
             <button
-              onClick={clearFilters}
+              onClick={(e) => {
+                handOffFocusOnRemove(e.currentTarget);
+                clearFilters();
+              }}
               className="flex items-center gap-1 rounded-md border px-2 py-1 text-xs text-muted-foreground hover:bg-accent"
             >
               <X className="h-3 w-3" />
@@ -10981,6 +10984,9 @@ export function ZonesTab({
     "",
   );
   const [tagFilters, setTagFilters] = useState<string[]>([]);
+  // The tag filter's textbox: where the empty state's Clear filters hands
+  // focus, since no zones table is drawn while that empty state is (#5263).
+  const tagFilterRef = useRef<HTMLDivElement | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   // Grouping-row collapse (#4203). The reverse folders share the sidebar's
@@ -11418,7 +11424,7 @@ export function ZonesTab({
         </div>
       </div>
 
-      <div className="mb-3">
+      <div className="mb-3" ref={tagFilterRef}>
         <TagFilterChips
           value={tagFilters}
           onChange={setTagFilters}
@@ -11507,7 +11513,13 @@ export function ZonesTab({
               No zones match the selected tags.{" "}
               <button
                 type="button"
-                onClick={() => setTagFilters([])}
+                onClick={(e) => {
+                  handOffFocusOnRemove(
+                    e.currentTarget,
+                    () => tagFilterRef.current?.querySelector("input") ?? null,
+                  );
+                  setTagFilters([]);
+                }}
                 className="not-italic text-primary underline hover:no-underline"
               >
                 Clear filters
