@@ -5669,6 +5669,7 @@ async def _preview_approve_change_request(
     )
     from app.services.approvals.service import (  # noqa: PLC0415
         REQUESTER_GONE_MESSAGE,
+        approval_refusal,
         get_change_request,
     )
 
@@ -5706,6 +5707,12 @@ async def _preview_approve_change_request(
         enforce_operation_permission(user, op)
     except OperationPermissionError as exc:
         return PreviewResult(ok=False, detail=str(exc))
+    # The checks the apply makes beyond the ones above, including the
+    # superadmin step of a permanent delete / Trash purge / approval-control
+    # change (#5238): refuse up front instead of leaving the request pending.
+    refusal = approval_refusal(user, cr)
+    if refusal is not None:
+        return PreviewResult(ok=False, detail=str(refusal))
     # Re-run the underlying op's preview as the stale-state guard.
     try:
         inner_args = op.args_model.model_validate(cr.args or {})
