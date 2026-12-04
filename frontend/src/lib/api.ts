@@ -14073,6 +14073,18 @@ export const applianceApprovalApi = {
       .then((r) => r.data),
   reject: (id: string) =>
     api.post<void>(`/appliance/appliances/${id}/reject`).then((r) => r.data),
+  // #5169 — replace the appliance CA and re-sign every approved appliance.
+  regenerateCa: () =>
+    api
+      .post<{
+        old_fingerprint: string | null;
+        new_fingerprint: string;
+        resigned: number;
+        skipped: number;
+        offline: string[];
+        skipped_hostnames: string[];
+      }>("/appliance/ca/regenerate", { confirm: "REGENERATE CA" })
+      .then((r) => r.data),
   // Issue #170 Wave E follow-up — soft-delete. Row flips to
   // ``state=revoked`` + ``revoked_at`` stamped; heartbeats return 403,
   // supervisor tears down its service containers, but the row stays

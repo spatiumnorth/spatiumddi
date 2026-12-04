@@ -86,6 +86,10 @@ const ALLOWED: Record<string, Entry> = {
   "/src/pages/ipam/SubnetPlannerEditorPage.tsx": structured(),
   "/src/pages/admin/TrashPage.tsx": structured(),
   "/src/pages/admin/CutoverPage.tsx": structured(),
+  "/src/pages/appliance/caKeyUnreadable.ts": structured(
+    1,
+    " (#5169 coded CA-key refusal; null for anything else)",
+  ),
   "/src/pages/network/MulticastGroupsPage.tsx": structured(
     1,
     " (bulk commit conflicts)",

@@ -58,6 +58,8 @@ import {
 import { Modal } from "@/components/ui/modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { CaKeyUnreadableNotice } from "./CaKeyUnreadableNotice";
+import { caKeyUnreadable } from "./caKeyUnreadable";
 import { ReauthFields } from "@/components/ReauthFields";
 import { useSessionState } from "@/lib/useSessionState";
 import { safeLocalStorage } from "@/lib/safeStorage";
@@ -936,8 +938,16 @@ export function FleetTab({
   );
   const [vipDismissAck, setVipDismissAck] = useState(false);
 
+  // #5169 — the coded "CA key unreadable" refusal from Approve or Re-key,
+  // kept after the Re-key dialog closes (which resets that mutation) so the
+  // notice and its Regenerate action stay on the page.
+  const [caKeyError, setCaKeyError] = useState<unknown>(null);
+  const rememberCaKeyError = (err: unknown) => {
+    if (caKeyUnreadable(err)) setCaKeyError(err);
+  };
   const approve = useMutation({
     mutationFn: (id: string) => applianceApprovalApi.approve(id),
+    onError: rememberCaKeyError,
     onSuccess: (row) => {
       qc.invalidateQueries({ queryKey: ["appliance", "fleet"] });
       // Refresh the open drilldown with the updated row so the
@@ -1025,6 +1035,7 @@ export function FleetTab({
   });
   const rekey = useMutation({
     mutationFn: (id: string) => applianceApprovalApi.rekey(id),
+    onError: rememberCaKeyError,
     onSuccess: (row) => {
       qc.invalidateQueries({ queryKey: ["appliance", "fleet"] });
       setRekeyTarget(null);
@@ -1591,6 +1602,14 @@ export function FleetTab({
                   </div>
                 </div>
               )}
+
+              <CaKeyUnreadableNotice
+                error={caKeyError}
+                isSuperadmin={isSuperadmin}
+                onRegenerated={() =>
+                  qc.invalidateQueries({ queryKey: ["appliance", "fleet"] })
+                }
+              />
 
               {error ? (
                 <div
