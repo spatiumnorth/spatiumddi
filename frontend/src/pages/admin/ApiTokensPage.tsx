@@ -889,6 +889,20 @@ export function ApiTokensPage() {
       setRevokeTarget(null);
     },
   });
+  const [confirmRevokeAll, setConfirmRevokeAll] = useState(false);
+  // #1359 — own tokens only (the route takes no user id).
+  const revokeAllMut = useMutation({
+    mutationFn: () => apiTokensApi.revokeAll(),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["api-tokens"] });
+      qc.invalidateQueries({ queryKey: ["users"] });
+      setConfirmRevokeAll(false);
+    },
+  });
+  const closeRevokeAll = () => {
+    setConfirmRevokeAll(false);
+    revokeAllMut.reset();
+  };
   const deleteMut = useMutation({
     mutationFn: (id: string) => apiTokensApi.delete(id),
     onSuccess: () => {
@@ -909,6 +923,12 @@ export function ApiTokensPage() {
               token inherits its owner's permissions.
             </p>
           </div>
+          <button
+            onClick={() => setConfirmRevokeAll(true)}
+            className="shrink-0 rounded-md border px-3 py-1.5 text-sm hover:bg-muted"
+          >
+            Revoke all my tokens
+          </button>
           <button
             onClick={() => setShowCreate(true)}
             className="flex shrink-0 items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90"
@@ -1087,6 +1107,29 @@ export function ApiTokensPage() {
             onClose={() => setReenable(null)}
           />
         )}
+        <ConfirmModal
+          open={confirmRevokeAll}
+          title="Revoke all my API tokens"
+          message={
+            <>
+              Revoke every API token you own? Automation using them stops
+              working; you can mint new ones.
+            </>
+          }
+          confirmLabel="Revoke all"
+          tone="destructive"
+          loading={revokeAllMut.isPending}
+          error={
+            revokeAllMut.error
+              ? formatApiError(
+                  revokeAllMut.error,
+                  "Failed to revoke API tokens",
+                )
+              : null
+          }
+          onConfirm={() => revokeAllMut.mutate()}
+          onClose={closeRevokeAll}
+        />
         <ConfirmModal
           open={revokeTarget !== null}
           title="Revoke API token?"
