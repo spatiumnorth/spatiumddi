@@ -25,7 +25,7 @@ alembic==1.20.1
 amqp==5.4.2
 annotated-doc==0.0.7
 annotated-types==0.8.0
-anthropic==2.13.0
+anthropic==2.14.0
 anyio==4.16.0
 ast-serialize==0.13.1
 asyncpg==0.32.0
@@ -35,14 +35,14 @@ azure-identity==1.27.0
 azure-mgmt-compute==39.0.0
 azure-mgmt-core==1.6.0
 azure-mgmt-dns==9.0.0
-azure-mgmt-network==33.1.0
+azure-mgmt-network==33.2.0
 azure-mgmt-resource==26.0.0
 azure-storage-blob==12.31.1
 bcrypt==5.0.0
 billiard==4.3.2
 black==26.10.1
-boto3==1.44.10
-botocore==1.44.10
+boto3==1.44.12
+botocore==1.44.12
 caldav==3.7.0
 calendaring-config==0.5.0
 celery==5.7.0
@@ -79,7 +79,7 @@ hiredis==3.5.0
 httpcore==1.0.9
 httpcore2==2.16.2
 httptools==0.9.0
-httpx==0.28.1
+httpx==0.29.0
 httpx2==2.16.2
 icalendar==7.3.2
 icalendar-searcher==1.3.0
@@ -106,7 +106,7 @@ mypy==2.4.1
 mypy-extensions==1.2.0
 netaddr==1.3.0
 niquests==3.21.3
-openai==3.58.0
+openai==3.60.0
 openpyxl==3.1.5
 opentelemetry-api==1.45.2
 packaging==26.3
@@ -130,7 +130,7 @@ pygments==2.21.0
 pyjwt==2.15.1
 pynacl==1.6.2
 pyopenssl==26.4.0
-pyotp==2.12.1
+pyotp==2.12.2
 pyrad==2.6.0
 pysnmp==7.1.34
 pyspnego==0.12.4
@@ -149,7 +149,7 @@ pyyaml==6.0.4
 qh3==2.1.0
 recurring-ical-events==3.8.2
 redis==6.4.0
-reportlab==5.1.0
+reportlab==5.1.2
 requests==2.34.2
 requests-credssp==2.0.0
 requests-ntlm==1.3.0
@@ -164,8 +164,8 @@ starlette==1.10.0
 structlog==26.1.0
 tacacs-plus==2.6
 truststore==0.10.5
-types-croniter==6.2.4.20261006
-types-paramiko==5.1.0.20261030
+types-croniter==6.2.4.20261122
+types-paramiko==5.1.0.20261125
 typing-extensions==4.16.0
 typing-inspection==0.4.5
 tzdata==2026.6
