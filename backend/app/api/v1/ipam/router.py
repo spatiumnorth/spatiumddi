@@ -1214,8 +1214,10 @@ async def _check_public_facing_warnings(
     The warning names only what ``user`` can read: the zone needs ``read`` on
     that ``dns_zone``, the server group ``read`` on that ``dns_group``. For
     anything unreadable the wording is generic and the ``zone`` / ``group``
-    key is ``None``. ``user=None`` (no caller to check, e.g. the request
-    portal) names neither.
+    key is left out, as ``_redact_foreign_collisions`` leaves out what a
+    caller may not see. ``user=None`` is for a caller that never returns the
+    warning as-is but words it for its own reader (the request portal's
+    ``_describe_address_warnings``): it gets both names.
     """
     from app.services.ipam.classify import is_private_ip
 
@@ -1243,12 +1245,8 @@ async def _check_public_facing_warnings(
 
     warnings: list[dict[str, Any]] = []
     for zone_id, zone_name, group_id, group_name in rows:
-        zone_shown = user is not None and user_has_permission(
-            user, "read", "dns_zone", str(zone_id)
-        )
-        group_shown = user is not None and user_has_permission(
-            user, "read", "dns_group", str(group_id)
-        )
+        zone_shown = user is None or user_has_permission(user, "read", "dns_zone", str(zone_id))
+        group_shown = user is None or user_has_permission(user, "read", "dns_group", str(group_id))
         if zone_shown and group_shown:
             message = (
                 f"{address} is a private (RFC 1918 / CGNAT / ULA / "
@@ -1264,15 +1262,16 @@ async def _check_public_facing_warnings(
                 f"link-local) address but {where} is served by a "
                 f"public-facing server group."
             )
-        warnings.append(
-            {
-                "type": "public_facing_private_ip",
-                "field": "extra_zone_ids",
-                "message": message,
-                "zone": zone_name if zone_shown else None,
-                "group": group_name if group_shown else None,
-            }
-        )
+        warning: dict[str, Any] = {
+            "type": "public_facing_private_ip",
+            "field": "extra_zone_ids",
+            "message": message,
+        }
+        if zone_shown:
+            warning["zone"] = zone_name
+        if group_shown:
+            warning["group"] = group_name
+        warnings.append(warning)
     return warnings
 
 
