@@ -5603,6 +5603,105 @@ export interface DNSGroupSyncResult {
   items: DNSPerServerSyncItem[];
 }
 
+/** One server's counts in a finished sync job (#5337). `failed_items` lists
+ *  at most 100 zones that failed; the rest are only counted. */
+export interface DNSSyncJobServerSummary extends Omit<
+  DNSServerSyncResult,
+  "items" | "zones_on_server"
+> {
+  zones_on_server_count: number;
+  failed_items: DNSZoneSyncItem[];
+  failed_items_total: number;
+}
+
+export type DNSSyncJobStatus =
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "completed_with_errors"
+  | "failed";
+
+/** A server or group sync running in the worker (#5337). The two sync
+ *  endpoints answer 202 with this; poll `getSyncJob` until `status` is one of
+ *  the finished states. */
+export interface DNSSyncJob {
+  job_id: string;
+  kind: "server" | "group";
+  group_id: string;
+  server_id: string | null;
+  status: DNSSyncJobStatus;
+  requested_by: string;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  servers_total: number;
+  servers_done: number;
+  /** The server being walked; null between servers and after the end. */
+  current_server: string | null;
+  /** Zones of the server being walked (restarts at each server). */
+  zones_total: number;
+  zones_done: number;
+  zones_failed: number;
+  total_imported: number;
+  total_pushed: number;
+  total_queued: number;
+  total_push_errors: number;
+  error: string | null;
+  result: {
+    servers_succeeded: number;
+    servers: Array<{
+      server_id: string;
+      server_name: string;
+      driver?: string;
+      error?: string;
+      result?: DNSSyncJobServerSummary;
+    }>;
+  } | null;
+}
+
+export function isSyncJobFinished(job: DNSSyncJob): boolean {
+  return (
+    job.status === "succeeded" ||
+    job.status === "completed_with_errors" ||
+    job.status === "failed"
+  );
+}
+
+/** A finished job as the result dialog draws it. Zone rows are the failed
+ *  zones only: a 20,000-zone walk does not keep 20,000 rows. */
+export function syncJobToGroupResult(job: DNSSyncJob): DNSGroupSyncResult {
+  const servers = job.result?.servers ?? [];
+  return {
+    servers_attempted: job.servers_total,
+    servers_succeeded: job.result?.servers_succeeded ?? 0,
+    total_imported: job.total_imported,
+    total_pushed: job.total_pushed,
+    total_queued: job.total_queued,
+    total_push_errors: job.total_push_errors,
+    total_zones_imported: servers.reduce(
+      (n, s) => n + (s.result?.zones_imported.length ?? 0),
+      0,
+    ),
+    total_zones_pushed_to_server: servers.reduce(
+      (n, s) => n + (s.result?.zones_pushed_to_server.length ?? 0),
+      0,
+    ),
+    items: servers.map((s) => ({
+      server_id: s.server_id,
+      server_name: s.server_name,
+      driver: s.driver ?? "",
+      error: s.error ?? null,
+      result: s.result
+        ? {
+            ...s.result,
+            zones_on_server: [],
+            items: s.result.failed_items,
+          }
+        : null,
+    })),
+  };
+}
+
 export interface DNSPerServerZoneStateEntry {
   zone_id: string;
   zone_name: string;
@@ -6856,9 +6955,11 @@ export const dnsApi = {
       }>(`/dns/groups/${groupId}/servers/${serverId}/pull-zones-from-server`)
       .then((r) => r.data),
 
+  /** Starts the sync as a job (#5337): 202 with the job; 409 while a sync of
+   *  the group is already running. Follow it with `getSyncJob`. */
   syncFromServer: (groupId: string, serverId: string) =>
     api
-      .post<DNSServerSyncResult>(
+      .post<DNSSyncJob>(
         `/dns/groups/${groupId}/servers/${serverId}/sync-from-server`,
       )
       .then((r) => r.data),
@@ -6937,7 +7038,16 @@ export const dnsApi = {
 
   syncGroupWithServers: (groupId: string) =>
     api
-      .post<DNSGroupSyncResult>(`/dns/groups/${groupId}/sync-with-servers`)
+      .post<DNSSyncJob>(`/dns/groups/${groupId}/sync-with-servers`)
+      .then((r) => r.data),
+  getSyncJob: (groupId: string, jobId: string) =>
+    api
+      .get<DNSSyncJob>(`/dns/groups/${groupId}/sync-jobs/${jobId}`)
+      .then((r) => r.data),
+  /** The group's running sync, or null. */
+  getActiveSyncJob: (groupId: string) =>
+    api
+      .get<DNSSyncJob | null>(`/dns/groups/${groupId}/sync-job`)
       .then((r) => r.data),
 
   // Server options

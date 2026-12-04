@@ -10,7 +10,7 @@ import re
 import uuid
 import zipfile
 import zlib
-from collections.abc import Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -364,6 +364,8 @@ _DNS_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "DELETE /groups/{group_id}": _G,
     "POST /groups/{group_id}/group-tsig-key/rotate": _G,
     "POST /groups/{group_id}/sync-with-servers": _G,
+    "GET /groups/{group_id}/sync-job": _G,
+    "GET /groups/{group_id}/sync-jobs/{job_id}": _G,
     "GET /groups/{group_id}/dynamic-update-caps": _G,
     # servers
     "GET /groups/{group_id}/servers": _G,
@@ -3722,27 +3724,41 @@ class SyncFromServerResponse(BaseModel):
     items: list[ZoneSyncItem]
 
 
-class ServerSyncItem(BaseModel):
-    """Per-server result in ``GroupSyncWithServersResponse``."""
+class SyncJobResponse(BaseModel):
+    """A server or group sync running in the worker (#5337).
 
-    server_id: uuid.UUID
-    server_name: str
-    driver: str
-    error: str | None = None
-    result: SyncFromServerResponse | None = None
+    Returned by 202 from both sync endpoints and by the status routes. While
+    ``status`` is ``queued`` or ``running`` the progress fields move; once it
+    is ``succeeded``, ``completed_with_errors`` or ``failed`` the job is over
+    and ``result`` holds the end state.
+    """
 
-
-class GroupSyncWithServersResponse(BaseModel):
-    servers_attempted: int
-    servers_succeeded: int
-    total_imported: int
-    total_pushed: int
-    # Subset of ``total_pushed`` that is queued for delivery, not yet applied.
+    job_id: str
+    kind: Literal["server", "group"]
+    group_id: uuid.UUID
+    server_id: uuid.UUID | None = None
+    status: Literal["queued", "running", "succeeded", "completed_with_errors", "failed"]
+    requested_by: str
+    created_at: str
+    started_at: str | None = None
+    finished_at: str | None = None
+    servers_total: int = 0
+    servers_done: int = 0
+    # The server being walked; None between servers and after the end.
+    current_server: str | None = None
+    # Zones of the server being walked (they restart at each server of a group).
+    zones_total: int = 0
+    zones_done: int = 0
+    zones_failed: int = 0
+    # Summed over the servers finished so far.
+    total_imported: int = 0
+    total_pushed: int = 0
     total_queued: int = 0
-    total_push_errors: int
-    total_zones_imported: int
-    total_zones_pushed_to_server: int
-    items: list[ServerSyncItem]
+    total_push_errors: int = 0
+    error: str | None = None
+    # End state: ``servers_succeeded`` and one entry per server (its counts,
+    # imported / pushed zones, and up to 100 failed zones).
+    result: dict[str, Any] | None = None
 
 
 # Windows-internal zone names we never want to auto-import. ``TrustAnchors``
@@ -3779,14 +3795,18 @@ async def _sync_single_server(
     current_user: CurrentUser,
     *,
     import_new_zones: bool = True,
-    commit: bool = True,
+    progress: Callable[[int, int, int], Awaitable[None]] | None = None,
 ) -> SyncFromServerResponse:
     """Bi-directional additive sync against a single server.
 
-    Shared core used by both the per-server and group-level endpoints.
-    ``commit=False`` lets the group-level caller batch many servers into
-    one DB transaction; ``commit=True`` mirrors the classic one-shot
-    per-server flow.
+    Shared core of the per-server and group-level sync jobs
+    (``app.tasks.dns_sync_job``); it never runs inside a request (#5337).
+    It commits as it goes: after the zone import and push steps, and after
+    every zone, so each zone's repair ops are queued (and visible to the
+    agents) when they are found, and no zone row stays locked for the rest
+    of the walk. A zone that raises is rolled back alone and listed in the
+    result. ``progress(zones_total, zones_done, zones_failed)`` is awaited
+    after each zone.
 
     Ordering is load-bearing:
       1. List zones on the server over WinRM (windows_dns Path B only).
@@ -3903,7 +3923,7 @@ async def _sync_single_server(
                 )
             )
         if zones_imported:
-            await db.flush()
+            await db.commit()
 
     # 3. Push missing zones DB→server (topology-capable drivers only:
     #    Windows DNS over WinRM + cloud DNS via provider API).
@@ -3951,6 +3971,7 @@ async def _sync_single_server(
                     zone=zone.name,
                     error=str(exc),
                 )
+        await db.commit()
 
     # 4. Per-zone record sync.
     zones_res = await db.execute(
@@ -3958,21 +3979,30 @@ async def _sync_single_server(
         .where(DNSZone.group_id == group_id)
         .order_by(DNSZone.name, DNSZone.view_id, DNSZone.id)
     )
-    zones = list(zones_res.scalars().all())
+    # Ids and names only: a rollback after one zone's failure expires every
+    # loaded row, so each zone is re-read at its turn.
+    zone_refs = [(z.id, z.name) for z in zones_res.scalars().all()]
 
     items: list[ZoneSyncItem] = []
     zones_succeeded = 0
+    zones_done = 0
+    zones_errored = 0
     total_imported = 0
     total_pushed = 0
     total_queued = 0
     total_push_errors = 0
 
-    for zone in zones:
-        # #3758 — forward / stub zones aren't held authoritatively; skip.
-        if non_authoritative_reason(zone) is not None:
-            continue
+    for zone_id, zone_name in zone_refs:
+        zones_done += 1
         try:
+            zone = await db.get(DNSZone, zone_id)
+            if zone is None:  # deleted while the walk ran
+                continue
+            # #3758 — forward / stub zones aren't held authoritatively; skip.
+            if non_authoritative_reason(zone) is not None:
+                continue
             result = await sync_zone_with_server(db, zone, apply=True, server=server)
+            await db.commit()
             zones_succeeded += 1
             total_imported += result.pull.imported
             total_pushed += result.push.pushed
@@ -3981,7 +4011,7 @@ async def _sync_single_server(
             total_push_errors += len(result.push.push_errors)
             items.append(
                 ZoneSyncItem(
-                    zone=zone.name.rstrip("."),
+                    zone=zone_name.rstrip("."),
                     imported=result.pull.imported,
                     pushed=result.push.pushed,
                     server_records=result.pull.server_records,
@@ -3990,9 +4020,12 @@ async def _sync_single_server(
                 )
             )
         except Exception as exc:  # noqa: BLE001 — per-zone isolation
+            await db.rollback()
+            await db.refresh(server)
+            zones_errored += 1
             items.append(
                 ZoneSyncItem(
-                    zone=zone.name.rstrip("."),
+                    zone=zone_name.rstrip("."),
                     imported=0,
                     pushed=0,
                     server_records=0,
@@ -4003,9 +4036,12 @@ async def _sync_single_server(
             logger.warning(
                 "dns.sync_from_server.zone_failed",
                 server=str(server.id),
-                zone=zone.name,
+                zone=zone_name,
                 error=str(exc),
             )
+        finally:
+            if progress is not None:
+                await progress(len(zone_refs), zones_done, zones_errored)
 
     db.add(
         AuditLog(
@@ -4022,7 +4058,7 @@ async def _sync_single_server(
                 else "success"
             ),
             new_value={
-                "zones_attempted": len(zones),
+                "zones_attempted": len(zone_refs),
                 "zones_succeeded": zones_succeeded,
                 "zones_auto_imported": zones_imported,
                 "zones_skipped_system": zones_skipped_system,
@@ -4035,13 +4071,12 @@ async def _sync_single_server(
             },
         )
     )
-    if commit:
-        await db.commit()
+    await db.commit()
 
     return SyncFromServerResponse(
-        zones_attempted=len(zones),
+        zones_attempted=len(zone_refs),
         zones_succeeded=zones_succeeded,
-        zones_failed=len(zones) - zones_succeeded,
+        zones_failed=len(zone_refs) - zones_succeeded,
         total_imported=total_imported,
         total_pushed=total_pushed,
         total_queued=total_queued,
@@ -4056,9 +4091,110 @@ async def _sync_single_server(
     )
 
 
+async def _start_sync_job(
+    db: DB,
+    group_id: uuid.UUID,
+    server: DNSServer | None,
+    current_user: User,
+    import_new_zones: bool,
+) -> SyncJobResponse:
+    """Claim the group, audit the start, enqueue the task, answer at once (#5337).
+
+    A group runs one sync at a time, started for one server or for all of
+    them; a second start answers 409 naming the running job. The audit row is
+    committed before the task is enqueued.
+    """
+    from app.services.dns import sync_job as sj  # noqa: PLC0415
+    from app.tasks.dns_sync_job import run_sync_job  # noqa: PLC0415
+
+    job = sj.new_job(
+        group_id=group_id,
+        server_id=server.id if server is not None else None,
+        import_new_zones=import_new_zones,
+        requested_by=current_user.display_name,
+    )
+    start_action = (
+        "dns.server.sync_from_server.start"
+        if server is not None
+        else "dns.group.sync_with_servers.start"
+    )
+    store = sj.SyncJobStore()
+    claimed = False
+    try:
+        holder = await store.claim(group_id, job["job_id"])
+        if holder is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"A sync of this server group is already running (job {holder}); "
+                    f"follow it at GET /dns/groups/{group_id}/sync-jobs/{holder}"
+                ),
+            )
+        claimed = True
+        await store.save(job)
+        db.add(
+            AuditLog(
+                user_id=current_user.id,
+                user_display_name=current_user.display_name,
+                auth_source=current_user.auth_source,
+                action=start_action,
+                resource_type="dns_server" if server is not None else "dns_server_group",
+                resource_id=str(server.id if server is not None else group_id),
+                resource_display=server.name if server is not None else str(group_id),
+                result="success",
+                new_value={"job_id": job["job_id"], "import_new_zones": import_new_zones},
+            )
+        )
+        await db.commit()
+        try:
+            await dispatch(
+                run_sync_job,
+                job["job_id"],
+                str(group_id),
+                str(server.id) if server is not None else None,
+                import_new_zones,
+                {
+                    "id": str(current_user.id),
+                    "display_name": current_user.display_name,
+                    "auth_source": current_user.auth_source,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 — the job never started
+            logger.exception("dns_sync_job_enqueue_failed", job_id=job["job_id"])
+            # The start row is committed; say the sync never ran.
+            db.add(
+                AuditLog(
+                    user_id=current_user.id,
+                    user_display_name=current_user.display_name,
+                    auth_source=current_user.auth_source,
+                    action=start_action,
+                    resource_type="dns_server" if server is not None else "dns_server_group",
+                    resource_id=str(server.id if server is not None else group_id),
+                    resource_display=server.name if server is not None else str(group_id),
+                    result="error",
+                    new_value={"job_id": job["job_id"], "error": "could not enqueue the sync"},
+                )
+            )
+            await db.commit()
+            job.update(status=sj.FAILED, error="could not enqueue", finished_at=sj.now_iso())
+            await store.save(job)
+            raise HTTPException(
+                status_code=503, detail="Could not start the sync; retry shortly"
+            ) from exc
+        claimed = False  # the task owns the claim now and releases it
+    except sj.SyncJobStoreUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Sync job store unavailable") from exc
+    finally:
+        if claimed:
+            await store.release(group_id, job["job_id"])
+        await store.aclose()
+    return SyncJobResponse(**job)
+
+
 @router.post(
     "/groups/{group_id}/servers/{server_id}/sync-from-server",
-    response_model=SyncFromServerResponse,
+    response_model=SyncJobResponse,
+    status_code=202,
 )
 async def sync_server_from_server(
     group_id: uuid.UUID,
@@ -4066,110 +4202,86 @@ async def sync_server_from_server(
     db: DB,
     current_user: SuperAdmin,
     import_new_zones: bool = True,
-) -> SyncFromServerResponse:
-    """Bi-directional sync with a single server. See ``_sync_single_server``."""
+) -> SyncJobResponse:
+    """Start a bi-directional sync with a single server. See ``_sync_single_server``.
+
+    Answers 202 with the job at once; the zones are walked in the worker, each
+    committed as it is done, so a group of any size neither times out nor
+    holds one transaction (#5337). Follow it with
+    ``GET /groups/{group_id}/sync-jobs/{job_id}``. 409 while a sync of the
+    group is already running.
+    """
     server = await _require_server(group_id, server_id, db)
-    result = await _sync_single_server(
-        db, server, current_user, import_new_zones=import_new_zones, commit=True
-    )
-    collect_wake(dns_group_channel(group_id))
-    return result
+    return await _start_sync_job(db, group_id, server, current_user, import_new_zones)
 
 
 @router.post(
     "/groups/{group_id}/sync-with-servers",
-    response_model=GroupSyncWithServersResponse,
+    response_model=SyncJobResponse,
+    status_code=202,
 )
 async def sync_group_with_servers(
     group_id: uuid.UUID,
     db: DB,
     current_user: SuperAdmin,
     import_new_zones: bool = True,
-) -> GroupSyncWithServersResponse:
-    """Bi-directional sync against every enabled server in a group.
+) -> SyncJobResponse:
+    """Start a bi-directional sync against every enabled server in a group.
 
-    One button, one round-trip per server. Per-server failure is isolated
-    — a bad DC doesn't abort the sync for the other DCs in the group —
-    and the response carries a per-server breakdown.
+    Answers 202 with the job at once (see ``sync_server_from_server``); the
+    job walks the servers one after another. Per-server failure is isolated
+    — a bad DC doesn't abort the sync for the other DCs in the group — and
+    the job's ``result`` carries a per-server breakdown.
 
     The same write-through contract applies: windows_dns+creds servers
     get their missing zones auto-pushed from SpatiumDDI, so zones
     created here before credentials landed still converge on this click.
     """
     await _require_group(group_id, db)
-    servers_res = await db.execute(
-        select(DNSServer)
-        .where(DNSServer.group_id == group_id, DNSServer.is_enabled.is_(True))
-        .order_by(DNSServer.name)
-    )
-    servers = list(servers_res.scalars().all())
+    return await _start_sync_job(db, group_id, None, current_user, import_new_zones)
 
-    items: list[ServerSyncItem] = []
-    servers_succeeded = 0
-    total_imported = 0
-    total_pushed = 0
-    total_queued = 0
-    total_push_errors = 0
-    total_zones_imported = 0
-    total_zones_pushed_to_server = 0
 
-    for server in servers:
-        try:
-            result = await _sync_single_server(
-                db,
-                server,
-                current_user,
-                import_new_zones=import_new_zones,
-                commit=False,
-            )
-            items.append(
-                ServerSyncItem(
-                    server_id=server.id,
-                    server_name=server.name,
-                    driver=server.driver,
-                    result=result,
-                )
-            )
-            # A server whose every zone failed (PowerDNS: all unsupported)
-            # did not sync; don't report it as a success (#4604 B6).
-            if not (result.items and all(i.error for i in result.items)):
-                servers_succeeded += 1
-            total_imported += result.total_imported
-            total_pushed += result.total_pushed
-            total_queued += result.total_queued
-            total_push_errors += result.total_push_errors
-            total_zones_imported += len(result.zones_imported)
-            total_zones_pushed_to_server += len(result.zones_pushed_to_server)
-        except Exception as exc:  # noqa: BLE001 — per-server isolation
-            items.append(
-                ServerSyncItem(
-                    server_id=server.id,
-                    server_name=server.name,
-                    driver=server.driver,
-                    error=str(exc),
-                )
-            )
-            logger.warning(
-                "dns.group.sync_with_servers.server_failed",
-                group=str(group_id),
-                server=str(server.id),
-                error=str(exc),
-            )
+@router.get("/groups/{group_id}/sync-job", response_model=SyncJobResponse | None)
+async def get_active_sync_job(
+    group_id: uuid.UUID, db: DB, current_user: SuperAdmin
+) -> SyncJobResponse | None:
+    """The group's running sync, or null. Lets a console that was closed
+    mid-sync find the job again."""
+    from app.services.dns import sync_job as sj  # noqa: PLC0415
 
-    collect_wake(dns_group_channel(group_id))
-    await db.commit()
+    await _require_group(group_id, db)
+    store = sj.SyncJobStore()
+    try:
+        job = await store.active(group_id)
+    except sj.SyncJobStoreUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Sync job store unavailable") from exc
+    finally:
+        await store.aclose()
+    return SyncJobResponse(**job) if job is not None else None
 
-    return GroupSyncWithServersResponse(
-        servers_attempted=len(servers),
-        servers_succeeded=servers_succeeded,
-        total_imported=total_imported,
-        total_pushed=total_pushed,
-        total_queued=total_queued,
-        total_push_errors=total_push_errors,
-        total_zones_imported=total_zones_imported,
-        total_zones_pushed_to_server=total_zones_pushed_to_server,
-        items=items,
-    )
+
+@router.get("/groups/{group_id}/sync-jobs/{job_id}", response_model=SyncJobResponse)
+async def get_sync_job(
+    group_id: uuid.UUID, job_id: str, db: DB, current_user: SuperAdmin
+) -> SyncJobResponse:
+    """Progress and end state of a server / group sync job (#5337).
+
+    A job is kept for a week after it last changed; after that, or for an id
+    that belongs to another group, 404.
+    """
+    from app.services.dns import sync_job as sj  # noqa: PLC0415
+
+    await _require_group(group_id, db)
+    store = sj.SyncJobStore()
+    try:
+        job = await store.load_current(job_id)
+    except sj.SyncJobStoreUnavailable as exc:
+        raise HTTPException(status_code=503, detail="Sync job store unavailable") from exc
+    finally:
+        await store.aclose()
+    if job is None or job["group_id"] != str(group_id):
+        raise HTTPException(status_code=404, detail="Sync job not found")
+    return SyncJobResponse(**job)
 
 
 # ── Incremental record push (per DNS_AGENT.md §3) ──────────────────────────
