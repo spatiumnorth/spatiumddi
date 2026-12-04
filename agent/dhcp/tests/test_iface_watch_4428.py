@@ -17,11 +17,7 @@ from spatium_dhcp_agent import iface_watch
 from spatium_dhcp_agent import sync as sync_mod
 from spatium_dhcp_agent.cache import ensure_layout, save_config
 from spatium_dhcp_agent.config import AgentConfig
-from spatium_dhcp_agent.iface_watch import (
-    InterfaceAddressWatcher,
-    _ipv4_addresses,
-    interface_snapshot,
-)
+from spatium_dhcp_agent.iface_watch import InterfaceAddressWatcher, interface_snapshot
 from spatium_dhcp_agent.sync import SyncLoop
 
 
@@ -222,37 +218,67 @@ def test_a_reload_kea_keeps_refusing_is_retried_at_growing_intervals() -> None:
     assert len(h.reloads) == 3
 
 
-def test_a_secondary_address_is_part_of_the_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """#5072: adding or removing a second address on a served NIC changes it."""
+def _served_eth0(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(iface_watch.socket, "if_nameindex", lambda: [(2, "eth0")])
     conf = tmp_path / "kea.conf"
     _write_kea(conf, ["eth0"])
-    addrs = {"eth0": ("10.0.0.2",)}
-    monkeypatch.setattr(iface_watch, "_ipv4_addresses", lambda: addrs)
-    one = interface_snapshot(conf)
-    addrs = {"eth0": ("10.0.0.2", "10.0.0.3")}
-    two = interface_snapshot(conf)
-    assert one != two
-    h = _Host()
-    w = h.watcher()
-    h.snap = one
-    w.check()
-    h.snap = two
-    h.now = 1
-    w.check()
-    h.now = 100
-    assert w.check() is True
-    assert len(h.reloads) == 1
-    # And removing it again reloads once more.
-    h.snap = one
-    h.now = 101
-    w.check()
-    h.now = 200
-    assert w.check() is True
-    assert len(h.reloads) == 2
+    return conf
 
 
-def test_ipv4_addresses_reads_the_real_loopback() -> None:
-    assert "127.0.0.1" in _ipv4_addresses().get("lo", ())
+def test_adding_and_removing_a_secondary_address_reloads_kea(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5072: a second address on a served NIC, and its removal, each reload Kea once.
+
+    The address read is replaced at the ``getifaddrs`` boundary and the watcher
+    runs on the real ``interface_snapshot``, so this fails at an assertion (not
+    an import) against a watcher that compares only the primary address.
+    """
+    conf = _served_eth0(tmp_path, monkeypatch)
+    entries = [("eth0", "10.0.0.2")]
+    monkeypatch.setattr(iface_watch, "_getifaddrs_ipv4", lambda: list(entries), raising=False)
+    now = [0.0]
+    reloads: list[str] = []
+    w = InterfaceAddressWatcher(
+        conf,
+        lambda reason: reloads.append(reason) is None,
+        debounce=10.0,
+        clock=lambda: now[0],
+    )
+    w.check()  # baseline: one address
+    entries.append(("eth0", "10.0.0.3"))
+    now[0] = 5
+    assert w.check() is False  # settling
+    now[0] = 20
+    assert w.check() is True
+    assert reloads == ["interface_addresses_changed"]
+    entries.remove(("eth0", "10.0.0.3"))
+    now[0] = 25
+    w.check()
+    now[0] = 40
+    assert w.check() is True
+    assert len(reloads) == 2
+    now[0] = 100
+    assert w.check() is False  # settled: no further reloads
+    assert len(reloads) == 2
+
+
+def test_a_labelled_alias_counts_as_an_address_of_its_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``ip addr add ... label eth0:1`` is reported by getifaddrs as ``eth0:1``;
+    Kea serves it on eth0, so the snapshot must too."""
+    conf = _served_eth0(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        iface_watch,
+        "_getifaddrs_ipv4",
+        lambda: [("eth0", "10.0.0.2"), ("eth0:1", "10.0.0.3")],
+        raising=False,
+    )
+    assert interface_snapshot(conf) == frozenset({("eth0", 2, ("10.0.0.2", "10.0.0.3"))})
+
+
+def test_the_getifaddrs_binding_reads_the_real_loopback() -> None:
+    """The ctypes binding itself, against the running kernel and libc (the
+    agent image is musl, CI is glibc)."""
+    assert ("lo", "127.0.0.1") in iface_watch._getifaddrs_ipv4()

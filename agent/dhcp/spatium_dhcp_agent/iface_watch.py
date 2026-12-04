@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import os
 import socket
 import threading
 import time
@@ -72,25 +73,42 @@ _IfAddrs._fields_ = [
 ]
 
 
-def _ipv4_addresses() -> dict[str, tuple[str, ...]]:
-    """Every IPv4 address of every interface, sorted, via ``getifaddrs(3)``."""
+def _getifaddrs_ipv4() -> list[tuple[str, str]]:
+    """``(name, address)`` for every IPv4 entry ``getifaddrs(3)`` returns."""
     libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
     libc.getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(_IfAddrs))]
     libc.freeifaddrs.argtypes = [ctypes.POINTER(_IfAddrs)]
     head = ctypes.POINTER(_IfAddrs)()
     if libc.getifaddrs(ctypes.byref(head)) != 0:
-        return {}
-    found: dict[str, set[str]] = {}
+        # Raised, not read as "no addresses": an empty read would look like
+        # every address going away and queue a reload (``run`` logs it).
+        err = ctypes.get_errno()
+        raise OSError(err, f"getifaddrs: {os.strerror(err)}")
+    pairs: list[tuple[str, str]] = []
     try:
         node = head
         while node:
             ifa = node.contents
             if ifa.ifa_addr and ifa.ifa_addr.contents.sin_family == socket.AF_INET:
                 addr = socket.inet_ntoa(bytes(ifa.ifa_addr.contents.sin_addr))
-                found.setdefault(ifa.ifa_name.decode(), set()).add(addr)
+                pairs.append((ifa.ifa_name.decode(), addr))
             node = ifa.ifa_next
     finally:
         libc.freeifaddrs(head)
+    return pairs
+
+
+def _ipv4_addresses() -> dict[str, tuple[str, ...]]:
+    """Every IPv4 address of every interface, sorted.
+
+    An address added with a label (``ip addr add ... label eth0:1``, or an
+    ifupdown ``iface eth0:1`` stanza) is reported under its label, but it is
+    an address of ``eth0`` and Kea opens a socket on it there, so the label
+    suffix is dropped. A device name cannot contain ``:``.
+    """
+    found: dict[str, set[str]] = {}
+    for name, addr in _getifaddrs_ipv4():
+        found.setdefault(name.split(":", 1)[0], set()).add(addr)
     return {n: tuple(sorted(a)) for n, a in found.items()}
 
 
