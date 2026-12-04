@@ -246,17 +246,49 @@ async def check_release_can_run(
     return check
 
 
+def matching_pre_upgrade_snapshot(check: SchemaRollbackCheck) -> dict[str, Any] | None:
+    """The pre-upgrade snapshot that goes back to ``check``'s target, if any.
+
+    It matches when it was taken from the target's head and the database is
+    still at the head it was taken for. Never raises: an unreadable directory
+    is no snapshot.
+    """
+    from app.services.backup.pre_upgrade import read_status  # noqa: PLC0415
+
+    if not check.target_head or not check.database_revision:
+        return None
+    try:
+        snapshots = read_status()["snapshots"]
+    except Exception as exc:  # noqa: BLE001 — a hint, never a reason to fail the refusal
+        logger.warning("pre_upgrade_snapshot_unreadable", error=str(exc))
+        return None
+    for snap in snapshots:
+        if snap.get("from_head") == check.target_head and snap.get("to_head") == (
+            check.database_revision
+        ):
+            return {
+                "filename": snap["filename"],
+                "created_at": snap.get("created_at"),
+                "from_head": snap["from_head"],
+                "to_head": snap["to_head"],
+            }
+    return None
+
+
 def enforce(check: SchemaRollbackCheck, *, acknowledged: bool) -> None:
     """Raise the 409 for an ``incompatible`` verdict the caller did not acknowledge."""
     if check.verdict == "incompatible" and not acknowledged:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            {
-                "code": REFUSAL_CODE,
-                **check.to_dict(),
-                "hint": "Resend with acknowledge_schema_rollback=true to proceed anyway.",
-            },
-        )
+        detail: dict[str, Any] = {
+            "code": REFUSAL_CODE,
+            **check.to_dict(),
+            "hint": "Resend with acknowledge_schema_rollback=true to proceed anyway.",
+        }
+        snapshot = matching_pre_upgrade_snapshot(check)
+        if snapshot is not None:
+            # The third choice (#5101): roll back, then put the database as it
+            # was before the upgrade back with the snapshot's put-back.
+            detail["pre_upgrade_snapshot"] = snapshot
+        raise HTTPException(status.HTTP_409_CONFLICT, detail)
 
 
 async def record_running_release(db: AsyncSession, versions: Iterable[str | None]) -> list[str]:

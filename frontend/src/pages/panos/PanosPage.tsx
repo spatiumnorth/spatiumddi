@@ -316,6 +316,7 @@ export function PanosPage() {
                           </button>
                           {tr && (
                             <div
+                              role={tr.ok ? "status" : "alert"}
                               className={`mt-1 max-w-xs truncate text-[11px] ${
                                 tr.ok
                                   ? "text-emerald-600 dark:text-emerald-400"
@@ -650,6 +651,7 @@ export function FirewallModal({
         username: authMode === "keygen" && username ? username : undefined,
         password: authMode === "keygen" && password ? password : undefined,
       }),
+    onMutate: () => setTestResult(null),
     onSuccess: (result) => {
       setTestResult(result);
       // A keygen test mints and returns a fresh API key — capture it into the
@@ -1020,6 +1022,7 @@ export function FirewallModal({
           </button>
           {testResult && (
             <span
+              role={testResult.ok ? "status" : "alert"}
               className={`text-xs ${
                 testResult.ok
                   ? "text-emerald-600 dark:text-emerald-400"

@@ -701,7 +701,16 @@ export function BulkAllocateModal({
       )}
 
       {phase === "previewed" && previewData && (
-        <PreviewResults data={previewData} onCollision={onCollision} />
+        <>
+          <PreviewResults data={previewData} onCollision={onCollision} />
+          {/* The commit's refusal is said where the press was made (#5165). */}
+          {serverError && (
+            <FormError className="flex items-start gap-2 rounded border border-red-300 bg-red-50 p-3 dark:border-red-900 dark:bg-red-900/20 dark:text-red-200">
+              <AlertCircle className="mt-0.5 h-4 w-4 flex-shrink-0" />
+              <span>{serverError}</span>
+            </FormError>
+          )}
+        </>
       )}
 
       {phase === "committed" && commitData && (
@@ -747,7 +756,10 @@ function PreviewResults({
       </div>
 
       {totalConflicts > 0 && (
-        <div className="rounded border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-900/20 dark:text-amber-200">
+        <div
+          role={blockedByAbort ? "alert" : undefined}
+          className="rounded border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-900/20 dark:text-amber-200"
+        >
           <div className="mb-1 flex items-center gap-2 font-medium">
             <AlertTriangle className="h-4 w-4" />
             {totalConflicts} conflict{totalConflicts === 1 ? "" : "s"}
