@@ -1,3 +1,4 @@
+import { armRemovalFocus } from "@/components/ui/focus-return";
 import { countNoun } from "@/lib/count-noun";
 import { useMemo, useState } from "react";
 import { Field } from "@/components/ui/field";
@@ -321,6 +322,7 @@ export function ConformityPage() {
                                   `Delete policy "${p.name}"? This removes the policy and every evaluation result it produced.`,
                                 )
                               ) {
+                                armRemovalFocus();
                                 deletePolicyMut.mutate(p.id);
                               }
                             }}

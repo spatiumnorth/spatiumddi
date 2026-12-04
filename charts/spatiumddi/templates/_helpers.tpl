@@ -734,14 +734,24 @@ $(REDIS_PASSWORD) reference secrets; everything else is inline.
      in-cluster agents: an appliance agent node joined to a Helm control
      plane registers with the same keys. The Secret is resolved by
      spatiumddi.dnsAgentKeySecret / dhcpAgentKeySecret (operator-supplied,
-     else chart-generated). `optional` only matters on a render that cannot
-     generate the Secret (helm template / GitOps diff with no key set). */}}
+     else chart-generated).
+
+     #5111 — the ref is `optional` ONLY where the chart cannot guarantee the
+     Secret: an operator-named existingSecret, or a render that cannot see
+     the cluster and so generates nothing (helm template / GitOps diff with
+     no key set). Everywhere else the ref is required, so the kubelet holds
+     the container until the Secret exists and then starts it WITH the key.
+     An optional ref starts the container keyless when the Secret is briefly
+     absent (a boot back into a chart that deleted it) and never restarts it
+     once helm re-creates the Secret: the pod template is unchanged. */}}
 - name: DNS_AGENT_KEY
   valueFrom:
     secretKeyRef:
       name: {{ include "spatiumddi.dnsAgentKeySecret" . }}
       key: DNS_AGENT_KEY
+      {{- if include "spatiumddi.agentKeyRefOptional" (dict "ctx" . "existing" .Values.dnsAgents.agentKey.existingSecret "name" (include "spatiumddi.dnsAgentKeySecret" .)) }}
       optional: true
+      {{- end }}
 {{/* DHCP agent PSK. Agent side env var is SPATIUM_AGENT_KEY, but the
      control plane reads DHCP_AGENT_KEY (see backend/app/api/v1/dhcp/
      agents.py). The Secret stores under SPATIUM_AGENT_KEY so we name
@@ -751,7 +761,9 @@ $(REDIS_PASSWORD) reference secrets; everything else is inline.
     secretKeyRef:
       name: {{ include "spatiumddi.dhcpAgentKeySecret" . }}
       key: SPATIUM_AGENT_KEY
+      {{- if include "spatiumddi.agentKeyRefOptional" (dict "ctx" . "existing" .Values.dhcpAgents.agentKey.existingSecret "name" (include "spatiumddi.dhcpAgentKeySecret" .)) }}
       optional: true
+      {{- end }}
 {{- end -}}
 
 {{/*
@@ -1403,6 +1415,28 @@ Secret); an operator-precreated <fullname>-{dns,dhcp}-agent-key found by
 `lookup` (the pre-#4648 convention); else the chart-generated
 <fullname>-agent-keys (templates/agent-keys-secret.yaml).
 */}}
+{{/*
+#5111 — can this render see a cluster? True on any reachable cluster, empty on
+helm template / a GitOps diff. Shared by agent-keys-secret.yaml (generate only
+when true) and the api / worker key refs (required only when true).
+*/}}
+{{- define "spatiumddi.agentKeysClusterVisible" -}}
+{{- $name := printf "%s-agent-keys" (include "spatiumddi.fullname" .) -}}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace $name -}}
+{{- if or $existing (lookup "v1" "ServiceAccount" .Release.Namespace "default") (lookup "v1" "ConfigMap" .Release.Namespace "") -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+#5111 — "true" when an agent-key secretKeyRef must stay `optional`: the operator
+names the Secret (existingSecret), or the chart-generated Secret cannot be
+generated on this render. Empty (required ref) otherwise.
+*/}}
+{{- define "spatiumddi.agentKeyRefOptional" -}}
+{{- if .existing -}}true
+{{- else if and (eq .name (printf "%s-agent-keys" (include "spatiumddi.fullname" .ctx))) (not (include "spatiumddi.agentKeysClusterVisible" .ctx)) -}}true
+{{- end -}}
+{{- end -}}
+
 {{- define "spatiumddi.dnsAgentKeySecret" -}}
 {{- $legacy := printf "%s-dns-agent-key" (include "spatiumddi.fullname" .) -}}
 {{- if .Values.dnsAgents.agentKey.existingSecret -}}

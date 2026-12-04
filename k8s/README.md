@@ -539,6 +539,8 @@ The Helm chart exposes the same thing as `migrate.annotations`.
 
 The migrate job needs the api's `SECRET_KEY` (and `CREDENTIAL_ENCRYPTION_KEY`, if you set one on the api): since #1364 a migration can encrypt existing values under the install's credential key, and refuses to start without it. `base/migrate-job.yaml` reads `SECRET_KEY` from `spatiumddi-secrets`; if you keep the migrate job in your own manifests, add it there too.
 
+The migrate Job also tries to write a pre-upgrade database snapshot (#5101) before it migrates, to `/var/lib/spatiumddi/backups/pre-upgrade/`. It does so only when that path is a persistent mount, so with the base manifests (no backup volume) it logs `skipped` and migrates as before; to get the snapshot, mount the same volume on the migrate Job as on the api and worker (see Backup below).
+
 If you skipped the backup and need to roll back: every restore takes a `pre-restore-{ts}.zip` safety dump under the api pod's `/var/lib/spatiumddi/backups/` (passphrase is the literal string `pre-restore-safety`). For that path to survive pod recycle, mount it as a `PersistentVolumeClaim` on both the api and worker deployments — see Backup below.
 
 ## Backup

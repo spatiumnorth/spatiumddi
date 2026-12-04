@@ -21,6 +21,7 @@ from .config import AgentConfig
 from .dhcp_fingerprint import DhcpFingerprintShipper
 from .rogue_probe import RogueProbeShipper
 from .ha_status import HAStatusPoller
+from .iface_watch import InterfaceAddressWatcher
 from .heartbeat import HeartbeatClient
 from .leases import LeaseWatcher
 from .log_shipper import LogShipper
@@ -119,6 +120,9 @@ def run(cfg: AgentConfig) -> int:
             "ha_peer_ip_changed"
         )
     )
+    # #4428 — Kea binds a socket per interface address at load time and never
+    # again; re-open them when a served interface's address changes.
+    iface_watch = InterfaceAddressWatcher(cfg.kea_config_path, syncer.reopen_sockets)
     leases = LeaseWatcher(cfg, token_ref, heartbeat, spool=spools.get("lease_events"))
     heartbeat.pending_provider = leases.pending_status
     metrics = MetricsPoller(cfg, token_ref, spool=spools.get("metrics"))
@@ -180,6 +184,7 @@ def run(cfg: AgentConfig) -> int:
         threading.Thread(target=leases.run, name="leases", daemon=True),
         threading.Thread(target=ha_poller.run, name="ha-status", daemon=True),
         threading.Thread(target=peer_watcher.run, name="peer-resolve", daemon=True),
+        threading.Thread(target=iface_watch.run, name="iface-watch", daemon=True),
         threading.Thread(target=metrics.run, name="metrics", daemon=True),
         threading.Thread(target=log_shipper.run, name="log-shipper", daemon=True),
     ]
@@ -224,6 +229,7 @@ def run(cfg: AgentConfig) -> int:
         leases.stop()
         ha_poller.stop()
         peer_watcher.stop()
+        iface_watch.stop()
         metrics.stop()
         log_shipper.stop()
         if fingerprint_shipper is not None:

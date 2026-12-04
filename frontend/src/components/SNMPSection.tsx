@@ -1,3 +1,4 @@
+import { copyOrAlert } from "@/lib/clipboard";
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, Copy, Eye, EyeOff, Plus, Trash2 } from "lucide-react";
@@ -216,7 +217,7 @@ function CommunityField({
           </form>
         )}
         {revealMutation.isError && (
-          <span className="text-xs text-destructive">
+          <span role="alert" className="text-xs text-destructive">
             {formatApiError(revealMutation.error)}
           </span>
         )}
@@ -230,7 +231,7 @@ function CommunityField({
             <span className="font-mono text-xs">{revealed}</span>
             <button
               type="button"
-              onClick={() => navigator.clipboard.writeText(revealed)}
+              onClick={() => void copyOrAlert(revealed)}
               className="rounded p-1 hover:bg-accent"
               title="Copy to clipboard"
             >
@@ -644,7 +645,7 @@ export function SNMPSection({
               : "Save SNMP settings"}
         </button>
         {saveErr && (
-          <span className="text-xs text-destructive">
+          <span role="alert" className="text-xs text-destructive">
             Failed to save: {saveErr}
           </span>
         )}

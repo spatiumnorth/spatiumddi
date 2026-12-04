@@ -1,3 +1,4 @@
+import { copyOrAlert } from "@/lib/clipboard";
 import { countNoun } from "@/lib/count-noun";
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -193,12 +194,9 @@ export function RouteDetailModal({
   }, [communitiesQ.data]);
 
   async function copyPrefix() {
-    try {
-      await navigator.clipboard.writeText(prefix);
+    if (await copyOrAlert(prefix)) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
-    } catch {
-      /* clipboard unavailable — operator can still select+copy */
     }
   }
 
