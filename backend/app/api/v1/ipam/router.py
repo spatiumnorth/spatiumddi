@@ -11168,6 +11168,7 @@ async def update_address(
         "status": ip.status,
         "hostname": ip.hostname,
         "mac_address": str(ip.mac_address) if ip.mac_address else None,
+        "duid": ip.duid,
     }
     old_status = ip.status
 

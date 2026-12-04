@@ -1284,6 +1284,7 @@ async def commit_address_import(
                     "mac_address": (
                         str(existing_ip.mac_address) if existing_ip.mac_address else None
                     ),
+                    "duid": existing_ip.duid,
                     "description": existing_ip.description,
                 }
                 had_hostname = bool(existing_ip.hostname)
