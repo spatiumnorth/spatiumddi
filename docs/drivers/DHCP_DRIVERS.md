@@ -105,7 +105,7 @@ The agent drives Kea by:
 
 ### Kea version (#5054)
 
-The Alpine `dhcp-kea` image runs **Kea 3.2.1**, pinned to exactly `3.2.1-r0` from the Alpine v3.25/main package branch (alpine 3.24 only ships 3.0.3). 3.2 is the first release whose raw (LPF) socket drops frames that arrive 802.1Q-tagged (ISC ChangeLog 2448), so a NIC no longer answers requests meant for its VLANs. The rendered configuration, the hook libraries, the control sockets, the memfile CSV and every command the agent sends (`config-reload`, `status-get`, `statistic-get-all`, `lease4-get-page`, `config-get`) were re-checked against 3.2.1 with no change needed; `kea-ctrl-agent`, which 3.2 removes, was already not installed. The UBI image builds the same Kea 3.2.1 from ISC's source tarball (sha256 and OpenPGP signature checked).
+The Alpine `dhcp-kea` image runs **Kea 3.2.1**, pinned to exactly `3.2.1-r1` from the Alpine v3.25/main package branch (alpine 3.24 only ships 3.0.3). 3.2 is the first release whose raw (LPF) socket drops frames that arrive 802.1Q-tagged (ISC ChangeLog 2448), so a NIC no longer answers requests meant for its VLANs. The rendered configuration, the hook libraries, the control sockets, the memfile CSV and every command the agent sends (`config-reload`, `status-get`, `statistic-get-all`, `lease4-get-page`, `config-get`) were re-checked against 3.2.1 with no change needed; `kea-ctrl-agent`, which 3.2 removes, was already not installed. The UBI image builds the same Kea 3.2.1 from ISC's source tarball (sha256 and OpenPGP signature checked).
 
 ### Kea 3.0 path restrictions
 
