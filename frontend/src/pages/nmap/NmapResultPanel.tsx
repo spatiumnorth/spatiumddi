@@ -1,3 +1,4 @@
+import { copyOrAlert } from "@/lib/clipboard";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight, Copy, Loader2, MapPin } from "lucide-react";
@@ -68,7 +69,7 @@ function MultiHostResult({
     .filter((a): a is string => !!a);
   const copyAlive = () => {
     if (aliveAddrs.length > 0) {
-      void navigator.clipboard.writeText(aliveAddrs.join("\n"));
+      void copyOrAlert(aliveAddrs.join("\n"));
     }
   };
   const [confirmStamp, setConfirmStamp] = useState(false);

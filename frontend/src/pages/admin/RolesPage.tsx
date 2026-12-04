@@ -12,6 +12,7 @@ import {
 } from "@/lib/api";
 import { zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
+import { ListReadError } from "@/components/ui/list-read-error";
 import { StepUpSection } from "@/components/StepUpSection";
 import { isStepUpRequired, stepUpBody } from "@/lib/stepup";
 import { ResourceIdPicker } from "@/components/ownership/ResourceIdPicker";
@@ -407,7 +408,11 @@ export function RolesPage() {
   const [cloneRole, setCloneRole] = useState<AppRole | null>(null);
   const [deleteRole, setDeleteRole] = useState<AppRole | null>(null);
 
-  const { data: roles, isLoading } = useQuery({
+  const {
+    data: roles,
+    isLoading,
+    error: rolesError,
+  } = useQuery({
     queryKey: ["roles"],
     queryFn: rolesApi.list,
   });
@@ -455,6 +460,17 @@ export function RolesPage() {
                     className="px-4 py-6 text-center text-muted-foreground"
                   >
                     Loading…
+                  </td>
+                </tr>
+              )}
+              {rolesError != null && !roles && (
+                <tr>
+                  <td
+                    colSpan={5}
+                    className="px-4 py-6 text-center"
+                    role="alert"
+                  >
+                    <ListReadError error={rolesError} what="roles" />
                   </td>
                 </tr>
               )}

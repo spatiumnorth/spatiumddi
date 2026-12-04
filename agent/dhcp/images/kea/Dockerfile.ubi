@@ -72,11 +72,13 @@ RUN set -eu; \
     make -j"$(nproc)"; make install; make install DESTDIR=/stage; \
     cp LICENSE /licenses-src/log4cplus-LICENSE
 
-ARG KEA_VERSION=3.0.5
-ARG KEA_SHA256=03ac2443f75b56c8c58144e2929230ce430cf7a2f85f0e2c056fb14933feb5eb
+ARG KEA_VERSION=3.2.1
+ARG KEA_SHA256=3478220be62b3aa361a2c7f97d5d2989b934f7864e82d4bd17056e1e208b9735
 # ISC's release signing key, from the key block ISC publishes at
-# https://www.isc.org/pgpkey/ (https://www.isc.org/docs/isc-keyblock.asc).
-ARG KEA_PGP_FPR=DA6A3508E672A49DD382AFD95B8F4D91B88ED909
+# https://www.isc.org/pgpkey/ (https://www.isc.org/docs/isc-keyblock.asc). The
+# 3.2.1 tarball is signed by the (Code-Signing) key 090A...71DB, not the DA6A...
+# key that signed 3.0.5; both are in the same key block.
+ARG KEA_PGP_FPR=090A2A07923F925B5767803A42E5DF78C83271DB
 # Kea 3.0 refuses hook libraries / sockets / leases / logs outside its COMPILED-IN
 # directories (see the path note in the Alpine Dockerfile and render_kea.py), and
 # the config hardcodes /usr/lib/kea/hooks, /run/kea, /var/lib/kea, /var/log/kea.
@@ -178,12 +180,13 @@ FROM registry.access.redhat.com/ubi9/ubi-minimal:9.9@sha256:baafce2d34783a28b4a4
 # python3.12: the agent. libpcap: scapy's BPF socket (optional fingerprint
 # sniffer). libcap: setcap. util-linux: setpriv (the agent's ambient NET_RAW
 # launch, and the su-exec shim below). openssl-libs / libstdc++ come with Kea's
-# link set; ``shadow-utils`` is deliberately absent, the user is written by hand.
+# link set (libatomic: Kea's arm64 build links it, #4638; absent from ubi-minimal and
+# harmless on amd64); ``shadow-utils`` is deliberately absent, the user is written by hand.
 ARG RPM_SNAPSHOT=dev
 RUN echo "rpm snapshot ${RPM_SNAPSHOT}" >/dev/null \
  && microdnf upgrade -y --setopt=install_weak_deps=0 --setopt=tsflags=nodocs \
  && microdnf install -y --setopt=install_weak_deps=0 --setopt=tsflags=nodocs \
-      python3.12 libpcap libcap util-linux ca-certificates tzdata openssl-libs libstdc++ \
+      python3.12 libpcap libcap util-linux ca-certificates tzdata openssl-libs libstdc++ libatomic \
  && microdnf clean all \
  && rm -rf /var/cache/yum /var/cache/dnf /var/lib/dnf/history* \
  && alternatives --set python3 /usr/bin/python3.12 2>/dev/null || ln -sf /usr/bin/python3.12 /usr/local/bin/python3
