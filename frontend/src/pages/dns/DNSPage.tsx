@@ -1,4 +1,7 @@
+import { isNameTargetType, resolveTarget } from "@/lib/dns-target";
+import { armRemovalFocus } from "@/components/ui/focus-return";
 import { useOwnershipModules } from "@/hooks/useOwnershipModules";
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { ServerDeleteAgentNote } from "@/pages/serverDeleteAgentNote";
 import { useState, useEffect, useMemo, useRef, type ReactNode } from "react";
 import { useSharedSessionSet } from "./zoneTreeState";
@@ -78,6 +81,7 @@ import { DelegationModal } from "./DelegationModal";
 import { DynamicUpdateAclModal } from "./DynamicUpdateAclModal";
 import { ZoneTemplateModal } from "./ZoneTemplateModal";
 import { ZoneSpreadsheetImportModal } from "./ZoneSpreadsheetImportModal";
+import { ApplyTemplateModal } from "./ApplyTemplateModal";
 import { ServerDetailModal } from "./ServerDetailModal";
 import { PauseServerModal } from "@/components/ui/pause-server-modal";
 import { PoolsView } from "./PoolsView";
@@ -95,6 +99,7 @@ import { changedFields, refetchRow, useFreshRow } from "@/hooks/useFreshRow";
 import { FreshRowError } from "@/components/FreshRowError";
 import {
   NEEDS_SUPERADMIN,
+  disabledBecause,
   permissionGate,
   usePermissions,
 } from "@/hooks/usePermissions";
@@ -158,7 +163,9 @@ import {
   parseTtlInput,
   recordOwnerError,
   zoneKindForName,
+  ancestorViewId,
 } from "@/lib/dnsNames";
+import { viewsUnsupportedReason } from "@/lib/dns-views";
 import { useTableSort, SortableTh } from "@/lib/useTableSort";
 import {
   ZONE_FORWARD_TRANSPORT_LABELS,
@@ -194,6 +201,7 @@ import {
   CHANGE_REQUEST_QUERY_KEY,
   handleApprovalQueued,
 } from "@/lib/approvalQueue";
+import { countNoun } from "@/lib/count-noun";
 
 // #1338 — a read-only user is offered no DNS write it would be refused.
 // Each DNS route needs the HTTP method's action on the type it serves
@@ -1074,6 +1082,9 @@ function ImportZoneModal({
 interface DnsTreeNode {
   domain: string; // full domain name at this level, e.g. "test.com"
   zone?: DNSZone; // set if this node corresponds to a registered zone
+  // Further zones of the same name in other views of the group (split
+  // horizon, uq_dns_zone_group_view_name). Each gets its own row (#4843).
+  twins?: DNSZone[];
   children: DnsTreeNode[];
 }
 
@@ -1109,7 +1120,9 @@ function buildDnsTree(zones: DNSZone[]): DnsTreeNode[] {
       }
     }
 
-    getOrCreate(name).zone = z;
+    const node = getOrCreate(name);
+    if (node.zone) (node.twins ??= []).push(z);
+    else node.zone = z;
   }
 
   function sortNode(n: DnsTreeNode) {
@@ -1484,10 +1497,14 @@ function GroupModalForm({
           )}
           {catalogZonesEnabled && (
             <div className="mt-2">
-              <label className="mb-0.5 block text-xs font-medium">
+              <label
+                htmlFor="dnspage-catalog-zone-name"
+                className="mb-0.5 block text-xs font-medium"
+              >
                 Catalog zone name
               </label>
               <input
+                id="dnspage-catalog-zone-name"
                 className={inputCls}
                 value={catalogZoneName}
                 onChange={(e) => setCatalogZoneName(e.target.value)}
@@ -2406,6 +2423,7 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
               )}
               {testResult && (
                 <span
+                  role={testResult.ok ? "status" : "alert"}
                   className={`text-xs ${testResult.ok ? "text-emerald-600 dark:text-emerald-400" : "text-destructive"}`}
                 >
                   {testResult.ok ? "✓ " : "✗ "}
@@ -2590,6 +2608,7 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
             )}
             {testResult && (
               <p
+                role={testResult.ok ? "status" : "alert"}
                 className={`text-xs ${testResult.ok ? "text-emerald-600 dark:text-emerald-400" : "text-destructive"}`}
               >
                 {testResult.ok ? "✓ " : "✗ "}
@@ -2693,6 +2712,14 @@ function DnssecCard({
     },
     onError: (e: ApiError) => setError(formatApiError(e, "Unsign failed")),
   });
+  const ackDsMut = useMutation({
+    mutationFn: () => dnsApi.ackZoneDnssecDsChange(groupId, zoneId),
+    onSuccess: () => {
+      setError(null);
+      invalidate();
+    },
+    onError: (e: ApiError) => setError(formatApiError(e, "Acknowledge failed")),
+  });
   const rolloverMut = useMutation({
     mutationFn: (keyTag: number) =>
       dnsApi.rolloverZoneDnssecKey(groupId, zoneId, keyTag),
@@ -2706,6 +2733,7 @@ function DnssecCard({
   const enabled = info.data?.dnssec_enabled ?? initiallyEnabled;
   const dsRecords = info.data?.dnssec_ds_records ?? [];
   const syncedAt = info.data?.dnssec_synced_at ?? null;
+  const dsChangedAt = info.data?.dnssec_ds_changed_at ?? null;
   const keys = info.data?.keys ?? [];
   const multiSigner = info.data?.dnssec_multi_signer ?? false;
   const signingServers = info.data?.signing_servers ?? 0;
@@ -2716,13 +2744,14 @@ function DnssecCard({
     signMut.isPending || unsignMut.isPending || rolloverMut.isPending;
 
   function copyDs(idx: number, value: string) {
-    navigator.clipboard.writeText(value).then(
-      () => {
-        setCopiedIdx(idx);
-        setTimeout(() => setCopiedIdx((c) => (c === idx ? null : c)), 1500);
-      },
-      () => setError("Copy to clipboard failed"),
-    );
+    void copyToClipboard(value).then((ok) => {
+      if (!ok) {
+        setError("Copy to clipboard failed");
+        return;
+      }
+      setCopiedIdx(idx);
+      setTimeout(() => setCopiedIdx((c) => (c === idx ? null : c)), 1500);
+    });
   }
 
   return (
@@ -2733,7 +2762,7 @@ function DnssecCard({
           className="rounded border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive"
         >
           <span className="font-medium">
-            Signed by {signingServers} servers.
+            Signed by {countNoun(signingServers, "server")}.
           </span>{" "}
           Every server in this group signs the zone with its own keys, so the DS
           below matches at most one of them and validating resolvers get
@@ -2741,6 +2770,14 @@ function DnssecCard({
           (delete or move the others — disabling a server does not stop it
           serving the zone), or unsign the zone. Re-signing is refused until
           then.
+        </div>
+      )}
+      {info.data?.unapplied_warning && (
+        <div
+          role="alert"
+          className="rounded border border-amber-500/40 bg-amber-500/10 p-2 text-xs text-amber-700 dark:text-amber-300"
+        >
+          {info.data.unapplied_warning}
         </div>
       )}
       {signingUnmanaged && (
@@ -2914,6 +2951,35 @@ function DnssecCard({
             </div>
           ) : (
             <ul className="space-y-1">
+              {/* #4566: the server generated new keys (a zone re-created
+                  after a lost volume or on a replaced node is signed again)
+                  or rolled them, so the parent holds a DS that is going
+                  stale. */}
+              {dsChangedAt && (
+                <li
+                  role="alert"
+                  className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+                >
+                  <span className="font-medium">
+                    DS records changed{" "}
+                    <time dateTime={dsChangedAt}>
+                      {new Date(dsChangedAt).toLocaleString()}
+                    </time>
+                    .
+                  </span>{" "}
+                  The server&apos;s keys were regenerated or rolled. Publish the
+                  records below at the parent zone: validating resolvers fail
+                  the zone while the parent holds only the earlier DS.{" "}
+                  <button
+                    type="button"
+                    className="underline"
+                    disabled={ackDsMut.isPending}
+                    onClick={() => ackDsMut.mutate()}
+                  >
+                    I have published it
+                  </button>
+                </li>
+              )}
               {dsRecords.map((ds, idx) => (
                 <li
                   key={idx}
@@ -2951,6 +3017,10 @@ type ZoneModalProps = {
   views: DNSView[];
   zone?: DNSZone;
   initialName?: string;
+  // The view a new zone opens on. Sub-zone and the tree's "Create zone here"
+  // pass the parent's, so a child of a view-pinned zone stays in that view
+  // unless the operator picks otherwise; "No view" serves a zone in EVERY view.
+  initialViewId?: string | null;
   onClose: () => void;
 };
 
@@ -2981,6 +3051,7 @@ function ZoneModalForm({
   views,
   zone,
   initialName,
+  initialViewId,
   onClose,
 }: ZoneModalProps) {
   const own = useOwnershipModules();
@@ -3011,6 +3082,8 @@ function ZoneModalForm({
   const groupDrivers =
     groupList?.find((g) => g.id === groupId)?.server_drivers ?? [];
   const technitiumApi = groupDrivers.includes("technitium_api");
+  // PowerDNS serves primary and secondary zones only (#4570).
+  const powerdns = groupDrivers.includes("powerdns");
   // #3087 — Type and TTL start from Settings → DNS (Default Zone Type /
   // Default Zone TTL) until the operator changes them. An existing zone
   // shows its own values. The settings read is best-effort: a role that
@@ -3034,7 +3107,7 @@ function ZoneModalForm({
   // stock TTL (above), so a stored default it would refuse is not offered.
   const zoneType =
     pickedZoneType ??
-    (technitiumApi
+    (technitiumApi || powerdns
       ? "primary"
       : (dnsDefaults?.dns_default_zone_type ?? "primary"));
   const setZoneType = setPickedZoneType;
@@ -3054,7 +3127,9 @@ function ZoneModalForm({
   );
   const kind =
     pickedKind ?? (zoneType === "primary" ? zoneKindForName(name) : "forward");
-  const [viewId, setViewId] = useState(zone?.view_id ?? "");
+  const [viewId, setViewId] = useState(
+    zone ? (zone.view_id ?? "") : (initialViewId ?? ""),
+  );
   const [primaryNs, setPrimaryNs] = useState(zone?.primary_ns ?? "");
   const [adminEmail, setAdminEmail] = useState(zone?.admin_email ?? "");
   const [dnssec, setDnssec] = useState(zone?.dnssec_enabled ?? false);
@@ -3320,12 +3395,14 @@ function ZoneModalForm({
               {(!technitiumApi || zoneType === "secondary") && (
                 <option value="secondary">Secondary</option>
               )}
-              {(!technitiumApi || zoneType === "stub") && (
-                <option value="stub">Stub</option>
-              )}
-              {(!technitiumApi || zoneType === "forward") && (
-                <option value="forward">Forward</option>
-              )}
+              {(!technitiumApi || zoneType === "stub") &&
+                (!powerdns || zone?.zone_type === "stub") && (
+                  <option value="stub">Stub</option>
+                )}
+              {(!technitiumApi || zoneType === "forward") &&
+                (!powerdns || zone?.zone_type === "forward") && (
+                  <option value="forward">Forward</option>
+                )}
             </select>
           </Field>
           <Field label="Kind">
@@ -3427,13 +3504,20 @@ function ZoneModalForm({
           </div>
         )}
         {views.length > 0 && (
-          <Field label="View (optional)">
+          <Field
+            label="View (optional)"
+            hint={
+              viewId
+                ? undefined
+                : "No view: the zone is shared and served to the clients of every view."
+            }
+          >
             <select
               className={inputCls}
               value={viewId}
               onChange={(e) => setViewId(e.target.value)}
             >
-              <option value="">— No view —</option>
+              <option value="">— No view (served in every view) —</option>
               {views.map((v) => (
                 <option key={v.id} value={v.id}>
                   {v.name}
@@ -3647,6 +3731,20 @@ type RecordModalProps = {
   onClose: () => void;
 };
 
+/** A record a DNS pool's health-check pipeline renders: the record API
+ * refuses to edit or delete it (422), so no list offers either (#4391, #4798). */
+const POOL_MANAGED_REASON =
+  "Managed by a DNS pool — edit the pool or its members on the Pools tab";
+function isPoolManagedRecord(r: { pool_member_id?: string | null }): boolean {
+  return !!r.pool_member_id;
+}
+function recordSource(r: {
+  auto_generated: boolean;
+  pool_member_id?: string | null;
+}): "pool" | "auto" | "user" {
+  return isPoolManagedRecord(r) ? "pool" : r.auto_generated ? "auto" : "user";
+}
+
 // Edit reads the record fresh on open (#3077): the row the page holds comes
 // from a cached records page that may predate a Save made a moment ago. It is
 // opened from the zone's records page or the group-wide records list, so both
@@ -3703,6 +3801,10 @@ function RecordModalForm({
   const recordTypes = canWriteLua
     ? RECORD_TYPES
     : RECORD_TYPES.filter((t) => t !== "LUA" || type === "LUA");
+  // #5021 — what a name target (CNAME / MX / ...) resolves to in this zone.
+  const nameTarget = isNameTargetType(type)
+    ? resolveTarget(value, zoneName)
+    : null;
   // Owner-name check — permits `_`, a leftmost `*`, and empty/`@` (apex).
   const nameErr = recordOwnerError(name, type, zoneName);
 
@@ -3902,6 +4004,39 @@ function RecordModalForm({
               placeholder={RECORD_VALUE_PLACEHOLDER[type] ?? "record value"}
               required
             />
+          )}
+          {type === "LUA" && (
+            <p className="mt-1 text-[11px] text-muted-foreground">
+              LUA records are answered by PowerDNS servers only. A non-PowerDNS
+              secondary receives the record as an opaque type and cannot answer
+              it.
+            </p>
+          )}
+          {nameTarget && (
+            <div role="status" className="mt-1 space-y-1">
+              <p className="text-[11px] text-muted-foreground">
+                Points to{" "}
+                <code className="font-mono">
+                  {nameTarget.fqdn ?? value.trim()}
+                </code>
+              </p>
+              {nameTarget.looksLikeOutsideName && (
+                <p className="flex flex-wrap items-center gap-2 text-xs text-amber-600 dark:text-amber-400">
+                  <span>
+                    No trailing dot, so this is relative to the zone. Add a dot
+                    for an outside name.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setValue(`${value.trim()}.`)}
+                    aria-label="Add the trailing dot to the value"
+                    className="rounded border px-1.5 py-0.5 text-[11px] hover:bg-accent"
+                  >
+                    Add the dot
+                  </button>
+                </p>
+              )}
+            </div>
           )}
           {isSrv && (
             <p className="mt-1 text-[11px] text-muted-foreground">
@@ -4197,7 +4332,7 @@ const ACK_LABELS: Record<string, string> = {
     "I understand the listed dynamic-update grants will be deleted, and the clients using them can no longer update this zone.",
 };
 
-function MoveZoneModal({
+export function MoveZoneModal({
   zone,
   onClose,
   onMoved,
@@ -4255,7 +4390,10 @@ function MoveZoneModal({
       !!preview.tsig_algorithm_refusal ||
       !!preview.forward_transport_refusal ||
       !!preview.technitium_acl_refusal ||
-      !!preview.classless_refusal);
+      !!preview.classless_refusal ||
+      !!preview.powerdns_refusal ||
+      !!preview.dnssec_policy_refusal ||
+      !!preview.views_refusal);
   const canSubmit =
     !!targetGroupId &&
     !!preview &&
@@ -4293,7 +4431,10 @@ function MoveZoneModal({
         {preview && (
           <>
             {preview.name_collision && (
-              <div className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300">
+              <div
+                role="alert"
+                className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300"
+              >
                 <strong>{preview.target_group_name}</strong> already has a zone
                 named <code>{preview.zone_name}</code> in the view this one
                 would land in. Rename or delete it first.
@@ -4302,7 +4443,10 @@ function MoveZoneModal({
             {/* Blockers no acknowledgement can waive — none leaves a state
                 the operator could inspect and fix afterwards. */}
             {preview.dnssec_unsupported_drivers.length > 0 && (
-              <div className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300">
+              <div
+                role="alert"
+                className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300"
+              >
                 This zone is DNSSEC-signed and{" "}
                 <strong>{preview.target_group_name}</strong> runs{" "}
                 <code>{preview.dnssec_unsupported_drivers.join(", ")}</code>,
@@ -4312,32 +4456,74 @@ function MoveZoneModal({
               </div>
             )}
             {preview.technitium_api_refusal && (
-              <div className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300">
+              <div
+                role="alert"
+                className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300"
+              >
                 {preview.technitium_api_refusal}
               </div>
             )}
             {preview.tsig_algorithm_refusal && (
-              <div className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300">
+              <div
+                role="alert"
+                className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300"
+              >
                 {preview.tsig_algorithm_refusal}
               </div>
             )}
             {preview.forward_transport_refusal && (
-              <div className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300">
+              <div
+                role="alert"
+                className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300"
+              >
                 {preview.forward_transport_refusal}
               </div>
             )}
             {preview.technitium_acl_refusal && (
-              <div className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300">
+              <div
+                role="alert"
+                className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300"
+              >
                 {preview.technitium_acl_refusal}
               </div>
             )}
             {preview.classless_refusal && (
-              <div className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300">
+              <div
+                role="alert"
+                className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300"
+              >
                 {preview.classless_refusal}
               </div>
             )}
+            {preview.powerdns_refusal && (
+              <div
+                role="alert"
+                className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300"
+              >
+                {preview.powerdns_refusal}
+              </div>
+            )}
+            {preview.dnssec_policy_refusal && (
+              <div
+                role="alert"
+                className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300"
+              >
+                {preview.dnssec_policy_refusal}
+              </div>
+            )}
+            {preview.views_refusal && (
+              <div
+                role="alert"
+                className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300"
+              >
+                {preview.views_refusal}
+              </div>
+            )}
             {preview.acl_names_lost.length > 0 && (
-              <div className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300">
+              <div
+                role="alert"
+                className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300"
+              >
                 This zone names ACL(s){" "}
                 <code>{preview.acl_names_lost.join(", ")}</code> that{" "}
                 <strong>{preview.target_group_name}</strong> does not define.
@@ -4348,7 +4534,10 @@ function MoveZoneModal({
               </div>
             )}
             {preview.key_names_lost.length > 0 && (
-              <div className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300">
+              <div
+                role="alert"
+                className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300"
+              >
                 This zone names TSIG key(s){" "}
                 <code>{preview.key_names_lost.join(", ")}</code> that{" "}
                 <strong>{preview.target_group_name}</strong> does not define.
@@ -4508,6 +4697,7 @@ export function ZoneDetailView({
   const [deleteNotice, setDeleteNotice] = useState<string | null>(null);
   const [showImport, setShowImport] = useState(false);
   const [showSheetImport, setShowSheetImport] = useState(false);
+  const [showApplyTemplate, setShowApplyTemplate] = useState(false);
   const [showRecFilters, setShowRecFilters] = useState(false);
   const [recFilter, setRecFilter] = useState({ name: "", type: "", value: "" });
   // Server-side pagination + search (#455): a large zone (20k+ records) no
@@ -5109,6 +5299,21 @@ export function ZoneDetailView({
                       ),
                     },
                     {
+                      key: "apply-template",
+                      label: "Apply template…",
+                      icon: Sparkles,
+                      onSelect: () => setShowApplyTemplate(true),
+                      title:
+                        "Add a template's records (mail hardening, CAA, Active Directory …) to this zone: preview first, nothing is overwritten",
+                      ...(unauthoredReason
+                        ? { disabled: true, title: unauthoredReason }
+                        : {}),
+                      ...permissionGate(
+                        can("write", "dns_record"),
+                        NEEDS_RECORD_WRITE,
+                      ),
+                    },
+                    {
                       key: "export-csv",
                       label: "Export CSV",
                       icon: Download,
@@ -5477,7 +5682,10 @@ export function ZoneDetailView({
         <div className="flex items-center justify-between border-b bg-amber-50 px-5 py-1.5 text-xs dark:bg-amber-900/10">
           <span>{bulkDeleteNotice}</span>
           <button
-            onClick={() => setBulkDeleteNotice(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setBulkDeleteNotice(null);
+            }}
             className="rounded-md border px-2 py-1 hover:bg-muted"
           >
             Dismiss
@@ -5494,13 +5702,19 @@ export function ZoneDetailView({
           </span>
           <div className="flex items-center gap-2">
             <button
-              onClick={() => setSelectedRecords(new Set())}
+              onClick={(e) => {
+                handOffFocusOnRemove(e.currentTarget);
+                setSelectedRecords(new Set());
+              }}
               className="rounded-md border px-2 py-1 hover:bg-muted"
             >
               Clear
             </button>
             <button
-              onClick={() => setConfirmBulkDelete(true)}
+              onClick={() => {
+                bulkDeleteRecords.reset();
+                setConfirmBulkDelete(true);
+              }}
               className="flex items-center gap-1 rounded-md border border-destructive/40 px-2 py-1 text-destructive hover:bg-destructive/10 disabled:cursor-not-allowed disabled:opacity-50"
               {...permissionGate(canDeleteRecords, NEEDS_DNS_DELETE)}
             >
@@ -5578,7 +5792,9 @@ export function ZoneDetailView({
                     <th className="w-8 py-2 pl-3">
                       {(() => {
                         const manualIds = filtered
-                          .filter((r) => !r.auto_generated && !r.pool_member_id)
+                          .filter(
+                            (r) => !r.auto_generated && !isPoolManagedRecord(r),
+                          )
                           .map((r) => r.id);
                         const allSel =
                           manualIds.length > 0 &&
@@ -5645,9 +5861,10 @@ export function ZoneDetailView({
                     <th className="py-2 pr-3 text-right">
                       {hasRecFilter && (
                         <button
-                          onClick={() =>
-                            setRecFilter({ name: "", type: "", value: "" })
-                          }
+                          onClick={(e) => {
+                            handOffFocusOnRemove(e.currentTarget);
+                            setRecFilter({ name: "", type: "", value: "" });
+                          }}
                           title="Clear filters"
                           className="rounded p-0.5 text-primary hover:text-destructive"
                         >
@@ -5749,7 +5966,7 @@ export function ZoneDetailView({
                         >
                           <td className="w-8 py-1.5 pl-3">
                             {!r.auto_generated &&
-                              !r.pool_member_id &&
+                              !isPoolManagedRecord(r) &&
                               canDeleteRecords && (
                                 <input
                                   type="checkbox"
@@ -5767,7 +5984,7 @@ export function ZoneDetailView({
                           </td>
                           <td className="py-1.5 pl-5 font-mono text-xs font-medium">
                             {r.auto_generated ||
-                            r.pool_member_id ||
+                            isPoolManagedRecord(r) ||
                             !canWriteRecords ? (
                               r.name
                             ) : (
@@ -5806,7 +6023,7 @@ export function ZoneDetailView({
                             {r.priority ?? "—"}
                           </td>
                           <td className="py-1.5 pr-3">
-                            {r.pool_member_id ? (
+                            {isPoolManagedRecord(r) ? (
                               <div className="flex items-center justify-end gap-1">
                                 <span
                                   title="This record is rendered by a DNS pool's health-check pipeline. Manage it from the Pools tab — direct edits are blocked."
@@ -5924,7 +6141,7 @@ export function ZoneDetailView({
                         >
                           Copy Value
                         </ContextMenuItem>
-                        {r.pool_member_id ? (
+                        {isPoolManagedRecord(r) ? (
                           <>
                             <ContextMenuSeparator />
                             <ContextMenuItem
@@ -6030,14 +6247,14 @@ export function ZoneDetailView({
       )}
       {confirmBulkDelete && (
         <DeleteChoiceModal
-          title={`Delete ${selectedRecords.size} records`}
+          title={`Delete ${countNoun(selectedRecords.size, "record")}`}
           intro={
             <>
               Delete the{" "}
               <span className="font-medium">{selectedRecords.size}</span>{" "}
-              selected records? Moved to Trash, a superadmin can restore them
-              from Administration → Trash. IPAM-managed records are excluded
-              automatically.
+              selected {selectedRecords.size === 1 ? "record" : "records"}?
+              Moved to Trash, a superadmin can restore them from Administration
+              → Trash. IPAM-managed records are excluded automatically.
             </>
           }
           softHeading="Move to Trash (reversible)"
@@ -6057,6 +6274,11 @@ export function ZoneDetailView({
             bulkDeleteRecords.isPending &&
             !!bulkDeleteRecords.variables?.permanent
           }
+          error={
+            bulkDeleteRecords.isError
+              ? formatApiError(bulkDeleteRecords.error, "Delete failed")
+              : null
+          }
           onSoft={() =>
             bulkDeleteRecords.mutate({
               ids: Array.from(selectedRecords),
@@ -6069,7 +6291,10 @@ export function ZoneDetailView({
               permanent: true,
             })
           }
-          onClose={() => setConfirmBulkDelete(false)}
+          onClose={() => {
+            bulkDeleteRecords.reset();
+            setConfirmBulkDelete(false);
+          }}
         />
       )}
       {showMoveZone && (
@@ -6104,6 +6329,7 @@ export function ZoneDetailView({
           // Pre-fill with the parent suffix so the operator just types
           // the leading label at the cursor: "sub" + ".example.com".
           initialName={"." + zone.name.replace(/\.$/, "")}
+          initialViewId={zone.view_id}
           onClose={() => setShowAddSubzone(false)}
         />
       )}
@@ -6135,6 +6361,13 @@ export function ZoneDetailView({
           groupId={group.id}
           zone={zone}
           onClose={() => setShowSheetImport(false)}
+        />
+      )}
+      {showApplyTemplate && (
+        <ApplyTemplateModal
+          groupId={group.id}
+          zone={zone}
+          onClose={() => setShowApplyTemplate(false)}
         />
       )}
       {confirmDelete && (
@@ -6211,7 +6444,10 @@ export function SyncResultModal({
     return (
       <Modal title="Sync with server — failed" onClose={onClose}>
         <div className="space-y-3">
-          <div className="rounded-md border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive">
+          <div
+            role="alert"
+            className="rounded-md border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive"
+          >
             {result.error}
           </div>
           <p className="text-xs text-muted-foreground">
@@ -6327,7 +6563,10 @@ export function SyncResultModal({
             />
           )}
           {push_errors.length > 0 && (
-            <div className="mt-2 rounded-md border border-destructive/30 bg-destructive/10 p-3">
+            <div
+              role="alert"
+              className="mt-2 rounded-md border border-destructive/30 bg-destructive/10 p-3"
+            >
               <div className="mb-1 text-xs font-medium text-destructive">
                 Push errors ({push_errors.length})
               </div>
@@ -6608,7 +6847,7 @@ function ServedApexRows({
 
 // ── Servers Tab ────────────────────────────────────────────────────────────────
 
-function ServersTab({ group }: { group: DNSServerGroup }) {
+export function ServersTab({ group }: { group: DNSServerGroup }) {
   const qc = useQueryClient();
   const navigate = useNavigate();
   const { isSuperadmin } = useDnsGrants();
@@ -6694,7 +6933,10 @@ function ServersTab({ group }: { group: DNSServerGroup }) {
   return (
     <div>
       {resumeMut.isError && (
-        <div className="mb-3 flex items-center justify-between rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+        <div
+          role="alert"
+          className="mb-3 flex items-center justify-between rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive"
+        >
           <span>
             Resume failed: {formatApiError(resumeMut.error, "request failed")}
           </span>
@@ -6965,8 +7207,18 @@ function ServersTab({ group }: { group: DNSServerGroup }) {
           }
           checkLabel="I understand this deletes the server row, and a running agent will register it again."
           onConfirm={() => del.mutate(confirmDeleteServer)}
-          onClose={() => setConfirmDeleteServer(null)}
+          onClose={() => {
+            setConfirmDeleteServer(null);
+            del.reset();
+          }}
           isPending={del.isPending}
+          // A refused delete (404 when the server is already gone, or a
+          // future 409 guard) leaves this confirm open; say why in it (#4744).
+          error={
+            del.isError
+              ? formatApiError(del.error, "Failed to delete the DNS server")
+              : null
+          }
         />
       )}
     </div>
@@ -7047,10 +7299,10 @@ export function ViewsTab({ group }: { group: DNSServerGroup }) {
   // a no-op on Windows / PowerDNS / cloud, and Technitium blocks natively
   // with no per-view concept. Saying so here beats an operator scoping a
   // list to a view and waiting for filtering that will never arrive.
-  const nonBindDrivers = Array.from(
-    new Set(servers.filter((s) => s.driver !== "bind9").map((s) => s.driver)),
-  );
   const hasBind = servers.some((s) => s.driver === "bind9");
+  // #4565: only BIND9 serves views, and the API refuses a new one elsewhere.
+  // Views such a group already holds stay listed so they can be removed.
+  const viewsUnsupported = viewsUnsupportedReason(servers.map((s) => s.driver));
 
   const delMut = useMutation({
     // The modal lists the blocking lists scoped to the view, so confirming
@@ -7080,6 +7332,7 @@ export function ViewsTab({ group }: { group: DNSServerGroup }) {
           onClick={() => {
             setCreating(true);
           }}
+          {...disabledBecause(viewsUnsupported != null, viewsUnsupported ?? "")}
           {...permissionGate(can("write", "dns_group"), NEEDS_GROUP_WRITE)}
         >
           <Plus className="h-3 w-3" /> New View
@@ -7100,11 +7353,14 @@ export function ViewsTab({ group }: { group: DNSServerGroup }) {
         />
       )}
 
-      {servers.length > 0 && !hasBind && (
-        <div className="mb-3 rounded-md border border-amber-500/40 bg-amber-500/5 p-2 text-xs text-amber-700 dark:text-amber-400">
-          <strong>This group runs no BIND9 server.</strong> Views and
-          view-scoped blocking lists are rendered by the BIND9 driver only — on{" "}
-          {nonBindDrivers.join(" / ")} they are stored but never applied.
+      {viewsUnsupported != null && (
+        <div
+          role="note"
+          className="mb-3 rounded-md border border-amber-500/40 bg-amber-500/5 p-2 text-xs text-amber-700 dark:text-amber-400"
+        >
+          <strong>This group cannot serve views.</strong> {viewsUnsupported}
+          {views.length > 0 &&
+            " The views below were stored before this was refused: a zone that is the same in every view is served to every client, a zone that differs between views serves only the records identical in every view. Remove them."}
         </div>
       )}
 
@@ -7227,7 +7483,7 @@ export function ViewsTab({ group }: { group: DNSServerGroup }) {
                       <span
                         key={b.id}
                         className="inline-flex items-center rounded bg-rose-500/10 px-1.5 py-0.5 text-xs text-rose-600 dark:text-rose-400"
-                        title={`${b.entry_count.toLocaleString()} entries`}
+                        title={countNoun(b.entry_count, "entry", "entries")}
                       >
                         {b.name}
                       </span>
@@ -7610,9 +7866,12 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
 
         <div>
           <div className="mb-1 flex items-center justify-between">
-            <span className="text-xs font-medium text-muted-foreground">
+            <label
+              htmlFor="dns-view-match-clients"
+              className="text-xs font-medium text-muted-foreground"
+            >
               Match clients (one per line; prefix ! to negate)
-            </span>
+            </label>
             <button
               type="button"
               className="flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] hover:bg-accent"
@@ -7622,6 +7881,7 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
             </button>
           </div>
           <textarea
+            id="dns-view-match-clients"
             value={matchClients}
             onChange={(e) => setMatchClients(e.target.value)}
             className="w-full rounded border bg-background px-2 py-1 font-mono text-xs resize-none h-24 focus:outline-none focus:ring-1 focus:ring-ring"
@@ -7642,6 +7902,7 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
           </summary>
           <div className="mt-2">
             <textarea
+              aria-label="Match destinations (advanced)"
               value={matchDestinations}
               onChange={(e) => setMatchDestinations(e.target.value)}
               className="w-full rounded border bg-background px-2 py-1 font-mono text-xs resize-none h-16 focus:outline-none focus:ring-1 focus:ring-ring"
@@ -8363,8 +8624,14 @@ function TSIGKeyModalForm({
     >
       <div className="space-y-3 text-sm">
         <div>
-          <label className="mb-0.5 block text-xs font-medium">Name</label>
+          <label
+            htmlFor="dnspage-name"
+            className="mb-0.5 block text-xs font-medium"
+          >
+            Name
+          </label>
           <input
+            id="dnspage-name"
             type="text"
             value={name}
             onChange={(e) => setName(e.target.value)}
@@ -8377,8 +8644,14 @@ function TSIGKeyModalForm({
           </p>
         </div>
         <div>
-          <label className="mb-0.5 block text-xs font-medium">Algorithm</label>
+          <label
+            htmlFor="dnspage-algorithm"
+            className="mb-0.5 block text-xs font-medium"
+          >
+            Algorithm
+          </label>
           <select
+            id="dnspage-algorithm"
             value={algorithm}
             onChange={(e) => setAlgorithm(e.target.value)}
             className="w-full rounded border bg-background px-2 py-1 text-xs"
@@ -8402,11 +8675,15 @@ function TSIGKeyModalForm({
         </div>
         {!isEdit && (
           <div>
-            <label className="mb-0.5 block text-xs font-medium">
+            <label
+              htmlFor="dnspage-secret-optional"
+              className="mb-0.5 block text-xs font-medium"
+            >
               Secret (optional)
             </label>
             <div className="flex items-center gap-2">
               <input
+                id="dnspage-secret-optional"
                 type="text"
                 value={secret}
                 onChange={(e) => setSecret(e.target.value)}
@@ -8429,10 +8706,14 @@ function TSIGKeyModalForm({
           </div>
         )}
         <div>
-          <label className="mb-0.5 block text-xs font-medium">
+          <label
+            htmlFor="dnspage-purpose-optional"
+            className="mb-0.5 block text-xs font-medium"
+          >
             Purpose (optional)
           </label>
           <input
+            id="dnspage-purpose-optional"
             type="text"
             value={purpose}
             onChange={(e) => setPurpose(e.target.value)}
@@ -8441,8 +8722,14 @@ function TSIGKeyModalForm({
           />
         </div>
         <div>
-          <label className="mb-0.5 block text-xs font-medium">Notes</label>
+          <label
+            htmlFor="dnspage-notes"
+            className="mb-0.5 block text-xs font-medium"
+          >
+            Notes
+          </label>
           <textarea
+            id="dnspage-notes"
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
             rows={2}
@@ -8839,6 +9126,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   const [tcpClients, setTcpClients] = useState("");
   const [clientsPerQuery, setClientsPerQuery] = useState("");
   const [maxClientsPerQuery, setMaxClientsPerQuery] = useState("");
+  const [recursiveClients, setRecursiveClients] = useState("");
+  const [serveStale, setServeStale] = useState(false);
+  const [staleAnswerTtl, setStaleAnswerTtl] = useState("");
+  const [maxStaleTtl, setMaxStaleTtl] = useState("");
   // dnsdist front for PowerDNS (#146 Phase 2).
   const [dnsdistEnabled, setDnsdistEnabled] = useState(false);
   const [dnsdistMaxQps, setDnsdistMaxQps] = useState("");
@@ -8897,6 +9188,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     setTcpClients(opts.tcp_clients?.toString() ?? "");
     setClientsPerQuery(opts.clients_per_query?.toString() ?? "");
     setMaxClientsPerQuery(opts.max_clients_per_query?.toString() ?? "");
+    setRecursiveClients(opts.recursive_clients?.toString() ?? "");
+    setServeStale(opts.serve_stale_enabled);
+    setStaleAnswerTtl(opts.stale_answer_ttl?.toString() ?? "");
+    setMaxStaleTtl(opts.max_stale_ttl?.toString() ?? "");
     setDnsdistEnabled(opts.dnsdist_enabled);
     setDnsdistMaxQps(opts.dnsdist_max_qps_per_client?.toString() ?? "");
     setDnsdistAction(opts.dnsdist_action);
@@ -9085,6 +9380,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       tcp_clients: numOrNull(tcpClients),
       clients_per_query: numOrNull(clientsPerQuery),
       max_clients_per_query: numOrNull(maxClientsPerQuery),
+      recursive_clients: numOrNull(recursiveClients),
+      serve_stale_enabled: serveStale,
+      stale_answer_ttl: numOrNull(staleAnswerTtl),
+      max_stale_ttl: numOrNull(maxStaleTtl),
       dnsdist_enabled: dnsdistEnabled,
       dnsdist_max_qps_per_client: numOrNull(dnsdistMaxQps),
       dnsdist_action: dnsdistAction,
@@ -9138,6 +9437,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
         tcp_clients: o.tcp_clients ?? null,
         clients_per_query: o.clients_per_query ?? null,
         max_clients_per_query: o.max_clients_per_query ?? null,
+        recursive_clients: o.recursive_clients ?? null,
+        serve_stale_enabled: o.serve_stale_enabled,
+        stale_answer_ttl: o.stale_answer_ttl ?? null,
+        max_stale_ttl: o.max_stale_ttl ?? null,
         dnsdist_enabled: o.dnsdist_enabled,
         dnsdist_max_qps_per_client: o.dnsdist_max_qps_per_client ?? null,
         dnsdist_action: o.dnsdist_action,
@@ -9643,6 +9946,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
             "tcp_clients",
             "clients_per_query",
             "max_clients_per_query",
+            "recursive_clients",
+            "serve_stale_enabled",
+            "stale_answer_ttl",
+            "max_stale_ttl",
           )}
           <label className="flex items-center gap-2 cursor-pointer text-sm">
             <input
@@ -9704,7 +10011,71 @@ export function OptionsTab({ groupId }: { groupId: string }) {
                 placeholder="default"
               />
             </Field>
+            <Field label="recursive-clients">
+              <input
+                type="number"
+                min={1}
+                className={inputCls}
+                value={recursiveClients}
+                disabled={lock("recursive_clients")}
+                title={lockTitle("recursive_clients")}
+                onChange={(e) => {
+                  setRecursiveClients(e.target.value);
+                  setDirty(true);
+                }}
+                placeholder="default (1000)"
+              />
+            </Field>
           </div>
+          <label className="flex items-center gap-2 cursor-pointer text-sm">
+            <input
+              type="checkbox"
+              checked={serveStale}
+              disabled={lock("serve_stale_enabled")}
+              title={lockTitle("serve_stale_enabled")}
+              onChange={(e) => {
+                setServeStale(e.target.checked);
+                setDirty(true);
+              }}
+              className="h-4 w-4"
+            />
+            serve-stale (answer from an expired cache entry while the upstream
+            is unreachable)
+          </label>
+          {serveStale && (
+            <div className="grid grid-cols-2 gap-3">
+              <Field label="stale-answer-ttl (seconds)">
+                <input
+                  type="number"
+                  min={1}
+                  className={inputCls}
+                  value={staleAnswerTtl}
+                  disabled={lock("stale_answer_ttl")}
+                  title={lockTitle("stale_answer_ttl")}
+                  onChange={(e) => {
+                    setStaleAnswerTtl(e.target.value);
+                    setDirty(true);
+                  }}
+                  placeholder="default"
+                />
+              </Field>
+              <Field label="max-stale-ttl (seconds)">
+                <input
+                  type="number"
+                  min={1}
+                  className={inputCls}
+                  value={maxStaleTtl}
+                  disabled={lock("max_stale_ttl")}
+                  title={lockTitle("max_stale_ttl")}
+                  onChange={(e) => {
+                    setMaxStaleTtl(e.target.value);
+                    setDirty(true);
+                  }}
+                  placeholder="default"
+                />
+              </Field>
+            </div>
+          )}
         </div>
       </div>
 
@@ -10122,6 +10493,17 @@ export function OptionsTab({ groupId }: { groupId: string }) {
               master-only — only send notifies from primary
             </option>
             <option value="no">no — disable zone change notifications</option>
+            {/* #4841: the API also stores primary-only; a stored value the
+                list lacks must show as itself, not as the first choice. */}
+            {!["yes", "explicit", "master-only", "no"].includes(
+              notifyEnabled,
+            ) && (
+              <option value={notifyEnabled}>
+                {notifyEnabled === "primary-only"
+                  ? "primary-only — only send notifies from primary"
+                  : notifyEnabled}
+              </option>
+            )}
           </select>
         </Field>
         <Field label="also-notify (comma-separated addresses, optional port)">
@@ -10303,6 +10685,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
                 <option value="debug">
                   debug — very verbose; for troubleshooting only
                 </option>
+                {/* #4841: the API also stores dynamic and "debug N". */}
+                {!["info", "debug"].includes(queryLogSeverity) && (
+                  <option value={queryLogSeverity}>{queryLogSeverity}</option>
+                )}
               </select>
             </Field>
             <p className="text-xs text-muted-foreground">
@@ -10465,7 +10851,7 @@ export function RecordsTab({
       }
     }
     if (colFilters.source) {
-      const src = r.auto_generated ? "auto" : "user";
+      const src = recordSource(r);
       if (src !== colFilters.source) return false;
     }
     return true;
@@ -10481,7 +10867,7 @@ export function RecordsTab({
       if (key === "value") return row.value;
       if (key === "ttl") return row.ttl ?? -1;
       if (key === "view") return row.view_name ?? "";
-      if (key === "source") return row.auto_generated ? "auto" : "user";
+      if (key === "source") return recordSource(row);
       return "";
     },
   );
@@ -10567,6 +10953,7 @@ export function RecordsTab({
           <option value="">All</option>
           <option value="user">User</option>
           <option value="auto">Auto (IPAM/DHCP)</option>
+          <option value="pool">DNS pool</option>
         </select>
       );
     }
@@ -10750,7 +11137,14 @@ export function RecordsTab({
                       )}
                     </td>
                     <td className="px-4 py-2">
-                      {rec.auto_generated ? (
+                      {isPoolManagedRecord(rec) ? (
+                        <span
+                          className="inline-flex items-center rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:bg-sky-900/30 dark:text-sky-400"
+                          title="Managed by a DNS pool"
+                        >
+                          pool
+                        </span>
+                      ) : rec.auto_generated ? (
                         <span
                           className="inline-flex items-center rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-900/30 dark:text-amber-400"
                           title="Auto-managed by IPAM or DHCP"
@@ -10765,37 +11159,79 @@ export function RecordsTab({
                     </td>
                     <td className="px-2 py-2 text-right">
                       <div className="flex items-center justify-end gap-1">
-                        <button
-                          onClick={() => setEditing(rec)}
-                          disabled={rec.auto_generated}
-                          className="rounded p-1 text-muted-foreground hover:text-foreground disabled:opacity-30 disabled:pointer-events-none"
-                          title={
-                            rec.auto_generated
-                              ? "Auto-managed — edit the source IP/lease"
-                              : "Edit"
-                          }
-                          aria-label="Edit"
-                          {...permissionGate(canWriteRecords, NEEDS_DNS_WRITE)}
-                        >
-                          <Pencil className="h-3.5 w-3.5" />
-                        </button>
-                        <button
-                          onClick={() => setConfirmDelete(rec)}
-                          disabled={rec.auto_generated}
-                          className="rounded p-1 text-muted-foreground hover:text-destructive disabled:opacity-30 disabled:pointer-events-none"
-                          title={
-                            rec.auto_generated
-                              ? "Auto-managed — delete the source IP/lease"
-                              : "Delete"
-                          }
-                          aria-label="Delete"
-                          {...permissionGate(
+                        {(() => {
+                          // A disabled button takes no pointer events, so its
+                          // own title never shows (#4820): the reason also
+                          // rides a wrapping span that does.
+                          const locked =
+                            rec.auto_generated || isPoolManagedRecord(rec);
+                          const editGate = permissionGate(
+                            canWriteRecords,
+                            NEEDS_DNS_WRITE,
+                          );
+                          const delGate = permissionGate(
                             canDeleteRecords,
                             NEEDS_DNS_DELETE,
-                          )}
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                          );
+                          const editTitle =
+                            editGate.title ??
+                            (isPoolManagedRecord(rec)
+                              ? POOL_MANAGED_REASON
+                              : rec.auto_generated
+                                ? "Auto-managed — edit the source IP/lease"
+                                : "Edit");
+                          const delTitle =
+                            delGate.title ??
+                            (isPoolManagedRecord(rec)
+                              ? POOL_MANAGED_REASON
+                              : rec.auto_generated
+                                ? "Auto-managed — delete the source IP/lease"
+                                : "Delete");
+                          return (
+                            <>
+                              <span
+                                data-testid="rec-edit-reason"
+                                title={
+                                  locked || editGate.disabled
+                                    ? editTitle
+                                    : undefined
+                                }
+                                className="inline-flex"
+                              >
+                                <button
+                                  onClick={() => setEditing(rec)}
+                                  disabled={locked}
+                                  className="rounded p-1 text-muted-foreground hover:text-foreground disabled:opacity-30 disabled:pointer-events-none"
+                                  title={editTitle}
+                                  aria-label="Edit"
+                                  {...editGate}
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </button>
+                              </span>
+                              <span
+                                data-testid="rec-delete-reason"
+                                title={
+                                  locked || delGate.disabled
+                                    ? delTitle
+                                    : undefined
+                                }
+                                className="inline-flex"
+                              >
+                                <button
+                                  onClick={() => setConfirmDelete(rec)}
+                                  disabled={locked}
+                                  className="rounded p-1 text-muted-foreground hover:text-destructive disabled:opacity-30 disabled:pointer-events-none"
+                                  title={delTitle}
+                                  aria-label="Delete"
+                                  {...delGate}
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </span>
+                            </>
+                          );
+                        })()}
                       </div>
                     </td>
                   </tr>
@@ -10975,7 +11411,11 @@ export function ZonesTab({
     };
   }
   function countZones(n: DnsTreeNode): number {
-    return (n.zone ? 1 : 0) + n.children.reduce((a, c) => a + countZones(c), 0);
+    return (
+      (n.zone ? 1 : 0) +
+      (n.twins?.length ?? 0) +
+      n.children.reduce((a, c) => a + countZones(c), 0)
+    );
   }
 
   const typeBadge: Record<string, string> = {
@@ -11064,122 +11504,133 @@ export function ZonesTab({
   function renderZoneRows(node: DnsTreeNode, depth: number): React.ReactNode[] {
     const rows: React.ReactNode[] = [];
     const indent = depth * 14;
-    if (node.zone) {
-      const z = node.zone;
-      const sel = selected.has(z.id);
-      rows.push(
-        <ContextMenu key={z.id}>
-          <ContextMenuTrigger asChild>
-            <tr
-              className={cn(
-                "border-b last:border-0 hover:bg-muted/30",
-                sel && "bg-primary/5",
-              )}
-            >
-              <td className="w-8 px-2 py-1">
-                <input
-                  type="checkbox"
-                  checked={sel}
-                  onChange={() => toggleOne(z.id)}
-                  onClick={(e) => e.stopPropagation()}
-                />
-              </td>
-              <td
-                className="py-1 pr-2 cursor-pointer"
-                onClick={() => onSelectZone(z)}
-              >
-                <span
-                  className="inline-flex items-center gap-1.5"
-                  style={{ paddingLeft: indent }}
-                >
-                  {swatchCls(z.color) ? (
-                    <span
-                      className={cn(
-                        "h-2 w-2 rounded-full flex-shrink-0",
-                        swatchCls(z.color)!,
-                      )}
-                    />
-                  ) : (
-                    <FileText className="h-3 w-3 text-muted-foreground flex-shrink-0" />
-                  )}
-                  <span className="font-mono text-xs">
-                    {z.name.replace(/\.$/, "")}
-                  </span>
-                  <CustomerChip customerId={z.customer_id} />
-                </span>
-              </td>
-              <td className="py-1 pr-2">
-                <ZoneScopePill
-                  scope={z.name_scope}
-                  detail={z.name_scope_detail}
-                />
-              </td>
-              <td className="py-1">
-                <span
-                  className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium ${typeBadge[z.zone_type] ?? "bg-muted text-muted-foreground"}`}
-                >
-                  {z.zone_type}
-                </span>
-              </td>
-              <td className="py-1 tabular-nums text-xs text-muted-foreground">
-                {z.ttl}
-              </td>
-              <td className="py-1 text-xs">
-                {z.dnssec_enabled ? (
-                  <span className="inline-flex items-center gap-1 text-emerald-600">
-                    <Shield className="h-3 w-3" /> on
-                  </span>
-                ) : (
-                  <span className="text-muted-foreground/50">—</span>
+    const nodeZones = node.zone ? [node.zone, ...(node.twins ?? [])] : [];
+    if (nodeZones.length > 0) {
+      for (const z of nodeZones) {
+        const sel = selected.has(z.id);
+        rows.push(
+          <ContextMenu key={z.id}>
+            <ContextMenuTrigger asChild>
+              <tr
+                className={cn(
+                  "border-b last:border-0 hover:bg-muted/30",
+                  sel && "bg-primary/5",
                 )}
-              </td>
-              <td className="py-1 text-xs text-muted-foreground">
-                {z.last_pushed_at
-                  ? new Date(z.last_pushed_at).toLocaleString()
-                  : "—"}
-              </td>
-              <td className="py-1 pr-2 text-right">
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSelectZone(z);
-                  }}
-                  className="inline-flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
-                  title="Open zone"
+              >
+                <td className="w-8 px-2 py-1">
+                  <input
+                    type="checkbox"
+                    checked={sel}
+                    onChange={() => toggleOne(z.id)}
+                    onClick={(e) => e.stopPropagation()}
+                  />
+                </td>
+                <td
+                  className="py-1 pr-2 cursor-pointer"
+                  onClick={() => onSelectZone(z)}
                 >
-                  <Pencil className="h-3 w-3" />
-                </button>
-              </td>
-            </tr>
-          </ContextMenuTrigger>
-          <ContextMenuContent>
-            <ContextMenuLabel>{z.name.replace(/\.$/, "")}</ContextMenuLabel>
-            <ContextMenuSeparator />
-            <ContextMenuItem onSelect={() => onSelectZone(z)}>
-              Open Zone
-            </ContextMenuItem>
-            <ContextMenuItem
-              onSelect={() => copyToClipboard(z.name.replace(/\.$/, ""))}
-            >
-              Copy Name
-            </ContextMenuItem>
-            <ContextMenuItem
-              onSelect={async () => {
-                const { data, filename } = await dnsApi.exportZone(
-                  group.id,
-                  z.id,
-                );
-                const name =
-                  filename ??
-                  `${z.name.replace(/\.$/, "")}-${_utcTimestampSuffix()}.zone`;
-                downloadBlob(data, name, "text/dns");
-              }}
-            >
-              Export Zone File
-            </ContextMenuItem>
-          </ContextMenuContent>
-        </ContextMenu>,
-      );
+                  <span
+                    className="inline-flex items-center gap-1.5"
+                    style={{ paddingLeft: indent }}
+                  >
+                    {swatchCls(z.color) ? (
+                      <span
+                        className={cn(
+                          "h-2 w-2 rounded-full flex-shrink-0",
+                          swatchCls(z.color)!,
+                        )}
+                      />
+                    ) : (
+                      <FileText className="h-3 w-3 text-muted-foreground flex-shrink-0" />
+                    )}
+                    <span className="font-mono text-xs">
+                      {z.name.replace(/\.$/, "")}
+                    </span>
+                    {node.twins && z.view_id && (
+                      <span
+                        className="rounded bg-muted px-1 py-0.5 text-[10px] text-muted-foreground"
+                        data-testid="zone-view-chip"
+                      >
+                        view:{" "}
+                        {views.find((v) => v.id === z.view_id)?.name ?? "?"}
+                      </span>
+                    )}
+                    <CustomerChip customerId={z.customer_id} />
+                  </span>
+                </td>
+                <td className="py-1 pr-2">
+                  <ZoneScopePill
+                    scope={z.name_scope}
+                    detail={z.name_scope_detail}
+                  />
+                </td>
+                <td className="py-1">
+                  <span
+                    className={`inline-flex items-center rounded px-1.5 py-0.5 text-[10px] font-medium ${typeBadge[z.zone_type] ?? "bg-muted text-muted-foreground"}`}
+                  >
+                    {z.zone_type}
+                  </span>
+                </td>
+                <td className="py-1 tabular-nums text-xs text-muted-foreground">
+                  {z.ttl}
+                </td>
+                <td className="py-1 text-xs">
+                  {z.dnssec_enabled ? (
+                    <span className="inline-flex items-center gap-1 text-emerald-600">
+                      <Shield className="h-3 w-3" /> on
+                    </span>
+                  ) : (
+                    <span className="text-muted-foreground/50">—</span>
+                  )}
+                </td>
+                <td className="py-1 text-xs text-muted-foreground">
+                  {z.last_pushed_at
+                    ? new Date(z.last_pushed_at).toLocaleString()
+                    : "—"}
+                </td>
+                <td className="py-1 pr-2 text-right">
+                  <button
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSelectZone(z);
+                    }}
+                    className="inline-flex h-5 w-5 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+                    title="Open zone"
+                  >
+                    <Pencil className="h-3 w-3" />
+                  </button>
+                </td>
+              </tr>
+            </ContextMenuTrigger>
+            <ContextMenuContent>
+              <ContextMenuLabel>{z.name.replace(/\.$/, "")}</ContextMenuLabel>
+              <ContextMenuSeparator />
+              <ContextMenuItem onSelect={() => onSelectZone(z)}>
+                Open Zone
+              </ContextMenuItem>
+              <ContextMenuItem
+                onSelect={() => copyToClipboard(z.name.replace(/\.$/, ""))}
+              >
+                Copy Name
+              </ContextMenuItem>
+              <ContextMenuItem
+                onSelect={async () => {
+                  const { data, filename } = await dnsApi.exportZone(
+                    group.id,
+                    z.id,
+                  );
+                  const name =
+                    filename ??
+                    `${z.name.replace(/\.$/, "")}-${_utcTimestampSuffix()}.zone`;
+                  downloadBlob(data, name, "text/dns");
+                }}
+              >
+                Export Zone File
+              </ContextMenuItem>
+            </ContextMenuContent>
+          </ContextMenu>,
+        );
+      }
     } else {
       const flag = groupFlag(node.domain);
       const open = filterActive || flag.open;
@@ -11260,7 +11711,10 @@ export function ZonesTab({
                 <Trash2 className="h-3 w-3" /> Delete {selected.size}
               </button>
               <button
-                onClick={() => setSelected(new Set())}
+                onClick={(e) => {
+                  handOffFocusOnRemove(e.currentTarget);
+                  setSelected(new Set());
+                }}
                 className="rounded-md border px-2 py-1 text-xs hover:bg-accent"
               >
                 Clear
@@ -11354,7 +11808,8 @@ export function ZonesTab({
           </select>
           {hasZoneFilter && (
             <button
-              onClick={() => {
+              onClick={(e) => {
+                handOffFocusOnRemove(e.currentTarget);
                 setZoneNameFilter("");
                 setZoneTypeFilter("");
                 setZoneScopeFilter("");
@@ -11372,7 +11827,10 @@ export function ZonesTab({
         <div className="mb-2 flex items-center justify-between rounded-md border bg-amber-50 px-3 py-1.5 text-xs dark:bg-amber-900/10">
           <span>{bulkDeleteNotice}</span>
           <button
-            onClick={() => setBulkDeleteNotice(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setBulkDeleteNotice(null);
+            }}
             className="rounded-md border px-2 py-1 hover:bg-muted"
           >
             Dismiss
@@ -11555,11 +12013,12 @@ function BlocklistScopeFields({
     new Set(servers.filter((s) => s.driver !== "bind9").map((s) => s.driver)),
   );
   const nothingSelected = !wholeGroup && picked.size === 0;
-  // #4573 — PowerDNS has no RPZ. A group with no BIND9 / Technitium server
-  // applies nothing, and the server refuses a NEW assignment to it, so the
-  // unchecked boxes are disabled (a stored one can still be unchecked).
+  // #4608 — only BIND9 (RPZ) and agent-managed Technitium render a blocklist
+  // (the backend's `blocklist` driver capability). A group with servers and
+  // none of those applies nothing, and the server refuses a NEW assignment to
+  // it, so the unchecked boxes are disabled (a stored one can be unchecked).
   const inert =
-    servers.some((s) => s.driver === "powerdns") &&
+    servers.length > 0 &&
     !servers.some((s) => s.driver === "bind9" || s.driver === "technitium");
 
   return (
@@ -11569,11 +12028,12 @@ function BlocklistScopeFields({
       </legend>
       {inert && (
         <div className="rounded-md border border-red-500/40 bg-red-500/5 p-2 text-xs text-red-700 dark:text-red-400">
-          This group runs PowerDNS, which has no RPZ, so a blocklist here blocks
-          nothing. Assign the list to a BIND9 group instead.
+          This group runs {nonBind.join(" / ")}, which renders no blocklist, so
+          a blocklist here blocks nothing. Assign the list to a BIND9 group
+          instead.
         </div>
       )}
-      {nonBind.length > 0 && (
+      {nonBind.length > 0 && !inert && (
         <div className="rounded-md border border-amber-500/40 bg-amber-500/5 p-2 text-xs text-amber-700 dark:text-amber-400">
           This group also runs {nonBind.join(" / ")}, which
           {nonBind.length === 1 ? " does" : " do"} not render RPZ blocking.
@@ -11792,6 +12252,8 @@ export function BlocklistsTab({ group }: { group: DNSServerGroup }) {
     },
   });
 
+  // #4624 — why the last Apply (row or bulk) was refused, shown above the lists.
+  const [applyError, setApplyError] = useState<string | null>(null);
   const toggleAssignment = useMutation({
     mutationFn: async ({
       list,
@@ -11807,7 +12269,12 @@ export function BlocklistsTab({ group }: { group: DNSServerGroup }) {
           : { remove_server_group_ids: [group.id] },
       );
     },
+    onMutate: () => setApplyError(null),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["dns-blocklists"] }),
+    // #4624 — a refused assignment (a group that cannot apply a blocklist is
+    // a 422) says why; the list stays where it was.
+    onError: (e, { list }) =>
+      setApplyError(`${list.name}: ${formatApiError(e, "Update failed")}`),
   });
 
   const refreshMut = useMutation({
@@ -11836,17 +12303,39 @@ export function BlocklistsTab({ group }: { group: DNSServerGroup }) {
       const targets = lists.filter(
         (l) => ids.includes(l.id) && !l.applied_group_ids.includes(group.id),
       );
-      await Promise.allSettled(
+      const results = await Promise.allSettled(
         targets.map((l) =>
           dnsBlocklistApi.updateAssignments(l.id, {
             add_server_group_ids: [group.id],
           }),
         ),
       );
+      return { targets, results };
     },
-    onSuccess: () => {
+    onMutate: () => setApplyError(null),
+    onSuccess: ({ targets, results }) => {
       qc.invalidateQueries({ queryKey: ["dns-blocklists"] });
-      setSelectedIds(new Set());
+      // #4624 — every result is read: a refused list (name + reason) is
+      // reported and stays selected; the lists that did apply are counted.
+      const refused = targets.flatMap((l, i) => {
+        const r = results[i];
+        return r.status === "rejected"
+          ? [`${l.name}: ${formatApiError(r.reason, "Update failed")}`]
+          : [];
+      });
+      const applied = targets.length - refused.length;
+      setSelectedIds(
+        new Set(
+          targets
+            .filter((_, i) => results[i].status === "rejected")
+            .map((l) => l.id),
+        ),
+      );
+      if (refused.length > 0) {
+        setApplyError(
+          `${applied} applied, ${refused.length} refused. ${refused.join("; ")}`,
+        );
+      }
     },
   });
   const bulkDetach = useMutation({
@@ -11988,6 +12477,14 @@ export function BlocklistsTab({ group }: { group: DNSServerGroup }) {
           ]),
         )}
       />
+      {applyError && (
+        <p
+          role="alert"
+          className="rounded-md border border-red-500/40 bg-red-500/5 p-2 text-xs text-red-700 dark:text-red-400"
+        >
+          {applyError}
+        </p>
+      )}
       {showCatalog && (
         <BlocklistCatalogModal onClose={() => setShowCatalog(false)} />
       )}
@@ -12003,7 +12500,10 @@ export function BlocklistsTab({ group }: { group: DNSServerGroup }) {
           </span>
           <div className="flex items-center gap-2">
             <button
-              onClick={() => setSelectedIds(new Set())}
+              onClick={(e) => {
+                handOffFocusOnRemove(e.currentTarget);
+                setSelectedIds(new Set());
+              }}
               className="rounded border px-2 py-1 hover:bg-muted/30"
             >
               Clear
@@ -12117,7 +12617,7 @@ export function BlocklistsTab({ group }: { group: DNSServerGroup }) {
                   <div
                     key={l.id}
                     className={cn(
-                      "flex items-center gap-2 rounded-md border bg-card px-3 py-2 group hover:bg-accent/30 cursor-pointer",
+                      "flex flex-wrap items-center gap-2 rounded-md border bg-card px-3 py-2 group hover:bg-accent/30 cursor-pointer",
                       isSel && "ring-1 ring-primary/40 bg-primary/5",
                     )}
                     onClick={() => setSelected(l)}
@@ -12175,11 +12675,11 @@ export function BlocklistsTab({ group }: { group: DNSServerGroup }) {
                         className="inline-flex items-center rounded px-1.5 py-0.5 text-xs bg-muted text-muted-foreground"
                         title={feedSkippedTitle(l)}
                       >
-                        {feedSkippedTotal(l)} rules skipped
+                        {countNoun(feedSkippedTotal(l), "rule")} skipped
                       </span>
                     )}
                     <span className="ml-auto text-xs text-muted-foreground">
-                      {l.entry_count} entries
+                      {countNoun(l.entry_count, "entry", "entries")}
                     </span>
                     <div
                       className="flex items-center gap-1"
@@ -12254,6 +12754,16 @@ export function BlocklistsTab({ group }: { group: DNSServerGroup }) {
                         <Trash2 className="h-3 w-3" />
                       </button>
                     </div>
+                    {/* #4624 — applied here but a group it is applied to has
+                        no server that renders a blocklist. */}
+                    {l.unapplied_warning && appliesHere(l) && (
+                      <span
+                        role="note"
+                        className="basis-full text-xs text-amber-700 dark:text-amber-400"
+                      >
+                        {l.unapplied_warning}
+                      </span>
+                    )}
                   </div>
                 );
               })}
@@ -12946,8 +13456,9 @@ export function BlocklistDetail({
           {/* Each count waits for its own read: a refused, failed or
               unanswered one draws none (#3426). */}
           {[
-            page !== undefined && `${total} entries`,
-            exceptionsData !== undefined && `${exceptions.length} exceptions`,
+            page !== undefined && countNoun(total, "entry", "entries"),
+            exceptionsData !== undefined &&
+              countNoun(exceptions.length, "exception"),
           ]
             .filter(Boolean)
             .join(" · ")}
@@ -12986,6 +13497,12 @@ export function BlocklistDetail({
       {feedSkippedTotal(list) > 0 && (
         <p className="text-xs text-muted-foreground">
           {feedSkippedTitle(list)}
+        </p>
+      )}
+      {/* #4624 — applied, but to a group no server of which renders it. */}
+      {list.unapplied_warning && (
+        <p role="note" className="text-xs text-amber-700 dark:text-amber-400">
+          {list.unapplied_warning}
         </p>
       )}
 
@@ -13155,7 +13672,10 @@ export function BlocklistDetail({
                       )}
                       <button
                         className="text-muted-foreground hover:text-destructive"
-                        onClick={() => deleteEntry.mutate(e.id)}
+                        onClick={() => {
+                          armRemovalFocus();
+                          deleteEntry.mutate(e.id);
+                        }}
                         title={
                           e.source === "manual"
                             ? "Remove entry"
@@ -13288,7 +13808,10 @@ export function BlocklistDetail({
                       </button>
                       <button
                         className="text-muted-foreground hover:text-destructive"
-                        onClick={() => deleteException.mutate(ex.id)}
+                        onClick={() => {
+                          armRemovalFocus();
+                          deleteException.mutate(ex.id);
+                        }}
                         title="Remove exception"
                         aria-label="Remove exception"
                         {...permissionGate(
@@ -13330,10 +13853,14 @@ export function BlocklistDetail({
               bulkAdd.mutate();
             }}
           >
-            <p className="text-xs text-muted-foreground">
+            <label
+              htmlFor="dns-bulk-domains"
+              className="block text-xs text-muted-foreground"
+            >
               One domain per line. Duplicates and invalid entries are skipped.
-            </p>
+            </label>
             <textarea
+              id="dns-bulk-domains"
               className={`${inputCls} font-mono text-xs`}
               rows={12}
               value={bulkText}
@@ -13452,6 +13979,11 @@ function GroupDetailView({
   const tabs = allTabs.filter(
     (t) => !(t.id === "options" && technitiumApiGroup),
   );
+  // #4604 B6 — Sync with Servers reads zones back over a server API; a
+  // PowerDNS agent exposes none, so every zone answers "unsupported".
+  const powerdnsOnlyGroup =
+    (group.server_drivers ?? []).length > 0 &&
+    (group.server_drivers ?? []).every((d) => d === "powerdns");
 
   const typeBadge: Record<string, string> = {
     internal: "bg-blue-500/15 text-blue-600",
@@ -13502,8 +14034,12 @@ function GroupDetailView({
             <button
               className="flex items-center gap-1 rounded-md border px-2 py-1 text-xs hover:bg-accent disabled:opacity-50"
               onClick={runGroupSync}
-              disabled={syncing}
-              title="Bi-directional additive sync against every enabled server in this group. Pulls missing zones and records from the servers (imports into SpatiumDDI), and pushes any SpatiumDDI zones / records not yet on the servers."
+              disabled={syncing || powerdnsOnlyGroup}
+              title={
+                powerdnsOnlyGroup
+                  ? "Not supported for PowerDNS groups: the PowerDNS driver cannot read zones back from the server, so every zone would be reported unsupported. SpatiumDDI pushes changes to PowerDNS automatically."
+                  : "Bi-directional additive sync against every enabled server in this group. Pulls missing zones and records from the servers (imports into SpatiumDDI), and pushes any SpatiumDDI zones / records not yet on the servers."
+              }
               {...permissionGate(isSuperadmin, NEEDS_SUPERADMIN)}
             >
               <RefreshCw className={cn("h-3 w-3", syncing && "animate-spin")} />
@@ -13608,6 +14144,11 @@ export function SyncWithServersResultModal({
   serverCount?: number;
   onClose: () => void;
 }) {
+  // Zones whose own sync failed, across every server (#4953).
+  const failedZones = (result?.items ?? []).reduce(
+    (n, srv) => n + (srv.result?.items ?? []).filter((it) => it.error).length,
+    0,
+  );
   return (
     <Modal title={`Sync result — ${group.name}`} onClose={onClose} wide>
       <div className="space-y-3 text-sm">
@@ -13677,6 +14218,11 @@ export function SyncWithServersResultModal({
                 />
               )}
               <SyncStat
+                label="Zones failed"
+                value={failedZones}
+                accent={failedZones ? "bad" : undefined}
+              />
+              <SyncStat
                 label="Push errors"
                 value={result.total_push_errors}
                 accent={result.total_push_errors ? "bad" : undefined}
@@ -13706,7 +14252,10 @@ export function SyncWithServersResultModal({
                   !!srv.error ||
                   (srv.result?.zones_pushed_to_server?.length ?? 0) > 0 ||
                   (srv.result?.zones_imported?.length ?? 0) > 0 ||
-                  (srv.result?.zones_push_to_server_errors?.length ?? 0) > 0
+                  (srv.result?.zones_push_to_server_errors?.length ?? 0) > 0 ||
+                  (srv.result?.items ?? []).some(
+                    (it) => (it.push_errors?.length ?? 0) > 0 || !!it.error,
+                  )
                 }
               >
                 <summary className="cursor-pointer select-none border-b bg-muted/20 px-3 py-1.5 text-xs font-medium flex items-center justify-between">
@@ -13725,7 +14274,11 @@ export function SyncWithServersResultModal({
                     {srv.error
                       ? "failed"
                       : srv.result
-                        ? `${srv.result.zones_attempted} zone${srv.result.zones_attempted === 1 ? "" : "s"}`
+                        ? `${srv.result.zones_attempted} zone${srv.result.zones_attempted === 1 ? "" : "s"}${
+                            srv.result.items.some((it) => it.error)
+                              ? `, ${srv.result.items.filter((it) => it.error).length} failed`
+                              : ""
+                          }`
                         : "—"}
                   </span>
                 </summary>
@@ -13772,7 +14325,10 @@ export function SyncWithServersResultModal({
                         </div>
                       )}
                       {srv.result.zones_push_to_server_errors.length > 0 && (
-                        <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs">
+                        <div
+                          role="alert"
+                          className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs"
+                        >
                           <div className="font-medium text-destructive">
                             Zone push errors
                           </div>
@@ -13783,6 +14339,30 @@ export function SyncWithServersResultModal({
                                   {e}
                                 </li>
                               ),
+                            )}
+                          </ul>
+                        </div>
+                      )}
+                      {srv.result.items.some(
+                        (it) => it.push_errors.length > 0,
+                      ) && (
+                        <div
+                          role="alert"
+                          className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs"
+                        >
+                          <div className="font-medium text-destructive">
+                            Record push errors
+                          </div>
+                          <ul className="mt-1 ml-4 list-disc text-muted-foreground">
+                            {srv.result.items.flatMap((it) =>
+                              it.push_errors.map((e, i) => (
+                                <li
+                                  key={`${it.zone}-${i}`}
+                                  className="font-mono text-[11px] break-all"
+                                >
+                                  {it.zone}: {e}
+                                </li>
+                              )),
                             )}
                           </ul>
                         </div>
@@ -14009,6 +14589,13 @@ export function ZoneTreeRows({
                 <span className="font-mono truncate">
                   {node.zone.name.replace(/\.$/, "")}
                 </span>
+                {node.twins && node.zone.view_id && (
+                  <span className="text-[10px] opacity-70">
+                    view:{" "}
+                    {views.find((v) => v.id === node.zone!.view_id)?.name ??
+                      "?"}
+                  </span>
+                )}
                 {node.zone.dnssec_enabled && (
                   <Shield className="h-2.5 w-2.5 ml-auto flex-shrink-0 text-emerald-500" />
                 )}
@@ -14059,6 +14646,12 @@ export function ZoneTreeRows({
             <span className="font-mono truncate">
               {node.zone.name.replace(/\.$/, "")}
             </span>
+            {node.twins && node.zone.view_id && (
+              <span className="text-[10px] opacity-70">
+                view:{" "}
+                {views.find((v) => v.id === node.zone!.view_id)?.name ?? "?"}
+              </span>
+            )}
             {node.zone.dnssec_enabled && (
               <Shield className="h-2.5 w-2.5 ml-auto flex-shrink-0 text-emerald-500" />
             )}
@@ -14075,6 +14668,29 @@ export function ZoneTreeRows({
             </span>
           </div>
         )}
+        {/* Same name in other views of the group (#4843) */}
+        {node.twins?.map((t) => (
+          <button
+            key={t.id}
+            className={`flex w-full items-center gap-1.5 rounded py-1 pr-2 text-xs ${
+              selectedZoneId === t.id
+                ? "bg-primary text-primary-foreground"
+                : "text-muted-foreground hover:bg-accent hover:text-foreground"
+            }`}
+            style={{ paddingLeft: paddingLeft + (hasChildren ? 20 : 0) }}
+            onClick={() => onSelectZone(t)}
+          >
+            <FileText className="h-3 w-3 flex-shrink-0" />
+            <span className="font-mono truncate">
+              {t.name.replace(/\.$/, "")}
+            </span>
+            {t.view_id && (
+              <span className="text-[10px] opacity-70">
+                view: {views.find((v) => v.id === t.view_id)?.name ?? "?"}
+              </span>
+            )}
+          </button>
+        ))}
         {/* Children */}
         {hasChildren && expanded && (
           <div>
@@ -14123,6 +14739,7 @@ export function ZoneTreeRows({
           groupId={groupId}
           views={views}
           initialName={createZoneName}
+          initialViewId={ancestorViewId(createZoneName, zones)}
           onClose={() => setCreateZoneName(null)}
         />
       )}
