@@ -136,4 +136,15 @@ describe("view forwarders (#3523)", () => {
       forward_policy: null,
     });
   });
+
+  it("keeps the section open while a stored set is being cleared", async () => {
+    open({ ...view, forwarders: ["9.9.9.9"] });
+    const box = await screen.findByLabelText("View forwarders");
+    const section = box.closest("details") as HTMLDetailsElement;
+    expect(section.open).toBe(true);
+    fireEvent.change(box, { target: { value: "" } });
+    expect(section.open).toBe(true);
+    fireEvent.change(box, { target: { value: "1.1.1.3" } });
+    expect(section.open).toBe(true);
+  });
 });

@@ -7747,6 +7747,12 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
   const [forwardTlsHostname, setForwardTlsHostname] = useState(
     view?.forward_tls_hostname ?? "",
   );
+  // Open the section once, for a view that already forwards. Deriving ``open``
+  // from the textarea on every render would collapse it under the cursor the
+  // moment the operator clears the box.
+  const [forwardersOpenAtStart] = useState(
+    () => (view?.forwarders ?? []).length > 0,
+  );
   const { data: presetCatalog } = useQuery({
     queryKey: ["dns", "forwarder-presets"],
     queryFn: () => dnsApi.forwarderPresets(),
@@ -7960,7 +7966,7 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
 
         <details
           className="rounded border bg-muted/20 px-2 py-1.5"
-          open={lines(forwarders).length > 0}
+          open={forwardersOpenAtStart}
         >
           <summary className="cursor-pointer text-xs text-muted-foreground">
             Forwarders (BIND9 only)
