@@ -179,9 +179,11 @@ class LoginResponse(BaseModel):
 class RefreshResponse(BaseModel):
     """Response for ``/auth/refresh``. The rotated refresh token is set as
     an HttpOnly cookie on the same response; only the new access token is
-    returned in the body (#484)."""
+    returned in the body (#484). ``access_token`` is null when the request
+    carried no refresh cookie at all: "no session", answered as a success so
+    a first visit to the sign-in page does not log a failed request (#5204)."""
 
-    access_token: str
+    access_token: str | None = None
     token_type: str = "bearer"
     force_password_change: bool = False
 
@@ -942,12 +944,16 @@ async def login_mfa(
 async def refresh_token_endpoint(request: Request, response: Response, db: DB) -> RefreshResponse:
     """Exchange the HttpOnly refresh cookie for a new access token (with
     token rotation). The refresh token is read from the cookie set at login
-    — never from the request body — so it stays invisible to JS (#484)."""
+    — never from the request body — so it stays invisible to JS (#484).
+
+    No cookie is not an error: the console asks on every page load, and a
+    browser with no session (first visit, private window) has none to send.
+    That answers 200 with a null ``access_token`` — a 401 there is logged by
+    the browser as a failed request on the sign-in page (#5204). A cookie that
+    is presented but unknown, expired, idle or revoked stays 401."""
     raw_refresh = request.cookies.get(_REFRESH_COOKIE)
     if not raw_refresh:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing refresh token"
-        )
+        return RefreshResponse()
     token_hash = hash_refresh_token(raw_refresh)
 
     # Locked, and NOT filtered on ``revoked`` (#2941): two tabs refreshing
