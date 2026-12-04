@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import create_access_token, hash_password
@@ -212,20 +212,30 @@ async def _plain_user(db: AsyncSession, permissions: list[dict]) -> str:
     return create_access_token(str(u.id))
 
 
-async def test_api_scoped_grant_is_refused_not_leaked(
+async def test_api_scoped_grant_sees_only_its_subnets(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
-    """A grant scoped to one subnet does not open the all-subnet forecast."""
+    """A grant scoped to one subnet reaches the forecast and gets that subnet
+    only (the gate admits the route as a subnet collection; the handler
+    narrows), so the Trend tab works for a delegated reader."""
     mine = await _growing(db_session, "10.11.0.0/24")
-    await _growing(db_session, "10.12.0.0/24")
+    other = await _growing(db_session, "10.12.0.0/24")
     tok = await _plain_user(
         db_session, [{"action": "read", "resource_type": "subnet", "resource_id": str(mine.id)}]
     )
     await db_session.commit()
+    h = {"Authorization": f"Bearer {tok}"}
+    r = await client.get("/api/v1/ipam/subnets/capacity-forecast", headers=h)
+    assert r.status_code == 200, r.text
+    assert [x["subnet_id"] for x in r.json()] == [str(mine.id)]
+    # Asking for another subnet by id does not widen it.
     r = await client.get(
-        "/api/v1/ipam/subnets/capacity-forecast", headers={"Authorization": f"Bearer {tok}"}
+        "/api/v1/ipam/subnets/capacity-forecast",
+        params={"subnet_id": [str(other.id)]},
+        headers=h,
     )
-    assert r.status_code == 403
+    assert r.status_code == 200, r.text
+    assert r.json() == []
 
 
 async def test_api_without_subnet_read_is_refused(
@@ -278,3 +288,56 @@ async def test_alert_evaluation_is_idempotent(db_session: AsyncSession) -> None:
         .all()
     )
     assert len(events) == 1
+
+
+async def test_same_day_snapshots_count_once(db_session: AsyncSession) -> None:
+    """Twenty snapshots spread over two days are two days of history, under
+    the 14-day floor, not twenty (a same-day re-run of the snapshot task adds
+    a row)."""
+    s = await _subnet(db_session, "10.16.0.0/24", allocated=500)
+    now = datetime.now(UTC).replace(hour=12, minute=0, second=0, microsecond=0)
+    for i in range(20):
+        db_session.add(
+            SubnetUtilizationHistory(
+                subnet_id=s.id,
+                sampled_at=now - timedelta(days=1 if i < 10 else 0, minutes=20 - i),
+                allocated_ips=300 + 10 * i,
+                total_ips=TOTAL,
+            )
+        )
+    await db_session.commit()
+    ids = {f.subnet_id for f in await compute_capacity_forecasts(db_session, now=now)}
+    assert s.id not in ids
+
+
+async def test_open_event_message_follows_the_projection(db_session: AsyncSession) -> None:
+    """The forecast is a countdown: the open event's message is the latest
+    projection, not the first one with a "[now: …]" suffix (#4934 shape)."""
+    grow_id = (await _growing(db_session, "10.17.0.0/24")).id
+    rule = AlertRule(
+        name="fc-msg",
+        rule_type="subnet_capacity_forecast",
+        severity="warning",
+        threshold_days=90,
+        enabled=True,
+    )
+    db_session.add(rule)
+    await db_session.commit()
+    rule_id = rule.id
+    await evaluate_all(db_session)
+    first = (
+        await db_session.execute(select(AlertEvent).where(AlertEvent.rule_id == rule_id))
+    ).scalar_one()
+    first_message = first.message
+
+    # 30 points closer: the projection moves.
+    await db_session.execute(update(Subnet).where(Subnet.id == grow_id).values(allocated_ips=700))
+    await db_session.commit()
+    await evaluate_all(db_session)
+    db_session.expire_all()
+    ev = (
+        await db_session.execute(select(AlertEvent).where(AlertEvent.rule_id == rule_id))
+    ).scalar_one()
+    assert ev.message != first_message
+    assert "[now:" not in ev.message
+    assert "now 70.0%" in ev.message

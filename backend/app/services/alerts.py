@@ -2893,10 +2893,12 @@ _NUM_RE = re.compile(r"\d+(?:\.\d+)?%?")
 # instead. Severity escalation and delivery are unaffected. #4934 — the same
 # holds for every expiry countdown ("expires in N day(s)", a date): a closer
 # date has no peak worth keeping, and "[now: 3 / 11 / 29]" is unreadable.
+# #43's capacity forecast is a countdown too, re-projected every day.
 _MESSAGE_FOLLOWS_READING_RULES = frozenset(
     {
         RULE_TYPE_LOG_FORWARD_DROPPING,
         RULE_TYPE_DECOM_EXPIRING,
+        RULE_TYPE_SUBNET_CAPACITY_FORECAST,
         RULE_TYPE_DOMAIN_EXPIRING,
         RULE_TYPE_TLS_CERT_EXPIRING,
         RULE_TYPE_CIRCUIT_TERM_EXPIRING,

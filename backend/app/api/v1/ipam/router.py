@@ -39,6 +39,7 @@ from app.core.dns_names import (
     validate_record_owner,
 )
 from app.core.permissions import (
+    InstanceRoutes,
     effective_grants,
     is_effective_superadmin,
     require_any_resource_or_scoped,
@@ -202,9 +203,10 @@ _IPAM_GATE_TYPES = (
     "manage_ipam_templates",
 )
 
-_SUBNET_INSTANCE_ROUTES = (
+_SUBNET_INSTANCE_ROUTES: InstanceRoutes = (
     "subnet",
-    "GET /subnets",
+    # Collections: each handler narrows its rows to the granted subnets.
+    frozenset({"GET /subnets", "GET /subnets/capacity-forecast"}),
     frozenset(
         {
             "GET /subnets/{subnet_id}",
@@ -220,7 +222,6 @@ _SUBNET_INSTANCE_ROUTES = (
             "GET /subnets/{subnet_id}/probe-policy",
             "GET /subnets/{subnet_id}/reconciliation",
             "GET /subnets/{subnet_id}/utilization-history",
-            "GET /subnets/capacity-forecast",
             "GET /subnets/{subnet_id}/writable-zones",
         }
     ),
@@ -7307,7 +7308,7 @@ async def get_subnet_capacity_forecast(
 
     A least-squares fit over the last 30 days of the #44 utilisation history,
     computed for every subnet in one query. Only subnets with a projectable
-    trend appear: no row means too little history (< 14 snapshots), a flat or
+    trend appear: no row means too little history (snapshots on < 14 days), a flat or
     falling trend, or a prefix excluded from utilisation. ``subnet_id``
     (repeatable) narrows to specific subnets; ``max_days`` keeps those full
     within that many days.
@@ -7321,6 +7322,9 @@ async def get_subnet_capacity_forecast(
     if ids is not None and not ids:
         return []
     rows = await compute_capacity_forecasts(db, subnet_ids=ids)
+    # A caller admitted only by grants scoped to individual subnets (#2438;
+    # the gate lists this route as a subnet collection) sees those and no
+    # others, as on ``GET /subnets``.
     if not type_level_allows(current_user, "read", "subnet"):
         rows = [r for r in rows if user_has_permission(current_user, "read", "subnet", r.subnet_id)]
     if max_days is not None:

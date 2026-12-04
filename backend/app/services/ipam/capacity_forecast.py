@@ -8,8 +8,10 @@ alert evaluator cost one round trip, not one per subnet.
 
 No forecast is produced when:
 
-* fewer than ``MIN_POINTS`` snapshots fall inside the window (a new subnet, or
-  a history that has not accumulated yet);
+* fewer than ``MIN_POINTS`` distinct UTC days carry a snapshot inside the
+  window (a new subnet, or a history that has not accumulated yet). Days, not
+  rows: the snapshot task does not dedupe a same-day re-run, so fourteen rows
+  from one afternoon are one day of history, not fourteen;
 * the slope is zero or negative (flat / shrinking — nothing to project);
 * the projected date is more than ``MAX_DAYS_TO_FULL`` away (a vanishing slope
   would otherwise report a date centuries out);
@@ -84,6 +86,7 @@ async def compute_capacity_forecasts(
         / SubnetUtilizationHistory.total_ips
     )
     x_days = func.extract("epoch", SubnetUtilizationHistory.sampled_at) / 86400.0
+    sampled_utc = func.timezone("UTC", SubnetUtilizationHistory.sampled_at)
     stmt = (
         select(
             SubnetUtilizationHistory.subnet_id,
@@ -100,7 +103,7 @@ async def compute_capacity_forecasts(
             )
         )
         .group_by(SubnetUtilizationHistory.subnet_id)
-        .having(func.count() >= min_points)
+        .having(func.count(func.distinct(func.date_trunc("day", sampled_utc))) >= min_points)
     )
     if subnet_ids is not None:
         stmt = stmt.where(SubnetUtilizationHistory.subnet_id.in_(subnet_ids))
