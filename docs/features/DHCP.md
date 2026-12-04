@@ -51,6 +51,21 @@ surfaced in the create/edit modal as **Client reachability**:
 | `direct` *(default)* | `dhcp-socket-type: raw` | The server is on the same L2 as its clients. Raw (AF_PACKET) sockets receive broadcast `DHCPDISCOVER`s from clients that have no IP yet **and** relayed traffic — the superset, and Kea's own default. Needs `CAP_NET_RAW` (granted on the appliance DaemonSet + the shipped compose Kea services). |
 | `relay` | `dhcp-socket-type: udp` | Kea sits exclusively behind a DHCP relay (`ip helper-address` / `dhcrelay`), or the runtime can't grant raw-socket capability. UDP datagram sockets cannot receive direct L2 broadcasts. |
 
+**VLAN-tagged requests on a `direct` NIC (#5054).** A raw socket reads every
+frame that reaches its NIC, including DHCP requests that arrive 802.1Q-tagged
+for a VLAN carried on that NIC. Kea 3.0.x, which the `dhcp-kea` images
+shipped before this release, handles such a frame as if it came from the
+NIC's own segment: it offers from the NIC's subnet and replies untagged, so a
+client on a VLAN the NIC also serves through a sub-interface gets two offers,
+and a client on a VLAN it does not serve gets an offer from the wrong subnet.
+The image now ships Kea 3.2.1 (pinned from the Alpine v3.25 package branch until the base image
+moves to alpine:3.25), whose raw socket ignores frames that arrive tagged;
+a request for a VLAN is answered only on that VLAN's own sub-interface, and a
+VLAN with no sub-interface gets no answer. Measured with a tagged `DISCOVER`
+on a veth pair whose server side held the NIC and a `.53` sub-interface, each
+with its own scope. Releases before this one need the DHCP NIC on an **access port** rather than
+a trunk when serving direct clients in `direct` mode.
+
 The value flows to every deploy path (k8s / compose / appliance) through
 the ConfigBundle long-poll and is folded into the bundle ETag, so a
 change re-renders the running Kea within a heartbeat. It is distinct from
@@ -59,7 +74,7 @@ namespace on supervisor-managed appliances — a directly-attached server
 typically wants `network_mode: host` **and** `dhcp_socket_mode: direct`.
 
 **Behind the MetalLB DHCP relay VIP, a group must be `relay` (#2899).**
-The relay VIP (`dhcp_relay_vip`, Fleet → Network → MetalLB → Advanced) is a
+The relay VIP (`dhcp_relay_vip`, Appliance → Network & Host → MetalLB → Advanced) is a
 LoadBalancer Service over every Kea pod in the appliance cluster, with
 `externalTrafficPolicy: Cluster`. kube-proxy on the node announcing the VIP
 keeps about one relay flow in N on that node's own Kea. In `direct` mode
@@ -439,6 +454,40 @@ fine" gets produced:
 `computed_at` is returned because occupancy is derived from the mirrored
 lease rows, so its freshness follows the last lease pull rather than
 being instantaneous.
+
+### Suggest a range for a nearly-full pool (issue #4489)
+
+```
+GET /api/v1/dhcp/pools/{pool_id}/expansion-suggestions?limit=5&min_size=1
+```
+
+When `dhcp_pool_exhaustion` fires, this answers "which addresses can I
+add?". It is **read-only** and needs only the permission to view the pool
+(`read` on `dhcp_pool`); nothing is changed. Candidates come back in this
+order: the free range directly above the pool (`extends_after`), the one
+directly below it (`extends_before`), then the other free runs of the
+subnet, largest first (`separate`). The extend kinds carry
+`resulting_start` / `resulting_end`, the pool's range if merged.
+
+A run is free only if none of its addresses is held by an IPAM row whose
+status is anything but `available`, a static reservation, an active lease,
+another pool of a scope on the subnet (any type), the gateway, or the
+network / broadcast address (a /31 and /32 hold none back). Each candidate
+lists the addresses in it that discovery has last seen answering
+(`seen_answering`, first ten, plus `seen_answering_count`) — an `available`
+address that answers is probably in use outside IPAM, so check it first.
+
+* **IPv4 dynamic pools only.** Other pool types and DHCPv6 pools return 422
+  with the reason: a v6 pool is a slice of a /64 whose free space cannot be
+  enumerated meaningfully (SLAAC hosts never register).
+* **Applying stays the ordinary pool create / update.** The pool list's
+  lightbulb button opens the suggestions; picking one opens the existing
+  pool dialog pre-filled (an extension edits the pool's range, a separate
+  run is a new pool). Overlap checks, audit, the Windows write-through and
+  the agent wake are exactly those of a manual edit, so a write the server
+  refuses (for example a Windows DHCP scope that cannot take the change)
+  fails there with its reason.
+* Copilot: `find_dhcp_pool_expansion` (read, enabled by default).
 
 ### Fleet-wide lease lookup (issue #917)
 
@@ -860,6 +909,33 @@ restricted resolver" does not have to start from Kea syntax.
 
 ---
 
+### Option 43 vendor presets (#4490)
+
+Wireless controllers find their controller through DHCP option 43, and each
+vendor frames the payload differently. In a phone profile's editor, **Add
+vendor preset...** takes a vendor and the controller address(es), shows the
+encoded bytes, and on **Use this value** writes a `43` row into the option set
+(replacing any earlier `43` row) and, where the vendor documents one, fills the
+option 60 match so the option is offered to that vendor's devices only. The
+value is stored as the plain hex the option library already uses for a binary
+option, so Kea renders it as class-scoped `option-data` with the `binary`
+definition for code 43; Windows DHCP follows the same rules as any other phone
+profile option.
+
+| Preset | Bytes | Option 60 | Source |
+|---|---|---|---|
+| Ubiquiti UniFi | `01 04` + 4 address bytes | `ubnt` | Ubiquiti, "UniFi - Layer 3 methods for adoption" (`172.16.30.3` is `01:04:AC:10:1E:03`) |
+| Cisco lightweight APs (WLC) | `f1` + 4 x count + each address | none required | Cisco document 97066 (`f108c0a80a05c0a80a14` for two WLCs) |
+| Ruckus SmartZone / ZoneDirector | sub-option `06` / `03`, string length, the address as ASCII | none documented | Ruckus support article 000008703 (`060d3139322e3136382e312e313230`) |
+
+Only layouts confirmed against the vendor's own documentation are bundled. Aruba
+and other vendors are left out until their format can be confirmed, because a
+wrong option 43 fails silently. The catalogue ships in the repository and makes
+no outbound call. REST: `GET /api/v1/dhcp/vendor-presets` and
+`GET /api/v1/dhcp/vendor-presets/{id}/encode?controller=<ip>` (repeat
+`controller` for several); the Copilot tool `find_dhcp_vendor_presets` reads the
+same data.
+
 ## 4a. DHCP MAC Blocklist
 
 A group-level deny list. Any MAC address listed here is dropped on every scope served by every member of the group — no leases, no response packets at all.
@@ -885,6 +961,8 @@ DHCPMACBlock
 | Windows DHCP | Server-level deny filter list (`Add-DhcpServerv4Filter -List Deny`). Deny filter is server-global — every scope on the server enforces it. | 60 s Celery beat task diffs desired-set against `Get-DhcpServerv4Filter -List Deny` and ships one batched PS script per WinRM round trip. |
 
 **What a MAC block can and cannot catch on DHCPv6.** A DHCPv6 packet has no hardware address field (Kea has no `pkt6.mac`), so the Dhcp6 `DROP` class derives the MAC from what the client sends: the link-layer address inside an Ethernet DUID-LL (type 3) or DUID-LLT (type 1) client-id, and the client link-layer address option (79, RFC 6939) that a first-hop relay may add (checked on both the innermost relay, which is the first hop, and the outermost, so a chain of relays is covered). It does **not** catch a client using DUID-EN or DUID-UUID, a DUID it randomised (many OSes generate a stable but non-MAC-derived DUID), a client that changes DUID, or a relayed packet whose relay adds no option 79. Treat the v6 block as a partial control: for a hard guarantee also block the device at the switch or router. Windows DHCP's deny filter is IPv4-only and does not apply to DHCPv6 scopes.
+
+**Windows DHCP deny list is authoritative once SpatiumDDI manages it.** The sync diffs the server's whole `Get-DhcpServerv4Filter -List Deny` list against the group's active blocks and removes every entry that is not desired, including entries an operator added by hand on the server. A server that has never been pushed a block (`dhcp_server.mac_blocks_pushed` false, with no active block in its group) is skipped entirely since #4759, so its hand-added deny entries are left alone until the first block applies to it. From then on the list is reconciled to exactly the desired set, and removing the last block clears it once. Servers that existed before the upgrade start with the flag set, so their first sync after upgrading still reconciles (and, with no blocks, clears) the list once. Manage deny entries for a SpatiumDDI-managed Windows server through MAC Blocks, not on the server.
 
 Group-global is deliberate. Kea supports per-subnet via class/pool pinning; Windows doesn't support per-scope deny at all. A single "this device is bad, nowhere gets to serve it" rule is the usage pattern — per-scope precision is deferred until a concrete need surfaces.
 
@@ -1048,10 +1126,33 @@ only past a number of packets).
 Two things do not help with *sustained* overload, and it is worth knowing why
 before reaching for them:
 
-* **A bigger socket receive buffer** removes the drops and replaces them with
+* **A big socket receive buffer** removes the drops and replaces them with
   latency. Measured under #952: with 8 MiB of buffer the drops vanish and a
   DORA takes **34 s instead of 1.5 s**, because Kea then works through a
-  backlog answering requests whole retransmit rounds late.
+  backlog answering requests whole retransmit rounds late. A *modest* buffer
+  is a different case, and the one the appliance ships (#4544): Kea never
+  sets `SO_RCVBUF`, so its socket takes `net.core.rmem_default` (212,992
+  bytes stock, a few hundred milliseconds of DHCP arrivals), and a
+  receive-thread stall of that length drops a burst that the packet queue
+  behind it had room for. The appliance sets `net.core.rmem_default` and
+  `rmem_max` to **1 MiB** (`/etc/sysctl.d/60-spatium-net.conf`), which rides
+  out a 1 to 2 second stall and keeps the worst-case added wait under the
+  client's 4 second first retransmit. Do not go higher without measuring.
+  The setting is host-wide, so BIND and other UDP sockets get the same
+  default.
+
+  **Docker Compose and plain Kubernetes** cannot set it from the container:
+  `net.core.*` is not a namespaced sysctl. Set it on the host that runs Kea,
+  then restart the Kea container (only sockets opened afterwards see it):
+
+  ```
+  echo 'net.core.rmem_default = 1048576
+  net.core.rmem_max = 1048576' | sudo tee /etc/sysctl.d/60-spatium-net.conf
+  sudo sysctl --system
+  ```
+
+  Read it back with `ss -uanm 'sport = :67'`: `rb` is the buffer size and `d`
+  is the drop count.
 * **A bigger `packet-queue-size`** does not raise throughput. At 12,000
   relayed pkt/s offered, 64 → 2048 (32x) changed neither throughput nor
   socket drops. That queue sits *behind* the receive thread, and no queue
@@ -1809,7 +1910,7 @@ Kea's HA hook parses peer URLs with Boost asio, which only accepts IP literals �
 
 HA is configured on the server group, not a separate page. Edit the group under the DHCP tab, pick mode (`hot-standby` / `load-balancing`), tune the heartbeat / max-response / max-ack / max-unacked fields if the defaults don't fit your network, and make sure each Kea member has its **HA Peer URL** filled in (the server-level field) — typically `http://<host>:8000/` on the SpatiumDDI-shipped image. **On appliances this is filled for you (#2963):** when an appliance-hosted Kea server joins a host-networked group in `hot-standby` or `load-balancing` mode and the group then has exactly two Kea members, each empty URL is set to `http://<node IP>:8000/`, using the node's k3s InternalIP as the supervisor reports it (the first IPv4, else IPv6) — the same address the cluster join URL and the HA firewall rule use. It happens when a member joins: an agent registering a new server row, a Fleet or Copilot role assignment that moves the server in, or a server PUT that changes its group. An agent restart is not a join, so a URL you clear to keep the pair from forming stays cleared. Never derived: a URL you set (never overwritten), a `standalone` group (the operator's "no HA"), `bridged` groups (the node IP is not where Kea listens), a member that is not an approved appliance, and a third or later member — it would join as an HA `backup`, and because roles follow server order it could take the primary role from the live pair, so that stays your decision. The group API reports `ha_peer_urls_missing` (members still without a URL in an HA-mode group) and `ha_autofill_skipped_reason` (`bridged_network_mode` / `more_than_two_kea_members`), and the group page shows the same warning. A derived URL is not refreshed if the node is later re-addressed; re-enter it, or clear it and re-assign the role. The HA hook renders automatically once the group has two Kea peers with non-empty URLs. Removing a server from the group or clearing its URL drops it from the relationship on the next config push (and drops the hook for the whole group once fewer than two members have a URL).
 
-**On appliances, the firewall opens the HA listener to the pair (#1167).** The host `input` chain is `policy drop`, and nothing used to open the HA port, so two appliances in one HA group could not reach each other. The control plane now works out, for each appliance in a rendered HA group, the port in its own member's `ha_peer_url` (80 / 443 when the URL names none) and the addresses of the group's other Kea members. A partner's address is the IP literal in its URL, else the node IPs of the appliance running it, else the address its agent last connected from. The rule is scoped to those addresses and never opened to `any`: the HA API accepts lease updates, and a group whose peer credential is not yet active (below) runs it without authentication. It follows the same readiness rule as the HA hook, so the port is open exactly while Kea listens on it. A change reaches the firewall on the appliance's next heartbeat, within about 30 s. The Fleet → Firewall effective view shows the rule as `role:dhcp-ha`.
+**On appliances, the firewall opens the HA listener to the pair (#1167).** The host `input` chain is `policy drop`, and nothing used to open the HA port, so two appliances in one HA group could not reach each other. The control plane now works out, for each appliance in a rendered HA group, the port in its own member's `ha_peer_url` (80 / 443 when the URL names none) and the addresses of the group's other Kea members. A partner's address is the IP literal in its URL, else the node IPs of the appliance running it, else the address its agent last connected from. The rule is scoped to those addresses and never opened to `any`: the HA API accepts lease updates, and a group whose peer credential is not yet active (below) runs it without authentication. It follows the same readiness rule as the HA hook, so the port is open exactly while Kea listens on it. A change reaches the firewall on the appliance's next heartbeat, within about 30 s. The Appliance → Firewall effective view shows the rule as `role:dhcp-ha`.
 
 **HA peers authenticate to each other with a generated per-group credential.** Every server group holds its own CA and peer certificate, generated by the control plane and never shown or returned. Once every Kea member of the group runs an agent that supports it, both members render it into the HA hook (`trust-anchor` / `cert-file` / `key-file`, `require-client-certs`) and the peer URLs switch to `https` on the same port, so each HA listener accepts only its own group's partner. Until then — a pair part-way through an upgrade — the group keeps its current HA configuration, and both members switch together when the last one upgrades. The group shows `ha_peer_auth_active` when it is in use. A superadmin can replace the credential with `POST /api/v1/dhcp/server-groups/{id}/ha-peer-credential/rotate`; the members re-render within seconds and HA reconnects. Details, including why Kea's `basic-auth-user` is not used, are in [DHCP drivers → HA peer authentication](../drivers/DHCP_DRIVERS.md#ha-peer-authentication).
 
@@ -1866,6 +1967,13 @@ Scheduled Celery beat task: [`app.tasks.dhcp_pull_leases.auto_pull_dhcp_leases`]
 | `dhcp_pull_leases_enabled` | off | Master toggle. |
 | `dhcp_pull_leases_interval_seconds` | 15 | How often to poll each agentless server, in seconds. Floor is 10 (matching the beat tick). Operators who don't need sub-minute freshness can raise it to 60 / 300 / etc to reduce WinRM load. |
 | `dhcp_pull_leases_last_run_at` | — | Claimed when a pass **starts** (#2262), so a pass slower than the beat tick is not started again while it runs; visible in Settings. |
+
+Two further beat tasks open a session per agentless server and are gated the same way (#4759), both on a 60 s beat tick:
+
+| Setting | Default | Description |
+|---|---|---|
+| `dhcp_health_interval_seconds` | 60 | How often agentless servers (Windows DHCP, FortiGate) get a health probe, 60 to 3600 s. Agent-based servers (Kea) are not governed by it: their status follows the agent heartbeat and is evaluated every minute. |
+| `dhcp_mac_blocks_sync_interval_seconds` | 60 | How often each agentless server's MAC deny list is reconciled, 60 to 3600 s. A server with no active block in its group and none pushed before is skipped with no WinRM round trip; removing the last block still syncs once to clear the filter list. Saving a block in the UI pushes immediately regardless of the interval. |
 
 > **Windows DHCP has no streaming primitive.** The lease audit log (`DhcpSrvLog-<Day>.log`) and `Get-DhcpServerv4Lease` are the only real windows into the running service, and both are pull-based. WinRM itself is request/response — `Get-Content -Wait` does exist in PowerShell but it holds the HTTPS connection open indefinitely and can't flush partial output back through `pywinrm.run_ps`, so true push-style streaming would require an agent process on the DC that POSTs events back to SpatiumDDI. Short-interval polling is the practical upper bound without adding that complexity.
 
@@ -2382,7 +2490,7 @@ SpatiumDDI ships DHCPv6 via Kea, but Kea does not emit ICMPv6 Router
 Advertisements. This feature lets the DHCP agent run **radvd** from
 config rendered by the control plane, and passively watches the segment
 for **rogue RAs**. Both live behind the `ipv6.router_advertisements` feature module, which
-ships **disabled** (Settings → Features): it is the one DHCP-adjacent surface
+ships **disabled** (Features & Integrations): it is the one DHCP-adjacent surface
 that ends in something transmitted onto the wire, and a v4-only install has no
 use for it ([#1069](https://github.com/spatiumnorth/spatiumddi/issues/1069)).
 
