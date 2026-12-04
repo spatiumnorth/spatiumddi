@@ -77,7 +77,7 @@ to their control channels, it does not link against them.
 | [PowerDNS Authoritative Server](https://www.powerdns.com/) | `>= 5.0.7-r0` (Alpine) | GPL v2 | DNS agent image | `agent/dns/images/powerdns/Dockerfile` |
 | [Technitium DNS Server](https://technitium.com/dns/) | 15.6.2 (digest-pinned) | GPL v3 | DNS agent image | `agent/dns/images/technitium/Dockerfile` |
 | [PowerDNS dnsdist](https://dnsdist.org/) | `>= 2.0.8-r0` (Alpine) | GPL v2 | DNS agent image | `agent/dns/images/dnsdist/Dockerfile` |
-| [ISC Kea DHCP](https://www.isc.org/kea/) | `3.2.1-r0` (Alpine v3.25 branch, pinned), v4 + v6 | MPL 2.0 | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
+| [ISC Kea DHCP](https://www.isc.org/kea/) | `3.2.1-r1` (Alpine v3.25 branch, pinned), v4 + v6 | MPL 2.0 | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
 | [radvd](https://radvd.litech.org/) | Alpine `radvd` | BSD-style | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
 | [GoBGP](https://github.com/osrg/gobgp) | 4.10.0 (built from source) | Apache 2.0 | Looking Glass image | `agent/looking-glass/images/gobgp/Dockerfile` |
 | [BIND `dig` / `nsupdate`](https://www.isc.org/bind/) | `bind-tools` | MPL 2.0 | DNS + supervisor + API images | several Dockerfiles |
@@ -90,7 +90,7 @@ Notes worth carrying:
 - **dnsdist is not a general DNS server here.** It exists to give PowerDNS
   inbound DoT/DoH, which pdns-auth does not speak natively. See
   [DNS](features/DNS.md).
-- **Kea comes from the Alpine v3.25 package branch, pinned to 3.2.1-r0** ([#5054](https://github.com/spatiumnorth/spatiumddi/issues/5054)):
+- **Kea comes from the Alpine v3.25 package branch, pinned to 3.2.1-r1** ([#5054](https://github.com/spatiumnorth/spatiumddi/issues/5054)):
   Alpine 3.24 ships only Kea 3.0.3, and 3.2 is the first release whose raw
   socket ignores 802.1Q-tagged frames. Only the Kea packages come from v3.25
   (libgcc and libstdc++ stay at the 3.24 build, which satisfies them); the rest of the image is

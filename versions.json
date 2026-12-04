@@ -581,7 +581,7 @@
       "note": "Alpine-packaged daemon (#1240). The Dockerfile pins a FLOOR (`>=`), not an exact version: `apk add` takes whatever the Alpine index ships at or above it, and the nightly rebuilds the package layer daily (APK_SNAPSHOT). The floor is the version to raise when a CVE lands -- it is also what busts a cached `apk add` layer -- and the upstream check (kind alpine-package, on the branch of the `alpine` component) reports when Alpine ships a newer build, including an -rN rebuild."
     },
     "kea": {
-      "version": "3.2.1-r0",
+      "version": "3.2.1-r1",
       "pinned_in": [
         { "path": "agent/dhcp/images/kea/Dockerfile", "match": "'kea={version}'", "count": 1 },
         { "path": "docs/THIRD_PARTY.md", "match": "[ISC Kea DHCP](https://www.isc.org/kea/) | `{version}` (Alpine v3.25 branch, pinned), v4 + v6", "count": 1 }
