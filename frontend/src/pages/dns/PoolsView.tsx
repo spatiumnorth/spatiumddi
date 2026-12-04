@@ -440,9 +440,9 @@ function MemberRow({ member }: { member: DNSPoolMember }) {
 function familyMismatchTitle(address: string): string {
   const v6 = address.includes(":");
   return (
-    `${address} is ${v6 ? "IPv6" : "IPv4"}, but this pool's record type ` +
-    `takes ${v6 ? "IPv4 (A)" : "IPv6 (AAAA)"} addresses, so it is never ` +
-    "served. Change the address or remove the member."
+    `${address} is ${v6 ? "IPv6" : "IPv4"}, but this pool's record type is ` +
+    `${v6 ? "A (IPv4 only)" : "AAAA (IPv6 only)"}, so it is never served. ` +
+    "Change the address or remove the member."
   );
 }
 
