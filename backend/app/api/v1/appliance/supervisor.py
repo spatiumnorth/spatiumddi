@@ -149,6 +149,7 @@ from app.services.appliance.cluster_dns_group import (
 from app.services.appliance.firewall import firewall_bundle
 from app.services.appliance.group_names import group_name_problem
 from app.services.appliance.lldp import lldp_bundle
+from app.services.appliance.netif import netif_bundle_safe
 from app.services.appliance.network_mtu import (
     evaluate_node as evaluate_node_mtu,
 )
@@ -795,7 +796,8 @@ async def _module_enabled(db: DB) -> bool:
     stmt = select(PlatformSettings).where(PlatformSettings.id == 1)
     row = (await db.execute(stmt)).scalar_one_or_none()
     if row is None:
-        return False
+        # No row yet: what the row will be created with (#4659).
+        return bool(settings.initial_supervisor_registration)
     return bool(row.supervisor_registration_enabled)
 
 
@@ -1908,6 +1910,12 @@ class SupervisorHeartbeatRequest(BaseModel):
         ]
         | None
     ) = None
+    # #4800 — the host's last ``apt-get update`` is stale or never succeeded.
+    # A separate optional field, NOT a new ``apt_state`` value: a control
+    # plane that predates it ignores an unknown field but would answer 422 to
+    # an unknown Literal, and supervisors and the control plane upgrade at
+    # different times. None = not collected / not stale-capable.
+    apt_update_stale: bool | None = None
     # Issue #347 — LLDP neighbours the local lldpd discovered. ``None`` = not
     # collected (leave the stored set alone); a list (possibly empty) is the
     # authoritative current set the handler upserts + absence-deletes against.
@@ -1927,6 +1935,11 @@ class SupervisorHeartbeatRequest(BaseModel):
     # None on the first heartbeat / before any role assignment.
     role_switch_state: Literal["idle", "ready", "failed"] | None = None
     role_switch_reason: str | None = None
+    # #4646 — roles assigned to this node that the supervisor held back
+    # because the control plane has no agent key for them. ``[]`` = none;
+    # None / omitted = an older supervisor didn't report, so the stored
+    # value is left untouched.
+    roles_awaiting_key: list[str] | None = Field(default=None, max_length=32)
     # #170 Wave E — service-container watchdog. Free-form dict keyed
     # by compose service name (``dns-bind9`` / ``dns-powerdns`` /
     # ``dns-technitium`` / ``dhcp-kea``); each value carries ``{role, status, since,
@@ -2344,6 +2357,12 @@ class SupervisorHeartbeatResponse(BaseModel):
     # mount a disk it cannot see. Empty-shape block still sent, because
     # an empty desired set is how an EJECT reaches the host.
     removable_settings: dict[str, Any] = Field(default_factory=dict)
+    # #4428 — additional network interfaces this node should carry.
+    # ``{enabled, config_hash, interfaces: [...]|None, revert_seconds}``.
+    # Per-appliance like ``removable_settings``; ``interfaces`` is null
+    # ("no instruction") when the stored set stops validating, because an
+    # empty list is this plane's teardown command.
+    netif_settings: dict[str, Any] = Field(default_factory=dict)
     # #1710 — a rolling upgrade holds the cluster's shared charts on the tag
     # it runs until every node reports ``target_version``: ``{"run_id",
     # "from_tag", "target_version"}`` while it does, for each node of the
@@ -2568,6 +2587,35 @@ async def supervisor_heartbeat(
     response.headers[SIGNATURE_VERSIONS_HEADER] = SIGNATURE_VERSION
     try:
         return await _supervisor_heartbeat(body, request, db)
+    except HTTPException as exc:
+        # #4677 — a restore replays the appliance registry and only then puts
+        # the running appliance back, under the install-wide restore lock. A
+        # heartbeat landing between the two finds no row for its credential;
+        # answering that 403 is a revocation strike, and two in a row tear the
+        # node's roles down. While the lock is held the refusal is not a
+        # verdict on the row: 503 + Retry-After, which the supervisor retries
+        # without a strike (only a marked 403 counts).
+        if exc.status_code == status.HTTP_403_FORBIDDEN and REVOCATION_HEADER in (
+            exc.headers or {}
+        ):
+            from app.services.backup.restore import restore_lock_held  # noqa: PLC0415
+
+            try:
+                restoring = await restore_lock_held(db)
+            except Exception as lock_exc:  # noqa: BLE001 — the refusal below stands
+                logger.warning("supervisor_heartbeat_restore_check_failed", error=str(lock_exc))
+                restoring = False
+            if restoring:
+                logger.info(
+                    "supervisor_heartbeat_deferred_restore",
+                    appliance_id=str(body.appliance_id),
+                )
+                raise HTTPException(
+                    status.HTTP_503_SERVICE_UNAVAILABLE,
+                    "A restore is in progress. Retry.",
+                    headers={"Retry-After": "1"},
+                ) from exc
+        raise
     except Exception as exc:
         # #2845 — a CNPG switchover drops the connection under whichever
         # statement is in flight: most often the re-read after the long-poll
@@ -2833,7 +2881,10 @@ async def _supervisor_heartbeat(
         row.resolver_status = body.resolver_status
     # Issue #155 — applied APT host-config state (per-host). None = not
     # collected (leave the column alone); a value persists.
-    if body.apt_state is not None:
+    if body.apt_update_stale:
+        # #4800 — sources unreachable beats the config-apply state.
+        row.apt_state = "update-stale"
+    elif body.apt_state is not None:
         row.apt_state = body.apt_state
     # Issue #347 — ingest the supervisor's local LLDP neighbours (upsert +
     # absence-delete). None = not collected (leave the set alone).
@@ -2858,6 +2909,8 @@ async def _supervisor_heartbeat(
             row.role_switch_reason = body.role_switch_reason
         else:
             row.role_switch_reason = None
+    if body.roles_awaiting_key is not None:
+        row.roles_awaiting_key = sorted({r[:64] for r in body.roles_awaiting_key})
     if body.role_health is not None:
         # #170 Wave E — supervisor's per-service watchdog verdict.
         # Overwrite verbatim every tick: empty dict clears stale
@@ -3861,6 +3914,7 @@ async def _supervisor_heartbeat(
         apt_settings=apt_block,
         firewall_settings=firewall_block,
         removable_settings=removable_bundle_safe(row.desired_removable_mounts),
+        netif_settings=netif_bundle_safe(row.desired_network_interfaces),
         long_poll=long_poll,
         # Only a settled member shares the charts: a node demoted out of the
         # cluster after a failed run runs its own, and must not defer to a
@@ -4116,6 +4170,8 @@ class ApplianceRow(BaseModel):
     # compose-lifecycle apply.
     role_switch_state: str | None
     role_switch_reason: str | None
+    # #4646 — roles held back for a missing agent key.
+    roles_awaiting_key: list[str]
     # #170 Wave E — service-container watchdog. Per-service health
     # the supervisor reports every 5 min via heartbeat. Keys are
     # compose service names (``dns-bind9`` / ``dns-powerdns`` /
@@ -4146,6 +4202,18 @@ class ApplianceRow(BaseModel):
     storage_findings: list[dict[str, str]] = []
     storage_worst_severity: str | None = None
     storage_reported: bool = False
+    # #4731 — per-disk SMART / wear, CLASSIFIED server-side from
+    # ``cluster_health["disk_health"]`` by the function the two disk alert
+    # rules and the copilot tool also call. ``disk_reported`` False = the
+    # supervisor shipped no reading (old, or the host has no collector);
+    # a reported node whose disks hide SMART has ``disk_smart_available_count``
+    # 0 and renders "not available", never healthy. The per-disk table reads
+    # ``cluster_health.disk_health.disks``.
+    disk_findings: list[dict[str, str]] = []
+    disk_worst_severity: str | None = None
+    disk_reported: bool = False
+    disk_smart_available_count: int = 0
+    disk_count: int = 0
     # #2400 — /var headroom against kubelet eviction, judged by the function
     # behind the ``appliance_disk_usage`` alert. ``None`` = fine or unknown.
     # The raw numbers are in ``cluster_health.host_disk_partitions``.
@@ -4234,6 +4302,29 @@ def _storage_findings(row: Appliance) -> list[StorageFinding]:
     """Classified storage findings for one appliance row (#999 Part A)."""
     ch = row.cluster_health if isinstance(row.cluster_health, dict) else {}
     return evaluate_storage(ch.get("storage"))
+
+
+def _disk_health_fields(row: Appliance) -> dict[str, Any]:
+    """The #4731 disk-health verdict for one appliance row."""
+    from app.services.appliance import disk_health  # noqa: PLC0415
+
+    ch = row.cluster_health if isinstance(row.cluster_health, dict) else {}
+    block = ch.get("disk_health")
+    # A stale reading is not a verdict about now: reported, but judged on
+    # nothing, which the UI shows as "not available".
+    current = disk_health.is_current(block)
+    findings = disk_health.evaluate_disks(block) if current else []
+    summary = disk_health.summarise(block if current else None)
+    return {
+        "disk_findings": [
+            {"severity": f.severity, "kind": f.kind, "disk": f.disk, "detail": f.detail}
+            for f in findings
+        ],
+        "disk_worst_severity": disk_health.worst_severity(findings),
+        "disk_reported": current,
+        "disk_smart_available_count": summary["smart_available_count"],
+        "disk_count": summary["disk_count"],
+    }
 
 
 def _storage_worst_severity(row: Appliance) -> str | None:
@@ -4349,6 +4440,7 @@ def _row_to_schema(row: Appliance) -> ApplianceRow:
         firewall_state=dict(row.firewall_state or {}),
         role_switch_state=row.role_switch_state,
         role_switch_reason=row.role_switch_reason,
+        roles_awaiting_key=list(row.roles_awaiting_key or []),
         role_health=dict(row.role_health or {}),
         host_config_health=dict(row.host_config_health or {}),
         host_migration_health=dict(row.host_migration_health or {}),
@@ -4359,6 +4451,7 @@ def _row_to_schema(row: Appliance) -> ApplianceRow:
         ],
         storage_worst_severity=_storage_worst_severity(row),
         storage_reported=has_storage_report(row.cluster_health),
+        **_disk_health_fields(row),
         var_disk_finding=_var_disk_finding(row),
         **mtu_fields(row.cluster_health),
         k3s_version=row.k3s_version,
@@ -5210,7 +5303,7 @@ async def update_appliance_roles(
                 raise HTTPException(
                     status.HTTP_422_UNPROCESSABLE_ENTITY,
                     "Cannot assign the 'dhcp' role: the DHCP module (core.dhcp) is "
-                    "disabled. Enable it under Administration > Features & "
+                    "disabled. Enable it under Features & "
                     "Integrations, or remove the role.",
                 )
         # #2135 — the same refusal for a DNS role while ``core.dns`` is off.
@@ -5230,7 +5323,7 @@ async def update_appliance_roles(
                 raise HTTPException(
                     status.HTTP_422_UNPROCESSABLE_ENTITY,
                     f"Cannot assign the {new_dns_roles[0]!r} role: the DNS module "
-                    "(core.dns) is disabled. Enable it under Administration > "
+                    "(core.dns) is disabled. Enable it under "
                     "Features & Integrations, or remove the role.",
                 )
         # Capability gate. Each requested role must be backed by the
@@ -5343,6 +5436,19 @@ async def update_appliance_roles(
                         status.HTTP_422_UNPROCESSABLE_ENTITY,
                         f"DNS server group {target.name!r}: {key_problem}",
                     )
+    # #4681 — an engine change to PowerDNS keeps the group, so none of the
+    # server-add / move refusals ran; a forward or stub zone in it would be
+    # accepted and never answer. Refused here, not at agent registration: a
+    # running node must not be stranded.
+    if row.assigned_dns_group_id is not None and "dns-powerdns" in (row.assigned_roles or []):
+        if "dns-powerdns" not in prev_dns_roles or row.assigned_dns_group_id != prev_dns_group_id:
+            from app.models.dns import DNSServerGroup
+            from app.services.dns.server_move import group_powerdns_refusal
+
+            pdns_group = await db.get(DNSServerGroup, row.assigned_dns_group_id)
+            if pdns_group is not None:
+                if pdns_problem := await group_powerdns_refusal(db, pdns_group):
+                    raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, pdns_problem)
     if signer_check is not None:
         from app.services.dns.dnssec_signers import second_signer_refusal
 
@@ -7838,8 +7944,10 @@ async def schedule_appliance_set_default_slot(
     * **Commit a trial boot** — operator booted the trial slot via
       ``/set-next-boot``, validated it, calls this against the
       currently-running slot to make it durable. (``firstboot.service``
-      also does this automatically when ``/health/live`` passes; this
-      endpoint exists for the explicit operator-action case.)
+      also does this automatically once k3s is Ready, the slot's images
+      are in containerd and the control chart has applied (the api runs
+      the slot's image, #4707); this endpoint exists for the explicit
+      operator-action case.)
     * **Durable revert** — operator wants to go back to the previous
       slot for good (not just one boot). Calls this against the
       previous slot."""
@@ -8004,6 +8112,13 @@ async def _cert_principal(request: Request, db: AsyncSession, *, body_streamed: 
     try:
         principal = await authenticate_cert(request, db, body_streamed=body_streamed)
     except CertAuthFailed as exc:
+        # #4677 — a restore replaying the registry leaves a moment with no row
+        # for this certificate. Not a verdict on it: 503, and the supervisor
+        # backs off without a strike. A replay (401) stays a refusal.
+        if exc.status_code == status.HTTP_403_FORBIDDEN:
+            from app.core.restore_gate import defer_if_restoring  # noqa: PLC0415
+
+            await defer_if_restoring(db, "the request")
         logger.warning("appliance.k8s_proxy.cert_auth_failed", reason=exc.reason)
         raise HTTPException(exc.status_code, "Invalid appliance client cert.") from exc
     if principal is None:

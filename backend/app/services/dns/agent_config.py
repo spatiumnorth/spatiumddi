@@ -1331,7 +1331,7 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
     zones_res = await db.execute(
         select(DNSZone)
         .where(DNSZone.group_id == server.group_id)
-        .order_by(DNSZone.name, DNSZone.id)
+        .order_by(DNSZone.name, DNSZone.view_id, DNSZone.id)
     )
     zones = zones_res.scalars().all()
 
@@ -1663,6 +1663,16 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         # structural fingerprint so toggling it in the UI reliably
         # triggers a daemon reload.
         "query_log_enabled": (bool(getattr(opts, "query_log_enabled", False)) if opts else False),
+        # #4594 — channel severity and print-* flags. The BIND9 agent reads
+        # them (``_query_log_channel_settings``); absent, every group rendered
+        # the historical defaults whatever the operator saved.
+        "query_log_severity": (getattr(opts, "query_log_severity", "info") if opts else "info"),
+        "query_log_print_category": (
+            bool(getattr(opts, "query_log_print_category", True)) if opts else True
+        ),
+        "query_log_print_severity": (
+            bool(getattr(opts, "query_log_print_severity", True)) if opts else True
+        ),
         # Response logging (#914) — same reasoning: it changes the rendered
         # named.conf, so it belongs in the fingerprint or a UI toggle would
         # not shift the etag and the agent would never re-render.
@@ -1685,6 +1695,12 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         "tcp_clients": getattr(opts, "tcp_clients", None) if opts else None,
         "clients_per_query": getattr(opts, "clients_per_query", None) if opts else None,
         "max_clients_per_query": (getattr(opts, "max_clients_per_query", None) if opts else None),
+        "recursive_clients": getattr(opts, "recursive_clients", None) if opts else None,
+        "serve_stale_enabled": (
+            bool(getattr(opts, "serve_stale_enabled", False)) if opts else False
+        ),
+        "stale_answer_ttl": getattr(opts, "stale_answer_ttl", None) if opts else None,
+        "max_stale_ttl": getattr(opts, "max_stale_ttl", None) if opts else None,
         # dnsdist front for PowerDNS (issue #146 Phase 2). The PowerDNS agent
         # renders dnsdist.conf from these; the sidecar watches + reloads it.
         "dnsdist_enabled": (bool(getattr(opts, "dnsdist_enabled", False)) if opts else False),

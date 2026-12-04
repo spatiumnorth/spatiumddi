@@ -34,7 +34,7 @@ SpatiumDDI ships five authoritative DNS drivers (Technitium in two shapes — se
 | Encrypted *upstream* forwarding | DoT only (no client-side HTTP) | — | DoT / DoH / DoQ (#741) | — |
 | Catalog zones (RFC 9432) — producer | ✅ | ✅ | ✅ (agent-managed `technitium` only, #1766; `technitium_api` refused) | — |
 | Catalog zones (RFC 9432) — consumer | — (producer-only in a group, #3764; external BIND secondaries consume, §1) | — | — (producer-only, #3764) | — |
-| First-class views / split-horizon | ✅ | tag-based, not surfaced as views in UI | — | — (replication scope) |
+| First-class views / split-horizon | ✅ | — (refused, #4565) | — (refused) | — (refused) |
 | RPZ blocklists | ✅ | — (recursor feature only) | native blocking, not RPZ (#744) | — |
 | AD-integrated zones | — | — | — | ✅ |
 | Agent shape | sidecar agent + named | sidecar agent + pdns_server | sidecar agent + DnsServerApp.dll | agentless (control plane → WinRM) |
@@ -61,15 +61,15 @@ Driver-gated features are enforced server-side by the API's `_DRIVER_GATED_RECOR
 | `dnssec_unsign` | `bind9`, `powerdns`, `technitium` |
 | `dnssec_rollover` (manual key rollover) | `bind9`, `technitium` |
 
-Manual rollover is BIND9 and Technitium only: PowerDNS rolls on its own schedule. Technitium's ZSK rolls automatically (`zskRolloverDays`, from the policy's ZSK lifetime) but its KSK `rolloverDays` defaults to 0 (never), so a KSK rolls only through the manual rollover (`rolloverDnsKey`, #1767).
+Manual rollover is BIND9 and Technitium only. PowerDNS does not roll keys at all: pdns-auth has no scheduled rollover and the agent starts none, so a PowerDNS zone keeps the keys it was signed with until it is unsigned and signed again (which changes the DS the parent holds). Technitium's ZSK rolls automatically (`zskRolloverDays`, from the policy's ZSK lifetime) but its KSK `rolloverDays` defaults to 0 (never), so a KSK rolls only through the manual rollover (`rolloverDnsKey`, #1767).
 
 The Operator Copilot's `propose_create_dns_zone` tool accepts an explicit `driver_hint` argument (`bind9` / `powerdns` / `technitium` / `windows_dns`) so the LLM can route a zone to a matching group without operators having to specify the group UUID by hand. See `app.services.ai.operations.CreateDNSZoneArgs`.
 
 Its `dnssec_enabled=true` path reads the same `dnssec_sign` row of the table above rather than restating it, with the same subset rule — *every* server in the group must run a signing driver, and an empty group passes — so the tool accepts exactly the groups the REST API accepts (issue #798; a test asserts the two agree for every driver, because they had drifted once).
 
-Creating a zone with `dnssec_enabled=true` signs it in the same request ([#811](https://github.com/spatiumnorth/spatiumddi/issues/811)): both `POST /api/v1/dns/groups/{id}/zones` and the Copilot tool enqueue the same `dnssec_sign` op the zone's **Sign** action does. BIND9 ignores the op and converges from the rendered config alone (inline-signing); PowerDNS signs in response to it. Technitium signs structurally too (#1767): the agent compares each signed-flagged zone with the daemon on every apply and signs it if unsigned (a new server, a re-created zone or a lost volume), maps the zone's policy onto Technitium's sign parameters, and reports key state back on every apply and periodic refresh. The agentless `technitium_api` driver is refused (422); a zone already signed there keeps serving, shows a "DNSSEC not managed" warning, and can still be unsigned. Flipping `dnssec_enabled` through the generic zone-update endpoint behaves identically. The one caveat is a group with no servers yet: the create succeeds (nobody to disagree) but there is no agent to queue against, so signing starts from a manual **Sign** once servers join. Turning the flag **off** is allowed on any group — a zone flagged on a group that could never have signed has nothing to unsign, and clearing the stale flag must stay possible.
+Creating a zone with `dnssec_enabled=true` signs it in the same request ([#811](https://github.com/spatiumnorth/spatiumddi/issues/811)): both `POST /api/v1/dns/groups/{id}/zones` and the Copilot tool enqueue the same `dnssec_sign` op the zone's **Sign** action does. BIND9 ignores the op and converges from the rendered config alone (inline-signing). PowerDNS signs in response to it and also structurally (#4566): on every apply the agent signs a primary zone the bundle flags signed when PowerDNS holds no active key for it (a re-created zone, a lost LMDB volume, a replaced node), and reports the new DS; the zone's DNSSEC card then shows a "DS records changed" warning to re-publish the DS at the parent. Technitium signs structurally too (#1767): the agent compares each signed-flagged zone with the daemon on every apply and signs it if unsigned (a new server, a re-created zone or a lost volume), maps the zone's policy onto Technitium's sign parameters, and reports key state back on every apply and periodic refresh. The agentless `technitium_api` driver is refused (422); a zone already signed there keeps serving, shows a "DNSSEC not managed" warning, and can still be unsigned. Flipping `dnssec_enabled` through the generic zone-update endpoint behaves identically. The one caveat is a group with no servers yet: the create succeeds (nobody to disagree) but there is no agent to queue against, so signing starts from a manual **Sign** once servers join. Turning the flag **off** is allowed on any group — a zone flagged on a group that could never have signed has nothing to unsign, and clearing the stale flag must stay possible.
 
-**One signing server per group ([#1762](https://github.com/spatiumnorth/spatiumddi/issues/1762)).** Every agent engine signs per server with keys that server generated (BIND9 inline-signing, PowerDNS LMDB cryptokeys, Technitium), and there is no shared key custody, so a signed zone on a group with two agent servers is served with two different DNSKEY sets against one published DS (SERVFAIL on whichever server the DS does not match). **Disabled servers count:** `is_enabled` only pauses record-op delivery — a disabled agent still receives the bundle, so a disabled BIND9 server still renders `inline-signing` with its own keys, and a disabled PowerDNS / Technitium server serves the zone unsigned under the parent's DS. Agentless drivers are outside the rule (cloud providers hold one key set per zone; the others cannot sign). Therefore `dnssec_sign`, `dnssec_enabled` on zone create/update, and both Copilot paths (`create_dns_zone`, `sign_zone_dnssec`) 422 when the group has more than one agent server; adding or moving a server into a group that holds signed zones — server create, move, a Fleet group change, the Copilot `assign_appliance_role` — is a 422, as is moving a signed zone into a multi-server group. These checks lock the group row, so two concurrent requests cannot both pass. An agent that auto-registers into a signed group (`AGENT_GROUP`) is **not** refused — that would leave it re-bootstrapping forever, and there is no safe "don't sign" mode (unsigned under a DS is equally bogus) — but it is logged, audited (`dns.agent.register.dnssec_multi_signer`) and surfaced. Zones already signed on a multi-server group are not touched; they are flagged `dnssec_multi_signer: true` on the zone and on `GET …/dnssec/info` (with `signing_servers`), shown as a red **DNSSEC: multiple signers** badge on the zone header and a warning on the DNSSEC card, and raise the default-on, critical `dnssec_multi_signer` alert. Re-signing them is refused until the group is back to one server. The agent's DS/key report is matched within the reporting server's group (a same-named zone in another group is never touched), and on a multi-server group only one server's report is stored — the primary's, or the oldest signer's when no signer is primary — so the DS no longer flaps. After the group drops to one server, PowerDNS reports again only on its next sign op, so **re-sign** the zone and re-publish the DS; BIND9 re-reports after its next reload. Technitium servers count towards the rule like BIND9 and PowerDNS: each holds its own keys. Shared keys are future work.
+**One signing server per group ([#1762](https://github.com/spatiumnorth/spatiumddi/issues/1762)).** Every agent engine signs per server with keys that server generated (BIND9 inline-signing, PowerDNS LMDB cryptokeys, Technitium), and there is no shared key custody, so a signed zone on a group with two agent servers is served with two different DNSKEY sets against one published DS (SERVFAIL on whichever server the DS does not match). **Disabled servers count:** `is_enabled` only pauses record-op delivery — a disabled agent still receives the bundle, so a disabled BIND9 server still renders `inline-signing` with its own keys, and a disabled PowerDNS / Technitium server still signs a flagged zone it holds no key for, with its own keys. Agentless drivers are outside the rule (cloud providers hold one key set per zone; the others cannot sign). Therefore `dnssec_sign`, `dnssec_enabled` on zone create/update, and both Copilot paths (`create_dns_zone`, `sign_zone_dnssec`) 422 when the group has more than one agent server; adding or moving a server into a group that holds signed zones — server create, move, a Fleet group change, the Copilot `assign_appliance_role` — is a 422, as is moving a signed zone into a multi-server group. These checks lock the group row, so two concurrent requests cannot both pass. An agent that auto-registers into a signed group (`AGENT_GROUP`) is **not** refused — that would leave it re-bootstrapping forever, and there is no safe "don't sign" mode (unsigned under a DS is equally bogus) — but it is logged, audited (`dns.agent.register.dnssec_multi_signer`) and surfaced. Zones already signed on a multi-server group are not touched; they are flagged `dnssec_multi_signer: true` on the zone and on `GET …/dnssec/info` (with `signing_servers`), shown as a red **DNSSEC: multiple signers** badge on the zone header and a warning on the DNSSEC card, and raise the default-on, critical `dnssec_multi_signer` alert. Re-signing them is refused until the group is back to one server. The agent's DS/key report is matched within the reporting server's group (a same-named zone in another group is never touched), and on a multi-server group only one server's report is stored — the primary's, or the oldest signer's when no signer is primary — so the DS no longer flaps. After the group drops to one server, PowerDNS and BIND9 re-report after their next apply; re-publish the DS if it changed. Technitium servers count towards the rule like BIND9 and PowerDNS: each holds its own keys. Shared keys are future work.
 
 ### 0a. Cloud DNS providers — Cloudflare / Route 53 / Azure DNS / Google Cloud DNS (issue #37)
 
@@ -302,7 +302,7 @@ records in its bundle.
 
 ### Catalog zones (RFC 9432) — published for external secondaries (#3764)
 
-With **Use BIND9 catalog zones** on, the group's primary (`is_primary`)
+With **Publish a catalog zone** on, the group's primary (`is_primary`)
 publishes an RFC 9432 catalog zone (default name `catalog.spatium.invalid.`)
 listing every primary zone in the group. BIND9 and PowerDNS producers render
 the same records.
@@ -323,7 +323,9 @@ PowerDNS it carries the group's transfer grant); its member zones keep the
 group's transfer grant (§3.6), so the external secondary signs
 member transfers with the group's TSIG key (shown under **Group TSIG key** in
 the group editor) or with a key or address the operator adds to the group's
-or zone's `allow_transfer`. On the external BIND (9.18 or later):
+or zone's `allow_transfer`. A PowerDNS primary grants a key only when
+`allow_transfer` names it (`key <name>`), the group key included (#4568). On
+the external BIND (9.18 or later):
 
 ```
 key "<group key name>" { algorithm hmac-sha256; secret "<group key secret>"; };
@@ -448,6 +450,16 @@ supported at.
 ## 2. DNS Views (Split-Horizon)
 
 Views allow the same zone name to return **different data** depending on the source IP of the DNS query. This is a native BIND9 feature.
+
+**Views are BIND9-only.** No other driver answers by client address (each driver says so in `capabilities()["views"]`), so on a group whose servers run PowerDNS, Technitium, Windows DNS or a cloud provider the API refuses, with a 422 ([#4565](https://github.com/spatiumnorth/spatiumddi/issues/4565)):
+
+- creating a view;
+- creating a zone in a view, pinning a zone to one, or scoping a record to one (zone and record create / update, the zone-template wizard, zone-file import, the DNS importers and the Copilot tools that use them);
+- adding such a server to a group that has views: server create, a driver change, a move, and a zone move that would keep a view in such a group (the move preview reports it as `views_refusal`).
+
+The Views tab disables **New View** on such a group and says why. An agent that auto-registers into a group with views is not refused (it would loop); it logs `dns_agent_views_unsupported_driver`.
+
+A group that held views before this was refused keeps working: stored views, zones and records are not rejected on an untouched save, and the views can still be edited and deleted. The group shows a warning (`scope_warnings`) until they are gone. Until then the PowerDNS agent does not merge a zone's per-view copies: a zone that renders the same in every view is served once, to every client (`match-clients` is not applied), and a zone that differs between views serves **only the records identical in every view** (a record of one view, or with a different value in each, is served to nobody, and a record an earlier merged render left behind is removed), and the server reports a partial apply naming the zone (see [`DNS_DRIVERS.md` §4.3](../drivers/DNS_DRIVERS.md)). Before the fix every copy was written into the one zone PowerDNS holds, so whichever view was reconciled last was answered to every client.
 
 ### View Model
 
@@ -620,6 +632,8 @@ and `kea-dhcp6`.
 
 Server-level options control how each DNS server (or server group) behaves globally — independent of any individual zone. These map to BIND9 `options {}` / `view {}` blocks. All settings are stored in the `DNSServerOptions` model and pushed to the server by the driver on change.
 
+**Not every driver applies every option** (#4562). BIND9 applies all of them except the PowerDNS dnsdist front and DNS-over-QUIC. PowerDNS (authoritative only) applies notify, `allow_transfer`, query logging, the dnsdist front and the DoT/DoH listeners, uses forwarders for ALIAS expansion only, and applies no recursion, validation, query ACL or RRL option. The Technitium agent applies recursion, forwarders, validation, notify, the query and transfer ACLs, RRL and the encrypted listeners, and not query logging, `blackhole`, `allow_query_cache` or the BIND tuning knobs. Windows DNS, the hosted providers and the agentless Technitium driver apply none. The full table, and the rule the API follows (a change to an option the group's driver does not apply is a 422; an untouched Save and turning an option off keep working), is in [DNS_DRIVERS.md §1A](../drivers/DNS_DRIVERS.md#1a-group-options-each-driver-applies-4562). The Options tab disables what the group's driver does not apply, with a note naming the driver.
+
 ### 3.1 Forwarders
 
 Forwarders are upstream resolvers used when the server cannot answer from its own zones.
@@ -647,6 +661,7 @@ DNSServerOptions.allow_recursion: list[str]     -- CIDR list; who may use this s
 ```
 
 - **BIND9:** `recursion yes|no;` + `allow-recursion { <acl>; };` in `options {}`, rendered **literally** (#1786, #1817). The stored default is local + private networks, `["localhost", "localnets", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "fe80::/10"]`, so a recursive group nobody configured is not an open resolver. The private ranges are part of it because `localnets` is the subnets of the interfaces `named` sees: on the plain appliance BIND9 runs on host networking and that is the LAN, but behind the appliance DNS VIP, in the umbrella Helm chart, the `k8s/` manifests and Docker Compose it runs on a pod or bridge network, so `localnets` alone matches only that network. A client on a public address (a routed public subnet, or globally routable IPv6 on a pod-network shape) or a CGNAT / Tailscale address (`100.64.0.0/10` is deliberately not in the default) is refused until you add its network. An explicit `["any"]` renders `any` and really opens recursion (an open resolver, deliberately). `["none"]` refuses everyone. Saving the field blank stores the default (the group-options PUT normalises `[]`); a stored empty list that reaches the agent anyway renders `none` (fail closed), not an omitted line: an omitted `allow-recursion` inherits `allow-query` (BIND 9.20 `server.c`), which the agent renders as `any` by default. Recursion off renders no line. Upgrading rewrites groups stored as exactly `["any"]` (or empty) to the new default (migration `b8e41c7a2d95`); set the client networks or `any` to keep wider recursion. An explicit list applies to every view, and the view's own `allow-query-cache` inherits it unless set. Elements named-checkconf would refuse (malformed, or an ACL not defined in the group) are dropped by the agent; if none survive the line renders as `none` (fail closed). Named ACLs must exist in the group (§8.2), and an ACL the server options cite cannot be deleted or renamed.
+- **PowerDNS** does not recurse (authoritative only, no recursor), so the group-options PUT refuses turning `recursion_enabled` on or setting a non-default `allow_recursion` on a group with a PowerDNS server, and the group PUT refuses turning `is_recursive` on (#4562). A group that already stores the values re-saves untouched, and turning recursion off stays allowed. Forwarders are accepted: they are used for ALIAS expansion only. Adding a PowerDNS server to a group that already has recursion on is not refused. Use a BIND9 or Technitium group for a resolver. The hosted providers follow the same rule; on Windows DNS and agentless Technitium, whose own recursion SpatiumDDI does not manage, any change to either field is refused.
 - **Technitium** follows the same values (#1817): the default maps to `UseSpecifiedNetworkACL` with one deduplicated ACL of loopback plus the RFC 1918 + ULA + link-local ranges, `["any"]` to `Allow`, empty to `Deny`. The one difference is `localnets`: BIND's is the server's directly attached subnets, Technitium has no equivalent, so it uses the private ranges (the same set as its own private-networks default).
 - Authoritative-only servers must have `recursion_enabled: false` + `allow_recursion: ["none"]`
 
@@ -842,6 +857,10 @@ DNSServerOptions.minimal_responses: bool            -- default false; emit "mini
 DNSServerOptions.tcp_clients: int | null            -- optional; max simultaneous TCP clients
 DNSServerOptions.clients_per_query: int | null      -- optional; starting per-query duplicate-client cap
 DNSServerOptions.max_clients_per_query: int | null  -- optional; ceiling for clients_per_query
+DNSServerOptions.recursive_clients: int | null      -- optional; "recursive-clients" cap on simultaneous recursive lookups
+DNSServerOptions.serve_stale_enabled: bool          -- default false; "stale-answer-enable yes;" (answer from expired cache)
+DNSServerOptions.stale_answer_ttl: int | null       -- optional; "stale-answer-ttl", only rendered while serve-stale is on
+DNSServerOptions.max_stale_ttl: int | null          -- optional; "max-stale-ttl", only rendered while serve-stale is on
 ```
 
 - **BIND9:** renders into `options {}`:
@@ -1022,7 +1041,7 @@ carries the same RR twice.
 **PowerDNS:**
 - Record add/modify/delete → `PATCH /api/v1/servers/localhost/zones/<zone>` rrset patch via the REST API
 - Record changes are atomic and immediate — no restart, no reload
-- Zone creation/deletion via the REST API; PowerDNS handles the serial bump internally
+- Zone creation via the REST API (`POST .../zones`); a zone the bundle no longer carries is deleted the same way (see the zone-delete row in the driver reference). The control plane owns the SOA serial (#1965): every record op carries a `target_serial` and the agent writes it into the apex SOA, PowerDNS does not bump it
 
 ### Driver Method: `apply_record_change()`
 
@@ -1476,6 +1495,78 @@ Where to change it:
 - Docker Compose: `DNS_BIND9_MEM_LIMIT` in `.env` (default `2g`).
 - Raw manifests: edit `k8s/dns/bind9-statefulset.yaml`.
 
+### Blocklist memory on PowerDNS and Technitium (#4277)
+
+The BIND9 figures above (§8.0, and "What a view costs in memory" in §2) do
+not carry over to the other drivers, and only one of them applies a
+blocklist at all.
+
+- **PowerDNS: nothing to measure.** The agent runs `pdns_server`
+  (Authoritative) only. RPZ is a Recursor feature, so the agent does not
+  apply the bundle's blocklists: it logs `powerdns_blocklists_unsupported`
+  and the group answers normally (`agent/dns/spatium_dns_agent/drivers/powerdns.py`,
+  `capabilities()["rpz"]` is `false`). A PowerDNS group that subscribes to
+  lists therefore costs no blocklist memory and blocks nothing. Use a
+  BIND9 group, or block upstream of the PowerDNS tier.
+- **Technitium (agent-managed driver): measured.** The agent flattens every
+  list into one server-wide blocked set and loads it through
+  `settings/set` then `blocked/flush` + `blocked/import` in chunks of 5,000
+  names (§8, DNS_DRIVERS §4B.3d). The `technitium_api` (agentless) driver
+  applies no blocklists. Technitium has no views, so there is no per-view
+  multiplier: a second view does not exist, and per-view lists collapse into
+  the one set.
+
+**Method.** The same three lists as the BIND9 run (#4183), fetched on
+2026-11-18 and parsed with the control plane's own feed parser, deduplicated
+first-writer-wins across lists, plus 300 manual entries: AdGuard DNS filter
+(190,361 owners), HaGeZi TIF mini (163,948 new after dedup), StevenBlack
+unified hosts (59,947 new) and the 300 manual entries, 414,556 distinct
+owners in all (the BIND9 run had 416,344; the lists move). Technitium
+`15.6.2` (the version `agent/dns/images/technitium` pins, the upstream image,
+Ubuntu 24.04 and .NET 10) ran in a fresh container with no memory limit, and
+the agent's own `_blocking_payload` and `_apply_blocking` applied the lists
+cumulatively, one list per step. Each step waited 20 s, applied, then waited
+60 s. Resident figures are the daemon's `VmRSS` in MiB (the cgroup's
+`memory.current` and `anon` run about 50 MiB and 80 MiB lower), sampled every
+100 ms for the peak. Each point was run 3 times on fresh containers and the
+**median** is shown (settled figures agreed within about 8 %; peaks vary more, as noted).
+Host: Intel i5-8500T, 6 cores, 15.5 GiB, Debian 13 (kernel 6.12), Docker
+29.9, shared with other jobs. Measured, not estimated.
+
+| Technitium 15.6.2, cumulative | Entries | Settled RSS | Peak during apply | Load time |
+|---|---|---|---|---|
+| Idle, no list | 0 | 86 | n/a | n/a |
+| + AdGuard DNS filter | 190,361 | 454 | 450 | 7.7 s |
+| + HaGeZi TIF mini | 354,309 | 699 | 703 | 21 s |
+| + StevenBlack unified | 414,256 | 866 | 1,021 | 28 s |
+| + 300 manual entries (re-apply) | 414,556 | 862 | 943 (range 859 - 1,283) | 29 s |
+| Cold restart, set on disk | 414,556 | 854 | n/a | n/a |
+
+- **Per-entry cost** is about **1.9 kB per blocked name** at every size
+  ((866 - 86) MiB / 414k), against about 1.1 kB per owner per view on BIND9.
+  Technitium costs more per entry but has no per-view factor, so on a group
+  with one view BIND9 is the smaller of the two, and on a group with two
+  views they are about level.
+- **An edit costs a full reload.** The driver flushes and re-imports the
+  whole set whenever it differs from the live one, so adding 300 names to a
+  414k set peaked like a fresh load (up to 1,283 MiB in one run; the
+  other two stayed under 960, because .NET returns memory when it likes).
+  There is no incremental path like BIND9's (#4191). Plan for the peak, which
+  can sit 300 - 400 MiB above settled, and leave the container limit above
+  it: the Technitium images set no limit of their own.
+- **The agent adds to it.** The process that applies the bundle peaked at
+  218 MiB (190k entries) to 360 MiB (414k) in these runs, in the same
+  container as the daemon in a real deployment.
+- **Sizing note.** For Technitium, budget about 100 MiB for the daemon at
+  idle, plus about 2 kB per blocked name, plus the agent's apply peak
+  (about 0.9 kB per name), plus 400 MiB headroom for the flush-and-import
+  peak. 414k names then comes to roughly 1.6 GiB.
+- **Not measured:** arm64, query load or cache fill, and Technitium's own
+  list subscription (URL lists it downloads itself), which SpatiumDDI does
+  not use. The control plane's memory warning is BIND9-only
+  (`memory_estimate.py` returns nothing for a group without a BIND9 server),
+  so no per-flavour constant was added to it.
+
 **When the limit is hit.** named is killed inside the pod and the
 orchestrator restarts the container into the same config, so a list that
 does not fit is a crash loop on that server. From the restart on, the server
@@ -1917,6 +2008,50 @@ same rule the spreadsheet import uses below. So "replace" makes the file's
 scope match the file for the records the operator owns, not the whole zone.
 The UI has no view picker and imports into the shared records; in a group
 with views it says so.
+
+### Apply a template to an existing zone (#2183)
+
+The zone-template catalog (`GET /api/v1/dns/zone-templates`) also feeds the
+zone's **Data ▾ → Apply template…** dialog, so a zone that already exists can
+take a template's records without typing them. Pick a template, fill its
+parameters, **Preview**, then **Apply**. Over REST:
+
+| | |
+|---|---|
+| Preview | `POST /api/v1/dns/groups/{gid}/zones/{zid}/apply-template/preview` with `{template_id, params, view_id?}`. Writes nothing. |
+| Apply | `POST …/zones/{zid}/apply-template` with the same body plus `skip_conflicts` (default `false`). 201 with `{created, present, skipped, target_serial}`. |
+
+Both need write on `dns_record` (and read, as the record list does); a token
+bound to other zones is refused with 403. The preview classifies each record:
+
+| Status | Meaning |
+|---|---|
+| `add` | New; apply writes it. |
+| `present` | An identical record exists (same view, name, type, value, priority / weight / port; TTL is not compared). Skipped, so applying twice writes nothing twice. |
+| `conflict` | A CNAME clash at that name (RFC 2181 §10.1, the rule the record API applies), or a second `v=spf1` / `v=DMARC1` / `v=STSv1` / `v=TLSRPTv1` TXT at a name that already holds a different one. Shown with the existing record; never overwritten. |
+| `unsupported` | A DNS server in the zone's group cannot carry it (for example CAA on a provider without it), or it is a LUA record and the caller is not a superadmin. |
+
+Apply refuses with a 409 listing the problems while any record is a
+`conflict` or `unsupported`, unless `skip_conflicts` is true, which writes the
+`add` records and leaves the rest alone. Every record goes through the record
+API's validators (owner and value rules, the BIND `check-names` rule,
+absolute-target rule, driver gates). The write is the bulk-create path: one
+serial bump, one dispatch to the group's servers (agent wake), and one
+`apply_template` audit row carrying the template id, version, parameters and
+counts, in the same transaction as the records.
+
+Catalog entries may carry a `version` and a `source` (the RFC the records come
+from). Built-in templates added with this feature: **CAA** (RFC 8659),
+**MTA-STS** (RFC 8461) and **TLS-RPT** (RFC 8460). The Copilot has two
+read-only tools, `find_zone_templates` and `preview_zone_template`; there is
+deliberately no apply tool, because a multi-record write is the shape the
+Copilot does not get a commit for.
+
+Not part of this: remembering which records a template created (re-apply with
+new parameters, remove template), merging an `include:` into an existing SPF
+record, list-valued parameters (one SRV per DC), and the vendor mail
+templates (Microsoft 365, Google Workspace), which wait for vendor-sourced
+values.
 
 ### Spreadsheet import / export — CSV and XLSX (#2139)
 
@@ -2695,7 +2830,7 @@ consults it **before** accepting an ACL:
 | Backend | ip | tsig | name-scope | per-type | notes |
 |---|---|---|---|---|---|
 | **BIND9** | ✅ | ✅ | ✅ | ✅ | coarse `allow-update` + fine `update-policy` |
-| **PowerDNS** | ✅ | ✅ | ⬜ | ⬜ | coarse per-zone metadata (`ALLOW-DNSUPDATE-FROM` / `TSIG-ALLOW-DNSUPDATE`) |
+| **PowerDNS** | ✅ | ✅ | ⬜ | ⬜ | coarse per-zone metadata (`ALLOW-DNSUPDATE-FROM` / `TSIG-ALLOW-DNSUPDATE`). IP grants or TSIG grants, not both in one ACL: PowerDNS would require the address **and** the key, so the mix is a 422 (#4569) |
 | **Windows DNS** | ⚠️ | ✅ | ⬜ | ⬜ | coarse zone enum (`None` / `Secure` / `NonsecureAndSecure`); an IP entry → `NonsecureAndSecure` + loud warning |
 | **Route53 / Azure / Cloudflare / Google** | ⬜ | ⬜ | ⬜ | ⬜ | no RFC 2136 → 422 `DYNAMIC_UPDATE_UNSUPPORTED` |
 
@@ -3405,6 +3540,39 @@ optional `group_id`, each row names the server that logged it, and the
 analytics roll up across the selection. The selection is always narrowed
 to the servers the caller may read. See
 [`OBSERVABILITY.md` §4½](../OBSERVABILITY.md).
+
+### 21.5 Filtering by view, and exporting the log (issues #4170, #4171)
+
+The DNS Queries tab's filter bar has a **View** select for split-horizon
+groups. It lists the selected server's (or group's) *configured* views, so a
+view can be picked before it has had traffic; the "By view" analytics card
+sets the same filter. While a view filter is on, a chip in the bar names it,
+and **Clear** resets it. With "All servers" selected the select is hidden
+(views belong to one group), but an active view still shows its chip. The
+Copilot's `query_dns_query_log` and `find_dns_queries` tools both take a
+`view`.
+
+**Export CSV / Export JSONL** downloads exactly the rows the current filters
+select (scope, search, QType, Client IP, View, Result, Since). The same is
+available by API, with the filters as query parameters and the same read
+permission as the query log:
+
+```
+GET /api/v1/logs/dns-queries/export.csv?server_id=…&view=external&rcode=NXDOMAIN
+GET /api/v1/logs/dns-queries/export.jsonl?group_id=…&since=2026-11-14T00:00:00Z
+```
+
+Columns: `ts` (UTC, ISO 8601), `server`, `client_ip`, `client_port`, `qname`,
+`qclass`, `qtype`, `flags`, `view`, `rcode`, `answer_count`, `raw`. A blank
+`rcode` means the outcome was never recorded, as in the grid. The file is
+streamed, newest first, capped at 100,000 rows; the response headers
+`X-Export-Rows`, `X-Export-Row-Cap` and `X-Export-Truncated` say what it
+holds, and the page shows a "narrow the filter" note when it was capped. CSV
+cells starting with `=`, `+`, `-` or `@` are prefixed with `'`. Every export
+writes an `audit_log` row (`action=export`, `resource_type=dns_query_log`)
+whose `new_value` holds the filter, format and row count. The filename is
+`dns-queries-<server or group>-<UTC YYYYMMDDTHHMMZ>.<csv|jsonl>`. The DHCP
+activity tab has no export yet.
 
 ---
 

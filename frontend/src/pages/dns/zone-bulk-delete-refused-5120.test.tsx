@@ -1,0 +1,162 @@
+/**
+ * @vitest-environment jsdom
+ *
+ * A refused bulk delete of a zone's records says why inside the open
+ * "Delete N records" confirm, clears on retry and on reopen, and a success
+ * still closes it (#5120, the class of #4744 / #5124).
+ */
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
+
+const bulkDeleteRecords = vi.fn();
+const pending = () => new Promise(() => {});
+
+const rec = (id: string, name: string) => ({
+  id,
+  zone_id: "z1",
+  view_id: null,
+  name,
+  fqdn: `${name}.ex.test.`,
+  record_type: "A",
+  value: "192.0.2.1",
+  ttl: null,
+  priority: null,
+  weight: null,
+  port: null,
+  auto_generated: false,
+  pool_member_id: null,
+  tailscale_tenant_id: null,
+});
+
+vi.mock("@/lib/api", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
+  return {
+    ...actual,
+    dnsApi: new Proxy(
+      {},
+      {
+        get: (_t, m) =>
+          typeof m === "symbol"
+            ? undefined
+            : m === "bulkDeleteRecords"
+              ? (...a: unknown[]) => bulkDeleteRecords(...a)
+              : m === "listRecords"
+                ? async () => ({
+                    items: [rec("r1", "a"), rec("r2", "b")],
+                    total: 2,
+                    page: 1,
+                    page_size: 100,
+                  })
+                : m === "listViews"
+                  ? async () => []
+                  : pending,
+      },
+    ),
+  };
+});
+
+vi.mock("@/hooks/usePermissions", async () => {
+  const actual = await vi.importActual<typeof import("@/hooks/usePermissions")>(
+    "@/hooks/usePermissions",
+  );
+  return {
+    ...actual,
+    usePermissions: () => ({
+      can: () => true,
+      isSuperadmin: true,
+      isLoading: false,
+    }),
+  };
+});
+
+vi.mock("@/hooks/useFeatureModules", () => ({
+  useFeatureModules: () => ({ ready: true, enabled: () => true }),
+}));
+
+const { ZoneDetailView } = await import("./DNSPage");
+
+afterEach(() => {
+  cleanup();
+  bulkDeleteRecords.mockReset();
+});
+
+const refusal = () =>
+  Object.assign(new Error("Request failed with status code 404"), {
+    isAxiosError: true,
+    response: { status: 404, data: { detail: "Zone not found" } },
+  });
+
+async function openConfirm() {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter>
+        <ZoneDetailView
+          group={{ id: "g1", name: "grp" } as never}
+          zone={
+            {
+              id: "z1",
+              name: "ex.test.",
+              zone_type: "primary",
+              kind: "forward",
+            } as never
+          }
+          onDeleted={() => {}}
+        />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  await screen.findByText("a");
+  const boxes = screen.getAllByRole("checkbox");
+  // Header "select all" box is the first manual-record checkbox.
+  fireEvent.click(boxes[0]);
+  fireEvent.click(
+    await screen.findByRole("button", { name: /Delete selected/ }),
+  );
+  await screen.findByText(/^Delete 2 records$/);
+}
+
+describe("zone records bulk delete refusal (#5120)", () => {
+  it("says why inside the open confirm, clears on retry and on reopen", async () => {
+    bulkDeleteRecords.mockRejectedValueOnce(refusal());
+    await openConfirm();
+    fireEvent.click(screen.getByRole("button", { name: "Move to Trash" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Zone not found");
+    expect(screen.getByText(/^Delete 2 records$/)).toBeTruthy();
+
+    // A retry drops the stale refusal while it runs.
+    bulkDeleteRecords.mockImplementationOnce(pending);
+    fireEvent.click(screen.getByRole("button", { name: "Move to Trash" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  });
+
+  it("a reopened confirm starts without the last refusal", async () => {
+    bulkDeleteRecords.mockRejectedValueOnce(refusal());
+    await openConfirm();
+    fireEvent.click(screen.getByRole("button", { name: "Move to Trash" }));
+    await screen.findByRole("alert");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: /Delete selected/ }));
+    await screen.findByText(/^Delete 2 records$/);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("a success still closes the confirm", async () => {
+    bulkDeleteRecords.mockResolvedValueOnce({ deleted: 2, skipped: [] });
+    await openConfirm();
+    fireEvent.click(screen.getByRole("button", { name: "Move to Trash" }));
+    await waitFor(() =>
+      expect(screen.queryByText(/^Delete 2 records$/)).toBeNull(),
+    );
+  });
+});
