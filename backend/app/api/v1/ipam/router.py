@@ -12345,6 +12345,8 @@ async def bulk_allocate_preview(
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
+    # The preview applies the same subnet scope as the commit.
+    _enforce_subnet_token_scope(current_user, subnet_id)
     _assert_bulk_allocate_kind(subnet)
     # The preview reports name collisions in the zone the body names, so it
     # is held to the same zone rule as the commit.

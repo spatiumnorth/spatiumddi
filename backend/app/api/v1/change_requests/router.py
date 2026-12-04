@@ -7,7 +7,9 @@ sits here. A *different* eligible approver drives it to a terminal state:
 
 * ``POST /{id}/approve`` — the two-person spine. Enforced server-side:
   approver != requester, approver holds ``{approve, change_request}``
-  **and** the underlying operation's ``required_permission``. On approve
+  **and** the underlying operation's ``required_permission``; a permanent
+  delete, a DHCP server group delete, a Trash purge or an approval-workflow
+  control change also needs a superadmin approver. On approve
   the operation's ``preview()`` re-runs (stale-state guard); if still
   valid, ``apply()`` dispatches under the **approver's** identity and the
   audit ``executed`` row carries both user ids.
@@ -609,6 +611,9 @@ async def approve_request(
     3. Approver holds ``{approve, change_request}``.
     4. Approver holds the underlying operation's ``required_permission`` —
        they can't rubber-stamp a delete they couldn't perform themselves.
+       A permanent delete, a DHCP server group delete, a Trash purge or an
+       approval-workflow control change also needs a superadmin approver
+       (#4790); anyone else gets 403 and the row stays ``pending``.
     5. The operation's ``preview()`` re-runs under the approver. If it
        refuses (target gone / now non-empty / synthesised), the operation
        does NOT execute and the row ends ``failed`` with the reason (200,
