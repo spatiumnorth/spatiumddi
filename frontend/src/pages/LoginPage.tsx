@@ -270,10 +270,14 @@ export function LoginPage() {
           )}
 
           {error && (
-            <div className="flex items-start justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+            <div
+              role="alert"
+              className="flex items-start justify-between gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            >
               <span>{error}</span>
               <button
                 onClick={dismissErrorBanner}
+                aria-label="Dismiss error"
                 className="font-semibold hover:underline"
                 type="button"
               >
