@@ -11,6 +11,7 @@ import { humanTime } from "../network/_shared";
 import { primaryNsError } from "@/lib/primary-ns";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { useStickyLocation } from "@/lib/stickyLocation";
+import { useAutoSelectOnly } from "@/lib/useAutoSelectOnly";
 import { blocklistPayload, serverApiPortField } from "@/lib/formPayloads";
 import {
   WINRM_FORM_DEFAULTS,
@@ -14538,6 +14539,19 @@ export function DNSPage() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [groups, searchParams]);
+
+  // #5069 — a lone server group opens selected and expanded, as if clicked.
+  useAutoSelectOnly({
+    ready: !isLoading && groupsError == null,
+    entries: groups,
+    hasSelection: selection != null,
+    urlParams: ["group", "zone"],
+    stickyKey: "spatium.lastUrl.dns",
+    onSelect: (g: DNSServerGroup) => {
+      setSelection({ type: "group", group: g });
+      setExpandedGroups((prev) => new Set([...prev, g.id]));
+    },
+  });
 
   const deleteGroup = useMutation({
     mutationFn: (id: string) => dnsApi.deleteGroup(id),

@@ -152,6 +152,7 @@ import { withoutEmptyValues } from "@/lib/withoutEmptyValues";
 import { StatusTag } from "@/components/ui/status-tag";
 import { SwatchPicker } from "@/components/ui/swatch-picker";
 import { useStickyLocation } from "@/lib/stickyLocation";
+import { useAutoSelectOnly } from "@/lib/useAutoSelectOnly";
 import { useSessionState } from "@/lib/useSessionState";
 import { resolveShowFreeRanges } from "@/lib/ipam-free-ranges";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
@@ -18536,6 +18537,17 @@ export function IPAMPage() {
     allSubnets,
     searchParams,
   ]);
+
+  // #5069 — a lone IP space opens selected, as if clicked. The space's own
+  // section is open by default and shows its top-level blocks.
+  useAutoSelectOnly({
+    ready: spaces !== undefined,
+    entries: spaces ?? [],
+    hasSelection: !!(selectedSubnet || selectedBlock || selectedSpace),
+    urlParams: ["subnet", "block", "space"],
+    stickyKey: "spatium.lastUrl.ipam",
+    onSelect: (sp: IPSpace) => selectSpace(sp),
+  });
 
   // Fetch blocks + subnets for whichever space the selected item belongs to
   const activeSpaceId =
