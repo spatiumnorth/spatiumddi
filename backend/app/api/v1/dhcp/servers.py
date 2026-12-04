@@ -46,6 +46,13 @@ from app.models.metrics import DHCPMetricSample
 from app.services.agents.container_oom import daemon_reported_by
 from app.services.agents.daemon_state import is_not_serving
 from app.services.agents.instance_ownership import duplicate_active as duplicate_agent_active
+from app.services.agents.memory_status import (
+    MAX_HISTORY_HOURS,
+    MemoryHistory,
+    MemoryStatus,
+    fresh_memory_status,
+    memory_history,
+)
 from app.services.agents.spool_status import SpoolStatus
 from app.services.api_token_scopes import token_outbound
 from app.services.appliance.ownership import owning_appliance_for_dhcp_server
@@ -267,6 +274,10 @@ class ServerResponse(BaseModel):
     # NULL when never reported (a pre-#1077 agent, or an agentless driver):
     # UNKNOWN, never "empty".
     spool_status: SpoolStatus | None = None
+    # #4193 — the agent's actual memory use as last reported on its heartbeat
+    # (container used / peak / limit, daemon and agent RSS). NULL when never
+    # reported (an older agent, an agentless driver): UNKNOWN, never 0.
+    memory_status: MemoryStatus | None = None
     # #1067 — the daemon state the agent reports on its heartbeat. ``ok`` or
     # ``degraded`` (the agent's own word); NULL when the agent has never
     # reported one — UNKNOWN, never "fine". ``daemon_status_since`` is when
@@ -371,6 +382,7 @@ class ServerResponse(BaseModel):
             config_failed_etag=s.config_failed_etag,
             config_apply_at=s.config_apply_at,
             spool_status=s.spool_status,
+            memory_status=fresh_memory_status(s.memory_status),
             daemon_status=s.daemon_status,
             daemon_reason=s.daemon_reason,
             daemon_status_since=s.daemon_status_since,
@@ -656,6 +668,10 @@ async def create_server(body: ServerCreate, db: DB, user: SuperAdmin) -> ServerR
     # dance entirely so the UI doesn't show a bogus "Approve" button.
     if is_agentless(body.driver):
         s.agent_approved = True
+        # #5010 — nothing has probed this server yet; "active" (the column
+        # default) would claim a health nobody checked. The first health
+        # check, queued below, sets active or unreachable.
+        s.status = "pending"
     db.add(s)
     await db.flush()
 
@@ -680,7 +696,21 @@ async def create_server(body: ServerCreate, db: DB, user: SuperAdmin) -> ServerR
         collect_wake(dhcp_group_channel(s.server_group_id))
     await db.commit()
     await db.refresh(s)
+    if s.status == "pending":
+        _queue_first_health_check(s.id)
     return ServerResponse.from_model(s)
+
+
+def _queue_first_health_check(server_id: uuid.UUID) -> None:
+    """Probe a just-created agentless server now (#5010) rather than at the
+    next sweep. Fire-and-forget: a broker outage must not fail the create —
+    the periodic sweep picks the server up."""
+    from app.tasks.dhcp_health import check_dhcp_server_health  # noqa: PLC0415
+
+    try:
+        check_dhcp_server_health.delay(str(server_id))
+    except Exception:  # noqa: BLE001
+        logger.warning("dhcp_first_health_check_not_queued", server_id=str(server_id))
 
 
 @router.get("/{server_id}", response_model=ServerResponse)
@@ -1324,6 +1354,7 @@ async def sync_leases_now(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> Syn
         try:
             driver = get_driver(s.driver)
             mac_added, mac_removed = await driver.sync_mac_blocks(s, desired=desired)
+            s.mac_blocks_pushed = bool(desired)
         except Exception as exc:  # noqa: BLE001 — don't fail the lease sync
             result.errors.append(f"sync_mac_blocks failed: {exc}")
 
@@ -1829,6 +1860,21 @@ class DHCPServerStatsResponse(BaseModel):
     range: str
     bucket_seconds: int
     rate_buckets: list[DHCPRateBucket]
+
+
+@router.get("/{server_id}/memory-history", response_model=MemoryHistory)
+async def get_server_memory_history(
+    server_id: uuid.UUID,
+    db: DB,
+    _: CurrentUser,
+    hours: int = Query(6, ge=1, le=MAX_HISTORY_HOURS),
+) -> MemoryHistory:
+    """#4193 — the agent's memory samples (container used / peak, Kea and agent
+    RSS), one per minute, for the Server modal's sparkline. Empty for an agent
+    that does not report memory."""
+    if await db.get(DHCPServer, server_id) is None:
+        raise HTTPException(status_code=404, detail="Server not found")
+    return await memory_history(db, DHCPMetricSample, server_id, hours)
 
 
 @router.get("/{server_id}/stats", response_model=DHCPServerStatsResponse)

@@ -1079,6 +1079,29 @@ class SyncLoop:
                 self._set_status(ApplyStatus(status=STATUS_OK, etag=etag))
             return True
 
+    def reopen_sockets(self, reason: str) -> bool | None:
+        """Make kea-dhcp4 re-open its sockets without changing its document (#4428).
+
+        Kea binds a socket per interface address when it loads a config and
+        never again, so an address that appeared or moved after the last
+        reload needs a reload of the SAME document. ``_reload_if_changed``
+        would skip that as unchanged, so this goes straight to
+        ``_reload_socket`` (the ``-t`` preflight, then ``config-reload``),
+        under the apply lock so it cannot interleave with a bundle apply.
+
+        True when Kea took it, False when it did not, None when nothing is
+        live yet (Kea is still on its baked config, which the first apply
+        replaces anyway).
+        """
+        with self._apply_lock:
+            if self._live is None:
+                return None
+            result = self._reload_socket(
+                self.cfg.kea_control_socket, self.cfg.kea_config_path, "dhcp4", 0.0
+            )
+            log.info("kea_sockets_reopened", reason=reason, result=result)
+            return result == RELOAD_OK
+
     def _snapshot_kea_documents(self) -> dict[str, Any]:
         """The Kea documents on disk now, so a refused re-render can put them
         back (#1247). ``None`` for a file that does not exist yet."""

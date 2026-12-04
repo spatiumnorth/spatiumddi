@@ -2846,6 +2846,11 @@ export const aiToolCatalogApi = {
     api
       .put<AIToolCatalog>("/ai/tools/catalog", { enabled })
       .then((r) => r.data),
+  /** Switch only the named tools; the server merges into the stored list. */
+  change: (changes: Record<string, boolean>) =>
+    api
+      .put<AIToolCatalog>("/ai/tools/catalog", { changes })
+      .then((r) => r.data),
 };
 
 // ── Feature modules ──────────────────────────────────────────────────
@@ -2982,6 +2987,11 @@ export const auditApi = {
     result?: string;
     source_ip?: string;
   }) => api.get<AuditLogPage>("/audit", { params }).then((r) => r.data),
+  /** Every distinct action / resource type the log holds (#4482). */
+  facets: () =>
+    api
+      .get<{ actions: string[]; resource_types: string[] }>("/audit/facets")
+      .then((r) => r.data),
   /** One entry with its old / new values and changed fields (#2009). */
   get: (id: string) =>
     api.get<AuditLogEntry>(`/audit/${id}`).then((r) => r.data),
@@ -3076,6 +3086,13 @@ export interface BackupRestoreResponse {
   warnings?: string[];
 }
 
+/** GET /backup/restore/last: the same card the POST returns, read back from
+ *  the restore's audit row after the restore signed the operator out (#4676). */
+export interface LastBackupRestoreResponse extends BackupRestoreResponse {
+  performed_at: string;
+  performed_by: string | null;
+}
+
 export interface BackupSection {
   key: string;
   label: string;
@@ -3083,6 +3100,10 @@ export interface BackupSection {
   table_count: number;
   volatile: boolean;
   selectable: boolean;
+  /** Tables of OTHER sections a selective restore of this one also
+   *  replaces from the archive (FK cascade, #4333). Absent from an older
+   *  server. */
+  also_restores?: { key: string; label: string; tables: string[] }[];
 }
 
 export interface BackupManifestPreviewResponse {
@@ -3195,6 +3216,13 @@ export const backupApi = {
     });
     return res.data;
   },
+
+  /** Outcome of the most recent restore, from its audit row (#4676). null
+   *  when none has been recorded (#5149). */
+  lastRestore: () =>
+    api
+      .get<LastBackupRestoreResponse | null>("/backup/restore/last")
+      .then((r) => r.data),
 
   /** Backup-section catalog (Phase 2a). Drives the selective-
    *  restore checklist. */
@@ -3532,6 +3560,9 @@ export const backupTargetsApi = {
         pre_restore_safety_path: string | null;
         selective?: boolean;
         restored_sections?: string[] | null;
+        /** Post-restore advisories, the same list the file path returns
+         *  (cascade-widened tables, DNSSEC re-publish, ...). */
+        warnings?: string[];
       }>(`/backup/targets/${id}/archives/restore`, body)
       .then((r) => r.data),
 };
@@ -3861,6 +3892,41 @@ export interface BrandingLogoInfo {
   media_type: string;
 }
 
+/** What `GET /settings` returns to a caller without `read` on `settings`: only
+ *  these fields (the API's `SettingsPublicResponse`). Everything outside
+ *  Settings → read only these; the rest of `PlatformSettings` is present for
+ *  a holder of `read:settings`, and absent otherwise. */
+export type PlatformSettingsPublic = Pick<
+  PlatformSettings,
+  | "app_title"
+  | "session_timeout_minutes"
+  | "auto_logout_minutes"
+  | "utilization_warn_threshold"
+  | "utilization_critical_threshold"
+  | "utilization_max_prefix_ipv4"
+  | "utilization_max_prefix_ipv6"
+  | "subnet_tree_default_expanded_depth"
+  | "dns_default_ttl"
+  | "dns_default_zone_type"
+  | "dns_recursive_by_default"
+  | "dhcp_default_dns_servers"
+  | "dhcp_default_domain_name"
+  | "dhcp_default_domain_search"
+  | "dhcp_default_ntp_servers"
+  | "dhcp_default_lease_time"
+  | "integration_kubernetes_enabled"
+  | "integration_docker_enabled"
+  | "integration_proxmox_enabled"
+  | "integration_tailscale_enabled"
+  | "integration_unifi_enabled"
+  | "integration_cloud_enabled"
+  | "integration_opnsense_enabled"
+  | "integration_netbird_enabled"
+  | "integration_panos_enabled"
+  | "integration_fortinet_enabled"
+  | "integration_meraki_enabled"
+>;
+
 export interface PlatformSettings {
   app_title: string;
   app_base_url: string;
@@ -3894,6 +3960,8 @@ export interface PlatformSettings {
   dhcp_pull_leases_enabled: boolean;
   dhcp_pull_leases_interval_seconds: number;
   dhcp_pull_leases_last_run_at: string | null;
+  dhcp_health_interval_seconds: number;
+  dhcp_mac_blocks_sync_interval_seconds: number;
   audit_forward_syslog_enabled: boolean;
   audit_forward_syslog_host: string;
   audit_forward_syslog_port: number;
@@ -4257,6 +4325,9 @@ export interface OUIStatus {
   interval_hours: number;
   last_updated_at: string | null;
   vendor_count: number;
+  /** #4800 — newest failed refresh since the last success. */
+  last_error?: string | null;
+  last_error_at?: string | null;
 }
 
 export interface OUITaskStatus {
@@ -4395,9 +4466,28 @@ export interface AuditForwardTarget {
   smtp_reply_to: string;
   min_severity: AuditForwardSeverity | null;
   resource_types: string[] | null;
+  // #4545 — DNS query log / DHCP activity log streams (syslog targets only).
+  stream_dns_query_log: boolean;
+  stream_dhcp_activity_log: boolean;
+  log_stream_filters: AuditForwardLogFilters | null;
+  dns_query_sample_percent: number;
+  log_stream_dropped_total: number;
+  log_stream_last_drop_at: string | null;
   created_at: string;
   modified_at: string;
 }
+
+export type AuditForwardLogFilterKey =
+  | "dns_server_group_ids"
+  | "dns_server_ids"
+  | "dns_rcodes"
+  | "dns_qtypes"
+  | "dhcp_server_group_ids"
+  | "dhcp_server_ids"
+  | "dhcp_codes";
+export type AuditForwardLogFilters = Partial<
+  Record<AuditForwardLogFilterKey, string[]>
+>;
 
 export interface AuditForwardTargetWrite {
   name: string;
@@ -4426,6 +4516,10 @@ export interface AuditForwardTargetWrite {
   smtp_reply_to?: string;
   min_severity?: AuditForwardSeverity | null;
   resource_types?: string[] | null;
+  stream_dns_query_log?: boolean;
+  stream_dhcp_activity_log?: boolean;
+  log_stream_filters?: AuditForwardLogFilters | null;
+  dns_query_sample_percent?: number;
 }
 
 /** Unauthenticated branding reads (issues #885–#888). Kept separate from
@@ -4443,6 +4537,9 @@ export const publicSettingsApi = {
 };
 
 export const settingsApi = {
+  /** The full row for a holder of `read:settings`; anyone else gets only
+   *  the `PlatformSettingsPublic` fields. Readers outside Settings must use
+   *  no others. */
   get: () => api.get<PlatformSettings>("/settings").then((r) => r.data),
   update: (data: Partial<PlatformSettings>) =>
     api.put<PlatformSettings>("/settings", data).then((r) => r.data),
@@ -5290,6 +5387,15 @@ export interface ZoneMovePreview {
    *  by a Technitium server in the target. Non-null means the commit
    *  refuses — not waivable by acknowledgement. */
   technitium_acl_refusal?: string | null;
+  classless_refusal?: string | null;
+  /** #4570 — a forward / stub zone landing in a PowerDNS group. Refused. */
+  powerdns_refusal?: string | null;
+  /** #4623 — the zone's custom DNSSEC policy would land on a PowerDNS group,
+   *  which ignores it. Non-null means the commit refuses. */
+  dnssec_policy_refusal?: string | null;
+  /** #4565 — the zone or a record of it would keep a view in a target group
+   *  that cannot serve views. Non-null means the commit refuses. */
+  views_refusal?: string | null;
   warnings: string[];
   /** Keys the commit will demand: view_widening | dnssec_rollover |
    *  lost_update_grants. */
@@ -5318,6 +5424,9 @@ export interface DNSServerGroup {
    *  cloud DNS driver. Off by default: the provider bills per hosted zone.
    *  Groups on other drivers ignore it. */
   auto_reverse_zones_at_provider?: boolean;
+  /** #4185 — BIND `max-cache-size` for each recursive view's cache of a
+   *  BIND9 group (e.g. `64m`); null = the agent's default. */
+  max_cache_size?: string | null;
   /** Distinct drivers of the servers currently in this group (#934
    *  follow-up). Empty = an empty group, compatible with anything. A group
    *  is single-driver, so one entry is normal; two or more means the group
@@ -5329,14 +5438,56 @@ export interface DNSServerGroup {
   catalog_unsupported_warning?: string | null;
   /** #1784 — set for a group holding the experimental `technitium_api`
    *  driver; says where an existing group falls outside its supported scope
-   *  (second server, pools). Empty for every other group. */
+   *  (second server, pools). #4565 — also set for a group holding views its
+   *  servers cannot serve. Empty for every other group. */
   scope_warnings?: string[];
+  /** #4562 — group fields (`is_recursive`) a driver in the group does not
+   *  apply, from the same table as the options response. */
+  unapplied_fields?: Record<string, DNSOptionSupport>;
   /** #3551 — estimated named memory against the agents' limit. Filled by
    *  `getGroup` only (null on the list, and for a group with no BIND9
    *  server); `getMemoryEstimate` returns the same object. */
   memory_estimate?: DNSMemoryEstimate | null;
   created_at: string;
   modified_at: string;
+}
+
+/** #4193 — an agent's actual memory use as last reported on its heartbeat:
+ *  the container's cgroup usage / peak / limit and the resident set of the
+ *  daemon and of the agent. Every figure is optional and `null` / absent means
+ *  not reported (an older agent, an unreadable file), never 0. */
+export interface AgentMemoryStatus {
+  used_bytes?: number | null;
+  peak_bytes?: number | null;
+  limit_bytes?: number | null;
+  daemon_rss_bytes?: number | null;
+  agent_rss_bytes?: number | null;
+  reported_at?: string | null;
+}
+
+/** #4193 — one minute of an agent's memory, for the sparkline. */
+export interface AgentMemoryPoint {
+  ts: string;
+  used_bytes: number | null;
+  peak_bytes: number | null;
+  daemon_rss_bytes: number | null;
+  agent_rss_bytes: number | null;
+}
+
+export interface AgentMemoryHistory {
+  server_id: string;
+  hours: number;
+  points: AgentMemoryPoint[];
+}
+
+/** #4193 — what one BIND9 server reports using, beside the group estimate. */
+export interface DNSMemoryServer {
+  name: string;
+  daemon_rss_bytes: number | null;
+  used_bytes: number | null;
+  peak_bytes: number | null;
+  limit_bytes: number | null;
+  reported_at: string | null;
 }
 
 /** #3551 — one blocklist (RPZ) zone as named loads it. */
@@ -5368,6 +5519,8 @@ export interface DNSMemoryEstimate {
   rpz_bytes: number;
   rpz: DNSMemoryRpzLoad[];
   views: string[];
+  /** #4193 — each BIND9 server's actual reported memory, beside the estimate. */
+  servers?: DNSMemoryServer[];
 }
 
 /** The non-secret WinRM settings stored for a Windows DNS / DHCP server, as
@@ -5790,6 +5943,8 @@ export interface DNSServer {
   config_apply_at: string | null;
   /** #1077 — push spool as last reported; `null` = never reported. */
   spool_status: AgentSpoolStatus | null;
+  /** #4193 — actual memory use as last reported; `null` = never reported. */
+  memory_status?: AgentMemoryStatus | null;
   daemon_status: string | null;
   daemon_reason: string | null;
   daemon_status_since: string | null;
@@ -5805,6 +5960,9 @@ export interface DNSServer {
   duplicate_agent_ip: string | null;
   last_config_etag: string | null;
   pending_approval: boolean;
+  /** A delete was requested and a worker is still removing the server's rows
+   * (#4173). The row shows "Removing…" until it disappears. */
+  removing?: boolean;
   is_primary: boolean;
   /** Per-server maintenance mode (issue #182). When true the control
    * plane skips shipping pending DNSRecordOp rows + suppresses the
@@ -5886,6 +6044,22 @@ export interface DNSServerOptions {
   forwarder_warnings?: string[];
   // #2266: dnssec_validation "yes" with no trust anchor validates nothing.
   dnssec_warnings?: string[];
+  // #4562: the group's slice of the API's per-driver option table. Absent
+  // field = applied by every driver in the group.
+  option_support?: Record<string, DNSOptionSupport>;
+  // Set when a driver in the group applies no option at all.
+  options_unmanaged_note?: string | null;
+  // Stored non-default values a (non-Technitium) driver does not apply.
+  unapplied_warnings?: string[];
+}
+
+/** One row of the per-driver option table for one group (#4562). `locked`:
+ *  not applied and the stored value already does nothing, so disable it. */
+export interface DNSOptionSupport {
+  state: "partial" | "not_applied";
+  drivers: string[];
+  note: string;
+  locked: boolean;
 }
 
 /** A curated public upstream resolver (issue #877). ``tls_hostname`` is the
@@ -6018,7 +6192,7 @@ export interface DNSZone {
   // #1762 — signed on a group with more than one DNS server, each signing
   // with its own keys (validating resolvers SERVFAIL on the mismatch).
   dnssec_multi_signer?: boolean;
-  /** #1783 - signed on a Technitium group; SpatiumDDI won't keep it signed (#1767). */
+  /** Signed on an agentless Technitium API group; SpatiumDDI won't keep it signed. */
   dnssec_unmanaged_warning?: boolean;
   auto_tls_probe?: boolean;
   dnssec_policy_id?: string | null;
@@ -6173,10 +6347,18 @@ export interface DelegationPreview {
   existing_glue_records: DelegationRecord[];
   warnings: string[];
   child_apex_ns_count: number;
+  // The view the parent zone is pinned to; null renders in every view (#4389).
+  parent_view_name?: string | null;
+  // Rows that would sit beside a CNAME in the parent; apply refuses (#4388).
+  cname_conflicts?: string[];
 }
 
 export type DelegationPreviewResponse =
-  | { has_parent: false }
+  | {
+      has_parent: false;
+      reason?: string | null;
+      parent_zone_name?: string | null;
+    }
   | DelegationPreview;
 
 // Zone-template wizard catalog. Templates carry a parameter manifest
@@ -6198,6 +6380,57 @@ export interface ZoneTemplate {
   description: string;
   parameters: ZoneTemplateParameter[];
   record_count: number;
+  version?: string | null;
+  source?: string | null;
+}
+
+// Applying a template to an existing zone (#2183).
+export type ApplyTemplateStatus =
+  | "add"
+  | "present"
+  | "conflict"
+  | "unsupported";
+
+export interface ApplyTemplateItem {
+  name: string;
+  record_type: string;
+  value: string;
+  ttl: number | null;
+  priority: number | null;
+  weight: number | null;
+  port: number | null;
+  status: ApplyTemplateStatus;
+  reason: string | null;
+  existing_id: string | null;
+}
+
+export interface ApplyTemplatePreview {
+  zone_id: string;
+  zone_name: string;
+  template_id: string;
+  template_name: string;
+  template_version: string | null;
+  source: string | null;
+  items: ApplyTemplateItem[];
+  add: number;
+  present: number;
+  conflict: number;
+  unsupported: number;
+}
+
+export interface ApplyTemplateRequest {
+  template_id: string;
+  params: Record<string, string>;
+  skip_conflicts?: boolean;
+}
+
+export interface ApplyTemplateResult {
+  zone_id: string;
+  template_id: string;
+  created: number;
+  present: number;
+  skipped: ApplyTemplateItem[];
+  target_serial: number | null;
 }
 
 export interface ZoneTemplateCatalog {
@@ -6435,13 +6668,18 @@ export interface ZoneDnssecInfo {
   dnssec_policy_id: string | null;
   dnssec_ds_records: string[];
   dnssec_synced_at: string | null;
+  // #4566 — when the DS set replaced an earlier one (keys regenerated or
+  // rolled on the server); null for the first DS after signing.
+  dnssec_ds_changed_at?: string | null;
   keys: DNSKeyState[];
   // #1762 — see Zone.dnssec_multi_signer; signing_servers is the group's count.
   dnssec_multi_signer?: boolean;
   signing_servers?: number;
-  // #1783 - the group runs Technitium; sign / re-sign are refused (#1767).
+  // The group runs the agentless Technitium API driver; sign / re-sign are refused.
   signing_unmanaged?: boolean;
   dnssec_unmanaged_warning?: boolean;
+  /** #4623 — a stored custom policy the group's PowerDNS servers ignore. */
+  unapplied_warning?: string | null;
 }
 
 /** A reusable BIND9 dnssec-policy definition (issue #49). */
@@ -6467,6 +6705,13 @@ export const dnsApi = {
     api.get<DNSServerGroup[]>("/dns/groups").then((r) => r.data),
   getGroup: (id: string) =>
     api.get<DNSServerGroup>(`/dns/groups/${id}`).then((r) => r.data),
+  // #4193 — per-minute agent memory samples for the server modal's sparkline.
+  getMemoryHistory: (serverId: string, hours = 6) =>
+    api
+      .get<AgentMemoryHistory>(`/dns/servers/${serverId}/memory-history`, {
+        params: { hours },
+      })
+      .then((r) => r.data),
   // #3551 — estimated named memory against the agents' limit.
   getMemoryEstimate: (groupId: string) =>
     api
@@ -6773,10 +7018,27 @@ export const dnsApi = {
       .then((r) => r.data),
 
   // Zones
-  listZones: (groupId: string, params?: { tag?: string[] }) =>
+  // #4854 — a picker names the subnet it serves: a caller scoped to one
+  // subnet and one zone is refused the group's zone list (a type-level DNS
+  // read), so on a 403 it is given the zones it may write there instead.
+  listZones: (
+    groupId: string,
+    params?: { tag?: string[] },
+    subnetId?: string,
+  ) =>
     api
       .get<DNSZone[]>(`/dns/groups/${groupId}/zones`, { params })
-      .then((r) => r.data),
+      .then((r) => r.data)
+      .catch((e: unknown) => {
+        const status = (e as { response?: { status?: number } })?.response
+          ?.status;
+        if (status !== 403 || !subnetId) throw e;
+        return api
+          .get<DNSZone[]>(`/ipam/subnets/${subnetId}/writable-zones`, {
+            params: { group_id: groupId },
+          })
+          .then((r) => r.data);
+      }),
   createZone: (groupId: string, data: Partial<DNSZone>) =>
     api.post<DNSZone>(`/dns/groups/${groupId}/zones`, data).then((r) => r.data),
   updateZone: (groupId: string, zoneId: string, data: Partial<DNSZone>) =>
@@ -6820,6 +7082,12 @@ export const dnsApi = {
     api
       .post<DNSZone>(`/dns/groups/${groupId}/zones/${zoneId}/dnssec/unsign`)
       .then((r) => r.data),
+  ackZoneDnssecDsChange: (groupId: string, zoneId: string) =>
+    api
+      .post<ZoneDnssecInfo>(
+        `/dns/groups/${groupId}/zones/${zoneId}/dnssec/ack-ds-change`,
+      )
+      .then((r) => r.data),
   rolloverZoneDnssecKey: (groupId: string, zoneId: string, keyTag: number) =>
     api
       .post<{
@@ -6861,6 +7129,29 @@ export const dnsApi = {
   createZoneFromTemplate: (groupId: string, body: FromTemplateRequest) =>
     api
       .post<DNSZone>(`/dns/groups/${groupId}/zones/from-template`, body)
+      .then((r) => r.data),
+
+  previewApplyTemplate: (
+    groupId: string,
+    zoneId: string,
+    body: ApplyTemplateRequest,
+  ) =>
+    api
+      .post<ApplyTemplatePreview>(
+        `/dns/groups/${groupId}/zones/${zoneId}/apply-template/preview`,
+        body,
+      )
+      .then((r) => r.data),
+  applyTemplate: (
+    groupId: string,
+    zoneId: string,
+    body: ApplyTemplateRequest,
+  ) =>
+    api
+      .post<ApplyTemplateResult>(
+        `/dns/groups/${groupId}/zones/${zoneId}/apply-template`,
+        body,
+      )
       .then((r) => r.data),
 
   // TSIG keys (operator-managed named keys for RFC 2136 / AXFR auth)
@@ -7293,6 +7584,9 @@ export interface DNSBlockList {
   /** #3551 — set when a BIND9 group this list is applied to is estimated at
    *  80 % or more of its agents' memory limit. */
   memory_warning?: string | null;
+  /** #4573 / #4608 — set when a group the list is applied to has no server
+   *  that renders a blocklist (PowerDNS, Windows DNS, cloud DNS). */
+  unapplied_warning?: string | null;
 }
 
 export interface DNSBlockListFeedSkipped {
@@ -8872,6 +9166,8 @@ export interface DHCPServer {
   config_apply_at: string | null;
   /** #1077 — push spool as last reported; `null` = never reported. */
   spool_status: AgentSpoolStatus | null;
+  /** #4193 — actual memory use as last reported; `null` = never reported. */
+  memory_status?: AgentMemoryStatus | null;
   daemon_status: string | null;
   daemon_reason: string | null;
   daemon_status_since: string | null;
@@ -9307,6 +9603,30 @@ export interface VoIPVendor {
   options: VoIPVendorOption[];
 }
 
+// ── DHCP option 43 vendor presets (#4490) ───────────────────────────────
+
+export interface VendorPreset {
+  id: string;
+  vendor: string;
+  product: string;
+  description: string;
+  option_code: number;
+  min_controllers: number;
+  max_controllers: number;
+  controller_label: string;
+  vendor_class_match: string | null;
+  vendor_class_note: string;
+  source: string;
+}
+
+export interface VendorPresetEncoded {
+  preset_id: string;
+  option_code: number;
+  value: string;
+  byte_length: number;
+  vendor_class_match: string | null;
+}
+
 export interface PhoneOption {
   code: number;
   name?: string | null;
@@ -9640,6 +9960,13 @@ export const dhcpApi = {
         `/dhcp/servers/${serverId}/recent-events?limit=${limit}`,
       )
       .then((r) => r.data),
+  // #4193 — per-minute agent memory samples for the sparkline.
+  getMemoryHistory: (serverId: string, hours = 6) =>
+    api
+      .get<AgentMemoryHistory>(`/dhcp/servers/${serverId}/memory-history`, {
+        params: { hours },
+      })
+      .then((r) => r.data),
   getServerRenderedConfig: (serverId: string) =>
     api
       .get<DHCPRenderedConfigResponse>(
@@ -9717,6 +10044,13 @@ export const dhcpApi = {
       .then((r) => r.data),
   // Fleet-wide, fullest first (#942) — one round trip whose cost does not
   // grow with the number of scopes. Same dynamic-only filter as above.
+  // Free ranges to extend or add to a nearly-full pool (#4489). Read-only.
+  poolExpansionSuggestions: (poolId: string, limit = 5) =>
+    api
+      .get<DHCPPoolExpansion>(`/dhcp/pools/${poolId}/expansion-suggestions`, {
+        params: { limit },
+      })
+      .then((r) => r.data),
   fleetPoolOccupancy: (limit = 10) =>
     api
       .get<DHCPFleetPoolOccupancy>("/dhcp/pools/occupancy", {
@@ -9907,6 +10241,15 @@ export const dhcpApi = {
   // ── VoIP phone profiles (issue #112 phase 1) ────────────────────────
   listVoipVendors: () =>
     api.get<VoIPVendor[]>(`/dhcp/voip-options`).then((r) => r.data),
+  listVendorPresets: () =>
+    api.get<VendorPreset[]>(`/dhcp/vendor-presets`).then((r) => r.data),
+  encodeVendorPreset: (presetId: string, controllers: string[]) =>
+    api
+      .get<VendorPresetEncoded>(`/dhcp/vendor-presets/${presetId}/encode`, {
+        params: { controller: controllers },
+        paramsSerializer: { indexes: null },
+      })
+      .then((r) => r.data),
   listPhoneProfiles: (groupId: string) =>
     api
       .get<PhoneProfile[]>(`/dhcp/server-groups/${groupId}/phone-profiles`)
@@ -10096,6 +10439,26 @@ export interface DHCPPoolOccupancy {
   percent: number;
   /** Derived from mirrored lease rows, so its freshness follows the last lease pull. */
   computed_at: string;
+}
+
+/** One candidate range for a nearly-full pool (#4489). */
+export interface DHCPPoolExpansionSuggestion {
+  start_ip: string;
+  end_ip: string;
+  size: number;
+  /** extends_* touch the pool (merge into it); separate is a new pool. */
+  kind: "extends_after" | "extends_before" | "separate";
+  resulting_start: string | null;
+  resulting_end: string | null;
+  seen_answering: string[];
+  seen_answering_count: number;
+}
+
+export interface DHCPPoolExpansion {
+  pool_id: string;
+  scope_id: string;
+  subnet: string;
+  suggestions: DHCPPoolExpansionSuggestion[];
 }
 
 /** One row of the fleet-wide occupancy rollup (#942) — a pool plus the
@@ -10691,8 +11054,9 @@ export interface AgentLogScopeEcho {
 export interface DNSQueryLogRow {
   id: number;
   ts: string;
-  /** Which server logged it (#2120). */
-  server_id: string;
+  /** Which server logged it (#2120). NULL once the server was deleted
+   * (#4173); `server_name` is then the name it logged under. */
+  server_id: string | null;
   server_name: string;
   client_ip: string | null;
   client_port: number | null;
@@ -10725,6 +11089,18 @@ export interface DNSQueryLogRequest extends AgentLogScope {
   max_events?: number;
 }
 
+/** Filters an export honours: the query log's own request, minus paging. */
+export type DNSQueryExportParams = Omit<DNSQueryLogRequest, "max_events">;
+
+/** What the export response headers say about the file (#4171). */
+export interface DNSQueryExportResult {
+  filename: string;
+  rows: number;
+  /** More rows matched than the cap, so the file holds only the newest. */
+  truncated: boolean;
+  rowCap: number;
+}
+
 export interface DNSQueryLogResponse extends AgentLogScopeEcho {
   events: DNSQueryLogRow[];
   truncated: boolean;
@@ -10733,8 +11109,9 @@ export interface DNSQueryLogResponse extends AgentLogScopeEcho {
 export interface DHCPActivityLogRow {
   id: number;
   ts: string;
-  /** Which server logged it (#2120). */
-  server_id: string;
+  /** Which server logged it (#2120). NULL once the server was deleted
+   * (#4173); `server_name` is then the name it logged under. */
+  server_id: string | null;
   server_name: string;
   severity: string | null;
   code: string | null;
@@ -10899,6 +11276,8 @@ export interface RPZHitRow {
   id: string;
   ts: string;
   server_id: string | null;
+  /** Name at ingest; the only attribution once the server is deleted (#4173). */
+  server_name?: string | null;
   client_ip: string | null;
   qname: string | null;
   trigger: string;
@@ -11035,6 +11414,45 @@ export const logsApi = {
     api
       .post<DNSQueryLogResponse>("/logs/dns-queries", body)
       .then((r) => r.data),
+  /**
+   * Download exactly the DNS query-log slice the filters select (#4171) as CSV
+   * or JSON Lines. The server streams and caps the file; `truncated` says it
+   * stopped at the cap so the page can tell the operator to narrow the filter.
+   */
+  exportDnsQueries: async (
+    params: DNSQueryExportParams,
+    format: "csv" | "jsonl",
+  ): Promise<DNSQueryExportResult> => {
+    const query: Record<string, string> = {};
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== null && v !== undefined && v !== "") query[k] = String(v);
+    }
+    const res = await api
+      .get(`/logs/dns-queries/export.${format}`, {
+        params: query,
+        responseType: "blob",
+      })
+      .catch(rethrowBlobError);
+    const disp = (res.headers["content-disposition"] as string) || "";
+    const match = disp.match(/filename="?([^";]+)"?/i);
+    // YYYYMMDDTHHMM from the UTC ISO string, plus the Z the server's name has.
+    const stamp = `${new Date().toISOString().replace(/[-:]/g, "").slice(0, 13)}Z`;
+    const filename = match ? match[1] : `dns-queries-${stamp}.${format}`;
+    const url = URL.createObjectURL(new Blob([res.data as BlobPart]));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    return {
+      filename,
+      rows: Number(res.headers["x-export-rows"] ?? 0),
+      truncated: res.headers["x-export-truncated"] === "true",
+      rowCap: Number(res.headers["x-export-row-cap"] ?? 0),
+    };
+  },
   dnsQueryAnalytics: (body: DNSQueryAnalyticsRequest) =>
     api
       .post<DNSQueryAnalyticsResponse>("/logs/dns-queries/analytics", body)
@@ -12029,17 +12447,12 @@ export interface ChangeRequestListParams {
   offset?: number;
 }
 
-// Threshold actions an approval policy can gate (mirror the backend
-// ``APPROVAL_POLICY_ACTIONS`` frozenset).
-export const APPROVAL_POLICY_ACTIONS = [
-  "delete",
-  "bulk_delete",
-  "bulk_edit",
-  "bulk_allocate",
-  "factory_reset",
-  "import_commit",
-] as const;
-export type ApprovalPolicyAction = (typeof APPROVAL_POLICY_ACTIONS)[number];
+// What the server can gate (#4910): the (action, resource_type) pairs a policy
+// may be saved for, read from the server, not kept here.
+export interface GateablePair {
+  action: string;
+  resource_type: string;
+}
 
 export interface ApprovalPolicy {
   id: string;
@@ -12078,6 +12491,30 @@ export const changeRequestsApi = {
     api
       .get<ChangeRequest[]>("/change-requests", { params })
       .then((r) => r.data),
+  // One window plus the number matching the filter (X-Total-Count), so the
+  // admin queue can say how many it did not draw (#4383). ``states`` is sent
+  // as the API's comma list.
+  listPage: (
+    params: Omit<ChangeRequestListParams, "state"> & {
+      states?: ChangeRequestState[];
+    } = {},
+  ) => {
+    const { states, ...rest } = params;
+    return api
+      .get<ChangeRequest[]>("/change-requests", {
+        params: {
+          ...rest,
+          ...(states?.length ? { state: states.join(",") } : {}),
+        },
+      })
+      .then((r) => {
+        const header = Number(r.headers?.["x-total-count"]);
+        return {
+          items: r.data,
+          total: Number.isFinite(header) ? header : r.data.length,
+        };
+      });
+  },
   get: (id: string) =>
     api.get<ChangeRequest>(`/change-requests/${id}`).then((r) => r.data),
   // No dedicated pending-count endpoint server-side — derive the badge from
@@ -12108,6 +12545,10 @@ export const changeRequestsApi = {
       .then((r) => r.data),
   listPolicies: () =>
     api.get<ApprovalPolicy[]>("/change-requests/policies").then((r) => r.data),
+  gateablePairs: () =>
+    api
+      .get<GateablePair[]>("/change-requests/policies/gateable")
+      .then((r) => r.data),
   createPolicy: (body: ApprovalPolicyWrite) =>
     api
       .post<ApprovalPolicy>("/change-requests/policies", body)
@@ -12118,7 +12559,7 @@ export const changeRequestsApi = {
   // inline. Return the FULL axios response so callers can route it through
   // ``handleApprovalQueued``; strengthening edits + lock-off return the
   // 200/204 inline path. (See featureModulesApi.toggle for the same shape.)
-  updatePolicy: (id: string, body: ApprovalPolicyWrite) =>
+  updatePolicy: (id: string, body: Partial<ApprovalPolicyWrite>) =>
     api.put<ApprovalPolicy | ChangeRequestQueued>(
       `/change-requests/policies/${id}`,
       body,
@@ -12181,6 +12622,11 @@ export interface ProvisioningRequest {
   // Name of the IPAM template args.template_id names, resolved server-side so
   // viewers without read on IPAM templates still get it (#3649).
   template_name?: string | null;
+  // Whether the caller may approve this row, from the approve endpoint's own
+  // check (#4241); false once the row is no longer pending.
+  can_approve: boolean;
+  // The server's refusal text for a pending row that is not approvable.
+  approve_blocked_reason: string | null;
 }
 
 export interface ProvisioningRequestListParams {
@@ -12366,6 +12812,9 @@ export interface VersionInfo {
   latest_checked_at: string | null;
   release_check_enabled: boolean;
   latest_check_error: string | null;
+  // "unreachable" = no route to GitHub (DNS / connect / timeout; normal for
+  // an air-gapped install), "http" = GitHub answered with an error. #4799
+  latest_check_error_kind?: "unreachable" | "http" | null;
   // Appliance mode — true when the API runs on the SpatiumDDI OS
   // appliance ISO. Gates the "Appliance" sidebar entry and the
   // /appliance route. Phase 4 (issue #134).
@@ -12486,6 +12935,34 @@ export const applianceApi = {
     api
       .delete<RemovableResponse>(
         `/appliance/appliances/${applianceId}/removable/${encodeURIComponent(name)}`,
+      )
+      .then((r) => r.data),
+  /**
+   * #4428 — additional network interfaces on one appliance (addresses,
+   * 802.1Q VLANs, static routes). Desired state lives on the appliance
+   * row; the node applies it with a rollback if it loses the control
+   * plane, and reports the verdict on its heartbeat.
+   */
+  getNetworkInterfaces: (applianceId: string) =>
+    api
+      .get<NetworkInterfacesResponse>(
+        `/appliance/appliances/${applianceId}/network-interfaces`,
+      )
+      .then((r) => r.data),
+  putNetworkInterfaces: (
+    applianceId: string,
+    interfaces: NetworkInterfaceInput[],
+  ) =>
+    api
+      .put<NetworkInterfacesResponse>(
+        `/appliance/appliances/${applianceId}/network-interfaces`,
+        { interfaces },
+      )
+      .then((r) => r.data),
+  deleteNetworkInterface: (applianceId: string, name: string) =>
+    api
+      .delete<NetworkInterfacesResponse>(
+        `/appliance/appliances/${applianceId}/network-interfaces/${encodeURIComponent(name)}`,
       )
       .then((r) => r.data),
 };
@@ -12772,6 +13249,11 @@ export const applianceTlsApi = {
     api
       .get<ApplianceCertificateDetail>(`/appliance/tls/${id}`)
       .then((r) => r.data),
+  // Public certificate PEM, for a standalone agent's TLS_CA_PATH (#4660).
+  downloadPem: (id: string) =>
+    api
+      .get<string>(`/appliance/tls/${id}/pem`, { responseType: "text" })
+      .then((r) => r.data),
   upload: (body: CertificateUploadPayload) =>
     api
       .post<ApplianceCertificate>("/appliance/tls/upload", body)
@@ -12951,6 +13433,8 @@ export interface ApplianceRelease {
 export interface ApplianceReleasesResponse {
   installed_version: string;
   releases: ApplianceRelease[];
+  // Why `releases` is empty when the GitHub fetch failed (#4799).
+  fetch_error?: "unreachable" | "rate_limited" | "error" | null;
 }
 
 // #294 — read-only. The old one-click `apply` (+ `log` poll) drove a
@@ -13412,6 +13896,9 @@ export interface PairingCodeCreated {
   max_claims: number | null;
   note: string | null;
   created_at: string;
+  // #4659 — set when the code was minted while appliance registration is
+  // off, so an appliance using it cannot register yet.
+  warning?: string | null;
 }
 
 export interface PairingCodeRow {
@@ -13588,8 +14075,9 @@ export interface ApplianceRow {
   resolver_status: string | null;
   /** Issue #155 — per-host APT host-config state the supervisor reported:
    *  "synced" / "proxy-failed" / "mirror-unreachable" / "signature-mismatch"
-   *  / "no-sources" / "unmanaged", or null on non-appliance / pre-#155 /
-   *  never-reported rows. */
+   *  / "no-sources" / "unmanaged", or "update-stale" (#4800: the last
+   *  apt-get update is over 3 days old or never succeeded), or null on
+   *  non-appliance / pre-#155 / never-reported rows. */
   apt_state: string | null;
   desired_appliance_version: string | null;
   desired_slot_image_url: string | null;
@@ -13641,6 +14129,10 @@ export interface ApplianceRow {
   // or null on the first heartbeat / before any role assignment.
   role_switch_state: string | null;
   role_switch_reason: string | null;
+  // #4646 — assigned roles the supervisor did not start because the control
+  // plane has no agent key for them (``dns-bind9``, ``dhcp`` …). Empty =
+  // nothing waiting.
+  roles_awaiting_key?: string[];
   // #170 Wave E — supervisor's service-container watchdog. Free-form
   // map keyed by compose service name (``dns-bind9`` / ``dns-powerdns``
   // / ``dns-technitium`` / ``dhcp-kea``); each value carries the
@@ -13671,6 +14163,10 @@ export interface ApplianceRow {
       state: "applying" | "retrying" | "failing";
       attempts: number;
       at: string | null;
+      // The host runner's own verdict for the plane, when it left one
+      // (timezone only today, #4416): e.g. ``unknown_timezone``.
+      reason?: string;
+      requested?: string;
     }
   >;
   // #395 — host-migration reconcile health. Keyed by patch id (e.g.
@@ -13697,12 +14193,22 @@ export interface ApplianceRow {
     nodes_ready?: number;
     pods_total?: number;
     pods_by_phase?: Record<string, number>;
+    // #4707 — present when a trial slot was committed although its control
+    // chart never applied (a revert was unsafe: the migrate Job had run).
+    control_plane_not_converged?: {
+      version?: string;
+      at?: string;
+      detail?: string;
+    };
     // #999 Part A — raw md / multipath reading, with NO verdict attached
     // (the appliance row carries that in `storage_findings` below). Typed
     // as the reading rather than as `NodeStorage` on purpose: `findings`
     // is added by the cluster-health merge and is absent here, so the
     // wider type would let a caller read `undefined` and type-check.
     storage?: NodeStorageReading;
+    // #4731 — per-disk SMART / wear reading. Absent = the supervisor shipped
+    // none (old, or no collector): UNKNOWN, never healthy.
+    disk_health?: DiskHealthReading;
   };
   // #999 Part A — storage redundancy, classified server-side by the same
   // function that backs the `appliance_storage_degraded` alert and the
@@ -13713,6 +14219,16 @@ export interface ApplianceRow {
   // False = the supervisor never looked (too old to collect it), which is
   // UNKNOWN — distinct from "looked and found no arrays".
   storage_reported: boolean;
+  // #4731 — per-disk SMART / wear verdict, classified server-side by the
+  // function behind the `appliance_disk_smart_failing` and
+  // `appliance_disk_wear_high` alerts. `disk_reported` false = no current
+  // reading (UNKNOWN); a reported node with `disk_smart_available_count`
+  // 0 has only disks that hide SMART ("not available").
+  disk_findings: DiskFinding[];
+  disk_worst_severity: string | null;
+  disk_reported: boolean;
+  disk_smart_available_count: number;
+  disk_count: number;
   // #2400 — /var low or under the kubelet eviction headroom. Null = fine
   // or unknown (no reading, or a stale one).
   var_disk_finding?: VarDiskFinding | null;
@@ -14189,7 +14705,31 @@ export interface AvailableUpgradeImages {
   fleet: FleetArchitectures;
 }
 
+// #4727 — an upgrade image on a mounted removable disk (USB stick).
+export interface MediaUpgradeImage {
+  mount: string;
+  filename: string;
+  size_bytes: number;
+  appliance_version: string | null;
+  architecture: string | null;
+  sha256: string | null;
+  // Empty when importable; otherwise why it cannot be.
+  problems: string[];
+}
+
 export const applianceUpgradeImagesApi = {
+  // Images on the removable disks mounted on the node serving the request.
+  listMedia: () =>
+    api
+      .get<{ images: MediaUpgradeImage[] }>("/appliance/upgrade-images/media")
+      .then((r) => r.data.images),
+  importFromMedia: (mount: string, filename: string) =>
+    api
+      .post<UpgradeImage>("/appliance/upgrade-images/import-from-media", {
+        mount,
+        filename,
+      })
+      .then((r) => r.data),
   list: () =>
     api
       .get<{ images: UpgradeImage[] }>("/appliance/upgrade-images")
@@ -14436,6 +14976,89 @@ export interface RemovableMountRequest {
   name: string;
 }
 
+/** #4428 — one static route on an additional interface. */
+export interface NetworkRoute {
+  destination: string;
+  gateway: string | null;
+  metric: number | null;
+}
+
+/** #4428 — what the operator submits for one additional interface. */
+export interface NetworkInterfaceInput {
+  kind: "ethernet" | "vlan";
+  name?: string | null;
+  parent?: string | null;
+  vlan_id?: number | null;
+  addresses: string[];
+  mtu?: number | null;
+  up: boolean;
+  routes: { destination: string; gateway: string; metric?: number | null }[];
+  description?: string | null;
+}
+
+/**
+ * `active` — applied and up. `inactive` — applied, link down (no cable).
+ * `confirming` — applied; the node rolls back unless the control plane is
+ * still reachable. `pending` — not applied yet. `reverted` — the node lost
+ * contact after applying and restored the previous config, so the desired
+ * set is NOT in force. `failed` — the runner refused or failed it.
+ * `unreported` — the node has not said.
+ */
+export type NetworkInterfaceState =
+  | "active"
+  | "inactive"
+  | "confirming"
+  | "pending"
+  | "reverted"
+  | "failed"
+  | "unreported";
+
+export interface NetworkInterface {
+  name: string;
+  kind: "ethernet" | "vlan";
+  parent: string | null;
+  vlan_id: number | null;
+  addresses: string[];
+  mtu: number | null;
+  up: boolean;
+  routes: NetworkRoute[];
+  description: string | null;
+  state: NetworkInterfaceState;
+  detail: string | null;
+  live_addresses: string[];
+  live_state: string | null;
+  live_carrier: boolean | null;
+}
+
+/** One interface the node reports, managed or not. */
+export interface NetworkNic {
+  name: string;
+  kind: string;
+  parent: string | null;
+  vlan_id: number | null;
+  master: string | null;
+  state: string;
+  carrier: boolean | null;
+  mtu: number | null;
+  mac: string | null;
+  addresses: string[];
+  managed: boolean;
+  /** Why this one cannot be managed here (primary, default route …). */
+  protected_reason: string | null;
+}
+
+export interface NetworkInterfacesResponse {
+  /** False = the node has not reported its interfaces: unknown, not "none". */
+  reported: boolean;
+  hostname: string;
+  interfaces: NetworkInterface[];
+  nics: NetworkNic[];
+  /** `applied` | `pending-confirm` | `reverted` | `failed` | null. */
+  apply_state: string | null;
+  apply_error: string | null;
+  revert_seconds: number;
+}
+
 /** #999 Part B — an md / multipath management action. */
 export interface StorageActionRequest {
   action:
@@ -14477,6 +15100,39 @@ export interface StorageFinding {
  * rides in an `ApplianceRow`'s `cluster_health` JSONB — no verdict, and
  * the row carries the classification in its own `storage_findings`.
  */
+export interface DiskReading {
+  name: string;
+  model: string | null;
+  serial: string | null;
+  firmware: string | null;
+  protocol: string | null;
+  size_bytes: number | null;
+  // False = the disk hides SMART (virtual disk, RAID volume).
+  smart_available: boolean;
+  smart_passed: boolean | null;
+  temperature_c: number | null;
+  power_on_hours: number | null;
+  percentage_used: number | null;
+  available_spare: number | null;
+  available_spare_threshold: number | null;
+  media_errors: number | null;
+  reallocated_sectors: number | null;
+  pending_sectors: number | null;
+}
+
+export interface DiskHealthReading {
+  smartctl_available: boolean;
+  collected_at: number;
+  disks: DiskReading[];
+}
+
+export interface DiskFinding {
+  severity: string;
+  kind: string;
+  disk: string;
+  detail: string;
+}
+
 export interface NodeStorageReading {
   md_supported: boolean;
   md_arrays: MdArray[];
@@ -21762,7 +22418,78 @@ export interface E911Location {
   evidence: E911Evidence[];
 }
 
+// The resolution trail (#3598): who looked up which device's location.
+// Behind its own permission, `e911_resolution_log`, not `e911_location`.
+export interface E911ResolutionRow {
+  id: string;
+  kind: "lookup" | "counter";
+  queried_at: string;
+  identity_kind: string;
+  identity_value: string;
+  actor_kind: "user" | "api_token" | "device_self";
+  actor_id: string | null;
+  actor_label: string | null;
+  source_ip: string | null;
+  erl_id: string | null;
+  erl_name: string | null;
+  rule_matched: string | null;
+  confidence: string;
+  degraded_reason: string | null;
+  evidence_age_seconds: number | null;
+  window_start: string | null;
+  suppressed_count: number | null;
+}
+
+export interface E911ResolutionList {
+  items: E911ResolutionRow[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface E911ResolutionQuery {
+  identity?: string;
+  identity_kind?: "ip" | "mac" | "chassis_port";
+  since?: string;
+  until?: string;
+  actor_id?: string;
+  actor_kind?: "user" | "api_token" | "device_self";
+  confidence?: "observed" | "degraded" | "none";
+  erl_id?: string;
+  kind?: "lookup" | "counter";
+}
+
 export const e911Api = {
+  listResolutionLog: (
+    params?: E911ResolutionQuery & { limit?: number; offset?: number },
+  ) =>
+    api
+      .get<E911ResolutionList>("/e911/resolution-log", { params })
+      .then((r) => r.data),
+  downloadResolutionLog: async (params?: E911ResolutionQuery) => {
+    const res = await api
+      .get("/e911/resolution-log/export.csv", {
+        params,
+        responseType: "blob",
+      })
+      .catch(rethrowBlobError);
+    const disp = String(res.headers["content-disposition"] ?? "");
+    const match = disp.match(/filename="?([^"]+)"?/);
+    const ts = new Date()
+      .toISOString()
+      .slice(0, 19)
+      .replace(/[-:]/g, "")
+      .replace("T", "-");
+    const blob = new Blob([res.data as BlobPart]);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = match ? match[1] : `e911-resolution-log-${ts}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  },
   listErls: (params?: ERLListQuery) =>
     api.get<ERLListResponse>("/e911/erls", { params }).then((r) => r.data),
   getErl: (id: string) => api.get<ERL>(`/e911/erls/${id}`).then((r) => r.data),

@@ -726,6 +726,30 @@ class Appliance(Base):
         server_default=sa.text("'[]'::jsonb"),
     )
 
+    # #4428 — additional (non-primary) network interfaces this node should
+    # carry: static addresses, 802.1Q VLAN sub-interfaces, static routes,
+    # MTU and up/down. Shape: a list of
+    # ``{"name", "kind": "ethernet"|"vlan", "parent", "vlan_id",
+    # "addresses": ["10.9.0.2/24"], "mtu", "up",
+    # "routes": [{"destination", "gateway", "metric"}], "description"}``;
+    # ``[]`` means nothing is managed, which is also how a removal reaches
+    # the host.
+    #
+    # PER-APPLIANCE, like ``desired_removable_mounts``: a NIC, its VLANs and
+    # the route back to a DHCP relay exist on one box, so a fleet-wide
+    # setting would ask every other node to configure hardware it does not
+    # have. The PRIMARY connection is NOT in this list and cannot be added
+    # to it — it stays owned by the installer / STATE / ``spatium-etc-render``.
+    #
+    # The DESIRED set only. What the node actually runs, and how the last
+    # apply went, ride inside ``cluster_health["netif"]`` (#402 pattern).
+    desired_network_interfaces: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=list,
+        server_default=sa.text("'[]'::jsonb"),
+    )
+
     # #593 — the supervisor refused a firewall drop-in that would have closed
     # etcd's peer port on this node while k3s still considers it an etcd member
     # (a stale/diverged appliance row). Shape:
@@ -749,6 +773,16 @@ class Appliance(Base):
     # in the red banner.
     role_switch_state: Mapped[str | None] = mapped_column(String(16), nullable=True)
     role_switch_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # #4646 — assigned roles the supervisor did NOT start because the control
+    # plane has no agent key for them (``dns-bind9``, ``dhcp`` …). ``[]`` =
+    # nothing waiting. Overwritten each heartbeat that carries the field; an
+    # older supervisor omits it and the stored value is left alone.
+    roles_awaiting_key: Mapped[list[str]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=list,
+        server_default=sa.text("'[]'::jsonb"),
+    )
 
     # #170 Wave E — service-container watchdog payload from the
     # supervisor. Free-form ``{<compose-service>: {role, status,

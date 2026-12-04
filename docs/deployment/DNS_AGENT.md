@@ -367,8 +367,33 @@ the body shape / the "200 while ops are pending" fast path /
 ETag is the stored body's and no longer folds the ops page in, so a page
 does not rotate it — the fast path answers 200 with the same ETag and the
 next page, and the poll after the last ack answers 304 instead of
-re-sending the whole body. The agent never short-circuits on an unchanged
-ETag (it saves, compares `structural_etag`, drains the ops).
+re-sending the whole body. An agent of an older release never short-circuits
+on an unchanged ETag (it saves, compares `structural_etag`, drains the ops);
+one of this release does, as below.
+
+*Draining a long queue ([#5025](https://github.com/spatiumnorth/spatiumddi/issues/5025)).*
+Re-sending, re-parsing and re-saving the body for every 5,000-op page was most
+of the time a bulk load took to drain (250 MB per page at 1M devices, and the
+queue fell at 61 to 76 ops/s whatever the hardware). Three changes:
+
+- **Ops-only replies.** An agent whose live, cleanly applied bundle is the one
+  it presents in `If-None-Match` also sends `X-Spatium-Ops-Only: 1`. When that
+  ETag is the stored bundle's and ops are pending, the control plane answers
+  `200` with the same head (`etag`, `pending_record_ops`,
+  `pending_ops_remaining`) plus `"ops_only": true` and no body: the body is not
+  loaded or streamed. The agent applies the page against the bundle it holds
+  and does not touch `config/current.json`, so the invariant that every body
+  an agent holds covers every op it applied still stands, and a restart still
+  serves from a valid cache (non-negotiable #5). Without the header (every
+  agent of an older release), with another ETag, or with nothing pending, the
+  answer is exactly what it was. The agent withholds the header while a
+  bundle is quarantined, zones are held back or refused, the verdict is not
+  healthy, a startup hold is on, or its cache is not the live ETag.
+- **A full reply with the ETag already held** (a new agent against an older
+  control plane) is read only as far as its head: the agent closes the
+  connection, and neither spools, parses nor re-saves the body.
+- **Ops of one zone share an UPDATE** and the served-serial sweep stays off the
+  page cycle; see the BIND9 driver ([DNS_DRIVERS.md](../drivers/DNS_DRIVERS.md#batched-record-ops-5025)).
 
 *The newest render is served, current or not.* A long-poll serves the
 newest bundle the running release stored, even when changes have been
@@ -505,6 +530,21 @@ only apply it when the container starts as root; under a random uid
 (OpenShift restricted SCC) it logs that it was ignored and the image default
 stays.
 
+### PowerDNS: emptying the server (`PDNS_ALLOW_EMPTY_RETIRE`, #4564)
+
+The PowerDNS agent deletes the zones a bundle drops. When one confirmed
+apply would delete **every** zone the agent manages, it deletes none: it
+logs `powerdns_zone_retire_held_all`, reports a warning on the server row
+(`holding deletion of all N managed zones; the bundle carries none`) and
+leaves its ledger unchanged. This covers an explicit empty zone list as
+well as a bundle that carries none of the managed zones. Normal removal
+resumes by itself once a later bundle carries at least one zone, and
+removing part of the zones is never held. A server managing a single zone
+that the bundle drops counts as "all", so that zone is held too.
+
+To really empty the server, set `PDNS_ALLOW_EMPTY_RETIRE=1` in the PowerDNS
+agent's environment (`1`, `true`, `yes` or `on`). Default: unset.
+
 ### Last-known-good revert (issue #882)
 
 Offline operation covers a *missing* control plane. It does not cover a
@@ -560,6 +600,14 @@ exits during its first start is reported as such instead of as started.
 On restart the agent checks the quarantine before re-applying `current.json`:
 a container that crash-loops must not re-break itself with the bundle that
 broke it.
+
+**Resolver cache ceiling (#4185).** The agent writes `max-cache-size` into
+`options {}`, which BIND applies to each recursive view's own cache. Precedence:
+the server group's `max_cache_size` (carried in the bundle's `options`), then
+the `NAMED_MAX_CACHE_SIZE` env var, then a quarter of the container's memory
+limit split across the recursive views. `unlimited` and `0` are refused by the
+API and ignored by the agent (`bind9_max_cache_size_ignored`). See
+`docs/features/DNS.md` section 8.0 for sizing guidance.
 
 **A bundle the daemon dies on is not re-applied blindly either (#2019).**
 The quarantine only hears of failures the agent survives. A bundle too big
@@ -977,7 +1025,7 @@ them nor manages that transfer.
 | **Bootstrap PSK** | `DNS_AGENT_KEY` env var on both control plane and agent. 32-byte random (`openssl rand -hex 32`). Rotatable. Compared with `hmac.compare_digest`. |
 | **Agent token** | JWT (HS256) signed by control-plane `SECRET_KEY`, 24 h lifetime, rotated silently via heartbeat response if within 12 h of expiry. Claims: `sub=server_id`, `agent_id`, `fingerprint`, `exp`. |
 | **TSIG keys** | Generated by control plane on zone bind, stored encrypted at rest (Fernet, `SECRET_KEY`-derived). Transmitted to agent inside the config bundle over TLS. Agent writes to `tsig/ddns.key` at 0600, referenced by `named.conf` via `include`. |
-| **TLS** | Agent↔CP is HTTPS-only. CP cert verified against the system CA bundle, or against `TLS_CA_PATH` for a private CA or self-signed cert (#1220). `TLS_PINNED_CERTS_PATH` trusts exactly the certificates in a file, with no hostname check; the appliance chart points it at the supervisor's pinned control-plane certificate (#1281). `SPATIUM_INSECURE_SKIP_TLS_VERIFY=1` turns verification off, lab only, with a warning on every start. Precedence: `TLS_PINNED_CERTS_PATH`, then `TLS_CA_PATH`, then the skip. |
+| **TLS** | Agent↔CP is HTTPS-only. CP cert verified against the system CA bundle, or against `TLS_CA_PATH` for a private CA or self-signed cert (#1220); the hostname in the control-plane URL must be in the certificate's SANs, and an appliance's certificate can be downloaded from Appliance → Fleet → Web UI Certificate ([#4660](https://github.com/spatiumnorth/spatiumddi/issues/4660), see [Docker](DOCKER.md)). `TLS_PINNED_CERTS_PATH` trusts exactly the certificates in a file, with no hostname check; the appliance chart points it at the supervisor's pinned control-plane certificate (#1281). `SPATIUM_INSECURE_SKIP_TLS_VERIFY=1` turns verification off, lab only, with a warning on every start. Precedence: `TLS_PINNED_CERTS_PATH`, then `TLS_CA_PATH`, then the skip. |
 | **RBAC between agents** | An agent's JWT is scoped to its `server_id`. Config endpoint rejects requests for any other server. Record ops are likewise `server_id`-scoped; an agent cannot fetch another server's TSIG keys. |
 | **Audit** | Every config apply, op-apply, token rotation, and failed auth is audit-logged on the control plane. Agent-local audit is kept on disk for 7 days (rotated) and surfaced via `/agents/{id}/diagnostics`. |
 
@@ -1052,9 +1100,10 @@ Both must survive restarts → named volumes in Compose / PVCs in K8s.
 
 **One `StatefulSet` per `DNSServer` row** (umbrella chart,
 `charts/spatiumddi/templates/dns-agent.yaml`), not per group. Headless
-`Service` per StatefulSet (ClusterIP=None) plus an externally-exposed
-`Service` of type `LoadBalancer` or `NodePort` for DNS traffic (UDP/TCP
-53). On the appliance chart
+`Service` per StatefulSet (ClusterIP=None) plus a per-server `Service` for
+DNS traffic (UDP/TCP 53), `ClusterIP` by default (#3229) and `LoadBalancer`
+or `NodePort` when you opt in (see
+[Exposing DNS to clients](KUBERNETES.md#exposing-dns-to-clients)). On the appliance chart
 (`charts/spatiumddi-appliance/templates/dns-bind9.yaml`) the same
 service-container runs as a per-role-labelled `DaemonSet` instead.
 
