@@ -849,7 +849,8 @@ async def _preview_text_to_store(
     requester (by id, in the list, and as its current preview once decided),
     and the approver's wording may name objects the requester cannot read (a
     DNS zone), so the preview is re-run as the requester, as for a failed
-    request, and that text is stored. If the requester's own preview is
+    request, and that text is stored, worded without any zone name (every
+    approver reads it, whatever they can read). If the requester's own preview is
     refused or cannot run, the text composed at submit stays.
     """
     if cr.origin != "portal" or cr.requested_by_user_id is None:
@@ -867,7 +868,7 @@ async def _preview_text_to_store(
         ).scalar_one_or_none()
         if requester is None:
             return cr.preview_text
-        with previewing_for_requester():
+        with previewing_for_requester(zone_free=True):
             again = await op.preview(db, requester, args)
         if again.ok and again.preview_text:
             return again.preview_text

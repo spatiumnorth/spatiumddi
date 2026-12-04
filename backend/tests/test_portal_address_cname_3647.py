@@ -49,8 +49,6 @@ async def _requester_hdr(db: AsyncSession) -> dict[str, str]:
             {"action": "write", "resource_type": "provisioning_request"},
             {"action": "read", "resource_type": "provisioning_request"},
             {"action": "read", "resource_type": "subnet"},
-            # A requester who reads the zone sees its name in the preview.
-            {"action": "read", "resource_type": "dns_zone"},
         ],
     )
     grp = Group(name=f"g-{uuid.uuid4().hex[:6]}")
@@ -84,7 +82,7 @@ async def test_submit_refused_when_name_holds_a_cname(
     # A fresh name is still accepted and promises its record.
     ok = await client.post("/api/v1/requests", headers=hdr, json=_body(sid, "10.98.5.31", "fresh"))
     assert ok.status_code == 201, ok.text
-    assert "publishes A fresh." in ok.text
+    assert "publishes A fresh in its DNS zone" in ok.text
 
 
 @pytest.mark.asyncio

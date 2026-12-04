@@ -640,7 +640,10 @@ async def get_current_preview(
     if cr.state != "pending":
         return stored
     from app.services.ai import operations  # noqa: PLC0415
-    from app.services.ai.operations import previewing_for_requester  # noqa: PLC0415
+    from app.services.ai.operations import (  # noqa: PLC0415
+        previewing_for_requester,
+        previewing_zone_free,
+    )
 
     op = operations.get_operation(cr.operation)
     if op is None:
@@ -658,6 +661,12 @@ async def get_current_preview(
             # The requester re-reads their own request: same view as at submit.
             with previewing_for_requester():
                 preview = await op.preview(db, current_user, args)
+        # The stored text names no zone, so "changed" compares like with like:
+        # the viewer's text above may name one they can read.
+        compare = preview.preview_text
+        if cr.origin == "portal" and preview.ok:
+            with previewing_zone_free():
+                compare = (await op.preview(db, current_user, args)).preview_text
     except HTTPException as exc:
         await db.rollback()
         return CurrentPreviewResponse(
@@ -681,7 +690,7 @@ async def get_current_preview(
     return CurrentPreviewResponse(
         preview_text=preview.preview_text,
         ok=True,
-        changed=preview.preview_text != cr.preview_text,
+        changed=compare != cr.preview_text,
     )
 
 

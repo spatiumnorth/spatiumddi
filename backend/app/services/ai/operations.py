@@ -343,14 +343,35 @@ def hidden_target_preview(
 _PREVIEW_FOR_REQUESTER: ContextVar[bool] = ContextVar("preview_for_requester", default=False)
 
 
+# A preview whose text is STORED on a portal request is read later by every
+# approver, whatever they may read, so it never names a DNS zone: the zone is
+# named only by a preview run live for the person reading it.
+_PREVIEW_ZONE_FREE: ContextVar[bool] = ContextVar("preview_zone_free", default=False)
+
+
 @contextmanager
-def previewing_for_requester() -> Iterator[None]:
-    """Run a preview for a portal requester (see ``_PREVIEW_FOR_REQUESTER``)."""
+def previewing_for_requester(*, zone_free: bool = False) -> Iterator[None]:
+    """Run a preview for a portal requester (see ``_PREVIEW_FOR_REQUESTER``).
+
+    ``zone_free`` is for a preview whose text is stored on the request.
+    """
     token = _PREVIEW_FOR_REQUESTER.set(True)
+    zone_token = _PREVIEW_ZONE_FREE.set(zone_free)
     try:
         yield
     finally:
+        _PREVIEW_ZONE_FREE.reset(zone_token)
         _PREVIEW_FOR_REQUESTER.reset(token)
+
+
+@contextmanager
+def previewing_zone_free() -> Iterator[None]:
+    """Word a preview as the one stored on a portal request is (no zone name)."""
+    token = _PREVIEW_ZONE_FREE.set(True)
+    try:
+        yield
+    finally:
+        _PREVIEW_ZONE_FREE.reset(token)
 
 
 def preview_is_for_requester() -> bool:
@@ -687,7 +708,11 @@ async def _preview_create_ip_address(
         zone = await db.get(DNSZone, zone_id) if zone_id else None
         rtype = "AAAA" if addr_obj.version == 6 else "A"
         # The zone is named only to a user who can read it.
-        shows_zone = zone is not None and _can_read_target(user, "dns_zone", zone.id)
+        shows_zone = (
+            zone is not None
+            and not _PREVIEW_ZONE_FREE.get()
+            and _can_read_target(user, "dns_zone", zone.id)
+        )
         if zone is not None:
             name_refusal = _hostname_zone_refusal(user, zone, args.hostname)
             if name_refusal is not None:
@@ -731,18 +756,28 @@ async def _preview_create_ip_address(
     return PreviewResult(ok=True, detail="ready", preview_text=", ".join(parts) + suffix)
 
 
-def _describe_address_warnings(warnings: list[dict[str, Any]], subnet: Subnet) -> str:
+def _describe_address_warnings(
+    warnings: list[dict[str, Any]],
+    subnet: Subnet,
+    user: User,
+    forward_zone_id: object = None,
+) -> str:
     """The create's confirm-or-force warnings as words for a request.
 
     The portal has no ``force`` (an approver does not override a collision), so
     each is a refusal. Another address is never named: the requester may not
-    hold read on it.
+    hold read on it, and a DNS zone is named only to a user who can read it.
     """
     parts: list[str] = []
     for w in warnings:
         kind = w.get("kind") or w.get("type")
         if kind == "fqdn_collision":
-            parts.append(f"the name {w.get('fqdn')} is already in use in that DNS zone")
+            fqdn = str(w.get("fqdn") or "")
+            if forward_zone_id is not None and _can_read_target(user, "dns_zone", forward_zone_id):
+                parts.append(f"the name {fqdn} is already in use in that DNS zone")
+            else:
+                # The host label only: the fqdn carries the zone's name.
+                parts.append(f"the name {fqdn.split('.', 1)[0]} is already in use in its DNS zone")
         elif kind == "mac_collision":
             parts.append(
                 f"MAC {w.get('mac_address')} is already recorded on another address in this IP space"
@@ -754,10 +789,17 @@ def _describe_address_warnings(warnings: list[dict[str, Any]], subnet: Subnet) -
             # Not the pool's bounds: the requester may hold no read on the scope.
             parts.append(f"{w.get('address')} is inside a DHCP dynamic pool")
         elif kind == "public_facing_private_ip":
-            parts.append(
-                f"{w.get('address') or 'a private address'} would be published into zone "
-                f"'{w.get('zone')}', which is in a public-facing DNS server group"
-            )
+            subject = w.get("address") or "a private address"
+            if w.get("zone_id") and _can_read_target(user, "dns_zone", w["zone_id"]):
+                parts.append(
+                    f"{subject} would be published into zone "
+                    f"'{w.get('zone')}', which is in a public-facing DNS server group"
+                )
+            else:
+                parts.append(
+                    f"{subject} would be published into a DNS zone in a public-facing "
+                    "DNS server group"
+                )
         else:
             parts.append(str(w.get("message") or kind))
     return (
@@ -843,7 +885,12 @@ async def _address_request_refusal(
         forward_zone_id=zone.id if zone is not None else None,
     )
     if warnings:
-        return HTTPException(status_code=409, detail=_describe_address_warnings(warnings, subnet))
+        return HTTPException(
+            status_code=409,
+            detail=_describe_address_warnings(
+                warnings, subnet, user, zone.id if zone is not None else None
+            ),
+        )
     return None
 
 

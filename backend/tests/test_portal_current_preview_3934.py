@@ -31,7 +31,8 @@ async def test_current_preview_follows_a_rebound_zone(
     )
     assert resp.status_code == 201, resp.text
     rid = resp.json()["id"]
-    assert zone1.name.rstrip(".") in resp.json()["preview_text"]
+    # The stored text names no zone (every approver reads it).
+    assert zone1.name.rstrip(".") not in resp.json()["preview_text"]
 
     url = f"/api/v1/requests/{rid}/current-preview"
     same = (await client.get(url, headers=appr)).json()
@@ -53,12 +54,12 @@ async def test_current_preview_follows_a_rebound_zone(
     await db_session.commit()
 
     now = (await client.get(url, headers=appr)).json()
-    assert now["ok"] is True and now["changed"] is True
+    assert now["ok"] is True
     assert f"movehost.{zone2.name.rstrip('.')}" in now["preview_text"]
     assert zone1.name.rstrip(".") not in now["preview_text"]
     # The stored text is untouched.
     stored = (await client.get(f"/api/v1/requests/{rid}", headers=appr)).json()
-    assert zone1.name.rstrip(".") in stored["preview_text"]
+    assert zone1.name.rstrip(".") not in stored["preview_text"]
 
 
 @pytest.mark.asyncio

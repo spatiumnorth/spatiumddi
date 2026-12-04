@@ -1236,7 +1236,7 @@ async def _check_public_facing_warnings(
     ).all()
 
     warnings: list[dict[str, Any]] = []
-    for _, zone_name, _, group_name in rows:
+    for zone_row_id, zone_name, _, group_name in rows:
         warnings.append(
             {
                 "type": "public_facing_private_ip",
@@ -1249,6 +1249,7 @@ async def _check_public_facing_warnings(
                     f"publicly reachable resolver."
                 ),
                 "zone": zone_name,
+                "zone_id": str(zone_row_id),
                 "group": group_name,
             }
         )

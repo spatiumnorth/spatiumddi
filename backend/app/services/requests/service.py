@@ -126,7 +126,7 @@ async def submit_request(
     # has no visibility of fails here rather than leaking it into the queue.
     # A per-resource gate the APPLIER must pass (write on the target block,
     # #3425) is not judged here: the approver's re-preview judges it.
-    with previewing_for_requester():
+    with previewing_for_requester(zone_free=True):
         preview = await op.preview(db, user, parsed)
     if not preview.ok:
         raise HTTPException(

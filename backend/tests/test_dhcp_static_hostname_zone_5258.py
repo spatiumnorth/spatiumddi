@@ -653,3 +653,136 @@ async def test_approved_request_preview_text_names_zone_only_to_a_reader(
         assert zone not in cur.json()["preview_text"]
     listed = await client.get("/api/v1/requests", headers=_auth(tok))
     assert zone not in listed.text
+
+
+@pytest.mark.asyncio
+async def test_stored_request_text_never_names_zone_a_reading_requester_can_read(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    from tests.test_self_service_requests import (
+        BARE_REQUESTER_PERMS,
+        MODULE,
+        _auth,
+        _enable_module,
+        _user,
+    )
+
+    scope_id, _ = await _setup(db_session)
+    zone = await _zone_name(db_session, scope_id)
+    scope = await db_session.get(DHCPScope, scope_id)
+    subnet_id = scope.subnet_id
+    await _enable_module(db_session, MODULE)
+    _, tok = await _user(
+        db_session,
+        name="req",
+        permissions=[
+            *BARE_REQUESTER_PERMS,
+            {"action": "read", "resource_type": "subnet"},
+            *_READ_ZONES,
+        ],
+    )
+    _, appr = await _user(
+        db_session,
+        name="appr",
+        permissions=[
+            {"action": "approve", "resource_type": "change_request"},
+            {"action": "read", "resource_type": "change_request"},
+            {"action": "write", "resource_type": "subnet"},
+            {"action": "read", "resource_type": "subnet"},
+            {"action": "write", "resource_type": "ip_address"},
+            {"action": "read", "resource_type": "ip_address"},
+        ],
+    )
+    await db_session.commit()
+    sub = await client.post(
+        "/api/v1/requests",
+        headers=_auth(tok),
+        json={
+            "kind": "ip_address",
+            "args": {"subnet_id": str(subnet_id), "address": "10.61.0.91", "hostname": "web"},
+            "justification": "please",
+        },
+    )
+    assert sub.status_code == 201, sub.text
+    rid = sub.json()["id"]
+    assert zone not in sub.text
+
+    async def approver_sees() -> list[str]:
+        by_id = await client.get(f"/api/v1/requests/{rid}", headers=_auth(appr))
+        listed = await client.get("/api/v1/requests", headers=_auth(appr))
+        assert by_id.status_code == 200 and listed.status_code == 200
+        return [by_id.text, listed.text]
+
+    assert all(zone not in t for t in await approver_sees())
+    # The requester, who can read the zone, still sees it named in their own live preview.
+    mine = await client.get(f"/api/v1/requests/{rid}/current-preview", headers=_auth(tok))
+    assert zone in mine.json()["preview_text"]
+
+    done = await client.post(
+        f"/api/v1/requests/{rid}/approve", headers=_auth(appr), json={"decision_note": "ok"}
+    )
+    assert done.status_code == 200, done.text
+    assert zone not in done.text
+    assert all(zone not in t for t in await approver_sees())
+    assert zone not in (await client.get(f"/api/v1/requests/{rid}", headers=_auth(tok))).text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("can_read_zone", [False, True])
+async def test_collision_refusals_name_zone_only_to_a_reader(
+    db_session: AsyncSession, can_read_zone: bool
+) -> None:
+    from fastapi import HTTPException
+
+    from app.models.ipam import IPAddress
+    from app.services.ai.operations import (
+        CreateIPAddressArgs,
+        _address_request_refusal,
+        _describe_address_warnings,
+    )
+    from tests.test_self_service_requests import _user
+
+    scope_id, _ = await _setup(db_session)
+    zone = await _zone_name(db_session, scope_id)
+    scope = await db_session.get(DHCPScope, scope_id)
+    subnet = await db_session.get(Subnet, scope.subnet_id)
+    zone_id = uuid.UUID(str(subnet.dns_zone_id))
+    db_session.add(
+        IPAddress(
+            subnet_id=subnet.id,
+            address="10.61.0.40",
+            status="allocated",
+            hostname="taken",
+            forward_zone_id=zone_id,
+        )
+    )
+    perms = _IPAM_WRITER + (_READ_ZONES if can_read_zone else [])
+    user, _ = await _user(db_session, name="col", permissions=perms)
+    await db_session.refresh(user, ["groups"])
+    await db_session.commit()
+
+    refusal = await _address_request_refusal(
+        db_session,
+        subnet,
+        CreateIPAddressArgs(subnet_id=str(subnet.id), address="10.61.0.41", hostname="taken"),
+        user,
+    )
+    assert isinstance(refusal, HTTPException)
+    assert "taken" in refusal.detail
+    assert (zone in refusal.detail) is can_read_zone
+
+    text = _describe_address_warnings(
+        [
+            {
+                "type": "public_facing_private_ip",
+                "address": "10.61.0.41",
+                "zone": zone,
+                "zone_id": str(zone_id),
+                "group": "pub",
+            }
+        ],
+        subnet,
+        user,
+    )
+    assert (zone in text) is can_read_zone
+    assert "public-facing" in text
