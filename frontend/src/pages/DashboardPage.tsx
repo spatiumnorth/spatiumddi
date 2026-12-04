@@ -2359,11 +2359,13 @@ export function DashboardPage() {
         )}
 
         {/* ── Platform health (Overview only) ───────────────────────── */}
-        {/* An expired access token makes /health/platform answer 200 with
-            the anonymous body (``{status}`` only, no ``components``; #2935),
-            which never reaches the 401 refresh path. Such a reply has
-            nothing to draw, so the card waits for the next authed poll
-            rather than throwing (#5352). */}
+        {/* /health/platform gives a caller it treats as anonymous the
+            ``{status}`` body only, no ``components`` (#2935). An expired
+            token is a 401 now, so the client refreshes and retries (#5352);
+            a reply without components (a disabled account, one that must
+            change its password) has nothing to draw, so the card is left
+            out rather than throwing. The reset keys let a panel that did
+            trip retry when the next poll brings new data. */}
         {tab === "overview" && Array.isArray(platformHealth?.components) && (
           <WidgetErrorBoundary
             title="Platform health"

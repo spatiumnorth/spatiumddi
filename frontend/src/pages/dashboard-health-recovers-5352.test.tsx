@@ -1,11 +1,12 @@
 /**
  * @vitest-environment jsdom
  *
- * With an expired access token /health/platform answers 200 with the
- * anonymous body (``{status}`` only), which never takes the 401 refresh
- * path. The Platform health card used to throw on the missing
+ * /health/platform used to answer an expired access token with 200 and the
+ * anonymous body (``{status}`` only), which never took the 401 refresh path;
+ * it is a 401 now (#5352), but a caller the server still treats as anonymous
+ * gets that body. The Platform health card used to throw on the missing
  * ``components`` and its error boundary stayed tripped for good, so the
- * card read "failed to load" until a page reload (#5352).
+ * card read "failed to load" until a page reload.
  */
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";

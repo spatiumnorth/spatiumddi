@@ -254,17 +254,29 @@ async def get_optional_user(
     """The signed-in user, or ``None`` for an anonymous caller.
 
     For the few routes that answer everyone but tell a signed-in caller more
-    (``/api/v1/version``, ``/health/platform``; #400 L6, #2935). It never
-    raises: an absent, invalid or expired credential, a disabled account and
-    one that must change its password all resolve to ``None``, so the caller
-    gets the anonymous answer rather than a 401 / 403 from an endpoint that
-    is public by design. Any failure falls the same way, towards less.
+    (``/api/v1/version``, ``/health/platform``; #400 L6, #2935). No
+    credential is the anonymous caller, and so are a disabled account and one
+    that must change its password (the 403s): those resolve to ``None`` and
+    get the anonymous answer from an endpoint that is public by design. Any
+    other failure falls the same way, towards less.
+
+    A credential the server cannot accept at all (an invalid or expired
+    token, a revoked session or API token: the 401s) is refused with that
+    401 (#5352). Answering it with the anonymous body hid the expiry from the
+    console, whose refresh-and-retry runs only on a 401: a background poll
+    after the access token lapsed got the anonymous body with a 200 and drew
+    it as if the operator were signed out. The SPA keeps its token in memory
+    and sends none once signed out, so an anonymous caller never sends one.
     """
     if credentials is None:
         return None
     try:
         return await authenticate_bearer(db, credentials.credentials, request)
-    except Exception:  # noqa: BLE001 — any auth failure = treat as anonymous
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_401_UNAUTHORIZED:
+            raise
+        return None
+    except Exception:  # noqa: BLE001 — any other failure = treat as anonymous
         return None
 
 
