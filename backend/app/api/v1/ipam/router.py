@@ -268,6 +268,25 @@ _ADDRESS_SET_ROUTES = frozenset(
     }
 )
 
+# The address routes a grant scoped to ONE subnet may reach (#5338). They name
+# the address by its own id (or a list of them), so the subnet is not in the
+# path and ``instance_routes`` cannot match it. Each handler checks every
+# address it touches against the caller's ``write`` / ``delete`` on that
+# address's subnet (``_user_can_write_ip`` / ``_require_ip_deletable``), which
+# is the real boundary; the coarse gate only lets a holder of ANY such grant
+# reach it. ``POST /addresses/{id}/profile`` and ``/wake`` are left off: they
+# act on a host and have no per-subnet check of their own.
+_SUBNET_ADDRESS_ROUTES = frozenset(
+    {
+        "PUT /addresses/{address_id}",
+        "DELETE /addresses/{address_id}",
+        "POST /addresses/{address_id}/aliases",
+        "DELETE /addresses/{address_id}/aliases/{record_id}",
+        "POST /addresses/bulk-edit",
+        "POST /addresses/bulk-delete",
+    }
+)
+
 # What each route under /ipam needs (#3058): the method's action on EVERY type
 # listed. A route reads or writes the type it serves; a route whose answer
 # carries several types (an address list with its subnet, the free space of a
@@ -446,7 +465,10 @@ _IPAM_GATE = require_any_resource_or_scoped(
     # per-IP gate (``_user_can_write_ip``), which enforces the real range
     # boundary (#103). require_any_resource_permission's unscoped check would
     # 403 such a delegate before delegation ever runs.
-    {"address_set": _ADDRESS_SET_ROUTES},
+    # A write/delete grant scoped to ONE subnet (#5338) reaches the address
+    # routes that name the address by its own id, where the subnet is not in
+    # the path: the handler re-checks the grant against the address's subnet.
+    {"address_set": _ADDRESS_SET_ROUTES, "subnet": _SUBNET_ADDRESS_ROUTES},
     # A grant scoped to ONE subnet (#2438) reaches that subnet's own routes,
     # named here one by one: a route added later stays closed to it until it
     # is listed. Left off on purpose: the DNS drift report (lists orphan

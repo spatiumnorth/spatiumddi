@@ -3,9 +3,10 @@
  *
  * A holder whose grant names ONE subnet is offered only the address writes the
  * server admits to that grant (#3902): `PUT /subnets/{id}` and
- * `POST /subnets/{id}/addresses` (a specific IP). The next free address,
- * editing an existing address, bulk edit, bulk allocate and import want a
- * type-level write on subnets (or an address-set grant) and answer 403.
+ * `POST /subnets/{id}/addresses` (a specific IP), and (#5338) editing and
+ * deleting an address of that subnet. The next free address, bulk allocate
+ * and import want a type-level write on subnets (or an address-set grant)
+ * and answer 403.
  * Real `usePermissions`.
  */
 
@@ -157,8 +158,18 @@ describe("a grant scoped to one subnet is not offered address writes the server 
     expect(screen.queryByText(/Finding next available IP/)).toBeNull();
   });
 
-  it("offers no Edit button and no checkbox on a row", async () => {
+  it("offers the row Edit and checkbox: the server admits them to the grant (#5338)", async () => {
     signInAs(SCOPED);
+    await openSubnet();
+    expect(button("Edit 10.1.0.5")).toBeTruthy();
+    expect(screen.getByRole("checkbox", { name: /10\.1\.0\.5/ })).toBeTruthy();
+  });
+
+  it("offers no row Edit for a grant scoped to some other subnet", async () => {
+    signInAs([
+      ["read", "subnet", "sub-1"],
+      ["write", "subnet", "sub-2"],
+    ]);
     await openSubnet();
     expect(screen.queryByRole("button", { name: "Edit 10.1.0.5" })).toBeNull();
     expect(screen.queryByRole("checkbox", { name: /10\.1\.0\.5/ })).toBeNull();

@@ -5541,19 +5541,19 @@ export function SubnetDetail({
     addressInSetRanges(writableRanges, address);
 
   // The full per-IP write decision used by gray-out + checkbox + menu.
-  // #3902: editing an existing address, bulk edit and the allocation tools are
-  // routes a grant scoped to this one subnet does not reach (only PUT
-  // /subnets/{id} and POST /subnets/{id}/addresses are on its instance list),
-  // so the subnet half is the type-level write, as the server asks.
+  // Editing an existing address and bulk edit are routes the server admits to
+  // a grant scoped to this one subnet (#5338): its handlers check the grant
+  // against the address's subnet, as the create does. The allocation tools
+  // (next free, bulk allocate, import) are not on that list (#3902), so
+  // ``subnetTypeWritable`` still gates those.
   const subnetTypeWritable = perms.can("write", "subnet");
   const permitsWriteIp = (address: string): boolean =>
-    subnetTypeWritable || ipInWritableSet(address);
+    subnetWritable || ipInWritableSet(address);
 
-  // The same for removing the row: delete on subnets, or a delete grant on
-  // an address set that contains the address (the server asks the same). The
-  // subnet half is type-level: the delete routes' gate takes no grant scoped
-  // to one subnet (they are not on its instance allow-list).
-  const subnetDeletable = perms.can("delete", "subnet");
+  // The same for removing the row: delete on this subnet (type-level or
+  // scoped to it, #5338), or a delete grant on an address set that contains
+  // the address (the server asks the same).
+  const subnetDeletable = perms.can("delete", "subnet", subnet.id);
   const deletableSets = addressSets.filter((s) =>
     perms.can("delete", "address_set", s.id),
   );
