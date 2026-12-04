@@ -68,6 +68,7 @@ from app.services.approvals.service import (
     list_change_requests,
     mark_cancelled,
     reject_change_request,
+    requester_preview_text,
 )
 from app.services.requests.catalog import all_kinds, resolve_operation
 from app.services.requests.service import MAX_JUSTIFICATION_CHARS, submit_request
@@ -678,10 +679,18 @@ async def get_current_preview(
             detail=preview.detail or "The operation can no longer be applied.",
             changed=False,
         )
+    # The stored text was composed under the requester's reads, so an
+    # approver's re-run (which may name parents the requester cannot read)
+    # is compared with the requester's own re-run, not with its own text.
+    compared = preview.preview_text
+    if _can_see_all(current_user) and cr.requested_by_user_id != current_user.id:
+        mine = await requester_preview_text(db, cr)
+        if mine is not None:
+            compared = mine
     return CurrentPreviewResponse(
         preview_text=preview.preview_text,
         ok=True,
-        changed=preview.preview_text != cr.preview_text,
+        changed=compared != cr.preview_text,
     )
 
 
