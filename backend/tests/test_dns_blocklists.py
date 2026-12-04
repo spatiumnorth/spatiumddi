@@ -655,3 +655,41 @@ async def test_over_long_domain_422_names_the_limit(
         )
         assert resp.status_code == 422, resp.text
         assert "too long" in resp.json()["detail"] and "512" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_add_of_a_512_character_name_is_stored_and_audited(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#5211: a name of exactly 512 characters is accepted by a single Add and
+    an Add exception; the audit row's display label, which also carries the
+    list's name, is clipped to its 500-character column instead of failing
+    the save."""
+    from sqlalchemy import select
+
+    from app.models.audit import AuditLog
+
+    _, token = await _make_user(db_session, superadmin=True, username="bl512add")
+    headers = {"Authorization": f"Bearer {token}"}
+    resp = await client.post("/api/v1/dns/blocklists", json={"name": "add-512"}, headers=headers)
+    bl_id = resp.json()["id"]
+    name = ".".join(["a" * 62] * 8) + ".abcd.com"
+    assert len(name) == 512
+    for path in ("entries", "exceptions"):
+        resp = await client.post(
+            f"/api/v1/dns/blocklists/{bl_id}/{path}", json={"domain": name}, headers=headers
+        )
+        assert resp.status_code == 201, resp.text
+    rows = (
+        (
+            await db_session.execute(
+                select(AuditLog.resource_display).where(
+                    AuditLog.resource_type.in_(["dns_blocklist_entry", "dns_blocklist_exception"])
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert rows and all(len(r) <= 500 for r in rows)
+    assert any(r.endswith("…") for r in rows)
