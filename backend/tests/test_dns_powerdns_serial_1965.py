@@ -179,9 +179,11 @@ async def test_an_implausibly_high_reported_serial_is_not_adopted(
 
 
 @pytest.mark.asyncio
-async def test_a_bind9_server_never_moves_the_zones_serial(
+async def test_a_bind9_server_without_served_serials_never_moves_the_zones_serial(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
+    """An older agent reports the bundle's serial, not named's (#5297 reads only
+    the newer agents' report)."""
     _, srv, zone = await _setup(db_session, "bind9")
     zone_id = zone.id
     await db_session.commit()

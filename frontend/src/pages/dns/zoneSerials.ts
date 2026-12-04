@@ -40,7 +40,16 @@ export function readZoneSerials(input: ZoneSerialsInput): ZoneSerialsReading {
   const refused = servers.filter((s) =>
     isPartialApply(s.config_apply_status, s.config_apply_error),
   ).length;
-  const behind = known.filter((s) => (summaries[s.id]?.drift ?? 0) > 0).length;
+  // #5297 — a server whose only out-of-step zones are served AHEAD of ours
+  // (a signed zone, a server past the group's floor) is not behind.
+  const behindIds = known.filter((s) => {
+    const sum = summaries[s.id];
+    return (sum?.drift ?? 0) - (sum?.ahead ?? 0) > 0;
+  });
+  const behind = behindIds.length;
+  const ahead = known.filter(
+    (s) => !behindIds.includes(s) && (summaries[s.id]?.ahead ?? 0) > 0,
+  ).length;
   const silent = known.filter(
     (s) => (summaries[s.id]?.not_reported ?? 0) > 0,
   ).length;
@@ -53,6 +62,7 @@ export function readZoneSerials(input: ZoneSerialsInput): ZoneSerialsReading {
 
   const problems: string[] = [];
   if (behind > 0) problems.push(`${plural(behind, "server")} behind`);
+  if (ahead > 0) problems.push(`${plural(ahead, "server")} ahead`);
   if (refused > 0) problems.push(`${plural(refused, "server")} refused zones`);
   if (silent > 0) {
     problems.push(`${plural(silent, "server")} not reported on every zone yet`);
