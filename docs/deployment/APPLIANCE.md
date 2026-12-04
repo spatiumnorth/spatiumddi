@@ -2825,7 +2825,9 @@ the operating system on one disk and put `/var` on a second one, so a
 small fast OS disk can sit beside a large data disk. It is **opt-in**:
 the default stays one disk. Offered in the picker after the target disk
 (and after the RAID1 question) whenever a second eligible disk of at
-least 20 GiB exists; `var_disk:` preseeds it.
+least 20 GiB exists; `var_disk:` preseeds it. An OS disk of 20 to 32 GiB
+is too small on its own, so for one of those the data disk is required
+rather than offered.
 
 | Layout | OS disk | Second disk |
 |---|---|---|
@@ -2843,10 +2845,18 @@ first-boot and slot-upgrade code already reach it only through `/var`.
 **Refusals** (each stops the install before anything is written):
 
 - The data disk is the OS disk, by any name (a multipath LUN can wear two).
-- The data disk is smaller than 20 GiB. This is its own floor; the OS disk
-  keeps the 32 GiB floor of the shared layout, so a 64 GiB OS disk plus a
-  1 TB data disk works and a 24 GiB OS disk does not (lowering the shared
-  floor is a follow-up).
+- The data disk is smaller than 20 GiB.
+- The OS disk is smaller than 20 GiB. On a split install it carries only
+  the fixed partitions (1 MiB BIOS boot, 512 MiB ESP, 256 MiB STATE and two
+  8 GiB slots, about 16.8 GiB in all), so its floor drops from 32 GiB to
+  20 GiB. A disk between 20 and 32 GiB is accepted only together with a
+  data disk: the picker then asks for the data disk instead of offering it,
+  and an answer file needs `var_disk:`. On its own it is refused as before.
+
+**Sizing a control plane.** The control-plane sizing warning (the picker
+screen and the unattended log line) looks at the disk `/var` is on. On a
+split install that is the data disk, compared with 24 GiB, the `/var` a
+40 GiB single disk leaves; the OS disk is not judged by it.
 - The data disk is the live install medium, or is a member of someone
   else's md array, or is one path of a multipath device. These are the
   same hazard checks the OS disk gets.

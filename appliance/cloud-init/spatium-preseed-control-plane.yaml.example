@@ -55,7 +55,8 @@ spatium_preseed:
   # Optional: put /var on a SEPARATE disk (#3311). target_disk then holds
   # only the boot partition, STATE and the two OS slots; var_disk holds
   # /var (container images, database, logs) on one whole-disk partition.
-  # ALL DATA on var_disk is destroyed. Needs at least 20 GiB. Refused,
+  # ALL DATA on var_disk is destroyed. Needs at least 20 GiB, and with
+  # it set target_disk needs only 20 GiB instead of 32. Refused,
   # never downgraded to a single-disk install: a var_disk that does not
   # exist, resolves to target_disk, or is combined with mirror_disk.
   # var_disk: /dev/disk/by-id/ata-QEMU_HARDDISK_QM00003
