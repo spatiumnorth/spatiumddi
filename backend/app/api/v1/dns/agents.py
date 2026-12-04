@@ -40,6 +40,7 @@ from app.core.jwt_compat import JWTError
 from app.core.redis_client import make_async_redis
 from app.core.versions import is_installed_target
 from app.drivers.dns import get_driver as get_dns_driver
+from app.drivers.dns import is_agentless
 from app.metrics import (
     AGENT_BUNDLE_INLINE_FAILURES,
     AGENT_BUNDLE_INLINE_RENDERS,
@@ -127,6 +128,7 @@ from app.services.dns.soa_timers import (
 from app.services.dns.tsig import ensure_group_tsig_key, transfer_view_name, zone_holding_views
 from app.services.dns.tsig_algorithms import UNSUPPORTED_TSIG_ALGORITHMS, group_key_refusal
 from app.services.feature_modules import is_module_enabled
+from app.services.lock_order import lock_zone_rows
 from app.tasks.prune_logs import log_retention_hours
 
 logger = structlog.get_logger(__name__)
@@ -1586,6 +1588,85 @@ async def _reassert_after_commit(
         logger.warning("dns_ptr_reassert_after_ack_failed", server_id=str(server_id), exc_info=True)
 
 
+def _serial_ahead(serial: int, ours: int) -> bool:
+    """Whether ``serial`` is later than ``ours`` in RFC 1982 serial arithmetic."""
+    return 0 < (serial - ours) % 2**32 < 2**31
+
+
+async def _bind9_group_floor(
+    db: AsyncSession,
+    server_id: uuid.UUID,
+    group_id: uuid.UUID,
+    zones: dict[uuid.UUID, DNSZone],
+    reported: dict[uuid.UUID, int],
+) -> dict[uuid.UUID, int]:
+    """The serial a BIND9 group's zones may take from what its servers serve
+    (#5297): per zone, the LOWEST serial among this report and every other
+    server the zone's ops go to, and only when all of them serve one ahead of
+    ours. ``reported`` is this server's report for zones already ahead of ours;
+    ``zones`` holds the rows, locked and read again by the caller.
+
+    A zone is left out (not adopted) when any other server:
+
+    * runs an agent that does not report the serial named serves
+      (``served-serials``, #2835), or is not BIND9: its number cannot be read
+      as named's, so the floor is unknown;
+    * has not reported the zone since the zone last changed
+      (``reported_at`` after ``modified_at``, both database time): it has not
+      been seen with that change, so it may be about to serve a lower serial
+      than another server, or be down;
+    * serves the zone at or below ours: it is behind, legitimately (the
+      change has not reached it yet) or not, and the zone does not move past
+      it.
+
+    The other servers are those the record ops go to: enabled, not being
+    removed, with an agent. A paused server (maintenance) still gets them, so
+    it counts, and a group with one paused holds its serial until it reports.
+    """
+    peers = (
+        await db.execute(
+            select(DNSServer.id, DNSServer.driver, DNSServer.agent_reports_served_serials).where(
+                DNSServer.group_id == group_id,
+                DNSServer.id != server_id,
+                DNSServer.is_enabled.is_(True),
+                DNSServer.removing_at.is_(None),
+            )
+        )
+    ).all()
+    peers = [p for p in peers if not is_agentless(p.driver)]
+    if not peers:
+        return reported
+    if any(p.driver != "bind9" or not p.agent_reports_served_serials for p in peers):
+        return {}
+    states = {
+        (st.server_id, st.zone_id): st
+        for st in (
+            await db.execute(
+                select(DNSServerZoneState).where(
+                    DNSServerZoneState.server_id.in_([p.id for p in peers]),
+                    DNSServerZoneState.zone_id.in_(list(reported)),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    }
+    out: dict[uuid.UUID, int] = {}
+    for zone_id, serial in reported.items():
+        zone = zones[zone_id]
+        ours = int(zone.last_serial or 0)
+        served = [serial]
+        for p in peers:
+            st = states.get((p.id, zone_id))
+            if st is None or zone.modified_at is None or st.reported_at <= zone.modified_at:
+                break
+            served.append(int(st.current_serial))
+        else:
+            if all(_serial_ahead(s, ours) for s in served):
+                out[zone_id] = (ours + min((s - ours) % 2**32 for s in served)) % 2**32
+    return out
+
+
 class ZoneStateEntry(BaseModel):
     zone_name: str
     # SOA serial: unsigned 32-bit (RFC 1035 §3.3.13), so 0..2^32-1, not int32.
@@ -1621,9 +1702,11 @@ async def agent_zone_state(
     for a name held more than once are dropped (#4133).
     """
     server, _ = auth
-    now = datetime.now(UTC)
     if not body.zones:
         return {"updated": 0, "skipped": 0}
+    # Database time, as ``DNSZone.modified_at`` is: ``_bind9_group_floor``
+    # compares the two, and the API's clock may not be the database's.
+    now = await db.scalar(select(func.now()))
 
     # #1408 — zone names are stored with the trailing dot, and the lookup
     # stripped it from the reported names only, so it matched nothing: every
@@ -1695,35 +1778,45 @@ async def agent_zone_state(
     # every RFC 2136 update that carries no later SOA itself, so a change that
     # still reaches it in several updates (one over ~60 KB, a failed batch
     # replayed op by op) is served past the target, and no serial is free
-    # between them to set explicitly. Adopted only where there is no other
-    # server to put out of step: a group with a second enabled server would
-    # read that one "behind" the moment this one is ahead, so such a group
-    # keeps reporting the serial as it is. A zone served AHEAD of ours by a
-    # third-party RFC 2136 client is taken the same way, which keeps the next
-    # bump above it. An inline-signed zone serves the signed copy's serial,
-    # which signing moves on its own: never adopted. Only an agent that
-    # reports the serial named serves (#2835) is read this way.
-    adopts_served_serial = server.driver == "powerdns"
-    if server.driver == "bind9" and server.agent_reports_served_serials:
-        enabled_servers = await db.scalar(
-            select(func.count())
-            .select_from(DNSServer)
-            .where(DNSServer.group_id == group_id, DNSServer.is_enabled.is_(True))
+    # between them to set explicitly. Every agent server of a BIND9 group is
+    # sent the same ops, so the zone takes the LOWEST serial the group serves
+    # (``_bind9_group_floor``): no server is then below it, and a server above
+    # it has every change already. An inline-signed zone serves the signed
+    # copy's serial, which signing moves on its own: never adopted. Only an
+    # agent that reports the serial named serves (#2835) is read this way.
+    adopts_served_serial = server.driver == "powerdns" or (
+        server.driver == "bind9" and server.agent_reports_served_serials
+    )
+    zone_by_id = {z.id: z for zs in zones_by_key.values() for z in zs}
+    candidates = sorted(
+        zid
+        for zid, serial in serial_by_zone.items()
+        if adopts_served_serial
+        and zid in zone_by_id
+        and (zone_by_id[zid].zone_type or "primary") == "primary"
+        and not (server.driver == "bind9" and zone_by_id[zid].dnssec_enabled)
+        and _serial_ahead(serial, int(zone_by_id[zid].last_serial or 0))
+    )
+    if candidates:
+        # Locked and read again: a record write bumping the serial, or another
+        # server's report adopting one, may have committed since the read
+        # above. Two reports of one zone then adopt once, and neither writes a
+        # serial below what the other (or the bump) left.
+        await lock_zone_rows(db, candidates)
+        await db.execute(
+            select(DNSZone)
+            .where(DNSZone.id.in_(candidates))
+            .execution_options(populate_existing=True)
         )
-        adopts_served_serial = enabled_servers == 1
-    if adopts_served_serial:
+        to_adopt = {zid: serial_by_zone[zid] for zid in candidates}
+        if server.driver == "bind9":
+            to_adopt = await _bind9_group_floor(db, server.id, group_id, zone_by_id, to_adopt)
         adopted: list[dict[str, Any]] = []
         today_base = int(datetime.now(UTC).strftime("%Y%m%d")) * 100
-        for zone_id, serial in serial_by_zone.items():
-            zone_row = next(
-                (z for zs in zones_by_key.values() for z in zs if z.id == zone_id), None
-            )
-            if zone_row is None or (zone_row.zone_type or "primary") != "primary":
-                continue
-            if server.driver == "bind9" and zone_row.dnssec_enabled:
-                continue
+        for zone_id, serial in to_adopt.items():
+            zone_row = zone_by_id[zone_id]
             ours = int(zone_row.last_serial or 0)
-            if not (0 < (serial - ours) % 2**32 < 2**31):
+            if not _serial_ahead(serial, ours):
                 continue
             # Bounded, because the number comes from an agent: one that is
             # wrong (or compromised) could otherwise push the zone to the top
@@ -1769,8 +1862,10 @@ async def agent_zone_state(
                         "previous_serial": a["from"],
                         "serial": a["to"],
                         "reason": (
-                            f"the {'PowerDNS' if server.driver == 'powerdns' else 'BIND9'} "
-                            "server serves a later serial than the control plane"
+                            "the PowerDNS server serves a later serial than the control plane"
+                            if server.driver == "powerdns"
+                            else "every BIND9 server of the group serves this serial or a "
+                            "later one, ahead of the control plane"
                         ),
                     },
                     result="success",
