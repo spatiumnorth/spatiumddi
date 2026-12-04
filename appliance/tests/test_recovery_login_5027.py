@@ -115,14 +115,17 @@ def _run(tmp_path: Path, consoles: str, inputs: dict[str, str],
          etc_mounted: bool = True, var_mounted: bool | None = None, mount_ok: bool = True,
          accounts: bool = True, lower_exists: bool = True, etc_fstype: str = "overlay",
          no_session: tuple[str, ...] = (), expired: dict[str, int] | None = None,
-         timeout: int = 60):
+         hangup: tuple[str, ...] = (), after_hangup: str = "", timeout: int = 60):
     """Run the script. sessions maps username -> the exit status of that user's shell.
 
     Stubs model the real tools. unix_chkpwd USER nonull: exit 0 only for PASSWORDS[USER]
     (NUL-terminated on stdin), else 7; unix_chkpwd USER chkexpiry: expired[USER], else 0.
     runuser -l -- USER -c CMD: never prompts; runs CMD with SHELL set to a stub user shell
     that logs "fd9 open" if the marker's fd reached it, and exits with sessions[USER];
-    users in no_session fail before CMD runs.
+    users in no_session fail before CMD runs. Users in hangup fail the same way, and
+    also hang the console up as the kernel does when a session leader that owned it
+    exits: the stub empties tty1 and moves tty1.out aside, so the descriptors the script
+    holds read end-of-file and write nowhere, and tty1 afterwards holds after_hangup.
     login (what the script used to call): like util-linux, after a failed password it
     asks for a NEW name + password itself and opens a session for whoever then
     authenticates, and exits 0 after its last failed try. Both log "session USER".
@@ -156,8 +159,13 @@ def _run(tmp_path: Path, consoles: str, inputs: dict[str, str],
         f'IFS= read -r -d "" p || exit 7\ncase "$1" in {pw}*) false;; esac && exit 0; exit 7\n')
     shell_rc = "".join(f"{u}) rc={rc};; " for u, rc in sessions.items())
     refuse = "".join(f"{u}) exit 1;; " for u in no_session)
+    hang = "".join(
+        f"{u}) : >{dev}/tty1; printf '%s' '{after_hangup}' >{dev}/tty1.new;"
+        f" mv {dev}/tty1.new {dev}/tty1; mv {dev}/tty1.out {dev}/tty1.dead; exit 1;; "
+        for u in hangup
+    )
     (bindir / "runuser").write_text(
-        f'#!/bin/sh\n[ "$1" = -l ] && [ "$2" = -- ] || exit 2\nu=$3\ncase "$u" in {refuse}esac\n'
+        f'#!/bin/sh\n[ "$1" = -l ] && [ "$2" = -- ] || exit 2\nu=$3\ncase "$u" in {refuse}{hang}esac\n'
         f'rc=0; case "$u" in {shell_rc}esac\necho session $u >>{log}\n'
         f'RC=$rc SHELL={bindir}/usershell exec sh -c "$5"\n')
     (bindir / "usershell").write_text(
@@ -289,6 +297,22 @@ def test_a_session_that_could_not_open_does_not_continue_the_boot(tmp_path) -> N
     calls = _run_hung(tmp_path, TTY, {"tty1": "alice\nalicepw\n"}, no_session=("alice",))
     assert not any(c.startswith("systemctl") for c in calls), calls
     assert "Could not open a session" in (tmp_path / "dev" / "tty1.out").read_text()
+
+
+def test_a_hung_up_console_is_reopened_after_a_session_that_could_not_open(tmp_path) -> None:
+    """setsid -c makes the console the session's controlling terminal and the kernel
+    hangs it up when that session ends: the descriptors opened once at the start
+    then read end-of-file and write nowhere, so the console stayed dead (no message,
+    no prompt) after a nologin shell. The console is opened again, the message is
+    written to it, and the prompt works."""
+    calls = _run_hung(
+        tmp_path, TTY, {"tty1": "alice\nalicepw\n"},
+        hangup=("alice",), after_hangup="root\nrootpw\n",
+    )
+    assert calls == ["session root", "systemctl --no-block default"], calls
+    out = (tmp_path / "dev" / "tty1.out").read_text()
+    assert "Could not open a session for alice" in out
+    assert out.count("recovery login:") == 1  # the reopened console's own prompt
 
 
 def test_the_shell_ending_with_a_failing_status_still_ends_the_console(tmp_path) -> None:

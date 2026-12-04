@@ -1796,6 +1796,8 @@ The boot menu's **recovery** entry (`--id=rescue`, `grub-reboot rescue` for a on
 
 - It asks `recovery login:` on **every enabled console** (`tty0` and `ttyS0`; the entry passes both) and checks the password itself (pam_unix's helper, for exactly the name typed), then opens that account's login shell with `runuser -l`. Log in as the admin account the installer created (it may not be called `admin`); `sudo -i` works from its shell.
 - Only **root** and members of the **`sudo`** group are accepted. A wrong or empty password, an expired account, or an account outside `sudo` is refused and the `recovery login:` prompt comes back; the boot never continues from a failed login. A root password set at install works at the same prompt; with root locked it simply fails the password check.
+- A slot upgrade from an install made before #5081 also locks root (`!*`) and drops the live installer's login banner (host patch `004-live-banner-root-lock.sh`), so an old install whose root password still worked at this prompt needs the admin account instead. A root password the operator set on purpose is kept.
+- A shell that cannot be opened (an account in `sudo` whose login shell is `nologin`, say) prints `Could not open a session for <name>` and returns to `recovery login:` on that same console.
 - Leaving a shell that opened (`exit`, Ctrl-D) is the only thing that ends the console: it continues to the default target, as `rescue.target` did before. The first console to finish wins and the other prompt is closed.
 - It is a `rescue.service` drop-in only: normal boots, the console dashboard and the tty1 / ttyS0 getty gates are unchanged. `emergency.service` has the same drop-in (see below).
 

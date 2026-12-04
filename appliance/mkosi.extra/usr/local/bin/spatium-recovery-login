@@ -175,10 +175,35 @@ check_password() {
     return 0
 }
 
+# open_console DEVICE — (re)attach stdin/stdout/stderr to the console. A session
+# started with `setsid -c` takes the console as its controlling terminal, and when
+# that session's leader exits the kernel hangs the terminal up: every descriptor
+# opened before it returns end-of-file and EIO from then on. So the console is
+# opened again after each session attempt, and when a read hits end-of-file.
+open_console() {
+    exec <"$1" >>"$1$OUT_SUFFIX" 2>&1
+}
+
+# reopen_console DEVICE — open_console, then undo what the session left in the
+# line discipline (echo off while a password was read, say).
+reopen_console() {
+    open_console "$1" || return 1
+    stty sane 2>/dev/null
+    return 0
+}
+
+# eof_wait DEVICE — a read hit end-of-file: a hung-up console, or Ctrl-D. Only a
+# character device is reopened (a regular file, the tests', would be read again
+# from the start); then wait, so a dead console cannot spin.
+eof_wait() {
+    [ -c "$1" ] && reopen_console "$1"
+    sleep 5
+}
+
 # prompt_loop DEVICE — runs until a login session on DEVICE has ended.
 prompt_loop() {
     local dev=$DEV/$1 user pass marker
-    exec <"$dev" >>"$dev$OUT_SUFFIX" 2>&1
+    open_console "$dev"
     printf '\r\nSpatiumDDI recovery console (%s mode: the appliance services are not running).\r\n' "$MODE"
     if [ -n "$ACCOUNT_STORE_ERROR" ]; then
         printf 'The admin account could not be loaded: %s\r\n' "$ACCOUNT_STORE_ERROR"
@@ -193,11 +218,11 @@ prompt_loop() {
     printf 'Log in as the admin account (or root, if it has a password). Leaving the shell continues the boot.\r\n\r\n'
     while :; do
         printf 'recovery login: '
-        IFS= read -r user || { sleep 5; continue; }
+        IFS= read -r user || { eof_wait "$dev"; continue; }
         user=${user%$'\r'}
         [ -n "$user" ] || continue
         printf 'Password: '
-        IFS= read -r -s pass || { sleep 5; continue; }
+        IFS= read -r -s pass || { eof_wait "$dev"; continue; }
         pass=${pass%$'\r'}
         printf '\r\n'
         if ! allowed "$user" || ! check_password "$user" "$pass"; then
@@ -217,6 +242,7 @@ prompt_loop() {
             return 0
         fi
         rm -f -- "$marker"
+        reopen_console "$dev"
         printf 'Could not open a session for %s.\r\n\r\n' "$user"
         sleep "$DELAY"
     done
