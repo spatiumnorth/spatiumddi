@@ -16,6 +16,7 @@ section            series                                      read permission (
 ``dns_servers``    ``spatiumddi_dns_server_*``,                ``dns_group``
                    ``spatiumddi_dns_queries_per_second``
 ``dns_rpz``        ``spatiumddi_dns_rpz_blocked_24h``          ``dns_group`` + ``server``
+``appliance``      ``spatiumddi_appliance_disk_*`` (#4731)     ``appliance``
 ``alerts``         ``spatiumddi_alerts_open``                  ``alert``
 =================  ==========================================  =================================
 
@@ -60,6 +61,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.permissions import token_scoped_resource_ids, user_has_permission
 from app.models.alerts import AlertEvent
+from app.models.appliance import APPLIANCE_STATE_APPROVED, Appliance
 from app.models.dhcp import DHCPPool, DHCPScope, DHCPServer, DHCPServerGroup
 from app.models.dns import DNSServer, DNSServerGroup
 from app.models.dns_rpz_hit import DNSRPZHit
@@ -94,6 +96,7 @@ SECTIONS: dict[str, tuple[str, ...]] = {
     "dhcp_servers": ("dhcp_server",),
     "dns_servers": ("dns_group",),
     "dns_rpz": ("dns_group", "server"),
+    "appliance": ("appliance",),
     "alerts": ("alert",),
 }
 ALL_SECTIONS: frozenset[str] = frozenset(SECTIONS)
@@ -440,6 +443,85 @@ async def _dns_rpz(db: AsyncSession, now: datetime) -> _Section:
     )
 
 
+# (family suffix, disk_health field, help). A field a disk does not report
+# (an NVMe has no sector counters, a SATA disk no spare) is simply absent.
+_DISK_FIELDS: tuple[tuple[str, str, str], ...] = (
+    ("percentage_used", "percentage_used", "Percentage of the disk's rated endurance used"),
+    ("temperature_celsius", "temperature_c", "Disk temperature in degrees Celsius"),
+    ("power_on_hours", "power_on_hours", "Hours the disk has been powered on"),
+    ("reallocated_sectors", "reallocated_sectors", "Sectors the disk has remapped"),
+    ("pending_sectors", "pending_sectors", "Sectors waiting to be remapped (unreadable now)"),
+    ("media_errors", "media_errors", "Unrecovered media / data-integrity errors the disk logged"),
+    ("available_spare_percent", "available_spare", "NVMe spare capacity left, percent"),
+)
+
+
+async def _appliance_disks(db: AsyncSession) -> _Section:
+    """Per-disk SMART / wear readings the supervisors report (#4731).
+
+    One series per physical disk per family, labelled by appliance and device
+    name (never serial or model). Same population and freshness rule as the
+    ``appliance_disk_*`` alerts: approved, un-revoked appliances, and only a
+    reading recent enough to act on, so a disk that vanished or a node that
+    stopped reporting drops out instead of holding its last value. A disk
+    that hides SMART has no ``smart_passed`` series: not available is not
+    healthy.
+    """
+    from app.services.appliance import disk_health  # noqa: PLC0415
+
+    rows = (
+        await db.execute(
+            select(Appliance.id, Appliance.hostname, Appliance.cluster_health)
+            .where(
+                Appliance.revoked_at.is_(None),
+                Appliance.state == APPLIANCE_STATE_APPROVED,
+            )
+            .order_by(Appliance.hostname, Appliance.id)
+        )
+    ).all()
+    passed: list[_Series] = []
+    avail: list[_Series] = []
+    fields: dict[str, list[_Series]] = {suffix: [] for suffix, _, _ in _DISK_FIELDS}
+    for aid, hostname, ch in rows:
+        block = ch.get("disk_health") if isinstance(ch, dict) else None
+        if not isinstance(block, dict) or not disk_health.is_current(block):
+            continue
+        for disk in block.get("disks") or []:
+            if not isinstance(disk, dict):
+                continue
+            labels = {
+                "appliance_id": str(aid),
+                "appliance": hostname or "",
+                "disk": str(disk.get("name") or "?"),
+            }
+            avail.append(_Series(labels, disk.get("smart_available") is True))
+            if isinstance(disk.get("smart_passed"), bool):
+                passed.append(_Series(labels, disk["smart_passed"]))
+            for suffix, key, _ in _DISK_FIELDS:
+                val = disk.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    fields[suffix].append(_Series(labels, val))
+    return _section(
+        [
+            (
+                "spatiumddi_appliance_disk_smart_available",
+                "1 when the disk answers SMART, 0 when it hides it (VM disk, RAID volume)",
+                avail,
+            ),
+            (
+                "spatiumddi_appliance_disk_smart_passed",
+                "1 when the disk's SMART overall-health verdict is PASSED, 0 when FAILED "
+                "(absent when the disk reports no verdict)",
+                passed,
+            ),
+            *[
+                (f"spatiumddi_appliance_disk_{suffix}", help_text, fields[suffix])
+                for suffix, _, help_text in _DISK_FIELDS
+            ],
+        ]
+    )
+
+
 async def _alerts(db: AsyncSession) -> _Section:
     counts = dict.fromkeys(ALERT_SEVERITIES, 0)
     for sev, n in (
@@ -470,6 +552,7 @@ async def _render(db: AsyncSession) -> dict[str, _Section]:
         "dhcp_servers": await _dhcp_servers(db, now),
         "dns_servers": await _dns_servers(db, now),
         "dns_rpz": await _dns_rpz(db, now),
+        "appliance": await _appliance_disks(db),
         "alerts": await _alerts(db),
     }
 
