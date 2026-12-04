@@ -183,16 +183,22 @@ on inactive.
    effective DNS / DHCP / fields, network context, next-IP preview, probe
    policy, reconciliation, utilization history), `PUT /ipam/subnets/{id}`,
    `POST /ipam/subnets/{id}/addresses`, and the subnet list, which is
-   narrowed to the granted subnets. Through the scoped grant the holder may
-   not point the subnet at another resource (block, customer, site, VLAN,
+   narrowed to the granted subnets. It also reaches the address routes that
+   name an address by its own id (#5338): `PUT` / `DELETE
+   /ipam/addresses/{id}` (the delete also needs `delete` on the subnet), the
+   address's aliases, and `POST /ipam/addresses/bulk-edit` / `bulk-delete`,
+   each checked against the address's own subnet. An address the holder can
+   neither read nor write answers there as an unknown id does: `404 IP
+   address not found`, or `not_found` in a bulk result. Through the scoped
+   grant the holder may not point the subnet at another resource (block, customer, site, VLAN,
    DHCP server group, DNS server groups, DDNS domain), nor name a DNS zone,
    on the subnet or on an address, that the subnet does not already publish
    into unless they hold `write` on that `dns_zone`. A collision warning
-   on an address create says that a hostname or MAC is in use but not
+   on an address create or edit says that a hostname or MAC is in use but not
    where, when the row is in a subnet the holder cannot read. Spaces,
    blocks, other subnets, the DNS drift report, NAT mappings, delete /
-   resize / split / merge / next-IP / bulk / DNS-sync, and editing or
-   deleting an existing address stay refused unless a type-level grant
+   resize / split / merge / next-IP / bulk / DNS-sync, and the other
+   address routes (profile, wake) stay refused unless a type-level grant
    covers them.
    **IPAM spaces and blocks, customers, sites and providers (#3039).** A
    `read` / `write` grant scoped to one IP space, one IP block, one customer,

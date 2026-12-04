@@ -255,7 +255,7 @@ async def test_delete_needs_a_delete_grant_covering_the_address(
     r = await client.delete(
         f"/api/v1/ipam/addresses/{outside.id}?permanent=true", headers=set_editor
     )
-    assert r.status_code == 403, r.text
+    assert r.status_code == 404, r.text  # nothing to read or write there
     r = await client.delete(f"/api/v1/ipam/addresses/{inside.id}?permanent=true", headers=mixed)
     assert r.status_code == 204, r.text
     # Delete on the subnet reaches every address in it.

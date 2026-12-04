@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, CurrentUser
+from app.api.token_path_scope import owner_may_know_address
 from app.api.v1.ipam.io_router import router as io_router
 from app.core.agent_wake import collect_wake
 from app.core.dns_names import (
@@ -268,6 +269,25 @@ _ADDRESS_SET_ROUTES = frozenset(
     }
 )
 
+# The address routes a grant scoped to ONE subnet may reach (#5338). They name
+# the address by its own id (or a list of them), so the subnet is not in the
+# path and ``instance_routes`` cannot match it. Each handler checks every
+# address it touches against the caller's ``write`` / ``delete`` on that
+# address's subnet (``_user_can_write_ip`` / ``_require_ip_deletable``), which
+# is the real boundary; the coarse gate only lets a holder of ANY such grant
+# reach it. ``POST /addresses/{id}/profile`` and ``/wake`` are left off: they
+# act on a host and have no per-subnet check of their own.
+_SUBNET_ADDRESS_ROUTES = frozenset(
+    {
+        "PUT /addresses/{address_id}",
+        "DELETE /addresses/{address_id}",
+        "POST /addresses/{address_id}/aliases",
+        "DELETE /addresses/{address_id}/aliases/{record_id}",
+        "POST /addresses/bulk-edit",
+        "POST /addresses/bulk-delete",
+    }
+)
+
 # What each route under /ipam needs (#3058): the method's action on EVERY type
 # listed. A route reads or writes the type it serves; a route whose answer
 # carries several types (an address list with its subnet, the free space of a
@@ -446,7 +466,10 @@ _IPAM_GATE = require_any_resource_or_scoped(
     # per-IP gate (``_user_can_write_ip``), which enforces the real range
     # boundary (#103). require_any_resource_permission's unscoped check would
     # 403 such a delegate before delegation ever runs.
-    {"address_set": _ADDRESS_SET_ROUTES},
+    # A write/delete grant scoped to ONE subnet (#5338) reaches the address
+    # routes that name the address by its own id, where the subnet is not in
+    # the path: the handler re-checks the grant against the address's subnet.
+    {"address_set": _ADDRESS_SET_ROUTES, "subnet": _SUBNET_ADDRESS_ROUTES},
     # A grant scoped to ONE subnet (#2438) reaches that subnet's own routes,
     # named here one by one: a route added later stays closed to it until it
     # is listed. Left off on purpose: the DNS drift report (lists orphan
@@ -1734,9 +1757,48 @@ async def _load_writable_set_ranges(
     return await load_writable_set_ranges(db, user, subnet_id, action)
 
 
+async def _caller_sees_ip(
+    db: AsyncSession,
+    user: Any,
+    ip: IPAddress,
+    cache: dict[tuple[uuid.UUID, str], WritableSetRanges] | None = None,
+) -> bool:
+    """True when ``user`` may know this address exists: it can read it (type-level
+    ``ip_address`` read, ``read`` on its subnet, or a ``read`` grant on an
+    address set covering it) or it can write it (``write`` on its subnet or a
+    covering set — a write grant scoped to the subnet reaches the address
+    routes without a read grant, #5338).
+
+    A write route answers a caller for whom this is False exactly as it
+    answers an unknown id (404), so a one-subnet writer cannot probe another
+    subnet's ids, nor read an address out of a refusal. ``cache`` memoises the
+    per-subnet set ranges across a bulk request."""
+    sid = ip.subnet_id
+    # The owner's grants, not narrowed by a resource-scoped token: a token
+    # bound to another subnet whose owner can see this row keeps its own
+    # refusal (403 on a single route, ``skipped`` in a bulk one), as before.
+    if owner_may_know_address(user, ip):
+        return True
+    ip_int = int(ipaddress.ip_address(str(ip.address)))
+    for action in ("read", "write"):
+        key = (sid, action)
+        if cache is None or key not in cache:
+            ranges = await _load_writable_set_ranges(db, user, sid, action)
+            if cache is not None:
+                cache[key] = ranges
+        else:
+            ranges = cache[key]
+        if ranges.contains(ip_int):
+            return True
+    return False
+
+
 async def _require_ip_writable(db: AsyncSession, user: Any, ip: IPAddress) -> None:
-    """403 unless ``user`` may write this one address: subnet-wide ``write``,
-    or an address set on its subnet whose range covers it (#103)."""
+    """404 when ``user`` cannot see this address at all, else 403 unless it may
+    write it: subnet-wide ``write``, or an address set on its subnet whose
+    range covers it (#103)."""
+    if not await _caller_sees_ip(db, user, ip):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP address not found")
     subnet_writable = user_has_permission(user, "write", "subnet", ip.subnet_id)
     set_ranges = await _load_writable_set_ranges(db, user, ip.subnet_id)
     ip_int = int(ipaddress.ip_address(str(ip.address)))
@@ -11105,6 +11167,9 @@ async def update_address(
     ip = await get_live_address(db, address_id)
     if ip is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP address not found")
+    # Address-set write delegation (#103). Checked before anything else is
+    # said about the row, so a caller without access learns nothing of it.
+    await _require_ip_writable(db, current_user, ip)
     _enforce_subnet_token_scope(current_user, ip.subnet_id)
 
     # Dynamic-lease mirrors are owned by the DHCP server, not IPAM. Any edit
@@ -11118,16 +11183,6 @@ async def update_address(
                 "DHCP server. Edit the lease or convert it to a reservation "
                 "at the source."
             ),
-        )
-
-    # Address-set write delegation (#103).
-    subnet_writable = user_has_permission(current_user, "write", "subnet", ip.subnet_id)
-    set_ranges = await _load_writable_set_ranges(db, current_user, ip.subnet_id)
-    ip_int = int(ipaddress.ip_address(str(ip.address)))
-    if not _user_can_write_ip(current_user, ip_int, subnet_writable, set_ranges):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=(f"No write permission on subnet or any address set covering {ip.address}"),
         )
 
     # MAC required if transitioning to static_dhcp. An explicit
@@ -11247,6 +11302,13 @@ async def update_address(
             )
         )
         if warnings:
+            # A holder admitted by a grant scoped to one subnet (#5338) or an
+            # address set learns that a name or MAC is taken, not where, as
+            # on the create (#2438).
+            if _subnet_write_is_scoped(current_user):
+                warnings = await _redact_foreign_collisions(
+                    db, current_user, ip.subnet_id, warnings
+                )
             raise _collision_http_exc(warnings)
 
     # ``exclude_unset`` lets the client legitimately clear ``role`` /
@@ -11764,6 +11826,11 @@ async def delete_address(
     ip = await get_live_address(db, address_id)
     if ip is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP address not found")
+    # Address-set write delegation (#103), then a delete grant that covers THIS
+    # address (delete on its subnet, or on an address set containing it). Both
+    # come before anything else is said about the row.
+    await _require_ip_writable(db, current_user, ip)
+    await _require_ip_deletable(db, current_user, ip)
     _enforce_subnet_token_scope(current_user, ip.subnet_id)
 
     # Dynamic-lease mirrors are owned by the DHCP server. Deleting one here
@@ -11779,20 +11846,6 @@ async def delete_address(
                 "automatically on the next pull cycle."
             ),
         )
-
-    # Address-set write delegation (#103).
-    subnet_writable = user_has_permission(current_user, "write", "subnet", ip.subnet_id)
-    set_ranges = await _load_writable_set_ranges(db, current_user, ip.subnet_id)
-    if not _user_can_write_ip(
-        current_user, int(ipaddress.ip_address(str(ip.address))), subnet_writable, set_ranges
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=(f"No write permission on subnet or any address set covering {ip.address}"),
-        )
-    # Removing the row takes a delete grant that covers THIS address: delete
-    # on its subnet, or on an address set containing it.
-    await _require_ip_deletable(db, current_user, ip)
 
     subnet = await db.get(Subnet, ip.subnet_id)
 
@@ -13443,9 +13496,14 @@ async def bulk_delete_addresses(
         .scalars()
         .all()
     )
+    # A row the caller can neither read nor write is reported as not found,
+    # as an unknown id is, rather than skipped with a reason about the row.
+    see_cache: dict[tuple[uuid.UUID, str], WritableSetRanges] = {}
+    rows = [ip for ip in rows if await _caller_sees_ip(db, current_user, ip, see_cache)]
     found_ids = {ip.id for ip in rows}
     not_found = [i for i in body.ip_ids if i not in found_ids]
     deleted = 0
+
     skipped: list[uuid.UUID] = []
     skipped_reasons: dict[str, str] = {}
     subnets_touched: set[uuid.UUID] = set()
@@ -13723,9 +13781,14 @@ async def bulk_edit_addresses(
         .scalars()
         .all()
     )
+    # A row the caller can neither read nor write is reported as not found,
+    # as an unknown id is, rather than skipped with a reason about the row.
+    see_cache: dict[tuple[uuid.UUID, str], WritableSetRanges] = {}
+    rows = [ip for ip in rows if await _caller_sees_ip(db, current_user, ip, see_cache)]
     found_ids = {ip.id for ip in rows}
     not_found = [i for i in body.ip_ids if i not in found_ids]
     updated = 0
+
     skipped_reasons: dict[str, str] = {}
     skipped: list[uuid.UUID] = []
     # Subnets whose utilization must be recomputed after the batch (#509).
