@@ -840,6 +840,42 @@ async def _requester_error(
     return error
 
 
+async def _preview_text_to_store(
+    db: AsyncSession, cr: ChangeRequest, op: Any, args: Any, approver_text: str
+) -> str:
+    """The ``preview_text`` to record on an approved request.
+
+    Only a portal row is re-worded: any other keeps the approver's text. A portal row is read back by its
+    requester (by id, in the list, and as its current preview once decided),
+    and the approver's wording may name objects the requester cannot read (a
+    DNS zone), so the preview is re-run as the requester, as for a failed
+    request, and that text is stored. If the requester's own preview is
+    refused or cannot run, the text composed at submit stays.
+    """
+    if cr.origin != "portal" or cr.requested_by_user_id is None:
+        return approver_text
+    from app.services.ai.operations import previewing_for_requester  # noqa: PLC0415
+
+    try:
+        requester = (
+            await db.execute(
+                select(User)
+                .where(User.id == cr.requested_by_user_id)
+                .options(selectinload(User.groups).selectinload(Group.roles))
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if requester is None:
+            return cr.preview_text
+        with previewing_for_requester():
+            again = await op.preview(db, requester, args)
+        if again.ok and again.preview_text:
+            return again.preview_text
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("change_request.requester_preview_failed", error=str(exc))
+    return cr.preview_text
+
+
 async def _stamp_apply_failed(
     db: AsyncSession,
     cr_id: UUID,
@@ -1193,7 +1229,7 @@ async def approve_change_request(
     #     of band, instead of leaving it stuck pending / marking it failed.
     if preview.idempotent:
         requester_id = cr.requested_by_user_id
-        cr.preview_text = preview.preview_text
+        cr.preview_text = await _preview_text_to_store(db, cr, op, args, preview.preview_text)
         await mark_approved(db, cr, approver=approver, request=request, note=note)
         await mark_executed(
             db,
@@ -1267,7 +1303,7 @@ async def approve_change_request(
     # drift guard is skipped there — and this write-back is what records the
     # answer the allocator actually chose rather than the one previewed at
     # submit time.
-    cr.preview_text = preview.preview_text
+    cr.preview_text = await _preview_text_to_store(db, cr, op, args, preview.preview_text)
 
     # Stamp the approval (pending → approved) but do NOT add its audit row
     # yet. apply() commits, so the stamp persists with the change and a retry

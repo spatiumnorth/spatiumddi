@@ -583,3 +583,73 @@ async def test_address_import_skip_reason_names_zone_only_to_a_reader(
     assert result.errors, result
     assert any("253" in e for e in result.errors)
     assert (zone in " ".join(result.errors)) is can_read_zone
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("approver_reads_zone", [False, True])
+async def test_approved_request_preview_text_names_zone_only_to_a_reader(
+    client: AsyncClient, db_session: AsyncSession, approver_reads_zone: bool
+) -> None:
+    from tests.test_self_service_requests import (
+        BARE_REQUESTER_PERMS,
+        MODULE,
+        _auth,
+        _enable_module,
+        _user,
+    )
+
+    scope_id, _ = await _setup(db_session)
+    zone = await _zone_name(db_session, scope_id)
+    scope = await db_session.get(DHCPScope, scope_id)
+    subnet_id = scope.subnet_id
+    await _enable_module(db_session, MODULE)
+    _, tok = await _user(
+        db_session,
+        name="req",
+        permissions=[*BARE_REQUESTER_PERMS, {"action": "read", "resource_type": "subnet"}],
+    )
+    _, appr = await _user(
+        db_session,
+        name="appr",
+        permissions=[
+            {"action": "approve", "resource_type": "change_request"},
+            {"action": "read", "resource_type": "change_request"},
+            {"action": "write", "resource_type": "subnet"},
+            {"action": "read", "resource_type": "subnet"},
+            {"action": "write", "resource_type": "ip_address"},
+            {"action": "read", "resource_type": "ip_address"},
+            *(_READ_ZONES if approver_reads_zone else []),
+        ],
+    )
+    await db_session.commit()
+    sub = await client.post(
+        "/api/v1/requests",
+        headers=_auth(tok),
+        json={
+            "kind": "ip_address",
+            "args": {"subnet_id": str(subnet_id), "address": "10.61.0.90", "hostname": "web"},
+            "justification": "please",
+        },
+    )
+    assert sub.status_code == 201, sub.text
+    rid = sub.json()["id"]
+    assert zone not in sub.json()["preview_text"]
+
+    pending = await client.get(f"/api/v1/requests/{rid}/current-preview", headers=_auth(appr))
+    assert (zone in pending.json()["preview_text"]) is approver_reads_zone
+
+    done = await client.post(
+        f"/api/v1/requests/{rid}/approve", headers=_auth(appr), json={"decision_note": "ok"}
+    )
+    assert done.status_code == 200, done.text
+    assert done.json()["state"] == "executed", done.json()
+
+    for headers in (_auth(tok), _auth(appr)):
+        got = await client.get(f"/api/v1/requests/{rid}", headers=headers)
+        assert got.status_code == 200, got.text
+        assert "web" in got.json()["preview_text"]
+        assert zone not in got.json()["preview_text"]
+        cur = await client.get(f"/api/v1/requests/{rid}/current-preview", headers=headers)
+        assert zone not in cur.json()["preview_text"]
+    listed = await client.get("/api/v1/requests", headers=_auth(tok))
+    assert zone not in listed.text
