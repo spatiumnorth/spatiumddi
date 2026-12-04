@@ -1210,6 +1210,7 @@ async def _apply_backup_restore_inner(
     db_url: str,
     sections: list[str] | None = None,
     allow_newer_schema: bool = False,
+    put_back: bool = False,
 ) -> RestoreOutcome:
     """Validate, decrypt-check, take a safety dump, then replay the
     archive via psql (Phase 1 plain dumps) or pg_restore (Phase 2+
@@ -1241,6 +1242,14 @@ async def _apply_backup_restore_inner(
     archive whose schema head this build does not know. It exists for the
     A/B-rollback case; the override is logged and the outcome leads with a
     warning that the api's schema-head readiness gate may now fail.
+
+    ``put_back`` is the pre-upgrade snapshot's put-back (#5101): the same
+    lock, clear and replay in one transaction, but nothing runs after the
+    commit that moves the schema or the keys. No migrate-up (the point is
+    that the older release finds its own head and nothing moves it again),
+    no plaintext-column fold, and no rewrap (the snapshot carries no keys and
+    the install's own already open its rows). Only
+    :mod:`app.services.backup.pre_upgrade_putback` sets it.
 
     The async ``db`` session is used only to pull the alembic head
     for the safety dump and to dispose of the connection pool
@@ -1468,20 +1477,29 @@ async def _apply_backup_restore_inner(
     # Same-head + truly-newer-source cases are no-ops with diagnostic
     # state. Failures are surfaced, never raised — operator can
     # re-run ``alembic upgrade head`` manually.
-    try:
-        migration_outcome = await maybe_upgrade_after_restore(
-            manifest_schema_version=manifest.get("schema_version"),
-            db_url=db_url,
-        )
-    except Exception as exc:  # noqa: BLE001
-        logger.error("backup_restore_migration_failed", error=str(exc))
+    migration_outcome: MigrationOutcome
+    if put_back:
         migration_outcome = MigrationOutcome(
-            state="failed",
+            state="up_to_date",
             source_head=manifest.get("schema_version"),
-            local_head=None,
+            local_head=manifest.get("schema_version"),
             migrations_applied=[],
-            error=f"migration step aborted: {exc}",
         )
+    else:
+        try:
+            migration_outcome = await maybe_upgrade_after_restore(
+                manifest_schema_version=manifest.get("schema_version"),
+                db_url=db_url,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.error("backup_restore_migration_failed", error=str(exc))
+            migration_outcome = MigrationOutcome(
+                state="failed",
+                source_head=manifest.get("schema_version"),
+                local_head=None,
+                migrations_applied=[],
+                error=f"migration step aborted: {exc}",
+            )
 
     # Phase 6b: a selective restore of an archive taken before a contract
     # migration re-added the plaintext secret columns that migration dropped
@@ -1492,27 +1510,28 @@ async def _apply_backup_restore_inner(
     # the rewrap recognises and leaves alone. Non-fatal, like the steps
     # around it.
     fold_warning: str | None = None
-    try:
-        fold = await fold_dropped_plaintext_columns(db_url)
-        disabled_names = [t.display for t in fold.disabled]
-        # The upgrade step's migration runs the same fold (a full restore, or
-        # a selective one whose archive sits before the drop) and records it
-        # only in the audit log; name those targets too.
+    if not put_back:
         try:
-            for name in await disabled_since(db_url, started):
-                if name not in disabled_names:
-                    disabled_names.append(name)
-        except Exception as exc:  # noqa: BLE001 — a report, not the fold
-            logger.warning("backup_restore_disabled_targets_scan_failed", error=str(exc))
-        if disabled_names:
-            fold_warning = disabled_warning(disabled_names)
-    except Exception as exc:  # noqa: BLE001
-        logger.error("backup_restore_legacy_plaintext_fold_failed", error=str(exc))
-        fold_warning = (
-            "Plaintext columns from an older archive could not be folded into "
-            f"their encrypted columns ({exc}). They are not read by the "
-            "application; re-run the restore once the cause is fixed."
-        )
+            fold = await fold_dropped_plaintext_columns(db_url)
+            disabled_names = [t.display for t in fold.disabled]
+            # The upgrade step's migration runs the same fold (a full restore, or
+            # a selective one whose archive sits before the drop) and records it
+            # only in the audit log; name those targets too.
+            try:
+                for name in await disabled_since(db_url, started):
+                    if name not in disabled_names:
+                        disabled_names.append(name)
+            except Exception as exc:  # noqa: BLE001 — a report, not the fold
+                logger.warning("backup_restore_disabled_targets_scan_failed", error=str(exc))
+            if disabled_names:
+                fold_warning = disabled_warning(disabled_names)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("backup_restore_legacy_plaintext_fold_failed", error=str(exc))
+            fold_warning = (
+                "Plaintext columns from an older archive could not be folded into "
+                f"their encrypted columns ({exc}). They are not read by the "
+                "application; re-run the restore once the cause is fixed."
+            )
 
     # Phase 7: cross-install secret rewrap. Walks every Fernet-
     # encrypted column + the backup_target.config JSONB blob and
@@ -1525,9 +1544,10 @@ async def _apply_backup_restore_inner(
     from app.config import credential_key_writes_deferred  # noqa: PLC0415
     from app.config import settings as _settings  # noqa: PLC0415
 
-    if "platform_secret_key" not in secrets_payload:
-        # An exclude-secrets archive carries no key, and every value it
-        # would have decrypted was scrubbed from the dump: nothing to rewrap.
+    if put_back or "platform_secret_key" not in secrets_payload:
+        # A put-back never rewraps: its rows are this install's own. An
+        # exclude-secrets archive carries no key, and every value it would
+        # have decrypted was scrubbed from the dump: nothing to rewrap.
         rewrap_outcome = RewrapOutcome()
     else:
         try:
