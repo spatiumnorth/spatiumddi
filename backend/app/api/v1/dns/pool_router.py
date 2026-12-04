@@ -20,7 +20,7 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import select
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
@@ -69,6 +69,28 @@ router = APIRouter(
 
 VALID_HC_TYPES = {"none", "tcp", "http", "https", "icmp"}
 VALID_RECORD_TYPES = {"A", "AAAA"}
+_FAMILY_BY_TYPE = {"A": 4, "AAAA": 6}
+
+
+def member_family_refusal(record_type: str, address: str) -> str | None:
+    """Why ``address`` cannot be a member of a ``record_type`` pool, or None (#5333).
+
+    An A pool renders IPv4 addresses and an AAAA pool IPv6; a member of the
+    other family produces a record the agent never serves, with nothing to
+    tell the operator it is not in rotation.
+    """
+    want = _FAMILY_BY_TYPE.get(record_type)
+    try:
+        got = ipaddress.ip_address(address).version
+    except ValueError:
+        return None  # not an address: the field validator owns that message
+    if want is None or got == want:
+        return None
+    names = {4: "IPv4", 6: "IPv6"}
+    return (
+        f"Member address {address} is {names[got]}, but this pool's record type is "
+        f"{record_type}, which takes {names[want]} addresses"
+    )
 
 
 # ── Schemas ───────────────────────────────────────────────────────────────
@@ -121,6 +143,9 @@ class PoolMemberResponse(BaseModel):
     enabled: bool
     serving_cidrs: list[str]
     site_id: uuid.UUID | None
+    # The address family does not match the pool's record type (#5333): a row
+    # saved before the check existed. It is never served; fix or delete it.
+    family_mismatch: bool = False
     last_check_state: str
     last_check_at: datetime | None
     last_check_error: str | None
@@ -158,6 +183,14 @@ class PoolWrite(BaseModel):
     hc_healthy_threshold: int = Field(default=2, ge=1, le=20)
     members: list[PoolMemberWrite] | None = None
 
+    @model_validator(mode="after")
+    def _members_match_type(self) -> PoolWrite:
+        for m in self.members or []:
+            why = member_family_refusal(self.record_type, m.address)
+            if why is not None:
+                raise ValueError(why)
+        return self
+
     @field_validator("record_type")
     @classmethod
     def _rtype(cls, v: str) -> str:
@@ -185,6 +218,8 @@ class PoolWrite(BaseModel):
 class PoolUpdate(BaseModel):
     name: str | None = None
     description: str | None = None
+    # Renaming moves the rendered records to the new owner name (#5332).
+    record_name: str | None = None
     ttl: int | None = Field(default=None, ge=1, le=86400)
     enabled: bool | None = None
     hc_type: str | None = None
@@ -197,6 +232,13 @@ class PoolUpdate(BaseModel):
     hc_timeout_seconds: int | None = Field(default=None, ge=1, le=60)
     hc_unhealthy_threshold: int | None = Field(default=None, ge=1, le=20)
     hc_healthy_threshold: int | None = Field(default=None, ge=1, le=20)
+
+    @field_validator("record_name")
+    @classmethod
+    def _record_name(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return validate_record_owner(v, field="record name")
 
     @field_validator("hc_type")
     @classmethod
@@ -250,6 +292,7 @@ def _member_response(m: DNSPoolMember, pool: DNSPool) -> PoolMemberResponse:
     out = PoolMemberResponse.model_validate(m, from_attributes=True)
     out.check_stale = is_member_check_stale(pool, m)
     out.check_age_seconds = member_check_age_seconds(m)
+    out.family_mismatch = member_family_refusal(pool.record_type, m.address) is not None
     return out
 
 
@@ -496,6 +539,7 @@ async def update_pool(
         non_nullable={
             "name",
             "description",
+            "record_name",
             "ttl",
             "enabled",
             "hc_type",
@@ -509,8 +553,31 @@ async def update_pool(
             "hc_healthy_threshold",
         },
     )
-    # Fields the renderer reads: enabled gates every record, ttl stamps them.
-    rrset_changed = any(k in payload and getattr(pool, k) != payload[k] for k in ("enabled", "ttl"))
+    new_name = payload.get("record_name")
+    if new_name is not None and new_name != pool.record_name:
+        zone = await db.get(DNSZone, pool.zone_id)
+        clash = await db.execute(
+            select(DNSPool.id).where(
+                DNSPool.zone_id == pool.zone_id,
+                DNSPool.record_name == new_name,
+                DNSPool.id != pool.id,
+            )
+        )
+        if clash.first() is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"A pool already owns the record name {new_name!r} in this zone",
+            )
+        if zone is not None:
+            refusal = await pool_name_refusal(db, zone, new_name, pool.record_type)
+            if refusal is not None:
+                raise HTTPException(status_code=refusal[0], detail=refusal[1])
+    old_name = pool.record_name
+    # Fields the renderer reads: enabled gates every record, ttl stamps them,
+    # the record name is the owner of every one.
+    rrset_changed = any(
+        k in payload and getattr(pool, k) != payload[k] for k in ("enabled", "ttl", "record_name")
+    )
     for k, v in payload.items():
         setattr(pool, k, v)
     if rrset_changed:
@@ -529,6 +596,8 @@ async def update_pool(
             resource_type="dns_pool",
             resource_id=str(pool.id),
             resource_display=pool.name,
+            old_value={"record_name": old_name} if pool.record_name != old_name else None,
+            new_value={"record_name": pool.record_name} if pool.record_name != old_name else None,
             result="success",
         )
     )
@@ -613,6 +682,9 @@ async def add_member(
     if pool is None:
         raise HTTPException(status_code=404, detail="Pool not found")
     await _refuse_on_technitium_api(db, pool.group_id)
+    why = member_family_refusal(pool.record_type, body.address)
+    if why is not None:
+        raise HTTPException(status_code=422, detail=why)
     clash = await db.execute(
         select(DNSPoolMember).where(
             DNSPoolMember.pool_id == pool_id,
@@ -642,7 +714,7 @@ async def add_member(
     )
     await db.commit()
     await db.refresh(member)
-    return PoolMemberResponse.model_validate(member, from_attributes=True)
+    return _member_response(member, pool)
 
 
 class PoolMemberUpdate(BaseModel):
@@ -683,6 +755,13 @@ async def update_member(
     member = await db.get(DNSPoolMember, member_id)
     if member is None:
         raise HTTPException(status_code=404, detail="Pool member not found")
+    # Only a NEW address is checked: a row saved before #5333 can still be
+    # disabled or re-weighted, and a re-send of its own address is no change.
+    if body.address is not None and body.address != member.address:
+        owner = await db.get(DNSPool, member.pool_id)
+        why = member_family_refusal(owner.record_type, body.address) if owner else None
+        if why is not None:
+            raise HTTPException(status_code=422, detail=why)
 
     # ``serving_cidrs`` / ``site_id`` handled separately below (they need
     # explicit-clear semantics), so keep them out of the generic loop.
@@ -793,7 +872,10 @@ async def update_member(
 
     await db.commit()
     await db.refresh(member)
-    return PoolMemberResponse.model_validate(member, from_attributes=True)
+    owner = await db.get(DNSPool, member.pool_id)
+    if owner is None:
+        return PoolMemberResponse.model_validate(member, from_attributes=True)
+    return _member_response(member, owner)
 
 
 @router.delete("/pool-members/{member_id}", status_code=status.HTTP_204_NO_CONTENT)
