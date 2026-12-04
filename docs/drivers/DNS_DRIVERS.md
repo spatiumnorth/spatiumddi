@@ -189,7 +189,7 @@ What the table drives:
 
 | Operation | Mechanism | Notes |
 |---|---|---|
-| Add/update/delete record | RFC 2136 `nsupdate` (via `dnspython`) | Incremental, instant, TSIG-signed |
+| Add/update/delete record | RFC 2136 `nsupdate` (via `dnspython`) | Incremental, instant, TSIG-signed; consecutive ops of a zone share one message ([batching](#batched-record-ops-5025)) |
 | Create zone | A `zone` stanza in the rendered `named.conf`, then `rndc reconfig` | No restart; no `rndc addzone` |
 | Delete zone | The stanza is dropped from the rendered `named.conf`, then `rndc reconfig` | No restart; no `rndc delzone` |
 | Update zone options (SOA, TTL) | `nsupdate` SOA record replacement | Incremental |
@@ -198,6 +198,33 @@ What the table drives:
 | Update RPZ (blocking), small change | RFC 2136 update of the added / removed names to the RPZ zone ([#4191](https://github.com/spatiumnorth/spatiumddi/issues/4191)) | No reload, no second copy of the zone in memory |
 | Update RPZ (blocking), large change | `rndc reload <rpz-zone>` after writing RPZ zone file | Zone-level reload only |
 | **Full daemon restart** | ❌ NEVER for normal operations | Only for: initial install, major version upgrade |
+
+### Batched record ops (#5025)
+
+The agent drains the op queue a page (5,000 ops) at a time. For each page the
+BIND9 driver's `plan_op_batches` groups **consecutive** ops of the same zone
+into runs (never reordering across zones), and `apply_record_op_batch` sends a
+run as **one** RFC 2136 UPDATE: each op's whole-RRset write (delete the RRset,
+add its members) in order, one SOA serial (the latest `target_serial`), one
+connection and one pair of SOA reads for the run, instead of one of each per
+op. A message applies in order and all-or-nothing, so the zone ends as it
+would after the ops one by one. A run is at most 200 ops and about 40 KB.
+
+An op applies on its own, exactly as before, when it is a DNSSEC op, carries
+the older per-value payload (no `rrset`), or can change the zone's apex (an
+apex NS RRset, or the address of the placeholder or `primary_ns` name server):
+the apex bookkeeping reads what `named` serves between ops. A run that fails
+(named refuses the message, a value will not parse, the message is too large)
+is not reported as failed: its ops are applied one at a time, so each op's ack,
+error text and order are what they always were. Other drivers keep the per-op
+path (`plan_op_batches` on the driver base returns one run per op). The TSIG key
+file is parsed once and re-read only when it changes.
+
+The served-serial sweep (every 60 s, one SOA read per primary zone, #2835) no
+longer holds the next page back: while ops are being drained it waits, for at
+most 10 minutes, and the sweep that then runs leaves out the zones an op
+touched since the last one, whose serial the op already read back and
+reported.
 
 ### RPZ zones are updated incrementally ([#4191](https://github.com/spatiumnorth/spatiumddi/issues/4191))
 
@@ -439,6 +466,25 @@ and can't break pdns. Default-off; deploy via the `dns-powerdns-with-dnsdist`
 compose profile. **docker-compose only for now** — the k8s/appliance front (a
 dnsdist Deployment fronting the hostNetwork pdns DaemonSet) is a follow-up.
 
+**Real client address through the front (#4576).** By default pdns sees every
+query as coming from the front's address, so `ALLOW-AXFR-FROM`,
+`ALLOW-DNSUPDATE-FROM` and the query log all name the front. Opt in to PROXY
+protocol v2 by setting `PDNS_PROXY_PROTOCOL_FROM` in `.env` to the front's
+address or the compose network's CIDR (`docker network inspect
+<project>_spatiumddi`; a single IP is safest, a CIDR trusts every container on
+that network, and a hostname is resolved once, when pdns.conf is rendered).
+The one variable does both halves: the pdns agent writes
+`proxy-protocol-from=<value>` and the front's `newServer` gets
+`useProxyProtocol=true`. They must go together. A pdns trusting the front
+drops headerless queries from it, and a front sending headers to a pdns that
+is not expecting them is dropped as well, so recreate both containers after
+changing it. Clients not in the trusted list still reach pdns directly with
+plain DNS. Unset (the default) = unchanged behaviour. The front's own health
+check queries `spatium-healthcheck.invalid.` every 5 s
+(`DNSDIST_CHECK_NAME` / `DNSDIST_CHECK_INTERVAL`) instead of `. NS` every
+second, so it no longer fills the query log. Compose has no fixed address for
+the front, which is why this is not on by default.
+
 ---
 
 **Unparseable records are skipped, not fatal (#2510).** Each stored record is checked with dnspython before it is written to the zone file. A row whose rdata does not parse (for example a CAA without a tag, or an MX with extra tokens, stored before the API refused them) is left out, because one such line makes `named-checkzone` refuse the whole zone. The rest of the zone renders, and every skipped record is named (zone, owner, type, value) in a `partial apply:` config-apply error on the server and in the `zone_record_unparseable_skipped` log line. Editing the row to valid rdata clears it on the next apply.
@@ -596,6 +642,8 @@ $r | ConvertTo-Json -Compress -Depth 3
 
 ## 4. PowerDNS Driver
 
+> **Known issues in 1.0.0:** the agent does not delete a zone from PowerDNS when it leaves the bundle ([#4564](https://github.com/spatiumnorth/spatiumddi/issues/4564)), so the "Delete zone" row in §4.1 does not hold yet, and views are merged into one zone ([#4565](https://github.com/spatiumnorth/spatiumddi/issues/4565)). See [DNS.md §0](../features/DNS.md) for the workarounds.
+
 Located at [`app/drivers/dns/powerdns.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/backend/app/drivers/dns/powerdns.py). Class: `PowerDNSDriver`. Shipped in issue #127.
 
 PowerDNS is a second authoritative driver running side-by-side with BIND9. It is **agent-managed** the same way BIND9 is — there is one DNS agent per server, the agent owns the local PowerDNS daemon (`pdns_server`), and the control plane never opens a connection to PowerDNS directly. The agent talks to PowerDNS's REST API on `127.0.0.1:8081`; the control plane talks to the agent through the existing long-poll `/config` channel.
@@ -621,6 +669,7 @@ The shipped image (`ghcr.io/spatiumnorth/dns-powerdns`) bundles `pdns 5.0.x` wit
 - *A serial is never sent lower than the one served (RFC 1982).* Before a reconcile REPLACEs a primary's SOA, the agent reads the served one. If the control plane's serial is later it is sent as is. If not, and the Primary NS / Admin Email / timers are unchanged, the served SOA stays (nothing to publish, so no serial creep per reconcile). If they differ, which is the first reconcile after the upgrade from a build that served PowerDNS's own default SOA, the served serial + 1 is sent so a secondary sees a change. A record op whose `target_serial` the zone already reached (an op made before the control plane adopted the served serial) moves the zone to the served serial + 1 and NOTIFYs, in the same PATCH: leaving the SOA alone would publish the change under a serial the secondaries already hold, and they would never transfer it. Only when PowerDNS already serves exactly the rrset the op asks for (a retried op, or one a reconcile beat) is the SOA left alone. The agent reports the serial it actually reached, and the control plane moves `last_serial` forward to a serial a **PowerDNS** server reports ahead of it (forward only, primary zones only, audited as `dns.zone.serial_adopted`; a zone created at 0 and first served at the agent's placeholder 1 is adopted without an audit row), so the next bump starts above what the server holds. The served serials are reported after every structural apply **and after the apply at agent start** (the cached bundle, as after a slot upgrade), retried at the top of each poll until a report lands (at most 10 polls), so the upgrade's floored serials are adopted within a poll or two rather than at the group's next structural change. The one-time effect of the upgrade is therefore a serial that moves forward by one past what PowerDNS served; it never goes backwards.
 - *`primary=yes` and `secondary=yes`* are rendered in `pdns.conf` (both the agent's and the control-plane mirror). With `primary=no`, the default, PowerDNS sends no NOTIFY at all, whatever a zone's kind and `ALSO-NOTIFY` say; with `secondary=no` it never refreshes or transfers a `Slave` zone, which answers REFUSED for everything in it. The file is read at start, so the upgrade restarts PowerDNS once. NOTIFY otherwise goes out on PowerDNS's own cycle (`xfr-cycle-interval`, 60 s); the explicit `/notify` and `/axfr-retrieve` calls make it seconds. Both are best-effort. A secondary's serial is its primary's, so `server-state` never compares it with `last_serial`: on PowerDNS (which reports what it serves) a secondary is in sync once it serves a transferred serial and not while it reports 0 (nothing transferred, REFUSED); on BIND9, which reports the bundle's serial, a secondary that has reported reads in sync, as it always has. After `PUT .../axfr-retrieve` PowerDNS transfers straight away with no SOA query first; its own SOA checks then come on the `xfr-cycle-interval` (60 s) tick once the primary SOA's refresh has elapsed since the last check, so the first one lands between `refresh` and `refresh` + 60 s after the transfer.
 - *Who may transfer.* PowerDNS answers an AXFR only to `allow-axfr-ips` (loopback, left at its default), a zone's `ALLOW-AXFR-FROM` subnets, a TSIG key named in its `TSIG-ALLOW-AXFR`, or an address it notified seconds earlier. So the agent writes both metadata kinds on every zone, from the source BIND9's `allow-transfer` is rendered from (#734): the zone's `allow_transfer` when set, else the server options'; `any` becomes `0.0.0.0/0` + `::/0`, and `key <name>` grants that TSIG key (imported into pdns first). A key the list does not name is **not** granted ([#4568](https://github.com/spatiumnorth/spatiumddi/issues/4568)), unlike on BIND9: PowerDNS signs every outgoing NOTIFY for a zone with the first key in its `TSIG-ALLOW-AXFR` (`send-signed-notify`, on by default), and a secondary that does not hold that key rejects the NOTIFY and catches up only at its SOA refresh. The control plane does not need the grant, since it never signs a transfer from a PowerDNS server. PowerDNS has one NOTIFY key per zone, not per target, so a zone that names a key is NOTIFY-ed signed to every target: give each of its secondaries the key, or grant them all by address. `ALLOW-AXFR-FROM` has no negation and no named ACLs: a named ACL or an unknown key is dropped (narrower), and a negated entry drops **every** address grant for the zone (dropping only it would widen the rest) — both logged. Without this a secondary on another host was NOTIFY-ed and then REFUSED (`NOTAUTH`) at its transfer; verified against a BIND 9.20 secondary.
+- *An address-only secondary is not NOTIFY-ed, on either engine* ([#4671](https://github.com/spatiumnorth/spatiumddi/issues/4671)). An address in `allow_transfer` grants a transfer and nothing else. NOTIFY goes to the zone's NS records and to its explicit `also_notify` list, and neither driver derives targets from `allow_transfer`: BIND9 renders `also-notify` from `also_notify` only, and the PowerDNS agent writes `ALSO-NOTIFY` metadata from the same list, on a zone it keeps kind `Master` so it notifies at all (#1523). A secondary allowed by address that is not an NS of the zone follows the SOA refresh timer unless its address is also listed in the zone's (or server options') **Also Notify**. Deriving targets from `allow_transfer` was rejected: it holds prefixes, `any`, negations and key grants that name no host, and a prefix would NOTIFY every address in it.
 - *What PowerDNS accepts as a secondary.* `secondary=yes` does not enable `autosecondary`: a NOTIFY for a zone this server does not hold is refused and creates nothing, and a NOTIFY for a `Slave` zone from anything but its primaries is refused (`which is not a primary`). Verified against pdns-auth 5.0.7.
 - *Adopting a served serial is bounded.* The control plane adopts a reported serial only up to one year of `YYYYMMDDNN` above the later of its own serial and today's `YYYYMMDD00`, and never into the last such stretch of the signed 32-bit `last_serial` column, so a wrong or compromised agent cannot push the zone to where the next bump overflows (`dns_zone_serial_adoption_refused` is logged instead).
 
@@ -675,12 +724,19 @@ class PowerDNSDriver(DNSDriver):
             "lua_records": True,           # global enable-lua-records=yes in pdns.conf
             "dnssec_inline_signing": True, # online sign / unsign / re-sign
             "catalog_zones": "producer-only",  # consumer not wired up in the agent
-            "views": False,                # tag-based; not surfaced as views in UI yet
+            "views": False,                # pdns-auth has no views; refused by the API (#4565)
             "rpz": False,                  # authoritative-only — RPZ is a recursor feature
         }
 ```
 
 `alias_records: True` and `lua_records: True` are PowerDNS-only: the `ALIAS` / `LUA` record types are gated server-side by the API's `_DRIVER_GATED_RECORD_TYPES` map to `{powerdns}`, so creating them against a non-PowerDNS group returns 422 with a remediation message ("move to a PowerDNS-only group"). Online DNSSEC sign/unsign is no longer PowerDNS-only — BIND9 ships inline-signing via `dnssec-policy` (§2.5), so `_DRIVER_GATED_OPERATIONS` allows `dnssec_sign`/`dnssec_unsign` on both `{powerdns, bind9}` (and `dnssec_rollover` on `{bind9}`); only the *mechanism* differs (PowerDNS signs online via REST, BIND9 via config-driven inline-signing).
+
+**Views (#4565).** `views: False` is enforced, not advisory: the API reads it for every driver and refuses a view, a view-scoped zone or record, and a server joining a group that has views (see [DNS.md §2](../features/DNS.md)). BIND9 is the only driver that returns `True`. A bundle can still carry views for a group that held them before the refusal, and the agent's rule for it is fixed (`_resolve_view_copies`): the bundle ships one copy of a zone per view it renders in, and PowerDNS holds one zone per name, so
+
+- copies that render the same payload are one zone, reconciled once and served to every client;
+- copies that differ are reduced to the rrsets identical (name, type, TTL, records) in every copy and sent as one zone, so no client is answered from another view's data and the reconcile sweeps what an earlier merged render left. The zone is named in `refused_zones()` as `"<zone> views: …"`, and the apply is reported as partial, like a zone PowerDNS itself refused. It is also left out of the zone-state report, so it never reads converged.
+
+`powerdns_views_unsupported` is logged on every render of such a bundle. Removing the views, or making the zone the same in each, clears it on the next render.
 
 ### 4.4 LUA records
 
@@ -1010,7 +1066,7 @@ The apply **reads the live set with `blocked/export` / `allowed/export`** and le
 
 The difference from those is the record shape. PowerDNS hands back `content` strings that parse straight into a value; Technitium hands back structured `rData` whose field names do not match its own *write* API and which renders numeric rdata as enum names. `_rdata_to_value` is the inverse of the agent's `_normalize_rdata` — `{"certificateUsage": "DANE-EE", "selector": "SPKI", "matchingType": "SHA2-256"}` becomes `3 1 1 <hex>`. Unknown enum members pass through unchanged so a future Technitium release degrades to one odd record rather than an exception mid-import.
 
-Only `Primary` zones are imported. Secondary / Stub / Forwarder / Catalog are reported as warnings — a secondary is a copy of someone else's data, and importing it would mint rows SpatiumDDI then serves authoritatively. Disabled records are skipped too, since importing one would resurrect something the operator had turned off. And because Technitium answers HTTP 200 even on failure, `_unwrap` checks the body's `status` — that is the only place an expired token surfaces.
+Technitium's own `internal: true` zones (`localhost`, the loopback reverse zones) are never offered, `zones/list` is followed across `totalPages`, the console URL is normalised like the `technitium_api` driver's (`…/api` accepted, a scheme-less URL refused) and `verify_tls` can be turned off for a self-signed server (#1777). The SOA `responsiblePerson` arrives in email form (`hostmaster@example.com`) and is converted to domain form with the local part's dots escaped; one BIND9 cannot serve is dropped with a preview warning. A preview may carry the managed `technitium_api` server it came from (`source_server_id`) so the commit does not push the records back to it. Only `Primary` zones are imported. Secondary / Stub / Forwarder / Catalog are reported as warnings — a secondary is a copy of someone else's data, and importing it would mint rows SpatiumDDI then serves authoritatively. Disabled records are skipped too, since importing one would resurrect something the operator had turned off. And because Technitium answers HTTP 200 even on failure, `_unwrap` checks the body's `status` — that is the only place an expired token surfaces.
 
 ### 4B.3e Config drift (issue #61)
 
@@ -1143,7 +1199,7 @@ Three exact error messages are **not** failures: `Cannot add record: record alre
 
 Zone **create** is Primary-only, matching `capabilities()["zone_types"]`, and refuses anything else rather than defaulting. Silently creating a Primary for a secondary/stub/forward zone would mint an *empty* authoritative zone on the operator's live server — the whole domain would start answering NXDOMAIN from a server that used to transfer or forward it. Delete is unrestricted: refusing to remove a secondary SpatiumDDI tracks would strand it.
 
-Technitium's own internal zones (`localhost`, the RFC 1918 reverse stubs) carry `internal: true` and are dropped.
+Technitium's own internal zones (`localhost` and the loopback / zero / broadcast reverse zones such as `127.in-addr.arpa`, `0.in-addr.arpa` and `255.in-addr.arpa`; never RFC 1918 ranges) carry `internal: true` and are dropped.
 
 ### 4C.7 Probe — and the endpoint that finally calls one
 
@@ -1518,7 +1574,7 @@ pdns Authoritative speaks neither protocol and doesn't recurse, so:
    mounts the agent's state dir at `/agent-state`, so the rendered rules
    reference `/agent-state/tls/listener.crt`, not the agent's own
    `state_dir`. Override with `DNSDIST_STATE_MOUNT` if that mount moves.
-2. **uid alignment.** Both images create `spatium` as uid 101, so the 0600
+2. **uid alignment.** Both images create `spatium` as uid 10002, so the 0600
    key the pdns agent writes is readable by dnsdist. If either image's
    user ever changes, the listeners break with a fatal TLS-load error.
 
