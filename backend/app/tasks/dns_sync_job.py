@@ -17,7 +17,9 @@ after every zone.
 Idempotent (non-negotiable #9): a redelivered task re-walks, and a create op
 already ``pending`` or ``in_flight`` for the server is skipped by
 ``_queue_for_agent`` (committed per zone, now), so nothing is queued twice. A
-job already finished is not run again.
+job already finished is not run again, and a delivery that finds another
+delivery of the same job holding the group's claim (a broker restore of a
+message still running) returns without walking.
 """
 
 from __future__ import annotations
@@ -111,29 +113,97 @@ async def run_job(
     if job["status"] in sj.FINISHED_STATES:
         return job  # a redelivery of a job that ended
 
-    holder = await store.claim(group_id, job_id)
+    # The claim is per delivery: a second delivery of this message while the
+    # first is still walking (a broker restore after the visibility timeout)
+    # must not walk the same group beside it.
+    owner = f"{job_id}:{uuid.uuid4().hex}"
+    holder = await store.take(group_id, job_id, owner)
     if holder is not None:
+        if sj.claim_job_id(holder) == job_id:
+            logger.warning("dns_sync_job_duplicate_delivery", job_id=job_id)
+            return job
         job.update(
             status=sj.FAILED,
             finished_at=sj.now_iso(),
-            error=f"another sync of this group is running (job {holder})",
+            error=f"another sync of this group is running (job {sj.claim_job_id(holder)})",
         )
         await store.save(job)
         return job
 
-    job.update(status=sj.RUNNING, started_at=job["started_at"] or sj.now_iso())
-    await store.save(job)
+    lost = asyncio.Event()
+    beat = asyncio.create_task(_heartbeat(store, group_id, owner, lost))
+    job.update(status=sj.RUNNING, started_at=job["started_at"] or sj.now_iso(), error=None)
     try:
+        await store.save(job)
         await _walk(
-            factory, store, job, group_id, server_id, import_new_zones, actor, _sync_single_server
+            factory,
+            store,
+            job,
+            group_id,
+            server_id,
+            import_new_zones,
+            actor,
+            _sync_single_server,
+            lost,
         )
     except Exception as exc:  # noqa: BLE001 — the record must end in a final state
         logger.exception("dns_sync_job_failed", job_id=job_id, group_id=str(group_id))
         job.update(status=sj.FAILED, error=str(exc), finished_at=sj.now_iso())
-        await store.save(job)
+        await _audit_failure(factory, job, group_id, server_id, actor)
+        try:
+            await store.save(job)
+        except sj.SyncJobStoreUnavailable:
+            logger.warning("dns_sync_job_final_save_failed", job_id=job_id)
     finally:
-        await store.release(group_id, job_id)
+        beat.cancel()
+        await asyncio.gather(beat, return_exceptions=True)
+        await store.release(group_id, owner)
     return job
+
+
+async def _heartbeat(
+    store: sj.SyncJobStore, group_id: uuid.UUID, owner: str, lost: asyncio.Event
+) -> None:
+    """Keep the group's claim alive while the walk runs; flag it if another
+    job holds it (this run then stops at its next zone)."""
+    while True:
+        await asyncio.sleep(sj.HEARTBEAT_S)
+        if await store.extend(group_id, owner) is False:
+            lost.set()
+            return
+
+
+async def _audit_failure(
+    factory: async_sessionmaker[AsyncSession],
+    job: dict[str, Any],
+    group_id: uuid.UUID,
+    server_id: uuid.UUID | None,
+    actor: dict[str, Any],
+) -> None:
+    """The end row of a job that stopped on an error (best effort)."""
+    try:
+        async with factory() as db:
+            user = await _load_actor(db, actor)
+            db.add(
+                AuditLog(
+                    user_id=user.id,
+                    user_display_name=user.display_name,
+                    auth_source=user.auth_source,
+                    action=(
+                        "dns.server.sync_from_server"
+                        if server_id is not None
+                        else "dns.group.sync_with_servers"
+                    ),
+                    resource_type="dns_server" if server_id is not None else "dns_server_group",
+                    resource_id=str(server_id if server_id is not None else group_id),
+                    resource_display=str(server_id if server_id is not None else group_id),
+                    result="error",
+                    new_value={"job_id": job["job_id"], "error": job.get("error")},
+                )
+            )
+            await db.commit()
+    except Exception:  # noqa: BLE001 — the job record still says failed
+        logger.exception("dns_sync_job_failure_audit_failed", job_id=job["job_id"])
 
 
 async def _walk(
@@ -145,6 +215,7 @@ async def _walk(
     import_new_zones: bool,
     actor: dict[str, Any],
     sync_single_server: Any,
+    lost: asyncio.Event,
 ) -> None:
     async with factory() as db:
         if await db.get(DNSServerGroup, group_id) is None:
@@ -164,14 +235,21 @@ async def _walk(
     errored = False
     servers_succeeded = 0
     for sid, sname in servers:
+        if lost.is_set():
+            raise sj.SyncClaimLost("another sync of this group took its claim")
         job.update(current_server=sname, zones_total=0, zones_done=0, zones_failed=0)
 
         async def progress(total: int, done: int, failed: int) -> None:
             job.update(zones_total=total, zones_done=done, zones_failed=failed)
-            await store.save(job)
-            await store.refresh(group_id, job["job_id"])
+            try:
+                await store.save(job)
+            except sj.SyncJobStoreUnavailable as exc:
+                # Progress is advisory: a Redis blip must not stop the walk.
+                logger.warning("dns_sync_job_progress_save_failed", error=str(exc))
             if done % _WAKE_EVERY_ZONES == 0:
                 await publish_wake(dns_group_channel(group_id))
+            if lost.is_set():
+                raise sj.SyncClaimLost("another sync of this group took its claim")
 
         item: dict[str, Any] = {"server_id": str(sid), "server_name": sname}
         try:
@@ -196,6 +274,8 @@ async def _walk(
             job["total_pushed"] += result.total_pushed
             job["total_queued"] += result.total_queued
             job["total_push_errors"] += result.total_push_errors
+        except sj.SyncClaimLost:
+            raise
         except Exception as exc:  # noqa: BLE001 — per-server isolation
             errored = True
             item["error"] = str(exc)
@@ -207,10 +287,18 @@ async def _walk(
             )
         group_items.append(item)
         job["servers_done"] += 1
-        await store.save(job)
+        try:
+            await store.save(job)
+        except sj.SyncJobStoreUnavailable as exc:
+            logger.warning("dns_sync_job_progress_save_failed", error=str(exc))
         await publish_wake(dns_group_channel(group_id))
 
     job["result"] = {"servers_succeeded": servers_succeeded, "servers": group_items}
+    if server_id is not None and any("error" in i for i in group_items):
+        # The server's walk raised before ``_sync_single_server`` wrote its
+        # own end row; the start row must not stand alone.
+        job["error"] = group_items[0]["error"]
+        await _audit_failure(factory, job, group_id, server_id, actor)
     if server_id is None:
         async with factory() as db:
             db.add(

@@ -334,3 +334,193 @@ async def test_status_routes_are_scoped_and_superadmin_only(
     gone = await client.get(f"/api/v1/dns/groups/{group.id}/sync-jobs/nope", headers=headers)
     assert gone.status_code == 404
     assert len(calls) == 1
+
+
+# ── Claim lifetime, crash and duplicate delivery (#5337 review) ────────────
+
+
+async def test_a_run_whose_worker_died_is_reported_failed_not_running(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A worker killed mid-walk leaves the record at ``running``; once its
+    claim lapses the status route says it failed, and the group is free."""
+    group, server = await _group(db_session)
+    headers = await _admin_headers(db_session)
+    await db_session.commit()
+    gid = group.id
+    fake, calls = install(monkeypatch)
+    job_id = (await client.post(_url(group, server), headers=headers)).json()["job_id"]
+    job = _stored(fake, job_id)
+    job["status"] = "running"
+    fake.store[sj.JOB_PREFIX + job_id] = json.dumps(job)
+    fake.store[sj.ACTIVE_PREFIX + str(gid)] = f"{job_id}:deadbeef"  # live run
+
+    status_url = f"/api/v1/dns/groups/{gid}/sync-jobs/{job_id}"
+    assert (await client.get(status_url, headers=headers)).json()["status"] == "running"
+
+    del fake.store[sj.ACTIVE_PREFIX + str(gid)]  # no heartbeat: the claim lapsed
+    got = (await client.get(status_url, headers=headers)).json()
+    assert got["status"] == "failed" and "stopped" in got["error"]
+    again = await client.post(_url(group, server), headers=headers)
+    assert again.status_code == 202, again.text
+
+
+async def test_a_second_delivery_of_a_running_job_does_not_walk_beside_it(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The broker restores a message still running after its visibility
+    timeout; the copy must not walk the group alongside the first run."""
+    group, server = await _group(db_session, zones=3)
+    headers = await _admin_headers(db_session)
+    await db_session.commit()
+    _serve(monkeypatch, _Driver(), [])
+    _fake, calls = install(monkeypatch)
+    await client.post(_url(group, server), headers=headers)
+    seen: list[str] = []
+    second: list[dict[str, Any]] = []
+    real = pfs.sync_zone_with_server
+
+    async def wrapped(db: Any, zone: Any, **kw: Any) -> Any:
+        seen.append(zone.name)
+        if not second:  # mid-walk, the same message is delivered again
+            second.append({})
+            second[0] = await run_call(calls[0])
+        return await real(db, zone, **kw)
+
+    monkeypatch.setattr(pfs, "sync_zone_with_server", wrapped)
+
+    final = await run_call(calls[0])
+
+    assert final["status"] == "succeeded"
+    assert len(seen) == 3  # each zone walked once, by the first delivery only
+    assert second[0]["status"] == "running"  # the copy left the record alone
+    assert await _op_count(db_session) == 3
+
+
+async def test_a_run_that_lost_its_claim_stops_at_the_next_zone(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The heartbeat keeps the claim alive beside the walk; when it finds
+    another job holding it, the walk stops instead of running beside it."""
+    import asyncio
+
+    group, server = await _group(db_session, zones=4)
+    headers = await _admin_headers(db_session)
+    await db_session.commit()
+    gid = group.id
+    _serve(monkeypatch, _Driver(), [])
+    fake, calls = install(monkeypatch)
+    job_id = (await client.post(_url(group, server), headers=headers)).json()["job_id"]
+    monkeypatch.setattr(sj, "HEARTBEAT_S", 0.01, raising=False)
+    key = sj.ACTIVE_PREFIX + str(gid)
+    seen: list[str] = []
+    real = pfs.sync_zone_with_server
+
+    async def wrapped(db: Any, zone: Any, **kw: Any) -> Any:
+        seen.append(zone.name)
+        if len(seen) == 2:
+            fake.store[key] = "otherjob"  # another start took the lapsed group
+            await asyncio.sleep(0.1)  # a slow zone: the heartbeat beats meanwhile
+        return await real(db, zone, **kw)
+
+    monkeypatch.setattr(pfs, "sync_zone_with_server", wrapped)
+
+    final = await run_call(calls[0])
+
+    assert final["status"] == "failed" and "claim" in final["error"]
+    assert len(seen) == 2  # zones 3 and 4 were not walked
+    assert fake.store[key] == "otherjob"  # not released: it is not ours
+    end = (
+        await db_session.execute(
+            select(AuditLog).where(AuditLog.action == "dns.server.sync_from_server")
+        )
+    ).scalar_one()
+    assert end.result == "error" and end.new_value["job_id"] == job_id
+
+
+async def test_the_heartbeat_keeps_the_claim_through_a_slow_zone(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    group, server = await _group(db_session, zones=1)
+    headers = await _admin_headers(db_session)
+    await db_session.commit()
+    gid = group.id
+    _serve(monkeypatch, _Driver(), [])
+    fake, calls = install(monkeypatch)
+    job_id = (await client.post(_url(group, server), headers=headers)).json()["job_id"]
+    monkeypatch.setattr(sj, "HEARTBEAT_S", 0.01, raising=False)
+    key = sj.ACTIVE_PREFIX + str(gid)
+    beats: list[str | None] = []
+    real = pfs.sync_zone_with_server
+
+    async def slow(db: Any, zone: Any, **kw: Any) -> Any:
+        fake.ttl[key] = 0  # what is left of the TTL, as far as we can tell
+        await asyncio.sleep(0.1)
+        beats.append(fake.store.get(key) if fake.ttl[key] == sj.RUNNING_TTL_S else None)
+        return await real(db, zone, **kw)
+
+    monkeypatch.setattr(pfs, "sync_zone_with_server", slow)
+
+    final = await run_call(calls[0])
+
+    assert final["status"] == "succeeded"
+    assert beats and beats[0] is not None and beats[0].startswith(job_id + ":")
+
+
+async def test_a_progress_write_failure_does_not_stop_the_walk(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    group, server = await _group(db_session, zones=3)
+    headers = await _admin_headers(db_session)
+    await db_session.commit()
+    _serve(monkeypatch, _Driver(), [])
+    fake, calls = install(monkeypatch)
+    await client.post(_url(group, server), headers=headers)
+    real_set = fake.set
+    n = {"saves": 0}
+
+    async def flaky_set(key: str, value: str, **kw: Any) -> bool:
+        if key.startswith(sj.JOB_PREFIX):
+            n["saves"] += 1
+            if n["saves"] in (4, 5):  # the progress writes of zones 1 and 2
+                raise ConnectionError("redis blip")
+        return await real_set(key, value, **kw)
+
+    monkeypatch.setattr(fake, "set", flaky_set)
+
+    final = await run_call(calls[0])
+
+    assert final["status"] == "succeeded"
+    assert await _op_count(db_session) == 3
+
+
+async def test_enqueue_failure_is_audited(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    group, server = await _group(db_session)
+    headers = await _admin_headers(db_session)
+    await db_session.commit()
+    install(monkeypatch)
+
+    def _down(*_a: Any) -> None:
+        raise ConnectionError("broker down")
+
+    from app.tasks import dns_sync_job
+
+    monkeypatch.setattr(dns_sync_job.run_sync_job, "delay", _down, raising=False)
+
+    assert (await client.post(_url(group, server), headers=headers)).status_code == 503
+    rows = (
+        (
+            await db_session.execute(
+                select(AuditLog.result).where(
+                    AuditLog.action == "dns.server.sync_from_server.start"
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert sorted(rows) == ["error", "success"]

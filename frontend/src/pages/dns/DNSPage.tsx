@@ -13854,12 +13854,22 @@ function GroupDetailView({
             </button>
             <button
               className="flex items-center gap-1 rounded-md border px-2 py-1 text-xs hover:bg-accent disabled:opacity-50"
-              onClick={runGroupSync}
-              disabled={syncing || powerdnsOnlyGroup}
+              // While a sync runs the button reopens its dialog (closed
+              // mid-sync, #5337) instead of being dead until the job ends.
+              onClick={() =>
+                syncing
+                  ? setGroupSyncResult(
+                      (cur) => cur ?? { result: null, error: null },
+                    )
+                  : void runGroupSync()
+              }
+              disabled={powerdnsOnlyGroup}
               title={
-                powerdnsOnlyGroup
-                  ? "Not supported for PowerDNS groups: the PowerDNS driver cannot read zones back from the server, so every zone would be reported unsupported. SpatiumDDI pushes changes to PowerDNS automatically."
-                  : "Bi-directional additive sync against every enabled server in this group. Pulls missing zones and records from the servers (imports into SpatiumDDI), and pushes any SpatiumDDI zones / records not yet on the servers."
+                syncing
+                  ? "A sync of this group is running; click to follow it"
+                  : powerdnsOnlyGroup
+                    ? "Not supported for PowerDNS groups: the PowerDNS driver cannot read zones back from the server, so every zone would be reported unsupported. SpatiumDDI pushes changes to PowerDNS automatically."
+                    : "Bi-directional additive sync against every enabled server in this group. Pulls missing zones and records from the servers (imports into SpatiumDDI), and pushes any SpatiumDDI zones / records not yet on the servers."
               }
               {...permissionGate(isSuperadmin, NEEDS_SUPERADMIN)}
             >

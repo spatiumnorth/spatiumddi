@@ -11,11 +11,18 @@ is the shared state between the endpoint, the task and the status route:
   guard (:mod:`app.core.task_lock`) and the pull-leases claim: a sync is an
   operator-started repair, and its durable record is the audit log, which the
   endpoint writes before it enqueues and the task writes again at the end.
-* ``spatium:dns-sync:active:<group id>`` holds the id of the group's running
-  job. A group runs one sync at a time, whether it was started for one server
-  or for all of them: a second start is refused with 409 naming that job.
-  The task renews the claim after every zone, so one whose worker died frees
-  the group within ``ACTIVE_TTL_S``.
+* ``spatium:dns-sync:active:<group id>`` is the group's claim. A group runs
+  one sync at a time, whether it was started for one server or for all of
+  them: a second start is refused with 409 naming the job that holds it. The
+  endpoint takes it as ``<job id>`` for ``QUEUED_TTL_S`` (the wait in the
+  queue); the delivery that runs the job swaps it for ``<job id>:<token>`` and
+  a heartbeat extends it every ``HEARTBEAT_S`` for ``RUNNING_TTL_S``. The
+  heartbeat runs beside the walk, so a single slow zone, or a long zone push
+  before the first zone, never lets the claim lapse under a live run; a run
+  whose worker died frees the group within ``RUNNING_TTL_S``, and the status
+  route then reports it ``failed`` instead of ``running`` forever. A run that
+  finds another job holding the claim stops at its next zone, so two walks of
+  one group never overlap.
 """
 
 from __future__ import annotations
@@ -34,17 +41,33 @@ logger = structlog.get_logger(__name__)
 
 ACTIVE_PREFIX = "spatium:dns-sync:active:"
 JOB_PREFIX = "spatium:dns-sync:job:"
-# Longer than the slowest single step (one provider zone listing), shorter
-# than an operator will wait on a worker that is gone.
-ACTIVE_TTL_S = 300
+# The endpoint's claim covers the wait in the queue; a job not picked up by
+# then is reported ``failed`` (and takes the claim again if it does start).
+QUEUED_TTL_S = 900
+# The running claim only has to outlast a missed heartbeat; a dead run frees
+# the group this soon after its last one.
+RUNNING_TTL_S = 120
+HEARTBEAT_S = 20
 JOB_TTL_S = 7 * 24 * 3600
 # A failed zone is listed in the end state; a server refusing every zone of a
 # 20,000-zone group must not turn the record into megabytes.
 MAX_FAILED_ITEMS = 100
 
-_REFRESH_IF_OWNER = (
-    "if redis.call('get', KEYS[1]) == ARGV[1] then "
-    "return redis.call('expire', KEYS[1], ARGV[2]) end return 0"
+# Swap the endpoint's ``<job id>`` claim (or a lapsed one) for this
+# delivery's ``<job id>:<token>``; '' when taken, else the holder.
+_TAKE = (
+    "local v = redis.call('get', KEYS[1]) "
+    "if (not v) or v == ARGV[1] then "
+    "redis.call('set', KEYS[1], ARGV[2], 'EX', ARGV[3]) return '' end "
+    "return v"
+)
+# Extend our claim; take it back if Redis lost the key (a restart); 0 when
+# another job holds it.
+_EXTEND = (
+    "local v = redis.call('get', KEYS[1]) "
+    "if v == ARGV[1] then return redis.call('expire', KEYS[1], ARGV[2]) end "
+    "if not v then redis.call('set', KEYS[1], ARGV[1], 'EX', ARGV[2]) return 1 end "
+    "return 0"
 )
 _RELEASE_IF_OWNER = (
     "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end return 0"
@@ -62,6 +85,15 @@ FINISHED_STATES = frozenset({SUCCEEDED, COMPLETED_WITH_ERRORS, FAILED})
 
 class SyncJobStoreUnavailable(Exception):
     """Redis could not be reached; a sync cannot be started or followed."""
+
+
+class SyncClaimLost(Exception):
+    """Another job holds the group's claim: this run must stop walking."""
+
+
+def claim_job_id(holder: str) -> str:
+    """The job id in a claim value (``<job id>`` or ``<job id>:<token>``)."""
+    return holder.split(":", 1)[0]
 
 
 def now_iso() -> str:
@@ -127,28 +159,74 @@ class SyncJobStore:
         """
         key = ACTIVE_PREFIX + str(group_id)
         try:
-            if await self._client.set(key, job_id, nx=True, ex=ACTIVE_TTL_S):
+            if await self._client.set(key, job_id, nx=True, ex=QUEUED_TTL_S):
                 return None
             holder = await self._client.get(key)
         except Exception as exc:  # noqa: BLE001
             raise SyncJobStoreUnavailable(str(exc)) from exc
         if holder is None:  # lapsed between the two calls: try once more
             return await self.claim(group_id, job_id)
-        return None if holder == job_id else str(holder)
+        return None if claim_job_id(str(holder)) == job_id else claim_job_id(str(holder))
 
-    async def refresh(self, group_id: uuid.UUID | str, job_id: str) -> None:
+    async def take(self, group_id: uuid.UUID | str, job_id: str, owner: str) -> str | None:
+        """Take the group's claim for one delivery of ``job_id`` (``owner`` is
+        ``<job id>:<token>``). ``None`` when taken, else the holder's value."""
         try:
-            await self._client.eval(
-                _REFRESH_IF_OWNER, 1, ACTIVE_PREFIX + str(group_id), job_id, ACTIVE_TTL_S
+            got = await self._client.eval(
+                _TAKE, 1, ACTIVE_PREFIX + str(group_id), job_id, owner, RUNNING_TTL_S
             )
-        except Exception as exc:  # noqa: BLE001 — retried on the next zone
-            logger.warning("dns_sync_claim_refresh_failed", error=str(exc))
+        except Exception as exc:  # noqa: BLE001
+            raise SyncJobStoreUnavailable(str(exc)) from exc
+        return None if not got else str(got)
 
-    async def release(self, group_id: uuid.UUID | str, job_id: str) -> None:
+    async def extend(self, group_id: uuid.UUID | str, owner: str) -> bool | None:
+        """Extend ``owner``'s claim. False when another job holds it; None when
+        Redis could not be asked (retried on the next beat)."""
         try:
-            await self._client.eval(_RELEASE_IF_OWNER, 1, ACTIVE_PREFIX + str(group_id), job_id)
+            got = await self._client.eval(
+                _EXTEND, 1, ACTIVE_PREFIX + str(group_id), owner, RUNNING_TTL_S
+            )
+        except Exception as exc:  # noqa: BLE001 — retried on the next beat
+            logger.warning("dns_sync_claim_extend_failed", error=str(exc))
+            return None
+        return bool(got)
+
+    async def release(self, group_id: uuid.UUID | str, owner: str) -> None:
+        try:
+            await self._client.eval(_RELEASE_IF_OWNER, 1, ACTIVE_PREFIX + str(group_id), owner)
         except Exception as exc:  # noqa: BLE001 — lapses on its own TTL
             logger.warning("dns_sync_claim_release_failed", error=str(exc))
+
+    async def holder(self, group_id: uuid.UUID | str) -> str | None:
+        """The job id holding the group's claim, or None."""
+        try:
+            value = await self._client.get(ACTIVE_PREFIX + str(group_id))
+        except Exception as exc:  # noqa: BLE001
+            raise SyncJobStoreUnavailable(str(exc)) from exc
+        return claim_job_id(str(value)) if value else None
+
+    async def load_current(self, job_id: str) -> dict[str, Any] | None:
+        """The job as the status route reports it.
+
+        A job left ``running`` (or ``queued``) whose group claim no longer
+        names it has no live run behind it: its worker died, or no worker
+        picked it up in time. It is reported ``failed`` rather than
+        ``running`` forever. Read-only: if the message does start later, it
+        takes the claim again and the record moves on.
+        """
+        job = await self.load(job_id)
+        if job is None or job.get("status") not in (QUEUED, RUNNING):
+            return job
+        if await self.holder(job["group_id"]) == job_id:
+            return job
+        stale = dict(job)
+        stale["status"] = FAILED
+        stale["error"] = (
+            "the worker running this sync stopped before it finished; start the sync again"
+            if job["status"] == RUNNING
+            else "no worker picked this sync up; start the sync again"
+        )
+        return stale
 
     async def save(self, job: dict[str, Any]) -> None:
         try:
@@ -168,8 +246,5 @@ class SyncJobStore:
 
     async def active(self, group_id: uuid.UUID | str) -> dict[str, Any] | None:
         """The group's running job, or None."""
-        try:
-            holder = await self._client.get(ACTIVE_PREFIX + str(group_id))
-        except Exception as exc:  # noqa: BLE001
-            raise SyncJobStoreUnavailable(str(exc)) from exc
-        return await self.load(str(holder)) if holder else None
+        holder = await self.holder(group_id)
+        return await self.load(holder) if holder else None

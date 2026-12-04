@@ -37,12 +37,29 @@ class FakeAsyncRedis:
     async def get(self, key: str) -> str | None:
         return self.store.get(key)
 
-    async def eval(self, script: str, numkeys: int, key: str, token: str, *rest: Any) -> int:
-        if self.store.get(key) != token:
-            return 0
+    async def eval(self, script: str, numkeys: int, key: str, *argv: Any) -> Any:
+        """The store's Lua scripts, by identity."""
+        cur = self.store.get(key)
+        if script == sj._TAKE:
+            queued, owner, ttl = argv
+            if cur is None or cur == queued:
+                self.store[key], self.ttl[key] = owner, int(ttl)
+                return ""
+            return cur
+        if script == sj._EXTEND:
+            owner, ttl = argv
+            if cur is None:
+                self.store[key] = owner
+            elif cur != owner:
+                return 0
+            self.ttl[key] = int(ttl)
+            return 1
         if script == sj._RELEASE_IF_OWNER:
+            if cur != argv[0]:
+                return 0
             del self.store[key]
-        return 1
+            return 1
+        raise AssertionError(f"unexpected script {script!r}")
 
     async def aclose(self) -> None:
         pass

@@ -3986,6 +3986,7 @@ async def _sync_single_server(
     items: list[ZoneSyncItem] = []
     zones_succeeded = 0
     zones_done = 0
+    zones_errored = 0
     total_imported = 0
     total_pushed = 0
     total_queued = 0
@@ -4021,6 +4022,7 @@ async def _sync_single_server(
         except Exception as exc:  # noqa: BLE001 — per-zone isolation
             await db.rollback()
             await db.refresh(server)
+            zones_errored += 1
             items.append(
                 ZoneSyncItem(
                     zone=zone_name.rstrip("."),
@@ -4039,7 +4041,7 @@ async def _sync_single_server(
             )
         finally:
             if progress is not None:
-                await progress(len(zone_refs), zones_done, sum(1 for i in items if i.error))
+                await progress(len(zone_refs), zones_done, zones_errored)
 
     db.add(
         AuditLog(
@@ -4111,6 +4113,11 @@ async def _start_sync_job(
         import_new_zones=import_new_zones,
         requested_by=current_user.display_name,
     )
+    start_action = (
+        "dns.server.sync_from_server.start"
+        if server is not None
+        else "dns.group.sync_with_servers.start"
+    )
     store = sj.SyncJobStore()
     claimed = False
     try:
@@ -4130,11 +4137,7 @@ async def _start_sync_job(
                 user_id=current_user.id,
                 user_display_name=current_user.display_name,
                 auth_source=current_user.auth_source,
-                action=(
-                    "dns.server.sync_from_server.start"
-                    if server is not None
-                    else "dns.group.sync_with_servers.start"
-                ),
+                action=start_action,
                 resource_type="dns_server" if server is not None else "dns_server_group",
                 resource_id=str(server.id if server is not None else group_id),
                 resource_display=server.name if server is not None else str(group_id),
@@ -4158,6 +4161,21 @@ async def _start_sync_job(
             )
         except Exception as exc:  # noqa: BLE001 — the job never started
             logger.exception("dns_sync_job_enqueue_failed", job_id=job["job_id"])
+            # The start row is committed; say the sync never ran.
+            db.add(
+                AuditLog(
+                    user_id=current_user.id,
+                    user_display_name=current_user.display_name,
+                    auth_source=current_user.auth_source,
+                    action=start_action,
+                    resource_type="dns_server" if server is not None else "dns_server_group",
+                    resource_id=str(server.id if server is not None else group_id),
+                    resource_display=server.name if server is not None else str(group_id),
+                    result="error",
+                    new_value={"job_id": job["job_id"], "error": "could not enqueue the sync"},
+                )
+            )
+            await db.commit()
             job.update(status=sj.FAILED, error="could not enqueue", finished_at=sj.now_iso())
             await store.save(job)
             raise HTTPException(
@@ -4256,7 +4274,7 @@ async def get_sync_job(
     await _require_group(group_id, db)
     store = sj.SyncJobStore()
     try:
-        job = await store.load(job_id)
+        job = await store.load_current(job_id)
     except sj.SyncJobStoreUnavailable as exc:
         raise HTTPException(status_code=503, detail="Sync job store unavailable") from exc
     finally:
