@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.security import create_access_token, hash_password
 from app.models.auth import User
 from app.models.dns import DNSServer, DNSServerGroup, DNSZone
+from tests.dns_sync_job_helpers import sync_and_wait
 
 from .test_dns_auto_zone_agentless_1932 import _FakeTechnitium, provider  # noqa: F401
 
@@ -173,13 +174,15 @@ async def _sync(
     import app.drivers.dns as drivers
 
     monkeypatch.setattr(drivers, "get_driver", lambda _n: drv)
-    res = await client.post(
+    job = await sync_and_wait(
+        client,
+        monkeypatch,
         f"/api/v1/dns/groups/{grp.id}/servers/{srv.id}/sync-from-server",
-        headers={"Authorization": f"Bearer {create_access_token(str(user.id))}"},
-        json={},
+        {"Authorization": f"Bearer {create_access_token(str(user.id))}"},
     )
-    assert res.status_code == 200, res.text
-    return res.json()
+    (server_item,) = job["result"]["servers"]
+    result: dict[str, Any] = server_item["result"]
+    return result
 
 
 @pytest.mark.asyncio

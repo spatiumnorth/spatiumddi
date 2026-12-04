@@ -2225,7 +2225,21 @@ Every DNS server group has a **Sync with Servers** button on its detail header. 
 
 > **AXFR against an agent-managed BIND9 or Technitium group is TSIG-signed** ([#734](https://github.com/spatiumnorth/spatiumddi/issues/734)). Both agents grant `allow-transfer` to the group's TSIG *key* rather than to a source address — behind an HA VIP the request can come from any control-plane node, and on the appliance the address isn't knowable at render time — so the control plane signs with the group key, resolved by `resolve_group_transfer_key`. A group with **no** TSIG key can't be transferred from at all; that surfaces as `unsupported` naming the missing key, not as a generic error pointing at an `allow-transfer` the agent owns and you can't edit. A refused transfer is always surfaced as an error rather than an empty diff — an empty diff would read as "in sync", which is the worst possible answer.
 
-The UI surfaces per-server results with zones-imported / zones-pushed / errors, plus a per-zone table.
+The UI surfaces per-server results with zones-imported / zones-pushed / errors, plus a table of the zones that failed.
+
+**It runs as a background job (#5337).** `POST /dns/groups/{gid}/sync-with-servers` and `POST /dns/groups/{gid}/servers/{sid}/sync-from-server` (superadmin) no longer walk the zones inside the request. Each validates, claims the group, writes an audit row (`dns.group.sync_with_servers.start` / `dns.server.sync_from_server.start`, committed before the response), enqueues the `app.tasks.dns_sync_job.run_sync_job` Celery task and answers **202** with the job:
+
+```json
+{"job_id": "…", "kind": "group", "status": "queued", "servers_total": 0, "servers_done": 0,
+ "current_server": null, "zones_total": 0, "zones_done": 0, "zones_failed": 0,
+ "total_imported": 0, "total_pushed": 0, "total_queued": 0, "total_push_errors": 0,
+ "error": null, "result": null, "…": "…"}
+```
+
+- **Follow it** with `GET /dns/groups/{gid}/sync-jobs/{job_id}`. `status` is `queued` → `running` → `succeeded`, `completed_with_errors` (a zone or server failed) or `failed` (the job itself could not run). While it runs, `current_server`, `zones_total`, `zones_done` and `zones_failed` (the server being walked; they restart at each server of a group) move after every zone. When it ends, `result` holds `servers_succeeded` and one entry per server: its counts, the zones imported / pushed, and up to 100 failed zones (`failed_items`, with `failed_items_total` for the rest). `GET /dns/groups/{gid}/sync-job` returns the group's running job, or `null`, so a console that was closed mid-sync finds it again. The record lives in Redis for a week after its last change; the audit log is the durable trail (the start row above, the per-server `dns.server.sync_from_server` row and, for a group, `dns.group.sync_with_servers` at the end).
+- **One sync per group at a time.** A start while the group's sync is running, for the same server or any other, answers **409** naming the running job and the URL to follow it, and starts nothing. A job whose worker died frees the group after five minutes.
+- **Committed per zone.** The walk commits after the zone import and push steps and after every zone, so a record found missing is queued for the agent when its zone is done (not when the last zone is), and no zone row stays locked for the rest of the walk. A zone that fails is rolled back alone and listed; the others carry on.
+- **Safe to retry.** A redelivered task re-walks the group; a create op already `pending` or `in_flight` for the server is skipped, so nothing is queued twice, and a job already finished is not run again.
 
 **Each zone is synced with the server being walked (#1697).** The per-zone sync reads and writes the server named on that row, not the zone's primary, so a server whose API or transfer is unreachable shows its zones as failed instead of repeating the primary's result. The single-server sync (`POST /dns/groups/{gid}/servers/{sid}/sync-from-server`) runs the same loop, so it now syncs with that server too. The per-zone *Sync with server* button on a zone, and the scheduled pull, still sync with the zone's primary.
 

@@ -1,0 +1,3 @@
+### Fixed
+
+- DNS: **Sync with Servers** on a group, and the per-server `sync-from-server` call, now run as a background job instead of walking every zone inside one request and one transaction. They answer 202 with a job id at once; the job commits zone by zone, so records found missing are queued as they are found and no zone stays locked for the walk; progress and the end state are read from `GET /dns/groups/{id}/sync-jobs/{job_id}`, and the group dialog follows it. A second start while a sync of the group is running is refused with 409 naming the running job, instead of starting a second walk beside the first. On a group of 20,000 zones the old call answered 504 after 60 s and went on for hours, unseen. (#5337)

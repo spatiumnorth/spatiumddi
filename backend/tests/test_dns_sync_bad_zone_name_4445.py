@@ -14,6 +14,7 @@ from app.core.dns_names import zone_name_storage_error
 from app.core.security import create_access_token, hash_password
 from app.models.auth import User
 from app.models.dns import DNSServer, DNSServerGroup, DNSZone
+from tests.dns_sync_job_helpers import sync_and_wait
 
 _BAD = "bad\\057name.example.com"
 
@@ -69,13 +70,14 @@ async def test_sync_skips_a_zone_name_the_validator_refuses(
     monkeypatch.setattr(drivers, "get_driver", lambda name: fake)
     monkeypatch.setattr(pfs, "get_driver", lambda name: fake)
 
-    resp = await client.post(
+    job = await sync_and_wait(
+        client,
+        monkeypatch,
         f"/api/v1/dns/groups/{group_id}/sync-with-servers",
-        headers={"Authorization": f"Bearer {token}"},
+        {"Authorization": f"Bearer {token}"},
     )
 
-    assert resp.status_code == 200, resp.text
-    (srv,) = resp.json()["items"]
+    (srv,) = job["result"]["servers"]
     assert srv["result"]["zones_imported"] == ["good.example.com"]
     assert srv["result"]["zones_skipped_system"] == [_BAD]
     names = (

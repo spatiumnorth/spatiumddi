@@ -28,6 +28,7 @@ from app.services.dns import pull_from_server as pfs
 from app.services.dns.pull_from_server import sync_zone_with_server
 from app.services.dns.serial import compute_next_serial
 from app.tasks import dns_pull
+from tests.dns_sync_job_helpers import sync_and_wait
 
 _SERIAL = 2026010105
 _WWW = RecordData(name="www", record_type="A", value="192.0.2.5", ttl=300)
@@ -203,15 +204,19 @@ async def test_group_sync_with_nothing_to_send_keeps_the_serial(
     token = create_access_token(str(user.id))
     _serve(monkeypatch, _Driver(), [_WWW])
 
-    resp = await client.post(
+    job = await sync_and_wait(
+        client,
+        monkeypatch,
         f"/api/v1/dns/groups/{group_id}/sync-with-servers",
-        params={"import_new_zones": "false"},
-        headers={"Authorization": f"Bearer {token}"},
+        {"Authorization": f"Bearer {token}"},
+        {"import_new_zones": "false"},
     )
 
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert (body["servers_succeeded"], body["total_imported"], body["total_pushed"]) == (2, 0, 0)
+    assert (
+        job["result"]["servers_succeeded"],
+        job["total_imported"],
+        job["total_pushed"],
+    ) == (2, 0, 0)
     assert await _ops(db_session, zone_id) == []
     assert await _stored_serial(db_session, zone_id) == _SERIAL
 
@@ -235,18 +240,17 @@ async def test_group_sync_reports_queued_records_separately(
     token = create_access_token(str(user.id))
     _serve(monkeypatch, _Driver(), [])
 
-    resp = await client.post(
+    job = await sync_and_wait(
+        client,
+        monkeypatch,
         f"/api/v1/dns/groups/{group_id}/sync-with-servers",
-        params={"import_new_zones": "false"},
-        headers={"Authorization": f"Bearer {token}"},
+        {"Authorization": f"Bearer {token}"},
+        {"import_new_zones": "false"},
     )
 
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert (body["total_pushed"], body["total_queued"]) == (1, 1)
-    (srv,) = body["items"]
+    assert (job["total_pushed"], job["total_queued"]) == (1, 1)
+    (srv,) = job["result"]["servers"]
     assert srv["result"]["total_queued"] == 1
-    assert srv["result"]["items"][0]["queued_for_agent"] is True
 
 
 async def test_scheduled_sync_with_nothing_to_send_keeps_the_serial(
