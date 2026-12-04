@@ -18,10 +18,12 @@ import pytest
 from prometheus_client.parser import text_string_to_metric_families
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.models.appliance import APPLIANCE_STATE_APPROVED, Appliance
 from app.services import business_metrics
 from app.services.appliance import disk_health as dh
 from app.services.business_metrics import SECTIONS, business_metrics_text
+from tests.test_business_metrics import TOKEN, _owner, _raw_token, _scrape
 
 P = "spatiumddi_appliance_disk_"
 
@@ -29,6 +31,13 @@ P = "spatiumddi_appliance_disk_"
 @pytest.fixture(autouse=True)
 def _fresh_cache() -> None:
     business_metrics.clear_cache()
+
+
+@pytest.fixture
+def scrape_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "prometheus_metrics_require_auth", True)
+    monkeypatch.setattr(settings, "prometheus_metrics_token", TOKEN)
+    monkeypatch.setattr(settings, "prometheus_business_metrics_enabled", True)
 
 
 def _disk(name: str = "sda", **over: Any) -> dict[str, Any]:
@@ -117,7 +126,9 @@ async def test_series_carry_the_stored_readings(db_session: AsyncSession) -> Non
     assert s[P + "smart_passed"] == {a_sda: 1.0, a_nvme: 1.0}
     assert s[P + "percentage_used"] == {a_sda: 3.0, a_nvme: 42.0}
     assert s[P + "temperature_celsius"][a_nvme] == 55.0
-    assert s[P + "power_on_hours"][a_sda] == 1000.0
+    # Stored in hours, published in the Prometheus base unit.
+    assert s[P + "power_on_seconds"][a_sda] == 1000.0 * 3600
+    assert P + "power_on_hours" not in s
     assert s[P + "reallocated_sectors"] == {a_sda: 7.0}
     assert s[P + "pending_sectors"] == {a_sda: 3.0}
     assert s[P + "media_errors"] == {a_nvme: 2.0}
@@ -146,3 +157,58 @@ async def test_stale_unreported_and_revoked_nodes_are_dropped(
     await _appliance(db_session, "gone", _block(_disk()), revoked=True)
     s = await _samples(db_session)
     assert {k[0] for k in s[P + "smart_available"]} == {"fresh"}
+
+
+@pytest.mark.asyncio
+async def test_no_appliances_gives_empty_families_that_parse(db_session: AsyncSession) -> None:
+    """A Compose / Kubernetes install has no appliance rows: the families are
+    declared once, carry no sample, and the exposition still parses."""
+    text = await business_metrics_text(db_session, {"appliance"})
+    fams = {f.name: f for f in text_string_to_metric_families(text)}
+    for name in (P + "smart_available", P + "power_on_seconds"):
+        assert fams[name].type == "gauge"
+        assert fams[name].samples == []
+    assert text.count(f"# TYPE {P}smart_available ") == 1
+
+
+@pytest.mark.asyncio
+async def test_operator_text_in_labels_is_escaped(db_session: AsyncSession) -> None:
+    """Appliance hostnames are operator text and disk names come from the
+    node: a quote, backslash or newline must not break the exposition."""
+    nasty = 'node "a"\\b\nc'
+    disk = 'sd"a\\x\ny'
+    await _appliance(db_session, nasty, _block(_disk(disk)))
+    text = await business_metrics_text(db_session, {"appliance"})
+    for line in text.splitlines():
+        assert line.startswith(("#", "spatiumddi_")), line
+    s = await _samples(db_session)
+    assert s[P + "smart_available"] == {(nasty, disk): 1.0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("role", "visible"),
+    [("Viewer", True), ("DNS Editor", False), (None, False)],
+    ids=["viewer", "dns editor", "no grants"],
+)
+async def test_an_api_token_reads_disk_series_only_with_appliance_read(
+    db_session: AsyncSession, scrape_auth: None, role: str | None, visible: bool
+) -> None:
+    await _appliance(db_session, "node-scrape", _block(_disk()))
+    owner = await _owner(db_session, role)
+    raw = await _raw_token(db_session, owner)
+    status, text = await _scrape(f"Bearer {raw}")
+    assert status == 200
+    assert (f"\n{P}smart_available{{" in text) is visible
+    assert ("node-scrape" in text) is visible
+
+
+@pytest.mark.asyncio
+async def test_unauthenticated_scrape_gets_no_disk_series(
+    db_session: AsyncSession, scrape_auth: None
+) -> None:
+    await _appliance(db_session, "node-anon", _block(_disk()))
+    await db_session.commit()
+    status, text = await _scrape("")
+    assert status == 401
+    assert "node-anon" not in text and P not in text

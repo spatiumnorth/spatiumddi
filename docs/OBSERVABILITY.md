@@ -837,7 +837,7 @@ are not reported.
 | `spatiumddi_dns_rpz_blocked_24h` | `group` | RPZ rewrites in the last 24 h, PASSTHRU excluded | `dns_group` + `server` |
 | `spatiumddi_appliance_disk_smart_available` | `appliance_id, appliance, disk` | 1 when the disk answers SMART, 0 when it hides it (VM disk, RAID volume) (#4731) | `appliance` |
 | `spatiumddi_appliance_disk_smart_passed` | same | 1 SMART PASSED, 0 FAILED; absent when the disk gives no verdict | `appliance` |
-| `spatiumddi_appliance_disk_percentage_used` / `_temperature_celsius` / `_power_on_hours` | same | the stored reading; absent when the disk does not report it | `appliance` |
+| `spatiumddi_appliance_disk_percentage_used` / `_temperature_celsius` / `_power_on_seconds` | same | the stored reading (power-on time converted from hours to seconds); absent when the disk does not report it | `appliance` |
 | `spatiumddi_appliance_disk_reallocated_sectors` / `_pending_sectors` / `_media_errors` / `_available_spare_percent` | same | SATA sector counters, NVMe media errors and spare; absent when not reported | `appliance` |
 | `spatiumddi_alerts_open` | `severity` | unresolved alert events | `alert` |
 | `spatiumddi_business_metrics_truncated` | | 1 when a family in this scrape hit the cap | |
