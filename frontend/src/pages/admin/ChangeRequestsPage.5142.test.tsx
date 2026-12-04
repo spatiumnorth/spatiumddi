@@ -1,12 +1,13 @@
 /**
  * @vitest-environment jsdom
  *
- * The server reports a pending row's scope drift on every list (#5142), so a
- * fresh mount (a reload, another approver) draws Approve off with the
- * scope-changed note and keeps Reject, without a press refused first.
+ * The list is cheap and carries no drift (#5142/#5283); each approvable pending
+ * row asks the single GET once drawn. Approve reads "Checking…" and is off until
+ * the answer arrives; a drifted row then shows the note with Approve off and
+ * Reject on, a control row gets Approve back.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 
@@ -14,6 +15,8 @@ import type { ChangeRequest } from "@/lib/api";
 
 const DETAIL =
   "The change's scope changed since it was requested, so it can no longer be approved as reviewed. Reject it; the requester can cancel it and submit it again to capture the new scope.";
+
+let release: () => void = () => {};
 
 vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
@@ -23,9 +26,15 @@ vi.mock("@/lib/api", async () => {
     changeRequestsApi: {
       ...actual.changeRequestsApi,
       listPage: async () => ({
-        items: [cr("drifted", false, DETAIL), cr("control", true, null)],
+        items: [cr("drifted", true, null), cr("control", true, null)],
         total: 2,
       }),
+      get: (id: string) =>
+        id === "drifted"
+          ? Promise.resolve(cr(id, false, DETAIL))
+          : new Promise<ChangeRequest>((res) => {
+              release = () => res(cr(id, true, null));
+            }),
     },
   };
 });
@@ -78,7 +87,7 @@ function button(root: HTMLElement, label: string): HTMLButtonElement {
 
 afterEach(cleanup);
 
-describe("scope drift reported by the list", { timeout: 15000 }, () => {
+describe("scope drift checked lazily per row", { timeout: 15000 }, () => {
   it("draws the note with Approve off and Reject on, on first mount", async () => {
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -91,11 +100,18 @@ describe("scope drift reported by the list", { timeout: 15000 }, () => {
       </QueryClientProvider>,
     );
     const row = (await screen.findByText("op-drifted")).closest("tr")!;
-    expect(row.textContent).toMatch(/scope changed since it was requested/);
+    const control = screen.getByText("op-control").closest("tr")!;
+    // Control row's answer is still pending: Approve is off, "Checking…".
+    expect(button(control, "Checking…").disabled).toBe(true);
+    await waitFor(() =>
+      expect(row.textContent).toMatch(/scope changed since it was requested/),
+    );
     expect(button(row, "Approve").disabled).toBe(true);
     expect(button(row, "Reject").disabled).toBe(false);
-    const control = screen.getByText("op-control").closest("tr")!;
+    release();
+    await waitFor(() =>
+      expect(button(control, "Approve").disabled).toBe(false),
+    );
     expect(control.textContent).not.toMatch(/scope changed/);
-    expect(button(control, "Approve").disabled).toBe(false);
   });
 });

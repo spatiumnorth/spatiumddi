@@ -326,11 +326,24 @@ function RequestRow({
   onCancel: (cr: ChangeRequest) => void;
 }) {
   const isPending = cr.state === "pending";
-  // The server reads the drift on every list (#5142), so a reload or another
-  // approver sees it too; the page's own memory still covers the press itself.
+  // The list is cheap and does not preview (#5142); the single GET reports
+  // scope drift, so each approvable pending row asks it once the list is drawn
+  // and Approve waits ("Checking…") for the answer. A reload or another
+  // approver sees the drift too; the page's own memory covers the press itself.
+  const needsDriftCheck = isPending && canApprove && cr.can_approve;
+  const drift = useQuery({
+    queryKey: ["change-request-drift", cr.id],
+    queryFn: () => changeRequestsApi.get(cr.id),
+    enabled: needsDriftCheck,
+    staleTime: 0,
+    gcTime: 0,
+  });
+  const checking = needsDriftCheck && drift.isPending;
+  const driftReason = drift.data?.approve_blocked_reason ?? "";
   const scopeChanged =
     scopeChangedHere ||
-    (cr.approve_blocked_reason ?? "").startsWith(SCOPE_CHANGED_PREFIX);
+    (cr.approve_blocked_reason ?? "").startsWith(SCOPE_CHANGED_PREFIX) ||
+    driftReason.startsWith(SCOPE_CHANGED_PREFIX);
   return (
     <tr className="border-b align-top">
       <td className="px-3 py-2">
@@ -383,18 +396,20 @@ function RequestRow({
                 <HeaderButton
                   variant="primary"
                   icon={Check}
-                  disabled={!cr.can_approve || scopeChanged}
+                  disabled={!cr.can_approve || scopeChanged || checking}
                   title={
                     scopeChanged
                       ? SCOPE_CHANGED_NOTE
-                      : cr.can_approve
-                        ? undefined
-                        : (cr.approve_blocked_reason ??
-                          "You cannot approve this")
+                      : checking
+                        ? "Checking whether the change's scope still matches…"
+                        : cr.can_approve
+                          ? undefined
+                          : (cr.approve_blocked_reason ??
+                            "You cannot approve this")
                   }
                   onClick={() => onDecide(cr, "approve")}
                 >
-                  Approve
+                  {checking ? "Checking…" : "Approve"}
                 </HeaderButton>
                 <HeaderButton
                   variant="destructive"

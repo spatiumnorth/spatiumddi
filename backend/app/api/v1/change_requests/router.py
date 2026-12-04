@@ -194,8 +194,9 @@ async def _cr_to_response_with_drift(
 
     Without it a pending row whose scope drifted since it was queued reads as
     approvable to every approver, and on every reload, until a press is
-    refused. Only rows the viewer may otherwise approve re-run the preview, so
-    a list costs one read-only preview per approvable row on its page.
+    refused. The re-run preview is too costly for a list (#5283: 50 approvable
+    rows took ~850 ms), so only the single GET uses this; the list stays cheap
+    and the Queue asks the single GET per row, lazily.
     """
     item = _cr_to_response(cr, viewer)
     if item.can_approve:
@@ -367,7 +368,8 @@ async def list_requests(
         limit=max(1, min(limit, 500)),
         offset=max(0, offset),
     )
-    return [await _cr_to_response_with_drift(db, r, current_user) for r in rows]
+    # No per-row drift preview here (#5142): the Queue asks GET /{id} lazily.
+    return [_cr_to_response(r, current_user) for r in rows]
 
 
 # ── Approval policies (operator-tunable rules) ─────────────────────────────
