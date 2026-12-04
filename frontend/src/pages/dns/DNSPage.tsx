@@ -2978,6 +2978,7 @@ function DnssecCard({
                     className="underline"
                     disabled={ackDsMut.isPending}
                     onClick={() => ackDsMut.mutate()}
+                    {...permissionGate(isSuperadmin, NEEDS_SUPERADMIN)}
                   >
                     I have published it
                   </button>
