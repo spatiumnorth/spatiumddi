@@ -584,12 +584,14 @@ async def _hostname_from_fqdn(
             f"this subnet. Give a hostname, or an fqdn ending in .{zone_name}."
         )
     hostname = args.fqdn[: -len(zone_name) - 1]
-    if args.hostname and args.hostname != hostname:
+    # Names compare as DNS does (#5335): ``Web1`` and ``web1.<zone>`` are one
+    # host, and the hostname keeps the case it was given.
+    if args.hostname and args.hostname.lower() != hostname.lower():
         return args, (
             f"hostname {args.hostname} and fqdn {args.fqdn} name different hosts: "
             f"the hostname gives {args.hostname}.{zone_name}. Give one of them."
         )
-    return args.model_copy(update={"hostname": hostname}), None
+    return args.model_copy(update={"hostname": args.hostname or hostname}), None
 
 
 async def _preview_create_ip_address(

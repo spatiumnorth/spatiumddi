@@ -2546,7 +2546,8 @@ async def _create_alias_records(
         # names, so IPAM writes no alias into it.
         return
     zone_domain = zone.name.rstrip(".")
-    primary_fqdn = f"{ip.hostname}.{zone_domain}."
+    # Lower-cased like every DNS name derived from the hostname (#5335).
+    primary_fqdn = f"{ip.hostname.strip().lower()}.{zone_domain}."
     # Pick the correct default for secondary-A aliases based on the IP family.
     try:
         addr_obj = ipaddress.ip_address(str(ip.address))
@@ -2716,7 +2717,7 @@ async def _restore_aliases_after_orphan(
         zone_domain = zone.name.rstrip(".")
         for rec in recs:
             if rec.record_type == "CNAME":
-                rec.value = f"{ip.hostname}.{zone_domain}."
+                rec.value = f"{(ip.hostname or '').strip().lower()}.{zone_domain}."
             else:
                 rec.value = str(ip.address)
             rec.deleted_at = None
@@ -3338,7 +3339,10 @@ async def _sync_dns_record(
     # When a user renames the gateway IP to something specific (e.g.
     # "core-rtr1"), normal A-record sync resumes. Reverse PTR is still
     # created below since reverse lookups for the gateway IP are useful.
-    is_default_gateway_name = owner == "gateway"
+    # Exact match on the stored name, as before #5335: only the placeholder
+    # IPAM writes is skipped. A row an integration (or, since #5335, an
+    # operator) stored as "Gateway" is a real name and keeps its A record.
+    is_default_gateway_name = ip.hostname == "gateway"
 
     # Desired set of forward zones: primary + extras, deduped, with
     # the primary always first. ``extra_zone_ids`` is JSONB list[str];
@@ -3377,7 +3381,7 @@ async def _sync_dns_record(
     # Strict paths refuse it (409, before anything is written); a background
     # path skips that zone and logs, so no duplicate row is written and no
     # lease or batch fails over it.
-    if owner != "gateway":
+    if ip.hostname != "gateway":
         alias_clashes = await _own_alias_clashes(db, ip, desired_zone_ids, forward_rtype)
         if alias_clashes:
             # #2118 — Sync DNS skips an A / AAAA alias clash like a background
@@ -3635,7 +3639,10 @@ async def _sync_dns_record(
             else:
                 old_name = existing.name
                 old_value = existing.value
-                name_changed = old_name != owner
+                # Case-insensitive, like DNS (#5335): a record published in
+                # another case (an integration name stored before #5335, or a
+                # case-only rename) is the same name, and is left as it is.
+                name_changed = old_name.lower() != owner
                 value_changed = old_value != str(ip.address)
                 if name_changed and await _cname_at(
                     db, target_zone, ip, forward_rtype, exclude_id=existing.id
@@ -3710,8 +3717,9 @@ async def _sync_dns_record(
                 ttl_changed = enforce_ttl and existing.ttl != ttl
                 if ttl_changed:
                     existing.ttl = ttl
-                existing.name = owner
-                existing.fqdn = target_fqdn
+                if name_changed:
+                    existing.name = owner
+                    existing.fqdn = target_fqdn
                 existing.value = str(ip.address)
                 if desired_zone_id == effective_zone_id:
                     ip.dns_record_id = existing.id
@@ -3733,7 +3741,7 @@ async def _sync_dns_record(
                         db,
                         target_zone,
                         "update",
-                        owner,
+                        existing.name,
                         forward_rtype,
                         str(ip.address),
                         existing.ttl,
@@ -3961,7 +3969,10 @@ async def _sync_dns_record(
             else:
                 old_ptr_name, old_ptr_value = record.name, record.value
                 name_changed = old_ptr_name != ptr_name
-                changed = record.value != ptr_value or name_changed
+                # The target compares as DNS does (#5335), so a PTR published
+                # with a target in another case is not rewritten.
+                value_changed = record.value.lower() != ptr_value.lower()
+                changed = value_changed or name_changed
                 if changed and await _operator_record_twin(
                     db, rev_zone.id, name=ptr_name, rtype="PTR", value=ptr_value
                 ):
@@ -3984,7 +3995,8 @@ async def _sync_dns_record(
                     record.ttl = ttl
                 record.name = ptr_name
                 record.fqdn = rev_pointer_full
-                record.value = ptr_value
+                if value_changed:
+                    record.value = ptr_value
                 if name_changed:
                     # #1822 — the address moved inside the same reverse zone:
                     # the PTR's owner name changed. An "update" replaces the
@@ -4013,11 +4025,11 @@ async def _sync_dns_record(
                             record_id=record.id,
                         )
                         await _enqueue_dns_op(
-                            db, rev_zone, "create", ptr_name, "PTR", ptr_value, record.ttl
+                            db, rev_zone, "create", ptr_name, "PTR", record.value, record.ttl
                         )
                 elif changed or ttl_changed:
                     await _enqueue_dns_op(
-                        db, rev_zone, "update", ptr_name, "PTR", ptr_value, record.ttl
+                        db, rev_zone, "update", ptr_name, "PTR", record.value, record.ttl
                     )
     return True
 

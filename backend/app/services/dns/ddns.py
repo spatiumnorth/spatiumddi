@@ -421,7 +421,7 @@ async def _ddns_records_current(
         )
         return twin is not None
     return all(
-        rec.zone_id == rev_zone.id and rec.name == ptr_name and rec.value == ptr_value
+        rec.zone_id == rev_zone.id and rec.name == ptr_name and rec.value.lower() == ptr_value
         for rec in ptrs
     )
 

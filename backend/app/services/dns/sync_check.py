@@ -1153,7 +1153,7 @@ async def compute_subnet_dns_drift(
         # The default-named gateway placeholder (`hostname == "gateway"`) is
         # intentionally excluded from forward DNS — see the matching guard in
         # ``_sync_dns_record``. Renaming the IP turns forward sync back on.
-        is_default_gateway = ip.hostname.lower() == "gateway"
+        is_default_gateway = ip.hostname == "gateway"
 
         # ── Forward A / AAAA ─────────────────────────────────────────────────
         # Only in a zone IPAM authors (spatiumddi#1633). A forwarder, a

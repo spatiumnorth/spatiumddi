@@ -787,6 +787,20 @@ def sanitize_hostname(raw: str | None) -> str:
     return ".".join(labels)
 
 
+def sanitize_hostname_keep_case(raw: str | None) -> str:
+    """:func:`sanitize_hostname`, but a name that is already a legal host name
+    keeps its case (#5335).
+
+    For a reservation a DHCP server reports back: the server holds the name
+    the operator typed, and folding it would lower-case the reservation on the
+    next poll. Anything that needs repair is folded exactly as before.
+    """
+    name = (raw or "").strip()
+    if _is_host_name(name):
+        return name
+    return sanitize_hostname(raw)
+
+
 # ── Integration-mirrored names (#1459) ────────────────────────────────────
 # A read-only integration (UniFi, Docker, Proxmox, Meraki, the cloud
 # providers, OPNsense, the firewall mirrors, ...) copies an upstream display
