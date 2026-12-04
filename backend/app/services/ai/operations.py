@@ -686,11 +686,21 @@ async def _preview_create_ip_address(
         zone_id = await _resolve_effective_zone(db, subnet)
         zone = await db.get(DNSZone, zone_id) if zone_id else None
         rtype = "AAAA" if addr_obj.version == 6 else "A"
+        # The zone is named only to a user who can read it.
+        shows_zone = zone is not None and _can_read_target(user, "dns_zone", zone.id)
+        if zone is not None:
+            name_refusal = _hostname_zone_refusal(user, zone, args.hostname)
+            if name_refusal is not None:
+                return PreviewResult(ok=False, detail=str(name_refusal.detail))  # type: ignore[attr-defined]
         if zone is not None and not ipam_authors_zone(zone):
             # #3833 — IPAM writes records only into a primary zone it serves
             # (#1633), so the address is created with its fqdn but no record.
             # Say so rather than promise one the approval will not write.
-            why = unauthored_zone_error(zone, "creat")
+            why = (
+                unauthored_zone_error(zone, "creat")
+                if shows_zone
+                else "the subnet's DNS zone is not one SpatiumDDI serves as primary"
+            )
             parts.append(f"no {rtype} record is published ({why})")
         elif zone is not None:
             # #3647 — the address sync skips a forward record beside a CNAME
@@ -706,14 +716,18 @@ async def _preview_create_ip_address(
                 db, zone.id, view_id=None, name=args.hostname, record_type=rtype
             )
             if clash is not None:
-                owner = f"{args.hostname}.{zone.name.rstrip('.')}"
+                owner = f"{args.hostname}.{zone.name.rstrip('.')}" if shows_zone else args.hostname
                 return PreviewResult(
                     ok=False,
                     detail=describe_cname_conflict(
                         rtype, owner, clash, requester_safe=preview_is_for_requester()
                     ),
                 )
-            parts.append(f"publishes {rtype} {args.hostname}.{zone.name.rstrip('.')}")
+            parts.append(
+                f"publishes {rtype} {args.hostname}.{zone.name.rstrip('.')}"
+                if shows_zone
+                else f"publishes {rtype} {args.hostname} in its DNS zone"
+            )
     return PreviewResult(ok=True, detail="ready", preview_text=", ".join(parts) + suffix)
 
 
@@ -777,6 +791,26 @@ async def _static_dhcp_scope_error(
     return await new_reservation_refusal(db, probe, user=user)
 
 
+def _hostname_zone_refusal(user: User, zone: Any, hostname: str) -> Exception | None:
+    """The 422 for a hostname ``zone`` cannot hold, or None.
+
+    The text is worded for ``user`` (the zone is named only if they can read
+    it); the requester who later reads a failed request gets the zone-free
+    wording as ``requester_text``.
+    """
+    from app.core.dns_names import host_in_zone_error_for_user  # noqa: PLC0415
+    from app.services.refusal import HTTPRefusal  # noqa: PLC0415
+
+    zone_name = zone.name.rstrip(".")
+    err = host_in_zone_error_for_user(
+        hostname, zone_name, name_zone=_can_read_target(user, "dns_zone", zone.id)
+    )
+    if err is None:
+        return None
+    unnamed = host_in_zone_error_for_user(hostname, zone_name, name_zone=False) or err
+    return HTTPRefusal(422, err, requester_text=unnamed)
+
+
 async def _address_request_refusal(
     db: AsyncSession, subnet: Subnet, args: CreateIPAddressArgs, user: User
 ) -> Exception | None:
@@ -791,19 +825,14 @@ async def _address_request_refusal(
         _resolve_effective_zone,
         address_create_warnings,
     )
-    from app.core.dns_names import host_in_zone_error_for_user  # noqa: PLC0415
     from app.models.dns import DNSZone  # noqa: PLC0415
 
     zone_id = await _resolve_effective_zone(db, subnet) if args.hostname else None
     zone = await db.get(DNSZone, zone_id) if zone_id else None
     if args.hostname and zone is not None:
-        err = host_in_zone_error_for_user(
-            args.hostname,
-            zone.name.rstrip("."),
-            name_zone=_can_read_target(user, "dns_zone", zone.id),
-        )
-        if err is not None:
-            return HTTPException(status_code=422, detail=err)
+        refusal = _hostname_zone_refusal(user, zone, args.hostname)
+        if refusal is not None:
+            return refusal
     warnings = await address_create_warnings(
         db,
         subnet,
@@ -960,8 +989,20 @@ async def _apply_create_ip_address(
         # the caller's ``collecting_wakes()``.
         from app.api.v1.ipam.router import (  # local import — avoid cycle
             IPAddressCreate,
+            _resolve_effective_zone,
             create_address,
         )
+        from app.models.dns import DNSZone  # noqa: PLC0415
+
+        # The requester reads a failed request: refuse a name the zone cannot
+        # hold here, with the wording a requester may read, before the REST
+        # create words it for the approver.
+        zone_id = await _resolve_effective_zone(db, subnet)
+        zone = await db.get(DNSZone, zone_id) if zone_id else None
+        if zone is not None:
+            name_refusal = _hostname_zone_refusal(user, zone, args.hostname)
+            if name_refusal is not None:
+                raise name_refusal
 
         created = await create_address(
             subnet.id,

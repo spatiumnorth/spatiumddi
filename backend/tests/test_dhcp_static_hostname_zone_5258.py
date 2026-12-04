@@ -468,3 +468,118 @@ async def test_portal_ip_request_refusal_names_zone_only_to_a_reader(
     assert resp.status_code in (400, 422), resp.text
     assert "253" in resp.json()["detail"]
     assert (zone in resp.json()["detail"]) is can_read_zone
+
+
+# ── later reads of the same refusals: stored error, re-preview, import ────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("can_read_zone", [False, True])
+async def test_portal_ip_request_preview_and_stored_error_name_zone_only_to_a_reader(
+    client: AsyncClient, db_session: AsyncSession, can_read_zone: bool
+) -> None:
+    from app.services.ai import operations
+    from tests.test_self_service_requests import (
+        BARE_REQUESTER_PERMS,
+        MODULE,
+        _auth,
+        _enable_module,
+        _user,
+    )
+
+    scope_id, _ = await _setup(db_session)
+    zone = await _zone_name(db_session, scope_id)
+    scope = await db_session.get(DHCPScope, scope_id)
+    subnet = await db_session.get(Subnet, scope.subnet_id)
+    zone_id = subnet.dns_zone_id
+    subnet_id = subnet.id
+    perms = [
+        *BARE_REQUESTER_PERMS,
+        {"action": "read", "resource_type": "subnet"},
+        *(_READ_ZONES if can_read_zone else []),
+    ]
+    await _enable_module(db_session, MODULE)
+    user, tok = await _user(db_session, name="req", permissions=perms)
+    _, appr = await _user(
+        db_session,
+        name="appr",
+        permissions=[
+            {"action": "approve", "resource_type": "change_request"},
+            {"action": "read", "resource_type": "change_request"},
+            {"action": "write", "resource_type": "subnet"},
+            {"action": "read", "resource_type": "subnet"},
+            {"action": "write", "resource_type": "ip_address"},
+            {"action": "read", "resource_type": "ip_address"},
+            *_READ_ZONES,
+        ],
+    )
+    await db_session.refresh(user, ["groups"])
+    subnet.dns_zone_id = None  # unbound at submit, bound before the approval
+    await db_session.commit()
+
+    # The preview refuses a name the zone cannot hold, naming the zone only to a reader.
+    subnet.dns_zone_id = zone_id
+    await db_session.commit()
+    op = operations.get_operation("create_ip_address")
+    long_args = op.args_model(subnet_id=str(subnet_id), address="10.61.0.73", hostname=_long_name())
+    preview = await op.preview(db_session, user, long_args)
+    assert not preview.ok and "253" in preview.detail
+    assert (zone in preview.detail) is can_read_zone
+    ok_args = op.args_model(subnet_id=str(subnet_id), address="10.61.0.74", hostname="web")
+    preview = await op.preview(db_session, user, ok_args)
+    assert preview.ok
+    assert (zone in (preview.preview_text or "")) is can_read_zone
+
+    # Stored error: submit while unbound, bind, approve, read as the requester.
+    subnet.dns_zone_id = None
+    await db_session.commit()
+    payload = {"subnet_id": str(subnet_id), "address": "10.61.0.75", "hostname": _long_name()}
+    sub = await client.post(
+        "/api/v1/requests",
+        headers=_auth(tok),
+        json={"kind": "ip_address", "args": payload, "justification": "please"},
+    )
+    assert sub.status_code == 201, sub.text
+    rid = sub.json()["id"]
+    subnet.dns_zone_id = zone_id
+    await db_session.commit()
+    resp = await client.post(
+        f"/api/v1/requests/{rid}/approve", headers=_auth(appr), json={"decision_note": "ok"}
+    )
+    assert resp.status_code in (200, 422), resp.text
+    got = await client.get(f"/api/v1/requests/{rid}", headers=_auth(tok))
+    assert got.json()["state"] == "failed", got.text
+    assert "253" in got.json()["error"]
+    assert (zone in got.json()["error"]) is can_read_zone
+    listed = await client.get("/api/v1/requests", headers=_auth(tok))
+    assert (zone in listed.text) is can_read_zone
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("can_read_zone", [False, True])
+async def test_address_import_skip_reason_names_zone_only_to_a_reader(
+    db_session: AsyncSession, can_read_zone: bool
+) -> None:
+    from app.services.ipam_io.importer import commit_address_import
+    from app.services.ipam_io.parser import ParsedPayload
+    from tests.test_self_service_requests import _user
+
+    scope_id, _ = await _setup(db_session)
+    zone = await _zone_name(db_session, scope_id)
+    scope = await db_session.get(DHCPScope, scope_id)
+    perms = _IPAM_WRITER + (_READ_ZONES if can_read_zone else [])
+    user, _ = await _user(db_session, name="imp", permissions=perms)
+    await db_session.refresh(user, ["groups"])
+    await db_session.commit()
+    result = await commit_address_import(
+        db_session,
+        ParsedPayload(
+            addresses=[{"address": "10.61.0.80", "hostname": _long_name(), "status": "allocated"}]
+        ),
+        current_user=user,
+        subnet_id=scope.subnet_id,
+        strategy="skip",
+    )
+    assert result.errors, result
+    assert any("253" in e for e in result.errors)
+    assert (zone in " ".join(result.errors)) is can_read_zone

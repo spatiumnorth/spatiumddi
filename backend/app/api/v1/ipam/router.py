@@ -2975,17 +2975,23 @@ def _name_too_long_for_zone(
     err = host_in_zone_error(ip.hostname or "", zone_domain, field="hostname")
     if err is None:
         return False
-    # Read by importers that report what they published (#2921); not a
-    # mapped column, lives for this request.
-    ip._dns_skip_reason = err  # type: ignore[attr-defined]
-    if strict:
-        if user is not None and zone_id is not None:
-            err = host_in_zone_error_for_user(
+    # What the caller is told (the 422, and the reason an importer reports,
+    # #2921) names the zone only if ``user`` can read it. ``err`` keeps the
+    # full text for the server log below.
+    told = err
+    if user is not None and zone_id is not None:
+        told = (
+            host_in_zone_error_for_user(
                 ip.hostname or "",
                 zone_domain,
                 name_zone=user_has_permission(user, "read", "dns_zone", str(zone_id)),
             )
-        raise HTTPException(status_code=422, detail=err)
+            or err
+        )
+    # Not a mapped column, lives for this request.
+    ip._dns_skip_reason = told  # type: ignore[attr-defined]
+    if strict:
+        raise HTTPException(status_code=422, detail=told)
     logger.warning(
         "ipam_dns_name_too_long",
         ip=str(ip.address),

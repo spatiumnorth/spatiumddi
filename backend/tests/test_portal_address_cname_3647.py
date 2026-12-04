@@ -49,6 +49,8 @@ async def _requester_hdr(db: AsyncSession) -> dict[str, str]:
             {"action": "write", "resource_type": "provisioning_request"},
             {"action": "read", "resource_type": "provisioning_request"},
             {"action": "read", "resource_type": "subnet"},
+            # A requester who reads the zone sees its name in the preview.
+            {"action": "read", "resource_type": "dns_zone"},
         ],
     )
     grp = Group(name=f"g-{uuid.uuid4().hex[:6]}")
