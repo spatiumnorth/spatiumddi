@@ -1696,6 +1696,21 @@ METALLB_BGP=(
     --set metallb.bgp.peers[0].peerAddress=10.0.0.1
 )
 render metallb-bgp "$METALLB" "${METALLB_ALL_ON[@]}" "${METALLB_BGP[@]}"
+# #2245 — the frr-k8s status cleaner is a hostNetwork single-replica Deployment
+# that binds the webhook port, so a surge rollout never schedules on one node
+# and ``helm upgrade --wait`` times out. --retire-first fails closed if the
+# render has no status cleaner; the negative control strips the strategy.
+echo "── frr-k8s status cleaner retires first (metallb, #2245)"
+python3 "$ROOT/.github/scripts/chart-rollout-strategy.py" --retire-first statuscleaner \
+    "$OUT/metallb-bgp.yaml" || failures=$((failures + 1))
+sed '/^  strategy:$/,/^    type: Recreate$/d' "$OUT/metallb-bgp.yaml" > "$OUT/neg-statuscleaner-strategy.yaml"
+if python3 "$ROOT/.github/scripts/chart-rollout-strategy.py" --retire-first statuscleaner \
+    "$OUT/neg-statuscleaner-strategy.yaml" >/dev/null 2>&1; then
+    echo "   FAIL: chart-rollout-strategy.py accepted a status cleaner with no strategy" >&2
+    failures=$((failures + 1))
+else
+    echo "   ok: refused a status cleaner with no strategy"
+fi
 POSTURE_ARGS=""
 coverage "$METALLB" "${METALLB_ALL_ON[@]}" "${METALLB_BGP[@]}"
 
