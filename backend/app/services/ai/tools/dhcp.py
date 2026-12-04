@@ -31,6 +31,7 @@ from app.models.dhcp_fingerprint import DHCPFingerprint
 from app.models.ipam import Subnet
 from app.models.metrics import DHCPMetricSample
 from app.services.agents.instance_ownership import duplicate_active as duplicate_agent_active
+from app.services.agents.memory_status import fresh_memory_status
 from app.services.ai.tools.base import register_tool
 from app.services.dhcp.device_policy import compile_device_policy
 from app.services.dhcp.normalize import canonical_duid
@@ -52,7 +53,9 @@ class ListDHCPServersArgs(BaseModel):
         "(``duplicate_agent``, a cloned VM or copied agent state dir). "
         "Kea HA covers DHCPv4 only: ha_state is the DHCPv4 daemon's state, "
         "and DHCPv6 scopes on an HA group are served by each member "
-        "independently, with no lease coordination."
+        "independently, with no lease coordination. ``memory`` is the agent's "
+        "reported container used / peak / limit and Kea / agent RSS in bytes "
+        "(null when the agent has not reported it)."
     ),
     args_model=ListDHCPServersArgs,
     category="dhcp",
@@ -87,6 +90,10 @@ async def list_dhcp_servers(
             # being refused (the one the row's alert and chip read).
             "duplicate_agent": duplicate_agent_active(s),
             "duplicate_agent_ip": s.duplicate_agent_ip if duplicate_agent_active(s) else None,
+            # #4193 — what the agent actually reports using (container used /
+            # peak / limit, Kea and agent RSS, reported_at); NULL = never
+            # reported, which is unknown, not zero.
+            "memory": fresh_memory_status(s.memory_status),
         }
         for s in rows
     ]
@@ -852,6 +859,54 @@ async def find_dhcp_pool_occupancy(
     return out[: args.limit]
 
 
+class FindDHCPPoolExpansionArgs(BaseModel):
+    pool_id: uuid.UUID = Field(description="UUID of the dynamic IPv4 DHCP pool to extend.")
+    limit: int = Field(default=5, ge=1, le=50)
+
+
+@register_tool(
+    name="find_dhcp_pool_expansion",
+    permission=("read", "dhcp_pool"),
+    description=(
+        "Suggest free address ranges to extend or add to a nearly-full dynamic "
+        "IPv4 DHCP pool: first ranges touching the pool, then the largest other "
+        "free runs in the subnet. Excludes IPAM-allocated addresses, reservations, "
+        "leases, other pools, the gateway and network/broadcast. Each candidate "
+        "carries its size and any address discovery has seen answering. Read-only; "
+        "use the pool-update proposal tool to apply one. Use after "
+        "find_dhcp_pool_occupancy shows a pool near capacity."
+    ),
+    args_model=FindDHCPPoolExpansionArgs,
+    category="dhcp",
+    module="core.dhcp",
+)
+async def find_dhcp_pool_expansion(
+    db: AsyncSession, user: User, args: FindDHCPPoolExpansionArgs
+) -> dict[str, Any]:
+    import ipaddress
+
+    from app.services.dhcp.pool_expansion import suggest_pool_expansion
+
+    pool = await db.get(DHCPPool, args.pool_id)
+    if pool is None:
+        return {"error": "Pool not found"}
+    if pool.pool_type != "dynamic":
+        return {"error": f"Only dynamic pools have expansion suggestions; this is {pool.pool_type}"}
+    scope = await db.get(DHCPScope, pool.scope_id)
+    subnet = await db.get(Subnet, scope.subnet_id) if scope is not None else None
+    if scope is None or subnet is None:
+        return {"error": "Pool's scope or subnet not found"}
+    if ipaddress.ip_network(str(subnet.network), strict=False).version != 4:
+        return {"error": "Expansion suggestions are IPv4 only"}
+    found = await suggest_pool_expansion(db, pool, scope, subnet, limit=args.limit)
+    return {
+        "pool_id": str(pool.id),
+        "pool_range": f"{pool.start_ip}-{pool.end_ip}",
+        "subnet": str(subnet.network),
+        "suggestions": [vars(x) for x in found],
+    }
+
+
 # ── find_dhcp_failover_relationships (issue #1110) ────────────────────
 #
 # Deliberately no ``propose_*`` counterpart for the Phase 2 management routes
@@ -1302,3 +1357,69 @@ async def preview_dhcp_device_policy(
             "next renewal, not instantly."
         ),
     }
+
+
+class FindDHCPVendorPresetsArgs(BaseModel):
+    preset_id: str | None = Field(
+        default=None,
+        description="Limit to one preset id (for example 'unifi' or 'cisco-wlc').",
+    )
+    controllers: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Controller IPv4 addresses. With a preset_id, the option 43 value "
+            "for them is encoded and returned as plain hex."
+        ),
+    )
+
+
+@register_tool(
+    name="find_dhcp_vendor_presets",
+    permission=("read", "dhcp_scope"),
+    description=(
+        "List the bundled DHCP option 43 vendor presets (Cisco WLC, UniFi, "
+        "Ruckus) with the source each byte layout was confirmed against and the "
+        "option 60 match, if any. With preset_id and controllers, also encode "
+        "the option 43 hex an operator would otherwise build by hand. Read-only "
+        "— it changes no configuration."
+    ),
+    args_model=FindDHCPVendorPresetsArgs,
+    category="dhcp",
+    default_enabled=True,
+    module="core.dhcp",
+)
+async def find_dhcp_vendor_presets(
+    db: AsyncSession, user: User, args: FindDHCPVendorPresetsArgs
+) -> dict[str, Any]:
+    from app.services.dhcp.vendor_presets import encode_preset, get_preset, list_presets
+
+    presets = list_presets()
+    if args.preset_id:
+        preset = get_preset(args.preset_id)
+        if preset is None:
+            return {"error": "Unknown vendor preset", "preset_id": args.preset_id}
+        presets = [preset]
+    out: dict[str, Any] = {
+        "presets": [
+            {
+                "id": p.id,
+                "vendor": p.vendor,
+                "product": p.product,
+                "description": p.description,
+                "option_code": p.option_code,
+                "controllers": f"{p.min_controllers}-{p.max_controllers}",
+                "vendor_class_match": p.vendor_class_match,
+                "vendor_class_note": p.vendor_class_note,
+                "source": p.source,
+            }
+            for p in presets
+        ]
+    }
+    if args.preset_id and args.controllers:
+        try:
+            enc = encode_preset(presets[0], args.controllers)
+        except ValueError as exc:
+            out["error"] = str(exc)
+        else:
+            out["encoded"] = {"value": enc.value_hex, "byte_length": enc.byte_length}
+    return out
