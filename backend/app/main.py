@@ -237,7 +237,9 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
         "second-person decision capability — to approve a specific request the "
         "operator must ALSO hold the underlying operation's permission (e.g. "
         "``delete,subnet`` to approve a subnet delete), enforced server-side at "
-        "the approve endpoint, and may never approve their own request.",
+        "the approve endpoint, and may never approve their own request. A permanent "
+        "delete, a DHCP server group delete, a Trash purge or a change to the "
+        "approval workflow itself needs an approver who is a superadmin.",
         [
             {"action": "approve", "resource_type": "change_request"},
             {"action": "read", "resource_type": "change_request"},
