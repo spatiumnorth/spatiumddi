@@ -181,9 +181,12 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
     does the preview's count of it (spatiumddi#3536); nor does the stamp of a
     reverse zone the delete trashes, so the preview's count of that zone's
     records leaves them out too (spatiumddi#3511)."""
+    from app.models.bacnet import BACnetDevice  # noqa: PLC0415
     from app.models.dhcp import DHCPLease, DHCPScope, DHCPStaticAssignment  # noqa: PLC0415
+    from app.models.dicom import DICOMApplicationEntity  # noqa: PLC0415
     from app.models.dns import DNSRecord  # noqa: PLC0415
     from app.models.ipam import IPAddress, Subnet  # noqa: PLC0415
+    from app.models.multicast import MulticastMembership  # noqa: PLC0415
     from app.models.ot import OTDevice  # noqa: PLC0415
 
     # Uncorrelated, so Postgres builds each set once per statement and probes
@@ -222,7 +225,7 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
         and_(
             IPAddress.static_assignment_id.is_not(None),
             IPAddress.static_assignment_id.in_(reservations),
-            # A reservation's row a DNS alias or an OT descriptor hangs off is kept
+            # A reservation's row a DNS alias, an OT descriptor, a BACnet device and the like hang off is kept
             # through the Trash (#4870), so its records are not withdrawn here: they
             # ride the batch and the restore brings them back.
             IPAddress.id.not_in(
@@ -231,6 +234,15 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
                 )
             ),
             IPAddress.id.not_in(select(OTDevice.ip_address_id)),
+            # ...as is one a BACnet/IP device, a multicast membership or a DICOM AE
+            # names (#5129); the AE's link is nullable, and NOT IN over a NULL is never true.
+            IPAddress.id.not_in(select(BACnetDevice.ip_address_id)),
+            IPAddress.id.not_in(select(MulticastMembership.ip_address_id)),
+            IPAddress.id.not_in(
+                select(DICOMApplicationEntity.ip_address_id).where(
+                    DICOMApplicationEntity.ip_address_id.is_not(None)
+                )
+            ),
         ),
     ]
     if isinstance(root, Subnet):
