@@ -1,3 +1,4 @@
+import { copyOrAlert } from "@/lib/clipboard";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -38,6 +39,7 @@ import {
   formatApiError,
   formatDialogError,
 } from "@/lib/api";
+import { customFieldDisplay } from "@/lib/customFieldValues";
 import { cn } from "@/lib/utils";
 import { isDefaultGatewayHostname } from "@/lib/gatewayDns";
 import { GatewayHostnameNote } from "@/components/GatewayHostnameNote";
@@ -85,7 +87,7 @@ const STATUS_COLORS: Record<string, string> = {
 };
 
 function copy(text: string) {
-  void navigator.clipboard.writeText(text);
+  void copyOrAlert(text);
 }
 
 function fmtTs(ts?: string | null): string {
@@ -404,6 +406,7 @@ export function IPDetailModal({
         <div className="space-y-5 p-4 sm:p-5">
           {wakeMsg && (
             <div
+              role={wakeMsg.ok ? "status" : "alert"}
               className={
                 "flex items-center gap-2 rounded-md border px-3 py-2 text-xs " +
                 (wakeMsg.ok
@@ -529,7 +532,7 @@ export function IPDetailModal({
               isDefaultGatewayHostname(addr.hostname) &&
               (hasForwardZone ?? !!addr.forward_zone_id) && (
                 <div className="sm:col-span-2">
-                  <GatewayHostnameNote />
+                  <GatewayHostnameNote canEdit={canEdit} />
                 </div>
               )}
           </div>
@@ -618,9 +621,7 @@ export function IPDetailModal({
                         <td className="px-2 py-1 break-words">
                           {v === null || v === undefined || v === ""
                             ? dash(null)
-                            : typeof v === "object"
-                              ? JSON.stringify(v)
-                              : String(v)}
+                            : customFieldDisplay(v)}
                         </td>
                       </tr>
                     ))}

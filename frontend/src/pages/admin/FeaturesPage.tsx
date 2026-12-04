@@ -125,6 +125,9 @@ export function FeaturesPage() {
       protectControls?: boolean;
     }) => featureModulesApi.toggle(id, enabled, protectControls),
     onSuccess: (resp) => {
+      // The Turn-off confirm stays open while a refusal is possible, so it
+      // closes here, queued (202) or not.
+      setDisableTarget(null);
       // #62: disabling governance.approvals while the lock is on returns 202
       // with a ChangeRequestQueued envelope instead of disabling inline.
       if (handleApprovalQueued(resp)) {
@@ -149,8 +152,11 @@ export function FeaturesPage() {
     // while the subsystem still owns servers, zones or scopes (#1068), and
     // that response body is the only place the counts are reported — the
     // toggle would otherwise just snap back with no explanation.
-    onError: (err) => {
-      setToggleError(formatApiError(err, "Could not change this feature."));
+    onError: (err, vars) => {
+      // A refused Turn-off is drawn inside its still-open confirm instead.
+      if (vars.enabled !== false) {
+        setToggleError(formatApiError(err, "Could not change this feature."));
+      }
       qc.invalidateQueries({ queryKey: ["feature-modules"] });
     },
   });
@@ -222,6 +228,13 @@ export function FeaturesPage() {
         ? m.group === INTEGRATIONS_GROUP
         : m.group !== INTEGRATIONS_GROUP,
     );
+    // Integrations are listed alphabetically, as the sidebar lists them
+    // (#5076); feature modules keep the catalog's order.
+    if (activeTab === "integrations") {
+      visible.sort((a, b) =>
+        a.label.localeCompare(b.label, undefined, { sensitivity: "base" }),
+      );
+    }
     // Group order follows the catalog's own order (the API returns
     // MODULES order), rather than alphabetical or a list kept here that
     // could disagree with it. Every group the catalog defines gets a
@@ -333,7 +346,10 @@ export function FeaturesPage() {
        *  the subsystem still owns servers, zones or scopes, and the response
        *  body names the counts; without this the toggle just snapped back. */}
       {toggleError && (
-        <div className="mx-4 mt-3 flex items-start gap-2 rounded-md border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-700 dark:text-red-300">
+        <div
+          role="alert"
+          className="mx-4 mt-3 flex items-start gap-2 rounded-md border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-700 dark:text-red-300"
+        >
           <span className="flex-1">{toggleError}</span>
           <button
             type="button"
@@ -554,9 +570,19 @@ export function FeaturesPage() {
         onConfirm={() => {
           if (!disableTarget) return;
           toggleMutation.mutate({ id: disableTarget.id, enabled: false });
-          setDisableTarget(null);
         }}
-        onClose={() => setDisableTarget(null)}
+        error={
+          toggleMutation.error && toggleMutation.variables?.enabled === false
+            ? formatApiError(
+                toggleMutation.error,
+                "Could not change this feature.",
+              )
+            : null
+        }
+        onClose={() => {
+          setDisableTarget(null);
+          toggleMutation.reset();
+        }}
       />
 
       {/* #62 enable-time opt-in: when turning ON Approval workflows, offer to

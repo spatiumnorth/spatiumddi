@@ -292,7 +292,10 @@ export function SubnetPlannerEditorPage() {
           <ApplyErrorBanner error={reopenMut.error as unknown} />
         )}
         {conflicts.length > 0 && (
-          <div className="mt-3 flex items-start gap-2 rounded border border-destructive/40 bg-destructive/5 px-3 py-2">
+          <div
+            role="alert"
+            className="mt-3 flex items-start gap-2 rounded border border-destructive/40 bg-destructive/5 px-3 py-2"
+          >
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 flex-shrink-0 text-destructive" />
             <div className="text-xs">
               <div className="font-medium text-destructive">
@@ -327,8 +330,9 @@ export function SubnetPlannerEditorPage() {
                 nest a child of that kind. Click a node to edit it on the right
                 (CIDR, name, kind, optional DNS / DHCP / gateway). Drag the grip
                 handle to reparent (drops onto subnets are refused — subnets
-                can't have children). Save, then Apply to materialise everything
-                in IPAM in one transaction.
+                can't have children).
+                {!applyGate.disabled &&
+                  " Save, then Apply to materialise everything in IPAM in one transaction."}
               </div>
             )}
             <TreeNodeRow
@@ -688,6 +692,7 @@ export function PropertiesPanel({
           <button
             type="button"
             disabled={readOnly || cannotChangeKind}
+            aria-pressed={node.kind === "block"}
             onClick={() => onChange({ kind: "block" })}
             className={
               node.kind === "block"
@@ -700,6 +705,7 @@ export function PropertiesPanel({
           <button
             type="button"
             disabled={readOnly || cannotChangeKind}
+            aria-pressed={node.kind === "subnet"}
             onClick={() => onChange({ kind: "subnet" })}
             className={
               node.kind === "subnet"
@@ -821,7 +827,7 @@ export function PropertiesPanel({
 
 // ── Apply error banner ──────────────────────────────────────────────────
 
-function ApplyErrorBanner({ error }: { error: unknown }) {
+export function ApplyErrorBanner({ error }: { error: unknown }) {
   const detail = (error as { response?: { data?: { detail?: unknown } } })
     ?.response?.data?.detail;
   let conflicts: PlanValidationConflict[] = [];
@@ -840,7 +846,10 @@ function ApplyErrorBanner({ error }: { error: unknown }) {
     if (Array.isArray(d.survivors)) survivors = d.survivors;
   }
   return (
-    <div className="mt-3 flex items-start gap-2 rounded border border-destructive/40 bg-destructive/5 px-3 py-2">
+    <div
+      role="alert"
+      className="mt-3 flex items-start gap-2 rounded border border-destructive/40 bg-destructive/5 px-3 py-2"
+    >
       <AlertTriangle className="mt-0.5 h-3.5 w-3.5 flex-shrink-0 text-destructive" />
       <div className="text-xs">
         <div className="font-medium text-destructive">{message}</div>

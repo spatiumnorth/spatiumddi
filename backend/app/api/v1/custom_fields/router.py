@@ -5,22 +5,91 @@ from __future__ import annotations
 import uuid
 
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, field_validator
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from pydantic import BaseModel, field_validator, model_validator
 from sqlalchemy import select
 
 from app.api.deps import DB, CurrentUser
-from app.core.permissions import require_resource_permission
+from app.core.permissions import (
+    _record_denial,
+    _token_covers_type,
+    has_any_grant_for,
+    method_action_for_request,
+    user_has_permission,
+)
 from app.core.update_nulls import resolve_update_changes
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.ipam import CustomFieldDefinition
 
 logger = structlog.get_logger(__name__)
-router = APIRouter(dependencies=[Depends(require_resource_permission("custom_field"))])
-
 _VALID_RESOURCE_TYPES = {"ip_space", "ip_block", "subnet", "ip_address"}
-_VALID_FIELD_TYPES = {"text", "number", "boolean", "select", "url", "email"}
+
+
+def _definition_read_types(user: User, resource_type: str | None) -> list[str]:
+    """The IPAM types whose field definitions ``user`` may read without the
+    ``custom_field`` grant: the ones it may read or write rows of (#5162).
+
+    Every IPAM dialog draws its custom-field section from the definitions, and
+    a role that may write one subnet (a scoped grant) saves ``custom_fields``
+    on it with no ``custom_field`` grant, so withholding the definitions only
+    hides what the save accepts. A grant scoped to one row counts: the
+    definitions are the type's schema, not a row.
+    """
+    types = [resource_type] if resource_type else sorted(_VALID_RESOURCE_TYPES)
+    return [
+        rt
+        for rt in types
+        if rt in _VALID_RESOURCE_TYPES
+        and (
+            any(_holds(user, a, rt) for a in ("read", "write"))
+            or any(_holds(user, "write", w) for w in _ADDRESS_WRITER_TYPES.get(rt, ()))
+        )
+    ]
+
+
+# An address is written under a ``write`` grant on its subnet, or on an address
+# set covering it (#103), with no ``ip_address`` grant at all (PERMISSIONS.md),
+# so those writers' Allocate IP / Edit Address need the address definitions.
+_ADDRESS_WRITER_TYPES: dict[str, tuple[str, ...]] = {"ip_address": ("subnet", "address_set")}
+
+
+def _holds(user: User, action: str, resource_type: str) -> bool:
+    """Any grant, scoped or not, that a resource-scoped API token also covers."""
+    return has_any_grant_for(user, action, resource_type) and _token_covers_type(
+        user, (action,), resource_type
+    )
+
+
+async def _custom_field_gate(
+    request: Request,
+    current_user: CurrentUser,
+    db: DB,
+) -> User:
+    """``custom_field`` read / write by method, except that the definitions
+    list (GET) also admits a caller who may read or write rows of the type it
+    asks for (#5162); the handler narrows what it returns to those types.
+    Writes still need the type-wide ``custom_field`` grant."""
+    action = method_action_for_request(request)
+    if user_has_permission(current_user, action, "custom_field"):
+        return current_user
+    if (
+        request.method.upper() == "GET"
+        and request.scope["path"].rstrip("/").endswith("/custom-fields")
+        and _definition_read_types(current_user, request.query_params.get("resource_type"))
+    ):
+        return current_user
+    await _record_denial(db, current_user, request, action, "custom_field", None)
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=f"Permission denied: need '{action}' on 'custom_field'",
+    )
+
+
+_custom_field_gate.spatium_requires = ("method", ["custom_field"])  # type: ignore[attr-defined]
+
+router = APIRouter(dependencies=[Depends(_custom_field_gate)])
+_VALID_FIELD_TYPES = {"text", "number", "boolean", "date", "select", "multi_select", "url", "email"}
 
 
 # ── Schemas ────────────────────────────────────────────────────────────────────
@@ -58,6 +127,13 @@ class CustomFieldResponse(BaseModel):
         )
 
 
+# An IP space keeps no custom fields, so a new definition for one would do
+# nothing (#5180). ``ip_space`` stays in ``_VALID_RESOURCE_TYPES`` because a
+# definition made before the refusal still exists and stays readable and
+# deletable; only creating one is refused.
+_CREATABLE_RESOURCE_TYPES = _VALID_RESOURCE_TYPES - {"ip_space"}
+
+
 class CustomFieldCreate(BaseModel):
     resource_type: str
     name: str
@@ -73,9 +149,14 @@ class CustomFieldCreate(BaseModel):
     @field_validator("resource_type")
     @classmethod
     def validate_resource_type(cls, v: str) -> str:
-        if v not in _VALID_RESOURCE_TYPES:
+        if v == "ip_space":
             raise ValueError(
-                f"resource_type must be one of: {', '.join(sorted(_VALID_RESOURCE_TYPES))}"
+                "an IP space has no custom fields; define the field for ip_block, "
+                "subnet or ip_address"
+            )
+        if v not in _CREATABLE_RESOURCE_TYPES:
+            raise ValueError(
+                f"resource_type must be one of: {', '.join(sorted(_CREATABLE_RESOURCE_TYPES))}"
             )
         return v
 
@@ -85,6 +166,13 @@ class CustomFieldCreate(BaseModel):
         if v not in _VALID_FIELD_TYPES:
             raise ValueError(f"field_type must be one of: {', '.join(sorted(_VALID_FIELD_TYPES))}")
         return v
+
+    @model_validator(mode="after")
+    def validate_options(self) -> CustomFieldCreate:
+        # A multi_select with no options could never hold a value (#4288).
+        if self.field_type == "multi_select" and not [o for o in (self.options or []) if o.strip()]:
+            raise ValueError("options must list at least one choice for a multi_select field")
+        return self
 
     @field_validator("name")
     @classmethod
@@ -169,6 +257,14 @@ async def list_custom_fields(
     )
     if resource_type:
         stmt = stmt.where(CustomFieldDefinition.resource_type == resource_type)
+    if not user_has_permission(current_user, "read", "custom_field"):
+        # Admitted by the gate on its IPAM grants alone (#5162): only the
+        # types it may read or write rows of.
+        stmt = stmt.where(
+            CustomFieldDefinition.resource_type.in_(
+                _definition_read_types(current_user, resource_type)
+            )
+        )
     result = await db.execute(stmt)
     fields = result.scalars().all()
     return [CustomFieldResponse.from_orm(f) for f in fields]
@@ -244,6 +340,16 @@ async def update_custom_field(
     field = await db.get(CustomFieldDefinition, field_id)
     if field is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Custom field not found")
+
+    if (
+        field.field_type == "multi_select"
+        and "options" in body.model_fields_set
+        and not [o for o in (body.options or []) if o.strip()]
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="options must list at least one choice for a multi_select field",
+        )
 
     old_value = _snapshot(field)
     # #1563 — explicit null clears default_value / options; null for a

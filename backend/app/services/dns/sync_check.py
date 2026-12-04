@@ -144,6 +144,36 @@ async def _effective_dns(db: AsyncSession, subnet: Subnet) -> tuple[list[str], u
     return ([], None)
 
 
+async def bound_dns_groups(
+    db: AsyncSession, subnet: Subnet
+) -> tuple[set[uuid.UUID], DNSZone | None]:
+    """The DNS groups ``subnet`` is bound to, and its effective forward zone.
+
+    "Bound to" is every group subnet create can put the subnet's own reverse
+    zone in (``reverse_zone.ensure_reverse_zones_for_subnet`` resolves it from
+    the same fields): the effective groups, the group of the effective forward
+    zone, and the subnet's OWN stored ``dns_group_ids`` and ``dns_zone_id``.
+    The stored ones matter for a subnet created with a ``dns_group_id`` that
+    still inherits: its effective DNS is empty, yet create made its reverse
+    zone in that group (#5004 walk). The PTR pick and the reverse-zone hand-off
+    both read this, so the two rules cannot drift apart.
+    """
+    group_ids, forward_zone_id = await _effective_dns(db, subnet)
+    groups = set(stored_uuid_list(group_ids))
+    groups.update(stored_uuid_list(getattr(subnet, "dns_group_ids", None) or []))
+    forward_zone = await db.get(DNSZone, forward_zone_id) if forward_zone_id else None
+    if forward_zone is not None:
+        groups.add(forward_zone.group_id)
+    stored_zone_id = stored_zone_uuid(getattr(subnet, "dns_zone_id", None))
+    if stored_zone_id is not None and stored_zone_id != forward_zone_id:
+        stored_group = (
+            await db.execute(select(DNSZone.group_id).where(DNSZone.id == stored_zone_id))
+        ).scalar_one_or_none()
+        if stored_group is not None:
+            groups.add(stored_group)
+    return groups, forward_zone
+
+
 async def _effective_forward_zone_id(db: AsyncSession, subnet: Subnet) -> uuid.UUID | None:
     """Return the effective forward DNS zone UUID for a subnet, whatever the
     zone's type: it names the subnet's hosts. IPAM writes their A/AAAA records
@@ -375,29 +405,45 @@ async def load_reverse_candidates(
     db: AsyncSession, subnet: Subnet, group_ids: Sequence[object]
 ) -> list[ReverseCandidate]:
     """Every zone that could own a reverse name of ``subnet``'s addresses:
-    the zones linked to the subnet, plus the reverse-owner zones of its
-    effective DNS group(s). Load once per subnet and :func:`pick_reverse_zone`
+    the zones linked to the subnet that sit in a group it is bound to, plus
+    the reverse-owner zones of those groups (the effective ``group_ids`` and
+    ``bound_dns_groups``: a stored binding counts while the effective groups
+    are empty, #5052). Load once per subnet and :func:`pick_reverse_zone`
     per address (spatiumddi#1840: a subnet wider than a /24 can span more than
     one zone, so the zone is a property of the ADDRESS, not of the subnet)."""
     out: dict[uuid.UUID, ReverseCandidate] = {}
+    # A zone linked to the subnet counts only while it sits in a group the
+    # subnet is bound to (see bound_dns_groups): a zone left linked to the
+    # subnet in a group it is not bound to takes no PTR.
+    own_groups, _ = await bound_dns_groups(db, subnet)
+    own_groups.update(stored_uuid_list(group_ids))
+    # The same bound groups feed the group-wide query below: a subnet that
+    # keeps a stored binding while its effective groups are empty (created
+    # with ``dns_group_id`` and still inheriting) finds its reverse zone in
+    # that group even when the zone is linked to another subnet (#5052).
     linked = (
         await db.execute(
-            select(DNSZone).where(
+            select(DNSZone)
+            .where(
                 DNSZone.linked_subnet_id == subnet.id,
                 DNSZone.kind == "reverse",
+                DNSZone.group_id.in_(own_groups),
             )
+            .order_by(DNSZone.name, DNSZone.id)
         )
     ).scalars()
     for z in linked:
         out[z.id] = ReverseCandidate(z, subnet.space_id, subnet.network, False)
     # A stored entry that is not a UUID names no group (#2923): skip it
     # rather than hand the database a value it cannot compare to a uuid.
-    valid_group_ids = stored_uuid_list(group_ids)
-    if valid_group_ids:
+    # Effective groups win when there are any: a stale stored binding must not
+    # widen the search once an ancestor's settings have taken over.
+    wide_groups = stored_uuid_list(group_ids) or own_groups
+    if wide_groups:
         rows = await db.execute(
             select(DNSZone, Subnet.space_id, Subnet.network)
             .outerjoin(Subnet, Subnet.id == DNSZone.linked_subnet_id)
-            .where(DNSZone.group_id.in_(valid_group_ids), reverse_owner_candidates())
+            .where(DNSZone.group_id.in_(wide_groups), reverse_owner_candidates())
         )
         for z, space_id, network in rows.all():
             out[z.id] = ReverseCandidate(z, space_id, network, True)
@@ -408,6 +454,7 @@ def pick_reverse_zone(
     subnet: Subnet,
     ip_addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
     candidates: Sequence[ReverseCandidate],
+    view_id: uuid.UUID | None = None,
 ) -> DNSZone | None:
     """The reverse zone IPAM writes ``ip_addr``'s PTR into, or ``None``.
 
@@ -422,6 +469,13 @@ def pick_reverse_zone(
     an OVERLAPPING subnet in another IP space is never adopted (#844): both
     compute the same name, and a bare suffix match would fold two tenants'
     PTRs together.
+
+    ``view_id`` is the view of the forward zone the address's A record is
+    written to (#4797): a group may hold the same reverse zone once per view,
+    and the PTR belongs in the forward zone's view, never another's. Only a
+    zone pinned to that view, or to none, is a candidate; when the view has no
+    reverse zone the result is ``None`` (no PTR) even if another view has one.
+    ``None`` (a forward zone pinned to no view, or none) leaves every view in.
     """
     rev_pointer = ip_addr.reverse_pointer + "."
 
@@ -432,6 +486,8 @@ def pick_reverse_zone(
     best: DNSZone | None = None
     for c in candidates:
         z = c.zone
+        if view_id is not None and z.view_id is not None and z.view_id != view_id:
+            continue
         own = z.linked_subnet_id == subnet.id and z.kind == "reverse"
         if not (own or c.in_group) or not covers(z):
             continue
@@ -453,12 +509,23 @@ def pick_reverse_zone(
                 "IP space; PTR would leak across tenants (#844)",
             )
             continue
-        if best is None or reverse_owner_key(z) > reverse_owner_key(best):
+        # A zone of the forward zone's own view beats an unpinned one of the
+        # same name (which every view renders), and an unpinned forward zone
+        # takes an unpinned reverse zone first: the pick no longer follows
+        # row order (#4797).
+        if best is None or (reverse_owner_key(z), z.view_id == view_id) > (
+            reverse_owner_key(best),
+            best.view_id == view_id,
+        ):
             best = z
     return best if best is not None and ipam_authors_zone(best) else None
 
 
-def _subnet_reverse_zones(subnet: Subnet, candidates: Sequence[ReverseCandidate]) -> list[DNSZone]:
+def _subnet_reverse_zones(
+    subnet: Subnet,
+    candidates: Sequence[ReverseCandidate],
+    view_id: uuid.UUID | None = None,
+) -> list[DNSZone]:
     """Every reverse zone that takes the PTR of at least one of ``subnet``'s
     addresses, in address order (spatiumddi#1840).
 
@@ -480,7 +547,7 @@ def _subnet_reverse_zones(subnet: Subnet, candidates: Sequence[ReverseCandidate]
     out: list[DNSZone] = []
     seen: set[uuid.UUID] = set()
     for start in sorted(starts):
-        z = pick_reverse_zone(subnet, ipaddress.ip_address(start), candidates)
+        z = pick_reverse_zone(subnet, ipaddress.ip_address(start), candidates, view_id)
         if z is not None and z.id not in seen:
             seen.add(z.id)
             out.append(z)
@@ -492,10 +559,11 @@ async def resolve_reverse_zone(
     subnet: Subnet,
     ip_addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
     group_ids: Sequence[object],
+    view_id: uuid.UUID | None = None,
 ) -> DNSZone | None:
     """:func:`pick_reverse_zone` over freshly loaded candidates."""
     cands = await load_reverse_candidates(db, subnet, group_ids)
-    return pick_reverse_zone(subnet, ip_addr, cands)
+    return pick_reverse_zone(subnet, ip_addr, cands, view_id)
 
 
 # ── Drift computation ────────────────────────────────────────────────────────
@@ -721,6 +789,20 @@ async def _cloud_reverse_optout_reason(
     return cloud_reverse_optout_message(group.name, driver) if driver else None
 
 
+async def cname_names_in_zone(db: AsyncSession, zone_id: uuid.UUID) -> set[str]:
+    """Lower-cased owner names of the live CNAMEs in a zone, in any view.
+
+    The set form of ``find_cname_conflict`` (the rule ``_sync_dns_record``
+    applies before it writes a PTR, #4796), read once per zone for a drift
+    walk instead of once per address."""
+    rows = await db.execute(
+        select(func.lower(DNSRecord.name)).where(
+            DNSRecord.zone_id == zone_id, func.upper(DNSRecord.record_type) == "CNAME"
+        )
+    )
+    return {n for (n,) in rows.all()}
+
+
 async def compute_subnet_dns_drift(
     db: AsyncSession,
     subnet_id: uuid.UUID,
@@ -741,8 +823,12 @@ async def compute_subnet_dns_drift(
     # so the zone is resolved per address below; the header lists every zone
     # the subnet's addresses resolve to.
     rev_group_ids, _ = await _effective_dns(db, subnet)
+    # Bound groups, not only effective ones (#5052): see load_reverse_candidates.
+    bound_groups, _ = await bound_dns_groups(db, subnet)
     rev_cands = await load_reverse_candidates(db, subnet, rev_group_ids)
-    subnet_rev_zones = _subnet_reverse_zones(subnet, rev_cands)
+    subnet_rev_zones = _subnet_reverse_zones(
+        subnet, rev_cands, forward_zone.view_id if forward_zone else None
+    )
     reverse_zone = subnet_rev_zones[0] if subnet_rev_zones else None
     rev_zones_by_id = {c.zone.id: c.zone for c in rev_cands}
     try:
@@ -751,6 +837,13 @@ async def compute_subnet_dns_drift(
         )
     except ValueError:
         subnet_net = None
+
+    cname_cache: dict[uuid.UUID, set[str]] = {}
+
+    async def _cname_names(zone_id: uuid.UUID) -> set[str]:
+        if zone_id not in cname_cache:
+            cname_cache[zone_id] = await cname_names_in_zone(db, zone_id)
+        return cname_cache[zone_id]
 
     report = DriftReport(
         subnet_id=subnet_id,
@@ -764,6 +857,11 @@ async def compute_subnet_dns_drift(
         report.reverse_zone_skipped_reason = await _cloud_reverse_optout_reason(
             db, forward_zone, rev_group_ids
         )
+        if report.reverse_zone_skipped_reason is None and bound_groups:
+            report.reverse_zone_skipped_reason = (
+                "No reverse zone covers this subnet in the DNS groups it is bound to, "
+                "so its PTR records are not written."
+            )
 
     # All live IPs in the subnet (batched by the caller, else loaded here).
     if preloaded_ips is not None:
@@ -949,6 +1047,23 @@ async def compute_subnet_dns_drift(
         z = zones_by_id.get(zone_id)
         return z.name if z is not None else ""
 
+    # #5260 — a PTR names the zone it is in, which need not be the one
+    # ``pick_reverse_zone`` picks (a wider /16 holding it, the same name in
+    # another view, or a zone of a group the subnet is no longer bound to).
+    # Zones beyond the candidates are loaded here, in one query.
+    ptr_zone_names = {zid: z.name for zid, z in rev_zones_by_id.items()}
+    ptr_zone_ids = {
+        r.zone_id
+        for rs in recs_by_ip.values()
+        for r in rs
+        if r.record_type == "PTR" and r.zone_id not in ptr_zone_names
+    }
+    if ptr_zone_ids:
+        for zid, zname in (
+            await db.execute(select(DNSZone.id, DNSZone.name).where(DNSZone.id.in_(ptr_zone_ids)))
+        ).all():
+            ptr_zone_names[zid] = zname
+
     # Walk each live IP and classify.
     for ip in ips:
         # #2104 — the address's own zone, else the subnet's (see above). A
@@ -977,9 +1092,7 @@ async def compute_subnet_dns_drift(
             )
             # If there are leftover auto-records pointing here, they're stale.
             for r in recs_by_ip.get(ip.id, []):
-                zone_name = _fwd_zone_name(r.zone_id)
-                if not zone_name and r.zone_id in rev_zones_by_id:
-                    zone_name = rev_zones_by_id[r.zone_id].name
+                zone_name = _fwd_zone_name(r.zone_id) or ptr_zone_names.get(r.zone_id, "")
                 report.stale.append(
                     StaleItem(
                         record_id=r.id,
@@ -1194,7 +1307,12 @@ async def compute_subnet_dns_drift(
         # reconciler rewrites every PTR to that broken value instead of
         # deleting them.
         try:
-            rz = pick_reverse_zone(subnet, ipaddress.ip_address(str(ip.address)), rev_cands)
+            rz = pick_reverse_zone(
+                subnet,
+                ipaddress.ip_address(str(ip.address)),
+                rev_cands,
+                ip_zone.view_id if ip_zone else None,
+            )
         except ValueError:
             continue
         if rz and ip_zone and primary_unpublishable:
@@ -1207,7 +1325,24 @@ async def compute_subnet_dns_drift(
             except ValueError:
                 continue
 
-            if not ip_ptr_records:
+            if exp_label.lower() in await _cname_names(rz.id):
+                # #4796 — a CNAME at the label (RFC 2317) holds no PTR, and
+                # ``_sync_dns_record`` writes none and retracts any it finds
+                # there. So none is expected, and one already there is stale.
+                for r in ip_ptr_records:
+                    report.stale.append(
+                        StaleItem(
+                            record_id=r.id,
+                            record_type="PTR",
+                            zone_id=r.zone_id,
+                            zone_name=ptr_zone_names.get(r.zone_id, ""),
+                            name=r.name,
+                            value=r.value,
+                            reason="cname-at-label",
+                            ip_id=ip.id,
+                        )
+                    )
+            elif not ip_ptr_records:
                 report.missing.append(
                     MissingItem(
                         ip_id=ip.id,
@@ -1230,7 +1365,7 @@ async def compute_subnet_dns_drift(
                                 ip_address=str(ip.address),
                                 record_type="PTR",
                                 zone_id=r.zone_id,
-                                zone_name=rz.name if r.zone_id == rz.id else "",
+                                zone_name=ptr_zone_names.get(r.zone_id, ""),
                                 current_name=r.name,
                                 current_value=r.value,
                                 expected_name=exp_label,
@@ -1247,7 +1382,7 @@ async def compute_subnet_dns_drift(
                         record_id=r.id,
                         record_type="PTR",
                         zone_id=r.zone_id,
-                        zone_name=rz.name if r.zone_id == rz.id else "",
+                        zone_name=ptr_zone_names.get(r.zone_id, ""),
                         name=r.name,
                         value=r.value,
                         reason="no-forward-zone",
