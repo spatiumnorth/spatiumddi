@@ -1,3 +1,4 @@
+import { isNameTargetType, resolveTarget } from "@/lib/dns-target";
 import { armRemovalFocus } from "@/components/ui/focus-return";
 import { useOwnershipModules } from "@/hooks/useOwnershipModules";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
@@ -80,6 +81,7 @@ import { DelegationModal } from "./DelegationModal";
 import { DynamicUpdateAclModal } from "./DynamicUpdateAclModal";
 import { ZoneTemplateModal } from "./ZoneTemplateModal";
 import { ZoneSpreadsheetImportModal } from "./ZoneSpreadsheetImportModal";
+import { ApplyTemplateModal } from "./ApplyTemplateModal";
 import { ServerDetailModal } from "./ServerDetailModal";
 import { PauseServerModal } from "@/components/ui/pause-server-modal";
 import { PoolsView } from "./PoolsView";
@@ -2421,6 +2423,7 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
               )}
               {testResult && (
                 <span
+                  role={testResult.ok ? "status" : "alert"}
                   className={`text-xs ${testResult.ok ? "text-emerald-600 dark:text-emerald-400" : "text-destructive"}`}
                 >
                   {testResult.ok ? "✓ " : "✗ "}
@@ -2605,6 +2608,7 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
             )}
             {testResult && (
               <p
+                role={testResult.ok ? "status" : "alert"}
                 className={`text-xs ${testResult.ok ? "text-emerald-600 dark:text-emerald-400" : "text-destructive"}`}
               >
                 {testResult.ok ? "✓ " : "✗ "}
@@ -2740,13 +2744,14 @@ function DnssecCard({
     signMut.isPending || unsignMut.isPending || rolloverMut.isPending;
 
   function copyDs(idx: number, value: string) {
-    navigator.clipboard.writeText(value).then(
-      () => {
-        setCopiedIdx(idx);
-        setTimeout(() => setCopiedIdx((c) => (c === idx ? null : c)), 1500);
-      },
-      () => setError("Copy to clipboard failed"),
-    );
+    void copyToClipboard(value).then((ok) => {
+      if (!ok) {
+        setError("Copy to clipboard failed");
+        return;
+      }
+      setCopiedIdx(idx);
+      setTimeout(() => setCopiedIdx((c) => (c === idx ? null : c)), 1500);
+    });
   }
 
   return (
@@ -3781,6 +3786,10 @@ function RecordModalForm({
   const recordTypes = canWriteLua
     ? RECORD_TYPES
     : RECORD_TYPES.filter((t) => t !== "LUA" || type === "LUA");
+  // #5021 — what a name target (CNAME / MX / ...) resolves to in this zone.
+  const nameTarget = isNameTargetType(type)
+    ? resolveTarget(value, zoneName)
+    : null;
   // Owner-name check — permits `_`, a leftmost `*`, and empty/`@` (apex).
   const nameErr = recordOwnerError(name, type, zoneName);
 
@@ -3987,6 +3996,32 @@ function RecordModalForm({
               secondary receives the record as an opaque type and cannot answer
               it.
             </p>
+          )}
+          {nameTarget && (
+            <div role="status" className="mt-1 space-y-1">
+              <p className="text-[11px] text-muted-foreground">
+                Points to{" "}
+                <code className="font-mono">
+                  {nameTarget.fqdn ?? value.trim()}
+                </code>
+              </p>
+              {nameTarget.looksLikeOutsideName && (
+                <p className="flex flex-wrap items-center gap-2 text-xs text-amber-600 dark:text-amber-400">
+                  <span>
+                    No trailing dot, so this is relative to the zone. Add a dot
+                    for an outside name.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setValue(`${value.trim()}.`)}
+                    aria-label="Add the trailing dot to the value"
+                    className="rounded border px-1.5 py-0.5 text-[11px] hover:bg-accent"
+                  >
+                    Add the dot
+                  </button>
+                </p>
+              )}
+            </div>
           )}
           {isSrv && (
             <p className="mt-1 text-[11px] text-muted-foreground">
@@ -4647,6 +4682,7 @@ export function ZoneDetailView({
   const [deleteNotice, setDeleteNotice] = useState<string | null>(null);
   const [showImport, setShowImport] = useState(false);
   const [showSheetImport, setShowSheetImport] = useState(false);
+  const [showApplyTemplate, setShowApplyTemplate] = useState(false);
   const [showRecFilters, setShowRecFilters] = useState(false);
   const [recFilter, setRecFilter] = useState({ name: "", type: "", value: "" });
   // Server-side pagination + search (#455): a large zone (20k+ records) no
@@ -5248,6 +5284,21 @@ export function ZoneDetailView({
                       ),
                     },
                     {
+                      key: "apply-template",
+                      label: "Apply template…",
+                      icon: Sparkles,
+                      onSelect: () => setShowApplyTemplate(true),
+                      title:
+                        "Add a template's records (mail hardening, CAA, Active Directory …) to this zone: preview first, nothing is overwritten",
+                      ...(unauthoredReason
+                        ? { disabled: true, title: unauthoredReason }
+                        : {}),
+                      ...permissionGate(
+                        can("write", "dns_record"),
+                        NEEDS_RECORD_WRITE,
+                      ),
+                    },
+                    {
                       key: "export-csv",
                       label: "Export CSV",
                       icon: Download,
@@ -5616,7 +5667,10 @@ export function ZoneDetailView({
         <div className="flex items-center justify-between border-b bg-amber-50 px-5 py-1.5 text-xs dark:bg-amber-900/10">
           <span>{bulkDeleteNotice}</span>
           <button
-            onClick={() => setBulkDeleteNotice(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setBulkDeleteNotice(null);
+            }}
             className="rounded-md border px-2 py-1 hover:bg-muted"
           >
             Dismiss
@@ -5642,7 +5696,10 @@ export function ZoneDetailView({
               Clear
             </button>
             <button
-              onClick={() => setConfirmBulkDelete(true)}
+              onClick={() => {
+                bulkDeleteRecords.reset();
+                setConfirmBulkDelete(true);
+              }}
               className="flex items-center gap-1 rounded-md border border-destructive/40 px-2 py-1 text-destructive hover:bg-destructive/10 disabled:cursor-not-allowed disabled:opacity-50"
               {...permissionGate(canDeleteRecords, NEEDS_DNS_DELETE)}
             >
@@ -5789,9 +5846,10 @@ export function ZoneDetailView({
                     <th className="py-2 pr-3 text-right">
                       {hasRecFilter && (
                         <button
-                          onClick={() =>
-                            setRecFilter({ name: "", type: "", value: "" })
-                          }
+                          onClick={(e) => {
+                            handOffFocusOnRemove(e.currentTarget);
+                            setRecFilter({ name: "", type: "", value: "" });
+                          }}
                           title="Clear filters"
                           className="rounded p-0.5 text-primary hover:text-destructive"
                         >
@@ -6201,6 +6259,11 @@ export function ZoneDetailView({
             bulkDeleteRecords.isPending &&
             !!bulkDeleteRecords.variables?.permanent
           }
+          error={
+            bulkDeleteRecords.isError
+              ? formatApiError(bulkDeleteRecords.error, "Delete failed")
+              : null
+          }
           onSoft={() =>
             bulkDeleteRecords.mutate({
               ids: Array.from(selectedRecords),
@@ -6213,7 +6276,10 @@ export function ZoneDetailView({
               permanent: true,
             })
           }
-          onClose={() => setConfirmBulkDelete(false)}
+          onClose={() => {
+            bulkDeleteRecords.reset();
+            setConfirmBulkDelete(false);
+          }}
         />
       )}
       {showMoveZone && (
@@ -6280,6 +6346,13 @@ export function ZoneDetailView({
           groupId={group.id}
           zone={zone}
           onClose={() => setShowSheetImport(false)}
+        />
+      )}
+      {showApplyTemplate && (
+        <ApplyTemplateModal
+          groupId={group.id}
+          zone={zone}
+          onClose={() => setShowApplyTemplate(false)}
         />
       )}
       {confirmDelete && (
@@ -8859,6 +8932,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   const [tcpClients, setTcpClients] = useState("");
   const [clientsPerQuery, setClientsPerQuery] = useState("");
   const [maxClientsPerQuery, setMaxClientsPerQuery] = useState("");
+  const [recursiveClients, setRecursiveClients] = useState("");
+  const [serveStale, setServeStale] = useState(false);
+  const [staleAnswerTtl, setStaleAnswerTtl] = useState("");
+  const [maxStaleTtl, setMaxStaleTtl] = useState("");
   // dnsdist front for PowerDNS (#146 Phase 2).
   const [dnsdistEnabled, setDnsdistEnabled] = useState(false);
   const [dnsdistMaxQps, setDnsdistMaxQps] = useState("");
@@ -8913,6 +8990,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     setTcpClients(opts.tcp_clients?.toString() ?? "");
     setClientsPerQuery(opts.clients_per_query?.toString() ?? "");
     setMaxClientsPerQuery(opts.max_clients_per_query?.toString() ?? "");
+    setRecursiveClients(opts.recursive_clients?.toString() ?? "");
+    setServeStale(opts.serve_stale_enabled);
+    setStaleAnswerTtl(opts.stale_answer_ttl?.toString() ?? "");
+    setMaxStaleTtl(opts.max_stale_ttl?.toString() ?? "");
     setDnsdistEnabled(opts.dnsdist_enabled);
     setDnsdistMaxQps(opts.dnsdist_max_qps_per_client?.toString() ?? "");
     setDnsdistAction(opts.dnsdist_action);
@@ -9097,6 +9178,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       tcp_clients: numOrNull(tcpClients),
       clients_per_query: numOrNull(clientsPerQuery),
       max_clients_per_query: numOrNull(maxClientsPerQuery),
+      recursive_clients: numOrNull(recursiveClients),
+      serve_stale_enabled: serveStale,
+      stale_answer_ttl: numOrNull(staleAnswerTtl),
+      max_stale_ttl: numOrNull(maxStaleTtl),
       dnsdist_enabled: dnsdistEnabled,
       dnsdist_max_qps_per_client: numOrNull(dnsdistMaxQps),
       dnsdist_action: dnsdistAction,
@@ -9146,6 +9231,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
         tcp_clients: o.tcp_clients ?? null,
         clients_per_query: o.clients_per_query ?? null,
         max_clients_per_query: o.max_clients_per_query ?? null,
+        recursive_clients: o.recursive_clients ?? null,
+        serve_stale_enabled: o.serve_stale_enabled,
+        stale_answer_ttl: o.stale_answer_ttl ?? null,
+        max_stale_ttl: o.max_stale_ttl ?? null,
         dnsdist_enabled: o.dnsdist_enabled,
         dnsdist_max_qps_per_client: o.dnsdist_max_qps_per_client ?? null,
         dnsdist_action: o.dnsdist_action,
@@ -9647,6 +9736,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
             "tcp_clients",
             "clients_per_query",
             "max_clients_per_query",
+            "recursive_clients",
+            "serve_stale_enabled",
+            "stale_answer_ttl",
+            "max_stale_ttl",
           )}
           <label className="flex items-center gap-2 cursor-pointer text-sm">
             <input
@@ -9708,7 +9801,71 @@ export function OptionsTab({ groupId }: { groupId: string }) {
                 placeholder="default"
               />
             </Field>
+            <Field label="recursive-clients">
+              <input
+                type="number"
+                min={1}
+                className={inputCls}
+                value={recursiveClients}
+                disabled={lock("recursive_clients")}
+                title={lockTitle("recursive_clients")}
+                onChange={(e) => {
+                  setRecursiveClients(e.target.value);
+                  setDirty(true);
+                }}
+                placeholder="default (1000)"
+              />
+            </Field>
           </div>
+          <label className="flex items-center gap-2 cursor-pointer text-sm">
+            <input
+              type="checkbox"
+              checked={serveStale}
+              disabled={lock("serve_stale_enabled")}
+              title={lockTitle("serve_stale_enabled")}
+              onChange={(e) => {
+                setServeStale(e.target.checked);
+                setDirty(true);
+              }}
+              className="h-4 w-4"
+            />
+            serve-stale (answer from an expired cache entry while the upstream
+            is unreachable)
+          </label>
+          {serveStale && (
+            <div className="grid grid-cols-2 gap-3">
+              <Field label="stale-answer-ttl (seconds)">
+                <input
+                  type="number"
+                  min={1}
+                  className={inputCls}
+                  value={staleAnswerTtl}
+                  disabled={lock("stale_answer_ttl")}
+                  title={lockTitle("stale_answer_ttl")}
+                  onChange={(e) => {
+                    setStaleAnswerTtl(e.target.value);
+                    setDirty(true);
+                  }}
+                  placeholder="default"
+                />
+              </Field>
+              <Field label="max-stale-ttl (seconds)">
+                <input
+                  type="number"
+                  min={1}
+                  className={inputCls}
+                  value={maxStaleTtl}
+                  disabled={lock("max_stale_ttl")}
+                  title={lockTitle("max_stale_ttl")}
+                  onChange={(e) => {
+                    setMaxStaleTtl(e.target.value);
+                    setDirty(true);
+                  }}
+                  placeholder="default"
+                />
+              </Field>
+            </div>
+          )}
         </div>
       </div>
 
@@ -11373,7 +11530,8 @@ export function ZonesTab({
           </select>
           {hasZoneFilter && (
             <button
-              onClick={() => {
+              onClick={(e) => {
+                handOffFocusOnRemove(e.currentTarget);
                 setZoneNameFilter("");
                 setZoneTypeFilter("");
                 setZoneScopeFilter("");
@@ -11391,7 +11549,10 @@ export function ZonesTab({
         <div className="mb-2 flex items-center justify-between rounded-md border bg-amber-50 px-3 py-1.5 text-xs dark:bg-amber-900/10">
           <span>{bulkDeleteNotice}</span>
           <button
-            onClick={() => setBulkDeleteNotice(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setBulkDeleteNotice(null);
+            }}
             className="rounded-md border px-2 py-1 hover:bg-muted"
           >
             Dismiss

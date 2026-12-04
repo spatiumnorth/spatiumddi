@@ -1,3 +1,4 @@
+import { copyOrAlert } from "@/lib/clipboard";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -793,7 +794,7 @@ function RevealModal({
   const formattedRevealed = revealed ? formatPairingCode(revealed) : null;
   const onCopy = async () => {
     if (!formattedRevealed) return;
-    await navigator.clipboard.writeText(formattedRevealed);
+    if (!(await copyOrAlert(formattedRevealed))) return;
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1500);
   };

@@ -84,9 +84,31 @@ spec:
         - name: migrate
           image: {{ include "spatiumddi.image" (merge (dict "imageName" "spatiumddi-api") .) }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command: ["alembic", "upgrade", "head"]
+          # #5101 — snapshots the database first when migrations are pending,
+          # then execs ``alembic upgrade head``. The snapshot only counts when
+          # the backups dir below is a persistent mount, so a plain-Kubernetes
+          # install (no host mounts) records ``skipped`` and migrates as before.
+          command:
+            - sh
+            - -c
+            - python -m app.services.backup.pre_upgrade || true; exec alembic upgrade head
           env:
             {{- include "spatiumddi.commonEnv" . | nindent 12 }}
+          {{- if .Values.api.applianceHostMounts.enabled }}
+          volumeMounts:
+            # The same hostPath the api and worker mount for backups, so the
+            # snapshot survives the upgrade and a rollback to the older slot.
+            # Placed on the api's node (nodeSelector above follows the api).
+            - name: backups
+              mountPath: /var/lib/spatiumddi/backups
+          {{- end }}
           resources:
             {{- toYaml .Values.migrate.resources | nindent 12 }}
+      {{- if .Values.api.applianceHostMounts.enabled }}
+      volumes:
+        - name: backups
+          hostPath:
+            path: {{ .Values.api.applianceHostMounts.backupsDir }}
+            type: DirectoryOrCreate
+      {{- end }}
 {{- end }}

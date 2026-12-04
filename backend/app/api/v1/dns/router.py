@@ -106,6 +106,7 @@ from app.drivers.dns.base import DynamicUpdateCaps, UpdateAclConflictError, Upda
 from app.drivers.dns.windows import test_winrm_credentials
 from app.models.appliance import ApplianceCertificate
 from app.models.audit import AuditLog
+from app.models.auth import User
 from app.models.dns import (
     DEFAULT_ALLOW_RECURSION,
     DNS_TTL_MAX,
@@ -307,6 +308,7 @@ from app.services.dns.zone_move import (
 from app.services.dns.zone_move import commit_move as commit_zone_move
 from app.services.dns.zone_move import preview_move as preview_zone_move
 from app.services.dns.zone_synthesis import synthesised_zone_error, unauthored_zone_error
+from app.services.dns.zone_templates import ZoneTemplate as ZoneTemplateDef
 from app.services.dns.zone_templates import (
     get_template,
     list_templates,
@@ -431,6 +433,8 @@ _DNS_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "POST /groups/{group_id}/zones/{zone_id}/move/preview": _Z,
     "POST /groups/{group_id}/zones/{zone_id}/move/commit": _Z,
     "GET /zone-templates": _Z,
+    "POST /groups/{group_id}/zones/{zone_id}/apply-template/preview": _R,
+    "POST /groups/{group_id}/zones/{zone_id}/apply-template": _R,
     "GET /tld-registry": _Z,
     "GET /tld-registry/classify": _Z,
     "POST /tld-registry/refresh": _Z,
@@ -1336,6 +1340,11 @@ class ServerOptionsUpdate(BaseModel):
     tcp_clients: int | None = Field(default=None, ge=1, le=10000)
     clients_per_query: int | None = Field(default=None, ge=1, le=1000)
     max_clients_per_query: int | None = Field(default=None, ge=1, le=10000)
+    # Resolver limits + serve-stale (#3567)
+    recursive_clients: int | None = Field(default=None, ge=1, le=1000000)
+    serve_stale_enabled: bool | None = None
+    stale_answer_ttl: int | None = Field(default=None, ge=1, le=86400)
+    max_stale_ttl: int | None = Field(default=None, ge=1, le=31536000)
     # dnsdist front for PowerDNS (#146 Phase 2)
     dnsdist_enabled: bool | None = None
     dnsdist_max_qps_per_client: int | None = Field(default=None, ge=1, le=1000000)
@@ -1478,6 +1487,10 @@ class ServerOptionsResponse(BaseModel):
     tcp_clients: int | None
     clients_per_query: int | None
     max_clients_per_query: int | None
+    recursive_clients: int | None
+    serve_stale_enabled: bool
+    stale_answer_ttl: int | None
+    max_stale_ttl: int | None
     dnsdist_enabled: bool
     dnsdist_max_qps_per_client: int | None
     dnsdist_action: str
@@ -3942,7 +3955,9 @@ async def _sync_single_server(
 
     # 4. Per-zone record sync.
     zones_res = await db.execute(
-        select(DNSZone).where(DNSZone.group_id == group_id).order_by(DNSZone.name)
+        select(DNSZone)
+        .where(DNSZone.group_id == group_id)
+        .order_by(DNSZone.name, DNSZone.view_id, DNSZone.id)
     )
     zones = list(zones_res.scalars().all())
 
@@ -4890,10 +4905,48 @@ def _refuse_plain_port_forwarders_on_encrypted(
         )
 
 
-@router.put("/groups/{group_id}/options", response_model=ServerOptionsResponse)
-async def update_options(
-    group_id: uuid.UUID, body: ServerOptionsUpdate, db: DB, current_user: SuperAdmin
-) -> ServerOptionsResponse:
+#: Option fields whose change also alters the appliance firewall's role
+#: assignment, so the update wakes the appliance channel (#50). Shared with the
+#: MCP ``update_dns_group_options`` apply.
+ENCRYPTED_LISTENER_OPTION_FIELDS = (
+    "dot_enabled",
+    "dot_port",
+    "doh_enabled",
+    "doh_port",
+    "doq_enabled",
+    "doq_port",
+    "tls_certificate_id",
+)
+
+#: Option fields where an explicit null means "clear back to the default", which
+#: ``update_options`` re-injects past ``exclude_none``.
+NULLABLE_OPTION_FIELDS = (
+    "rrl_qps_scale",
+    "tcp_clients",
+    "clients_per_query",
+    "max_clients_per_query",
+    "recursive_clients",
+    "stale_answer_ttl",
+    "max_stale_ttl",
+    "dnsdist_max_qps_per_client",
+    "dnsdist_dynblock_qps",
+    "tls_certificate_id",
+    "forward_tls_hostname",
+)
+
+
+async def _stage_options_update(
+    group_id: uuid.UUID, body: ServerOptionsUpdate, db: DB
+) -> tuple[DNSServerOptions, dict[str, Any], dict[str, Any]]:
+    """Validate ``body`` against the group and stage it on the options row.
+
+    Everything the PUT refuses (per-driver gates, transport sanity, the
+    #3560 anchor rule, response logging) is decided here, so the MCP
+    ``update_dns_group_options`` operation previews and applies through the
+    same code. Flushes a new row but never audits or commits: the caller
+    does, or rolls the session back for a dry run. Returns the row, the
+    changes applied and the values they replaced.
+    """
     await _require_group(group_id, db)
     opts = await _load_options(group_id, db)
     stored_opts = opts
@@ -4915,19 +4968,9 @@ async def update_options(
     # operator explicitly sent null (mirrors the update_zone color /
     # dnssec_policy_id pattern). Without this an amplification limit can never
     # be removed via the UI/API once set (issue #146 review finding).
-    for field in (
-        "rrl_qps_scale",
-        "tcp_clients",
-        "clients_per_query",
-        "max_clients_per_query",
-        "dnsdist_max_qps_per_client",
-        "dnsdist_dynblock_qps",
-        # Issue #50 — clearing the cert (un-linking it before deleting the
-        # cert row) and clearing the upstream hostname both have to survive
-        # exclude_none, same as the knobs above.
-        "tls_certificate_id",
-        "forward_tls_hostname",
-    ):
+    # (Issue #50 — clearing the cert, to unlink it before deleting the cert
+    # row, and the upstream hostname are in the list for the same reason.)
+    for field in NULLABLE_OPTION_FIELDS:
         if field in body.model_fields_set and getattr(body, field) is None:
             changes[field] = None
     if await technitium_api_scope.group_is_technitium_api(db, group_id):
@@ -5002,7 +5045,14 @@ async def update_options(
             )
         opts.response_log_enabled = False
         changes["response_log_enabled"] = False
+    return opts, changes, before
 
+
+@router.put("/groups/{group_id}/options", response_model=ServerOptionsResponse)
+async def update_options(
+    group_id: uuid.UUID, body: ServerOptionsUpdate, db: DB, current_user: SuperAdmin
+) -> ServerOptionsResponse:
+    opts, changes, before = await _stage_options_update(group_id, body, db)
     db.add(
         AuditLog(
             user_id=current_user.id,
@@ -5023,18 +5073,7 @@ async def update_options(
     # the firewall waits for the next heartbeat interval, leaving the listener
     # up on a port nftables still drops. Cross-cutting pattern #2: a
     # per-appliance desired-state change wakes the appliance channel too.
-    if any(
-        f in changes
-        for f in (
-            "dot_enabled",
-            "dot_port",
-            "doh_enabled",
-            "doh_port",
-            "doq_enabled",
-            "doq_port",
-            "tls_certificate_id",
-        )
-    ):
+    if any(f in changes for f in ENCRYPTED_LISTENER_OPTION_FIELDS):
         await _collect_appliance_wakes_for_dns_group(db, group_id)
     await db.commit()
     reloaded = await _load_options(group_id, db)
@@ -5042,14 +5081,10 @@ async def update_options(
     return await _options_response(db, group_id, reloaded)
 
 
-@router.post(
-    "/groups/{group_id}/options/trust-anchors",
-    response_model=TrustAnchorResponse,
-    status_code=201,
-)
-async def add_trust_anchor(
-    group_id: uuid.UUID, body: TrustAnchorCreate, db: DB, current_user: SuperAdmin
-) -> DNSTrustAnchor:
+async def _check_trust_anchor_add(group_id: uuid.UUID, body: TrustAnchorCreate, db: DB) -> None:
+    """The refusals of ``POST …/options/trust-anchors``, shared with the MCP
+    ``add_dns_trust_anchor`` operation so a proposal is refused for what the
+    route refuses. Raises HTTPException; writes nothing."""
     await _require_group(group_id, db)
     # #3609: a static root anchor is never right — BIND refuses it under
     # ``auto`` and it breaks at the next root key rollover under ``yes``.
@@ -5065,6 +5100,27 @@ async def add_trust_anchor(
             + ", ".join(others)
             + " server, which would ignore them. Use a group of BIND9 servers.",
         )
+
+
+@router.post(
+    "/groups/{group_id}/options/trust-anchors",
+    response_model=TrustAnchorResponse,
+    status_code=201,
+)
+async def add_trust_anchor(
+    group_id: uuid.UUID, body: TrustAnchorCreate, db: DB, current_user: SuperAdmin
+) -> DNSTrustAnchor:
+    anchor = await _stage_trust_anchor_add(group_id, body, db, current_user)
+    await db.commit()
+    await db.refresh(anchor)
+    return anchor
+
+
+async def _stage_trust_anchor_add(
+    group_id: uuid.UUID, body: TrustAnchorCreate, db: DB, current_user: User
+) -> DNSTrustAnchor:
+    """Refuse or add the anchor, audit it and queue the wake; the caller commits."""
+    await _check_trust_anchor_add(group_id, body, db)
     result = await db.execute(select(DNSServerOptions).where(DNSServerOptions.group_id == group_id))
     opts = result.scalar_one_or_none()
     if not opts:
@@ -5100,15 +5156,15 @@ async def add_trust_anchor(
         )
     )
     collect_wake(dns_group_channel(group_id))
-    await db.commit()
-    await db.refresh(anchor)
     return anchor
 
 
-@router.delete("/groups/{group_id}/options/trust-anchors/{anchor_id}", status_code=204)
-async def delete_trust_anchor(
-    group_id: uuid.UUID, anchor_id: uuid.UUID, db: DB, current_user: SuperAdmin
-) -> None:
+async def _load_deletable_trust_anchor(
+    group_id: uuid.UUID, anchor_id: uuid.UUID, db: DB
+) -> DNSTrustAnchor:
+    """Find the anchor and apply the refusals of ``DELETE …/trust-anchors/{id}``,
+    shared with the MCP ``delete_dns_trust_anchor`` operation. Raises
+    HTTPException; writes nothing."""
     await _require_group(group_id, db)
     result = await db.execute(
         select(DNSTrustAnchor)
@@ -5134,6 +5190,22 @@ async def delete_trust_anchor(
                 "removing this one."
             ),
         )
+    return anchor
+
+
+@router.delete("/groups/{group_id}/options/trust-anchors/{anchor_id}", status_code=204)
+async def delete_trust_anchor(
+    group_id: uuid.UUID, anchor_id: uuid.UUID, db: DB, current_user: SuperAdmin
+) -> None:
+    await _stage_trust_anchor_delete(group_id, anchor_id, db, current_user)
+    await db.commit()
+
+
+async def _stage_trust_anchor_delete(
+    group_id: uuid.UUID, anchor_id: uuid.UUID, db: DB, current_user: User
+) -> DNSTrustAnchor:
+    """Refuse or delete the anchor, audit it and queue the wake; the caller commits."""
+    anchor = await _load_deletable_trust_anchor(group_id, anchor_id, db)
     db.add(
         AuditLog(
             user_id=current_user.id,
@@ -5155,7 +5227,7 @@ async def delete_trust_anchor(
     )
     collect_wake(dns_group_channel(group_id))
     await db.delete(anchor)
-    await db.commit()
+    return anchor
 
 
 # ── ACL endpoints ───────────────────────────────────────────────────────────
@@ -6292,7 +6364,11 @@ async def list_zones(
     tag: list[str] = Query(default_factory=list),
 ) -> list[ZoneResponse]:
     await _require_group(group_id, db)
-    stmt = select(DNSZone).where(DNSZone.group_id == group_id).order_by(DNSZone.name)
+    stmt = (
+        select(DNSZone)
+        .where(DNSZone.group_id == group_id)
+        .order_by(DNSZone.name, DNSZone.view_id, DNSZone.id)
+    )
     if customer_id is not None:
         stmt = stmt.where(DNSZone.customer_id == customer_id)
     stmt = apply_tag_filter(stmt, DNSZone.tags, tag)
@@ -6542,7 +6618,7 @@ async def export_all_zones(
     zone_ids = _zone_token_id_filter(current_user)
     if zone_ids is not None:
         stmt = stmt.where(DNSZone.id.in_(zone_ids))
-    result = await db.execute(stmt.order_by(DNSZone.name))
+    result = await db.execute(stmt.order_by(DNSZone.name, DNSZone.view_id, DNSZone.id))
     zones = list(result.scalars().all())
 
     buf = io.BytesIO()
@@ -6859,7 +6935,7 @@ async def get_server_zone_state(
     token_zone_ids = _zone_token_id_filter(current_user)
     if token_zone_ids is not None:
         zone_stmt = zone_stmt.where(DNSZone.id.in_(token_zone_ids))
-    zones_res = await db.execute(zone_stmt.order_by(DNSZone.name))
+    zones_res = await db.execute(zone_stmt.order_by(DNSZone.name, DNSZone.view_id, DNSZone.id))
     zones = list(zones_res.scalars().all())
 
     state_res = await db.execute(
@@ -8424,6 +8500,8 @@ class ZoneTemplate(BaseModel):
     #: How many records the template stamps — rendered by the wizard, so it
     #: has to be on the schema and not left to ``extra``.
     record_count: int | None = None
+    version: str | None = None
+    source: str | None = None
 
 
 class ZoneTemplateCatalog(BaseModel):
@@ -9210,6 +9288,8 @@ async def list_zone_templates(_: CurrentUser) -> ZoneTemplateCatalog:
                         for p in t.parameters
                     ],
                     "record_count": t.max_record_count,
+                    "version": t.version,
+                    "source": t.source,
                 }
                 for t in templates
             ]
@@ -9393,6 +9473,322 @@ async def create_zone_from_template(
     out = await _zone_out(db, zone)
     out.adopted_existing_on = list(adopted_on or [])
     return out
+
+
+# ── Apply a template to an existing zone (#2183) ───────────────────────────
+# Preview classifies every record the template would write; apply writes the
+# ones classified ``add`` through the bulk-create path (one serial bump, one
+# dispatch, one audit row) and nothing else.
+
+#: TXT values of which a name may publish only one (RFC 7208 section 3.2 SPF,
+#: RFC 7489 DMARC, RFC 8461 MTA-STS, RFC 8460 TLS-RPT): a second one makes the
+#: policy undefined, so a different value at the name is a conflict, never a
+#: second record.
+_SINGLETON_TXT_VERSIONS = ("v=spf1", "v=dmarc1", "v=stsv1", "v=tlsrptv1")
+
+
+def _singleton_txt_tag(value: str) -> str | None:
+    text = value.strip().strip('"').strip().lower()
+    for tag in _SINGLETON_TXT_VERSIONS:
+        if text == tag or text.startswith(tag + " ") or text.startswith(tag + ";"):
+            return tag
+    return None
+
+
+class ApplyTemplateRequest(BaseModel):
+    template_id: str
+    params: dict[str, str] = {}
+    view_id: uuid.UUID | None = None
+    #: Apply: write the records classified ``add`` even though others are
+    #: ``conflict`` / ``unsupported`` (which are left alone). Off, any such
+    #: record refuses the whole apply with a 409.
+    skip_conflicts: bool = False
+
+
+class ApplyTemplateItem(BaseModel):
+    name: str
+    record_type: str
+    value: str
+    ttl: int | None = None
+    priority: int | None = None
+    weight: int | None = None
+    port: int | None = None
+    #: add | present | conflict | unsupported
+    status: str
+    reason: str | None = None
+    existing_id: str | None = None
+
+
+class ApplyTemplatePreview(BaseModel):
+    zone_id: uuid.UUID
+    zone_name: str
+    template_id: str
+    template_name: str
+    template_version: str | None = None
+    source: str | None = None
+    items: list[ApplyTemplateItem]
+    add: int
+    present: int
+    conflict: int
+    unsupported: int
+
+
+class ApplyTemplateResult(BaseModel):
+    zone_id: uuid.UUID
+    template_id: str
+    created: int
+    present: int
+    skipped: list[ApplyTemplateItem]
+    target_serial: int | None
+
+
+async def _classify_template_for_zone(
+    db: DB,
+    zone: DNSZone,
+    body: ApplyTemplateRequest,
+    current_user: Any,
+) -> tuple[ZoneTemplateDef, list[tuple[ApplyTemplateItem, RecordCreate]]]:
+    """Resolve the template against *zone* and classify each record. Writes
+    nothing. Parameter and rdata problems are a 422 for the whole template
+    (the operator's input is wrong); a clash with what the zone holds, or a
+    record the group's drivers cannot carry, is per-record."""
+    template = get_template(body.template_id)
+    if template is None:
+        raise HTTPException(status_code=404, detail=f"Unknown template: {body.template_id}")
+    errors = validate_params(template, body.params)
+    if errors:
+        raise HTTPException(status_code=422, detail="; ".join(errors))
+    await _enforce_views_in_zone_group(db, zone, [body.view_id])
+
+    payloads = materialize(template, zone.name, body.params)
+    out: list[tuple[ApplyTemplateItem, RecordCreate]] = []
+    seen: set[tuple[Any, ...]] = set()
+    needs_absolute = await group_needs_absolute_targets(db, zone.group_id)
+    for r in payloads:
+        if r["record_type"] not in VALID_RECORD_TYPES:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Template {template.id} produced invalid record type {r['record_type']}",
+            )
+        try:
+            rec = RecordCreate(
+                name=r["name"],
+                record_type=r["record_type"],
+                value=r["value"],
+                ttl=r["ttl"],
+                priority=r["priority"],
+                weight=r["weight"],
+                port=r["port"],
+                view_id=body.view_id,
+            )
+        except ValidationError as exc:
+            raise HTTPException(status_code=422, detail=_validation_message(exc)) from exc
+        rec.priority, rec.weight, rec.port = _normalize_record_struct_fields(
+            rec.record_type, rec.priority, rec.weight, rec.port
+        )
+        _validate_address_record_value(
+            rec.record_type,
+            rec.value,
+            priority=rec.priority,
+            weight=rec.weight,
+            port=rec.port,
+            origin=zone.name,
+        )
+        if needs_absolute:
+            target_err = dotless_target_error(rec.record_type, rec.value, zone.name)
+            if target_err is not None:
+                raise HTTPException(status_code=422, detail=f"{rec.name}: {target_err}")
+        fqdn = f"{rec.name}.{zone.name}" if rec.name != "@" else zone.name
+        _enforce_bind_check_names(rec.record_type, fqdn, rec.value, zone.name)
+        item = ApplyTemplateItem(
+            name=rec.name,
+            record_type=rec.record_type,
+            value=rec.value,
+            ttl=rec.ttl,
+            priority=rec.priority,
+            weight=rec.weight,
+            port=rec.port,
+            status="add",
+        )
+        key = (rec.name.lower(), rec.record_type.upper(), rec.value.strip(), rec.priority)
+        status_, reason, existing_id = await _classify_one_template_record(
+            db, zone, rec, fqdn, current_user, seen_in_template=key in seen
+        )
+        seen.add(key)
+        item.status, item.reason, item.existing_id = status_, reason, existing_id
+        out.append((item, rec))
+    return template, out
+
+
+async def _classify_one_template_record(
+    db: DB,
+    zone: DNSZone,
+    rec: RecordCreate,
+    fqdn: str,
+    current_user: Any,
+    *,
+    seen_in_template: bool,
+) -> tuple[str, str | None, str | None]:
+    if seen_in_template:
+        return "present", "listed twice by the template", None
+    try:
+        await _require_superadmin_for_lua(
+            db, current_user, [rec.record_type], what="create a LUA record"
+        )
+        await _check_driver_gated_record_type(rec.record_type, zone.group_id, db)
+        await _check_driver_refusals([(rec.record_type, rec.value, rec.ttl)], zone.group_id, db)
+    except HTTPException as exc:
+        return "unsupported", str(exc.detail), None
+    same = await find_identical_record(
+        db,
+        zone.id,
+        view_id=rec.view_id,
+        name=rec.name,
+        record_type=rec.record_type,
+        value=rec.value,
+        priority=rec.priority,
+        weight=rec.weight,
+        port=rec.port,
+    )
+    if same is not None:
+        return "present", "an identical record already exists", str(same.id)
+    if rec.record_type.upper() == "CNAME" and is_apex(rec.name):
+        return "conflict", APEX_CNAME_DETAIL, None
+    other = await find_cname_conflict(
+        db, zone.id, view_id=rec.view_id, name=rec.name, record_type=rec.record_type
+    )
+    if other is not None:
+        return "conflict", describe_cname_conflict(rec.record_type, fqdn, other), str(other.id)
+    tag = _singleton_txt_tag(rec.value) if rec.record_type.upper() == "TXT" else None
+    if tag is not None:
+        rows = (
+            await db.execute(
+                select(DNSRecord).where(
+                    DNSRecord.zone_id == zone.id,
+                    func.lower(DNSRecord.name) == rec.name.strip().lower(),
+                    func.upper(DNSRecord.record_type) == "TXT",
+                )
+            )
+        ).scalars()
+        for row in rows:
+            if views_overlap(row.view_id, rec.view_id) and _singleton_txt_tag(row.value) == tag:
+                return (
+                    "conflict",
+                    f"{fqdn} already publishes a {tag} record ({row.value.strip()!r}); a name "
+                    "may publish only one. Edit that record to merge the two.",
+                    str(row.id),
+                )
+    return "add", None, None
+
+
+def _template_preview(
+    zone: DNSZone,
+    template: ZoneTemplateDef,
+    classified: list[tuple[ApplyTemplateItem, RecordCreate]],
+) -> ApplyTemplatePreview:
+    items = [i for i, _ in classified]
+
+    def n(status_: str) -> int:
+        return sum(1 for i in items if i.status == status_)
+
+    return ApplyTemplatePreview(
+        zone_id=zone.id,
+        zone_name=zone.name,
+        template_id=template.id,
+        template_name=template.name,
+        template_version=template.version,
+        source=template.source,
+        items=items,
+        add=n("add"),
+        present=n("present"),
+        conflict=n("conflict"),
+        unsupported=n("unsupported"),
+    )
+
+
+@router.post(
+    "/groups/{group_id}/zones/{zone_id}/apply-template/preview",
+    response_model=ApplyTemplatePreview,
+    dependencies=[Depends(_dns_records_read), _RECORD_WRITE_FOR_PREVIEW],
+)
+@read_only_post
+async def apply_template_preview(
+    group_id: uuid.UUID,
+    zone_id: uuid.UUID,
+    body: ApplyTemplateRequest,
+    db: DB,
+    current_user: CurrentUser,
+) -> ApplyTemplatePreview:
+    """What applying a template to this zone would do. Writes nothing."""
+    zone = await _require_zone(group_id, zone_id, db, current_user)
+    _reject_if_synthesised_zone(zone, "add records to")
+    _reject_if_unauthored_zone(zone, "add")
+    template, classified = await _classify_template_for_zone(db, zone, body, current_user)
+    return _template_preview(zone, template, classified)
+
+
+@token_write("Creates the template's missing records in the zone and queues their DNS ops")
+@router.post(
+    "/groups/{group_id}/zones/{zone_id}/apply-template",
+    response_model=ApplyTemplateResult,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(_dns_records_read)],
+)
+async def apply_template(
+    group_id: uuid.UUID,
+    zone_id: uuid.UUID,
+    body: ApplyTemplateRequest,
+    db: DB,
+    current_user: CurrentUser,
+) -> ApplyTemplateResult:
+    """Write a template's new records into an existing zone, as one audited
+    operation. Re-applying writes nothing twice: a record the zone already
+    holds is ``present`` and skipped."""
+    zone = await _require_zone(group_id, zone_id, db, current_user, lock="write")
+    _reject_if_synthesised_zone(zone, "add records to")
+    _reject_if_unauthored_zone(zone, "add")
+    template, classified = await _classify_template_for_zone(db, zone, body, current_user)
+    blocked = [i for i, _ in classified if i.status in ("conflict", "unsupported")]
+    if blocked and not body.skip_conflicts:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "; ".join(f"{i.name} {i.record_type}: {i.reason}" for i in blocked)
+            + " Resolve them, or apply with skip_conflicts to write only the rest.",
+        )
+    to_add = [rec for item, rec in classified if item.status == "add"]
+    present = sum(1 for i, _ in classified if i.status == "present")
+    skipped = [i for i, _ in classified if i.status != "add"]
+    if not to_add:
+        return ApplyTemplateResult(
+            zone_id=zone.id,
+            template_id=template.id,
+            created=0,
+            present=present,
+            skipped=skipped,
+            target_serial=None,
+        )
+    result = await _bulk_create_records(
+        group_id,
+        zone_id,
+        BulkCreateRecordsRequest(records=to_add),
+        db,
+        current_user,
+        template_audit={
+            "template_id": template.id,
+            "template_version": template.version,
+            "params": body.params,
+            "already_present": present,
+            "skipped_conflicts": len(blocked),
+        },
+    )
+    return ApplyTemplateResult(
+        zone_id=zone.id,
+        template_id=template.id,
+        created=result.created,
+        present=present,
+        skipped=skipped,
+        target_serial=result.target_serial,
+    )
 
 
 # ── Zone delegation wizard ──────────────────────────────────────────────────
@@ -11281,6 +11677,24 @@ async def bulk_create_records(
     current_user: CurrentUser,
 ) -> BulkCreateRecordsResponse:
     """Bulk-create records in one zone — one serial bump, one commit, one dispatch."""
+    return await _bulk_create_records(group_id, zone_id, body, db, current_user)
+
+
+async def _bulk_create_records(
+    group_id: uuid.UUID,
+    zone_id: uuid.UUID,
+    body: BulkCreateRecordsRequest,
+    db: DB,
+    current_user: Any,
+    *,
+    template_audit: dict[str, Any] | None = None,
+) -> BulkCreateRecordsResponse:
+    """The bulk create, shared with applying a template (#2183).
+
+    ``template_audit`` marks the call as a template apply: the one summary
+    audit row is then ``apply_template`` and carries it, so the apply is one
+    audited operation in the same transaction as the records.
+    """
     zone = await _require_zone(group_id, zone_id, db, lock="write")
     _enforce_zone_token_scope(current_user, zone_id)
     _reject_if_synthesised_zone(zone, "add records to")
@@ -11437,7 +11851,7 @@ async def bulk_create_records(
             user_id=current_user.id,
             user_display_name=current_user.display_name,
             auth_source=current_user.auth_source,
-            action="bulk_create",
+            action="apply_template" if template_audit else "bulk_create",
             resource_type="dns_record",
             # One summary row keyed on the zone (the bulk op's target) — a
             # per-record audit row would reintroduce the audit-chain hash cost
@@ -11448,6 +11862,7 @@ async def bulk_create_records(
                 "created": len(records),
                 "zone": zone.name,
                 "target_serial": target_serial,
+                **(template_audit or {}),
             },
             result="success",
         )
