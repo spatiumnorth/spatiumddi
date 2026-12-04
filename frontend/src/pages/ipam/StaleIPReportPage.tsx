@@ -1,3 +1,4 @@
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -200,7 +201,10 @@ export function StaleIPReportPage() {
           <button
             type="button"
             className="ml-3 shrink-0 text-muted-foreground hover:text-foreground"
-            onClick={() => setLastResult(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setLastResult(null);
+            }}
             aria-label="Dismiss"
           >
             ✕

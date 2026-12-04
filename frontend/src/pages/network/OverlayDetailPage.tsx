@@ -1,3 +1,4 @@
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
 import { useMemo, useState } from "react";
@@ -1658,7 +1659,8 @@ function SimulateTab({ overlayId }: { overlayId: string }) {
         {downCircuits.size > 0 && (
           <button
             type="button"
-            onClick={() => {
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
               setDownCircuits(new Set());
               setResult(null);
             }}

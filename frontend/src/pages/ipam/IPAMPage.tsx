@@ -6246,7 +6246,10 @@ export function SubnetDetail({
           <span>{actionError}</span>
           <button
             type="button"
-            onClick={() => setActionError(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setActionError(null);
+            }}
             className="shrink-0 font-medium hover:underline"
           >
             Dismiss
@@ -6810,7 +6813,10 @@ export function SubnetDetail({
                   <span className="flex-1">{inlineEditError}</span>
                   <button
                     type="button"
-                    onClick={() => setInlineEditError(null)}
+                    onClick={(e) => {
+                      handOffFocusOnRemove(e.currentTarget);
+                      setInlineEditError(null);
+                    }}
                     aria-label="Dismiss error"
                     className="shrink-0 rounded px-1 leading-none hover:bg-destructive/20"
                   >
@@ -17334,6 +17340,10 @@ export function SpaceSection({
   const [subnetToDelete, setSubnetToDelete] = useState<Subnet | null>(null);
   const [blockToDelete, setBlockToDelete] = useState<IPBlock | null>(null);
   const [dndError, setDndError] = useState<string | null>(null);
+  // The move error's Dismiss hands focus back to this space's own row in
+  // the tree (#5320); left to the default it would reach past the tree
+  // into the detail pane's address table.
+  const spaceButtonRef = useRef<HTMLButtonElement>(null);
   const qc = useQueryClient();
   // #3392 — the right-click New / Edit items ask what the header's twins ask.
   // Edit Space names the space: a grant scoped to it may edit it (#3039).
@@ -17614,6 +17624,7 @@ export function SpaceSection({
               {expanded ? "−" : "+"}
             </button>
             <button
+              ref={spaceButtonRef}
               onClick={onSelectSpace}
               className="flex flex-1 items-center gap-1 min-w-0"
             >
@@ -17760,7 +17771,13 @@ export function SpaceSection({
           <button
             aria-label="Dismiss"
             title="Dismiss"
-            onClick={() => setDndError(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(
+                e.currentTarget,
+                () => spaceButtonRef.current,
+              );
+              setDndError(null);
+            }}
             className="text-destructive hover:opacity-70"
           >
             <X className="h-3 w-3" />
