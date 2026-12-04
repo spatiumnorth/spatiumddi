@@ -1410,12 +1410,17 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
             outcomes[server.id], made = await _create_zone_at_provider(server, zone)
             if made:
                 created.append(str(server.id))
-            if outcomes[server.id] is None and server.driver == technitium_api_apex.DRIVER:
+            write_apex = (
+                getattr(get_driver(server.driver), "apply_zone_apex", None)
+                if server.driver == technitium_api_apex.DRIVER
+                else None
+            )
+            if outcomes[server.id] is None and callable(write_apex):
                 # #1774: the create gave the zone Technitium's own SOA and NS,
                 # as on the zone-create route. A failure leaves the create due,
                 # so the next sweep writes the apex again.
                 try:
-                    await get_driver(server.driver).apply_zone_apex(
+                    await write_apex(
                         server, zone.name, apex, serial=int(zone.last_serial or 0) or None
                     )
                 except Exception as exc:  # noqa: BLE001 — post-commit; retried
