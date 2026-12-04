@@ -14113,6 +14113,8 @@ export function ZoneTreeRows({
     `spatium.dns.expandedZones.${groupId}`,
   );
   const [createZoneName, setCreateZoneName] = useState<string | null>(null);
+  // A folder opens Add Zone only for a user the API lets create one (#5100).
+  const canCreateZone = usePermissions().can("write", "dns_zone");
 
   const { data: zones = [], error: zonesError } = useQuery({
     queryKey: ["dns-zones", groupId],
@@ -14234,16 +14236,17 @@ export function ZoneTreeRows({
               /* Intermediate folder with no zone. TLD-level nodes (no dot,
                  like "org" or "com") just toggle; you never create a zone
                  literally at the TLD. Deeper folders (e.g. "example.com")
-                 open the Create Zone modal on click. */
+                 open the Create Zone modal on click, for a user who may
+                 write zones; for anyone else they only toggle (#5100). */
               <button
                 className="flex min-w-0 flex-1 items-center gap-1 rounded py-1 pr-2 text-left text-xs font-medium font-mono text-muted-foreground hover:bg-accent hover:text-foreground"
                 onClick={() =>
-                  node.domain.includes(".")
+                  node.domain.includes(".") && canCreateZone
                     ? setCreateZoneName(node.domain)
                     : toggleNode(node.domain)
                 }
                 title={
-                  node.domain.includes(".")
+                  node.domain.includes(".") && canCreateZone
                     ? `Create zone "${node.domain}" here`
                     : "Expand / collapse"
                 }
