@@ -163,7 +163,7 @@ import {
 import { FreshRowError } from "@/components/FreshRowError";
 import { useRowHighlight } from "@/lib/useRowHighlight";
 import { Modal, ModalTabs } from "@/components/ui/modal";
-import { ListReadError } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { isRefused } from "@/lib/refusal";
 import { AsnPicker } from "@/components/ipam/asn-picker";
 import { VrfPicker } from "@/components/ipam/vrf-picker";
@@ -1266,6 +1266,7 @@ function DnsSettingsSection({
   parentBlockId,
   fallbackSpaceId,
   hideInheritToggle,
+  subnetId,
 }: {
   inherit: boolean;
   groupIds: string[];
@@ -1278,6 +1279,9 @@ function DnsSettingsSection({
   parentBlockId?: string | null;
   fallbackSpaceId?: string | null;
   hideInheritToggle?: boolean;
+  /** Set when editing an existing subnet: a writer of it who cannot read
+   *  zones type-wide is offered the zones it may write there (#5006). */
+  subnetId?: string | null;
 }) {
   const dnsGroupSelectId = useId();
   const primaryZoneSelectId = useId();
@@ -1291,6 +1295,11 @@ function DnsSettingsSection({
   const { can, unanswered } = usePermissions();
   const canReadGroups = can("read", "dns_group");
   const canReadZones = can("read", "dns_zone");
+  // A subnet-scoped writer cannot read the group's zone list (#4854); the
+  // subnet's writable-zones read serves it, so the zone query runs for it too
+  // (#5006). The server still decides which zones come back.
+  const subnetWriter = !!subnetId && can("write", "subnet", subnetId);
+  const canListZones = canReadZones || subnetWriter;
   const { data: allGroups = [] } = useQuery({
     queryKey: ["dns-groups"],
     queryFn: dnsApi.listGroups,
@@ -1332,14 +1341,17 @@ function DnsSettingsSection({
 
   const zoneQueries = useQueries({
     queries: (activeGroupIds as string[]).map((gId: string) => ({
-      queryKey: ["dns-zones", gId],
-      queryFn: () => dnsApi.listZones(gId),
+      queryKey: ["dns-zones", gId, subnetWriter ? subnetId : null],
+      queryFn: () =>
+        subnetWriter
+          ? dnsApi.listZones(gId, undefined, subnetId!)
+          : dnsApi.listZones(gId),
       staleTime: 0,
       refetchOnMount: "always" as const,
       // Needs its own gate, unlike the dashboard's: these ids come from
       // the inherited block/space settings, not from the dns-groups query
       // that the module gate empties.
-      enabled: dnsOn && canReadZones,
+      enabled: dnsOn && canListZones,
     })),
   });
   const allAvailableZones: DNSZone[] = zoneQueries.flatMap(
@@ -1455,42 +1467,47 @@ function DnsSettingsSection({
         </div>
 
         {/* A stored zone the user may not read: said, not dropped. */}
-        {!canReadZones && displayZoneId && (
-          <div>
-            <label
-              htmlFor={primaryZoneSelectId}
-              className="mb-1 block text-xs text-muted-foreground"
-            >
-              Primary Zone
-            </label>
-            <select
-              id={primaryZoneSelectId}
-              value="linked"
-              disabled
+        {!canReadZones &&
+          displayZoneId &&
+          !availableZones.some((z) => z.id === displayZoneId) && (
+            <div>
+              <label
+                htmlFor={primaryZoneSelectId}
+                className="mb-1 block text-xs text-muted-foreground"
+              >
+                Primary Zone
+              </label>
+              <select
+                id={primaryZoneSelectId}
+                value="linked"
+                disabled
+                title={
+                  unanswered ??
+                  "Your role cannot read DNS zones, so this cannot be changed here."
+                }
+                className={`${inputCls} w-full`}
+              >
+                <option value="linked">
+                  {unanswered ?? "Linked (not visible to your role)"}
+                </option>
+              </select>
+            </div>
+          )}
+        {!canReadZones &&
+          availableZones.length === 0 &&
+          !inherit &&
+          displayAdditionalIds.length > 0 && (
+            <p
+              className="text-xs text-muted-foreground"
               title={
                 unanswered ??
-                "Your role cannot read DNS zones, so this cannot be changed here."
+                "Your role cannot read DNS zones, so these cannot be changed here."
               }
-              className={`${inputCls} w-full`}
             >
-              <option value="linked">
-                {unanswered ?? "Linked (not visible to your role)"}
-              </option>
-            </select>
-          </div>
-        )}
-        {!canReadZones && !inherit && displayAdditionalIds.length > 0 && (
-          <p
-            className="text-xs text-muted-foreground"
-            title={
-              unanswered ??
-              "Your role cannot read DNS zones, so these cannot be changed here."
-            }
-          >
-            Additional Zones: {displayAdditionalIds.length} linked (
-            {unanswered ?? "not visible to your role"})
-          </p>
-        )}
+              Additional Zones: {displayAdditionalIds.length} linked (
+              {unanswered ?? "not visible to your role"})
+            </p>
+          )}
 
         {/* Primary Zone */}
         {availableZones.length > 0 && (
@@ -3053,7 +3070,11 @@ export function CreateSubnetModal({
   );
 
   // Available subnets query (only active when in size mode and block + prefix are set)
-  const { data: availableNets = [], isFetching: searchingNets } = useQuery({
+  const {
+    data: availableNets = [],
+    isFetching: searchingNets,
+    error: availableNetsError,
+  } = useQuery({
     queryKey: ["available-subnets", blockId, prefixLen],
     queryFn: () => ipamApi.availableSubnets(blockId, parseInt(prefixLen)),
     enabled: subnetMode === "size" && !!blockId && !!prefixLen,
@@ -3272,7 +3293,12 @@ export function CreateSubnetModal({
               <p className="text-xs text-muted-foreground italic">Searching…</p>
             ) : availableNets.length === 0 ? (
               <p className="text-xs text-amber-600 italic">
-                No available /{prefixLen} subnets in this block.
+                <ListEmpty
+                  error={availableNetsError}
+                  what="the block's free subnets"
+                >
+                  No available /{prefixLen} subnets in this block.
+                </ListEmpty>
               </p>
             ) : (
               <div>
@@ -3871,7 +3897,11 @@ export function AddAddressModal({
   // allocation policy picks, and the response names the strategy that
   // did: a ``random`` pick is drawn again on commit, so its address is
   // not the one the dialog allocates and is not shown as such (#1307).
-  const { data: nextPreview, isFetching: previewFetching } = useQuery({
+  const {
+    data: nextPreview,
+    isFetching: previewFetching,
+    error: nextPreviewError,
+  } = useQuery({
     queryKey: ["next-ip-preview", subnetId],
     queryFn: () => ipamApi.previewNextIp(subnetId, "sequential"),
     enabled: mode === "next",
@@ -4190,8 +4220,10 @@ export function AddAddressModal({
               </>
             ) : (
               <span className="text-destructive">
-                No free IPs in this subnet (all in use or inside a dynamic
-                pool).
+                <ListEmpty error={nextPreviewError} what="the next free IP">
+                  No free IPs in this subnet (all in use or inside a dynamic
+                  pool).
+                </ListEmpty>
               </span>
             )}
           </div>
@@ -5715,7 +5747,11 @@ export function SubnetDetail({
     setShowAllAddressRows(false);
   }, [subnet.id]);
 
-  const { data: addresses, isLoading } = useQuery({
+  const {
+    data: addresses,
+    isLoading,
+    error: addressesError,
+  } = useQuery({
     queryKey: ["addresses", subnet.id],
     queryFn: () => ipamApi.listAddresses(subnet.id),
   });
@@ -6734,16 +6770,23 @@ export function SubnetDetail({
             <div className="flex flex-col items-center justify-center py-16 text-center">
               <Network className="mb-3 h-10 w-10 text-muted-foreground/30" />
               <p className="text-sm text-muted-foreground">
-                No IP addresses allocated yet.
+                <ListEmpty
+                  error={addressesError}
+                  what="this subnet's addresses"
+                >
+                  No IP addresses allocated yet.
+                </ListEmpty>
               </p>
-              <button
-                onClick={() => setShowAddModal(true)}
-                {...permissionGate(canAllocate, NEEDS_ADDRESS_WRITE)}
-                className="mt-3 flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                Allocate first IP
-              </button>
+              {!addressesError && (
+                <button
+                  onClick={() => setShowAddModal(true)}
+                  {...permissionGate(canAllocate, NEEDS_ADDRESS_WRITE)}
+                  className="mt-3 flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Allocate first IP
+                </button>
+              )}
             </div>
           ) : (
             <>
@@ -6985,7 +7028,8 @@ export function SubnetDetail({
                       <th className="px-4 py-2 text-right">
                         {hasActiveFilter && (
                           <button
-                            onClick={() => {
+                            onClick={(e) => {
+                              handOffFocusOnRemove(e.currentTarget);
                               setColFilters({
                                 address: "",
                                 hostname: "",
@@ -8240,7 +8284,10 @@ export function DnsSyncModal({
             </p>
           )}
           {backfillError && (
-            <div className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs">
+            <div
+              role="alert"
+              className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs"
+            >
               Reverse-zone backfill skipped: {backfillError}
             </div>
           )}
@@ -8299,7 +8346,10 @@ export function DnsSyncModal({
                   Applied: {result.created} created · {result.updated} updated ·{" "}
                   {result.deleted} deleted
                   {(result.skipped_stale_record_ids?.length ?? 0) > 0 && (
-                    <div className="mt-1 text-amber-700 dark:text-amber-400">
+                    <div
+                      role="status"
+                      className="mt-1 text-amber-700 dark:text-amber-400"
+                    >
                       {result.skipped_stale_record_ids!.length} stale record
                       {result.skipped_stale_record_ids!.length === 1
                         ? " was"
@@ -8506,7 +8556,11 @@ export function OrphansModal({
   const qc = useQueryClient();
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [purgeError, setPurgeError] = useState<string | null>(null);
-  const { data: addrs, isLoading } = useQuery({
+  const {
+    data: addrs,
+    isLoading,
+    error: addrsError,
+  } = useQuery({
     queryKey: ["addresses", subnetId],
     queryFn: () => ipamApi.listAddresses(subnetId),
   });
@@ -8554,7 +8608,9 @@ export function OrphansModal({
           </div>
         ) : orphans.length === 0 ? (
           <div className="rounded-md border bg-muted/30 py-6 text-center text-sm">
-            No orphans in this subnet.
+            <ListEmpty error={addrsError} what="this subnet's addresses">
+              No orphans in this subnet.
+            </ListEmpty>
           </div>
         ) : (
           <div className="rounded-md border">
@@ -9410,6 +9466,7 @@ function EditSubnetModalForm({
             onZoneIdChange={setDnsZoneId}
             onAdditionalZoneIdsChange={setDnsAdditionalZoneIds}
             parentBlockId={subnet.block_id}
+            subnetId={subnet.id}
           />
           <div className="border-t pt-4">
             <label className="flex items-start gap-2 text-xs cursor-pointer select-none">
@@ -10074,7 +10131,7 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   });
 
   // Aliases live in the DNS zone but are owned by this IP (auto-deleted on purge).
-  const { data: existingAliases = [] } = useQuery({
+  const { data: existingAliases = [], error: existingAliasesError } = useQuery({
     queryKey: ["ip-aliases", address.id],
     queryFn: () => ipamApi.listAliases(address.id),
   });
@@ -10644,9 +10701,18 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
                 they are deleted when the IP is purged.
               </p>
               {existingAliases.length === 0 ? (
-                <p className="text-xs text-muted-foreground/60 italic">
-                  No aliases.
-                </p>
+                existingAliasesError ? (
+                  <p role="alert" className="text-xs">
+                    <ListReadError
+                      error={existingAliasesError}
+                      what="aliases"
+                    />
+                  </p>
+                ) : (
+                  <p className="text-xs text-muted-foreground/60 italic">
+                    No aliases.
+                  </p>
+                )
               ) : (
                 <div className="space-y-1">
                   {existingAliases.map((a) => (
@@ -10762,14 +10828,18 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   );
 }
 
-function MacHistoryModal({
+export function MacHistoryModal({
   address,
   onClose,
 }: {
   address: IPAddress;
   onClose: () => void;
 }) {
-  const { data: history = [], isLoading } = useQuery<MacHistoryEntry[]>({
+  const {
+    data: history = [],
+    isLoading,
+    error: historyError,
+  } = useQuery<MacHistoryEntry[]>({
     queryKey: ["mac-history", address.id],
     queryFn: () => ipamApi.listMacHistory(address.id),
   });
@@ -10784,6 +10854,10 @@ function MacHistoryModal({
         </p>
         {isLoading ? (
           <p className="text-sm text-muted-foreground">Loading…</p>
+        ) : historyError ? (
+          <p role="alert" className="text-sm">
+            <ListReadError error={historyError} what="MAC history" />
+          </p>
         ) : history.length === 0 ? (
           <p className="text-sm text-muted-foreground">
             No MAC observations recorded for this IP yet.
@@ -11061,7 +11135,11 @@ export function AliasesSubnetPanel({
 }) {
   const qc = useQueryClient();
   const perms = usePermissions();
-  const { data: aliases = [], isLoading } = useQuery({
+  const {
+    data: aliases = [],
+    isLoading,
+    error: aliasesError,
+  } = useQuery({
     queryKey: ["subnet-aliases", subnetId],
     queryFn: () => ipamApi.listSubnetAliases(subnetId),
   });
@@ -11087,6 +11165,13 @@ export function AliasesSubnetPanel({
   if (isLoading) {
     return (
       <p className="p-6 text-sm text-muted-foreground">Loading aliases…</p>
+    );
+  }
+  if (aliasesError) {
+    return (
+      <p role="alert" className="p-6 text-sm">
+        <ListReadError error={aliasesError} what="aliases" />
+      </p>
     );
   }
   if (aliases.length === 0) {
@@ -15608,15 +15693,16 @@ export function BlockDetailView({
                     <th className="px-4 py-2 text-right">
                       {Object.values(blockFilter).some(Boolean) && (
                         <button
-                          onClick={() =>
+                          onClick={(e) => {
+                            handOffFocusOnRemove(e.currentTarget);
                             setBlockFilter({
                               network: "",
                               name: "",
                               router: "",
                               vlan: "",
                               status: "",
-                            })
-                          }
+                            });
+                          }}
                           title="Clear all filters"
                           className="rounded p-0.5 text-primary hover:text-destructive"
                         >
@@ -16672,15 +16758,16 @@ export function SpaceTableView({
                   <th className="px-4 py-2 text-right">
                     {hasSpaceFilter && (
                       <button
-                        onClick={() =>
+                        onClick={(e) => {
+                          handOffFocusOnRemove(e.currentTarget);
                           setSpaceFilter({
                             network: "",
                             name: "",
                             router: "",
                             vlan: "",
                             status: "",
-                          })
-                        }
+                          });
+                        }}
                         title="Clear all filters"
                         className="rounded p-0.5 text-primary hover:text-destructive"
                       >

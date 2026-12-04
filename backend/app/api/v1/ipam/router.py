@@ -12332,6 +12332,22 @@ async def _build_bulk_allocate_candidates(
     return items, warnings, effective_zone
 
 
+def _assert_bulk_allocate_kind(subnet: Subnet) -> None:
+    """Refuse a subnet kind bulk allocate cannot stamp rows into (422).
+
+    Shared by the preview and the commit so the preview never offers
+    addresses the commit then refuses (#5165).
+    """
+    if subnet.kind == "multicast":
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Subnet is multicast; use /multicast/groups/bulk-allocate "
+                "for sequential address stamping."
+            ),
+        )
+
+
 @router.post(
     "/subnets/{subnet_id}/bulk-allocate/preview",
     response_model=BulkAllocatePreviewResponse,
@@ -12347,6 +12363,7 @@ async def bulk_allocate_preview(
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
+    _assert_bulk_allocate_kind(subnet)
     # The preview reports name collisions in the zone the body names, so it
     # is held to the same zone rule as the commit.
     await _assert_scoped_zones(db, current_user, subnet, [body.dns_zone_id])
@@ -12441,14 +12458,7 @@ async def bulk_allocate_commit(
     await _assert_scoped_zones(db, current_user, subnet, [body.dns_zone_id])
     await _enforce_zone_token_scope(db, current_user, subnet, [body.dns_zone_id])
     await assert_zones_exist(db, [body.dns_zone_id])
-    if subnet.kind == "multicast":
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                "Subnet is multicast; use /multicast/groups/bulk-allocate "
-                "for sequential address stamping."
-            ),
-        )
+    _assert_bulk_allocate_kind(subnet)
 
     # Address-set write delegation (#103), resolved once for the whole batch.
     subnet_writable = user_has_permission(current_user, "write", "subnet", subnet_id)
