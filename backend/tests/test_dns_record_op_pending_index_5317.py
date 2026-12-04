@@ -3,14 +3,23 @@
 ``page_pending_ops`` used to walk ``ix_dns_record_op_server_created`` and test
 ``state`` on every heap row, so a page passed every op the server had ever
 applied that was older than its first pending one. The plan is asserted here,
-not the timing: with a big applied history ahead of a few pending ops, the page
-must use ``ix_dns_record_op_server_pending`` and never read the applied rows.
+not the timing: the page must read ``ix_dns_record_op_server_pending`` in
+queue order, with no sort over the server's history.
+
+The plan checked is the GENERIC one, built from the very statement the page
+sends. asyncpg prepares every statement, and after five executions Postgres
+may switch a prepared statement to a plan that holds for any parameter value;
+a partial index whose predicate is ``state = 'pending'`` is provable only from
+a constant, so a bound ``state`` loses the index on the sixth poll (measured on
+2.25M rows: 17 ms for five polls, then 211 ms).
 """
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,9 +27,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.dns import DNSRecordOp, DNSServer, DNSServerGroup
 from app.services.dns.agent_config import page_pending_ops
 
-APPLIED = 150_000
+INDEX = "ix_dns_record_op_server_pending"
+# Enough history that reading it costs more than the queue, few enough rows
+# that seeding stays a second or two.
+APPLIED = 20_000
 PENDING = 50
-OTHER_PENDING = 100_000
+OTHER_PENDING = 20_000
 
 
 async def _server(db: AsyncSession) -> DNSServer:
@@ -29,7 +41,7 @@ async def _server(db: AsyncSession) -> DNSServer:
     await db.flush()
     srv = DNSServer(
         group_id=grp.id,
-        driver="technitium",
+        driver="bind9",
         host="10.0.0.1",
         name="ddi01",
         is_primary=True,
@@ -60,8 +72,57 @@ async def _seed(db: AsyncSession) -> DNSServer:
             ),
             {"sid": sid, "applied": applied, "total": applied + pending, "base": base},
         )
+    # Statistics that know the history is there; ANALYZE in this transaction
+    # counts its own uncommitted rows, and the rollback after the test drops
+    # them with the rows.
     await db.execute(text("ANALYZE dns_record_op"))
     return srv
+
+
+class _PageStatement:
+    """Captures the page's SELECT as the driver receives it."""
+
+    def __init__(self, db: AsyncSession) -> None:
+        self.engine = db.bind.sync_engine  # type: ignore[union-attr]
+        self.seen: list[tuple[str, int]] = []
+
+    def _capture(self, conn, cursor, statement, params, context, executemany):  # type: ignore[no-untyped-def]
+        if (
+            statement.lstrip().upper().startswith("SELECT")
+            and "FROM dns_record_op" in statement
+            and "ORDER BY dns_record_op.created_at" in statement
+            and "LIMIT" in statement
+        ):
+            self.seen.append((statement, len(params or ())))
+
+    def __enter__(self) -> _PageStatement:
+        event.listen(self.engine, "before_cursor_execute", self._capture)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        event.remove(self.engine, "before_cursor_execute", self._capture)
+
+
+def _scans(node: dict[str, Any]) -> list[tuple[str, str | None]]:
+    out = [(node.get("Node Type", ""), node.get("Index Name"))]
+    for child in node.get("Plans", ()):
+        out.extend(_scans(child))
+    return out
+
+
+async def _generic_plan(db: AsyncSession, statement: str, params: int) -> dict[str, Any]:
+    raw = (await (await db.connection()).get_raw_connection()).driver_connection
+    await raw.execute("SET LOCAL plan_cache_mode = force_generic_plan")
+    await raw.execute(f"PREPARE page_5317 AS {statement}")
+    try:
+        args = ", ".join(["NULL"] * params)
+        explained = await raw.fetchval(f"EXPLAIN (FORMAT JSON) EXECUTE page_5317({args})")
+    finally:
+        await raw.execute("DEALLOCATE page_5317")
+    # The session's asyncpg json codec may already have decoded it.
+    if isinstance(explained, str):
+        explained = json.loads(explained)
+    return explained[0]["Plan"]
 
 
 async def test_page_returns_pending_in_queued_order(db_session: AsyncSession) -> None:
@@ -83,42 +144,28 @@ async def test_page_returns_pending_in_queued_order(db_session: AsyncSession) ->
     assert seqs == sorted(seqs) and seqs[0] == APPLIED + 1
 
 
-async def test_page_plan_uses_pending_index_and_skips_applied(
+async def test_generic_plan_of_the_page_reads_the_pending_index(
     db_session: AsyncSession,
 ) -> None:
+    """The statement ``page_pending_ops`` sends, with and without the bundle
+    snapshot gate, planned for any parameter values: it must scan the partial
+    index (which yields ``created_at, seq, id`` order, so no sort) and never
+    ``ix_dns_record_op_server_created``, which walks the applied history."""
     srv = await _seed(db_session)
-    # The statement ``page_pending_ops`` issues, with the same WHERE and ORDER BY.
-    rows = (
-        await db_session.execute(
-            text(
-                "EXPLAIN (ANALYZE, FORMAT TEXT) SELECT * FROM dns_record_op "
-                "WHERE server_id = :sid AND state = 'pending' "
-                "AND (next_attempt_at IS NULL OR next_attempt_at <= now()) "
-                "ORDER BY created_at, seq, id LIMIT 5000"
-            ),
-            {"sid": srv.id},
-        )
-    ).all()
-    plan = "\n".join(r[0] for r in rows)
-    assert "ix_dns_record_op_server_pending" in plan, plan
-    assert "Sort" not in plan, plan  # the index already yields (created_at, seq, id)
-    assert "Rows Removed by Filter" not in plan or "Rows Removed by Filter: 0" in plan, plan
-
-
-async def test_page_query_spells_state_as_a_literal(db_session: AsyncSession) -> None:
-    """A bound ``state`` never proves the partial index's predicate in a generic plan."""
-    srv = await _seed(db_session)
-    seen: list[str] = []
-
-    def _capture(conn, cursor, statement, params, context, executemany):  # type: ignore[no-untyped-def]
-        if "FROM dns_record_op" in statement and "ORDER BY" in statement:
-            seen.append(statement)
-
-    engine = db_session.bind.sync_engine  # type: ignore[union-attr]
-    event.listen(engine, "before_cursor_execute", _capture)
-    try:
+    snapshot = (await db_session.execute(text("SELECT pg_current_snapshot()::text"))).scalar_one()
+    with _PageStatement(db_session) as cap:
         await page_pending_ops(db_session, srv)
-    finally:
-        event.remove(engine, "before_cursor_execute", _capture)
-    assert seen, "page query not captured"
-    assert "dns_record_op.state = 'pending'" in seen[0], seen[0]
+        await page_pending_ops(
+            db_session, srv, up_to=datetime.now(UTC), visible_xacts=str(snapshot)
+        )
+    assert len(cap.seen) == 2, cap.seen
+    for statement, params in cap.seen:
+        plan = await _generic_plan(db_session, statement, params)
+        scans = _scans(plan)
+        dumped = json.dumps(plan, indent=1)
+        assert (
+            "Index Scan",
+            INDEX,
+        ) in scans, f"page not served from {INDEX}:\n{statement}\n{dumped}"
+        assert not any(kind in ("Sort", "Incremental Sort") for kind, _ in scans), dumped
+        assert not any(name == "ix_dns_record_op_server_created" for _, name in scans), dumped
