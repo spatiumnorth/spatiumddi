@@ -5,15 +5,28 @@
 # root's password; root is locked on a default install (#995 item 12), so it
 # gave no shell (and the installer's SYSTEMD_SULOGIN_FORCE drop-in, a
 # password-free root shell, reached only the slot it was written to). This asks
-# for a username and password on every enabled console instead, and opens
-# that account's shell through login(1) (PAM: password check, sudo works from
-# the shell). Allowed: root and members of the `sudo` group. Whether root can
-# actually log in is PAM's call: a locked root fails the password check.
+# for a username and password on every enabled console instead. Allowed: root
+# and members of the `sudo` group (checked first, on the name typed).
+#
+# The password is checked by this script, for exactly that name, with pam_unix's
+# own helper (unix_chkpwd, as root: it reads the shadow entry and refuses a
+# locked or empty password, so a locked root fails here). Only then is the shell
+# opened, with runuser -l (a PAM session for that name, a login shell, sudo
+# works from it). login(1) is deliberately not used: after a failed password it
+# asks for a NEW login name itself and opens a session for whoever then
+# authenticates, so the sudo-group check no longer applied to the account that
+# got the shell, and it exits 0 after its last failed try and on its timeout, so
+# the exit status cannot tell "session ended" from "never logged in".
+# runuser never prompts. Its status is the shell's own, so it says nothing
+# either; the shell therefore reports that it started through fd 9 (a marker
+# file), and the console ends only on a session that did start. A failed
+# password, or a session that could not be opened, returns to this script's
+# own prompt and never continues the boot.
 #
 # One prompt per console in /proc/consoles (the entry passes console=tty0
 # console=ttyS0, and /dev/console is only the last of them). The first
-# session to end wins: the other prompts are killed and the boot continues
-# to the default target (what systemd-sulogin-shell does after sulogin).
+# session to end (exit, Ctrl-D) wins: the other prompts are killed and the boot
+# continues to the default target (what systemd-sulogin-shell does after sulogin).
 #
 # Usage: spatium-recovery-login [--emergency]   (only changes the banner)
 #
@@ -28,10 +41,16 @@
 # boot continues, or systemd would find an external /etc mount and keep a
 # read-only /etc for the whole boot. If that fails the prompt is only offered
 # when the bare /etc still has an account that can log in; otherwise the
-# console says why and waits. Every path goes through PAM, none is
-# password-free.
+# console says why and waits. No path is password-free.
 #
-# Overridable for tests: SPATIUM_RECOVERY_{PROC_CONSOLES,DEV,SUDO_GROUP,DELAY,OUT_SUFFIX,NOLOGIN,ETC,VAR,ETC_LOWER,VAR_LABEL}.
+# With /var missing, etc.mount still mounts an overlay on /etc, over the root
+# filesystem's own empty /var/persist/etc stub, so "something is mounted on /etc"
+# does not mean the account store is there. /etc counts as the account overlay
+# only when it is an overlay mount whose upperdir is $VAR/persist/etc AND $VAR
+# is itself a mount point (the /var partition); otherwise this mounts /var and
+# its own overlay on top, or reports why it cannot.
+#
+# Overridable for tests: SPATIUM_RECOVERY_{PROC_CONSOLES,DEV,SUDO_GROUP,DELAY,OUT_SUFFIX,ETC,VAR,ETC_LOWER,VAR_LABEL,CHKPWD,RUN}.
 set -u
 
 MODE=rescue
@@ -41,7 +60,8 @@ PROC_CONSOLES=${SPATIUM_RECOVERY_PROC_CONSOLES:-/proc/consoles}
 DEV=${SPATIUM_RECOVERY_DEV:-/dev}
 GROUP=${SPATIUM_RECOVERY_SUDO_GROUP:-sudo}
 DELAY=${SPATIUM_RECOVERY_DELAY:-2}
-NOLOGIN=${SPATIUM_RECOVERY_NOLOGIN:-/run/nologin}
+CHKPWD=${SPATIUM_RECOVERY_CHKPWD:-/usr/sbin/unix_chkpwd}
+RUNDIR=${SPATIUM_RECOVERY_RUN:-/run}
 OUT_SUFFIX=${SPATIUM_RECOVERY_OUT_SUFFIX:-} # tests: a regular file cannot be read and written as one
 ETC=${SPATIUM_RECOVERY_ETC:-/etc}
 VAR=${SPATIUM_RECOVERY_VAR:-/var}
@@ -51,12 +71,25 @@ VAR_LABEL=${SPATIUM_RECOVERY_VAR_LABEL:-var}
 MOUNTED=() # what this script mounted, in order; undone in reverse
 ACCOUNT_STORE_ERROR=""
 
+# etc_is_account_overlay — is $ETC the overlay whose upper layer is on the /var
+# partition (see the header)? A mount on /etc over the root filesystem's stub
+# looks identical in findmnt; only $VAR not being a mount point tells it apart.
+etc_is_account_overlay() {
+    local info
+    mountpoint -q "$ETC" && mountpoint -q "$VAR" || return 1
+    info=$(findmnt -n -v -o FSTYPE,OPTIONS -M "$ETC" 2>/dev/null | head -n 1)
+    case "$info" in
+        "overlay "*"upperdir=$VAR/persist/etc"[,\ ]* | "overlay "*"upperdir=$VAR/persist/etc") return 0 ;;
+    esac
+    return 1
+}
+
 # mount_account_store — make the admin account visible in $ETC (see the header).
 # Returns 0 when $ETC is the overlay (already, or now), 1 with ACCOUNT_STORE_ERROR
 # set when it cannot be.
 mount_account_store() {
     local upper="$VAR/persist/etc" err
-    if mountpoint -q "$ETC"; then
+    if etc_is_account_overlay; then
         return 0
     fi
     if ! mountpoint -q "$VAR"; then
@@ -128,9 +161,15 @@ allowed() {
     return 1
 }
 
+# check_password USER PASSWORD — pam_unix's helper, for exactly USER. No nullok:
+# an empty password never passes, and a locked account has none to match.
+check_password() {
+    [ -n "$2" ] && printf '%s\0' "$2" | "$CHKPWD" "$1" nonull >/dev/null 2>&1
+}
+
 # prompt_loop DEVICE — runs until a login session on DEVICE has ended.
 prompt_loop() {
-    local dev=$DEV/$1 user
+    local dev=$DEV/$1 user pass marker
     exec <"$dev" >>"$dev$OUT_SUFFIX" 2>&1
     printf '\r\nSpatiumDDI recovery console (%s mode: the appliance services are not running).\r\n' "$MODE"
     if [ -n "$ACCOUNT_STORE_ERROR" ]; then
@@ -149,21 +188,27 @@ prompt_loop() {
         IFS= read -r user || { sleep 5; continue; }
         user=${user%$'\r'}
         [ -n "$user" ] || continue
-        if ! allowed "$user"; then
+        printf 'Password: '
+        IFS= read -r -s pass || { sleep 5; continue; }
+        pass=${pass%$'\r'}
+        printf '\r\n'
+        if ! allowed "$user" || ! check_password "$user" "$pass"; then
             sleep "$DELAY"
-            printf '\r\nLogin incorrect (not root or a member of the %s group)\r\n\r\n' "$GROUP"
+            printf 'Login incorrect\r\n\r\n'
             continue
         fi
-        # pam_nologin (auth requisite in /etc/pam.d/login) refuses every non-root
-        # login while /run/nologin exists. tmpfiles creates it at boot and only
-        # systemd-user-sessions.service removes it, which rescue.target never
-        # starts. Do what that unit's `start` does: remove /run/nologin, and
-        # nothing else (an operator's /etc/nologin stays and still applies).
-        rm -f -- "$NOLOGIN"
-        # login(1) exits 0 once a session has ended, 1 on a failed login.
-        if setsid -w -c login -- "$user"; then
+        pass=""
+        # The shell writes to fd 9 as its first act; see the header for why the
+        # exit status alone cannot say a session happened.
+        marker=$(mktemp "$RUNDIR/spatium-recovery.XXXXXX") || { sleep "$DELAY"; continue; }
+        # shellcheck disable=SC2016  # expanded by the shell runuser starts
+        setsid -w -c runuser -l -- "$user" -c 'echo started >&9; exec "${SHELL:-/bin/sh}" -i' 9>"$marker"
+        if [ -s "$marker" ]; then
+            rm -f -- "$marker"
             return 0
         fi
+        rm -f -- "$marker"
+        printf 'Could not open a session for %s.\r\n\r\n' "$user"
         sleep "$DELAY"
     done
 }
