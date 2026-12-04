@@ -17,7 +17,11 @@ from spatium_dhcp_agent import iface_watch
 from spatium_dhcp_agent import sync as sync_mod
 from spatium_dhcp_agent.cache import ensure_layout, save_config
 from spatium_dhcp_agent.config import AgentConfig
-from spatium_dhcp_agent.iface_watch import InterfaceAddressWatcher, interface_snapshot
+from spatium_dhcp_agent.iface_watch import (
+    InterfaceAddressWatcher,
+    _ipv4_addresses,
+    interface_snapshot,
+)
 from spatium_dhcp_agent.sync import SyncLoop
 
 
@@ -25,7 +29,7 @@ class _Host:
     """A scripted interface set and a clock the test advances."""
 
     def __init__(self) -> None:
-        self.snap: Any = frozenset({("eth0", 2, "10.0.0.2")})
+        self.snap: Any = frozenset({("eth0", 2, ("10.0.0.2",))})
         self.now = 0.0
         self.reloads: list[str] = []
         self.answer: bool | None = True
@@ -57,7 +61,7 @@ def test_a_changed_address_reloads_once_after_it_settles() -> None:
     h = _Host()
     w = h.watcher()
     w.check()  # baseline
-    h.snap = frozenset({("eth0", 2, "10.0.0.2"), ("eth1", 3, "172.30.50.10")})
+    h.snap = frozenset({("eth0", 2, ("10.0.0.2",)), ("eth1", 3, ("172.30.50.10",))})
     h.now = 5
     assert w.check() is False  # seen, still settling
     h.now = 10
@@ -74,8 +78,8 @@ def test_a_flapping_address_is_debounced_into_the_settled_state() -> None:
     h = _Host()
     w = h.watcher()
     w.check()
-    a = frozenset({("eth0", 2, "10.0.0.2"), ("eth1", 3, "172.30.50.10")})
-    b = frozenset({("eth0", 2, "10.0.0.2"), ("eth1", 3, "172.30.50.11")})
+    a = frozenset({("eth0", 2, ("10.0.0.2",)), ("eth1", 3, ("172.30.50.10",))})
+    b = frozenset({("eth0", 2, ("10.0.0.2",)), ("eth1", 3, ("172.30.50.11",))})
     for t, s in ((5, a), (9, b), (13, a), (17, b)):
         h.now, h.snap = t, s
         assert w.check() is False  # every flip restarts the window
@@ -89,7 +93,7 @@ def test_returning_to_the_original_set_cancels_a_pending_reload() -> None:
     w = h.watcher()
     base = h.snap
     w.check()
-    h.snap = frozenset({("eth1", 3, "172.30.50.10")})
+    h.snap = frozenset({("eth1", 3, ("172.30.50.10",))})
     h.now = 5
     w.check()
     h.snap = base
@@ -102,7 +106,7 @@ def test_a_reload_kea_did_not_take_is_retried_after_another_window() -> None:
     h = _Host()
     w = h.watcher()
     w.check()
-    h.snap = frozenset({("eth0", 2, "10.0.0.9")})
+    h.snap = frozenset({("eth0", 2, ("10.0.0.9",))})
     h.now = 5
     w.check()
     h.answer = False
@@ -139,17 +143,17 @@ def test_the_snapshot_covers_only_the_interfaces_the_config_names(
         "if_nameindex",
         lambda: [(1, "lo"), (2, "eth0"), (3, "eth1")],
     )
-    monkeypatch.setattr(
-        iface_watch, "_primary_ipv4", lambda n: {"eth0": "10.0.0.2", "eth1": None}[n]
-    )
+    monkeypatch.setattr(iface_watch, "_ipv4_addresses", lambda: {"eth0": ("10.0.0.2",)})
     conf = tmp_path / "kea.conf"
     _write_kea(conf, ["eth1"])
-    assert interface_snapshot(conf) == frozenset({("eth1", 3, None)})
+    assert interface_snapshot(conf) == frozenset({("eth1", 3, ())})
     _write_kea(conf, ["*"])
-    assert interface_snapshot(conf) == frozenset({("eth0", 2, "10.0.0.2"), ("eth1", 3, None)})
+    assert interface_snapshot(conf) == frozenset({("eth0", 2, ("10.0.0.2",)), ("eth1", 3, ())})
     # eth1 gaining an address is a different snapshot.
-    monkeypatch.setattr(iface_watch, "_primary_ipv4", lambda n: "10.9.0.1")
-    assert interface_snapshot(conf) != frozenset({("eth0", 2, "10.0.0.2"), ("eth1", 3, None)})
+    monkeypatch.setattr(
+        iface_watch, "_ipv4_addresses", lambda: {"eth0": ("10.0.0.2",), "eth1": ("10.9.0.1",)}
+    )
+    assert interface_snapshot(conf) != frozenset({("eth0", 2, ("10.0.0.2",)), ("eth1", 3, ())})
     assert interface_snapshot(tmp_path / "absent") is None
 
 
@@ -201,7 +205,7 @@ def test_a_reload_kea_keeps_refusing_is_retried_at_growing_intervals() -> None:
     h = _Host()
     w = h.watcher()
     w.check()
-    h.snap = frozenset({("eth0", 2, "10.0.0.9")})
+    h.snap = frozenset({("eth0", 2, ("10.0.0.9",))})
     h.now = 5
     w.check()
     h.answer = False
@@ -216,3 +220,39 @@ def test_a_reload_kea_keeps_refusing_is_retried_at_growing_intervals() -> None:
     h.now = 48
     w.check()  # attempt 3
     assert len(h.reloads) == 3
+
+
+def test_a_secondary_address_is_part_of_the_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5072: adding or removing a second address on a served NIC changes it."""
+    monkeypatch.setattr(iface_watch.socket, "if_nameindex", lambda: [(2, "eth0")])
+    conf = tmp_path / "kea.conf"
+    _write_kea(conf, ["eth0"])
+    addrs = {"eth0": ("10.0.0.2",)}
+    monkeypatch.setattr(iface_watch, "_ipv4_addresses", lambda: addrs)
+    one = interface_snapshot(conf)
+    addrs = {"eth0": ("10.0.0.2", "10.0.0.3")}
+    two = interface_snapshot(conf)
+    assert one != two
+    h = _Host()
+    w = h.watcher()
+    h.snap = one
+    w.check()
+    h.snap = two
+    h.now = 1
+    w.check()
+    h.now = 100
+    assert w.check() is True
+    assert len(h.reloads) == 1
+    # And removing it again reloads once more.
+    h.snap = one
+    h.now = 101
+    w.check()
+    h.now = 200
+    assert w.check() is True
+    assert len(h.reloads) == 2
+
+
+def test_ipv4_addresses_reads_the_real_loopback() -> None:
+    assert "127.0.0.1" in _ipv4_addresses().get("lo", ())
