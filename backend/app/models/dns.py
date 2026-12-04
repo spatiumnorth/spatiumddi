@@ -642,8 +642,24 @@ class DNSRecordOp(UUIDPrimaryKeyMixin, Base):
     # (``agent_config._backed_off_candidates``); without this it read every
     # queued op the server had, so its cost grew with the whole backlog.
     # Partial: only the ops actually waiting out a backoff.
+    #
+    # #5317 — the page itself reads a server's PENDING ops in
+    # ``(created_at, seq, id)`` order. Through ``server_created`` alone it
+    # passed every op the server had ever applied that is older than its first
+    # pending one (applied rows are never pruned); this partial index holds
+    # the pending rows only, so the page seeks straight to them and stops at
+    # the LIMIT. ``agent_config.page_pending_ops`` spells ``state = 'pending'``
+    # as a literal so the planner can match the predicate.
     __table_args__ = (
         Index("ix_dns_record_op_server_created", "server_id", "created_at"),
+        Index(
+            "ix_dns_record_op_server_pending",
+            "server_id",
+            "created_at",
+            "seq",
+            "id",
+            postgresql_where=sa_text("state = 'pending'"),
+        ),
         Index(
             "ix_dns_record_op_server_backoff",
             "server_id",
