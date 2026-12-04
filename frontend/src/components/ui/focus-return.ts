@@ -102,7 +102,10 @@ function focusSuccessor(successors: FocusSuccessor[]) {
     const el = s();
     if (usable(el)) {
       focusProgrammatic(el);
-      return;
+      // A disabled or hidden control refuses focus (a select-all box with no
+      // selectable row, or one a read-only user cannot use, #5121): try the
+      // next successor rather than leave focus on the body.
+      if (document.activeElement === el) return;
     }
   }
 }
@@ -146,4 +149,58 @@ export function returnFocus(
     if (a instanceof HTMLElement && usable(a)) return;
     focusSuccessor(successors);
   }
+}
+
+/**
+ * A control that removes itself when pressed (a selection bar's Clear, a
+ * filter's own Clear) hands keyboard focus on instead of leaving it on the
+ * page body (#4862). Call it from the click handler, BEFORE the state setter
+ * that unmounts the control. Focus goes to the nearest table's check box
+ * (its select-all), then the table, then the usual fallbacks; pass
+ * `preferred` to name a better successor (a filter's textbox).
+ */
+export function handOffFocusOnRemove(
+  from: Element | null | undefined,
+  preferred?: FocusSuccessor,
+): void {
+  if (!(from instanceof HTMLElement)) return;
+  // Resolved now: once `from` is gone, so is the bar around it, and walking
+  // up from it would never reach the table.
+  const TABLE = 'table, [role="table"], [role="grid"]';
+  let near: HTMLElement | null = null;
+  let a: HTMLElement | null = from.parentElement;
+  for (let i = 0; a && !near && i < 10; i++, a = a.parentElement) {
+    near =
+      a.querySelector<HTMLElement>(
+        'table input[type="checkbox"], [role="grid"] input[type="checkbox"]',
+      ) ?? a.querySelector<HTMLElement>(TABLE);
+    if (a.matches("main, body")) break;
+  }
+  // The check box is disabled when no row is selectable or the reader may
+  // not delete (#5121); its table is the next successor.
+  const table = near?.closest<HTMLElement>(TABLE) ?? null;
+  returnFocus(
+    [from],
+    [
+      ...(preferred ? [preferred] : []),
+      () => (near?.matches(":disabled") ? null : near),
+      () => table,
+      ...captureSuccessors(from),
+    ],
+  );
+}
+
+/**
+ * Call from a row's own control that deletes (or acknowledges, snoozes, ...)
+ * with no confirm dialog, just before the mutation starts (#4864). The
+ * control goes when the list is read again without it, and with it keyboard
+ * focus; this arms the same watcher a dialog close does, so focus lands on
+ * the next row's same control, the previous one's, the list, then the
+ * heading, never the page body. A pointer press that left focus on the body
+ * arms nothing.
+ */
+export function armRemovalFocus(): void {
+  const from = document.activeElement;
+  if (!(from instanceof HTMLElement) || from === document.body) return;
+  returnFocus([from], captureSuccessors(from));
 }

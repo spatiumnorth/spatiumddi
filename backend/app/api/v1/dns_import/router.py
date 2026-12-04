@@ -28,6 +28,7 @@ from app.core.ssrf import assert_safe_target
 from app.models.dns import DNSServer, DNSServerGroup
 from app.services.api_token_scopes import read_only_post, token_write
 from app.services.dns.name_scope import classify_zone_name
+from app.services.dns.powerdns_alias import group_can_resolve_alias
 from app.services.dns.tld_registry import effective_registry
 from app.services.dns_import import (
     CLOUD_DRIVERS,
@@ -107,6 +108,8 @@ class ImportedZoneOut(BaseModel):
     records: list[ImportedRecordOut]
     view_name: str | None = None
     forwarders: list[str] = Field(default_factory=list)
+    # #4259 — a secondary / stub zone's primaries (``ip`` / ``ip@port``).
+    masters: list[str] = Field(default_factory=list)
     skipped_record_types: dict[str, int] = Field(default_factory=dict)
     parse_warnings: list[str] = Field(default_factory=list)
     # #986 — TLD scope of the incoming zone name, so a bulk import is where
@@ -268,8 +271,15 @@ class TechnitiumPreviewIn(BaseModel):
 
     api_url: str = _ASCII
     api_token: str = _ASCII
+    # Off only for a self-signed / private-CA Technitium; same toggle the
+    # ``technitium_api`` driver carries.
+    verify_tls: bool = True
     target_group_id: uuid.UUID
     target_view_id: uuid.UUID | None = None
+    # Optional: the managed ``technitium_api`` server being imported from.
+    # Stamped on the preview so the commit does not push the records back
+    # to it (#1456).
+    source_server_id: uuid.UUID | None = None
 
 
 class TechnitiumTestIn(BaseModel):
@@ -277,6 +287,7 @@ class TechnitiumTestIn(BaseModel):
 
     api_url: str = _ASCII
     api_token: str = _ASCII
+    verify_tls: bool = True
 
 
 class TechnitiumTestOut(BaseModel):
@@ -342,6 +353,7 @@ def _zone_to_pydantic(z: ImportedZone, tlds: frozenset[str] | None = None) -> Im
         records=[ImportedRecordOut(**r.__dict__) for r in z.records],
         view_name=z.view_name,
         forwarders=list(z.forwarders),
+        masters=list(z.masters),
         skipped_record_types=dict(z.skipped_record_types),
         parse_warnings=list(z.parse_warnings),
         foreign_apex_ns=list(z.foreign_apex_ns),
@@ -378,6 +390,7 @@ def _zone_from_pydantic(o: ImportedZoneOut) -> ImportedZone:
         records=[ImportedRecord(**r.model_dump()) for r in o.records],
         view_name=o.view_name,
         forwarders=list(o.forwarders),
+        masters=list(o.masters),
         skipped_record_types=dict(o.skipped_record_types),
         parse_warnings=list(o.parse_warnings),
     )
@@ -404,6 +417,12 @@ def _preview_from_pydantic(o: PreviewOut) -> ImportPreview:
     )
 
 
+# A plan's ``source`` names the importer; the server row it came from carries
+# a driver name. They differ for Technitium: the importer is ``technitium``,
+# the agentless server it pulls from is ``technitium_api`` (#1777).
+_SOURCE_DRIVERS: dict[str, set[str]] = {"technitium": {"technitium_api"}}
+
+
 async def _check_source_server(db: DB, plan: PreviewOut) -> None:
     """Reject a plan whose ``source_server_id`` doesn't match its source.
 
@@ -413,13 +432,15 @@ async def _check_source_server(db: DB, plan: PreviewOut) -> None:
     """
     if plan.source_server_id is None:
         return
-    server = await db.get(DNSServer, plan.source_server_id)
-    if server is None or server.driver != plan.source:
+    await _assert_source_server(db, plan.source_server_id, plan.source)
+
+
+async def _assert_source_server(db: DB, server_id: uuid.UUID, source: str) -> None:
+    server = await db.get(DNSServer, server_id)
+    if server is None or server.driver not in _SOURCE_DRIVERS.get(source, {source}):
         raise HTTPException(
             status_code=400,
-            detail=(
-                f"Plan source_server_id {plan.source_server_id} is not a " f"{plan.source} server"
-            ),
+            detail=f"Plan source_server_id {server_id} is not a {source} server",
         )
 
 
@@ -792,11 +813,16 @@ async def powerdns_preview(
     and asks the operator to split the migration.
     """
 
+    drivers_res = await db.execute(
+        select(DNSServer.driver).where(DNSServer.group_id == body.target_group_id)
+    )
     try:
         preview = await parse_powerdns_server(
             api_url=body.api_url,
             api_key=body.api_key,
             server_name=body.server_name,
+            target_drivers=frozenset(d for d in drivers_res.scalars().all() if d),
+            alias_resolvable=await group_can_resolve_alias(db, body.target_group_id),
         )
     except PowerDNSImportError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
@@ -903,7 +929,9 @@ async def technitium_test_connection(
     assert_safe_target(body.api_url, label="dns_import_technitium")
 
     try:
-        info = await test_technitium_connection(api_url=body.api_url, api_token=body.api_token)
+        info = await test_technitium_connection(
+            api_url=body.api_url, api_token=body.api_token, verify_tls=body.verify_tls
+        )
     except TechnitiumImportError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
     return TechnitiumTestOut(**info)
@@ -930,9 +958,14 @@ async def technitium_preview(
     assert_safe_target(body.api_url, label="dns_import_technitium")
 
     try:
-        preview = await parse_technitium_server(api_url=body.api_url, api_token=body.api_token)
+        preview = await parse_technitium_server(
+            api_url=body.api_url, api_token=body.api_token, verify_tls=body.verify_tls
+        )
     except TechnitiumImportError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
+    if body.source_server_id is not None:
+        preview.source_server_id = body.source_server_id
+        await _assert_source_server(db, body.source_server_id, preview.source)
 
     zone_names = [(z.name if z.name.endswith(".") else z.name + ".").lower() for z in preview.zones]
     preview.conflicts = await detect_conflicts(

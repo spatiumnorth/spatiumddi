@@ -225,7 +225,7 @@ liveness verify + bounded retry**, **stagger auto-tuning** for large fleets, and
 Lives behind the `tools.wake_scheduler` feature module, which ships
 **disabled** — it ends in magic packets going out on a schedule, so it is
 opted into ([#1069](https://github.com/spatiumnorth/spatiumddi/issues/1069)).
-Enable it under Settings → Features; while it is off the router prefix,
+Enable it under Features & Integrations; while it is off the router prefix,
 sidebar entry, and MCP tools all drop out (non-negotiable #14). REST surface is mounted at `/api/v1/wake-scheduler`
 (the Python package is `wol_schedules`; the wire prefix is `wake-scheduler`,
 the cross-surface contract shared with the frontend and MCP layers). Every
@@ -806,9 +806,9 @@ CustomFieldDefinition
 
 ### Custom Fields in the API
 
-Custom fields are exposed under the `custom_fields` JSONB key on all resource objects. They are validated against their `CustomFieldDefinition` on write.
+Custom fields are exposed under the `custom_fields` JSONB key on IP blocks, subnets and IP addresses. They are validated against their `CustomFieldDefinition` on write. An IP space keeps no custom fields, so the API refuses a new definition for `ip_space` with 422 (#5180); a definition made before that stays listed and can be deleted.
 
-**Required fields (#2478).** A definition marked Required is enforced on IP block and subnet writes (create, allocate-subnet and update); a request that leaves one empty is refused with 422 naming it. A value inherited from the block chain above the row counts. The rule is deliberately narrow so that making a field Required later does not lock existing rows: a **create** needs every Required field; an **update** is checked only when the request sends `custom_fields`, and then only for a field it sends or the row already holds a value for. So a block or subnet that never had the field can still be renamed or saved untouched, but it cannot be given the field empty, and a value it holds cannot be blanked. Select fields always show an empty choice (not pickable for a Required field with nothing to inherit), and the New / Edit dialogs apply the same rule before sending. IP spaces and addresses are not covered yet, and neither are subnets a template's child layout carves.
+**Required fields (#2478).** A definition marked Required is enforced on IP block and subnet writes (create, allocate-subnet and update); a request that leaves one empty is refused with 422 naming it. A value inherited from the block chain above the row counts. The rule is deliberately narrow so that making a field Required later does not lock existing rows: a **create** needs every Required field; an **update** is checked only when the request sends `custom_fields`, and then only for a field it sends or the row already holds a value for. So a block or subnet that never had the field can still be renamed or saved untouched, but it cannot be given the field empty, and a value it holds cannot be blanked. Select fields always show an empty choice (not pickable for a Required field with nothing to inherit), and the New / Edit dialogs apply the same rule before sending. IP addresses are not covered yet, and neither are subnets a template's child layout carves.
 
 ---
 
@@ -1256,6 +1256,46 @@ the `security.new_devices` feature module.
 Pair it with `GET /api/v1/dhcp/lease-history?mac=<mac>` (see
 [`DHCP.md`](DHCP.md)) for the DHCP side of the same question — that one is
 fleet-wide and needs no module.
+
+## 12c. Device presence by MAC (#2147)
+
+"Are these devices on the network right now?" for a presence consumer (Home
+Assistant `device_tracker`, an automation, a script) that polls a fixed set of
+MACs, in one call:
+
+```
+POST /api/v1/presence
+{"macs": ["AA-BB-CC-DD-EE-01", "aabb.ccdd.ee02"], "window_seconds": 600}
+```
+
+`macs` takes 1 to 500 entries in any common form (colon, hyphen, dotted, bare
+hex); duplicates collapse. A malformed entry is a `422` naming every bad entry,
+and more than 500 is a `422`. `window_seconds` defaults to 600 (30 to 86400).
+The response has one row per distinct MAC, in the order first given:
+`mac` (canonical), `present`, `randomized`, `ip`, `hostname`, `last_seen_at`,
+`source`, `lease_expires_at`, `leases[]` (every active lease with its scope and
+subnet) and `freshness_s`.
+
+- **A lease alone is not presence.** `present` needs an active, unexpired lease
+  **and** the freshest activity signal within `window_seconds`. Signals, freshest
+  wins: the lease's own last report (`dhcp`), an address's discovery stamp
+  (`arp` / `ping` / `snmp`) and `ip_mac_history` sightings. A MAC with no lease is
+  not present, whatever else saw it.
+- **Randomized MACs** (locally-administered bit set) carry `randomized: true`:
+  the identity may rotate per network.
+- **Polled DHCP.** Leases from a Windows DHCP server arrive by polling, so their
+  state can lag; `freshness_s` is then the lease-pull interval, and null for
+  agent-reported leases.
+- **Permissions.** Needs `read` on `subnet`; a caller whose grant is scoped to
+  particular subnets is admitted and only ever sees leases and activity in
+  subnets they may read. A MAC seen only elsewhere reads exactly like an
+  unknown MAC. A read-scoped API token may call it (it is a read, the POST only
+  carries the list).
+- **Trash.** Leases and addresses under a trashed scope, subnet or space are
+  never reported as present; restoring brings them back.
+
+The Operator Copilot has the same lookup as `find_device_presence`
+(default-enabled: it exposes nothing `find_dhcp_leases` does not).
 
 ## 13. Network Device Management (SNMP Polling)
 
@@ -2074,7 +2114,7 @@ shows every mapping touching the subnet's CIDR.
 **Feature module `ipam.nat` (#2100).** The whole surface (the
 NAT Mappings page, the routes above, the Dashboard card and the
 subnet / IP detail NAT tab, badges and dialog) can be turned off
-under Settings → Features. While it is off the routes answer 404,
+under Features & Integrations. While it is off the routes answer 404,
 but the rows are kept, and the PAN-OS / Fortinet / Meraki mirrors
 keep writing them. The module ships off, but with no operator
 override it resolves **on** whenever `nat_mapping` holds a row
@@ -2085,7 +2125,7 @@ from "on when there is data": on a fresh install a firewall
 mirror's first NAT rule turns the surface on, and deleting the
 last mapping on an install that never set the toggle turns it
 off. The NAT Mappings page then says the feature is off and links
-to Settings → Features. Turning it on there pins it on.
+to Features & Integrations. Turning it on there pins it on.
 
 ### ✅ 15.19 VXLAN ID surface in the UI
 
@@ -2103,7 +2143,9 @@ settings (plus an optional sub-subnet `child_layout`) and stamps
 them onto blocks or subnets at apply time. ``applies_to`` locks
 each template to one of the two carriers so apply-time semantics
 stay unambiguous. ``force=False`` fills only empty/null target
-columns; ``force=True`` overwrites unconditionally and is the path
+columns; ``force=True`` overwrites unconditionally, except that
+tags and custom fields are merged (the template's keys win, keys the
+template does not hold stay, #4420), and is the path
 ``/reapply-all`` uses to refresh drift across every recorded
 instance (cap 200). ``IPBlockCreate.template_id`` /
 ``SubnetCreate.template_id`` add optional pre-fill on the create
