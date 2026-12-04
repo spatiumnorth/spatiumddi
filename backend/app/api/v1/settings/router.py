@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import hmac
 import json
 import re
 import uuid
@@ -28,6 +29,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
 from app.api.pre_body_auth import PreBodyAuthUploadRoute
+from app.config import settings as _app_settings
 from app.core.agent_wake import HOSTCONFIG_ALL, publish_wake
 from app.core.celery_dispatch import dispatch
 from app.core.config_text import has_control_chars, reject_control_chars
@@ -471,11 +473,18 @@ def _redact_syslog_target(t: Any) -> dict[str, Any]:
 
 
 def _digest(value: Any) -> str:
-    """Short, non-reversible digest of a stored secret-bearing value."""
+    """Short keyed digest (HMAC-SHA256) of a stored secret-bearing value.
+
+    Keyed from the install secret so equal values give equal digests on one
+    install (change detection) and the digest is not a bare hash of the value.
+    """
     if not value:
         return ""
     raw = value if isinstance(value, bytes) else str(value).encode()
-    return hashlib.sha256(raw).hexdigest()[:16]
+    key = hashlib.sha256(
+        b"spatiumddi:settings-audit-digest:" + _app_settings.secret_key.encode()
+    ).digest()
+    return hmac.new(key, raw, hashlib.sha256).hexdigest()[:16]
 
 
 def _ssh_key_fingerprint(public_key: str) -> str:

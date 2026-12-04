@@ -346,7 +346,10 @@ export function FeaturesPage() {
        *  the subsystem still owns servers, zones or scopes, and the response
        *  body names the counts; without this the toggle just snapped back. */}
       {toggleError && (
-        <div className="mx-4 mt-3 flex items-start gap-2 rounded-md border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-700 dark:text-red-300">
+        <div
+          role="alert"
+          className="mx-4 mt-3 flex items-start gap-2 rounded-md border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-700 dark:text-red-300"
+        >
           <span className="flex-1">{toggleError}</span>
           <button
             type="button"
