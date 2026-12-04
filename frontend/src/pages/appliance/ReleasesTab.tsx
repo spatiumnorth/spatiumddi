@@ -1,3 +1,4 @@
+import { copyOrAlert } from "@/lib/clipboard";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -384,9 +385,7 @@ export function ManualApplyModal({
               type="button"
               className="text-xs text-muted-foreground hover:text-foreground"
               onClick={() => {
-                if (navigator.clipboard) {
-                  void navigator.clipboard.writeText(dockerCmd);
-                }
+                void copyOrAlert(dockerCmd);
               }}
             >
               Copy
@@ -403,9 +402,7 @@ export function ManualApplyModal({
               type="button"
               className="text-xs text-muted-foreground hover:text-foreground"
               onClick={() => {
-                if (navigator.clipboard) {
-                  void navigator.clipboard.writeText(k8sCmd);
-                }
+                void copyOrAlert(k8sCmd);
               }}
             >
               Copy

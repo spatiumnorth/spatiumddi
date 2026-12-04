@@ -12,7 +12,7 @@ that feeds a bundle; the stored row records the value it was rendered at, so
 "current" is one integer comparison (the DNS design, ``c4d1e7f90a2b``).
 
 Revision ID: e7a3c91d5b28
-Revises: c4d8e1a7b9f2
+Revises: d7a3c5e91f20
 Create Date: 2026-11-27
 """
 
@@ -24,7 +24,7 @@ from sqlalchemy.dialects.postgresql import UUID
 from alembic import op
 
 revision = "e7a3c91d5b28"
-down_revision = "c4d8e1a7b9f2"
+down_revision = "d7a3c5e91f20"
 branch_labels = None
 depends_on = None
 

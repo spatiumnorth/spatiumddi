@@ -50,4 +50,21 @@ describe("NtpSyncState", () => {
     expect(await screen.findByText("Synchronized")).toBeTruthy();
     expect(screen.queryByText(/expected/)).toBeNull();
   });
+
+  it("names what depends on the clock instead of claiming nothing does (#5193)", async () => {
+    rows.list.mockResolvedValue([row({ ntp_sync_state: "unsynchronized" })]);
+    renderIt();
+    const note = (await screen.findByText(/expected/)).textContent ?? "";
+    expect(note).not.toMatch(/nothing else depends/i);
+    expect(note).toMatch(/MFA/);
+    expect(note).toMatch(/SSO/);
+    expect(note).toMatch(/TSIG/);
+  });
+
+  it("reads an unknown state as unknown, not never-reported (#5193)", async () => {
+    rows.list.mockResolvedValue([row({ ntp_sync_state: "unknown" })]);
+    renderIt();
+    expect(await screen.findByText(/chrony could not be read/)).toBeTruthy();
+    expect(screen.queryByText("Not reported yet")).toBeNull();
+  });
 });

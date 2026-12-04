@@ -102,7 +102,10 @@ function focusSuccessor(successors: FocusSuccessor[]) {
     const el = s();
     if (usable(el)) {
       focusProgrammatic(el);
-      return;
+      // A disabled or hidden control refuses focus (a select-all box with no
+      // selectable row, or one a read-only user cannot use, #5121): try the
+      // next successor rather than leave focus on the body.
+      if (document.activeElement === el) return;
     }
   }
 }
@@ -163,19 +166,27 @@ export function handOffFocusOnRemove(
   if (!(from instanceof HTMLElement)) return;
   // Resolved now: once `from` is gone, so is the bar around it, and walking
   // up from it would never reach the table.
+  const TABLE = 'table, [role="table"], [role="grid"]';
   let near: HTMLElement | null = null;
   let a: HTMLElement | null = from.parentElement;
   for (let i = 0; a && !near && i < 10; i++, a = a.parentElement) {
     near =
       a.querySelector<HTMLElement>(
         'table input[type="checkbox"], [role="grid"] input[type="checkbox"]',
-      ) ?? a.querySelector<HTMLElement>('table, [role="table"], [role="grid"]');
+      ) ?? a.querySelector<HTMLElement>(TABLE);
     if (a.matches("main, body")) break;
   }
-  const nearest: FocusSuccessor = () => near;
+  // The check box is disabled when no row is selectable or the reader may
+  // not delete (#5121); its table is the next successor.
+  const table = near?.closest<HTMLElement>(TABLE) ?? null;
   returnFocus(
     [from],
-    [...(preferred ? [preferred] : []), nearest, ...captureSuccessors(from)],
+    [
+      ...(preferred ? [preferred] : []),
+      () => (near?.matches(":disabled") ? null : near),
+      () => table,
+      ...captureSuccessors(from),
+    ],
   );
 }
 
