@@ -155,6 +155,7 @@ import { useStickyLocation } from "@/lib/stickyLocation";
 import { useAutoSelectOnly } from "@/lib/useAutoSelectOnly";
 import { useSessionState } from "@/lib/useSessionState";
 import { resolveShowFreeRanges } from "@/lib/ipam-free-ranges";
+import { useZoneLabeler } from "@/hooks/useZoneLabeler";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { changedFields, useFreshRow } from "@/hooks/useFreshRow";
 import {
@@ -1006,7 +1007,9 @@ function ZoneOptions({
   /** When set, render a leading "— <label> —" option with empty value. */
   noneOption?: string;
 }) {
-  const fmt = (z: DNSZone) => z.name.replace(/\.$/, "");
+  const label = useZoneLabeler(zones);
+  // ZoneOptions has always shown names without the root dot.
+  const fmt = (z: DNSZone) => label(z).replace(/\.(?= \(|$)/, "");
   const primary = primaryId ? zones.find((z) => z.id === primaryId) : null;
   const additional = zones.filter(
     (z) => additionalIds.includes(z.id) && z.id !== primaryId,
@@ -1363,6 +1366,7 @@ function DnsSettingsSection({
   const availableZones = allAvailableZones.filter(
     (z) => zoneKindForName(z.name) !== "reverse",
   );
+  const zoneLabel = useZoneLabeler(availableZones);
 
   // Displayed values when inheriting
   const displayGroupIds = inherit
@@ -1530,7 +1534,7 @@ function DnsSettingsSection({
               <option value="">— None —</option>
               {availableZones.map((z) => (
                 <option key={z.id} value={z.id}>
-                  {z.name}
+                  {zoneLabel(z)}
                 </option>
               ))}
             </select>
@@ -2426,6 +2430,7 @@ function AdditionalZonesPicker({
   onChange: (ids: string[]) => void;
   disabled: boolean;
 }) {
+  const zoneLabel = useZoneLabeler(allZones);
   const [leftFilter, setLeftFilter] = useState("");
   const [rightFilter, setRightFilter] = useState("");
   const [leftPick, setLeftPick] = useState<Set<string>>(new Set());
@@ -2518,7 +2523,7 @@ function AdditionalZonesPicker({
                     on ? "bg-primary/20" : "hover:bg-muted/50"
                   } disabled:opacity-50`}
                 >
-                  {z.name}
+                  {zoneLabel(z)}
                 </button>
               );
             })
@@ -3979,6 +3984,9 @@ export function AddAddressModal({
     explicitZoneIds.length > 0
       ? allGroupZones.filter((z: DNSZone) => explicitZoneIds.includes(z.id))
       : allGroupZones;
+  // The extra-zones list labels a twin of the chosen zone apart from it
+  // (#5148); ZoneOptions labels the select the same way.
+  const extraZoneLabel = useZoneLabeler(availableZones);
 
   // Pre-select the primary zone (dns_zone_id), or the first zone when the
   // subnet pins no primary. The zones of a subnet can come from several DNS
@@ -4392,7 +4400,7 @@ export function AddAddressModal({
                       />
                       <Globe2 className="h-3 w-3 text-muted-foreground" />
                       <span className="font-mono">
-                        {z.name.replace(/\.$/, "")}
+                        {extraZoneLabel(z).replace(/\.(?= \(|$)/, "")}
                       </span>
                     </label>
                   );
