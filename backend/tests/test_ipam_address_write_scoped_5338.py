@@ -426,3 +426,26 @@ async def test_reader_of_other_subnet_gets_a_clear_refusal(
     assert r.status_code == 403, r.text
     r = await client.delete(f"/api/v1/ipam/addresses/{theirs_id}", headers=h)
     assert r.status_code == 403, r.text
+
+
+@pytest.mark.asyncio
+async def test_scoped_token_of_one_subnet_owner_finds_no_foreign_address(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    """A token bound to the owner's one subnet: an address in a subnet the
+    owner cannot see answers as an unknown id. The router-level token check
+    looks the id up before the handler, so it must not be the one to say it
+    exists (a 403 there against a 404 for an unknown id)."""
+    x, y, _o = await _two_subnets(db_session)
+    mine = await _addr(db_session, x, "10.0.5.60")
+    mine_id = mine.id
+    theirs = await _addr(db_session, y, "10.0.6.60")
+    grants = [*_rw(x), _g("delete", x)]
+    owner = await _make_user(db_session, grants)
+    tok = await _token(db_session, owner, grants)
+
+    await _expect_unknown(client, tok, theirs)
+    r = await client.put(
+        f"/api/v1/ipam/addresses/{mine_id}", json={"description": "tok"}, headers=tok
+    )
+    assert r.status_code == 200, r.text

@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, CurrentUser
+from app.api.token_path_scope import owner_may_know_address
 from app.api.v1.ipam.io_router import router as io_router
 from app.core.agent_wake import collect_wake
 from app.core.dns_names import (
@@ -1773,11 +1774,10 @@ async def _caller_sees_ip(
     subnet's ids, nor read an address out of a refusal. ``cache`` memoises the
     per-subnet set ranges across a bulk request."""
     sid = ip.subnet_id
-    if (
-        user_has_permission(user, "read", "ip_address", ip.id)
-        or user_has_permission(user, "read", "subnet", sid)
-        or user_has_permission(user, "write", "subnet", sid)
-    ):
+    # The owner's grants, not narrowed by a resource-scoped token: a token
+    # bound to another subnet whose owner can see this row keeps its own
+    # refusal (403 on a single route, ``skipped`` in a bulk one), as before.
+    if owner_may_know_address(user, ip):
         return True
     ip_int = int(ipaddress.ip_address(str(ip.address)))
     for action in ("read", "write"):
