@@ -470,3 +470,72 @@ async def test_a_retired_backed_off_op_clears_its_failure(db_session: AsyncSessi
     assert row.attempts == 3
     assert row.last_error is None
     assert row.next_attempt_at is None
+
+
+async def _current_bundle_with_pending_op(
+    db: AsyncSession,
+) -> tuple[DNSServer, dict[str, str], uuid.UUID]:
+    server, zone, headers = await _agent(db)
+    await db.commit()
+    op = _op(server.id, zone, "late", created_at=datetime.now(UTC) - timedelta(seconds=30))
+    db.add(op)
+    await db.commit()
+    await render_and_store(db, server, rendered_by=store.RENDERED_BY_WORKER)
+    await db.commit()
+    return server, headers, op.id
+
+
+async def _slow_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    real = agents_api.refresh_agent_server
+
+    async def slow(db: AsyncSession, server: DNSServer) -> None:
+        await asyncio.sleep(0.1)
+        await real(db, server)
+
+    monkeypatch.setattr(agents_api, "refresh_agent_server", slow)
+
+
+@pytest.mark.asyncio
+async def test_a_poll_past_the_dispatch_deadline_pages_no_ops_5351(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The agent gave up on a poll this slow; marking its page in_flight
+    would dispatch the ops to nobody. They stay pending for the next poll."""
+    server, headers, op_id = await _current_bundle_with_pending_op(db_session)
+    monkeypatch.setattr(settings, "dns_agent_dispatch_deadline_seconds", 0.01, raising=False)
+    await _slow_refresh(monkeypatch)
+    polled = await client.get(CONFIG_URL, headers=headers)
+    assert polled.status_code == 200, polled.text
+    assert polled.headers.get("X-Spatium-Ops-Remaining", "0") in ("0", "")
+    row = (
+        await db_session.execute(
+            select(DNSRecordOp)
+            .where(DNSRecordOp.id == op_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    assert row.state == "pending"
+    assert row.dispatched_poll_at is None
+    # The next, prompt poll ships it.
+    monkeypatch.setattr(settings, "dns_agent_dispatch_deadline_seconds", 45.0, raising=False)
+    again = await client.get(CONFIG_URL, headers=headers)
+    assert again.status_code == 200
+    await db_session.refresh(row)
+    assert row.state == "in_flight"
+
+
+@pytest.mark.asyncio
+async def test_a_fast_poll_still_dispatches_ops_5351(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, headers, op_id = await _current_bundle_with_pending_op(db_session)
+    polled = await client.get(CONFIG_URL, headers=headers)
+    assert polled.status_code == 200, polled.text
+    row = (
+        await db_session.execute(
+            select(DNSRecordOp)
+            .where(DNSRecordOp.id == op_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    assert row.state == "in_flight"
