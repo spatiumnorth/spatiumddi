@@ -1,4 +1,4 @@
-import { useId, useMemo, useState, type ReactNode } from "react";
+import { useId, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router-dom";
 import { Ban, Search, ShieldCheck, ShieldOff } from "lucide-react";
@@ -12,6 +12,7 @@ import {
   type DNSBlockList,
   type DNSQueryLogRow,
 } from "@/lib/api";
+import { Field } from "@/components/ui/field";
 import { Modal } from "@/components/ui/modal";
 import { HeaderMenu, type HeaderMenuItem } from "@/components/ui/header-menu";
 import { AskAIButton } from "@/components/copilot/AskAIButton";
@@ -472,15 +473,6 @@ function responseLabel(l: DNSBlockList): string {
   return l.block_mode === "sinkhole"
     ? `sinkhole ${l.sinkhole_ip ?? "0.0.0.0"}`
     : "NXDOMAIN";
-}
-
-function Field({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <label className="block space-y-1 text-xs font-medium text-muted-foreground">
-      <span>{label}</span>
-      <div className="font-normal text-foreground">{children}</div>
-    </label>
-  );
 }
 
 function ErrorLine({ message }: { message: string | null }) {
