@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ListEmpty } from "@/components/ui/list-read-error";
@@ -20,6 +21,7 @@ import {
   type ASNWhoisState,
 } from "@/lib/api";
 import { HeaderButton } from "@/components/ui/header-button";
+import { FormError } from "@/components/ui/form-error";
 import { Modal } from "@/components/ui/modal";
 import { TagFilterChips } from "@/components/TagFilterChips";
 import { cn } from "@/lib/utils";
@@ -160,11 +162,13 @@ function ConfirmBulkDeleteModal({
   onConfirm,
   onClose,
   pending,
+  error,
 }: {
   count: number;
   onConfirm: () => void;
   onClose: () => void;
   pending: boolean;
+  error?: string | null;
 }) {
   return (
     <Modal title="Delete ASNs" onClose={onClose}>
@@ -177,6 +181,7 @@ function ConfirmBulkDeleteModal({
           VRFs, routers, providers and Looking Glass peers and routes that carry
           it are kept and have their ASN cleared.
         </p>
+        <FormError>{error}</FormError>
         <div className="flex justify-end gap-2 pt-2">
           <button
             onClick={onClose}
@@ -391,6 +396,8 @@ export function AsnsPage() {
 
   const bulkDelete = useMutation({
     mutationFn: () => asnsApi.bulkDelete(Array.from(selected)),
+    // A retry from inside the confirm drops the last refusal while it runs.
+    onMutate: () => setBulkError(null),
     onSuccess: () => {
       setBulkError(null);
       setSelected(new Set());
@@ -494,7 +501,10 @@ export function AsnsPage() {
           <div className="mt-3 flex flex-wrap items-center gap-2 rounded-md border bg-muted/20 px-3 py-2">
             <span className="text-xs font-medium">Bulk:</span>
             <button
-              onClick={() => setConfirmDelete(true)}
+              onClick={() => {
+                setBulkError(null);
+                setConfirmDelete(true);
+              }}
               className="inline-flex items-center gap-1 rounded-md bg-destructive px-2 py-1 text-xs text-destructive-foreground hover:bg-destructive/90 disabled:cursor-not-allowed disabled:opacity-50"
               {...deleteGate}
             >
@@ -502,13 +512,18 @@ export function AsnsPage() {
             </button>
             <span className="h-4 w-px bg-border" />
             <button
-              onClick={() => setSelected(new Set())}
+              onClick={(e) => {
+                handOffFocusOnRemove(e.currentTarget);
+                setSelected(new Set());
+              }}
               className="rounded-md border px-2 py-1 text-xs hover:bg-accent"
             >
               Clear
             </button>
-            {bulkError && (
-              <span className="ml-2 text-xs text-red-600">{bulkError}</span>
+            {bulkError && !confirmDelete && (
+              <span role="alert" className="ml-2 text-xs text-red-600">
+                {bulkError}
+              </span>
             )}
           </div>
         )}
@@ -537,8 +552,10 @@ export function AsnsPage() {
                     setSearch("");
                     setTagFilters([]);
                   }}
+                  gate={writeGate}
+                  hint="Add one to start the registry."
                 >
-                  No ASNs tracked yet — add one to start the registry.
+                  No ASNs tracked yet.
                 </ListEmpty>
               </p>
               <button
@@ -612,6 +629,7 @@ export function AsnsPage() {
         <ConfirmBulkDeleteModal
           count={selected.size}
           pending={bulkDelete.isPending}
+          error={bulkError}
           onConfirm={() => bulkDelete.mutate()}
           onClose={() => setConfirmDelete(false)}
         />

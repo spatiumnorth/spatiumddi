@@ -70,6 +70,12 @@ const TARGET: AuditForwardTarget = {
   smtp_reply_to: "",
   min_severity: null,
   resource_types: null,
+  stream_dns_query_log: false,
+  stream_dhcp_activity_log: false,
+  log_stream_filters: null,
+  dns_query_sample_percent: 100,
+  log_stream_dropped_total: 0,
+  log_stream_last_drop_at: null,
   created_at: "2026-10-01T00:00:00Z",
   modified_at: "2026-10-01T00:00:00Z",
 };
@@ -297,5 +303,67 @@ describe("Test result wording (#4237)", () => {
   it("a confirmed delivery still says delivered", async () => {
     await runTest({ status: "ok", target: "collector" });
     expect(screen.getByText("delivered to collector")).toBeTruthy();
+  });
+});
+
+describe("a Test result is announced (#4966)", () => {
+  it("announces a failed Test and keeps it past the old timeout", async () => {
+    api.test.mockRejectedValue({
+      response: { status: 502, data: { detail: "delivery failed: refused" } },
+    });
+    api.list.mockResolvedValue([TARGET]);
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <AuditForwardTargets isSuperadmin />
+      </QueryClientProvider>,
+    );
+    await screen.findByText("https://collector.example.test/…");
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await act(async () => {
+        fireEvent.click(
+          screen.getByTitle("Send a synthetic event to this target"),
+        );
+      });
+      const alert = await screen.findByRole("alert");
+      expect(alert.textContent).toContain("delivery failed");
+      await act(async () => {
+        vi.advanceTimersByTime(60_000);
+      });
+      expect(screen.getByRole("alert").textContent).toContain(
+        "delivery failed",
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not announce a successful Test", async () => {
+    api.test.mockResolvedValue({
+      status: "ok",
+      target: "collector.example.test",
+    });
+    api.list.mockResolvedValue([TARGET]);
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <AuditForwardTargets isSuperadmin />
+      </QueryClientProvider>,
+    );
+    await screen.findByText("https://collector.example.test/…");
+    await act(async () => {
+      fireEvent.click(
+        screen.getByTitle("Send a synthetic event to this target"),
+      );
+    });
+    await screen.findByText(/delivered to/);
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

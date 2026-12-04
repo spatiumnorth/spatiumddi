@@ -1,4 +1,7 @@
 import { useCredentialReask } from "@/hooks/useCredentialReask";
+import { Field } from "@/components/ui/field";
+import { FreshEdit } from "@/components/FreshEdit";
+import { changedFields } from "@/hooks/useFreshRow";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -313,6 +316,7 @@ export function PanosPage() {
                           </button>
                           {tr && (
                             <div
+                              role={tr.ok ? "status" : "alert"}
                               className={`mt-1 max-w-xs truncate text-[11px] ${
                                 tr.ok
                                   ? "text-emerald-600 dark:text-emerald-400"
@@ -380,7 +384,18 @@ export function PanosPage() {
       </div>
 
       {showCreate && <FirewallModal onClose={() => setShowCreate(false)} />}
-      {edit && <FirewallModal firewall={edit} onClose={() => setEdit(null)} />}
+      {edit && (
+        <FreshEdit
+          row={edit}
+          queryKeys={[["panos-firewalls"]]}
+          title="Edit Palo Alto Firewall"
+          onClose={() => setEdit(null)}
+        >
+          {(fresh) => (
+            <FirewallModal firewall={fresh} onClose={() => setEdit(null)} />
+          )}
+        </FreshEdit>
+      )}
       {objectsFor && (
         <ObjectsModal
           firewall={objectsFor}
@@ -636,6 +651,7 @@ export function FirewallModal({
         username: authMode === "keygen" && username ? username : undefined,
         password: authMode === "keygen" && password ? password : undefined,
       }),
+    onMutate: () => setTestResult(null),
     onSuccess: (result) => {
       setTestResult(result);
       // A keygen test mints and returns a fresh API key — capture it into the
@@ -676,7 +692,12 @@ export function FirewallModal({
         };
         if (caBundlePem) update.ca_bundle_pem = caBundlePem;
         if (apiKey) update.api_key = apiKey;
-        return panosApi.update(firewall!.id, update);
+        // Send only what the operator changed against the row read when the
+        // dialog opened (#4370), so a field another client set since is not
+        // put back. A secret left blank is never in `update`, so it is kept.
+        const body = changedFields(firewall!, update);
+        if (Object.keys(body).length === 0) return Promise.resolve(firewall!);
+        return panosApi.update(firewall!.id, body);
       }
       const create: PANOSFirewallCreate = {
         name,
@@ -862,10 +883,17 @@ export function FirewallModal({
         )}
 
         <div className="space-y-2 border-t pt-3">
-          <label className="block text-xs font-medium text-muted-foreground">
+          <span
+            id="panos-authentication-label"
+            className="block text-xs font-medium text-muted-foreground"
+          >
             Authentication
-          </label>
-          <div className="flex flex-wrap gap-4 text-sm">
+          </span>
+          <div
+            role="radiogroup"
+            aria-labelledby="panos-authentication-label"
+            className="flex flex-wrap gap-4 text-sm"
+          >
             <label className="flex cursor-pointer items-center gap-2">
               <input
                 type="radio"
@@ -994,6 +1022,7 @@ export function FirewallModal({
           </button>
           {testResult && (
             <span
+              role={testResult.ok ? "status" : "alert"}
               className={`text-xs ${
                 testResult.ok
                   ? "text-emerald-600 dark:text-emerald-400"
@@ -1231,26 +1260,6 @@ function CopyablePre({ text, label }: { text: string; label: string }) {
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
-
-function Field({
-  label,
-  hint,
-  children,
-}: {
-  label: string;
-  hint?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="space-y-1">
-      <label className="block text-xs font-medium text-muted-foreground">
-        {label}
-      </label>
-      {children}
-      {hint && <p className="text-[11px] text-muted-foreground/70">{hint}</p>}
-    </div>
-  );
-}
 
 function errMsg(e: unknown, fallback: string): string {
   const ae = e as {
