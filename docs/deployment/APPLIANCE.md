@@ -2817,6 +2817,64 @@ carries no `mdadm` (anything built before #999 added it) is refused
 before GRUB is pointed at it: its initrd could not assemble the array,
 and the node would stop in the initramfs.
 
+### Putting /var on a separate disk (#3311)
+
+`/var` is the part of the appliance that grows: the k3s image store,
+PostgreSQL, Redis, logs, backups and slot images. The installer can keep
+the operating system on one disk and put `/var` on a second one, so a
+small fast OS disk can sit beside a large data disk. It is **opt-in**:
+the default stays one disk. Offered in the picker after the target disk
+(and after the RAID1 question) whenever a second eligible disk of at
+least 20 GiB exists; `var_disk:` preseeds it.
+
+| Layout | OS disk | Second disk |
+|---|---|---|
+| One disk (default) | `bios_boot` p1 (x86-64 only), `ESP` p2 512 MiB, `state` p3 256 MiB, `root_A` p4 8 GiB, `root_B` p5 8 GiB, `var` p6 the rest | none |
+| RAID1 mirror (`mirror_disk:`) | the same six partitions, `state` / `root_A` / `root_B` / `var` as md arrays across both disks | identical table; its own ESP (`ESP2`) |
+| Split (`var_disk:`) | p1 to p5 as above, **no p6**; the rest of the disk is left unallocated | `var` p1, the whole disk, GPT type Linux /var |
+
+On a split install `/var` is still mounted by `LABEL=var`, the same
+image-baseline `fstab` line every layout uses, so nothing about the A/B
+slot switch, `spatium-grub-render` or a rollback changes: slots are found
+by GPT name on the OS disk, and `/var` is found by label wherever it is.
+The second disk's filesystem is formatted with the label `var`; the
+first-boot and slot-upgrade code already reach it only through `/var`.
+
+**Refusals** (each stops the install before anything is written):
+
+- The data disk is the OS disk, by any name (a multipath LUN can wear two).
+- The data disk is smaller than 20 GiB. This is its own floor; the OS disk
+  keeps the 32 GiB floor of the shared layout, so a 64 GiB OS disk plus a
+  1 TB data disk works and a 24 GiB OS disk does not (lowering the shared
+  floor is a follow-up).
+- The data disk is the live install medium, or is a member of someone
+  else's md array, or is one path of a multipath device. These are the
+  same hazard checks the OS disk gets.
+- `var_disk` together with `mirror_disk`. A mirrored data disk is not
+  supported in this pass; use one or the other.
+- A preseeded `var_disk` that does not exist or cannot be used. It is
+  never downgraded to a single-disk install, because that would put
+  `/var` on the OS disk the operator meant to keep it off.
+
+**If the data disk is missing at boot** the appliance does not boot
+normally: `/var` is never replaced silently by a directory on the OS
+disk. Reattach the disk, or reinstall.
+
+**Reinstall with Keep /var and STATE.** The reinstall offer works on a
+split install. The installer finds the data disk from the OS disk: the
+one other disk that carries a partition labelled `var` and nothing else.
+If two disks claim to be `/var`, or `var` shares its disk with other
+partitions, the offer is withheld and the full install is the only
+option. The data disk is never wiped on this path, and a split install
+can only be reinstalled as a split install (to move `/var` back to a
+single disk, take the full install). Moving `/var` to a new disk on an
+appliance that is already installed is not covered: that is a migration
+tool and a separate follow-up.
+
+The answer file the installer exports records `var_disk:`, and STATE
+carries `var_disk_by_id`. The console Disks row lists `/var` by its own
+mount, so a split install shows both disks without a change.
+
 ### Installing onto a multipath SAN LUN (#999 Part C3)
 
 The picker now lists multipath **maps** (`/dev/mapper/mpathX`) with

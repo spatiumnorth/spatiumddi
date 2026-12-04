@@ -503,6 +503,9 @@ except ImportError:  # pragma: no cover - image always ships python3-yaml
 # preseeded target_disk below this halts loudly (the interactive picker
 # would have refused + re-prompted, but a headless run has no operator).
 MIN_DISK_GIB = 32
+# Floor for a separate /var disk (#3311) — mirror spatium-install's
+# VAR_DISK_MIN_GIB.
+VAR_DISK_MIN_GIB = 20
 
 
 # Accumulated resolved values (non-secret) and secrets, written out at
@@ -814,6 +817,53 @@ if target_spec:
                         if not mirror_spec.startswith("/dev/disk/by-"):
                             note(
                                 f"mirror_disk {mirror_spec!r} is not a stable "
+                                "/dev/disk/by-id or by-path id; prefer one for "
+                                "fleet rollouts"
+                            )
+
+            # ── #3311 — optional separate /var disk ──────────────────
+            #
+            # Same stance as mirror_disk: only considered once the target
+            # is accepted, and a disk that cannot be used is a hard stop,
+            # because silently installing single-disk would put /var on
+            # the small OS disk the operator meant to keep it off.
+            var_spec = as_str(ps.get("var_disk"))
+            if var_spec:
+                vreal, vwhy = resolve_disk(var_spec)
+                if vreal is None:
+                    fail(
+                        (vwhy or f"var_disk {var_spec!r} does not exist").replace(
+                            "target_disk", "var_disk", 1
+                        )
+                        + " — refusing rather than installing /var on the OS "
+                        "disk"
+                    )
+                elif vreal == real:
+                    fail(
+                        f"var_disk {var_spec!r} resolves to the same device "
+                        f"as target_disk ({real}) — leave var_disk out to "
+                        "keep /var on the OS disk"
+                    )
+                elif env.get("MIRROR_MODE") == "yes" or as_str(ps.get("mirror_disk")):
+                    fail(
+                        "var_disk and mirror_disk cannot be combined: a "
+                        "mirrored data disk is not supported yet. Use one or "
+                        "the other"
+                    )
+                else:
+                    vbytes = disk_size_bytes(vreal)
+                    if vbytes is not None and vbytes < VAR_DISK_MIN_GIB * 1024**3:
+                        fail(
+                            f"var_disk {var_spec!r} is {vbytes // 1024**3} GiB "
+                            f"— below the {VAR_DISK_MIN_GIB} GiB minimum for a "
+                            "separate /var disk"
+                        )
+                    else:
+                        env["VAR_DISK"] = vreal
+                        env["PRESEED_HAS_VAR_DISK"] = "1"
+                        if not var_spec.startswith("/dev/disk/by-"):
+                            note(
+                                f"var_disk {var_spec!r} is not a stable "
                                 "/dev/disk/by-id or by-path id; prefer one for "
                                 "fleet rollouts"
                             )
