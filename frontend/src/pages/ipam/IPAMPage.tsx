@@ -17340,6 +17340,10 @@ export function SpaceSection({
   const [subnetToDelete, setSubnetToDelete] = useState<Subnet | null>(null);
   const [blockToDelete, setBlockToDelete] = useState<IPBlock | null>(null);
   const [dndError, setDndError] = useState<string | null>(null);
+  // The move error's Dismiss hands focus back to this space's own row in
+  // the tree (#5320); left to the default it would reach past the tree
+  // into the detail pane's address table.
+  const spaceButtonRef = useRef<HTMLButtonElement>(null);
   const qc = useQueryClient();
   // #3392 — the right-click New / Edit items ask what the header's twins ask.
   // Edit Space names the space: a grant scoped to it may edit it (#3039).
@@ -17620,6 +17624,7 @@ export function SpaceSection({
               {expanded ? "−" : "+"}
             </button>
             <button
+              ref={spaceButtonRef}
               onClick={onSelectSpace}
               className="flex flex-1 items-center gap-1 min-w-0"
             >
@@ -17767,7 +17772,10 @@ export function SpaceSection({
             aria-label="Dismiss"
             title="Dismiss"
             onClick={(e) => {
-              handOffFocusOnRemove(e.currentTarget);
+              handOffFocusOnRemove(
+                e.currentTarget,
+                () => spaceButtonRef.current,
+              );
               setDndError(null);
             }}
             className="text-destructive hover:opacity-70"

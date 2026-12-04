@@ -3360,7 +3360,10 @@ function ServerDetailView({
               </button>
               <button
                 type="button"
-                onClick={() => setAdoptConflict(null)}
+                onClick={(e) => {
+                  handOffFocusOnRemove(e.currentTarget);
+                  setAdoptConflict(null);
+                }}
                 className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-accent"
               >
                 dismiss
