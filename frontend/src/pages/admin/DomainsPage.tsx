@@ -553,9 +553,14 @@ export function DomainsPage() {
             <span className="text-sm">{selected.size} selected</span>
             <div className="flex gap-2">
               <button
-                onClick={() => bulkRefresh.mutate(Array.from(selected))}
-                disabled={bulkRefresh.isPending}
-                className="inline-flex items-center gap-1.5 rounded-md border bg-background px-3 py-1.5 text-sm hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+                onClick={() => {
+                  // aria-disabled, not disabled: a disabled button drops
+                  // keyboard focus to the page body (#5208).
+                  if (bulkRefresh.isPending) return;
+                  bulkRefresh.mutate(Array.from(selected));
+                }}
+                aria-disabled={bulkRefresh.isPending}
+                className="inline-flex items-center gap-1.5 rounded-md border bg-background px-3 py-1.5 text-sm hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
                 {...writeGate}
               >
                 <RefreshCw
@@ -568,18 +573,24 @@ export function DomainsPage() {
               </button>
               <button
                 onClick={(e) => {
+                  // aria-disabled, not disabled: the button keeps focus
+                  // until the bar goes and the hand-off moves it (#5208).
+                  if (bulkDel.isPending) return;
                   if (
                     confirm(
                       `Delete ${selected.size} selected domain(s)? This cannot be undone.`,
                     )
                   ) {
-                    // The bar goes when the selection clears (#5121).
-                    handOffFocusOnRemove(e.currentTarget);
-                    bulkDel.mutate(Array.from(selected));
+                    // The bar goes when the selection clears (#5121), once
+                    // the request answers, however long that takes (#5208).
+                    const settled = bulkDel
+                      .mutateAsync(Array.from(selected))
+                      .catch(() => {});
+                    handOffFocusOnRemove(e.currentTarget, undefined, settled);
                   }
                 }}
-                disabled={bulkDel.isPending}
-                className="inline-flex items-center gap-1.5 rounded-md border bg-background px-3 py-1.5 text-sm text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-red-950/30"
+                aria-disabled={bulkDel.isPending}
+                className="inline-flex items-center gap-1.5 rounded-md border bg-background px-3 py-1.5 text-sm text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50 dark:hover:bg-red-950/30"
                 {...deleteGate}
               >
                 <Trash2 className="h-3.5 w-3.5" />
