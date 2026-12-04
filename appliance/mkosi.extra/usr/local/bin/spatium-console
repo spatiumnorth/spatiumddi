@@ -4206,6 +4206,11 @@ def collect_kube_snapshot(nodename: str, prev: dict | None, now: float | None = 
         remote[remote_node] = {
             "ts": started, "pods": _pods_to_list(pod_stats_from_summary(remote_summary))
         }
+    elif remote_node:
+        # A node whose kubelet did not answer drops out of Top pods, as it
+        # did when every node was fetched each tier, instead of showing its
+        # last numbers until it answers again.
+        remote.pop(remote_node, None)
     return {
         "ts": started,
         "fails": 0 if ok else int(prev.get("fails") or 0) + 1,
@@ -4233,13 +4238,13 @@ def shared_kube_snapshot(nodename: str, now: float | None = None) -> dict:
     snap_path = run_dir / "kube-snapshot.json"
     clock = now if now is not None else time.time()
 
-    def fresh(s: dict | None) -> bool:
-        return bool(s) and 0 <= clock - float(s.get("ts") or 0) < snapshot_interval(
+    def fresh(s: dict | None, at: float) -> bool:
+        return bool(s) and 0 <= at - float(s.get("ts") or 0) < snapshot_interval(
             int(s.get("fails") or 0)
         )
 
     prev = _read_snapshot(snap_path)
-    if fresh(prev):
+    if fresh(prev, clock):
         return prev  # type: ignore[return-value]
     try:
         run_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -4257,17 +4262,25 @@ def shared_kube_snapshot(nodename: str, now: float | None = None) -> dict:
                     # The holder is wedged; serve what we have, or fetch.
                     return prev or collect_kube_snapshot(nodename, prev, clock)
                 time.sleep(0.1)
-        # The other instance may have refreshed while we waited.
+        # The other instance may have refreshed while we waited. Judge it
+        # against the clock NOW: its stamp can be later than ``clock``, read
+        # before the wait, and a negative age reads as stale.
+        if now is None:
+            clock = time.time()
         latest = _read_snapshot(snap_path)
-        if fresh(latest):
+        if fresh(latest, clock):
             return latest  # type: ignore[return-value]
         snap = collect_kube_snapshot(nodename, latest or prev, clock)
+        tmp = snap_path.with_suffix(f".{os.getpid()}.tmp")
         try:
-            tmp = snap_path.with_suffix(f".{os.getpid()}.tmp")
             tmp.write_text(json.dumps(snap), encoding="utf-8")
             os.replace(tmp, snap_path)
-        except OSError:
-            pass  # sharing is an optimisation; this instance still has it
+        except (OSError, TypeError, ValueError):
+            # Sharing is an optimisation; this instance still has the data.
+            try:
+                tmp.unlink()
+            except OSError:
+                pass  # never written, or already gone
         return snap
 
 
@@ -5285,6 +5298,12 @@ def do_login(tty_path: str) -> None:
     # the dashboard's last frame visible until the operator types.
     args = ["agetty", "-o", "-p -- \\u", "--noclear", "--keep-baud",
             tty_name, "linux"]
+    # #5350 — the unit runs the dashboard at Nice=10; the login shell this
+    # becomes is the operator's recovery console, so give it normal priority.
+    try:
+        os.setpriority(os.PRIO_PROCESS, 0, 0)
+    except OSError:
+        pass  # not permitted outside the unit (no CAP_SYS_NICE); keep going
     try:
         os.execvp(args[0], args)
     except FileNotFoundError:

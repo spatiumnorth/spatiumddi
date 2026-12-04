@@ -232,11 +232,89 @@ def test_recovery_returns_to_the_normal_interval(
     assert snap["fails"] == 0 and console["snapshot_interval"](snap["fails"]) == 5
 
 
+def test_a_node_that_stops_answering_drops_out_of_top_pods(
+    run_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Its last numbers are not shown as current while its kubelet is down."""
+    console = _console()
+    kubectl = _Kubectl(2)
+    monkeypatch.setattr(subprocess, "run", kubectl)
+    t0 = time.time()
+    console["shared_kube_snapshot"](LOCAL, now=t0)
+    snap = console["shared_kube_snapshot"](LOCAL, now=t0 + 3600)
+    assert "node-1" in {v[2] for v in console["merge_pod_stats"](snap, LOCAL).values()}
+
+    real = kubectl.__call__
+
+    def node1_down(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        if argv[3:4] == ["--raw"] and "/nodes/node-1/" in argv[4]:
+            kubectl.argvs.append(argv)
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="timeout")
+        return real(argv, **kw)
+
+    monkeypatch.setattr(subprocess, "run", node1_down)
+    snap = console["shared_kube_snapshot"](LOCAL, now=t0 + 7200)
+    assert {v[2] for v in console["merge_pod_stats"](snap, LOCAL).values()} == {LOCAL}
+
+
+def test_a_snapshot_written_during_the_wait_is_served(
+    run_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The other instance refreshed while this one waited for the lock: its
+    snapshot is stamped after this call began, and must read as fresh, not
+    as one from the future."""
+    console = _console()
+    kubectl = _Kubectl(1)
+    monkeypatch.setattr(subprocess, "run", kubectl)
+    run_dir.mkdir(parents=True)
+    holder = open(run_dir / "kube-snapshot.lock", "a+")
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    out: list[dict] = []
+    waiter = threading.Thread(target=lambda: out.append(console["shared_kube_snapshot"](LOCAL)))
+    waiter.start()
+    time.sleep(0.3)
+    snap = {"ts": time.time(), "fails": 0, "nodes": [{"name": LOCAL}], "pods": []}
+    (run_dir / "kube-snapshot.json").write_text(json.dumps(snap))
+    fcntl.flock(holder, fcntl.LOCK_UN)
+    holder.close()
+    waiter.join(timeout=15)
+    assert out and out[0]["ts"] == snap["ts"]
+    assert kubectl.argvs == [], "the waiter fetched again what the holder had just fetched"
+
+
+def test_the_operator_login_does_not_inherit_the_dashboards_nice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F1 execs agetty in the unit's process; the shell it leads to is the
+    operator's recovery console and runs at normal priority."""
+    tree = ast.parse(CONSOLE.read_text(encoding="utf-8"))
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "do_login")
+    namespace: dict[str, Any] = {"os": os}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(CONSOLE), "exec"), namespace)
+    calls: list[tuple] = []
+
+    class Exec(Exception):
+        pass
+
+    def execvp(*a: Any) -> None:
+        calls.append(("execvp", a[0]))
+        raise Exec
+
+    monkeypatch.setattr(os, "setpriority", lambda *a: calls.append(("setpriority", a)))
+    monkeypatch.setattr(os, "execvp", execvp)
+    with pytest.raises(Exec):
+        namespace["do_login"]("/dev/tty1")
+    assert calls == [("setpriority", (os.PRIO_PROCESS, 0, 0)), ("execvp", "agetty")]
+
+
 @pytest.mark.parametrize("unit", ["spatium-console.service", "spatium-console@.service"])
-def test_the_units_cap_and_deprioritise_the_dashboard(unit: str) -> None:
+def test_the_units_deprioritise_the_dashboard_without_a_hard_cap(unit: str) -> None:
+    """CPUWeight + Nice yield to the node under load. A CPUQuota would also
+    throttle the tier's forks on an idle node, past their timeouts, and cap
+    the operator's htop / nmtui / slot-rollback children."""
     text = (UNITS / unit).read_text()
     lines = {ln.strip() for ln in text.splitlines()}
-    assert "CPUQuota=25%" in lines
+    assert not any(ln.startswith("CPUQuota=") for ln in lines)
     assert "CPUWeight=20" in lines
     assert "Nice=10" in lines
     assert "RuntimeDirectory=spatium-console" in lines
