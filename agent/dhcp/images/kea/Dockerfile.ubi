@@ -72,11 +72,13 @@ RUN set -eu; \
     make -j"$(nproc)"; make install; make install DESTDIR=/stage; \
     cp LICENSE /licenses-src/log4cplus-LICENSE
 
-ARG KEA_VERSION=3.0.5
-ARG KEA_SHA256=03ac2443f75b56c8c58144e2929230ce430cf7a2f85f0e2c056fb14933feb5eb
+ARG KEA_VERSION=3.2.1
+ARG KEA_SHA256=3478220be62b3aa361a2c7f97d5d2989b934f7864e82d4bd17056e1e208b9735
 # ISC's release signing key, from the key block ISC publishes at
-# https://www.isc.org/pgpkey/ (https://www.isc.org/docs/isc-keyblock.asc).
-ARG KEA_PGP_FPR=DA6A3508E672A49DD382AFD95B8F4D91B88ED909
+# https://www.isc.org/pgpkey/ (https://www.isc.org/docs/isc-keyblock.asc). The
+# 3.2.1 tarball is signed by the (Code-Signing) key 090A...71DB, not the DA6A...
+# key that signed 3.0.5; both are in the same key block.
+ARG KEA_PGP_FPR=090A2A07923F925B5767803A42E5DF78C83271DB
 # Kea 3.0 refuses hook libraries / sockets / leases / logs outside its COMPILED-IN
 # directories (see the path note in the Alpine Dockerfile and render_kea.py), and
 # the config hardcodes /usr/lib/kea/hooks, /run/kea, /var/lib/kea, /var/log/kea.
