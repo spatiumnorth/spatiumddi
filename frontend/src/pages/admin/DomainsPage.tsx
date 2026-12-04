@@ -422,19 +422,40 @@ export function DomainsPage() {
   // task will own real rate-limiting.
   const bulkRefresh = useMutation({
     mutationFn: async (ids: string[]) => {
+      // One refused row does not abort the batch, but the batch then says
+      // how many were refused and why (#5274). An unreachable RDAP server is
+      // not a refusal: the endpoint answers 200 with the row marked
+      // unreachable, so what lands here is the request itself refused.
+      let failed = 0;
+      let first: unknown = null;
       for (const id of ids) {
         try {
           await domainsApi.refreshWhois(id);
-        } catch {
-          // Swallow per-row errors so one slow / dead RDAP server
-          // doesn't abort the whole batch.
+        } catch (e) {
+          failed += 1;
+          if (first === null) first = e;
         }
       }
+      if (failed > 0) {
+        throw new Error(
+          `${failed} of ${countNoun(ids.length, "domain")} not refreshed: ${formatApiError(first, "request failed")}`,
+        );
+      }
     },
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["domains"] }),
+    // The rows that did refresh are read again either way.
+    onSettled: () => qc.invalidateQueries({ queryKey: ["domains"] }),
   });
 
+  // A bulk action's message is about the selection it ran on; changing the
+  // selection clears it (#5274). Only a settled error is cleared, so an
+  // in-flight request keeps its pending state.
+  function clearBulkErrors() {
+    if (bulkDel.isError) bulkDel.reset();
+    if (bulkRefresh.isError) bulkRefresh.reset();
+  }
+
   function toggleSelect(id: string) {
+    clearBulkErrors();
     setSelected((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -444,6 +465,7 @@ export function DomainsPage() {
   }
 
   function toggleSelectAll() {
+    clearBulkErrors();
     if (selected.size === items.length) {
       setSelected(new Set());
     } else {
@@ -566,6 +588,19 @@ export function DomainsPage() {
             </div>
           </div>
         )}
+        {/* A refused or failed bulk action says why (#5274). Each message
+            clears when its button is pressed again, on success, or when the
+            selection changes. */}
+        <FormError>
+          {bulkDel.error != null
+            ? formatApiError(bulkDel.error, "Bulk delete failed")
+            : null}
+        </FormError>
+        <FormError>
+          {bulkRefresh.error != null
+            ? formatApiError(bulkRefresh.error, "Bulk refresh WHOIS failed")
+            : null}
+        </FormError>
 
         {/* Table */}
         <div className="rounded-lg border bg-card">
