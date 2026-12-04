@@ -212,3 +212,150 @@ async def test_existing_wrong_family_row_still_readable_and_flagged(
     r = await client.put(f"/api/v1/dns/pool-members/{bad.id}", headers=h, json={"enabled": False})
     assert r.status_code == 200, r.text
     assert r.json()["family_mismatch"] is True
+
+
+@pytest.mark.asyncio
+async def test_rename_round_trip_through_apex_and_wildcard(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Every hop deletes both members' rows at the old owner and creates them
+    at the new one, on every server; the last hop lands back where it began."""
+    h, pool_id, server_id = await _setup(db_session)
+    url = f"/api/v1/dns/pools/{pool_id}"
+    hops = [("www", "@"), ("@", "*"), ("*", "api"), ("api", "www")]
+    fqdn = {"@": "example.com.", "*": "*.example.com."}
+    seen = 0
+    for old, new in hops:
+        r = await client.put(url, headers=h, json={"record_name": new})
+        assert r.status_code == 200, r.text
+        assert r.json()["record_name"] == new
+        recs = await _records(db_session, pool_id)
+        assert {(x.name, x.fqdn, x.value) for x in recs} == {
+            (new, fqdn.get(new, f"{new}.example.com."), a) for a in ("192.0.2.1", "192.0.2.2")
+        }
+        ops = await _ops(db_session, server_id)
+        step = ops[seen:]
+        seen = len(ops)
+        assert sorted((o.op, o.record["name"], o.record["value"]) for o in step) == sorted(
+            [("delete", old, a) for a in ("192.0.2.1", "192.0.2.2")]
+            + [("create", new, a) for a in ("192.0.2.1", "192.0.2.2")]
+        ), (old, new)
+        # per-RR deletes, so a sibling at the old owner is not swept with them
+        assert {o.record["rrset_action"] for o in step if o.op == "delete"} == {"delete_value"}
+
+
+@pytest.mark.asyncio
+async def test_rename_refuses_underscore_case_clash_and_type_change(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h, pool_id, server_id = await _setup(db_session)
+    pool = await db_session.get(DNSPool, pool_id)
+    db_session.add(
+        DNSPool(group_id=pool.group_id, zone_id=pool.zone_id, name="o", record_name="api")
+    )
+    await db_session.commit()
+    url = f"/api/v1/dns/pools/{pool_id}"
+    # BIND's check-names refuses an underscore owner for an A record
+    assert (await client.put(url, headers=h, json={"record_name": "_x"})).status_code == 422
+    # owner names compare case-insensitively: API is the other pool's api
+    assert (await client.put(url, headers=h, json={"record_name": "API"})).status_code == 409
+    # a type change is refused, not dropped with a 200
+    r = await client.put(url, headers=h, json={"record_type": "AAAA"})
+    assert r.status_code == 422, r.text
+    assert "record type" in r.text
+    assert (await client.put(url, headers=h, json={"record_type": "A"})).status_code == 200
+    db_session.expire_all()
+    pool = await db_session.get(DNSPool, pool_id)
+    assert (pool.record_name, pool.record_type) == ("www", "A")
+    assert await _ops(db_session, server_id) == []
+
+
+@pytest.mark.asyncio
+async def test_wrong_family_member_is_withdrawn_and_never_rendered(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A legacy IPv6 member of an A pool, marked healthy with a rendered A row
+    (what #5333 found on a live system), loses that row on the next reconcile
+    and gets none back; a second one with no row is never given one."""
+    h, pool_id, server_id = await _setup(db_session)
+    pool = await db_session.get(DNSPool, pool_id)
+    bad = DNSPoolMember(
+        pool_id=pool_id, address="2001:db8::5", enabled=True, last_check_state="healthy"
+    )
+    fresh_bad = DNSPoolMember(
+        pool_id=pool_id, address="2001:db8::6", enabled=True, last_check_state="healthy"
+    )
+    db_session.add_all([bad, fresh_bad])
+    await db_session.flush()
+    db_session.add(
+        DNSRecord(
+            zone_id=pool.zone_id,
+            name="www",
+            fqdn="www.example.com.",
+            record_type="A",
+            value="2001:db8::5",
+            ttl=30,
+            pool_member_id=bad.id,
+        )
+    )
+    await db_session.commit()
+    # a TTL edit runs the reconcile
+    r = await client.put(f"/api/v1/dns/pools/{pool_id}", headers=h, json={"ttl": 60})
+    assert r.status_code == 200, r.text
+    recs = await _records(db_session, pool_id)
+    assert sorted(x.value for x in recs) == ["192.0.2.1", "192.0.2.2"]
+    ops = await _ops(db_session, server_id)
+    assert not [o for o in ops if o.op == "create" and ":" in str(o.record.get("value"))]
+    assert [(o.op, o.record["value"]) for o in ops if ":" in str(o.record.get("value"))] == [
+        ("delete", "2001:db8::5")
+    ]
+    # the list says it is not live
+    r = await client.get("/api/v1/dns/pools", headers=h)
+    entry = next(p for p in r.json() if p["id"] == str(pool_id))
+    assert entry["live_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_health_check_reports_wrong_family_member_unhealthy(
+    db_session: AsyncSession,
+) -> None:
+    """Even with hc_type none (every member healthy), a wrong-family member is
+    reported unhealthy with the reason, so the card says why it is out."""
+    from app.services.dns.pool_healthcheck import run_check
+
+    pool = DNSPool(name="p", record_name="www", record_type="A", hc_type="none")
+    bad = DNSPoolMember(address="2001:db8::5")
+    good = DNSPoolMember(address="192.0.2.1")
+    res = await run_check(pool, bad)
+    assert res.healthy is False
+    assert res.error is not None and "IPv6" in res.error and "not served" in res.error
+    assert (await run_check(pool, good)).healthy is True
+
+
+@pytest.mark.asyncio
+async def test_reconcile_moves_name_and_value_together(db_session: AsyncSession) -> None:
+    """A pass that sees a member's new address AND the pool's new name moves
+    the row to both: the address branch used to win and leave the database row
+    at the old owner while the agent was told the new one."""
+    from app.services.dns.pool_apply import apply_pool_state
+
+    _, pool_id, server_id = await _setup(db_session)
+    pool = await db_session.get(DNSPool, pool_id)
+    await db_session.refresh(pool, ["members"])
+    pool.record_name = "api"
+    m = next(x for x in pool.members if x.address == "192.0.2.1")
+    m.address = "192.0.2.9"
+    await apply_pool_state(db_session, pool)
+    await db_session.commit()
+    recs = await _records(db_session, pool_id)
+    assert {(x.name, x.fqdn, x.value) for x in recs} == {
+        ("api", "api.example.com.", "192.0.2.9"),
+        ("api", "api.example.com.", "192.0.2.2"),
+    }
+    ops = await _ops(db_session, server_id)
+    assert sorted((o.op, o.record["name"], o.record["value"]) for o in ops) == [
+        ("create", "api", "192.0.2.2"),
+        ("create", "api", "192.0.2.9"),
+        ("delete", "www", "192.0.2.1"),
+        ("delete", "www", "192.0.2.2"),
+    ]

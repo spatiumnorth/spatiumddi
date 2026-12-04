@@ -35,6 +35,7 @@ from app.services.api_token_scopes import token_write
 from app.services.dns import technitium_api_scope
 from app.services.dns.pool_apply import (
     apply_pool_state,
+    member_family_refusal,
     pool_name_refusal,
     withdraw_member_records,
 )
@@ -69,28 +70,6 @@ router = APIRouter(
 
 VALID_HC_TYPES = {"none", "tcp", "http", "https", "icmp"}
 VALID_RECORD_TYPES = {"A", "AAAA"}
-_FAMILY_BY_TYPE = {"A": 4, "AAAA": 6}
-
-
-def member_family_refusal(record_type: str, address: str) -> str | None:
-    """Why ``address`` cannot be a member of a ``record_type`` pool, or None (#5333).
-
-    An A pool renders IPv4 addresses and an AAAA pool IPv6; a member of the
-    other family produces a record the agent never serves, with nothing to
-    tell the operator it is not in rotation.
-    """
-    want = _FAMILY_BY_TYPE.get(record_type)
-    try:
-        got = ipaddress.ip_address(address).version
-    except ValueError:
-        return None  # not an address: the field validator owns that message
-    if want is None or got == want:
-        return None
-    names = {4: "IPv4", 6: "IPv6"}
-    return (
-        f"Member address {address} is {names[got]}, but this pool's record type is "
-        f"{record_type}, which takes {names[want]} addresses"
-    )
 
 
 # ── Schemas ───────────────────────────────────────────────────────────────
@@ -220,6 +199,9 @@ class PoolUpdate(BaseModel):
     description: str | None = None
     # Renaming moves the rendered records to the new owner name (#5332).
     record_name: str | None = None
+    # Accepted only to refuse a change (422) rather than drop it silently: the
+    # members are addresses of one family (#5333), so a pool keeps its type.
+    record_type: str | None = None
     ttl: int | None = Field(default=None, ge=1, le=86400)
     enabled: bool | None = None
     hc_type: str | None = None
@@ -399,7 +381,14 @@ async def list_all_pools(
         members = list(p.members or [])
         healthy = sum(1 for m in members if m.last_check_state == "healthy")
         enabled_n = sum(1 for m in members if m.enabled)
-        live = sum(1 for m in members if m.enabled and m.last_check_state == "healthy")
+        # A wrong-family member is never rendered (#5333), whatever its state.
+        live = sum(
+            1
+            for m in members
+            if m.enabled
+            and m.last_check_state == "healthy"
+            and member_family_refusal(p.record_type, m.address) is None
+        )
         entries.append(
             PoolListEntry(
                 id=p.id,
@@ -540,6 +529,7 @@ async def update_pool(
             "name",
             "description",
             "record_name",
+            "record_type",
             "ttl",
             "enabled",
             "hc_type",
@@ -553,6 +543,15 @@ async def update_pool(
             "hc_healthy_threshold",
         },
     )
+    new_type = payload.pop("record_type", None)
+    if new_type is not None and str(new_type).upper() != pool.record_type:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"A pool's record type cannot be changed (it is {pool.record_type}): "
+                "its members are addresses of that family. Create a new pool instead."
+            ),
+        )
     new_name = payload.get("record_name")
     if new_name is not None and new_name != pool.record_name:
         zone = await db.get(DNSZone, pool.zone_id)

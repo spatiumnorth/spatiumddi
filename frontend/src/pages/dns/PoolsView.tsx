@@ -3,6 +3,7 @@ import { Field } from "@/components/ui/field";
 import { useState } from "react";
 import { humanTime } from "../network/_shared";
 import { memberCheckCell } from "@/lib/pool-health";
+import { memberFamilyHint } from "@/lib/pool-family";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
@@ -239,7 +240,7 @@ function PoolCard({
     { healthy: 0, unhealthy: 0, unknown: 0 } as Record<string, number>,
   );
   const live = pool.members.filter(
-    (m) => m.enabled && m.last_check_state === "healthy",
+    (m) => m.enabled && m.last_check_state === "healthy" && !m.family_mismatch,
   ).length;
   return (
     <div className="rounded-md border bg-card">
@@ -380,6 +381,14 @@ function MemberRow({ member }: { member: DNSPoolMember }) {
               geo
             </span>
           )}
+          {member.family_mismatch && (
+            <span
+              title={familyMismatchTitle(member.address)}
+              className="rounded bg-red-500/15 px-1 py-0.5 text-[9px] font-medium uppercase tracking-wider text-red-600 dark:text-red-400"
+            >
+              wrong family · not served
+            </span>
+          )}
         </span>
       </td>
       <td className="py-1.5">
@@ -424,6 +433,16 @@ function MemberRow({ member }: { member: DNSPoolMember }) {
         </button>
       </td>
     </tr>
+  );
+}
+
+/** Why a wrong-family member is out of rotation (#5333). */
+function familyMismatchTitle(address: string): string {
+  const v6 = address.includes(":");
+  return (
+    `${address} is ${v6 ? "IPv6" : "IPv4"}, but this pool's record type ` +
+    `takes ${v6 ? "IPv4 (A)" : "IPv6 (AAAA)"} addresses, so it is never ` +
+    "served. Change the address or remove the member."
   );
 }
 
@@ -746,10 +765,18 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
               placeholder="www"
             />
           </Field>
-          <Field label="Record type">
+          <Field
+            label="Record type"
+            hint={
+              editing
+                ? "Fixed once the pool exists: create a new pool for the other family."
+                : undefined
+            }
+          >
             <select
               value={recordType}
               onChange={(e) => setRecordType(e.target.value as "A" | "AAAA")}
+              disabled={editing}
               className={inputCls}
             >
               <option value="A">A (IPv4)</option>
@@ -994,6 +1021,11 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
                     <X className="h-4 w-4" />
                   </button>
                 </div>
+                {memberFamilyHint(m.address, recordType) && (
+                  <p className="mt-1 text-[11px] text-destructive">
+                    {memberFamilyHint(m.address, recordType)}
+                  </p>
+                )}
                 <div className="mt-2 grid grid-cols-2 gap-2">
                   <div className="space-y-1">
                     <label

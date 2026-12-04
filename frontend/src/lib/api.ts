@@ -5705,6 +5705,10 @@ export interface DNSPoolMember {
    *  still served (fail-open) (#2312). */
   check_stale?: boolean;
   check_age_seconds?: number | null;
+  /** The address family does not match the pool's record type (an IPv6
+   *  address on an A pool, or IPv4 on AAAA): a row saved before #5333. It is
+   *  never served; fix the address or remove the member. */
+  family_mismatch?: boolean;
   consecutive_failures: number;
   consecutive_successes: number;
   created_at: string;
