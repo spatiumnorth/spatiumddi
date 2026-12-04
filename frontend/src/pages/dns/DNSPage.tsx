@@ -151,7 +151,11 @@ import {
   type DNSGroupSyncResult,
   type ResolverPreset,
 } from "@/lib/api";
-import { feedSkippedTitle, feedSkippedTotal } from "@/lib/blocklistFeedSkipped";
+import {
+  blockedDomainsCaption,
+  feedSkippedTitle,
+  feedSkippedTotal,
+} from "@/lib/blocklistFeedSkipped";
 import { ResizablePane } from "@/components/ui/resizable-pane";
 import { isRefused } from "@/lib/refusal";
 import { copyToClipboard } from "@/lib/clipboard";
@@ -13184,7 +13188,7 @@ export function BlocklistDetail({
             <Ban className="h-3.5 w-3.5" /> Blocked Domains
           </div>
           <span className="text-xs text-muted-foreground">
-            Domains added here are blocked by the DNS server.
+            {blockedDomainsCaption(list)}
           </span>
         </div>
         <div className="space-y-2 border-b p-2">
