@@ -4853,6 +4853,7 @@ _copy_live_root() {
         --exclude="/etc/ssh/sshd_config.d/00-spatium-live.conf" \
         --exclude="/etc/ssh/ssh_host_*" \
         --exclude="/etc/issue.d/zz-spatium-live.issue" \
+        --exclude="/etc/motd" \
         --exclude="/etc/sudoers.d/live" \
         --exclude="/var/lib/live/config" \
         "${LIVE_ROOT_SRC:-/}" "${MOUNT}/" 2>> "$INSTALL_LOG" || _rc=$?
@@ -4861,6 +4862,34 @@ _copy_live_root() {
         return 0
     fi
     return "$_rc"
+}
+
+# The live session's login banner (/etc/motd) and root password are
+# session-only. _copy_live_root skips /etc/motd, but /etc/shadow arrives
+# with the live root hash, and the Phase 8a-2 snapshot below turns the
+# target's /etc into the lower layer of BOTH slots. Whatever the live
+# session left in it must be gone BEFORE that snapshot: a `passwd -l`
+# run later lands in the overlay's upper layer and leaves the slot's own
+# /etc holding the live hash.
+#
+#   * root's hash becomes the locked entry `!*`. An operator-chosen root
+#     password is set after the overlay is mounted (chpasswd), so it still
+#     lands in the upper layer and wins.
+#   * /etc/motd is the image's own, from /usr/share/spatiumddi/motd (the
+#     copy mkosi.postinst takes of the baked /etc/motd). Without that copy
+#     the target simply has no motd rather than the live banner.
+_scrub_live_session() {
+    if [ -f "${MOUNT}/etc/shadow" ]; then
+        sed -i 's/^root:[^:]*:/root:!*:/' "${MOUNT}/etc/shadow" 2>> "$INSTALL_LOG" || \
+            log "WARN: could not clear the live session's root hash"
+    fi
+    if [ -f "${MOUNT}/usr/share/spatiumddi/motd" ]; then
+        install -m 0644 "${MOUNT}/usr/share/spatiumddi/motd" "${MOUNT}/etc/motd" \
+            2>> "$INSTALL_LOG" || true
+    else
+        rm -f "${MOUNT}/etc/motd"
+    fi
+    return 0
 }
 
 # #3169 — keep the baked image tarballs on root_A's OWN filesystem too.
@@ -5393,6 +5422,7 @@ EOF
                     printf 'XXX\n%d\nCopying root filesystem... %d%%\nXXX\n' "$_g" "$_pct"
                 done
               }
+        _scrub_live_session
 
         echo "XXX"; echo "60"; echo "Keeping the container images on the first slot..."; echo "XXX"
         _keep_images_in_root_slot || exit 1
