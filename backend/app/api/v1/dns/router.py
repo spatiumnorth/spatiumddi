@@ -993,7 +993,16 @@ class ServerUpdate(BaseModel):
     port: int | None = None
     api_port: int | None = None
     api_key: str | None = None
-    roles: list[str] | None = None
+    # #5336 — read-only for agent-managed servers (the agent reports them):
+    # a different value is a 422, the stored value is accepted unchanged.
+    roles: list[str] | None = Field(
+        default=None,
+        description=(
+            "Read-only for agent-managed servers: the agent reports them (AGENT_ROLES) and a "
+            "different value is a 422; the stored value is accepted unchanged. Editable for "
+            "agentless drivers."
+        ),
+    )
     status: str | None = None
     notes: str | None = None
     is_enabled: bool | None = None
@@ -3044,6 +3053,24 @@ async def update_server(
             await ensure_group_views_compatible(db, group, body.driver)
         except ServerMoveError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    # #5336 — an agent-managed server's roles are what its agent registered
+    # with (AGENT_ROLES); the next registration overwrites them and no bundle
+    # carries them, so an edit would be stored, change nothing the server does,
+    # and be undone without notice. Refuse a different value; an unchanged one
+    # still passes so a GET body can be sent back as it is. Agentless drivers
+    # have no agent to report them, so there the operator's value stands.
+    if (
+        body.roles is not None
+        and not is_agentless(server.driver)
+        and sorted(body.roles) != sorted(server.roles or [])
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "roles are reported by the server's agent (AGENT_ROLES) and cannot be "
+                "edited here; recursion is set on the server group and its options."
+            ),
+        )
     # #1563 — explicit null clears api_port; null for a NOT NULL column
     # is a 422. The excluded fields keep their own contracts below.
     changes = resolve_update_changes(

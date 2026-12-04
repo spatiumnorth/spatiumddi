@@ -1639,6 +1639,8 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
   const [port, setPort] = useState(String(server?.port ?? 53));
   const [apiPort, setApiPort] = useState(String(server?.api_port ?? ""));
   const [roles, setRoles] = useState((server?.roles ?? []).join(", "));
+  // #5336 — agent-managed (not an agentless driver) rows report their own roles.
+  const rolesReadOnly = editing && !!server && !server.is_agentless;
   const [notes, setNotes] = useState(server?.notes ?? "");
   const [apiKey, setApiKey] = useState("");
   const [isEnabled, setIsEnabled] = useState(server?.is_enabled ?? true);
@@ -1806,7 +1808,9 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
       // Hidden for cloud + technitium_api: omitted on edit so the stored
       // value survives (#1596 reads an explicit null as "clear").
       ...serverApiPortField({ driver, cloud, apiPort }, editing),
-      roles: roleList,
+      // #5336 — an agent-managed server's roles are reported by its agent and
+      // the API refuses an edit; only new rows and agentless drivers send them.
+      ...(rolesReadOnly ? {} : { roles: roleList }),
       notes,
       is_enabled: isEnabled,
       ...(apiKey && !cloud ? { api_key: apiKey } : {}),
@@ -2143,14 +2147,28 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
             )}
           </>
         )}
-        <Field label="Roles (comma-separated)">
-          <input
-            className={inputCls}
-            value={roles}
-            onChange={(e) => setRoles(e.target.value)}
-            placeholder="authoritative, recursive"
-          />
-        </Field>
+        {rolesReadOnly ? (
+          <Field label="Roles">
+            <div className="text-sm">
+              {(server?.roles ?? []).length === 0
+                ? "—"
+                : (server?.roles ?? []).join(", ")}
+            </div>
+            <p className="mt-1 text-xs text-muted-foreground">
+              Reported by the server&apos;s agent (AGENT_ROLES), so not edited
+              here. Recursion is set on the server group and its options.
+            </p>
+          </Field>
+        ) : (
+          <Field label="Roles (comma-separated)">
+            <input
+              className={inputCls}
+              value={roles}
+              onChange={(e) => setRoles(e.target.value)}
+              placeholder="authoritative, recursive"
+            />
+          </Field>
+        )}
         <Field label="Notes">
           <input
             className={inputCls}
