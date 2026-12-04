@@ -957,20 +957,17 @@ export function UsersPage() {
               <strong>{revokeUser.username}</strong>? Automation using them
               stops working. The account and its sessions are not affected. The
               user can mint new tokens.
-              {revokeMut.isError && (
-                <span className="mt-2 block text-destructive">
-                  {userDialogError(
-                    revokeMut.error,
-                    "Failed to revoke API tokens",
-                  )}
-                </span>
-              )}
             </>
           )
         }
         confirmLabel="Revoke all"
         tone="destructive"
         loading={revokeMut.isPending}
+        error={
+          revokeMut.error
+            ? formatApiError(revokeMut.error, "Failed to revoke API tokens")
+            : null
+        }
         onConfirm={() => revokeUser && revokeMut.mutate(revokeUser)}
         onClose={closeRevoke}
       />

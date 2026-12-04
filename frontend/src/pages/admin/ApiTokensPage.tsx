@@ -1112,19 +1112,19 @@ export function ApiTokensPage() {
             <>
               Revoke every API token you own? Automation using them stops
               working; you can mint new ones.
-              {revokeAllMut.isError && (
-                <span className="mt-2 block text-destructive">
-                  {formatDialogError(
-                    revokeAllMut.error,
-                    "Failed to revoke API tokens",
-                  )}
-                </span>
-              )}
             </>
           }
           confirmLabel="Revoke all"
           tone="destructive"
           loading={revokeAllMut.isPending}
+          error={
+            revokeAllMut.error
+              ? formatApiError(
+                  revokeAllMut.error,
+                  "Failed to revoke API tokens",
+                )
+              : null
+          }
           onConfirm={() => revokeAllMut.mutate()}
           onClose={closeRevokeAll}
         />

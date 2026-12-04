@@ -6,6 +6,7 @@ import { apiTokensApi, authApi, formatApiError } from "@/lib/api";
 import { setMustChangePassword } from "@/lib/authToken";
 import { evaluatePolicy, parsePasswordError } from "@/lib/password-policy";
 import { cn } from "@/lib/utils";
+import { FormError } from "@/components/ui/form-error";
 import { PasswordInput } from "@/components/ui/password-input";
 
 const GENERIC_FAILURE = "Failed to change password — try again.";
@@ -125,9 +126,7 @@ export function ChangePasswordPage() {
             does not revoke them. If you changed your password because of a
             compromise, revoke them too.
           </p>
-          {revokeError && (
-            <p className="text-sm text-destructive">{revokeError}</p>
-          )}
+          <FormError className="text-sm">{revokeError}</FormError>
           <button
             type="button"
             onClick={revokeLeft}
