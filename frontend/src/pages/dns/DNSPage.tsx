@@ -6021,7 +6021,11 @@ export function ZoneDetailView({
                             {isPoolManagedRecord(r) ? (
                               <div className="flex items-center justify-end gap-1">
                                 <span
-                                  title="This record is rendered by a DNS pool's health-check pipeline. Manage it from the Pools tab — direct edits are blocked."
+                                  title={
+                                    isSuperadmin
+                                      ? "This record is rendered by a DNS pool's health-check pipeline. Manage it from the Pools tab — direct edits are blocked."
+                                      : "This record is rendered by a DNS pool's health-check pipeline — direct edits are blocked. A superadmin manages the pool on the Pools tab."
+                                  }
                                   className="flex items-center gap-1 rounded border border-violet-300/60 bg-violet-50 px-1.5 py-0.5 text-xs text-violet-700 dark:border-violet-700/40 dark:bg-violet-900/20 dark:text-violet-300"
                                 >
                                   <Lock className="h-2.5 w-2.5" />
@@ -6030,7 +6034,11 @@ export function ZoneDetailView({
                                 <button
                                   className="h-6 w-6 flex items-center justify-center rounded text-muted-foreground hover:text-foreground"
                                   onClick={() => setZoneView("pools")}
-                                  title="Manage in Pools tab"
+                                  title={
+                                    isSuperadmin
+                                      ? "Manage in Pools tab"
+                                      : "View in Pools tab"
+                                  }
                                 >
                                   <Info className="h-3 w-3" />
                                 </button>
@@ -7348,7 +7356,11 @@ export function ViewsTab({ group }: { group: DNSServerGroup }) {
         >
           <strong>This group cannot serve views.</strong> {viewsUnsupported}
           {views.length > 0 &&
-            " The views below were stored before this was refused: a zone that is the same in every view is served to every client, a zone that differs between views serves only the records identical in every view. Remove them."}
+            ` The views below were stored before this was refused: a zone that is the same in every view is served to every client, a zone that differs between views serves only the records identical in every view. ${
+              can("delete", "dns_group")
+                ? "Remove them."
+                : "A user with delete permission on DNS server groups can remove them."
+            }`}
         </div>
       )}
 
