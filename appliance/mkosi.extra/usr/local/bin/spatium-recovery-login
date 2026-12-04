@@ -162,9 +162,17 @@ allowed() {
 }
 
 # check_password USER PASSWORD — pam_unix's helper, for exactly USER. No nullok:
-# an empty password never passes, and a locked account has none to match.
+# an empty password never passes, and a locked account has none to match. Then
+# the account's expiry, as login(1)'s PAM account step did: chkexpiry exits 13
+# (account expired) or 27 (password expired past its inactive period), both
+# refused there too. 12 (password must be changed) is let through: this console
+# cannot change it, and refusing it would shut the admin out of recovery.
+# unix_chkpwd refuses a terminal on stdin, hence </dev/null.
 check_password() {
-    [ -n "$2" ] && printf '%s\0' "$2" | "$CHKPWD" "$1" nonull >/dev/null 2>&1
+    [ -n "$2" ] && printf '%s\0' "$2" | "$CHKPWD" "$1" nonull >/dev/null 2>&1 || return 1
+    "$CHKPWD" "$1" chkexpiry </dev/null >/dev/null 2>&1
+    case $? in 13 | 27) return 1 ;; esac
+    return 0
 }
 
 # prompt_loop DEVICE — runs until a login session on DEVICE has ended.
@@ -198,11 +206,12 @@ prompt_loop() {
             continue
         fi
         pass=""
-        # The shell writes to fd 9 as its first act; see the header for why the
+        # The shell writes to fd 9 as its first act, then closes it so the user's
+        # session does not hold the marker open; see the header for why the
         # exit status alone cannot say a session happened.
         marker=$(mktemp "$RUNDIR/spatium-recovery.XXXXXX") || { sleep "$DELAY"; continue; }
         # shellcheck disable=SC2016  # expanded by the shell runuser starts
-        setsid -w -c runuser -l -- "$user" -c 'echo started >&9; exec "${SHELL:-/bin/sh}" -i' 9>"$marker"
+        setsid -w -c runuser -l -- "$user" -c 'echo started >&9; exec "${SHELL:-/bin/sh}" -i 9>&-' 9>"$marker"
         if [ -s "$marker" ]; then
             rm -f -- "$marker"
             return 0
