@@ -835,6 +835,10 @@ are not reported.
 | `spatiumddi_dns_server_config_apply_ok` | same | as for DHCP | `dns_group` |
 | `spatiumddi_dns_queries_per_second` | `server_id, server, group, rcode` | 5-min average; `rcode` is `all`, `nxdomain` or `servfail` | `dns_group` |
 | `spatiumddi_dns_rpz_blocked_24h` | `group` | RPZ rewrites in the last 24 h, PASSTHRU excluded | `dns_group` + `server` |
+| `spatiumddi_appliance_disk_smart_available` | `appliance_id, appliance, disk` | 1 when the disk answers SMART, 0 when it hides it (VM disk, RAID volume) (#4731) | `appliance` |
+| `spatiumddi_appliance_disk_smart_passed` | same | 1 SMART PASSED, 0 FAILED; absent when the disk gives no verdict | `appliance` |
+| `spatiumddi_appliance_disk_percentage_used` / `_temperature_celsius` / `_power_on_seconds` | same | the stored reading (power-on time converted from hours to seconds); absent when the disk does not report it | `appliance` |
+| `spatiumddi_appliance_disk_reallocated_sectors` / `_pending_sectors` / `_media_errors` / `_available_spare_percent` | same | SATA sector counters, NVMe media errors and spare; absent when not reported | `appliance` |
 | `spatiumddi_alerts_open` | `severity` | unresolved alert events | `alert` |
 | `spatiumddi_business_metrics_truncated` | | 1 when a family in this scrape hit the cap | |
 
@@ -844,8 +848,8 @@ are not reported.
 pruned and resets on every api restart. Graph the series directly; `rate()`
 on them is wrong.
 
-**Cardinality:** one series per live subnet, scope, dynamic pool or server
-per family (three per DNS server for the query rate), capped at 10,000
+**Cardinality:** one series per live subnet, scope, dynamic pool, server or
+appliance disk per family (three per DNS server for the query rate), capped at 10,000
 series per family. There are never per-IP, per-lease or per-client labels.
 
 **Who sees what.** The labels carry subnet CIDRs and space, group, scope,
@@ -860,6 +864,14 @@ pool and server names, so:
   sections. A role scoped to one subnet or one DNS group is not type-wide.
   The process metrics stay readable by any valid token. A token bound to
   specific resources is refused at `/metrics`, as before.
+
+The disk series (#4731) come from the readings supervisors already report
+(`cluster_health["disk_health"]`, the source of the Fleet chip and the
+`appliance_disk_*` alerts). Only approved, un-revoked appliances with a
+reading under about 3 hours old are emitted, so a node that stops reporting
+or a disk that disappears leaves the scrape rather than holding its last
+value. Labels are the appliance hostname and device name; serial numbers and
+models are never labels. The InfluxDB push does not export them.
 
 Set `PROMETHEUS_BUSINESS_METRICS_ENABLED=false` to drop the business series
 altogether.
