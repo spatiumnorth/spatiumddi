@@ -11269,6 +11269,13 @@ async def update_address(
             )
         )
         if warnings:
+            # A holder admitted by a grant scoped to one subnet (#5338) or an
+            # address set learns that a name or MAC is taken, not where, as
+            # on the create (#2438).
+            if _subnet_write_is_scoped(current_user):
+                warnings = await _redact_foreign_collisions(
+                    db, current_user, ip.subnet_id, warnings
+                )
             raise _collision_http_exc(warnings)
 
     # ``exclude_unset`` lets the client legitimately clear ``role`` /

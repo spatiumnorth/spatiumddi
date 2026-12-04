@@ -5018,11 +5018,10 @@ function selectionDeleteGateFor(
 }
 
 // The IPAM router's gate for an address delete and Bulk delete
-// (``DELETE /addresses/{id}``, ``POST /addresses/bulk-delete``): ``delete`` on
-// ``subnet`` at the type level — the subnet owns its addresses
-// (``_IPAM_ROUTE_TYPES`` in ``api/v1/ipam/router.py``, #3058) — or any
-// ``delete`` grant on an address set, scoped or not (the ``_ADDRESS_SET_ROUTES``
-// admit, ``has_any_grant_for``). The handler then wants write on the row AND a
+// (``DELETE /addresses/{id}``, ``POST /addresses/bulk-delete``): any ``delete``
+// grant on ``subnet`` or on an address set, scoped or not (the
+// ``_ADDRESS_SET_ROUTES`` / ``_SUBNET_ADDRESS_ROUTES`` admits,
+// ``has_any_grant_for``, #103 / #5338). The handler then wants write on the row AND a
 // delete grant covering it: delete on its subnet, or on an address set that
 // contains it. This is the coarse test; a row's own delete is decided by
 // ``permitsDeleteIp`` where the subnet's sets are known.
@@ -5077,7 +5076,7 @@ function canDeleteInIpam(perms: {
   hasAnyGrantFor: (action: string, type: string) => boolean;
 }): boolean {
   return (
-    perms.can("delete", "subnet") ||
+    perms.hasAnyGrantFor("delete", "subnet") ||
     perms.hasAnyGrantFor("delete", "address_set")
   );
 }
@@ -6679,8 +6678,7 @@ export function SubnetDetail({
                 onClick={() => setShowBulkDelete(true)}
                 className="flex items-center gap-1.5 rounded-md border border-destructive/40 bg-background px-2.5 py-1 text-xs text-destructive hover:bg-destructive/10 disabled:opacity-40"
                 {...permissionGate(
-                  canAllocateBulk &&
-                    (subnetDeletable || deletableSets.length > 0),
+                  canAllocate && (subnetDeletable || deletableSets.length > 0),
                   NEEDS_ADDRESS_DELETE,
                 )}
               >
@@ -17967,12 +17965,12 @@ function GlobalIpSearchModal({ onClose }: { onClose: () => void }) {
   const [showBulkDelete, setShowBulkDelete] = useState(false);
   const perms = usePermissions();
   const canDeleteIpam = canDeleteInIpam(perms);
-  // ``POST /addresses/bulk-edit`` lets through write on subnets at the type
-  // level or, for an address-set delegate (#103), a write grant on any
-  // address set; its handler then skips each address the caller cannot
-  // write. Anyone else is refused at the gate (#3423).
+  // ``POST /addresses/bulk-edit`` lets through any write grant on subnets or
+  // on address sets, scoped to one or not (#103, #5338); its handler then
+  // skips each address the caller cannot write. Anyone else is refused at the
+  // gate (#3423).
   const canBulkEdit =
-    perms.can("write", "subnet") ||
+    perms.hasAnyGrantFor("write", "subnet") ||
     perms.hasAnyGrantFor("write", "address_set");
 
   const params = {

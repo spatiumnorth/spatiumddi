@@ -175,6 +175,20 @@ describe("a grant scoped to one subnet is not offered address writes the server 
     expect(screen.queryByRole("checkbox", { name: /10\.1\.0\.5/ })).toBeNull();
   });
 
+  it("enables Bulk delete for a write and delete grant on this subnet (#5338)", async () => {
+    signInAs([...SCOPED, ["delete", "subnet", "sub-1"]]);
+    await openSubnet();
+    fireEvent.click(screen.getByRole("checkbox", { name: /10\.1\.0\.5/ }));
+    expect(button("Bulk delete").disabled).toBe(false);
+  });
+
+  it("keeps Bulk delete disabled without a delete grant on this subnet", async () => {
+    signInAs([...SCOPED, ["delete", "subnet", "sub-2"]]);
+    await openSubnet();
+    fireEvent.click(screen.getByRole("checkbox", { name: /10\.1\.0\.5/ }));
+    expect(button("Bulk delete").disabled).toBe(true);
+  });
+
   it("keeps Bulk allocate disabled with its reason", async () => {
     signInAs(SCOPED);
     await openSubnet();

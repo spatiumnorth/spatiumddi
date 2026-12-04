@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import generate_api_token
 from app.models.auth import APIToken, User
+from app.models.dns import DNSRecord, DNSServerGroup, DNSZone
 from app.models.ipam import IPAddress, Subnet
 from tests.test_ipam_subnet_scoped_grant import _make_user, _rw, _two_subnets, _user
 
@@ -195,3 +196,158 @@ async def test_unrelated_routes_stay_closed_to_scoped_writer(
     assert "on each of" in r.json()["detail"]
     r = await client.put(f"/api/v1/ipam/addresses/{uuid.uuid4()}", json={}, headers=h)
     assert r.status_code == 404, r.text
+
+
+async def _primary_zones(db: AsyncSession, x: Subnet) -> tuple[DNSZone, DNSZone]:
+    """``x`` publishes into ``own``; ``foreign`` is a zone the grant never names."""
+    tag = uuid.uuid4().hex[:6]
+    group = DNSServerGroup(name=f"g-{tag}", description="")
+    db.add(group)
+    await db.flush()
+    own, foreign = (
+        DNSZone(
+            group_id=group.id,
+            name=f"{n}-{tag}.example.",
+            zone_type="primary",
+            kind="forward",
+            primary_ns="ns1.example.",
+            admin_email="admin.example.",
+        )
+        for n in ("own", "foreign")
+    )
+    db.add_all([own, foreign])
+    await db.flush()
+    x.dns_zone_id = str(own.id)
+    x.dns_inherit_settings = False
+    await db.commit()
+    return own, foreign
+
+
+@pytest.mark.asyncio
+async def test_edit_collision_warning_does_not_reveal_other_subnets(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    """The edit warns about a MAC taken in another subnet, as the create does,
+    without naming that row to a holder who cannot read it."""
+    x, y, _o = await _two_subnets(db_session)
+    db_session.add(
+        IPAddress(
+            subnet_id=y.id,
+            address="10.0.6.9",
+            hostname="secret-host",
+            mac_address="aa:bb:cc:00:11:22",
+        )
+    )
+    mine = await _addr(db_session, x, "10.0.5.40")
+    mine_id = mine.id
+    h = await _user(db_session, _rw(x))
+    await db_session.commit()
+
+    r = await client.put(
+        f"/api/v1/ipam/addresses/{mine_id}",
+        json={"mac_address": "aa:bb:cc:00:11:22"},
+        headers=h,
+    )
+    assert r.status_code == 409, r.text
+    assert "mac_collision" in r.text
+    for hidden in ("secret-host", "10.0.6.9", "10.0.6.0/24"):
+        assert hidden not in r.text
+
+
+@pytest.mark.asyncio
+async def test_edit_names_only_zones_the_subnet_uses(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    x, _y, _o = await _two_subnets(db_session)
+    own, foreign = await _primary_zones(db_session, x)
+    mine = await _addr(db_session, x, "10.0.5.41")
+    mine_id = mine.id
+    h = await _user(db_session, _rw(x))
+    await db_session.commit()
+
+    for body in ({"dns_zone_id": str(foreign.id)}, {"extra_zone_ids": [str(foreign.id)]}):
+        r = await client.put(f"/api/v1/ipam/addresses/{mine_id}", json=body, headers=h)
+        assert r.status_code == 403, r.text
+    r = await client.put(
+        f"/api/v1/ipam/addresses/{mine_id}", json={"dns_zone_id": str(own.id)}, headers=h
+    )
+    assert r.status_code == 200, r.text
+
+
+@pytest.mark.asyncio
+async def test_scoped_writer_adds_alias_only_on_its_subnet_in_its_zone(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    x, y, _o = await _two_subnets(db_session)
+    own, _foreign = await _primary_zones(db_session, x)
+    mine = await _addr(db_session, x, "10.0.5.42")
+    mine.forward_zone_id = own.id
+    theirs = await _addr(db_session, y, "10.0.6.42")
+    mine_id, theirs_id = mine.id, theirs.id
+    writer = await _user(db_session, _rw(x))
+    deleter = await _user(db_session, [*_rw(x), _g("delete", x)])
+    await db_session.commit()
+
+    r = await client.post(
+        f"/api/v1/ipam/addresses/{theirs_id}/aliases",
+        json={"name": "nope", "record_type": "CNAME"},
+        headers=writer,
+    )
+    assert r.status_code == 403, r.text
+    r = await client.post(
+        f"/api/v1/ipam/addresses/{mine_id}/aliases",
+        json={"name": "www", "record_type": "CNAME"},
+        headers=writer,
+    )
+    assert r.status_code == 201, r.text
+    assert r.json()["zone_id"] == str(own.id)
+    rec_id = r.json()["id"]
+    # Removing it takes delete as well (#3636).
+    r = await client.delete(f"/api/v1/ipam/addresses/{mine_id}/aliases/{rec_id}", headers=writer)
+    assert r.status_code == 403, r.text
+    r = await client.delete(f"/api/v1/ipam/addresses/{mine_id}/aliases/{rec_id}", headers=deleter)
+    assert r.status_code == 204, r.text
+    db_session.expire_all()
+    assert await db_session.get(DNSRecord, uuid.UUID(rec_id)) is None
+
+
+@pytest.mark.asyncio
+async def test_unlisted_address_routes_stay_closed_to_scoped_writer(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    """Only the six listed routes are admitted, matched on the route template."""
+    x, _y, _o = await _two_subnets(db_session)
+    mine = await _addr(db_session, x, "10.0.5.43")
+    mine_id = mine.id
+    h = await _user(db_session, [*_rw(x), _g("delete", x)])
+    await db_session.commit()
+    r = await client.post(f"/api/v1/ipam/addresses/{mine_id}/profile", json={}, headers=h)
+    assert r.status_code == 403, r.text
+    r = await client.post(
+        f"/api/v1/ipam/subnets/{x.id}/orphans/purge", json={"ip_ids": [str(mine_id)]}, headers=h
+    )
+    assert r.status_code == 403, r.text
+
+
+@pytest.mark.asyncio
+async def test_scoped_token_deletes_only_inside_its_subnet(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    x, y, _o = await _two_subnets(db_session)
+    in_x = await _addr(db_session, x, "10.0.5.44")
+    in_y = await _addr(db_session, y, "10.0.6.44")
+    in_x_id, in_y_id = in_x.id, in_y.id
+    grants = [*_rw(x), _g("delete", x), *_rw(y), _g("delete", y)]
+    owner = await _make_user(db_session, grants)
+    on_x = await _token(db_session, owner, [*_rw(x), _g("delete", x)])
+
+    r = await client.delete(f"/api/v1/ipam/addresses/{in_y_id}?permanent=true", headers=on_x)
+    assert r.status_code == 403, r.text
+    r = await client.post(
+        "/api/v1/ipam/addresses/bulk-delete",
+        json={"ip_ids": [str(in_x_id), str(in_y_id)], "permanent": True},
+        headers=on_x,
+    )
+    assert r.status_code == 200, r.text
+    assert await _exists(db_session, in_y_id)
+    assert not await _exists(db_session, in_x_id)
