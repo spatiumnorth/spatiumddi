@@ -79,6 +79,15 @@ UtmpMode=user
 # so the operator's only console doesn't disappear under memory
 # pressure.
 OOMScoreAdjust=-100
+# #5350 — the dashboard must never starve the node it reports on. The two
+# instances share one kubectl snapshot (RuntimeDirectory, kept across a
+# restart of either), run at low priority, and are capped well above their
+# ~2 % steady-state cost.
+RuntimeDirectory=spatium-console
+RuntimeDirectoryPreserve=yes
+Nice=10
+CPUWeight=20
+CPUQuota=25%
 
 [Install]
 WantedBy=multi-user.target
