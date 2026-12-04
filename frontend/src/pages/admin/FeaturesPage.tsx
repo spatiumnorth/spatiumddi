@@ -228,6 +228,13 @@ export function FeaturesPage() {
         ? m.group === INTEGRATIONS_GROUP
         : m.group !== INTEGRATIONS_GROUP,
     );
+    // Integrations are listed alphabetically, as the sidebar lists them
+    // (#5076); feature modules keep the catalog's order.
+    if (activeTab === "integrations") {
+      visible.sort((a, b) =>
+        a.label.localeCompare(b.label, undefined, { sensitivity: "base" }),
+      );
+    }
     // Group order follows the catalog's own order (the API returns
     // MODULES order), rather than alphabetical or a list kept here that
     // could disagree with it. Every group the catalog defines gets a
