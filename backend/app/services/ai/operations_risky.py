@@ -75,6 +75,7 @@ from app.services.ai.operations import (
     register,
 )
 from app.services.ipam.utilization import recount_subnets_and_blocks
+from app.services.log_stream_forward import prune_filter_ids
 
 logger = structlog.get_logger(__name__)
 
@@ -1883,6 +1884,7 @@ async def _apply_delete_group(
             "trashed_scopes_deleted": len(group_scopes),
         },
     )
+    await prune_filter_ids(db, "dhcp_server_group_ids", [g.id], user=user, deleted=g.name)  # #5219
     await db.delete(g)
     await recount_subnets_and_blocks(db, touched)
     await db.commit()
