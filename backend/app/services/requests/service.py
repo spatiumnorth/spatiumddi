@@ -126,12 +126,16 @@ async def submit_request(
     # has no visibility of fails here rather than leaking it into the queue.
     # A per-resource gate the APPLIER must pass (write on the target block,
     # #3425) is not judged here: the approver's re-preview judges it.
+    # Its text is stored and read by every approver, so it names no DNS zone
+    # (#5258); a refusal goes to the requester alone, worded for their reads.
     with previewing_for_requester(zone_free=True):
         preview = await op.preview(db, user, parsed)
     if not preview.ok:
+        with previewing_for_requester():
+            refused = await op.preview(db, user, parsed)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=preview.detail,
+            detail=refused.detail if not refused.ok else preview.detail,
         )
 
     # Refuse what the REST create would refuse (#2903): the preview is shared
@@ -156,6 +160,9 @@ async def submit_request(
 
     action, resource_type = op.required_permission or ("write", entry.category)
 
+    # The zone the record lands in, kept out of every response: the current
+    # preview compares it to tell a request whose subnet has been bound to
+    # another zone since (#3934), which the zone-free text cannot show.
     cr = await create_change_request(
         db,
         user=user,
@@ -180,6 +187,7 @@ async def submit_request(
         ttl_hours=PORTAL_REQUEST_TTL_HOURS,
         origin="portal",
         justification=note,
+        audit_extra={"forward_zone_id": preview.zone_id},
     )
     logger.info(
         "provisioning_request.submitted",

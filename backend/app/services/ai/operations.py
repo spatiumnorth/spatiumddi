@@ -181,6 +181,11 @@ class PreviewResult:
     twin gives that caller. The approve spine raises it as a 403 and leaves
     the request pending for an approver who can reach the target, instead of
     failing the request as if the target were gone (#2934).
+
+    ``zone_id`` is the DNS zone the previewed record would land in, if any.
+    It is never shown: a portal request's stored text names no zone, so the
+    current preview compares this id with the one at submit to tell that the
+    subnet has been bound to another zone since (#3934).
     """
 
     ok: bool
@@ -188,6 +193,7 @@ class PreviewResult:
     preview_text: str = ""
     idempotent: bool = False
     forbidden_detail: str | None = None
+    zone_id: str | None = None
 
 
 _OPERATIONS: dict[str, Operation] = {}
@@ -698,6 +704,7 @@ async def _preview_create_ip_address(
         # Truncate to keep the preview readable.
         d = args.description if len(args.description) < 80 else args.description[:77] + "..."
         parts.append(f"desc={d!r}")
+    record_zone_id: str | None = None
     if args.hostname:
         # #2900 — say what apply will publish, the way the REST create does:
         # the A / AAAA record lands in the subnet's effective forward zone.
@@ -716,7 +723,13 @@ async def _preview_create_ip_address(
         if zone is not None:
             name_refusal = _hostname_zone_refusal(user, zone, args.hostname)
             if name_refusal is not None:
-                return PreviewResult(ok=False, detail=str(name_refusal.detail))  # type: ignore[attr-defined]
+                # A refusal stored on a request (its failure) names no zone either.
+                refused = (
+                    name_refusal.requester_text  # type: ignore[attr-defined]
+                    if _PREVIEW_ZONE_FREE.get()
+                    else name_refusal.detail  # type: ignore[attr-defined]
+                )
+                return PreviewResult(ok=False, detail=str(refused))
         if zone is not None and not ipam_authors_zone(zone):
             # #3833 — IPAM writes records only into a primary zone it serves
             # (#1633), so the address is created with its fqdn but no record.
@@ -753,7 +766,14 @@ async def _preview_create_ip_address(
                 if shows_zone
                 else f"publishes {rtype} {args.hostname} in its DNS zone"
             )
-    return PreviewResult(ok=True, detail="ready", preview_text=", ".join(parts) + suffix)
+        if zone is not None:
+            record_zone_id = str(zone.id)
+    return PreviewResult(
+        ok=True,
+        detail="ready",
+        preview_text=", ".join(parts) + suffix,
+        zone_id=record_zone_id,
+    )
 
 
 def _describe_address_warnings(
@@ -790,7 +810,8 @@ def _describe_address_warnings(
             parts.append(f"{w.get('address')} is inside a DHCP dynamic pool")
         elif kind == "public_facing_private_ip":
             subject = w.get("address") or "a private address"
-            if w.get("zone_id") and _can_read_target(user, "dns_zone", w["zone_id"]):
+            # A request publishes into its subnet's forward zone only (no extras).
+            if forward_zone_id is not None and _can_read_target(user, "dns_zone", forward_zone_id):
                 parts.append(
                     f"{subject} would be published into zone "
                     f"'{w.get('zone')}', which is in a public-facing DNS server group"

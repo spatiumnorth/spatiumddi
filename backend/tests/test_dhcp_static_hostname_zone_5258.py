@@ -550,9 +550,25 @@ async def test_portal_ip_request_preview_and_stored_error_name_zone_only_to_a_re
     got = await client.get(f"/api/v1/requests/{rid}", headers=_auth(tok))
     assert got.json()["state"] == "failed", got.text
     assert "253" in got.json()["error"]
-    assert (zone in got.json()["error"]) is can_read_zone
+    # The stored error is read by every approver too, so it names no zone,
+    # even for a requester who can read it.
+    assert zone not in got.json()["error"]
     listed = await client.get("/api/v1/requests", headers=_auth(tok))
-    assert (zone in listed.text) is can_read_zone
+    assert zone not in listed.text
+    _, other = await _user(
+        db_session,
+        name="appr2",
+        permissions=[
+            {"action": "approve", "resource_type": "change_request"},
+            {"action": "read", "resource_type": "change_request"},
+            {"action": "read", "resource_type": "subnet"},
+        ],
+    )
+    await db_session.commit()
+    for url in (f"/api/v1/requests/{rid}", "/api/v1/requests"):
+        seen = await client.get(url, headers=_auth(other))
+        assert seen.status_code == 200, seen.text
+        assert "253" in seen.text and zone not in seen.text
 
 
 @pytest.mark.asyncio
@@ -777,12 +793,104 @@ async def test_collision_refusals_name_zone_only_to_a_reader(
                 "type": "public_facing_private_ip",
                 "address": "10.61.0.41",
                 "zone": zone,
-                "zone_id": str(zone_id),
                 "group": "pub",
             }
         ],
         subnet,
         user,
+        zone_id,
     )
     assert (zone in text) is can_read_zone
     assert "public-facing" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("can_read_zone", [False, True])
+async def test_public_facing_confirm_prompt_carries_no_zone_id(
+    client: AsyncClient, db_session: AsyncSession, can_read_zone: bool
+) -> None:
+    from app.models.dns import DNSServerGroup
+    from tests.test_self_service_requests import _auth, _user
+
+    scope_id, _ = await _setup(db_session)
+    scope = await db_session.get(DHCPScope, scope_id)
+    subnet = await db_session.get(Subnet, scope.subnet_id)
+    zone_row = await db_session.get(DNSZone, uuid.UUID(str(subnet.dns_zone_id)))
+    group = await db_session.get(DNSServerGroup, zone_row.group_id)
+    group.is_public_facing = True
+    perms = _IPAM_WRITER + (_READ_ZONES if can_read_zone else [])
+    _, tok = await _user(db_session, name="pub", permissions=perms)
+    await db_session.commit()
+    resp = await client.post(
+        f"/api/v1/ipam/subnets/{subnet.id}/addresses",
+        headers=_auth(tok),
+        json={"address": "10.61.0.44", "hostname": "pubhost", "status": "allocated"},
+    )
+    assert resp.status_code == 409, resp.text
+    warning = next(
+        w for w in resp.json()["detail"]["warnings"] if w.get("type") == "public_facing_private_ip"
+    )
+    # The confirm prompt's payload is what it was before #5258: no zone id added.
+    assert "zone_id" not in warning
+
+
+@pytest.mark.asyncio
+async def test_public_facing_failure_stored_on_a_request_names_no_zone(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    from app.models.dns import DNSServerGroup
+    from tests.test_self_service_requests import (
+        BARE_REQUESTER_PERMS,
+        MODULE,
+        _auth,
+        _enable_module,
+        _user,
+    )
+
+    scope_id, admin = await _setup(db_session)
+    zone = await _zone_name(db_session, scope_id)
+    scope = await db_session.get(DHCPScope, scope_id)
+    subnet = await db_session.get(Subnet, scope.subnet_id)
+    zone_row = await db_session.get(DNSZone, uuid.UUID(str(subnet.dns_zone_id)))
+    group_id = zone_row.group_id
+    await _enable_module(db_session, MODULE)
+    _, tok = await _user(
+        db_session,
+        name="req",
+        permissions=[*BARE_REQUESTER_PERMS, {"action": "read", "resource_type": "subnet"}],
+    )
+    await db_session.commit()
+    sub = await client.post(
+        "/api/v1/requests",
+        headers=_auth(tok),
+        json={
+            "kind": "ip_address",
+            "args": {"subnet_id": str(subnet.id), "address": "10.61.0.45", "hostname": "pubreq"},
+            "justification": "please",
+        },
+    )
+    assert sub.status_code == 201, sub.text
+    rid = sub.json()["id"]
+    # The zone's group is marked public-facing after the submit.
+    group = await db_session.get(DNSServerGroup, group_id)
+    group.is_public_facing = True
+    await db_session.commit()
+    done = await client.post(
+        f"/api/v1/requests/{rid}/approve", headers=admin, json={"decision_note": "ok"}
+    )
+    assert done.status_code in (200, 409, 422), done.text
+    got = await client.get(f"/api/v1/requests/{rid}", headers=_auth(tok))
+    assert got.json()["state"] == "failed", got.text
+    assert "public-facing" in got.json()["error"]
+    assert zone not in got.text
+
+
+def test_zone_free_wording_ends_with_its_block_even_on_an_error() -> None:
+    from app.services.ai import operations
+
+    with pytest.raises(RuntimeError):
+        with operations.previewing_for_requester(zone_free=True):
+            with operations.previewing_zone_free():
+                raise RuntimeError("boom")
+    assert operations._PREVIEW_ZONE_FREE.get() is False
+    assert operations.preview_is_for_requester() is False
