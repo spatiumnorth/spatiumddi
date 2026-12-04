@@ -1689,12 +1689,29 @@ async def agent_zone_state(
     # small step from the lower number) is below what the server holds and the
     # agent floors it again, so the zone never reads in sync and every change
     # costs a floor. Move ours up to the one it serves: forward only (RFC 1982),
-    # primary zones only, and only for PowerDNS. A BIND9 agent reports the
-    # serial named serves too (#2835), and carries ours into named with every
-    # record op whenever ours is later, so the two agree; a BIND9 zone served
-    # AHEAD of ours (a third-party RFC 2136 client updated it) is reported as
-    # it is and reads out of sync, rather than moving ours.
-    if server.driver == "powerdns":
+    # primary zones only.
+    #
+    # #5297 — BIND9 too, in the one place it cannot be avoided: named numbers
+    # every RFC 2136 update that carries no later SOA itself, so a change that
+    # still reaches it in several updates (one over ~60 KB, a failed batch
+    # replayed op by op) is served past the target, and no serial is free
+    # between them to set explicitly. Adopted only where there is no other
+    # server to put out of step: a group with a second enabled server would
+    # read that one "behind" the moment this one is ahead, so such a group
+    # keeps reporting the serial as it is. A zone served AHEAD of ours by a
+    # third-party RFC 2136 client is taken the same way, which keeps the next
+    # bump above it. An inline-signed zone serves the signed copy's serial,
+    # which signing moves on its own: never adopted. Only an agent that
+    # reports the serial named serves (#2835) is read this way.
+    adopts_served_serial = server.driver == "powerdns"
+    if server.driver == "bind9" and server.agent_reports_served_serials:
+        enabled_servers = await db.scalar(
+            select(func.count())
+            .select_from(DNSServer)
+            .where(DNSServer.group_id == group_id, DNSServer.is_enabled.is_(True))
+        )
+        adopts_served_serial = enabled_servers == 1
+    if adopts_served_serial:
         adopted: list[dict[str, Any]] = []
         today_base = int(datetime.now(UTC).strftime("%Y%m%d")) * 100
         for zone_id, serial in serial_by_zone.items():
@@ -1702,6 +1719,8 @@ async def agent_zone_state(
                 (z for zs in zones_by_key.values() for z in zs if z.id == zone_id), None
             )
             if zone_row is None or (zone_row.zone_type or "primary") != "primary":
+                continue
+            if server.driver == "bind9" and zone_row.dnssec_enabled:
                 continue
             ours = int(zone_row.last_serial or 0)
             if not (0 < (serial - ours) % 2**32 < 2**31):
@@ -1749,7 +1768,10 @@ async def agent_zone_state(
                         "server_id": str(server.id),
                         "previous_serial": a["from"],
                         "serial": a["to"],
-                        "reason": "the PowerDNS server serves a later serial than the control plane",
+                        "reason": (
+                            f"the {'PowerDNS' if server.driver == 'powerdns' else 'BIND9'} "
+                            "server serves a later serial than the control plane"
+                        ),
                     },
                     result="success",
                 )
