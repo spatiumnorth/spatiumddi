@@ -6,7 +6,7 @@ resolver. Both are nullable with no backfill: NULL means the server's log did
 not say, and existing rows never reported anything.
 
 Revision ID: c7e3a91d5b24
-Revises: d8b3f6a1c274
+Revises: d7a3c5e91f20
 Create Date: 2026-11-18 10:00:00.000000
 """
 
@@ -15,7 +15,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "c7e3a91d5b24"
-down_revision = "d8b3f6a1c274"
+down_revision = "d7a3c5e91f20"
 branch_labels = None
 depends_on = None
 
