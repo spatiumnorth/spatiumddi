@@ -228,6 +228,13 @@ export function FeaturesPage() {
         ? m.group === INTEGRATIONS_GROUP
         : m.group !== INTEGRATIONS_GROUP,
     );
+    // Integrations are listed alphabetically, as the sidebar lists them
+    // (#5076); feature modules keep the catalog's order.
+    if (activeTab === "integrations") {
+      visible.sort((a, b) =>
+        a.label.localeCompare(b.label, undefined, { sensitivity: "base" }),
+      );
+    }
     // Group order follows the catalog's own order (the API returns
     // MODULES order), rather than alphabetical or a list kept here that
     // could disagree with it. Every group the catalog defines gets a
@@ -339,7 +346,10 @@ export function FeaturesPage() {
        *  the subsystem still owns servers, zones or scopes, and the response
        *  body names the counts; without this the toggle just snapped back. */}
       {toggleError && (
-        <div className="mx-4 mt-3 flex items-start gap-2 rounded-md border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-700 dark:text-red-300">
+        <div
+          role="alert"
+          className="mx-4 mt-3 flex items-start gap-2 rounded-md border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-700 dark:text-red-300"
+        >
           <span className="flex-1">{toggleError}</span>
           <button
             type="button"

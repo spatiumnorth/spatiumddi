@@ -3217,11 +3217,11 @@ export const backupApi = {
     return res.data;
   },
 
-  /** Outcome of the most recent restore, from its audit row (#4676). 404
-   *  when none has been recorded. */
+  /** Outcome of the most recent restore, from its audit row (#4676). null
+   *  when none has been recorded (#5149). */
   lastRestore: () =>
     api
-      .get<LastBackupRestoreResponse>("/backup/restore/last")
+      .get<LastBackupRestoreResponse | null>("/backup/restore/last")
       .then((r) => r.data),
 
   /** Backup-section catalog (Phase 2a). Drives the selective-

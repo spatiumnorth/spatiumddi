@@ -209,7 +209,7 @@ The `/appliance` section in the SpatiumDDI UI talks to k3s directly via the api 
 
 - **Cluster tab** (#402 — folds the former Containers/Pods tab + the etcd-snapshots section into one tab via a left sub-nav, named *Cluster* rather than *Kubernetes* for operator clarity). Three sub-sections: **Overview** — a live SSE-fed (2 s) health dashboard (KPI ribbon, CPU / memory hero chart, per-node radial gauges with the host's real partition list, workload-health panel, top-pods leaderboard) built from kubeapi node / pod listings + per-node kubelet `stats/summary` (there is no Prometheus on the appliance); **Pods** — lists every pod in the spatium namespace via kubeapi `GET /api/v1/namespaces/spatium/pods`, restart = `DELETE` the pod (owning Deployment / DaemonSet recreates it), logs = SSE wrapping kubeapi's `?follow=true` pod-log endpoint; **etcd** — the recoverable `ETCDSnapshotFile` inventory.
 - **TLS cert manager**. Patches the `spatium-appliance-tls` Secret in place via `kubectl patch secret`, and that is all. The frontend mounts the Secret as a directory, so the kubelet updates the certificate files in its running pods (at each pod's next sync, within about 90 s), and the frontend image's `40-tls-reload-watch.sh` reloads nginx in place when they change. A reload keeps the web ports open; until #1173 a certificate change rolled the frontend Deployment, which on a multi-node control plane closed each node's :80/:443 in turn.
-- **Logs & Diagnostics → Self-test**. Five-check battery: external DNS resolution, kubeapi reachability via the ServiceAccount, every spatium pod's health (Running + healthy / Succeeded Jobs OK), informational DHCP + DNS role presence (OK when not assigned).
+- **Logs & Diagnostics → Self-test**. Five-check battery: a nameserver in the host's `/etc/resolv.conf` answers a query for the host's own name, any reply including NXDOMAIN counting (external names are not tested, so no internet access is needed), kubeapi reachability via the ServiceAccount, every spatium pod's health (Running + healthy / Succeeded Jobs OK), informational DHCP + DNS role presence (OK when not assigned).
 - **Log text needs `admin` on `appliance`**. The host log viewer, a pod's logs (one-shot and streamed) and the Cluster live log pane take `admin` on `appliance`, the same permission as the diagnostic bundle, because a log line can carry whatever a process printed. A role with only `read` on `appliance` keeps the pod list, the cluster health view and the self-test, and the console does not draw the log panes for it. A running log stream re-checks the permission, so cutting a role back to `read` ends it. Every line is passed through the same credential sweep as the bundle before it is sent.
 - **Diagnostic bundle**. Per-pod log tails (last 500 lines via kubeapi) + host logs + system info + redacted env, zipped for support tickets. Environment values appear only for known non-secret settings (every other variable is listed with its value replaced), and every file is swept for credential-shaped values such as keys, tokens and passwords embedded in URLs. That sweep is best effort, so review the bundle before sharing it.
 - **Fleet → Upgrade images**. Atomic A/B slot upgrades — same machinery as pre-#183 (Phase 8); the slot raw.xz carries a complete rootfs with k3s + baked images + chart tarballs. A slot upgrade is also an effective container upgrade because images are baked. For an upgrade scheduled from an imported/uploaded image (#199), the download is **verified by the stored sha256** (the integrity guarantee), which lets the host runner relax TLS cert-verify *only* for the appliance's own self-served URL behind the self-signed web cert — external public-CA URLs stay fully verified (#386). The Fleet drilldown shows a **live per-phase progress stepper** (download % → verify → write → bootloader → reboot-pending) with an expandable `slot-upgrade.log` tail and an honest failure card, and a stuck apply re-fires once per distinct desired-state rather than looping (#386). Uploaded/imported image bytes are persisted on a host-path mount so they survive an api restart (#386).
@@ -3401,7 +3401,8 @@ When the older release cannot run on the database, the request is
 refused with a 409 whose `detail.code` is `schema_rollback_unsafe`,
 naming both revisions. The Fleet UI shows that as a confirmation. To go
 ahead anyway, resend with `acknowledge_schema_rollback: true`. That is
-**not** a way back to the older release: restoring a pre-upgrade backup
+**not** a way back to the older release on its own (the snapshot's put-back,
+below, completes it): restoring a pre-upgrade backup
 afterwards is refused (below), because the older release's worker and
 beat would pass their migration wait while the restore is replaying and
 stay up on a schema they do not match, and no DNS change would reach the
@@ -3437,12 +3438,83 @@ the `wait-for-migrate` init container of api, worker and beat keeps
 waiting while it is held, even if the schema already reads their head.
 Pods of a release older than 1.0.1 do not have that check.
 
+**Agent keys across a rollback (#5111).** A release before 1.0.2 does not
+render the DNS and DHCP agent-key Secrets. They now carry
+`helm.sh/resource-policy: keep`, so a boot into such a release leaves them in
+place and the next boot of the newer release adopts them again. If the
+Secrets were already deleted by an earlier rollback, the api and worker wait
+for them rather than starting without a key. An api that does start with an
+empty key while a DNS or DHCP role is assigned logs
+`agent_key_missing_for_assigned_role`; restart the api and worker pods.
+
 **What is not covered.** The trial-boot auto-revert (step 8 above)
 happens on the host with no operator involved, so nothing can refuse
-it. No database snapshot is taken before an upgrade yet, so there is
-nothing to restore automatically. The rolling-upgrade preflight's
-`pre_upgrade_backup` row warns when no backup target has succeeded in
-the last 24 hours. Run one before starting.
+it. Nothing restores the database automatically yet.
+
+**The pre-upgrade snapshot (#5101).** Before the migrate Job runs
+`alembic upgrade head` against a database at an older schema head, it
+writes a backup archive of that database to
+`/var/lib/spatiumddi/backups/pre-upgrade/` on the node, the same host
+directory the backup service uses, so it survives the upgrade and a
+rollback to the older slot. It is an ordinary backup archive (the restore
+code reads it) named `pre-upgrade-<schema head>-<UTC time>.zip`, and its
+manifest records the schema head it holds, the schema head it was taken
+for, the release that wrote it (when known) and the target release.
+Its `secrets.enc` uses a fixed passphrase so a restore needs nothing
+from the operator, and it holds no keys: the dump's encrypted rows open
+under the key already on the install, which is the install the snapshot
+goes back to. The directory is 0700 and the files 0600. Only the newest snapshot is kept: the older one is deleted after
+the new one is complete and checked. A fresh install, and a database
+already at head, get none. The snapshot never stops an upgrade: if it
+fails (no space, `pg_dump` error, more than
+`PRE_UPGRADE_SNAPSHOT_TIMEOUT_SECONDS`, default 600) the migrate Job logs
+one `pre_upgrade_snapshot_failed` warning, records the failure in
+`status.json` beside the snapshots, and migrates anyway. A superadmin can
+read both at `GET /api/v1/backup/pre-upgrade-snapshot`. On a multi-node
+cluster the snapshot is on the node that ran the migrate Job. The
+rolling-upgrade preflight's `pre_upgrade_backup` row warns when no backup
+target has succeeded in the last 24 hours. Run one before starting.
+
+**Going back with the snapshot: the put-back (#5101).** When the
+`schema_rollback_unsafe` 409 finds a snapshot that was taken from the
+release you are going back to, it carries a `pre_upgrade_snapshot` field
+(`filename`, `created_at`, `from_head`, `to_head`). With it there is a way
+back to the older release that keeps the appliance:
+
+1. **Take a console backup first.** The put-back replaces the database,
+   and everything written since the snapshot is gone. A backup taken now
+   keeps the way forward open.
+2. Roll back with the acknowledgement, as above
+   (`acknowledge_schema_rollback: true`). The older slot boots, and its
+   api, worker and beat wait for a schema they can read.
+3. Once the older slot has booted, call
+   `POST /api/v1/backup/pre-upgrade-snapshot/put-back` as a superadmin
+   from the console that is still serving, with
+   `{"confirm_filename": "<the snapshot's filename>",
+   "acknowledge_changes_lost": true}`. Both are required.
+4. The snapshot is replayed in one transaction under the restore lock.
+   Nothing migrates afterwards. The older release's pods start on the
+   finished schema within about a minute, and the console you called it
+   from stops answering as the older release takes over.
+
+**What is lost:** every change made after the snapshot's `created_at`
+(the response and the 409 give it), in IPAM, DNS, DHCP, users, settings
+and the audit log. Sessions are ended: sign in again. The install's own
+keys and appliance identity are kept. DNS data on the servers follows the
+database within minutes, and Kea's own lease file is not rolled back.
+
+The put-back answers 409 with a `code` unless every one of these holds:
+`no_pre_upgrade_snapshot`, `pre_upgrade_snapshot_incomplete`,
+`database_not_at_snapshot_head` (it goes back only over the migration the
+snapshot was taken before), `not_rolled_back` (the host booted the release
+this console serves), `booted_release_unknown` (the booted release or its
+schema head cannot be told, which includes nightly and dev builds and any
+install that is not an appliance), `booted_release_mismatch`, and
+`put_back_failed`. A wrong `confirm_filename` is a 422
+`confirmation_mismatch`. It is the one restore allowed while the host and
+the console are different releases, and it is allowed only there. The
+audit row `pre_upgrade_put_back` is written after the put-back into the
+restored database; the same facts are logged as `pre_upgrade_put_back_applied`.
 
 **Coming from 2026.09.04-1 or earlier: do not go back to it.** Take a
 backup before the upgrade. 2026.10.02-1 adds 22 migrations that

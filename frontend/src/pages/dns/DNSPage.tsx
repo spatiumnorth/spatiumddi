@@ -2421,6 +2421,7 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
               )}
               {testResult && (
                 <span
+                  role={testResult.ok ? "status" : "alert"}
                   className={`text-xs ${testResult.ok ? "text-emerald-600 dark:text-emerald-400" : "text-destructive"}`}
                 >
                   {testResult.ok ? "✓ " : "✗ "}
@@ -2605,6 +2606,7 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
             )}
             {testResult && (
               <p
+                role={testResult.ok ? "status" : "alert"}
                 className={`text-xs ${testResult.ok ? "text-emerald-600 dark:text-emerald-400" : "text-destructive"}`}
               >
                 {testResult.ok ? "✓ " : "✗ "}
@@ -5662,7 +5664,10 @@ export function ZoneDetailView({
         <div className="flex items-center justify-between border-b bg-amber-50 px-5 py-1.5 text-xs dark:bg-amber-900/10">
           <span>{bulkDeleteNotice}</span>
           <button
-            onClick={() => setBulkDeleteNotice(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setBulkDeleteNotice(null);
+            }}
             className="rounded-md border px-2 py-1 hover:bg-muted"
           >
             Dismiss
@@ -5688,7 +5693,10 @@ export function ZoneDetailView({
               Clear
             </button>
             <button
-              onClick={() => setConfirmBulkDelete(true)}
+              onClick={() => {
+                bulkDeleteRecords.reset();
+                setConfirmBulkDelete(true);
+              }}
               className="flex items-center gap-1 rounded-md border border-destructive/40 px-2 py-1 text-destructive hover:bg-destructive/10 disabled:cursor-not-allowed disabled:opacity-50"
               {...permissionGate(canDeleteRecords, NEEDS_DNS_DELETE)}
             >
@@ -5835,9 +5843,10 @@ export function ZoneDetailView({
                     <th className="py-2 pr-3 text-right">
                       {hasRecFilter && (
                         <button
-                          onClick={() =>
-                            setRecFilter({ name: "", type: "", value: "" })
-                          }
+                          onClick={(e) => {
+                            handOffFocusOnRemove(e.currentTarget);
+                            setRecFilter({ name: "", type: "", value: "" });
+                          }}
                           title="Clear filters"
                           className="rounded p-0.5 text-primary hover:text-destructive"
                         >
@@ -6247,6 +6256,11 @@ export function ZoneDetailView({
             bulkDeleteRecords.isPending &&
             !!bulkDeleteRecords.variables?.permanent
           }
+          error={
+            bulkDeleteRecords.isError
+              ? formatApiError(bulkDeleteRecords.error, "Delete failed")
+              : null
+          }
           onSoft={() =>
             bulkDeleteRecords.mutate({
               ids: Array.from(selectedRecords),
@@ -6259,7 +6273,10 @@ export function ZoneDetailView({
               permanent: true,
             })
           }
-          onClose={() => setConfirmBulkDelete(false)}
+          onClose={() => {
+            bulkDeleteRecords.reset();
+            setConfirmBulkDelete(false);
+          }}
         />
       )}
       {showMoveZone && (
@@ -11419,7 +11436,8 @@ export function ZonesTab({
           </select>
           {hasZoneFilter && (
             <button
-              onClick={() => {
+              onClick={(e) => {
+                handOffFocusOnRemove(e.currentTarget);
                 setZoneNameFilter("");
                 setZoneTypeFilter("");
                 setZoneScopeFilter("");
@@ -11437,7 +11455,10 @@ export function ZonesTab({
         <div className="mb-2 flex items-center justify-between rounded-md border bg-amber-50 px-3 py-1.5 text-xs dark:bg-amber-900/10">
           <span>{bulkDeleteNotice}</span>
           <button
-            onClick={() => setBulkDeleteNotice(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setBulkDeleteNotice(null);
+            }}
             className="rounded-md border px-2 py-1 hover:bg-muted"
           >
             Dismiss
@@ -11515,6 +11536,7 @@ export function ZonesTab({
       {showFromTemplate && (
         <ZoneTemplateModal
           groupId={group.id}
+          views={views}
           onClose={() => setShowFromTemplate(false)}
           onCreated={(zone) => {
             setShowFromTemplate(false);

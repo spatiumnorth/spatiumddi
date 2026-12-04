@@ -237,7 +237,9 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
         "second-person decision capability — to approve a specific request the "
         "operator must ALSO hold the underlying operation's permission (e.g. "
         "``delete,subnet`` to approve a subnet delete), enforced server-side at "
-        "the approve endpoint, and may never approve their own request.",
+        "the approve endpoint, and may never approve their own request. A permanent "
+        "delete, a DHCP server group delete, a Trash purge or a change to the "
+        "approval workflow itself needs an approver who is a superadmin.",
         [
             {"action": "approve", "resource_type": "change_request"},
             {"action": "read", "resource_type": "change_request"},
@@ -519,6 +521,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await _seed_default_admin()
     await _seed_builtin_roles()
     _log_backup_section_catalog_gap()
+    # #5111 — an assigned DNS / DHCP role with an empty agent key stays off.
+    from app.services.appliance.agent_key_gap import log_agent_key_gaps  # noqa: PLC0415
+
+    await log_agent_key_gaps()
     # Standard / well-known BGP communities (RFC 1997 / 7611 / 7999).
     # Idempotent; failure-tolerant.
     try:
