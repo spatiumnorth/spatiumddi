@@ -441,8 +441,10 @@ after 60 s. A poll that has run longer than
 `dns_agent_dispatch_deadline_seconds` (45 s; 0 disables) by the time its
 bundle is ready, typically because it rendered a huge group inline, returns
 the bundle alone and pages no record ops, so they are not marked in flight
-for a client that has gone; the agent's next poll ships them. Keep it below
-the agent's request timeout.
+for a client that has gone; the agent's next poll ships them. It counts from the start of the
+request, idle hold included, because the agent's timeout does: keep it
+above `DNS_AGENT_LONGPOLL_TIMEOUT` (30 s), so an idle poll woken by a change
+still pages, and below the agent's request timeout.
 
 *A re-enabled server re-renders every zone (#2281).* A disabled server gets
 no record ops and no renders, and its agent keeps serving the config it

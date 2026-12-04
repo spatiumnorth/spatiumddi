@@ -294,7 +294,9 @@ class Settings(BaseSettings):
     # A config poll that has run longer than this (a slow inline render) pages
     # no record ops: the agent's request timeout is 60 s, so past it nobody is
     # listening and the ops would sit in_flight for the 5 min reset (#5351).
-    # Must stay below the agent's request timeout; 0 disables.
+    # Counted from the request's start, as the agent's timeout is, so it
+    # includes the idle hold: keep it above DNS_AGENT_LONGPOLL_TIMEOUT (30 s)
+    # and below the agent's request timeout; 0 disables.
     dns_agent_dispatch_deadline_seconds: float = 45.0
 
     # DHCP agent
