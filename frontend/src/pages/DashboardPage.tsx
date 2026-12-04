@@ -2359,9 +2359,17 @@ export function DashboardPage() {
         )}
 
         {/* ── Platform health (Overview only) ───────────────────────── */}
-        {tab === "overview" && platformHealth && (
-          <WidgetErrorBoundary title="Platform health">
-            <PlatformHealthCard health={platformHealth} />
+        {/* An expired access token makes /health/platform answer 200 with
+            the anonymous body (``{status}`` only, no ``components``; #2935),
+            which never reaches the 401 refresh path. Such a reply has
+            nothing to draw, so the card waits for the next authed poll
+            rather than throwing (#5352). */}
+        {tab === "overview" && Array.isArray(platformHealth?.components) && (
+          <WidgetErrorBoundary
+            title="Platform health"
+            resetKeys={[platformHealth]}
+          >
+            <PlatformHealthCard health={platformHealth!} />
           </WidgetErrorBoundary>
         )}
 
