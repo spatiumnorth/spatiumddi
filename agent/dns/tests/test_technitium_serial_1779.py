@@ -137,3 +137,71 @@ def test_the_between_changes_read_follows_the_rendered_zones(tmp_path: Path) -> 
     (tmp_path / "rendered.new" / "zones.json").rename(tmp_path / "rendered" / "zones.json")
     fake.soa["example.com"]["serial"] = 61
     assert d.periodic_served_serials() == {"example.com": 61}
+
+
+def test_the_between_changes_read_takes_the_zones_an_op_already_read(tmp_path: Path) -> None:
+    """The sync loop passes ``exclude`` whenever a record op touched a zone
+    (#5025); a driver without the parameter raised TypeError there."""
+    fake = _SerialFake({})
+    d = _driver(tmp_path, fake)
+    d._reconcile_zones("tok-1", _payload(d, 50))
+    (tmp_path / "rendered").mkdir(exist_ok=True)
+    (tmp_path / "rendered.new" / "zones.json").rename(tmp_path / "rendered" / "zones.json")
+    assert d.periodic_served_serials(exclude={"example.com."}) == {}
+    assert d.periodic_served_serials(exclude=set()) == {"example.com": 50}
+
+
+def _record_op(target: int | None) -> dict[str, Any]:
+    op: dict[str, Any] = {
+        "op_id": "op-1",
+        "op": "create",
+        "zone_name": "example.com.",
+        "record": {"name": "www", "type": "A", "value": "192.0.2.1"},
+    }
+    if target is not None:
+        op["target_serial"] = target
+    return op
+
+
+def _op_driver(tmp_path: Path, fake: _SerialFake, monkeypatch: Any) -> TechnitiumDriver:
+    d = _driver(tmp_path, fake)
+    # The record write itself is covered elsewhere; here only what follows it.
+    monkeypatch.setattr(d, "_apply_record_op", lambda op: None)
+    return d
+
+
+def test_a_record_op_raises_a_zone_behind_ours_and_reports_what_it_serves(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """A record-only change does not re-render (#1373), so the structural
+    raise never runs for it: our serial moving to a new day's YYYYMMDD00 left
+    the zone below ours, and the op's target was reported as served."""
+    fake = _SerialFake({"example.com": "Primary"})
+    fake.soa["example.com"]["serial"] = 2026120306
+    d = _op_driver(tmp_path, fake, monkeypatch)
+    d.apply_record_op(_record_op(2026120400))
+    assert fake.soa["example.com"]["serial"] == 2026120400
+    assert d.reached_serial("example.com.") == 2026120400
+
+
+def test_a_record_op_on_a_zone_ahead_reports_the_daemons_serial(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    fake = _SerialFake({"example.com": "Primary"})
+    fake.soa["example.com"]["serial"] = 143
+    d = _op_driver(tmp_path, fake, monkeypatch)
+    before = len(fake.writes)
+    d.apply_record_op(_record_op(50))
+    assert [w for w in fake.writes[before:] if w[1].get("type") == "SOA"] == []
+    assert d.reached_serial("example.com.") == 143
+
+
+def test_an_unreadable_serial_after_an_op_reports_nothing(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from spatium_dns_agent.drivers.base import SERIAL_UNREAD
+
+    fake = _SerialFake({})  # the daemon does not hold the zone
+    d = _op_driver(tmp_path, fake, monkeypatch)
+    d.apply_record_op(_record_op(50))
+    assert d.reached_serial("example.com.") is SERIAL_UNREAD

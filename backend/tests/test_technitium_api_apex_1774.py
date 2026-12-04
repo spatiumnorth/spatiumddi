@@ -133,9 +133,10 @@ async def test_a_zone_ahead_of_ours_is_not_rewritten(monkeypatch: pytest.MonkeyP
     current = _soa(143, mname="ns1.example.com", rname="hostmaster@example.com")
     current["rData"].update(refresh=7200, retry=900, expire=1209600, minimum=300)
     current["ttl"] = 3600
-    drv, fake = _driver(monkeypatch, [_read(current, _ns("ns1.example.com")), _read(current)])
+    drv, fake = _driver(monkeypatch, [_read(current, _ns("ns1.example.com"))])
     served = await drv.apply_zone_apex(_SRV, "example.com.", _apex(), serial=50)
-    assert _paths(fake) == ["zones/records/get", "zones/records/get"]
+    # Nothing written, so the one read is what it serves: no second read.
+    assert _paths(fake) == ["zones/records/get"]
     assert served == 143
 
 
@@ -298,3 +299,185 @@ def test_technitium_is_in_sync_at_or_past_our_serial_never_below(driver: str) ->
     assert not zone_state_in_sync(zone, 1, 50, driver)
     # Every other driver still has to serve exactly ours.
     assert not zone_state_in_sync(zone, 143, 50, "bind9")
+
+
+# ── record writes keep the served serial current (#1779) ────────────────
+
+
+@pytest.mark.asyncio
+async def test_reconcile_zone_serial_raises_a_zone_behind_ours_and_leaves_the_apex(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ours moved to a new day's YYYYMMDD00 past what the server numbered."""
+    drv, fake = _driver(
+        monkeypatch,
+        [
+            _read(_soa(2026120306), _ns("dns-host")),
+            _ok({}),
+            _read(_soa(2026120400), _ns("dns-host")),
+        ],
+    )
+    assert await drv.reconcile_zone_serial(_SRV, "example.com.", 2026120400) == 2026120400
+    soa = _sent(fake, "zones/records/update")
+    assert [p["serial"] for p in soa] == [2026120400]
+    # The SOA fields stay the server's, and no NS is touched.
+    assert soa[0]["primaryNameServer"] == "dns-host"
+    assert _sent(fake, "zones/records/add") == []
+    assert _sent(fake, "zones/records/delete") == []
+
+
+class _RecordProvider:
+    """A fake technitium_api server whose serial moves on every record write."""
+
+    def __init__(self, serial: int) -> None:
+        self.serial = serial
+        self.asked: list[tuple[str, int | None]] = []
+
+    async def apply_record_change(self, _server: Any, _change: Any) -> None:
+        self.serial += 1
+
+    async def reconcile_zone_serial(self, _server: Any, zone: str, target: int | None) -> int:
+        self.asked.append((zone, target))
+        if target is not None and target > self.serial:
+            self.serial = target
+        return self.serial
+
+
+async def _dispatch_one(
+    db: AsyncSession, monkeypatch: pytest.MonkeyPatch, provider: Any, target: int
+) -> tuple[Any, Any]:
+    from datetime import UTC, datetime
+
+    from app.models.dns import DNSRecordOp, DNSServer
+    from app.services.dns import record_ops
+    from tests.conftest import _test_engine
+
+    monkeypatch.setattr(record_ops, "get_driver", lambda _name: provider)
+    g = await _group(db, "technitium_api")
+    server = (await db.execute(select(DNSServer).where(DNSServer.group_id == g.id))).scalar_one()
+    z = await _zone(db, g)
+    op = DNSRecordOp(
+        server_id=server.id,
+        zone_id=z.id,
+        zone_name=z.name,
+        op="create",
+        record={"name": "www", "type": "A", "value": "192.0.2.10"},
+        target_serial=target,
+        state="pending",
+    )
+    db.add(op)
+    await db.commit()
+    claimed_at = datetime.now(UTC)
+    rows = await record_ops._claim(db, [op.id], now=claimed_at)
+    await db.commit()
+    await record_ops._dispatch_claimed(
+        _test_engine, server, rows, batched=False, claimed_at=claimed_at
+    )
+    return server, z
+
+
+@pytest.mark.asyncio
+async def test_a_record_write_stores_the_serial_the_server_then_serves(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The serial read at create went stale on the first record write, and a
+    zone written on a later day stayed below ours: drift that was not there."""
+    provider = _RecordProvider(serial=2026120306)
+    server, z = await _dispatch_one(db_session, monkeypatch, provider, 2026120400)
+    server_id, zone_id, zone_name = server.id, z.id, z.name
+    assert provider.asked == [(zone_name, 2026120400)]
+    db_session.expire_all()
+    state = (
+        await db_session.execute(
+            select(DNSServerZoneState).where(
+                DNSServerZoneState.server_id == server_id,
+                DNSServerZoneState.zone_id == zone_id,
+            )
+        )
+    ).scalar_one()
+    assert state.current_serial == 2026120400
+    zone = DNSZone(id=zone_id, name=zone_name, group_id=uuid.uuid4(), zone_type="primary")
+    assert zone_state_in_sync(zone, state.current_serial, 2026120400, "technitium_api")
+
+
+@pytest.mark.asyncio
+async def test_a_driver_without_the_hook_stores_nothing(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class _Plain:
+        async def apply_record_change(self, _server: Any, _change: Any) -> None:
+            return None
+
+    await _dispatch_one(db_session, monkeypatch, _Plain(), 2026120400)
+    assert (await db_session.execute(select(DNSServerZoneState))).first() is None
+
+
+class _ProvisionProvider:
+    def __init__(self, apex_error: Exception | None = None) -> None:
+        self.apex_error = apex_error
+        self.apexes: list[tuple[str, Any, int | None]] = []
+
+    async def apply_zone_change(self, _server: Any, _zone: Any, _op: str) -> bool:
+        return True
+
+    async def apply_zone_apex(
+        self, _server: Any, zone_name: str, apex: Any, serial: int | None = None
+    ) -> int:
+        self.apexes.append((zone_name, apex, serial))
+        if self.apex_error is not None:
+            raise self.apex_error
+        return serial or 1
+
+
+async def _due_zone(db: AsyncSession) -> DNSZone:
+    from datetime import UTC, datetime
+
+    g = await _group(db, "technitium_api")
+    z = await _zone(db, g)
+    z.agentless_create_due_at = datetime.now(UTC)
+    await db.commit()
+    return z
+
+
+@pytest.mark.asyncio
+async def test_a_zone_provisioned_after_commit_gets_its_apex(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An imported zone, or a subnet's auto-created reverse zone, is created
+    by the post-commit provisioner, not the zone route: it took Technitium's
+    own SOA and NS until #1774 covered this path too."""
+    from app.services.dns import record_ops
+    from tests.conftest import _test_engine
+
+    provider = _ProvisionProvider()
+    monkeypatch.setattr(record_ops, "get_driver", lambda _name: provider)
+    z = await _due_zone(db_session)
+    outcomes = await record_ops._ensure_zone_at_provider(_test_engine, z.id)
+    assert list(outcomes.values()) == [None]
+    [(name, apex, serial)] = provider.apexes
+    assert name == z.name
+    assert apex["soa"]["primaryNameServer"] == "ns1.example.com"
+    assert apex["soa"]["responsiblePerson"] == "admin@example.com"
+    assert serial == z.last_serial
+    zone_id = z.id
+    db_session.expire_all()
+    row = await db_session.get(DNSZone, zone_id)
+    assert row is not None and row.agentless_create_due_at is None
+
+
+@pytest.mark.asyncio
+async def test_a_refused_apex_keeps_the_provisioning_due(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.services.dns import record_ops
+    from tests.conftest import _test_engine
+
+    provider = _ProvisionProvider(apex_error=CloudDNSError("SOA refused"))
+    monkeypatch.setattr(record_ops, "get_driver", lambda _name: provider)
+    z = await _due_zone(db_session)
+    outcomes = await record_ops._ensure_zone_at_provider(_test_engine, z.id)
+    assert list(outcomes.values()) == ["SOA refused"]
+    zone_id = z.id
+    db_session.expire_all()
+    row = await db_session.get(DNSZone, zone_id)
+    assert row is not None and row.agentless_create_due_at is not None

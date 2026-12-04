@@ -83,13 +83,18 @@ async def record_served_serial(
         row.reported_at = now
 
 
+async def zone_apex_for(db: AsyncSession, zone: DNSZone) -> dict[str, Any] | None:
+    """The apex ``zone``'s row and its apex NS records ask for (``zone_apex``)."""
+    return zone_apex(zone.name, await _apex_inputs(db, zone))
+
+
 async def sync_zone_apex(db: AsyncSession, zone: DNSZone, server: DNSServer, driver: Any) -> None:
     """Bring ``zone``'s apex on one ``technitium_api`` server in line with its row.
 
     Raises the driver's error when the server refuses or is unreachable, so the
     caller can fail the request rather than save a zone the server does not serve.
     """
-    apex = zone_apex(zone.name, await _apex_inputs(db, zone))
+    apex = await zone_apex_for(db, zone)
     served = await driver.apply_zone_apex(
         server, zone.name, apex, serial=int(zone.last_serial or 0) or None
     )

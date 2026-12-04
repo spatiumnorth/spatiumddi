@@ -68,6 +68,7 @@ import shlex
 import shutil
 import subprocess
 import time
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -81,7 +82,7 @@ from ._caa import parse_caa
 from ._forwarders import zone_forward_transport as _zone_forward_transport
 from ._process import find_running_daemon, is_zombie
 from ._txt import txt_strings
-from .base import RRSET_OP_KINDS, DriverBase
+from .base import RRSET_OP_KINDS, SERIAL_UNREAD, DriverBase
 
 log = structlog.get_logger(__name__)
 
@@ -2776,17 +2777,61 @@ class TechnitiumDriver(DriverBase):
             [str(z["name"]) for z in bundle.get("zones") or [] if z.get("name")]
         )
 
-    def periodic_served_serials(self) -> dict[str, int]:
+    def periodic_served_serials(self, exclude: Collection[str] = ()) -> dict[str, int]:
         """The same read over the zones of the last applied render, for the
         sync loop's between-changes report: Technitium moves a zone's serial
-        itself on every record write."""
+        itself on every record write. ``exclude`` names zones a record op
+        already read back since the last sweep (#5025); the sync loop passes
+        it whenever one did, so the signature has to take it."""
         try:
             payload = json.loads((self.state_dir / "rendered" / "zones.json").read_text())
         except (OSError, ValueError):
             return {}
+        skip = {str(z).rstrip(".").lower() for z in exclude}
         return self._read_served_serials(
-            [str(z["zone"]) for z in payload if isinstance(z, dict) and z.get("zone")]
+            [
+                str(z["zone"])
+                for z in payload
+                if isinstance(z, dict)
+                and z.get("zone")
+                and str(z["zone"]).rstrip(".").lower() not in skip
+            ]
         )
+
+    def reached_serial(self, zone_name: str) -> object:
+        """The serial the daemon serves ``zone_name`` at after the last record
+        op (#1779), which the sync loop reports instead of the op's
+        ``target_serial``: Technitium numbers each write itself, so the op's
+        serial is not what it serves. ``SERIAL_UNREAD`` when it could not be
+        read back, so nothing is reported."""
+        return self._op_reached.get(zone_name.rstrip(".").lower(), SERIAL_UNREAD)
+
+    @property
+    def _op_reached(self) -> dict[str, int]:
+        reached = getattr(self, "_op_reached_map", None)
+        if reached is None:
+            reached = self._op_reached_map = {}
+        return reached
+
+    def _raise_and_read_serial(self, token: str, zone: str, target: Any) -> int | None:
+        """Raise ``zone``'s serial to ``target`` when the daemon is behind it,
+        and return the serial it serves afterwards (None when unreadable).
+
+        A record-only change does not re-render (#1373), so the structural
+        apply's raise never runs for it: without this, a zone whose serial
+        ours moved past (a new day's ``YYYYMMDD00``) stays below ours.
+        """
+        bare = zone.rstrip(".").lower()
+        served = self._read_served_serials([bare]).get(bare)
+        if (
+            served is not None
+            and isinstance(target, int)
+            and not isinstance(target, bool)
+            and target > served
+        ):
+            self._reconcile_zone_apex(token, bare, None, target)
+            served = self._read_served_serials([bare]).get(bare)
+        return served
 
     def _read_served_serials(self, names: list[str]) -> dict[str, int]:
         token = self._get_api_token()
@@ -3347,6 +3392,31 @@ class TechnitiumDriver(DriverBase):
     # ── Record ops (REST calls against loopback API) ────────────────────────
 
     def apply_record_op(self, op: dict[str, Any]) -> dict[str, Any] | None:
+        """Apply one record op (:meth:`_apply_record_op`), then note the
+        serial the daemon serves the zone at for :meth:`reached_serial`,
+        raised to the op's ``target_serial`` first when it is behind (#1779).
+        """
+        zone_key = str(op.get("zone_name") or "").rstrip(".").lower()
+        self._op_reached.pop(zone_key, None)
+        result = self._apply_record_op(op)
+        target = op.get("target_serial")
+        if op.get("op") in ("dnssec_sign", "dnssec_unsign", "dnssec_rollover") or not (
+            isinstance(target, int) and not isinstance(target, bool)
+        ):
+            # No serial to raise to, and none the sync loop would report.
+            return result
+        token = self._get_api_token()
+        served: int | None = None
+        if token is not None:
+            try:
+                served = self._raise_and_read_serial(token, zone_key, target)
+            except (httpx.HTTPError, ValueError, RuntimeError) as exc:
+                log.warning("technitium_op_serial_unread", zone=zone_key, error=str(exc))
+        if served is not None:
+            self._op_reached[zone_key] = served
+        return result
+
+    def _apply_record_op(self, op: dict[str, Any]) -> dict[str, Any] | None:
         """Apply a single record op via the Technitium REST API.
 
         ``create``/``update`` map to ``/api/zones/records/add`` with

@@ -745,6 +745,7 @@ class TechnitiumAPIDriver(CloudDNSDriverBase):
             if ttl is not None and soa.get("ttl") != ttl:
                 differs = True
             behind = serial is not None and int(serial) > current_serial
+            wrote = differs or behind
             if differs or behind:
                 params: dict[str, Any] = {
                     "zone": bare,
@@ -768,6 +769,11 @@ class TechnitiumAPIDriver(CloudDNSDriverBase):
             }
             desired_ns = list(apex.get("ns") or [])
             ns_ttl = apex.get("ns_ttl")
+            wrote = wrote or bool(desired_ns and set(desired_ns) != set(live_ns))
+            if ns_ttl is not None:
+                wrote = wrote or any(
+                    live_ns[t].get("ttl") != ns_ttl for t in desired_ns if t in live_ns
+                )
             if desired_ns:
                 for target in desired_ns:
                     if target in live_ns:
@@ -810,6 +816,9 @@ class TechnitiumAPIDriver(CloudDNSDriverBase):
                         f"apex NS delete for {bare!r}",
                         {"zone": bare, "domain": bare, "type": "NS", "nameServer": target},
                     )
+            if not wrote:
+                # Nothing was written, so the serial just read is the one served.
+                return current_serial or None
             try:
                 soa, _ = await read()
             except CloudDNSError:
@@ -817,6 +826,19 @@ class TechnitiumAPIDriver(CloudDNSDriverBase):
             if soa is None:
                 return None
             return int_or(self._as_dict(soa.get("rData")).get("serial"), 0) or None
+
+    async def reconcile_zone_serial(
+        self, server: Any, zone_name: str, serial: int | None
+    ) -> int | None:
+        """After record writes (#1779): raise the zone's serial to ``serial``
+        when the server is behind it, and return the serial it serves.
+
+        The record path's hook (``record_ops._report_served_serials``). Every
+        record write moves Technitium's own serial, and ours moves to a new
+        day's ``YYYYMMDD00``, so without this a zone written to on a later day
+        stays below ours. Leaves the SOA fields and the apex NS set alone.
+        """
+        return await self.apply_zone_apex(server, zone_name, None, serial=serial)
 
     async def _refuse_unsafe_adoption(
         self,
