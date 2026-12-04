@@ -6246,7 +6246,10 @@ export function SubnetDetail({
           <span>{actionError}</span>
           <button
             type="button"
-            onClick={() => setActionError(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setActionError(null);
+            }}
             className="shrink-0 font-medium hover:underline"
           >
             Dismiss
@@ -6810,7 +6813,10 @@ export function SubnetDetail({
                   <span className="flex-1">{inlineEditError}</span>
                   <button
                     type="button"
-                    onClick={() => setInlineEditError(null)}
+                    onClick={(e) => {
+                      handOffFocusOnRemove(e.currentTarget);
+                      setInlineEditError(null);
+                    }}
                     aria-label="Dismiss error"
                     className="shrink-0 rounded px-1 leading-none hover:bg-destructive/20"
                   >
@@ -17760,7 +17766,10 @@ export function SpaceSection({
           <button
             aria-label="Dismiss"
             title="Dismiss"
-            onClick={() => setDndError(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setDndError(null);
+            }}
             className="text-destructive hover:opacity-70"
           >
             <X className="h-3 w-3" />

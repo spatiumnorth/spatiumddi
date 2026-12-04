@@ -1,7 +1,9 @@
 import { isNameTargetType, resolveTarget } from "@/lib/dns-target";
-import { armRemovalFocus } from "@/components/ui/focus-return";
+import {
+  armRemovalFocus,
+  handOffFocusOnRemove,
+} from "@/components/ui/focus-return";
 import { useOwnershipModules } from "@/hooks/useOwnershipModules";
-import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { ServerDeleteAgentNote } from "@/pages/serverDeleteAgentNote";
 import { useState, useEffect, useMemo, useRef, type ReactNode } from "react";
 import { useSharedSessionSet } from "./zoneTreeState";
@@ -6941,7 +6943,10 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
           </span>
           <button
             type="button"
-            onClick={() => resumeMut.reset()}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              resumeMut.reset();
+            }}
             className="rounded border px-2 py-0.5 hover:bg-muted"
           >
             Dismiss

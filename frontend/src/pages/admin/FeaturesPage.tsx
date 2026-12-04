@@ -1,3 +1,4 @@
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -350,7 +351,10 @@ export function FeaturesPage() {
           <span className="flex-1">{toggleError}</span>
           <button
             type="button"
-            onClick={() => setToggleError(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setToggleError(null);
+            }}
             className="shrink-0 rounded px-1 text-xs underline"
           >
             Dismiss
