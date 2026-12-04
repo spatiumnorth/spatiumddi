@@ -2472,7 +2472,8 @@ The control plane classifies each source against the group's
 **expected-router allowlist** (`ra_router_allowlist`, matched on source
 IP or MAC): on the list → `expected`, otherwise → `rogue`, upserting a
 `ra_observed_router` row per (group, source IP). The **`rogue_ra` alert
-rule** (seeded disabled, enable once the sniffer is on) fires on rows
+rule** (seeded disabled; classification alone raises nothing until an
+operator enables it under Alerts → Rules, once the sniffer is on) fires on rows
 classified `rogue` within its recency window and rides the standard
 AlertEvent fan-out (syslog / webhook / SMTP / chat). Acknowledging a
 router from the Router Adverts tab allowlists it and reclassifies it so
