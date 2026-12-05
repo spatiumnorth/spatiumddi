@@ -760,6 +760,11 @@ async def update_server(
         refusal = await server_join_refusal(db, s, target_group)
         if refusal is not None:
             raise HTTPException(status_code=422, detail=refusal)
+    # The stored credential belongs to the driver it was entered for (a WinRM
+    # login, a FortiGate token, nothing for Kea) and the dialog draws only the
+    # chosen driver's fields, so a driver switch drops it instead of asking for
+    # it on a move (#5136, #5137); the new driver's are entered as on create.
+    driver_switched = target_driver != s.driver
     require_secret_with_destination_change(
         s,
         {
@@ -767,7 +772,7 @@ async def update_server(
             "credentials": sent_server_credential(body.windows_credentials, body.cloud_credentials),
         },
         destination=("host", "port"),
-        secrets={"credentials": s.credentials_encrypted},
+        secrets={"credentials": None if driver_switched else s.credentials_encrypted},
     )
     before = snapshot(s, changes)
     for k, v in changes.items():
@@ -814,6 +819,9 @@ async def update_server(
     #   * dict with any subset of fields → decrypt-merge-reencrypt (so the
     #     UI can change just the transport/port/tls without re-typing the
     #     password).
+    credentials_dropped = driver_switched and bool(s.credentials_encrypted)
+    if driver_switched:
+        s.credentials_encrypted = None
     winrm_diff: dict[str, dict[str, Any]] = {}
     if body.windows_credentials is not None:
         if isinstance(body.windows_credentials, WindowsCredentialsInput):
@@ -901,6 +909,8 @@ async def update_server(
         audit_payload["cloud_credentials_updated"] = changes["cloud_credentials_updated"]
     if "cloud_credentials_cleared" in changes:
         audit_payload["cloud_credentials_cleared"] = True
+    if credentials_dropped:
+        audit_payload["credentials_cleared_on_driver_switch"] = True
 
     write_audit(
         db,
