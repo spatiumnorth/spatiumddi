@@ -270,7 +270,7 @@ class SettingsResponse(BaseModel):
     # supervisor cannot pair. OS-appliance control-plane installs self-
     # enable this on first boot; generic Kubernetes/Helm control planes
     # have no such auto-enable, so an operator must flip it on (here or
-    # via the Fleet → Pairing toggle) before an appliance can register.
+    # via the Appliance → Fleet → Pairing codes toggle) before an appliance can register.
     supervisor_registration_enabled: bool = False
     # ── Maintenance mode (issue #57) ──────────────────────────────
     # System-wide read-only switch. ``maintenance_started_at`` is
@@ -2342,7 +2342,7 @@ async def update_settings(
     # true, POST /appliance/supervisor/register accepts pairing codes; while
     # false it 404s. Opening it widens the appliance-pairing attack surface,
     # so it is superadmin-only — a delegated ``write:settings`` editor must
-    # not be able to flip it. Matches the superadmin-only Fleet → Pairing
+    # not be able to flip it. Matches the superadmin-only Appliance → Fleet → Pairing codes
     # toggle in the UI.
     if "supervisor_registration_enabled" in changes and not is_effective_superadmin(current_user):
         raise HTTPException(

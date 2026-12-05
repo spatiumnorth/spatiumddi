@@ -58,6 +58,8 @@ import {
 import { Modal } from "@/components/ui/modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { CaKeyUnreadableNotice } from "./CaKeyUnreadableNotice";
+import { caKeyUnreadable } from "./caKeyUnreadable";
 import { ReauthFields } from "@/components/ReauthFields";
 import { useSessionState } from "@/lib/useSessionState";
 import { safeLocalStorage } from "@/lib/safeStorage";
@@ -938,8 +940,16 @@ export function FleetTab({
   );
   const [vipDismissAck, setVipDismissAck] = useState(false);
 
+  // #5169 — the coded "CA key unreadable" refusal from Approve or Re-key,
+  // kept after the Re-key dialog closes (which resets that mutation) so the
+  // notice and its Regenerate action stay on the page.
+  const [caKeyError, setCaKeyError] = useState<unknown>(null);
+  const rememberCaKeyError = (err: unknown) => {
+    if (caKeyUnreadable(err)) setCaKeyError(err);
+  };
   const approve = useMutation({
     mutationFn: (id: string) => applianceApprovalApi.approve(id),
+    onError: rememberCaKeyError,
     onSuccess: (row) => {
       qc.invalidateQueries({ queryKey: ["appliance", "fleet"] });
       // Refresh the open drilldown with the updated row so the
@@ -1027,6 +1037,7 @@ export function FleetTab({
   });
   const rekey = useMutation({
     mutationFn: (id: string) => applianceApprovalApi.rekey(id),
+    onError: rememberCaKeyError,
     onSuccess: (row) => {
       qc.invalidateQueries({ queryKey: ["appliance", "fleet"] });
       setRekeyTarget(null);
@@ -1592,6 +1603,14 @@ export function FleetTab({
                 </div>
               )}
 
+              <CaKeyUnreadableNotice
+                error={caKeyError}
+                isSuperadmin={isSuperadmin}
+                onRegenerated={() =>
+                  qc.invalidateQueries({ queryKey: ["appliance", "fleet"] })
+                }
+              />
+
               {error ? (
                 <div
                   role="alert"
@@ -2048,7 +2067,8 @@ export function ReplacementCodeModal({
           </div>
           <p className="text-xs text-muted-foreground">
             Expires {new Date(result.pairing_expires_at).toLocaleString()}.
-            Shown once — regenerate from the Pairing tab if you lose it.
+            Shown once — regenerate from Appliance → Fleet → Pairing codes if
+            you lose it.
           </p>
           <div className="flex justify-end">
             <button
@@ -2063,6 +2083,48 @@ export function ReplacementCodeModal({
       </Modal>
       {guard.confirm}
     </>
+  );
+}
+
+// The supervisor mTLS cert is renewed automatically on a heartbeat once it is
+// inside SUPERVISOR_CERT_RENEWAL_DAYS (#5175), and also once it has expired,
+// since the heartbeat falls back to the appliance's session token. Still
+// inside the window, or expired, means the appliance is not heartbeating (or
+// the CA cannot sign), so warn. Re-key does not help an expired one that has
+// lost its session token too: nothing can reach it, it has to register again.
+export const SUPERVISOR_CERT_RENEWAL_DAYS = 30;
+
+export function SupervisorCertChip({ iso }: { iso: string }) {
+  const expiresAt = new Date(iso);
+  const remainingMs = expiresAt.getTime() - Date.now();
+  const days = Math.floor(remainingMs / 86_400_000);
+  let cls: string;
+  let label: string;
+  let title = `Supervisor certificate expires ${expiresAt.toLocaleString()}`;
+  if (remainingMs < 0) {
+    cls = "bg-rose-500/10 text-rose-700 dark:text-rose-300";
+    label = `expired ${-days}d ago`;
+    title +=
+      ". It renews on the appliance's next heartbeat. If the supervisor logs supervisor_cert_expired, it has no valid session token either: revoke the appliance so it registers again.";
+  } else if (remainingMs <= SUPERVISOR_CERT_RENEWAL_DAYS * 86_400_000) {
+    cls = "bg-amber-500/10 text-amber-700 dark:text-amber-300";
+    label = `renewal due · ${days}d`;
+    title +=
+      ". Renews automatically on the next heartbeat; if this persists the appliance is not heartbeating.";
+  } else {
+    cls = "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+    label = `${days}d remaining`;
+  }
+  return (
+    <span
+      className={cn(
+        "whitespace-nowrap rounded-full px-1.5 py-0.5 font-mono text-[10px]",
+        cls,
+      )}
+      title={title}
+    >
+      {label}
+    </span>
   );
 }
 
@@ -2327,6 +2389,7 @@ function ApplianceTableSection({
                 <th className="px-4 py-3 text-left font-medium">Slots</th>
                 <th className="px-4 py-3 text-left font-medium">Fingerprint</th>
                 <th className="px-4 py-3 text-left font-medium">Paired</th>
+                <th className="px-4 py-3 text-left font-medium">Cert</th>
                 <th className="px-4 py-3 text-left font-medium">Last seen</th>
                 <th className="px-4 py-3 text-right font-medium">Actions</th>
               </tr>
@@ -2524,6 +2587,13 @@ export function ApplianceTableRow({
         {relativeTime(row.paired_at)}
         {row.paired_from_ip && (
           <div className="font-mono">{row.paired_from_ip}</div>
+        )}
+      </td>
+      <td className="px-4 py-3 text-xs">
+        {row.state === "approved" && row.cert_expires_at ? (
+          <SupervisorCertChip iso={row.cert_expires_at} />
+        ) : (
+          <span className="text-muted-foreground">—</span>
         )}
       </td>
       <td className="px-4 py-3 text-xs text-muted-foreground">
@@ -2908,9 +2978,14 @@ export function ApplianceDrilldownModal({
               </dd>
               <dt className="text-muted-foreground">Expires</dt>
               <dd>
-                {row.cert_expires_at
-                  ? new Date(row.cert_expires_at).toLocaleString()
-                  : "—"}
+                {row.cert_expires_at ? (
+                  <>
+                    {new Date(row.cert_expires_at).toLocaleString()}{" "}
+                    <SupervisorCertChip iso={row.cert_expires_at} />
+                  </>
+                ) : (
+                  "—"
+                )}
               </dd>
             </dl>
           </div>

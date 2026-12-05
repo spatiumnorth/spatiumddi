@@ -266,7 +266,7 @@ from GitHub.
   `/var/lib/spatium-state/spatium-preseed.yaml` (secrets omitted) — that
   file is a valid starting point for an unattended reinstall.
 - **Something else.** [Troubleshooting](../TROUBLESHOOTING.md) has the
-  recovery recipes, and **Admin → Support bundle** produces a scrubbed
+  recovery recipes, and **Administration → Diagnostics → Support bundle** produces a scrubbed
   diagnostics archive for a bug report.
 
 ---

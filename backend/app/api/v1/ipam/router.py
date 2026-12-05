@@ -461,6 +461,10 @@ _IPAM_GATE = require_any_resource_or_scoped(
     # Type-level grants: the route's own type(s), never "any IPAM type" (#3058).
     route_types=_IPAM_ROUTE_TYPES,
     audit_types=_IPAM_AUDIT_TYPES,
+    # An address is read by its own id, so the subnet is not in the path (#5206):
+    # a read scoped to one subnet reaches the gate, and ``get_address`` checks
+    # it against the address's subnet.
+    scoped_read_routes={"subnet": frozenset({"GET /addresses/{address_id}"})},
 )
 
 router = APIRouter(dependencies=[Depends(_IPAM_GATE)])
@@ -7739,7 +7743,13 @@ class StaleIPDeprecateRequest(BaseModel):
 class StaleIPDeprecateResponse(BaseModel):
     batch_id: uuid.UUID
     deprecated_count: int
+    # The skipped rows the caller may read, by id (at most
+    # ``MAX_BULK_DEPRECATE``). ``skipped_count`` counts every skipped row,
+    # named or not, and ``skipped_not_permitted`` how many of those the
+    # caller's write grants do not cover (#5160).
     skipped: list[uuid.UUID] = []
+    skipped_count: int = 0
+    skipped_not_permitted: int = 0
     # True when ``all_matching`` hit the server-side cap — the operator
     # should re-run to sweep the remainder.
     capped: bool = False
@@ -7761,10 +7771,19 @@ async def deprecate_stale_ips(
     status flips to ``deprecated`` and ``user_modified_at`` is stamped so a
     later discovery / integration sweep won't silently un-deprecate it.
     Each row is also held to the caller's write grants (subnet-wide write
-    or a covering address set); rows outside them are returned in
-    ``skipped``.
+    or a covering address set); rows outside them, including every
+    matching row of a subnet the caller cannot write, are skipped and
+    counted in ``skipped_count`` / ``skipped_not_permitted``, so deprecated
+    plus skipped reaches the report's total (#5160). ``skipped`` names a
+    filter-selected row only when the caller may read its subnet; the rest
+    are counted, never named.
     """
-    from app.services.ipam.stale_ips import MAX_BULK_DEPRECATE, select_stale_ip_ids
+    from app.services.ipam.stale_ips import (
+        MAX_BULK_DEPRECATE,
+        count_stale_ips,
+        select_stale_id_subnet_pairs,
+        select_stale_ip_ids,
+    )
 
     stale_days = max(1, min(body.stale_days, 3650))
     now = datetime.now(UTC)
@@ -7792,7 +7811,24 @@ async def deprecate_stale_ips(
             )
         return set_gate_cache[sid]
 
+    # A filter-selected row is named in ``skipped`` only to a caller who may
+    # read it; hand-picked ``ip_ids`` came from the caller, so echoing them
+    # back says nothing new (#5160).
+    reads_all = user_has_permission(current_user, "read", "subnet") or user_has_permission(
+        current_user, "read", "ip_address"
+    )
+
+    def _nameable(sid: uuid.UUID) -> bool:
+        return (
+            not body.all_matching
+            or reads_all
+            or user_has_permission(current_user, "read", "subnet", sid)
+        )
+
     capped = False
+    unwritable_count = 0
+    skipped: list[uuid.UUID] = []
+    not_permitted = 0
     if body.all_matching:
         # Fetch one past the cap so "exactly at cap, no remainder" doesn't
         # read as capped — a false "re-run to finish" prompt otherwise.
@@ -7808,9 +7844,31 @@ async def deprecate_stale_ips(
         )
         capped = len(ids) > MAX_BULK_DEPRECATE
         ids = ids[:MAX_BULK_DEPRECATE]
+        if writable_subnets is not None:
+            # Rows of subnets the caller cannot write are counted by the
+            # report (and the page's "Deprecate all N") but never selected
+            # above; count them as skipped so every counted row is accounted
+            # for, and name the ones the caller may read (#5160).
+            unwritable_filter: dict[str, Any] = {
+                "stale_days": stale_days,
+                "include_never_seen": body.include_never_seen,
+                "space_id": body.space_id,
+                "block_id": body.block_id,
+                "subnet_id": body.subnet_id,
+                "subnet_ids": scoped_subnets,
+                "exclude_subnet_ids": writable_subnets,
+            }
+            unwritable_count = await count_stale_ips(db, **unwritable_filter)
+            if unwritable_count:
+                for uid, usid in await select_stale_id_subnet_pairs(
+                    db, **unwritable_filter, cap=MAX_BULK_DEPRECATE
+                ):
+                    if _nameable(usid):
+                        skipped.append(uid)
+            not_permitted = unwritable_count
     else:
         ids = list(body.ip_ids or [])
-    if not ids:
+    if not ids and not unwritable_count:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Provide ip_ids or set all_matching=true with a filter that matches rows",
@@ -7823,19 +7881,28 @@ async def deprecate_stale_ips(
         .all()
     )
     deprecated = 0
-    skipped: list[uuid.UUID] = []
+    skipped_count = unwritable_count
+
+    def _skip(ip: IPAddress) -> None:
+        nonlocal skipped_count
+        skipped_count += 1
+        if _nameable(ip.subnet_id) and len(skipped) < MAX_BULK_DEPRECATE:
+            skipped.append(ip.id)
+
     for ip in rows:
         if ip.status != "allocated" or ip.auto_from_lease:
-            skipped.append(ip.id)
+            _skip(ip)
             continue
         if scoped_subnets is not None and ip.subnet_id not in scoped_subnets:
-            skipped.append(ip.id)
+            _skip(ip)
+            not_permitted += 1
             continue
         subnet_writable, set_ranges = await _gate_for(ip.subnet_id)
         if not _user_can_write_ip(
             current_user, int(ipaddress.ip_address(str(ip.address))), subnet_writable, set_ranges
         ):
-            skipped.append(ip.id)
+            _skip(ip)
+            not_permitted += 1
             continue
         # Re-check staleness against the request's window so a row that came
         # back to life after the report page loaded isn't deprecated out from
@@ -7844,7 +7911,7 @@ async def deprecate_stale_ips(
         # ip_ids (the frontend passes the filter it showed the operator).
         is_stale = ip.last_seen_at is not None and ip.last_seen_at < stale_cutoff
         if not is_stale and not (body.include_never_seen and ip.last_seen_at is None):
-            skipped.append(ip.id)
+            _skip(ip)
             continue
         old_status = ip.status
         ip.status = "deprecated"
@@ -7872,7 +7939,7 @@ async def deprecate_stale_ips(
         user=current_user.username,
         batch_id=str(batch_id),
         deprecated=deprecated,
-        skipped=len(skipped),
+        skipped=skipped_count,
         all_matching=body.all_matching,
         capped=capped,
     )
@@ -7880,6 +7947,8 @@ async def deprecate_stale_ips(
         batch_id=batch_id,
         deprecated_count=deprecated,
         skipped=skipped,
+        skipped_count=skipped_count,
+        skipped_not_permitted=not_permitted,
         capped=capped,
     )
 
@@ -10991,6 +11060,19 @@ async def get_address(address_id: uuid.UUID, current_user: CurrentUser, db: DB) 
     if ip is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP address not found")
     _enforce_subnet_token_scope(current_user, ip.subnet_id)
+    # The gate admits a read scoped to ONE subnet (#5206) without knowing which
+    # subnet the address is in: it must cover this one, as for the subnet's
+    # address list. A type-level ``subnet`` read stays refused here (#3058: the
+    # by-id read is typed ``ip_address``); a type-level ``ip_address`` read
+    # reads any address.
+    if not type_level_allows(current_user, "read", "ip_address") and not (
+        not type_level_allows(current_user, "read", "subnet")
+        and user_has_permission(current_user, "read", "subnet", ip.subnet_id)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permission denied: need 'read' on 'ip_address' or on its subnet",
+        )
     # #2625 — the schema promises alias_count / nat_mapping_count / vendor on
     # get as well as list; without this the single GET answered 0 for an
     # address the subnet list counted an alias on.

@@ -47,9 +47,10 @@ Three properties define the design and are enforced everywhere
 
 ## 2. Control Plane
 
-The control plane is five long-lived processes plus two datastores. In
-Docker Compose they are the `frontend`, `api`, `worker`, `beat`,
-`migrate`, `postgres`, and `redis` services
+The control plane is four long-lived processes, a one-shot migration
+job, and two datastores. In Docker Compose they are the `frontend`,
+`api`, `worker` and `beat` services, the `migrate` job (`restart: "no"`),
+and the `postgres` and `redis` services
 (`docker-compose.yml`); in Kubernetes they map to the corresponding
 manifests under [`../k8s/base/`](https://github.com/spatiumnorth/spatiumddi/tree/main/k8s/base) and the umbrella chart
 [`../charts/spatiumddi/`](https://github.com/spatiumnorth/spatiumddi/tree/main/charts/spatiumddi).
@@ -157,8 +158,8 @@ network.
 
 ## 3. Data Plane — Managed Service Containers
 
-The data plane is the DNS and DHCP daemons SpatiumDDI deploys and runs.
-Each daemon ships with a thin **agent** sidecar that registers with the
+The data plane is the DNS and DHCP daemons SpatiumDDI deploys and runs,
+plus the optional receive-only BGP Looking Glass collector. Each daemon ships with a thin **agent** sidecar that registers with the
 control plane, pulls config, and applies it. Available service images
 (see `docker-compose.yml` profiles and `ghcr.io/spatiumnorth/*`):
 
@@ -168,10 +169,12 @@ control plane, pulls config, and applies it. Available service images
 | `dns-powerdns` | PowerDNS (+ optional `dns-dnsdist`) | `powerdns` |
 | `dns-technitium` | Technitium DNS Server | `technitium` |
 | `dhcp-kea` | Kea DHCPv4/DHCPv6 | `kea` |
+| `looking-glass` | GoBGP, receive-only (profile `looking-glass`; see [LOOKING_GLASS.md](features/LOOKING_GLASS.md)) | none — the agent is `spatium_lg_agent` |
 
 The DNS agent lives in [`../agent/dns/spatium_dns_agent/`](https://github.com/spatiumnorth/spatiumddi/tree/main/agent/dns/spatium_dns_agent),
-the DHCP agent in [`../agent/dhcp/spatium_dhcp_agent/`](https://github.com/spatiumnorth/spatiumddi/tree/main/agent/dhcp/spatium_dhcp_agent).
-Both are multi-arch (`linux/amd64` + `linux/arm64`).
+the DHCP agent in [`../agent/dhcp/spatium_dhcp_agent/`](https://github.com/spatiumnorth/spatiumddi/tree/main/agent/dhcp/spatium_dhcp_agent),
+the Looking Glass agent in [`../agent/looking-glass/spatium_lg_agent/`](https://github.com/spatiumnorth/spatiumddi/tree/main/agent/looking-glass/spatium_lg_agent).
+All are multi-arch (`linux/amd64` + `linux/arm64`).
 
 ### Driver abstraction
 
@@ -302,7 +305,7 @@ broker escalation beyond Redis is deferred — see
 ### Bootstrap
 
 A standalone agent joins with a pre-shared key (`DNS_AGENT_KEY` /
-`SPATIUM_AGENT_KEY`), exchanges it for a rotating JWT, and caches the
+`SPATIUM_AGENT_KEY` / `LG_AGENT_KEY`), exchanges it for a rotating JWT, and caches the
 JWT on disk (`bootstrap.py` / `cache.py` in each agent). The agent ID
 and token live under the agent state dir alongside the config cache.
 

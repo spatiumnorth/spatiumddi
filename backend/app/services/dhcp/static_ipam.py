@@ -261,14 +261,32 @@ async def _restore_zone_binding(
         if raw in ok:
             continue
         try:
-            zone = await db.get(DNSZone, uuid.UUID(raw))
+            zone_id = uuid.UUID(raw)
         except (ValueError, TypeError):
-            zone = None
+            zone_id = None
+        # A trashed zone is read too, so the warning can name it (#5215): the
+        # Restore dialog shows it to an operator who knows the zone by name.
+        zone = (
+            (
+                await db.execute(
+                    select(DNSZone)
+                    .where(DNSZone.id == zone_id)
+                    .execution_options(include_deleted=True)
+                )
+            ).scalar_one_or_none()
+            if zone_id is not None
+            else None
+        )
         ok[raw] = zone is not None and zone.deleted_at is None and str(zone.group_id) in group_ids
         if not ok[raw] and warnings is not None:
+            if zone is None:
+                why = f"its DNS zone {raw} no longer exists"
+            elif zone.deleted_at is not None:
+                why = f"its DNS zone {zone.name} is in the Trash"
+            else:
+                why = f"its DNS zone {zone.name} is no longer in the subnet's DNS group"
             warnings.append(
-                f"{row.address}: its DNS zone {raw} is gone or no longer in the subnet's "
-                "DNS group, so the address is published in the subnet's zone instead"
+                f"{row.address}: {why}, so the address is published in the subnet's zone instead"
             )
     if fwd and ok[str(fwd)]:
         row.forward_zone_id = uuid.UUID(str(fwd))
@@ -864,8 +882,8 @@ async def remove_ipam_for_static(
     ``recount_subnets_and_blocks`` (#3354). Returns the number of rows removed.
 
     ``keep_bound`` leaves a row that something hangs off exactly as it is (see
-    ``_row_kept_through_trash``): an E911 ``ip`` binding (#4286), a DNS alias or an OT
-    descriptor (#4870). A scope going to the Trash is not an end for the address, and
+    ``_row_kept_through_trash``): an E911 ``ip`` binding (#4286), a DNS alias, an OT
+    descriptor (#4870), a BACnet/IP device, multicast membership or DICOM AE (#5129). A scope going to the Trash is not an end for the address, and
     the restore finds the row where it was. Without it an E911-bound row is kept as a
     free address with the binding deactivated (#3964).
     """
@@ -887,8 +905,13 @@ async def _row_kept_through_trash(db: AsyncSession, ip_id: uuid.UUID) -> bool:
     """Does anything hang off this address that a delete-and-recreate would lose?
 
     An E911 ``ip`` binding (#4286), a DNS alias (``ip_alias`` records are deleted
-    outright with the row) or an OT descriptor (``ON DELETE CASCADE``) (#4870).
+    outright with the row) or an OT descriptor (``ON DELETE CASCADE``) (#4870), a
+    BACnet/IP device or multicast membership (``CASCADE``) or a DICOM AE (``SET NULL``,
+    which unlinks it) (#5129).
     """
+    from app.models.bacnet import BACnetDevice  # noqa: PLC0415
+    from app.models.dicom import DICOMApplicationEntity  # noqa: PLC0415
+    from app.models.multicast import MulticastMembership  # noqa: PLC0415
     from app.models.ot import OTDevice  # noqa: PLC0415
 
     if await bound_ip_ids(db, [ip_id]):
@@ -900,8 +923,11 @@ async def _row_kept_through_trash(db: AsyncSession, ip_id: uuid.UUID) -> bool:
     )
     if alias.first() is not None:
         return True
-    ot = await db.execute(select(OTDevice.id).where(OTDevice.ip_address_id == ip_id).limit(1))
-    return ot.first() is not None
+    for child in (OTDevice, BACnetDevice, MulticastMembership, DICOMApplicationEntity):
+        hit = await db.execute(select(child.id).where(child.ip_address_id == ip_id).limit(1))
+        if hit.first() is not None:
+            return True
+    return False
 
 
 async def _delete_mirror_row(
