@@ -1437,7 +1437,7 @@ ask_application_config() {
     while true; do
         code_val=$(whiptail --backtitle "$BACKTITLE" --title "Pairing code" \
             --cancel-button "Back" \
-            --inputbox "Enter the 8-digit pairing code from the control plane.\n\nMint one at https://<control-plane>/appliance → Pairing → 'New pairing code'. Single-use ephemeral codes expire after 15 min by default; persistent codes (multi-claim) stay valid until disabled or revoked.\n\nAfter the supervisor claims the code, the appliance sits in pending — ask the control plane admin to click Approve in the fleet UI to issue the identity cert and assign a role." \
+            --inputbox "Enter the 8-digit pairing code from the control plane.\n\nMint one at https://<control-plane>/appliance → Fleet → Pairing codes → 'New pairing code'. Single-use ephemeral codes expire after 15 min by default; persistent codes (multi-claim) stay valid until disabled or revoked.\n\nAfter the supervisor claims the code, the appliance sits in pending — ask the control plane admin to click Approve in the fleet UI to issue the identity cert and assign a role." \
             18 78 -- "$BOOTSTRAP_PAIRING_CODE" 3>&1 1>&2 2>&3) \
             || { set -x; return 1; }
         # The frontend displays codes as ``1234-5678`` for

@@ -134,12 +134,26 @@ class ApprovalPolicyResponse(BaseModel):
 # this many rows.
 _MIN_COUNT_MAX = 1_000_000
 
+# What a threshold does today (#5192). Every gated operation is checked one row
+# at a time (``gate_or_execute`` counts it as 1; no caller passes a count), so a
+# threshold above 1 matches nothing until a bulk operation passes a real count
+# (#717). An API client reads this in the OpenAPI document, the console in the
+# dialog hint; both have to say the same thing.
+_MIN_COUNT_DESCRIPTION = (
+    "Minimum number of rows an operation must touch before it is held. Null "
+    "holds every matching operation. Every gated operation is checked one row "
+    "at a time, so 1 holds every matching operation and a value above 1 "
+    "matches nothing yet: no operation passes a row count above 1."
+)
+
 
 class ApprovalPolicyCreate(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     resource_type: str = Field(min_length=1, max_length=100)
     action: str = Field(min_length=1, max_length=50)
-    min_count: int | None = Field(default=None, ge=1, le=_MIN_COUNT_MAX)
+    min_count: int | None = Field(
+        default=None, ge=1, le=_MIN_COUNT_MAX, description=_MIN_COUNT_DESCRIPTION
+    )
     enabled: bool = False
     applies_to_superadmin: bool = True
     ttl_hours: int = Field(default=168, ge=1, le=8760)
@@ -149,7 +163,9 @@ class ApprovalPolicyUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=255)
     resource_type: str | None = Field(default=None, min_length=1, max_length=100)
     action: str | None = Field(default=None, min_length=1, max_length=50)
-    min_count: int | None = Field(default=None, ge=1, le=_MIN_COUNT_MAX)
+    min_count: int | None = Field(
+        default=None, ge=1, le=_MIN_COUNT_MAX, description=_MIN_COUNT_DESCRIPTION
+    )
     enabled: bool | None = None
     applies_to_superadmin: bool | None = None
     ttl_hours: int | None = Field(default=None, ge=1, le=8760)
