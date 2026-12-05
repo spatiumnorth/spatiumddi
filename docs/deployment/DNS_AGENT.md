@@ -436,6 +436,16 @@ api's 30 s `command_timeout`) is logged and counted
 (`spatiumddi_agent_bundle_inline_failures_total`) and the poll waits for
 the worker's render; it is never recorded as the server's render failure.
 
+*A late poll ships no ops (#5351).* The agent gives up on a config request
+after 60 s. A poll that has run longer than
+`dns_agent_dispatch_deadline_seconds` (45 s; 0 disables) by the time its
+bundle is ready, typically because it rendered a huge group inline, returns
+the bundle alone and pages no record ops, so they are not marked in flight
+for a client that has gone; the agent's next poll ships them. It counts from the start of the
+request, idle hold included, because the agent's timeout does: keep it
+above `DNS_AGENT_LONGPOLL_TIMEOUT` (30 s), so an idle poll woken by a change
+still pages, and below the agent's request timeout.
+
 *A re-enabled server re-renders every zone (#2281).* A disabled server gets
 no record ops and no renders, and its agent keeps serving the config it
 last applied. In a group without views records are not part of the
