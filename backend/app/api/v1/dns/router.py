@@ -238,6 +238,10 @@ from app.services.dns.resolver_presets import (
     encrypted_only_presets,
     find_forwarder_conflict,
 )
+from app.services.dns.reverse_zone import (
+    auto_reverse_zones_in_view_of,
+    rehome_auto_reverse_zones,
+)
 from app.services.dns.serial import bump_zone_serial
 from app.services.dns.server_move import (
     CATALOG_UNSUPPORTED_DRIVERS,
@@ -7469,14 +7473,78 @@ async def update_zone(
     ) or any(k in changes and changes[k] != getattr(zone, k) for k in _ZONE_FILE_TIMER_FIELDS)
     # #2275 — re-pinning or renaming can put the zone into a view that already
     # renders a zone of that name (clearing view_id makes it shared: every view).
+    # #5147 — the reverse zones IPAM made for the subnets bound to this zone sit
+    # in its view (#4941), so they move with it: left behind, the PTRs are served
+    # only to the old view's clients. The guard covers their names too, so a move
+    # onto a reverse zone already there is refused whole.
+    rehome: list[DNSZone] = []
+    if "view_id" in changes and changes["view_id"] != zone.view_id:
+        rehome, shared = await auto_reverse_zones_in_view_of(db, zone, changes["view_id"])
+        if shared:
+            rev, other = shared[0]
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Reverse zone {rev.name} moves with this zone, but it also holds "
+                    f"the PTR records of subnets whose forward zone {other.name} stays "
+                    "in this view. Move that zone too, or move this one to no view."
+                ),
+            )
+        if rehome:
+            target = changes["view_id"]
+            taken = (
+                (
+                    await db.execute(
+                        select(DNSZone.name).where(
+                            DNSZone.group_id == zone.group_id,
+                            DNSZone.name.in_([r.name for r in rehome]),
+                            DNSZone.id.not_in([r.id for r in rehome]),
+                            (
+                                DNSZone.view_id.is_(None)
+                                if target is None
+                                else DNSZone.view_id == target
+                            ),
+                        )
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if taken is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Reverse zone {taken} moves with this zone, and the target "
+                        f"{'(no view)' if target is None else 'view'} already holds a zone "
+                        f"named {taken}. Delete or move that zone first."
+                    ),
+                )
+        for rev in rehome:
+            if changes["view_id"] is None:
+                continue
+            try:
+                await _enforce_no_records_in_other_view(
+                    db, rev.id, changes["view_id"], already_pinned=True
+                )
+            except HTTPException as exc:
+                raise HTTPException(
+                    status_code=exc.status_code,
+                    detail=f"Reverse zone {rev.name} moves with this zone. {exc.detail}",
+                ) from exc
     render_guard = (
-        await RenderGuard.capture(db, group_id, [zone.name, changes.get("name") or zone.name])
+        await RenderGuard.capture(
+            db,
+            group_id,
+            [zone.name, changes.get("name") or zone.name, *(r.name for r in rehome)],
+        )
         if {"view_id", "name"} & changes.keys()
         else None
     )
     before = {k: getattr(zone, k, None) for k in changes}
     for k, v in changes.items():
         setattr(zone, k, v)
+    if rehome:
+        await rehome_auto_reverse_zones(db, rehome, changes["view_id"], zone, current_user)
     if render_guard is not None:
         await render_guard.check(db, f"update zone {zone.name!r}")
     if soa_changed:
