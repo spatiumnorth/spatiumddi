@@ -385,9 +385,11 @@ async def upsert_account(
                 row.eab_hmac_encrypted = None
                 # A client that re-sends what it read keeps the old CA's
                 # key ID; without the old HMAC it binds nothing (#5303).
-                kid_cleared = eab_kid is not None and eab_kid == row.eab_kid
-                if kid_cleared:
+                if eab_kid is not None and eab_kid == row.eab_kid:
                     eab_kid = None
+                # The audit row says the old key ID went, whether this Save
+                # re-sent it or (as the dialog does) sent it blank.
+                kid_cleared = row.eab_kid is not None and eab_kid is None
         row.directory_url = directory_url
         row.email = body.email
         row.eab_kid = eab_kid

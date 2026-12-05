@@ -1737,7 +1737,11 @@ async def test_put_account_directory_change_drops_eab_hmac_5303(
             .order_by(AuditLog.timestamp.desc())
         )
     ).scalars()
-    assert next(iter(audit)).new_value["eab_hmac_cleared"] is True
+    row = next(iter(audit)).new_value
+    assert row["eab_hmac_cleared"] is True
+    # The dialog sends the key ID blank on a CA change; the audit row still
+    # says the old CA's key ID went, not only its HMAC.
+    assert row["eab_kid_cleared"] is True
 
     # The new CA's own EAB values sent with the change are kept.
     await client.put(
