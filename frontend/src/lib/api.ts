@@ -16677,6 +16677,9 @@ export interface TrashRestoreResponse {
   skipped: { type: string; id: string; display: string; reason: string }[];
   // Rows that stayed in the Trash on purpose (a subnet's records, #2732).
   held_back?: { type: string; id: string; display: string; reason: string }[];
+  // What the restore did differently from the delete it undoes (a reservation
+  // published in the subnet's zone because its own zone is gone, #4754/#5215).
+  warnings?: string[];
 }
 
 export const trashApi = {

@@ -261,14 +261,32 @@ async def _restore_zone_binding(
         if raw in ok:
             continue
         try:
-            zone = await db.get(DNSZone, uuid.UUID(raw))
+            zone_id = uuid.UUID(raw)
         except (ValueError, TypeError):
-            zone = None
+            zone_id = None
+        # A trashed zone is read too, so the warning can name it (#5215): the
+        # Restore dialog shows it to an operator who knows the zone by name.
+        zone = (
+            (
+                await db.execute(
+                    select(DNSZone)
+                    .where(DNSZone.id == zone_id)
+                    .execution_options(include_deleted=True)
+                )
+            ).scalar_one_or_none()
+            if zone_id is not None
+            else None
+        )
         ok[raw] = zone is not None and zone.deleted_at is None and str(zone.group_id) in group_ids
         if not ok[raw] and warnings is not None:
+            if zone is None:
+                why = f"its DNS zone {raw} no longer exists"
+            elif zone.deleted_at is not None:
+                why = f"its DNS zone {zone.name} is in the Trash"
+            else:
+                why = f"its DNS zone {zone.name} is no longer in the subnet's DNS group"
             warnings.append(
-                f"{row.address}: its DNS zone {raw} is gone or no longer in the subnet's "
-                "DNS group, so the address is published in the subnet's zone instead"
+                f"{row.address}: {why}, so the address is published in the subnet's zone instead"
             )
     if fwd and ok[str(fwd)]:
         row.forward_zone_id = uuid.UUID(str(fwd))
