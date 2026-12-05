@@ -19,6 +19,7 @@ import {
   sitesApi,
   type DNSPool,
   type DNSPoolMember,
+  type DNSPoolMemberWrite,
   type DNSPoolWrite,
   type DNSServerGroup,
   type DNSZone,
@@ -459,8 +460,9 @@ type PoolModalProps = {
 };
 
 // Edit reads the pool (members included) fresh on open, Save sends only the
-// changed pool fields and reconciles members against that read (#3379), so a
-// member added elsewhere since the list loaded is kept.
+// changed pool fields and member changes against that read (#3379), so a
+// member added elsewhere since the list loaded is kept; the API applies them
+// as one all-or-nothing edit (#5262).
 export function PoolModal(props: PoolModalProps) {
   const fresh = useFreshRow(props.pool, () => dnsApi.getPool(props.pool!.id));
   if (fresh.error)
@@ -580,64 +582,61 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
           },
           { ...body },
         );
-        const updated =
-          Object.keys(diff).length === 0
-            ? pool!
-            : await dnsApi.updatePool(pool!.id, diff);
-        // Reconcile members: add new, remove deleted, update existing.
+        // One request, applied all or nothing (#5262): a refused member
+        // leaves the pool exactly as it was, so a second Save is safe.
         const existing = new Map(pool!.members.map((m) => [m.id, m]));
         const desired = new Map(
           members.filter((m) => m.id).map((m) => [m.id!, m]),
         );
+        const removeIds: string[] = [];
+        const updates: Array<{ id: string } & Partial<DNSPoolMemberWrite>> = [];
         for (const [id, m] of existing) {
           if (!desired.has(id)) {
-            await dnsApi.deletePoolMember(id);
-          } else {
-            const d = desired.get(id)!;
-            const dCidrs = parseCidrs(d.servingCidrs);
-            const scopeChanged =
-              dCidrs.join(",") !== (m.serving_cidrs ?? []).join(",") ||
-              (d.siteId ?? null) !== (m.site_id ?? null);
-            if (
-              d.address !== m.address ||
-              d.enabled !== m.enabled ||
-              d.weight !== m.weight ||
-              scopeChanged
-            ) {
-              // Only the member fields the operator changed (#3379), so an
-              // edit to one field cannot undo another made elsewhere.
-              await dnsApi.updatePoolMember(
-                id,
-                changedFields(
-                  {
-                    address: m.address,
-                    enabled: m.enabled,
-                    weight: m.weight,
-                    serving_cidrs: m.serving_cidrs ?? [],
-                    site_id: m.site_id ?? null,
-                  },
-                  {
-                    address: d.address,
-                    enabled: d.enabled,
-                    weight: d.weight,
-                    serving_cidrs: dCidrs,
-                    site_id: d.siteId ?? null,
-                  },
-                ),
-              );
-            }
+            removeIds.push(id);
+            continue;
           }
+          const d = desired.get(id)!;
+          // Only the member fields the operator changed (#3379), so an
+          // edit to one field cannot undo another made elsewhere.
+          const fields = changedFields(
+            {
+              address: m.address,
+              enabled: m.enabled,
+              weight: m.weight,
+              serving_cidrs: m.serving_cidrs ?? [],
+              site_id: m.site_id ?? null,
+            },
+            {
+              address: d.address,
+              enabled: d.enabled,
+              weight: d.weight,
+              serving_cidrs: parseCidrs(d.servingCidrs),
+              site_id: d.siteId ?? null,
+            },
+          );
+          if (Object.keys(fields).length > 0) updates.push({ id, ...fields });
         }
-        for (const m of members.filter((m) => !m.id)) {
-          await dnsApi.addPoolMember(updated.id, {
+        const addMembers = members.filter((m) => !m.id);
+        // Nothing changed: no request, as before.
+        if (
+          Object.keys(diff).length === 0 &&
+          removeIds.length === 0 &&
+          updates.length === 0 &&
+          addMembers.length === 0
+        )
+          return pool!;
+        return dnsApi.editPool(pool!.id, {
+          pool: diff,
+          remove_member_ids: removeIds,
+          update_members: updates,
+          add_members: addMembers.map((m) => ({
             address: m.address,
             weight: m.weight,
             enabled: m.enabled,
             serving_cidrs: parseCidrs(m.servingCidrs),
             site_id: m.siteId,
-          });
-        }
-        return updated;
+          })),
+        });
       }
       const created = await dnsApi.createPool(group.id, zone.id, {
         ...body,

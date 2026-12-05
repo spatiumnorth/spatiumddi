@@ -6859,6 +6859,17 @@ export const dnsApi = {
     api.get<DNSPool>(`/dns/pools/${poolId}`).then((r) => r.data),
   updatePool: (poolId: string, data: Partial<DNSPoolWrite>) =>
     api.put<DNSPool>(`/dns/pools/${poolId}`, data).then((r) => r.data),
+  // #5262 — the pool's changed fields and its member changes in one request
+  // the API applies all or nothing.
+  editPool: (
+    poolId: string,
+    data: {
+      pool: Partial<DNSPoolWrite>;
+      remove_member_ids: string[];
+      update_members: Array<{ id: string } & Partial<DNSPoolMemberWrite>>;
+      add_members: DNSPoolMemberWrite[];
+    },
+  ) => api.put<DNSPool>(`/dns/pools/${poolId}/edit`, data).then((r) => r.data),
   deletePool: (poolId: string) => api.delete(`/dns/pools/${poolId}`),
   checkPoolNow: (poolId: string) =>
     api.post<DNSPool>(`/dns/pools/${poolId}/check-now`).then((r) => r.data),
