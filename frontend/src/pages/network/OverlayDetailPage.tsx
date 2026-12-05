@@ -1599,10 +1599,13 @@ function SimulateTab({ overlayId }: { overlayId: string }) {
     <div className="space-y-4">
       <div className="rounded-md border bg-muted/20 p-4">
         <p className="text-sm">
-          Pure read-only what-if. Toggle one or more circuits to "down" and run
-          the simulation to see the effective routing — per site, the surviving
-          preferred-circuit chain + the new primary; per policy, whether it's
-          impacted and the operator-readable consequence.
+          Pure read-only what-if.{" "}
+          {writeGate.disabled
+            ? 'A user with write permission on overlay networks can mark circuits "down" and run the simulation to see the effective routing'
+            : 'Toggle one or more circuits to "down" and run the simulation to see the effective routing'}{" "}
+          — per site, the surviving preferred-circuit chain + the new primary;
+          per policy, whether it's impacted and the operator-readable
+          consequence.
         </p>
         <p className="mt-2 text-xs text-muted-foreground">
           Only circuits referenced by this overlay's sites are listed. Nothing

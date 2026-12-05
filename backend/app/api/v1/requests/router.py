@@ -69,6 +69,7 @@ from app.services.approvals.service import (
     list_change_requests,
     mark_cancelled,
     reject_change_request,
+    requester_preview_text,
     submitted_audit_value,
 )
 from app.services.requests.catalog import all_kinds, resolve_operation
@@ -700,6 +701,14 @@ async def get_current_preview(
             detail=preview.detail or "The operation can no longer be applied.",
             changed=False,
         )
+    # The stored text was composed under the requester's reads (a portal
+    # row's zone-free), so an approver's re-run, which may name parents the
+    # requester cannot read, is compared with the requester's own re-run in
+    # the same wording, not with its own text.
+    if _can_see_all(current_user) and cr.requested_by_user_id != current_user.id:
+        mine = await requester_preview_text(db, cr, zone_free=cr.origin == "portal")
+        if mine is not None:
+            compare = mine
     return CurrentPreviewResponse(
         preview_text=preview.preview_text,
         ok=True,

@@ -51,6 +51,21 @@ surfaced in the create/edit modal as **Client reachability**:
 | `direct` *(default)* | `dhcp-socket-type: raw` | The server is on the same L2 as its clients. Raw (AF_PACKET) sockets receive broadcast `DHCPDISCOVER`s from clients that have no IP yet **and** relayed traffic — the superset, and Kea's own default. Needs `CAP_NET_RAW` (granted on the appliance DaemonSet + the shipped compose Kea services). |
 | `relay` | `dhcp-socket-type: udp` | Kea sits exclusively behind a DHCP relay (`ip helper-address` / `dhcrelay`), or the runtime can't grant raw-socket capability. UDP datagram sockets cannot receive direct L2 broadcasts. |
 
+**VLAN-tagged requests on a `direct` NIC (#5054).** A raw socket reads every
+frame that reaches its NIC, including DHCP requests that arrive 802.1Q-tagged
+for a VLAN carried on that NIC. Kea 3.0.x, which the `dhcp-kea` images
+shipped before this release, handles such a frame as if it came from the
+NIC's own segment: it offers from the NIC's subnet and replies untagged, so a
+client on a VLAN the NIC also serves through a sub-interface gets two offers,
+and a client on a VLAN it does not serve gets an offer from the wrong subnet.
+The image now ships Kea 3.2.1 (pinned from the Alpine v3.25 package branch until the base image
+moves to alpine:3.25), whose raw socket ignores frames that arrive tagged;
+a request for a VLAN is answered only on that VLAN's own sub-interface, and a
+VLAN with no sub-interface gets no answer. Measured with a tagged `DISCOVER`
+on a veth pair whose server side held the NIC and a `.53` sub-interface, each
+with its own scope. Releases before this one need the DHCP NIC on an **access port** rather than
+a trunk when serving direct clients in `direct` mode.
+
 The value flows to every deploy path (k8s / compose / appliance) through
 the ConfigBundle long-poll and is folded into the bundle ETag, so a
 change re-renders the running Kea within a heartbeat. It is distinct from
@@ -2472,7 +2487,8 @@ The control plane classifies each source against the group's
 **expected-router allowlist** (`ra_router_allowlist`, matched on source
 IP or MAC): on the list → `expected`, otherwise → `rogue`, upserting a
 `ra_observed_router` row per (group, source IP). The **`rogue_ra` alert
-rule** (seeded disabled, enable once the sniffer is on) fires on rows
+rule** (seeded disabled; classification alone raises nothing until an
+operator enables it under Alerts → Rules, once the sniffer is on) fires on rows
 classified `rogue` within its recency window and rides the standard
 AlertEvent fan-out (syslog / webhook / SMTP / chat). Acknowledging a
 router from the Router Adverts tab allowlists it and reclassifies it so

@@ -100,7 +100,7 @@ The **agent is the same Python codebase** (`spatium_dns_agent`) in every image; 
 
 ### Decision
 
-**Pre-shared bootstrap key (`DNS_AGENT_KEY`) for first-contact registration, then per-server JWT (`agent_token`) issued by the control plane, rotated on each heartbeat.** The existing `/api/v1/dns/agents/register` + `/agents/{id}/heartbeat` endpoints are extended — the current shared-key model is kept as the *bootstrap* step and a token is issued on success.
+**Pre-shared bootstrap key (`DNS_AGENT_KEY`) for first-contact registration, then per-server JWT (`agent_token`) issued by the control plane, rotated through the heartbeat response once it is within 12 h of expiry.** The existing `/api/v1/dns/agents/register` + `/api/v1/dns/agents/heartbeat` endpoints (the token identifies the agent; there is no id in the path) are extended — the current shared-key model is kept as the *bootstrap* step and a token is issued on success.
 
 #### Pairing-code path retired for standalone agents (#246)
 
@@ -139,8 +139,8 @@ pairing-code workflow.
 
 ### Approval flow
 
-A new platform setting `require_agent_approval: bool` (default **false** for homelab/single-tenant, recommended **true** for production) gates whether a freshly-registered agent is immediately active or sits in a `pending_approval` state visible in the DNS Server Group UI with an **Approve / Reject** action. Until approved:
-- Agent receives `200` and a token but `config_version = null`.
+The `DNS_REQUIRE_AGENT_APPROVAL` environment variable (default **false** for homelab/single-tenant, recommended **true** for production) gates whether a freshly-registered agent is immediately active or sits in a `pending_approval` state visible in the DNS Server Group UI with an **Approve / Reject** action. Until approved:
+- Agent receives `200` and a token, but config polls answer `{"pending_approval": true, "etag": null}` with an `X-Spatium-Pending-Approval: 1` header.
 - No config is served.
 - Heartbeats still accepted (for telemetry).
 
@@ -148,7 +148,7 @@ The hold is cleared through the API with `POST /api/v1/dns/groups/{group_id}/ser
 
 ### Re-registration
 
-On restart, the agent tries its cached token first. If the control plane returns `401`, it falls back to bootstrap with the PSK. If the PSK has rotated too, the agent logs and enters a retry loop with jittered backoff (cap 5 min).
+On restart, the agent tries its cached token first. If the control plane returns `401` (token expired or invalid) or `404` (its server row was deleted), it falls back to bootstrap with the PSK. If the PSK has rotated too, the agent logs and enters a retry loop with jittered backoff (cap 5 min).
 
 ### Duplicate agent processes
 
@@ -1269,7 +1269,7 @@ dns-bind9-ns1:
 | `backend/app/models/dns.py` | Extend with: `DNSServer.agent_id`, `fingerprint`, `pending_approval`, `is_primary`; new `RecordOp` model. |
 | `backend/alembic/versions/<new>_dns_agent_ops.py` | Migration for the above. |
 | `backend/app/tasks/dns.py` | Celery beat `dns_agent_stale_sweep`. |
-| `backend/app/config.py` | Settings: `DNS_AGENT_TOKEN_TTL`, `DNS_AGENT_LONGPOLL_TIMEOUT`, `require_agent_approval`. |
+| `backend/app/config.py` | Settings: `DNS_AGENT_TOKEN_TTL`, `DNS_AGENT_LONGPOLL_TIMEOUT`, `dns_require_agent_approval` (env `DNS_REQUIRE_AGENT_APPROVAL`). |
 
 ### Agent (new codebase)
 

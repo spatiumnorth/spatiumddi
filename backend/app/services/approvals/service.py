@@ -817,6 +817,58 @@ async def _relock_after_failed_apply(
     )
 
 
+async def requester_preview_text(
+    db: AsyncSession, cr: ChangeRequest, *, zone_free: bool = False
+) -> str | None:
+    """``cr``'s preview re-rendered now under its requester's own reads, as at
+    submit; ``None`` when that cannot be done (requester gone, operation
+    unregistered, args no longer valid, the preview refused or raised).
+    ``zone_free`` words it without any zone name, as a portal row's stored
+    text is (every approver reads it, whatever they can read)."""
+    from app.services.ai.operations import (  # noqa: PLC0415 — avoid cycle
+        get_operation,
+        previewing_for_requester,
+    )
+
+    if cr.requested_by_user_id is None:
+        return None
+    try:
+        requester = (
+            await db.execute(
+                select(User)
+                .where(User.id == cr.requested_by_user_id)
+                .options(selectinload(User.groups).selectinload(Group.roles))
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        op = get_operation(cr.operation)
+        if requester is None or op is None:
+            return None
+        args = op.args_model.model_validate(cr.args or {})
+        with previewing_for_requester(zone_free=zone_free):
+            again = await op.preview(db, requester, args)
+    except Exception as exc:  # noqa: BLE001 — the caller keeps what it has
+        logger.warning("change_request.requester_preview_failed", error=str(exc))
+        return None
+    return again.preview_text if again.ok and again.preview_text else None
+
+
+async def _recorded_preview_text(db: AsyncSession, cr: ChangeRequest, fresh: str) -> str:
+    """The text to store on ``cr`` once the approval's re-run preview is in.
+
+    ``fresh`` was rendered under the approver's reads, so it may name parents
+    (a scope's subnet network) that a portal requester cannot read, and the
+    requester reads the stored text back on every read of their own request.
+    A portal row is therefore re-rendered under the requester's own reads, as
+    at submit; if that cannot be done the text stored at submit stays, never
+    ``fresh``. A gate row's requester is an operator who is shown the
+    approver-side text."""
+    if cr.origin == "gate":
+        return fresh
+    again = await requester_preview_text(db, cr, zone_free=True)
+    return again if again is not None else cr.preview_text
+
+
 async def _requester_error(
     db: AsyncSession,
     cr: ChangeRequest,
@@ -874,43 +926,6 @@ async def _requester_error(
     if detail is not None:
         return _refusal_text(detail, requester_safe=True)
     return error
-
-
-async def _preview_text_to_store(
-    db: AsyncSession, cr: ChangeRequest, op: Any, args: Any, approver_text: str
-) -> str:
-    """The ``preview_text`` to record on an approved request.
-
-    Only a portal row is re-worded: any other keeps the approver's text. A portal row is read back by its
-    requester (by id, in the list, and as its current preview once decided),
-    and the approver's wording may name objects the requester cannot read (a
-    DNS zone), so the preview is re-run as the requester, as for a failed
-    request, and that text is stored, worded without any zone name (every
-    approver reads it, whatever they can read). If the requester's own preview is
-    refused or cannot run, the text composed at submit stays.
-    """
-    if cr.origin != "portal" or cr.requested_by_user_id is None:
-        return approver_text
-    from app.services.ai.operations import previewing_for_requester  # noqa: PLC0415
-
-    try:
-        requester = (
-            await db.execute(
-                select(User)
-                .where(User.id == cr.requested_by_user_id)
-                .options(selectinload(User.groups).selectinload(Group.roles))
-                .execution_options(populate_existing=True)
-            )
-        ).scalar_one_or_none()
-        if requester is None:
-            return cr.preview_text
-        with previewing_for_requester(zone_free=True):
-            again = await op.preview(db, requester, args)
-        if again.ok and again.preview_text:
-            return again.preview_text
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("change_request.requester_preview_failed", error=str(exc))
-    return cr.preview_text
 
 
 async def _stamp_apply_failed(
@@ -1266,7 +1281,7 @@ async def approve_change_request(
     #     of band, instead of leaving it stuck pending / marking it failed.
     if preview.idempotent:
         requester_id = cr.requested_by_user_id
-        cr.preview_text = await _preview_text_to_store(db, cr, op, args, preview.preview_text)
+        cr.preview_text = await _recorded_preview_text(db, cr, preview.preview_text)
         await mark_approved(db, cr, approver=approver, request=request, note=note)
         await mark_executed(
             db,
@@ -1339,8 +1354,9 @@ async def approve_change_request(
     # 409'd above). For a PORTAL row (#696) it may legitimately differ — the
     # drift guard is skipped there — and this write-back is what records the
     # answer the allocator actually chose rather than the one previewed at
-    # submit time.
-    cr.preview_text = await _preview_text_to_store(db, cr, op, args, preview.preview_text)
+    # submit time. A portal row's text is re-rendered under the requester's
+    # reads, not the approver's, since the requester reads it back.
+    cr.preview_text = await _recorded_preview_text(db, cr, preview.preview_text)
 
     # Stamp the approval (pending → approved) but do NOT add its audit row
     # yet. apply() commits, so the stamp persists with the change and a retry
@@ -1492,4 +1508,5 @@ __all__ = [
     "mark_failed",
     "mark_rejected",
     "reject_change_request",
+    "requester_preview_text",
 ]
