@@ -152,6 +152,7 @@ import { withoutEmptyValues } from "@/lib/withoutEmptyValues";
 import { StatusTag } from "@/components/ui/status-tag";
 import { SwatchPicker } from "@/components/ui/swatch-picker";
 import { useStickyLocation } from "@/lib/stickyLocation";
+import { useAutoSelectOnly } from "@/lib/useAutoSelectOnly";
 import { useSessionState } from "@/lib/useSessionState";
 import { resolveShowFreeRanges } from "@/lib/ipam-free-ranges";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
@@ -3783,9 +3784,15 @@ export function AddAddressModal({
   subnetId,
   presetRange,
   nextAvailable = true,
+  onlyInSets = false,
   onClose,
 }: {
   subnetId: string;
+  /** True for an address-set delegate whose sets the console cannot list
+   * (#5207): the server hands it only addresses inside its own sets, so an
+   * empty Next available means none of those is free here, not a full
+   * subnet. */
+  onlyInSets?: boolean;
   /** False for a holder the server refuses ``POST /subnets/{id}/next`` to (a
    * grant scoped to this one subnet, #3902): the dialog opens in Specific IP
    * and Next available is disabled with the reason. */
@@ -4210,8 +4217,9 @@ export function AddAddressModal({
             ) : (
               <span className="text-destructive">
                 <ListEmpty error={nextPreviewError} what="the next free IP">
-                  No free IPs in this subnet (all in use or inside a dynamic
-                  pool).
+                  {onlyInSets
+                    ? "No free IP in an address set you may write in this subnet. Your grant covers only the addresses of its own set, which may not be in this subnet."
+                    : "No free IPs in this subnet (all in use or inside a dynamic pool)."}
                 </ListEmpty>
               </span>
             )}
@@ -5490,7 +5498,7 @@ export function SubnetDetail({
   // #3762 — address sets are a feature module; while it is off the list route
   // answers 404, the tab goes, and "no sets" (nothing widens write access).
   const addressSetsOn = useModuleOn("ipam.address_sets");
-  const { data: addressSetsData } = useQuery({
+  const { data: addressSetsData, error: addressSetsError } = useQuery({
     queryKey: ["address-sets", subnet.id],
     queryFn: () => addressSetsApi.list({ subnet_id: subnet.id }),
     enabled: addressSetsOn,
@@ -5587,9 +5595,22 @@ export function SubnetDetail({
   // scoped to this one subnet (#2438, #2569). The reshaping tools below keep
   // the type-level ask: the server still refuses them to a scoped holder.
   const canEditSubnet = perms.can("write", "subnet", subnet.id);
-  const canAllocate = subnetWritable || writableSets.length > 0;
+  // #5207 — the set list answers 403 to a delegate holding ``write`` (not
+  // ``admin``) on its set: the list route asks ``read`` on address sets. Its
+  // sets cannot be found then, but the allocation routes still admit it
+  // (``_ADDRESS_SET_ROUTES``) and check each address against its set, so the
+  // grant itself opens the control and the server refuses an IP outside it.
+  // Nothing readable maps the grant's set to its subnet, so this opens the
+  // control in every subnet; the dialog then says which addresses it may take.
+  const setDelegateUnlisted =
+    addressSetsOn &&
+    isRefused(addressSetsError) &&
+    perms.hasAnyGrantFor("write", "address_set");
+  const canAllocate =
+    subnetWritable || writableSets.length > 0 || setDelegateUnlisted;
   // Next available, Bulk allocate and Import: not on a scoped grant's list.
-  const canAllocateBulk = subnetTypeWritable || writableSets.length > 0;
+  const canAllocateBulk =
+    subnetTypeWritable || writableSets.length > 0 || setDelegateUnlisted;
   const canScan =
     perms.can("write", "manage_nmap_scans") &&
     perms.can("read", "manage_nmap_scans");
@@ -7798,6 +7819,7 @@ export function SubnetDetail({
           subnetId={subnet.id}
           presetRange={addModalRange}
           nextAvailable={canAllocateBulk}
+          onlyInSets={setDelegateUnlisted && !subnetWritable}
           onClose={() => {
             setShowAddModal(false);
             setAddModalRange(null);
@@ -18553,6 +18575,17 @@ export function IPAMPage() {
     allSubnets,
     searchParams,
   ]);
+
+  // #5069 — a lone IP space opens selected, as if clicked. The space's own
+  // section is open by default and shows its top-level blocks.
+  useAutoSelectOnly({
+    ready: spaces !== undefined,
+    entries: spaces ?? [],
+    hasSelection: !!(selectedSubnet || selectedBlock || selectedSpace),
+    urlParams: ["subnet", "block", "space"],
+    stickyKey: "spatium.lastUrl.ipam",
+    onSelect: (sp: IPSpace) => selectSpace(sp),
+  });
 
   // Fetch blocks + subnets for whichever space the selected item belongs to
   const activeSpaceId =

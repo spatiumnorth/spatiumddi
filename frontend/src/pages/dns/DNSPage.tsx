@@ -13,6 +13,7 @@ import { humanTime } from "../network/_shared";
 import { primaryNsError } from "@/lib/primary-ns";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { useStickyLocation } from "@/lib/stickyLocation";
+import { useAutoSelectOnly } from "@/lib/useAutoSelectOnly";
 import { blocklistPayload, serverApiPortField } from "@/lib/formPayloads";
 import {
   WINRM_FORM_DEFAULTS,
@@ -4906,7 +4907,15 @@ export function ZoneDetailView({
   // from what the server did (pool-managed or synthesised rows, wire
   // failures). Shown above the records table until dismissed.
   const [bulkDeleteNotice, setBulkDeleteNotice] = useState<string | null>(null);
+  // #5264 — a skipped record or a provider that still serves the records is
+  // an alert; a clean "moved to the trash across N batches" is a status.
+  const [bulkDeleteNoticeIsAlert, setBulkDeleteNoticeIsAlert] = useState(false);
   const bulkDeleteRecords = useMutation({
+    // #5264 — drop the last outcome while a new delete runs so a repeat
+    // outcome is a fresh live region and is announced again.
+    onMutate: () => {
+      setBulkDeleteNotice(null);
+    },
     // Server-side bulk endpoint: one WinRM round trip for agentless
     // drivers + a single zone-serial bump instead of N. Replaces the
     // old Promise.allSettled fan-out. The server caps a call at
@@ -4956,6 +4965,7 @@ export function ZoneDetailView({
         providerWarnings.length > 0
           ? ` The DNS provider has not removed them yet and will be retried: ${providerWarnings[0]}`
           : "";
+      setBulkDeleteNoticeIsAlert(skipped.length > 0 || provider !== "");
       if (skipped.length > 0) {
         const reasons = Array.from(new Set(skipped.map((s) => s.reason)));
         setBulkDeleteNotice(
@@ -5680,7 +5690,10 @@ export function ZoneDetailView({
       )}
 
       {bulkDeleteNotice && (
-        <div className="flex items-center justify-between border-b bg-amber-50 px-5 py-1.5 text-xs dark:bg-amber-900/10">
+        <div
+          role={bulkDeleteNoticeIsAlert ? "alert" : "status"}
+          className="flex items-center justify-between border-b bg-amber-50 px-5 py-1.5 text-xs dark:bg-amber-900/10"
+        >
           <span>{bulkDeleteNotice}</span>
           <button
             onClick={(e) => {
@@ -6027,7 +6040,11 @@ export function ZoneDetailView({
                             {isPoolManagedRecord(r) ? (
                               <div className="flex items-center justify-end gap-1">
                                 <span
-                                  title="This record is rendered by a DNS pool's health-check pipeline. Manage it from the Pools tab — direct edits are blocked."
+                                  title={
+                                    isSuperadmin
+                                      ? "This record is rendered by a DNS pool's health-check pipeline. Manage it from the Pools tab — direct edits are blocked."
+                                      : "This record is rendered by a DNS pool's health-check pipeline — direct edits are blocked. A superadmin manages the pool on the Pools tab."
+                                  }
                                   className="flex items-center gap-1 rounded border border-violet-300/60 bg-violet-50 px-1.5 py-0.5 text-xs text-violet-700 dark:border-violet-700/40 dark:bg-violet-900/20 dark:text-violet-300"
                                 >
                                   <Lock className="h-2.5 w-2.5" />
@@ -6036,7 +6053,11 @@ export function ZoneDetailView({
                                 <button
                                   className="h-6 w-6 flex items-center justify-center rounded text-muted-foreground hover:text-foreground"
                                   onClick={() => setZoneView("pools")}
-                                  title="Manage in Pools tab"
+                                  title={
+                                    isSuperadmin
+                                      ? "Manage in Pools tab"
+                                      : "View in Pools tab"
+                                  }
                                 >
                                   <Info className="h-3 w-3" />
                                 </button>
@@ -7364,7 +7385,11 @@ export function ViewsTab({ group }: { group: DNSServerGroup }) {
         >
           <strong>This group cannot serve views.</strong> {viewsUnsupported}
           {views.length > 0 &&
-            " The views below were stored before this was refused: a zone that is the same in every view is served to every client, a zone that differs between views serves only the records identical in every view. Remove them."}
+            ` The views below were stored before this was refused: a zone that is the same in every view is served to every client, a zone that differs between views serves only the records identical in every view. ${
+              can("delete", "dns_group")
+                ? "Remove them."
+                : "A user with delete permission on DNS server groups can remove them."
+            }`}
         </div>
       )}
 
@@ -10757,7 +10782,10 @@ export function RecordsTab({
           />
           {hasActiveFilter && (
             <button
-              onClick={clearFilters}
+              onClick={(e) => {
+                handOffFocusOnRemove(e.currentTarget);
+                clearFilters();
+              }}
               className="flex items-center gap-1 rounded-md border px-2 py-1 text-xs text-muted-foreground hover:bg-accent"
             >
               <X className="h-3 w-3" />
@@ -11069,6 +11097,9 @@ export function ZonesTab({
     "",
   );
   const [tagFilters, setTagFilters] = useState<string[]>([]);
+  // The tag filter's textbox: where the empty state's Clear filters hands
+  // focus, since no zones table is drawn while that empty state is (#5263).
+  const tagFilterRef = useRef<HTMLDivElement | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   // Grouping-row collapse (#4203). The reverse folders share the sidebar's
@@ -11204,6 +11235,8 @@ export function ZonesTab({
   const [bulkDeleteError, setBulkDeleteError] = useState<string | null>(null);
   const [bulkDeleteNotice, setBulkDeleteNotice] = useState<string | null>(null);
   const bulkDeleteZones = useMutation({
+    // #5264 — a repeat notice is a fresh live region, so it is announced.
+    onMutate: () => setBulkDeleteNotice(null),
     mutationFn: (ids: string[]) =>
       Promise.allSettled(ids.map((id) => dnsApi.deleteZone(group.id, id))),
     onSuccess: (results, ids) => {
@@ -11504,7 +11537,7 @@ export function ZonesTab({
         </div>
       </div>
 
-      <div className="mb-3">
+      <div className="mb-3" ref={tagFilterRef}>
         <TagFilterChips
           value={tagFilters}
           onChange={setTagFilters}
@@ -11565,7 +11598,10 @@ export function ZonesTab({
       )}
 
       {bulkDeleteNotice && (
-        <div className="mb-2 flex items-center justify-between rounded-md border bg-amber-50 px-3 py-1.5 text-xs dark:bg-amber-900/10">
+        <div
+          role="status"
+          className="mb-2 flex items-center justify-between rounded-md border bg-amber-50 px-3 py-1.5 text-xs dark:bg-amber-900/10"
+        >
           <span>{bulkDeleteNotice}</span>
           <button
             onClick={(e) => {
@@ -11590,7 +11626,13 @@ export function ZonesTab({
               No zones match the selected tags.{" "}
               <button
                 type="button"
-                onClick={() => setTagFilters([])}
+                onClick={(e) => {
+                  handOffFocusOnRemove(
+                    e.currentTarget,
+                    () => tagFilterRef.current?.querySelector("input") ?? null,
+                  );
+                  setTagFilters([]);
+                }}
                 className="not-italic text-primary underline hover:no-underline"
               >
                 Clear filters
@@ -14225,6 +14267,8 @@ export function ZoneTreeRows({
     `spatium.dns.expandedZones.${groupId}`,
   );
   const [createZoneName, setCreateZoneName] = useState<string | null>(null);
+  // A folder opens Add Zone only for a user the API lets create one (#5100).
+  const canCreateZone = usePermissions().can("write", "dns_zone");
 
   const { data: zones = [], error: zonesError } = useQuery({
     queryKey: ["dns-zones", groupId],
@@ -14346,16 +14390,17 @@ export function ZoneTreeRows({
               /* Intermediate folder with no zone. TLD-level nodes (no dot,
                  like "org" or "com") just toggle; you never create a zone
                  literally at the TLD. Deeper folders (e.g. "example.com")
-                 open the Create Zone modal on click. */
+                 open the Create Zone modal on click, for a user who may
+                 write zones; for anyone else they only toggle (#5100). */
               <button
                 className="flex min-w-0 flex-1 items-center gap-1 rounded py-1 pr-2 text-left text-xs font-medium font-mono text-muted-foreground hover:bg-accent hover:text-foreground"
                 onClick={() =>
-                  node.domain.includes(".")
+                  node.domain.includes(".") && canCreateZone
                     ? setCreateZoneName(node.domain)
                     : toggleNode(node.domain)
                 }
                 title={
-                  node.domain.includes(".")
+                  node.domain.includes(".") && canCreateZone
                     ? `Create zone "${node.domain}" here`
                     : "Expand / collapse"
                 }
@@ -14651,6 +14696,19 @@ export function DNSPage() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [groups, searchParams]);
+
+  // #5069 — a lone server group opens selected and expanded, as if clicked.
+  useAutoSelectOnly({
+    ready: !isLoading && groupsError == null,
+    entries: groups,
+    hasSelection: selection != null,
+    urlParams: ["group", "zone"],
+    stickyKey: "spatium.lastUrl.dns",
+    onSelect: (g: DNSServerGroup) => {
+      setSelection({ type: "group", group: g });
+      setExpandedGroups((prev) => new Set([...prev, g.id]));
+    },
+  });
 
   const deleteGroup = useMutation({
     mutationFn: (id: string) => dnsApi.deleteGroup(id),

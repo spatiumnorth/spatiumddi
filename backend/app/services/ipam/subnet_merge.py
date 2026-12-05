@@ -809,7 +809,9 @@ async def commit_subnet_merge(
     # Address sets, the OT zone and the SET NULL links follow the merged
     # subnet (#3957): nothing keyed to a source is RESTRICT, so whatever is
     # not carried here goes with the delete below.
-    await carry_for_merge(db, [s.id for s in sources], target.id, merged_subnet.id)
+    services_carried = await carry_for_merge(
+        db, [s.id for s in sources], target.id, merged_subnet.id
+    )
 
     # Delete sources last.
     deleted_ids: list[uuid.UUID] = []
@@ -842,6 +844,10 @@ async def commit_subnet_merge(
         summary.append("Re-bound 1 DHCP scope to the merged subnet")
     if dhcp_servers_notified:
         summary.append(f"Notified {dhcp_servers_notified} DHCP server(s) to re-render config")
+    if services_carried:
+        summary.append(
+            f"Moved {services_carried} network service attachment(s) onto the merged subnet"
+        )
 
     logger.info(
         "subnet_merged",

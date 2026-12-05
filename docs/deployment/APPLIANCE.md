@@ -4684,7 +4684,7 @@ the long ``DNS_AGENT_KEY`` / ``DHCP_AGENT_KEY`` hex string.
 > **Generic Kubernetes / Helm control planes:** appliance registration
 > is **disabled by default** — only OS-appliance control-plane installs
 > self-enable it on first boot. Flip it on once at **Appliance →
-> Pairing** ("Appliance registration → Enable"), or set
+> Fleet → Pairing codes** ("Enable registration"), or set
 > ``supervisor_registration_enabled: true`` via ``PUT /api/v1/settings``,
 > *before* the first pairing — otherwise
 > ``POST /api/v1/appliance/supervisor/register`` returns 404 and the

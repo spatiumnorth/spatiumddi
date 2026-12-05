@@ -304,8 +304,8 @@ def verify_session_token(submitted: str, stored_hash: str | None) -> bool:
 # Convenience for the supervisor's renewal-window calculation
 def needs_renewal(appliance: Appliance, *, now: datetime | None = None) -> bool:
     """True when the supervisor should request a fresh cert. Driven
-    by the global renewal-window constant; called by the supervisor's
-    /poll handler to decide whether to ask for a re-issue."""
+    by the global renewal-window constant; called by the supervisor
+    heartbeat handler, which re-signs the cert in place (#5175)."""
     if appliance.cert_expires_at is None:
         return False
     now = now or datetime.now(UTC)

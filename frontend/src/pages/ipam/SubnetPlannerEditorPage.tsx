@@ -35,6 +35,7 @@ import {
 } from "@/lib/api";
 import { newNodeId } from "@/lib/uuid";
 import { suggestChildCidr } from "@/lib/plan-suggest";
+import { hydrationAction } from "@/lib/plan-hydration";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { Modal } from "@/components/ui/modal";
@@ -45,6 +46,18 @@ import { Modal } from "@/components/ui/modal";
  * After every drop or edit, validation runs server-side and conflicts
  * surface as red badges next to offending nodes + a banner above the tree.
  */
+export function PlanChangedBanner({ onReload }: { onReload: () => void }) {
+  return (
+    <p role="alert" className="mt-3 text-xs text-amber-600">
+      This plan was saved elsewhere. Your unsaved edits are kept here; saving
+      will overwrite that save.{" "}
+      <button type="button" className="underline" onClick={onReload}>
+        Discard my edits and reload the stored plan
+      </button>
+    </p>
+  );
+}
+
 export function SubnetPlannerEditorPage() {
   const { id = "" } = useParams<{ id: string }>();
   const navigate = useNavigate();
@@ -78,15 +91,42 @@ export function SubnetPlannerEditorPage() {
   const [dirty, setDirty] = useState(false);
   const lastSyncedTreeRef = useRef<string>("");
 
-  // Hydrate local state once the plan loads.
+  // A newer stored tree that arrived while the operator has unsaved edits:
+  // kept aside (#5139) so the edits stay on screen and the page can say so.
+  const [remoteTree, setRemoteTree] = useState<PlanNode | null>(null);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
+  const treeRef = useRef<PlanNode | null>(null);
+  treeRef.current = tree;
+
+  // Hydrate local state once the plan loads. A re-read that carries a
+  // different tree replaces the page's tree only when nothing is unsaved.
   useEffect(() => {
-    if (plan?.tree && lastSyncedTreeRef.current !== JSON.stringify(plan.tree)) {
+    if (!plan?.tree) return;
+    const action = hydrationAction(
+      dirtyRef.current,
+      lastSyncedTreeRef.current,
+      plan.tree,
+    );
+    if (action === "replace") {
       setTree(plan.tree);
       lastSyncedTreeRef.current = JSON.stringify(plan.tree);
       setSelectedId(plan.tree.id);
       setDirty(false);
+      setRemoteTree(null);
+    } else if (action === "defer") {
+      setRemoteTree(plan.tree);
     }
   }, [plan]);
+
+  function reloadStoredPlan() {
+    if (!remoteTree) return;
+    setTree(remoteTree);
+    lastSyncedTreeRef.current = JSON.stringify(remoteTree);
+    setSelectedId(remoteTree.id);
+    setDirty(false);
+    setRemoteTree(null);
+  }
 
   const validateMut = useMutation({
     mutationFn: (t: PlanNode) =>
@@ -110,13 +150,18 @@ export function SubnetPlannerEditorPage() {
   }, [tree, plan?.space_id]);
 
   const saveMut = useMutation({
-    mutationFn: () => {
-      if (!tree) throw new Error("No tree");
-      return ipamApi.updateSubnetPlan(id, { tree });
-    },
-    onSuccess: () => {
+    mutationFn: (t: PlanNode) => ipamApi.updateSubnetPlan(id, { tree: t }),
+    onSuccess: (saved, sent) => {
+      // Our save is now the stored plan: record it as the tree last copied,
+      // so the re-read it triggers is not taken for another session's save
+      // (#5139), and drop the pending newer copy it superseded. An edit made
+      // while the save was in flight stays unsaved.
+      if (saved.tree) lastSyncedTreeRef.current = JSON.stringify(saved.tree);
+      setRemoteTree(null);
+      if (JSON.stringify(treeRef.current) === JSON.stringify(sent)) {
+        setDirty(false);
+      }
       qc.invalidateQueries({ queryKey: ["subnet-plan", id] });
-      setDirty(false);
     },
   });
 
@@ -237,7 +282,7 @@ export function SubnetPlannerEditorPage() {
               disabled={
                 !dirty || saveMut.isPending || applied || validateMut.isError
               }
-              onClick={() => saveMut.mutate()}
+              onClick={() => tree && saveMut.mutate(tree)}
               className="inline-flex items-center gap-1 rounded border px-3 py-1.5 text-sm hover:bg-muted/50 disabled:opacity-50"
               {...writeGate}
             >
@@ -275,6 +320,9 @@ export function SubnetPlannerEditorPage() {
             </button>
           </div>
         </div>
+        {remoteTree && dirty && (
+          <PlanChangedBanner onReload={reloadStoredPlan} />
+        )}
         {validateMut.isError && (
           <p role="alert" className="mt-3 text-xs text-destructive">
             This plan can't be validated: {formatDialogError(validateMut.error)}
