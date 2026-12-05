@@ -300,7 +300,9 @@ function PoolCard({
       <div className="px-4 py-2">
         {pool.members.length === 0 ? (
           <p className="text-xs italic text-muted-foreground">
-            No members — edit the pool to add some.
+            {!poolGate.disabled
+              ? "No members — edit the pool to add some."
+              : "No members."}
           </p>
         ) : (
           <table className="w-full text-xs">

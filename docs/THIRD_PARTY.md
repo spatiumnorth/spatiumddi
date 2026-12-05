@@ -383,8 +383,13 @@ page's whois / traceroute report the missing binary). Dropped from the UBI `dhcp
 | [Debian slim](https://www.debian.org/) | trixie / bookworm | DFSG (mixed) | Appliance builder, Technitium agent build stage |
 | [technitium/dns-server](https://hub.docker.com/r/technitium/dns-server) | 15.6.2 (digest-pinned; Ubuntu-based) | GPL v3 | Technitium agent image **runtime** — the one agent image that is not Alpine |
 | [python:3.12-slim](https://www.python.org/) | 3.12 | PSF + Debian | API image |
+<<<<<<< HEAD
 | [node](https://nodejs.org/) | 24.22.2-alpine | MIT | Frontend build stage |
 | [nginx](https://nginx.org/) | 1.31.9-alpine | BSD 2-Clause | Frontend runtime |
+=======
+| [node](https://nodejs.org/) | 22-alpine | MIT | Frontend build stage |
+| [nginx](https://nginx.org/) | 1.31.10-alpine | BSD 2-Clause | Frontend runtime |
+>>>>>>> origin/release/1.0.3
 | [ASP.NET Core runtime](https://dotnet.microsoft.com/) | 10.0 | MIT | Technitium agent image |
 | [tini](https://github.com/krallin/tini) | Alpine/Debian pkg | MIT | PID 1 in every agent image |
 | [jemalloc](https://jemalloc.net/) | Alpine pkg | BSD-2-Clause | Allocator linked into `named` in the BIND9 agent image (#4192) |

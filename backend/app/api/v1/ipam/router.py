@@ -461,6 +461,10 @@ _IPAM_GATE = require_any_resource_or_scoped(
     # Type-level grants: the route's own type(s), never "any IPAM type" (#3058).
     route_types=_IPAM_ROUTE_TYPES,
     audit_types=_IPAM_AUDIT_TYPES,
+    # An address is read by its own id, so the subnet is not in the path (#5206):
+    # a read scoped to one subnet reaches the gate, and ``get_address`` checks
+    # it against the address's subnet.
+    scoped_read_routes={"subnet": frozenset({"GET /addresses/{address_id}"})},
 )
 
 router = APIRouter(dependencies=[Depends(_IPAM_GATE)])
@@ -10991,6 +10995,19 @@ async def get_address(address_id: uuid.UUID, current_user: CurrentUser, db: DB) 
     if ip is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP address not found")
     _enforce_subnet_token_scope(current_user, ip.subnet_id)
+    # The gate admits a read scoped to ONE subnet (#5206) without knowing which
+    # subnet the address is in: it must cover this one, as for the subnet's
+    # address list. A type-level ``subnet`` read stays refused here (#3058: the
+    # by-id read is typed ``ip_address``); a type-level ``ip_address`` read
+    # reads any address.
+    if not type_level_allows(current_user, "read", "ip_address") and not (
+        not type_level_allows(current_user, "read", "subnet")
+        and user_has_permission(current_user, "read", "subnet", ip.subnet_id)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permission denied: need 'read' on 'ip_address' or on its subnet",
+        )
     # #2625 — the schema promises alias_count / nat_mapping_count / vendor on
     # get as well as list; without this the single GET answered 0 for an
     # address the subnet list counted an alias on.
