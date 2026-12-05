@@ -1,4 +1,7 @@
-import { armRemovalFocus } from "@/components/ui/focus-return";
+import {
+  armRemovalFocus,
+  handOffFocusOnRemove,
+} from "@/components/ui/focus-return";
 import { pluralize } from "@/lib/count-noun";
 import { useState } from "react";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
@@ -1021,7 +1024,10 @@ export function AIProvidersPage() {
                 </span>
               )}
               <button
-                onClick={() => setTestResult(null)}
+                onClick={(e) => {
+                  handOffFocusOnRemove(e.currentTarget);
+                  setTestResult(null);
+                }}
                 className="ml-auto text-xs opacity-70 hover:opacity-100"
               >
                 dismiss

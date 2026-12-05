@@ -1,4 +1,7 @@
-import { armRemovalFocus } from "@/components/ui/focus-return";
+import {
+  armRemovalFocus,
+  handOffFocusOnRemove,
+} from "@/components/ui/focus-return";
 import { countNoun } from "@/lib/count-noun";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { ServerDeleteAgentNote } from "@/pages/serverDeleteAgentNote";
@@ -1058,7 +1061,7 @@ const SERVER_STATUS_DOT_CLS: Record<string, string> = {
   disabled: "bg-muted-foreground/40",
 };
 
-function GroupServersList({
+export function GroupServersList({
   servers,
   onAddServer,
   onSelectServer,
@@ -1142,7 +1145,10 @@ function GroupServersList({
           </span>
           <button
             type="button"
-            onClick={() => resumeMut.reset()}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              resumeMut.reset();
+            }}
             className="rounded border px-2 py-0.5 hover:bg-muted"
           >
             Dismiss
@@ -3354,7 +3360,10 @@ function ServerDetailView({
               </button>
               <button
                 type="button"
-                onClick={() => setAdoptConflict(null)}
+                onClick={(e) => {
+                  handOffFocusOnRemove(e.currentTarget);
+                  setAdoptConflict(null);
+                }}
                 className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-accent"
               >
                 dismiss
@@ -3367,7 +3376,10 @@ function ServerDetailView({
             <span className="truncate">{syncBanner}</span>
             <button
               type="button"
-              onClick={() => setSyncBanner(null)}
+              onClick={(e) => {
+                handOffFocusOnRemove(e.currentTarget);
+                setSyncBanner(null);
+              }}
               className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-accent"
             >
               dismiss
