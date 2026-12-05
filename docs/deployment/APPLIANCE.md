@@ -42,10 +42,10 @@ A fresh appliance boot never reaches out to ghcr.io or any external registry. Th
 
 ### HelmChart CRs
 
-Four HelmChart CRs make up an appliance. Firstboot writes three of them into k3s's auto-deploy directory on every boot; the supervisor writes the fourth.
+Four HelmChart CRs make up an appliance. Firstboot writes up to three of them into k3s's auto-deploy directory on every boot — all three on the Control plane role, only `spatium-bootstrap` on an Appliance, none on a joined cluster member (the seed's releases govern it); the supervisor writes the fourth.
 
-- **`spatium-bootstrap`** — written by `spatiumddi-firstboot` as `spatium-bootstrap.yaml`, from the `spatiumddi-appliance` chart tarball. Content depends on install role (Control plane / Appliance). Owns only the always-on resources: the supervisor on every role, plus agent-landing on an Appliance. It does **not** own the control plane pods.
-- **`spatium-control`** — written by firstboot as `spatium-control.yaml`, from the `spatiumddi` umbrella chart tarball, on the Control plane role. Owns the control plane pods (api, frontend, worker, beat, migrate, Postgres, Redis). The supervisor's sizing overrides land in the `spatium-control` HelmChartConfig.
+- **`spatium-bootstrap`** — written by `spatiumddi-firstboot` as `spatium-bootstrap.yaml`, from the `spatiumddi-appliance` chart tarball. Content depends on install role (Control plane / Appliance). Owns only the always-on resources: the supervisor on every role, plus agent-landing on an Appliance, plus the CloudNativePG operator (`cnpg.enabled`) on the Control plane. It does **not** own the control plane pods.
+- **`spatium-control`** — written by firstboot as `spatium-control.yaml` (staged as `spatium-control.yaml.deferred` until the CNPG webhook is ready), from the `spatiumddi` umbrella chart tarball, on the Control plane role. Owns the control plane pods (api, frontend, worker, beat, migrate, Postgres, Redis). The supervisor's sizing overrides land in the `spatium-control` HelmChartConfig.
 - **`spatium-metallb`** — written by firstboot as `spatium-metallb.yaml`, from the `spatiumddi-metallb` chart tarball. Runs MetalLB in its own `metallb-system` namespace for the shared control-plane VIP; the seed supervisor enables it and writes the pool through its HelmChartConfig.
 - **`spatiumddi-appliance`** — written by the supervisor on its first successful heartbeat (every role runs a supervisor). Deploys the role DaemonSets (dns-bind9 / dns-powerdns / dns-technitium / dhcp-kea / looking-glass). After #183 Phase 10, this release is installed once and never re-PATCHed for role changes — role swaps happen through node labels (`spatium.io/role-<role>=true`); the DaemonSet's matching-nodes semantics mean an unassigned role produces zero pods rather than a Pending one.
 
@@ -59,7 +59,7 @@ The pre-#183 docker-compose path fought us on three things every operator-facing
 2. **No declarative target.** Compose had no notion of "this appliance should always have N pods of kind X running"; the supervisor's drift checker reimplemented this by parsing `docker compose ps` JSON every 5 min.
 3. **A/B slot upgrades had to migrate compose state** across slot rootfs swaps. `/var/lib/docker/` was on `/var` (persistent), but the compose file lived on rootfs, so a new slot could carry a different compose schema while old containers still ran against the old.
 
-k3s solves all three: HelmChart CRs as the declarative target, helm-controller as the reconciler, kine (SQLite) as the state store (survives slot swap because `/var/lib/rancher/` is on `/var`). The supervisor becomes a thin controller that PATCHes node labels per role-assignment change — the role pod schedules or terminates as a consequence of the label, not as a consequence of a `docker compose` invocation.
+k3s solves all three: HelmChart CRs as the declarative target, helm-controller as the reconciler, embedded etcd as the state store (`cluster-init: true` from first boot, so a single node can later be joined into an HA quorum; survives slot swap because `/var/lib/rancher/` is on `/var`). The supervisor becomes a thin controller that PATCHes node labels per role-assignment change — the role pod schedules or terminates as a consequence of the label, not as a consequence of a `docker compose` invocation.
 
 The trade-off: k3s adds ~70 MB to the slot rootfs and a steady ~150 MB RAM footprint for the k3s server process itself. On the 32 GiB disk floor the appliance targets, both are well under budget.
 
@@ -528,7 +528,7 @@ single-node appliance restarting cluster DNS is a footgun.
 ### From-zero operator flow
 
 1. Boot the ISO → installer wizard asks for **role** + target disk + hostname + admin + network + timezone (+ pairing code / control-plane URL on Appliance).
-2. Installer partitions (BIOS Boot + ESP + root_A + root_B + var), writes fstab + grub menuentries, runs postinst hardening, reboots.
+2. Installer partitions (BIOS Boot [x86-64 only] + ESP + STATE + root_A + root_B + var), writes fstab + grub menuentries, runs postinst hardening, reboots.
 3. First-boot: `spatiumddi-firstboot` generates `/etc/spatiumddi/.env` with secrets, bakes the self-signed cert, writes the HelmChart bootstrap manifest, starts k3s.
 4. k3s comes up + imports baked images + helm-controller installs the bootstrap release. 30-90 s for control plane pods to reach Ready; another 15-30 s for migrate Job to complete schema migrations.
 5. Operator browses to `https://<appliance-ip>/`. Until the api is serving, the frontend nginx answers every page with the **"SpatiumDDI is initialising"** page (`frontend/public/_starting.html`, auto-refreshing every 5 s) instead of the SPA shell — `location /` gates on an `auth_request` probe of the api Service, so a cold boot reads as "still coming up" rather than a wall of failed XHRs (#767).
@@ -627,12 +627,13 @@ the reference topologies are in
 - **Redis HA = Sentinel.** Each member pairs a redis-server + a sentinel
   sidecar; app / worker / beat resolve the master via a `sentinel://`
   URL. `sentinel.replicas` scales with the member count.
-- **MetalLB, v0.15.3, L2 mode** (air-gap baked: controller + speaker
-  only, `frrk8s.enabled=false`; pinned to the full v0.15.3 release —
+- **MetalLB, v0.15.3, L2 mode by default** (air-gap baked: controller +
+  speaker, `frrk8s.enabled=false` until BGP is configured; pinned to the full v0.15.3 release —
   chart + images + CRDs — because v0.16.0 regressed the speaker's
   ServiceL2Status reconciler into an apiserver-flooding loop, metallb#3063).
-  Provides the control-plane VIP; BGP templates render spec-only for the
-  anycast-DNS follow-up.
+  Provides the control-plane VIP, the DNS VIP and the DHCP relay VIP.
+  BGP mode (#566 D1) is opt-in: configuring a BGP peer under Fleet →
+  Network & Host makes the seed supervisor enable `bgp` and frr-k8s.
 - **One TLS cert, cluster-wide**, in the `spatium-appliance-tls` Secret,
   mounted by every frontend replica. The self-signed default is the one
   firstboot wrote — the api's startup bootstrap adopts it rather than
@@ -2066,10 +2067,12 @@ The builder image's `Dockerfile` lives at `appliance/builder/Dockerfile`
 and republishes via `.github/workflows/build-appliance-builder.yml` on
 changes to `appliance/builder/**`.
 
-**The builder is multi-arch; the ISO is not.** Since #991 the image
-publishes for `linux/amd64` *and* `linux/arm64`, so a developer on an
-Apple Silicon Mac or an ARM server gets a native builder and mkosi
-cross-builds the x86-64 image inside it. One `Dockerfile` serves both:
+**The builder is multi-arch, and so is the ISO.** Release CI builds an
+amd64 and an arm64 ISO, one leg per architecture (#1026; the arm64 one
+is UEFI-only). Since #991 the builder image publishes for `linux/amd64`
+*and* `linux/arm64`, so a developer on an Apple Silicon Mac or an ARM
+server gets a native builder and mkosi can cross-build the x86-64 image
+inside it. One `Dockerfile` serves both:
 `grub-pc-bin` and `grub-efi-amd64-bin` are amd64-only packages carrying
 only the x86 GRUB modules grub-mkrescue embeds in the ISO, so on arm64
 they install via `dpkg --add-architecture amd64` alongside the native
@@ -4509,7 +4512,7 @@ the long ``DNS_AGENT_KEY`` / ``DHCP_AGENT_KEY`` hex string.
 > **Generic Kubernetes / Helm control planes:** appliance registration
 > is **disabled by default** — only OS-appliance control-plane installs
 > self-enable it on first boot. Flip it on once at **Appliance →
-> Pairing** ("Appliance registration → Enable"), or set
+> Fleet → Pairing codes** ("Enable registration"), or set
 > ``supervisor_registration_enabled: true`` via ``PUT /api/v1/settings``,
 > *before* the first pairing — otherwise
 > ``POST /api/v1/appliance/supervisor/register`` returns 404 and the

@@ -20,7 +20,9 @@ import {
   Ban,
 } from "lucide-react";
 
+import { ListReadError } from "@/components/ui/list-read-error";
 import { Modal } from "@/components/ui/modal";
+import { isRefused } from "@/lib/refusal";
 import { cn } from "@/lib/utils";
 import { useSessionState } from "@/lib/useSessionState";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
@@ -323,6 +325,11 @@ export function DNSThreatTab() {
     (q.error as { response?: { status?: number } } | null)?.response?.status ===
     404;
 
+  // Every read on this tab takes unscoped ``read`` on ``server``, so a grant
+  // scoped to some servers is refused them all (#5113). That is the reader's
+  // access, not an empty rollup: say so instead of "No data to score yet".
+  const refused = isRefused(q.error) || isRefused(summaryQ.error);
+
   const rows = q.data ?? [];
   const summary = summaryQ.data;
 
@@ -349,6 +356,29 @@ export function DNSThreatTab() {
     setSub(SUB_TABS[n].id);
     document.getElementById(`dns-threat-tab-${SUB_TABS[n].id}`)?.focus();
   };
+
+  if (refused) {
+    return (
+      <div className="rounded-lg border bg-card p-6">
+        <div className="flex items-start gap-3">
+          <ShieldQuestion className="mt-0.5 h-5 w-5 shrink-0 text-muted-foreground" />
+          <div>
+            <h3 className="text-sm font-semibold">
+              <ListReadError
+                error={isRefused(q.error) ? q.error : summaryQ.error}
+                what="DNS threat analytics"
+              />
+            </h3>
+            <p className="mt-1 max-w-2xl text-xs text-muted-foreground">
+              DNS threat analytics needs <strong>read</strong> on{" "}
+              <strong>server</strong> for every server, not limited to specific
+              servers. Ask an administrator for that access.
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (moduleOff) {
     return (
@@ -529,6 +559,10 @@ export function DNSThreatTab() {
             <div className="flex items-center gap-2 rounded-lg border bg-card px-4 py-6 text-sm text-muted-foreground">
               <Loader2 className="h-4 w-4 animate-spin" />
               Scoring&hellip;
+            </div>
+          ) : q.isError ? (
+            <div className="rounded-lg border bg-card p-6 text-sm">
+              <ListReadError error={q.error} what="DNS threat scores" />
             </div>
           ) : rows.length === 0 ? (
             <div className="rounded-lg border bg-card p-6">

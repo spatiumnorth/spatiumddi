@@ -152,10 +152,13 @@ import { withoutEmptyValues } from "@/lib/withoutEmptyValues";
 import { StatusTag } from "@/components/ui/status-tag";
 import { SwatchPicker } from "@/components/ui/swatch-picker";
 import { useStickyLocation } from "@/lib/stickyLocation";
+import { useAutoSelectOnly } from "@/lib/useAutoSelectOnly";
 import { useSessionState } from "@/lib/useSessionState";
 import { resolveShowFreeRanges } from "@/lib/ipam-free-ranges";
+import { useZoneLabeler } from "@/hooks/useZoneLabeler";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { changedFields, useFreshRow } from "@/hooks/useFreshRow";
+import { mergeMapsIntoDiff, mergeMemberList } from "@/lib/keyedMerge";
 import {
   useUtilizationThresholds,
   utilizationColor,
@@ -1005,7 +1008,9 @@ function ZoneOptions({
   /** When set, render a leading "— <label> —" option with empty value. */
   noneOption?: string;
 }) {
-  const fmt = (z: DNSZone) => z.name.replace(/\.$/, "");
+  const label = useZoneLabeler(zones);
+  // ZoneOptions has always shown names without the root dot.
+  const fmt = (z: DNSZone) => label(z).replace(/\.(?= \(|$)/, "");
   const primary = primaryId ? zones.find((z) => z.id === primaryId) : null;
   const additional = zones.filter(
     (z) => additionalIds.includes(z.id) && z.id !== primaryId,
@@ -1362,6 +1367,7 @@ function DnsSettingsSection({
   const availableZones = allAvailableZones.filter(
     (z) => zoneKindForName(z.name) !== "reverse",
   );
+  const zoneLabel = useZoneLabeler(availableZones);
 
   // Displayed values when inheriting
   const displayGroupIds = inherit
@@ -1529,7 +1535,7 @@ function DnsSettingsSection({
               <option value="">— None —</option>
               {availableZones.map((z) => (
                 <option key={z.id} value={z.id}>
-                  {z.name}
+                  {zoneLabel(z)}
                 </option>
               ))}
             </select>
@@ -2425,6 +2431,7 @@ function AdditionalZonesPicker({
   onChange: (ids: string[]) => void;
   disabled: boolean;
 }) {
+  const zoneLabel = useZoneLabeler(allZones);
   const [leftFilter, setLeftFilter] = useState("");
   const [rightFilter, setRightFilter] = useState("");
   const [leftPick, setLeftPick] = useState<Set<string>>(new Set());
@@ -2517,7 +2524,7 @@ function AdditionalZonesPicker({
                     on ? "bg-primary/20" : "hover:bg-muted/50"
                   } disabled:opacity-50`}
                 >
-                  {z.name}
+                  {zoneLabel(z)}
                 </button>
               );
             })
@@ -3041,7 +3048,12 @@ export function CreateSubnetModal({
     }
   }, [blockId, blockIsV6]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const { data: cfDefs = [] } = useQuery({
+  const {
+    data: cfDefs = [],
+    isFetching: cfDefsFetching,
+    isError: cfDefsFailed,
+    refetch: refetchCfDefs,
+  } = useQuery({
     queryKey: ["custom-fields", "subnet"],
     queryFn: () => customFieldsApi.list("subnet"),
     // Defaults are pre-filled and sent: re-read them on open, so a default
@@ -3051,7 +3063,12 @@ export function CreateSubnetModal({
   });
   // Values the new subnet inherits from its block chain count towards a
   // Required field (#2478).
-  const { data: parentFields } = useQuery({
+  const {
+    data: parentFields,
+    isFetching: parentFieldsFetching,
+    isError: parentFieldsFailed,
+    refetch: refetchParentFields,
+  } = useQuery({
     queryKey: ["block-effective-fields", blockId],
     queryFn: () => ipamApi.effectiveBlockFields(blockId),
     enabled: !!blockId,
@@ -3060,14 +3077,16 @@ export function CreateSubnetModal({
     refetchOnMount: "always",
   });
   const cfInherited = parentFields?.custom_fields ?? {};
+  // Create waits for both reads (#5082); one that failed leaves no basis for
+  // the defaults, so the request then sends only what was typed.
+  const cfPending = cfDefsFetching || parentFieldsFetching;
+  const cfFailed = cfDefsFailed || parentFieldsFailed;
   // What the Custom Fields section shows, defaults included, is what the
   // request sends (#1303); a value the block chain gives wins over the
   // default and is left to inherit (#4556).
-  const shownCustomFields = withCustomFieldDefaults(
-    cfDefs,
-    customFields,
-    cfInherited,
-  );
+  const shownCustomFields = cfFailed
+    ? customFields
+    : withCustomFieldDefaults(cfDefs, customFields, cfInherited);
 
   // Available subnets query (only active when in size mode and block + prefix are set)
   const {
@@ -3537,6 +3556,25 @@ export function CreateSubnetModal({
       )}
 
       <FormError className="mt-3">{error}</FormError>
+      {cfFailed && !cfPending && (
+        <p
+          role="alert"
+          className="mt-3 text-xs text-amber-600 dark:text-amber-400"
+        >
+          Custom field defaults could not be loaded, so Create sends only the
+          values typed here.{" "}
+          <button
+            type="button"
+            className="underline"
+            onClick={() => {
+              void refetchCfDefs();
+              void refetchParentFields();
+            }}
+          >
+            Retry
+          </button>
+        </p>
+      )}
       <div className="mt-6 flex justify-end gap-2 border-t pt-3">
         <button
           onClick={onClose}
@@ -3562,7 +3600,15 @@ export function CreateSubnetModal({
             }
             mutation.mutate();
           }}
-          disabled={!effectiveNetwork || !blockId || mutation.isPending}
+          // Held until the custom-field reads answer: the request sends the
+          // defaults, so an early press would store a field's default over
+          // the value the block chain gives (#5082).
+          disabled={
+            !effectiveNetwork || !blockId || mutation.isPending || cfPending
+          }
+          title={
+            cfPending ? "Waiting for the custom fields to load" : undefined
+          }
           className="rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
         >
           {mutation.isPending ? "Creating…" : "Create"}
@@ -3783,9 +3829,15 @@ export function AddAddressModal({
   subnetId,
   presetRange,
   nextAvailable = true,
+  onlyInSets = false,
   onClose,
 }: {
   subnetId: string;
+  /** True for an address-set delegate whose sets the console cannot list
+   * (#5207): the server hands it only addresses inside its own sets, so an
+   * empty Next available means none of those is free here, not a full
+   * subnet. */
+  onlyInSets?: boolean;
   /** False for a holder the server refuses ``POST /subnets/{id}/next`` to (a
    * grant scoped to this one subnet, #3902): the dialog opens in Specific IP
    * and Next available is disabled with the reason. */
@@ -3910,7 +3962,11 @@ export function AddAddressModal({
     gcTime: 0,
   });
 
-  const { data: cfDefs = [] } = useQuery({
+  const {
+    data: cfDefs = [],
+    isFetching: cfDefsFetching,
+    isError: cfDefsFailed,
+  } = useQuery({
     queryKey: ["custom-fields", "ip_address"],
     queryFn: () => customFieldsApi.list("ip_address"),
     // Defaults are pre-filled and sent: re-read them on open, so a default
@@ -3919,8 +3975,11 @@ export function AddAddressModal({
     refetchOnMount: "always",
   });
   // What the Custom Fields section shows, defaults included, is what the
-  // request sends (#1303).
-  const shownCustomFields = withCustomFieldDefaults(cfDefs, customFields);
+  // request sends (#1303). Allocate waits for the re-read (#5082); if it
+  // failed, the copy held may be stale, so only typed values are sent.
+  const shownCustomFields = cfDefsFailed
+    ? customFields
+    : withCustomFieldDefaults(cfDefs, customFields);
 
   // Fetch effective DNS for this subnet to know which zones are available
   // Always re-read on open: Edit Subnet can have moved the primary zone since
@@ -3972,6 +4031,9 @@ export function AddAddressModal({
     explicitZoneIds.length > 0
       ? allGroupZones.filter((z: DNSZone) => explicitZoneIds.includes(z.id))
       : allGroupZones;
+  // The extra-zones list labels a twin of the chosen zone apart from it
+  // (#5148); ZoneOptions labels the select the same way.
+  const extraZoneLabel = useZoneLabeler(availableZones);
 
   // Pre-select the primary zone (dns_zone_id), or the first zone when the
   // subnet pins no primary. The zones of a subnet can come from several DNS
@@ -4135,6 +4197,7 @@ export function AddAddressModal({
     !!hostname.trim() &&
     !hostnameErr &&
     !zonesPending &&
+    !cfDefsFetching &&
     (mode === "next" ? !!nextPreview?.address : !!address);
 
   // Compute preview FQDN
@@ -4210,8 +4273,9 @@ export function AddAddressModal({
             ) : (
               <span className="text-destructive">
                 <ListEmpty error={nextPreviewError} what="the next free IP">
-                  No free IPs in this subnet (all in use or inside a dynamic
-                  pool).
+                  {onlyInSets
+                    ? "No free IP in an address set you may write in this subnet. Your grant covers only the addresses of its own set, which may not be in this subnet."
+                    : "No free IPs in this subnet (all in use or inside a dynamic pool)."}
                 </ListEmpty>
               </span>
             )}
@@ -4384,7 +4448,7 @@ export function AddAddressModal({
                       />
                       <Globe2 className="h-3 w-3 text-muted-foreground" />
                       <span className="font-mono">
-                        {z.name.replace(/\.$/, "")}
+                        {extraZoneLabel(z).replace(/\.(?= \(|$)/, "")}
                       </span>
                     </label>
                   );
@@ -4625,7 +4689,9 @@ export function AddAddressModal({
                 title={
                   zonesPending
                     ? "Waiting for the subnet's DNS zones to load"
-                    : undefined
+                    : cfDefsFetching
+                      ? "Waiting for the custom fields to load"
+                      : undefined
                 }
                 className="rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
               >
@@ -5490,7 +5556,7 @@ export function SubnetDetail({
   // #3762 — address sets are a feature module; while it is off the list route
   // answers 404, the tab goes, and "no sets" (nothing widens write access).
   const addressSetsOn = useModuleOn("ipam.address_sets");
-  const { data: addressSetsData } = useQuery({
+  const { data: addressSetsData, error: addressSetsError } = useQuery({
     queryKey: ["address-sets", subnet.id],
     queryFn: () => addressSetsApi.list({ subnet_id: subnet.id }),
     enabled: addressSetsOn,
@@ -5587,9 +5653,22 @@ export function SubnetDetail({
   // scoped to this one subnet (#2438, #2569). The reshaping tools below keep
   // the type-level ask: the server still refuses them to a scoped holder.
   const canEditSubnet = perms.can("write", "subnet", subnet.id);
-  const canAllocate = subnetWritable || writableSets.length > 0;
+  // #5207 — the set list answers 403 to a delegate holding ``write`` (not
+  // ``admin``) on its set: the list route asks ``read`` on address sets. Its
+  // sets cannot be found then, but the allocation routes still admit it
+  // (``_ADDRESS_SET_ROUTES``) and check each address against its set, so the
+  // grant itself opens the control and the server refuses an IP outside it.
+  // Nothing readable maps the grant's set to its subnet, so this opens the
+  // control in every subnet; the dialog then says which addresses it may take.
+  const setDelegateUnlisted =
+    addressSetsOn &&
+    isRefused(addressSetsError) &&
+    perms.hasAnyGrantFor("write", "address_set");
+  const canAllocate =
+    subnetWritable || writableSets.length > 0 || setDelegateUnlisted;
   // Next available, Bulk allocate and Import: not on a scoped grant's list.
-  const canAllocateBulk = subnetTypeWritable || writableSets.length > 0;
+  const canAllocateBulk =
+    subnetTypeWritable || writableSets.length > 0 || setDelegateUnlisted;
   const canScan =
     perms.can("write", "manage_nmap_scans") &&
     perms.can("read", "manage_nmap_scans");
@@ -7792,6 +7871,7 @@ export function SubnetDetail({
           subnetId={subnet.id}
           presetRange={addModalRange}
           nextAvailable={canAllocateBulk}
+          onlyInSets={setDelegateUnlisted && !subnetWritable}
           onClose={() => {
             setShowAddModal(false);
             setAddModalRange(null);
@@ -9008,7 +9088,7 @@ function EditSubnetModalForm({
   }
 
   const mutation = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
       const manageAuto =
         autoAddresses !== null && autoAddresses !== hasAutoAddresses
           ? !autoAddresses // True = remove, False = add
@@ -9119,9 +9199,14 @@ function EditSubnetModalForm({
         site_id: subnet.site_id ?? null,
       };
       const diff = changedFields(was, body);
+      // The API replaces the whole map it is sent: apply only the keys this
+      // dialog changed onto what is stored now (#5084).
+      await mergeMapsIntoDiff(diff, was, body, () =>
+        ipamApi.getSubnet(subnet.id),
+      );
       if (manageAuto !== undefined)
         Object.assign(diff, { manage_auto_addresses: manageAuto });
-      if (Object.keys(diff).length === 0) return Promise.resolve(subnet);
+      if (Object.keys(diff).length === 0) return subnet;
       return ipamApi.updateSubnet(subnet.id, diff);
     },
     onSuccess: (updated) => {
@@ -10296,6 +10381,17 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
               : null,
         },
         now,
+      );
+      // The API replaces the whole map it is sent: apply only the keys this
+      // dialog changed onto what is stored now (#5084).
+      await mergeMapsIntoDiff(
+        diff,
+        {
+          custom_fields: address.custom_fields ?? {},
+          tags: address.tags ?? {},
+        },
+        now,
+        () => ipamApi.getAddress(address.id),
       );
       // Send the zone only on a deliberate pick that moves it: a real zone
       // moves the record, "" (the None option) sends null to remove it, and
@@ -11517,7 +11613,7 @@ function AddressSetModalForm({
       .filter(Boolean);
 
   const save = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
       const explicit = parseExplicit();
       if (isEdit && existing) {
         const after: AddressSetUpdate = {
@@ -11554,8 +11650,37 @@ function AddressSetModalForm({
           body.start_address = after.start_address;
           body.end_address = after.end_address;
           body.explicit_addresses = after.explicit_addresses;
+          // The API replaces the member list it is sent (#5084): re-read the
+          // set and apply only the members this dialog added or removed, so a
+          // member another client changed since the dialog opened stays. A
+          // range another client changed in any other way refuses the Save.
+          const stored = await addressSetsApi.get(existing.id);
+          const sameRange =
+            stored.range_kind === existing.range_kind &&
+            (stored.start_address ?? null) ===
+              (existing.start_address ?? null) &&
+            (stored.end_address ?? null) === (existing.end_address ?? null);
+          const membersMoved =
+            JSON.stringify(stored.explicit_addresses ?? []) !==
+            JSON.stringify(existing.explicit_addresses ?? []);
+          if (!sameRange)
+            throw new Error(
+              "The range of this set was changed by someone else since this " +
+                "dialog opened. Nothing was saved. Close the dialog and open " +
+                "it again to see the stored range, then make your change.",
+            );
+          if (
+            membersMoved &&
+            existing.range_kind === "explicit" &&
+            after.range_kind === "explicit"
+          )
+            body.explicit_addresses = mergeMemberList(
+              existing.explicit_addresses ?? [],
+              after.explicit_addresses ?? [],
+              stored.explicit_addresses ?? [],
+            );
         }
-        if (Object.keys(body).length === 0) return Promise.resolve(existing);
+        if (Object.keys(body).length === 0) return existing;
         return addressSetsApi.update(existing.id, body);
       }
       const body: AddressSetCreate = {
@@ -13105,6 +13230,11 @@ function EditSpaceModalForm({
         },
         now,
       );
+      // The API replaces the whole tag map it is sent: apply only the tags
+      // this dialog changed onto what is stored now (#5084).
+      await mergeMapsIntoDiff(diff, { tags: space.tags ?? {} }, now, () =>
+        ipamApi.getSpace(space.id),
+      );
       if (Object.keys(diff).length === 0) return space;
       return ipamApi.updateSpace(space.id, diff);
     },
@@ -13550,7 +13680,12 @@ export function CreateBlockModal({
     queryFn: () => ipamApi.listBlocks(spaceId),
   });
 
-  const { data: cfDefs = [] } = useQuery({
+  const {
+    data: cfDefs = [],
+    isFetching: cfDefsFetching,
+    isError: cfDefsFailed,
+    refetch: refetchCfDefs,
+  } = useQuery({
     queryKey: ["custom-fields", "ip_block"],
     queryFn: () => customFieldsApi.list("ip_block"),
     // Defaults are pre-filled and sent: re-read them on open, so a default
@@ -13560,7 +13695,12 @@ export function CreateBlockModal({
   });
   // Values inherited from the parent block chain count towards a Required
   // field (#2478).
-  const { data: parentFields } = useQuery({
+  const {
+    data: parentFields,
+    isFetching: parentFieldsFetching,
+    isError: parentFieldsFailed,
+    refetch: refetchParentFields,
+  } = useQuery({
     queryKey: ["block-effective-fields", parentBlockId],
     queryFn: () => ipamApi.effectiveBlockFields(parentBlockId),
     enabled: !!parentBlockId,
@@ -13569,14 +13709,16 @@ export function CreateBlockModal({
     refetchOnMount: "always",
   });
   const cfInherited = parentFields?.custom_fields ?? {};
+  // Create waits for both reads (#5082); one that failed leaves no basis for
+  // the defaults, so the request then sends only what was typed.
+  const cfPending = cfDefsFetching || parentFieldsFetching;
+  const cfFailed = cfDefsFailed || parentFieldsFailed;
   // What the Custom Fields section shows, defaults included, is what the
   // request sends (#1303); a value the block chain gives wins over the
   // default and is left to inherit (#4556).
-  const shownCustomFields = withCustomFieldDefaults(
-    cfDefs,
-    customFields,
-    cfInherited,
-  );
+  const shownCustomFields = cfFailed
+    ? customFields
+    : withCustomFieldDefaults(cfDefs, customFields, cfInherited);
 
   // Re-read on open, and hold the picker until it answers: applying a
   // template copies its DHCP group and tags into the form, and another client
@@ -13832,6 +13974,25 @@ export function CreateBlockModal({
       )}
 
       <FormError className="mt-3">{error}</FormError>
+      {cfFailed && !cfPending && (
+        <p
+          role="alert"
+          className="mt-3 text-xs text-amber-600 dark:text-amber-400"
+        >
+          Custom field defaults could not be loaded, so Create sends only the
+          values typed here.{" "}
+          <button
+            type="button"
+            className="underline"
+            onClick={() => {
+              void refetchCfDefs();
+              void refetchParentFields();
+            }}
+          >
+            Retry
+          </button>
+        </p>
+      )}
       <div className="mt-6 flex justify-end gap-2 border-t pt-3">
         <button
           onClick={onClose}
@@ -13853,7 +14014,11 @@ export function CreateBlockModal({
             }
             mutation.mutate();
           }}
-          disabled={!network || mutation.isPending}
+          // Held until the custom-field reads answer (#5082), as New Subnet.
+          disabled={!network || mutation.isPending || cfPending}
+          title={
+            cfPending ? "Waiting for the custom fields to load" : undefined
+          }
           className="rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
         >
           {mutation.isPending ? "Creating…" : "Create Block"}
@@ -14059,6 +14224,9 @@ function EditBlockModalForm({
         do_not_probe_reason: block.do_not_probe_reason ?? "",
       };
       const diff = changedFields(was, now);
+      // The API replaces the whole map it is sent: apply only the keys this
+      // dialog changed onto what is stored now (#5084).
+      await mergeMapsIntoDiff(diff, was, now, () => ipamApi.getBlock(block.id));
       // A blanked name is dropped from the body as it always was (a block
       // keeps its name); it is not a change to send.
       if (diff.name === undefined) delete diff.name;
@@ -18536,6 +18704,17 @@ export function IPAMPage() {
     allSubnets,
     searchParams,
   ]);
+
+  // #5069 — a lone IP space opens selected, as if clicked. The space's own
+  // section is open by default and shows its top-level blocks.
+  useAutoSelectOnly({
+    ready: spaces !== undefined,
+    entries: spaces ?? [],
+    hasSelection: !!(selectedSubnet || selectedBlock || selectedSpace),
+    urlParams: ["subnet", "block", "space"],
+    stickyKey: "spatium.lastUrl.ipam",
+    onSelect: (sp: IPSpace) => selectSpace(sp),
+  });
 
   // Fetch blocks + subnets for whichever space the selected item belongs to
   const activeSpaceId =

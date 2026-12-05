@@ -54,7 +54,7 @@ Both IP blocks and subnets are displayed in a **tree view** in the UI, mirroring
 
 ```
 Subnet
-  id, space_id, block_id (nullable)
+  id, space_id, block_id (required, ON DELETE RESTRICT)
   network: cidr              -- e.g., 10.1.2.0/24
   name, description
   
@@ -1008,7 +1008,12 @@ hand-picked set, or `all_matching=true` with the report filter to
 deprecate every matching row in one shot (capped at `MAX_BULK_DEPRECATE`
 = 5000; the response `capped` flag tells the operator to re-run for the
 remainder). System placeholders and DHCP mirrors are skipped even if an
-id slips through. **Deprecating does not free the address (#2421):** a
+id slips through. Each row is held to the caller's write grants; a caller
+who may write only some subnets or an address set gets every other
+matching row back as skipped (#5160): `skipped_count` counts all of them,
+`skipped_not_permitted` those outside the caller's write grants, and
+`skipped` lists by id (at most 5000) only the rows of subnets the caller
+may read. **Deprecating does not free the address (#2421):** a
 `deprecated` row is a retained record, so it still counts as allocated on
 its subnet and Next available never offers it. Delete the row to give the
 address back. The page lives at **Stale IPs** in the sidebar.
@@ -2107,7 +2112,10 @@ columns; ``force=True`` overwrites unconditionally, except that
 tags and custom fields are merged (the template's keys win, keys the
 template does not hold stay, #4420), and is the path
 ``/reapply-all`` uses to refresh drift across every recorded
-instance (cap 200). ``IPBlockCreate.template_id`` /
+instance (at most 200 changed per call; instances come in a fixed
+order and one that already matches the template does not count, so a
+rerun reaches the rest and ``instances_remaining`` says how many,
+#5106). ``IPBlockCreate.template_id`` /
 ``SubnetCreate.template_id`` add optional pre-fill on the create
 paths; carrier rows now carry an ``applied_template_id`` SET-NULL
 FK so a "reapply across instances" sweep can find every row touched.
@@ -2164,13 +2172,19 @@ already wires this up for every delete / allocate / create flow.
   *or* subnets returns `409` with a breakdown (*"Block 10.0.0.0/8
   still contains 3 child block(s) and 5 subnet(s)"*).
   `backend/app/api/v1/ipam/router.py`.
-- **Subnet delete refused when non-empty.** A subnet with user-owned
-  IPs (anything other than `network`, `broadcast`, `orphan`, or
-  DHCP-lease-mirrored `auto_from_lease` rows) or any DHCP scope
-  attached is rejected with `409`. Pass `?force=true` to cascade;
-  the same pre-delete cleanup (WinRM remove-scope, Kea bundle
-  rebuild) still runs so nothing is orphaned on a running server.
-  `backend/app/api/v1/ipam/router.py`.
+- **Subnet delete refused when non-empty — permanent delete only.**
+  The default `DELETE /api/v1/ipam/subnets/{id}` is a soft delete: it
+  moves the subnet and its DHCP scopes to the Trash, where they can be
+  restored, and never refuses, whatever the subnet holds. Only the
+  permanent delete (`?permanent=true`, super-admin only) checks for
+  contents: a subnet with user-owned IPs (anything other than
+  `network`, `broadcast`, `orphan`, or DHCP-lease-mirrored
+  `auto_from_lease` rows) or any DHCP scope attached is rejected with
+  `409`. Pass `?permanent=true&force=true` to cascade; the same
+  pre-delete cleanup (WinRM remove-scope, Kea bundle rebuild) still
+  runs so nothing is orphaned on a running server. See also
+  [Troubleshooting: Subnet delete is refused](../TROUBLESHOOTING.md#subnet-delete-is-refused).
+  `backend/app/services/ai/operations_risky.py` (`delete_subnet`).
 
 ### Block hierarchy
 

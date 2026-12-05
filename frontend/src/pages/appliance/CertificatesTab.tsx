@@ -1,3 +1,4 @@
+import { certNoteForReader } from "./certNote";
 import { copyOrAlert } from "@/lib/clipboard";
 import { useEffect, useId, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -149,19 +150,22 @@ export function CertificatesTab() {
           </h2>
           {isApplianceHost ? (
             <p className="mt-1 text-xs text-muted-foreground">
-              The certificate nginx serves on the appliance's HTTPS frontend.
-              Upload a PEM cert + private key from an existing CA, or generate a
-              CSR locally (key stays on the server) and bring back the signed
-              cert. Activating a certificate makes nginx serve it.
+              The certificate nginx serves on the appliance's HTTPS frontend.{" "}
+              {writeGate.disabled
+                ? "A user with write permission on the TLS certificate store can upload a PEM cert + private key from an existing CA, or generate a CSR locally (key stays on the server) and bring back the signed cert."
+                : "Upload a PEM cert + private key from an existing CA, or generate a CSR locally (key stays on the server) and bring back the signed cert."}{" "}
+              Activating a certificate makes nginx serve it.
             </p>
           ) : (
             <p className="mt-1 text-xs text-muted-foreground">
               The certificate store. DNS server groups pick a certificate from
-              here for DNS-over-TLS / DNS-over-HTTPS / DNS-over-QUIC. Upload a
-              PEM cert + private key, generate a CSR locally (key stays on the
-              server), or issue one with Let's Encrypt. This install does not
-              terminate TLS itself, so certificates here are not served as a Web
-              UI certificate; put one on your own reverse proxy or ingress.
+              here for DNS-over-TLS / DNS-over-HTTPS / DNS-over-QUIC.{" "}
+              {writeGate.disabled
+                ? "A user with write permission on the TLS certificate store can upload a PEM cert + private key, generate a CSR locally (key stays on the server), or issue one with Let's Encrypt."
+                : "Upload a PEM cert + private key, generate a CSR locally (key stays on the server), or issue one with Let's Encrypt."}{" "}
+              This install does not terminate TLS itself, so certificates here
+              are not served as a Web UI certificate; put one on your own
+              reverse proxy or ingress.
             </p>
           )}
         </div>
@@ -210,7 +214,10 @@ export function CertificatesTab() {
           Loading…
         </div>
       ) : !data || data.length === 0 ? (
-        <EmptyState isApplianceHost={isApplianceHost} />
+        <EmptyState
+          isApplianceHost={isApplianceHost}
+          canWrite={!writeGate.disabled}
+        />
       ) : (
         <div className="space-y-3">
           {data.map((cert) => (
@@ -333,16 +340,27 @@ export function CertificatesTab() {
   );
 }
 
-function EmptyState({ isApplianceHost }: { isApplianceHost: boolean }) {
+function EmptyState({
+  isApplianceHost,
+  canWrite,
+}: {
+  isApplianceHost: boolean;
+  canWrite: boolean;
+}) {
+  // #5099 — the buttons above take write on the store; a reader without it
+  // is told who may rather than to use them.
+  const body = canWrite
+    ? isApplianceHost
+      ? "Use the buttons above to upload an existing cert + key, or generate a CSR so a CA can sign a fresh cert for this appliance. Until you activate something, nginx serves the self-signed default the appliance generated on first boot."
+      : "Use the buttons above to upload an existing cert + key, generate a CSR so a CA can sign one, or issue one with Let's Encrypt."
+    : isApplianceHost
+      ? "A user with write permission on the TLS certificate store can upload an existing cert + key, or generate a CSR so a CA can sign a fresh cert for this appliance. Until a certificate is activated, nginx serves the self-signed default the appliance generated on first boot."
+      : "A user with write permission on the TLS certificate store can upload an existing cert + key, generate a CSR so a CA can sign one, or issue one with Let's Encrypt.";
   return (
     <div className="rounded-lg border border-dashed bg-muted/30 px-6 py-12 text-center">
       <ShieldCheck className="mx-auto h-8 w-8 text-muted-foreground/50" />
       <h3 className="mt-3 text-sm font-medium">No certificates yet</h3>
-      <p className="mt-1 text-xs text-muted-foreground">
-        {isApplianceHost
-          ? "Use the buttons above to upload an existing cert + key, or generate a CSR so a CA can sign a fresh cert for this appliance. Until you activate something, nginx serves the self-signed default the appliance generated on first boot."
-          : "Use the buttons above to upload an existing cert + key, generate a CSR so a CA can sign one, or issue one with Let's Encrypt."}
-      </p>
+      <p className="mt-1 text-xs text-muted-foreground">{body}</p>
     </div>
   );
 }
@@ -463,7 +481,7 @@ function CertificateCard({
 
           {cert.notes && (
             <p className="mt-2 text-xs italic text-muted-foreground">
-              {cert.notes}
+              {certNoteForReader(cert.notes, !writeGate.disabled)}
             </p>
           )}
         </div>

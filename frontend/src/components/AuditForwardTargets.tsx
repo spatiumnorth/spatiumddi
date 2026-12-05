@@ -1171,13 +1171,20 @@ function CheckList({
   options,
   selected,
   onChange,
+  loaded = true,
 }: {
   label: string;
   options: { id: string; name: string }[];
   selected: string[];
   onChange: (next: string[]) => void;
+  /** True once `options` is the complete current list (#5219). */
+  loaded?: boolean;
 }) {
-  if (options.length === 0) return null;
+  // A stored id naming a group / server that no longer exists would have no
+  // box, so it could never be unticked while the forwarder still applied it.
+  const known = new Set(options.map((o) => o.id));
+  const stale = loaded ? selected.filter((id) => !known.has(id)) : [];
+  if (options.length === 0 && stale.length === 0) return null;
   return (
     <div className="block">
       <div className="mb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
@@ -1198,6 +1205,20 @@ function CheckList({
               }
             />
             {o.name}
+          </label>
+        ))}
+        {stale.map((id) => (
+          <label
+            key={id}
+            className="flex items-center gap-1.5 text-xs text-amber-600"
+            data-testid="stale-filter-id"
+          >
+            <input
+              type="checkbox"
+              checked
+              onChange={() => onChange(selected.filter((x) => x !== id))}
+            />
+            {id} (deleted) — matches no entry
           </label>
         ))}
       </div>
@@ -1263,7 +1284,9 @@ function LogStreamsSection({
         never slows the agents; entries are dropped and counted when a target's
         queue is full or when sending a batch fails three times (shown in the
         Filter column and raised by the <code>log_forward_dropping</code>{" "}
-        alert).
+        alert). Deleting the only server group or server a stream is filtered by
+        turns that stream off for the target rather than widening it to every
+        entry; the audit log names the change.
         {!formatOk &&
           " Streams need the RFC 5424 + JSON, RFC 3164 or JSON lines format; saving in this format turns them off."}
       </p>
@@ -1284,12 +1307,14 @@ function LogStreamsSection({
           <CheckList
             label="DNS server groups (none = all)"
             options={dnsGroups.data ?? []}
+            loaded={dnsGroups.isSuccess}
             selected={get("dns_server_group_ids")}
             onChange={(v) => setFilter("dns_server_group_ids", v)}
           />
           <CheckList
             label="DNS servers (none = all)"
             options={dnsServers.flatMap((q) => q.data ?? [])}
+            loaded={dnsGroups.isSuccess && dnsServers.every((q) => q.isSuccess)}
             selected={get("dns_server_ids")}
             onChange={(v) => setFilter("dns_server_ids", v)}
           />
@@ -1363,12 +1388,14 @@ function LogStreamsSection({
           <CheckList
             label="DHCP server groups (none = all)"
             options={dhcpGroups.data ?? []}
+            loaded={dhcpGroups.isSuccess}
             selected={get("dhcp_server_group_ids")}
             onChange={(v) => setFilter("dhcp_server_group_ids", v)}
           />
           <CheckList
             label="DHCP servers (none = all)"
             options={dhcpServers.data ?? []}
+            loaded={dhcpServers.isSuccess}
             selected={get("dhcp_server_ids")}
             onChange={(v) => setFilter("dhcp_server_ids", v)}
           />

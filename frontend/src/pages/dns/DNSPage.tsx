@@ -11,6 +11,7 @@ import { humanTime } from "../network/_shared";
 import { primaryNsError } from "@/lib/primary-ns";
 import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { useStickyLocation } from "@/lib/stickyLocation";
+import { useAutoSelectOnly } from "@/lib/useAutoSelectOnly";
 import { blocklistPayload, serverApiPortField } from "@/lib/formPayloads";
 import {
   WINRM_FORM_DEFAULTS,
@@ -150,7 +151,11 @@ import {
   type DNSGroupSyncResult,
   type ResolverPreset,
 } from "@/lib/api";
-import { feedSkippedTitle, feedSkippedTotal } from "@/lib/blocklistFeedSkipped";
+import {
+  blockedDomainsCaption,
+  feedSkippedTitle,
+  feedSkippedTotal,
+} from "@/lib/blocklistFeedSkipped";
 import { ResizablePane } from "@/components/ui/resizable-pane";
 import { isRefused } from "@/lib/refusal";
 import { copyToClipboard } from "@/lib/clipboard";
@@ -2973,6 +2978,7 @@ function DnssecCard({
                     className="underline"
                     disabled={ackDsMut.isPending}
                     onClick={() => ackDsMut.mutate()}
+                    {...permissionGate(isSuperadmin, NEEDS_SUPERADMIN)}
                   >
                     I have published it
                   </button>
@@ -4902,7 +4908,15 @@ export function ZoneDetailView({
   // from what the server did (pool-managed or synthesised rows, wire
   // failures). Shown above the records table until dismissed.
   const [bulkDeleteNotice, setBulkDeleteNotice] = useState<string | null>(null);
+  // #5264 — a skipped record or a provider that still serves the records is
+  // an alert; a clean "moved to the trash across N batches" is a status.
+  const [bulkDeleteNoticeIsAlert, setBulkDeleteNoticeIsAlert] = useState(false);
   const bulkDeleteRecords = useMutation({
+    // #5264 — drop the last outcome while a new delete runs so a repeat
+    // outcome is a fresh live region and is announced again.
+    onMutate: () => {
+      setBulkDeleteNotice(null);
+    },
     // Server-side bulk endpoint: one WinRM round trip for agentless
     // drivers + a single zone-serial bump instead of N. Replaces the
     // old Promise.allSettled fan-out. The server caps a call at
@@ -4952,6 +4966,7 @@ export function ZoneDetailView({
         providerWarnings.length > 0
           ? ` The DNS provider has not removed them yet and will be retried: ${providerWarnings[0]}`
           : "";
+      setBulkDeleteNoticeIsAlert(skipped.length > 0 || provider !== "");
       if (skipped.length > 0) {
         const reasons = Array.from(new Set(skipped.map((s) => s.reason)));
         setBulkDeleteNotice(
@@ -5661,7 +5676,10 @@ export function ZoneDetailView({
       )}
 
       {bulkDeleteNotice && (
-        <div className="flex items-center justify-between border-b bg-amber-50 px-5 py-1.5 text-xs dark:bg-amber-900/10">
+        <div
+          role={bulkDeleteNoticeIsAlert ? "alert" : "status"}
+          className="flex items-center justify-between border-b bg-amber-50 px-5 py-1.5 text-xs dark:bg-amber-900/10"
+        >
           <span>{bulkDeleteNotice}</span>
           <button
             onClick={(e) => {
@@ -6008,7 +6026,11 @@ export function ZoneDetailView({
                             {isPoolManagedRecord(r) ? (
                               <div className="flex items-center justify-end gap-1">
                                 <span
-                                  title="This record is rendered by a DNS pool's health-check pipeline. Manage it from the Pools tab — direct edits are blocked."
+                                  title={
+                                    isSuperadmin
+                                      ? "This record is rendered by a DNS pool's health-check pipeline. Manage it from the Pools tab — direct edits are blocked."
+                                      : "This record is rendered by a DNS pool's health-check pipeline — direct edits are blocked. A superadmin manages the pool on the Pools tab."
+                                  }
                                   className="flex items-center gap-1 rounded border border-violet-300/60 bg-violet-50 px-1.5 py-0.5 text-xs text-violet-700 dark:border-violet-700/40 dark:bg-violet-900/20 dark:text-violet-300"
                                 >
                                   <Lock className="h-2.5 w-2.5" />
@@ -6017,7 +6039,11 @@ export function ZoneDetailView({
                                 <button
                                   className="h-6 w-6 flex items-center justify-center rounded text-muted-foreground hover:text-foreground"
                                   onClick={() => setZoneView("pools")}
-                                  title="Manage in Pools tab"
+                                  title={
+                                    isSuperadmin
+                                      ? "Manage in Pools tab"
+                                      : "View in Pools tab"
+                                  }
                                 >
                                   <Info className="h-3 w-3" />
                                 </button>
@@ -7335,7 +7361,11 @@ export function ViewsTab({ group }: { group: DNSServerGroup }) {
         >
           <strong>This group cannot serve views.</strong> {viewsUnsupported}
           {views.length > 0 &&
-            " The views below were stored before this was refused: a zone that is the same in every view is served to every client, a zone that differs between views serves only the records identical in every view. Remove them."}
+            ` The views below were stored before this was refused: a zone that is the same in every view is served to every client, a zone that differs between views serves only the records identical in every view. ${
+              can("delete", "dns_group")
+                ? "Remove them."
+                : "A user with delete permission on DNS server groups can remove them."
+            }`}
         </div>
       )}
 
@@ -10644,7 +10674,10 @@ export function RecordsTab({
           />
           {hasActiveFilter && (
             <button
-              onClick={clearFilters}
+              onClick={(e) => {
+                handOffFocusOnRemove(e.currentTarget);
+                clearFilters();
+              }}
               className="flex items-center gap-1 rounded-md border px-2 py-1 text-xs text-muted-foreground hover:bg-accent"
             >
               <X className="h-3 w-3" />
@@ -10956,6 +10989,9 @@ export function ZonesTab({
     "",
   );
   const [tagFilters, setTagFilters] = useState<string[]>([]);
+  // The tag filter's textbox: where the empty state's Clear filters hands
+  // focus, since no zones table is drawn while that empty state is (#5263).
+  const tagFilterRef = useRef<HTMLDivElement | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
   // Grouping-row collapse (#4203). The reverse folders share the sidebar's
@@ -11091,6 +11127,8 @@ export function ZonesTab({
   const [bulkDeleteError, setBulkDeleteError] = useState<string | null>(null);
   const [bulkDeleteNotice, setBulkDeleteNotice] = useState<string | null>(null);
   const bulkDeleteZones = useMutation({
+    // #5264 — a repeat notice is a fresh live region, so it is announced.
+    onMutate: () => setBulkDeleteNotice(null),
     mutationFn: (ids: string[]) =>
       Promise.allSettled(ids.map((id) => dnsApi.deleteZone(group.id, id))),
     onSuccess: (results, ids) => {
@@ -11391,7 +11429,7 @@ export function ZonesTab({
         </div>
       </div>
 
-      <div className="mb-3">
+      <div className="mb-3" ref={tagFilterRef}>
         <TagFilterChips
           value={tagFilters}
           onChange={setTagFilters}
@@ -11452,7 +11490,10 @@ export function ZonesTab({
       )}
 
       {bulkDeleteNotice && (
-        <div className="mb-2 flex items-center justify-between rounded-md border bg-amber-50 px-3 py-1.5 text-xs dark:bg-amber-900/10">
+        <div
+          role="status"
+          className="mb-2 flex items-center justify-between rounded-md border bg-amber-50 px-3 py-1.5 text-xs dark:bg-amber-900/10"
+        >
           <span>{bulkDeleteNotice}</span>
           <button
             onClick={(e) => {
@@ -11477,7 +11518,13 @@ export function ZonesTab({
               No zones match the selected tags.{" "}
               <button
                 type="button"
-                onClick={() => setTagFilters([])}
+                onClick={(e) => {
+                  handOffFocusOnRemove(
+                    e.currentTarget,
+                    () => tagFilterRef.current?.querySelector("input") ?? null,
+                  );
+                  setTagFilters([]);
+                }}
                 className="not-italic text-primary underline hover:no-underline"
               >
                 Clear filters
@@ -11536,6 +11583,7 @@ export function ZonesTab({
       {showFromTemplate && (
         <ZoneTemplateModal
           groupId={group.id}
+          views={views}
           onClose={() => setShowFromTemplate(false)}
           onCreated={(zone) => {
             setShowFromTemplate(false);
@@ -12964,6 +13012,9 @@ function EditExceptionModal({
   );
 }
 
+/** DNSBlockListEntry.domain is stored in 512 characters (#5211). */
+const BLOCKLIST_DOMAIN_MAX = 512;
+
 export function BlocklistDetail({
   list,
   onBack,
@@ -12982,6 +13033,14 @@ export function BlocklistDetail({
   const [newReason, setNewReason] = useState("");
   const [bulkText, setBulkText] = useState("");
   const [showBulk, setShowBulk] = useState(false);
+  // A refused Add Domains is said inside the dialog (#5211).
+  const [bulkErr, setBulkErr] = useState<string | null>(null);
+  // What the last Bulk Add Domains did; it stays beside the Bulk add control
+  // until the operator's next action on the list (#5211).
+  const [bulkResult, setBulkResult] = useState<{
+    added: number;
+    skipped: number;
+  } | null>(null);
   const [excDomain, setExcDomain] = useState("");
   const [excReason, setExcReason] = useState("");
 
@@ -13001,6 +13060,7 @@ export function BlocklistDetail({
   const exceptions = exceptionsData ?? [];
 
   const addEntry = useMutation({
+    onMutate: () => setBulkResult(null),
     // is_wildcard defaults to true server-side (Pi-hole semantics); toggle
     // per-entry via the Subdomains column after adding.
     mutationFn: () =>
@@ -13023,14 +13083,23 @@ export function BlocklistDetail({
           .map((s) => s.trim())
           .filter(Boolean),
       ),
-    onSuccess: () => {
+    // A retry drops the last refusal while it runs.
+    onMutate: () => {
+      setBulkErr(null);
+      setBulkResult(null);
+    },
+    onSuccess: (r) => {
+      setBulkResult({ added: r.added, skipped: r.skipped });
       setBulkText("");
       setShowBulk(false);
       qc.invalidateQueries({ queryKey: ["dns-blocklist-entries", list.id] });
     },
+    onError: (e: unknown) =>
+      setBulkErr(formatApiError(e, "Could not add domains")),
   });
   const deleteEntry = useMutation({
     mutationFn: (id: string) => dnsBlocklistApi.deleteEntry(list.id, id),
+    onMutate: () => setBulkResult(null),
     onSuccess: () =>
       qc.invalidateQueries({ queryKey: ["dns-blocklist-entries", list.id] }),
   });
@@ -13065,7 +13134,29 @@ export function BlocklistDetail({
     mutationFn: () => dnsBlocklistApi.refresh(list.id),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["dns-blocklists"] }),
   });
+  // A refused add, remove or toggle is said beside the control that sent
+  // it; the mutation's own error resets when it is sent again (#5211).
+  // Labelled, so lines from different controls read apart.
+  const refusal = (
+    m: { error: unknown },
+    label: string,
+    fallback: string,
+  ): string | null =>
+    m.error != null ? `${label}: ${formatApiError(m.error, fallback)}` : null;
+  // A row action's refusal is drawn in the row it was pressed on.
+  const rowRefusal = (
+    m: { error: unknown; variables?: unknown },
+    id: string,
+    label: string,
+    fallback: string,
+  ): string | null => {
+    const v = m.variables;
+    const vid =
+      typeof v === "string" ? v : (v as { id?: string } | undefined)?.id;
+    return vid === id ? refusal(m, label, fallback) : null;
+  };
 
+  const newTooLong = newDomain.trim().length > BLOCKLIST_DOMAIN_MAX;
   const total = page?.total ?? 0;
   const items = page?.items ?? [];
 
@@ -13103,6 +13194,9 @@ export function BlocklistDetail({
           </button>
         )}
       </div>
+      <FormError>
+        {refusal(refresh, "Refresh from feed", "Could not queue a refresh")}
+      </FormError>
 
       {list.last_synced_at && (
         <p className="text-xs text-muted-foreground">
@@ -13141,7 +13235,7 @@ export function BlocklistDetail({
             <Ban className="h-3.5 w-3.5" /> Blocked Domains
           </div>
           <span className="text-xs text-muted-foreground">
-            Domains added here are blocked by the DNS server.
+            {blockedDomainsCaption(list)}
           </span>
         </div>
         <div className="space-y-2 border-b p-2">
@@ -13168,7 +13262,8 @@ export function BlocklistDetail({
                   e.preventDefault();
                   // Enter is a second path to Add: a Viewer's disabled
                   // button must not be bypassed by it (#3103).
-                  if (can("write", "dns_blocklist")) addEntry.mutate();
+                  if (can("write", "dns_blocklist") && !newTooLong)
+                    addEntry.mutate();
                 }
               }}
             />
@@ -13189,7 +13284,7 @@ export function BlocklistDetail({
             <button
               className="flex-shrink-0 rounded-md border px-2 py-1 text-xs hover:bg-accent"
               onClick={() => addEntry.mutate()}
-              disabled={!newDomain}
+              disabled={!newDomain || newTooLong}
               {...permissionGate(
                 can("write", "dns_blocklist"),
                 NEEDS_BLOCKLIST_WRITE,
@@ -13199,7 +13294,10 @@ export function BlocklistDetail({
             </button>
             <button
               className="flex-shrink-0 rounded-md border px-2 py-1 text-xs hover:bg-accent"
-              onClick={() => setShowBulk(true)}
+              onClick={() => {
+                setBulkErr(null);
+                setShowBulk(true);
+              }}
               {...permissionGate(
                 can("write", "dns_blocklist"),
                 NEEDS_BLOCKLIST_WRITE,
@@ -13208,6 +13306,18 @@ export function BlocklistDetail({
               Bulk add
             </button>
           </div>
+          <FormError>
+            {newTooLong
+              ? `Add: the name is too long (over the ${BLOCKLIST_DOMAIN_MAX}-character limit)`
+              : refusal(addEntry, "Add", "Could not add the domain")}
+          </FormError>
+          {bulkResult && (
+            <p role="status" className="text-xs text-muted-foreground">
+              Bulk add: {bulkResult.added} added, {bulkResult.skipped} skipped
+              {bulkResult.skipped > 0 &&
+                " (not a valid name, already listed, or longer than 512 characters)"}
+            </p>
+          )}
         </div>
         <div className="overflow-x-auto">
           <table className="w-full min-w-[720px] text-sm">
@@ -13244,7 +13354,25 @@ export function BlocklistDetail({
                 )}
               {items.map((e: DNSBlockListEntry) => (
                 <tr key={e.id} className="border-t hover:bg-accent/30">
-                  <td className="px-3 py-1 font-mono text-xs">{e.domain}</td>
+                  <td className="px-3 py-1 font-mono text-xs">
+                    {e.domain}
+                    <FormError className="font-sans">
+                      {rowRefusal(
+                        deleteEntry,
+                        e.id,
+                        "Remove",
+                        "Could not remove the entry",
+                      )}
+                    </FormError>
+                    <FormError className="font-sans">
+                      {rowRefusal(
+                        toggleEntryWildcard,
+                        e.id,
+                        "Subdomains",
+                        "Could not change the entry",
+                      )}
+                    </FormError>
+                  </td>
                   <td className="px-3 py-1 text-xs">{e.entry_type}</td>
                   <td className="px-3 py-1">
                     <input
@@ -13385,6 +13513,13 @@ export function BlocklistDetail({
             Add
           </button>
         </div>
+        <FormError className="px-2 pt-2">
+          {refusal(
+            addException,
+            "Add exception",
+            "Could not add the exception",
+          )}
+        </FormError>
         <div className="overflow-x-auto">
           <table className="w-full min-w-[480px] text-sm">
             <thead>
@@ -13416,7 +13551,17 @@ export function BlocklistDetail({
                 )}
               {exceptions.map((ex: DNSBlockListException) => (
                 <tr key={ex.id} className="border-t hover:bg-accent/30">
-                  <td className="px-3 py-1 font-mono text-xs">{ex.domain}</td>
+                  <td className="px-3 py-1 font-mono text-xs">
+                    {ex.domain}
+                    <FormError className="font-sans">
+                      {rowRefusal(
+                        deleteException,
+                        ex.id,
+                        "Remove",
+                        "Could not remove the exception",
+                      )}
+                    </FormError>
+                  </td>
                   <td className="px-3 py-1 text-xs">{ex.reason}</td>
                   <td className="px-3 py-1 text-right">
                     <div className="flex items-center justify-end gap-1">
@@ -13494,6 +13639,7 @@ export function BlocklistDetail({
               value={bulkText}
               onChange={(e) => setBulkText(e.target.value)}
             />
+            <FormError>{bulkErr}</FormError>
             <Btns
               onClose={() => setShowBulk(false)}
               pending={bulkAdd.isPending}
@@ -14111,6 +14257,8 @@ export function ZoneTreeRows({
     `spatium.dns.expandedZones.${groupId}`,
   );
   const [createZoneName, setCreateZoneName] = useState<string | null>(null);
+  // A folder opens Add Zone only for a user the API lets create one (#5100).
+  const canCreateZone = usePermissions().can("write", "dns_zone");
 
   const { data: zones = [], error: zonesError } = useQuery({
     queryKey: ["dns-zones", groupId],
@@ -14232,16 +14380,17 @@ export function ZoneTreeRows({
               /* Intermediate folder with no zone. TLD-level nodes (no dot,
                  like "org" or "com") just toggle; you never create a zone
                  literally at the TLD. Deeper folders (e.g. "example.com")
-                 open the Create Zone modal on click. */
+                 open the Create Zone modal on click, for a user who may
+                 write zones; for anyone else they only toggle (#5100). */
               <button
                 className="flex min-w-0 flex-1 items-center gap-1 rounded py-1 pr-2 text-left text-xs font-medium font-mono text-muted-foreground hover:bg-accent hover:text-foreground"
                 onClick={() =>
-                  node.domain.includes(".")
+                  node.domain.includes(".") && canCreateZone
                     ? setCreateZoneName(node.domain)
                     : toggleNode(node.domain)
                 }
                 title={
-                  node.domain.includes(".")
+                  node.domain.includes(".") && canCreateZone
                     ? `Create zone "${node.domain}" here`
                     : "Expand / collapse"
                 }
@@ -14537,6 +14686,19 @@ export function DNSPage() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [groups, searchParams]);
+
+  // #5069 — a lone server group opens selected and expanded, as if clicked.
+  useAutoSelectOnly({
+    ready: !isLoading && groupsError == null,
+    entries: groups,
+    hasSelection: selection != null,
+    urlParams: ["group", "zone"],
+    stickyKey: "spatium.lastUrl.dns",
+    onSelect: (g: DNSServerGroup) => {
+      setSelection({ type: "group", group: g });
+      setExpandedGroups((prev) => new Set([...prev, g.id]));
+    },
+  });
 
   const deleteGroup = useMutation({
     mutationFn: (id: string) => dnsApi.deleteGroup(id),

@@ -26,12 +26,19 @@ const api = {
   update: vi.fn(),
   del: vi.fn(),
   test: vi.fn(),
+  dhcpGroups: vi.fn(),
+  dhcpServers: vi.fn(),
 };
 
 vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
   return {
     ...actual,
+    dhcpApi: {
+      ...actual.dhcpApi,
+      listGroups: () => api.dhcpGroups(),
+      listServers: () => api.dhcpServers(),
+    },
     settingsApi: {
       ...actual.settingsApi,
       listAuditTargets: () => api.list(),
@@ -101,6 +108,8 @@ afterEach(() => {
   api.update.mockReset();
   api.del.mockReset();
   api.test.mockReset();
+  api.dhcpGroups.mockReset();
+  api.dhcpServers.mockReset();
 });
 
 describe("webhook secrets in the target form", () => {
@@ -430,5 +439,46 @@ describe("a format that cannot carry a log stream (#5136)", () => {
     expect(screen.getByRole("note").textContent).toMatch(
       /turns off its DNS query log stream/,
     );
+  });
+});
+
+describe("a stream filter naming a deleted group (#5219)", () => {
+  it("shows the stored id as deleted and lets the operator clear it", async () => {
+    const gone = "11111111-1111-4111-8111-111111111111";
+    const t = {
+      ...TARGET,
+      kind: "syslog" as const,
+      host: "192.0.2.10",
+      url_set: false,
+      auth_header_set: false,
+      stream_dhcp_activity_log: true,
+      log_stream_filters: { dhcp_server_group_ids: [gone] },
+    };
+    api.list.mockResolvedValue([t]);
+    api.update.mockResolvedValue(t);
+    api.dhcpGroups.mockResolvedValue([
+      { id: "22222222-2222-4222-8222-222222222222", name: "other" },
+    ]);
+    api.dhcpServers.mockResolvedValue([]);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <AuditForwardTargets isSuperadmin />
+      </QueryClientProvider>,
+    );
+    await screen.findByTitle("Edit");
+    fireEvent.click(screen.getByTitle("Edit"));
+    const stale = await screen.findByTestId("stale-filter-id");
+    expect(stale.textContent).toContain(gone);
+    expect(stale.textContent).toContain("(deleted)");
+    fireEvent.click(stale.querySelector("input") as HTMLInputElement);
+    await act(async () => {
+      fireEvent.click(screen.getByText("Save"));
+    });
+    expect(api.update).toHaveBeenCalledWith("t1", {
+      log_stream_filters: null,
+    });
   });
 });

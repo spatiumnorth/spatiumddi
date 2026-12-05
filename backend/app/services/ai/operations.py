@@ -4725,6 +4725,7 @@ async def _apply_approve_appliance(
     )
     from app.models.audit import AuditLog  # noqa: PLC0415
     from app.services.appliance.ca import (  # noqa: PLC0415
+        ApplianceCAKeyUnreadable,
         ensure_ca,
         sign_supervisor_cert,
     )
@@ -4744,13 +4745,16 @@ async def _apply_approve_appliance(
         return {"appliance_id": str(row.id), "already_approved": True}
 
     ca = await ensure_ca(db)
-    cert_pem, serial_hex, issued_at, expires_at = sign_supervisor_cert(
-        ca=ca,
-        appliance_id=row.id,
-        public_key_der=row.public_key_der,
-        public_key_fingerprint=row.public_key_fingerprint,
-        hostname=row.hostname,
-    )
+    try:
+        cert_pem, serial_hex, issued_at, expires_at = sign_supervisor_cert(
+            ca=ca,
+            appliance_id=row.id,
+            public_key_der=row.public_key_der,
+            public_key_fingerprint=row.public_key_fingerprint,
+            hostname=row.hostname,
+        )
+    except ApplianceCAKeyUnreadable as exc:
+        raise ValueError(f"[{exc.code}] {exc.message}") from exc
     row.cert_pem = cert_pem
     row.cert_serial = serial_hex
     row.cert_issued_at = issued_at
@@ -5669,6 +5673,7 @@ async def _preview_approve_change_request(
     )
     from app.services.approvals.service import (  # noqa: PLC0415
         REQUESTER_GONE_MESSAGE,
+        approval_refusal,
         get_change_request,
     )
 
@@ -5706,6 +5711,12 @@ async def _preview_approve_change_request(
         enforce_operation_permission(user, op)
     except OperationPermissionError as exc:
         return PreviewResult(ok=False, detail=str(exc))
+    # The checks the apply makes beyond the ones above, including the
+    # superadmin step of a permanent delete / Trash purge / approval-control
+    # change (#5238): refuse up front instead of leaving the request pending.
+    refusal = approval_refusal(user, cr)
+    if refusal is not None:
+        return PreviewResult(ok=False, detail=str(refusal))
     # Re-run the underlying op's preview as the stale-state guard.
     try:
         inner_args = op.args_model.model_validate(cr.args or {})
