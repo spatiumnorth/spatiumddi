@@ -8994,49 +8994,55 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   const [staleMsg, setStaleMsg] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
 
+  // Fill every field from one stored row and make it the next Save's
+  // baseline. Used for a settled read and for the answer to our own Save.
+  function fillFrom(o: DNSServerOptions) {
+    setForwardersEnabled(o.forwarders.length > 0);
+    setForwarders(o.forwarders.join("\n"));
+    setForwardPolicy(o.forward_policy);
+    setRecursionEnabled(o.recursion_enabled);
+    setAllowRecursion(o.allow_recursion.join(", "));
+    setDnssecValidation(o.dnssec_validation);
+    setNotifyEnabled(o.notify_enabled);
+    setAllowQuery(o.allow_query.join(", "));
+    setAllowTransfer(o.allow_transfer.join(", "));
+    setQueryLogEnabled(o.query_log_enabled);
+    setResponseLogEnabled(o.response_log_enabled);
+    setQueryLogChannel(o.query_log_channel);
+    setQueryLogFile(o.query_log_file);
+    setQueryLogSeverity(o.query_log_severity);
+    setRrlEnabled(o.rrl_enabled);
+    setRrlRps(o.rrl_responses_per_second);
+    setRrlWindow(o.rrl_window);
+    setRrlSlip(o.rrl_slip);
+    setRrlQpsScale(o.rrl_qps_scale?.toString() ?? "");
+    setRrlExempt(o.rrl_exempt_clients.join(", "));
+    setRrlLogOnly(o.rrl_log_only);
+    setMinimalResponses(o.minimal_responses);
+    setTcpClients(o.tcp_clients?.toString() ?? "");
+    setClientsPerQuery(o.clients_per_query?.toString() ?? "");
+    setMaxClientsPerQuery(o.max_clients_per_query?.toString() ?? "");
+    setDnsdistEnabled(o.dnsdist_enabled);
+    setDnsdistMaxQps(o.dnsdist_max_qps_per_client?.toString() ?? "");
+    setDnsdistAction(o.dnsdist_action);
+    setDnsdistDynblockQps(o.dnsdist_dynblock_qps?.toString() ?? "");
+    setDnsdistDynblockSeconds(o.dnsdist_dynblock_seconds);
+    setDotEnabled(o.dot_enabled);
+    setDotPort(o.dot_port);
+    setDohEnabled(o.doh_enabled);
+    setDohPort(o.doh_port);
+    setDoqEnabled(o.doq_enabled ?? false);
+    setDoqPort(o.doq_port ?? 853);
+    setDohPath(o.doh_path);
+    setTlsCertificateId(o.tls_certificate_id ?? "");
+    setForwardTransport(o.forward_transport);
+    setForwardTlsHostname(o.forward_tls_hostname ?? "");
+    setForwardTlsVerify(o.forward_tls_verify);
+    setFilledFrom(o);
+  }
+
   if (opts && !isFetching && opts !== filledFrom && (!dirty || !filledFrom)) {
-    setForwardersEnabled(opts.forwarders.length > 0);
-    setForwarders(opts.forwarders.join("\n"));
-    setForwardPolicy(opts.forward_policy);
-    setRecursionEnabled(opts.recursion_enabled);
-    setAllowRecursion(opts.allow_recursion.join(", "));
-    setDnssecValidation(opts.dnssec_validation);
-    setNotifyEnabled(opts.notify_enabled);
-    setAllowQuery(opts.allow_query.join(", "));
-    setAllowTransfer(opts.allow_transfer.join(", "));
-    setQueryLogEnabled(opts.query_log_enabled);
-    setResponseLogEnabled(opts.response_log_enabled);
-    setQueryLogChannel(opts.query_log_channel);
-    setQueryLogFile(opts.query_log_file);
-    setQueryLogSeverity(opts.query_log_severity);
-    setRrlEnabled(opts.rrl_enabled);
-    setRrlRps(opts.rrl_responses_per_second);
-    setRrlWindow(opts.rrl_window);
-    setRrlSlip(opts.rrl_slip);
-    setRrlQpsScale(opts.rrl_qps_scale?.toString() ?? "");
-    setRrlExempt(opts.rrl_exempt_clients.join(", "));
-    setRrlLogOnly(opts.rrl_log_only);
-    setMinimalResponses(opts.minimal_responses);
-    setTcpClients(opts.tcp_clients?.toString() ?? "");
-    setClientsPerQuery(opts.clients_per_query?.toString() ?? "");
-    setMaxClientsPerQuery(opts.max_clients_per_query?.toString() ?? "");
-    setDnsdistEnabled(opts.dnsdist_enabled);
-    setDnsdistMaxQps(opts.dnsdist_max_qps_per_client?.toString() ?? "");
-    setDnsdistAction(opts.dnsdist_action);
-    setDnsdistDynblockQps(opts.dnsdist_dynblock_qps?.toString() ?? "");
-    setDnsdistDynblockSeconds(opts.dnsdist_dynblock_seconds);
-    setDotEnabled(opts.dot_enabled);
-    setDotPort(opts.dot_port);
-    setDohEnabled(opts.doh_enabled);
-    setDohPort(opts.doh_port);
-    setDoqEnabled(opts.doq_enabled ?? false);
-    setDoqPort(opts.doq_port ?? 853);
-    setDohPath(opts.doh_path);
-    setTlsCertificateId(opts.tls_certificate_id ?? "");
-    setForwardTransport(opts.forward_transport);
-    setForwardTlsHostname(opts.forward_tls_hostname ?? "");
-    setForwardTlsVerify(opts.forward_tls_verify);
-    setFilledFrom(opts);
+    fillFrom(opts);
   }
 
   const saveMut = useMutation({
@@ -9047,8 +9053,13 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       // before the refetch lands is not refused as another client's change
       // to a list this Save wrote (#5179).
       // The cache gets the same object, so the fill does not run again from
-      // the pre-save read while the refetch is pending.
-      setFilledFrom(
+      // the pre-save read while the refetch is pending. The form is filled
+      // from the stored row too: a Save sends only its changed lists, so the
+      // answer can carry another client's change to a list this tab still
+      // shows as it was, and leaving the field stale would make the next Save
+      // put that list back. The refetch usually answers the same data, so
+      // TanStack keeps the cached object and the fill above never re-runs.
+      fillFrom(
         qc.setQueryData<DNSServerOptions>(["dns-options", groupId], stored) ??
           stored,
       );

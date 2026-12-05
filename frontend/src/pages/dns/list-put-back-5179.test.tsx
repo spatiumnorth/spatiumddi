@@ -352,4 +352,46 @@ describe("Group Options tab (#5179)", () => {
     });
     expect(screen.queryByText(/changed since/)).toBeNull();
   });
+  it("refills the tab from its own Save's answer, so the next Save does not put back another client's list", async () => {
+    // Another client added 192.0.2.54 after this tab filled. This tab's
+    // allow-query Save answers the stored row, which carries that forwarder.
+    const later = {
+      ...stored,
+      forwarders: ["192.0.2.53", "192.0.2.54"],
+    } as DNSServerOptions;
+    const afterFirst = {
+      ...later,
+      allow_query: ["10.0.0.0/8"],
+    } as DNSServerOptions;
+    const updateOptions = vi
+      .fn()
+      .mockImplementationOnce(() => Promise.resolve({ ...afterFirst }))
+      .mockImplementation(() =>
+        Promise.resolve({ ...afterFirst, allow_transfer: ["10.0.0.1"] }),
+      );
+    answers.dnsApi = {
+      getOptions: sequence(ok(stored), ok(later), ok(afterFirst)),
+      updateOptions,
+    };
+    open(<OptionsTab groupId="g-1" />);
+    fireEvent.change(await screen.findByDisplayValue("any"), {
+      target: { value: "10.0.0.0/8" },
+    });
+    saveOptions();
+    await waitFor(() => expect(updateOptions).toHaveBeenCalledTimes(1));
+    expect(updateOptions).toHaveBeenLastCalledWith("g-1", {
+      allow_query: ["10.0.0.0/8"],
+    });
+    expect(
+      await screen.findByDisplayValue(/192\.0\.2\.53\s+192\.0\.2\.54/),
+    ).toBeTruthy();
+    fireEvent.change(screen.getByDisplayValue("none"), {
+      target: { value: "10.0.0.1" },
+    });
+    saveOptions();
+    await waitFor(() => expect(updateOptions).toHaveBeenCalledTimes(2));
+    expect(updateOptions).toHaveBeenLastCalledWith("g-1", {
+      allow_transfer: ["10.0.0.1"],
+    });
+  });
 });
