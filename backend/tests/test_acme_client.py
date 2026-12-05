@@ -1185,9 +1185,8 @@ async def test_secret_expiring_le_message_names_where_the_cert_is_managed(
     monkeypatch: pytest.MonkeyPatch,
     appliance_mode: bool,
 ) -> None:
-    """#3045 — the alert sends the operator to the Web UI Certificate entry
-    under Appliance → Fleet (there is no Appliance tab of that name), and only
-    on an appliance-hosted control plane, the one place Fleet shows it."""
+    """#3045 / #5071 — the alert sends the operator to the Certificates page,
+    which every install type has; Docker / Kubernetes also get the API."""
     from datetime import UTC, datetime
 
     from app.config import settings
@@ -1210,10 +1209,9 @@ async def test_secret_expiring_le_message_names_where_the_cert_is_managed(
     subjects = await _matching_secret_expiring_subjects(db_session, rule, now)
     messages = [m for sid, _d, m, _s in subjects if sid == f"appliance_cert_tls:{near.id}"]
     assert len(messages) == 1
-    if appliance_mode:
-        assert "check Appliance → Fleet → Web UI Certificate." in messages[0]
-    else:
-        assert "Web UI Certificate" not in messages[0]
+    assert "check Administration → Certificates" in messages[0]
+    assert "Web UI Certificate" not in messages[0]
+    if not appliance_mode:
         assert "POST /api/v1/appliance/acme/issue" in messages[0]
 
 
