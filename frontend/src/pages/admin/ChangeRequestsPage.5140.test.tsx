@@ -6,7 +6,13 @@
  * the reason and Approve is off.
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 
@@ -26,6 +32,8 @@ vi.mock("@/lib/api", async () => {
     changeRequestsApi: {
       ...actual.changeRequestsApi,
       listPage: async () => ({ items: [cr("gone")], total: 1 }),
+      // Approve waits on the row's own read for scope drift (#5142).
+      get: async (id: string) => cr(id),
       approve: (...a: unknown[]) =>
         (approve as (...x: unknown[]) => unknown)(...a),
     },
@@ -89,6 +97,7 @@ describe("failed approve", { timeout: 15000 }, () => {
       </QueryClientProvider>,
     );
     const row = (await screen.findByText("op-gone")).closest("tr")!;
+    await waitFor(() => button(row, "Approve"));
     fireEvent.click(button(row, "Approve"));
     await screen.findByText("Approve change request");
     fireEvent.click(screen.getByRole("checkbox"));
