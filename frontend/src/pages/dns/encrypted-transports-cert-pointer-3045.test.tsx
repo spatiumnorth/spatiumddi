@@ -70,8 +70,13 @@ vi.mock("@/hooks/usePermissions", async () => {
   };
 });
 
+const modules = vi.hoisted(() => ({ acme: true }));
 vi.mock("@/hooks/useFeatureModules", () => ({
-  useFeatureModules: () => ({ ready: true, enabled: () => true }),
+  useFeatureModules: () => ({
+    ready: true,
+    enabled: (id: string) =>
+      id === "security.certificates" ? modules.acme : true,
+  }),
 }));
 
 const { OptionsTab } = await import("@/pages/dns/DNSPage");
@@ -94,6 +99,7 @@ function renderCard() {
 describe("Encrypted transports certificate pointer", () => {
   beforeEach(() => {
     deployment.applianceMode = true;
+    modules.acme = true;
   });
 
   it("links to the Fleet entry by its real path on an appliance", async () => {
@@ -114,4 +120,19 @@ describe("Encrypted transports certificate pointer", () => {
     expect(link.getAttribute("href")).toBe("/appliance?tab=tls");
     expect(screen.queryByText(/Web UI Certificate/)).toBeNull();
   });
+
+  // #5070 — the pointer offers Let's Encrypt only while the module is on.
+  it.each([true, false])(
+    "offers Let's Encrypt only with security.certificates on (%s)",
+    async (on) => {
+      modules.acme = on;
+      renderCard();
+      await screen.findByRole("link", {
+        name: "Appliance → Fleet → Web UI Certificate",
+      });
+      expect(screen.queryByText(/issue it from Let's Encrypt/) !== null).toBe(
+        on,
+      );
+    },
+  );
 });

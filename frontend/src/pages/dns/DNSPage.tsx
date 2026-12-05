@@ -95,6 +95,7 @@ import {
 } from "@/pages/network/CertificatesPage";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
+import { useModuleOn } from "@/hooks/useModuleOn";
 import { changedFields, refetchRow, useFreshRow } from "@/hooks/useFreshRow";
 import { FreshRowError } from "@/components/FreshRowError";
 import {
@@ -8850,6 +8851,9 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   // operator issues once and points both at it. Reading it takes ``read`` on
   // ``certificate_store`` (#3067); a 403 is said under the picker rather than
   // shown as an empty store.
+  // #5070 — the Let's Encrypt half of the pointer below needs the
+  // security.certificates module, which an operator can turn off.
+  const acmeOn = useModuleOn("security.certificates");
   const { data: certs, error: certsError } = useQuery({
     queryKey: ["appliance-tls-certs"],
     queryFn: () => applianceTlsApi.list(),
@@ -9860,10 +9864,13 @@ export function OptionsTab({ groupId }: { groupId: string }) {
               ? "Appliance → Fleet → Web UI Certificate"
               : "Appliance → Fleet → TLS certificates"}
           </Link>{" "}
-          — upload one, or issue it from Let's Encrypt with the built-in ACME
-          client. Renewals are picked up automatically. A listener with no
-          usable certificate is skipped and the server stays Do53-only rather
-          than failing to start.
+          — upload one
+          {acmeOn
+            ? ", or issue it from Let's Encrypt with the built-in ACME client"
+            : ""}
+          . Renewals are picked up automatically. A listener with no usable
+          certificate is skipped and the server stays Do53-only rather than
+          failing to start.
         </p>
 
         <div className="flex items-center justify-between border-t pt-3">
