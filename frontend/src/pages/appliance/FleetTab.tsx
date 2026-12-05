@@ -1,7 +1,7 @@
 import { copyOrAlert } from "@/lib/clipboard";
 import { countNoun } from "@/lib/count-noun";
 import { Fragment, useEffect, useMemo, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, Navigate } from "react-router-dom";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -87,7 +87,7 @@ import { SyslogTab } from "./SyslogTab";
 import { UpgradeDirectionNotice } from "./UpgradeDirectionNotice";
 import { UpgradeImagesTable } from "./UpgradeImagesTable";
 // #404 — these three moved out of the top-level tab bar into this sidebar.
-import { CertificatesTab } from "./CertificatesTab";
+import { WebUiCertificateCard } from "./WebUiCertificateCard";
 import { ClusterUpgradeTab } from "./ClusterUpgradeTab";
 import { ReleasesTab } from "./ReleasesTab";
 import { FormError } from "@/components/ui/form-error";
@@ -1146,7 +1146,7 @@ export function FleetTab({
             </div>
           </div>
         </div>
-        {canReadCertStore && <CertificatesTab />}
+        {canReadCertStore && <WebUiCertificateCard />}
       </div>
     );
   }
@@ -1209,16 +1209,19 @@ export function FleetTab({
           summary: "GitHub import or air-gap .raw.xz upload.",
         },
         // #404 — Web UI Certificate moved here from a top-level tab.
-        // #3061 — the certificate store is on every install type (DoT / DoH
-        // pick from it); only the Web UI activation is appliance-specific, so
-        // off-appliance the entry is the store-only view.
-        {
-          key: "web-ui-certificate" as const,
-          label: isApplianceHost ? "Web UI Certificate" : "TLS certificates",
-          summary: isApplianceHost
-            ? "TLS upload / CSR / Let's Encrypt."
-            : "Certificate store: upload / CSR / Let's Encrypt.",
-        },
+        // #5071 — the store itself is the top-level Certificates page (it
+        // serves every install type); only the served-cert card stays here,
+        // and only an appliance has a served cert.
+        ...(isApplianceHost
+          ? [
+              {
+                key: "web-ui-certificate" as const,
+                label: "Web UI Certificate",
+                summary:
+                  "The served certificate; the store is on Certificates.",
+              },
+            ]
+          : []),
       ],
     },
     {
@@ -1369,7 +1372,12 @@ export function FleetTab({
           )}
 
           {/* #404 — Web UI Certificate, moved from a top-level tab. */}
-          {view === "web-ui-certificate" && <CertificatesTab />}
+          {view === "web-ui-certificate" &&
+            (isApplianceHost ? (
+              <WebUiCertificateCard />
+            ) : (
+              <Navigate to="/admin/certificates" replace />
+            ))}
 
           {view === "lldp" && (
             <div>
