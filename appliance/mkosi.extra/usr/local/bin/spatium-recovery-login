@@ -231,6 +231,18 @@ prompt_loop() {
             continue
         fi
         pass=""
+        # An account whose shell refuses every login (nologin, false) gets
+        # its message here, with no session: a session's end hangs the
+        # console up, and on a serial port the hang-up discards output still
+        # queued, which cut nologin's own message short (#5027).
+        case $(getent passwd "$user" 2>/dev/null | cut -d: -f7) in
+            */nologin | */false)
+                printf 'This account is currently not available.\r\n'
+                printf 'Could not open a session for %s.\r\n\r\n' "$user"
+                sleep "$DELAY"
+                continue
+                ;;
+        esac
         # The shell writes to fd 9 as its first act, then closes it so the user's
         # session does not hold the marker open; see the header for why the
         # exit status alone cannot say a session happened.

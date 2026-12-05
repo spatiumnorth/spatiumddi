@@ -430,7 +430,7 @@ def render_text(uuid_a: str, uuid_b: str,
         "    # prompt. Leaving the shell continues to the default target.",
         "    search --no-floppy --fs-uuid --set=root ${sp_act_uuid}",
         f"    linux /boot/vmlinuz root=UUID=${{sp_act_uuid}} rw{mid} \\",
-        "        console=tty0 console=ttyS0,115200n8 systemd.unit=rescue.target",
+        "        audit=0 console=tty0 console=ttyS0,115200n8 systemd.unit=rescue.target",
         "    initrd /boot/initrd.img",
         "}",
     ]

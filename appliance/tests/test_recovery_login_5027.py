@@ -101,6 +101,9 @@ def test_grub_rescue_entry_describes_the_login() -> None:
     assert "spatium-recovery-login.conf" in blk
     assert "username + password" in blk
     assert "systemd.unit=rescue.target" in blk
+    # Audit lines on the console during a login attempt held the serial port
+    # long enough for a session's hang-up to cut its last message (#5027).
+    assert " audit=0 " in blk
     assert "root shell only" not in blk and "cannot open a shell:" not in blk
     assert "recovery login)" in out
 
@@ -115,7 +118,8 @@ def _run(tmp_path: Path, consoles: str, inputs: dict[str, str],
          etc_mounted: bool = True, var_mounted: bool | None = None, mount_ok: bool = True,
          accounts: bool = True, lower_exists: bool = True, etc_fstype: str = "overlay",
          no_session: tuple[str, ...] = (), expired: dict[str, int] | None = None,
-         hangup: tuple[str, ...] = (), after_hangup: str = "", timeout: int = 60):
+         hangup: tuple[str, ...] = (), after_hangup: str = "", timeout: int = 60,
+         shells: dict[str, str] | None = None):
     """Run the script. sessions maps username -> the exit status of that user's shell.
 
     Stubs model the real tools. unix_chkpwd USER nonull: exit 0 only for PASSWORDS[USER]
@@ -204,7 +208,12 @@ def _run(tmp_path: Path, consoles: str, inputs: dict[str, str],
         f'#!/bin/sh\necho umount $* >>{log}\nfor a; do t=$a; done\n'
         f'case "$t" in {tmp_path}/etc) rm -f {state}/etc;; *) rm -f {state}/var;; esac\n')
     (bindir / "passwd").write_text(f'#!/bin/sh\necho "root {"P" if accounts else "L"} x"\n')
-    (bindir / "getent").write_text(f'#!/bin/sh\necho "sudo:x:27:{"alice" if accounts else ""}"\n')
+    login_shells = "".join(f'{u}) sh={sh};; ' for u, sh in (shells or {}).items())
+    (bindir / "getent").write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = passwd ]; then sh=/bin/bash; '
+        f'case "$2" in {login_shells}esac; echo "$2:x:1000:1000::/home/$2:$sh"; exit 0; fi\n'
+        f'echo "sudo:x:27:{"alice" if accounts else ""}"\n')
     (bindir / "systemctl").write_text(f"#!/bin/sh\necho systemctl $* >>{log}\n")
     for f in bindir.iterdir():
         f.chmod(0o755)
@@ -313,6 +322,19 @@ def test_a_hung_up_console_is_reopened_after_a_session_that_could_not_open(tmp_p
     out = (tmp_path / "dev" / "tty1.out").read_text()
     assert "Could not open a session for alice" in out
     assert out.count("recovery login:") == 1  # the reopened console's own prompt
+
+
+def test_a_nologin_account_gets_its_message_whole_and_no_session(tmp_path) -> None:
+    """A session's end hangs the console up, and on a serial port the hang-up
+    discards output still queued: nologin's own message came out cut. An account
+    whose shell refuses every login is answered by the script, with no session."""
+    _, calls = _run(
+        tmp_path, TTY, {"tty1": "alice\nalicepw\nroot\nrootpw\n"},
+        shells={"alice": "/usr/sbin/nologin"},
+    )
+    assert calls == ["session root", "systemctl --no-block default"], calls
+    out = (tmp_path / "dev" / "tty1.out").read_text()
+    assert "This account is currently not available.\nCould not open a session for alice." in out
 
 
 def test_the_shell_ending_with_a_failing_status_still_ends_the_console(tmp_path) -> None:
