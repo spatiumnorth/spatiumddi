@@ -197,7 +197,7 @@ describe("IPAM zone pickers tell apart a zone's copies in two views (#5148)", ()
         onClose={() => {}}
       />,
     );
-    fireEvent.click(await screen.findByRole("button", { name: "DNS" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "DNS" }));
     await waitFor(async () => {
       const t = await optionText(
         () => screen.queryByLabelText("Primary Zone") as HTMLSelectElement,
