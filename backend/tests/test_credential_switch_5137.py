@@ -177,6 +177,39 @@ async def test_unifi_auth_kind_switch_drops_other_credentials_and_allows_move(
     assert r.json()["password_present"] is True
 
 
+async def test_unifi_blank_switch_is_refused_and_keeps_the_credential(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A switch drops the old kind's credential, so one that brings none of
+    the new kind's is refused rather than leaving no credential at all."""
+    h = await _admin(db_session)
+    cid = await _unifi(client, db_session, h)
+    url = f"/api/v1/unifi/controllers/{cid}"
+    r = await client.put(url, headers=h, json={"auth_kind": "api_key", "api_key": "k1"})
+    assert r.status_code == 200, r.text
+    # Back to username + password with both blank: refused, key kept.
+    r = await client.put(url, headers=h, json={"auth_kind": "user_password"})
+    assert r.status_code == 422, r.text
+    assert "username and password" in r.text
+    r = await client.get(url, headers=h)
+    assert r.json()["auth_kind"] == "api_key"
+    assert r.json()["api_key_present"] is True
+    # Half the pair is refused too.
+    r = await client.put(url, headers=h, json={"auth_kind": "user_password", "username": "svc"})
+    assert r.status_code == 422, r.text
+    assert "password required" in r.text
+    # And a switch to API key with no key, from username + password.
+    r = await client.put(
+        url,
+        headers=h,
+        json={"auth_kind": "user_password", "username": "svc", "password": "pw"},
+    )
+    assert r.status_code == 200, r.text
+    r = await client.put(url, headers=h, json={"auth_kind": "api_key"})
+    assert r.status_code == 422, r.text
+    assert r.json()["detail"] == "api_key required to switch to api_key auth"
+
+
 async def test_wol_calendar_kind_switch_drops_password_and_allows_move(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:

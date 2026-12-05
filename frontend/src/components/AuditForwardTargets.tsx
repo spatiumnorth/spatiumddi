@@ -1108,6 +1108,25 @@ function TargetModal({
         </div>
 
         {isSyslog && <LogStreamsSection form={form} setForm={setForm} />}
+        {!isSyslog &&
+          (form.stream_dns_query_log || form.stream_dhcp_activity_log) && (
+            // The streams forward only to syslog, so a switch away turns them
+            // off on save; say so instead of dropping the control silently
+            // (#5136).
+            <p
+              role="note"
+              className="text-xs text-amber-600 dark:text-amber-400"
+            >
+              Saving this target as a non-syslog kind turns off its{" "}
+              {[
+                form.stream_dns_query_log ? "DNS query log" : null,
+                form.stream_dhcp_activity_log ? "DHCP activity log" : null,
+              ]
+                .filter(Boolean)
+                .join(" and ")}{" "}
+              stream: log streams forward only to a syslog target.
+            </p>
+          )}
 
         <div className="flex justify-end gap-2 border-t pt-3">
           <button

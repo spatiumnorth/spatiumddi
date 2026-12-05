@@ -736,7 +736,28 @@ async def update_controller(
     # The move check asks only for the credential the post-change auth kind
     # uses; the other kind's is dropped below (#5136, #5137).
     # ``or``: an explicit ``auth_kind: null`` is no switch.
-    unused = _unused_credentials(changes.get("auth_kind") or c.auth_kind)
+    new_kind = changes.get("auth_kind") or c.auth_kind
+    unused = _unused_credentials(new_kind)
+    if new_kind != c.auth_kind:
+        # A switch drops the old kind's credential, so it must bring the new
+        # kind's (or find it still stored); otherwise the controller is left
+        # with no credential at all (#5137).
+        if new_kind == "api_key":
+            missing = [] if (changes.get("api_key") or c.api_key_encrypted) else ["api_key"]
+        else:
+            missing = [
+                f
+                for f, stored in (
+                    ("username", c.username_encrypted),
+                    ("password", c.password_encrypted),
+                )
+                if not (changes.get(f) or stored)
+            ]
+        if missing:
+            raise HTTPException(
+                status_code=422,
+                detail=f"{' and '.join(missing)} required to switch to {new_kind} auth",
+            )
     require_secret_with_destination_change(
         c,
         changes,

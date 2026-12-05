@@ -409,4 +409,26 @@ describe("a format that cannot carry a log stream (#5136)", () => {
     });
     expect(api.update).toHaveBeenCalledWith("t1", { format: "rfc5424_cef" });
   });
+  it("says a switch to a webhook turns the stream off (#5136)", async () => {
+    api.list.mockResolvedValue([SYSLOG]);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <AuditForwardTargets isSuperadmin />
+      </QueryClientProvider>,
+    );
+    await screen.findByText("collector");
+    fireEvent.click(screen.getByTitle("Edit"));
+    await screen.findByLabelText("Forward the DNS query log");
+    expect(screen.queryByRole("note")).toBeNull();
+    fireEvent.change(screen.getByDisplayValue("Syslog"), {
+      target: { value: "webhook" },
+    });
+    expect(screen.queryByLabelText("Forward the DNS query log")).toBeNull();
+    expect(screen.getByRole("note").textContent).toMatch(
+      /turns off its DNS query log stream/,
+    );
+  });
 });
