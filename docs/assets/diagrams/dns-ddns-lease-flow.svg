@@ -79,9 +79,9 @@
   <text x="66" y="436" font-size="12" fill="#ddd6fe">(IPAM router)</text>
 
   <path d="M 386 424 H 426" stroke="#64748b" stroke-width="1.5" fill="none" marker-end="url(#ddns-arrow)"/>
-  <text x="436" y="408" font-size="12" fill="#475569">unchanged — queues a DNSRecordOp per</text>
-  <text x="436" y="426" font-size="12" fill="#475569">server: BIND9 agent applies via nsupdate,</text>
-  <text x="436" y="444" font-size="12" fill="#475569">other drivers via their own API</text>
+  <text x="436" y="408" font-size="12" fill="#475569">unchanged — agent drivers: a DNSRecordOp per server</text>
+  <text x="436" y="426" font-size="12" fill="#475569">(BIND9 nsupdate, PowerDNS / Technitium local API);</text>
+  <text x="436" y="444" font-size="12" fill="#475569">agentless: control plane applies it on the primary</text>
 
   <!-- expiry footnote -->
   <rect x="48" y="496" width="824" height="70" rx="12" fill="#ffffff" stroke="#cbd5e1"

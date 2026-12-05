@@ -1047,6 +1047,23 @@ async def compute_subnet_dns_drift(
         z = zones_by_id.get(zone_id)
         return z.name if z is not None else ""
 
+    # #5260 — a PTR names the zone it is in, which need not be the one
+    # ``pick_reverse_zone`` picks (a wider /16 holding it, the same name in
+    # another view, or a zone of a group the subnet is no longer bound to).
+    # Zones beyond the candidates are loaded here, in one query.
+    ptr_zone_names = {zid: z.name for zid, z in rev_zones_by_id.items()}
+    ptr_zone_ids = {
+        r.zone_id
+        for rs in recs_by_ip.values()
+        for r in rs
+        if r.record_type == "PTR" and r.zone_id not in ptr_zone_names
+    }
+    if ptr_zone_ids:
+        for zid, zname in (
+            await db.execute(select(DNSZone.id, DNSZone.name).where(DNSZone.id.in_(ptr_zone_ids)))
+        ).all():
+            ptr_zone_names[zid] = zname
+
     # Walk each live IP and classify.
     for ip in ips:
         # #2104 — the address's own zone, else the subnet's (see above). A
@@ -1075,9 +1092,7 @@ async def compute_subnet_dns_drift(
             )
             # If there are leftover auto-records pointing here, they're stale.
             for r in recs_by_ip.get(ip.id, []):
-                zone_name = _fwd_zone_name(r.zone_id)
-                if not zone_name and r.zone_id in rev_zones_by_id:
-                    zone_name = rev_zones_by_id[r.zone_id].name
+                zone_name = _fwd_zone_name(r.zone_id) or ptr_zone_names.get(r.zone_id, "")
                 report.stale.append(
                     StaleItem(
                         record_id=r.id,
@@ -1320,7 +1335,7 @@ async def compute_subnet_dns_drift(
                             record_id=r.id,
                             record_type="PTR",
                             zone_id=r.zone_id,
-                            zone_name=rz.name if r.zone_id == rz.id else "",
+                            zone_name=ptr_zone_names.get(r.zone_id, ""),
                             name=r.name,
                             value=r.value,
                             reason="cname-at-label",
@@ -1350,7 +1365,7 @@ async def compute_subnet_dns_drift(
                                 ip_address=str(ip.address),
                                 record_type="PTR",
                                 zone_id=r.zone_id,
-                                zone_name=rz.name if r.zone_id == rz.id else "",
+                                zone_name=ptr_zone_names.get(r.zone_id, ""),
                                 current_name=r.name,
                                 current_value=r.value,
                                 expected_name=exp_label,
@@ -1367,7 +1382,7 @@ async def compute_subnet_dns_drift(
                         record_id=r.id,
                         record_type="PTR",
                         zone_id=r.zone_id,
-                        zone_name=rz.name if r.zone_id == rz.id else "",
+                        zone_name=ptr_zone_names.get(r.zone_id, ""),
                         name=r.name,
                         value=r.value,
                         reason="no-forward-zone",

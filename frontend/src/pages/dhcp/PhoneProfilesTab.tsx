@@ -22,7 +22,9 @@ import {
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, useFreshRow } from "@/hooks/useFreshRow";
+import { mergeList } from "./dhcpOptionKeys";
 import { FormError } from "@/components/ui/form-error";
+import { UngroupedServerNote } from "./UngroupedServerNote";
 
 const PROFILE_KEY_BASE = "dhcp-phone-profiles";
 
@@ -71,12 +73,7 @@ export function PhoneProfilesTab({ groupId }: { groupId: string }) {
   });
 
   if (!groupId) {
-    return (
-      <p className="p-6 text-center text-sm text-muted-foreground">
-        Phone profiles are configured on the server group — attach this server
-        to a group first.
-      </p>
-    );
+    return <UngroupedServerNote what="Phone profiles" />;
   }
 
   return (
@@ -361,6 +358,39 @@ function PhoneProfileEditorForm({
           },
           fields,
         );
+        if (diff.option_set) {
+          // The API stores the option set as sent, so re-read the profile and
+          // apply only the options the operator added, edited or removed onto
+          // what is stored now (#5178): an option another client changed
+          // stays, and one both changed refuses the Save. Options are keyed
+          // by code; a set carrying one code twice is applied whole only when
+          // nothing else changed it.
+          const stored = (await dhcpApi.listPhoneProfiles(groupId)).find(
+            (p) => p.id === profile.id,
+          );
+          if (stored) {
+            const keep = (l: PhoneOption[]) =>
+              l
+                .filter((o) => o.value.trim())
+                .map((o) => ({
+                  code: o.code,
+                  name: o.name ?? null,
+                  value: o.value,
+                }));
+            const storedSet = keep(stored.option_set ?? []);
+            const merged = mergeList(
+              keep(profile.option_set ?? []),
+              fields.option_set ?? [],
+              storedSet,
+              (o) => String(o.code),
+              (o) => `${o.name ? `${o.name} ` : ""}(option ${o.code})`,
+              "the option set",
+            );
+            if (JSON.stringify(merged) === JSON.stringify(storedSet))
+              delete diff.option_set;
+            else diff.option_set = merged;
+          }
+        }
         let updated: PhoneProfile = profile;
         if (Object.keys(diff).length > 0)
           updated = await dhcpApi.updatePhoneProfile(profile.id, diff);

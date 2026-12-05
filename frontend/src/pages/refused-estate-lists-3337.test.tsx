@@ -412,7 +412,12 @@ describe("the next read down", () => {
 
   it("IPAMPage hands the block view its refused subnet read", async () => {
     answers.ipamApi = {
-      listSpaces: ok([space]),
+      // Two spaces: a lone one is selected on arrival (#5069), and this case
+      // selects the space itself.
+      listSpaces: ok([
+        space,
+        { ...(space as object), id: "sp2", name: "space2" },
+      ]),
       listBlocks: ok([{ ...(block as object), utilization_percent: 0 }]),
       listSubnets: no,
       blockFreeSpace: ok([]),

@@ -41,7 +41,12 @@ vi.mock("@/lib/api", async () => {
               typeof method === "symbol"
                 ? undefined
                 : (...args: unknown[]) =>
-                    (answers[name]?.[method] ?? pending)(...args),
+                    (
+                      answers[name]?.[method] ??
+                      (method === "effectiveBlockFields"
+                        ? () => Promise.resolve({ custom_fields: {} })
+                        : pending)
+                    )(...args),
           },
         ),
       ]),
