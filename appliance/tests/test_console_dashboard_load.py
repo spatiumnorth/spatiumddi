@@ -282,6 +282,32 @@ def test_a_snapshot_written_during_the_wait_is_served(
     assert kubectl.argvs == [], "the waiter fetched again what the holder had just fetched"
 
 
+def test_a_held_lock_serves_the_last_snapshot_at_once(
+    run_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """This runs in the render loop: while the other instance refreshes, a
+    stale snapshot on disk is served at once instead of holding the keys for
+    up to SNAPSHOT_LOCK_WAIT."""
+    console = _console()
+    kubectl = _Kubectl(1)
+    monkeypatch.setattr(subprocess, "run", kubectl)
+    run_dir.mkdir(parents=True)
+    old = {"ts": time.time() - 600, "fails": 0, "nodes": [{"name": LOCAL}], "pods": []}
+    (run_dir / "kube-snapshot.json").write_text(json.dumps(old))
+    holder = open(run_dir / "kube-snapshot.lock", "a+")
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    try:
+        started = time.monotonic()
+        snap = console["shared_kube_snapshot"](LOCAL)
+        took = time.monotonic() - started
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        holder.close()
+    assert snap["ts"] == old["ts"]
+    assert took < 0.5, f"waited {took:.2f}s on the other instance's lock"
+    assert kubectl.argvs == []
+
+
 def test_the_operator_login_does_not_inherit_the_dashboards_nice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -309,13 +335,14 @@ def test_the_operator_login_does_not_inherit_the_dashboards_nice(
 
 @pytest.mark.parametrize("unit", ["spatium-console.service", "spatium-console@.service"])
 def test_the_units_deprioritise_the_dashboard_without_a_hard_cap(unit: str) -> None:
-    """CPUWeight + Nice yield to the node under load. A CPUQuota would also
-    throttle the tier's forks on an idle node, past their timeouts, and cap
-    the operator's htop / nmtui / slot-rollback children."""
+    """Nice yields to the node under load. A CPUQuota would also throttle the
+    tier's forks on an idle node, past their timeouts, and cap the operator's
+    htop / nmtui / slot-rollback children. No CPUWeight cut: at 20 a
+    console's refresh ran 3-5x slower under load and the keys waited on it."""
     text = (UNITS / unit).read_text()
     lines = {ln.strip() for ln in text.splitlines()}
     assert not any(ln.startswith("CPUQuota=") for ln in lines)
-    assert "CPUWeight=20" in lines
+    assert not any(ln.startswith("CPUWeight=") for ln in lines)
     assert "Nice=10" in lines
     assert "RuntimeDirectory=spatium-console" in lines
     assert "RuntimeDirectoryPreserve=yes" in lines

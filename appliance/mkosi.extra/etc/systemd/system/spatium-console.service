@@ -81,8 +81,10 @@ UtmpMode=user
 OOMScoreAdjust=-100
 # #5350 — the dashboard must never starve the node it reports on. The two
 # instances share one kubectl snapshot (RuntimeDirectory, kept across a
-# restart of either) and run at low priority: CPUWeight and Nice yield to
-# everything else when the node is busy and cost nothing when it is not.
+# restart of either) and run at Nice=10, which yields to everything else
+# when the node is busy and costs nothing when it is not. No CPUWeight cut:
+# at 20 a console's refresh ran 3-5x slower under load, and the operator's
+# keys waited on it.
 # No CPUQuota: a hard cap throttles the tier's kubectl forks even on an idle
 # node (six of them under 25 % of a CPU took 3.1 s just to start, past
 # k3s_status's 2 s /readyz timeout), and it would also cap the htop / nmtui
@@ -90,7 +92,6 @@ OOMScoreAdjust=-100
 RuntimeDirectory=spatium-console
 RuntimeDirectoryPreserve=yes
 Nice=10
-CPUWeight=20
 
 [Install]
 WantedBy=multi-user.target

@@ -4258,9 +4258,15 @@ def shared_kube_snapshot(nodename: str, now: float | None = None) -> dict:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except OSError:
+                if prev is not None:
+                    # The other instance is refreshing. This runs in the
+                    # render loop, so waiting here holds the operator's keys
+                    # (under load a held lock cost 2-3 s per key): serve the
+                    # last snapshot now; the next tier reads the new one.
+                    return prev
                 if time.monotonic() >= deadline:
-                    # The holder is wedged; serve what we have, or fetch.
-                    return prev or collect_kube_snapshot(nodename, prev, clock)
+                    # Nothing to show and the holder is wedged: fetch.
+                    return collect_kube_snapshot(nodename, prev, clock)
                 time.sleep(0.1)
         # The other instance may have refreshed while we waited. Judge it
         # against the clock NOW: its stamp can be later than ``clock``, read
