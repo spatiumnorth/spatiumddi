@@ -3269,6 +3269,13 @@ export interface BackupTargetKind {
    * server will override.
    */
   inherently_write_only: boolean;
+  /**
+   * The kind's auth modes, each the secret fields that belong to it (Azure:
+   * account key, or connection string). An edit that enters one mode's
+   * secret takes the other modes' stored secrets away (#5151). Optional so
+   * an older API's listing still reads.
+   */
+  secret_alternatives?: string[][];
 }
 
 export interface BackupTarget {
