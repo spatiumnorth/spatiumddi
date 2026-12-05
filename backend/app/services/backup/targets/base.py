@@ -468,6 +468,9 @@ def list_destination_kinds() -> list[dict[str, Any]]:
                 "kind": d.kind,
                 "label": d.label,
                 "inherently_write_only": d.inherently_write_only,
+                # The auth modes the update merge switches between, so the
+                # form knows which stored secret an edit takes away (#5151).
+                "secret_alternatives": [list(alt) for alt in d.secret_alternatives],
                 "config_fields": [
                     {
                         "name": f.name,
