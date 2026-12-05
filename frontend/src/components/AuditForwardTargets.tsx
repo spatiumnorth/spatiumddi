@@ -1108,6 +1108,25 @@ function TargetModal({
         </div>
 
         {isSyslog && <LogStreamsSection form={form} setForm={setForm} />}
+        {!isSyslog &&
+          (form.stream_dns_query_log || form.stream_dhcp_activity_log) && (
+            // The streams forward only to syslog, so a switch away turns them
+            // off on save; say so instead of dropping the control silently
+            // (#5136).
+            <p
+              role="note"
+              className="text-xs text-amber-600 dark:text-amber-400"
+            >
+              Saving this target as a non-syslog kind turns off its{" "}
+              {[
+                form.stream_dns_query_log ? "DNS query log" : null,
+                form.stream_dhcp_activity_log ? "DHCP activity log" : null,
+              ]
+                .filter(Boolean)
+                .join(" and ")}{" "}
+              stream: log streams forward only to a syslog target.
+            </p>
+          )}
 
         <div className="flex justify-end gap-2 border-t pt-3">
           <button
@@ -1269,13 +1288,14 @@ function LogStreamsSection({
         turns that stream off for the target rather than widening it to every
         entry; the audit log names the change.
         {!formatOk &&
-          " Streams need the RFC 5424 + JSON, RFC 3164 or JSON lines format."}
+          " Streams need the RFC 5424 + JSON, RFC 3164 or JSON lines format; saving in this format turns them off."}
       </p>
       <label className="flex items-center gap-2 text-xs">
         <input
           type="checkbox"
           disabled={!formatOk}
-          checked={!!form.stream_dns_query_log}
+          // A format that cannot carry a stream turns it off on save (#5136).
+          checked={formatOk && !!form.stream_dns_query_log}
           onChange={(e) =>
             setForm({ ...form, stream_dns_query_log: e.target.checked })
           }
@@ -1355,7 +1375,8 @@ function LogStreamsSection({
         <input
           type="checkbox"
           disabled={!formatOk}
-          checked={!!form.stream_dhcp_activity_log}
+          // A format that cannot carry a stream turns it off on save (#5136).
+          checked={formatOk && !!form.stream_dhcp_activity_log}
           onChange={(e) =>
             setForm({ ...form, stream_dhcp_activity_log: e.target.checked })
           }

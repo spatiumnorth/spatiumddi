@@ -3957,6 +3957,27 @@ _AUDIT_NULLABLE_FIELDS = {
 }
 
 
+def _unused_audit_credentials(kind: str, flavor: str | None) -> tuple[str, ...]:
+    """The stored-credential columns a target's kind and flavor never use.
+
+    Syslog uses none. A webhook uses the URL, and the Authorization header
+    only under the generic flavor (Slack / Teams / Discord send none, see
+    ``audit_forward``). SMTP uses the password alone. The form draws a
+    credential only under the variant that uses it, so one left behind by a
+    switch could be neither seen, removed nor re-entered (#5137, #5136).
+    """
+    if kind == "webhook":
+        used = {"url_encrypted"}
+        if (flavor or "generic") == "generic":
+            used.add("auth_header_encrypted")
+    elif kind == "smtp":
+        used = {"smtp_password_encrypted"}
+    else:
+        used = set()
+    all_cols = ("url_encrypted", "auth_header_encrypted", "smtp_password_encrypted")
+    return tuple(c for c in all_cols if c not in used)
+
+
 def _apply_body(t: AuditForwardTarget, body: AuditTargetBody) -> None:
     """Apply ``body`` to ``t``.
 
@@ -3979,6 +4000,34 @@ def _apply_body(t: AuditForwardTarget, body: AuditTargetBody) -> None:
     t.auth_header_encrypted = apply_write_only(t.auth_header_encrypted, body.auth_header)
     if body.smtp_password is not None:
         t.smtp_password_encrypted = encrypt_str(body.smtp_password) if body.smtp_password else None
+    # A target never keeps a credential its kind / flavor does not use
+    # (#5137): a switch drops it here, so the destination-move check below
+    # asks only for the credential the dialog still draws (#5136).
+    for col in _unused_audit_credentials(t.kind, t.webhook_flavor):
+        setattr(t, col, None)
+
+
+def _drop_streams_on_switch(t: AuditForwardTarget, body: AuditTargetUpdate) -> None:
+    """Turn the log streams off when a switch moves the target off them.
+
+    A kind other than syslog, or a format that cannot carry a stream, is
+    refused while a stream is on (#4545), and the dialog hides the stream
+    boxes for any other kind and disables them for such a format, so a
+    switch could only be saved by switching back first (#5136). A switch the
+    body makes now also turns off each stored stream the body does not name;
+    a stream the body itself turns on is still refused. Only the body is
+    changed here: the row is written by :func:`_apply_body`, after the check.
+    """
+    sent = body.model_fields_set
+    if not {"kind", "format"} & sent:
+        return
+    kind = body.kind if "kind" in sent else t.kind
+    fmt = body.format if "format" in sent else t.format
+    if kind == "syslog" and fmt in log_stream_forward.STREAM_FORMATS:
+        return
+    for field in ("stream_dns_query_log", "stream_dhcp_activity_log"):
+        if field not in sent and getattr(t, field):
+            setattr(body, field, False)
 
 
 def _check_merged_target(t: AuditForwardTarget, body: AuditTargetUpdate) -> None:
@@ -3999,6 +4048,7 @@ def _check_merged_target(t: AuditForwardTarget, body: AuditTargetUpdate) -> None
             raise HTTPException(status_code=422, detail=f"{field} may not be null")
     to_addrs = merged("smtp_to_addresses")
     kind = merged("kind")
+    flavor = merged("webhook_flavor")
     try:
         _check_kind_config(
             kind,
@@ -4034,7 +4084,13 @@ def _check_merged_target(t: AuditForwardTarget, body: AuditTargetUpdate) -> None
             carried,
             destination=(),
             replaced=("url",),
-            secrets={"auth_header": t.auth_header_encrypted},
+            secrets={
+                "auth_header": (
+                    t.auth_header_encrypted
+                    if "auth_header_encrypted" not in _unused_audit_credentials(kind, flavor)
+                    else None
+                )
+            },
         )
     elif kind == "smtp":
         # Dropping to ``none`` sends the stored password unprotected, so it is
@@ -4192,6 +4248,7 @@ async def update_audit_target(
     if row is None:
         raise HTTPException(status_code=404, detail="Target not found")
     old_value = _forward_snapshot(row)
+    _drop_streams_on_switch(row, body)
     _check_merged_target(row, body)
     _apply_body(row, body)
     _audit_forward_target(db, current_user, "update", row, old_value=old_value)
