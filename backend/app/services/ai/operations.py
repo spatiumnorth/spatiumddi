@@ -5673,6 +5673,7 @@ async def _preview_approve_change_request(
     )
     from app.services.approvals.service import (  # noqa: PLC0415
         REQUESTER_GONE_MESSAGE,
+        SCOPE_CHANGED_MESSAGE,
         approval_refusal,
         get_change_request,
     )
@@ -5729,6 +5730,12 @@ async def _preview_approve_change_request(
         return PreviewResult(ok=False, detail=inner.forbidden_detail)
     if not inner.ok:
         return PreviewResult(ok=False, detail=f"Stale change request: {inner.detail}")
+    # The orchestrator's scope-drift guard (step 5b, #5142): a gate row whose
+    # preview no longer matches what was queued is refused at Apply, so do not
+    # queue a proposal that can only be refused. An idempotent preview resolves
+    # as executed there, so it is not drift.
+    if cr.origin == "gate" and not inner.idempotent and inner.preview_text != cr.preview_text:
+        return PreviewResult(ok=False, detail=SCOPE_CHANGED_MESSAGE)
     preview_text = (
         f"Approve + execute change request `{cr.id}` "
         f"({cr.operation} on {cr.resource_display}), requested by "

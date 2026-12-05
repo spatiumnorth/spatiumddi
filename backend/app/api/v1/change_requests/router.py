@@ -70,6 +70,7 @@ from app.services.approvals.service import (
     list_change_requests,
     mark_cancelled,
     reject_change_request,
+    scope_drift_refusal,
 )
 
 router = APIRouter()
@@ -200,6 +201,26 @@ def _cr_to_response(cr: ChangeRequest, viewer: User) -> ChangeRequestResponse:
         created_at=cr.created_at,
         modified_at=cr.modified_at,
     )
+
+
+async def _cr_to_response_with_drift(
+    db: DB, cr: ChangeRequest, viewer: User
+) -> ChangeRequestResponse:
+    """:func:`_cr_to_response`, plus the scope-drift refusal the press would give (#5142).
+
+    Without it a pending row whose scope drifted since it was queued reads as
+    approvable to every approver, and on every reload, until a press is
+    refused. The re-run preview is too costly for a list (#5283: 50 approvable
+    rows took ~850 ms), so only the single GET uses this; the list stays cheap
+    and the Queue asks the single GET per row, lazily.
+    """
+    item = _cr_to_response(cr, viewer)
+    if item.can_approve:
+        drift = await scope_drift_refusal(db, viewer, cr)
+        if drift is not None:
+            item.can_approve = False
+            item.approve_blocked_reason = str(drift)
+    return item
 
 
 def _policy_to_response(p: ApprovalPolicy) -> ApprovalPolicyResponse:
@@ -363,6 +384,7 @@ async def list_requests(
         limit=max(1, min(limit, 500)),
         offset=max(0, offset),
     )
+    # No per-row drift preview here (#5142): the Queue asks GET /{id} lazily.
     return [_cr_to_response(r, current_user) for r in rows]
 
 
@@ -583,7 +605,7 @@ async def get_request(cr_id: uuid.UUID, current_user: CurrentUser, db: DB) -> Ch
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Change request not found"
         )
-    return _cr_to_response(cr, current_user)
+    return await _cr_to_response_with_drift(db, cr, current_user)
 
 
 async def _assert_gate_row(db: DB, cr_id: uuid.UUID) -> None:
