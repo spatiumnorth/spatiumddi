@@ -170,7 +170,11 @@ export function CertificatesTab() {
               reverse proxy or ingress.
             </p>
           )}
-          <AcmeNote on={acmeModuleOn} canToggle={isSuperadmin} />
+          <AcmeNote
+            on={acmeModuleOn}
+            canToggle={isSuperadmin}
+            canWrite={!writeGate.disabled}
+          />
         </div>
         <div className="flex shrink-0 flex-wrap justify-end gap-2">
           {acmeModuleOn && (
@@ -345,7 +349,15 @@ export function CertificatesTab() {
 }
 
 /** #5070 — what Let's Encrypt needs (module on) or how to get it (off). */
-function AcmeNote({ on, canToggle }: { on: boolean; canToggle: boolean }) {
+function AcmeNote({
+  on,
+  canToggle,
+  canWrite,
+}: {
+  on: boolean;
+  canToggle: boolean;
+  canWrite: boolean;
+}) {
   if (!on) {
     // The page is /admin/features; the sidebar calls it "Features &
     // Integrations", and toggling a module takes a superadmin.
@@ -381,8 +393,11 @@ function AcmeNote({ on, canToggle }: { on: boolean; canToggle: boolean }) {
       <code>_acme-challenge</code> TXT record itself when it serves that zone
       publicly or manages it through a cloud DNS provider; otherwise you publish
       it yourself (manual challenge). For an internal-only name (
-      <code>.lan</code>, <code>.internal</code>, a domain you don't own),
-      generate a CSR here and sign it with your own CA.
+      <code>.lan</code>, <code>.internal</code>, a domain you don't own),{" "}
+      {/* #5099: Generate CSR takes write on the store. */}
+      {canWrite
+        ? "generate a CSR here and sign it with your own CA."
+        : "a user with write permission on the TLS certificate store can generate a CSR here for your own CA to sign."}
     </p>
   );
 }

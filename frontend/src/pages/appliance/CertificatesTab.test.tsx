@@ -395,4 +395,16 @@ describe("CertificatesTab Let's Encrypt offer (#5070)", () => {
       expect(screen.queryByText(/Features & Integrations/)).toBeNull();
     },
   );
+
+  it("module on, read-only reader: the note names who may generate a CSR (#5099)", async () => {
+    grants.current = new Set(["read:certificate_store"]);
+    renderTab(true);
+    await screen.findByText("issued-cert");
+    expect(screen.queryByText(/generate a CSR here and sign it/)).toBeNull();
+    expect(
+      screen.getByText(
+        /a user with write permission on the TLS certificate store can generate a CSR here/,
+      ),
+    ).toBeTruthy();
+  });
 });

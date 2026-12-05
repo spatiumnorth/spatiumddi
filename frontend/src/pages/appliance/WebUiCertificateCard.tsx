@@ -1,6 +1,7 @@
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { applianceTlsApi } from "@/lib/api";
+import { useModuleOn } from "@/hooks/useModuleOn";
 
 /**
  * #5071 — what Appliance → Fleet keeps of the certificate store: the
@@ -8,6 +9,8 @@ import { applianceTlsApi } from "@/lib/api";
  * Certificates page where the store itself now lives.
  */
 export function WebUiCertificateCard() {
+  // #5372 — name Let's Encrypt only while the ACME module is on (#5070).
+  const acmeOn = useModuleOn("security.certificates");
   const { data, isLoading, error } = useQuery({
     queryKey: ["appliance", "tls"],
     queryFn: applianceTlsApi.list,
@@ -45,7 +48,10 @@ export function WebUiCertificateCard() {
         )}
       </div>
       <p className="text-xs text-muted-foreground">
-        Upload, CSR, Let's Encrypt, activate and delete are on the{" "}
+        {acmeOn
+          ? "Upload, CSR, Let's Encrypt, activate and delete"
+          : "Upload, CSR, activate and delete"}{" "}
+        are on the{" "}
         <Link to="/admin/certificates" className="text-primary hover:underline">
           Certificates
         </Link>{" "}
