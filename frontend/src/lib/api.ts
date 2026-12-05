@@ -1552,6 +1552,8 @@ export interface TemplateReapplyAllResponse {
   instances_total: number;
   instances_processed: number;
   instances_skipped: number;
+  // #5106: instances this run did not reach; the next run starts on them.
+  instances_remaining: number;
   cap_reached: boolean;
   skipped: { target_id: string; network: string; reason: string }[];
 }
