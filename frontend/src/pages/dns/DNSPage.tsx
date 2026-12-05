@@ -127,7 +127,6 @@ import { ServicesUsingButton } from "@/components/ServicesUsingButton";
 import { ZoneScopeHint, ZoneScopePill } from "@/components/ZoneScopePill";
 import {
   applianceTlsApi,
-  versionApi,
   dnsApi,
   settingsApi,
   dnsBlocklistApi,
@@ -8899,14 +8898,8 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     queryFn: () => applianceTlsApi.list(),
     retry: false,
   });
-  // #3045 — where that store is managed: Appliance → Fleet, where the entry is
-  // "Web UI Certificate" on an appliance and "TLS certificates" on Docker /
-  // Kubernetes (#3061 made the store reachable on every install type).
-  const { data: versionInfo } = useQuery({
-    queryKey: ["version"],
-    queryFn: versionApi.get,
-  });
-  const applianceMode = versionInfo?.appliance_mode ?? true;
+  // #5071 — the store is managed on the top-level Certificates page, the
+  // same on every install type, so no install-type lookup is needed here.
 
   // The group's servers, for the value-specific rules below (Technitium's
   // forward policy and TLS hostname, BIND9's trust-anchor requirement).
@@ -9954,15 +9947,22 @@ export function OptionsTab({ groupId }: { groupId: string }) {
             Editor role has it); ask an administrator.
           </p>
         )}
+        {certs && certs.length === 0 && (
+          <p className="text-xs text-muted-foreground">
+            The certificate store is empty. Add a certificate on the
+            Certificates page: upload one
+            {acmeOn
+              ? ", generate a CSR, or issue one from Let's Encrypt"
+              : " or generate a CSR"}
+            .
+          </p>
+        )}
         <p className="text-xs text-muted-foreground">
-          Managed under{" "}
           <Link
-            to="/appliance?tab=tls"
+            to="/admin/certificates"
             className="text-primary hover:underline"
           >
-            {applianceMode
-              ? "Appliance → Fleet → Web UI Certificate"
-              : "Appliance → Fleet → TLS certificates"}
+            Manage certificates
           </Link>{" "}
           — upload one
           {acmeOn

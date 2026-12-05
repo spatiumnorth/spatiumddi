@@ -2,13 +2,10 @@
  * @vitest-environment jsdom
  *
  * The Encrypted transports card names where the certificate lives (#3045).
- * Web UI Certificate is an entry in Appliance -> Fleet's side list, not an
- * Appliance tab, and the card links straight to it — on an appliance-hosted
- * control plane, the only place Fleet shows that entry. On Docker / Kubernetes
- * there is no certificate page, so the card names the API instead of linking
- * to a section that would render nothing.
+ * Since #5071 that is the top-level Certificates page, on every install type,
+ * so the card links to it whether or not this is an appliance.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
@@ -81,7 +78,10 @@ vi.mock("@/hooks/useFeatureModules", () => ({
 
 const { OptionsTab } = await import("@/pages/dns/DNSPage");
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  modules.acme = true;
+});
 
 function renderCard() {
   const qc = new QueryClient({
@@ -96,30 +96,19 @@ function renderCard() {
   );
 }
 
-describe("Encrypted transports certificate pointer", () => {
-  beforeEach(() => {
-    deployment.applianceMode = true;
-    modules.acme = true;
-  });
-
-  it("links to the Fleet entry by its real path on an appliance", async () => {
-    renderCard();
-    const link = await screen.findByRole("link", {
-      name: "Appliance → Fleet → Web UI Certificate",
-    });
-    // AppliancePage maps ?tab=tls to Fleet + the web-ui-certificate section.
-    expect(link.getAttribute("href")).toBe("/appliance?tab=tls");
-  });
-
-  it("links to the Fleet entry by its Docker / Kubernetes name off an appliance", async () => {
-    deployment.applianceMode = false;
-    renderCard();
-    const link = await screen.findByRole("link", {
-      name: "Appliance → Fleet → TLS certificates",
-    });
-    expect(link.getAttribute("href")).toBe("/appliance?tab=tls");
-    expect(screen.queryByText(/Web UI Certificate/)).toBeNull();
-  });
+describe("Encrypted transports certificate pointer (#5071)", () => {
+  it.each([true, false])(
+    "links to the Certificates page, appliance mode %s",
+    async (applianceMode) => {
+      deployment.applianceMode = applianceMode;
+      renderCard();
+      const link = await screen.findByRole("link", {
+        name: "Manage certificates",
+      });
+      expect(link.getAttribute("href")).toBe("/admin/certificates");
+      expect(document.body.textContent).not.toContain("Appliance → Fleet");
+    },
+  );
 
   // #5070 — the pointer offers Let's Encrypt only while the module is on.
   it.each([true, false])(
@@ -127,12 +116,11 @@ describe("Encrypted transports certificate pointer", () => {
     async (on) => {
       modules.acme = on;
       renderCard();
-      await screen.findByRole("link", {
-        name: "Appliance → Fleet → Web UI Certificate",
-      });
+      await screen.findByRole("link", { name: "Manage certificates" });
       expect(screen.queryByText(/issue it from Let's Encrypt/) !== null).toBe(
         on,
       );
+      expect(document.body.textContent?.includes("Let's Encrypt")).toBe(on);
     },
   );
 });

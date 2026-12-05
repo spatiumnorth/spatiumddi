@@ -4420,7 +4420,7 @@ the operator installing a CA anywhere:
    is sent to a server that does not hold the pinned key. The hostname does
    not have to match, so an IP works. The supervisor logs the fingerprint as
    `supervisor.tls.pinned_on_first_contact`; it should match the one shown
-   under **Appliance → Fleet → Web UI Certificate** on the control plane. If it does not, something
+   under **Appliance → Fleet → Web UI Certificate** on the control plane (the card shows the served certificate and its fingerprint; the store itself is the **Certificates** page). If it does not, something
    intercepted the connection.
 2. **Rotation goes through the appliance CA.** The Web UI certificate changes
    in normal operation: a self-signed one is re-minted when a member joins or
