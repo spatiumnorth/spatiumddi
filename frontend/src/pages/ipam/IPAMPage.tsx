@@ -158,6 +158,7 @@ import { resolveShowFreeRanges } from "@/lib/ipam-free-ranges";
 import { useZoneLabeler } from "@/hooks/useZoneLabeler";
 import { useMediaQuery } from "@/hooks/useMediaQuery";
 import { changedFields, useFreshRow } from "@/hooks/useFreshRow";
+import { mergeMapsIntoDiff, mergeMemberList } from "@/lib/keyedMerge";
 import {
   useUtilizationThresholds,
   utilizationColor,
@@ -9087,7 +9088,7 @@ function EditSubnetModalForm({
   }
 
   const mutation = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
       const manageAuto =
         autoAddresses !== null && autoAddresses !== hasAutoAddresses
           ? !autoAddresses // True = remove, False = add
@@ -9198,9 +9199,14 @@ function EditSubnetModalForm({
         site_id: subnet.site_id ?? null,
       };
       const diff = changedFields(was, body);
+      // The API replaces the whole map it is sent: apply only the keys this
+      // dialog changed onto what is stored now (#5084).
+      await mergeMapsIntoDiff(diff, was, body, () =>
+        ipamApi.getSubnet(subnet.id),
+      );
       if (manageAuto !== undefined)
         Object.assign(diff, { manage_auto_addresses: manageAuto });
-      if (Object.keys(diff).length === 0) return Promise.resolve(subnet);
+      if (Object.keys(diff).length === 0) return subnet;
       return ipamApi.updateSubnet(subnet.id, diff);
     },
     onSuccess: (updated) => {
@@ -10375,6 +10381,17 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
               : null,
         },
         now,
+      );
+      // The API replaces the whole map it is sent: apply only the keys this
+      // dialog changed onto what is stored now (#5084).
+      await mergeMapsIntoDiff(
+        diff,
+        {
+          custom_fields: address.custom_fields ?? {},
+          tags: address.tags ?? {},
+        },
+        now,
+        () => ipamApi.getAddress(address.id),
       );
       // Send the zone only on a deliberate pick that moves it: a real zone
       // moves the record, "" (the None option) sends null to remove it, and
@@ -11596,7 +11613,7 @@ function AddressSetModalForm({
       .filter(Boolean);
 
   const save = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
       const explicit = parseExplicit();
       if (isEdit && existing) {
         const after: AddressSetUpdate = {
@@ -11633,8 +11650,37 @@ function AddressSetModalForm({
           body.start_address = after.start_address;
           body.end_address = after.end_address;
           body.explicit_addresses = after.explicit_addresses;
+          // The API replaces the member list it is sent (#5084): re-read the
+          // set and apply only the members this dialog added or removed, so a
+          // member another client changed since the dialog opened stays. A
+          // range another client changed in any other way refuses the Save.
+          const stored = await addressSetsApi.get(existing.id);
+          const sameRange =
+            stored.range_kind === existing.range_kind &&
+            (stored.start_address ?? null) ===
+              (existing.start_address ?? null) &&
+            (stored.end_address ?? null) === (existing.end_address ?? null);
+          const membersMoved =
+            JSON.stringify(stored.explicit_addresses ?? []) !==
+            JSON.stringify(existing.explicit_addresses ?? []);
+          if (!sameRange)
+            throw new Error(
+              "The range of this set was changed by someone else since this " +
+                "dialog opened. Nothing was saved. Close the dialog and open " +
+                "it again to see the stored range, then make your change.",
+            );
+          if (
+            membersMoved &&
+            existing.range_kind === "explicit" &&
+            after.range_kind === "explicit"
+          )
+            body.explicit_addresses = mergeMemberList(
+              existing.explicit_addresses ?? [],
+              after.explicit_addresses ?? [],
+              stored.explicit_addresses ?? [],
+            );
         }
-        if (Object.keys(body).length === 0) return Promise.resolve(existing);
+        if (Object.keys(body).length === 0) return existing;
         return addressSetsApi.update(existing.id, body);
       }
       const body: AddressSetCreate = {
@@ -13184,6 +13230,11 @@ function EditSpaceModalForm({
         },
         now,
       );
+      // The API replaces the whole tag map it is sent: apply only the tags
+      // this dialog changed onto what is stored now (#5084).
+      await mergeMapsIntoDiff(diff, { tags: space.tags ?? {} }, now, () =>
+        ipamApi.getSpace(space.id),
+      );
       if (Object.keys(diff).length === 0) return space;
       return ipamApi.updateSpace(space.id, diff);
     },
@@ -14173,6 +14224,9 @@ function EditBlockModalForm({
         do_not_probe_reason: block.do_not_probe_reason ?? "",
       };
       const diff = changedFields(was, now);
+      // The API replaces the whole map it is sent: apply only the keys this
+      // dialog changed onto what is stored now (#5084).
+      await mergeMapsIntoDiff(diff, was, now, () => ipamApi.getBlock(block.id));
       // A blanked name is dropped from the body as it always was (a block
       // keeps its name); it is not a change to send.
       if (diff.name === undefined) delete diff.name;
