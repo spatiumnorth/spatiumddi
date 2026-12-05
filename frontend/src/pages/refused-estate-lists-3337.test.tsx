@@ -315,7 +315,7 @@ describe("the next read down", () => {
     };
     open(<DNSPage />);
     fireEvent.click(await screen.findByText("grp1"));
-    fireEvent.click(await screen.findByRole("button", { name: /^Zones/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /^Zones/ }));
     await waitFor(() =>
       expect(
         screen.getAllByText(/don't have permission to see this group's zones/)
@@ -323,7 +323,7 @@ describe("the next read down", () => {
       ).toBe(2),
     );
     expect(screen.queryByText(/No zones yet/)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /^Records/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /^Records/ }));
     await screen.findByText(
       /don't have permission to see this group's records/,
     );

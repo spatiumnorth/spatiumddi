@@ -86,7 +86,7 @@ function open(ui: ReactNode) {
 }
 
 async function pickersShowTheLinks() {
-  fireEvent.click(screen.getByRole("button", { name: "Networking" }));
+  fireEvent.click(screen.getByRole("tab", { name: "Networking" }));
   const vrf = (await screen.findByTitle(
     /cannot read VRFs/,
   )) as HTMLSelectElement;
@@ -176,7 +176,7 @@ describe("unreadable VRF / ASN links survive an unrelated Save (#3451)", () => {
     fireEvent.change(await screen.findByDisplayValue("old"), {
       target: { value: "new" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Networking" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Networking" }));
     const vrf = (await screen.findByTitle(
       /cannot read VRFs/,
     )) as HTMLSelectElement;
