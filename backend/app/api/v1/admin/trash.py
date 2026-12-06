@@ -623,6 +623,69 @@ async def _refuse_render_collisions(db: Any, guards: list[RenderGuard], savepoin
     )
 
 
+# A restore warning names at most this many addresses per pool, then counts
+# the rest: a whole subnet's worth in one string is unreadable in the dialog.
+_POOL_WARNING_LISTED = 20
+
+
+async def _restored_pool_warnings(db: AsyncSession, scope: DHCPScope) -> list[str]:
+    """One warning per restored dynamic pool that IPAM addresses sit inside (#5216).
+
+    What New Pool and Edit Pool report (``_existing_ips_in_range``), less what the
+    scope itself serves there: its own reservations (an in-pool reservation is
+    served to its client only) and lease mirrors, which the pool handed out.
+    """
+    from app.api.v1.dhcp.pools import _existing_ips_in_range  # noqa: PLC0415
+
+    own_reserved = {
+        str(a)
+        for a in (
+            await db.execute(
+                select(DHCPStaticAssignment.ip_address).where(
+                    DHCPStaticAssignment.scope_id == scope.id
+                )
+            )
+        )
+        .scalars()
+        .all()
+    }
+    pools = (
+        (
+            await db.execute(
+                select(DHCPPool)
+                .where(DHCPPool.scope_id == scope.id, DHCPPool.pool_type == "dynamic")
+                .order_by(DHCPPool.start_ip)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    out: list[str] = []
+    for pool in pools:
+        hits = [
+            h
+            for h in await _existing_ips_in_range(
+                db, scope.subnet_id, str(pool.start_ip), str(pool.end_ip)
+            )
+            if h["status"] != "dhcp"
+            and not (h["status"] == "static_dhcp" and h["address"] in own_reserved)
+        ]
+        if not hits:
+            continue
+        listed = ", ".join(
+            f"{h['address']} ({h['status']}" + (f", {h['hostname']}" if h["hostname"] else "") + ")"
+            for h in hits[:_POOL_WARNING_LISTED]
+        )
+        if len(hits) > _POOL_WARNING_LISTED:
+            listed += f" and {len(hits) - _POOL_WARNING_LISTED} more"
+        out.append(
+            f"{len(hits)} existing IPs in the restored dynamic pool "
+            f"{pool.start_ip}-{pool.end_ip}: {listed}. These IPs may conflict with "
+            "dynamic DHCP leases. Edit the pool, or mark them as excluded or reserved."
+        )
+    return out
+
+
 @router.post("/trash/{type}/{row_id}/restore", response_model=RestoreResponse)
 async def restore_row(
     type: str,
@@ -763,6 +826,10 @@ async def restore_row(
             # push_scope_restore re-creates the device scope and the next poll
             # re-populates them.
             await remirror_scope_statics(db, obj, restore_warnings)
+            # #5216: IPAM may have handed out addresses inside the scope's
+            # dynamic pools while it sat in the Trash (Next available keeps
+            # out of live pools only). New Pool / Edit Pool say so; so does this.
+            restore_warnings.extend(await _restored_pool_warnings(db, obj))
         elif isinstance(obj, DNSRecord) and obj.zone_id not in restored_zone_ids:
             records_by_zone.setdefault(obj.zone_id, []).append(obj)
         audit_rows.append(

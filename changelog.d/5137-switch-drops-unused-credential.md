@@ -1,0 +1,3 @@
+### Fixed
+
+- Switching an audit forward target's kind or webhook flavor, a UniFi controller's auth kind (and its block-sync auth kind), a Wake-on-LAN calendar's kind, a network device's SNMP version, a Docker host's connection type or a DHCP server's driver now drops the stored credential the new variant does not use, and a later address or URL move is only asked for the credential the form still draws. Switching an audit forward target with a DNS query log or DHCP activity log stream to a webhook, email or a format that cannot carry the stream now turns the stream off instead of refusing the save (#5137, #5136).

@@ -377,6 +377,71 @@ describe("a Test result is announced (#4966)", () => {
   });
 });
 
+describe("a format that cannot carry a log stream (#5136)", () => {
+  const SYSLOG = {
+    ...TARGET,
+    kind: "syslog",
+    host: "192.0.2.20",
+    url_set: false,
+    url_display: null,
+    auth_header_set: false,
+    stream_dns_query_log: true,
+  } as unknown as AuditForwardTarget;
+
+  it("draws the stream boxes unticked, says saving turns them off, and saves the format alone", async () => {
+    api.list.mockResolvedValue([SYSLOG]);
+    api.update.mockResolvedValue(SYSLOG);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <AuditForwardTargets isSuperadmin />
+      </QueryClientProvider>,
+    );
+    await screen.findByText("collector");
+    fireEvent.click(screen.getByTitle("Edit"));
+    const dnsBox = (await screen.findByLabelText(
+      "Forward the DNS query log",
+    )) as HTMLInputElement;
+    expect(dnsBox.checked).toBe(true);
+    fireEvent.change(screen.getByDisplayValue("RFC 5424 + JSON"), {
+      target: { value: "rfc5424_cef" },
+    });
+    expect(dnsBox.disabled).toBe(true);
+    expect(dnsBox.checked).toBe(false);
+    expect(
+      screen.getByText(/saving in this format turns them off/),
+    ).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByText("Save"));
+    });
+    expect(api.update).toHaveBeenCalledWith("t1", { format: "rfc5424_cef" });
+  });
+  it("says a switch to a webhook turns the stream off (#5136)", async () => {
+    api.list.mockResolvedValue([SYSLOG]);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <AuditForwardTargets isSuperadmin />
+      </QueryClientProvider>,
+    );
+    await screen.findByText("collector");
+    fireEvent.click(screen.getByTitle("Edit"));
+    await screen.findByLabelText("Forward the DNS query log");
+    expect(screen.queryByRole("note")).toBeNull();
+    fireEvent.change(screen.getByDisplayValue("Syslog"), {
+      target: { value: "webhook" },
+    });
+    expect(screen.queryByLabelText("Forward the DNS query log")).toBeNull();
+    expect(screen.getByRole("note").textContent).toMatch(
+      /turns off its DNS query log stream/,
+    );
+  });
+});
+
 describe("a stream filter naming a deleted group (#5219)", () => {
   it("shows the stored id as deleted and lets the operator clear it", async () => {
     const gone = "11111111-1111-4111-8111-111111111111";
