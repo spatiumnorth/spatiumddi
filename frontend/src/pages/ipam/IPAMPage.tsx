@@ -18848,7 +18848,18 @@ export function IPAMPage() {
                 Nothing in the tree matches “{treeFilter.trim()}”.{" "}
                 <button
                   type="button"
-                  onClick={() => setTreeFilter("")}
+                  onClick={(e) => {
+                    // Hand focus to the filter box before the line (and this
+                    // button) unmount, as the box's own clear button does.
+                    handOffFocusOnRemove(
+                      e.currentTarget,
+                      () =>
+                        document.querySelector<HTMLInputElement>(
+                          'input[aria-label="Filter the IP space tree by CIDR or name"]',
+                        ),
+                    );
+                    setTreeFilter("");
+                  }}
                   className="text-primary hover:underline"
                 >
                   Clear the filter
