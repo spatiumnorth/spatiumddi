@@ -143,7 +143,7 @@ describe("New IP Block applies what the template and defaults hold now (#4308)",
     const second = await control("Apply template (optional)");
     await waitFor(() => expect(second.disabled).toBe(false));
     fireEvent.change(second, { target: { value: "t" } });
-    fireEvent.click(screen.getByRole("button", { name: "DHCP" }));
+    fireEvent.click(screen.getByRole("tab", { name: "DHCP" }));
     await waitFor(() => {
       const group = screen.getByText("DHCP Server Group")
         .nextElementSibling as HTMLSelectElement;
@@ -356,7 +356,7 @@ describe("Edit Block names the DHCP group another client just made (#4311)", () 
       client,
       <EditBlockModal block={block("G1")} onClose={() => {}} />,
     );
-    fireEvent.click(await screen.findByRole("button", { name: "DHCP" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "DHCP" }));
     await waitFor(async () =>
       expect((await dhcpGroupSelect()).value).toBe("G1"),
     );
@@ -365,7 +365,7 @@ describe("Edit Block names the DHCP group another client just made (#4311)", () 
     answer("dhcpApi", "listGroups", () => Promise.resolve(group(["G1", "G2"])));
     answer("ipamApi", "getBlock", () => Promise.resolve(block("G2")));
     mount(client, <EditBlockModal block={block("G1")} onClose={() => {}} />);
-    fireEvent.click(await screen.findByRole("button", { name: "DHCP" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "DHCP" }));
     await waitFor(async () =>
       expect((await dhcpGroupSelect()).value).toBe("G2"),
     );

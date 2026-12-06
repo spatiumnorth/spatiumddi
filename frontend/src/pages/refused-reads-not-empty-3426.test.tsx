@@ -190,7 +190,7 @@ const dnsGroupReads = {
 async function openGroupTab(tab: RegExp): Promise<QueryClient> {
   const client = open(<DNSPage />);
   fireEvent.click(await screen.findByText("grp1"));
-  fireEvent.click(await screen.findByRole("button", { name: tab }));
+  fireEvent.click(await screen.findByRole("tab", { name: tab }));
   return client;
 }
 
@@ -230,7 +230,7 @@ const SITES: Site[] = [
     },
     // The tab label counts the pools; the Pools view, once opened, lists them.
     reach: async () => {
-      fireEvent.click(await screen.findByRole("button", { name: /^Pools/ }));
+      fireEvent.click(await screen.findByRole("tab", { name: /^Pools/ }));
     },
     reached: () => screen.findByText("Pools (GSLB-lite)"),
     count: () => drawn(/^Pools \(\d+\)$/),

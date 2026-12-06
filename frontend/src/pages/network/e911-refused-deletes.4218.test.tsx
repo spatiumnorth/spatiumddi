@@ -132,7 +132,7 @@ describe("a refused E911 delete (#4218)", () => {
     api.listBindings.mockResolvedValue(page([binding]));
     api.removeBinding.mockRejectedValue(refuse(404, "Binding not found"));
     show();
-    fireEvent.click(await screen.findByRole("button", { name: /Bindings/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /Bindings/ }));
     fireEvent.click(await screen.findByTitle("Delete"));
     const dialog = await screen.findByRole("dialog");
     fireEvent.click(within(dialog).getByRole("button", { name: "Delete" }));
