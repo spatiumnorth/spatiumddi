@@ -95,6 +95,7 @@ import {
 } from "@/pages/network/CertificatesPage";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
+import { useModuleOn } from "@/hooks/useModuleOn";
 import {
   changedFields,
   listsMovedMessage,
@@ -8889,6 +8890,9 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   // operator issues once and points both at it. Reading it takes ``read`` on
   // ``certificate_store`` (#3067); a 403 is said under the picker rather than
   // shown as an empty store.
+  // #5070 — the Let's Encrypt half of the pointer below needs the
+  // security.certificates module, which an operator can turn off.
+  const acmeOn = useModuleOn("security.certificates");
   const { data: certs, error: certsError } = useQuery({
     queryKey: ["appliance-tls-certs"],
     queryFn: () => applianceTlsApi.list(),
@@ -9946,8 +9950,11 @@ export function OptionsTab({ groupId }: { groupId: string }) {
         {certs && certs.length === 0 && (
           <p className="text-xs text-muted-foreground">
             The certificate store is empty. Add a certificate on the
-            Certificates page: upload one, generate a CSR, or issue one from
-            Let's Encrypt.
+            Certificates page: upload one
+            {acmeOn
+              ? ", generate a CSR, or issue one from Let's Encrypt"
+              : " or generate a CSR"}
+            .
           </p>
         )}
         <p className="text-xs text-muted-foreground">
@@ -9957,10 +9964,13 @@ export function OptionsTab({ groupId }: { groupId: string }) {
           >
             Manage certificates
           </Link>{" "}
-          — upload one, or issue it from Let's Encrypt with the built-in ACME
-          client. Renewals are picked up automatically. A listener with no
-          usable certificate is skipped and the server stays Do53-only rather
-          than failing to start.
+          — upload one
+          {acmeOn
+            ? ", or issue it from Let's Encrypt with the built-in ACME client"
+            : ""}
+          . Renewals are picked up automatically. A listener with no usable
+          certificate is skipped and the server stays Do53-only rather than
+          failing to start.
         </p>
 
         <div className="flex items-center justify-between border-t pt-3">

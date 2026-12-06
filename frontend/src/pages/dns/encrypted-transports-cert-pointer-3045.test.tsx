@@ -67,13 +67,21 @@ vi.mock("@/hooks/usePermissions", async () => {
   };
 });
 
+const modules = vi.hoisted(() => ({ acme: true }));
 vi.mock("@/hooks/useFeatureModules", () => ({
-  useFeatureModules: () => ({ ready: true, enabled: () => true }),
+  useFeatureModules: () => ({
+    ready: true,
+    enabled: (id: string) =>
+      id === "security.certificates" ? modules.acme : true,
+  }),
 }));
 
 const { OptionsTab } = await import("@/pages/dns/DNSPage");
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  modules.acme = true;
+});
 
 function renderCard() {
   const qc = new QueryClient({
@@ -99,6 +107,20 @@ describe("Encrypted transports certificate pointer (#5071)", () => {
       });
       expect(link.getAttribute("href")).toBe("/admin/certificates");
       expect(document.body.textContent).not.toContain("Appliance → Fleet");
+    },
+  );
+
+  // #5070 — the pointer offers Let's Encrypt only while the module is on.
+  it.each([true, false])(
+    "offers Let's Encrypt only with security.certificates on (%s)",
+    async (on) => {
+      modules.acme = on;
+      renderCard();
+      await screen.findByRole("link", { name: "Manage certificates" });
+      expect(screen.queryByText(/issue it from Let's Encrypt/) !== null).toBe(
+        on,
+      );
+      expect(document.body.textContent?.includes("Let's Encrypt")).toBe(on);
     },
   );
 });
