@@ -99,7 +99,7 @@ function open() {
       target: { value: "Morning boot 2" },
     },
   );
-  fireEvent.click(screen.getByRole("button", { name: "Schedule" }));
+  fireEvent.click(screen.getByRole("tab", { name: "Schedule" }));
 }
 
 const saveBtn = () =>
