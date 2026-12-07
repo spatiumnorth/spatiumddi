@@ -24,6 +24,7 @@ const state: { superadmin: boolean; refused: boolean; hasKey: boolean | null } =
     hasKey: null,
   };
 const updateProvider = vi.fn().mockResolvedValue({});
+const deleteProvider = vi.fn();
 const provider = (hasKey: boolean) => ({
   id: "p1",
   name: "local",
@@ -67,6 +68,7 @@ vi.mock("@/lib/api", async () => {
             ? []
             : [provider(state.hasKey)],
       updateProvider: (id: string, body: unknown) => updateProvider(id, body),
+      deleteProvider: (id: string) => deleteProvider(id),
       getDefaultSystemPrompt: async () => "",
     },
   };
@@ -188,5 +190,24 @@ describe("Edit AI provider's API key (#2622)", () => {
     await openEdit(false);
     expect(document.body.textContent).toMatch(/no key stored/);
     expect(screen.queryByLabelText("Remove the stored key")).toBeNull();
+  });
+});
+
+describe("A refused Delete provider says why (#5407)", () => {
+  it("announces the server's reason and keeps the page usable", async () => {
+    state.superadmin = true;
+    state.refused = false;
+    state.hasKey = false;
+    deleteProvider.mockReset();
+    deleteProvider.mockRejectedValue({
+      response: { status: 404, data: { detail: "not found" } },
+    });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    renderPage();
+    fireEvent.click(await screen.findByLabelText("Delete provider"));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Couldn't delete local");
+    expect(alert.textContent).toContain("not found");
+    expect(deleteProvider).toHaveBeenCalledWith("p1");
   });
 });
