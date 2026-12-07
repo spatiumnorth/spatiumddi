@@ -8,6 +8,7 @@ import {
 } from "@/lib/restoreInFlight";
 import { KeyRound, ShieldCheck } from "lucide-react";
 
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { BrandLogo } from "@/components/BrandLogo";
 import { EnvironmentBanner } from "@/components/layout/EnvironmentBanner";
 import {
@@ -276,7 +277,16 @@ export function LoginPage() {
             >
               <span>{error}</span>
               <button
-                onClick={dismissErrorBanner}
+                onClick={(e) => {
+                  // The box takes this button with it; keep focus on the
+                  // form's first field instead of the page body (#5408).
+                  handOffFocusOnRemove(e.currentTarget, () =>
+                    document.querySelector<HTMLElement>(
+                      "#username, #mfa-code, #recovery-code",
+                    ),
+                  );
+                  dismissErrorBanner();
+                }}
                 aria-label="Dismiss error"
                 className="font-semibold hover:underline"
                 type="button"
