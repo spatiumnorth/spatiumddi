@@ -28,7 +28,7 @@ and group ids are distinct UUIDs, so the two readings never collide.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -223,7 +223,7 @@ def _server_scope(column: Any, server_ids: Sequence[uuid.UUID], include_orphans:
 
 
 def log_row_server_name(
-    row_server_id: uuid.UUID | None, stored_name: str | None, names: Mapping[uuid.UUID, str]
+    row_server_id: uuid.UUID | None, stored_name: str | None, names: dict[uuid.UUID, str]
 ) -> str:
     """The server name a merged log read shows for one row.
 
@@ -242,7 +242,7 @@ def _rcode_clause(rcode: str) -> Any:
     return DNSQueryLogEntry.rcode == wanted
 
 
-def dns_queries_stmt(
+def _dns_queries_stmt(
     server_ids: Sequence[uuid.UUID],
     *,
     since: datetime | None = None,
@@ -255,18 +255,9 @@ def dns_queries_stmt(
     rcode: str | None = None,
     include_orphans: bool = False,
 ) -> Select[tuple[DNSQueryLogEntry]]:
-    """The filtered, newest-first query-log SELECT for ``server_ids``.
-
-    The one place the filters are built: the list endpoint
-    (:func:`search_dns_queries`) and the CSV / JSON export (#4171) both run
-    it, so an export is exactly what the page shows. ``server_ids`` empty
-    yields a statement that matches nothing, unless ``include_orphans`` (#4173)
-    also admits rows whose server was deleted.
-
-    ``q`` matches the qname or the raw line (the UI search box);
-    ``qname_contains`` matches the qname only (the copilot's argument).
-    Both are substring matches with LIKE metacharacters neutralised.
-    """
+    """The filtered, newest-first query-log SELECT shared by the paged read
+    (:func:`search_dns_queries`) and the export stream (:func:`stream_dns_queries`),
+    so an export selects exactly the rows the page shows (#4171)."""
     stmt = select(DNSQueryLogEntry).where(
         _server_scope(DNSQueryLogEntry.server_id, server_ids, include_orphans)
     )
@@ -303,17 +294,78 @@ async def search_dns_queries(
     db: AsyncSession,
     server_ids: Sequence[uuid.UUID],
     *,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    q: str | None = None,
+    qname_contains: str | None = None,
+    qtype: str | None = None,
+    client_ip: str | None = None,
+    view: str | None = None,
+    rcode: str | None = None,
     limit: int = 200,
-    **filters: Any,
+    include_orphans: bool = False,
 ) -> list[DNSQueryLogEntry]:
     """Query-log rows for ``server_ids``, newest first, at most ``limit``.
 
-    ``filters`` are those of :func:`dns_queries_stmt`.
+    ``q`` matches the qname or the raw line (the UI search box);
+    ``qname_contains`` matches the qname only (the copilot's argument).
+    Both are substring matches with LIKE metacharacters neutralised.
     """
-    if not server_ids and not filters.get("include_orphans"):
+    if not server_ids and not include_orphans:
         return []
-    stmt = dns_queries_stmt(server_ids, **filters).limit(limit)
+    stmt = _dns_queries_stmt(
+        server_ids,
+        include_orphans=include_orphans,
+        since=since,
+        until=until,
+        q=q,
+        qname_contains=qname_contains,
+        qtype=qtype,
+        client_ip=client_ip,
+        view=view,
+        rcode=rcode,
+    ).limit(limit)
     return list((await db.execute(stmt)).scalars().all())
+
+
+async def count_dns_queries_capped(
+    db: AsyncSession,
+    server_ids: Sequence[uuid.UUID],
+    *,
+    cap: int,
+    include_orphans: bool = False,
+    **filters: Any,
+) -> int:
+    """Rows the filter selects, counted only up to ``cap + 1`` — enough to say
+    "more than the cap" without scanning a whole busy day of queries."""
+    if not server_ids and not include_orphans:
+        return 0
+    inner = (
+        _dns_queries_stmt(server_ids, include_orphans=include_orphans, **filters)
+        .order_by(None)
+        .limit(cap + 1)
+        .subquery()
+    )
+    return int((await db.execute(select(func.count()).select_from(inner))).scalar_one())
+
+
+async def stream_dns_queries(
+    db: AsyncSession,
+    server_ids: Sequence[uuid.UUID],
+    *,
+    limit: int,
+    batch_size: int = 1000,
+    include_orphans: bool = False,
+    **filters: Any,
+) -> AsyncIterator[DNSQueryLogEntry]:
+    """Yield matching rows newest first, at most ``limit``, fetched in batches
+    through a server-side cursor so an export never holds the result in memory."""
+    if not server_ids and not include_orphans:
+        return
+    stmt = _dns_queries_stmt(server_ids, include_orphans=include_orphans, **filters).limit(limit)
+    result = await db.stream_scalars(stmt.execution_options(yield_per=batch_size))
+    async for row in result:
+        yield row
 
 
 @dataclass
@@ -387,7 +439,8 @@ async def dns_query_analytics(
     )
 
 
-def dhcp_activity_stmt(
+async def search_dhcp_activity(
+    db: AsyncSession,
     server_ids: Sequence[uuid.UUID],
     *,
     since: datetime | None = None,
@@ -397,12 +450,12 @@ def dhcp_activity_stmt(
     code: str | None = None,
     mac_address: str | None = None,
     ip_address: str | None = None,
+    limit: int = 200,
     include_orphans: bool = False,
-) -> Select[tuple[DHCPLogEntry]]:
-    """The filtered, newest-first Kea activity SELECT for ``server_ids``.
-
-    Shared by the list endpoint and the export (#4171).
-    """
+) -> list[DHCPLogEntry]:
+    """Kea activity rows for ``server_ids``, newest first, at most ``limit``."""
+    if not server_ids and not include_orphans:
+        return []
     stmt = select(DHCPLogEntry).where(
         _server_scope(DHCPLogEntry.server_id, server_ids, include_orphans)
     )
@@ -420,20 +473,7 @@ def dhcp_activity_stmt(
         stmt = stmt.where(ip_filter_clause(DHCPLogEntry.ip_address, ip_address, field="ip_address"))
     if q:
         stmt = stmt.where(DHCPLogEntry.raw.ilike(like_pattern(q.strip()), escape="\\"))
-    return stmt.order_by(DHCPLogEntry.ts.desc(), DHCPLogEntry.id.desc())
-
-
-async def search_dhcp_activity(
-    db: AsyncSession,
-    server_ids: Sequence[uuid.UUID],
-    *,
-    limit: int = 200,
-    **filters: Any,
-) -> list[DHCPLogEntry]:
-    """Kea activity rows for ``server_ids``, newest first, at most ``limit``."""
-    if not server_ids and not filters.get("include_orphans"):
-        return []
-    stmt = dhcp_activity_stmt(server_ids, **filters).limit(limit)
+    stmt = stmt.order_by(DHCPLogEntry.ts.desc(), DHCPLogEntry.id.desc()).limit(limit)
     return list((await db.execute(stmt)).scalars().all())
 
 
@@ -447,8 +487,6 @@ __all__ = [
     "LogServer",
     "DELETED_SERVER_NAME",
     "can_read_log_server",
-    "dhcp_activity_stmt",
-    "dns_queries_stmt",
     "include_orphaned_logs",
     "log_row_server_name",
     "dns_query_analytics",

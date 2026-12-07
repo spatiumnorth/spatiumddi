@@ -904,11 +904,17 @@ async def update_calendar(
         raise HTTPException(status_code=404, detail="Calendar not found")
 
     fields = body.model_dump(exclude_unset=True)
+    # Only a CalDAV calendar authenticates; an iCal feed is fetched with no
+    # credential, so a switch to it drops the password and the move check
+    # does not ask for one the dialog no longer draws (#5136, #5137).
+    # ``or``: an explicit ``kind: null`` keeps the kind (see below), so it
+    # must not read as a switch away from CalDAV.
+    uses_password = (fields.get("kind") or row.kind) == "caldav"
     require_secret_with_destination_change(
         row,
         fields,
         destination=("url",),
-        secrets={"password": row.password_encrypted},
+        secrets={"password": row.password_encrypted if uses_password else None},
     )
     changed: list[str] = []
     # Non-nullable columns where an explicit null means "unchanged".
@@ -925,6 +931,10 @@ async def update_calendar(
             continue
         setattr(row, field, value)
         changed.append(field)
+    if not uses_password and row.password_encrypted is not None:
+        row.password_encrypted = None
+        if "password" not in changed:
+            changed.append("password")
 
     write_audit(
         db,

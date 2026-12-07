@@ -1,3 +1,4 @@
+import { copyOrAlert } from "@/lib/clipboard";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -86,7 +87,7 @@ const STATUS_COLORS: Record<string, string> = {
 };
 
 function copy(text: string) {
-  void navigator.clipboard.writeText(text);
+  void copyOrAlert(text);
 }
 
 function fmtTs(ts?: string | null): string {
@@ -405,6 +406,7 @@ export function IPDetailModal({
         <div className="space-y-5 p-4 sm:p-5">
           {wakeMsg && (
             <div
+              role={wakeMsg.ok ? "status" : "alert"}
               className={
                 "flex items-center gap-2 rounded-md border px-3 py-2 text-xs " +
                 (wakeMsg.ok

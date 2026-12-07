@@ -518,3 +518,107 @@ def test_broken_renderer_stub_fails_ledger_and_blocks_stamp(tmp_path: Path) -> N
     assert _read_applied_ver(state_dir) is None, (
         "Version stamp must not be written when the renderer fails"
     )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# #5045 — the new slot's first boot re-renders grub.cfg with ITS renderer.
+#
+# A slot upgrade writes grub.cfg with the OLD slot's renderer, and the grub
+# patches are already in the ledger, so a template change reached the box one
+# upgrade late. spatium-host-migrate now runs `spatium-grub-render
+# --if-changed` on every boot. These tests run the real renderer against a tmp
+# ESP, with a stub grub-script-check, and the real orchestrator.
+# ─────────────────────────────────────────────────────────────────────────────
+
+_OLD_CFG = "# grub.cfg written by the OLD slot's renderer\nset timeout=3\n"
+_ENV_BEFORE = "saved_entry=slot_a\nnext_entry=slot_b\n"
+
+
+def _grub_env(tmp_path: Path, *, check_rc: int = 0):
+    """A tmp ESP (old grub.cfg + grubenv), a stub grub-script-check, and a
+    renderer wrapper that pins the UUIDs and the ESP path."""
+    esp = tmp_path / "esp"
+    esp.mkdir()
+    cfg = esp / "grub.cfg"
+    cfg.write_text(_OLD_CFG, encoding="utf-8")
+    grubenv = esp / "grubenv"
+    grubenv.write_text(_ENV_BEFORE, encoding="utf-8")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    check = bindir / "grub-script-check"
+    check.write_text(f"#!/bin/sh\nexit {check_rc}\n", encoding="utf-8")
+    check.chmod(0o755)
+    runs = tmp_path / "renderer-runs"
+    wrapper = bindir / "grub-render"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        f"echo run >> {runs}\n"
+        f'exec {os.sys.executable} {RENDERER} "$@" '
+        "--root-a-uuid aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa "
+        "--root-b-uuid bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    return cfg, grubenv, wrapper, bindir, runs
+
+
+def _migrate_with_grub(tmp_path: Path, wrapper: Path, bindir: Path, cfg: Path):
+    patch_dir = tmp_path / "host-patches"
+    patch_dir.mkdir(exist_ok=True)
+    (patch_dir / "001-noop.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    old = dict(os.environ)
+    os.environ.update(
+        SPATIUM_GRUB_RENDER=str(wrapper),
+        SPATIUM_GRUB_CFG=str(cfg),
+        PATH=f"{bindir}:{old['PATH']}",
+    )
+    try:
+        return _run_migrate(
+            tmp_path, patch_dir=patch_dir, baked_ver="2",
+            state_dir=tmp_path / "state",
+        )
+    finally:
+        os.environ.clear()
+        os.environ.update(old)
+
+
+def test_first_boot_rerenders_stale_grub_cfg(tmp_path: Path) -> None:
+    cfg, grubenv, wrapper, bindir, runs = _grub_env(tmp_path)
+    # The old slot already ran the grub patches: 001 is in the ledger.
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "host-patches-applied.json").write_text(
+        json.dumps({"patches": {"001-noop": {"ok": True}}}), encoding="utf-8"
+    )
+    result = _migrate_with_grub(tmp_path, wrapper, bindir, cfg)
+    assert result.returncode == 0, result.stderr
+    text = cfg.read_text(encoding="utf-8")
+    assert text != _OLD_CFG and "menuentry" in text and "--id=slot_a" in text
+    # The saved slot and the pending one-shot are exactly as they were.
+    assert grubenv.read_text(encoding="utf-8") == _ENV_BEFORE
+
+
+def test_rerender_does_nothing_once_grub_cfg_is_current(tmp_path: Path) -> None:
+    cfg, grubenv, wrapper, bindir, runs = _grub_env(tmp_path)
+    assert _migrate_with_grub(tmp_path, wrapper, bindir, cfg).returncode == 0
+    first = cfg.read_text(encoding="utf-8")
+    assert first != _OLD_CFG, "the first run did not re-render"
+    cfg.with_name("grub.cfg.bak").unlink(missing_ok=True)
+    mtime = cfg.stat().st_mtime_ns
+    assert _migrate_with_grub(tmp_path, wrapper, bindir, cfg).returncode == 0
+    assert cfg.read_text(encoding="utf-8") == first
+    assert cfg.stat().st_mtime_ns == mtime, "an up-to-date grub.cfg was rewritten"
+    assert not cfg.with_name("grub.cfg.bak").exists()
+    assert grubenv.read_text(encoding="utf-8") == _ENV_BEFORE
+
+
+def test_failed_rerender_keeps_old_grub_cfg_and_does_not_fail_boot(
+    tmp_path: Path,
+) -> None:
+    cfg, grubenv, wrapper, bindir, runs = _grub_env(tmp_path, check_rc=1)
+    result = _migrate_with_grub(tmp_path, wrapper, bindir, cfg)
+    assert result.returncode == 0, "a grub render failure must not block the commit"
+    assert cfg.read_text(encoding="utf-8") == _OLD_CFG
+    assert not cfg.with_name("grub.cfg.new").exists()
+    assert grubenv.read_text(encoding="utf-8") == _ENV_BEFORE
+    assert "grub.cfg re-render skipped" in result.stderr

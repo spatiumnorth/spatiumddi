@@ -237,7 +237,9 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
         "second-person decision capability — to approve a specific request the "
         "operator must ALSO hold the underlying operation's permission (e.g. "
         "``delete,subnet`` to approve a subnet delete), enforced server-side at "
-        "the approve endpoint, and may never approve their own request.",
+        "the approve endpoint, and may never approve their own request. A permanent "
+        "delete, a DHCP server group delete, a Trash purge or a change to the "
+        "approval workflow itself needs an approver who is a superadmin.",
         [
             {"action": "approve", "resource_type": "change_request"},
             {"action": "read", "resource_type": "change_request"},
@@ -519,6 +521,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await _seed_default_admin()
     await _seed_builtin_roles()
     _log_backup_section_catalog_gap()
+    # #5111 — an assigned DNS / DHCP role with an empty agent key stays off.
+    from app.services.appliance.agent_key_gap import log_agent_key_gaps  # noqa: PLC0415
+
+    await log_agent_key_gaps()
     # Standard / well-known BGP communities (RFC 1997 / 7611 / 7999).
     # Idempotent; failure-tolerant.
     try:
@@ -754,6 +760,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # no PSI at all, so enabling it everywhere is silent until it is real.
     try:
         from app.services.alerts import (  # noqa: PLC0415
+            seed_appliance_disk_health_alert_rules,
             seed_appliance_disk_usage_alert_rule,
             seed_appliance_heartbeat_alert_rule,
             seed_appliance_storage_alert_rule,
@@ -770,6 +777,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         # /var filling (#2240): silent below 80%, and on a supervisor that
         # does not report /var.
         await seed_appliance_disk_usage_alert_rule()
+        # Disk SMART / wear (#4731) — seeded DISABLED.
+        await seed_appliance_disk_health_alert_rules()
         # Silent supervisor (#2259) — cannot fire with no appliances.
         await seed_appliance_heartbeat_alert_rule()
         # PostgreSQL instance not Ready / not streaming (#2856) — inert off
@@ -1237,18 +1246,7 @@ def create_app() -> FastAPI:
         # frontend the feature would silently degrade to the dead end it
         # fixes. ``X-Stepup-Required`` marks a 403 that wants the operator
         # step-up, so a dialog can prompt and resubmit (#1412).
-        # The log exports (#4171) report their row cap in X-Export-*; a
-        # route-set Access-Control-Expose-Headers would be overwritten by
-        # this middleware, so they are listed here.
-        expose_headers=[
-            "X-Total-Count",
-            "X-Adoption-Required",
-            "X-Stepup-Required",
-            "X-Export-Row-Count",
-            "X-Export-Capped",
-            "X-Export-Row-Cap",
-            "Content-Disposition",
-        ],
+        expose_headers=["X-Total-Count", "X-Adoption-Required", "X-Stepup-Required"],
     )
 
     # SECURITY (#400 / L3): Host-header allow-list. Added LAST so — given
@@ -1323,6 +1321,8 @@ def create_app() -> FastAPI:
         OperationalError as SAOperationalError,
     )
 
+    from app.services.appliance.ca import ApplianceCAKeyUnreadable  # noqa: PLC0415
+
     @app.exception_handler(StarletteHTTPException)
     async def _http_exception_audited(request: Request, exc: StarletteHTTPException) -> Response:
         """The stock HTTPException response, plus (#3644) a ``denied`` audit row
@@ -1331,6 +1331,16 @@ def create_app() -> FastAPI:
         if exc.status_code == 403:
             await audit_unrecorded_denial(request, exc.detail)
         return await http_exception_handler(request, exc)
+
+    @app.exception_handler(ApplianceCAKeyUnreadable)
+    async def _appliance_ca_key_unreadable(
+        request: Request, exc: ApplianceCAKeyUnreadable
+    ) -> Response:
+        """#5169: a stored CA key that no longer decrypts is an operator
+        problem with a documented recovery, not a 500."""
+        from fastapi.responses import JSONResponse  # noqa: PLC0415
+
+        return JSONResponse(status_code=409, content={"detail": exc.detail()})
 
     @app.exception_handler(SAInterfaceError)
     @app.exception_handler(SAOperationalError)
