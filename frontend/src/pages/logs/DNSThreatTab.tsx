@@ -1,3 +1,5 @@
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
+import { countNoun } from "@/lib/count-noun";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import {
@@ -19,7 +21,9 @@ import {
   Ban,
 } from "lucide-react";
 
+import { ListReadError } from "@/components/ui/list-read-error";
 import { Modal } from "@/components/ui/modal";
+import { isRefused } from "@/lib/refusal";
 import { cn } from "@/lib/utils";
 import { useSessionState } from "@/lib/useSessionState";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
@@ -322,6 +326,11 @@ export function DNSThreatTab() {
     (q.error as { response?: { status?: number } } | null)?.response?.status ===
     404;
 
+  // Every read on this tab takes unscoped ``read`` on ``server``, so a grant
+  // scoped to some servers is refused them all (#5113). That is the reader's
+  // access, not an empty rollup: say so instead of "No data to score yet".
+  const refused = isRefused(q.error) || isRefused(summaryQ.error);
+
   const rows = q.data ?? [];
   const summary = summaryQ.data;
 
@@ -348,6 +357,29 @@ export function DNSThreatTab() {
     setSub(SUB_TABS[n].id);
     document.getElementById(`dns-threat-tab-${SUB_TABS[n].id}`)?.focus();
   };
+
+  if (refused) {
+    return (
+      <div className="rounded-lg border bg-card p-6">
+        <div className="flex items-start gap-3">
+          <ShieldQuestion className="mt-0.5 h-5 w-5 shrink-0 text-muted-foreground" />
+          <div>
+            <h3 className="text-sm font-semibold">
+              <ListReadError
+                error={isRefused(q.error) ? q.error : summaryQ.error}
+                what="DNS threat analytics"
+              />
+            </h3>
+            <p className="mt-1 max-w-2xl text-xs text-muted-foreground">
+              DNS threat analytics needs <strong>read</strong> on{" "}
+              <strong>server</strong> for every server, not limited to specific
+              servers. Ask an administrator for that access.
+            </p>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (moduleOff) {
     return (
@@ -393,8 +425,14 @@ export function DNSThreatTab() {
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-end gap-3 rounded-lg border bg-card px-4 py-3">
         <div>
-          <label className="mb-1 block text-xs font-medium">Window</label>
+          <label
+            htmlFor="dnsthreat-tab-window"
+            className="mb-1 block text-xs font-medium"
+          >
+            Window
+          </label>
           <select
+            id="dnsthreat-tab-window"
             value={hours}
             onChange={(e) => setHours(Number(e.target.value))}
             className="rounded-md border bg-background px-2 py-1.5 text-sm"
@@ -448,10 +486,14 @@ export function DNSThreatTab() {
         >
           <div className="flex flex-wrap items-end gap-3 rounded-lg border bg-card px-4 py-3">
             <div>
-              <label className="mb-1 block text-xs font-medium">
+              <label
+                htmlFor="dnsthreat-tab-detection"
+                className="mb-1 block text-xs font-medium"
+              >
                 Detection
               </label>
               <select
+                id="dnsthreat-tab-detection"
                 value={detection}
                 onChange={(e) => setDetection(e.target.value as Detection)}
                 className="rounded-md border bg-background px-2 py-1.5 text-sm"
@@ -462,10 +504,14 @@ export function DNSThreatTab() {
               </select>
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium">
+              <label
+                htmlFor="dnsthreat-tab-minimum-score"
+                className="mb-1 block text-xs font-medium"
+              >
                 Minimum score
               </label>
               <select
+                id="dnsthreat-tab-minimum-score"
                 value={minScore}
                 onChange={(e) => setMinScore(Number(e.target.value))}
                 className="rounded-md border bg-background px-2 py-1.5 text-sm"
@@ -497,8 +543,8 @@ export function DNSThreatTab() {
                 {summary.has_data ? (
                   <>
                     <ShieldCheck className="h-4 w-4" />
-                    {summary.windows_scored} windows · {summary.clients_seen}{" "}
-                    clients scored
+                    {countNoun(summary.windows_scored, "window")} ·{" "}
+                    {countNoun(summary.clients_seen, "client")} scored
                   </>
                 ) : (
                   <>
@@ -514,6 +560,10 @@ export function DNSThreatTab() {
             <div className="flex items-center gap-2 rounded-lg border bg-card px-4 py-6 text-sm text-muted-foreground">
               <Loader2 className="h-4 w-4 animate-spin" />
               Scoring&hellip;
+            </div>
+          ) : q.isError ? (
+            <div className="rounded-lg border bg-card p-6 text-sm">
+              <ListReadError error={q.error} what="DNS threat scores" />
             </div>
           ) : rows.length === 0 ? (
             <div className="rounded-lg border bg-card p-6">
@@ -711,7 +761,7 @@ function Row({
             <>
               <span className="font-mono">{w.top_parent}</span>
               <span className="ml-1 text-muted-foreground">
-                ({w.top_parent_subdomains} subdomains)
+                ({countNoun(w.top_parent_subdomains, "subdomain")})
               </span>
             </>
           ) : (
@@ -783,8 +833,9 @@ function Row({
                       <li key={c.qname} className="py-0.5 text-xs">
                         <span className="font-mono">{c.qname}</span>
                         <span className="ml-2 text-muted-foreground">
-                          every {c.period_seconds}s · {c.samples} samples ·
-                          variation {(c.cv * 100).toFixed(0)}% · scored{" "}
+                          every {c.period_seconds}s ·{" "}
+                          {countNoun(c.samples, "sample")} · variation{" "}
+                          {(c.cv * 100).toFixed(0)}% · scored{" "}
                           {c.score.toFixed(0)}
                         </span>
                       </li>
@@ -837,10 +888,14 @@ function Row({
               ))}
             </ul>
             <p className="mt-2 text-xs text-muted-foreground">
-              Longest label {w.max_label_length} chars · mean entropy{" "}
-              {w.mean_label_entropy.toFixed(2)} bits/char ·{" "}
-              {w.payload_qtype_count} payload-bearing qtypes · seen by{" "}
-              {w.server_count} server(s)
+              Longest label {countNoun(w.max_label_length, "char")} · mean
+              entropy {w.mean_label_entropy.toFixed(2)} bits/char ·{" "}
+              {countNoun(
+                w.payload_qtype_count,
+                "payload-bearing query",
+                "payload-bearing queries",
+              )}{" "}
+              · seen by {w.server_count} server(s)
             </p>
           </td>
         </tr>
@@ -1029,10 +1084,14 @@ function MuteModal({
         </p>
 
         <div>
-          <label className="mb-1 block text-xs font-medium">
+          <label
+            htmlFor="dnsthreat-tab-why-is-this-expected"
+            className="mb-1 block text-xs font-medium"
+          >
             Why is this expected? <span className="text-rose-500">*</span>
           </label>
           <textarea
+            id="dnsthreat-tab-why-is-this-expected"
             value={reason}
             onChange={(e) => setReason(e.target.value)}
             rows={3}
@@ -1046,8 +1105,14 @@ function MuteModal({
         </div>
 
         <div>
-          <label className="mb-1 block text-xs font-medium">Mute for</label>
+          <label
+            htmlFor="dnsthreat-tab-mute-for"
+            className="mb-1 block text-xs font-medium"
+          >
+            Mute for
+          </label>
           <select
+            id="dnsthreat-tab-mute-for"
             value={String(days)}
             onChange={(e) =>
               setDays(
@@ -1066,7 +1131,7 @@ function MuteModal({
         </div>
 
         {save.isError && (
-          <p className="text-xs text-rose-600 dark:text-rose-400">
+          <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">
             {formatApiError(save.error, "Could not mute this client")}
           </p>
         )}
@@ -1130,7 +1195,10 @@ function MutedClientsPanel({
         </p>
       </div>
       {error != null && (
-        <p className="border-b px-4 py-2 text-xs text-rose-600 dark:text-rose-400">
+        <p
+          role="alert"
+          className="border-b px-4 py-2 text-xs text-rose-600 dark:text-rose-400"
+        >
           Could not un-mute: {formatApiError(error)}
         </p>
       )}
@@ -1333,7 +1401,10 @@ function RPZPanel({
             {focusClient && (
               <button
                 type="button"
-                onClick={() => setFocusClient(null)}
+                onClick={(e) => {
+                  handOffFocusOnRemove(e.currentTarget);
+                  setFocusClient(null);
+                }}
                 className="rounded-md border px-2 py-0.5 text-[11px] hover:bg-accent"
               >
                 {focusClient} &times;

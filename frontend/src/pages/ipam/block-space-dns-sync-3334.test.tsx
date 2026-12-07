@@ -279,8 +279,37 @@ describe("the Sync DNS dialog's backfill note (#3334)", () => {
     expect(note).not.toContain("Request failed with status code");
     // The commit's own refusal is said beside it, as #3323 made it.
     await waitFor(() =>
-      expect(screen.getByRole("alert").textContent).toContain(REASON),
+      expect(
+        screen
+          .getAllByRole("alert")
+          .some(
+            (a) =>
+              a.textContent?.startsWith("Apply failed.") &&
+              a.textContent.includes(REASON),
+          ),
+      ).toBe(true),
     );
+  });
+
+  it("announces the note to screen readers (#5164)", async () => {
+    await applyWithBackfill(refused, refused);
+    expect(
+      screen.getByText(/Reverse-zone backfill skipped:/).getAttribute("role"),
+    ).toBe("alert");
+  });
+
+  it("announces stale records the commit left in place (#5164)", async () => {
+    await applyWithBackfill(refused, () =>
+      Promise.resolve({
+        created: 0,
+        updated: 1,
+        deleted: 0,
+        errors: [],
+        skipped_stale_record_ids: ["rec-1"],
+      }),
+    );
+    const note = await screen.findByText(/stale record was not deleted/);
+    expect(note.getAttribute("role")).toBe("status");
   });
 
   it("keeps the error's own message when the answer carries no reason", async () => {

@@ -18,6 +18,8 @@ in this list.
 
 from __future__ import annotations
 
+from typing import Any
+
 from app.api.deps import require_superadmin
 from app.main import app
 from tests.test_builtin_roles_match_routes import _dependency_calls, _iter_routes
@@ -101,15 +103,9 @@ NO_PERMISSION_DEPENDENCY: dict[str, str] = {
     "/api/v1/webhooks/event-types": "static event-type catalogue",
     "/api/v1/search/types": "the searchable type list; filtered to the caller's grants",
     # ── platform-wide reads open to every signed-in user by design ──────
-    "/api/v1/settings": "platform settings the UI shell reads on every screen",
     "/api/v1/settings/defaults": "column defaults for the settings form",
-    "/api/v1/settings/resolver": "slice of GET /settings",
     "/api/v1/settings/oui/status": "OUI database status, no install data",
     "/api/v1/settings/oui/refresh/{task_id}": "status of an OUI refresh task",
-    "/api/v1/groups": "group pickers (auth providers, groups page); writes need admin on group",
-    "/api/v1/groups/{group_id}": "as /groups",
-    "/api/v1/roles": "role picker on the groups page; writes need admin on role",
-    "/api/v1/roles/{role_id}": "as /roles",
     "/api/v1/bgp/asn/{asn}/announced-prefixes": "public RIPEstat / PeeringDB data, no install data",
     "/api/v1/bgp/asn/{asn}/ixps": "public RIPEstat / PeeringDB data, no install data",
     "/api/v1/bgp/asn/{asn}/network": "public RIPEstat / PeeringDB data, no install data",
@@ -117,6 +113,11 @@ NO_PERMISSION_DEPENDENCY: dict[str, str] = {
     "/api/v1/bgp/prefix/origin": "public RIPEstat / PeeringDB data, no install data",
     "/api/v1/bgp/prefix/routing-history": "public RIPEstat / PeeringDB data, no install data",
     # ── checked in the handler ──────────────────────────────────────────
+    "/api/v1/settings/resolver": "needs read (or write) on settings, checked in the handler",
+    "/api/v1/settings": (
+        "full response needs read (or write) on settings; any other caller gets the reduced "
+        "SettingsPublicResponse (checked in the handler)"
+    ),
     "/api/v1/tags/keys": "unions only the tagged tables the caller may read (_readable_tables)",
     "/api/v1/tags/values": "unions only the tagged tables the caller may read (_readable_tables)",
     "/api/v1/search": "the search engine filters every result type by the caller's read grant",
@@ -139,18 +140,21 @@ NO_PERMISSION_DEPENDENCY: dict[str, str] = {
 }
 
 
+def route_is_gated(route: Any) -> bool:
+    """True when the route carries ``SuperAdmin`` or a ``require_*permission``
+    dependency (route- or router-level; ``require_module`` is not one)."""
+    calls = list(_dependency_calls(route.dependant))
+    if any(c is require_superadmin for c in calls):
+        return True
+    return any(getattr(c, "spatium_requires", None) is not None for c in calls)
+
+
 def _ungated_get_paths() -> set[str]:
-    out: set[str] = set()
-    for route in _iter_routes(app.routes):
-        if "GET" not in route.methods:
-            continue
-        calls = list(_dependency_calls(route.dependant))
-        if any(c is require_superadmin for c in calls):
-            continue
-        if any(getattr(c, "spatium_requires", None) is not None for c in calls):
-            continue
-        out.add(route.path)
-    return out
+    return {
+        route.path
+        for route in _iter_routes(app.routes)
+        if "GET" in route.methods and not route_is_gated(route)
+    }
 
 
 def _all_get_paths() -> set[str]:
