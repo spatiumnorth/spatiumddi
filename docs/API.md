@@ -46,7 +46,7 @@ infrastructure rather than application surface:
 | `/health/startup` | Same logic as `/health/ready`, for slow-start k8s containers | none |
 | `/health/platform` | Per-component rollup (db / redis / celery workers / beat) for the dashboard. Anonymous callers get the rollup `status` only; the component list needs a signed-in caller (#2935) | optional |
 | `/.well-known/acme-challenge/{token}` | HTTP-01 ACME challenge (issue #438) | none |
-| `/metrics` | Prometheus exposition (when `PROMETHEUS_METRICS_ENABLED`) | bearer: the scrape token (`PROMETHEUS_METRICS_TOKEN`) or any API token (#1159) |
+| `/metrics` | Prometheus exposition (when `PROMETHEUS_METRICS_ENABLED`); the DNS / DHCP / IPAM business families (#2146) are served to an API token only where its owner may read them | bearer: the scrape token (`PROMETHEUS_METRICS_TOKEN`) or any API token (#1159) |
 
 `/api/v1` is the only API version, and from 1.0.0 it is stable. Within
 1.x it only grows: a release may add routes, optional parameters and
@@ -388,10 +388,14 @@ password-recovery allowlist (`/auth/change-password`, `/auth/logout`,
 `POST /api/v1/auth/refresh`
 
 takes no body: the refresh token is read from the `spatium_refresh` cookie
-the login set. Without the cookie the answer is 401 "Missing refresh token".
-It returns a fresh `{ access_token, token_type, force_password_change }`
-and sets the rotated
-refresh token as the cookie again. Refresh is **rotating**: the presented
+the login set. It returns a fresh `{ access_token, token_type, force_password_change }`
+and sets the rotated refresh token as the cookie again. A cookie that is
+presented but invalid, expired, idle or revoked is 401. A request with no
+cookie at all has no session to renew: it answers
+`200 {"access_token": null, ...}` and sets no cookie, so a client must read a
+null `access_token` as "signed out", not as success. (Before 1.0.3 it answered
+401 "Missing refresh token", which a browser logs as a failed request on every
+first visit to the sign-in page, #5204.) Refresh is **rotating**: the presented
 refresh token's session is revoked and a new session (and new refresh
 token) is issued. Each access token carries the issuing session's UUID
 as its `jti` claim, so revoking the session (`POST /api/v1/auth/logout`

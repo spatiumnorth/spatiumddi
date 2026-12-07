@@ -160,7 +160,8 @@ async def test_overlong_hostname_refused_at_submit(
         "ip_address",
         {"subnet_id": str(subnet.id), "address": "10.60.0.23", "hostname": host},
     )
-    assert resp.status_code == 422, resp.text
+    # The preview refuses it first (400), as for any name the zone cannot hold.
+    assert resp.status_code == 400, resp.text
     assert await _rows(db_session) == 0
 
 

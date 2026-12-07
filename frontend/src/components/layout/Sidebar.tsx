@@ -330,9 +330,17 @@ export function Sidebar({
   const tenantUser = useTenantUser();
   // Shared with the command palette (``lib/navigation.ts``) so a
   // module-gated page is hidden identically in both places.
-  const filterByModule = <T extends { module?: string; anyModule?: string[] }>(
+  const { can: canDo } = usePermissions();
+  const filterByModule = <
+    T extends {
+      module?: string;
+      anyModule?: string[];
+      anyPermission?: [string, string][];
+      tenant?: boolean;
+    },
+  >(
     items: T[],
-  ): T[] => filterNav(items, moduleEnabled, tenantUser);
+  ): T[] => filterNav(items, moduleEnabled, canDo, tenantUser);
 
   // Pending approval-queue count → the Change Requests nav badge. Only
   // polls when the (default-off) governance.approvals module is on, so a

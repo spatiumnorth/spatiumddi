@@ -1319,6 +1319,7 @@ async def commit_address_import(
                                 subnet,
                                 zone_id=await address_own_forward_zone_id(db, existing_ip),
                                 action="create",
+                                refusal_user=current_user,
                             ),
                         )
                     except Exception as exc:  # noqa: BLE001
@@ -1336,6 +1337,7 @@ async def commit_address_import(
                                 subnet,
                                 zone_id=await address_own_forward_zone_id(db, existing_ip),
                                 action="create",
+                                refusal_user=current_user,
                             ),
                         )
                     except Exception as exc:  # noqa: BLE001
@@ -1387,7 +1389,9 @@ async def commit_address_import(
                     result_obj,
                     canonical,
                     new_ip,
-                    await _sync_dns_record(db, new_ip, subnet, action="create"),
+                    await _sync_dns_record(
+                        db, new_ip, subnet, action="create", refusal_user=current_user
+                    ),
                 )
             except Exception as exc:  # noqa: BLE001
                 # Don't fail the whole import — user can re-run DNS Sync after.

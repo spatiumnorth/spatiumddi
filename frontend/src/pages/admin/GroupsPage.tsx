@@ -429,7 +429,11 @@ export function GroupsPage() {
   const [editGroup, setEditGroup] = useState<InternalGroup | null>(null);
   const [deleteGroup, setDeleteGroup] = useState<InternalGroup | null>(null);
 
-  const { data: groups, isLoading } = useQuery({
+  const {
+    data: groups,
+    isLoading,
+    error: groupsError,
+  } = useQuery({
     queryKey: ["groups"],
     queryFn: groupsApi.list,
   });
@@ -492,6 +496,17 @@ export function GroupsPage() {
                     className="px-4 py-6 text-center text-muted-foreground"
                   >
                     Loading…
+                  </td>
+                </tr>
+              )}
+              {groupsError != null && !groups && (
+                <tr>
+                  <td
+                    colSpan={6}
+                    className="px-4 py-6 text-center"
+                    role="alert"
+                  >
+                    <ListReadError error={groupsError} what="groups" />
                   </td>
                 </tr>
               )}

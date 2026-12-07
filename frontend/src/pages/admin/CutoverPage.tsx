@@ -1,3 +1,4 @@
+import { copyOrAlert } from "@/lib/clipboard";
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -359,12 +360,7 @@ function CopyBlock({
           icon={copied ? CheckCircle2 : Copy}
           className="px-2 py-1 text-xs"
           onClick={() => {
-            navigator.clipboard
-              ?.writeText(text)
-              .then(() => setCopied(true))
-              // Clipboard access can be denied (insecure origin, permission
-              // policy); the text stays selectable, so there is nothing to fix.
-              .catch(() => setCopied(false));
+            void copyOrAlert(text).then((ok) => setCopied(ok));
           }}
         >
           {copied ? "Copied" : "Copy"}

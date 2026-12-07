@@ -14,7 +14,7 @@ SpatiumDDI mirrors network state from external systems into IPAM (and optionally
 
 Every integration follows the same reconciler pattern:
 
-1. **Per-integration enable toggle** on Settings → Integrations. Turning the toggle on:
+1. **Per-integration enable toggle** on **Features & Integrations** (sidebar footer, Integrations tab). Turning the toggle on:
    - Lights up a sidebar nav item.
    - Starts a 30 s Celery beat sweep that iterates every registered target.
 2. **Per-target rows** (one `KubernetesCluster` / `DockerHost` / future `*Target` per external system) bound to:

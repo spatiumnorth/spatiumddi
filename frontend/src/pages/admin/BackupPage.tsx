@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useId, useState } from "react";
+import { tabListProps, tabProps } from "@/components/ui/tabs";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -51,6 +52,7 @@ type Tab = "manual" | "destinations" | "drills" | "factory-reset";
 
 export function BackupPage() {
   const [tab, setTab] = useState<Tab>("manual");
+  const tabsId = useId();
   // Every backup route requires a superadmin (server-side, authoritative);
   // the page only stops offering writes the API will refuse (#2204).
   const { data: me } = useQuery({
@@ -76,7 +78,10 @@ export function BackupPage() {
           <strong>Factory Reset</strong> — wipe configuration back to defaults
           per-section or everything-at-once.
         </p>
-        <div className="-mb-px mt-3 flex gap-1 border-b">
+        <div
+          className="-mb-px mt-3 flex gap-1 border-b"
+          {...tabListProps("Backup sections", { manual: true })}
+        >
           {(
             [
               ["manual", "Manual"],
@@ -88,6 +93,7 @@ export function BackupPage() {
             <button
               key={key}
               type="button"
+              {...tabProps(tabsId, key, tab === key)}
               onClick={() => setTab(key)}
               className={`-mb-px border-b-2 px-3 py-1.5 text-sm ${
                 tab === key
@@ -261,10 +267,10 @@ function CreateBackupCard() {
             {downloadMut.isPending ? "Building…" : "Build + download"}
           </button>
           {downloadMut.isError && (
-            <span className="text-xs text-destructive">
+            <FormError>
               {(downloadMut.error as Error)?.message ||
                 "Backup failed — see api logs."}
-            </span>
+            </FormError>
           )}
           {downloadMut.isSuccess && (
             <span className="text-xs text-emerald-600 dark:text-emerald-400">
@@ -452,7 +458,7 @@ function RestoreBackupCard() {
           </FormError>
         )}
         {selectiveBlockedByPlainFormat && (
-          <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+          <FormError className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
             Selective restore needs an archive whose database dump is in
             pg_dump&rsquo;s custom format.{" "}
             {dumpFormat === "plain" ? (
@@ -466,7 +472,7 @@ function RestoreBackupCard() {
             — switch to <em>Full restore</em>, or take a regular backup of the
             source install on a current build with <em>Exclude secrets</em>{" "}
             unticked.
-          </div>
+          </FormError>
         )}
 
         <Field label="Passphrase" required>
@@ -518,9 +524,9 @@ function RestoreBackupCard() {
             {restoreMut.isPending ? "Restoring…" : "Apply restore"}
           </button>
           {restoreMut.isError && (
-            <span className="text-xs text-destructive">
+            <FormError>
               {formatApiError(restoreMut.error, "Restore failed.")}
-            </span>
+            </FormError>
           )}
         </div>
 
