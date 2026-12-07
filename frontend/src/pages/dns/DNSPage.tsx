@@ -8833,6 +8833,12 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   const qc = useQueryClient();
   // Server options take a superadmin (dns/router.py).
   const { isSuperadmin } = useDnsGrants();
+  // The certificate pointer below is worded by the store's own write gate
+  // (CertificatesTab `writeGate`), not by this tab's superadmin gate (#5391).
+  const certPerms = usePermissions();
+  const canManageCerts =
+    certPerms.can("admin", "appliance") ||
+    certPerms.can("write", "certificate_store");
   // Read again on every open (#3739): the cached copy may predate another
   // client's change, and the form is filled from this read, not the cache.
   const {
@@ -9943,10 +9949,13 @@ export function OptionsTab({ groupId }: { groupId: string }) {
               ? "Appliance → Fleet → Web UI Certificate"
               : "Appliance → Fleet → TLS certificates"}
           </Link>{" "}
-          — upload one, or issue it from Let's Encrypt with the built-in ACME
-          client. Renewals are picked up automatically. A listener with no
-          usable certificate is skipped and the server stays Do53-only rather
-          than failing to start.
+          —{" "}
+          {canManageCerts
+            ? "upload one, or issue it from Let's Encrypt with the built-in ACME client."
+            : "a user with write permission on the TLS certificate store can upload one, or issue it from Let's Encrypt with the built-in ACME client."}{" "}
+          Renewals are picked up automatically. A listener with no usable
+          certificate is skipped and the server stays Do53-only rather than
+          failing to start.
         </p>
 
         <div className="flex items-center justify-between border-t pt-3">
