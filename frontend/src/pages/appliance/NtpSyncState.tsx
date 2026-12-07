@@ -17,6 +17,8 @@ function ntpStateLabel(state: string | null): {
       text: "No time source reachable — the clock is free-running.",
       tone: "calm",
     };
+  if (state === "unknown")
+    return { text: "Unknown — chrony could not be read.", tone: "muted" };
   return { text: "Not reported yet", tone: "muted" };
 }
 
@@ -59,7 +61,9 @@ export function NtpSyncState() {
       {rows.some((r) => r.ntp_sync_state === "unsynchronized") && (
         <p className="mt-2 text-xs text-muted-foreground">
           On an isolated network this is expected. Point chrony at an internal
-          time source below, or leave it; nothing else depends on it.
+          time source below. A free-running clock drifts, and once it drifts
+          past the allowed skew, MFA (TOTP) codes, SSO sign-ins and signed
+          (TSIG) zone transfers are refused.
         </p>
       )}
     </div>

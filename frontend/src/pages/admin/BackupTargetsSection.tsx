@@ -1,3 +1,4 @@
+import { armRemovalFocus } from "@/components/ui/focus-return";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -71,6 +72,7 @@ const BACKUP_DESTINATION_KEYS = [
   "server",
   "url",
   "endpoint_url",
+  "account_name",
 ];
 
 const TRANSPORT_REASK_HINT =
@@ -115,7 +117,7 @@ function transportReask(
 ): string {
   const weaker = transportLevel(kind, edited) < transportLevel(kind, stored);
   const keys =
-    kind === "scp" &&
+    (kind === "scp" || kind === "git") &&
     String(edited.known_hosts ?? "") !== String(stored?.known_hosts ?? "");
   return weaker || keys ? "changed" : "";
 }
@@ -130,6 +132,7 @@ const NUMERIC_CONFIG_FIELDS = new Set([
   "uid",
   "gid",
   "timeout_s",
+  "max_archive_mb",
 ]);
 
 function typedConfig(config: Record<string, string>): Record<string, unknown> {
@@ -370,6 +373,7 @@ function TargetRow({
                   `Delete target "${target.name}"? Archives stored at the destination are NOT deleted.`,
                 )
               ) {
+                armRemovalFocus();
                 deleteMut.mutate();
               }
             }}
@@ -420,6 +424,7 @@ function TargetRow({
       )}
       {runMut.data && (
         <div
+          role={runMut.data.success ? "status" : "alert"}
           className={`border-t px-3 py-1.5 text-xs ${
             runMut.data.success
               ? "bg-emerald-500/5 text-emerald-700 dark:text-emerald-300"
@@ -593,6 +598,7 @@ function ArchiveList({
                     type="button"
                     onClick={() => {
                       if (confirm(`Delete archive ${a.filename}?`)) {
+                        armRemovalFocus();
                         deleteMut.mutate(a.filename);
                       }
                     }}
@@ -1035,9 +1041,21 @@ function TargetFormModal({
   const askPlaceholder = transportOnly
     ? TRANSPORT_REASK_PLACEHOLDER
     : reask.placeholder;
+  // A stored secret of another auth mode than the one being entered is taken
+  // away on save (#5151: an Azure connection string left for an account key),
+  // so it is not asked for; the API drops it the same way.
+  const authModes = kindMeta?.secret_alternatives ?? [];
+  const enteredModes = authModes.filter((alt) =>
+    alt.some((n) => (config[n] ?? "").trim()),
+  );
+  const droppedByMode = (name: string) =>
+    enteredModes.length === 1 &&
+    !enteredModes[0].includes(name) &&
+    authModes.some((alt) => alt.includes(name));
   const mustEnter = (name: string) =>
     mode === "edit" &&
     reask.asks(Boolean(existing?.config?.[name])) &&
+    !droppedByMode(name) &&
     !(config[name] ?? "").trim();
   const missingSecret = secretFieldNames.some(mustEnter);
   // A kind with no listing and no delete is write-only whatever the

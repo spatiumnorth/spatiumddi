@@ -1437,7 +1437,7 @@ ask_application_config() {
     while true; do
         code_val=$(whiptail --backtitle "$BACKTITLE" --title "Pairing code" \
             --cancel-button "Back" \
-            --inputbox "Enter the 8-digit pairing code from the control plane.\n\nMint one at https://<control-plane>/appliance → Pairing → 'New pairing code'. Single-use ephemeral codes expire after 15 min by default; persistent codes (multi-claim) stay valid until disabled or revoked.\n\nAfter the supervisor claims the code, the appliance sits in pending — ask the control plane admin to click Approve in the fleet UI to issue the identity cert and assign a role." \
+            --inputbox "Enter the 8-digit pairing code from the control plane.\n\nMint one at https://<control-plane>/appliance → Fleet → Pairing codes → 'New pairing code'. Single-use ephemeral codes expire after 15 min by default; persistent codes (multi-claim) stay valid until disabled or revoked.\n\nAfter the supervisor claims the code, the appliance sits in pending — ask the control plane admin to click Approve in the fleet UI to issue the identity cert and assign a role." \
             18 78 -- "$BOOTSTRAP_PAIRING_CODE" 3>&1 1>&2 2>&3) \
             || { set -x; return 1; }
         # The frontend displays codes as ``1234-5678`` for
@@ -4853,6 +4853,7 @@ _copy_live_root() {
         --exclude="/etc/ssh/sshd_config.d/00-spatium-live.conf" \
         --exclude="/etc/ssh/ssh_host_*" \
         --exclude="/etc/issue.d/zz-spatium-live.issue" \
+        --exclude="/etc/motd" \
         --exclude="/etc/sudoers.d/live" \
         --exclude="/var/lib/live/config" \
         "${LIVE_ROOT_SRC:-/}" "${MOUNT}/" 2>> "$INSTALL_LOG" || _rc=$?
@@ -4861,6 +4862,34 @@ _copy_live_root() {
         return 0
     fi
     return "$_rc"
+}
+
+# The live session's login banner (/etc/motd) and root password are
+# session-only. _copy_live_root skips /etc/motd, but /etc/shadow arrives
+# with the live root hash, and the Phase 8a-2 snapshot below turns the
+# target's /etc into the lower layer of BOTH slots. Whatever the live
+# session left in it must be gone BEFORE that snapshot: a `passwd -l`
+# run later lands in the overlay's upper layer and leaves the slot's own
+# /etc holding the live hash.
+#
+#   * root's hash becomes the locked entry `!*`. An operator-chosen root
+#     password is set after the overlay is mounted (chpasswd), so it still
+#     lands in the upper layer and wins.
+#   * /etc/motd is the image's own, from /usr/share/spatiumddi/motd (the
+#     copy mkosi.postinst takes of the baked /etc/motd). Without that copy
+#     the target simply has no motd rather than the live banner.
+_scrub_live_session() {
+    if [ -f "${MOUNT}/etc/shadow" ]; then
+        sed -i 's/^root:[^:]*:/root:!*:/' "${MOUNT}/etc/shadow" 2>> "$INSTALL_LOG" || \
+            log "WARN: could not clear the live session's root hash"
+    fi
+    if [ -f "${MOUNT}/usr/share/spatiumddi/motd" ]; then
+        install -m 0644 "${MOUNT}/usr/share/spatiumddi/motd" "${MOUNT}/etc/motd" \
+            2>> "$INSTALL_LOG" || true
+    else
+        rm -f "${MOUNT}/etc/motd"
+    fi
+    return 0
 }
 
 # #3169 — keep the baked image tarballs on root_A's OWN filesystem too.
@@ -5393,6 +5422,7 @@ EOF
                     printf 'XXX\n%d\nCopying root filesystem... %d%%\nXXX\n' "$_g" "$_pct"
                 done
               }
+        _scrub_live_session
 
         echo "XXX"; echo "60"; echo "Keeping the container images on the first slot..."; echo "XXX"
         _keep_images_in_root_slot || exit 1
@@ -5910,29 +5940,16 @@ EOF
         if [ "$SET_ROOT_PASSWORD" != "yes" ]; then
             chroot "$MOUNT" passwd -l root >> "$INSTALL_LOG" 2>&1 || \
                 log "WARN: could not lock the root account"
-            # ...and make the rescue path this would otherwise remove work
-            # again. rescue.target / emergency.target run sulogin, which
-            # loops "Login incorrect" forever on a locked account — and
-            # spatium-grub-render ships a "(rescue / single-user)"
-            # menuentry, so without this the documented recovery route is a
-            # dead end on every appliance installed with the new default.
-            # SYSTEMD_SULOGIN_FORCE is a PHYSICAL-console escalation only,
-            # which is the same threat model as "sshd refuses root either
-            # way": someone at the console can already boot from anything.
-            mkdir -p "$MOUNT/etc/systemd/system/rescue.service.d" \
-                     "$MOUNT/etc/systemd/system/emergency.service.d"
-            for _u in rescue emergency; do
-                cat > "$MOUNT/etc/systemd/system/$_u.service.d/10-spatium-sulogin.conf" <<EOF
-# Written by spatium-install (issue #995 item 12).
-# Root has no password (passwd -l), and sulogin cannot authenticate a
-# locked account — so without this the shipped rescue menuentry drops to
-# a prompt that can never be satisfied. Physical-console only.
-[Service]
-Environment=SYSTEMD_SULOGIN_FORCE=1
-EOF
-            done
+            # rescue and emergency mode both ask for the admin account
+            # through spatium-recovery-login (#5027), via drop-ins the image
+            # ships in its own /etc (rescue.service.d, emergency.service.d).
+            # Nothing is written here for them: a drop-in written now would
+            # land in the /etc overlay, which is mounted after systemd has
+            # loaded its units, and so would reach only this slot. (This used
+            # to write a SYSTEMD_SULOGIN_FORCE drop-in for emergency.service:
+            # a password-free root shell, on this slot only.)
             log "Root account locked (no console password); use sudo from $ADMIN_USER"
-            log "  rescue/emergency targets set SYSTEMD_SULOGIN_FORCE=1 so the console recovery path still works"
+            log "  rescue and emergency mode ask for the admin account (spatium-recovery-login)"
         else
             log "Root account password set from the admin password (operator opted in)"
         fi
