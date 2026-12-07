@@ -886,6 +886,23 @@ class Appliance(Base):
         server_default=sa.text("'[]'::jsonb"),
     )
 
+    # #5368 — automatic k3s certificate renewal. k3s issues one-year
+    # certificates and only renews them when it starts, so the control plane
+    # hands a node a grant once its reported expiry is inside the renewal
+    # window, one node at a time (``services/appliance/k3s_cert_rotation``).
+    # ``k3s_cert_rotate_requested_at`` is the open grant (NULL = none); it is
+    # closed by the node reporting a renewed certificate, by a reported
+    # failure, or by its timeout. ``k3s_cert_rotate_last_attempt_at`` drives
+    # the back-off after a failure; ``k3s_cert_rotate_last_error`` is what the
+    # last failed attempt reported (NULL once one succeeds).
+    k3s_cert_rotate_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    k3s_cert_rotate_last_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    k3s_cert_rotate_last_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
+
     # ── #272 Phase 7 — control-plane cluster membership ──────────────
     # ``cluster_role`` is the appliance's settled role in the k3s
     # control-plane cluster:

@@ -764,6 +764,9 @@ backend/alembic/versions/e5c1b3d8f29a_ddns_inheritance.py:drop_column:96
 backend/alembic/versions/e5c1b3d8f29a_ddns_inheritance.py:drop_column:97
 backend/alembic/versions/e5c1b3d8f29a_ddns_inheritance.py:drop_column:98
 backend/alembic/versions/e5c1b3d8f29a_ddns_inheritance.py:drop_column:99
+backend/alembic/versions/e6b1d8a47c25_k3s_cert_rotation_and_default_rule.py:drop_column:90
+backend/alembic/versions/e6b1d8a47c25_k3s_cert_rotation_and_default_rule.py:drop_column:91
+backend/alembic/versions/e6b1d8a47c25_k3s_cert_rotation_and_default_rule.py:drop_column:92
 backend/alembic/versions/e6b2d94f1a37_dns_agent_bundle_renderer_revision.py:drop_column:41
 backend/alembic/versions/e6b2d94f1a37_dns_agent_bundle_renderer_revision.py:drop_column:42
 backend/alembic/versions/e6f12b9a3c84_tailscale_phase2_dns.py:drop_column:45

@@ -3567,6 +3567,15 @@ async def _matching_circuit_term_expiring_subjects(
 # ── Appliance k3s cert evaluator (#183 Phase 6) ────────────────────
 
 
+def _k3s_rotation_detail(a: Any) -> str:
+    """What the node's last renewal attempt reported, for the alert message."""
+    if a.k3s_cert_rotate_last_error:
+        return f" Last renewal attempt failed: {a.k3s_cert_rotate_last_error}."
+    if a.k3s_cert_rotate_requested_at is not None:
+        return " A renewal is in progress."
+    return " No renewal has been attempted yet; check the supervisor is heartbeating."
+
+
 async def _matching_k3s_api_cert_expiring_subjects(
     db: AsyncSession,
     rule: AlertRule,
@@ -3584,6 +3593,9 @@ async def _matching_k3s_api_cert_expiring_subjects(
     operator-actionable but not via this alert.
     """
     from app.models.appliance import Appliance  # noqa: PLC0415
+    from app.services.appliance.k3s_cert_rotation import (  # noqa: PLC0415
+        K3S_CERT_ROTATE_WINDOW_DAYS,
+    )
 
     threshold_days = rule.threshold_days or _DEFAULT_EXPIRING_THRESHOLD_DAYS
     cutoff = now + timedelta(days=threshold_days)
@@ -3621,8 +3633,9 @@ async def _matching_k3s_api_cert_expiring_subjects(
         message = (
             f"k3s API server cert on {a.hostname} {descriptor} "
             f"({a.k3s_api_cert_expires_at.isoformat()}, threshold "
-            f"{_thr(threshold_days)} d). k3s rotates this automatically; "
-            f"a restart of k3s.service should pick up a refreshed cert."
+            f"{_thr(threshold_days)} d). The supervisor renews it automatically "
+            f"once it is within {K3S_CERT_ROTATE_WINDOW_DAYS} days, one node at a time, "
+            f"so this alert means that did not happen.{_k3s_rotation_detail(a)}"
         )
         matches.append((str(a.id), a.hostname, message, sev))
     return matches

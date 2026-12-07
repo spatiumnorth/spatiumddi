@@ -151,6 +151,9 @@ from app.services.appliance.cluster_dns_group import (
 )
 from app.services.appliance.firewall import firewall_bundle
 from app.services.appliance.group_names import group_name_problem
+from app.services.appliance.k3s_cert_rotation import (
+    settle_and_grant as settle_and_grant_k3s_cert_rotation,
+)
 from app.services.appliance.lldp import lldp_bundle
 from app.services.appliance.netif import netif_bundle_safe
 from app.services.appliance.network_mtu import (
@@ -1974,6 +1977,12 @@ class SupervisorHeartbeatRequest(BaseModel):
     # (ISO-8601 UTC). None when not k3s; the heartbeat handler
     # leaves the column untouched in that case.
     k3s_api_cert_expires_at: datetime | None = None
+    # #5368 — outcome of the last k3s certificate rotation the host ran for a
+    # grant: ``ok`` / ``failed`` + the reason, and the grant id (echoed from
+    # ``k3s_cert_rotate_grant``) it applies to, so a stale result is ignored.
+    k3s_cert_rotate_result: Literal["ok", "failed"] | None = None
+    k3s_cert_rotate_error: str | None = Field(default=None, max_length=512)
+    k3s_cert_rotate_result_grant: int | None = None
     # #272 Phase 7 — control-plane cluster membership.
     # ``k3s_join_token`` is the seed's node-token (read by the PRIMARY's
     # supervisor from /var/lib/rancher/k3s/server/token); the backend
@@ -2163,6 +2172,12 @@ class SupervisorHeartbeatResponse(BaseModel):
     desired_next_boot_slot: Literal["slot_a", "slot_b"] | None = None
     desired_default_slot: Literal["slot_a", "slot_b"] | None = None
     reboot_requested: bool = False
+    # #5368 — the control plane's go to renew this node's k3s certificates
+    # (stop k3s, ``k3s certificate rotate``, start k3s). ``k3s_cert_rotate_grant``
+    # identifies the grant; the supervisor fires once per id and echoes it with
+    # the result. Only one node holds a grant at a time.
+    rotate_k3s_certs: bool = False
+    k3s_cert_rotate_grant: int | None = None
     # #786 — one-shot: reset the host's slot-upgrade sidecars + drop any
     # stranded trigger, so a cleared failure stays cleared instead of
     # being re-published on the next heartbeat.
@@ -3522,6 +3537,16 @@ async def _supervisor_heartbeat(
             row.reboot_requested_boot_id = None
             deliver_reboot = False
 
+    # #5368 — renew k3s's one-year certificates before they expire, one node
+    # at a time: settle this node's open grant, or hand it a new one.
+    rotate_grant = await settle_and_grant_k3s_cert_rotation(
+        db,
+        row,
+        reported_grant=body.k3s_cert_rotate_result_grant,
+        reported_result=body.k3s_cert_rotate_result,
+        reported_error=body.k3s_cert_rotate_error,
+    )
+
     # Retire clear_upgrade_requested on ACKNOWLEDGEMENT, not on a clock
     # (#786). The host's compliance is already observable: the clear's
     # whole job is to turn a ``failed`` sidecar into ``ready``, so the
@@ -3944,6 +3969,8 @@ async def _supervisor_heartbeat(
         desired_next_boot_slot=row.desired_next_boot_slot,  # type: ignore[arg-type]
         desired_default_slot=row.desired_default_slot,  # type: ignore[arg-type]
         reboot_requested=deliver_reboot,
+        rotate_k3s_certs=rotate_grant is not None,
+        k3s_cert_rotate_grant=rotate_grant,
         clear_upgrade_requested=deliver_clear_upgrade,
         cert_pem=row.cert_pem,
         ca_chain_pem=ca_chain_pem,
@@ -4341,6 +4368,9 @@ class ApplianceRow(BaseModel):
     # NULL on legacy compose appliances; drives the
     # ``k3s_api_cert_expiring`` alert rule.
     k3s_api_cert_expires_at: datetime | None
+    # #5368 — automatic renewal: an open grant, and the last failure reported.
+    k3s_cert_rotate_requested_at: datetime | None
+    k3s_cert_rotate_last_error: str | None
     # Issue #183 Phase 6 — operator-controlled CIDR allowlist for
     # direct kubeapi access on tcp/6443. Empty = proxy-only.
     kubeapi_expose_cidrs: list[str]
@@ -4541,6 +4571,8 @@ def _row_to_schema(row: Appliance) -> ApplianceRow:
         k3s_version=row.k3s_version,
         kubeconfig_set=row.kubeconfig_encrypted is not None,
         k3s_api_cert_expires_at=row.k3s_api_cert_expires_at,
+        k3s_cert_rotate_requested_at=row.k3s_cert_rotate_requested_at,
+        k3s_cert_rotate_last_error=row.k3s_cert_rotate_last_error,
         kubeapi_expose_cidrs=list(row.kubeapi_expose_cidrs or []),
         cluster_role=row.cluster_role,
         desired_cluster_role=row.desired_cluster_role,

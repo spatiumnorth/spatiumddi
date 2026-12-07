@@ -1,0 +1,96 @@
+#!/bin/bash
+# spatiumddi-k3s-cert-rotate — host-side k3s certificate renewal runner (#5368).
+#
+# k3s issues its certificates for one year and renews them only when it
+# starts. The control plane hands a node a renewal grant (one node at a time)
+# once its certificate is inside the renewal window; the supervisor writes
+# /var/lib/spatiumddi/release-state/k3s-cert-rotate-pending, whose first line
+# is the grant id. Flow:
+#
+#   1. stop k3s.service (``k3s certificate rotate`` needs k3s stopped; the
+#      pods keep running, the unit's KillMode is ``process``)
+#   2. ``k3s certificate rotate`` — new client + server certificates
+#   3. start k3s.service — ALWAYS, even when step 2 failed, so a failed
+#      rotation never leaves the node without a control plane
+#   4. write the k3s-cert-rotate-status sidecar the supervisor reports on its
+#      next heartbeat: ``state=ok|failed``, ``grant=<id>``, ``reason=...``
+#
+# A failure is reported, not retried here: the control plane backs the node
+# off and re-grants later. The trigger is removed in every case.
+
+set -euo pipefail
+
+# See spatiumddi-tz-reload: write through a temp name + rename so a symlink
+# planted at the name in the shared release-state directory is replaced, not
+# followed.
+state_write() {
+    local _dst="$1" _tmp
+    _tmp=$(mktemp "$(dirname -- "$_dst")/.$(basename -- "$_dst").XXXXXX") || return 1
+    if cat > "$_tmp" && chmod "${2:-0644}" "$_tmp" && mv -fT -- "$_tmp" "$_dst"; then
+        return 0
+    fi
+    rm -f -- "$_tmp"
+    return 1
+}
+
+STATE_DIR="${SPATIUM_RELEASE_STATE:-/var/lib/spatiumddi/release-state}"
+TRIGGER="$STATE_DIR/k3s-cert-rotate-pending"
+STATUS_SIDECAR="$STATE_DIR/k3s-cert-rotate-status"
+LOG_DIR="${SPATIUM_LOG_DIR:-/var/log/spatiumddi}"
+LOG="$LOG_DIR/k3s-cert-rotate.log"
+LOCK="${SPATIUM_K3S_ROTATE_LOCK:-/run/spatiumddi-k3s-cert-rotate.lock}"
+K3S_BIN="${SPATIUM_K3S_BIN:-/usr/local/bin/k3s}"
+SYSTEMCTL="${SPATIUM_SYSTEMCTL:-systemctl}"
+
+mkdir -p "$LOG_DIR" "$STATE_DIR"
+
+log() { printf '%s spatiumddi-k3s-cert-rotate: %s\n' "$(date -u +%FT%TZ)" "$*" | tee -a "$LOG"; }
+
+exec 9>"$LOCK"
+if ! flock -n 9; then
+    log "another instance is running — exiting"
+    exit 0
+fi
+
+if [ ! -f "$TRIGGER" ]; then
+    log "no trigger file — nothing to do"
+    exit 0
+fi
+
+grant="$(head -n1 "$TRIGGER" | tr -d '[:space:]')"
+rm -f "$TRIGGER"
+
+report() {  # report <state> <reason>
+    printf 'state=%s\ngrant=%s\nreason=%s\nat=%s\n' "$1" "$grant" "$2" "$(date -u +%FT%TZ)" \
+        | state_write "$STATUS_SIDECAR"
+}
+
+log "grant $grant: stopping k3s"
+if ! timeout 180 "$SYSTEMCTL" stop k3s.service 2>&1 | tee -a "$LOG"; then
+    log "ERROR: k3s did not stop"
+    # Still running or half-stopped: leave it as it was.
+    timeout 180 "$SYSTEMCTL" start k3s.service 2>&1 | tee -a "$LOG" || true
+    report failed "k3s_stop_failed"
+    exit 1
+fi
+
+reason=""
+if timeout 180 "$K3S_BIN" certificate rotate 2>&1 | tee -a "$LOG"; then
+    log "certificates rotated"
+else
+    log "ERROR: k3s certificate rotate failed"
+    reason="rotate_failed"
+fi
+
+if ! timeout 300 "$SYSTEMCTL" start k3s.service 2>&1 | tee -a "$LOG"; then
+    log "ERROR: k3s did not start"
+    report failed "${reason:+rotate_failed_and_}k3s_start_failed"
+    exit 1
+fi
+
+if [ -n "$reason" ]; then
+    report failed "$reason"
+    exit 1
+fi
+report ok ""
+log "OK"

@@ -597,6 +597,21 @@ _REBOOT_TRIGGER_FILE = Path(
 _REBOOT_FIRED_BOOT_MARKER = Path(
     "/var/lib/spatiumddi-host/release-state/reboot-fleet-fired-boot"
 )
+# #5368 — automatic k3s certificate renewal. The control plane's grant id is
+# written to the trigger; the host runner (spatiumddi-k3s-cert-rotate) removes
+# it, runs stop / ``k3s certificate rotate`` / start, and writes the status
+# sidecar (``state=ok|failed``, ``grant=<id>``, ``reason=...``). The fired
+# marker holds the last grant id fired, so one grant fires once however many
+# heartbeats carry it.
+_K3S_ROTATE_TRIGGER_FILE = Path(
+    "/var/lib/spatiumddi-host/release-state/k3s-cert-rotate-pending"
+)
+_K3S_ROTATE_STATUS_SIDECAR = Path(
+    "/var/lib/spatiumddi-host/release-state/k3s-cert-rotate-status"
+)
+_K3S_ROTATE_FIRED_MARKER = Path(
+    "/var/lib/spatiumddi-host/release-state/k3s-cert-rotate-fired-grant"
+)
 # #3008 — written by the console's F9 ("<boot_id>\n") when it cancels a
 # reboot. The heartbeat reports it so the control plane retires the request.
 _REBOOT_CANCEL_MARKER = Path(
@@ -1978,6 +1993,65 @@ def maybe_fire_reboot(reboot_requested: bool) -> bool:
         return True
     except OSError:
         return False
+
+
+def maybe_fire_k3s_cert_rotate(grant: int | None) -> bool:
+    """#5368 — ask the host runner to renew k3s's certificates, once per grant.
+
+    ``grant`` is the control plane's grant id (``rotate_k3s_certs`` with
+    ``k3s_cert_rotate_grant`` on the heartbeat response). The control plane
+    hands it to ONE node at a time, so this never needs a host-side lock; what
+    it must guarantee is that a grant fires once: a heartbeat that carries the
+    same grant again while the runner works (or after it failed) is a no-op.
+    A failed run is reported on the heartbeat and the control plane backs the
+    node off with a NEW grant later, never a retry here.
+
+    Appliance-only, like every trigger. Returns True when a trigger was written.
+    """
+    if detect_deployment_kind() != "appliance":
+        return False
+    if grant is None or isinstance(grant, bool) or grant <= 0:
+        return False
+    try:
+        fired = _K3S_ROTATE_FIRED_MARKER.read_text(encoding="utf-8").strip()
+    except OSError:
+        fired = ""
+    if fired == str(grant):
+        return False
+    try:
+        _K3S_ROTATE_TRIGGER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _K3S_ROTATE_TRIGGER_FILE.with_suffix(".new")
+        tmp.write_text(f"{grant}\n", encoding="utf-8")
+        tmp.replace(_K3S_ROTATE_TRIGGER_FILE)
+        _K3S_ROTATE_FIRED_MARKER.write_text(f"{grant}\n", encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def read_k3s_cert_rotate_result() -> dict[str, object]:
+    """The host runner's last verdict, for the heartbeat (#5368).
+
+    ``{"k3s_cert_rotate_result": "ok"|"failed", "k3s_cert_rotate_result_grant":
+    <id>, "k3s_cert_rotate_error": <reason>}``; ``{}`` when the runner never
+    ran. The control plane ignores a result whose grant is not its open one.
+    """
+    try:
+        text = _K3S_ROTATE_STATUS_SIDECAR.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    kv = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+    state = kv.get("state")
+    if state not in ("ok", "failed"):
+        return {}
+    out: dict[str, object] = {"k3s_cert_rotate_result": state}
+    try:
+        out["k3s_cert_rotate_result_grant"] = int(kv.get("grant", ""))
+    except ValueError:
+        return {}
+    if state == "failed":
+        out["k3s_cert_rotate_error"] = (kv.get("reason") or "rotation failed")[:200]
+    return out
 
 
 def maybe_fire_timezone(desired_timezone: str | None) -> bool:
@@ -3839,10 +3913,11 @@ _K3S_SERVING_CERT_CANDIDATES = (
 def read_k3s_api_cert_expiry() -> str | None:
     """Issue #183 Phase 6 — k3s server-cert ``Not After`` timestamp.
 
-    k3s rotates this cert automatically (1-year default). Surfacing
-    the expiry on the heartbeat lets the Fleet UI render an
-    "expires in N days" chip + drives the
-    ``k3s_api_cert_expiring`` alert rule at 30 / 7 day thresholds.
+    k3s issues this cert for one year and renews it only when it starts
+    (#5368: the control plane grants a renewal once the expiry is inside the
+    window, see ``maybe_fire_k3s_cert_rotate``). Surfacing the expiry on the
+    heartbeat lets the Fleet UI render an "expires in N days" chip, drives
+    that grant, and drives the ``k3s_api_cert_expiring`` alert rule.
 
     Returns the ISO-8601 UTC timestamp string the backend stores in
     ``Appliance.k3s_api_cert_expires_at``. ``None`` when the cert
@@ -5442,6 +5517,8 @@ def collect() -> dict[str, object]:
         # alerts. None when not k3s; the backend leaves the column
         # untouched on null.
         "k3s_api_cert_expires_at": k3s_api_cert_expires_at,
+        # #5368 — the host runner's last k3s certificate rotation verdict.
+        **(read_k3s_cert_rotate_result() if is_appliance else {}),
         # #272 Phase 7b — control-plane cluster join/leave telemetry.
         # ``k3s_join_token`` only present on the seed; join state from
         # the host runner's .state sidecar. All None on non-appliance.
