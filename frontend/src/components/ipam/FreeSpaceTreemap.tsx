@@ -125,7 +125,7 @@ export function FreeSpaceTreemap({
       }
       if (size > 0n) {
         out.push({
-          name: `Rest of block (${last.more_after.toLocaleString()} more free ranges)`,
+          name: `Rest of block (${last.more_after.toLocaleString()} more free ${pluralize(last.more_after, "range")})`,
           size: Math.max(1, bigFraction(size, parent.size) * 2 ** 48),
           addrs: size,
           kind: "free",

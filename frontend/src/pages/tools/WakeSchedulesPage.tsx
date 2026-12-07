@@ -1,3 +1,5 @@
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
+import { copyOrAlert } from "@/lib/clipboard";
 import { countNoun, pluralize } from "@/lib/count-noun";
 import { useMemo, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -530,7 +532,10 @@ function SchedulesTab() {
           <button
             type="button"
             className="shrink-0 text-muted-foreground hover:text-foreground"
-            onClick={() => setBanner(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setBanner(null);
+            }}
           >
             ✕
           </button>
@@ -1434,7 +1439,10 @@ function CalendarsTab() {
           <button
             type="button"
             className="shrink-0 text-muted-foreground hover:text-foreground"
-            onClick={() => setBanner(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setBanner(null);
+            }}
           >
             ✕
           </button>
@@ -3744,7 +3752,8 @@ function RouterSnippet({
 }) {
   const [copied, setCopied] = useState(false);
   const copy = () => {
-    navigator.clipboard?.writeText(code).then(() => {
+    void copyOrAlert(code).then((ok) => {
+      if (!ok) return;
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     });

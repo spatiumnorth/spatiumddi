@@ -1,3 +1,4 @@
+import { copyOrAlert } from "@/lib/clipboard";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -787,7 +788,8 @@ function ConfigTab({ serverId }: { serverId: string }) {
         <button
           type="button"
           onClick={() => {
-            navigator.clipboard.writeText(pretty).then(() => {
+            void copyOrAlert(pretty).then((ok) => {
+              if (!ok) return;
               setCopied(true);
               setTimeout(() => setCopied(false), 1500);
             });

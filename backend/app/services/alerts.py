@@ -388,6 +388,23 @@ RULE_TYPE_CLUSTER_DNS_DEGRADED = "cluster_dns_degraded"
 # not a clean bill of health.
 RULE_TYPE_APPLIANCE_STORAGE_DEGRADED = "appliance_storage_degraded"
 
+# Issue #4731: per-disk SMART health and wear, reported by the supervisor
+# (``cluster_health["disk_health"]``) and classified by
+# ``services/appliance/disk_health``. Subject = the appliance, one event per
+# node however many disks are affected. Two rules, so an operator can route
+# "a disk says it is failing" (act now) apart from "a disk is nearly worn
+# out" (plan a replacement): ``appliance_disk_smart_failing`` (SMART overall
+# health FAILED, pending / reallocated sectors, media errors, exhausted spare
+# capacity) and ``appliance_disk_wear_high`` (``threshold_percent`` of rated
+# life used, default 90). Both seeded DISABLED: SMART is hardware an operator
+# may not care about on a VM host, and a worn-out disk is a standing
+# condition that would notify on day one of an upgrade.
+RULE_TYPE_APPLIANCE_DISK_SMART_FAILING = "appliance_disk_smart_failing"
+# Kept equal to ``services/appliance/disk_health.DEFAULT_WEAR_THRESHOLD``
+# (a test pins it): the Fleet chip and the rule use the same default.
+DEFAULT_DISK_WEAR_THRESHOLD = 90
+RULE_TYPE_APPLIANCE_DISK_WEAR_HIGH = "appliance_disk_wear_high"
+
 # Issue #2240: an appliance's ``/var`` data partition filling. Subject =
 # appliance.
 #
@@ -459,6 +476,8 @@ _NODE_PRESSURE_RULE_NAME = "Node under sustained resource pressure"
 _CLUSTER_DNS_RULE_NAME = "Cluster DNS degraded"
 _APPLIANCE_STORAGE_RULE_NAME = "Appliance storage redundancy degraded"
 _APPLIANCE_DISK_RULE_NAME = "Appliance data partition (/var) filling"
+_APPLIANCE_DISK_SMART_RULE_NAME = "Appliance disk SMART failing"
+_APPLIANCE_DISK_WEAR_RULE_NAME = "Appliance disk wear high"
 # The warning threshold when the rule leaves ``threshold_percent`` NULL.
 _APPLIANCE_DISK_USAGE_DEFAULT_PCT = 80
 # Fixed, like ``_NODE_PRESSURE_FULL_CRITICAL_PCT``: a few points before the
@@ -591,6 +610,14 @@ RULE_TYPE_DNS_BLOCKLIST_FEED_STALE = "dns_blocklist_feed_stale"
 # last seen healthy is still rendered), so a stopped health-check dispatcher
 # leaves a dead member in the answer set with nothing else saying so.
 RULE_TYPE_DNS_POOL_HEALTH_STALE = "dns_pool_health_stale"
+
+# Issue #4732 — the receiving side of a zone transfer, per secondary server and
+# zone, from what the secondary's own agent reports. ``dns_secondary_transfer_failed``
+# fires once an estimated N consecutive refresh attempts have been missed;
+# ``dns_secondary_zone_stale`` when no refresh has worked within a multiple of
+# the SOA refresh, or the copy expires within the window. Both ship disabled.
+RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED = "dns_secondary_transfer_failed"
+RULE_TYPE_DNS_SECONDARY_ZONE_STALE = "dns_secondary_zone_stale"
 
 # Issue #4545 — a syslog forward target that opted into the DNS query log or
 # the DHCP activity log dropped entries because its collector could not keep up
@@ -811,12 +838,16 @@ RULE_TYPES = frozenset(
         RULE_TYPE_DHCP_RELAY_VIP_DIRECT_SOCKET,
         RULE_TYPE_DNS_BLOCKLIST_FEED_STALE,
         RULE_TYPE_DNS_POOL_HEALTH_STALE,
+        RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED,
+        RULE_TYPE_DNS_SECONDARY_ZONE_STALE,
         RULE_TYPE_LOG_FORWARD_DROPPING,
         RULE_TYPE_DNSSEC_MULTI_SIGNER,
         RULE_TYPE_NODE_PRESSURE,
         RULE_TYPE_CLUSTER_DNS_DEGRADED,
         RULE_TYPE_APPLIANCE_STORAGE_DEGRADED,
         RULE_TYPE_APPLIANCE_DISK_USAGE,
+        RULE_TYPE_APPLIANCE_DISK_SMART_FAILING,
+        RULE_TYPE_APPLIANCE_DISK_WEAR_HIGH,
         RULE_TYPE_APPLIANCE_HEARTBEAT_STALE,
         RULE_TYPE_POSTGRES_INSTANCE_UNHEALTHY,
         RULE_TYPE_DECOM_EXPIRING,
@@ -3763,7 +3794,10 @@ async def _matching_secret_expiring_subjects(
         message = (
             f"Supervisor mTLS certificate for appliance {a.hostname} "
             f"{_descriptor(days)} ({a.cert_expires_at.isoformat()}, threshold "
-            f"{_thr(threshold_days)} d). Re-key it from the Fleet drilldown."
+            f"{_thr(threshold_days)} d). Certificates renew on the appliance's "
+            f"heartbeat, so a certificate this close to expiry means the "
+            f"appliance is not heartbeating; check it, or re-key it from "
+            f"the Fleet drilldown."
         )
         matches.append((f"appliance_cert:{a.id}", f"{a.hostname} supervisor cert", message, sev))
 
@@ -4870,6 +4904,88 @@ async def _matching_dns_pool_health_stale_subjects(
     return matches
 
 
+async def _matching_dns_secondary_transfer_failed_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+    now: datetime | None = None,
+) -> list[tuple[str, str, str, str | None]]:
+    """``dns_secondary_transfer_failed`` — one event per secondary server and
+    zone whose refresh attempts have been missed ``threshold_percent`` times
+    in a row (default 3), or whose copy has expired (#4732).
+
+    The count is an estimate from the secondary's own timers (see
+    ``services.dns.secondary_health``), not one the daemon kept, and rndc
+    names no reason, so the message does not either. A zone in the Trash, a
+    paused or removing server, and a report older than half an hour are not
+    read. Auto-resolves when a refresh succeeds.
+    """
+    from app.services.dns import secondary_health as sh  # noqa: PLC0415
+
+    threshold = max(rule.threshold_percent or sh.DEFAULT_FAILURE_THRESHOLD, 1)
+    matches: list[tuple[str, str, str, str | None]] = []
+    for h in await sh.load_health(db, now=now, live_only=True):
+        if h.state != "expired" and h.failed_attempts < threshold:
+            continue
+        if h.state == "expired":
+            sev = "critical"
+            what = "has expired and the server now answers SERVFAIL for it"
+        else:
+            sev = "warning"
+            what = f"has missed about {h.failed_attempts} refresh attempts in a row"
+        matches.append(
+            (
+                f"{h.server_id}:{h.zone_id}",
+                f"{h.zone_name} on {h.server_name}",
+                f"Secondary '{h.server_name}': zone '{h.zone_name}' {what}. "
+                f"It keeps serving its last copy until it expires.",
+                sev,
+            )
+        )
+    return matches
+
+
+async def _matching_dns_secondary_zone_stale_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+    now: datetime | None = None,
+) -> list[tuple[str, str, str, str | None]]:
+    """``dns_secondary_zone_stale`` — one event per secondary server and zone
+    with no successful refresh within ``threshold_percent`` times the SOA
+    refresh (default 3), or whose copy expires within ``threshold_days``
+    (default 1), or has not been transferred at all for that long (#4732).
+    """
+    from app.services.dns import secondary_health as sh  # noqa: PLC0415
+
+    multiple = max(rule.threshold_percent or sh.DEFAULT_STALE_MULTIPLE, 1)
+    days = max(rule.threshold_days or sh.DEFAULT_EXPIRY_DAYS, 1)
+    matches: list[tuple[str, str, str, str | None]] = []
+    for h in await sh.load_health(
+        db,
+        now=now,
+        live_only=True,
+        stale_multiple=multiple,
+        expiry_window=timedelta(days=days),
+    ):
+        if h.state in ("expired", "expiring"):
+            sev = "critical"
+        elif h.state == "stale" or (
+            h.state in ("failing", "never_transferred")
+            and (h.refresh_age_seconds or 0) > multiple * (h.soa_refresh or 3600)
+        ):
+            sev = "warning"
+        else:
+            continue
+        matches.append(
+            (
+                f"{h.server_id}:{h.zone_id}",
+                f"{h.zone_name} on {h.server_name}",
+                f"Secondary '{h.server_name}': zone '{h.zone_name}' is out of date: {h.detail}.",
+                sev,
+            )
+        )
+    return matches
+
+
 def _daemon_degraded_source_text(reason: str) -> str:
     """The closing sentences of an ``agent_daemon_degraded`` message, worded by
     who actually reported (#2962). The agent's own report is the only case in
@@ -5413,6 +5529,115 @@ async def _matching_appliance_storage_subjects(
             )
         )
     return matches
+
+
+async def _matching_appliance_disk_health_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+    disk_rule: str,
+    wear_threshold: int,
+) -> list[tuple[str, str, str, str]]:
+    """Shared body of the two #4731 disk matchers.
+
+    ``disk_rule`` is ``smart`` or ``wear`` (``disk_health.RULE_*``);
+    ``wear_threshold`` is only the wear rule's own parameter, passed in so
+    the SMART rule never reads a column it does not declare. Reads the
+    ``disk_health`` block the supervisor folds into ``cluster_health`` and
+    classifies it through ``services/appliance/disk_health.evaluate_disks``,
+    the function behind the Fleet chip and the copilot tool.
+
+    Silent on revoked / unapproved rows, on supervisors that never reported
+    (UNKNOWN, not healthy) and on disks that hide SMART ("not available" is
+    not a finding). A reading that DISAPPEARS or goes stale (the hourly
+    collector stopped) holds an OPEN event at its existing severity instead
+    of resolving it: ``evaluate_all`` resolves every subject a pass leaves
+    out, and unknown is not recovered. Same hold as
+    ``appliance_storage_degraded``.
+    """
+    from app.models.alerts import AlertEvent  # noqa: PLC0415
+    from app.models.appliance import (  # noqa: PLC0415
+        APPLIANCE_STATE_APPROVED,
+        Appliance,
+    )
+    from app.services.appliance import disk_health  # noqa: PLC0415
+
+    rows = list(
+        (
+            await db.execute(
+                select(Appliance).where(
+                    Appliance.revoked_at.is_(None),
+                    Appliance.state == APPLIANCE_STATE_APPROVED,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    open_severity_by_subject: dict[str, str] = {
+        ev.subject_id: ev.severity
+        for ev in (
+            await db.execute(
+                select(AlertEvent).where(
+                    AlertEvent.rule_id == rule.id,
+                    AlertEvent.resolved_at.is_(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    }
+    matches: list[tuple[str, str, str, str]] = []
+    for a in rows:
+        subject_id = str(a.id)
+        ch = a.cluster_health if isinstance(a.cluster_health, dict) else {}
+        block = ch.get("disk_health")
+        if not disk_health.is_current(block):
+            held = open_severity_by_subject.get(subject_id)
+            if held is None:
+                continue  # never reported / not current: UNKNOWN, not an alarm
+            matches.append(
+                (
+                    subject_id,
+                    a.hostname,
+                    f"Disk health on {a.hostname} can no longer be read: the SMART "
+                    "collector has stopped reporting (it may have been rolled back "
+                    "to a slot that predates it). The open alert is left standing "
+                    "because unknown is not recovered.",
+                    held,
+                )
+            )
+            continue
+        findings = disk_health.evaluate_disks(block, wear_threshold=wear_threshold, rule=disk_rule)
+        if not findings:
+            continue
+        severity = disk_health.worst_severity(findings) or rule.severity
+        detail = " ".join(f.detail for f in findings)
+        matches.append((subject_id, a.hostname, f"Disks on {a.hostname}: {detail}", severity))
+    return matches
+
+
+async def _matching_appliance_disk_smart_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+) -> list[tuple[str, str, str, str]]:
+    """``appliance_disk_smart_failing`` (#4731)."""
+    return await _matching_appliance_disk_health_subjects(
+        db, rule, "smart", DEFAULT_DISK_WEAR_THRESHOLD
+    )
+
+
+async def _matching_appliance_disk_wear_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+) -> list[tuple[str, str, str, str]]:
+    """``appliance_disk_wear_high`` (#4731)."""
+    # ``is not None``, not ``or``: 0 is a legitimate (if loud) threshold.
+    threshold = (
+        int(rule.threshold_percent)
+        if rule.threshold_percent is not None
+        else DEFAULT_DISK_WEAR_THRESHOLD
+    )
+    return await _matching_appliance_disk_health_subjects(db, rule, "wear", threshold)
 
 
 def _var_usage(cluster_health: Any) -> tuple[int, int] | None:
@@ -6523,6 +6748,55 @@ async def seed_appliance_storage_alert_rule() -> None:
         await session.commit()
 
 
+async def seed_appliance_disk_health_alert_rules() -> None:
+    """Seed the two #4731 rules, DISABLED.
+
+    Keyed on ``name``: an operator who enables, retunes, renames or deletes
+    one is never overridden (a deleted one is re-created disabled at next
+    start, like the other startup-seeded infrastructure rules).
+    """
+    from app.db import AsyncSessionLocal  # noqa: PLC0415
+    from app.models.alerts import AlertRule  # noqa: PLC0415
+
+    specs = (
+        (
+            _APPLIANCE_DISK_SMART_RULE_NAME,
+            RULE_TYPE_APPLIANCE_DISK_SMART_FAILING,
+            None,
+            "Fires when an appliance's disk reports SMART overall-health FAILED "
+            "(critical), has sectors waiting to be remapped or already remapped, "
+            "logs media errors, or has run out of spare capacity. Silent on disks "
+            "that hide SMART (virtual disks, RAID volumes) and on supervisors too "
+            "old to report. Auto-resolves when the condition clears; a collector "
+            "that stops reporting holds an open alert rather than resolving it.",
+        ),
+        (
+            _APPLIANCE_DISK_WEAR_RULE_NAME,
+            RULE_TYPE_APPLIANCE_DISK_WEAR_HIGH,
+            DEFAULT_DISK_WEAR_THRESHOLD,
+            "Fires when an SSD / NVMe disk has used at least the threshold "
+            f"percentage of its rated endurance ({DEFAULT_DISK_WEAR_THRESHOLD}% by "
+            "default; critical at 100%). The planned-replacement warning for a "
+            "single-disk node with no RAID to absorb the failure.",
+        ),
+    )
+    async with AsyncSessionLocal() as session:
+        for name, rule_type, threshold, description in specs:
+            if await session.scalar(select(AlertRule).where(AlertRule.name == name)) is not None:
+                continue
+            session.add(
+                AlertRule(
+                    name=name,
+                    description=description,
+                    rule_type=rule_type,
+                    severity="warning",
+                    enabled=False,
+                    threshold_percent=threshold,
+                )
+            )
+        await session.commit()
+
+
 async def seed_postgres_instance_alert_rule() -> None:
     """Seed the #2856 rule, ENABLED by default.
 
@@ -7000,6 +7274,59 @@ async def seed_dns_pool_health_stale_alert_rule() -> None:
                 notify_smtp=False,
             )
         )
+        await session.commit()
+
+
+_DNS_SECONDARY_RULES: tuple[tuple[str, str, str, str], ...] = (
+    (
+        RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED,
+        "DNS secondary zone transfer failing",
+        "warning",
+        "Fires for each secondary server and zone whose refresh attempts have "
+        "failed several times in a row (estimated from the secondary's own SOA "
+        "timers), or whose copy has expired. A secondary keeps serving its old "
+        "copy until it expires and then answers SERVFAIL. Resolves when a "
+        "transfer succeeds.",
+    ),
+    (
+        RULE_TYPE_DNS_SECONDARY_ZONE_STALE,
+        "DNS secondary zone stale",
+        "warning",
+        "Fires for each secondary server and zone with no successful refresh "
+        "within a multiple of its SOA refresh interval, or whose copy expires "
+        "within the configured window. Resolves on the next successful transfer.",
+    ),
+)
+
+
+async def seed_dns_secondary_alert_rules() -> None:
+    """Seed the #4732 rules, DISABLED by default.
+
+    Neither reads anything on an install with no secondary zone, and each
+    needs a threshold the operator should choose for their estate, so the
+    operator opts in. Keyed on ``name``; one the operator renamed or enabled
+    is never overridden.
+    """
+    from app.db import AsyncSessionLocal  # noqa: PLC0415
+    from app.models.alerts import AlertRule  # noqa: PLC0415
+
+    async with AsyncSessionLocal() as session:
+        for rule_type, name, severity, description in _DNS_SECONDARY_RULES:
+            existing = await session.scalar(select(AlertRule).where(AlertRule.name == name))
+            if existing is not None:
+                continue
+            session.add(
+                AlertRule(
+                    name=name,
+                    description=description,
+                    rule_type=rule_type,
+                    severity=severity,
+                    enabled=False,
+                    notify_syslog=True,
+                    notify_webhook=True,
+                    notify_smtp=False,
+                )
+            )
         await session.commit()
 
 
@@ -8549,6 +8876,8 @@ _RULE_TYPE_MODULE: dict[str, str] = {
     RULE_TYPE_DNSSEC_MULTI_SIGNER: "core.dns",
     RULE_TYPE_DNS_BLOCKLIST_FEED_STALE: "core.dns",
     RULE_TYPE_DNS_POOL_HEALTH_STALE: "core.dns",
+    RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED: "core.dns",
+    RULE_TYPE_DNS_SECONDARY_ZONE_STALE: "core.dns",
     RULE_TYPE_VOICE_LEASE_COUNT_BELOW: "core.dhcp",
     RULE_TYPE_STALE_RESERVATION: "core.dhcp",
     RULE_TYPE_UNKNOWN_MAC_IN_STATIC_RANGE: "core.dhcp",
@@ -8874,6 +9203,15 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                 stale_pools = await _matching_dns_pool_health_stale_subjects(db, rule, now)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in stale_pools]
                 subject_type = "dns_pool"
+            elif rule.rule_type == RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED:
+                xfer_failed = await _matching_dns_secondary_transfer_failed_subjects(db, rule, now)
+                matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in xfer_failed]
+                # "<server id>:<zone id>": one subject per secondary and zone.
+                subject_type = "dns_secondary_zone"
+            elif rule.rule_type == RULE_TYPE_DNS_SECONDARY_ZONE_STALE:
+                zone_stale = await _matching_dns_secondary_zone_stale_subjects(db, rule, now)
+                matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in zone_stale]
+                subject_type = "dns_secondary_zone"
             elif rule.rule_type == RULE_TYPE_AGENT_CONFIG_REJECTED:
                 rejected = await _matching_agent_config_rejected_subjects(db, rule)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in rejected]
@@ -8931,6 +9269,14 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
             elif rule.rule_type == RULE_TYPE_APPLIANCE_STORAGE_DEGRADED:
                 storage_hits = await _matching_appliance_storage_subjects(db, rule)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in storage_hits]
+                subject_type = "appliance"
+            elif rule.rule_type == RULE_TYPE_APPLIANCE_DISK_SMART_FAILING:
+                smart_hits = await _matching_appliance_disk_smart_subjects(db, rule)
+                matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in smart_hits]
+                subject_type = "appliance"
+            elif rule.rule_type == RULE_TYPE_APPLIANCE_DISK_WEAR_HIGH:
+                wear_hits = await _matching_appliance_disk_wear_subjects(db, rule)
+                matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in wear_hits]
                 subject_type = "appliance"
             elif rule.rule_type == RULE_TYPE_APPLIANCE_DISK_USAGE:
                 disk_hits = await _matching_appliance_disk_usage_subjects(db, rule, now)

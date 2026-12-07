@@ -1,7 +1,7 @@
 """DHCP DISCOVER-rate readings per client MAC and per relay (#4737).
 
 Revision ID: d5b2f8a3c6e1
-Revises: c4d8e1a7b9f2
+Revises: d7b3a9f15c42
 Create Date: 2026-11-27 09:00:00
 
 The DHCP agent's opt-in DISCOVER watch ships the client MACs and relays whose
@@ -18,7 +18,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "d5b2f8a3c6e1"
-down_revision: str | None = "c4d8e1a7b9f2"
+down_revision: str | None = "d7b3a9f15c42"
 branch_labels = None
 depends_on = None
 

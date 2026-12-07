@@ -39,6 +39,7 @@ import {
   Route,
   Server,
   Bird,
+  Database,
   Shield,
   ShieldAlert,
   ShieldCheck,
@@ -62,6 +63,7 @@ import {
   merakiApi,
   cloudApi,
   netbirdApi,
+  ddiMirrorApi,
   tailscaleApi,
   unifiApi,
   platformHealthApi,
@@ -90,6 +92,7 @@ import {
   type MerakiOrg,
   type CloudEndpoint,
   type NetbirdInstance,
+  type DDIMirrorTarget,
   type TailscaleTenant,
   type UnifiController,
   type PlatformHealthResponse,
@@ -621,6 +624,7 @@ function AttentionAgentsPanel({
   servers,
   dnsGroups,
   dhcpGroups,
+  dhcpGroupsFailed = false,
 }: {
   servers: {
     id: string;
@@ -637,6 +641,9 @@ function AttentionAgentsPanel({
   }[];
   dnsGroups: DNSServerGroup[];
   dhcpGroups: DHCPServerGroup[];
+  /** The DHCP groups read failed (#5138): a server that names a group we
+   *  could not read is unknown, not "ungrouped". */
+  dhcpGroupsFailed?: boolean;
 }) {
   function groupFor(s: (typeof servers)[number]): {
     id: string | null;
@@ -647,6 +654,8 @@ function AttentionAgentsPanel({
       return { id: g?.id ?? null, name: g?.name ?? "ungrouped" };
     }
     const g = dhcpGroups.find((x) => x.id === s.server_group_id);
+    if (!g && dhcpGroupsFailed && s.server_group_id)
+      return { id: s.server_group_id, name: "—" };
     return { id: g?.id ?? null, name: g?.name ?? "ungrouped" };
   }
 
@@ -1645,7 +1654,7 @@ export function DashboardPage() {
   });
   // Single groups fetch — drives both the DHCP server-row group-name
   // lookup and the HA panel (groups with >= 2 Kea members).
-  const { data: dhcpGroups = [] } = useQuery({
+  const { data: dhcpGroups = [], error: dhcpGroupsError } = useQuery({
     queryKey: ["dhcp-groups"],
     queryFn: dhcpApi.listGroups,
     refetchInterval: pollUnlessRefused(30_000),
@@ -1684,6 +1693,9 @@ export function DashboardPage() {
   const tailscaleEnabled = settings?.integration_tailscale_enabled ?? false;
   const unifiEnabled = settings?.integration_unifi_enabled ?? false;
   const netbirdEnabled = settings?.integration_netbird_enabled ?? false;
+  // #4729 — migration tooling, so its switch is the feature module, not an
+  // ``integration_*_enabled`` settings flag.
+  const ddiMirrorEnabled = useModuleOn("migration.ddi_mirror");
   const { data: k8sClusters = [], error: k8sClustersError } = useQuery<
     KubernetesCluster[]
   >({
@@ -1705,6 +1717,13 @@ export function DashboardPage() {
       queryKey: ["tailscale-tenants"],
       queryFn: tailscaleApi.listTenants,
       enabled: tailscaleEnabled,
+    });
+  const { data: ddiMirrorTargets = [], error: ddiMirrorTargetsError } =
+    useQuery<DDIMirrorTarget[]>({
+      queryKey: ["ddi-mirror-targets"],
+      queryFn: ddiMirrorApi.list,
+      enabled: ddiMirrorEnabled,
+      refetchInterval: pollUnlessRefused(30_000),
     });
   const { data: netbirdInstances = [], error: netbirdInstancesError } =
     useQuery<NetbirdInstance[]>({
@@ -2336,6 +2355,7 @@ export function DashboardPage() {
               servers={attentionServers}
               dnsGroups={dnsGroups}
               dhcpGroups={dhcpGroups}
+              dhcpGroupsFailed={!!dhcpGroupsError}
             />
           </WidgetErrorBoundary>
         )}
@@ -2857,13 +2877,28 @@ export function DashboardPage() {
                   DHCP Servers ({dhcpServers.length})
                 </h3>
                 <span className="text-[11px] text-muted-foreground">
-                  {dhcpGroups.length} group
-                  {dhcpGroups.length === 1 ? "" : "s"}
-                  {haGroups.length > 0 &&
-                    ` · ${haGroups.length} HA pair${haGroups.length === 1 ? "" : "s"}`}
+                  {dhcpGroupsError ? (
+                    "groups unavailable"
+                  ) : (
+                    <>
+                      {dhcpGroups.length} group
+                      {dhcpGroups.length === 1 ? "" : "s"}
+                      {haGroups.length > 0 &&
+                        ` · ${haGroups.length} HA pair${haGroups.length === 1 ? "" : "s"}`}
+                    </>
+                  )}
                 </span>
               </div>
             </div>
+            {dhcpGroupsError && (
+              <div
+                role="alert"
+                className="border-b px-4 py-2 text-xs"
+                data-testid="dhcp-groups-error"
+              >
+                <ListReadError error={dhcpGroupsError} what="DHCP groups" />
+              </div>
+            )}
             <div className="overflow-x-auto">
               <div className="min-w-[520px] divide-y">
                 {dhcpServers.map((s) => {
@@ -2879,7 +2914,12 @@ export function DashboardPage() {
                       status={
                         !s.agent_approved ? "pending" : (s.status ?? "unknown")
                       }
-                      groupName={group?.name ?? "ungrouped"}
+                      groupName={
+                        group?.name ??
+                        (dhcpGroupsError && s.server_group_id
+                          ? "—"
+                          : "ungrouped")
+                      }
                       lastSeen={s.last_health_check_at}
                       maintenance={s.maintenance_mode}
                       configApplyStatus={s.config_apply_status}
@@ -2943,7 +2983,8 @@ export function DashboardPage() {
             cloudEnabled ||
             tailscaleEnabled ||
             unifiEnabled ||
-            netbirdEnabled) && (
+            netbirdEnabled ||
+            ddiMirrorEnabled) && (
             <div className="space-y-1.5">
               {ipamFilterActive && (
                 <p className="px-1 text-[10px] uppercase tracking-wide text-muted-foreground">
@@ -2974,6 +3015,8 @@ export function DashboardPage() {
                 unifiControllers={unifiControllers}
                 netbirdEnabled={netbirdEnabled}
                 netbirdInstances={netbirdInstances}
+                ddiMirrorEnabled={ddiMirrorEnabled}
+                ddiMirrorTargets={ddiMirrorTargets}
                 // A failed refetch over rows already read keeps the rows.
                 errors={{
                   k8s: k8sClusters.length ? null : k8sClustersError,
@@ -2995,6 +3038,9 @@ export function DashboardPage() {
                   meraki: merakiOrgs.length ? null : merakiOrgsError,
                   cloud: cloudEndpoints.length ? null : cloudEndpointsError,
                   unifi: unifiControllers.length ? null : unifiControllersError,
+                  ddiMirror: ddiMirrorTargets.length
+                    ? null
+                    : ddiMirrorTargetsError,
                 }}
               />
             </div>
@@ -3706,6 +3752,8 @@ function IntegrationsPanel({
   unifiControllers,
   netbirdEnabled,
   netbirdInstances,
+  ddiMirrorEnabled,
+  ddiMirrorTargets,
   errors = {},
 }: {
   kubernetesEnabled: boolean;
@@ -3730,6 +3778,8 @@ function IntegrationsPanel({
   unifiControllers: UnifiController[];
   netbirdEnabled: boolean;
   netbirdInstances: NetbirdInstance[];
+  ddiMirrorEnabled: boolean;
+  ddiMirrorTargets: DDIMirrorTarget[];
   /** Each list read's error, by column: a refused list is not an empty one (#4855). */
   errors?: Record<string, unknown>;
 }) {
@@ -3744,6 +3794,7 @@ function IntegrationsPanel({
   const hasTailscale = tailscaleEnabled;
   const hasUnifi = unifiEnabled;
   const hasNetbird = netbirdEnabled;
+  const hasDdiMirror = ddiMirrorEnabled;
   const cols = [
     hasK8s,
     hasDocker,
@@ -3756,6 +3807,7 @@ function IntegrationsPanel({
     hasTailscale,
     hasUnifi,
     hasNetbird,
+    hasDdiMirror,
   ].filter(Boolean).length;
   const totalTargets =
     clusters.length +
@@ -3768,7 +3820,8 @@ function IntegrationsPanel({
     cloudEndpoints.length +
     tailscaleTenants.length +
     unifiControllers.length +
-    netbirdInstances.length;
+    netbirdInstances.length +
+    ddiMirrorTargets.length;
   return (
     <div className="rounded-lg border bg-card">
       <div className="flex items-center justify-between border-b px-4 py-2.5">
@@ -3797,6 +3850,7 @@ function IntegrationsPanel({
           cols === 9 && "md:grid-cols-9 md:divide-x md:divide-y-0",
           cols === 10 && "md:grid-cols-10 md:divide-x md:divide-y-0",
           cols === 11 && "md:grid-cols-11 md:divide-x md:divide-y-0",
+          cols === 12 && "md:grid-cols-12 md:divide-x md:divide-y-0",
         )}
       >
         {hasK8s && (
@@ -4304,6 +4358,50 @@ function IntegrationsPanel({
                       }
                       lastSyncedAt={t.last_synced_at}
                       lastSyncError={t.last_sync_error}
+                      intervalSeconds={t.sync_interval_seconds}
+                      enabled={t.enabled}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+        {hasDdiMirror && (
+          <div className="min-w-0">
+            <Link
+              to="/admin/ddi-mirror"
+              className="flex items-center gap-1.5 bg-muted/30 px-4 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground hover:bg-muted/50"
+            >
+              <Database className="h-3 w-3" />
+              DDI mirror ({errors.ddiMirror ? "–" : ddiMirrorTargets.length})
+              <span className="ml-auto text-[10px] text-muted-foreground/70">
+                view all →
+              </span>
+            </Link>
+            {ddiMirrorTargets.length === 0 || errors.ddiMirror ? (
+              <p className="px-4 py-3 text-[11px] italic text-muted-foreground">
+                <ListEmpty error={errors.ddiMirror} what="mirror sources">
+                  No sources registered.
+                </ListEmpty>
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <div className="min-w-[520px] divide-y">
+                  {ddiMirrorTargets.map((t) => (
+                    <IntegrationRow
+                      key={t.id}
+                      to={`/admin/ddi-mirror`}
+                      name={t.name}
+                      subtitle={t.base_url}
+                      meta={
+                        t.object_count != null
+                          ? countNoun(t.object_count, "object")
+                          : "—"
+                      }
+                      lastSyncedAt={t.last_synced_at}
+                      lastSyncError={t.last_sync_error}
+                      lastSyncWarning={t.last_sync_warning}
                       intervalSeconds={t.sync_interval_seconds}
                       enabled={t.enabled}
                     />
@@ -4912,7 +5010,10 @@ export function ConformityPanel() {
             </Link>
           </div>
           {pdfError && (
-            <p className="text-[11px] text-red-600 dark:text-red-400">
+            <p
+              role="alert"
+              className="text-[11px] text-red-600 dark:text-red-400"
+            >
               {pdfError}
             </p>
           )}
@@ -5574,7 +5675,10 @@ function IntegrationsDashboardTabPanel() {
               </span>
             </div>
             {e.error_detail && (
-              <p className="mt-0.5 truncate font-mono text-[10px] text-red-600 dark:text-red-400">
+              <p
+                role="alert"
+                className="mt-0.5 truncate font-mono text-[10px] text-red-600 dark:text-red-400"
+              >
                 {e.error_detail}
               </p>
             )}

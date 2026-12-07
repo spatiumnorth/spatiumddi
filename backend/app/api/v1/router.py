@@ -33,6 +33,7 @@ from app.api.v1.conformity import router as conformity_router
 from app.api.v1.custom_fields.router import router as custom_fields_router
 from app.api.v1.cutover import router as cutover_router
 from app.api.v1.dashboards import router as dashboards_router
+from app.api.v1.ddi_mirror import router as ddi_mirror_router
 from app.api.v1.dhcp import router as dhcp_router
 from app.api.v1.dhcp.agents import router as dhcp_agents_router
 from app.api.v1.dhcp.ra_routers import router as ra_routers_router
@@ -50,6 +51,7 @@ from app.api.v1.dnsbl import router as dnsbl_router
 from app.api.v1.docker import router as docker_router
 from app.api.v1.domains import router as domains_router
 from app.api.v1.e911 import router as e911_router
+from app.api.v1.e911.resolution_log import router as e911_resolution_log_router
 from app.api.v1.firewall_feeds.router import public_router as firewall_feeds_public_router
 from app.api.v1.firewall_feeds.router import router as firewall_feeds_router
 from app.api.v1.fortinet.router import router as fortinet_router
@@ -79,6 +81,8 @@ from app.api.v1.ownership import (
 )
 from app.api.v1.panos import router as panos_router
 from app.api.v1.pcap import router as pcap_router
+from app.api.v1.phpipam_import.router import router as phpipam_import_router
+from app.api.v1.presence import router as presence_router
 from app.api.v1.proxmox import router as proxmox_router
 from app.api.v1.reports import router as reports_router
 from app.api.v1.requests import router as requests_router
@@ -292,6 +296,14 @@ api_v1_router.include_router(
     tags=["e911"],
     dependencies=[Depends(require_module("network.e911")), Depends(wake_publishing)],
 )
+# The resolution trail (#3598) has its own permission, so it is its own router
+# rather than a route on the one gated on ``e911_location``.
+api_v1_router.include_router(
+    e911_resolution_log_router,
+    prefix="/e911",
+    tags=["e911"],
+    dependencies=[Depends(require_module("network.e911"))],
+)
 include_token_scoped(
     api_v1_router,
     dns_router,
@@ -430,6 +442,14 @@ api_v1_router.include_router(
     dependencies=[Depends(require_module("migration.cutover")), Depends(wake_publishing)],
 )
 api_v1_router.include_router(
+    ddi_mirror_router,
+    prefix="/migration/ddi-mirror",
+    tags=["ddi-mirror"],
+    # 404 when the module is off. NO wake_publishing: the mirror writes only its
+    # own store and never touches an agent config bundle.
+    dependencies=[Depends(require_module("migration.ddi_mirror"))],
+)
+api_v1_router.include_router(
     netbox_import_router,
     prefix="/ipam/import/netbox",
     tags=["netbox-import"],
@@ -438,6 +458,14 @@ api_v1_router.include_router(
     # no agent long-poll to wake (contrast dns_import / dhcp_import which
     # DO carry wake_publishing).
     dependencies=[Depends(require_module("ipam.import.netbox"))],
+)
+api_v1_router.include_router(
+    phpipam_import_router,
+    prefix="/ipam/import/phpipam",
+    tags=["phpipam-import"],
+    # 404 when the module is off. NO wake_publishing: phpIPAM, like NetBox,
+    # seeds IPAM rows only and touches no DNS / DHCP agent config bundle.
+    dependencies=[Depends(require_module("ipam.import.phpipam"))],
 )
 api_v1_router.include_router(
     network_router,
@@ -451,6 +479,7 @@ api_v1_router.include_router(
     new_devices_router,
     dependencies=[Depends(require_module("security.new_device_watch")), Depends(wake_publishing)],
 )
+api_v1_router.include_router(presence_router)
 api_v1_router.include_router(
     block_sync_router,
     dependencies=[Depends(require_module("security.block_sync"))],

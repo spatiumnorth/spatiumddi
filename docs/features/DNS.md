@@ -857,6 +857,10 @@ DNSServerOptions.minimal_responses: bool            -- default false; emit "mini
 DNSServerOptions.tcp_clients: int | null            -- optional; max simultaneous TCP clients
 DNSServerOptions.clients_per_query: int | null      -- optional; starting per-query duplicate-client cap
 DNSServerOptions.max_clients_per_query: int | null  -- optional; ceiling for clients_per_query
+DNSServerOptions.recursive_clients: int | null      -- optional; "recursive-clients" cap on simultaneous recursive lookups
+DNSServerOptions.serve_stale_enabled: bool          -- default false; "stale-answer-enable yes;" (answer from expired cache)
+DNSServerOptions.stale_answer_ttl: int | null       -- optional; "stale-answer-ttl", only rendered while serve-stale is on
+DNSServerOptions.max_stale_ttl: int | null          -- optional; "max-stale-ttl", only rendered while serve-stale is on
 ```
 
 - **BIND9:** renders into `options {}`:
@@ -877,7 +881,7 @@ DNSServerOptions.max_clients_per_query: int | null  -- optional; ceiling for cli
 - **Defaults are a no-op.** With `rrl_enabled=false`, `minimal_responses=false`, and the optional knobs unset, the rendered `named.conf` is byte-identical to before the feature existed — adding it never changes an existing group's behavior until an operator opts in.
 - **PowerDNS:** authoritative `pdns_server` has no RRL equivalent; the project's answer there is a **dnsdist front** (Phase 2 — see below). These RRL/amplification knobs are BIND9-only.
 - **Recommended starting point** for an internet-facing authoritative server: `rrl_enabled=true`, `responses-per-second≈15`, `window=15`, `slip=2`, exempt your own secondaries. Run with `log-only=true` first and watch the drop counters before enforcing.
-- UI: **DNS → Server Group → Server Options → "Rate limiting (RRL) & amplification"** card.
+- UI: **DNS → a server group → Options → "Rate limiting (RRL) & amplification"** card.
 - MCP: `find_dns_rate_limit_settings` (read-only) reports the posture per group.
 - **Observability (Phase 3 — shipped):** the BIND9 agent ships `RateDropped` + `RateSlipped` from the statistics-channels XML as `rate_dropped` / `rate_slipped` on the per-minute `dns_metric_sample`; the server detail modal's Stats tab draws an **"RRL drops/s"** line (shown once a server has dropped anything), and the default-off **`dns_rate_limit_dropping`** alert rule fires when drops over a 15-minute window clear a floor (`min_free_addresses`, default 100) — i.e. the server is actively shedding a flood. Auto-resolves when it subsides.
 
@@ -896,7 +900,7 @@ DNSServerOptions.dnsdist_dynblock_seconds: int           -- dynamic block durati
 
 - The PowerDNS agent renders only the **rate-limit rules** (`MaxQPSIPRule` + `TCAction`/`DropAction`, `dynBlockRulesGroup:setQueryRate`) into a shared `dnsdist-rules.conf`; the dnsdist **front is a separate container** whose entrypoint composes those rules onto its base (`setLocal(:53)` + `newServer → dns-powerdns:53`) and reloads on change. **pdns never moves port** — the front forwards to pdns:53 over the network, fully decoupled from pdns's lifecycle. With dnsdist disabled the front is a plain pass-through (safe no-op).
 - **Deploy the front:** compose `--profile dns-powerdns-with-dnsdist` (alongside `--profile dns-powerdns`); point DNS clients at the front (host `:5455` in the dev compose). **docker-compose only for now** — the k8s/appliance front (a dnsdist Deployment fronting the hostNetwork pdns DaemonSet) is a follow-up.
-- UI: **DNS → Server Group → Server Options → "dnsdist front (PowerDNS)"** card. MCP `find_dns_rate_limit_settings` reports the dnsdist posture alongside RRL.
+- UI: **DNS → a server group → Options → "dnsdist front (PowerDNS)"** card. MCP `find_dns_rate_limit_settings` reports the dnsdist posture alongside RRL.
 
 ### 3.9 Options Precedence
 
@@ -1119,8 +1123,8 @@ DDNS is safe to call repeatedly. If the resolved hostname matches what's already
 1. **Pick a subnet** with a DNS forward + reverse zone already assigned.
 2. Open the subnet editor → **Dynamic DNS (from DHCP)** section → toggle **Enabled**, pick a policy, optionally set a domain override or TTL. Save.
 3. Make sure the subnet's DNS group has at least one healthy server (BIND9 via agent, or Windows DNS — Path A or B).
-4. Ensure **Settings → DHCP Lease Sync** is enabled (the agentless poll loop — currently the only lease source that fires DDNS).
-5. Issue a lease on the Windows DHCP scope covering the subnet. Wait for the next poll (default 5 min) or hit **Sync Leases** on the server detail page.
+4. For an agentless DHCP source (Windows DHCP, FortiGate), ensure **Settings → DHCP Lease Sync** is enabled — that poll loop is how their leases arrive. A Kea agent needs nothing here: it reports leases itself (`POST /api/v1/dhcp/agents/lease-events`) and those fire DDNS too.
+5. Issue a lease on a scope covering the subnet. For a Windows scope, wait for the next poll (default 5 min) or hit **Sync Leases** on the server detail page; a Kea lease is published as soon as the agent reports it.
 6. The IPAM subnet page shows the IP with its hostname; the DNS zone shows the matching A + PTR.
 
 ### Not-yet (planned follow-ups)
@@ -1491,6 +1495,78 @@ Where to change it:
 - Docker Compose: `DNS_BIND9_MEM_LIMIT` in `.env` (default `2g`).
 - Raw manifests: edit `k8s/dns/bind9-statefulset.yaml`.
 
+### Blocklist memory on PowerDNS and Technitium (#4277)
+
+The BIND9 figures above (§8.0, and "What a view costs in memory" in §2) do
+not carry over to the other drivers, and only one of them applies a
+blocklist at all.
+
+- **PowerDNS: nothing to measure.** The agent runs `pdns_server`
+  (Authoritative) only. RPZ is a Recursor feature, so the agent does not
+  apply the bundle's blocklists: it logs `powerdns_blocklists_unsupported`
+  and the group answers normally (`agent/dns/spatium_dns_agent/drivers/powerdns.py`,
+  `capabilities()["rpz"]` is `false`). A PowerDNS group that subscribes to
+  lists therefore costs no blocklist memory and blocks nothing. Use a
+  BIND9 group, or block upstream of the PowerDNS tier.
+- **Technitium (agent-managed driver): measured.** The agent flattens every
+  list into one server-wide blocked set and loads it through
+  `settings/set` then `blocked/flush` + `blocked/import` in chunks of 5,000
+  names (§8, DNS_DRIVERS §4B.3d). The `technitium_api` (agentless) driver
+  applies no blocklists. Technitium has no views, so there is no per-view
+  multiplier: a second view does not exist, and per-view lists collapse into
+  the one set.
+
+**Method.** The same three lists as the BIND9 run (#4183), fetched on
+2026-11-18 and parsed with the control plane's own feed parser, deduplicated
+first-writer-wins across lists, plus 300 manual entries: AdGuard DNS filter
+(190,361 owners), HaGeZi TIF mini (163,948 new after dedup), StevenBlack
+unified hosts (59,947 new) and the 300 manual entries, 414,556 distinct
+owners in all (the BIND9 run had 416,344; the lists move). Technitium
+`15.6.2` (the version `agent/dns/images/technitium` pins, the upstream image,
+Ubuntu 24.04 and .NET 10) ran in a fresh container with no memory limit, and
+the agent's own `_blocking_payload` and `_apply_blocking` applied the lists
+cumulatively, one list per step. Each step waited 20 s, applied, then waited
+60 s. Resident figures are the daemon's `VmRSS` in MiB (the cgroup's
+`memory.current` and `anon` run about 50 MiB and 80 MiB lower), sampled every
+100 ms for the peak. Each point was run 3 times on fresh containers and the
+**median** is shown (settled figures agreed within about 8 %; peaks vary more, as noted).
+Host: Intel i5-8500T, 6 cores, 15.5 GiB, Debian 13 (kernel 6.12), Docker
+29.9, shared with other jobs. Measured, not estimated.
+
+| Technitium 15.6.2, cumulative | Entries | Settled RSS | Peak during apply | Load time |
+|---|---|---|---|---|
+| Idle, no list | 0 | 86 | n/a | n/a |
+| + AdGuard DNS filter | 190,361 | 454 | 450 | 7.7 s |
+| + HaGeZi TIF mini | 354,309 | 699 | 703 | 21 s |
+| + StevenBlack unified | 414,256 | 866 | 1,021 | 28 s |
+| + 300 manual entries (re-apply) | 414,556 | 862 | 943 (range 859 - 1,283) | 29 s |
+| Cold restart, set on disk | 414,556 | 854 | n/a | n/a |
+
+- **Per-entry cost** is about **1.9 kB per blocked name** at every size
+  ((866 - 86) MiB / 414k), against about 1.1 kB per owner per view on BIND9.
+  Technitium costs more per entry but has no per-view factor, so on a group
+  with one view BIND9 is the smaller of the two, and on a group with two
+  views they are about level.
+- **An edit costs a full reload.** The driver flushes and re-imports the
+  whole set whenever it differs from the live one, so adding 300 names to a
+  414k set peaked like a fresh load (up to 1,283 MiB in one run; the
+  other two stayed under 960, because .NET returns memory when it likes).
+  There is no incremental path like BIND9's (#4191). Plan for the peak, which
+  can sit 300 - 400 MiB above settled, and leave the container limit above
+  it: the Technitium images set no limit of their own.
+- **The agent adds to it.** The process that applies the bundle peaked at
+  218 MiB (190k entries) to 360 MiB (414k) in these runs, in the same
+  container as the daemon in a real deployment.
+- **Sizing note.** For Technitium, budget about 100 MiB for the daemon at
+  idle, plus about 2 kB per blocked name, plus the agent's apply peak
+  (about 0.9 kB per name), plus 400 MiB headroom for the flush-and-import
+  peak. 414k names then comes to roughly 1.6 GiB.
+- **Not measured:** arm64, query load or cache fill, and Technitium's own
+  list subscription (URL lists it downloads itself), which SpatiumDDI does
+  not use. The control plane's memory warning is BIND9-only
+  (`memory_estimate.py` returns nothing for a group without a BIND9 server),
+  so no per-flavour constant was added to it.
+
 **When the limit is hit.** named is killed inside the pod and the
 orchestrator restarts the container into the same config, so a list that
 does not fit is a crash loop on that server. From the restart on, the server
@@ -1795,8 +1871,9 @@ measured ~7 s on a 464k-entry feed, because it rewrites every row in one
 transaction); to **By syntax** by refreshing the feed, since stored rows
 do not remember which syntax they came from. The old boolean
 `feed_entries_are_wildcard` is still read in responses (false only for
-**Never**) and still accepted on write (true = **Always**, false =
-**Never**); send `feed_wildcard_mode` instead.
+**Never**) and still accepted on write: on create, true = **Always** and false =
+**Never**; on update it is applied only when it differs from what the list
+reads as, so true leaves a **By syntax** list as it is. Send `feed_wildcard_mode` instead.
 
 Two related behaviours worth knowing:
 
@@ -1932,6 +2009,50 @@ same rule the spreadsheet import uses below. So "replace" makes the file's
 scope match the file for the records the operator owns, not the whole zone.
 The UI has no view picker and imports into the shared records; in a group
 with views it says so.
+
+### Apply a template to an existing zone (#2183)
+
+The zone-template catalog (`GET /api/v1/dns/zone-templates`) also feeds the
+zone's **Data ▾ → Apply template…** dialog, so a zone that already exists can
+take a template's records without typing them. Pick a template, fill its
+parameters, **Preview**, then **Apply**. Over REST:
+
+| | |
+|---|---|
+| Preview | `POST /api/v1/dns/groups/{gid}/zones/{zid}/apply-template/preview` with `{template_id, params, view_id?}`. Writes nothing. |
+| Apply | `POST …/zones/{zid}/apply-template` with the same body plus `skip_conflicts` (default `false`). 201 with `{created, present, skipped, target_serial}`. |
+
+Both need write on `dns_record` (and read, as the record list does); a token
+bound to other zones is refused with 403. The preview classifies each record:
+
+| Status | Meaning |
+|---|---|
+| `add` | New; apply writes it. |
+| `present` | An identical record exists (same view, name, type, value, priority / weight / port; TTL is not compared). Skipped, so applying twice writes nothing twice. |
+| `conflict` | A CNAME clash at that name (RFC 2181 §10.1, the rule the record API applies), or a second `v=spf1` / `v=DMARC1` / `v=STSv1` / `v=TLSRPTv1` TXT at a name that already holds a different one. Shown with the existing record; never overwritten. |
+| `unsupported` | A DNS server in the zone's group cannot carry it (for example CAA on a provider without it), or it is a LUA record and the caller is not a superadmin. |
+
+Apply refuses with a 409 listing the problems while any record is a
+`conflict` or `unsupported`, unless `skip_conflicts` is true, which writes the
+`add` records and leaves the rest alone. Every record goes through the record
+API's validators (owner and value rules, the BIND `check-names` rule,
+absolute-target rule, driver gates). The write is the bulk-create path: one
+serial bump, one dispatch to the group's servers (agent wake), and one
+`apply_template` audit row carrying the template id, version, parameters and
+counts, in the same transaction as the records.
+
+Catalog entries may carry a `version` and a `source` (the RFC the records come
+from). Built-in templates added with this feature: **CAA** (RFC 8659),
+**MTA-STS** (RFC 8461) and **TLS-RPT** (RFC 8460). The Copilot has two
+read-only tools, `find_zone_templates` and `preview_zone_template`; there is
+deliberately no apply tool, because a multi-record write is the shape the
+Copilot does not get a commit for.
+
+Not part of this: remembering which records a template created (re-apply with
+new parameters, remove template), merging an `include:` into an existing SPF
+record, list-valued parameters (one SRV per DC), and the vendor mail
+templates (Microsoft 365, Google Workspace), which wait for vendor-sourced
+values.
 
 ### Spreadsheet import / export — CSV and XLSX (#2139)
 
@@ -3013,11 +3134,13 @@ on :53 stays up, so turning DoT on never cuts off existing clients.
 The listeners serve a certificate from the existing
 `appliance_certificate` store — the same one behind the Web UI cert and
 the embedded ACME client (#438). Issue or upload once under
-Appliance → Fleet → Web UI Certificate, then point the group at it
-(`dns_server_options.tls_certificate_id`). On Docker Compose or Kubernetes
-the same store is on Fleet as **TLS certificates** (upload / CSR / Let's
-Encrypt; only activating a certificate as the Web UI certificate is
-appliance-specific), and it is also reachable through the API —
+**Certificates** (left menu, Administration → Identity; the page is
+`/admin/certificates`), then point the group at it
+(`dns_server_options.tls_certificate_id`; the group's certificate picker has a
+**Manage certificates** link to the page). The page is the same on every
+install type — Docker Compose and Kubernetes included — and offers upload /
+CSR / Let's Encrypt; only activating a certificate as the Web UI certificate is
+appliance-specific. The store is also reachable through the API —
 `POST /api/v1/appliance/tls/upload` (PEM + key),
 `POST /api/v1/appliance/tls/csr`, or `POST /api/v1/appliance/acme/issue`
 for Let's Encrypt. The group's certificate picker lists whatever is stored
@@ -3421,6 +3544,39 @@ analytics roll up across the selection. The selection is always narrowed
 to the servers the caller may read. See
 [`OBSERVABILITY.md` §4½](../OBSERVABILITY.md).
 
+### 21.5 Filtering by view, and exporting the log (issues #4170, #4171)
+
+The DNS Queries tab's filter bar has a **View** select for split-horizon
+groups. It lists the selected server's (or group's) *configured* views, so a
+view can be picked before it has had traffic; the "By view" analytics card
+sets the same filter. While a view filter is on, a chip in the bar names it,
+and **Clear** resets it. With "All servers" selected the select is hidden
+(views belong to one group), but an active view still shows its chip. The
+Copilot's `query_dns_query_log` and `find_dns_queries` tools both take a
+`view`.
+
+**Export CSV / Export JSONL** downloads exactly the rows the current filters
+select (scope, search, QType, Client IP, View, Result, Since). The same is
+available by API, with the filters as query parameters and the same read
+permission as the query log:
+
+```
+GET /api/v1/logs/dns-queries/export.csv?server_id=…&view=external&rcode=NXDOMAIN
+GET /api/v1/logs/dns-queries/export.jsonl?group_id=…&since=2026-11-14T00:00:00Z
+```
+
+Columns: `ts` (UTC, ISO 8601), `server`, `client_ip`, `client_port`, `qname`,
+`qclass`, `qtype`, `flags`, `view`, `rcode`, `answer_count`, `raw`. A blank
+`rcode` means the outcome was never recorded, as in the grid. The file is
+streamed, newest first, capped at 100,000 rows; the response headers
+`X-Export-Rows`, `X-Export-Row-Cap` and `X-Export-Truncated` say what it
+holds, and the page shows a "narrow the filter" note when it was capped. CSV
+cells starting with `=`, `+`, `-` or `@` are prefixed with `'`. Every export
+writes an `audit_log` row (`action=export`, `resource_type=dns_query_log`)
+whose `new_value` holds the filter, format and row count. The filename is
+`dns-queries-<server or group>-<UTC YYYYMMDDTHHMMZ>.<csv|jsonl>`. The DHCP
+activity tab has no export yet.
+
 ---
 
 ## 22. Zone name scope — public, private, undelegated (issue #986)
@@ -3610,3 +3766,48 @@ health-checked DNS round-robin.
   - Manual enable / disable per member, like a load-balancer pool
 - **Driver-agnostic** — members render as regular A/AAAA records via the normal record pipeline, so BIND9 + Windows DNS serve them unchanged
 - **Tradeoff (UI-warned)** — TTL races. DNS is cached client-side; a member dropping out doesn't take effect until TTL expires. This is not a real L4/L7 load balancer. Default TTL is 30 s with an inline pointer to the LB-mapping roadmap item.
+
+## 24. Secondary zone health (issue #4732)
+
+Drift (§12) and the zone-transfer log look at the primary. Nothing said whether
+a **secondary** received a zone and kept it current: one whose transfers fail
+keeps serving its old copy until the SOA expire timer runs out and then answers
+SERVFAIL.
+
+**What is reported.** A BIND9 agent reads each secondary / stub zone it holds
+from `rndc zonestatus` (the serial, `next refresh`, `expires`) and the SOA
+timers off the SOA it serves, and posts them every two minutes to
+`POST /api/v1/dns/agents/secondary-state`. They are stored per server and zone
+in `dns_secondary_zone_state`; every time column is NULL until reported, and
+NULL is "unknown", never "fine". Other drivers do not report yet.
+
+**What is derived.** `expires` is the last good refresh plus the SOA expire, so
+the control plane works the last successful refresh out from it, and a refresh
+is due one SOA refresh after that and retried every SOA retry. Missed attempts
+are therefore an **estimate** from the secondary's own timers; rndc names no
+failure reason, so none is shown. named never refreshes or retries faster than
+5 minutes whatever the SOA says, so those two timers are floored at 300 s, and a
+report is judged as of the moment it was taken. A copy named has dropped
+(`zone not loaded`, once it expires) is reported `loaded: false`, which closes
+its expiry. `expiring` needs a missed refresh as well as an expiry inside the
+rule's window. Verified against BIND 9.20.30 / 9.20.31. States: `in_sync`, `lagging` (behind the
+newest copy any server of the group holds), `stale`, `failing`, `expiring`,
+`expired`, `never_transferred`.
+
+**Where it shows.** Server detail, Zones tab, **Secondary health**;
+`GET /api/v1/dns/servers/{id}/secondary-health` and
+`GET /api/v1/dns/groups/{gid}/zones/{zid}/secondary-health`; and the
+`find_dns_secondary_health` Copilot tool.
+
+**Alerts**, both seeded **disabled** (Alerts, then enable). One event per
+secondary server and zone, so a single failing server is named:
+
+* `dns_secondary_transfer_failed`: an estimated N consecutive missed refreshes
+  (default 3), or an expired copy (critical).
+* `dns_secondary_zone_stale`: no successful refresh within N x the SOA refresh
+  (default 3), or the copy expires within the window (default 1 day, critical).
+
+A zone in the Trash, a paused server, a server in maintenance or being removed,
+and a report older than 30 minutes are never evaluated (a silent agent is
+`server_unreachable`'s). Restoring the zone resumes evaluation; purging it
+deletes its rows and closes its alerts.

@@ -67,6 +67,7 @@ from app.services.dhcp.stats import (
     active_lease_count,
 )
 from app.services.ipam.utilization import recount_subnets_and_blocks
+from app.services.log_stream_forward import prune_filter_ids
 
 router = APIRouter(
     prefix="/servers",
@@ -669,6 +670,10 @@ async def create_server(body: ServerCreate, db: DB, user: SuperAdmin) -> ServerR
     # dance entirely so the UI doesn't show a bogus "Approve" button.
     if is_agentless(body.driver):
         s.agent_approved = True
+        # #5010 — nothing has probed this server yet; "active" (the column
+        # default) would claim a health nobody checked. The first health
+        # check, queued below, sets active or unreachable.
+        s.status = "pending"
     db.add(s)
     await db.flush()
 
@@ -693,7 +698,21 @@ async def create_server(body: ServerCreate, db: DB, user: SuperAdmin) -> ServerR
         collect_wake(dhcp_group_channel(s.server_group_id))
     await db.commit()
     await db.refresh(s)
+    if s.status == "pending":
+        _queue_first_health_check(s.id)
     return ServerResponse.from_model(s)
+
+
+def _queue_first_health_check(server_id: uuid.UUID) -> None:
+    """Probe a just-created agentless server now (#5010) rather than at the
+    next sweep. Fire-and-forget: a broker outage must not fail the create —
+    the periodic sweep picks the server up."""
+    from app.tasks.dhcp_health import check_dhcp_server_health  # noqa: PLC0415
+
+    try:
+        check_dhcp_server_health.delay(str(server_id))
+    except Exception:  # noqa: BLE001
+        logger.warning("dhcp_first_health_check_not_queued", server_id=str(server_id))
 
 
 @router.get("/{server_id}", response_model=ServerResponse)
@@ -742,6 +761,11 @@ async def update_server(
         refusal = await server_join_refusal(db, s, target_group)
         if refusal is not None:
             raise HTTPException(status_code=422, detail=refusal)
+    # The stored credential belongs to the driver it was entered for (a WinRM
+    # login, a FortiGate token, nothing for Kea) and the dialog draws only the
+    # chosen driver's fields, so a driver switch drops it instead of asking for
+    # it on a move (#5136, #5137); the new driver's are entered as on create.
+    driver_switched = target_driver != s.driver
     require_secret_with_destination_change(
         s,
         {
@@ -749,7 +773,7 @@ async def update_server(
             "credentials": sent_server_credential(body.windows_credentials, body.cloud_credentials),
         },
         destination=("host", "port"),
-        secrets={"credentials": s.credentials_encrypted},
+        secrets={"credentials": None if driver_switched else s.credentials_encrypted},
     )
     before = snapshot(s, changes)
     for k, v in changes.items():
@@ -796,6 +820,9 @@ async def update_server(
     #   * dict with any subset of fields → decrypt-merge-reencrypt (so the
     #     UI can change just the transport/port/tls without re-typing the
     #     password).
+    credentials_dropped = driver_switched and bool(s.credentials_encrypted)
+    if driver_switched:
+        s.credentials_encrypted = None
     winrm_diff: dict[str, dict[str, Any]] = {}
     if body.windows_credentials is not None:
         if isinstance(body.windows_credentials, WindowsCredentialsInput):
@@ -883,6 +910,8 @@ async def update_server(
         audit_payload["cloud_credentials_updated"] = changes["cloud_credentials_updated"]
     if "cloud_credentials_cleared" in changes:
         audit_payload["cloud_credentials_cleared"] = True
+    if credentials_dropped:
+        audit_payload["credentials_cleared_on_driver_switch"] = True
 
     write_audit(
         db,
@@ -925,6 +954,7 @@ async def delete_server(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> None:
         resource_id=str(s.id),
         resource_display=s.name,
     )
+    await prune_filter_ids(db, "dhcp_server_ids", [s.id], user=user, deleted=s.name)  # #5219
     await db.delete(s)
     if gid is not None:
         collect_wake(dhcp_group_channel(gid))
