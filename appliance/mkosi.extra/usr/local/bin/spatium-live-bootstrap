@@ -22,7 +22,10 @@
 # Nothing here survives reboot: the password is set on a live tmpfs
 # overlay (chpasswd updates /etc/shadow which lives on the overlay,
 # not on real storage), and the wizard explicitly excludes the live
-# sshd_config drop-in + password file from the install-time rsync.
+# sshd_config drop-in + password file from the install-time rsync. The
+# same goes for /etc/motd: the install-time rsync skips it, and
+# spatium-install's _scrub_live_session restores the image's own motd and
+# locks root's hash before the target's /etc is snapshotted.
 
 set -eu
 

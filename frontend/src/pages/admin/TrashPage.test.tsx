@@ -175,6 +175,38 @@ describe("a zone restore that holds records back (#3188)", () => {
   });
 });
 
+describe("a restore that warns without leaving a row behind (#5215)", () => {
+  it("keeps the dialog open and lists the warning", async () => {
+    list.mockResolvedValue({ items: [entry(2)], total: 1 });
+    restore.mockResolvedValue({
+      batch_id: "b-1",
+      restored: 2,
+      skipped: [],
+      held_back: [],
+      warnings: [
+        "10.108.0.20: its DNS zone zb.example. is in the Trash, so the address is published in the subnet's zone instead",
+      ],
+    });
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TrashPage />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByText("Restore"));
+    const buttons = await screen.findAllByRole("button", { name: "Restore" });
+    fireEvent.click(buttons[buttons.length - 1]);
+    await screen.findByText(
+      /10\.108\.0\.20: its DNS zone zb\.example\. is in the Trash/,
+    );
+    expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
+    expect(screen.queryByText(/left in the Trash/)).toBeNull();
+  });
+});
+
 describe("a restore that leaves nothing behind", () => {
   it("still closes the dialog", async () => {
     list.mockResolvedValue({ items: [entry(2)], total: 1 });
@@ -372,6 +404,22 @@ describe("a parent still in the Trash (#1957)", () => {
     expect(restore).toHaveBeenCalledTimes(3);
   });
 
+  it("keeps the dialog open and lists the parent restore's warnings (#5215)", async () => {
+    await openParentFirst("dhcp_scope", "sc-1", "scope-a");
+    restore.mockResolvedValueOnce({
+      batch_id: "b",
+      restored: 2,
+      skipped: [],
+      held_back: [],
+      warnings: ["10.108.0.20: its DNS zone zb.example. is in the Trash, so"],
+    });
+    restore.mockResolvedValueOnce({ batch_id: "b", restored: 1, skipped: [] });
+    fireEvent.click(screen.getByText("Restore scope-a first"));
+    await screen.findByText(/10\.108\.0\.20: its DNS zone zb\.example\./);
+    expect(restore).toHaveBeenCalledTimes(3);
+    expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
+  });
+
   it("still lists the parent's leftovers when the row's retry then fails (#3505)", async () => {
     await openParentFirst();
     restore.mockResolvedValueOnce(heldBack);
@@ -495,6 +543,28 @@ describe("the list (#1961, #1962)", () => {
         expect.objectContaining({ offset: 100, limit: 100 }),
       ),
     );
+  });
+
+  it("reads the list again each time the page opens (#4872)", async () => {
+    list.mockResolvedValue({
+      items: [entry(1)],
+      total: 1,
+      limit: 100,
+      offset: 0,
+    });
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: 30_000 } },
+    });
+    const ui = (
+      <QueryClientProvider client={qc}>
+        <TrashPage />
+      </QueryClientProvider>
+    );
+    const first = render(ui);
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+    first.unmount();
+    render(ui);
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
   });
 
   it("steps back when the page it is on empties", async () => {
@@ -713,5 +783,24 @@ describe("the dialogs announce what happened (#3525)", () => {
     fireEvent.click(buttons[buttons.length - 1]);
     await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
     expect(screen.getByRole("alert").textContent).toMatch(/Still referenced/);
+  });
+
+  it("says when Delete permanently is queued for approval", async () => {
+    list.mockResolvedValue({ items: [entry(1)], total: 1 });
+    permanentDelete.mockResolvedValue({
+      status: 202,
+      data: { change_request_id: "cr-1", status: "pending" },
+    });
+    renderPage();
+    fireEvent.click(await screen.findByText("Delete"));
+    const buttons = await screen.findAllByRole("button", {
+      name: "Delete permanently",
+    });
+    fireEvent.click(buttons[buttons.length - 1]);
+    await screen.findByText(/Submitted for approval/);
+    expect(
+      screen.queryAllByRole("button", { name: "Delete permanently" }).length,
+    ).toBe(buttons.length - 1);
+    expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
   });
 });
