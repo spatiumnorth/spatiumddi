@@ -1086,8 +1086,8 @@ function StatsTab({ serverId }: { serverId: string }) {
         <p className="text-[11px] text-muted-foreground">
           Top-N rollups computed against the parsed BIND9 query log (24&nbsp;h
           retention) — {analytics.data.total_queries.toLocaleString()}{" "}
-          {pluralize(analytics.data.total_queries, "query", "queries")}
-          in window.
+          {pluralize(analytics.data.total_queries, "query", "queries")} in
+          window.
         </p>
       )}
     </div>
