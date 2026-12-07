@@ -39,6 +39,7 @@ from app.models.cutover import (
 )
 from app.models.ddi_mirror import DDIMirrorObject, DDIMirrorTarget
 from app.models.dhcp import (
+    DHCPAgentBundle,
     DHCPClientClass,
     DHCPConfigOp,
     DHCPFailoverRelationship,
@@ -258,6 +259,7 @@ __all__ = [
     "Router",
     "VLAN",
     "VRF",
+    "DHCPAgentBundle",
     "DHCPServerGroup",
     "DHCPServer",
     "DHCPFailoverRelationship",

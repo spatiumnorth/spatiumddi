@@ -1,7 +1,7 @@
 """Commercial-DDI live mirror — target + mirrored object tables (#4729).
 
 Revision ID: b7e2d94f1a63
-Revises: c4d8e1a7b9f2
+Revises: d4a7c18e6b92
 Create Date: 2026-11-27 12:00:00
 
 ``ddi_mirror_target`` holds one commercial DDI estate (Infoblox first) with its
@@ -21,7 +21,7 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 revision: str = "b7e2d94f1a63"
-down_revision: str | None = "c4d8e1a7b9f2"
+down_revision: str | None = "d4a7c18e6b92"
 branch_labels = None
 depends_on = None
 

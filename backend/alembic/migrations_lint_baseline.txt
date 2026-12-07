@@ -569,6 +569,7 @@ backend/alembic/versions/d3f8b6c02a41_branding_banners_and_logo.py:drop_column:1
 backend/alembic/versions/d3f8b6c02a41_branding_banners_and_logo.py:drop_column:160
 backend/alembic/versions/d3f8b6c02a41_branding_banners_and_logo.py:drop_table:151
 backend/alembic/versions/d4a18b20e3c7_dhcp_mac_blocks.py:drop_table:83
+backend/alembic/versions/d4a7c18e6b92_drop_unmapped_gss_tsig_columns.py:drop_column:47
 backend/alembic/versions/d4a8b2e6f193_dns_group_tsig_key.py:drop_column:40
 backend/alembic/versions/d4a8b2e6f193_dns_group_tsig_key.py:drop_column:41
 backend/alembic/versions/d4a8b2e6f193_dns_group_tsig_key.py:drop_column:42
@@ -774,6 +775,8 @@ backend/alembic/versions/e7a2c91d4f60_metallb_control_plane_vip.py:drop_column:6
 backend/alembic/versions/e7a2c91d4f60_metallb_control_plane_vip.py:drop_column:68
 backend/alembic/versions/e7a3c0d519f4_rogue_dhcp_detection.py:drop_table:121
 backend/alembic/versions/e7a3c0d519f4_rogue_dhcp_detection.py:drop_table:124
+backend/alembic/versions/e7a3c91d5b28_dhcp_agent_bundle.py:drop_column:64
+backend/alembic/versions/e7a3c91d5b28_dhcp_agent_bundle.py:drop_table:65
 backend/alembic/versions/e7a3f1c0d294_appliance_syslog_settings.py:drop_column:82
 backend/alembic/versions/e7a3f1c0d294_appliance_syslog_settings.py:drop_column:84
 backend/alembic/versions/e7b2d4c81f06_audit_chain_checkpoint.py:drop_table:41
