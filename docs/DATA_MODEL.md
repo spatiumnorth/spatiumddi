@@ -257,7 +257,7 @@ memfile.
 | Model | Table | Key FKs / constraints |
 |---|---|---|
 | `DHCPServerGroup` | `dhcp_server_group` | unique `name` |
-| `DHCPServer` | `dhcp_server` | `group_id` (`SET NULL`), optional `appliance_id` (`CASCADE`); unique `name`; unique `agent_id` |
+| `DHCPServer` | `dhcp_server` | `server_group_id` (`SET NULL`), optional `appliance_id` (`CASCADE`); unique `name`; unique `agent_id` |
 | `DHCPScope` | `dhcp_scope` | `group_id` + `subnet_id` (`CASCADE`); unique `(group_id, subnet_id)`; optional `pxe_profile_id` (`SET NULL`) |
 | `DHCPPool` | `dhcp_pool` | `scope_id` (`CASCADE`) |
 | `DHCPStaticAssignment` | `dhcp_static_assignment` | `scope_id` (`CASCADE`); unique `(scope_id, mac_address)` and `(scope_id, ip_address)` |

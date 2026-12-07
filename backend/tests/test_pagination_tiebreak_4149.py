@@ -23,7 +23,12 @@ from app.core.security import create_access_token, hash_password
 from app.models.auth import User
 from app.models.dhcp import DHCPLease, DHCPServer
 
-API_DIR = pathlib.Path(__file__).resolve().parents[1] / "app" / "api"
+APP_DIR = pathlib.Path(__file__).resolve().parents[1] / "app"
+# Paged queries are built in app/api and, for reports and Copilot tools, in
+# app/services (#5079: the stale-IP report's query lives there).
+SCANNED_DIRS = ("api", "services")
+# Sort keys other than ``.id`` that are unique per row and so already total.
+UNIQUE_SORT_KEYS = ("AuditLog.seq",)  # assigned from audit_log_seq_seq, one value per row
 
 
 def _chain_has_offset(node: ast.AST) -> ast.Call | None:
@@ -44,14 +49,15 @@ def _chain_has_offset(node: ast.AST) -> ast.Call | None:
 
 def test_adhoc_paginated_orderings_end_in_id() -> None:
     offenders: list[str] = []
-    for path in API_DIR.rglob("*.py"):
-        rel = "app/api/" + path.relative_to(API_DIR).as_posix()
+    paths = sorted(p for d in SCANNED_DIRS for p in (APP_DIR / d).rglob("*.py"))
+    for path in paths:
+        rel = "app/" + path.relative_to(APP_DIR).as_posix()
         for node in ast.walk(ast.parse(path.read_text())):
             ob = _chain_has_offset(node)
             if ob is None or not ob.args:
                 continue
             tail = ast.unparse(ob.args[-1])
-            if ".id" not in tail:
+            if ".id" not in tail and not any(k in tail for k in UNIQUE_SORT_KEYS):
                 offenders.append(f"{rel}:{ob.lineno} ORDER BY ... {tail}")
     assert (
         not offenders

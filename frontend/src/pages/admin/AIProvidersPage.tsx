@@ -1,3 +1,7 @@
+import {
+  armRemovalFocus,
+  handOffFocusOnRemove,
+} from "@/components/ui/focus-return";
 import { pluralize } from "@/lib/count-noun";
 import { useState } from "react";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
@@ -466,6 +470,7 @@ function ProviderEditor({
 
         {tab === "connection" && testResult && (
           <div
+            role={testResult.ok ? "status" : "alert"}
             className={`rounded-md border px-3 py-2 text-sm ${
               testResult.ok
                 ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
@@ -749,6 +754,7 @@ export function AIProvidersPage() {
         options: payload.options ?? {},
       });
     },
+    onMutate: () => setTestResult(null),
     onSuccess: (r) => setTestResult(r),
     onError: (err: unknown) =>
       setTestResult({
@@ -768,6 +774,7 @@ export function AIProvidersPage() {
         setRowTestId(null);
       }
     },
+    onMutate: () => setTestResult(null),
     onSuccess: (r) => setTestResult(r),
     onError: (err: unknown) =>
       setTestResult({
@@ -973,8 +980,10 @@ export function AIProvidersPage() {
                       aria-label="Delete provider"
                       title="Delete provider"
                       onClick={() => {
-                        if (confirm(`Delete provider "${p.name}"?`))
+                        if (confirm(`Delete provider "${p.name}"?`)) {
+                          armRemovalFocus();
                           deleteMut.mutate(p.id);
+                        }
                       }}
                       className="rounded-md border px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-destructive"
                     >
@@ -995,6 +1004,7 @@ export function AIProvidersPage() {
 
         {testResult && !editor && (
           <div
+            role={testResult.ok ? "status" : "alert"}
             className={`rounded-md border px-3 py-2 text-sm ${
               testResult.ok
                 ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
@@ -1014,7 +1024,10 @@ export function AIProvidersPage() {
                 </span>
               )}
               <button
-                onClick={() => setTestResult(null)}
+                onClick={(e) => {
+                  handOffFocusOnRemove(e.currentTarget);
+                  setTestResult(null);
+                }}
                 className="ml-auto text-xs opacity-70 hover:opacity-100"
               >
                 dismiss

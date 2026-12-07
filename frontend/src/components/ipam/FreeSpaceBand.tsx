@@ -123,7 +123,7 @@ export function FreeSpaceBand({
           start: bigFraction(start, parent.size),
           width: bigFraction(size, parent.size),
           kind: "free",
-          label: `Free — rest of the block after ${last.network} (${last.more_after.toLocaleString()} more free ranges not listed)`,
+          label: `Free — rest of the block after ${last.network} (${last.more_after.toLocaleString()} more free ${pluralize(last.more_after, "range")} not listed)`,
           size,
         });
       }

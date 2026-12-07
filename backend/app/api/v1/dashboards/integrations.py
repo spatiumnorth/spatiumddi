@@ -366,6 +366,11 @@ _PANELS: tuple[tuple[str, str, str, Any, str], ...] = (
 )
 
 
+# The tab lists panels alphabetically by their label, as the sidebar lists
+# integrations (#5076); _PANELS itself stays in the order they were added.
+_PANELS_BY_LABEL = tuple(sorted(_PANELS, key=lambda row: row[1].casefold()))
+
+
 @router.get(
     "/integrations/summary",
     response_model=IntegrationsDashboardSummary,
@@ -383,11 +388,13 @@ async def integrations_summary(db: DB, current_user: CurrentUser) -> Integration
     now = datetime.now(UTC)
     enabled_modules = await get_enabled_modules(db)
 
-    readable = [row for row in _PANELS if user_has_permission(current_user, "read", row[4])]
+    readable = [
+        row for row in _PANELS_BY_LABEL if user_has_permission(current_user, "read", row[4])
+    ]
     readable_types = [row[4] for row in readable]
     withheld = [
         WithheldIntegration(kind=row[0], label=row[1])
-        for row in _PANELS
+        for row in _PANELS_BY_LABEL
         if row not in readable and row[2] in enabled_modules
     ]
 

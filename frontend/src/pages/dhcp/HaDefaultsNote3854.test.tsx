@@ -37,7 +37,7 @@ it("names the 2 s heartbeat as SpatiumDDI's own, not Kea's", async () => {
   const note = (await screen.findByText("HA Hook Tuning")).nextElementSibling!;
   const text = note.textContent ?? "";
   expect(text).not.toMatch(/Defaults match Kea/);
-  expect(text).toMatch(/Heartbeat Delay is SpatiumDDI/);
+  expect(text).toMatch(/SpatiumDDI's own\s+choice: the 2 s Heartbeat Delay/);
   expect(text).toMatch(/Kea documents 10 s/);
   const hb = screen.getByText("Heartbeat Delay (ms)", { selector: "label" })
     .nextElementSibling as HTMLInputElement;

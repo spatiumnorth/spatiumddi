@@ -856,6 +856,7 @@ export function AlertsPage() {
                           onClick={() => {
                             del.reset();
                             if (confirm(`Delete rule "${r.name}"?`)) {
+                              armRemovalFocus();
                               del.mutate(r.id);
                             }
                           }}

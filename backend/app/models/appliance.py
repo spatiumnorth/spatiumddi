@@ -234,7 +234,7 @@ class PairingCode(Base):
     # the cert-signing + state-flip path inline so the operator
     # doesn't have to manually approve their own local supervisor.
     # Stays False for every operator-typed pairing code minted via
-    # the Fleet → Pairing tab (those keep the manual-approve flow).
+    # the Appliance → Fleet → Pairing codes (those keep the manual-approve flow).
     auto_approve: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=sa.text("false")
     )
@@ -720,6 +720,30 @@ class Appliance(Base):
     # normal case whenever a disk is unplugged, and a single column
     # could not say so.
     desired_removable_mounts: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=list,
+        server_default=sa.text("'[]'::jsonb"),
+    )
+
+    # #4428 — additional (non-primary) network interfaces this node should
+    # carry: static addresses, 802.1Q VLAN sub-interfaces, static routes,
+    # MTU and up/down. Shape: a list of
+    # ``{"name", "kind": "ethernet"|"vlan", "parent", "vlan_id",
+    # "addresses": ["10.9.0.2/24"], "mtu", "up",
+    # "routes": [{"destination", "gateway", "metric"}], "description"}``;
+    # ``[]`` means nothing is managed, which is also how a removal reaches
+    # the host.
+    #
+    # PER-APPLIANCE, like ``desired_removable_mounts``: a NIC, its VLANs and
+    # the route back to a DHCP relay exist on one box, so a fleet-wide
+    # setting would ask every other node to configure hardware it does not
+    # have. The PRIMARY connection is NOT in this list and cannot be added
+    # to it — it stays owned by the installer / STATE / ``spatium-etc-render``.
+    #
+    # The DESIRED set only. What the node actually runs, and how the last
+    # apply went, ride inside ``cluster_health["netif"]`` (#402 pattern).
+    desired_network_interfaces: Mapped[list[dict[str, Any]]] = mapped_column(
         JSONB,
         nullable=False,
         default=list,

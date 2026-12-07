@@ -9,7 +9,8 @@ HttpOnly + SameSite=Strict cookie the browser manages. This pins the contract:
     to /api/v1/auth.
   * /auth/refresh reads the cookie (not a body field), rotates it, and returns
     a fresh access token with no refresh_token in the body.
-  * /auth/refresh with no cookie is a clean 401, not a 422/500.
+  * /auth/refresh with no cookie is 200 with a null access token ("no
+    session", #5204); a cookie that is presented but unknown is 401.
 """
 
 from __future__ import annotations
@@ -134,11 +135,27 @@ async def test_refresh_reads_cookie_rotates_and_returns_access_only(
 
 
 @pytest.mark.asyncio
-async def test_refresh_without_cookie_is_401(db_session: AsyncSession, client: AsyncClient) -> None:
+async def test_refresh_without_cookie_is_no_session_not_an_error_5204(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    """No cookie = no session to renew: 200 with a null token, no Set-Cookie.
+    A 401 here is a failed request in the browser console on every first visit
+    to the sign-in page (#5204)."""
     client.cookies.clear()
     resp = await client.post("/api/v1/auth/refresh")
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["access_token"] is None
+    assert not resp.headers.get_list("set-cookie")
+
+
+@pytest.mark.asyncio
+async def test_refresh_with_unknown_cookie_stays_401_5204(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    client.cookies.clear()
+    client.cookies.set("spatium_refresh", "not-a-real-token")
+    resp = await client.post("/api/v1/auth/refresh")
     assert resp.status_code == 401, resp.text
-    assert "refresh" in resp.json()["detail"].lower()
 
 
 @pytest.mark.asyncio

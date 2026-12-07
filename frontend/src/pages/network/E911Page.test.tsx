@@ -35,6 +35,7 @@ vi.mock("@/hooks/usePermissions", async () => {
     ...actual,
     usePermissions: () => ({
       can: () => false,
+      canExplicit: () => false,
       isSuperadmin: false,
       isLoading: false,
     }),
@@ -139,7 +140,7 @@ describe("E911 lists", () => {
       }),
     );
     show();
-    fireEvent.click(await screen.findByRole("button", { name: "Bindings" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Bindings" }));
     await screen.findByText("HQ Lobby");
     fireEvent.change(screen.getByDisplayValue("All rule kinds"), {
       target: { value: "mac" },
