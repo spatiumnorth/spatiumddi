@@ -125,3 +125,36 @@ async def test_move_gateway_refused_when_target_holds_a_host(
     assert cm.status_code == 409, cm.text
     rows = await _addresses(client, h, sid)
     assert rows["10.232.4.1"]["hostname"] == "host1"
+
+
+async def test_move_gateway_summary_without_prior_gateway_has_no_none_5163(
+    client: AsyncClient, db_session: AsyncSession
+):
+    h, sid = await _make(client, db_session)
+    # A Split child that never had a gateway.
+    r = await client.put(f"/api/v1/ipam/subnets/{sid}", headers=h, json={"gateway": None})
+    assert r.status_code == 200, r.text
+    assert r.json()["gateway"] is None
+    r = await client.post(
+        f"/api/v1/ipam/subnets/{sid}/resize",
+        headers=h,
+        json={"new_cidr": "10.231.4.0/23", "move_gateway_to_first_usable": True},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["subnet"]["gateway"] == "10.231.4.1"
+    lines = [x for x in body["summary"] if "ateway" in x]
+    assert lines == ["Gateway set to 10.231.4.1"], lines
+
+
+async def test_move_gateway_summary_with_gateway_still_says_moved_5163(
+    client: AsyncClient, db_session: AsyncSession
+):
+    h, sid = await _make(client, db_session)
+    r = await client.post(
+        f"/api/v1/ipam/subnets/{sid}/resize",
+        headers=h,
+        json={"new_cidr": "10.231.4.0/23", "move_gateway_to_first_usable": True},
+    )
+    assert r.status_code == 200, r.text
+    assert "Gateway moved 10.231.5.1 → 10.231.4.1" in r.json()["summary"]

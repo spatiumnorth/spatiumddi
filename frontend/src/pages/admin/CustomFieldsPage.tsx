@@ -15,7 +15,10 @@ import { useModalDialog } from "@/components/ui/use-draggable-modal";
 import { FormError } from "@/components/ui/form-error";
 import { hasOptions } from "@/lib/customFieldValues";
 
-const RESOURCE_TYPES = ["ip_space", "ip_block", "subnet", "ip_address"];
+// An IP space keeps no custom fields (#5180): a new definition is not offered
+// for it, but one that already exists stays listed so it can be deleted.
+const CREATABLE_TYPES = ["ip_block", "subnet", "ip_address"];
+const RESOURCE_TYPES = ["ip_space", ...CREATABLE_TYPES];
 const FIELD_TYPES = [
   "text",
   "number",
@@ -152,27 +155,39 @@ function FieldModal({
           )}
           <div className="grid grid-cols-2 gap-4">
             <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="custom-fields-resource-type"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
                 Resource Type
               </label>
               <select
+                id="custom-fields-resource-type"
                 value={form.resource_type}
                 onChange={(e) => set("resource_type", e.target.value)}
                 disabled={mode === "edit"}
                 className="w-full rounded-md border bg-background px-3 py-1.5 text-sm disabled:opacity-60"
               >
-                {RESOURCE_TYPES.map((t) => (
-                  <option key={t} value={t}>
-                    {RESOURCE_LABELS[t]}
-                  </option>
-                ))}
+                {/* Edit keeps the field's own type, IP Space included, so the
+                    locked select shows what the field is (#5180). */}
+                {(mode === "edit" ? RESOURCE_TYPES : CREATABLE_TYPES).map(
+                  (t) => (
+                    <option key={t} value={t}>
+                      {RESOURCE_LABELS[t]}
+                    </option>
+                  ),
+                )}
               </select>
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="custom-fields-field-type"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
                 Field Type
               </label>
               <select
+                id="custom-fields-field-type"
                 value={form.field_type}
                 onChange={(e) => set("field_type", e.target.value)}
                 disabled={mode === "edit"}
@@ -189,13 +204,17 @@ function FieldModal({
 
           {mode === "create" && (
             <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="custom-fields-name"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
                 Name{" "}
                 <span className="text-muted-foreground/60">
                   (lowercase, underscores)
                 </span>
               </label>
               <input
+                id="custom-fields-name"
                 value={form.name}
                 onChange={(e) =>
                   set(
@@ -210,10 +229,14 @@ function FieldModal({
           )}
 
           <div>
-            <label className="mb-1 block text-xs font-medium text-muted-foreground">
+            <label
+              htmlFor="custom-fields-label"
+              className="mb-1 block text-xs font-medium text-muted-foreground"
+            >
               Label
             </label>
             <input
+              id="custom-fields-label"
               value={form.label}
               onChange={(e) => set("label", e.target.value)}
               placeholder="e.g. Location Code"
@@ -222,10 +245,14 @@ function FieldModal({
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-medium text-muted-foreground">
+            <label
+              htmlFor="custom-fields-description"
+              className="mb-1 block text-xs font-medium text-muted-foreground"
+            >
               Description
             </label>
             <input
+              id="custom-fields-description"
               value={form.description}
               onChange={(e) => set("description", e.target.value)}
               placeholder="Optional description"
@@ -235,13 +262,17 @@ function FieldModal({
 
           {hasOptions(form.field_type) && (
             <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="custom-fields-options"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
                 Options{" "}
                 <span className="text-muted-foreground/60">
                   (comma-separated)
                 </span>
               </label>
               <input
+                id="custom-fields-options"
                 value={form.options}
                 onChange={(e) => set("options", e.target.value)}
                 placeholder="Option A, Option B, Option C"
@@ -252,10 +283,14 @@ function FieldModal({
 
           <div className="grid grid-cols-2 gap-4">
             <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="custom-fields-default-value"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
                 Default Value
               </label>
               <input
+                id="custom-fields-default-value"
                 value={form.default_value}
                 onChange={(e) => set("default_value", e.target.value)}
                 placeholder="Optional"
@@ -263,10 +298,14 @@ function FieldModal({
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="custom-fields-display-order"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
                 Display Order
               </label>
               <input
+                id="custom-fields-display-order"
                 type="number"
                 value={form.display_order}
                 onChange={(e) => set("display_order", Number(e.target.value))}
@@ -516,7 +555,10 @@ export function CustomFieldsPage() {
         >
           All
         </button>
-        {RESOURCE_TYPES.map((rt) => (
+        {RESOURCE_TYPES.filter(
+          (rt) =>
+            rt !== "ip_space" || fields.some((f) => f.resource_type === rt),
+        ).map((rt) => (
           <button
             key={rt}
             onClick={() => setFilterType(rt)}
