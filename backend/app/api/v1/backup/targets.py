@@ -499,8 +499,9 @@ async def create_target(
     return _to_response(row)
 
 
-# Config keys that decide where the stored credentials are sent.
-_DESTINATION_KEYS = ("host", "port", "server", "url", "endpoint_url")
+# Config keys that decide where the stored credentials are sent. Azure Blob
+# builds its endpoint from ``account_name`` (#5151), so that counts too.
+_DESTINATION_KEYS = ("host", "port", "server", "url", "endpoint_url", "account_name")
 
 
 def _text(config: dict[str, Any], key: str, default: str) -> str:
@@ -526,7 +527,7 @@ def _transport_level(kind: str, config: dict[str, Any]) -> int:
 # Settings that decide who the credential is trusted to reach, per kind; one
 # edited to a different value counts as a change of destination, as a new
 # host does, even when it is not weaker on its face (a replaced known_hosts).
-_TRUST_KEYS = {"scp": ("known_hosts",)}
+_TRUST_KEYS = {"scp": ("known_hosts",), "git": ("known_hosts",)}
 
 
 def _weakened_transport_keys(
@@ -551,7 +552,10 @@ def _weakened_transport_keys(
 
 
 def _require_secrets_with_new_destination(
-    driver: BackupDestination, stored: dict[str, Any], incoming: dict[str, Any]
+    driver: BackupDestination,
+    stored: dict[str, Any],
+    incoming: dict[str, Any],
+    merged: dict[str, Any],
 ) -> None:
     """422 when an edit moves the destination, or weakens how the credential
     travels to it, but keeps a stored credential.
@@ -559,9 +563,11 @@ def _require_secrets_with_new_destination(
     The console leaves a stored secret blank on Edit, so an edit of only the
     host would otherwise carry the credential to the new host unasked; the
     same goes for FTPS to plain FTP, TLS verification off, or host-key
-    checking off.
+    checking off. A stored secret the edit takes away (``merged``, the config
+    as it will be stored, no longer holds it), such as an Azure connection
+    string left for an account key, is not kept, so it is not asked for.
     """
-    secrets = secret_field_names(driver)
+    secrets = [name for name in secret_field_names(driver) if merged.get(name)]
     weakened = _weakened_transport_keys(driver.kind, stored, incoming)
     keys = (*_DESTINATION_KEYS, *weakened)
     supplied: dict[str, Any] = {k: incoming[k] for k in keys if k in incoming}
@@ -672,7 +678,7 @@ async def update_target(
             )
         except DestinationConfigError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        _require_secrets_with_new_destination(driver, row.config or {}, payload["config"])
+        _require_secrets_with_new_destination(driver, row.config or {}, payload["config"], merged)
         # #989 item 3 — same derivation as create. No-op unless the path
         # moved under the removable root and no node was set by hand.
         from app.services.appliance.removable import stamp_node_name  # noqa: PLC0415
@@ -1314,6 +1320,12 @@ async def restore_from_archive(
     back the install on a hunch.
     """
     _archive_name(body.filename)
+    # #4678 — same refusal as POST /backup/restore.
+    from app.services.upgrades.schema_rollback import (  # noqa: PLC0415
+        assert_restore_allowed_for_release,
+    )
+
+    assert_restore_allowed_for_release()
     row = await db.get(BackupTarget, target_id)
     if row is None:
         raise HTTPException(status_code=404, detail="backup target not found")
@@ -1365,8 +1377,10 @@ async def restore_from_archive(
     # session was closed inside ``apply_backup_restore`` (engine
     # disposed). Same shape the Phase 1a upload-restore endpoint
     # uses.
+    from app.api.v1.backup.router import _restore_note  # noqa: PLC0415
     from app.db import AsyncSessionLocal  # noqa: PLC0415
 
+    note = _restore_note(outcome)
     async with AsyncSessionLocal() as fresh:
         fresh.add(
             AuditLog(
@@ -1383,6 +1397,9 @@ async def restore_from_archive(
                     "filename": body.filename,
                     "manifest": outcome.manifest,
                     "duration_ms": outcome.duration_ms,
+                    # GET /backup/restore/last reads these back (#4676).
+                    "note": note,
+                    "secrets_payload_keys": outcome.secrets_payload_keys,
                     "selective": outcome.selective,
                     "restored_sections": outcome.restored_sections,
                     "pre_restore_safety_path": outcome.pre_restore_path,
@@ -1420,6 +1437,8 @@ async def restore_from_archive(
                     "allow_newer_schema": body.allow_newer_schema,
                     "warnings": outcome.warnings,
                     "reconciled_backup_targets": outcome.reconciled_backup_targets,
+                    "sessions_ended": outcome.sessions_ended,
+                    "adopted_appliances": outcome.adopted_appliances,
                 },
             )
         )
@@ -1434,6 +1453,7 @@ async def restore_from_archive(
         "selective": outcome.selective,
         "restored_sections": outcome.restored_sections,
         "cascade_widened_tables": outcome.cascade_widened_tables,
+        "sessions_ended": outcome.sessions_ended,
         "migration": (
             {
                 "state": outcome.migration.state,

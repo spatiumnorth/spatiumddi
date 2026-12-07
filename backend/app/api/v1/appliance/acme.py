@@ -226,6 +226,34 @@ async def _require_https(directory_url: str) -> str:
     return cleaned
 
 
+def _same_directory(a: str, b: str) -> bool:
+    """Whether two directory URLs name the same CA directory (#5303).
+
+    The scheme and host compare case-insensitively, an explicit default port
+    matches none, and a trailing slash on the path is ignored, so re-saving
+    the account with the URL spelled differently is not a CA change. Staging
+    and production Let's Encrypt are different hosts, so different CAs.
+    """
+
+    def key(url: str) -> tuple[str, str, int | None, str, str] | str:
+        parts = urlsplit(url.strip())
+        try:
+            port = parts.port
+        except ValueError:
+            return url.strip()
+        if port == 443 and parts.scheme.lower() == "https":
+            port = None
+        return (
+            parts.scheme.lower(),
+            (parts.hostname or "").lower(),
+            port,
+            parts.path.rstrip("/"),
+            parts.query,
+        )
+
+    return key(a) == key(b)
+
+
 async def _get_account(db: DB) -> ACMEClientAccount | None:
     """Return the single ACME account row (most-recent if duplicates)."""
     return (
@@ -314,11 +342,18 @@ async def upsert_account(
     (Fernet-encrypted at rest); the CA-side ``account_url`` is left NULL
     and filled lazily by the orchestrator's ``ensure_account`` on the
     first order. Changing ``directory_url`` on an existing row clears the
-    cached ``account_url`` so the next order re-registers at the new CA.
+    cached ``account_url`` so the next order re-registers at the new CA,
+    and drops the stored EAB HMAC and the old CA's key ID: both were issued
+    by the old CA, and the dialog asks for the new CA's values (or none)
+    instead (#5303). A new ``eab_hmac_b64`` sent with the change is kept,
+    with whatever ``eab_kid`` came with it. The same directory spelled
+    differently (host case, trailing slash) is not a change.
     """
     directory_url = await _require_https(body.directory_url)
 
     row = await _get_account(db)
+    hmac_cleared = False
+    kid_cleared = False
     action = "update" if row is not None else "create"
     if row is not None and (
         row.directory_url != directory_url or row.eab_kid != body.eab_kid or body.eab_hmac_b64
@@ -341,12 +376,23 @@ async def upsert_account(
         )
         db.add(row)
     else:
-        if row.directory_url != directory_url:
+        eab_kid = body.eab_kid
+        if not _same_directory(row.directory_url, directory_url):
             # Re-pointed at a different CA — force re-registration.
             row.account_url = None
+            if not body.eab_hmac_b64:
+                hmac_cleared = row.eab_hmac_encrypted is not None
+                row.eab_hmac_encrypted = None
+                # A client that re-sends what it read keeps the old CA's
+                # key ID; without the old HMAC it binds nothing (#5303).
+                if eab_kid is not None and eab_kid == row.eab_kid:
+                    eab_kid = None
+                # The audit row says the old key ID went, whether this Save
+                # re-sent it or (as the dialog does) sent it blank.
+                kid_cleared = row.eab_kid is not None and eab_kid is None
         row.directory_url = directory_url
         row.email = body.email
-        row.eab_kid = body.eab_kid
+        row.eab_kid = eab_kid
         # HMAC is write-only: only replace when a new value is supplied.
         if body.eab_hmac_b64:
             row.eab_hmac_encrypted = encrypt_str(body.eab_hmac_b64)
@@ -373,6 +419,8 @@ async def upsert_account(
                 "email": row.email,
                 "eab_kid": row.eab_kid,
                 "eab_hmac_set": row.eab_hmac_encrypted is not None,
+                **({"eab_hmac_cleared": True} if hmac_cleared else {}),
+                **({"eab_kid_cleared": True} if kid_cleared else {}),
             },
             result="success",
         )

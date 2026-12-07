@@ -205,24 +205,28 @@ async def _fixture(db: AsyncSession, *, views: bool) -> DNSServer:
 # private networks. The "views" pin moved at 11 (#1706): the group zone is no
 # longer shipped beside each view's own zone. Both moved at 12 (#2157): a
 # BIND9 bundle's RPZ zones carry ``rpz_sha256``. Both moved again at 13
-# (#2124): the sinkhole list's entries carry its ``sinkhole_ip``.
+# (#2124): the sinkhole list's entries carry its ``sinkhole_ip``. Both moved
+# at 18 (#4594): the bundle options gain ``query_log_severity`` and the two
+# ``query_log_print_*`` flags; PINNED_TRICKY_AT_MAIN moved with them. Both
+# moved at 19 (#3567): the options gain ``recursive_clients`` and the three
+# serve-stale keys.
 # The gzip bytes are deliberately not pinned: deflate's output is a property of
 # the zlib build, not of the render (the desk's pin, taken in another image,
 # does not reproduce in the dev image for the identical body). The test pins
 # them against ``compress_body`` of the same body in the same process.
 PINNED_AT_1C00A7E4: dict[str, dict[str, str]] = {
     "plain": {
-        "body_sha256": "0410ba2141e07cd6c49bd2498e13ae83c7ae6fe1a8a1946376ccf673f4ccadde",
-        "etag": "sha256:54d57ac259551587d8f1866da4e0d09eb3edeed529f71fbbf0963285e6031c0f",
+        "body_sha256": "feab2a29378ab7f8856f6b138715c0b233b2d1c29d345e28ed660a8014caa87d",
+        "etag": "sha256:5123516a1fccf341e5d8b58a849e0f2f21e055a711ccf8e5586c2f842511c4eb",
         "structural_etag": (
-            "sha256:4732d578a780487ef3138e4ec4ccf8a1fb323e447779a8e58211c50c43f1a587"
+            "sha256:38d8a78e9d0f35b19626242f849f34ca5b61e08c91dd822dd2484a32a663d85d"
         ),
     },
     "views": {
-        "body_sha256": "f33a687807fbdaabeb32118e7cd530abd03270c3c01afc31343efda0b39abb92",
-        "etag": "sha256:5de09d1a8aaaf0059282e830ebe4d3b332a976edd16fbc7f7b759a5b759e97f1",
+        "body_sha256": "c608bb128be333925cd12e1e2ca16c94dcd1b6c50c36cb5db1ba6791cc8882e4",
+        "etag": "sha256:e4f2d0ee8ed85e9019759b504f61dca22125caf8394e2d8af79cfce92e272249",
         "structural_etag": (
-            "sha256:3039a3a2d73221d3a99885a91e5680443332c6c07baf98ff9540836412df11d0"
+            "sha256:7e8699b8cb345f656813cc95469cc2932558d79d3267e67c0565f42c873e6f28"
         ),
     },
 }
@@ -480,14 +484,14 @@ async def _tricky_fixture(db: AsyncSession, *, view_only: bool) -> DNSServer:
 # ``sinkhole_ip``; the False pin only), as ``PINNED_AT_1C00A7E4`` above.
 PINNED_TRICKY_AT_MAIN: dict[bool, tuple[str, str, str]] = {
     False: (
-        "13837f78a7e012f4e445b780244f2d8d48083fcaa25c10126ed3d66566313ae0",
-        "sha256:96b6c8a31d13b8c801efdb913989011d32cda5eebb608ecc9dc570f8c63b97df",
-        "sha256:c1bc7e9c699b3543c6d0930ac7b7d103bd7ac219e19770a4287965c58cd45a01",
+        "7a7000e80420f11be3365e7d512df829e14f37a7daeb24b5ea58a65e97d841cc",
+        "sha256:a9dbb2b44c70f2137c6e4eb0d085d9f240fcf8c9f211db738b417100861c84f9",
+        "sha256:7d9e49e1faab35fe656a40f52b5535e391b85dd213a37210eb2a287e37749e75",
     ),
     True: (
-        "95bdf52d38cda23f3a3ae79f29384ebb3f72aff5f03187f768c520ffcef03cd8",
-        "sha256:1e694a1a39bf785caa26fe383a6af06f6cae7694ed1832ea7a52a7cfcfdd7e2c",
-        "sha256:3516f72ebc226dd83db1cbd8b56f514c8acf024058bfa091256ffc39c566fe43",
+        "992eef97db97c3775ae485b18f077fc4f9a099d017046d93925c41b5fa2d89ac",
+        "sha256:fa1616e6558f3553a1632dd9118c8862699d462f8d32319ca07437856c172487",
+        "sha256:ad477fa2cbbc768ff1659108ce4f61d1f1cf2837728d8c05ba9c0dd93de954ca",
     ),
 }
 

@@ -57,6 +57,8 @@ for unit in chrony.service ssh.service \
             spatiumddi-snmp-reload.path \
             spatiumddi-apt-reload.path \
             spatiumddi-chrony-reload.path \
+            spatiumddi-chrony-status.timer \
+            spatiumddi-smart-collect.timer \
             spatiumddi-lldp-reload.path \
             spatiumddi-syslog-reload.path \
             spatiumddi-ssh-reload.path \
@@ -67,6 +69,8 @@ for unit in chrony.service ssh.service \
             spatiumddi-storage-action.path \
             spatiumddi-removable-reload.path \
             spatiumddi-removable-boot.service \
+            spatiumddi-netif-reload.path \
+            spatiumddi-netif-tick.timer \
             spatiumddi-optin-services-boot.service \
             spatium-firewall-reload.path \
             spatiumddi-firewall-revert.timer \
@@ -327,8 +331,17 @@ chmod 0755 "$BUILDROOT/usr/local/bin/spatium-k3s-images"
 # #1215 — k3s.service's ExecStartPre=- that skips the first-boot TLS
 # manifest on an upgraded seed. The ``-`` would swallow a 203/EXEC silently.
 chmod 0755 "$BUILDROOT/usr/local/bin/spatium-tls-manifest-skip"
+chmod 0755 "$BUILDROOT/usr/local/bin/spatium-etcd-peer-reset"
+# #4801 — k3s.service ExecStartPre=-: pins node-ip when there is no default route.
+chmod 0755 "$BUILDROOT/usr/local/bin/spatium-k3s-node-ip"
+# ...and the NM dispatcher hook that keeps the service-CIDR route across DHCP
+# renewals / reconnects (NM refuses a dispatcher script that is not root 0755).
+chmod 0755 "$BUILDROOT/etc/NetworkManager/dispatcher.d/50-spatium-k3s-service-route"
 # #395 — host-migration framework: renderer + orchestrator + patch registry.
 chmod 0755 "$BUILDROOT/usr/local/bin/spatium-grub-render"
+# #5027 — rescue.service ExecStart (drop-in); the `-` prefix would swallow a 203/EXEC
+# and leave the recovery entry with no shell at all.
+chmod 0755 "$BUILDROOT/usr/local/bin/spatium-recovery-login"
 # #999 Part C2 — keeps the mirror member's ESP in step with the primary's.
 # Called by spatium-install, spatium-upgrade-slot (apply / set-next-boot /
 # set-default) and spatium-grub-render — i.e. every writer of grub.cfg or
@@ -344,6 +357,13 @@ chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-removable-reload.service"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-removable-prepare.service"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-removable-boot.service"
 chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-removable-reload"
+# #4428 — additional network interfaces: runner, its .path trigger, and the
+# tick timer that refreshes the inventory + enforces the rollback.
+chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-netif-reload"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-netif-reload.path"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-netif-reload.service"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-netif-tick.service"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-netif-tick.timer"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-storage-action.path"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-storage-action.service"
 chmod 0755 "$BUILDROOT/usr/local/bin/spatium-host-migrate"
@@ -353,7 +373,12 @@ chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-trigger-guard"
 chmod 0755 "$BUILDROOT/usr/lib/spatiumddi/host-patches"
 chmod 0755 "$BUILDROOT/usr/lib/spatiumddi/host-patches/001-grub-render.sh"
 chmod 0755 "$BUILDROOT/usr/lib/spatiumddi/host-patches/002-k3s-cidr-canonical.sh"
+chmod 0755 "$BUILDROOT/usr/lib/spatiumddi/host-patches/004-live-banner-root-lock.sh"
 chmod 0644 "$BUILDROOT/usr/lib/spatiumddi/host-template-version"
+# The image's own login banner, kept outside /etc: the live session
+# overwrites /etc/motd with its log-capture banner, and the installer and
+# host patch 004 restore the image's text from here.
+install -D -m 0644 "$BUILDROOT/etc/motd" "$BUILDROOT/usr/share/spatiumddi/motd"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-firstboot.service"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatium-install.service"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatium-live-banner.service"
@@ -387,6 +412,11 @@ chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-image-unpack.service"
 chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-chrony-reload"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-chrony-reload.path"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-chrony-reload.service"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-chrony-status.timer"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-chrony-status.service"
+chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-smart-collect"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-smart-collect.service"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-smart-collect.timer"
 chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-lldp-reload"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-lldp-reload.path"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-lldp-reload.service"
@@ -536,9 +566,27 @@ install -d -m 0755 "$BUILDROOT/var/log/spatiumddi"
 # appended to the input chain on each `nft -f /etc/nftables.conf`.
 install -d -m 0755 "$BUILDROOT/etc/nftables.d"
 
+# #4801 — mask Debian's chrony-wait.service. It blocks until chrony has
+# synchronised and fails with "start operation timed out" 3 minutes after
+# EVERY boot on a host with no reachable time source (an isolated network, or
+# the installer's blank time source, #1002), which leaves ``systemctl
+# is-system-running`` at ``degraded`` for good. Nothing on the appliance orders
+# After= / Requires= on time-sync.target; the NTP sync state is reported by the
+# supervisor heartbeat (ntp_sync_state) and shown on the NTP page instead.
+ln -sfn /dev/null "$BUILDROOT/etc/systemd/system/chrony-wait.service"
+
+# #4951 — mask Debian's chronyd-restricted.service. The package presets it
+# enabled and it Conflicts= with chrony.service, so it won the boot and the
+# appliance's own chrony.service (enabled above; the unit the chrony-reload
+# apply path reloads) never ran. Masking leaves chrony.service the daemon.
+ln -sfn /dev/null "$BUILDROOT/etc/systemd/system/chronyd-restricted.service"
+
 # Persistent systemd journal. The mere existence of /var/log/journal
 # flips systemd-journald from volatile (in-memory) to persistent.
 # Mode 2755 + group systemd-journal is what systemd expects.
+# /var is its own partition on an installed appliance, which hides this
+# directory, so etc/systemd/journald.conf.d/50-spatium-persistent.conf also
+# sets Storage=persistent (#4801).
 install -d -m 2755 "$BUILDROOT/var/log/journal"
 chgrp systemd-journal "$BUILDROOT/var/log/journal" 2>/dev/null || true
 

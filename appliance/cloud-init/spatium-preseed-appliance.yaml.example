@@ -14,6 +14,12 @@ spatium_preseed:
   role: appliance
 
   confirm_wipe: true
+
+  # Another attached disk carrying SpatiumDDI labels (var / state / ESP)
+  # halts the install, because the installed system mounts by label and
+  # could mount that disk instead. Uncomment to blank those labels (only
+  # the labels, on the OTHER disk) and carry on. Detaching the disk is safer.
+  # clear_foreign_labels: true
   target_disk: /dev/disk/by-id/ata-QEMU_HARDDISK_QM00002
 
   # ── Storage redundancy (#999 Part C2) ───────────────────────────────
@@ -36,6 +42,7 @@ spatium_preseed:
   admin_user: admin
   admin_password: "change-me-please"
   # admin_password_hash: "$6$rounds=4096$abcd...$..."
+  # web_admin_password_hash: not used here: an additional node has no web UI.
   # root is locked by default since #995; true restores the old
   # same-password-as-admin behaviour.
   set_root_password: false
@@ -120,7 +127,7 @@ spatium_preseed:
   control_plane_url: https://ddi-control-1.example.net/
 
   # 8-digit pairing code minted at the control plane
-  # (Appliance -> Pairing -> New pairing code). Dashes / spaces from the
+  # (Appliance -> Fleet -> Pairing codes -> New pairing code). Dashes / spaces from the
   # displayed 1234-5678 form are accepted; stored single-use unless the
   # admin minted a persistent code. Treat as a short-TTL secret — kept
   # out of the console dashboard + logs.

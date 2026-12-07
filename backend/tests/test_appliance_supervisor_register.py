@@ -638,7 +638,7 @@ async def test_register_with_auto_approve_code_signs_cert_inline(
 async def test_register_operator_typed_code_does_not_auto_approve(
     db_session: AsyncSession, client: AsyncClient
 ) -> None:
-    """Codes minted via the Fleet → Pairing tab default to
+    """Codes minted via the Appliance → Fleet → Pairing codes default to
     ``auto_approve=False``. The register endpoint keeps the manual
     approve flow for any remote pairing."""
     await _enable_supervisor_registration(db_session)
