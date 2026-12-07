@@ -25,7 +25,10 @@ import { changedFields, useFreshRow } from "@/hooks/useFreshRow";
 import { mergeList } from "./dhcpOptionKeys";
 import { FormError } from "@/components/ui/form-error";
 import { UngroupedServerNote } from "./UngroupedServerNote";
+<<<<<<< HEAD
 import { VendorPresetPicker } from "./VendorPresetPicker";
+=======
+>>>>>>> origin/release/1.0.3
 
 const PROFILE_KEY_BASE = "dhcp-phone-profiles";
 
