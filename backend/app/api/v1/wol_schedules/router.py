@@ -710,7 +710,8 @@ async def preview_schedule_targets(
     verdict = gate_verdict(candidate, row, calendar_events=calendar_events)
     return _resolved_to_preview(
         resolved,
-        next_run_at=row.next_run_at,
+        # A disabled schedule is never swept, so it has no next fire (#5395).
+        next_run_at=row.next_run_at if row.enabled else None,
         verdict=verdict,
         visible_subnet_ids=visible,
     )

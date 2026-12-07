@@ -4,7 +4,7 @@
  * A disabled schedule is never swept, so the table shows no Next run (#5395).
  */
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 const ROW: Record<string, unknown> = {
@@ -84,5 +84,21 @@ describe("Wake Schedules Next run (#5395)", () => {
     const row = (await screen.findByText("Classroom PCs")).closest("tr")!;
     expect(row.textContent).not.toMatch(/2030/);
     expect(row.textContent).toContain("—");
+  });
+
+  it("shows a dash in the detail's Next run field", async () => {
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <WakeSchedulesPage />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByText("Classroom PCs"));
+    const field = (await screen.findByText("Next run")).parentElement!;
+    expect(field.textContent).not.toMatch(/2030/);
+    expect(field.textContent).toBe("Next run—");
   });
 });
