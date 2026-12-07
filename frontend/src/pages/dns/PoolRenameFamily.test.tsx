@@ -76,7 +76,7 @@ const STORED = {
   ],
 } as unknown as DNSPool;
 
-const updatePool = vi.fn();
+const editPool = vi.fn();
 const createPool = vi.fn();
 const myPermissions = vi.fn(() =>
   Promise.resolve({ is_superadmin: true, grants: [] }),
@@ -89,7 +89,7 @@ vi.mock("@/lib/api", async () => {
     authApi: { ...actual.authApi, myPermissions: () => myPermissions() },
     dnsApi: {
       ...actual.dnsApi,
-      updatePool: (id: string, data: unknown) => updatePool(id, data),
+      editPool: (id: string, data: unknown) => editPool(id, data),
       createPool: (g: string, z: string, data: unknown) =>
         createPool(g, z, data),
       getPool: () => Promise.resolve(STORED),
@@ -133,13 +133,13 @@ async function openEdit() {
 
 afterEach(() => {
   cleanup();
-  updatePool.mockReset();
+  editPool.mockReset();
   createPool.mockReset();
 });
 
 describe("edit pool record name and member family (#5332, #5333)", () => {
   it("sends a record-name change and shows the API's refusal", async () => {
-    updatePool.mockRejectedValue({
+    editPool.mockRejectedValue({
       isAxiosError: true,
       response: {
         status: 409,
@@ -151,8 +151,10 @@ describe("edit pool record name and member family (#5332, #5333)", () => {
     await openEdit();
     fireEvent.change(field("Record name"), { target: { value: "api" } });
     fireEvent.submit(field("Name").form!);
-    await waitFor(() => expect(updatePool).toHaveBeenCalledTimes(1));
-    expect(updatePool.mock.calls[0][1]).toEqual({ record_name: "api" });
+    await waitFor(() => expect(editPool).toHaveBeenCalledTimes(1));
+    expect(editPool.mock.calls[0][1]).toMatchObject({
+      pool: { record_name: "api" },
+    });
     expect(
       await screen.findByText(/already owns the record name 'api'/),
     ).toBeTruthy();

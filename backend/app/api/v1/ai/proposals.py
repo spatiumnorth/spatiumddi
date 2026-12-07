@@ -261,9 +261,31 @@ async def apply_proposal(
         )
     row.applied_at = datetime.now(UTC)
     row.result = result if isinstance(result, dict) else {"value": result}
-    row.error = None
+    # An approve whose execution failed (#5280): the change request is
+    # decided and ended ``failed``, so the proposal stays consumed (it cannot
+    # be applied again) but the answer reports the failure and its reason
+    # rather than "applied".
+    failed = op.name == "approve_change_request" and row.result.get("state") == "failed"
+    if failed:
+        reason = str(row.result.get("error") or "execution failed")
+        row.error = f"Approved, but the change failed: {reason}"
+    else:
+        row.error = None
     await db.commit()
     await db.refresh(row)
+    if failed:
+        logger.warning(
+            "ai_proposal_approve_failed",
+            proposal_id=str(proposal_id),
+            operation=row.operation,
+            error=row.error,
+        )
+        return ApplyResponse(
+            ok=False,
+            detail=row.error or "failed",
+            result=row.result,
+            proposal=_to_response(row),
+        )
 
     logger.info(
         "ai_proposal_applied",

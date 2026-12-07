@@ -1,3 +1,4 @@
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { copyOrAlert } from "@/lib/clipboard";
 import { countNoun, pluralize } from "@/lib/count-noun";
 import { useMemo, useState, type ReactNode } from "react";
@@ -531,7 +532,10 @@ function SchedulesTab() {
           <button
             type="button"
             className="shrink-0 text-muted-foreground hover:text-foreground"
-            onClick={() => setBanner(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setBanner(null);
+            }}
           >
             ✕
           </button>
@@ -1435,7 +1439,10 @@ function CalendarsTab() {
           <button
             type="button"
             className="shrink-0 text-muted-foreground hover:text-foreground"
-            onClick={() => setBanner(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setBanner(null);
+            }}
           >
             ✕
           </button>
