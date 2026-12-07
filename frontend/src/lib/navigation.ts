@@ -10,6 +10,7 @@ import {
   Briefcase,
   Building2,
   Cable,
+  FileKey,
   Calculator,
   ClipboardList,
   Cloud,
@@ -89,6 +90,9 @@ export interface NavEntry {
   module?: string;
   /** Visible while ANY of these modules is on (consolidated entries). */
   anyModule?: string[];
+  /** Visible only to a caller holding ANY of these `[action, resource]`
+   *  grants (#5071) — for a page whose own API is not behind a module. */
+  anyPermission?: [string, string][];
   /** react-router `end` matching for the active state. */
   end?: boolean;
 }
@@ -210,7 +214,7 @@ export const networkInfrastructureNav: NavEntry[] = [
     module: "network.bacnet",
   },
   {
-    label: "Certificates",
+    label: "Certificate monitor",
     icon: ShieldCheck,
     to: "/network/certificates",
     module: "security.tls_certs",
@@ -398,6 +402,19 @@ export const integrationsNav: NavEntry[] = [
 export const adminIdentityNav: NavEntry[] = [
   { label: "API Tokens", icon: KeySquare, to: "/admin/api-tokens" },
   { label: "Auth Providers", icon: ShieldCheck, to: "/admin/auth-providers" },
+  // #5071 — the TLS certificate store (DoT / DoH / DoQ certs, the appliance
+  // Web UI cert, ACME). Not module-gated: upload and CSR work with the
+  // ``security.certificates`` module off, which only gates the Let's Encrypt
+  // client inside the page. Shown to whoever can read the store.
+  {
+    label: "Certificates",
+    icon: FileKey,
+    to: "/admin/certificates",
+    anyPermission: [
+      ["read", "certificate_store"],
+      ["read", "appliance"],
+    ],
+  },
   { label: "Groups", icon: UsersRound, to: "/admin/groups" },
   { label: "Roles", icon: KeyRound, to: "/admin/roles" },
   { label: "Sessions", icon: Monitor, to: "/admin/sessions" },
@@ -536,11 +553,16 @@ export const ALL_NAV_DESTINATIONS: NavDestination[] = NAV_SECTIONS.flatMap(
   ({ section, items }) => items.map((item) => ({ ...item, section })),
 );
 
-/** Shared module-gating predicate for a nav entry. */
+/** Shared module- and permission-gating predicate for a nav entry. ``can``
+ *  is required so no caller (sidebar, command palette, the 404 page's quick
+ *  links) can list an ``anyPermission`` entry without checking it. */
 export function navEntryVisible(
-  entry: Pick<NavEntry, "module" | "anyModule">,
+  entry: Pick<NavEntry, "module" | "anyModule" | "anyPermission">,
   moduleEnabled: (id: string) => boolean,
+  can: (action: string, resource: string) => boolean,
 ): boolean {
+  if (entry.anyPermission && !entry.anyPermission.some(([a, r]) => can(a, r)))
+    return false;
   if (entry.module && !moduleEnabled(entry.module)) return false;
   if (entry.anyModule && !entry.anyModule.some((m) => moduleEnabled(m)))
     return false;
@@ -548,9 +570,12 @@ export function navEntryVisible(
 }
 
 /** Filter a nav list by the enabled feature modules. */
-export function filterNav<T extends Pick<NavEntry, "module" | "anyModule">>(
+export function filterNav<
+  T extends Pick<NavEntry, "module" | "anyModule" | "anyPermission">,
+>(
   items: T[],
   moduleEnabled: (id: string) => boolean,
+  can: (action: string, resource: string) => boolean,
 ): T[] {
-  return items.filter((it) => navEntryVisible(it, moduleEnabled));
+  return items.filter((it) => navEntryVisible(it, moduleEnabled, can));
 }

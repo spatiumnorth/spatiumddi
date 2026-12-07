@@ -17,13 +17,19 @@ export function CustomFieldMultiSelect({
   onChange: (next: string[]) => void;
 }) {
   const picked = multiSelectValue(value);
+  // A stored item whose option was later removed still rides along in the
+  // list (#5083): offer it as a ticked choice of its own, so the dialog shows
+  // what the row holds and the operator can untick it. The API keeps an item
+  // the row already holds; it refuses only one newly added.
+  const stale = picked.filter((p) => !options.includes(p));
+  const shown = [...options, ...stale];
   return (
     <div
       role="group"
       aria-label={label}
       className="flex flex-wrap gap-x-4 gap-y-1"
     >
-      {options.map((opt) => (
+      {shown.map((opt) => (
         <label key={opt} className="flex items-center gap-1.5 text-sm">
           <input
             type="checkbox"
@@ -38,6 +44,11 @@ export function CustomFieldMultiSelect({
             }
           />
           {opt}
+          {!options.includes(opt) && (
+            <span className="text-xs text-muted-foreground">
+              (no longer an option)
+            </span>
+          )}
         </label>
       ))}
     </div>

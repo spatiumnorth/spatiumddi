@@ -456,7 +456,20 @@ def pick_reverse_zone(
     candidates: Sequence[ReverseCandidate],
     view_id: uuid.UUID | None = None,
 ) -> DNSZone | None:
-    """The reverse zone IPAM writes ``ip_addr``'s PTR into, or ``None``.
+    """The reverse zone IPAM writes ``ip_addr``'s PTR into, or ``None``: the
+    :func:`reverse_owner_zone`, when it is a zone IPAM authors (#1419)."""
+    best = reverse_owner_zone(subnet, ip_addr, candidates, view_id)
+    return best if best is not None and ipam_authors_zone(best) else None
+
+
+def reverse_owner_zone(
+    subnet: Subnet,
+    ip_addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    candidates: Sequence[ReverseCandidate],
+    view_id: uuid.UUID | None = None,
+) -> DNSZone | None:
+    """The zone that owns ``ip_addr``'s reverse name, whatever its type, or
+    ``None``; :func:`pick_reverse_zone` writes into it only when IPAM authors it.
 
     The ONE address → reverse-zone mapping: the IPAM router (PTR writes and
     the collision check) and the drift check both go through it.
@@ -518,7 +531,7 @@ def pick_reverse_zone(
             best.view_id == view_id,
         ):
             best = z
-    return best if best is not None and ipam_authors_zone(best) else None
+    return best
 
 
 def _subnet_reverse_zones(
@@ -857,6 +870,32 @@ async def compute_subnet_dns_drift(
         report.reverse_zone_skipped_reason = await _cloud_reverse_optout_reason(
             db, forward_zone, rev_group_ids
         )
+        owner = (
+            reverse_owner_zone(
+                subnet,
+                subnet_net.network_address,
+                rev_cands,
+                forward_zone.view_id if forward_zone else None,
+            )
+            if subnet_net is not None
+            else None
+        )
+        if (
+            report.reverse_zone_skipped_reason is None
+            and owner is not None
+            and not ipam_authors_zone(owner)
+        ):
+            # #5146 — a forwarder, secondary or stub of the group owns the
+            # subnet's reverse names (at its name or a shorter one): another
+            # server answers them, so IPAM makes no zone inside it and writes
+            # no PTR. Say so, rather than that nothing covers the subnet.
+            report.reverse_zone_skipped_reason = (
+                f"Reverse zone {owner.name} "
+                f"({'a conditional forwarder' if owner.zone_type == 'forward' else 'a ' + owner.zone_type}) "
+                "covers this subnet and "
+                "another server answers for its names, so SpatiumDDI writes no PTR "
+                "records for it."
+            )
         if report.reverse_zone_skipped_reason is None and bound_groups:
             report.reverse_zone_skipped_reason = (
                 "No reverse zone covers this subnet in the DNS groups it is bound to, "

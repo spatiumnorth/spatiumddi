@@ -24,13 +24,13 @@ For the per-platform install steps, see:
 |---|---|---|
 | **Control plane API** (`api`) | FastAPI process | Stateless — run N copies behind a load balancer |
 | **Async work** (`worker`) | Celery worker process | N copies, sharded by queue (`ipam`, `dns`, `dhcp`, `default`) |
-| **Scheduler** (`beat`) | Celery beat | Exactly **one** instance — not horizontally scalable. Run two with leader-election (`celery-beat-leader`) only if you need HA |
+| **Scheduler** (`beat`) | Celery beat | Exactly **one** instance by design — not horizontally scalable, and SpatiumDDI ships no beat leader election. Its availability is restart / reschedule (on the chart: a `Recreate` Deployment with short tolerations) |
 | **Frontend** (`frontend`) | nginx + static Vite build | Stateless — horizontally scalable, often co-located with the API behind the same LB |
-| **PostgreSQL** | Stateful, primary write source | Patroni (bare-metal/VM), CloudNativePG (K8s + the OS appliance) for HA. On the appliance, CNPG instances scale automatically with the promoted control-plane member count (#272). Read replicas optional — SpatiumDDI doesn't currently route reads to replicas |
+| **PostgreSQL** | Stateful, primary write source | CloudNativePG (K8s + the OS appliance) for HA. Patroni off Kubernetes is build-your-own and unsupported in 1.0 (#1236). On the appliance, CNPG instances scale automatically with the promoted control-plane member count (#272). Read replicas optional — SpatiumDDI doesn't currently route reads to replicas |
 | **Redis** | Cache + Celery broker + factory-reset lock | Sentinel for HA; single-node fine until you need >1 worker host. On the appliance, Sentinel replicas scale with the member count |
 | **Appliance control plane** (k3s) | Single-binary k3s on each OS-appliance node | Promote Appliances in the Fleet UI → embedded-etcd quorum (3/5/7) + a MetalLB control-plane VIP. Self-contained — no external DCS / load balancer to run (Topology 7) |
-| **DNS agents** (BIND9 + sidecar) | Per DNS server | One agent per DNS server. 2-node HA via primary/secondary or split-horizon view |
-| **DHCP agents** (Kea + sidecar) | Per DHCP server | One agent per DHCP server. Group-centric Kea HA across 2+ peers |
+| **DNS agents** (BIND9 + agent, one container) | Per DNS server | One agent per DNS server. HA = 2+ servers in one group, each serving every zone and view of the group |
+| **DHCP agents** (Kea + agent, one container) | Per DHCP server | One agent per DHCP server. Group-centric Kea HA across 2+ peers |
 | **Backup destinations** | External (S3/SCP/Azure/SMB/FTP/GCS/WebDAV) | Out-of-band — operator's responsibility. SpatiumDDI just writes archives there |
 
 **DNS serving pod memory.** Each DNS server's container (agent and daemon
@@ -63,8 +63,10 @@ config locally — non-negotiable #5 in `CLAUDE.md`.
 
 ## Topology 1 — Single VM (dev / homelab)
 
-Everything in one Docker Compose stack. This is the default
-`make up` target and what most homelab installs run.
+Everything in one Docker Compose stack, and what most homelab installs
+run. `make up` alone starts only the control plane; the DNS and DHCP
+services are behind Compose profiles, so bring this whole picture up
+with `COMPOSE_PROFILES=dns,dhcp make up`.
 
 <p align="center">
   <img src="../assets/topologies/topology-1-single-vm.svg" alt="Topology 1 — Single VM" width="900"/>
@@ -126,7 +128,7 @@ its PSK for a rotating JWT, then long-polls forever. See
 > `SPATIUM_AGENT_KEY` recipe above is the raw-Docker route. If your
 > agents are SpatiumDDI OS appliances, install the **Appliance** role
 > and onboard them with an **8-digit pairing code** from `/appliance →
-> Pairing` — no hex key to copy. The agent's supervisor registers, the
+> Fleet → Pairing codes` — no hex key to copy. The agent's supervisor registers, the
 > operator approves it on `/appliance → Fleet`, and roles are assigned
 > from the UI. See the README's
 > ["Joining DNS / DHCP agents"](https://github.com/spatiumnorth/spatiumddi/blob/main/README.md#joining-dns--dhcp-agents)
@@ -137,7 +139,8 @@ its PSK for a rotating JWT, then long-polls forever. See
 ## Topology 3 — DNS + DHCP HA pairs
 
 Production-grade availability. Multiple DNS servers in a server group
-(independent authoritative copies, or split-horizon views), Kea DHCP HA across
+(independent authoritative copies; views are a group setting, so every
+member serves every view), Kea DHCP HA across
 two peers. Each DNS or DHCP host is its own VM.
 
 <p align="center">
@@ -167,13 +170,14 @@ continues operating against its peer regardless of control-plane state.
 
 ---
 
-## Topology 4 — HA control plane (Patroni + Redis Sentinel)
+## Topology 4 — HA control plane (Patroni + Redis Sentinel; build-your-own, unsupported in 1.0)
 
 Removes the control plane as a single point of failure. Two or more
 API hosts behind a load balancer; PostgreSQL via Patroni (3 nodes is
 the standard quorum); Redis via Sentinel. Beat stays single-instance
-(see the table at the top — it's not horizontally scalable without
-leader-election).
+(see the table at the top). SpatiumDDI ships no working Patroni setup
+for this shape — the Compose overlay below does not work (#1236) — so
+the database HA here is yours to build and run.
 
 > **Running the OS appliance? See [Topology 7](#topology-7--appliance-multi-node-control-plane-ha-272)
 > instead** — it gives you this same HA shape self-contained (bundled
@@ -208,11 +212,11 @@ list); the LB just needs to keep the connection on the same backend
 once it's open.
 
 **Beat HA caveat.** Celery beat is intentionally single-instance.
-Running two beats without leader-election double-fires every
-scheduled task. If you need beat HA, use `celery-beat-leader` (Redis-
-based leader election) and configure each beat instance with the
-same lock key. We don't ship that today — for most installs the
-"recreate beat from a healthy backup" recovery path is fine.
+Running two beats double-fires every scheduled task, and SpatiumDDI
+ships no leader election to prevent it (a Redis-lock scheduler such as
+celery-redbeat was considered and deferred — see the comment in
+`charts/spatiumddi/templates/beat.yaml`). Run exactly one beat and
+recover it by restarting or rescheduling it.
 
 ---
 
@@ -230,8 +234,9 @@ domain as its clients or one relay hop from them.
 
 **Why this works:**
 
-1. The control plane's only outbound dependency is the database. Cloud
-   provides better postgres HA than most on-prem racks.
+1. The control plane's only stateful dependencies are PostgreSQL and
+   Redis, and both are available as managed services. Cloud provides
+   better postgres HA than most on-prem racks.
 2. The agents don't need a persistent control-plane connection. They
    long-poll over HTTPS; the connection can drop for hours and they
    keep serving from cache.
@@ -395,7 +400,7 @@ The driver-feature gate (server-side, `_DRIVER_GATED_RECORD_TYPES` + `_DRIVER_GA
 
 ---
 
-## Migrating a BIND9 group to PowerDNS without DNS downtime
+## Migrating a BIND9 group to PowerDNS
 
 Replacing a BIND9 group with a PowerDNS group on the same zones is a four-step recipe. The IPAM ↔ DNS sync, RBAC, and DDNS pipeline don't change — only the driver underneath the zones.
 
@@ -403,15 +408,21 @@ Replacing a BIND9 group with a PowerDNS group on the same zones is a four-step r
 
 **Pre-flight check.** Inventory zones with PowerDNS-incompatible features: classic views (PowerDNS does views via tags — no auto-translation today), RPZ blocklists (recursor-only, not authoritative). If any zone in the group uses these, leave that zone on BIND9 and only migrate the others. The control plane allows mixed installs precisely so you can split the unmigratable zones off into a separate group.
 
-**1. Stand up the PowerDNS group alongside BIND9.** Deploy a PowerDNS agent (Compose `--profile dns-powerdns`, Helm `dnsAgents.servers[].flavor: powerdns`, or a standalone-VM `docker-compose.agent-dns-powerdns.yml`) and let it auto-register. In the SpatiumDDI UI, create a new `DNSServerGroup` with `driver=powerdns` and the registered server as its primary. Both groups are now live; the BIND group still serves all zones.
+**1. Stand up the PowerDNS group alongside BIND9.** Deploy a PowerDNS agent (Compose `--profile dns-powerdns`, Helm `dnsAgents.servers[].flavor: powerdns`, or a standalone-VM `docker-compose.agent-dns-powerdns.yml`) and let it auto-register. In the SpatiumDDI UI, create a new server group, then move the auto-registered PowerDNS server into it (or set `AGENT_GROUP` on the agent before it registers) and mark it primary. A group has no driver setting of its own: its driver is its servers' driver, and a group mixing drivers is refused. Both groups are now live; the BIND group still serves all zones.
 
 **2. Secondary-zone copy via AXFR.** For each zone you're migrating, create a matching `zone_type=secondary` zone in the PowerDNS group with its per-zone `masters` list pointing at the BIND primary (an `ip` or `ip@port` string, issue #336). PowerDNS loads each as a slave and AXFRs the current contents from BIND. Wait one sync cycle (~60 s), then verify `dig +short SOA <zone> @<powerdns-pod>` matches the BIND primary's serial. **No record edits should land during this window** — schedule the migration for a low-write period.
 
-**3. Promote PowerDNS to primary.** In the UI, edit each zone and switch its `group_id` to the PowerDNS group, then run **Sync with server** on the copy (the zone page's Zone menu) so its transferred records are held in SpatiumDDI, and only then flip its `zone_type` from `secondary` back to `primary` (which clears the `masters` pointer). The type change imports nothing and a primary is served from SpatiumDDI's records alone, so a copy that holds none would be served empty; the API refuses the flip with a 409 until the zone holds records. The control plane: (a) write-through-PATCHes the zone to PowerDNS as primary, (b) creates the primary entry, (c) rebuilds the SOA. BIND can stay on the zone as a plain secondary (read-only, with its `masters` now pointing at PowerDNS) for a soft cutover, or be removed entirely. DDNS / IPAM auto-sync continue uninterrupted because they target the zone by ID, not by driver.
+**3. Move each zone to the PowerDNS group.** The step-2 copy has served its purpose: it proved PowerDNS loads the zone and matches BIND's serial. It is a separate zone row, so it is not promoted. Instead, the original zone moves, keeping its zone ID, so the IPAM links, DDNS and RBAC that point at it all hold. Do this one zone at a time:
+
+- Delete the step-2 secondary copy from the PowerDNS group. A group cannot hold two zones of the same name, and the move refuses one that is already there with a 409 ("Delete or rename it first"). The BIND group is still authoritative while you do this, so nothing stops answering.
+- Open the original zone in the BIND group and choose **Move** in its Zone menu (superadmin only). Pick the PowerDNS group, read the preview, type the zone name to confirm, and commit. The zone's records are already held in SpatiumDDI, so PowerDNS is handed a primary rendered from them: no transfer and no **Sync with server** is involved. The preview names anything the move would change, and refuses a zone PowerDNS cannot serve, such as a forward or stub zone, or one tied to a BIND view.
+- Verify `dig +short SOA <zone> @<powerdns-pod>` answers, then check a record or two.
+
+The switch happens when each group's agent picks up its new config, usually within seconds. For that moment the BIND servers may stop answering for the zone before PowerDNS starts, so do it in the low-write, low-traffic window from step 2. Resolvers keep their cached answers through it. To keep BIND answering for the zone afterwards, as a soft cutover, create the zone again in the BIND group as `zone_type=secondary` with `masters` pointing at the PowerDNS server. Otherwise, repoint the zone's NS records and delegation at the PowerDNS servers before you retire the BIND group.
 
 **4. Sign zones (optional).** With the zones now on PowerDNS, signed zones are a single click — open the zone-edit modal, hit **Sign zone** in the DNSSEC card. PowerDNS generates KSK + ZSK (online signing), rectifies the zone, and the agent reports DS records back to the control plane. **Re-publish DS records to your registrar** — that's the only out-of-band step. The DNSSEC card has a per-DS copy-to-clipboard button. See [issue #127 Phase 3c](https://github.com/spatiumnorth/spatiumddi/issues/127) for the full flow.
 
-**Rollback recipe.** If something goes wrong between step 2 and step 3, the BIND group is still authoritative — flip the zones back via the UI. If something goes wrong after step 3, the secondary on BIND is still serving the last-known-good zone state; promote it back to primary by switching the zone's group back to BIND, running **Sync with server** on it (BIND9 as well as PowerDNS: a primary is rendered from SpatiumDDI's records, not from its last transfer), and then setting its `zone_type` to `primary`. The IPAM ↔ DNS reconciler will pick up any record drift on the next 60-s sync cycle and re-stamp the zone.
+**Rollback recipe.** Until step 3 commits, the BIND group is still authoritative: delete the step-2 copies and nothing else has changed. After a zone has moved, move it back the same way: delete any BIND secondary you created for the soft cutover (the move refuses a name the group already holds), then **Move** the zone from the PowerDNS group to the BIND group. The zone keeps its ID and its records through both moves, so BIND is handed the same primary it served before, plus any edits made while the zone was on PowerDNS. If the zone was signed in step 4, the move back rolls its keys, which the preview asks you to acknowledge, and it is refused into a group with more than one DNS server (each would sign with its own keys, #1762): unsign the zone first in that case. Republish the DS records afterwards.
 
 **Post-restore caveat for DNSSEC zones.** PowerDNS DNSSEC keys live on the agent's LMDB volume, not in the control-plane backup. A factory-reset + restore-from-backup that wipes the agent's volume regenerates keys and produces NEW DS records — which means a new round-trip to the registrar. The restore endpoint surfaces this as a `RestoreOutcomeResponse.warnings[]` advisory listing every signed zone; the BackupPage UI renders it as an amber callout. See [issue #127 Phase 4d](https://github.com/spatiumnorth/spatiumddi/issues/127).
 
@@ -432,11 +443,14 @@ Replacing a BIND9 group with a PowerDNS group on the same zones is a four-step r
 | Need DNS-over-QUIC, or encrypted upstream forwarding over DoH / DoQ | Add a Technitium group to any of the above |
 
 You can move between topologies without re-installing. Going from
-Topology 1 → 2 → 3 → 4 is purely additive: new VMs join the existing
+Topology 1 → 2 → 3 is purely additive: new VMs join the existing
 control plane via the agent-key bootstrap. The database doesn't
 move; you just point more agents at the same API URL with the
 bootstrap key from **Settings → Security → Agent bootstrap keys**,
-and each agent registers itself on first boot. On the OS appliance, the
+and each agent registers itself on first boot. Going on to Topology 4
+is not additive: the database has to move off the single Compose
+`postgres` service onto an HA cluster you build yourself (unsupported
+in 1.0, #1236). On the OS appliance, the
 1 → 3 → 5 control-plane scale (Topology 7) is likewise additive — you
 **promote** more appliances from the Fleet UI, no reinstall and no
 database move.
@@ -472,9 +486,11 @@ stateless. A few shape notes:
 ## Fleet firewall posture across topologies (#285)
 
 The declarative fleet firewall (full operator story in the "Fleet firewall"
-section of [`APPLIANCE.md`](APPLIANCE.md)) applies to the **appliance**
-topologies (1, 2, 3, 7) — Docker-Compose / generic
-K8s control planes (4, 5, 6) manage host firewalling with their own tooling.
+section of [`APPLIANCE.md`](APPLIANCE.md)) applies only where the nodes are
+OS appliances, since the appliance supervisor renders it: topology 7, and
+the shapes of topologies 1, 2 and 3 when their roles run on appliances.
+Docker Compose installs of 1–3 and the generic control planes of 4, 5
+and 6 manage host firewalling with their own tooling.
 It's dark by default (the `appliance.firewall` module + the `firewall_enabled`
 master switch); when enabled, each node's drop-in is compiled server-side from
 the fleet → role → appliance policy layers:
@@ -522,7 +538,7 @@ only if you understand a still-LAN-wide node won't actually apply the policy).
 - **Multi-tenant control plane.** Coming as Phase 5 per the
   CLAUDE.md roadmap. Today, "tenants" = separate installs.
 - **Read replicas as query routes.** All reads currently go to the
-  primary. The Patroni cluster's replicas exist for failover, not
+  primary. The CNPG cluster's replicas exist for failover, not
   read scaling.
 - **PostgreSQL on AWS Aurora-Postgres compatibility.** Should work
   in theory (Aurora speaks the same wire protocol) but isn't on
