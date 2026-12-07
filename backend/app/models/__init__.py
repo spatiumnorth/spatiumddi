@@ -37,7 +37,9 @@ from app.models.cutover import (
     CutoverItem,
     CutoverPlan,
 )
+from app.models.ddi_mirror import DDIMirrorObject, DDIMirrorTarget
 from app.models.dhcp import (
+    DHCPAgentBundle,
     DHCPClientClass,
     DHCPConfigOp,
     DHCPFailoverRelationship,
@@ -259,6 +261,7 @@ __all__ = [
     "Router",
     "VLAN",
     "VRF",
+    "DHCPAgentBundle",
     "DHCPServerGroup",
     "DHCPServer",
     "DHCPFailoverRelationship",
@@ -293,6 +296,8 @@ __all__ = [
     "NetbirdInstance",
     "OPNsenseRouter",
     "PANOSFirewall",
+    "DDIMirrorObject",
+    "DDIMirrorTarget",
     "ProxmoxNode",
     "ReleaseSchemaHead",
     "SystemUpgradeRun",

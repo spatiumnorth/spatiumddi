@@ -887,12 +887,8 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # DNSSEC — auto | yes | no
     dnssec_validation: Mapped[str] = mapped_column(String(10), nullable=False, default="auto")
 
-    # The four ``gss_tsig_*`` columns (#3561) are no longer mapped: they were
-    # stored and never rendered. They stay in the database for one release so
-    # a rolling upgrade's old api pods, which still map them, keep serving
-    # (expand/contract, docs/DEVELOPMENT.md); ``gss_tsig_enabled`` carries a
-    # ``false`` server default, so inserts from this model still satisfy its
-    # NOT NULL. The contract migration that drops them comes in the next release.
+    # No ``gss_tsig_*`` columns: they were stored and never rendered, unmapped
+    # in #3561 and dropped in #3592 (migration ``d4a7c18e6b92``).
 
     # Notify — yes | no | explicit | master-only | primary-only
     notify_enabled: Mapped[str] = mapped_column(String(20), nullable=False, default="yes")
@@ -947,6 +943,15 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     tcp_clients: Mapped[int | None] = mapped_column(Integer, nullable=True)
     clients_per_query: Mapped[int | None] = mapped_column(Integer, nullable=True)
     max_clients_per_query: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Resolver limits (#3567). ``recursive-clients`` caps simultaneous recursive
+    # lookups (BIND's own default is 1000, low for a busy campus resolver); null
+    # renders nothing. Serve-stale answers from an expired cache entry when the
+    # upstream is unreachable: ``stale-answer-enable`` is gated by
+    # ``serve_stale_enabled`` and the two TTLs render only while it is on.
+    recursive_clients: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    serve_stale_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    stale_answer_ttl: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_stale_ttl: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     # ── dnsdist front for PowerDNS (#146 Phase 2) ──────────────────────────
     # PowerDNS Authoritative has no RRL equivalent, so the project's answer is

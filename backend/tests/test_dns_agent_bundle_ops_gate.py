@@ -470,3 +470,200 @@ async def test_a_retired_backed_off_op_clears_its_failure(db_session: AsyncSessi
     assert row.attempts == 3
     assert row.last_error is None
     assert row.next_attempt_at is None
+
+
+async def _current_bundle_with_pending_op(
+    db: AsyncSession,
+) -> tuple[DNSServer, dict[str, str], uuid.UUID]:
+    server, zone, headers = await _agent(db)
+    await db.commit()
+    op = _op(server.id, zone, "late", created_at=datetime.now(UTC) - timedelta(seconds=30))
+    db.add(op)
+    await db.commit()
+    await render_and_store(db, server, rendered_by=store.RENDERED_BY_WORKER)
+    await db.commit()
+    return server, headers, op.id
+
+
+async def _slow_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    real = agents_api.refresh_agent_server
+
+    async def slow(db: AsyncSession, server: DNSServer) -> None:
+        await asyncio.sleep(0.1)
+        await real(db, server)
+
+    monkeypatch.setattr(agents_api, "refresh_agent_server", slow)
+
+
+@pytest.mark.asyncio
+async def test_a_poll_past_the_dispatch_deadline_pages_no_ops_5351(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The agent gave up on a poll this slow; marking its page in_flight
+    would dispatch the ops to nobody. They stay pending for the next poll."""
+    server, headers, op_id = await _current_bundle_with_pending_op(db_session)
+    monkeypatch.setattr(settings, "dns_agent_dispatch_deadline_seconds", 0.01, raising=False)
+    await _slow_refresh(monkeypatch)
+    polled = await client.get(CONFIG_URL, headers=headers)
+    assert polled.status_code == 200, polled.text
+    assert polled.headers.get("X-Spatium-Ops-Remaining", "0") in ("0", "")
+    row = (
+        await db_session.execute(
+            select(DNSRecordOp)
+            .where(DNSRecordOp.id == op_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    assert row.state == "pending"
+    assert row.dispatched_poll_at is None
+    # The next, prompt poll ships it.
+    monkeypatch.setattr(settings, "dns_agent_dispatch_deadline_seconds", 45.0, raising=False)
+    again = await client.get(CONFIG_URL, headers=headers)
+    assert again.status_code == 200
+    await db_session.refresh(row)
+    assert row.state == "in_flight"
+
+
+@pytest.mark.asyncio
+async def test_a_fast_poll_still_dispatches_ops_5351(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server, headers, op_id = await _current_bundle_with_pending_op(db_session)
+    polled = await client.get(CONFIG_URL, headers=headers)
+    assert polled.status_code == 200, polled.text
+    row = (
+        await db_session.execute(
+            select(DNSRecordOp)
+            .where(DNSRecordOp.id == op_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    assert row.state == "in_flight"
+
+
+def test_the_idle_hold_ends_inside_the_dispatch_deadline_5351() -> None:
+    """The deadline counts from the request's start, as the agent's own 60 s
+    timeout does, so it includes the long-poll's idle hold. At the shipped
+    values that hold (its last pass runs at the hold's end) never reaches the
+    deadline: an idle poll woken by a change always pages."""
+    assert agents_api.LONGPOLL_TIMEOUT_SECONDS < settings.dns_agent_dispatch_deadline_seconds
+
+
+@pytest.mark.asyncio
+async def test_a_poll_woken_late_in_its_idle_hold_still_dispatches_5351(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The shipped 30 s hold and 45 s deadline, scaled to 2 s and 3 s: a poll
+    that idles three quarters of its hold before a render lands pages the ops
+    that render covers, like any other pass."""
+    monkeypatch.setattr(agents_api, "LONGPOLL_TIMEOUT_SECONDS", 2)
+    monkeypatch.setattr(agents_api, "WAKE_TICK_SECONDS", 0.2)
+    monkeypatch.setattr(settings, "dns_agent_dispatch_deadline_seconds", 3.0, raising=False)
+    server, zone, headers = await _agent(db_session)
+    await db_session.commit()
+    await render_and_store(db_session, server, rendered_by=store.RENDERED_BY_WORKER)
+    await db_session.commit()
+    first = await client.get(CONFIG_URL, headers=headers)
+    assert first.status_code == 200, first.text
+    etag = first.headers["ETag"]
+    server_id = server.id
+
+    async def _change_then_render() -> None:
+        await asyncio.sleep(1.5)
+        engine = create_async_engine(settings.database_url, poolclass=NullPool)
+        factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+        try:
+            async with factory() as t:
+                t.add(_record(zone, "woken"))
+                t.add(_op(server_id, zone, "woken"))
+                srv = await t.get(DNSServer, server_id)
+                assert srv is not None
+                srv.bundle_dirty_seq = int(srv.bundle_dirty_seq) + 1
+                await t.commit()
+                await render_and_store(t, srv, rendered_by=store.RENDERED_BY_WORKER)
+                await t.commit()
+        finally:
+            await engine.dispose()
+
+    held, _ = await asyncio.gather(
+        client.get(CONFIG_URL, headers={**headers, "If-None-Match": etag}),
+        _change_then_render(),
+    )
+    assert held.status_code == 200, held.text
+    assert "woken" in {op["record"]["name"] for op in held.json()["pending_record_ops"]}
+    assert await _op_state(db_session, server_id, "woken") == "in_flight"
+
+
+@pytest.mark.asyncio
+async def test_after_a_late_inline_render_the_next_poll_dispatches_5351(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No livelock. Changes keep landing while the inline render runs, so the
+    server is still behind when it stores; but the store restarts
+    ``bundle_dirty_at``, so the next poll is not eligible to render inline
+    again (that needs the 120 s bound) and pages the ops the late poll held
+    back."""
+    monkeypatch.setattr(settings, "dns_agent_bundle_inline_fallback", True)
+    monkeypatch.setattr(settings, "dns_agent_bundle_inline_fallback_after_seconds", 120)
+    monkeypatch.setattr(agents_api, "enqueue_renders", _noop_enqueue)
+    server, zone, headers = await _agent(db_session)
+    await db_session.commit()
+    await render_and_store(db_session, server, rendered_by=store.RENDERED_BY_WORKER)
+    await db_session.commit()
+    # Behind for longer than the bound, with an op the next render covers.
+    db_session.add(
+        _op(server.id, zone, "late", created_at=datetime.now(UTC) - timedelta(seconds=30))
+    )
+    server.bundle_dirty_seq = int(server.bundle_dirty_seq) + 1
+    server.bundle_dirty_at = datetime.now(UTC) - timedelta(seconds=200)
+    await db_session.commit()
+    server_id = server.id
+
+    real_encode = agent_bundle_render.encode_bundle_body
+
+    async def _marked_mid_render(db, srv):  # noqa: ANN001, ANN202
+        # A change committed while the render reads: it stores still behind.
+        await db.execute(
+            text(
+                "UPDATE dns_server SET bundle_dirty_seq = bundle_dirty_seq + 1, "
+                "bundle_dirty_at = coalesce(bundle_dirty_at, now()) WHERE id = :id"
+            ),
+            {"id": server_id},
+        )
+        return await real_encode(db, srv)
+
+    monkeypatch.setattr(agent_bundle_render, "encode_bundle_body", _marked_mid_render)
+    inline_calls = 0
+    real_inline = agents_api._render_inline
+
+    async def _counted(db, srv):  # noqa: ANN001, ANN202
+        nonlocal inline_calls
+        inline_calls += 1
+        return await real_inline(db, srv)
+
+    monkeypatch.setattr(agents_api, "_render_inline", _counted)
+
+    # The late poll: renders inline, runs past the deadline, pages nothing.
+    monkeypatch.setattr(settings, "dns_agent_dispatch_deadline_seconds", 0.01, raising=False)
+    await _slow_refresh(monkeypatch)
+    late = await client.get(CONFIG_URL, headers=headers)
+    assert late.status_code == 200, late.text
+    assert inline_calls == 1
+    assert late.json()["pending_record_ops"] == []
+    assert await _op_state(db_session, server_id, "late") == "pending"
+    await db_session.refresh(server)
+    assert server.bundle_dirty_seq > server.bundle_watermark  # still behind
+    assert server.bundle_dirty_at is not None
+    assert (datetime.now(UTC) - server.bundle_dirty_at).total_seconds() < 60
+
+    # The agent's next poll, prompt: no second inline render, and the op ships.
+    monkeypatch.setattr(settings, "dns_agent_dispatch_deadline_seconds", 45.0, raising=False)
+    nxt = await client.get(CONFIG_URL, headers={**headers, "If-None-Match": late.headers["ETag"]})
+    assert nxt.status_code == 200, nxt.text
+    assert inline_calls == 1
+    assert "late" in {op["record"]["name"] for op in nxt.json()["pending_record_ops"]}
+    assert await _op_state(db_session, server_id, "late") == "in_flight"
+
+
+async def _noop_enqueue(ids):  # noqa: ANN001, ANN202
+    return None

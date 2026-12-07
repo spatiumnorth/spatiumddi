@@ -391,7 +391,7 @@ Two narrow tables (`dns_query_log_entry`, `dhcp_log_entry`) with composite index
 
 Retention is an hourly (:05 UTC) Celery task (`app.tasks.prune_logs.prune_log_entries`; a fixed `crontab`, because beat keeps no state and a 24 h interval restarted with every beat restart, #4174) that deletes rows older than `log_retention_hours` (default 24 h, 1–168 h, Settings → Data Retention; the cap stays until #2185 replaces the single `DELETE` with partition drops). This is *operator triage*, not analytics — for longer history, ship to Loki / a SIEM.
 
-**Outage backlog (#1077).** Agents spool the batches the control plane could not accept and replay them on reconnect, with the lines' original timestamps — so a maintenance window fills in rather than leaving a hole. The ingest endpoints skip lines already older than the `log_retention_hours` window (reported as `expired` in the response) instead of inserting rows the next prune deletes, and the agents drop spooled log batches older than `AGENT_SPOOL_LOG_MAX_AGE_HOURS` themselves. Replays are deduplicated per batch (`batch_id` → `agent_ingest_receipt`, 35-day retention, pruned by the same nightly task). While an agent is draining a backlog the DNS / DHCP server row shows an amber **Replaying … backlog** chip; if its spool hit the cap, a red **Spool trimmed** chip and the `agent_spool_trimmed` alert (§9.1). See [`DNS_AGENT.md` §3](deployment/DNS_AGENT.md).
+**Outage backlog (#1077).** Agents spool the batches the control plane could not accept and replay them on reconnect, with the lines' original timestamps — so a maintenance window fills in rather than leaving a hole. The ingest endpoints skip lines already older than the `log_retention_hours` window (reported as `expired` in the response) instead of inserting rows the next prune deletes, and the agents drop spooled log batches older than `AGENT_SPOOL_LOG_MAX_AGE_HOURS` themselves. Replays are deduplicated per batch (`batch_id` → `agent_ingest_receipt`, 35-day retention, pruned by the same hourly task). While an agent is draining a backlog the DNS / DHCP server row shows an amber **Replaying … backlog** chip; if its spool hit the cap, a red **Spool trimmed** chip and the `agent_spool_trimmed` alert (§9.1). See [`DNS_AGENT.md` §3](deployment/DNS_AGENT.md).
 
 **Why so short?** Query logs are a firehose. A busy resolver doing 100 qps writes 8.6M rows per day; even 24 h of that is significant. Anyone needing days of history should run Loki alongside and the agent push can coexist with stdout shipping.
 
@@ -492,7 +492,12 @@ redacted the same way.
   `auth_header_encrypted`), never returned by the API, which shows
   `url_set` / `auth_header_set` and a `url_display` of scheme and
   host only (`https://hooks.slack.com/…`). On update, an omitted or
-  `null` field keeps the stored value and `""` clears it. httpx's own
+  `null` field keeps the stored value and `""` clears the header (a webhook
+  target always needs a URL). An update that sends a `url` (any URL sent
+  counts as new, since the stored one is never returned) while a header is
+  stored must send the header again, or `""` to clear it, or it is refused
+  with a 422 naming `auth_header`. The legacy webhook's URL and header
+  (`PUT /api/v1/settings`) follow the same re-send rule. httpx's own
   `HTTP Request: POST …` log line for a delivery shows only that
   host, and delivery errors are redacted before they are logged or
   returned by **Test**.

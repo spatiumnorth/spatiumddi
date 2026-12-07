@@ -234,6 +234,7 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "dhcp_fingerprint",
         ),
         cascade_dependents=(
+            "dhcp_agent_bundle",
             "dhcp_device_policy",
             "dhcp_failover_relationship",
             "dhcp_observed_responder",
@@ -315,6 +316,7 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "netbird_instance",
             "opnsense_router",
             "panos_firewall",
+            "ddi_mirror_target",
             "network_arp_entry",
             "network_fdb_entry",
             "network_neighbour",
@@ -327,6 +329,7 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
         cascade_dependents=(
             "address_set",
             "bacnet_device",
+            "ddi_mirror_object",
             "dhcp_phone_profile_scope",
             "dhcp_pool",
             "dhcp_scope",

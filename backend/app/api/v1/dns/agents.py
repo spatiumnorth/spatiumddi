@@ -10,6 +10,7 @@ import contextlib
 import hmac
 import json
 import os
+import time
 import uuid
 import zlib
 from collections.abc import Iterator
@@ -1186,6 +1187,9 @@ async def agent_config_longpoll(
         await db.commit()
 
     deadline = asyncio.get_running_loop().time() + LONGPOLL_TIMEOUT_SECONDS
+    # #5351 — when this request started; see ``dispatch_budget`` below.
+    request_started = time.monotonic()
+    dispatch_budget = settings.dns_agent_dispatch_deadline_seconds
     enqueued = False
     inline_tried = False
     pruned_retries = 0
@@ -1242,6 +1246,22 @@ async def agent_config_longpoll(
                     await db.commit()
                 ops: list[dict[str, Any]] = []
                 remaining_ops = 0
+                if dispatch_budget > 0 and time.monotonic() - request_started > dispatch_budget:
+                    # #5351 — the inline render (or a slow wait) outlived the
+                    # agent's request timeout: it has given up and a page
+                    # marked in_flight now would be dispatched to nobody and
+                    # wait out the unacknowledged-op reset. Ship the bundle
+                    # alone; the agent's next poll pages the ops.
+                    if etag_matches(if_none_match, bundle.etag):
+                        AGENT_BUNDLE_SERVED.labels(family="dns", outcome="not_modified").inc()
+                        return Response(status_code=304, headers={"ETag": format_etag(bundle.etag)})
+                    body_gz = await bundle_store.load_body(db, bundle)
+                    if body_gz is not None:
+                        server.last_config_etag = bundle.etag
+                        await db.commit()
+                        AGENT_BUNDLE_SERVED.labels(family="dns", outcome="full").inc()
+                        return _bundle_response(bundle, body_gz, [], 0)
+                    return Response(status_code=304)
                 # Under views the body carries record changes (their ops were
                 # retired by the render) but never a DNSSEC op: page those
                 # regardless (#1946).

@@ -3703,7 +3703,10 @@ async def _matching_secret_expiring_subjects(
         message = (
             f"Supervisor mTLS certificate for appliance {a.hostname} "
             f"{_descriptor(days)} ({a.cert_expires_at.isoformat()}, threshold "
-            f"{_thr(threshold_days)} d). Re-key it from the Fleet drilldown."
+            f"{_thr(threshold_days)} d). Certificates renew on the appliance's "
+            f"heartbeat, so a certificate this close to expiry means the "
+            f"appliance is not heartbeating; check it, or re-key it from "
+            f"the Fleet drilldown."
         )
         matches.append((f"appliance_cert:{a.id}", f"{a.hostname} supervisor cert", message, sev))
 

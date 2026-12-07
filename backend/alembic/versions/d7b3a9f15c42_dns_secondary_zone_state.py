@@ -1,7 +1,7 @@
 """Per-secondary zone refresh / expiry state (#4732).
 
 Revision ID: d7b3a9f15c42
-Revises: f4a7d2c81e59
+Revises: b7e2d94f1a63
 Create Date: 2026-11-27 12:00:00
 
 Adds ``dns_secondary_zone_state``: one row per (server, zone) holding what a
@@ -20,7 +20,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "d7b3a9f15c42"
-down_revision: str | None = "f4a7d2c81e59"
+down_revision: str | None = "b7e2d94f1a63"
 branch_labels = None
 depends_on = None
 
