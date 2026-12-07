@@ -28,6 +28,7 @@ from app.models.dhcp import (
     DHCPScope,
     DHCPServerGroup,
 )
+from app.services import locks as lock_svc
 from app.services.dhcp.option_spelling import group_raw_codes
 from app.services.dhcp.option_validation import normalize_options
 
@@ -304,6 +305,9 @@ async def apply_template_to_scope(
         address_family=scope.address_family or "ipv4",
         previous=current,
     )
+    # #3361 — the scope's options are operative; an edit lock freezes them
+    # whichever way they are written.
+    lock_svc.assert_editable("dhcp_scope", scope, {"options": new_options})
     scope.options = new_options
     # Applying a template mutates the scope's rendered options, so wake
     # the scope's group long-poll. ``group_id`` is a direct column on

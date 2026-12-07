@@ -33,6 +33,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal
 from uuid import UUID
 
+from fastapi import HTTPException
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -51,6 +52,7 @@ from app.core.mac import canonicalize_mac
 from app.models.address_set import AddressSet, validate_address_set_shape
 from app.models.auth import User
 from app.models.ipam import IP_STATUSES_CREATE_SETTABLE, IPAddress, IPBlock, Subnet
+from app.services import locks as lock_svc
 from app.services.dns.name_targets import absolute_target_error
 from app.services.dns.new_object_defaults import default_zone_ttl
 from app.services.dns.server_move import powerdns_zone_type_refusal
@@ -4031,6 +4033,12 @@ async def _preview_create_dhcp_static(
     suffix = ""
     if existing is not None:
         suffix = " — note: a static for this IP or MAC already exists; apply will fail"
+    # #3361 — the reservation's IPAM mirror takes over the row at its address,
+    # so an edit-locked address refuses it, as the REST create does.
+    try:
+        await lock_svc.assert_static_target_unlocked(db, subnet.id, args.ip_address)
+    except HTTPException as exc:
+        return PreviewResult(ok=False, detail=lock_svc.refusal_message(exc))
 
     scope_label = subnet.network if shows_network else scope.id
     parts = [
@@ -4116,6 +4124,8 @@ async def _apply_create_dhcp_static(
     # back on it. An approve records the request ``failed`` with the detail
     # (#2911); a proposal apply reports it as the proposal's error.
     await check_static_conflicts(db, scope, args.ip_address, args.mac_address.lower())
+    # #3361 — as the REST create: an edit-locked address is not taken over.
+    await lock_svc.assert_static_target_unlocked(db, scope.subnet_id, args.ip_address)
     await _assert_static_hostname_fits_zone(db, scope, args, user)
 
     row = DHCPStaticAssignment(

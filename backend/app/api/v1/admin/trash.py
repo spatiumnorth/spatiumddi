@@ -32,6 +32,7 @@ from app.models.ipam import IPBlock, IPSpace, Subnet
 from app.models.network_service import NetworkService
 from app.models.overlay import OverlayNetwork
 from app.models.ownership import Customer
+from app.services import locks as lock_svc
 from app.services.ai.operations import get_operation
 from app.services.ai.operations_risky import PURGE_TRASHED_OPERATIONS, PurgeTrashedArgs
 from app.services.approvals.gate import gate_or_execute
@@ -1112,6 +1113,10 @@ async def purge_trashed_row(db: Any, current_user: Any, type: str, row_id: uuid.
 
     target = await _find_trashed(db, type, row_id)
     model = TYPE_TO_MODEL[type]
+    # #3361 — a locked row cannot be soft-deleted, so none should be in the
+    # Trash; one locked some other way is not purged.
+    if type in lock_svc.SPECS:
+        lock_svc.assert_deletable(type, target)
 
     if isinstance(target, DNSRecord):
         orphan_address = (await withdrawn_alias_owners(db, [target.id])).get(target.id)

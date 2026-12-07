@@ -21,6 +21,7 @@ from app.core.update_nulls import changed_keys, resolve_update_changes, snapshot
 from app.models.audit import AuditLog
 from app.models.dhcp import DHCPScope, DHCPStaticAssignment
 from app.models.ipam import Subnet
+from app.services import locks as lock_svc
 from app.services.dhcp.normalize import norm_duid, norm_ip, norm_mac
 from app.services.dhcp.option_validation import normalize_options
 from app.services.dhcp.static_conflicts import check_static_conflicts as _conflict_check
@@ -140,7 +141,7 @@ class StaticUpdate(BaseModel):
         return canonicalize_mac(v) if v is not None else None
 
 
-class StaticResponse(BaseModel):
+class StaticResponse(lock_svc.LockState):
     id: uuid.UUID
     scope_id: uuid.UUID
     ip_address: str
@@ -247,6 +248,8 @@ async def create_static(
             address_family=scope.address_family or "ipv4",
         )
     await _conflict_check(db, scope, body.ip_address, body.mac_address)
+    # #3361 — the reservation's IPAM mirror takes over the row at its address.
+    await lock_svc.assert_static_target_unlocked(db, scope.subnet_id, str(body.ip_address))
     # #5258 — the zone rules Allocate IP applies; the mirror's publish would
     # otherwise skip the name with no word.
     name_err = await static_hostname_zone_error(
@@ -315,6 +318,12 @@ async def update_static(
     # them through would revert whatever another surface (an IPAM inline
     # edit) stored since.
     changes = {k: v for k, v in changes.items() if not _same_value(k, getattr(st, k), v)}
+    lock_svc.assert_editable("dhcp_static", st, changes)  # #3361
+    await lock_svc.assert_ip_mirror_unlocked(db, st, scope.subnet_id, changes)
+    if "ip_address" in changes:
+        await lock_svc.assert_static_target_unlocked(
+            db, scope.subnet_id, str(changes["ip_address"])
+        )
     new_ip = changes.get("ip_address", str(st.ip_address))
     new_mac = changes.get("mac_address", str(st.mac_address))
     if "ip_address" in changes or "mac_address" in changes:
@@ -357,7 +366,10 @@ async def delete_static(static_id: uuid.UUID, db: DB, user: CurrentUser) -> None
     st = await db.get(DHCPStaticAssignment, static_id)
     if st is None:
         raise HTTPException(status_code=404, detail="Static assignment not found")
+    lock_svc.assert_deletable("dhcp_static", st)  # #3361
     scope = await db.get(DHCPScope, st.scope_id)
+    if scope is not None:
+        await lock_svc.assert_ip_mirror_unlocked(db, st, scope.subnet_id, None)
     if scope is not None:
         collect_wake(dhcp_group_channel(scope.group_id))
     await push_static_change(db, st, action="delete")

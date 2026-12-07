@@ -25,6 +25,7 @@ from app.api.v1.dhcp._audit import write_audit
 from app.core.permissions import require_resource_permission, user_has_permission
 from app.models.dns import DNS_TTL_MAX
 from app.models.ipam import IPAMTemplate, IPBlock, Subnet
+from app.services import locks as lock_svc
 from app.services.ipam.templates import (
     TemplateError,
     apply_template_to_block,
@@ -646,13 +647,17 @@ async def reapply_all(
             processed += 1
             if did_change:
                 changed += 1
-        except TemplateError as exc:
+        except (TemplateError, HTTPException) as exc:
             await db.refresh(target)
             skipped_rows.append(
                 TemplateReapplySkip(
                     target_id=target.id,
                     network=str(target.network),
-                    reason=str(exc),
+                    reason=(
+                        lock_svc.refusal_message(exc)
+                        if isinstance(exc, HTTPException)
+                        else str(exc)
+                    ),
                 )
             )
     write_audit(

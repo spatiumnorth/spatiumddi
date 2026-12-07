@@ -112,6 +112,7 @@ NO_PERMISSION_DEPENDENCY: dict[str, str] = {
     "/api/v1/bgp/prefix/origin": "public RIPEstat / PeeringDB data, no install data",
     "/api/v1/bgp/prefix/routing-history": "public RIPEstat / PeeringDB data, no install data",
     # ── checked in the handler ──────────────────────────────────────────
+    "/api/v1/locks": "filters every type by the caller's read grant (list_locks)",
     "/api/v1/settings/resolver": "needs read (or write) on settings, checked in the handler",
     "/api/v1/settings": (
         "full response needs read (or write) on settings; any other caller gets the reduced "

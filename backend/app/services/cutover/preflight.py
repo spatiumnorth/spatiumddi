@@ -56,6 +56,7 @@ from app.drivers.dns import is_agentless
 from app.models.auth import User
 from app.models.cutover import CutoverItem
 from app.models.dns import DNSRecord, DNSZone
+from app.services import locks as lock_svc
 from app.services.cutover.canonical import TTLPreflightPlan, TTLRecordChange
 from app.services.dns.record_ops import (
     enqueue_record_ops_batch,
@@ -370,6 +371,20 @@ async def apply_ttl_preflight(
     records = await _load_records(db, zone)
     plan = _build_plan(zone, records, ttl)
     changed = [r for r in records if _needs_lowering(r, ttl)]
+    # #3361 — lowering rewrites the zone's SOA TTLs and each changed record's
+    # TTL; an edit lock on any of them refuses the whole preflight before
+    # anything (or the snapshot) is written. Restoring the snapshot stays
+    # ungated: it puts the original values back.
+    lock_svc.assert_editable(
+        "dns_zone",
+        zone,
+        {
+            **({"ttl": ttl} if zone.ttl > ttl else {}),
+            **({"minimum": ttl} if zone.minimum > ttl else {}),
+        },
+    )
+    for r in changed:
+        lock_svc.assert_editable("dns_record", r, {"ttl": ttl})
 
     if item.ttl_snapshot is None:
         item.ttl_snapshot = {

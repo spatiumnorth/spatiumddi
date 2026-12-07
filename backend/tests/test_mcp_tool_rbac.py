@@ -294,6 +294,9 @@ _SESSION_ONLY_TOOLS = {
     "global_search",
     "ask_yes_no",
     "help_write_permission",
+    # #3361 — GET /locks is session-gated and filters each lockable type by the
+    # caller's read grant; the tool does the same per type.
+    "find_locked_resources",
 }
 
 
