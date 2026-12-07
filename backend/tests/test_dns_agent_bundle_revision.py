@@ -160,10 +160,16 @@ PINNED_DIGESTS: dict[int, dict[str, str]] = {
         "plain": "87c823765ab7406e0f444b12b69d76a9e39189ffd6320860712e1d384313f3ed",
         "views": "8c24562300c855fbfa2640d462021514fbdb9a30df8bb85c9ea99ea4a4930a53",
     },
-    # #3577: the options block carries the eight extra RRL knobs.
+    # #3567: the bundle options gain recursive_clients, serve_stale_enabled,
+    # stale_answer_ttl and max_stale_ttl.
     19: {
-        "plain": "bcd1a2038a7bd8a4e143310a9c75eeab60747362c16c77eb1cfbd9706392d751",
-        "views": "ffe277575a83a96b5bd414c64ba418e5c9fa9ea027956a9bb1888811b1f44291",
+        "plain": "cd9566fad7b5c887701f82063e3a704b9ea3d2e438608d6f36288c2fe1383587",
+        "views": "4d3114d90cdd5cd076d1c484c1b848c84049abbe1de78bcd0e39620d063e2142",
+    },
+    # #3577: the options block carries the eight extra RRL knobs.
+    20: {
+        "plain": "9554aa12d4d5b289e7fc50652fc2e2ff6f7da45da7c0094dfbb1985514685c41",
+        "views": "a4d30bc01f43d40c0a480fd5889c2381a548e11dbce409ba6fd521087e0f25a9",
     },
 }
 

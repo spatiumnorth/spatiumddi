@@ -100,7 +100,7 @@ The **agent is the same Python codebase** (`spatium_dns_agent`) in every image; 
 
 ### Decision
 
-**Pre-shared bootstrap key (`DNS_AGENT_KEY`) for first-contact registration, then per-server JWT (`agent_token`) issued by the control plane, rotated on each heartbeat.** The existing `/api/v1/dns/agents/register` + `/agents/{id}/heartbeat` endpoints are extended — the current shared-key model is kept as the *bootstrap* step and a token is issued on success.
+**Pre-shared bootstrap key (`DNS_AGENT_KEY`) for first-contact registration, then per-server JWT (`agent_token`) issued by the control plane, rotated through the heartbeat response once it is within 12 h of expiry.** The existing `/api/v1/dns/agents/register` + `/api/v1/dns/agents/heartbeat` endpoints (the token identifies the agent; there is no id in the path) are extended — the current shared-key model is kept as the *bootstrap* step and a token is issued on success.
 
 #### Pairing-code path retired for standalone agents (#246)
 
@@ -139,8 +139,8 @@ pairing-code workflow.
 
 ### Approval flow
 
-A new platform setting `require_agent_approval: bool` (default **false** for homelab/single-tenant, recommended **true** for production) gates whether a freshly-registered agent is immediately active or sits in a `pending_approval` state visible in the DNS Server Group UI with an **Approve / Reject** action. Until approved:
-- Agent receives `200` and a token but `config_version = null`.
+The `DNS_REQUIRE_AGENT_APPROVAL` environment variable (default **false** for homelab/single-tenant, recommended **true** for production) gates whether a freshly-registered agent is immediately active or sits in a `pending_approval` state visible in the DNS Server Group UI with an **Approve / Reject** action. Until approved:
+- Agent receives `200` and a token, but config polls answer `{"pending_approval": true, "etag": null}` with an `X-Spatium-Pending-Approval: 1` header.
 - No config is served.
 - Heartbeats still accepted (for telemetry).
 
@@ -148,7 +148,7 @@ The hold is cleared through the API with `POST /api/v1/dns/groups/{group_id}/ser
 
 ### Re-registration
 
-On restart, the agent tries its cached token first. If the control plane returns `401`, it falls back to bootstrap with the PSK. If the PSK has rotated too, the agent logs and enters a retry loop with jittered backoff (cap 5 min).
+On restart, the agent tries its cached token first. If the control plane returns `401` (token expired or invalid) or `404` (its server row was deleted), it falls back to bootstrap with the PSK. If the PSK has rotated too, the agent logs and enters a retry loop with jittered backoff (cap 5 min).
 
 ### Duplicate agent processes
 
@@ -367,8 +367,33 @@ the body shape / the "200 while ops are pending" fast path /
 ETag is the stored body's and no longer folds the ops page in, so a page
 does not rotate it — the fast path answers 200 with the same ETag and the
 next page, and the poll after the last ack answers 304 instead of
-re-sending the whole body. The agent never short-circuits on an unchanged
-ETag (it saves, compares `structural_etag`, drains the ops).
+re-sending the whole body. An agent of an older release never short-circuits
+on an unchanged ETag (it saves, compares `structural_etag`, drains the ops);
+one of this release does, as below.
+
+*Draining a long queue ([#5025](https://github.com/spatiumnorth/spatiumddi/issues/5025)).*
+Re-sending, re-parsing and re-saving the body for every 5,000-op page was most
+of the time a bulk load took to drain (250 MB per page at 1M devices, and the
+queue fell at 61 to 76 ops/s whatever the hardware). Three changes:
+
+- **Ops-only replies.** An agent whose live, cleanly applied bundle is the one
+  it presents in `If-None-Match` also sends `X-Spatium-Ops-Only: 1`. When that
+  ETag is the stored bundle's and ops are pending, the control plane answers
+  `200` with the same head (`etag`, `pending_record_ops`,
+  `pending_ops_remaining`) plus `"ops_only": true` and no body: the body is not
+  loaded or streamed. The agent applies the page against the bundle it holds
+  and does not touch `config/current.json`, so the invariant that every body
+  an agent holds covers every op it applied still stands, and a restart still
+  serves from a valid cache (non-negotiable #5). Without the header (every
+  agent of an older release), with another ETag, or with nothing pending, the
+  answer is exactly what it was. The agent withholds the header while a
+  bundle is quarantined, zones are held back or refused, the verdict is not
+  healthy, a startup hold is on, or its cache is not the live ETag.
+- **A full reply with the ETag already held** (a new agent against an older
+  control plane) is read only as far as its head: the agent closes the
+  connection, and neither spools, parses nor re-saves the body.
+- **Ops of one zone share an UPDATE** and the served-serial sweep stays off the
+  page cycle; see the BIND9 driver ([DNS_DRIVERS.md](../drivers/DNS_DRIVERS.md#batched-record-ops-5025)).
 
 *The newest render is served, current or not.* A long-poll serves the
 newest bundle the running release stored, even when changes have been
@@ -410,6 +435,16 @@ A failed attempt (at a million records the records query outlives the
 api's 30 s `command_timeout`) is logged and counted
 (`spatiumddi_agent_bundle_inline_failures_total`) and the poll waits for
 the worker's render; it is never recorded as the server's render failure.
+
+*A late poll ships no ops (#5351).* The agent gives up on a config request
+after 60 s. A poll that has run longer than
+`dns_agent_dispatch_deadline_seconds` (45 s; 0 disables) by the time its
+bundle is ready, typically because it rendered a huge group inline, returns
+the bundle alone and pages no record ops, so they are not marked in flight
+for a client that has gone; the agent's next poll ships them. It counts from the start of the
+request, idle hold included, because the agent's timeout does: keep it
+above `DNS_AGENT_LONGPOLL_TIMEOUT` (30 s), so an idle poll woken by a change
+still pages, and below the agent's request timeout.
 
 *A re-enabled server re-renders every zone (#2281).* A disabled server gets
 no record ops and no renders, and its agent keeps serving the config it
@@ -1000,7 +1035,7 @@ them nor manages that transfer.
 | **Bootstrap PSK** | `DNS_AGENT_KEY` env var on both control plane and agent. 32-byte random (`openssl rand -hex 32`). Rotatable. Compared with `hmac.compare_digest`. |
 | **Agent token** | JWT (HS256) signed by control-plane `SECRET_KEY`, 24 h lifetime, rotated silently via heartbeat response if within 12 h of expiry. Claims: `sub=server_id`, `agent_id`, `fingerprint`, `exp`. |
 | **TSIG keys** | Generated by control plane on zone bind, stored encrypted at rest (Fernet, `SECRET_KEY`-derived). Transmitted to agent inside the config bundle over TLS. Agent writes to `tsig/ddns.key` at 0600, referenced by `named.conf` via `include`. |
-| **TLS** | Agent↔CP is HTTPS-only. CP cert verified against the system CA bundle, or against `TLS_CA_PATH` for a private CA or self-signed cert (#1220). `TLS_PINNED_CERTS_PATH` trusts exactly the certificates in a file, with no hostname check; the appliance chart points it at the supervisor's pinned control-plane certificate (#1281). `SPATIUM_INSECURE_SKIP_TLS_VERIFY=1` turns verification off, lab only, with a warning on every start. Precedence: `TLS_PINNED_CERTS_PATH`, then `TLS_CA_PATH`, then the skip. |
+| **TLS** | Agent↔CP is HTTPS-only. CP cert verified against the system CA bundle, or against `TLS_CA_PATH` for a private CA or self-signed cert (#1220); the hostname in the control-plane URL must be in the certificate's SANs, and an appliance's certificate can be downloaded from the Certificates page ([#4660](https://github.com/spatiumnorth/spatiumddi/issues/4660), see [Docker](DOCKER.md)). `TLS_PINNED_CERTS_PATH` trusts exactly the certificates in a file, with no hostname check; the appliance chart points it at the supervisor's pinned control-plane certificate (#1281). `SPATIUM_INSECURE_SKIP_TLS_VERIFY=1` turns verification off, lab only, with a warning on every start. Precedence: `TLS_PINNED_CERTS_PATH`, then `TLS_CA_PATH`, then the skip. |
 | **RBAC between agents** | An agent's JWT is scoped to its `server_id`. Config endpoint rejects requests for any other server. Record ops are likewise `server_id`-scoped; an agent cannot fetch another server's TSIG keys. |
 | **Audit** | Every config apply, op-apply, token rotation, and failed auth is audit-logged on the control plane. Agent-local audit is kept on disk for 7 days (rotated) and surfaced via `/agents/{id}/diagnostics`. |
 
@@ -1244,7 +1279,7 @@ dns-bind9-ns1:
 | `backend/app/models/dns.py` | Extend with: `DNSServer.agent_id`, `fingerprint`, `pending_approval`, `is_primary`; new `RecordOp` model. |
 | `backend/alembic/versions/<new>_dns_agent_ops.py` | Migration for the above. |
 | `backend/app/tasks/dns.py` | Celery beat `dns_agent_stale_sweep`. |
-| `backend/app/config.py` | Settings: `DNS_AGENT_TOKEN_TTL`, `DNS_AGENT_LONGPOLL_TIMEOUT`, `require_agent_approval`. |
+| `backend/app/config.py` | Settings: `DNS_AGENT_TOKEN_TTL`, `DNS_AGENT_LONGPOLL_TIMEOUT`, `dns_require_agent_approval` (env `DNS_REQUIRE_AGENT_APPROVAL`). |
 
 ### Agent (new codebase)
 

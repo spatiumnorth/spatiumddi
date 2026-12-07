@@ -6,7 +6,7 @@ dns_server_options. All nullable with no default: null renders nothing, so
 every existing group's named.conf is byte-identical after the upgrade.
 
 Revision ID: f3a9c1d7b2e5
-Revises: d8b3f6a1c274
+Revises: d7a3c5e91f20
 Create Date: 2026-11-13
 """
 
@@ -16,7 +16,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "f3a9c1d7b2e5"
-down_revision: str | None = "d8b3f6a1c274"
+down_revision: str | None = "d7a3c5e91f20"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

@@ -307,6 +307,7 @@ export function CloudPage() {
                           )}
                           {tr && (
                             <div
+                              role={tr.ok ? "status" : "alert"}
                               className={`max-w-xs truncate text-[11px] ${
                                 tr.ok
                                   ? "text-emerald-600 dark:text-emerald-400"
@@ -535,6 +536,7 @@ function EndpointModal({
         provider_config: buildProviderConfig(),
         regions: parseCsv(regions),
       }),
+    onMutate: () => setTestResult(null),
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({
@@ -835,6 +837,7 @@ function EndpointModal({
             </button>
             {testResult && (
               <span
+                role={testResult.ok ? "status" : "alert"}
                 className={`text-xs ${
                   testResult.ok
                     ? "text-emerald-600 dark:text-emerald-400"

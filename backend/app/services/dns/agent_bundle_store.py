@@ -113,11 +113,14 @@ _MAX_ERROR = 2000
 # 18 (#4594): every BIND9 bundle's options carry ``query_log_severity``,
 #   ``query_log_print_category`` and ``query_log_print_severity``. The ETag
 #   moves once at the upgrade for every group.
-# 19 (#3577): the options block carries the eight extra RRL knobs
+# 19 (#3567): every bundle's options carry ``recursive_clients``,
+#   ``serve_stale_enabled``, ``stale_answer_ttl`` and ``max_stale_ttl``. The
+#   ETag moves once at the upgrade for every group.
+# 20 (#3577): the options block carries the eight extra RRL knobs
 #   (``rrl_nxdomains_per_second`` .. ``rrl_max_table_size``) and the BIND9 agent
 #   renders them. The keys are part of every bundle's options, so every ETag
 #   moves once and each agent re-renders at the upgrade.
-RENDERER_REVISION = 19
+RENDERER_REVISION = 20
 
 
 def _serves(revision: int | None) -> bool:
