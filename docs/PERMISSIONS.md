@@ -60,10 +60,10 @@ Each entry in `Role.permissions` (JSONB) is an object with this shape:
 | `audit_log`       | Audit log read                                        |
 | `alert`           | Alert rules and alert events — `read` gates `GET /alerts/rules`, `/alerts/rules/{id}`, `/alerts/rule-types` and `/alerts/events` (they carry resource names). Writing rules, resolving events and forcing an evaluation stay superadmin-only |
 | `user`            | Users — **superadmin only** in practice               |
-| `group`           | Groups — admin required                               |
-| `role`            | Roles — admin required                                |
+| `group`           | Groups — `read` lists them, `admin` creates, edits and deletes them |
+| `role`            | Roles — `read` lists them, `admin` creates, edits, clones and deletes them |
 | `auth_provider`   | LDAP/OIDC/SAML providers — superadmin only            |
-| `custom_field`    | Custom field definitions                              |
+| `custom_field`    | Custom field definitions. `GET /custom-fields` (the list the IPAM dialogs draw their custom-field sections from) also answers a caller without it, for the IPAM types it holds a `read` or `write` grant on, scoped grants included; the address definitions also for a `write` grant on `subnet` or `address_set`, which is what writing an address takes. A resource-scoped API token must cover the type too (#5162). A single definition by id, and every change, still need `custom_field` |
 | `manage_ipam_templates` | IPAM template classes (#26)                     |
 | `settings`        | Platform settings                                     |
 | `api_token`       | API tokens                                            |
@@ -115,6 +115,7 @@ Each entry in `Role.permissions` (JSONB) is an object with this shape:
 | `nat_mapping`     | NAT mappings (1:1, PAT, hide) recorded against IPAM addresses and subnets |
 | `dnsbl`           | DNS blocklist (DNSBL) reputation checks — the `/api/v1/dnsbl/` routes, behind the `security.dnsbl` module |
 | `e911_location`   | E911 dispatchable location (#972) — Emergency Response Locations, bindings, resolver lookups and the HELD / provisioning surfaces (`/api/v1/e911/`), behind the `network.e911` module |
+| `e911_resolution_log` | The E911 lookup trail (#3598) — who looked up which device's location, and what they were told (`/api/v1/e911/resolution-log`, the Trail tab, the `find_e911_resolutions` copilot tool). Per-person location history, so it is **separate from `e911_location`** and granted to no builtin role. Reading it needs a superadmin or a grant that names `e911_resolution_log` itself: a wildcard `read` on `*` (the Viewer) does not reach it, because the trail holds per-call location history. Read-only; every read is audited |
 | `use_network_tools` | The Tools page (ping / traceroute / dig / whois and the rest), plus Wake-on-LAN sends and, alongside `wol_schedule` / `wol_calendar`, the Wake Scheduler |
 | `*`               | Wildcard — match any resource type                    |
 
@@ -348,7 +349,7 @@ classified.
 |---|---|
 | `/groups`, `/groups/{id}`, servers, server options and trust anchors, forwarder presets, DNSSEC policies, views, ACLs, TSIG keys, dynamic-update capabilities, a server's events / rendered config / `rndc status` (except `POST /servers/{server_id}/apply-record`, which is superadmin-only: its handler takes `SuperAdmin`, so no grant reaches it) | `dns_group` |
 | `/groups/{id}/zones`, a zone and its settings (DNSSEC, move), zone templates, the TLD registry | `dns_zone` |
-| `/groups/{id}/records`, a zone's records (list, create, edit, delete, bulk), zone-file and spreadsheet import, sync with server, the import template, `/tools/propagation-check`, `/tools/default-resolvers` | `dns_record` |
+| `/groups/{id}/records`, a zone's records (list, create, edit, delete, bulk), zone-file and spreadsheet import, apply a template to a zone (preview and apply), sync with server, the import template, `/tools/propagation-check`, `/tools/default-resolvers` | `dns_record` |
 
 A route whose answer carries several types needs each of them:
 
@@ -401,7 +402,7 @@ starts at the server groups). The built-in roles keep what they had
 | `Auditor`        | `read` on `conformity`, `audit_log`, `ip_space`, `ip_block`, `subnet`, `ip_address`, `dns_group`, `dns_zone`, `dns_record`, `dhcp_scope`, `dhcp_pool`, `tls_cert`, `alert` — external auditor account, can view conformity dashboard + pull the auditor PDF + verify supporting evidence without making changes |
 | `Compliance Editor` | `admin` on `conformity`, `read` on `audit_log`, `ip_space`, `ip_block`, `subnet`, `ip_address`, `dns_group`, `dns_zone`, `dns_record`, `dhcp_scope`, `dhcp_pool`, `alert` — for the team that authors / tunes conformity policies without touching operational config |
 | `Address Set Editor` | `admin` on `address_set` (#103); `read` on `alert` — delegated edit of a named IP slice within a subnet without subnet-wide write. Grant on a specific address-set id to scope a department admin to just their slice. Creating / resizing a set still requires write on the parent subnet. |
-| `Change Approver`  | `approve` + `read` on `change_request` (#62); `read` on `alert` — the second-person decision capability in the two-person approval workflow. Reading the queue needs no grant for your own rows (#1863): any signed-in user sees, and may cancel, the requests they made themselves; `read` widens nothing, and seeing every row takes `approve`. Approving a specific request *also* requires the underlying operation's permission (e.g. `delete,subnet`), enforced server-side. |
+| `Change Approver`  | `approve` + `read` on `change_request` (#62); `read` on `alert` — the second-person decision capability in the two-person approval workflow. Reading the queue needs no grant for your own rows (#1863): any signed-in user sees, and may cancel, the requests they made themselves; `read` widens nothing, and seeing every row takes `approve`. Approving a specific request *also* requires the underlying operation's permission (e.g. `delete,subnet`), enforced server-side. A permanent delete (subnet, block, space, DNS zone, DHCP scope), a DHCP server group delete, a Trash purge and a change to the approval workflow itself need an approver who is a superadmin; for anyone else the request stays pending and its Approve is refused with that reason (#4790, #5229). |
 | `Requester`        | `write` + `read` on `provisioning_request` (#696); `read` on `alert` — the low-privilege half of the request workflow, meant to be granted broadly (a whole department, not just the network team). Holders can ask for an IP / subnet / DNS record / DHCP reservation and see their own requests; they cannot provision anything, cannot see anyone else's requests, and cannot approve. The role carries no `read` on subnets, blocks, zones or scopes: grant `read` on the ones a department may request into, or submits are refused. |
 | `Appliance Operator` | `admin` on `appliance` (#134) and `certificate_store` (#3067); `read` on `alert` — runs the SpatiumDDI OS appliance on a node (TLS cert upload and ACME, the read-only releases catalogue, node-local slot apply and rollback, container start/stop/restart + live logs, host network + firewall config, maintenance mode, diagnostic bundle download) for ops staff who manage a node's lifecycle without full superadmin over the DDI data plane. **Fleet management still needs a superadmin** (#2620): the upgrade-image store, every Fleet member action (approve, role assignment, OS upgrade, reboot), MetalLB, the kube-api CIDRs and pairing codes. |
 

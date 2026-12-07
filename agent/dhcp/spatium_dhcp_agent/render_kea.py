@@ -674,7 +674,52 @@ def _apply_lease_cache(out: dict[str, Any], scope: dict[str, Any]) -> None:
         out["cache-max-age"] = int(max_age)
 
 
-def _scope_to_subnet6(scope: dict[str, Any]) -> dict[str, Any]:
+def _subnet6_interface(
+    cidr: str,
+    host_addrs: list[tuple[str, str]] | None,
+    interfaces: list[str] | tuple[str, ...],
+) -> str | None:
+    """The host interface a directly attached v6 subnet is on, or ``None``.
+
+    Kea picks a direct (unrelayed) DHCPv6 client's subnet by the interface
+    the message arrived on, because the client sends from its link-local
+    address and there is nothing in the packet to match a prefix against —
+    unlike DHCPv4. Without ``interface`` on the subnet6 every direct SOLICIT
+    is answered NoAddrsAvail (#5063). So bind the subnet to the interface
+    whose global address (ULA included) lies in the subnet's prefix.
+
+    Binds only when exactly one interface matches (several would be a guess)
+    and Kea listens on it (``interfaces-config``: ``"*"`` or the name listed).
+    ``host_addrs`` is the same live list #1140 reads, so it is as stale as
+    that one — ``sync._recheck_v6_unicast`` re-renders when it changes.
+    """
+    if not host_addrs:
+        return None
+    try:
+        net = ipaddress.IPv6Network(cidr, strict=False)
+    except ValueError:
+        return None
+    matches = sorted({ifname for ifname, addr in host_addrs if ipaddress.IPv6Address(addr) in net})
+    if len(matches) != 1:
+        if matches:
+            _log.warning("dhcp6_subnet_interface_ambiguous", subnet=cidr, interfaces=matches)
+        return None
+    ifname = matches[0]
+    # ``"iface/addr"`` entries name the same interface as ``"iface"``.
+    listened = {str(i).split("/", 1)[0] for i in interfaces}
+    if "*" not in listened and ifname not in listened:
+        _log.info("dhcp6_subnet_interface_not_listened", subnet=cidr, interface=ifname)
+        return None
+    return ifname
+
+
+def _scope_to_subnet6(
+    scope: dict[str, Any],
+    *,
+    host_addrs: list[tuple[str, str]] | None = None,
+    interfaces: list[str] | tuple[str, ...] = ("*",),
+    bind_interface: bool = True,
+) -> dict[str, Any]:
     """Translate a wire-shape v6 ScopeDef dict into a Kea ``subnet6`` entry.
 
     Mirrors the backend driver's ``_render_scope`` for ``address_family
@@ -752,6 +797,17 @@ def _scope_to_subnet6(scope: dict[str, Any]) -> dict[str, Any]:
     relay = scope.get("relay_addresses")
     if relay:
         out["relay"] = {"ip-addresses": list(relay)}
+    # #5063 — a subnet on one of the host's own links is bound to that
+    # interface so direct clients (no relay) get it. A scope WITH relay
+    # addresses is bound too: Kea consults ``interface`` only for a message
+    # that carries no relay link-address, so relayed selection (link-address /
+    # relay address) is unchanged, while a scope that is on the appliance's own
+    # link AND fronted by a relay would otherwise still fail its direct
+    # clients. Not bound in relay socket mode.
+    if bind_interface:
+        ifname = _subnet6_interface(cidr, host_addrs, interfaces)
+        if ifname:
+            out["interface"] = ifname
     return out
 
 
@@ -1626,7 +1682,15 @@ def render(
         "hooks-libraries": [
             {"library": "/usr/lib/kea/hooks/libdhcp_lease_cmds.so"},
         ],
-        "subnet6": [_scope_to_subnet6(s) for s in v6_scopes],
+        "subnet6": [
+            _scope_to_subnet6(
+                s,
+                host_addrs=v6_unicast,
+                interfaces=interfaces,
+                bind_interface=server.get("dhcp_socket_type", "raw") != "udp",
+            )
+            for s in v6_scopes
+        ],
         "loggers": [
             {
                 "name": "kea-dhcp6",

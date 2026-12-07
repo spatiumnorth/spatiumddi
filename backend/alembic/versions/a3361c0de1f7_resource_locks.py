@@ -15,7 +15,7 @@ Adds the lock columns of ``app.models.base.LockMixin`` to every lockable table:
 All five columns are nullable with no default, so the ALTERs are metadata-only.
 
 Revision ID: a3361c0de1f7
-Revises: c4d8e1a7b9f2
+Revises: d7a3c5e91f20
 Create Date: 2026-11-14
 """
 
@@ -25,7 +25,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "a3361c0de1f7"
-down_revision = "c4d8e1a7b9f2"
+down_revision = "d7a3c5e91f20"
 branch_labels = None
 depends_on = None
 

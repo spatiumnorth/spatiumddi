@@ -1,3 +1,4 @@
+import { armRemovalFocus } from "@/components/ui/focus-return";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -448,6 +449,7 @@ export function PeeringsTab({ asnId }: { asnId: string }) {
                                 `Delete peering with ${counter} (${rel})? This cannot be undone.`,
                               )
                             ) {
+                              armRemovalFocus();
                               deleteMut.mutate(p.id);
                             }
                           }}

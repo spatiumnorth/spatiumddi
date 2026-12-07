@@ -1,3 +1,4 @@
+import { armRemovalFocus } from "@/components/ui/focus-return";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -660,8 +661,10 @@ export function ReapplyConfirmModal({
           </p>
           {result.cap_reached && (
             <p className="text-amber-600">
-              More instances exist than the 200 handled per call; run Reapply
-              again for the rest.
+              {result.instances_remaining} instance
+              {result.instances_remaining === 1 ? " was" : "s were"} not
+              reached: each run changes at most 200. Run Reapply again to
+              continue; it passes over the instances already stamped.
             </p>
           )}
           {result.skipped.length > 0 && (
@@ -694,8 +697,9 @@ export function ReapplyConfirmModal({
           <code className="mx-1">force=True</code>, overwriting any operator
           overrides of the template&apos;s fields. Tags and custom fields are
           merged: the template&apos;s keys are set, and keys the template does
-          not hold are kept. Capped at 200 instances per call. An instance whose
-          child layout cannot be carved is skipped and left as it was.
+          not hold are kept. One run changes at most 200 instances; run it again
+          for the rest. An instance whose child layout cannot be carved is
+          skipped and left as it was.
         </p>
         <p>
           Type the template name to confirm:{" "}
@@ -1025,8 +1029,10 @@ export function IPAMTemplatesPage() {
                           confirm(
                             `Delete template "${t.name}"? Applied instances are not removed; their applied_template_id is cleared.`,
                           )
-                        )
+                        ) {
+                          armRemovalFocus();
                           deleteMut.mutate(t.id);
+                        }
                       }}
                       className="rounded-md border px-2 py-1 text-xs text-muted-foreground hover:text-destructive hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
                       aria-label={`Delete template ${t.name}`}

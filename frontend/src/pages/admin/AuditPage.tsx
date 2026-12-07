@@ -1,3 +1,4 @@
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { pluralize } from "@/lib/count-noun";
 import { Fragment, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
@@ -238,7 +239,10 @@ export function AuditPage() {
         </div>
 
         {exportPdfMut.isError && (
-          <div className="rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-600 dark:text-red-400">
+          <div
+            role="alert"
+            className="rounded-md border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-600 dark:text-red-400"
+          >
             PDF export failed:{" "}
             {(exportPdfMut.error as Error)?.message ?? "unknown error"}
           </div>
@@ -273,7 +277,10 @@ export function AuditPage() {
                 <th className="px-2 py-2 text-right">
                   {hasActiveFilter && (
                     <button
-                      onClick={clearFilters}
+                      onClick={(e) => {
+                        handOffFocusOnRemove(e.currentTarget);
+                        clearFilters();
+                      }}
                       title="Clear all filters"
                       className="rounded p-0.5 text-primary hover:text-destructive"
                     >
