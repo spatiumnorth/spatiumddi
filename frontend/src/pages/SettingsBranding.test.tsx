@@ -22,7 +22,10 @@ vi.mock("@/lib/api", async (importOriginal) => {
     authApi: { ...actual.authApi, me: async () => ({ is_superadmin: true }) },
     settingsApi: {
       ...actual.settingsApi,
-      get: async () => ({ app_title: "SpatiumDDI" }),
+      get: async () => ({
+        app_title: "SpatiumDDI",
+        delegate_writable_fields: [],
+      }),
       getDefaults: async () => ({}),
       update,
     },

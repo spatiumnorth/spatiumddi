@@ -118,7 +118,7 @@ describe("IPAM delete confirmations", () => {
       <EditSpaceModal space={space} onClose={() => {}} onDeleted={() => {}} />,
     );
 
-    fireEvent.click(await screen.findByRole("button", { name: "Danger zone" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Danger zone" }));
     const danger = words(topDialog());
     // Permissions arrive asynchronously; a click on the still-disabled
     // button is a silent no-op and the Continue lookup then fails.

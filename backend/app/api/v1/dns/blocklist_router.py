@@ -73,6 +73,7 @@ from app.services.dns_blocklist import (
     dedupe_domains,
 )
 from app.services.dns_blocklist_match import match_domain
+from app.services.dns_blocklist_parse import MAX_STORED_DOMAIN
 
 logger = structlog.get_logger(__name__)
 router = APIRouter(dependencies=[Depends(require_resource_permission("dns_blocklist"))])
@@ -371,6 +372,21 @@ class BlockListResponse(BaseModel):
     unapplied_warning: str | None = None
 
     model_config = {"from_attributes": True}
+
+
+def _check_domain(domain: str) -> None:
+    """422 a blocklist name that is empty, undotted or too long to store.
+
+    The length is checked here so the answer names the limit (#5211); left to
+    the column it surfaced as the generic "cannot be stored as sent".
+    """
+    if not domain or "." not in domain:
+        raise HTTPException(status_code=422, detail="Invalid domain")
+    if len(domain) > MAX_STORED_DOMAIN:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Domain is too long ({len(domain)} characters; the maximum is {MAX_STORED_DOMAIN})",
+        )
 
 
 class EntryCreate(BaseModel):
@@ -1686,8 +1702,7 @@ async def add_entry(
 ) -> EntryResponse:
     bl = await _require_list(list_id, db)
     domain = body.domain.strip().lower().strip(".")
-    if not domain or "." not in domain:
-        raise HTTPException(status_code=422, detail="Invalid domain")
+    _check_domain(domain)
 
     existing = await db.execute(
         select(DNSBlockListEntry).where(
@@ -1829,8 +1844,7 @@ async def update_entry(
     )
     if "domain" in changes:
         domain = changes["domain"].strip().lower().strip(".")
-        if not domain or "." not in domain:
-            raise HTTPException(status_code=422, detail="Invalid domain")
+        _check_domain(domain)
         if domain != entry.domain:
             dup = await db.execute(
                 select(DNSBlockListEntry).where(
@@ -1920,8 +1934,7 @@ async def add_exception(
 ) -> DNSBlockListException:
     bl = await _require_list(list_id, db)
     domain = body.domain.strip().lower().strip(".")
-    if not domain or "." not in domain:
-        raise HTTPException(status_code=422, detail="Invalid domain")
+    _check_domain(domain)
 
     existing = await db.execute(
         select(DNSBlockListException).where(
@@ -1989,8 +2002,7 @@ async def update_exception(
     changes = body.model_dump(exclude_none=True)
     if "domain" in changes:
         domain = changes["domain"].strip().lower().strip(".")
-        if not domain or "." not in domain:
-            raise HTTPException(status_code=422, detail="Invalid domain")
+        _check_domain(domain)
         if domain != ex.domain:
             dup = await db.execute(
                 select(DNSBlockListException).where(
