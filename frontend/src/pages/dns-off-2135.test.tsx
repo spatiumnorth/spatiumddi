@@ -345,9 +345,9 @@ describe("Saving with DNS off keeps the stored DNS linkage", () => {
     } as unknown as Subnet;
     answer("ipamApi", "getSubnet", () => Promise.resolve(subnet));
     open(<EditSubnetModal subnet={subnet} onClose={() => {}} />);
-    await screen.findByRole("button", { name: "General" });
-    expect(screen.queryByRole("button", { name: "DNS" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "DDNS" })).toBeNull();
+    await screen.findByRole("tab", { name: "General" });
+    expect(screen.queryByRole("tab", { name: "DNS" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "DDNS" })).toBeNull();
     // An edit sends only what changed (#3269): change the name, and the
     // stored DNS / DDNS linkage must not ride along (or be cleared).
     fireEvent.change(screen.getByDisplayValue("lab"), {
@@ -524,25 +524,25 @@ describe("New Subnet dialog", () => {
 
   it("has DNS and DDNS tabs while DNS is on (control)", async () => {
     newSubnet();
-    expect(await screen.findByRole("button", { name: "DNS" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "DDNS" })).toBeTruthy();
+    expect(await screen.findByRole("tab", { name: "DNS" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "DDNS" })).toBeTruthy();
   });
 
   it("has neither while DNS is off, and DHCP stays", async () => {
     dnsOff();
     newSubnet();
-    await screen.findByRole("button", { name: "General" });
-    expect(screen.queryByRole("button", { name: "DNS" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "DDNS" })).toBeNull();
-    expect(screen.getByRole("button", { name: "DHCP" })).toBeTruthy();
+    await screen.findByRole("tab", { name: "General" });
+    expect(screen.queryByRole("tab", { name: "DNS" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "DDNS" })).toBeNull();
+    expect(screen.getByRole("tab", { name: "DHCP" })).toBeTruthy();
     expect(dnsCalls()).toEqual([]);
   });
 
   it("has neither before the module set has loaded", async () => {
     mods.ready = false;
     newSubnet();
-    await screen.findByRole("button", { name: "General" });
-    expect(screen.queryByRole("button", { name: "DNS" })).toBeNull();
+    await screen.findByRole("tab", { name: "General" });
+    expect(screen.queryByRole("tab", { name: "DNS" })).toBeNull();
     expect(dnsCalls()).toEqual([]);
   });
 });

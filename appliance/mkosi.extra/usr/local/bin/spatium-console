@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import errno
+import fcntl
 import json
 import math
 import os
@@ -4145,30 +4146,160 @@ def pod_stats(node: str) -> dict:
     return pod_stats_from_summary(kubelet_summary(node))
 
 
-def cluster_pod_stats(nodes: list[dict]) -> dict:
-    """INC 9 — ``{(ns, pod): (cpu_cores, mem_bytes, node_name)}`` across the
-    whole cluster. Single-node → one kubelet fetch (the local node, no
-    regression). Multi-node (≤7) → each node's stats/summary concurrently
-    behind a small pool (so a slow node can't serialise the tier), merged
-    with per-pod node attribution. {} on total failure."""
-    names = [n.get("name") for n in nodes if n.get("name")]
-    if not names:
-        names = [os.uname().nodename]
-    out: dict = {}
-    if len(names) <= 1:
-        node = names[0]
-        for key, (cpu, mem) in pod_stats_from_summary(kubelet_summary(node)).items():
-            out[key] = (cpu, mem, node)
-        return out
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(names), 7)) as ex:
-        futs = {ex.submit(kubelet_summary, n): n for n in names}
-        for fut, node in futs.items():
+# ── shared, bounded cluster snapshot (#5350) ──────────────────────────
+# The data tier used to fork N + 5 kubectl processes every 5 s in EACH console
+# instance (tty1 + ttyS0), asking every node's kubelet for its full stats
+# summary, with no cache and no back-off. The cost grew with the cluster and
+# on a 7-node cluster the two units used ~2 CPUs a node. Now:
+#   * the kubectl-derived data is one JSON snapshot under /run, shared by both
+#     instances: whoever holds the flock refreshes it, the other reads it;
+#   * a tier forks a FIXED number of processes: pods, nodes, svc, the local
+#     kubelet summary (fetched once) and /readyz, plus at most ONE other
+#     node's kubelet summary, round-robin (so Top pods for the other nodes
+#     refreshes every (N-1) tiers instead of N times per tier);
+#   * a failing snapshot backs off 5 -> 10 -> 20 -> 40 -> 60 s.
+# flock is released by the kernel when a holder dies, so a crashed writer
+# never wedges the other instance.
+SNAPSHOT_BACKOFF_MAX = 60.0
+SNAPSHOT_LOCK_WAIT = 8.0
+
+
+def _console_run_dir() -> Path:
+    return Path(os.environ.get("SPATIUM_CONSOLE_RUN_DIR", "/run/spatium-console"))
+
+
+def snapshot_interval(fails: int) -> float:
+    """Seconds a snapshot stays fresh: the data-tier period, doubled per
+    consecutive failed refresh, capped at SNAPSHOT_BACKOFF_MAX."""
+    return min(DATA_REFRESH_EVERY * (2 ** max(0, int(fails))), SNAPSHOT_BACKOFF_MAX)
+
+
+def _pods_to_list(stats: dict) -> list:
+    return [[ns, nm, cpu, mem] for (ns, nm), (cpu, mem) in stats.items()]
+
+
+def collect_kube_snapshot(nodename: str, prev: dict | None, now: float | None = None) -> dict:
+    """The kubectl work of one data tier. Fixed process count (see above)."""
+    started = now if now is not None else time.time()
+    prev = prev or {}
+    others = sorted(
+        n for n in (x.get("name") for x in prev.get("nodes") or []) if n and n != nodename
+    )
+    cursor = int(prev.get("cursor") or 0)
+    remote_node = others[cursor % len(others)] if others else None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=7) as ex:
+        f_pods = ex.submit(cluster_pods)
+        f_nodes = ex.submit(cluster_nodes)
+        f_summary = ex.submit(kubelet_summary, nodename)
+        f_svc = ex.submit(cluster_svc_ips)
+        f_k3s = ex.submit(k3s_status)
+        f_remote = ex.submit(kubelet_summary, remote_node) if remote_node else None
+        pods, nodes, summary = f_pods.result(), f_nodes.result(), f_summary.result()
+        svc, k3s = f_svc.result(), f_k3s.result()
+        remote_summary = f_remote.result() if f_remote else None
+    ok = bool(pods) or bool(nodes) or summary is not None
+    names = {n.get("name") for n in nodes}
+    remote = {
+        k: v for k, v in (prev.get("remote") or {}).items()
+        if k in names and k != nodename
+    }
+    if remote_node and remote_summary is not None:
+        remote[remote_node] = {
+            "ts": started, "pods": _pods_to_list(pod_stats_from_summary(remote_summary))
+        }
+    elif remote_node:
+        # A node whose kubelet did not answer drops out of Top pods, as it
+        # did when every node was fetched each tier, instead of showing its
+        # last numbers until it answers again.
+        remote.pop(remote_node, None)
+    return {
+        "ts": started,
+        "fails": 0 if ok else int(prev.get("fails") or 0) + 1,
+        "pods": pods, "nodes": nodes, "svc": svc, "k3s": k3s,
+        "node_stats": node_stats_from_summary(summary),
+        "local_pods": _pods_to_list(pod_stats_from_summary(summary)),
+        "remote": remote,
+        "cursor": cursor + 1 if remote_node else 0,
+    }
+
+
+def _read_snapshot(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def shared_kube_snapshot(nodename: str, now: float | None = None) -> dict:
+    """Return the node's cluster snapshot, refreshing it (once for both
+    console instances) when older than its back-off interval. An unusable
+    run dir degrades to an unshared fetch."""
+    run_dir = _console_run_dir()
+    snap_path = run_dir / "kube-snapshot.json"
+    clock = now if now is not None else time.time()
+
+    def fresh(s: dict | None, at: float) -> bool:
+        return bool(s) and 0 <= at - float(s.get("ts") or 0) < snapshot_interval(
+            int(s.get("fails") or 0)
+        )
+
+    prev = _read_snapshot(snap_path)
+    if fresh(prev, clock):
+        return prev  # type: ignore[return-value]
+    try:
+        run_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+        lock = open(run_dir / "kube-snapshot.lock", "a+")
+    except OSError:
+        return collect_kube_snapshot(nodename, prev, clock)
+    with lock:
+        deadline = time.monotonic() + SNAPSHOT_LOCK_WAIT
+        while True:
             try:
-                summary = fut.result()
-            except Exception:
-                continue
-            for key, (cpu, mem) in pod_stats_from_summary(summary).items():
-                out[key] = (cpu, mem, node)
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if prev is not None:
+                    # The other instance is refreshing. This runs in the
+                    # render loop, so waiting here holds the operator's keys
+                    # (under load a held lock cost 2-3 s per key): serve the
+                    # last snapshot now; the next tier reads the new one.
+                    return prev
+                if time.monotonic() >= deadline:
+                    # Nothing to show and the holder is wedged: fetch.
+                    return collect_kube_snapshot(nodename, prev, clock)
+                time.sleep(0.1)
+        # The other instance may have refreshed while we waited. Judge it
+        # against the clock NOW: its stamp can be later than ``clock``, read
+        # before the wait, and a negative age reads as stale.
+        if now is None:
+            clock = time.time()
+        latest = _read_snapshot(snap_path)
+        if fresh(latest, clock):
+            return latest  # type: ignore[return-value]
+        snap = collect_kube_snapshot(nodename, latest or prev, clock)
+        tmp = snap_path.with_suffix(f".{os.getpid()}.tmp")
+        try:
+            tmp.write_text(json.dumps(snap), encoding="utf-8")
+            os.replace(tmp, snap_path)
+        except (OSError, TypeError, ValueError):
+            # Sharing is an optimisation; this instance still has the data.
+            try:
+                tmp.unlink()
+            except OSError:
+                pass  # never written, or already gone
+        return snap
+
+
+def merge_pod_stats(snap: dict, nodename: str) -> dict:
+    """``{(ns, pod): (cpu, mem, node)}`` from a snapshot's local + per-node
+    remote pod stats."""
+    out: dict = {}
+    for node, rows in [(nodename, snap.get("local_pods") or [])] + [
+        (n, (v or {}).get("pods") or []) for n, v in (snap.get("remote") or {}).items()
+    ]:
+        for ns, nm, cpu, mem in rows:
+            out[(ns, nm)] = (cpu, mem, node)
     return out
 
 
@@ -4289,6 +4420,8 @@ def render_top_pods(state: "DashboardState", height: int) -> Panel:
     title = "[bold]Top pods[/bold] · CPU / mem"
     if multi:
         title += " · cluster-wide"
+    if state.kube_age > 3 * DATA_REFRESH_EVERY:
+        title += f" · [yellow]data {int(state.kube_age)} s old[/yellow]"
     return Panel(Group(head, tbl), box=SQUARE, border_style="cyan",
                  title=title, title_align="left")
 
@@ -4838,6 +4971,9 @@ class DashboardState:
         # an appliance with neither, which is the common case.
         self.storage_chips: list[tuple[str, str, str]] = []
         self.pod_stats: dict = {}
+        # #5350 — age (s) of the shared kubectl snapshot; the Top pods title
+        # marks it once it is older than a couple of tiers.
+        self.kube_age: float = 0.0
         # Phase 2 KPI-ribbon collectors (5 s data tier). Default empty so
         # the etcd / Postgres / API / Platform boxes render dim "n/a" until
         # INC 3 (etcd) + INC 4 (api/cnpg/node-parse) populate them. Adding
@@ -4915,59 +5051,42 @@ class DashboardState:
         # metrics + the etcd/api/cnpg health fetches + env re-read.
         if force or (now - self._last_data_refresh) >= DATA_REFRESH_EVERY:
             self._last_data_refresh = now
-            # #552 — cluster_pods / cluster_nodes / kubelet_summary /
-            # cluster_svc_ips each fork a ~5 s-timeout kubectl and k3s_status
-            # a ~4 s systemctl+readyz. Run SERIALLY on the render thread (the
-            # old code), a *wedged* apiserver/kubelet — accepts TCP but never
-            # answers (quorum loss, memory pressure, hung stats endpoint) —
-            # froze the whole dashboard + F-key handling for ~25 s per pass,
-            # exactly when the physical-console recovery surface is needed.
-            # These five are mutually independent, so fan them out across the
-            # same pool the urllib health fetches use: wall time collapses to
-            # ~one timeout. Derived computations + the api/cnpg fetches that
-            # depend on their results run after the barrier.
+            # #5350 — the kubectl-derived data comes from ONE snapshot
+            # shared by both console instances (see shared_kube_snapshot):
+            # a fixed number of forks per node however large the cluster,
+            # backed off while it fails. #552 still holds — the fetches fan
+            # out inside it, so a wedged apiserver costs ~one timeout. The
+            # etcd / control-plane fetches below are not kubectl and run in
+            # their own pool.
             _nodename = os.uname().nodename
-            with concurrent.futures.ThreadPoolExecutor(max_workers=7) as ex:
-                f_pods = ex.submit(cluster_pods)
-                f_nodes = ex.submit(cluster_nodes)
-                # One kubelet Summary fetch feeds BOTH the per-pod Top-pods
-                # table AND the node-level CPU/mem/fs bars (zero extra fork).
-                f_summary = ex.submit(kubelet_summary, _nodename)
-                # vip + api ClusterIP from ONE svc fetch.
-                f_svc = ex.submit(cluster_svc_ips)
-                f_k3s = ex.submit(k3s_status)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+                f_snap = ex.submit(shared_kube_snapshot, _nodename)
                 f_etcd = ex.submit(fetch_etcd_health)
                 # #556 — control-plane reachability (appliance role only);
-                # fanned out here so its ≤2 s connect timeout overlaps the
-                # kubectl forks instead of adding to the data-tier wall time.
+                # its <=2 s connect timeout overlaps the kubectl forks.
                 f_cp = (
                     ex.submit(control_plane_reachable, self.env)
                     if self.role in ("appliance", "application")
                     else None
                 )
-                self.ps_rows = f_pods.result()
-                stamp_recent_restarts(self.restart_watch, self.ps_rows)
-                self.nodes = f_nodes.result()
-                _summary = f_summary.result()
-                _svc = f_svc.result()
-                self.k3s_state = f_k3s.result()
+                _snap = f_snap.result()
                 self.etcd = f_etcd.result() or self.etcd
                 if "proposals_failed" in self.etcd:
                     self.etcd_failed_recent = self.etcd_watch.observe(
                         "etcd", int(self.etcd["proposals_failed"] or 0)
                     )
                 self.cp_reachable = f_cp.result() if f_cp else None
-            self._set_node_pct(node_stats_from_summary(_summary))
-            # INC 9 — cluster-wide Top-pods on a multi-node cluster; a
-            # single-node box reuses the already-fetched local summary
-            # (tagged with the local node — no second kubelet call).
-            if len(self.nodes) > 1:
-                self.pod_stats = cluster_pod_stats(self.nodes)
-            else:
-                self.pod_stats = {
-                    k: (c, mm, _nodename)
-                    for k, (c, mm) in pod_stats_from_summary(_summary).items()
-                }
+            self.kube_age = max(0.0, time.time() - float(_snap.get("ts") or 0))
+            self.ps_rows = _snap.get("pods") or []
+            stamp_recent_restarts(self.restart_watch, self.ps_rows)
+            self.nodes = _snap.get("nodes") or []
+            _k3s = _snap.get("k3s")
+            self.k3s_state = tuple(_k3s) if _k3s else None
+            _svc = _snap.get("svc") or {}
+            self._set_node_pct(_snap.get("node_stats") or {})
+            # Single-node: the local summary only (tagged with the local
+            # node). Multi-node: local + the round-robin'd other nodes'.
+            self.pod_stats = merge_pod_stats(_snap, _nodename)
             self.vip = _svc.get("vip")
             self.api_ip = _svc.get("api")
             # P0.5 — host-config apply health (pure file reads). Cached
@@ -5186,6 +5305,12 @@ def do_login(tty_path: str) -> None:
     # the dashboard's last frame visible until the operator types.
     args = ["agetty", "-o", "-p -- \\u", "--noclear", "--keep-baud",
             tty_name, "linux"]
+    # #5350 — the unit runs the dashboard at Nice=10; the login shell this
+    # becomes is the operator's recovery console, so give it normal priority.
+    try:
+        os.setpriority(os.PRIO_PROCESS, 0, 0)
+    except OSError:
+        pass  # not permitted outside the unit (no CAP_SYS_NICE); keep going
     try:
         os.execvp(args[0], args)
     except FileNotFoundError:
