@@ -42,7 +42,6 @@ import {
   XCircle,
 } from "lucide-react";
 import {
-  APPROVAL_POLICY_ACTIONS,
   type ApprovalPolicy,
   type ApprovalPolicyWrite,
   type ChangeRequest,
@@ -58,6 +57,7 @@ import {
   handleApprovalQueued,
 } from "@/lib/approvalQueue";
 import { featureModulesApi } from "@/lib/api";
+import { plainText } from "@/lib/requestWords";
 import { usePermissions } from "@/hooks/usePermissions";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
@@ -67,6 +67,7 @@ import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { ShieldAlert, AlertTriangle } from "lucide-react";
 import { BreakGlassModal } from "./BreakGlassModal";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { FormError } from "@/components/ui/form-error";
 
 const inputCls =
@@ -198,14 +199,30 @@ function DecisionModal({
   const [note, setNote] = useState("");
   const [confirmed, setConfirmed] = useState(mode === "reject");
   const [error, setError] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
 
   const mutation = useMutation({
     mutationFn: () =>
       mode === "approve"
         ? changeRequestsApi.approve(cr.id, note || undefined)
         : changeRequestsApi.reject(cr.id, note || undefined),
-    onSuccess: () => {
+    onSuccess: (done) => {
       qc.invalidateQueries({ queryKey: ["change-requests"] });
+      // An approval that could not run answers 200 with the request in state
+      // "failed" (#2911). Say so, with the reason, instead of closing as if it
+      // had executed (#5140; the Requests page does the same, #3246).
+      if (mode === "approve" && done.state === "failed") {
+        const reason = done.error?.trim()
+          ? plainText(done.error.trim())
+          : "no reason was recorded";
+        setError(
+          `Approved, but it could not be executed: ${reason}${
+            /[.!?]$/.test(reason) ? "" : "."
+          } The request is now marked failed.`,
+        );
+        setFailed(true);
+        return;
+      }
       onClose();
     },
     onError: (err) => {
@@ -246,10 +263,14 @@ function DecisionModal({
         )}
 
         <div className="space-y-1">
-          <label className="text-xs font-medium text-muted-foreground">
+          <label
+            htmlFor="change-requests-decision-note"
+            className="text-xs font-medium text-muted-foreground"
+          >
             Decision note {mode === "reject" ? "" : "(optional)"}
           </label>
           <textarea
+            id="change-requests-decision-note"
             className={cn(inputCls, "min-h-[64px] resize-y")}
             maxLength={DECISION_NOTE_MAX}
             value={note}
@@ -281,12 +302,12 @@ function DecisionModal({
 
         <div className="flex justify-end gap-2">
           <HeaderButton variant="secondary" onClick={onClose}>
-            Cancel
+            {failed ? "Close" : "Cancel"}
           </HeaderButton>
           <HeaderButton
             variant={mode === "approve" ? "primary" : "destructive"}
             icon={mode === "approve" ? Check : ThumbsDown}
-            disabled={!confirmed || mutation.isPending}
+            disabled={!confirmed || mutation.isPending || failed}
             onClick={() => {
               setError(null);
               mutation.mutate();
@@ -310,7 +331,7 @@ function RequestRow({
   cr,
   canApprove,
   canCancel,
-  scopeChanged,
+  scopeChanged: scopeChangedHere,
   onDecide,
   onCancel,
 }: {
@@ -322,6 +343,24 @@ function RequestRow({
   onCancel: (cr: ChangeRequest) => void;
 }) {
   const isPending = cr.state === "pending";
+  // The list is cheap and does not preview (#5142); the single GET reports
+  // scope drift, so each approvable pending row asks it once the list is drawn
+  // and Approve waits ("Checking…") for the answer. A reload or another
+  // approver sees the drift too; the page's own memory covers the press itself.
+  const needsDriftCheck = isPending && canApprove && cr.can_approve;
+  const drift = useQuery({
+    queryKey: ["change-request-drift", cr.id],
+    queryFn: () => changeRequestsApi.get(cr.id),
+    enabled: needsDriftCheck,
+    staleTime: 0,
+    gcTime: 0,
+  });
+  const checking = needsDriftCheck && drift.isPending;
+  const driftReason = drift.data?.approve_blocked_reason ?? "";
+  const scopeChanged =
+    scopeChangedHere ||
+    (cr.approve_blocked_reason ?? "").startsWith(SCOPE_CHANGED_PREFIX) ||
+    driftReason.startsWith(SCOPE_CHANGED_PREFIX);
   return (
     <tr className="border-b align-top">
       <td className="px-3 py-2">
@@ -374,18 +413,20 @@ function RequestRow({
                 <HeaderButton
                   variant="primary"
                   icon={Check}
-                  disabled={!cr.can_approve || scopeChanged}
+                  disabled={!cr.can_approve || scopeChanged || checking}
                   title={
                     scopeChanged
                       ? SCOPE_CHANGED_NOTE
-                      : cr.can_approve
-                        ? undefined
-                        : (cr.approve_blocked_reason ??
-                          "You cannot approve this")
+                      : checking
+                        ? "Checking whether the change's scope still matches…"
+                        : cr.can_approve
+                          ? undefined
+                          : (cr.approve_blocked_reason ??
+                            "You cannot approve this")
                   }
                   onClick={() => onDecide(cr, "approve")}
                 >
-                  Approve
+                  {checking ? "Checking…" : "Approve"}
                 </HeaderButton>
                 <HeaderButton
                   variant="destructive"
@@ -421,6 +462,7 @@ function RequestTable({
   onDecide,
   onCancel,
   emptyText,
+  error,
 }: {
   rows: ChangeRequest[];
   canApprove: boolean;
@@ -430,11 +472,14 @@ function RequestTable({
   onDecide: (cr: ChangeRequest, mode: "approve" | "reject") => void;
   onCancel: (cr: ChangeRequest) => void;
   emptyText: string;
+  error?: unknown;
 }) {
   if (rows.length === 0) {
     return (
       <div className="rounded-md border bg-muted/20 p-6 text-center text-sm text-muted-foreground">
-        {emptyText}
+        <ListEmpty error={error} what="change requests">
+          {emptyText}
+        </ListEmpty>
       </div>
     );
   }
@@ -470,6 +515,13 @@ function RequestTable({
   );
 }
 
+// The server's own bounds for ``ttl_hours``.
+const TTL_HOURS_MAX = 8760;
+const ttlInBounds = (t: string) => {
+  const n = Number(t.trim());
+  return Number.isInteger(n) && n >= 1 && n <= TTL_HOURS_MAX;
+};
+
 // ── Policy editor ───────────────────────────────────────────────────────────
 
 function PolicyEditor({
@@ -502,6 +554,26 @@ function PolicyEditor({
   );
   const [error, setError] = useState<string | null>(null);
 
+  // Offer only what the server gates (#4910). A policy already saved with an
+  // action outside the list (or the list not loaded yet) still shows its own.
+  const gateable = useQuery({
+    queryKey: ["change-requests", "policies", "gateable"],
+    queryFn: () => changeRequestsApi.gateablePairs(),
+  });
+  // A failed read with no earlier answer leaves the list unknown (#5228): say
+  // so, and hold Save for a new policy. A failed refetch over an answer
+  // already held keeps that answer, so it neither warns nor holds Save.
+  const gateableUnread = gateable.data === undefined;
+  const actionOptions = [
+    ...new Set([
+      ...(gateable.data ?? []).map((p) => p.action),
+      ...(existing ? [existing.action] : ["delete"]),
+    ]),
+  ];
+  const resourceTypeHint = [
+    ...new Set((gateable.data ?? []).map((p) => p.resource_type)),
+  ].join(" / ");
+
   const mutation = useMutation<
     // createPolicy returns the unwrapped row; updatePolicy returns the full
     // axios response so the #62 lock's 202 envelope is observable. Both shapes
@@ -519,7 +591,7 @@ function PolicyEditor({
         min_count: minCount.trim() === "" ? null : Number(minCount),
         enabled,
         applies_to_superadmin: appliesToSuperadmin,
-        ttl_hours: Number(ttlHours) || 168,
+        ttl_hours: Number(ttlHours),
       };
       // createPolicy already returns the unwrapped row; updatePolicy returns
       // the full axios response so the #62 self-governance lock's 202
@@ -563,10 +635,14 @@ function PolicyEditor({
           </p>
         )}
         <div className="space-y-1">
-          <label className="text-xs font-medium text-muted-foreground">
+          <label
+            htmlFor="change-requests-name"
+            className="text-xs font-medium text-muted-foreground"
+          >
             Name
           </label>
           <input
+            id="change-requests-name"
             className={inputCls}
             value={name}
             disabled={locked}
@@ -575,28 +651,36 @@ function PolicyEditor({
         </div>
         <div className="grid grid-cols-2 gap-3">
           <div className="space-y-1">
-            <label className="text-xs font-medium text-muted-foreground">
+            <label
+              htmlFor="change-requests-resource-type"
+              className="text-xs font-medium text-muted-foreground"
+            >
               Resource type
             </label>
             <input
+              id="change-requests-resource-type"
               className={inputCls}
               value={resourceType}
               disabled={locked}
-              placeholder="subnet / dns_zone / *"
+              placeholder={resourceTypeHint || "subnet / dns_zone"}
               onChange={(e) => setResourceType(e.target.value)}
             />
           </div>
           <div className="space-y-1">
-            <label className="text-xs font-medium text-muted-foreground">
+            <label
+              htmlFor="change-requests-action"
+              className="text-xs font-medium text-muted-foreground"
+            >
               Action
             </label>
             <select
+              id="change-requests-action"
               className={inputCls}
               value={action}
               disabled={locked}
               onChange={(e) => setAction(e.target.value)}
             >
-              {APPROVAL_POLICY_ACTIONS.map((a) => (
+              {actionOptions.map((a) => (
                 <option key={a} value={a}>
                   {a}
                 </option>
@@ -606,10 +690,14 @@ function PolicyEditor({
         </div>
         <div className="grid grid-cols-2 gap-3">
           <div className="space-y-1">
-            <label className="text-xs font-medium text-muted-foreground">
+            <label
+              htmlFor="change-requests-threshold-min-rows"
+              className="text-xs font-medium text-muted-foreground"
+            >
               Threshold (min rows)
             </label>
             <input
+              id="change-requests-threshold-min-rows"
               className={inputCls}
               type="number"
               min={1}
@@ -618,20 +706,31 @@ function PolicyEditor({
               onChange={(e) => setMinCount(e.target.value)}
             />
             <p className="text-[11px] text-muted-foreground/80">
-              Blank = require approval regardless of count.
+              Blank = require approval regardless of count. Every operation is
+              gated one row at a time, so a threshold of 1 holds every operation
+              and a threshold above 1 holds nothing yet; bulk operations do not
+              pass a row count.
             </p>
           </div>
           <div className="space-y-1">
-            <label className="text-xs font-medium text-muted-foreground">
+            <label
+              htmlFor="change-requests-ttl-hours"
+              className="text-xs font-medium text-muted-foreground"
+            >
               TTL (hours)
             </label>
             <input
+              id="change-requests-ttl-hours"
               className={inputCls}
               type="number"
               min={1}
+              max={TTL_HOURS_MAX}
               value={ttlHours}
               onChange={(e) => setTtlHours(e.target.value)}
             />
+            <p className="text-[11px] text-muted-foreground/80">
+              How long a queued request stays open, 1 to {TTL_HOURS_MAX} hours.
+            </p>
           </div>
         </div>
         <label className="flex items-center gap-2 text-sm">
@@ -654,6 +753,15 @@ function PolicyEditor({
           </span>
         </label>
 
+        {gateable.isError && gateableUnread && (
+          <FormError>
+            <ListReadError
+              error={gateable.error}
+              what="the actions a policy can gate"
+              className="text-inherit"
+            />
+          </FormError>
+        )}
         {error && <FormError>{error}</FormError>}
 
         <div className="flex justify-end gap-2">
@@ -662,9 +770,16 @@ function PolicyEditor({
           </HeaderButton>
           <HeaderButton
             variant="primary"
-            disabled={mutation.isPending}
+            disabled={mutation.isPending || (!existing && gateableUnread)}
             onClick={() => {
               setError(null);
+              // Never swap a TTL the server would refuse for a default (#4911).
+              if (!/^\d+$/.test(ttlHours.trim()) || !ttlInBounds(ttlHours)) {
+                setError(
+                  `TTL must be a whole number of hours from 1 to ${TTL_HOURS_MAX}.`,
+                );
+                return;
+              }
               mutation.mutate();
             }}
           >
@@ -678,7 +793,11 @@ function PolicyEditor({
 
 function PoliciesTab() {
   const qc = useQueryClient();
-  const { data: policies = [], isLoading } = useQuery({
+  const {
+    data: policies = [],
+    isLoading,
+    error: policiesError,
+  } = useQuery({
     queryKey: ["change-requests", "policies"],
     queryFn: changeRequestsApi.listPolicies,
   });
@@ -749,7 +868,9 @@ function PoliciesTab() {
         <p className="text-xs text-muted-foreground">Loading…</p>
       ) : policies.length === 0 ? (
         <div className="rounded-md border bg-muted/20 p-6 text-center text-sm text-muted-foreground">
-          No approval policies yet.
+          <ListEmpty error={policiesError} what="approval policies">
+            No approval policies yet.
+          </ListEmpty>
         </div>
       ) : (
         <div className="overflow-x-auto rounded-md border">
@@ -780,7 +901,17 @@ function PoliciesTab() {
                     {p.resource_type}
                   </td>
                   <td className="px-3 py-2 font-mono text-xs">{p.action}</td>
-                  <td className="px-3 py-2">{p.min_count ?? "always"}</td>
+                  <td className="px-3 py-2">
+                    {p.min_count ?? "always"}
+                    {p.min_count != null && p.min_count > 1 && (
+                      <span
+                        className="ml-1.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-400"
+                        title="Operations are gated one row at a time, so a threshold above 1 matches nothing."
+                      >
+                        matches nothing
+                      </span>
+                    )}
+                  </td>
                   <td className="px-3 py-2">{p.ttl_hours}h</td>
                   <td className="px-3 py-2">
                     {p.enabled ? (
@@ -1008,12 +1139,16 @@ export function ChangeRequestsPage() {
               <GitPullRequest className="h-5 w-5" /> Change Requests
             </h1>
             <p className="max-w-2xl text-xs text-muted-foreground">
-              Risky operations (deletes, bulk changes, factory reset) that a
-              policy queued for a second eligible operator. A requester can't
-              approve their own request — a different operator holding{" "}
+              Risky operations (deletes and block sync) that a policy queued for
+              a second eligible operator. A requester can't approve their own
+              request — a different operator holding{" "}
               <span className="font-mono">approve,change_request</span> plus the
               operation's own permission approves, and it executes under the
-              approver's identity after a stale-state re-check.
+              approver's identity after a stale-state re-check. A permanent
+              delete (subnet, block, space, DNS zone, DHCP scope), a DHCP server
+              group delete or a Trash purge needs an approver who is a
+              superadmin, as does a change to the approval workflow itself; the
+              row's Approve says so when it is disabled.
             </p>
           </div>
         </div>
@@ -1056,6 +1191,7 @@ export function ChangeRequestsPage() {
               onDecide={(cr, mode) => setDecision({ cr, mode })}
               onCancel={setCancelTarget}
               emptyText="Nothing waiting for approval."
+              error={queueQuery.error}
             />
           ))}
         {tab === "queue" && <LoadMore q={queueQuery} noun="pending" />}
@@ -1073,6 +1209,7 @@ export function ChangeRequestsPage() {
               onDecide={(cr, mode) => setDecision({ cr, mode })}
               onCancel={setCancelTarget}
               emptyText="No decided requests yet."
+              error={historyQuery.error}
             />
           ))}
         {tab === "history" && <LoadMore q={historyQuery} noun="decided" />}

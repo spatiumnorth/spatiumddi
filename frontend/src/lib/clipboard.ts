@@ -71,3 +71,18 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     document.body.removeChild(ta);
   }
 }
+
+/**
+ * `copyToClipboard`, plus a visible message when neither path worked, so
+ * a Copy button never fails silently. Returns the same boolean; callers
+ * show their "Copied" feedback only when it is `true`.
+ */
+export async function copyOrAlert(text: string): Promise<boolean> {
+  const ok = await copyToClipboard(text);
+  if (!ok && typeof window !== "undefined") {
+    window.alert(
+      "Copy to clipboard failed. Select the text and copy it manually.",
+    );
+  }
+  return ok;
+}
