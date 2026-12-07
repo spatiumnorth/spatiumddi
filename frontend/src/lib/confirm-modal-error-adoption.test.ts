@@ -92,6 +92,7 @@ function files(dir: string): string[] {
 export function confirmModalsWithoutError(
   source: string,
   tag = "ConfirmModal",
+  only?: RegExp,
 ): number {
   let missing = 0;
   for (const m of source.matchAll(new RegExp(`<${tag}\\b`, "g"))) {
@@ -107,6 +108,7 @@ export function confirmModalsWithoutError(
         own += c;
       }
     }
+    if (only && !only.test(own)) continue;
     if (!ERROR_PROP.test(own)) missing++;
   }
   return missing;
@@ -164,5 +166,38 @@ describe("confirm dialogs show a refusal (#4358)", () => {
       found,
       "pass error={m.isError ? formatApiError(m.error, '…') : null} and m.reset() in onClose to the DeleteChoiceModal, as #5120 does",
     ).toEqual({});
+  });
+
+  // #5210: the page-local confirms (Delete Proxmox Endpoint, Delete Docker
+  // Host, ...) are their own components, not the two shells above, so they
+  // were outside this guard. Any `<XxxModal>` that takes both onConfirm and
+  // isPending runs a mutation that can be refused and must pass `error`.
+  it("every page-local Delete*Modal with onConfirm + isPending passes error", () => {
+    const found: Record<string, number> = {};
+    for (const f of files(SRC)) {
+      const n = confirmModalsWithoutError(
+        readFileSync(f, "utf8"),
+        "Delete\\w*Modal",
+        /onConfirm=[\s\S]*isPending=|isPending=[\s\S]*onConfirm=/,
+      );
+      if (n) found[relative(SRC, f)] = n;
+    }
+    expect(
+      found,
+      "pass error={m.isError ? errMsg(m.error, 'Delete failed') : null} and m.reset() in onClose, and draw it in a FormError inside the modal, as #5210 does",
+    ).toEqual({});
+  });
+
+  it("detects a page-local delete modal with no error prop", () => {
+    const only = /onConfirm=[\s\S]*isPending=|isPending=[\s\S]*onConfirm=/;
+    const bare = `<DeleteNodeModal node={n} onConfirm={() => m.mutate()} isPending={m.isPending} />`;
+    expect(confirmModalsWithoutError(bare, "Delete\\w*Modal", only)).toBe(1);
+    expect(
+      confirmModalsWithoutError(
+        bare.replace("node={n}", "node={n} error={e}"),
+        "Delete\\w*Modal",
+        only,
+      ),
+    ).toBe(0);
   });
 });

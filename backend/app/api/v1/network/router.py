@@ -316,15 +316,22 @@ async def update_device(
         if (await db.get(IPSpace, changes["ip_space_id"])) is None:
             raise HTTPException(status_code=422, detail="ip_space_id not found")
 
+    # The move check asks only for the secrets the post-change SNMP version
+    # uses; the other version's are dropped below (#5136, #5137).
+    # ``or``: an explicit ``snmp_version: null`` is no switch.
+    is_v3 = (changes.get("snmp_version") or dev.snmp_version) == "v3"
     require_secret_with_destination_change(
         dev,
         changes,
         destination=("ip_address", "snmp_port"),
-        secrets={
-            "community": dev.community_encrypted,
-            "v3_auth_key": dev.v3_auth_key_encrypted,
-            "v3_priv_key": dev.v3_priv_key_encrypted,
-        },
+        secrets=(
+            {
+                "v3_auth_key": dev.v3_auth_key_encrypted,
+                "v3_priv_key": dev.v3_priv_key_encrypted,
+            }
+            if is_v3
+            else {"community": dev.community_encrypted}
+        ),
     )
 
     secret_keys = {"community", "v3_auth_key", "v3_priv_key"}
@@ -345,6 +352,13 @@ async def update_device(
             # ``None`` (not provided) → keep existing.
         else:
             setattr(dev, k, v)
+    unused_attrs = (
+        ("community_encrypted",) if is_v3 else ("v3_auth_key_encrypted", "v3_priv_key_encrypted")
+    )
+    dropped = [a.removesuffix("_encrypted") for a in unused_attrs if getattr(dev, a)]
+    for attr in unused_attrs:
+        setattr(dev, attr, None)
+    audit_fields = list(changes.keys()) + [f"{name}_cleared" for name in dropped]
 
     await _audit(
         db,
@@ -352,7 +366,7 @@ async def update_device(
         action="update",
         device_id=dev.id,
         device_name=dev.name,
-        changed_fields=list(changes.keys()),
+        changed_fields=audit_fields,
         new_value={k: v for k, v in changes.items() if k not in secret_keys},
     )
     await db.commit()

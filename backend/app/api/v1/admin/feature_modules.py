@@ -118,7 +118,7 @@ class FeatureModuleEntry(BaseModel):
     """Catalog entry + current state. ``label`` / ``group`` /
     ``description`` come from the in-process catalog so the UI doesn't
     need to know about it separately. ``default_enabled`` lets the
-    Settings page show a "default" badge for transparency. It is the
+    Features & Integrations page mark an overridden module. It is the
     EFFECTIVE default on this install: a module with
     ``default_on_if_rows_in`` reports true once its table holds data
     (#2100), so "overridden" keeps meaning "an operator chose this"."""

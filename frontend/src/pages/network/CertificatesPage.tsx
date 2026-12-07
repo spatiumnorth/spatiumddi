@@ -616,7 +616,9 @@ function CertDetailModal({
             <p className="py-1 text-sm text-muted-foreground">Loading chain…</p>
           ) : chain.length === 0 ? (
             <p className="py-1 text-sm text-muted-foreground">
-              No chain captured yet — run a probe.
+              {writeGate.disabled
+                ? "No chain captured yet. A user with write permission on certificate targets can run a probe."
+                : "No chain captured yet — run a probe."}
             </p>
           ) : (
             <div className="space-y-2 py-1">

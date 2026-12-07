@@ -145,8 +145,12 @@ async def validate_custom_field_values(
     value equals what the row already holds is not re-validated (#4443), since
     the edit forms send the whole dict and an option removed from a definition
     since must not block edits of a row still holding it. Only a changed key is
-    checked.
+    checked, and for a ``multi_select`` only against the items it adds: an item
+    the row already holds is kept even when its option has been removed, so a
+    change that ticks another option or unticks one does not have to drop it
+    (#5083). An item newly added must still be one of the options.
     """
+    held: Mapping[str, Any] = stored or {}
     if stored:
         values = {k: v for k, v in (values or {}).items() if k not in stored or stored[k] != v}
     if not values:
@@ -183,7 +187,9 @@ async def validate_custom_field_values(
             if not isinstance(v, list) or not all(isinstance(i, str) for i in v):
                 problems.append(f"{d.label} ({d.name}) must be a list of options")
             else:
-                bad = [i for i in v if i not in options]
+                kept = held.get(d.name)
+                already = kept if isinstance(kept, list) else []
+                bad = [i for i in v if i not in options and i not in already]
                 if bad:
                     problems.append(
                         f"{d.label} ({d.name}) has option(s) not in its list: " + ", ".join(bad)

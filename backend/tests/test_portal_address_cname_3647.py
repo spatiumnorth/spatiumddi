@@ -82,7 +82,7 @@ async def test_submit_refused_when_name_holds_a_cname(
     # A fresh name is still accepted and promises its record.
     ok = await client.post("/api/v1/requests", headers=hdr, json=_body(sid, "10.98.5.31", "fresh"))
     assert ok.status_code == 201, ok.text
-    assert "publishes A fresh." in ok.text
+    assert "publishes A fresh in its DNS zone" in ok.text
 
 
 @pytest.mark.asyncio
