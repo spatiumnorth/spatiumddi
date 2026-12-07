@@ -1,5 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { certNoteForReader } from "./certNote";
+import { copyOrAlert } from "@/lib/clipboard";
+import { useEffect, useId, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
 import {
   AlertCircle,
   CheckCircle2,
@@ -102,6 +105,7 @@ export function CertificatesTab() {
   // feature module; hide the Issue button (and its modal) when it's off.
   const { enabled: moduleEnabled } = useFeatureModules();
   const acmeModuleOn = moduleEnabled("security.certificates");
+  const { isSuperadmin } = usePermissions();
 
   // #3067 — what the store's routes check. Making a cert the Web UI cert
   // (Activate, "Activate immediately", or an ACME issue that activates)
@@ -148,21 +152,29 @@ export function CertificatesTab() {
           </h2>
           {isApplianceHost ? (
             <p className="mt-1 text-xs text-muted-foreground">
-              The certificate nginx serves on the appliance's HTTPS frontend.
-              Upload a PEM cert + private key from an existing CA, or generate a
-              CSR locally (key stays on the server) and bring back the signed
-              cert. Activating a certificate makes nginx serve it.
+              The certificate nginx serves on the appliance's HTTPS frontend.{" "}
+              {writeGate.disabled
+                ? "A user with write permission on the TLS certificate store can upload a PEM cert + private key from an existing CA, or generate a CSR locally (key stays on the server) and bring back the signed cert."
+                : "Upload a PEM cert + private key from an existing CA, or generate a CSR locally (key stays on the server) and bring back the signed cert."}{" "}
+              Activating a certificate makes nginx serve it.
             </p>
           ) : (
             <p className="mt-1 text-xs text-muted-foreground">
               The certificate store. DNS server groups pick a certificate from
-              here for DNS-over-TLS / DNS-over-HTTPS / DNS-over-QUIC. Upload a
-              PEM cert + private key, generate a CSR locally (key stays on the
-              server), or issue one with Let's Encrypt. This install does not
-              terminate TLS itself, so certificates here are not served as a Web
-              UI certificate; put one on your own reverse proxy or ingress.
+              here for DNS-over-TLS / DNS-over-HTTPS / DNS-over-QUIC.{" "}
+              {writeGate.disabled
+                ? `A user with write permission on the TLS certificate store can upload a PEM cert + private key, generate a CSR locally (key stays on the server)${acmeModuleOn ? ", or issue one with Let's Encrypt" : ""}.`
+                : `Upload a PEM cert + private key, generate a CSR locally (key stays on the server)${acmeModuleOn ? ", or issue one with Let's Encrypt" : ""}.`}{" "}
+              This install does not terminate TLS itself, so certificates here
+              are not served as a Web UI certificate; put one on your own
+              reverse proxy or ingress.
             </p>
           )}
+          <AcmeNote
+            on={acmeModuleOn}
+            canToggle={isSuperadmin}
+            canWrite={!writeGate.disabled}
+          />
         </div>
         <div className="flex shrink-0 flex-wrap justify-end gap-2">
           {acmeModuleOn && (
@@ -209,7 +221,11 @@ export function CertificatesTab() {
           Loading…
         </div>
       ) : !data || data.length === 0 ? (
-        <EmptyState isApplianceHost={isApplianceHost} />
+        <EmptyState
+          isApplianceHost={isApplianceHost}
+          acmeModuleOn={acmeModuleOn}
+          canWrite={!writeGate.disabled}
+        />
       ) : (
         <div className="space-y-3">
           {data.map((cert) => (
@@ -320,24 +336,97 @@ export function CertificatesTab() {
         }
         confirmLabel="Delete"
         tone="destructive"
-        onClose={() => setDeleteTarget(null)}
+        onClose={() => {
+          setDeleteTarget(null);
+          remove.reset();
+        }}
         onConfirm={() => deleteTarget && remove.mutate(deleteTarget.id)}
         loading={remove.isPending}
+        error={remove.error ? extractError(remove.error) : null}
       />
     </div>
   );
 }
 
-function EmptyState({ isApplianceHost }: { isApplianceHost: boolean }) {
+/** #5070 — what Let's Encrypt needs (module on) or how to get it (off). */
+function AcmeNote({
+  on,
+  canToggle,
+  canWrite,
+}: {
+  on: boolean;
+  canToggle: boolean;
+  canWrite: boolean;
+}) {
+  if (!on) {
+    // The page is /admin/features; the sidebar calls it "Features &
+    // Integrations", and toggling a module takes a superadmin.
+    const where =
+      "Features & Integrations → Certificates (ACME / Let's Encrypt)";
+    return (
+      <p className="mt-1 text-xs text-muted-foreground">
+        To issue a certificate from Let's Encrypt,{" "}
+        {canToggle ? (
+          <>
+            turn on{" "}
+            <Link to="/admin/features" className="underline">
+              {where}
+            </Link>
+          </>
+        ) : (
+          <>
+            a superadmin has to turn on <strong>{where}</strong>
+          </>
+        )}
+        .
+      </p>
+    );
+  }
+  // The built-in client writes the challenge TXT at _acme-challenge.<name>
+  // in the SpatiumDDI or cloud-driver zone that covers <name>; it does not
+  // follow a CNAME (services/acme_client/dns01.py), so a delegated
+  // _acme-challenge is the manual-TXT case, not an automatic one.
+  return (
+    <p className="mt-1 text-xs text-muted-foreground">
+      Let's Encrypt only issues for names under a domain you own in public DNS:
+      it checks the challenge from the internet. SpatiumDDI publishes the{" "}
+      <code>_acme-challenge</code> TXT record itself when it serves that zone
+      publicly or manages it through a cloud DNS provider; otherwise you publish
+      it yourself (manual challenge). For an internal-only name (
+      <code>.lan</code>, <code>.internal</code>, a domain you don't own),{" "}
+      {/* #5099: Generate CSR takes write on the store. */}
+      {canWrite
+        ? "generate a CSR here and sign it with your own CA."
+        : "a user with write permission on the TLS certificate store can generate a CSR here for your own CA to sign."}
+    </p>
+  );
+}
+
+function EmptyState({
+  isApplianceHost,
+  acmeModuleOn,
+  canWrite,
+}: {
+  isApplianceHost: boolean;
+  acmeModuleOn: boolean;
+  canWrite: boolean;
+}) {
+  // #5099 — the buttons above take write on the store; a reader without it
+  // is told who may rather than to use them. #5070 — Let's Encrypt is offered
+  // only while its module is on.
+  const le = acmeModuleOn ? ", or issue one with Let's Encrypt" : "";
+  const body = canWrite
+    ? isApplianceHost
+      ? "Use the buttons above to upload an existing cert + key, or generate a CSR so a CA can sign a fresh cert for this appliance. Until you activate something, nginx serves the self-signed default the appliance generated on first boot."
+      : `Use the buttons above to upload an existing cert + key, generate a CSR so a CA can sign one${le}.`
+    : isApplianceHost
+      ? "A user with write permission on the TLS certificate store can upload an existing cert + key, or generate a CSR so a CA can sign a fresh cert for this appliance. Until a certificate is activated, nginx serves the self-signed default the appliance generated on first boot."
+      : `A user with write permission on the TLS certificate store can upload an existing cert + key, generate a CSR so a CA can sign one${le}.`;
   return (
     <div className="rounded-lg border border-dashed bg-muted/30 px-6 py-12 text-center">
       <ShieldCheck className="mx-auto h-8 w-8 text-muted-foreground/50" />
       <h3 className="mt-3 text-sm font-medium">No certificates yet</h3>
-      <p className="mt-1 text-xs text-muted-foreground">
-        {isApplianceHost
-          ? "Use the buttons above to upload an existing cert + key, or generate a CSR so a CA can sign a fresh cert for this appliance. Until you activate something, nginx serves the self-signed default the appliance generated on first boot."
-          : "Use the buttons above to upload an existing cert + key, generate a CSR so a CA can sign one, or issue one with Let's Encrypt."}
-      </p>
+      <p className="mt-1 text-xs text-muted-foreground">{body}</p>
     </div>
   );
 }
@@ -458,7 +547,7 @@ function CertificateCard({
 
           {cert.notes && (
             <p className="mt-2 text-xs italic text-muted-foreground">
-              {cert.notes}
+              {certNoteForReader(cert.notes, !writeGate.disabled)}
             </p>
           )}
         </div>
@@ -508,6 +597,30 @@ function CertificateCard({
                 {activating ? "Activating…" : "Activate"}
               </button>
             )
+          )}
+          {!cert.pending && (
+            <button
+              type="button"
+              onClick={() => {
+                void applianceTlsApi.downloadPem(cert.id).then((pem) => {
+                  const url = URL.createObjectURL(
+                    new Blob([pem], { type: "application/x-pem-file" }),
+                  );
+                  const a = document.createElement("a");
+                  a.href = url;
+                  a.download = `${cert.name}.pem`;
+                  document.body.appendChild(a);
+                  a.click();
+                  document.body.removeChild(a);
+                  URL.revokeObjectURL(url);
+                });
+              }}
+              className="inline-flex items-center gap-1 rounded-md border bg-background px-2 py-1 text-xs hover:bg-accent"
+              title="Download the public certificate (no key), e.g. for an agent's TLS_CA_PATH"
+            >
+              <Download className="h-3 w-3" />
+              Download cert
+            </button>
           )}
           <button
             type="button"
@@ -820,10 +933,14 @@ function GenerateCsrModal({
         </div>
 
         <div>
-          <label className="block text-xs font-medium text-muted-foreground">
+          <label
+            htmlFor="certificates-tab-key-type"
+            className="block text-xs font-medium text-muted-foreground"
+          >
             Key type
           </label>
           <select
+            id="certificates-tab-key-type"
             value={keyType}
             onChange={(e) => setKeyType(e.target.value as CSRKeyType)}
             className="mt-1 w-full rounded-md border bg-background px-2 py-1.5 text-sm"
@@ -884,12 +1001,9 @@ function ViewCsrModal({
   const csr = cert.csr_pem ?? "";
 
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(csr);
+    if (await copyOrAlert(csr)) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
-    } catch {
-      /* clipboard not available — operator can still select+copy */
     }
   };
 
@@ -1213,12 +1327,9 @@ function ManualChallengePanel({
 function CopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
   const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyOrAlert(text)) {
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
-    } catch {
-      /* clipboard unavailable — operator can still select+copy */
     }
   };
   return (
@@ -1336,6 +1447,24 @@ function AcmeIssueModal({
     }
   }, [account]);
 
+  // The stored EAB values belong to the CA the account was registered at
+  // (#5303): pointing the form at another directory drops them from the form
+  // and the server drops the stored HMAC, so the new CA's values (or none)
+  // are entered fresh. Going back to the saved directory restores the key ID.
+  // Only crossing that boundary touches the EAB fields: editing within the
+  // new CA's URL, or typing a first account's URL, keeps what was entered.
+  const onSavedCa = (url: string) =>
+    !account || sameAcmeDirectory(url, account.directory_url);
+  const pickDirectory = (url: string) => {
+    const wasSaved = onSavedCa(directoryUrl);
+    const isSaved = onSavedCa(url);
+    setDirectoryUrl(url);
+    if (wasSaved === isSaved) return;
+    setEabKid(isSaved ? (account?.eab_kid ?? "") : "");
+    setEabHmac("");
+  };
+  const directoryChanged = !onSavedCa(directoryUrl);
+
   // Prefill the appliance hostname the first time it resolves (until
   // the operator edits the field themselves). Host IPs are deliberately
   // NOT prefilled — Let's Encrypt only signs FQDNs, never bare IPs; they
@@ -1368,7 +1497,6 @@ function AcmeIssueModal({
       qc.invalidateQueries({ queryKey: ["appliance", "acme", "account"] });
       qc.invalidateQueries({ queryKey: ["appliance", "acme", "orders"] });
     },
-    onError: (err) => setError(extractError(err)),
   });
 
   const issue = useMutation({
@@ -1476,7 +1604,10 @@ function AcmeIssueModal({
         {tab === "account" && (
           <div className="space-y-3">
             <div>
-              <label className="block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="certificates-tab-acme-directory-url"
+                className="block text-xs font-medium text-muted-foreground"
+              >
                 ACME directory URL
                 <span className="text-destructive"> *</span>
               </label>
@@ -1485,7 +1616,7 @@ function AcmeIssueModal({
                   <button
                     key={p.url}
                     type="button"
-                    onClick={() => setDirectoryUrl(p.url)}
+                    onClick={() => pickDirectory(p.url)}
                     className={`rounded-md border px-2 py-1 text-[11px] ${
                       directoryUrl === p.url
                         ? "border-primary bg-primary/10 text-primary"
@@ -1497,9 +1628,10 @@ function AcmeIssueModal({
                 ))}
               </div>
               <input
+                id="certificates-tab-acme-directory-url"
                 type="text"
                 value={directoryUrl}
-                onChange={(e) => setDirectoryUrl(e.target.value)}
+                onChange={(e) => pickDirectory(e.target.value)}
                 className="mt-1.5 w-full rounded-md border bg-background px-2 py-1.5 font-mono text-xs"
               />
               <p className="mt-0.5 text-[10px] text-muted-foreground">
@@ -1523,6 +1655,8 @@ function AcmeIssueModal({
                 Leave both blank for Let's Encrypt. Only CAs like ZeroSSL or a
                 private CA require EAB. The HMAC is write-only — it's never
                 returned.
+                {directoryChanged &&
+                  " Changing the directory drops the stored EAB values: enter the new CA's, or leave both blank."}
               </p>
               <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-2">
                 <FieldText
@@ -1536,7 +1670,7 @@ function AcmeIssueModal({
                   value={eabHmac}
                   onChange={setEabHmac}
                   placeholder={
-                    account?.eab_hmac_set
+                    account?.eab_hmac_set && !directoryChanged
                       ? "•••••• (set — leave blank to keep)"
                       : ""
                   }
@@ -1559,10 +1693,17 @@ function AcmeIssueModal({
 
         {tab === "challenge" && (
           <div className="space-y-2">
-            <label className="block text-xs font-medium text-muted-foreground">
+            <span
+              id="certificates-tab-challenge-type-label"
+              className="block text-xs font-medium text-muted-foreground"
+            >
               Challenge type
-            </label>
-            <div className="space-y-1.5">
+            </span>
+            <div
+              role="radiogroup"
+              aria-labelledby="certificates-tab-challenge-type-label"
+              className="space-y-1.5"
+            >
               {ACME_CHALLENGE_OPTIONS.map((opt) => (
                 <label
                   key={opt.value}
@@ -1795,7 +1936,11 @@ function AcmeIssueModal({
         confirmLabel="Deregister"
         tone="destructive"
         loading={deregister.isPending}
-        onClose={() => setConfirmDeregister(false)}
+        error={deregister.error ? extractError(deregister.error) : null}
+        onClose={() => {
+          setConfirmDeregister(false);
+          deregister.reset();
+        }}
         onConfirm={() => deregister.mutate()}
       />
     </Modal>
@@ -1803,6 +1948,20 @@ function AcmeIssueModal({
 }
 
 // ── Small form primitives ───────────────────────────────────────────
+
+/** Whether two ACME directory URLs name the same directory: host case, an
+ *  explicit :443 and a trailing slash don't count, as on the server (#5303). */
+function sameAcmeDirectory(a: string, b: string): boolean {
+  const key = (url: string) => {
+    try {
+      const u = new URL(url.trim());
+      return `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, "")}${u.search}`;
+    } catch {
+      return url.trim();
+    }
+  };
+  return key(a) === key(b);
+}
 
 function FieldText({
   label,
@@ -1819,13 +1978,18 @@ function FieldText({
   placeholder?: string;
   hint?: string;
 }) {
+  const id = useId();
   return (
     <div>
-      <label className="block text-xs font-medium text-muted-foreground">
+      <label
+        htmlFor={id}
+        className="block text-xs font-medium text-muted-foreground"
+      >
         {label}
         {required && <span className="text-destructive"> *</span>}
       </label>
       <input
+        id={id}
         type="text"
         value={value}
         onChange={(e) => onChange(e.target.value)}
@@ -1857,13 +2021,18 @@ function FieldTextarea({
   placeholder?: string;
   hint?: string;
 }) {
+  const id = useId();
   return (
     <div>
-      <label className="block text-xs font-medium text-muted-foreground">
+      <label
+        htmlFor={id}
+        className="block text-xs font-medium text-muted-foreground"
+      >
         {label}
         {required && <span className="text-destructive"> *</span>}
       </label>
       <textarea
+        id={id}
         value={value}
         onChange={(e) => onChange(e.target.value)}
         required={required}
@@ -1909,7 +2078,10 @@ function FormActions({
 
 function ErrorBanner({ message }: { message: string }) {
   return (
-    <div className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2 text-xs text-destructive">
+    <div
+      role="alert"
+      className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2 text-xs text-destructive"
+    >
       <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
       <span>{message}</span>
     </div>

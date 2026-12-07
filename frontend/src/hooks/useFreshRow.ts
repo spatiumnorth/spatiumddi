@@ -77,13 +77,14 @@ export function useFreshRow<T>(
  * same; "" is not null, so a cleared text field is sent). An empty result
  * means the Save has nothing to send.
  */
-export function changedFields<A extends Record<string, unknown>>(
-  before: Record<string, unknown>,
+export function changedFields<A extends object>(
+  before: object,
   after: A,
 ): Partial<A> {
+  const prev = before as Record<string, unknown>;
   const out: Partial<A> = {};
   for (const k of Object.keys(after) as (keyof A & string)[]) {
-    if (JSON.stringify(before[k] ?? null) !== JSON.stringify(after[k] ?? null))
+    if (JSON.stringify(prev[k] ?? null) !== JSON.stringify(after[k] ?? null))
       out[k] = after[k];
   }
   return out;
@@ -115,4 +116,45 @@ export async function refetchRow<T extends { id: string }>(
     }
   }
   return undefined;
+}
+
+/**
+ * Refuse a Save that would put back another client's change to a list (#5179).
+ *
+ * `changedFields` sends a changed list whole, and the API stores it as sent, so
+ * when another client changed a different entry of the same list after the
+ * dialog opened, the Save drops that entry with no word to either side. These
+ * lists are ordered (a BIND address match list is first-match), so a per-entry
+ * merge is not defined. Instead, just before the PUT, read the row again and
+ * compare each list the Save is about to send with the one read at open.
+ *
+ * `was` is the row as read at open, `diff` is the Save's body, and `now` reads
+ * the row again, shaped like `was`. Resolves with a message to show (nothing
+ * was sent) when a list in `diff` moved since open, or when the re-read failed
+ * (an unverified Save is not sent); resolves null when it is safe to send.
+ * `labels` names each list key for the message, and `reopen` says how to get
+ * the current list (a dialog is closed and opened again; a tab is reloaded).
+ */
+export async function listsMovedMessage(
+  was: Record<string, unknown>,
+  diff: object,
+  now: () => Promise<Record<string, unknown> | undefined>,
+  labels: Record<string, string>,
+  reopen = "Close this dialog and open it again to see the current list, then make your change.",
+): Promise<string | null> {
+  const keys = Object.keys(diff).filter((k) => Array.isArray(was[k]));
+  if (keys.length === 0) return null;
+  let current: Record<string, unknown> | undefined;
+  try {
+    current = await now();
+  } catch {
+    return "Could not re-read the current lists to check that nobody else changed them, so nothing was saved. Try again.";
+  }
+  if (!current) return "It was not found, and may have been deleted.";
+  const moved = keys.filter(
+    (k) => JSON.stringify(current![k] ?? null) !== JSON.stringify(was[k]),
+  );
+  if (moved.length === 0) return null;
+  const names = moved.map((k) => labels[k] ?? k).join(", ");
+  return `${names} changed since this dialog opened (another client saved a change). Nothing was saved. ${reopen}`;
 }

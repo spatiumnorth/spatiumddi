@@ -177,6 +177,35 @@ class CertAuthFailed(HTTPException):
         self.reason = reason
 
 
+# #5175 — the code a supervisor can read off a refusal caused by an expired
+# certificate. It rides in the ``X-Spatium-Cert-Error`` header and leads the
+# 403's ``detail``; the status stays 403 so an older supervisor behaves as before.
+CERT_ERROR_HEADER = "X-Spatium-Cert-Error"
+CERT_EXPIRED_CODE = "supervisor_cert_expired"
+
+
+class CertAuthExpired(CertAuthFailed):
+    """403 — the cert chains to our CA, names an approved row and carries that
+    row's public key, but its validity window has passed (or not yet begun).
+    Raised only after those checks, so the code is never offered for a forged
+    certificate or for one whose row was deleted or revoked: those keep the
+    plain failure, and the heartbeat answers them with its revocation marker.
+
+    A heartbeating supervisor never sees this: it also sends its session
+    token, which the heartbeat accepts and then renews the cert. This is
+    what is left when that token does not verify either."""
+
+    def __init__(self, reason: str, appliance_id: uuid.UUID) -> None:
+        super().__init__(reason)
+        self.appliance_id = appliance_id
+        self.detail = (
+            f"{CERT_EXPIRED_CODE}: the appliance certificate has expired and the "
+            "heartbeat carried no valid session token, so it cannot be renewed "
+            "automatically. Revoke the appliance in Fleet so it registers again."
+        )
+        self.headers = {CERT_ERROR_HEADER: CERT_EXPIRED_CODE}
+
+
 class CertAuthReplayed(CertAuthFailed):
     """401 — a valid signature that has already been accepted once. Not a
     reason to fall back to another credential: the request is a repeat."""
@@ -366,11 +395,12 @@ async def authenticate_cert(
         raise CertAuthFailed(f"chain verify: {exc}") from exc
 
     # ── 3. Expiry. ────────────────────────────────────────────────
+    # Checked here, raised after step 5 (#5175): the coded refusal is only
+    # for a cert that names a live, approved row with that row's key.
     now = datetime.now(UTC)
     not_before = cert.not_valid_before_utc
     not_after = cert.not_valid_after_utc
-    if now < not_before or now > not_after:
-        raise CertAuthFailed(f"cert expired or not yet valid (window {not_before} → {not_after})")
+    expired = now < not_before or now > not_after
 
     # ── 4. Subject CN → appliance row. ────────────────────────────
     try:
@@ -401,6 +431,11 @@ async def authenticate_cert(
     )
     if cert_pubkey_der != row.public_key_der:
         raise CertAuthFailed("cert pubkey != row pubkey (re-keyed?)")
+    if expired:
+        raise CertAuthExpired(
+            f"cert expired or not yet valid (window {not_before} → {not_after})",
+            row.id,
+        )
 
     # ── 6. Timestamp skew. ────────────────────────────────────────
     try:
@@ -486,6 +521,18 @@ class RegisterProofUnavailable(Exception):
     """The nonce store could not be reached; the caller answers 503."""
 
 
+class RegisterProofRefused(Exception):
+    """The registration proof is not acceptable. ``reason`` is machine-readable:
+    ``clock_skew`` (timestamp more than the tolerance off this server's clock),
+    ``bad_signature`` (malformed or not signed by the registering key) or
+    ``replayed`` (nonce already spent). None of them says anything about the
+    pairing code, so a supervisor keeps its code and retries (#4433)."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
 async def verify_register_proof(
     pubkey: Ed25519PublicKey,
     fingerprint: str,
@@ -496,27 +543,28 @@ async def verify_register_proof(
     """True when ``signature_b64`` is the registering key's signature over a
     fresh timestamp and a nonce not seen before. The nonce is spent here, so a
     captured registration cannot be sent again. Raises
-    :class:`RegisterProofUnavailable` when the nonce store is unreachable
-    (a registration retries; nothing is lost by failing closed)."""
+    :class:`RegisterProofRefused` (with the reason) when the proof is not
+    acceptable and :class:`RegisterProofUnavailable` when the nonce store is
+    unreachable (a registration retries; nothing is lost by failing closed)."""
     if not _NONCE_RE.match(nonce):
-        return False
+        raise RegisterProofRefused("bad_signature")
     try:
         ts = datetime.fromisoformat(timestamp)
         if ts.tzinfo is None:
             ts = ts.replace(tzinfo=UTC)
         signature = base64.b64decode(signature_b64, validate=True)
     except (ValueError, binascii.Error):
-        return False
+        raise RegisterProofRefused("bad_signature") from None
     if abs((datetime.now(UTC) - ts).total_seconds()) > _SKEW_TOLERANCE_SECONDS:
-        return False
+        raise RegisterProofRefused("clock_skew")
     try:
         pubkey.verify(signature, register_proof_payload(fingerprint, timestamp, nonce))
     except InvalidSignature:
-        return False
+        raise RegisterProofRefused("bad_signature") from None
     try:
         r = make_async_redis(settings.redis_url, socket_connect_timeout=2, socket_timeout=2)
         try:
-            return bool(
+            claimed = bool(
                 await r.set(
                     f"appliance_register_nonce:{fingerprint}:{nonce}",
                     "1",
@@ -528,9 +576,13 @@ async def verify_register_proof(
             await r.aclose()
     except Exception as exc:  # noqa: BLE001
         raise RegisterProofUnavailable(str(exc)[:200]) from exc
+    if not claimed:
+        raise RegisterProofRefused("replayed")
+    return True
 
 
 __all__ = [
+    "RegisterProofRefused",
     "RegisterProofUnavailable",
     "register_proof_payload",
     "verify_register_proof",

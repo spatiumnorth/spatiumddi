@@ -22,6 +22,7 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
 from app.core.agent_wake import collect_wake, dns_group_channel
@@ -33,7 +34,11 @@ from app.models.dns import DNSPool, DNSPoolMember, DNSZone
 from app.models.ownership import Site
 from app.services.api_token_scopes import token_write
 from app.services.dns import technitium_api_scope
-from app.services.dns.pool_apply import apply_pool_state, withdraw_member_records
+from app.services.dns.pool_apply import (
+    apply_pool_state,
+    pool_name_refusal,
+    withdraw_member_records,
+)
 from app.services.dns.pool_health_staleness import (
     is_member_check_stale,
     member_check_age_seconds,
@@ -434,6 +439,13 @@ async def create_pool(
             detail=f"A pool already owns the record name {body.record_name!r} in this zone",
         )
 
+    # #4260 — the record API's rules for an A / AAAA owner, not just the general
+    # one: a refused name would make BIND hold the whole zone (underscore, 422;
+    # a CNAME at the name, 409).
+    refusal = await pool_name_refusal(db, zone, body.record_name, body.record_type)
+    if refusal is not None:
+        raise HTTPException(status_code=refusal[0], detail=refusal[1])
+
     for m in body.members or []:
         await _assert_site_exists(db, m.site_id)
 
@@ -470,13 +482,12 @@ async def get_pool(pool_id: uuid.UUID, db: DB, _: CurrentUser) -> PoolResponse:
     return _pool_to_response(pool)
 
 
-@router.put("/pools/{pool_id}", response_model=PoolResponse)
-async def update_pool(
-    pool_id: uuid.UUID, body: PoolUpdate, db: DB, user: SuperAdmin
-) -> PoolResponse:
-    pool = await db.get(DNSPool, pool_id)
-    if pool is None:
-        raise HTTPException(status_code=404, detail="Pool not found")
+def _apply_pool_update(pool: DNSPool, body: PoolUpdate) -> bool:
+    """Set the changed fields on ``pool``; True when the rendered rrset changes.
+
+    No commit and no reconcile: shared by ``update_pool`` and the
+    all-or-nothing pool edit (#5262).
+    """
     # #1563 — explicit null clears hc_target_port; null for a NOT NULL
     # column is a 422.
     payload = resolve_update_changes(
@@ -502,6 +513,17 @@ async def update_pool(
     rrset_changed = any(k in payload and getattr(pool, k) != payload[k] for k in ("enabled", "ttl"))
     for k, v in payload.items():
         setattr(pool, k, v)
+    return rrset_changed
+
+
+@router.put("/pools/{pool_id}", response_model=PoolResponse)
+async def update_pool(
+    pool_id: uuid.UUID, body: PoolUpdate, db: DB, user: SuperAdmin
+) -> PoolResponse:
+    pool = await db.get(DNSPool, pool_id)
+    if pool is None:
+        raise HTTPException(status_code=404, detail="Pool not found")
+    rrset_changed = _apply_pool_update(pool, body)
     if rrset_changed:
         # Don't wait for the next health-check tick (which skips disabled
         # pools entirely). Record ops collect_wake the group channel.
@@ -665,14 +687,15 @@ class PoolMemberUpdate(BaseModel):
         return _normalise_cidrs(v)
 
 
-@router.put("/pool-members/{member_id}", response_model=PoolMemberResponse)
-async def update_member(
-    member_id: uuid.UUID, body: PoolMemberUpdate, db: DB, user: SuperAdmin
-) -> PoolMemberResponse:
-    member = await db.get(DNSPoolMember, member_id)
-    if member is None:
-        raise HTTPException(status_code=404, detail="Pool member not found")
+async def _apply_member_update(
+    db: DB, member: DNSPoolMember, body: PoolMemberUpdate
+) -> tuple[bool, bool]:
+    """Apply ``body`` to ``member`` without committing or reconciling.
 
+    Returns ``(member_changed, geo_scope_changed)`` so the caller reconciles
+    the pool and wakes the agents once. Shared by ``update_member`` and the
+    all-or-nothing pool edit (#5262).
+    """
     # ``serving_cidrs`` / ``site_id`` handled separately below (they need
     # explicit-clear semantics), so keep them out of the generic loop.
     payload: dict[str, Any] = body.model_dump(
@@ -744,6 +767,18 @@ async def update_member(
         member.last_check_error = None
         member.consecutive_successes = 0
         member.consecutive_failures = 0
+    return member_changed, geo_scope_changed
+
+
+@router.put("/pool-members/{member_id}", response_model=PoolMemberResponse)
+async def update_member(
+    member_id: uuid.UUID, body: PoolMemberUpdate, db: DB, user: SuperAdmin
+) -> PoolMemberResponse:
+    member = await db.get(DNSPoolMember, member_id)
+    if member is None:
+        raise HTTPException(status_code=404, detail="Pool member not found")
+
+    member_changed, geo_scope_changed = await _apply_member_update(db, member, body)
     # Reconcile on any rrset-affecting change (address or enabled);
     # weight is advisory today but cheap to include if/when weighted
     # rendering lands. Don't make the operator wait for the next
@@ -813,3 +848,113 @@ async def delete_member(member_id: uuid.UUID, db: DB, user: SuperAdmin) -> None:
     )
     await db.delete(member)
     await db.commit()
+
+
+class PoolMemberEdit(PoolMemberUpdate):
+    id: uuid.UUID
+
+
+class PoolEditWrite(BaseModel):
+    """One edit of a pool and its members, applied all or nothing (#5262).
+
+    ``pool`` carries only the changed pool fields; each ``update_members``
+    entry names a member and carries only its changed fields.
+    """
+
+    pool: PoolUpdate = Field(default_factory=PoolUpdate)
+    remove_member_ids: list[uuid.UUID] = Field(default_factory=list)
+    update_members: list[PoolMemberEdit] = Field(default_factory=list)
+    add_members: list[PoolMemberWrite] = Field(default_factory=list)
+
+
+@router.put("/pools/{pool_id}/edit", response_model=PoolResponse)
+async def edit_pool(
+    pool_id: uuid.UUID, body: PoolEditWrite, db: DB, user: SuperAdmin
+) -> PoolResponse:
+    """Update a pool and its member roster in ONE transaction (#5262).
+
+    The dialog used to send a request per change; a refused one (duplicate
+    member address, vanished member) left the earlier ones saved. Any
+    refusal here rolls the whole edit back.
+    """
+    pool = await db.get(DNSPool, pool_id)
+    if pool is None:
+        raise HTTPException(status_code=404, detail="Pool not found")
+    await db.refresh(pool, ["members"])
+    by_id = {m.id: m for m in pool.members}
+    touched = [*body.remove_member_ids, *(u.id for u in body.update_members)]
+    if len(set(touched)) != len(touched):
+        raise HTTPException(status_code=422, detail="A member appears more than once")
+    for mid in touched:
+        if mid not in by_id:
+            raise HTTPException(status_code=404, detail="Pool member not found")
+    if body.add_members:
+        await _refuse_on_technitium_api(db, pool.group_id)
+    # The roster this edit would leave: refuse a duplicate address up front.
+    final = {m.id: m.address for m in pool.members if m.id not in set(body.remove_member_ids)}
+    for u in body.update_members:
+        if u.address is not None:
+            final[u.id] = u.address
+    addresses = [*final.values(), *(a.address for a in body.add_members)]
+    for addr in addresses:
+        if addresses.count(addr) > 1:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Member with address {addr!r} already exists in this pool",
+            )
+
+    rrset_changed = _apply_pool_update(pool, body.pool)
+    removed = [by_id[i] for i in body.remove_member_ids]
+    removed_addresses = [m.address for m in removed]
+    if removed:
+        await withdraw_member_records(db, pool, removed)
+        for m in removed:
+            await db.delete(m)
+        await db.flush()
+        await db.refresh(pool, ["members"])
+    geo_changed = False
+    for u in body.update_members:
+        member_changed, geo = await _apply_member_update(db, by_id[u.id], u)
+        rrset_changed = rrset_changed or member_changed
+        geo_changed = geo_changed or geo
+    for a in body.add_members:
+        await _assert_site_exists(db, a.site_id)
+        db.add(DNSPoolMember(pool_id=pool.id, **a.model_dump()))
+    try:
+        await db.flush()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=409, detail="Member addresses clash; nothing was saved"
+        ) from exc
+    if rrset_changed or removed:
+        await db.refresh(pool, ["members"])
+        await apply_pool_state(db, pool)
+    if geo_changed:
+        # Not ``elif``: the reconcile above wakes the group only when it
+        # queues a record op, and a weight-only change queues none (see
+        # update_member, which wakes for a geo change on its own).
+        collect_wake(dns_group_channel(pool.group_id))
+    # #3503: audited after the reconcile (see update_pool).
+    db.add(
+        AuditLog(
+            user_id=user.id,
+            user_display_name=user.display_name,
+            auth_source=user.auth_source,
+            action="dns.pool.update",
+            resource_type="dns_pool",
+            resource_id=str(pool.id),
+            resource_display=pool.name,
+            result="success",
+            # One row stands for what used to be a row per member, so it
+            # names the members by address.
+            new_value={
+                "members_added": [a.address for a in body.add_members],
+                "members_removed": removed_addresses,
+                "members_updated": [by_id[u.id].address for u in body.update_members],
+            },
+        )
+    )
+    await db.commit()
+    await db.refresh(pool)
+    return _pool_to_response(pool)

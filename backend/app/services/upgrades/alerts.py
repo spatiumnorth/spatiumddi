@@ -19,9 +19,10 @@ What's covered today:
 
 What's deferred to Phase F follow-ups (noted with TODO comments):
 
-* Pre-start etcd + pg snapshots — needs supervisor endpoint work for
-  etcd-snapshot save and existing-backup-system integration for
-  pg_dump. Tracked in the Phase F section of #296.
+* Pre-start etcd snapshot — needs supervisor endpoint work for
+  etcd-snapshot save. Tracked in the Phase F section of #296. The pg
+  half exists: the migrate step snapshots the database before it
+  migrates (``app.services.backup.pre_upgrade``, #5101).
 * Auto-resolve based on a successful follow-up run — the alert stays
   open until the operator clicks resolve in the UI or 7 days elapse,
   same as other transition-once rules.
@@ -33,7 +34,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.alerts import AlertEvent, AlertRule
@@ -352,16 +353,17 @@ async def emit_upgrade_failed_alert(
     # failure: the earlier event is resolved first, rather than the insert
     # tripping the index and taking the orchestrator's transaction with it.
     now = datetime.now(UTC)
-    await db.execute(
-        update(AlertEvent)
-        .where(
+    stale = await db.execute(
+        select(AlertEvent).where(
             AlertEvent.rule_id == rule.id,
             AlertEvent.subject_type == "system_upgrade_run",
             AlertEvent.subject_id == str(run.id),
             AlertEvent.resolved_at.is_(None),
         )
-        .values(resolved_at=now)
     )
+    for stale_event in stale.scalars().all():
+        # ORM write, not a bulk UPDATE, so ``alert.resolved`` is published (#2145).
+        stale_event.resolved_at = now
     evt = AlertEvent(
         rule_id=rule.id,
         subject_type="system_upgrade_run",

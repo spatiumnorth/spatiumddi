@@ -1,3 +1,4 @@
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -10,6 +11,7 @@ import {
   type StaleIPDeprecateResponse,
   type StaleIPEntry,
 } from "@/lib/api";
+import { ListEmpty } from "@/components/ui/list-read-error";
 import { HeaderButton } from "@/components/ui/header-button";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { SeenDot } from "@/pages/ipam/SeenDot";
@@ -25,8 +27,21 @@ const BULK_CAP = 5000;
 
 // The route's gate (#2521, #3058, #3906): write on subnets, or a write grant
 // on an address set (#103), whose delegate the route admits and holds to each
-// row its set covers (the rest come back in ``skipped``).
+// row its set covers; every other counted row, including those of subnets
+// it cannot write, is counted as skipped (#5160).
 const DEPRECATE_DENIED = "Requires write permission on subnets";
+
+/** ", skipped K" plus how many of those the caller may not write (#5160):
+ * a delegate's "Deprecate all N" counts rows of the whole filter, and the
+ * server returns the ones outside its grants as skipped. */
+function skippedText(res: StaleIPDeprecateResponse): string {
+  const skipped = res.skipped_count ?? res.skipped.length;
+  if (skipped === 0) return "";
+  const denied = res.skipped_not_permitted ?? 0;
+  return denied > 0
+    ? `, skipped ${skipped} (${denied} outside your write permission)`
+    : `, skipped ${skipped}`;
+}
 
 const inputCls =
   "rounded-md border bg-background px-2 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-ring";
@@ -166,7 +181,7 @@ export function StaleIPReportPage() {
           </HeaderButton>
           <HeaderButton
             variant="destructive"
-            disabled={total === 0 || deprecate.isPending}
+            disabled={report.isError || total === 0 || deprecate.isPending}
             onClick={() => setPending({ kind: "all", count: total })}
             {...deprecateGate}
           >
@@ -188,10 +203,7 @@ export function StaleIPReportPage() {
         >
           <span>
             Deprecated {lastResult.deprecated_count} IP(s)
-            {lastResult.skipped.length > 0
-              ? `, skipped ${lastResult.skipped.length}`
-              : ""}
-            .
+            {skippedText(lastResult)}.
             {lastResult.capped
               ? ` Hit the ${BULK_CAP}-row per-call limit — more matches remain. Run "Deprecate all" again to continue.`
               : ""}
@@ -199,7 +211,10 @@ export function StaleIPReportPage() {
           <button
             type="button"
             className="ml-3 shrink-0 text-muted-foreground hover:text-foreground"
-            onClick={() => setLastResult(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setLastResult(null);
+            }}
             aria-label="Dismiss"
           >
             ✕
@@ -307,7 +322,9 @@ export function StaleIPReportPage() {
                   colSpan={6}
                   className="px-3 py-8 text-center text-muted-foreground"
                 >
-                  No stale IPs in this window. Address space looks healthy. ✨
+                  <ListEmpty error={report.error} what="stale IPs">
+                    No stale IPs in this window. Address space looks healthy. ✨
+                  </ListEmpty>
                 </td>
               </tr>
             ) : (
@@ -432,13 +449,12 @@ export function StaleIPReportPage() {
                 reversible — edit any row back from the IPAM page.
               </>
             )}
-            {deprecate.isError && (
-              <span role="alert" className="mt-2 block text-destructive">
-                Could not deprecate:{" "}
-                {formatApiError(deprecate.error, "the request failed")}
-              </span>
-            )}
           </>
+        }
+        error={
+          deprecate.isError
+            ? `Could not deprecate: ${formatApiError(deprecate.error, "the request failed")}`
+            : null
         }
         onConfirm={confirmDeprecate}
         onClose={() => {

@@ -18,6 +18,7 @@ from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.dns_names import validate_optional_hostname
 from app.core.permissions import require_resource_permission
 from app.core.update_nulls import changed_keys, resolve_update_changes, snapshot
+from app.models.audit import AuditLog
 from app.models.dhcp import DHCPScope, DHCPStaticAssignment
 from app.models.ipam import Subnet
 from app.services.dhcp.normalize import norm_duid, norm_ip, norm_mac
@@ -26,6 +27,7 @@ from app.services.dhcp.static_conflicts import check_static_conflicts as _confli
 from app.services.dhcp.static_ipam import (
     detach_ipam_for_static,
     publish_handover_ddns,
+    static_hostname_zone_error,
     upsert_ipam_for_static,
 )
 from app.services.dhcp.windows_writethrough import push_static_change
@@ -245,6 +247,13 @@ async def create_static(
             address_family=scope.address_family or "ipv4",
         )
     await _conflict_check(db, scope, body.ip_address, body.mac_address)
+    # #5258 — the zone rules Allocate IP applies; the mirror's publish would
+    # otherwise skip the name with no word.
+    name_err = await static_hostname_zone_error(
+        db, scope, body.hostname, body.ip_address, user=user
+    )
+    if name_err is not None:
+        raise HTTPException(status_code=422, detail=name_err)
     st = DHCPStaticAssignment(
         scope_id=scope_id,
         created_by_user_id=user.id,
@@ -254,7 +263,7 @@ async def create_static(
     await db.flush()
     await push_static_change(db, st, action="create")
     collect_wake(dhcp_group_channel(scope.group_id))
-    await upsert_ipam_for_static(db, scope, st)
+    await upsert_ipam_for_static(db, scope, st, user=user)
     await _recount_subnet(db, scope.subnet_id)
     write_audit(
         db,
@@ -310,6 +319,12 @@ async def update_static(
     new_mac = changes.get("mac_address", str(st.mac_address))
     if "ip_address" in changes or "mac_address" in changes:
         await _conflict_check(db, scope, new_ip, new_mac, exclude_id=st.id)
+    if "hostname" in changes:
+        name_err = await static_hostname_zone_error(
+            db, scope, changes["hostname"], new_ip, user=user
+        )
+        if name_err is not None:
+            raise HTTPException(status_code=422, detail=name_err)
     before = snapshot(st, changes)
     for k, v in changes.items():
         setattr(st, k, v)
@@ -320,7 +335,7 @@ async def update_static(
         return st
     await push_static_change(db, st, action="update", prev_mac=prev_mac, prev_ip=prev_ip)
     collect_wake(dhcp_group_channel(scope.group_id))
-    await upsert_ipam_for_static(db, scope, st, action="update")
+    await upsert_ipam_for_static(db, scope, st, action="update", user=user)
     await _recount_subnet(db, scope.subnet_id)
     write_audit(
         db,
@@ -346,7 +361,8 @@ async def delete_static(static_id: uuid.UUID, db: DB, user: CurrentUser) -> None
     if scope is not None:
         collect_wake(dhcp_group_channel(scope.group_id))
     await push_static_change(db, st, action="delete")
-    handovers = await detach_ipam_for_static(db, st)
+    ip_audits: list[AuditLog] = []
+    handovers = await detach_ipam_for_static(db, st, user=user, audits=ip_audits)
     write_audit(
         db,
         user=user,
@@ -362,4 +378,5 @@ async def delete_static(static_id: uuid.UUID, db: DB, user: CurrentUser) -> None
     if scope is not None:
         await _recount_subnet(db, scope.subnet_id)
     await publish_handover_ddns(db, handovers)
+    db.add_all(ip_audits)
     await db.commit()

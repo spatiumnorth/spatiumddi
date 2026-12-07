@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Field } from "@/components/ui/field";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import {
@@ -16,6 +17,7 @@ import {
 
 import {
   firewallFeedsApi,
+  formatApiError,
   type FirewallFeed,
   type FirewallFeedCreate,
   type FirewallFeedTokenResult,
@@ -24,6 +26,8 @@ import {
 import { copyToClipboard } from "@/lib/clipboard";
 import { HeaderButton } from "@/components/ui/header-button";
 import { Modal } from "@/components/ui/modal";
+import { FreshEdit } from "@/components/FreshEdit";
+import { changedFields } from "@/hooks/useFreshRow";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import {
   NEEDS_SUPERADMIN,
@@ -279,7 +283,18 @@ export function FirewallFeedsPage() {
           onClose={() => setRotated(null)}
         />
       )}
-      {edit && <EditFeedModal feed={edit} onClose={() => setEdit(null)} />}
+      {edit && (
+        <FreshEdit
+          row={edit}
+          queryKeys={[["firewall-feeds"]]}
+          title="Edit firewall feed"
+          onClose={() => setEdit(null)}
+        >
+          {(fresh) => (
+            <EditFeedModal feed={fresh} onClose={() => setEdit(null)} />
+          )}
+        </FreshEdit>
+      )}
       {reveal && <RevealModal feed={reveal} onClose={() => setReveal(null)} />}
       <ConfirmModal
         open={!!rotate}
@@ -295,15 +310,27 @@ export function FirewallFeedsPage() {
         tone="destructive"
         confirmLabel="Rotate token"
         loading={rotateMut.isPending}
+        error={
+          rotateMut.error
+            ? formatApiError(rotateMut.error, "Rotate failed")
+            : null
+        }
         onConfirm={() => rotate && rotateMut.mutate(rotate.id)}
-        onClose={() => setRotate(null)}
+        onClose={() => {
+          setRotate(null);
+          rotateMut.reset();
+        }}
       />
       {del && (
         <DeleteFeedModal
           feed={del}
-          onClose={() => setDel(null)}
+          onClose={() => {
+            delMut.reset();
+            setDel(null);
+          }}
           onConfirm={() => delMut.mutate(del.id)}
           isPending={delMut.isPending}
+          error={delMut.isError ? errMsg(delMut.error, "Delete failed") : null}
         />
       )}
     </div>
@@ -329,9 +356,9 @@ function TokenModal({
       <div className="space-y-4">
         <p className="text-sm text-muted-foreground">{subtitle}</p>
         <div className="space-y-1">
-          <label className="block text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+          <span className="block text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
             Poll URL
-          </label>
+          </span>
           <CopyableValue value={url} />
           <p className="text-[11px] text-muted-foreground">
             Point your FortiGate External Threat Feed (or Cisco SI feed) at this
@@ -339,9 +366,9 @@ function TokenModal({
           </p>
         </div>
         <div className="space-y-1">
-          <label className="block text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+          <span className="block text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
             Token
-          </label>
+          </span>
           <CopyableValue value={result.token} mono />
         </div>
         <div className="flex justify-end">
@@ -449,15 +476,15 @@ function RevealModal({
         ) : (
           <div className="space-y-3">
             <div className="space-y-1">
-              <label className="block text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+              <span className="block text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                 Poll URL
-              </label>
+              </span>
               <CopyableValue value={fullPollUrl(revealed.poll_path)} />
             </div>
             <div className="space-y-1">
-              <label className="block text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+              <span className="block text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                 Token
-              </label>
+              </span>
               <CopyableValue value={revealed.token} mono />
             </div>
             <div className="flex justify-end gap-2 pt-1">
@@ -595,7 +622,11 @@ function EditFeedModal({
   const mut = useMutation({
     mutationFn: () => {
       const body: FirewallFeedUpdate = { name, description, enabled };
-      return firewallFeedsApi.update(feed.id, body);
+      // Only what the operator changed against the row read when the dialog
+      // opened (#4777), so a field another client set since is kept.
+      const changed = changedFields(feed, body);
+      if (Object.keys(changed).length === 0) return Promise.resolve(feed);
+      return firewallFeedsApi.update(feed.id, changed);
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["firewall-feeds"] });
@@ -667,11 +698,13 @@ function DeleteFeedModal({
   onConfirm,
   onClose,
   isPending,
+  error,
 }: {
   feed: FirewallFeed;
   onConfirm: () => void;
   onClose: () => void;
   isPending: boolean;
+  error?: string | null;
 }) {
   const [checked, setChecked] = useState(false);
   return (
@@ -691,6 +724,11 @@ function DeleteFeedModal({
           />
           <span>I understand.</span>
         </label>
+        {error && (
+          <FormError className="break-words rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+            {error}
+          </FormError>
+        )}
         <div className="flex justify-end gap-2">
           <button
             onClick={onClose}
@@ -751,23 +789,6 @@ function CopyableValue({ value, mono }: { value: string; mono?: boolean }) {
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
-
-function Field({
-  label,
-  children,
-}: {
-  label: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="space-y-1">
-      <label className="block text-xs font-medium text-muted-foreground">
-        {label}
-      </label>
-      {children}
-    </div>
-  );
-}
 
 function errMsg(e: unknown, fallback: string): string {
   const ae = e as {

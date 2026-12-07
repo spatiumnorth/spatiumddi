@@ -364,10 +364,12 @@ async def test_register_is_idempotent_for_same_pubkey(
     )
     assert second_claims == []
 
-    # Version was updated on the existing row.
+    # An unsigned re-register leaves the stored version alone.
+    await db_session.rollback()
     appliance = await db_session.get(Appliance, uuid.UUID(first_id))
     assert appliance is not None
-    assert appliance.supervisor_version == "2026.05.14-2"
+    await db_session.refresh(appliance)
+    assert appliance.supervisor_version == "2026.05.14-1"
 
 
 @pytest.mark.asyncio
@@ -636,7 +638,7 @@ async def test_register_with_auto_approve_code_signs_cert_inline(
 async def test_register_operator_typed_code_does_not_auto_approve(
     db_session: AsyncSession, client: AsyncClient
 ) -> None:
-    """Codes minted via the Fleet → Pairing tab default to
+    """Codes minted via the Appliance → Fleet → Pairing codes default to
     ``auto_approve=False``. The register endpoint keeps the manual
     approve flow for any remote pairing."""
     await _enable_supervisor_registration(db_session)

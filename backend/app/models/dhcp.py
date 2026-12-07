@@ -106,7 +106,8 @@ class DHCPServerGroup(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     # Kea HA hook tuning — rendered into libdhcp_ha.so config when the
     # group is an HA pair. Defaults mirror Kea's documented ones except the
-    # heartbeat, which is 2000 ms rather than Kea's 10000 (#3779, #3854).
+    # heartbeat (2000 ms, Kea's is 10000; #3779, #3854) and max-unacked-clients
+    # (5, Kea's is 10; #5105).
     heartbeat_delay_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=2000)
     max_response_delay_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=60000)
     max_ack_delay_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=10000)
@@ -264,7 +265,8 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=True,
         index=True,
     )
-    # status: active | unreachable | syncing | error | pending
+    # status: active | unreachable | syncing | error | pending. An agentless
+    # server is created ``pending`` until its first health check (#5010).
     status: Mapped[str] = mapped_column(String(50), nullable=False, default="active")
     last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # #2306 — why the most recent scheduled lease pull failed (agentless
@@ -277,6 +279,12 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     last_health_check_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
+    )
+    # #4759 — a MAC deny list has been pushed to this agentless server and
+    # not yet cleared. Lets the periodic sync skip the WinRM round trip when
+    # no block applies and nothing is left to remove.
+    mac_blocks_pushed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa_text("false")
     )
 
     # Agent bookkeeping (mirrors DNSServer — see docs/deployment/DNS_AGENT.md)
@@ -347,6 +355,10 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # carries the field. Read by the server-list chip and the
     # ``agent_spool_trimmed`` alert.
     spool_status: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    # #4193 — the agent's actual memory use as last reported on the heartbeat
+    # (container used / peak / limit, Kea's and the agent's RSS, reported_at).
+    # NULL = never reported: UNKNOWN, never 0.
+    memory_status: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
     # #1067 — the agent's own word about the Kea daemon, reported on every
     # heartbeat (``daemon: {status, reason}``; sync.py sets ``degraded`` when a
     # control socket is unreachable or a config was rejected, ``ok`` after a

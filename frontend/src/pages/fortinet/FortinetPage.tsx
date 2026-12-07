@@ -1,4 +1,7 @@
 import { useCredentialReask } from "@/hooks/useCredentialReask";
+import { Field } from "@/components/ui/field";
+import { FreshEdit } from "@/components/FreshEdit";
+import { changedFields } from "@/hooks/useFreshRow";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -292,6 +295,7 @@ export function FortinetPage() {
                           </button>
                           {tr && (
                             <div
+                              role={tr.ok ? "status" : "alert"}
                               className={`mt-1 max-w-xs truncate text-[11px] ${
                                 tr.ok
                                   ? "text-emerald-600 dark:text-emerald-400"
@@ -359,7 +363,18 @@ export function FortinetPage() {
       </div>
 
       {showCreate && <FirewallModal onClose={() => setShowCreate(false)} />}
-      {edit && <FirewallModal firewall={edit} onClose={() => setEdit(null)} />}
+      {edit && (
+        <FreshEdit
+          row={edit}
+          queryKeys={[["fortinet-firewalls"]]}
+          title="Edit FortiGate Firewall"
+          onClose={() => setEdit(null)}
+        >
+          {(fresh) => (
+            <FirewallModal firewall={fresh} onClose={() => setEdit(null)} />
+          )}
+        </FreshEdit>
+      )}
       {objectsFor && (
         <ObjectsModal
           firewall={objectsFor}
@@ -369,9 +384,13 @@ export function FortinetPage() {
       {del && (
         <DeleteFirewallModal
           firewall={del}
-          onClose={() => setDel(null)}
+          onClose={() => {
+            delMut.reset();
+            setDel(null);
+          }}
           onConfirm={() => delMut.mutate(del.id)}
           isPending={delMut.isPending}
+          error={delMut.isError ? errMsg(delMut.error, "Delete failed") : null}
         />
       )}
     </div>
@@ -427,6 +446,8 @@ function ObjectsModal({
   firewall: FortinetFirewall;
   onClose: () => void;
 }) {
+  // #5099 — Sync Now takes a superadmin (its route does too).
+  const { isSuperadmin } = usePermissions();
   const { data: objects = [], isLoading } = useQuery<FirewallObject[]>({
     queryKey: ["fortinet-objects", firewall.id],
     queryFn: () => fortinetApi.listObjects(firewall.id),
@@ -441,8 +462,9 @@ function ObjectsModal({
           </p>
         ) : objects.length === 0 ? (
           <p className="p-6 text-center text-sm text-muted-foreground">
-            No address objects mirrored from this firewall yet. Run a sync
-            first.
+            {isSuperadmin
+              ? "No address objects mirrored from this firewall yet. Run a sync first."
+              : "No address objects mirrored from this firewall yet. A superadmin can run a sync."}
           </p>
         ) : (
           <div className="max-h-[60vh] overflow-auto rounded-md border">
@@ -598,6 +620,7 @@ function FirewallModal({
         vdom: vdom || undefined,
         api_token: apiToken || undefined,
       }),
+    onMutate: () => setTestResult(null),
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({
@@ -627,7 +650,12 @@ function FirewallModal({
         };
         if (caBundlePem) update.ca_bundle_pem = caBundlePem;
         if (apiToken) update.api_token = apiToken;
-        return fortinetApi.update(firewall!.id, update);
+        // Send only what the operator changed against the row read when the
+        // dialog opened (#4370), so a field another client set since is not
+        // put back. A secret left blank is never in `update`, so it is kept.
+        const body = changedFields(firewall!, update);
+        if (Object.keys(body).length === 0) return Promise.resolve(firewall!);
+        return fortinetApi.update(firewall!.id, body);
       }
       const create: FortinetFirewallCreate = {
         name,
@@ -825,6 +853,7 @@ function FirewallModal({
           </button>
           {testResult && (
             <span
+              role={testResult.ok ? "status" : "alert"}
               className={`text-xs ${
                 testResult.ok
                   ? "text-emerald-600 dark:text-emerald-400"
@@ -962,11 +991,13 @@ function DeleteFirewallModal({
   onConfirm,
   onClose,
   isPending,
+  error,
 }: {
   firewall: FortinetFirewall;
   onConfirm: () => void;
   onClose: () => void;
   isPending: boolean;
+  error?: string | null;
 }) {
   const [checked, setChecked] = useState(false);
   return (
@@ -989,6 +1020,11 @@ function DeleteFirewallModal({
           />
           <span>I understand.</span>
         </label>
+        {error && (
+          <FormError className="break-words rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+            {error}
+          </FormError>
+        )}
         <div className="flex justify-end gap-2">
           <button
             onClick={onClose}
@@ -1013,26 +1049,6 @@ function DeleteFirewallModal({
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
-
-function Field({
-  label,
-  hint,
-  children,
-}: {
-  label: string;
-  hint?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="space-y-1">
-      <label className="block text-xs font-medium text-muted-foreground">
-        {label}
-      </label>
-      {children}
-      {hint && <p className="text-[11px] text-muted-foreground/70">{hint}</p>}
-    </div>
-  );
-}
 
 function errMsg(e: unknown, fallback: string): string {
   const ae = e as {

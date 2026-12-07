@@ -34,7 +34,11 @@ from app.core.exc_text import describe_exc
 from app.core.header_credentials import header_secret
 from app.core.permissions import require_resource_permission
 from app.core.ssrf import assert_safe_target
-from app.core.stored_secret_guard import require_secret_with_destination_change
+from app.core.stored_secret_guard import (
+    release_block_sync_credentials,
+    require_secret_for_changed_connection,
+    require_secret_with_destination_change,
+)
 from app.models.audit import AuditLog
 from app.models.dns import DNSServerGroup
 from app.models.ipam import IPAddress, IPSpace, Subnet
@@ -305,6 +309,18 @@ def _validate_mode_consistency(
                 status_code=422,
                 detail="cloud mode requires api_key",
             )
+
+
+def _unused_credentials(auth_kind: str) -> tuple[str, ...]:
+    """Credential columns the auth kind never uses (#5137).
+
+    API key auth sends the key alone; username and password auth sends the
+    pair alone. The dialog draws only the used ones, so a stored credential
+    of the other kind could be neither seen, removed nor re-entered.
+    """
+    if auth_kind == "api_key":
+        return ("username_encrypted", "password_encrypted")
+    return ("api_key_encrypted",)
 
 
 def _audit(
@@ -717,11 +733,40 @@ async def update_controller(
         raise HTTPException(status_code=404, detail="UniFi controller not found")
 
     changes = body.model_dump(exclude_unset=True)
+    # The move check asks only for the credential the post-change auth kind
+    # uses; the other kind's is dropped below (#5136, #5137).
+    # ``or``: an explicit ``auth_kind: null`` is no switch.
+    new_kind = changes.get("auth_kind") or c.auth_kind
+    unused = _unused_credentials(new_kind)
+    if new_kind != c.auth_kind:
+        # A switch drops the old kind's credential, so it must bring the new
+        # kind's (or find it still stored); otherwise the controller is left
+        # with no credential at all (#5137).
+        if new_kind == "api_key":
+            missing = [] if (changes.get("api_key") or c.api_key_encrypted) else ["api_key"]
+        else:
+            missing = [
+                f
+                for f, stored in (
+                    ("username", c.username_encrypted),
+                    ("password", c.password_encrypted),
+                )
+                if not (changes.get(f) or stored)
+            ]
+        if missing:
+            raise HTTPException(
+                status_code=422,
+                detail=f"{' and '.join(missing)} required to switch to {new_kind} auth",
+            )
     require_secret_with_destination_change(
         c,
         changes,
         destination=["mode", "host", "port", "cloud_host_id"],
-        secrets={"api_key": c.api_key_encrypted, "password": c.password_encrypted},
+        secrets={
+            "api_key": None if "api_key_encrypted" in unused else c.api_key_encrypted,
+            "password": None if "password_encrypted" in unused else c.password_encrypted,
+        },
+        blank_keeps=("api_key", "password"),
     )
     new_ipam = changes.get("ipam_space_id", c.ipam_space_id)
     new_dns = changes.get("dns_group_id", c.dns_group_id)
@@ -752,6 +797,17 @@ async def update_controller(
         api_key=api_key_value,
     )
 
+    block_sync_cleared = release_block_sync_credentials(
+        c,
+        changes,
+        destination=["mode", "host", "port", "cloud_host_id"],
+        credentials={
+            "block_sync_api_key_encrypted": b"",
+            "block_sync_username_encrypted": b"",
+            "block_sync_password_encrypted": b"",
+        },
+        label="host",
+    )
     for k, v in changes.items():
         if k == "api_key":
             if v:
@@ -764,6 +820,14 @@ async def update_controller(
                 c.password_encrypted = encrypt_str(v)
         else:
             setattr(c, k, v)
+    dropped = [col.removesuffix("_encrypted") for col in unused if getattr(c, col)]
+    for col in unused:
+        setattr(c, col, b"")
+    if dropped:
+        changes["credentials_cleared"] = dropped
+
+    if block_sync_cleared:
+        changes["block_sync_credentials_cleared"] = True
 
     _audit(
         db,
@@ -869,6 +933,19 @@ async def test_connection(
         stored = await db.get(UnifiController, body.controller_id)
         if stored is None:
             raise HTTPException(status_code=404, detail="UniFi controller not found")
+        require_secret_for_changed_connection(
+            stored,
+            {
+                "mode": body.mode,
+                "host": body.host,
+                "port": body.port,
+                "cloud_host_id": body.cloud_host_id,
+                "api_key": body.api_key,
+                "password": body.password,
+            },
+            destination=("mode", "host", "port", "cloud_host_id"),
+            secrets={"api_key": stored.api_key_encrypted, "password": stored.password_encrypted},
+        )
         mode = mode or stored.mode
         host = host or stored.host
         port = body.port or stored.port
