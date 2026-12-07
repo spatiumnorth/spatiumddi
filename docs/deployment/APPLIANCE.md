@@ -1660,7 +1660,19 @@ The fix:
 - **Role assignment** — pick a subset of `dns-bind9` / `dns-powerdns` / `dns-technitium` / `dhcp` / `observer`. DNS engines are mutually exclusive; chips for capabilities the supervisor doesn't advertise dim with a tooltip. DNS / DHCP group dropdowns appear conditionally on the selection.
 - **Firewall preview + operator override** — live preview of the role-driven profile (idle / dns-only / dhcp-only / dns-and-dhcp), always-open + per-role port summary, raw-nft textarea for operator overrides.
 - **OS & lifecycle** — installed appliance version, running + durable-default slots (with trial-boot chip), last upgrade state, Schedule OS upgrade form, Cancel pending upgrade (only until the host starts the apply: once the host reports it applying or staged it is refused with a 409, and a cancel sent before the host reported is confirmed by its next heartbeat, which records `appliance.upgrade_cancel_lost` and shows the running upgrade if the host had already started, #2021), Reboot host (with a double-confirm modal requiring an "I understand this will go offline" checkbox).
-- **Certificate** — serial, issued/expires timestamps. Re-key + Delete actions on the modal footer.
+- **Certificate** — serial, issued/expires timestamps for the supervisor certificate, and the node's **k3s API certificate** expiry beside it (also shown in the table's Cert column), with an in-progress renewal and the last failed attempt. Re-key + Delete actions on the modal footer.
+
+### k3s certificate renewal (#5368)
+
+k3s issues its client and server certificates for one year and renews them only when it starts, and nothing else restarts k3s on a node that is left alone: a quiet DNS or DHCP appliance that is neither rebooted nor slot-upgraded for a year would run into expired certificates. The appliance renews them itself.
+
+- Each supervisor reports the expiry of its k3s API certificate on the heartbeat. Once it is within **60 days** the control plane hands that node a renewal grant on the heartbeat response.
+- The supervisor then asks the host (`spatiumddi-k3s-cert-rotate`, a root runner triggered like the other host runners) to stop `k3s.service`, run `k3s certificate rotate`, and start it again. Pods keep running while k3s is stopped. k3s is always started again, even if the rotation failed.
+- **One node at a time.** The control plane holds at most one open grant across the fleet, so a multi-node control plane never has two etcd members down for this. The next node is granted only after the previous one reports a renewed certificate, or its grant times out (30 minutes). No grant is handed out while a rolling OS upgrade is running.
+- **Failure.** A failed or timed-out attempt is recorded on the node (Fleet shows the reason), audited as `appliance.k3s_cert_rotation_failed`, and retried no sooner than 6 hours later, so a node that cannot rotate is not restarted in a loop. Starting and finishing a renewal are audited as `appliance.k3s_cert_rotation_started` and `appliance.k3s_cert_rotated`.
+- The `k3s_api_cert_expiring` alert rule ("k3s certificate expiring", warning, 30 days) is created by default. It fires only when the renewal did not happen in the 30 days after it opened, and its message carries the last failure.
+
+Only nodes that run the k3s server report a certificate expiry, so only they take part. A node that is rebooted or slot-upgraded renews as part of the restart, as before.
 
 ### Operator Copilot tools (#170 Wave D2)
 

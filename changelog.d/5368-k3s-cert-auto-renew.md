@@ -1,0 +1,3 @@
+### Fixed
+
+- Appliance: k3s's one-year certificates are now renewed automatically. A node whose reported k3s certificate expires within 60 days is told, on its heartbeat, to stop k3s, run `k3s certificate rotate` and start it again, one node at a time across the fleet, with a 6-hour back-off and the failure shown on Fleet after a failed attempt. Previously a node that was never restarted ran into expired certificates, and nothing warned about it because the `k3s_api_cert_expiring` alert rule was not created by default. The rule is now created by default (warning, 30 days) and its message describes the automatic renewal, and Fleet shows each node's k3s certificate expiry next to the supervisor certificate's. Adds migration `e6b1d8a47c25`. (#5368)

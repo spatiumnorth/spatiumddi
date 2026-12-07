@@ -983,6 +983,10 @@ NotificationRule
   is_enabled: bool
 ```
 
+### Appliance certificate alerts
+
+The `k3s_api_cert_expiring` rule ("k3s certificate expiring", warning, 30 days, enabled) is created by the migration that added automatic k3s certificate renewal (#5368), only when no rule of that type exists; a deleted rule stays deleted. The appliance supervisor renews a k3s certificate automatically from 60 days out, one node at a time (see [Appliance → k3s certificate renewal](../deployment/APPLIANCE.md#k3s-certificate-renewal-5368)), so this alert means the renewal did not happen, and its message names the last failure the node reported. Supervisor mTLS certificates renew on the heartbeat inside 30 days and are covered by `secret_expiring`.
+
 ### Email Configuration
 
 Global SMTP settings (used by all email channels unless overridden):
