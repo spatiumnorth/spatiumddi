@@ -1331,7 +1331,7 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
     zones_res = await db.execute(
         select(DNSZone)
         .where(DNSZone.group_id == server.group_id)
-        .order_by(DNSZone.name, DNSZone.id)
+        .order_by(DNSZone.name, DNSZone.view_id, DNSZone.id)
     )
     zones = zones_res.scalars().all()
 
@@ -1663,6 +1663,16 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         # structural fingerprint so toggling it in the UI reliably
         # triggers a daemon reload.
         "query_log_enabled": (bool(getattr(opts, "query_log_enabled", False)) if opts else False),
+        # #4594 — channel severity and print-* flags. The BIND9 agent reads
+        # them (``_query_log_channel_settings``); absent, every group rendered
+        # the historical defaults whatever the operator saved.
+        "query_log_severity": (getattr(opts, "query_log_severity", "info") if opts else "info"),
+        "query_log_print_category": (
+            bool(getattr(opts, "query_log_print_category", True)) if opts else True
+        ),
+        "query_log_print_severity": (
+            bool(getattr(opts, "query_log_print_severity", True)) if opts else True
+        ),
         # Response logging (#914) — same reasoning: it changes the rendered
         # named.conf, so it belongs in the fingerprint or a UI toggle would
         # not shift the etag and the agent would never re-render.
@@ -1685,6 +1695,12 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         "tcp_clients": getattr(opts, "tcp_clients", None) if opts else None,
         "clients_per_query": getattr(opts, "clients_per_query", None) if opts else None,
         "max_clients_per_query": (getattr(opts, "max_clients_per_query", None) if opts else None),
+        "recursive_clients": getattr(opts, "recursive_clients", None) if opts else None,
+        "serve_stale_enabled": (
+            bool(getattr(opts, "serve_stale_enabled", False)) if opts else False
+        ),
+        "stale_answer_ttl": getattr(opts, "stale_answer_ttl", None) if opts else None,
+        "max_stale_ttl": getattr(opts, "max_stale_ttl", None) if opts else None,
         # dnsdist front for PowerDNS (issue #146 Phase 2). The PowerDNS agent
         # renders dnsdist.conf from these; the sidecar watches + reloads it.
         "dnsdist_enabled": (bool(getattr(opts, "dnsdist_enabled", False)) if opts else False),
@@ -2549,8 +2565,11 @@ async def page_pending_ops(
     ops_to_dispatch = list(op_res.scalars().all())
     if not ops_to_dispatch:
         return [], 0
+    full = len(ops_to_dispatch) == batch
+    if full:
+        ops_to_dispatch.extend(await _page_tail_of_change(db, conds, ops_to_dispatch, batch))
     remaining = 0
-    if len(ops_to_dispatch) == batch:
+    if full:
         remaining = int((await db.execute(select(func.count()).where(*conds))).scalar_one()) - len(
             ops_to_dispatch
         )
@@ -2601,6 +2620,57 @@ async def page_pending_ops(
     if ops_to_dispatch:
         await db.flush()
     return page, remaining
+
+
+async def _page_tail_of_change(
+    db: AsyncSession, conds: list[Any], page: list[DNSRecordOp], limit: int
+) -> list[DNSRecordOp]:
+    """The rest of the changes the full page ends inside of (#5251).
+
+    The agent numbers a zone's update with the change's ``target_serial`` only
+    while that serial is later than the one named serves, so a change that
+    reaches named in two updates leaves the zone one serial past the one the
+    control plane assigned. A plain ``LIMIT`` can cut a change in two polls.
+
+    Only the transaction the page ends in can be cut (the page is ordered by
+    ``created_at``, the transaction's start, then ``seq``), and it can cut a
+    change of every zone it writes: a lease's DDNS chunk queues one A and one
+    PTR per lease, one serial per zone. So the ops of that transaction that
+    follow the page ride with it, for each zone whose last op in the page they
+    continue (same ``target_serial``), up to the first op of that zone that
+    does not; a zone's ops never reorder. At most ``limit`` more: a change
+    that large splits again, as it must."""
+    last = page[-1]
+    open_changes: dict[str, int] = {}
+    for op in page:
+        if op.created_at != last.created_at:
+            continue
+        if op.target_serial is None:
+            open_changes.pop(op.zone_name, None)
+        else:
+            open_changes[op.zone_name] = op.target_serial
+    if not open_changes:
+        return []
+    shipped = {op.id for op in page if op.created_at == last.created_at}
+    res = await db.execute(
+        select(DNSRecordOp)
+        .where(
+            *conds,
+            DNSRecordOp.created_at == last.created_at,
+            DNSRecordOp.zone_name.in_(list(open_changes)),
+            DNSRecordOp.id.not_in(shipped),
+        )
+        .order_by(DNSRecordOp.seq, DNSRecordOp.id)
+        .limit(limit)
+    )
+    tail: list[DNSRecordOp] = []
+    for op in res.scalars().all():
+        target = open_changes.get(op.zone_name)
+        if target is not None and op.target_serial == target:
+            tail.append(op)
+        else:
+            open_changes.pop(op.zone_name, None)
+    return tail
 
 
 async def _backed_off_candidates(

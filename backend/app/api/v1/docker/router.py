@@ -378,11 +378,15 @@ async def update_host(
         raise HTTPException(status_code=404, detail="Host not found")
 
     changes = body.model_dump(exclude_unset=True)
+    # A Unix socket uses no client key and the dialog draws none for it, so a
+    # switch to one drops the stored key instead of asking for it (#5136,
+    # #5137). ``or``: an explicit ``connection_type: null`` is no switch.
+    uses_key = (changes.get("connection_type") or h.connection_type) == "tcp"
     require_secret_with_destination_change(
         h,
         changes,
         destination=["connection_type", "endpoint"],
-        secrets={"client_key_pem": h.client_key_encrypted},
+        secrets={"client_key_pem": h.client_key_encrypted if uses_key else None},
         blank_keeps=("client_key_pem",),
     )
     new_ipam = changes.get("ipam_space_id", h.ipam_space_id)
@@ -396,6 +400,9 @@ async def update_host(
                 h.client_key_encrypted = encrypt_str(v)
         else:
             setattr(h, k, v)
+    key_cleared = not uses_key and bool(h.client_key_encrypted)
+    if not uses_key:
+        h.client_key_encrypted = b""
 
     _audit(
         db,
@@ -403,7 +410,7 @@ async def update_host(
         action="update",
         host_id=h.id,
         host_name=h.name,
-        changed_fields=list(changes.keys()),
+        changed_fields=list(changes.keys()) + (["client_key_pem_cleared"] if key_cleared else []),
         new_value={k: v for k, v in changes.items() if k != "client_key_pem"},
     )
     await db.commit()

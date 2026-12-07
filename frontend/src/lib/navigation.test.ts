@@ -16,14 +16,22 @@
 import { describe, expect, it } from "vitest";
 import {
   baseMainNav,
+  adminIdentityNav,
   coreIpamNav,
   dnsSectionNav,
   filterNav,
+  integrationsNav,
+  networkInfrastructureNav,
+  networkLogicalNav,
   type NavEntry,
 } from "./navigation";
 
 const labels = (items: NavEntry[], on: Set<string>) =>
-  filterNav(items, (id) => on.has(id)).map((i) => i.label);
+  filterNav(
+    items,
+    (id) => on.has(id),
+    () => true,
+  ).map((i) => i.label);
 
 const ALL_ON = new Set(["core.dhcp", "core.dns", "governance.requests"]);
 
@@ -70,5 +78,63 @@ describe("module tags on sub-groups are live, not decorative", () => {
     expect(labels(coreIpamNav, new Set(["ipam.nat"]))).toContain(
       "NAT Mappings",
     );
+  });
+});
+
+describe("Network Devices (SNMP) lives under Integrations (#4656)", () => {
+  const route = "/network/devices";
+  const find = (items: NavEntry[]) =>
+    items.find((i) => "to" in i && i.to === route);
+
+  it("is an integrationsNav entry on its own network.device gate", () => {
+    const e = find(integrationsNav);
+    expect(e?.label).toBe("Network Devices (SNMP)");
+    expect(e?.module).toBe("network.device");
+  });
+
+  it("is no longer in either Network list", () => {
+    expect(find(networkInfrastructureNav)).toBeUndefined();
+    expect(find(networkLogicalNav)).toBeUndefined();
+  });
+
+  it("sits in alphabetical order among the integrations", () => {
+    const ls = integrationsNav.map((i) => i.label);
+    expect(ls).toEqual(
+      [...ls].sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base" })),
+    );
+  });
+});
+
+describe("Certificates nav entry (#5071)", () => {
+  const entry = () => adminIdentityNav.find((e) => e.label === "Certificates")!;
+  const grants =
+    (...g: string[]) =>
+    (a: string, r: string) =>
+      g.includes(`${a}:${r}`);
+
+  it("sits in the Identity group, right after Auth Providers", () => {
+    const names = adminIdentityNav.map((e) => e.label);
+    expect(names.indexOf("Certificates")).toBe(
+      names.indexOf("Auth Providers") + 1,
+    );
+    expect(entry().to).toBe("/admin/certificates");
+  });
+
+  it("shows for anyone who can read the store, with the module on or off", () => {
+    for (const mods of [
+      new Set<string>(),
+      new Set(["security.certificates"]),
+    ]) {
+      const on = (id: string) => mods.has(id);
+      for (const g of ["read:certificate_store", "read:appliance"]) {
+        expect(filterNav([entry()], on, grants(g))).toHaveLength(1);
+      }
+    }
+  });
+
+  it("is hidden from a caller who cannot read the store", () => {
+    expect(
+      filterNav([entry()], () => true, grants("read:dns_zone")),
+    ).toHaveLength(0);
   });
 });

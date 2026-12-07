@@ -234,7 +234,7 @@ describe("Edit Subnet's DNS inheritance toggle (#3269)", () => {
       updateSubnet,
     };
     open(<EditSubnetModal subnet={subnet} onClose={() => {}} />);
-    fireEvent.click(await screen.findByRole("button", { name: "DNS" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "DNS" }));
     fireEvent.click(screen.getByLabelText(/Inherit from parent/));
     save();
     await waitFor(() => expect(updateSubnet).toHaveBeenCalled());

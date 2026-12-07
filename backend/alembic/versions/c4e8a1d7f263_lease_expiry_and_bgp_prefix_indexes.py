@@ -8,7 +8,7 @@
   reachability, the route list's prefix filter), which a btree cannot serve.
 
 Revision ID: c4e8a1d7f263
-Revises: d8b3f6a1c274
+Revises: e7a3c91d5b28
 Create Date: 2026-11-18 10:00:00.000000
 """
 
@@ -17,7 +17,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "c4e8a1d7f263"
-down_revision = "d8b3f6a1c274"
+down_revision = "e7a3c91d5b28"
 branch_labels = None
 depends_on = None
 
