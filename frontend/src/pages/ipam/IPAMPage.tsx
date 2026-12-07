@@ -18851,12 +18851,10 @@ export function IPAMPage() {
                   onClick={(e) => {
                     // Hand focus to the filter box before the line (and this
                     // button) unmount, as the box's own clear button does.
-                    handOffFocusOnRemove(
-                      e.currentTarget,
-                      () =>
-                        document.querySelector<HTMLInputElement>(
-                          'input[aria-label="Filter the IP space tree by CIDR or name"]',
-                        ),
+                    handOffFocusOnRemove(e.currentTarget, () =>
+                      document.querySelector<HTMLInputElement>(
+                        'input[aria-label="Filter the IP space tree by CIDR or name"]',
+                      ),
                     );
                     setTreeFilter("");
                   }}
