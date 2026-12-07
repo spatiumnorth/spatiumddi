@@ -120,7 +120,7 @@ describe("New Subnet ownership fields (#4101)", () => {
   it("shows neither before the module set has loaded", async () => {
     mods.ready = false;
     newSubnet();
-    await screen.findByRole("button", { name: "General" });
+    await screen.findByRole("tab", { name: "General" });
     expect(screen.queryByText("Customer")).toBeNull();
     expect(screen.queryByText("Site")).toBeNull();
     expect(calls).not.toContain("customersApi.list");
@@ -132,7 +132,7 @@ describe("New Block ownership fields (#4101)", () => {
   async function newBlock() {
     answer("ipamApi", "listBlocks", () => Promise.resolve([]));
     open(<CreateBlockModal spaceId="sp-1" onClose={() => {}} />);
-    fireEvent.click(await screen.findByRole("button", { name: "Networking" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Networking" }));
     await screen.findByText("Origin ASN (BGP)");
   }
 

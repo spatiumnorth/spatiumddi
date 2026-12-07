@@ -46,7 +46,7 @@ FROM alpine:3.24 AS runtime
 # PACKET_AUXDATA); there is no setting for it in 3.0.x, and a filter outside
 # Kea runs too late to hide the frame from Kea's socket. alpine:3.25 is not
 # published yet, but its package branch already is, so the image stays on
-# alpine:3.24 and installs ONLY the Kea packages, each at exactly ``=3.2.1-r0``,
+# alpine:3.24 and installs ONLY the Kea packages, each at exactly ``=3.2.1-r1``,
 # from the v3.25/main repository named on that one ``apk add`` line. v3.25 and
 # not edge on purpose: edge keeps only its newest build of a package, so an
 # exact ``=`` pin on it stops resolving the day edge moves to the next Kea. Everything
@@ -114,8 +114,8 @@ RUN echo "apk snapshot ${APK_SNAPSHOT}" >/dev/null \
       ca-certificates tzdata \
  && apk add --no-cache \
       --repository https://dl-cdn.alpinelinux.org/alpine/v3.25/main \
-      'kea=3.2.1-r0' 'kea-dhcp4=3.2.1-r0' 'kea-dhcp6=3.2.1-r0' 'kea-admin=3.2.1-r0' \
-      'kea-hook-lease-cmds=3.2.1-r0' 'kea-hook-ha=3.2.1-r0' \
+      'kea=3.2.1-r1' 'kea-dhcp4=3.2.1-r1' 'kea-dhcp6=3.2.1-r1' 'kea-admin=3.2.1-r1' \
+      'kea-hook-lease-cmds=3.2.1-r1' 'kea-hook-ha=3.2.1-r1' \
  && setcap cap_net_bind_service,cap_net_raw=+ep /usr/sbin/kea-dhcp4 \
  && setcap cap_net_bind_service,cap_net_raw=+ep /usr/sbin/kea-dhcp6 \
  # radvd (issue #524) — opt-in IPv6 Router Advertisement daemon, started

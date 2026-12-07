@@ -107,14 +107,12 @@ async def test_enabling_listener_without_cert_is_422(
     )
     assert r.status_code == 422
     assert "certificate" in r.json()["detail"].lower()
-    # #3045: Web UI Certificate is an entry under Appliance -> Fleet, not an
-    # Appliance tab, and Fleet shows it only on an appliance-hosted control
-    # plane; Docker / Kubernetes are sent to the API that holds the store.
+    # #5071: the store is the top-level Certificates page on every install
+    # type; Docker / Kubernetes are also given the API that holds it.
     detail = r.json()["detail"]
-    if appliance_mode:
-        assert "Appliance → Fleet → Web UI Certificate" in detail
-    else:
-        assert "Web UI Certificate" not in detail
+    assert "Administration → Certificates" in detail
+    assert "Web UI Certificate" not in detail
+    if not appliance_mode:
         assert "POST /api/v1/appliance/tls/upload" in detail
 
 

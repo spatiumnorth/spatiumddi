@@ -47,6 +47,7 @@ import { askAI } from "@/components/copilot/askAI";
 import { useAiAvailable } from "@/components/copilot/useAiAvailable";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useSessionState } from "@/lib/useSessionState";
+import { usePermissions } from "@/hooks/usePermissions";
 import { useOverlayLayer } from "@/components/ui/use-draggable-modal";
 import {
   ALL_NAV_DESTINATIONS,
@@ -300,6 +301,7 @@ export function GlobalSearch() {
   const uid = useId();
   const navigate = useNavigate();
   const { enabled: moduleEnabled } = useFeatureModules();
+  const { can } = usePermissions();
 
   const [recents, setRecents] = useSessionState<string[]>(RECENTS_KEY, []);
 
@@ -343,7 +345,9 @@ export function GlobalSearch() {
   // shouldn't answer with a link to the Alerts page.
   const commands = useMemo(() => {
     if (!debouncedQuery || scope !== "all") return [];
-    return ALL_NAV_DESTINATIONS.filter((d) => navEntryVisible(d, moduleEnabled))
+    return ALL_NAV_DESTINATIONS.filter((d) =>
+      navEntryVisible(d, moduleEnabled, can),
+    )
       .map((d) => ({ dest: d, score: commandScore(debouncedQuery, d) }))
       .filter((c) => c.score > 0)
       .sort(
@@ -351,7 +355,7 @@ export function GlobalSearch() {
       )
       .slice(0, MAX_COMMANDS)
       .map((c) => c.dest);
-  }, [debouncedQuery, scope, moduleEnabled]);
+  }, [debouncedQuery, scope, moduleEnabled, can]);
 
   const aiAvailable = useAiAvailable();
   const askAIVisible = aiAvailable && debouncedQuery.length > 0;

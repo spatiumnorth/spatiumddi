@@ -270,3 +270,174 @@ async def test_stale_ip_count_alert_fires_over_threshold(db_session: AsyncSessio
     # threshold 3 → quiet (only 2 stale)
     rule.threshold_percent = 3
     assert await _matching_stale_ip_count_subjects(db_session, rule) == []
+
+
+async def test_deprecate_all_matching_names_rows_of_unwritable_subnets_5160(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    # A caller who may write one subnet sees the rows of every subnet in the
+    # report; the rows of the others must come back in ``skipped`` rather
+    # than vanish from both counts.
+    from app.models.auth import Group, Role
+
+    own = await _make_subnet(db_session, "192.0.2.0/24")
+    other = Subnet(
+        space_id=own.space_id, block_id=own.block_id, network="198.51.100.0/24", name="o"
+    )
+    db_session.add(other)
+    await db_session.flush()
+    mine = IPAddress(subnet_id=own.id, address="192.0.2.10", status="allocated")
+    theirs = IPAddress(subnet_id=other.id, address="198.51.100.10", status="allocated")
+    db_session.add_all([mine, theirs])
+    from app.models.address_set import AddressSet
+
+    aset = AddressSet(
+        name="slice",
+        subnet_id=own.id,
+        range_kind="contiguous",
+        start_address="192.0.2.10",
+        end_address="192.0.2.19",
+    )
+    db_session.add(aset)
+    await db_session.flush()
+    role = Role(
+        name=f"r-{uuid.uuid4().hex[:6]}",
+        permissions=[
+            {"action": "write", "resource_type": "address_set", "resource_id": str(aset.id)},
+            {"action": "read", "resource_type": "*"},
+        ],
+    )
+    group = Group(name=f"g-{uuid.uuid4().hex[:6]}")
+    group.roles = [role]
+    user = User(
+        username=f"u-{uuid.uuid4().hex[:8]}",
+        email=f"{uuid.uuid4().hex[:8]}@example.com",
+        display_name="Scoped",
+        hashed_password=hash_password("x"),
+    )
+    user.groups = [group]
+    db_session.add_all([role, group, user])
+    await db_session.commit()
+    h = {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+
+    r = await client.post(
+        "/api/v1/ipam/reports/stale-ips/deprecate",
+        headers=h,
+        json={"all_matching": True, "include_never_seen": True, "space_id": str(own.space_id)},
+    )
+    assert r.status_code == 200, r.text
+    res = r.json()
+    assert res["deprecated_count"] == 1
+    assert res["skipped"] == [str(theirs.id)]
+
+
+async def _delegate_5160(
+    db: AsyncSession, *, read_grants: list[dict[str, str]]
+) -> tuple[dict[str, IPAddress], dict[str, str], uuid.UUID]:
+    """Two subnets of one space; an address set over .10-.19 of the first;
+    never-seen rows at .10 and .30 of the first and .10 of the second; a user
+    who may write only that set, plus ``read_grants``."""
+    from app.models.address_set import AddressSet
+    from app.models.auth import Group, Role
+
+    space = IPSpace(name=f"stale-{uuid.uuid4().hex[:6]}", description="")
+    db.add(space)
+    await db.flush()
+    block = IPBlock(space_id=space.id, network="10.51.0.0/16", name="b")
+    db.add(block)
+    await db.flush()
+    first = Subnet(space_id=space.id, block_id=block.id, network="10.51.1.0/24", name="a")
+    second = Subnet(space_id=space.id, block_id=block.id, network="10.51.2.0/24", name="b")
+    db.add_all([first, second])
+    await db.flush()
+    rows = {
+        "in_set": IPAddress(subnet_id=first.id, address="10.51.1.10", status="allocated"),
+        "same_subnet": IPAddress(subnet_id=first.id, address="10.51.1.30", status="allocated"),
+        "other_subnet": IPAddress(subnet_id=second.id, address="10.51.2.10", status="allocated"),
+    }
+    db.add_all(list(rows.values()))
+    aset = AddressSet(
+        name="slice",
+        subnet_id=first.id,
+        range_kind="contiguous",
+        start_address="10.51.1.10",
+        end_address="10.51.1.19",
+    )
+    db.add(aset)
+    await db.flush()
+    grants = [{"action": "write", "resource_type": "address_set", "resource_id": str(aset.id)}]
+    grants += [{**g, "resource_id": str(first.id)} if g.get("own") else g for g in read_grants]
+    for g in grants:
+        g.pop("own", None)
+    role = Role(name=f"r-{uuid.uuid4().hex[:6]}", permissions=grants)
+    group = Group(name=f"g-{uuid.uuid4().hex[:6]}")
+    group.roles = [role]
+    user = User(
+        username=f"u-{uuid.uuid4().hex[:8]}",
+        email=f"{uuid.uuid4().hex[:8]}@example.com",
+        display_name="Delegate",
+        hashed_password=hash_password("x"),
+    )
+    user.groups = [group]
+    db.add_all([role, group, user])
+    await db.commit()
+    return rows, {"Authorization": f"Bearer {create_access_token(str(user.id))}"}, space.id
+
+
+async def test_deprecate_all_accounts_for_every_counted_row_5160(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    # The issue's steps: the page counts three rows; one is in the set, one
+    # is outside it in the same subnet, one is in a subnet the delegate
+    # cannot write. Deprecated plus skipped must reach the count, and the
+    # result must say how many were outside the caller's write grants.
+    rows, h, space_id = await _delegate_5160(
+        db_session,
+        read_grants=[
+            {"action": "read", "resource_type": t}
+            for t in ("ip_space", "ip_block", "subnet", "ip_address")
+        ],
+    )
+    filt = {"include_never_seen": "true", "space_id": str(space_id)}
+    report = await client.get("/api/v1/ipam/reports/stale-ips", headers=h, params=filt)
+    assert report.status_code == 200, report.text
+    assert report.json()["total"] == 3
+
+    r = await client.post(
+        "/api/v1/ipam/reports/stale-ips/deprecate",
+        headers=h,
+        json={"all_matching": True, "include_never_seen": True, "space_id": str(space_id)},
+    )
+    assert r.status_code == 200, r.text
+    res = r.json()
+    assert res["deprecated_count"] == 1
+    assert res.get("skipped_count") == 2
+    assert res.get("skipped_not_permitted") == 2
+    assert res["deprecated_count"] + res.get("skipped_count", 0) == report.json()["total"]
+    assert set(res["skipped"]) == {str(rows["same_subnet"].id), str(rows["other_subnet"].id)}
+    for key, want in (("in_set", "deprecated"), ("same_subnet", "allocated")):
+        await db_session.refresh(rows[key])
+        assert rows[key].status == want
+    await db_session.refresh(rows["other_subnet"])
+    assert rows["other_subnet"].status == "allocated"
+
+
+async def test_deprecate_all_names_only_rows_the_caller_may_read_5160(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    # A delegate who may read only its own subnet learns how many rows of
+    # other subnets were left, never which ones.
+    rows, h, space_id = await _delegate_5160(
+        db_session, read_grants=[{"action": "read", "resource_type": "subnet", "own": "1"}]
+    )
+    r = await client.post(
+        "/api/v1/ipam/reports/stale-ips/deprecate",
+        headers=h,
+        json={"all_matching": True, "include_never_seen": True, "space_id": str(space_id)},
+    )
+    assert r.status_code == 200, r.text
+    res = r.json()
+    assert res["deprecated_count"] == 1
+    assert str(rows["other_subnet"].id) not in res["skipped"]
+    assert res["skipped"] == [str(rows["same_subnet"].id)]
+    assert res.get("skipped_count") == 2

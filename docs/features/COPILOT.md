@@ -20,7 +20,7 @@ The README carries the short version; this page is the reference for how the Cop
 
 ## Tool registry (hundreds of tools — highlights below)
 
-Each tool is gated by both the `feature_module` it belongs to (`integrations.unifi` off → UniFi tool disappears from the registry) and an admin-controlled per-tool allowlist at **Admin → AI → Tools**, so operators can trim what the model can see without touching code. Every tool can also be limited per-provider through the API (the provider's `enabled_tools`; the AI Providers page has no control for it) — the right call for small Ollama models that struggle with hundreds of tool schemas.
+Each tool is gated by both the `feature_module` it belongs to (`integrations.unifi` off → UniFi tool disappears from the registry) and an admin-controlled per-tool allowlist at **Administration → AI Tool Catalog**, so operators can trim what the model can see without touching code. Every tool can also be limited per-provider through the API (the provider's `enabled_tools`; the AI Providers page has no control for it) — the right call for small Ollama models that struggle with hundreds of tool schemas.
 
 The per-category bullets below are a representative tour, not an exhaustive enumeration — the canonical inventory is `backend/app/services/ai/tools/` (one module per category, every `@register_tool(...)` decorator is a live entry) and the live `/api/v1/ai/tools` endpoint on a running install. Categories not surfaced here (multicast, host-config firewall / LLDP / syslog / SSH, …) round out the full registry.
 
