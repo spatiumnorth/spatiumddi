@@ -306,7 +306,7 @@
     },
 
     "nginx": {
-      "version": "1.31.9-alpine",
+      "version": "1.31.10-alpine",
       "pinned_in": [
         { "path": "frontend/Dockerfile", "match": "FROM nginx:{version}", "count": 1 },
         { "path": "charts/spatiumddi-appliance/values.yaml", "match": "tag: {version}", "count": 1 },
@@ -626,7 +626,7 @@
 
     "ubi9": {
       "version": "9.9",
-      "digest": "sha256:1e9f0ed9fceafb40878bc1705ff124aa150e3fed873f18c42cdc2dded319e0a8",
+      "digest": "sha256:6636b79fba9e5044360366f189333c30b5ce528efd92c40c68b074592b971fcd",
       "pinned_in": [
         { "path": "backend/Dockerfile.ubi", "match": "FROM registry.access.redhat.com/ubi9/ubi:{version}@", "count": 1 },
         { "path": "agent/dns/images/bind9/Dockerfile.ubi", "match": "FROM registry.access.redhat.com/ubi9/ubi:{version}@", "count": 2 },
@@ -638,7 +638,7 @@
 
     "ubi9-minimal": {
       "version": "9.9",
-      "digest": "sha256:baafce2d34783a28b4a472779f304e97e00f9d35c99553bc53b068b14344d9a9",
+      "digest": "sha256:08d4c70f1baf6537a0728656cf7942d561e74a35916509d205b6519861266352",
       "pinned_in": [
         { "path": "backend/Dockerfile.ubi", "match": "FROM registry.access.redhat.com/ubi9/ubi-minimal:{version}@", "count": 1 },
         { "path": "frontend/Dockerfile.ubi", "match": "FROM registry.access.redhat.com/ubi9/ubi-minimal:{version}@", "count": 1 },

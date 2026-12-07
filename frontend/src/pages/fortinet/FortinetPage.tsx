@@ -384,9 +384,13 @@ export function FortinetPage() {
       {del && (
         <DeleteFirewallModal
           firewall={del}
-          onClose={() => setDel(null)}
+          onClose={() => {
+            delMut.reset();
+            setDel(null);
+          }}
           onConfirm={() => delMut.mutate(del.id)}
           isPending={delMut.isPending}
+          error={delMut.isError ? errMsg(delMut.error, "Delete failed") : null}
         />
       )}
     </div>
@@ -442,6 +446,8 @@ function ObjectsModal({
   firewall: FortinetFirewall;
   onClose: () => void;
 }) {
+  // #5099 — Sync Now takes a superadmin (its route does too).
+  const { isSuperadmin } = usePermissions();
   const { data: objects = [], isLoading } = useQuery<FirewallObject[]>({
     queryKey: ["fortinet-objects", firewall.id],
     queryFn: () => fortinetApi.listObjects(firewall.id),
@@ -456,8 +462,9 @@ function ObjectsModal({
           </p>
         ) : objects.length === 0 ? (
           <p className="p-6 text-center text-sm text-muted-foreground">
-            No address objects mirrored from this firewall yet. Run a sync
-            first.
+            {isSuperadmin
+              ? "No address objects mirrored from this firewall yet. Run a sync first."
+              : "No address objects mirrored from this firewall yet. A superadmin can run a sync."}
           </p>
         ) : (
           <div className="max-h-[60vh] overflow-auto rounded-md border">
@@ -984,11 +991,13 @@ function DeleteFirewallModal({
   onConfirm,
   onClose,
   isPending,
+  error,
 }: {
   firewall: FortinetFirewall;
   onConfirm: () => void;
   onClose: () => void;
   isPending: boolean;
+  error?: string | null;
 }) {
   const [checked, setChecked] = useState(false);
   return (
@@ -1011,6 +1020,11 @@ function DeleteFirewallModal({
           />
           <span>I understand.</span>
         </label>
+        {error && (
+          <FormError className="break-words rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+            {error}
+          </FormError>
+        )}
         <div className="flex justify-end gap-2">
           <button
             onClick={onClose}
