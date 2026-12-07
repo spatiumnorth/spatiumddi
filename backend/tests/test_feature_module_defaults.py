@@ -84,6 +84,7 @@ EXPECTED_DEFAULTS: dict[str, bool] = {
     "dhcp.import": True,
     # ── Tools ───────────────────────────────────────────────────────
     "migration.cutover": False,
+    "migration.ddi_mirror": False,
     # ── IPAM ────────────────────────────────────────────────────────
     "ipam.import.netbox": True,
     "ipam.import.phpipam": True,
