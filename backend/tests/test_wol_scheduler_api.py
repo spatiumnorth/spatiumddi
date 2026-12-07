@@ -579,3 +579,28 @@ async def test_mcp_preview_clamps_sample_to_caller_scope(db_session: AsyncSessio
     assert out["sample"][0]["mac"] == "aa:bb:cc:dd:ee:0b"
     macs = {s["mac"] for s in out["sample"]}
     assert "aa:bb:cc:dd:ee:0a" not in macs
+
+
+# ══════════════════════════════════════════════════════════════════════
+# A disabled schedule reports no next run (#5395)
+# ══════════════════════════════════════════════════════════════════════
+
+
+async def test_disabled_schedule_reports_null_next_run(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    _, token = await _superadmin(db_session)
+    await _wakeable_host(db_session)
+    r = await client.post(f"{_BASE}/schedules", json=_create_body(), headers=_hdr(token))
+    assert r.status_code == 201, r.text
+    assert r.json()["next_run_at"] is not None
+    sid = r.json()["id"]
+
+    r = await client.patch(f"{_BASE}/schedules/{sid}", json={"enabled": False}, headers=_hdr(token))
+    assert r.status_code == 200, r.text
+    assert r.json()["next_run_at"] is None
+
+    r = await client.get(f"{_BASE}/schedules/{sid}", headers=_hdr(token))
+    assert r.json()["next_run_at"] is None
+    listed = await client.get(f"{_BASE}/schedules", headers=_hdr(token))
+    assert all(s["next_run_at"] is None for s in listed.json())

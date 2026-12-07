@@ -79,7 +79,7 @@ def _schedule_summary(row: WolSchedule) -> dict[str, Any]:
         "schedule_cron": row.schedule_cron,
         "timezone": row.timezone,
         "manual_only": not row.schedule_cron,
-        "next_run_at": row.next_run_at.isoformat() if row.next_run_at else None,
+        "next_run_at": (row.next_run_at.isoformat() if row.enabled and row.next_run_at else None),
         "last_run_at": row.last_run_at.isoformat() if row.last_run_at else None,
         "last_run_status": row.last_run_status,
         "last_run_skip_reason": row.last_run_skip_reason,
