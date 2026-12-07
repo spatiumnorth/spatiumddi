@@ -439,8 +439,7 @@ async def dns_query_analytics(
     )
 
 
-async def search_dhcp_activity(
-    db: AsyncSession,
+def _dhcp_activity_stmt(
     server_ids: Sequence[uuid.UUID],
     *,
     since: datetime | None = None,
@@ -450,12 +449,12 @@ async def search_dhcp_activity(
     code: str | None = None,
     mac_address: str | None = None,
     ip_address: str | None = None,
-    limit: int = 200,
     include_orphans: bool = False,
-) -> list[DHCPLogEntry]:
-    """Kea activity rows for ``server_ids``, newest first, at most ``limit``."""
-    if not server_ids and not include_orphans:
-        return []
+) -> Select[tuple[DHCPLogEntry]]:
+    """The filtered, newest-first Kea activity SELECT shared by the paged read
+    (:func:`search_dhcp_activity`) and the export stream
+    (:func:`stream_dhcp_activity`), so an export selects exactly the rows the
+    page shows (#4171)."""
     stmt = select(DHCPLogEntry).where(
         _server_scope(DHCPLogEntry.server_id, server_ids, include_orphans)
     )
@@ -473,8 +472,78 @@ async def search_dhcp_activity(
         stmt = stmt.where(ip_filter_clause(DHCPLogEntry.ip_address, ip_address, field="ip_address"))
     if q:
         stmt = stmt.where(DHCPLogEntry.raw.ilike(like_pattern(q.strip()), escape="\\"))
-    stmt = stmt.order_by(DHCPLogEntry.ts.desc(), DHCPLogEntry.id.desc()).limit(limit)
+    return stmt.order_by(DHCPLogEntry.ts.desc(), DHCPLogEntry.id.desc())
+
+
+async def search_dhcp_activity(
+    db: AsyncSession,
+    server_ids: Sequence[uuid.UUID],
+    *,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    q: str | None = None,
+    severity: str | None = None,
+    code: str | None = None,
+    mac_address: str | None = None,
+    ip_address: str | None = None,
+    limit: int = 200,
+    include_orphans: bool = False,
+) -> list[DHCPLogEntry]:
+    """Kea activity rows for ``server_ids``, newest first, at most ``limit``."""
+    if not server_ids and not include_orphans:
+        return []
+    stmt = _dhcp_activity_stmt(
+        server_ids,
+        include_orphans=include_orphans,
+        since=since,
+        until=until,
+        q=q,
+        severity=severity,
+        code=code,
+        mac_address=mac_address,
+        ip_address=ip_address,
+    ).limit(limit)
     return list((await db.execute(stmt)).scalars().all())
+
+
+async def count_dhcp_activity_capped(
+    db: AsyncSession,
+    server_ids: Sequence[uuid.UUID],
+    *,
+    cap: int,
+    include_orphans: bool = False,
+    **filters: Any,
+) -> int:
+    """Rows the filter selects, counted only up to ``cap + 1`` (see
+    :func:`count_dns_queries_capped`)."""
+    if not server_ids and not include_orphans:
+        return 0
+    inner = (
+        _dhcp_activity_stmt(server_ids, include_orphans=include_orphans, **filters)
+        .order_by(None)
+        .limit(cap + 1)
+        .subquery()
+    )
+    return int((await db.execute(select(func.count()).select_from(inner))).scalar_one())
+
+
+async def stream_dhcp_activity(
+    db: AsyncSession,
+    server_ids: Sequence[uuid.UUID],
+    *,
+    limit: int,
+    batch_size: int = 1000,
+    include_orphans: bool = False,
+    **filters: Any,
+) -> AsyncIterator[DHCPLogEntry]:
+    """Yield matching rows newest first, at most ``limit``, fetched in batches
+    through a server-side cursor (see :func:`stream_dns_queries`)."""
+    if not server_ids and not include_orphans:
+        return
+    stmt = _dhcp_activity_stmt(server_ids, include_orphans=include_orphans, **filters).limit(limit)
+    result = await db.stream_scalars(stmt.execution_options(yield_per=batch_size))
+    async for row in result:
+        yield row
 
 
 __all__ = [

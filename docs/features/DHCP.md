@@ -1441,6 +1441,31 @@ How the kill is seen depends on the deployment:
 > two halves read as one time-ordered stream. See
 > [`OBSERVABILITY.md` §4½](../OBSERVABILITY.md).
 
+### Exporting the activity log (issue #4171) {#logs-dhcp-activity-export-4171}
+
+Logs → DHCP Activity has **Export CSV** and **Export JSONL** buttons that
+download exactly the rows the current filters select (scope, search,
+severity, code, MAC, IP, Since). The same is available by API, with the
+filters as query parameters and the same read permission and per-server
+scope as the activity log:
+
+```
+GET /api/v1/logs/dhcp-activity/export.csv?server_id=…&severity=WARN
+GET /api/v1/logs/dhcp-activity/export.jsonl?group_id=…&mac_address=aa:bb:cc:00:00:01
+```
+
+Columns: `ts` (UTC, ISO 8601), `server`, `severity`, `code`, `mac_address`,
+`ip_address`, `transaction_id`, `raw`. The file is streamed, newest first,
+capped at 100,000 rows; the response headers `X-Export-Rows`,
+`X-Export-Row-Cap` and `X-Export-Truncated` say what it holds, and the page
+shows a "narrow the filter" note when it was capped. CSV cells starting with
+`=`, `+`, `-` or `@` are prefixed with `'`. Every export writes an
+`audit_log` row (`action=export`, `resource_type=dhcp_activity_log`) whose
+`new_value` holds the filter, format and row count. The filename is
+`dhcp-activity-<server or group>-<UTC YYYYMMDDTHHMMZ>.<csv|jsonl>`. The DNS
+query log has the same export, see
+[`DNS.md` §21.5](DNS.md#215-filtering-by-view-and-exporting-the-log-issues-4170-4171).
+
 ## 5. DHCP Lease Tracking
 
 Leases are **read-only** in SpatiumDDI — they are pulled from the DHCP server, not managed directly.

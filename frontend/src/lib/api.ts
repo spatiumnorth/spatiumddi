@@ -11115,6 +11115,12 @@ export interface DHCPActivityLogRequest extends AgentLogScope {
   max_events?: number;
 }
 
+/** Filters a DHCP activity export honours: the log's request, minus paging. */
+export type DHCPActivityExportParams = Omit<
+  DHCPActivityLogRequest,
+  "max_events"
+>;
+
 export interface DHCPActivityLogResponse extends AgentLogScopeEcho {
   events: DHCPActivityLogRow[];
   truncated: boolean;
@@ -11385,6 +11391,41 @@ export const dnsThreatApi = {
       .then((r) => r.data),
 };
 
+/** GET a log export as a blob, save it, and report the cap headers (#4171). */
+async function downloadLogExport(
+  path: string,
+  namePrefix: string,
+  params: object,
+  format: "csv" | "jsonl",
+): Promise<DNSQueryExportResult> {
+  const query: Record<string, string> = {};
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== null && v !== undefined && v !== "") query[k] = String(v);
+  }
+  const res = await api
+    .get(`${path}.${format}`, { params: query, responseType: "blob" })
+    .catch(rethrowBlobError);
+  const disp = (res.headers["content-disposition"] as string) || "";
+  const match = disp.match(/filename="?([^";]+)"?/i);
+  // YYYYMMDDTHHMM from the UTC ISO string, plus the Z the server's name has.
+  const stamp = `${new Date().toISOString().replace(/[-:]/g, "").slice(0, 13)}Z`;
+  const filename = match ? match[1] : `${namePrefix}-${stamp}.${format}`;
+  const url = URL.createObjectURL(new Blob([res.data as BlobPart]));
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  return {
+    filename,
+    rows: Number(res.headers["x-export-rows"] ?? 0),
+    truncated: res.headers["x-export-truncated"] === "true",
+    rowCap: Number(res.headers["x-export-row-cap"] ?? 0),
+  };
+}
+
 export const logsApi = {
   listSources: () => api.get<LogSource[]>("/logs/sources").then((r) => r.data),
   listAgentSources: () =>
@@ -11402,40 +11443,24 @@ export const logsApi = {
    * or JSON Lines. The server streams and caps the file; `truncated` says it
    * stopped at the cap so the page can tell the operator to narrow the filter.
    */
-  exportDnsQueries: async (
-    params: DNSQueryExportParams,
+  exportDnsQueries: (params: DNSQueryExportParams, format: "csv" | "jsonl") =>
+    downloadLogExport(
+      "/logs/dns-queries/export",
+      "dns-queries",
+      params,
+      format,
+    ),
+  /** Same download for the DHCP activity log (#4171). */
+  exportDhcpActivity: (
+    params: DHCPActivityExportParams,
     format: "csv" | "jsonl",
-  ): Promise<DNSQueryExportResult> => {
-    const query: Record<string, string> = {};
-    for (const [k, v] of Object.entries(params)) {
-      if (v !== null && v !== undefined && v !== "") query[k] = String(v);
-    }
-    const res = await api
-      .get(`/logs/dns-queries/export.${format}`, {
-        params: query,
-        responseType: "blob",
-      })
-      .catch(rethrowBlobError);
-    const disp = (res.headers["content-disposition"] as string) || "";
-    const match = disp.match(/filename="?([^";]+)"?/i);
-    // YYYYMMDDTHHMM from the UTC ISO string, plus the Z the server's name has.
-    const stamp = `${new Date().toISOString().replace(/[-:]/g, "").slice(0, 13)}Z`;
-    const filename = match ? match[1] : `dns-queries-${stamp}.${format}`;
-    const url = URL.createObjectURL(new Blob([res.data as BlobPart]));
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-    return {
-      filename,
-      rows: Number(res.headers["x-export-rows"] ?? 0),
-      truncated: res.headers["x-export-truncated"] === "true",
-      rowCap: Number(res.headers["x-export-row-cap"] ?? 0),
-    };
-  },
+  ) =>
+    downloadLogExport(
+      "/logs/dhcp-activity/export",
+      "dhcp-activity",
+      params,
+      format,
+    ),
   dnsQueryAnalytics: (body: DNSQueryAnalyticsRequest) =>
     api
       .post<DNSQueryAnalyticsResponse>("/logs/dns-queries/analytics", body)

@@ -52,6 +52,7 @@ from app.services.ipam_io.export import sanitize_cell
 from app.services.logs.agent_logs import (
     InvalidLogFilter,
     LogScopeError,
+    count_dhcp_activity_capped,
     count_dns_queries_capped,
     dns_query_analytics,
     include_orphaned_logs,
@@ -60,6 +61,7 @@ from app.services.logs.agent_logs import (
     resolve_dns_log_servers,
     search_dhcp_activity,
     search_dns_queries,
+    stream_dhcp_activity,
     stream_dns_queries,
 )
 
@@ -1076,4 +1078,226 @@ async def query_dhcp_activity(
         server_ids=list(names),
         events=events,
         truncated=len(events) >= body.max_events,
+    )
+
+
+# ── DHCP activity log export (#4171) ────────────────────────────────────────
+# Same shape as the DNS query log export above: same cap, headers, audit row.
+
+DHCP_EXPORT_COLUMNS: tuple[str, ...] = (
+    "ts",
+    "server",
+    "severity",
+    "code",
+    "mac_address",
+    "ip_address",
+    "transaction_id",
+    "raw",
+)
+_DHCP_EXPORT_AUDIT_RESOURCE = "dhcp_activity_log"
+
+
+def _dhcp_export_record(row: Any, server_name: str) -> dict[str, Any]:
+    ts = row.ts.astimezone(UTC) if row.ts.tzinfo else row.ts.replace(tzinfo=UTC)
+    return {
+        "ts": ts.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+        "server": server_name,
+        "severity": row.severity,
+        "code": row.code,
+        "mac_address": str(row.mac_address) if row.mac_address is not None else None,
+        "ip_address": str(row.ip_address) if row.ip_address is not None else None,
+        "transaction_id": row.transaction_id,
+        "raw": row.raw,
+    }
+
+
+async def _export_dhcp_activity(
+    *,
+    fmt: Literal["csv", "jsonl"],
+    db: DB,
+    current_user: CurrentUser,
+    server_id: uuid.UUID | None,
+    group_id: uuid.UUID | None,
+    filters: dict[str, Any],
+) -> StreamingResponse:
+    try:
+        servers = await resolve_dhcp_log_servers(
+            db, current_user, server_id=server_id, group_id=group_id
+        )
+    except LogScopeError as exc:
+        raise _scope_http_error(exc) from exc
+    names = {s.id: s.name for s in servers}
+    ids = list(names)
+    include_orphans = include_orphaned_logs(current_user, server_id=server_id, group_id=group_id)
+    try:
+        # Counted (to cap + 1) before the audit row and the first byte, so a
+        # bad filter is a 422 and the truncation header is truthful.
+        matched = await count_dhcp_activity_capped(
+            db, ids, cap=EXPORT_ROW_CAP, include_orphans=include_orphans, **filters
+        )
+    except InvalidLogFilter as exc:
+        raise HTTPException(status_code=422, detail=exc.detail) from exc
+    truncated = matched > EXPORT_ROW_CAP
+    rows_out = min(matched, EXPORT_ROW_CAP)
+
+    if server_id is not None and servers:
+        label = servers[0].name
+    elif group_id is not None and servers and servers[0].group_name:
+        label = servers[0].group_name
+    else:
+        label = "all"
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%MZ")
+    filename = f"dhcp-activity-{slugify_filename_part(label, fallback='all')}-{stamp}.{fmt}"
+
+    applied = {
+        k: (v.astimezone(UTC).isoformat() if isinstance(v, datetime) else v)
+        for k, v in filters.items()
+        if v not in (None, "")
+    }
+    scope = {
+        "server_id": str(server_id) if server_id else None,
+        "group_id": str(group_id) if group_id else None,
+    }
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            user_display_name=current_user.display_name,
+            auth_source=current_user.auth_source,
+            action="export",
+            resource_type=_DHCP_EXPORT_AUDIT_RESOURCE,
+            resource_id=str(server_id or group_id or "all"),
+            resource_display=f"DHCP activity log export ({fmt}, {rows_out} row(s))",
+            new_value={
+                "format": fmt,
+                "scope": scope,
+                "filter": applied,
+                "server_count": len(ids),
+                "rows": rows_out,
+                "truncated": truncated,
+                "row_cap": EXPORT_ROW_CAP,
+            },
+        )
+    )
+    await db.commit()
+
+    async def _body() -> AsyncIterator[str]:
+        buf = io.StringIO()
+        writer = csv.writer(buf, lineterminator="\r\n")
+        if fmt == "csv":
+            writer.writerow(DHCP_EXPORT_COLUMNS)
+        pending = 0
+        async for row in stream_dhcp_activity(
+            db, ids, limit=EXPORT_ROW_CAP, include_orphans=include_orphans, **filters
+        ):
+            rec = _dhcp_export_record(
+                row, log_row_server_name(row.server_id, row.server_name, names)
+            )
+            if fmt == "csv":
+                writer.writerow(
+                    ["" if rec[c] is None else sanitize_cell(rec[c]) for c in DHCP_EXPORT_COLUMNS]
+                )
+            else:
+                buf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            pending += 1
+            if pending >= 500:
+                yield buf.getvalue()
+                buf.seek(0)
+                buf.truncate()
+                pending = 0
+        # Also flushes a header-only CSV when nothing matched.
+        if buf.tell():
+            yield buf.getvalue()
+
+    return StreamingResponse(
+        _body(),
+        media_type="text/csv" if fmt == "csv" else "application/x-ndjson",
+        headers={
+            "Content-Disposition": content_disposition(filename),
+            "X-Export-Rows": str(rows_out),
+            "X-Export-Row-Cap": str(EXPORT_ROW_CAP),
+            "X-Export-Truncated": "true" if truncated else "false",
+            "Access-Control-Expose-Headers": "X-Export-Rows, X-Export-Row-Cap, X-Export-Truncated",
+        },
+    )
+
+
+@router.get(
+    "/dhcp-activity/export.csv",
+    response_class=CsvResponse,
+    dependencies=[_AGENT_READ, Depends(require_module("core.dhcp"))],
+)
+@honours_token_binding
+async def export_dhcp_activity_csv(
+    db: DB,
+    current_user: CurrentUser,
+    server_id: uuid.UUID | None = None,
+    group_id: uuid.UUID | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    q: str | None = Query(default=None, max_length=255),
+    severity: str | None = Query(default=None, max_length=16),
+    code: str | None = Query(default=None, max_length=64),
+    mac_address: str | None = Query(default=None, max_length=64),
+    ip_address: str | None = Query(default=None, max_length=64),
+) -> StreamingResponse:
+    """The DHCP activity log slice the filters select, as CSV, streamed.
+
+    Same scope, filters and read permission as ``POST /logs/dhcp-activity``,
+    capped at ``EXPORT_ROW_CAP`` rows with ``X-Export-Truncated: true`` when
+    more matched. Each export writes an ``audit_log`` row naming the filter.
+    Cells that start with a spreadsheet formula character are quoted.
+    """
+    return await _export_dhcp_activity(
+        fmt="csv",
+        db=db,
+        current_user=current_user,
+        server_id=server_id,
+        group_id=group_id,
+        filters=dict(
+            since=since,
+            until=until,
+            q=q,
+            severity=severity,
+            code=code,
+            mac_address=mac_address,
+            ip_address=ip_address,
+        ),
+    )
+
+
+@router.get(
+    "/dhcp-activity/export.jsonl",
+    response_class=JsonLinesResponse,
+    dependencies=[_AGENT_READ, Depends(require_module("core.dhcp"))],
+)
+@honours_token_binding
+async def export_dhcp_activity_jsonl(
+    db: DB,
+    current_user: CurrentUser,
+    server_id: uuid.UUID | None = None,
+    group_id: uuid.UUID | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    q: str | None = Query(default=None, max_length=255),
+    severity: str | None = Query(default=None, max_length=16),
+    code: str | None = Query(default=None, max_length=64),
+    mac_address: str | None = Query(default=None, max_length=64),
+    ip_address: str | None = Query(default=None, max_length=64),
+) -> StreamingResponse:
+    """:func:`export_dhcp_activity_csv` as JSON Lines (one object per row)."""
+    return await _export_dhcp_activity(
+        fmt="jsonl",
+        db=db,
+        current_user=current_user,
+        server_id=server_id,
+        group_id=group_id,
+        filters=dict(
+            since=since,
+            until=until,
+            q=q,
+            severity=severity,
+            code=code,
+            mac_address=mac_address,
+            ip_address=ip_address,
+        ),
     )

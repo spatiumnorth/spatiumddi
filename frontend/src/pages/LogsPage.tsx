@@ -1815,7 +1815,7 @@ export function DNSQueryRow({
 
 // ── DHCP Activity tab (Kea log) ───────────────────────────────────
 
-function DHCPActivityTab({ sources }: { sources: AgentLogSource[] }) {
+export function DHCPActivityTab({ sources }: { sources: AgentLogSource[] }) {
   const ready = useFreshAgentSources();
   const [pickedSelection, setSelection] =
     useSessionState<AgentLogSelection | null>(
@@ -1958,7 +1958,20 @@ function DHCPActivityTab({ sources }: { sources: AgentLogSource[] }) {
         </label>
         <MaxEventsPicker value={maxEvents} onChange={setMaxEvents} />
         <FilterSearch value={q} onChange={setQ} />
-        <div className="ml-auto">
+        <div className="ml-auto flex items-center gap-2">
+          <ExportControl
+            kind="dhcp"
+            disabled={!enabled}
+            params={{
+              ...scope,
+              since: sinceIso,
+              q: q.trim() || null,
+              severity: severity.trim() || null,
+              code: code.trim() || null,
+              mac_address: mac.trim() || null,
+              ip_address: ip.trim() || null,
+            }}
+          />
           <RefreshButton query={activityQuery} enabled={enabled} />
         </div>
       </div>

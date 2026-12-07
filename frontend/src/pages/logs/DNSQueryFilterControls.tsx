@@ -4,6 +4,7 @@ import { Download, XCircle } from "lucide-react";
 import {
   formatApiError,
   logsApi,
+  type DHCPActivityExportParams,
   type DNSQueryExportParams,
   type DNSQueryExportResult,
 } from "@/lib/api";
@@ -82,9 +83,12 @@ export function ActiveViewChip({
 export function ExportControl({
   params,
   disabled,
+  kind = "dns",
 }: {
-  params: DNSQueryExportParams;
+  params: DNSQueryExportParams | DHCPActivityExportParams;
   disabled?: boolean;
+  /** Which log the filters belong to: the DNS query log or DHCP activity. */
+  kind?: "dns" | "dhcp";
 }) {
   const [busy, setBusy] = useState<"csv" | "jsonl" | null>(null);
   const [result, setResult] = useState<DNSQueryExportResult | null>(null);
@@ -95,7 +99,11 @@ export function ExportControl({
     setError(null);
     setResult(null);
     try {
-      setResult(await logsApi.exportDnsQueries(params, format));
+      setResult(
+        kind === "dhcp"
+          ? await logsApi.exportDhcpActivity(params, format)
+          : await logsApi.exportDnsQueries(params, format),
+      );
     } catch (e) {
       setError(formatApiError(e));
     } finally {
