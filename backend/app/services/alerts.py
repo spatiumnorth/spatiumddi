@@ -388,6 +388,23 @@ RULE_TYPE_CLUSTER_DNS_DEGRADED = "cluster_dns_degraded"
 # not a clean bill of health.
 RULE_TYPE_APPLIANCE_STORAGE_DEGRADED = "appliance_storage_degraded"
 
+# Issue #4731: per-disk SMART health and wear, reported by the supervisor
+# (``cluster_health["disk_health"]``) and classified by
+# ``services/appliance/disk_health``. Subject = the appliance, one event per
+# node however many disks are affected. Two rules, so an operator can route
+# "a disk says it is failing" (act now) apart from "a disk is nearly worn
+# out" (plan a replacement): ``appliance_disk_smart_failing`` (SMART overall
+# health FAILED, pending / reallocated sectors, media errors, exhausted spare
+# capacity) and ``appliance_disk_wear_high`` (``threshold_percent`` of rated
+# life used, default 90). Both seeded DISABLED: SMART is hardware an operator
+# may not care about on a VM host, and a worn-out disk is a standing
+# condition that would notify on day one of an upgrade.
+RULE_TYPE_APPLIANCE_DISK_SMART_FAILING = "appliance_disk_smart_failing"
+# Kept equal to ``services/appliance/disk_health.DEFAULT_WEAR_THRESHOLD``
+# (a test pins it): the Fleet chip and the rule use the same default.
+DEFAULT_DISK_WEAR_THRESHOLD = 90
+RULE_TYPE_APPLIANCE_DISK_WEAR_HIGH = "appliance_disk_wear_high"
+
 # Issue #2240: an appliance's ``/var`` data partition filling. Subject =
 # appliance.
 #
@@ -459,6 +476,8 @@ _NODE_PRESSURE_RULE_NAME = "Node under sustained resource pressure"
 _CLUSTER_DNS_RULE_NAME = "Cluster DNS degraded"
 _APPLIANCE_STORAGE_RULE_NAME = "Appliance storage redundancy degraded"
 _APPLIANCE_DISK_RULE_NAME = "Appliance data partition (/var) filling"
+_APPLIANCE_DISK_SMART_RULE_NAME = "Appliance disk SMART failing"
+_APPLIANCE_DISK_WEAR_RULE_NAME = "Appliance disk wear high"
 # The warning threshold when the rule leaves ``threshold_percent`` NULL.
 _APPLIANCE_DISK_USAGE_DEFAULT_PCT = 80
 # Fixed, like ``_NODE_PRESSURE_FULL_CRITICAL_PCT``: a few points before the
@@ -580,6 +599,11 @@ RULE_TYPE_DNS_BLOCKLIST_FEED_STALE = "dns_blocklist_feed_stale"
 # last seen healthy is still rendered), so a stopped health-check dispatcher
 # leaves a dead member in the answer set with nothing else saying so.
 RULE_TYPE_DNS_POOL_HEALTH_STALE = "dns_pool_health_stale"
+
+# Issue #4545 — a syslog forward target that opted into the DNS query log or
+# the DHCP activity log dropped entries because its collector could not keep up
+# (queue cap reached, or delivery kept failing). Subject = audit_forward_target.
+RULE_TYPE_LOG_FORWARD_DROPPING = "log_forward_dropping"
 
 # Issue #1762 — a DNSSEC-signed zone on a group with more than one agent DNS
 # server (BIND9 / PowerDNS / Technitium; disabled servers count — they still
@@ -794,11 +818,14 @@ RULE_TYPES = frozenset(
         RULE_TYPE_DHCP_RELAY_VIP_DIRECT_SOCKET,
         RULE_TYPE_DNS_BLOCKLIST_FEED_STALE,
         RULE_TYPE_DNS_POOL_HEALTH_STALE,
+        RULE_TYPE_LOG_FORWARD_DROPPING,
         RULE_TYPE_DNSSEC_MULTI_SIGNER,
         RULE_TYPE_NODE_PRESSURE,
         RULE_TYPE_CLUSTER_DNS_DEGRADED,
         RULE_TYPE_APPLIANCE_STORAGE_DEGRADED,
         RULE_TYPE_APPLIANCE_DISK_USAGE,
+        RULE_TYPE_APPLIANCE_DISK_SMART_FAILING,
+        RULE_TYPE_APPLIANCE_DISK_WEAR_HIGH,
         RULE_TYPE_APPLIANCE_HEARTBEAT_STALE,
         RULE_TYPE_POSTGRES_INSTANCE_UNHEALTHY,
         RULE_TYPE_DECOM_EXPIRING,
@@ -2852,6 +2879,26 @@ _SEVERITY_ORDER = ("info", "warning", "critical")
 
 _NUM_RE = re.compile(r"\d+(?:\.\d+)?%?")
 
+# #4720 — rules whose message is a running total plus a timestamp. The
+# peak-and-now suffix reads as "[now: 480 / 22]" there (the diff is the
+# changed digits), so the open event's message follows the current reading
+# instead. Severity escalation and delivery are unaffected. #4934 — the same
+# holds for every expiry countdown ("expires in N day(s)", a date): a closer
+# date has no peak worth keeping, and "[now: 3 / 11 / 29]" is unreadable.
+_MESSAGE_FOLLOWS_READING_RULES = frozenset(
+    {
+        RULE_TYPE_LOG_FORWARD_DROPPING,
+        RULE_TYPE_DECOM_EXPIRING,
+        RULE_TYPE_DOMAIN_EXPIRING,
+        RULE_TYPE_TLS_CERT_EXPIRING,
+        RULE_TYPE_CIRCUIT_TERM_EXPIRING,
+        RULE_TYPE_SERVICE_TERM_EXPIRING,
+        RULE_TYPE_K3S_API_CERT_EXPIRING,
+        RULE_TYPE_SECRET_EXPIRING,
+        RULE_TYPE_RPKI_ROA_EXPIRING,
+    }
+)
+
 
 def _message_numbers(message: str) -> tuple[str, list[str]]:
     """Split a message into its digit-free skeleton and its numeric tokens."""
@@ -2954,6 +3001,20 @@ def _severity_rank(severity: str) -> int:
     its expiry date nears.
     """
     return {"info": 0, "warning": 1, "critical": 2}.get(severity, 1)
+
+
+def _event_severity(rule_severity: str, override: str | None) -> str:
+    """The severity ``evaluate_all`` opens / escalates an event at (#4883).
+
+    The rule's Severity is a *floor* for every rule type: a matcher that
+    carries its own level (a ramp, a fixed ``warning``) can raise the event
+    above it but never below, so a rule set to Critical always opens
+    critical. Every open / escalate in the evaluator goes through here, so a
+    new rule type cannot ignore the operator's Severity.
+    """
+    if override is None:
+        return rule_severity
+    return override if _severity_rank(override) > _severity_rank(rule_severity) else rule_severity
 
 
 def _escalate_severity_for_expiring(
@@ -3632,7 +3693,10 @@ async def _matching_secret_expiring_subjects(
         message = (
             f"Supervisor mTLS certificate for appliance {a.hostname} "
             f"{_descriptor(days)} ({a.cert_expires_at.isoformat()}, threshold "
-            f"{_thr(threshold_days)} d). Re-key it from the Fleet drilldown."
+            f"{_thr(threshold_days)} d). Certificates renew on the appliance's "
+            f"heartbeat, so a certificate this close to expiry means the "
+            f"appliance is not heartbeating; check it, or re-key it from "
+            f"the Fleet drilldown."
         )
         matches.append((f"appliance_cert:{a.id}", f"{a.hostname} supervisor cert", message, sev))
 
@@ -4230,6 +4294,51 @@ async def _matching_agent_spool_trimmed_subjects(
                 )
             )
     return matches
+
+
+async def _matching_log_forward_dropping_subjects(
+    db: AsyncSession,
+    rule: AlertRule,  # noqa: ARG001
+    now: datetime | None = None,
+) -> list[tuple[str, str, str, str | None]]:
+    """``log_forward_dropping`` — every forward target that dropped log-stream
+    entries within :data:`log_stream_forward.ALERT_WINDOW_S` (#4545).
+
+    Reads the drop counter the api process flushed onto the target row; no
+    probing. A target that never dropped has a NULL timestamp and never
+    matches; one whose collector recovered stops matching after the window.
+    """
+    from app.models.audit_forward import AuditForwardTarget  # noqa: PLC0415
+    from app.services.log_stream_forward import ALERT_WINDOW_S  # noqa: PLC0415
+
+    now = now or datetime.now(UTC)
+    cutoff = now - timedelta(seconds=ALERT_WINDOW_S)
+    rows = (
+        (
+            await db.execute(
+                select(AuditForwardTarget)
+                .where(AuditForwardTarget.log_stream_last_drop_at.is_not(None))
+                .where(AuditForwardTarget.log_stream_last_drop_at >= cutoff)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return [
+        (
+            str(t.id),
+            t.name,
+            f"Forward target '{t.name}' ({t.host}:{t.port} {t.protocol.upper()}) dropped DNS "
+            "query log / DHCP activity log entries, either because its queue was full or because "
+            "sending to its collector failed three times: "
+            f"{t.log_stream_dropped_total} dropped in total, the latest at "
+            f"{t.log_stream_last_drop_at:%Y-%m-%d %H:%M} UTC. Entries stay in the Logs page "
+            "for their retention window; check that the collector is reachable and fast "
+            "enough, or narrow the target's stream filters or lower its query sampling.",
+            "warning",
+        )
+        for t in rows
+    ]
 
 
 async def _matching_dns_memory_pressure_subjects(
@@ -5237,6 +5346,115 @@ async def _matching_appliance_storage_subjects(
             )
         )
     return matches
+
+
+async def _matching_appliance_disk_health_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+    disk_rule: str,
+    wear_threshold: int,
+) -> list[tuple[str, str, str, str]]:
+    """Shared body of the two #4731 disk matchers.
+
+    ``disk_rule`` is ``smart`` or ``wear`` (``disk_health.RULE_*``);
+    ``wear_threshold`` is only the wear rule's own parameter, passed in so
+    the SMART rule never reads a column it does not declare. Reads the
+    ``disk_health`` block the supervisor folds into ``cluster_health`` and
+    classifies it through ``services/appliance/disk_health.evaluate_disks``,
+    the function behind the Fleet chip and the copilot tool.
+
+    Silent on revoked / unapproved rows, on supervisors that never reported
+    (UNKNOWN, not healthy) and on disks that hide SMART ("not available" is
+    not a finding). A reading that DISAPPEARS or goes stale (the hourly
+    collector stopped) holds an OPEN event at its existing severity instead
+    of resolving it: ``evaluate_all`` resolves every subject a pass leaves
+    out, and unknown is not recovered. Same hold as
+    ``appliance_storage_degraded``.
+    """
+    from app.models.alerts import AlertEvent  # noqa: PLC0415
+    from app.models.appliance import (  # noqa: PLC0415
+        APPLIANCE_STATE_APPROVED,
+        Appliance,
+    )
+    from app.services.appliance import disk_health  # noqa: PLC0415
+
+    rows = list(
+        (
+            await db.execute(
+                select(Appliance).where(
+                    Appliance.revoked_at.is_(None),
+                    Appliance.state == APPLIANCE_STATE_APPROVED,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    open_severity_by_subject: dict[str, str] = {
+        ev.subject_id: ev.severity
+        for ev in (
+            await db.execute(
+                select(AlertEvent).where(
+                    AlertEvent.rule_id == rule.id,
+                    AlertEvent.resolved_at.is_(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    }
+    matches: list[tuple[str, str, str, str]] = []
+    for a in rows:
+        subject_id = str(a.id)
+        ch = a.cluster_health if isinstance(a.cluster_health, dict) else {}
+        block = ch.get("disk_health")
+        if not disk_health.is_current(block):
+            held = open_severity_by_subject.get(subject_id)
+            if held is None:
+                continue  # never reported / not current: UNKNOWN, not an alarm
+            matches.append(
+                (
+                    subject_id,
+                    a.hostname,
+                    f"Disk health on {a.hostname} can no longer be read: the SMART "
+                    "collector has stopped reporting (it may have been rolled back "
+                    "to a slot that predates it). The open alert is left standing "
+                    "because unknown is not recovered.",
+                    held,
+                )
+            )
+            continue
+        findings = disk_health.evaluate_disks(block, wear_threshold=wear_threshold, rule=disk_rule)
+        if not findings:
+            continue
+        severity = disk_health.worst_severity(findings) or rule.severity
+        detail = " ".join(f.detail for f in findings)
+        matches.append((subject_id, a.hostname, f"Disks on {a.hostname}: {detail}", severity))
+    return matches
+
+
+async def _matching_appliance_disk_smart_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+) -> list[tuple[str, str, str, str]]:
+    """``appliance_disk_smart_failing`` (#4731)."""
+    return await _matching_appliance_disk_health_subjects(
+        db, rule, "smart", DEFAULT_DISK_WEAR_THRESHOLD
+    )
+
+
+async def _matching_appliance_disk_wear_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+) -> list[tuple[str, str, str, str]]:
+    """``appliance_disk_wear_high`` (#4731)."""
+    # ``is not None``, not ``or``: 0 is a legitimate (if loud) threshold.
+    threshold = (
+        int(rule.threshold_percent)
+        if rule.threshold_percent is not None
+        else DEFAULT_DISK_WEAR_THRESHOLD
+    )
+    return await _matching_appliance_disk_health_subjects(db, rule, "wear", threshold)
 
 
 def _var_usage(cluster_health: Any) -> tuple[int, int] | None:
@@ -6344,6 +6562,55 @@ async def seed_appliance_storage_alert_rule() -> None:
                 enabled=True,
             )
         )
+        await session.commit()
+
+
+async def seed_appliance_disk_health_alert_rules() -> None:
+    """Seed the two #4731 rules, DISABLED.
+
+    Keyed on ``name``: an operator who enables, retunes, renames or deletes
+    one is never overridden (a deleted one is re-created disabled at next
+    start, like the other startup-seeded infrastructure rules).
+    """
+    from app.db import AsyncSessionLocal  # noqa: PLC0415
+    from app.models.alerts import AlertRule  # noqa: PLC0415
+
+    specs = (
+        (
+            _APPLIANCE_DISK_SMART_RULE_NAME,
+            RULE_TYPE_APPLIANCE_DISK_SMART_FAILING,
+            None,
+            "Fires when an appliance's disk reports SMART overall-health FAILED "
+            "(critical), has sectors waiting to be remapped or already remapped, "
+            "logs media errors, or has run out of spare capacity. Silent on disks "
+            "that hide SMART (virtual disks, RAID volumes) and on supervisors too "
+            "old to report. Auto-resolves when the condition clears; a collector "
+            "that stops reporting holds an open alert rather than resolving it.",
+        ),
+        (
+            _APPLIANCE_DISK_WEAR_RULE_NAME,
+            RULE_TYPE_APPLIANCE_DISK_WEAR_HIGH,
+            DEFAULT_DISK_WEAR_THRESHOLD,
+            "Fires when an SSD / NVMe disk has used at least the threshold "
+            f"percentage of its rated endurance ({DEFAULT_DISK_WEAR_THRESHOLD}% by "
+            "default; critical at 100%). The planned-replacement warning for a "
+            "single-disk node with no RAID to absorb the failure.",
+        ),
+    )
+    async with AsyncSessionLocal() as session:
+        for name, rule_type, threshold, description in specs:
+            if await session.scalar(select(AlertRule).where(AlertRule.name == name)) is not None:
+                continue
+            session.add(
+                AlertRule(
+                    name=name,
+                    description=description,
+                    rule_type=rule_type,
+                    severity="warning",
+                    enabled=False,
+                    threshold_percent=threshold,
+                )
+            )
         await session.commit()
 
 
@@ -8443,7 +8710,8 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
             # severity_override). Threshold-style rules pass
             # severity_override=None so the rule's own severity
             # applies; ``domain_expiring`` overrides per-row based on
-            # how close the actual expiry is.
+            # how close the actual expiry is. The rule's severity is
+            # always the floor (``_event_severity``, #4883).
             matches: list[tuple[str, str, str, str | None]] = []
             subject_type = ""
 
@@ -8654,6 +8922,10 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                 multi = await _matching_dnssec_multi_signer_subjects(db, rule)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in multi]
                 subject_type = "dns_zone"
+            elif rule.rule_type == RULE_TYPE_LOG_FORWARD_DROPPING:
+                dropping = await _matching_log_forward_dropping_subjects(db, rule, now)
+                matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in dropping]
+                subject_type = "audit_forward_target"
             elif rule.rule_type == RULE_TYPE_AGENT_SPOOL_TRIMMED:
                 trimmed_hits = await _matching_agent_spool_trimmed_subjects(db, rule, now)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in trimmed_hits]
@@ -8694,6 +8966,14 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
             elif rule.rule_type == RULE_TYPE_APPLIANCE_STORAGE_DEGRADED:
                 storage_hits = await _matching_appliance_storage_subjects(db, rule)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in storage_hits]
+                subject_type = "appliance"
+            elif rule.rule_type == RULE_TYPE_APPLIANCE_DISK_SMART_FAILING:
+                smart_hits = await _matching_appliance_disk_smart_subjects(db, rule)
+                matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in smart_hits]
+                subject_type = "appliance"
+            elif rule.rule_type == RULE_TYPE_APPLIANCE_DISK_WEAR_HIGH:
+                wear_hits = await _matching_appliance_disk_wear_subjects(db, rule)
+                matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in wear_hits]
                 subject_type = "appliance"
             elif rule.rule_type == RULE_TYPE_APPLIANCE_DISK_USAGE:
                 disk_hits = await _matching_appliance_disk_usage_subjects(db, rule, now)
@@ -8890,7 +9170,7 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                     # 60 s notification spam). Non-escalating rules pass a
                     # stable severity, so the rank compare never trips and
                     # they're left untouched.
-                    new_severity = severity_override or rule.severity
+                    new_severity = _event_severity(rule.severity, severity_override)
                     # #3930 — the subject was renamed since the event opened.
                     # Follow it: the display, and the old name inside the
                     # stored message and peak (the peak is compared with the
@@ -8939,6 +9219,10 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                         # #3233 — a threshold edit leaves the open event alone,
                         # so restate the threshold in the peak first.
                         peak = _restate_edited_thresholds(peak, message, threshold_idx)
+                        if rule.rule_type in _MESSAGE_FOLLOWS_READING_RULES:
+                            # #4720 — a running total has no "peak" worth
+                            # keeping; the open event just shows the latest.
+                            peak = message
                         composed = _compose_peak_and_now(peak, message)
                         if held:
                             composed = f"{composed} — {held}"
@@ -8951,7 +9235,7 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                     subject_type=subject_type,
                     subject_id=subject_id,
                     subject_display=display,
-                    severity=severity_override or rule.severity,
+                    severity=_event_severity(rule.severity, severity_override),
                     message=message,
                     fired_at=now,
                 )

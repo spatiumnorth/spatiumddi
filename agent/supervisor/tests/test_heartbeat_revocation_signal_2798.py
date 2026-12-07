@@ -151,3 +151,30 @@ def test_revocation_reason_never_reads_a_404_as_one() -> None:
     marked_404 = httpx.Response(404, headers={_HEADER: "revoked"})
     assert heartbeat.revocation_reason(marked_404) is None
     assert heartbeat.revocation_reason(httpx.Response(200, json={})) is None
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        httpx.Response(
+            403,
+            json={"detail": "supervisor_cert_expired: re-key it."},
+            headers={"X-Spatium-Cert-Error": "supervisor_cert_expired"},
+        ),
+        httpx.Response(403, json={"detail": "supervisor_cert_expired: re-key it."}),
+    ],
+    ids=["header", "detail-only"],
+)
+def test_an_expired_cert_refusal_is_logged_with_its_code(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, response: httpx.Response
+) -> None:
+    """#5175: the code is logged clearly, and it is no revocation strike."""
+    logs, teardowns = _drive(monkeypatch, tmp_path, response)
+
+    assert approval_state.read_state(tmp_path) == "approved"
+    assert teardowns == []
+    expired = _events(logs, "supervisor.heartbeat.cert_expired")
+    assert len(expired) == _TICKS
+    assert expired[0]["code"] == "supervisor_cert_expired"
+    assert expired[0]["log_level"] == "error"
+    assert not _events(logs, "supervisor.heartbeat.refused_not_revocation")

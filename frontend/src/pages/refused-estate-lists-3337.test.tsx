@@ -197,7 +197,7 @@ describe("IPAM", () => {
       listSubnets: no,
     };
     open(<IPAMPage />);
-    fireEvent.click(await screen.findByText("space1"));
+    fireEvent.click((await screen.findAllByText("space1"))[0]);
     await waitFor(() =>
       expect(
         screen.getAllByText(
@@ -216,7 +216,7 @@ describe("IPAM", () => {
       listSubnets: ok([]),
     };
     open(<IPAMPage />);
-    fireEvent.click(await screen.findByText("space1"));
+    fireEvent.click((await screen.findAllByText("space1"))[0]);
     await screen.findByText("No blocks yet.");
   });
 
@@ -315,7 +315,7 @@ describe("the next read down", () => {
     };
     open(<DNSPage />);
     fireEvent.click(await screen.findByText("grp1"));
-    fireEvent.click(await screen.findByRole("button", { name: /^Zones/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /^Zones/ }));
     await waitFor(() =>
       expect(
         screen.getAllByText(/don't have permission to see this group's zones/)
@@ -323,7 +323,7 @@ describe("the next read down", () => {
       ).toBe(2),
     );
     expect(screen.queryByText(/No zones yet/)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /^Records/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /^Records/ }));
     await screen.findByText(
       /don't have permission to see this group's records/,
     );
@@ -412,7 +412,12 @@ describe("the next read down", () => {
 
   it("IPAMPage hands the block view its refused subnet read", async () => {
     answers.ipamApi = {
-      listSpaces: ok([space]),
+      // Two spaces: a lone one is selected on arrival (#5069), and this case
+      // selects the space itself.
+      listSpaces: ok([
+        space,
+        { ...(space as object), id: "sp2", name: "space2" },
+      ]),
       listBlocks: ok([{ ...(block as object), utilization_percent: 0 }]),
       listSubnets: no,
       blockFreeSpace: ok([]),
