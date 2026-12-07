@@ -747,8 +747,13 @@ export function AIProvidersPage() {
     // A refused delete says why where the operator is (#5407), and the list
     // is read again so a row that is already gone goes too.
     onError: (err: unknown, { name }) => {
+      const status = (err as { response?: { status?: number } })?.response
+        ?.status;
       setDeleteErr(
-        `Couldn't delete ${name}: ` + formatApiError(err, "the request failed"),
+        `Couldn't delete ${name}: ` +
+          (status === 404
+            ? "it was not found, and may have been deleted"
+            : formatApiError(err, "the request failed")),
       );
       qc.invalidateQueries({ queryKey: ["ai-providers"] });
     },

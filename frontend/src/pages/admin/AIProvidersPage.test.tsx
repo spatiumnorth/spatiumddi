@@ -194,20 +194,47 @@ describe("Edit AI provider's API key (#2622)", () => {
 });
 
 describe("A refused Delete provider says why (#5407)", () => {
-  it("announces the server's reason and keeps the page usable", async () => {
+  it("says a 404 was not found, and the list read again drops the row", async () => {
     state.superadmin = true;
     state.refused = false;
     state.hasKey = false;
     deleteProvider.mockReset();
-    deleteProvider.mockRejectedValue({
-      response: { status: 404, data: { detail: "not found" } },
+    deleteProvider.mockImplementation(async () => {
+      // Another administrator deleted it first: the list no longer has it.
+      state.hasKey = null;
+      throw { response: { status: 404, data: { detail: "not found" } } };
     });
     vi.spyOn(window, "confirm").mockReturnValue(true);
     renderPage();
     fireEvent.click(await screen.findByLabelText("Delete provider"));
     const alert = await screen.findByRole("alert");
-    expect(alert.textContent).toContain("Couldn't delete local");
-    expect(alert.textContent).toContain("not found");
+    expect(alert.textContent).toBe(
+      "Couldn't delete local: it was not found, and may have been deleted",
+    );
     expect(deleteProvider).toHaveBeenCalledWith("p1");
+    await waitFor(() =>
+      expect(screen.queryByLabelText("Delete provider")).toBeNull(),
+    );
+  });
+
+  it("gives the server's reason for any other refusal, and a retry that works clears it", async () => {
+    state.superadmin = true;
+    state.refused = false;
+    state.hasKey = false;
+    deleteProvider.mockReset();
+    deleteProvider.mockRejectedValueOnce({
+      response: { status: 403, data: { detail: "Superadmin required" } },
+    });
+    deleteProvider.mockResolvedValueOnce(undefined);
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    renderPage();
+    fireEvent.click(await screen.findByLabelText("Delete provider"));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe(
+      "Couldn't delete local: Superadmin required",
+    );
+    fireEvent.click(screen.getByLabelText("Delete provider"));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(deleteProvider).toHaveBeenCalledTimes(2);
   });
 });
