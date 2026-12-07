@@ -13,7 +13,7 @@
 # x86_64 and aarch64 (checked with ``pip download --only-binary=:all:``), including
 # lxml and xmlsec (which bundle their native libraries), so no -devel packages are
 # needed: UBI carries neither xmlsec1-devel nor libxmlsec1-dev's equivalents.
-FROM registry.access.redhat.com/ubi9/ubi:9.9@sha256:1e9f0ed9fceafb40878bc1705ff124aa150e3fed873f18c42cdc2dded319e0a8 AS builder
+FROM registry.access.redhat.com/ubi9/ubi:9.9@sha256:6636b79fba9e5044360366f189333c30b5ce528efd92c40c68b074592b971fcd AS builder
 
 WORKDIR /build
 
@@ -56,7 +56,7 @@ RUN python3.12 -m venv /opt/pip-licenses \
 
 
 # ── Stage 2: runtime ──────────────────────────────────────────────────────────
-FROM registry.access.redhat.com/ubi9/ubi-minimal:9.9@sha256:baafce2d34783a28b4a472779f304e97e00f9d35c99553bc53b068b14344d9a9 AS runtime
+FROM registry.access.redhat.com/ubi9/ubi-minimal:9.9@sha256:08d4c70f1baf6537a0728656cf7942d561e74a35916509d205b6519861266352 AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -74,6 +74,11 @@ WORKDIR /app
 # nightly/weekly rebuild, like APT_SNAPSHOT in the Debian image.
 ARG RPM_SNAPSHOT=dev
 ARG PGDG_KEY_DIGEST=a70c9527426017d00fa4e6f9d2941d515357a27a7be82e155248ece53bbe5453
+# #4638: PGDG signs its aarch64 packages with a SEPARATE key (fingerprint B031 F89F
+# C983 E982 6290 6B6E 177B 343B B973 8825), published as ...-AARCH64-RHEL; the x86_64
+# key above fails ``rpm --checksig`` on them ("NOKEY"). Both keys are pinned and
+# imported, so each architecture's packages verify against the key that signs them.
+ARG PGDG_AARCH64_KEY_DIGEST=cc506fa92aa97e8e58f88551a2ec99a61d9d603f7f2c1ae0c06191f58c29979f
 # #4340: PGDG's rhel-9 metadata lists only a 16.16 client built for RHEL 9.9, which
 # was never uploaded (404 on both architectures), so a repo install fails and no
 # repo pin can reach the 9.8 build that does exist. Fetch the RHEL 9.8 build of the
@@ -90,11 +95,14 @@ ARG PGDG_PG_BUILD_AARCH64=16.16-2PGDG.rhel9.9
 RUN echo "rpm snapshot ${RPM_SNAPSHOT}" >/dev/null \
     && microdnf -y upgrade \
     && microdnf -y --setopt=install_weak_deps=0 --nodocs install \
-        python3.12 libxml2 xmlsec1-openssl nmap tcpdump iputils mtr bind-utils \
+        python3.12 libxml2 xmlsec1-openssl nmap tcpdump iputils mtr bind-utils git-core openssh-clients \
         libcap shadow-utils ca-certificates tzdata \
     && curl -fsSL -o /tmp/pgdg.key https://download.postgresql.org/pub/repos/yum/keys/PGDG-RPM-GPG-KEY-RHEL \
     && echo "${PGDG_KEY_DIGEST}  /tmp/pgdg.key" | sha256sum -c - \
     && rpm --import /tmp/pgdg.key && rm -f /tmp/pgdg.key \
+    && curl -fsSL -o /tmp/pgdg-aarch64.key https://download.postgresql.org/pub/repos/yum/keys/PGDG-RPM-GPG-KEY-AARCH64-RHEL \
+    && echo "${PGDG_AARCH64_KEY_DIGEST}  /tmp/pgdg-aarch64.key" | sha256sum -c - \
+    && rpm --import /tmp/pgdg-aarch64.key && rm -f /tmp/pgdg-aarch64.key \
     && arch="$(uname -m)" \
     && case "${arch}" in \
          x86_64) PGDG_PG_BUILD="${PGDG_PG_BUILD_X86_64}" ;; \

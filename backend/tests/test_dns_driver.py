@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import app.drivers.dns as dns_drivers
 from app.drivers.dns import get_driver, register_driver
 from app.drivers.dns.base import (
     AclData,
@@ -116,10 +117,13 @@ def test_registry_unknown_driver_raises() -> None:
         get_driver("djbdns")
 
 
-def test_registry_register_driver_override() -> None:
+def test_registry_register_driver_override(monkeypatch: pytest.MonkeyPatch) -> None:
     class FakeDriver(BIND9Driver):
         name = "fake"
 
+    # Restore the registry afterwards: a leftover "fake-bind" is a registered
+    # driver to every later test in the process (the #4562 option-table guard).
+    monkeypatch.setattr(dns_drivers, "_DRIVERS", dict(dns_drivers._DRIVERS))
     register_driver("fake-bind", FakeDriver)
     assert isinstance(get_driver("fake-bind"), FakeDriver)
 
@@ -301,6 +305,31 @@ def test_render_server_config_rrl_default_noop(zone: ZoneData) -> None:
     assert "rate-limit {" not in out
     assert "minimal-responses" not in out
     assert "tcp-clients" not in out
+
+
+def test_render_server_config_resolver_limits_and_serve_stale(zone: ZoneData) -> None:
+    """#3567 — recursive-clients and serve-stale render into options{}."""
+    opts = ServerOptions(
+        recursive_clients=5000, serve_stale_enabled=True, stale_answer_ttl=30, max_stale_ttl=86400
+    )
+    out = BIND9Driver().render_server_config(
+        SimpleNamespace(id="x", name="ns1"), opts, bundle=_bundle_with_opts(zone, opts)
+    )
+    assert "recursive-clients 5000;" in out
+    assert "stale-answer-enable yes;" in out
+    assert "stale-answer-ttl 30;" in out
+    assert "max-stale-ttl 86400;" in out
+
+
+def test_render_server_config_serve_stale_gates_its_ttls(zone: ZoneData) -> None:
+    """#3567 — the TTLs render only while serve-stale is on; defaults render none."""
+    for opts in (ServerOptions(), ServerOptions(stale_answer_ttl=30, max_stale_ttl=60)):
+        out = BIND9Driver().render_server_config(
+            SimpleNamespace(id="x", name="ns1"), opts, bundle=_bundle_with_opts(zone, opts)
+        )
+        assert "recursive-clients" not in out
+        assert "stale-answer" not in out
+        assert "max-stale-ttl" not in out
 
 
 def test_render_server_config_query_log_switch(zone: ZoneData) -> None:

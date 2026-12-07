@@ -96,6 +96,25 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+describe("tab strip (#5261)", () => {
+  it("is a tablist that says which tab is shown", async () => {
+    await renderPage();
+    expect(
+      screen.getByRole("tablist", { name: "Features & Integrations sections" }),
+    ).toBeTruthy();
+    const sel = () =>
+      screen
+        .getAllByRole("tab")
+        .filter((t) => t.getAttribute("aria-selected") === "true")
+        .map((t) => t.textContent);
+    expect(sel()).toEqual(["Features"]);
+    fireEvent.click(screen.getByRole("tab", { name: "Integrations" }));
+    expect(sel()).toEqual(["Integrations"]);
+    // The tab is kept in sessionStorage; leave the next test on Features.
+    sessionStorage.clear();
+  });
+});
+
 describe("disabling a module", () => {
   it("does not fire the mutation until the operator confirms", async () => {
     await renderPage();

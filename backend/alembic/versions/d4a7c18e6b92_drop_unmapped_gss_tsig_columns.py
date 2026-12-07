@@ -14,7 +14,7 @@ A selective restore of an archive taken before this drop re-adds them for its
 (empty; the dropped values are not recoverable).
 
 Revision ID: d4a7c18e6b92
-Revises: d8b3f6a1c274
+Revises: c4e8a1d7f263
 Create Date: 2026-11-18 10:00:00.000000
 """
 
@@ -23,7 +23,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "d4a7c18e6b92"
-down_revision = "d8b3f6a1c274"
+down_revision = "c4e8a1d7f263"
 branch_labels = None
 depends_on = None
 

@@ -849,21 +849,19 @@ async def preview_subnet_resize(
             )
         ) or 0
 
-    # Reverse-zone coverage — compute the aligned zone names for old and
-    # new to surface what will be backfilled. ``compute_reverse_zone_names``
-    # is idempotent; nothing here writes anything.
-    from app.services.dns.reverse_zone import compute_reverse_zone_names
+    # Reverse-zone coverage of the NEW CIDR, as the commit will find it.
+    # Nothing here writes anything.
+    from app.services.dns.reverse_zone import compute_reverse_zone_names, plan_reverse_zones
 
-    try:
-        old_rev = compute_reverse_zone_names(canonical_old)
-    except ValueError:
-        old_rev = []
     try:
         new_rev = compute_reverse_zone_names(canonical_new)
     except ValueError:
         new_rev = []
-    reverse_existing = list(old_rev)
-    reverse_will_create = [n for n in new_rev if n not in set(old_rev)]
+    # #4987 — the same lookups the commit's ensure_reverse_zones_for_subnet
+    # runs, read-only: a zone is "existing" only when the subnet's DNS group
+    # holds it live, and "create" only what the commit will make (none for a
+    # subnet with no DNS group or opted out of its reverse zone).
+    reverse_existing, reverse_will_create = await plan_reverse_zones(db, subnet, new_rev)
 
     # Warnings (non-blocking).
     if pool_count:
@@ -1255,6 +1253,20 @@ async def commit_subnet_resize(
         found = await find_untouched_gateway_row(db, subnet)
         untouched_old_gateway_id = found.id if found is not None else None
 
+    # Lock the reverse zones the new CIDR keeps before anything below writes an
+    # audit row: the ensure in step 5 would otherwise lock a zone it finds only
+    # after that row's flush took the audit-chain lock (#4995, order of #3503).
+    # An address row comes before a zone row (#3691): the gateway move below
+    # locks the old gateway row, so that one is taken first.
+    from app.services.dns.reverse_zone import compute_reverse_zone_names as _rev_names
+    from app.services.dns.reverse_zone import lock_reverse_zones_for_cidr
+
+    if untouched_old_gateway_id is not None:
+        await db.execute(
+            select(IPAddress.id).where(IPAddress.id == untouched_old_gateway_id).with_for_update()
+        )
+    await lock_reverse_zones_for_cidr(db, subnet, _rev_names(canonical_new))
+
     # 1. Delete default-named placeholder rows at the old boundaries.
     # ``_load_boundary_placeholders`` routes any row with ``dns_record_id
     # IS NOT NULL`` into ``renamed`` (preserved), so ``default_named`` is
@@ -1360,7 +1372,12 @@ async def commit_subnet_resize(
             f"with {placeholders_created} new one(s)"
         )
     if move_gateway_to_first_usable and subnet.gateway != old_gateway:
-        summary.append(f"Gateway moved {old_gateway} → {subnet.gateway}")
+        # A subnet that never had a gateway (every Split child but one) has
+        # nothing to "move from" (#5163); never print Python's None.
+        if old_gateway:
+            summary.append(f"Gateway moved {old_gateway} → {subnet.gateway}")
+        else:
+            summary.append(f"Gateway set to {subnet.gateway}")
     elif old_gateway:
         summary.append(f"Gateway unchanged ({old_gateway}) — still inside new CIDR")
     if dhcp_servers_notified:
