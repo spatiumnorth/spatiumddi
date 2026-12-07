@@ -72,6 +72,7 @@ const BACKUP_DESTINATION_KEYS = [
   "server",
   "url",
   "endpoint_url",
+  "account_name",
 ];
 
 const TRANSPORT_REASK_HINT =
@@ -1040,9 +1041,21 @@ function TargetFormModal({
   const askPlaceholder = transportOnly
     ? TRANSPORT_REASK_PLACEHOLDER
     : reask.placeholder;
+  // A stored secret of another auth mode than the one being entered is taken
+  // away on save (#5151: an Azure connection string left for an account key),
+  // so it is not asked for; the API drops it the same way.
+  const authModes = kindMeta?.secret_alternatives ?? [];
+  const enteredModes = authModes.filter((alt) =>
+    alt.some((n) => (config[n] ?? "").trim()),
+  );
+  const droppedByMode = (name: string) =>
+    enteredModes.length === 1 &&
+    !enteredModes[0].includes(name) &&
+    authModes.some((alt) => alt.includes(name));
   const mustEnter = (name: string) =>
     mode === "edit" &&
     reask.asks(Boolean(existing?.config?.[name])) &&
+    !droppedByMode(name) &&
     !(config[name] ?? "").trim();
   const missingSecret = secretFieldNames.some(mustEnter);
   // A kind with no listing and no delete is write-only whatever the

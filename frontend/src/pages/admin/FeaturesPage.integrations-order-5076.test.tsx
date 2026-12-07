@@ -88,7 +88,7 @@ afterEach(() => {
 describe("Integrations tab order (#5076)", () => {
   it("lists integrations alphabetically, ignoring case", async () => {
     await renderPage();
-    fireEvent.click(screen.getByRole("button", { name: "Integrations" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Integrations" }));
     await screen.findByText("Cloud description");
     expect(order(["Tailscale", "Cloud", "Palo Alto", "docker"])).toEqual([
       "Cloud",
