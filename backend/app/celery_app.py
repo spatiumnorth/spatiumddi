@@ -150,7 +150,8 @@ class SpatiumCelery(Celery):
     own dispatch rate. Workers were never affected (``task_join_will_block``
     already skips the subscribe inside a worker).
 
-    Results are still stored by the worker and read the same way. A ``.get()``
+    Results a task stores (only those that opt in since #5068) are still
+    stored by the worker and read the same way. A ``.get()``
     still works: it subscribes on demand (``add_pending_result``) and checks
     the stored meta first, so a result published before it subscribed is not
     missed. Only the Redis backend (and its Sentinel subclass) is changed; other
@@ -239,6 +240,7 @@ celery_app = SpatiumCelery(
         "app.tasks.wol_scheduler",
         "app.tasks.wol_calendar",
         "app.tasks.agent_bundles",
+        "app.tasks.dhcp_agent_bundles",
     ],
 )
 
@@ -248,6 +250,12 @@ celery_app.conf.update(
     result_serializer="json",
     timezone="UTC",
     enable_utc=True,
+    # #5068 — store no task result by default. Nothing reads a beat sweep's
+    # return value, and a result-backend outage (Redis Sentinel with no master)
+    # otherwise fails every no-op run with BackendStoreError. A task whose
+    # result IS polled opts back in with ``ignore_result=False``
+    # (``update_oui_database_now``, read by ``GET /settings/oui/refresh/{id}``).
+    task_ignore_result=True,
     task_acks_late=True,  # Required for idempotency — task not acked until complete
     task_reject_on_worker_lost=True,
     worker_prefetch_multiplier=1,
@@ -337,6 +345,8 @@ celery_app.conf.update(
         # latency-bound ipam/dns/dhcp work, and so an operator can give
         # them a dedicated worker (concurrency 1, its own memory cap).
         "app.tasks.agent_bundles.*": {"queue": "bundles"},
+        # #1111 — DHCP agent bundle renders share the bundles queue.
+        "app.tasks.dhcp_agent_bundles.*": {"queue": "bundles"},
     },
     beat_schedule={
         # #1111 — every 30 s, enqueue a render for any enabled agent-based
@@ -345,6 +355,13 @@ celery_app.conf.update(
         # one after commit; this is the belt and braces for a lost broker
         # message or a worker restart mid-render, bounding staleness to
         # one tick — the class of the long-poll's own 12 s wake tick.
+        # #1111 — DHCP: every 15 s, render any agent server whose stored
+        # bundle is missing, behind its dirty sequence or older than
+        # ``dhcp_agent_bundle_refresh_seconds``.
+        "dhcp-agent-bundle-sweep": {
+            "task": "app.tasks.dhcp_agent_bundles.render_stale_sweep",
+            "schedule": schedule(run_every=15.0),
+        },
         "dns-agent-bundle-sweep": {
             "task": "app.tasks.agent_bundles.render_missing_sweep",
             "schedule": schedule(run_every=30.0),
@@ -407,7 +424,9 @@ celery_app.conf.update(
             "task": "app.tasks.dns.check_all_dns_servers_health",
             "schedule": schedule(run_every=60.0),
         },
-        # Every 60s, fan-out health checks to every registered DHCP server.
+        # Every 60s tick, fan-out health checks to the DHCP servers. Agent-based
+        # servers every tick; agentless ones (one WinRM / REST session each)
+        # gate on ``PlatformSettings.dhcp_health_interval_seconds`` (#4759).
         "dhcp-health-sweep": {
             "task": "app.tasks.dhcp_health.check_all_dhcp_servers_health",
             "schedule": schedule(run_every=60.0),
@@ -484,7 +503,8 @@ celery_app.conf.update(
             "task": "app.tasks.dhcp_pull_leases.auto_pull_dhcp_leases",
             "schedule": schedule(run_every=10.0),
         },
-        # Every 60 s, reconcile the Windows DHCP server-level deny
+        # Every 60 s tick (task gates on ``dhcp_mac_blocks_sync_interval_seconds``,
+        # #4759), reconcile the Windows DHCP server-level deny
         # filter list against each group's active MAC blocks. Kea is
         # driven by the ConfigBundle DROP class render and needs no
         # periodic push. Windows has no built-in expiry so this tick

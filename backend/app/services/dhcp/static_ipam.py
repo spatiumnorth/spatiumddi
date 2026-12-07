@@ -43,14 +43,18 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.dns_names import host_in_zone_error_for_user
 from app.core.mac import canonicalize_mac
+from app.core.permissions import user_has_permission
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dhcp import DHCPLease, DHCPScope, DHCPStaticAssignment
-from app.models.ipam import IPAddress, Subnet
+from app.models.dns import DNSRecord, DNSZone
+from app.models.ipam import IPAddress, IpMacHistory, Subnet
 from app.services.dhcp.ipam_mirror import (
     insert_ipam_mirror_row,
     lease_hostname_suppressed_subnets,
@@ -58,6 +62,7 @@ from app.services.dhcp.ipam_mirror import (
 from app.services.dhcp.lease_cleanup import _load_subnet_cache, _resolve_lease_subnet_id
 from app.services.dns.record_ops import purge_trashed_address_records
 from app.services.e911.address_bindings import bound_ip_ids, carry_ip_bindings, keep_row_if_bound
+from app.services.ipam.mac_history import record_mac_history
 from app.services.ipam.utilization import recount_subnets_and_blocks
 
 logger = structlog.get_logger(__name__)
@@ -94,7 +99,19 @@ _OPERATOR_MIRROR_FIELDS: tuple[str, ...] = (
     "role",
     "reserved_until",
     "decom_date",
+    # The zones the address publishes into (#4754): the restore re-checks them
+    # against the subnet's DNS group before re-applying, see
+    # ``_restore_zone_binding``.
+    "forward_zone_id",
+    "extra_zone_ids",
 )
+
+# Snapshot key holding the address's ``ip_mac_history`` rows (#4913); not an
+# ``ip_address`` column, so ``_restore_operator_fields`` ignores it.
+_MAC_HISTORY_KEY = "mac_history"
+
+# Snapshot keys ``_restore_operator_fields`` leaves to ``_restore_zone_binding``.
+_ZONE_SNAPSHOT_FIELDS: frozenset[str] = frozenset({"forward_zone_id", "extra_zone_ids"})
 
 
 def _snapshot_operator_fields(row: IPAddress) -> dict[str, Any] | None:
@@ -110,6 +127,8 @@ def _snapshot_operator_fields(row: IPAddress) -> dict[str, Any] | None:
             continue
         if isinstance(val, uuid.UUID):
             snap[field] = str(val)
+        elif field == "extra_zone_ids":
+            snap[field] = [str(z) for z in val]
         elif isinstance(val, (datetime, date)):
             snap[field] = val.isoformat()
         else:
@@ -120,7 +139,7 @@ def _snapshot_operator_fields(row: IPAddress) -> dict[str, Any] | None:
 def _restore_operator_fields(row: IPAddress, snapshot: dict[str, Any]) -> None:
     """Re-apply a :func:`_snapshot_operator_fields` dict onto a fresh mirror row."""
     for field, val in snapshot.items():
-        if field not in _OPERATOR_MIRROR_FIELDS:
+        if field not in _OPERATOR_MIRROR_FIELDS or field in _ZONE_SNAPSHOT_FIELDS:
             continue
         try:
             if field in ("owner_user_id", "owner_group_id") and isinstance(val, str):
@@ -134,6 +153,150 @@ def _restore_operator_fields(row: IPAddress, snapshot: dict[str, Any]) -> None:
         except (ValueError, TypeError):
             # A malformed snapshot value must never break restore.
             continue
+
+
+async def _snapshot_mac_history(db: AsyncSession, row: IPAddress) -> list[dict[str, Any]]:
+    """The address's ``ip_mac_history`` rows as JSON-safe dicts (#4913).
+
+    The table cascades off the address row, and a restore re-creates the row, so
+    without this the history of every MAC the reservation's address was given
+    (its first-seen, last-seen and classification) goes with the Trash round trip.
+    """
+    res = await db.execute(
+        select(IpMacHistory)
+        .where(IpMacHistory.ip_address_id == row.id)
+        .order_by(IpMacHistory.first_seen, IpMacHistory.id)
+    )
+    return [
+        {
+            "mac_address": str(h.mac_address),
+            "first_seen": h.first_seen.isoformat(),
+            "last_seen": h.last_seen.isoformat(),
+            "classification": h.classification,
+            "source": h.source,
+            "is_randomized": h.is_randomized,
+            "acknowledged_at": h.acknowledged_at.isoformat() if h.acknowledged_at else None,
+            "acknowledged_by_user_id": (
+                str(h.acknowledged_by_user_id) if h.acknowledged_by_user_id else None
+            ),
+        }
+        for h in res.scalars().all()
+    ]
+
+
+async def _restore_mac_history(
+    db: AsyncSession, ip_id: uuid.UUID, entries: list[dict[str, Any]]
+) -> None:
+    """Put a :func:`_snapshot_mac_history` list back on the re-created address.
+
+    Upserts, because the restore has just recorded the reservation's current MAC
+    with fresh timestamps: the snapshot's ``first_seen`` / ``last_seen`` win.
+    A malformed entry is skipped; it must never break the restore.
+    """
+    for e in entries:
+        try:
+            params = {
+                "ip_id": str(ip_id),
+                "mac": str(e["mac_address"]),
+                "first_seen": datetime.fromisoformat(e["first_seen"]),
+                "last_seen": datetime.fromisoformat(e["last_seen"]),
+                "classification": e.get("classification") or "new",
+                "source": e.get("source") or "sweep",
+                "is_randomized": bool(e.get("is_randomized")),
+                "ack_at": (
+                    datetime.fromisoformat(e["acknowledged_at"])
+                    if e.get("acknowledged_at")
+                    else None
+                ),
+                "ack_by": e.get("acknowledged_by_user_id"),
+            }
+            async with db.begin_nested():
+                await db.execute(
+                    text("""
+                        INSERT INTO ip_mac_history (id, ip_address_id, mac_address, first_seen,
+                            last_seen, classification, source, is_randomized, acknowledged_at,
+                            acknowledged_by_user_id)
+                        VALUES (gen_random_uuid(), :ip_id, CAST(:mac AS macaddr), :first_seen,
+                            :last_seen, :classification, :source, :is_randomized, :ack_at,
+                            (SELECT id FROM "user" WHERE id = CAST(:ack_by AS uuid)))
+                        ON CONFLICT (ip_address_id, mac_address) DO UPDATE SET
+                            first_seen = EXCLUDED.first_seen, last_seen = EXCLUDED.last_seen,
+                            classification = EXCLUDED.classification, source = EXCLUDED.source,
+                            is_randomized = EXCLUDED.is_randomized,
+                            acknowledged_at = EXCLUDED.acknowledged_at,
+                            acknowledged_by_user_id = EXCLUDED.acknowledged_by_user_id
+                        """),
+                    params,
+                )
+        except (KeyError, ValueError, TypeError, DBAPIError):
+            continue
+
+
+async def _restore_zone_binding(
+    db: AsyncSession,
+    row: IPAddress,
+    subnet: Subnet | None,
+    snapshot: dict[str, Any],
+    warnings: list[str] | None,
+) -> None:
+    """Put a re-created mirror row back in the zones it was published into (#4754).
+
+    A zone applies only while it still exists (not deleted, not in the Trash)
+    and is in one of the subnet's effective DNS groups, as the zone select
+    offers only those. One that is not is dropped, with a warning: the row then
+    publishes where an address with no zone of its own does, the subnet's zone.
+    """
+    from app.api.v1.ipam.router import _resolve_effective_dns  # noqa: PLC0415
+
+    raw_ids: list[str] = []
+    fwd = snapshot.get("forward_zone_id")
+    if fwd:
+        raw_ids.append(str(fwd))
+    raw_ids.extend(str(z) for z in snapshot.get("extra_zone_ids") or [])
+    if not raw_ids:
+        return
+    group_ids: set[str] = set()
+    if subnet is not None:
+        group_ids = {str(g) for g in (await _resolve_effective_dns(db, subnet))[0]}
+    ok: dict[str, bool] = {}
+    for raw in raw_ids:
+        if raw in ok:
+            continue
+        try:
+            zone_id = uuid.UUID(raw)
+        except (ValueError, TypeError):
+            zone_id = None
+        # A trashed zone is read too, so the warning can name it (#5215): the
+        # Restore dialog shows it to an operator who knows the zone by name.
+        zone = (
+            (
+                await db.execute(
+                    select(DNSZone)
+                    .where(DNSZone.id == zone_id)
+                    .execution_options(include_deleted=True)
+                )
+            ).scalar_one_or_none()
+            if zone_id is not None
+            else None
+        )
+        ok[raw] = zone is not None and zone.deleted_at is None and str(zone.group_id) in group_ids
+        if not ok[raw] and warnings is not None:
+            if zone is None:
+                why = f"its DNS zone {raw} no longer exists"
+            elif zone.deleted_at is not None:
+                why = f"its DNS zone {zone.name} is in the Trash"
+            else:
+                why = f"its DNS zone {zone.name} is no longer in the subnet's DNS group"
+            warnings.append(
+                f"{row.address}: {why}, so the address is published in the subnet's zone instead"
+            )
+    if fwd and ok[str(fwd)]:
+        row.forward_zone_id = uuid.UUID(str(fwd))
+    row.extra_zone_ids = [
+        str(z)
+        for z in snapshot.get("extra_zone_ids") or []
+        if ok.get(str(z)) and str(z) != str(fwd)
+    ]
 
 
 def _mirror_audit_view(row: IPAddress) -> dict[str, Any]:
@@ -184,6 +347,51 @@ def _audit_mirror(
     )
 
 
+async def static_hostname_zone_error(
+    db: AsyncSession, scope: DHCPScope, hostname: str | None, ip_address: str, *, user: User
+) -> str | None:
+    """Why a reservation's hostname cannot be published in its zone, or None (#5258).
+
+    The rule Allocate IP applies (``host_in_zone_error``): ``<hostname>.<zone>``
+    past 253 characters, or a zone label BIND's check-names refuses. The
+    mirror's DNS publish is best-effort and skips such a name with no word, so
+    every door that creates or renames a reservation (REST, the Copilot and the
+    request portal) refuses it up front. The zone is the one the publish will
+    use: that of the IPAM row at ``ip_address`` in the scope's subnet (the row
+    ``upsert_ipam_for_static`` takes over, which keeps its zone, #2104), else
+    the subnet's. No zone, no name: nothing to check.
+
+    The refusal names the zone only to a *user* who can read it; anyone else
+    gets the same reason worded for "its DNS zone".
+    """
+    if not (hostname or "").strip():
+        return None
+    from app.api.v1.ipam.router import _resolve_effective_zone  # noqa: PLC0415
+    from app.services.dns.sync_check import address_own_forward_zone_id  # noqa: PLC0415
+
+    zone_id = None
+    row = await db.scalar(
+        select(IPAddress).where(
+            IPAddress.subnet_id == scope.subnet_id, IPAddress.address == str(ip_address)
+        )
+    )
+    if row is not None:
+        zone_id = await address_own_forward_zone_id(db, row)
+    subnet = await db.get(Subnet, scope.subnet_id)
+    if zone_id is None and subnet is not None:
+        zone_id = await _resolve_effective_zone(db, subnet)
+    if zone_id is None:
+        return None
+    zone = await db.get(DNSZone, zone_id)
+    if zone is None or zone.deleted_at is not None:
+        return None
+    return host_in_zone_error_for_user(
+        (hostname or "").strip(),
+        zone.name.rstrip("."),
+        name_zone=user_has_permission(user, "read", "dns_zone", str(zone.id)),
+    )
+
+
 async def upsert_ipam_for_static(
     db: AsyncSession,
     scope: DHCPScope,
@@ -191,6 +399,7 @@ async def upsert_ipam_for_static(
     *,
     action: str = "create",
     user: User | None = None,
+    warnings: list[str] | None = None,
 ) -> None:
     """Create or update the IPAM row mirroring a static DHCP assignment.
 
@@ -263,6 +472,9 @@ async def upsert_ipam_for_static(
     # and the DNS sync below retracts what an earlier name published.
     row.hostname = (st.hostname or "").strip()
     row.mac_address = str(st.mac_address)
+    # The MAC history dialog promises every MAC the address was given, and a
+    # reservation gives one (#4848).
+    await record_mac_history(db, row.id, row.mac_address)
     row.status = "static_dhcp"
     row.static_assignment_id = str(st.id)
     # A row taken over here may be a lease's mirror: the address a client
@@ -277,8 +489,13 @@ async def upsert_ipam_for_static(
     # Restore any operator-authored columns captured when this reservation's
     # mirror was deleted (lossless Trash restore, #630), then clear the
     # snapshot so it can't go stale or re-apply on a later ordinary edit.
+    subnet_row = await db.get(Subnet, scope.subnet_id)
     if st.ipam_metadata_snapshot:
         _restore_operator_fields(row, st.ipam_metadata_snapshot)
+        await _restore_mac_history(
+            db, row.id, st.ipam_metadata_snapshot.get(_MAC_HISTORY_KEY) or []
+        )
+        await _restore_zone_binding(db, row, subnet_row, st.ipam_metadata_snapshot, warnings)
         st.ipam_metadata_snapshot = None
     await db.flush()
     st.ip_address_id = row.id
@@ -291,7 +508,6 @@ async def upsert_ipam_for_static(
     from app.api.v1.ipam.router import _sync_dns_record  # noqa: PLC0415
     from app.services.dns.sync_check import address_own_forward_zone_id  # noqa: PLC0415
 
-    subnet_row = await db.get(Subnet, scope.subnet_id)
     # Run even when the reservation carries no name: the sync then retracts
     # the A / PTR an earlier name published, rather than leaving them served
     # for a name the row no longer carries.
@@ -712,16 +928,17 @@ async def remove_ipam_for_static(
     collects every removed row's subnet, and recounts them once with
     ``recount_subnets_and_blocks`` (#3354). Returns the number of rows removed.
 
-    ``keep_bound`` leaves a row an E911 ``ip`` binding names exactly as it is, still
-    ``static_dhcp`` with its binding active (#4286): a scope going to the Trash is
-    not an end for the address, and the restore finds the row where it was. Without
-    it such a row is kept as a free address with the binding deactivated (#3964).
+    ``keep_bound`` leaves a row that something hangs off exactly as it is (see
+    ``_row_kept_through_trash``): an E911 ``ip`` binding (#4286), a DNS alias, an OT
+    descriptor (#4870), a BACnet/IP device, multicast membership or DICOM AE (#5129). A scope going to the Trash is not an end for the address, and
+    the restore finds the row where it was. Without it an E911-bound row is kept as a
+    free address with the binding deactivated (#3964).
     """
     res = await db.execute(select(IPAddress).where(IPAddress.static_assignment_id == str(st.id)))
     removed = 0
     audits: list[AuditLog] = []
     for row in res.scalars().all():
-        if keep_bound and await bound_ip_ids(db, [row.id]):
+        if keep_bound and await _row_kept_through_trash(db, row.id):
             continue
         if touched_subnets is not None:
             touched_subnets.add(row.subnet_id)
@@ -729,6 +946,35 @@ async def remove_ipam_for_static(
         removed += 1
     db.add_all(audits)
     return removed
+
+
+async def _row_kept_through_trash(db: AsyncSession, ip_id: uuid.UUID) -> bool:
+    """Does anything hang off this address that a delete-and-recreate would lose?
+
+    An E911 ``ip`` binding (#4286), a DNS alias (``ip_alias`` records are deleted
+    outright with the row) or an OT descriptor (``ON DELETE CASCADE``) (#4870), a
+    BACnet/IP device or multicast membership (``CASCADE``) or a DICOM AE (``SET NULL``,
+    which unlinks it) (#5129).
+    """
+    from app.models.bacnet import BACnetDevice  # noqa: PLC0415
+    from app.models.dicom import DICOMApplicationEntity  # noqa: PLC0415
+    from app.models.multicast import MulticastMembership  # noqa: PLC0415
+    from app.models.ot import OTDevice  # noqa: PLC0415
+
+    if await bound_ip_ids(db, [ip_id]):
+        return True
+    alias = await db.execute(
+        select(DNSRecord.id)
+        .where(DNSRecord.ip_address_id == ip_id, DNSRecord.ip_alias.is_(True))
+        .limit(1)
+    )
+    if alias.first() is not None:
+        return True
+    for child in (OTDevice, BACnetDevice, MulticastMembership, DICOMApplicationEntity):
+        hit = await db.execute(select(child.id).where(child.ip_address_id == ip_id).limit(1))
+        if hit.first() is not None:
+            return True
+    return False
 
 
 async def _delete_mirror_row(
@@ -755,6 +1001,10 @@ async def _delete_mirror_row(
         # reservation before we hard-delete the mirror, so a Trash restore is
         # lossless (#630). The last mirror row wins — there is realistically one.
         snapshot = _snapshot_operator_fields(row)
+        # ...and the MAC history, which cascades off the row (#4913).
+        history = await _snapshot_mac_history(db, row)
+        if history:
+            snapshot = {**(snapshot or {}), _MAC_HISTORY_KEY: history}
         if snapshot is not None:
             st.ipam_metadata_snapshot = snapshot
         # Clear the forward FK before the delete so the ORM's in-memory ``st``
@@ -874,7 +1124,7 @@ async def sweep_orphaned_static_mirrors(db: AsyncSession, *, limit: int = 500) -
         # reservation is in the Trash, not gone, and its restore re-adopts the row.
         if (
             static_id is not None
-            and await bound_ip_ids(db, [row.id])
+            and await _row_kept_through_trash(db, row.id)
             and await _load_reservation_any(db, row.static_assignment_id) is not None
         ):
             continue
@@ -961,14 +1211,18 @@ async def remove_ipam_for_scope_statics(
     return removed
 
 
-async def remirror_scope_statics(db: AsyncSession, scope: DHCPScope) -> int:
+async def remirror_scope_statics(
+    db: AsyncSession, scope: DHCPScope, warnings: list[str] | None = None
+) -> int:
     """Re-create the IPAM mirror for each of a restored scope's reservations.
 
     Counterpart to ``remove_ipam_for_scope_statics``: soft-deleting a scope now
     deletes its ``static_dhcp`` mirror rows, so a Trash restore has to put them
     back. ``upsert_ipam_for_static`` re-creates the row (status + back-link) and
     re-syncs DNS; its #564 savepoint self-heal reclaims the IP if it was taken
-    during the Trash window (the static is the source of truth). Call AFTER the
+    during the Trash window (the static is the source of truth). A reservation
+    gets back the zones its address was published into; one that no longer
+    applies is reported on ``warnings`` (#4754). Call AFTER the
     batch has been un-stamped so the statics are visible. Returns the count.
     """
     res = await db.execute(
@@ -976,7 +1230,7 @@ async def remirror_scope_statics(db: AsyncSession, scope: DHCPScope) -> int:
     )
     statics = list(res.scalars().all())
     for st in statics:
-        await upsert_ipam_for_static(db, scope, st, action="create")
+        await upsert_ipam_for_static(db, scope, st, action="create", warnings=warnings)
     return len(statics)
 
 
