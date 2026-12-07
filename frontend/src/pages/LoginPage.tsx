@@ -82,6 +82,11 @@ type Step =
   | { kind: "password" }
   | { kind: "mfa"; challengeToken: string; forcePasswordChange: boolean };
 
+/** The first field of whichever form is drawn: username on the password
+ *  step, the code or recovery-code field on the MFA step (#5408). */
+const focusFirstField = () =>
+  document.querySelector<HTMLElement>("#username, #mfa-code, #recovery-code");
+
 export function LoginPage() {
   const { login, completeMfa } = useAuth();
   const navigate = useNavigate();
@@ -280,11 +285,7 @@ export function LoginPage() {
                 onClick={(e) => {
                   // The box takes this button with it; keep focus on the
                   // form's first field instead of the page body (#5408).
-                  handOffFocusOnRemove(e.currentTarget, () =>
-                    document.querySelector<HTMLElement>(
-                      "#username, #mfa-code, #recovery-code",
-                    ),
-                  );
+                  handOffFocusOnRemove(e.currentTarget, focusFirstField);
                   dismissErrorBanner();
                 }}
                 aria-label="Dismiss error"
@@ -413,7 +414,10 @@ export function LoginPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
+                  onClick={(e) => {
+                    // Sign out takes the MFA form, itself included, away;
+                    // focus goes to the username field that replaces it.
+                    handOffFocusOnRemove(e.currentTarget, focusFirstField);
                     setStep({ kind: "password" });
                     setError("");
                     setPassword("");

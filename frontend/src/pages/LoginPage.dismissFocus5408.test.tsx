@@ -21,8 +21,9 @@ vi.mock("react-router-dom", () => ({
 }));
 
 const login = vi.fn();
+const completeMfa = vi.fn();
 vi.mock("@/hooks/useAuth", () => ({
-  useAuth: () => ({ login, completeMfa: vi.fn() }),
+  useAuth: () => ({ login, completeMfa }),
 }));
 
 vi.mock("@/lib/api", () => ({
@@ -49,7 +50,36 @@ const { LoginPage } = await import("./LoginPage");
 afterEach(() => {
   cleanup();
   login.mockReset();
+  completeMfa.mockReset();
 });
+
+/** Sign in as alice; `login` decides what comes back. */
+function submitPassword() {
+  fireEvent.change(screen.getByLabelText(/username/i), {
+    target: { value: "alice" },
+  });
+  fireEvent.change(screen.getByLabelText(/password/i), {
+    target: { value: "pw" },
+  });
+  fireEvent.submit(screen.getByLabelText(/password/i).closest("form")!);
+}
+
+/** Reach the MFA step, then refuse its code with `detail`. */
+async function refusedMfa(detail: string) {
+  login.mockResolvedValue({
+    mfa_required: true,
+    mfa_token: "t",
+    force_password_change: false,
+  });
+  completeMfa.mockRejectedValue({ response: { data: { detail } } });
+  render(<LoginPage />);
+  submitPassword();
+  const code = await screen.findByLabelText(/authenticator code/i);
+  fireEvent.change(code, { target: { value: "123456" } });
+  code.focus();
+  fireEvent.submit(code.closest("form")!);
+  return code;
+}
 
 describe("LoginPage dismiss error focus (#5408)", () => {
   it("hands focus to the username field when the box removes itself", async () => {
@@ -68,6 +98,36 @@ describe("LoginPage dismiss error focus (#5408)", () => {
     fireEvent.click(btn);
     await waitFor(() => {
       expect(screen.queryByRole("alert")).toBeNull();
+      expect(document.activeElement).toBe(screen.getByLabelText(/username/i));
+    });
+  });
+
+  it("hands focus to the code field when dismissed on the MFA step", async () => {
+    await refusedMfa("Invalid MFA code.");
+    const btn = await screen.findByRole("button", { name: "Dismiss error" });
+    btn.focus();
+    fireEvent.click(btn);
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(document.activeElement).toBe(
+        screen.getByLabelText(/authenticator code/i),
+      );
+    });
+  });
+
+  it("hands focus to the username field when Sign out leaves the MFA step", async () => {
+    login.mockResolvedValue({
+      mfa_required: true,
+      mfa_token: "t",
+      force_password_change: false,
+    });
+    render(<LoginPage />);
+    submitPassword();
+    const out = await screen.findByRole("button", { name: "Sign out" });
+    out.focus();
+    fireEvent.click(out);
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: "Sign out" })).toBeNull();
       expect(document.activeElement).toBe(screen.getByLabelText(/username/i));
     });
   });

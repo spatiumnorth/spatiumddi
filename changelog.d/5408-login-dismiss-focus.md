@@ -1,3 +1,3 @@
 ### Fixed
 
-- The sign-in page's "Dismiss error" button now hands keyboard focus to the username field instead of dropping it to the page body when the refusal box removes itself (#5408).
+- On the sign-in page, keyboard focus no longer falls to the page body when a control removes itself: "Dismiss error" moves focus to the current form's first field (username, authenticator code or recovery code), and leaving the two-factor step through Sign out moves it to the username field (#5408).
