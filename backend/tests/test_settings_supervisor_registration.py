@@ -118,7 +118,7 @@ async def test_non_superadmin_cannot_change_registration(
 ) -> None:
     """#407 — enabling appliance registration is a security gate, so a
     delegated ``write:settings`` editor is 403'd (mirrors maintenance mode);
-    the superadmin-only Fleet → Pairing toggle matches this."""
+    the superadmin-only Appliance → Fleet → Pairing codes toggle matches this."""
     _, token = await _make_settings_editor(db_session)
     await db_session.commit()
     headers = {"Authorization": f"Bearer {token}"}

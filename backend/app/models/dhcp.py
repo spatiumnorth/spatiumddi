@@ -106,7 +106,8 @@ class DHCPServerGroup(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     # Kea HA hook tuning — rendered into libdhcp_ha.so config when the
     # group is an HA pair. Defaults mirror Kea's documented ones except the
-    # heartbeat, which is 2000 ms rather than Kea's 10000 (#3779, #3854).
+    # heartbeat (2000 ms, Kea's is 10000; #3779, #3854) and max-unacked-clients
+    # (5, Kea's is 10; #5105).
     heartbeat_delay_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=2000)
     max_response_delay_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=60000)
     max_ack_delay_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=10000)
@@ -264,7 +265,8 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=True,
         index=True,
     )
-    # status: active | unreachable | syncing | error | pending
+    # status: active | unreachable | syncing | error | pending. An agentless
+    # server is created ``pending`` until its first health check (#5010).
     status: Mapped[str] = mapped_column(String(50), nullable=False, default="active")
     last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # #2306 — why the most recent scheduled lease pull failed (agentless
@@ -410,6 +412,12 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     maintenance_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     config_etag: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # #1111 — bumped in the transaction of every change that feeds this
+    # server's config bundle; ``DHCPAgentBundle.dirty_watermark`` is the value
+    # the stored bundle was rendered at (``services.dhcp.agent_bundle``).
+    bundle_dirty_seq: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
     config_pushed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -1170,6 +1178,12 @@ class DHCPLease(UUIDPrimaryKeyMixin, Base):
         Index("ix_dhcp_lease_server_mac", "server_id", "mac_address"),
         Index("ix_dhcp_lease_server_duid", "server_id", "duid"),
         Index("ix_dhcp_lease_state", "state"),
+        # The expiry sweep's ``state = 'active' AND expires_at < cutoff`` (#1255).
+        Index(
+            "ix_dhcp_lease_active_expires_at",
+            "expires_at",
+            postgresql_where=sa_text("state = 'active'"),
+        ),
         # #2262 — one row per lease identity per server, matching
         # ``agents._lease_identity``: a DHCPv4 lease is (address, MAC), a
         # DHCPv6 lease (address, DUID, IAID). Deliberately NOT unique on
@@ -1638,7 +1652,44 @@ def _generate_ha_peer_credential(
         target.ha_peer_credential_encrypted = encrypted_credential()
 
 
+class DHCPAgentBundle(UUIDPrimaryKeyMixin, Base):
+    """The rendered config bundle of one agent-based DHCP server (#1111).
+
+    Built by the worker (``tasks.dhcp_agent_bundles``) and served by the agent
+    long-poll instead of rebuilding the group's scopes, pools and
+    reservations on the api's request loop once per agent per tick. One row
+    per server, replaced in place. ``bundle_etag`` is the driver bundle's own
+    ``compute_etag`` (the long-poll still mixes the per-server fleet and host
+    config blocks into the served ETag); ``body`` is the agent's wire
+    ``bundle`` object as compact JSON text. ``dirty_watermark`` is
+    ``DHCPServer.bundle_dirty_seq`` as the render read it; ``renderer_revision``
+    is ``agent_bundle.RENDERER_REVISION`` of the code that rendered it.
+    """
+
+    __tablename__ = "dhcp_agent_bundle"
+    __table_args__ = (UniqueConstraint("server_id", name="uq_dhcp_agent_bundle_server"),)
+
+    server_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("dhcp_server.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    dirty_watermark: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    renderer_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    bundle_etag: Mapped[str] = mapped_column(String(128), nullable=False)
+    # False when the bundle carries no failover block (the long-poll clears
+    # the server's reported HA state for such a bundle, #3241).
+    has_failover: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    rendered_by: Mapped[str] = mapped_column(String(16), nullable=False)
+    render_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    built_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 __all__ = [
+    "DHCPAgentBundle",
     "DHCPServerGroup",
     "DHCPServer",
     "DHCPScope",

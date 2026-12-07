@@ -50,6 +50,7 @@ import { BACnetDevicesPage } from "@/pages/network/BACnetDevicesPage";
 import { DICOMPage } from "@/pages/network/DICOMPage";
 import { E911Page } from "@/pages/network/E911Page";
 import { OTDevicesPage } from "@/pages/network/OTDevicesPage";
+import { CertificatesStorePage } from "@/pages/admin/CertificatesStorePage";
 import { CertificatesPage } from "@/pages/network/CertificatesPage";
 import { CircuitsPage } from "@/pages/network/CircuitsPage";
 import { LookingGlassPage } from "@/pages/network/looking-glass/LookingGlassPage";
@@ -268,6 +269,10 @@ export default function App() {
           path="admin/cutover"
           element={<ImportPage initialTab="cutover" />}
         />
+        <Route
+          path="admin/ddi-mirror"
+          element={<ImportPage initialTab="ddi_mirror" />}
+        />
         <Route path="admin/backup" element={<BackupPage />} />
         <Route
           path="admin/diagnostics/errors"
@@ -280,6 +285,7 @@ export default function App() {
         <Route path="admin/custom-fields" element={<CustomFieldsPage />} />
         <Route path="admin/ipam/templates" element={<IPAMTemplatesPage />} />
         <Route path="admin/auth-providers" element={<AuthProvidersPage />} />
+        <Route path="admin/certificates" element={<CertificatesStorePage />} />
         <Route path="admin/api-tokens" element={<ApiTokensPage />} />
         <Route path="admin/sessions" element={<SessionsPage />} />
         <Route path="admin/alerts" element={<AlertsPage />} />

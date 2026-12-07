@@ -1,6 +1,7 @@
+import { copyOrAlert } from "@/lib/clipboard";
 import { countNoun } from "@/lib/count-noun";
 import { Fragment, useEffect, useMemo, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, Navigate } from "react-router-dom";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -57,6 +58,8 @@ import {
 import { Modal } from "@/components/ui/modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { CaKeyUnreadableNotice } from "./CaKeyUnreadableNotice";
+import { caKeyUnreadable } from "./caKeyUnreadable";
 import { ReauthFields } from "@/components/ReauthFields";
 import { useSessionState } from "@/lib/useSessionState";
 import { safeLocalStorage } from "@/lib/safeStorage";
@@ -70,11 +73,13 @@ import {
   storageChipClass,
   storageSeverityClass,
 } from "@/lib/storage-health";
+import { diskChip, fmtPowerOn } from "@/lib/disk-health";
 import { heldByEviction, hostnamesBeingEvicted } from "@/lib/cluster-eviction";
 import { fmtDiskBytes } from "./clusterShared";
 import { LLDPTab } from "./LLDPTab";
 import { VarDiskWarning } from "./VarDiskWarning";
 import { AptTab } from "./AptTab";
+import { ApplianceNetworkInterfacesSection } from "./NetworkInterfacesSection";
 import { NTPTab } from "./NTPTab";
 import { PairingTab } from "./PairingTab";
 import { ResolverTab } from "./ResolverTab";
@@ -84,7 +89,7 @@ import { SyslogTab } from "./SyslogTab";
 import { UpgradeDirectionNotice } from "./UpgradeDirectionNotice";
 import { UpgradeImagesTable } from "./UpgradeImagesTable";
 // #404 — these three moved out of the top-level tab bar into this sidebar.
-import { CertificatesTab } from "./CertificatesTab";
+import { WebUiCertificateCard } from "./WebUiCertificateCard";
 import { ClusterUpgradeTab } from "./ClusterUpgradeTab";
 import { ReleasesTab } from "./ReleasesTab";
 import { FormError } from "@/components/ui/form-error";
@@ -935,8 +940,16 @@ export function FleetTab({
   );
   const [vipDismissAck, setVipDismissAck] = useState(false);
 
+  // #5169 — the coded "CA key unreadable" refusal from Approve or Re-key,
+  // kept after the Re-key dialog closes (which resets that mutation) so the
+  // notice and its Regenerate action stay on the page.
+  const [caKeyError, setCaKeyError] = useState<unknown>(null);
+  const rememberCaKeyError = (err: unknown) => {
+    if (caKeyUnreadable(err)) setCaKeyError(err);
+  };
   const approve = useMutation({
     mutationFn: (id: string) => applianceApprovalApi.approve(id),
+    onError: rememberCaKeyError,
     onSuccess: (row) => {
       qc.invalidateQueries({ queryKey: ["appliance", "fleet"] });
       // Refresh the open drilldown with the updated row so the
@@ -1024,6 +1037,7 @@ export function FleetTab({
   });
   const rekey = useMutation({
     mutationFn: (id: string) => applianceApprovalApi.rekey(id),
+    onError: rememberCaKeyError,
     onSuccess: (row) => {
       qc.invalidateQueries({ queryKey: ["appliance", "fleet"] });
       setRekeyTarget(null);
@@ -1134,7 +1148,7 @@ export function FleetTab({
             </div>
           </div>
         </div>
-        {canReadCertStore && <CertificatesTab />}
+        {canReadCertStore && <WebUiCertificateCard />}
       </div>
     );
   }
@@ -1197,16 +1211,19 @@ export function FleetTab({
           summary: "GitHub import or air-gap .raw.xz upload.",
         },
         // #404 — Web UI Certificate moved here from a top-level tab.
-        // #3061 — the certificate store is on every install type (DoT / DoH
-        // pick from it); only the Web UI activation is appliance-specific, so
-        // off-appliance the entry is the store-only view.
-        {
-          key: "web-ui-certificate" as const,
-          label: isApplianceHost ? "Web UI Certificate" : "TLS certificates",
-          summary: isApplianceHost
-            ? "TLS upload / CSR / Let's Encrypt."
-            : "Certificate store: upload / CSR / Let's Encrypt.",
-        },
+        // #5071 — the store itself is the top-level Certificates page (it
+        // serves every install type); only the served-cert card stays here,
+        // and only an appliance has a served cert.
+        ...(isApplianceHost
+          ? [
+              {
+                key: "web-ui-certificate" as const,
+                label: "Web UI Certificate",
+                summary:
+                  "The served certificate; the store is on Certificates.",
+              },
+            ]
+          : []),
       ],
     },
     {
@@ -1357,7 +1374,12 @@ export function FleetTab({
           )}
 
           {/* #404 — Web UI Certificate, moved from a top-level tab. */}
-          {view === "web-ui-certificate" && <CertificatesTab />}
+          {view === "web-ui-certificate" &&
+            (isApplianceHost ? (
+              <WebUiCertificateCard />
+            ) : (
+              <Navigate to="/admin/certificates" replace />
+            ))}
 
           {view === "lldp" && (
             <div>
@@ -1590,6 +1612,14 @@ export function FleetTab({
                   </div>
                 </div>
               )}
+
+              <CaKeyUnreadableNotice
+                error={caKeyError}
+                isSuperadmin={isSuperadmin}
+                onRegenerated={() =>
+                  qc.invalidateQueries({ queryKey: ["appliance", "fleet"] })
+                }
+              />
 
               {error ? (
                 <div
@@ -2047,7 +2077,8 @@ export function ReplacementCodeModal({
           </div>
           <p className="text-xs text-muted-foreground">
             Expires {new Date(result.pairing_expires_at).toLocaleString()}.
-            Shown once — regenerate from the Pairing tab if you lose it.
+            Shown once — regenerate from Appliance → Fleet → Pairing codes if
+            you lose it.
           </p>
           <div className="flex justify-end">
             <button
@@ -2062,6 +2093,48 @@ export function ReplacementCodeModal({
       </Modal>
       {guard.confirm}
     </>
+  );
+}
+
+// The supervisor mTLS cert is renewed automatically on a heartbeat once it is
+// inside SUPERVISOR_CERT_RENEWAL_DAYS (#5175), and also once it has expired,
+// since the heartbeat falls back to the appliance's session token. Still
+// inside the window, or expired, means the appliance is not heartbeating (or
+// the CA cannot sign), so warn. Re-key does not help an expired one that has
+// lost its session token too: nothing can reach it, it has to register again.
+export const SUPERVISOR_CERT_RENEWAL_DAYS = 30;
+
+export function SupervisorCertChip({ iso }: { iso: string }) {
+  const expiresAt = new Date(iso);
+  const remainingMs = expiresAt.getTime() - Date.now();
+  const days = Math.floor(remainingMs / 86_400_000);
+  let cls: string;
+  let label: string;
+  let title = `Supervisor certificate expires ${expiresAt.toLocaleString()}`;
+  if (remainingMs < 0) {
+    cls = "bg-rose-500/10 text-rose-700 dark:text-rose-300";
+    label = `expired ${-days}d ago`;
+    title +=
+      ". It renews on the appliance's next heartbeat. If the supervisor logs supervisor_cert_expired, it has no valid session token either: revoke the appliance so it registers again.";
+  } else if (remainingMs <= SUPERVISOR_CERT_RENEWAL_DAYS * 86_400_000) {
+    cls = "bg-amber-500/10 text-amber-700 dark:text-amber-300";
+    label = `renewal due · ${days}d`;
+    title +=
+      ". Renews automatically on the next heartbeat; if this persists the appliance is not heartbeating.";
+  } else {
+    cls = "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+    label = `${days}d remaining`;
+  }
+  return (
+    <span
+      className={cn(
+        "whitespace-nowrap rounded-full px-1.5 py-0.5 font-mono text-[10px]",
+        cls,
+      )}
+      title={title}
+    >
+      {label}
+    </span>
   );
 }
 
@@ -2326,6 +2399,7 @@ function ApplianceTableSection({
                 <th className="px-4 py-3 text-left font-medium">Slots</th>
                 <th className="px-4 py-3 text-left font-medium">Fingerprint</th>
                 <th className="px-4 py-3 text-left font-medium">Paired</th>
+                <th className="px-4 py-3 text-left font-medium">Cert</th>
                 <th className="px-4 py-3 text-left font-medium">Last seen</th>
                 <th className="px-4 py-3 text-right font-medium">Actions</th>
               </tr>
@@ -2463,6 +2537,7 @@ export function ApplianceTableRow({
             </span>
           )}
           <ClusterStatusChip row={row} />
+          <DiskHealthChip row={row} />
         </div>
         {row.supervisor_version && (
           <div className="text-xs text-muted-foreground">
@@ -2523,6 +2598,13 @@ export function ApplianceTableRow({
         {relativeTime(row.paired_at)}
         {row.paired_from_ip && (
           <div className="font-mono">{row.paired_from_ip}</div>
+        )}
+      </td>
+      <td className="px-4 py-3 text-xs">
+        {row.state === "approved" && row.cert_expires_at ? (
+          <SupervisorCertChip iso={row.cert_expires_at} />
+        ) : (
+          <span className="text-muted-foreground">—</span>
         )}
       </td>
       <td className="px-4 py-3 text-xs text-muted-foreground">
@@ -2868,7 +2950,13 @@ export function ApplianceDrilldownModal({
 
         {row.state === "approved" && <ApplianceStorageSection row={row} />}
 
+        {row.state === "approved" && <ApplianceDiskHealthSection row={row} />}
+
         {row.state === "approved" && <ApplianceRemovableSection row={row} />}
+
+        {row.state === "approved" && (
+          <ApplianceNetworkInterfacesSection applianceId={row.id} />
+        )}
 
         {row.state === "approved" &&
           Object.keys(row.host_config_health ?? {}).length > 0 && (
@@ -2907,9 +2995,14 @@ export function ApplianceDrilldownModal({
               </dd>
               <dt className="text-muted-foreground">Expires</dt>
               <dd>
-                {row.cert_expires_at
-                  ? new Date(row.cert_expires_at).toLocaleString()
-                  : "—"}
+                {row.cert_expires_at ? (
+                  <>
+                    {new Date(row.cert_expires_at).toLocaleString()}{" "}
+                    <SupervisorCertChip iso={row.cert_expires_at} />
+                  </>
+                ) : (
+                  "—"
+                )}
               </dd>
             </dl>
           </div>
@@ -3330,6 +3423,10 @@ function StorageActionModal({
         device: effectiveDevice || null,
         confirm: destructive ? typed : undefined,
       }),
+    onMutate: () => {
+      setResult(null);
+      setError(null);
+    },
     onSuccess: (r) => {
       setResult(r);
       setError(null);
@@ -3429,6 +3526,7 @@ function StorageActionModal({
         )}
         {result && (
           <div
+            role={result.ok ? "status" : "alert"}
             className={cn(
               "rounded-md border px-2 py-1.5 text-xs",
               result.ok
@@ -3861,6 +3959,135 @@ function ApplianceRemovableSection({ row }: { row: ApplianceRow }) {
   );
 }
 
+// #4731 — per-node disk-health chip. Nothing for a node that never reported;
+// "n/a" (neutral, never green) for one whose disks hide SMART.
+function DiskHealthChip({ row }: { row: ApplianceRow }) {
+  if (row.state !== "approved") return null;
+  const chip = diskChip(row);
+  if (!chip) return null;
+  return (
+    <span
+      className={cn(_CLUSTER_CHIP_BASE, chip.className)}
+      title="SMART health and wear, read hourly on the node"
+    >
+      {chip.label}
+    </span>
+  );
+}
+
+function ApplianceDiskHealthSection({ row }: { row: ApplianceRow }) {
+  const reading = row.cluster_health?.disk_health;
+  if (!row.disk_reported || !reading) return null;
+  const disks = reading.disks ?? [];
+  const findings = row.disk_findings ?? [];
+  return (
+    <div className="border-t pt-4">
+      <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+        Disk health
+      </h3>
+      <p className="mt-1 text-xs text-muted-foreground">
+        SMART data read hourly on the node. A disk that hides SMART (a virtual
+        disk, a RAID controller volume) shows &quot;not available&quot; — that
+        is not the same as healthy.
+      </p>
+      {findings.length > 0 && (
+        <ul className="mt-2 space-y-1">
+          {findings.map((f, i) => (
+            <li
+              key={`${f.kind}-${f.disk}-${i}`}
+              className={cn(
+                "rounded-md border px-2 py-1.5 text-[11px]",
+                storageSeverityClass(f.severity),
+              )}
+            >
+              {f.detail}
+            </li>
+          ))}
+        </ul>
+      )}
+      {!reading.smartctl_available ? (
+        <p className="mt-2 text-xs text-muted-foreground">
+          Not available: smartmontools is not installed on this node.
+        </p>
+      ) : disks.length === 0 ? (
+        <p className="mt-2 text-xs text-muted-foreground">
+          Not available: no physical disks were found.
+        </p>
+      ) : (
+        <div className="mt-2 overflow-x-auto rounded-md border">
+          <table className="w-full text-xs">
+            <thead className="bg-muted/40 text-[10px] uppercase tracking-wide text-muted-foreground">
+              <tr>
+                <th className="px-3 py-1.5 text-left font-medium">Disk</th>
+                <th className="px-3 py-1.5 text-left font-medium">Health</th>
+                <th className="px-3 py-1.5 text-left font-medium">Temp</th>
+                <th className="px-3 py-1.5 text-left font-medium">Wear</th>
+                <th className="px-3 py-1.5 text-left font-medium">
+                  Realloc / pending
+                </th>
+                <th className="px-3 py-1.5 text-left font-medium">Media err</th>
+                <th className="px-3 py-1.5 text-left font-medium">Power-on</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y">
+              {disks.map((d) => {
+                const sev =
+                  findings.find((f) => f.disk === d.name)?.severity ?? null;
+                return (
+                  <tr key={d.name}>
+                    <td className="px-3 py-1.5">
+                      <div className="font-mono">{d.name}</div>
+                      <div className="text-[10px] text-muted-foreground">
+                        {[d.model, d.serial].filter(Boolean).join(" · ")}
+                      </div>
+                    </td>
+                    <td className="px-3 py-1.5">
+                      {d.smart_available ? (
+                        <span
+                          className={cn(
+                            "inline-flex rounded-full border px-1.5 py-0.5 text-[10px] font-medium",
+                            storageSeverityClass(
+                              d.smart_passed === false ? "critical" : sev,
+                            ),
+                          )}
+                        >
+                          {d.smart_passed === false ? "FAILED" : "passed"}
+                        </span>
+                      ) : (
+                        <span className="text-muted-foreground">
+                          not available
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-3 py-1.5">
+                      {d.temperature_c == null ? "—" : `${d.temperature_c} °C`}
+                    </td>
+                    <td className="px-3 py-1.5">
+                      {d.percentage_used == null
+                        ? "—"
+                        : `${d.percentage_used}% used`}
+                    </td>
+                    <td className="px-3 py-1.5">
+                      {d.reallocated_sectors == null &&
+                      d.pending_sectors == null
+                        ? "—"
+                        : `${d.reallocated_sectors ?? "?"} / ${d.pending_sectors ?? "?"}`}
+                    </td>
+                    <td className="px-3 py-1.5">{d.media_errors ?? "—"}</td>
+                    <td className="px-3 py-1.5">
+                      {fmtPowerOn(d.power_on_hours)}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ApplianceStorageSection({ row }: { row: ApplianceRow }) {
   const qc = useQueryClient();
   const [pending, setPending] = useState<{
@@ -4137,6 +4364,7 @@ const HOSTCFG_PLANE_LABELS: Record<string, string> = {
   firewall: "Firewall",
   timezone: "Timezone",
   removable: "Removable disks",
+  netif: "Network interfaces",
   apt: "APT",
   console_mode: "Console mode",
 };
@@ -4154,6 +4382,7 @@ const HOSTCFG_PLANE_LOGS: Record<string, string> = {
   resolver: "resolved-reload.log",
   timezone: "tz-reload.log",
   removable: "removable-reload.log",
+  netif: "netif-reload.log",
   apt: "apt-reload.log",
   console_mode: "verbose-boot-reload.log",
 };
@@ -5052,7 +5281,7 @@ function RevealKubeconfigModal({
                 <div className="flex items-center justify-end gap-2">
                   <button
                     type="button"
-                    onClick={() => navigator.clipboard.writeText(shown)}
+                    onClick={() => void copyOrAlert(shown)}
                     className="rounded-md border bg-background px-3 py-1.5 text-xs hover:bg-muted"
                   >
                     Copy
@@ -6290,6 +6519,7 @@ function ApplianceOsUpgradeSection({
           <div className="flex gap-1 text-xs">
             <button
               type="button"
+              aria-pressed={sourceKind === "uploaded"}
               onClick={() => setSourceKind("uploaded")}
               className={cn(
                 "rounded-md border px-2 py-1",
@@ -6302,6 +6532,7 @@ function ApplianceOsUpgradeSection({
             </button>
             <button
               type="button"
+              aria-pressed={sourceKind === "url"}
               onClick={() => setSourceKind("url")}
               className={cn(
                 "rounded-md border px-2 py-1",

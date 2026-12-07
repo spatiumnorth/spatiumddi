@@ -257,7 +257,7 @@ memfile.
 | Model | Table | Key FKs / constraints |
 |---|---|---|
 | `DHCPServerGroup` | `dhcp_server_group` | unique `name` |
-| `DHCPServer` | `dhcp_server` | `group_id` (`SET NULL`), optional `appliance_id` (`CASCADE`); unique `name`; unique `agent_id` |
+| `DHCPServer` | `dhcp_server` | `server_group_id` (`SET NULL`), optional `appliance_id` (`CASCADE`); unique `name`; unique `agent_id` |
 | `DHCPScope` | `dhcp_scope` | `group_id` + `subnet_id` (`CASCADE`); unique `(group_id, subnet_id)`; optional `pxe_profile_id` (`SET NULL`) |
 | `DHCPPool` | `dhcp_pool` | `scope_id` (`CASCADE`) |
 | `DHCPStaticAssignment` | `dhcp_static_assignment` | `scope_id` (`CASCADE`); unique `(scope_id, mac_address)` and `(scope_id, ip_address)` |
@@ -392,6 +392,14 @@ The reconciler FKs live on the IPAM rows: e.g.
 `tailscale_tenant_id`, `vsphere_target_id`, `unifi_controller_id`, `cloud_endpoint_id`,
 `opnsense_router_id` (all `CASCADE`), with parallel columns on `IPBlock`
 and `Subnet` where the mirror creates structure.
+
+The commercial-DDI mirror (#4729) is the exception to that last paragraph: it
+mirrors into its own store, never into IPAM. `DDIMirrorTarget`
+(`ddi_mirror_target`: source URL, Fernet-encrypted password, interval, last sync
+state and per-run report) owns `DDIMirrorObject` rows (`ddi_mirror_object`: kind,
+the source's own object ref, name, view, value, comment, extra data) through a
+`CASCADE` FK, unique on `(target_id, kind, source_ref)`. No IPAM / DNS / DHCP
+table carries a column for it.
 
 The NetBox importer (`models` provenance columns, not a continuous
 mirror) and the cloud DNS drivers are documented in

@@ -9,6 +9,11 @@ const SITES: [string, RegExp][] = [
   ["pages/admin/DHCPImportPage.tsx", /<\/strong> (pools|reservations|classes)/],
   ["pages/logs/DNSThreatTab.tsx", /\} (windows|subdomains|samples)/],
   ["pages/logs/DNSThreatTab.tsx", /\bclients scored/],
+  // #5195
+  ["pages/logs/DNSThreatTab.tsx", /payload-bearing qtypes/],
+  ["components/ipam/FreeSpaceBand.tsx", /more free ranges/],
+  ["components/ipam/FreeSpaceTreemap.tsx", /more free ranges/],
+  ["pages/network/BgpFootprintTab.tsx", /peering ports at/],
 ];
 
 describe("count of one in the singular (#4888)", () => {
