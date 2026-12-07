@@ -13,6 +13,7 @@
 <p align="center">
   <a href="https://github.com/spatiumnorth/spatiumddi/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/spatiumnorth/spatiumddi/ci.yml?branch=main&label=CI" alt="CI"/></a>
   <a href="https://github.com/spatiumnorth/spatiumddi/security/code-scanning"><img src="https://img.shields.io/badge/security-CodeQL-1f6feb" alt="CodeQL"/></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/spatiumnorth/spatiumddi"><img src="https://api.scorecard.dev/projects/github.com/spatiumnorth/spatiumddi/badge" alt="OpenSSF Scorecard"/></a>
   <a href="https://github.com/spatiumnorth/spatiumddi/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License"/></a>
   <a href="https://www.spatiumddi.com"><img src="https://img.shields.io/badge/docs-spatiumddi.com-informational" alt="Docs"/></a>
   <img src="https://img.shields.io/badge/status-release%20candidate-blue" alt="Status"/>
@@ -481,10 +482,12 @@ register with the control plane. Two ways to provide it:
 **Pairing code (recommended).** Easy to type, even over an
 IPMI / serial console.
 
-1. On the control plane, open **Appliance → Pairing** and
-   click **New pairing code**. Pick the agent kind (DNS /
-   DHCP / DNS + DHCP for combined boxes), an optional server
-   group, and an expiry (15 min default).
+1. On the control plane, open **Appliance → Fleet → Pairing codes** and
+   click **New pairing code**. Pick a flavour (Ephemeral or
+   Persistent), an expiry (15 min default for ephemeral), and for
+   persistent codes a max-claims limit, plus an optional note.
+   Codes carry no agent kind or server group; assign roles from
+   the Fleet tab after the node is approved.
 2. The UI shows an 8-digit code with a live countdown.
 3. On the agent appliance's installer, pick "Pairing code"
    at the **Bootstrap method** prompt and type the 8 digits.
@@ -939,6 +942,7 @@ Full docs at **[www.spatiumddi.com](https://www.spatiumddi.com)** — republishe
 | [BGP Looking Glass](docs/features/LOOKING_GLASS.md) | Receive-only GoBGP collector, Sessions + Routes grids, IPAM / ASN / VRF linkage, `bgp_lg_*` alerts |
 | [E911 dispatchable location](docs/features/E911.md) | SpatiumDDI as a Location Information Server — ERLs, bindings, HELD / PIDF-LO, DHCP options 99 / 123 |
 | [Operator Copilot](docs/features/COPILOT.md) | Provider failover, per-provider prompts and tool allowlists, the tool registry, MCP endpoint, chat surface, reliability guards, token caps |
+| [Verifying a release](docs/deployment/RELEASE_VERIFICATION.md) | `cosign verify` for images and the Helm chart, signed SBOMs, build provenance — keyless, with the exact certificate identity |
 | [Privacy](docs/PRIVACY.md) | The privacy statement, and the normative table of every outbound connection the software can make — its default and what it sends |
 
 ---

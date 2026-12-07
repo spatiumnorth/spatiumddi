@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useId, useState } from "react";
+import { tabListProps, tabProps } from "@/components/ui/tabs";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -18,6 +19,11 @@ import {
   type BackupManifestPreviewResponse,
   type BackupRestoreResponse,
 } from "@/lib/api";
+import {
+  markRestoreInFlight,
+  clearRestoreInFlight,
+} from "@/lib/restoreInFlight";
+import { FormError } from "@/components/ui/form-error";
 import { BackupSectionsPicker } from "./BackupSectionsPicker";
 import { BackupTargetsSection } from "./BackupTargetsSection";
 import { FactoryResetSection } from "./FactoryResetSection";
@@ -46,6 +52,7 @@ type Tab = "manual" | "destinations" | "drills" | "factory-reset";
 
 export function BackupPage() {
   const [tab, setTab] = useState<Tab>("manual");
+  const tabsId = useId();
   // Every backup route requires a superadmin (server-side, authoritative);
   // the page only stops offering writes the API will refuse (#2204).
   const { data: me } = useQuery({
@@ -71,7 +78,10 @@ export function BackupPage() {
           <strong>Factory Reset</strong> — wipe configuration back to defaults
           per-section or everything-at-once.
         </p>
-        <div className="-mb-px mt-3 flex gap-1 border-b">
+        <div
+          className="-mb-px mt-3 flex gap-1 border-b"
+          {...tabListProps("Backup sections", { manual: true })}
+        >
           {(
             [
               ["manual", "Manual"],
@@ -83,6 +93,7 @@ export function BackupPage() {
             <button
               key={key}
               type="button"
+              {...tabProps(tabsId, key, tab === key)}
               onClick={() => setTab(key)}
               className={`-mb-px border-b-2 px-3 py-1.5 text-sm ${
                 tab === key
@@ -256,10 +267,10 @@ function CreateBackupCard() {
             {downloadMut.isPending ? "Building…" : "Build + download"}
           </button>
           {downloadMut.isError && (
-            <span className="text-xs text-destructive">
+            <FormError>
               {(downloadMut.error as Error)?.message ||
                 "Backup failed — see api logs."}
-            </span>
+            </FormError>
           )}
           {downloadMut.isSuccess && (
             <span className="text-xs text-emerald-600 dark:text-emerald-400">
@@ -300,9 +311,19 @@ function RestoreBackupCard() {
     },
   });
 
+  // A restore revokes every session (the restored auth tables replace the
+  // live ones), so this response may never arrive: the next call 401s and
+  // the page jumps to sign-in. The flag tells the sign-in page why, and the
+  // outcome is read back from the audit row after signing in (#4676).
+  const lastRestore = useQuery({
+    queryKey: ["backup", "last-restore"],
+    queryFn: () => backupApi.lastRestore(),
+    retry: false,
+  });
   const restoreMut = useMutation({
     mutationFn: () => {
       if (!file) throw new Error("no archive selected");
+      markRestoreInFlight();
       return backupApi.restore(
         file,
         passphrase,
@@ -310,7 +331,18 @@ function RestoreBackupCard() {
         mode === "selective" ? sections : undefined,
       );
     },
-    onSuccess: setOutcome,
+    onSuccess: (data) => {
+      clearRestoreInFlight();
+      setOutcome(data);
+    },
+    onError: (err: unknown) => {
+      // No response at all is the connection the restore itself cut, so the
+      // note stays. Any answer, a 401 included, means the restore did not run:
+      // a 401 on the POST is a session that ended BEFORE Apply.
+      const status = (err as { response?: { status?: number } })?.response
+        ?.status;
+      if (status) clearRestoreInFlight();
+    },
   });
 
   function onPickFile(f: File | null) {
@@ -405,9 +437,9 @@ function RestoreBackupCard() {
           </div>
         )}
         {previewError && (
-          <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+          <FormError className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
             {previewError}
-          </div>
+          </FormError>
         )}
         {preview && <ManifestPreview preview={preview} />}
 
@@ -420,13 +452,13 @@ function RestoreBackupCard() {
           />
         )}
         {restoreRefused && (
-          <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+          <FormError className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
             This archive cannot be restored:{" "}
             {preview?.restore_refusal ?? "the restore refuses it"}
-          </div>
+          </FormError>
         )}
         {selectiveBlockedByPlainFormat && (
-          <div className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
+          <FormError className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive">
             Selective restore needs an archive whose database dump is in
             pg_dump&rsquo;s custom format.{" "}
             {dumpFormat === "plain" ? (
@@ -440,7 +472,7 @@ function RestoreBackupCard() {
             — switch to <em>Full restore</em>, or take a regular backup of the
             source install on a current build with <em>Exclude secrets</em>{" "}
             unticked.
-          </div>
+          </FormError>
         )}
 
         <Field label="Passphrase" required>
@@ -492,13 +524,23 @@ function RestoreBackupCard() {
             {restoreMut.isPending ? "Restoring…" : "Apply restore"}
           </button>
           {restoreMut.isError && (
-            <span className="text-xs text-destructive">
+            <FormError>
               {formatApiError(restoreMut.error, "Restore failed.")}
-            </span>
+            </FormError>
           )}
         </div>
 
         {outcome && <RestoreResultCard outcome={outcome} />}
+        {!outcome && lastRestore.data && (
+          <RestoreResultCard
+            outcome={lastRestore.data}
+            heading={`Last restore, ${new Date(lastRestore.data.performed_at).toLocaleString()}${
+              lastRestore.data.performed_by
+                ? ` by ${lastRestore.data.performed_by}`
+                : ""
+            }`}
+          />
+        )}
       </form>
     </section>
   );
@@ -562,12 +604,18 @@ function Row({
   );
 }
 
-function RestoreResultCard({ outcome }: { outcome: BackupRestoreResponse }) {
+function RestoreResultCard({
+  outcome,
+  heading = "Restore complete",
+}: {
+  outcome: BackupRestoreResponse;
+  heading?: string;
+}) {
   const warnings = outcome.warnings ?? [];
   return (
     <div className="space-y-2">
       <div className="rounded-md border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
-        <div className="mb-1 font-medium">Restore complete</div>
+        <div className="mb-1 font-medium">{heading}</div>
         <div className="space-y-0.5">
           <div>Duration: {outcome.duration_ms} ms</div>
           {outcome.pre_restore_safety_path && (

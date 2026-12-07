@@ -11,6 +11,7 @@ import {
 } from "lucide-react";
 
 import { bgpApi } from "@/lib/api";
+import { countNoun } from "@/lib/count-noun";
 import { safeExternalHref } from "@/lib/safeUrl";
 import { cn } from "@/lib/utils";
 
@@ -297,7 +298,7 @@ function IxpPresenceSection({ asn }: { asn: number }) {
         title="IXP presence"
         subtitle={
           q.data?.available
-            ? `${q.data.ixp_count ?? 0} peering ports at ${grouped.length} IXes`
+            ? `${countNoun(q.data.ixp_count ?? 0, "peering port")} at ${countNoun(grouped.length, "IX", "IXes")}`
             : "IXP membership from PeeringDB"
         }
       />
@@ -402,7 +403,10 @@ function SectionLoading() {
 
 function SectionError({ msg }: { msg: string }) {
   return (
-    <div className="rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-xs text-destructive">
+    <div
+      role="alert"
+      className="rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-xs text-destructive"
+    >
       {msg}
     </div>
   );
