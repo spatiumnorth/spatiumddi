@@ -1317,6 +1317,12 @@ def drain_housekeeping(timeout_s: float) -> bool:
 # ``unknown`` when no row accepts the credential). Mirrors
 # ``REVOCATION_HEADER`` in ``backend/app/api/v1/appliance/supervisor.py``.
 REVOCATION_HEADER = "X-Spatium-Revocation"
+# #5175 — a 403 whose certificate has expired and whose session token did not
+# verify either (with a valid token the control plane renews the cert on the
+# heartbeat instead). Not a revocation (no strike): the node keeps serving, and
+# the operator is told in the log what to do.
+CERT_ERROR_HEADER = "X-Spatium-Cert-Error"
+CERT_EXPIRED_CODE = "supervisor_cert_expired"
 # The 403 details a control plane from before the header answered for the
 # same two refusals. Recognised so a supervisor upgraded ahead of its
 # control plane still stops when it is revoked or deleted.
@@ -1332,6 +1338,14 @@ def _refusal_detail(resp: httpx.Response) -> str | None:
     except (ValueError, AttributeError):
         return None
     return detail if isinstance(detail, str) else None
+
+
+def _cert_expired(resp: httpx.Response) -> bool:
+    """True when the control plane refused with the expired-certificate code
+    (#5175): the header, or the code leading the detail."""
+    if resp.headers.get(CERT_ERROR_HEADER, "").strip().lower() == CERT_EXPIRED_CODE:
+        return True
+    return (_refusal_detail(resp) or "").startswith(CERT_EXPIRED_CODE)
 
 
 def revocation_reason(resp: httpx.Response) -> str | None:
@@ -1560,6 +1574,8 @@ def heartbeat_once(
 
     read_timeout = float(hold_s) + 10.0
     resp = None
+    # #4428 — when this request leaves; a netif confirm must postdate the apply.
+    request_sent_at = time.time()
     # Two attempts at most: the node-local Service, then (when that had no
     # answer) the fallback target, in the same call so a node whose api pod is
     # away loses one connect timeout, not a whole heartbeat interval.
@@ -1611,6 +1627,19 @@ def heartbeat_once(
     if resp is None:
         return None
     revocation = revocation_reason(resp)
+    if revocation is None and resp.status_code == 403 and _cert_expired(resp):
+        log.error(
+            "supervisor.heartbeat.cert_expired",
+            code=CERT_EXPIRED_CODE,
+            detail=_refusal_detail(resp),
+            appliance_id=str(appliance_id),
+            action=(
+                "the session token was not accepted either, so the control plane "
+                "cannot renew the certificate; revoke this appliance on the Fleet "
+                "page so it registers again. Role services keep serving"
+            ),
+        )
+        return False
     if revocation is None and resp.status_code in (403, 404):
         # #2798 — a refusal that is NOT the control plane's revocation
         # answer: a 404 (a proxy, an api whose router is not mounted, an
@@ -1901,6 +1930,15 @@ def heartbeat_once(
     # appliance row rather than from platform settings.
     if appliance_state.maybe_fire_removable_reload(body_out.get("removable_settings")):
         log.info("supervisor.heartbeat.removable_trigger_fired")
+    # #4428 — additional network interfaces (per-appliance). Applied with
+    # a rollback: the heartbeat response we are handling right now is the
+    # proof the node still reaches the control plane, so it also confirms.
+    if appliance_state.maybe_fire_netif_reload(body_out.get("netif_settings")):
+        log.info("supervisor.heartbeat.netif_trigger_fired")
+    if appliance_state.maybe_confirm_netif(
+        body_out.get("netif_settings"), request_sent_at
+    ):
+        log.info("supervisor.heartbeat.netif_confirmed")
 
     # #272 Phase 7b — control-plane promote/demote. The host-side runner
     # (spatium-cluster-join) reconfigures k3s + reports back via the

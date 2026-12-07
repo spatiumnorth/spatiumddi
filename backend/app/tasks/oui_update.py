@@ -249,7 +249,9 @@ def auto_update_oui_database(self: object) -> dict[str, Any]:  # type: ignore[ty
         raise
 
 
-@celery_app.task(name="app.tasks.oui_update.update_oui_database_now", bind=True)
+@celery_app.task(
+    name="app.tasks.oui_update.update_oui_database_now", bind=True, ignore_result=False
+)
 def update_oui_database_now(self: object) -> dict[str, Any]:  # type: ignore[type-arg]
     """Manual kick from the Settings UI — ignores the interval gate but
     still requires the feature to be enabled."""

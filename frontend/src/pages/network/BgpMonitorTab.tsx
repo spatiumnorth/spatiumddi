@@ -10,6 +10,7 @@ import {
 } from "@/lib/api";
 import { Modal } from "@/components/ui/modal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { FormError } from "@/components/ui/form-error";
 import { HeaderButton } from "@/components/ui/header-button";
 import { cn } from "@/lib/utils";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
@@ -106,7 +107,6 @@ export function BgpMonitorTab({
       setErr(null);
       invalidate();
     },
-    onError: (e) => setErr(errMsg(e, "Could not add prefix")),
   });
 
   const delM = useMutation({
@@ -135,15 +135,23 @@ export function BgpMonitorTab({
 
   const prefixes = prefixesQ.data ?? [];
   const hijacks = hijacksQ.data ?? [];
+  // A refused Add is said inside Track a prefix while it is open (#5124);
+  // once it is closed (Cancel, or Esc while the Add was in flight) the tab
+  // says it, so the reason is never dropped.
+  const tabErr =
+    err ??
+    (!addOpen && addM.isError
+      ? errMsg(addM.error, "Could not add prefix")
+      : null);
 
   return (
     <div className="space-y-6">
-      {err && (
+      {tabErr && (
         <div
           role="alert"
           className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-400"
         >
-          {err}
+          {tabErr}
         </div>
       )}
 
@@ -285,6 +293,7 @@ export function BgpMonitorTab({
             variant="primary"
             onClick={() => {
               setErr(null);
+              addM.reset();
               setAddOpen(true);
             }}
             {...writeGate}
@@ -375,6 +384,11 @@ export function BgpMonitorTab({
               Manually tracked prefixes are never auto-removed by the reconcile
               sweep. The expected origin is this ASN's number.
             </p>
+            {addM.isError && (
+              <FormError>
+                {errMsg(addM.error, "Could not add prefix")}
+              </FormError>
+            )}
             <div className="flex justify-end gap-2">
               <HeaderButton
                 variant="secondary"

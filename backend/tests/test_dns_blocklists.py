@@ -183,6 +183,30 @@ async def test_bulk_add_entries_dedupes(client: AsyncClient, db_session: AsyncSe
 
 
 @pytest.mark.asyncio
+async def test_bulk_add_skips_name_longer_than_stored_column(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#5211: an over-long name is skipped, not a 422 that drops the batch."""
+    _, token = await _make_user(db_session, superadmin=True, username="blbulklong")
+    headers = {"Authorization": f"Bearer {token}"}
+    resp = await client.post("/api/v1/dns/blocklists", json={"name": "bulk-long"}, headers=headers)
+    bl_id = resp.json()["id"]
+    too_long = ".".join(["a" * 60] * 9) + ".com"  # 553 characters
+    assert len(too_long) > 512
+
+    resp = await client.post(
+        f"/api/v1/dns/blocklists/{bl_id}/entries/bulk",
+        json={"domains": [too_long, "ok.example.com"]},
+        headers=headers,
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json() == {"added": 1, "skipped": 1, "total": 2}
+
+    resp = await client.get(f"/api/v1/dns/blocklists/{bl_id}/entries", headers=headers)
+    assert [e["domain"] for e in resp.json()["items"]] == ["ok.example.com"]
+
+
+@pytest.mark.asyncio
 async def test_exception_crud(client: AsyncClient, db_session: AsyncSession) -> None:
     _, token = await _make_user(db_session, superadmin=True, username="blexc")
     headers = {"Authorization": f"Bearer {token}"}
@@ -613,3 +637,59 @@ async def test_toggling_the_flag_restamps_existing_feed_rows(
         .all()
     )
     assert all(r.is_wildcard for r in rows2)
+
+
+@pytest.mark.asyncio
+async def test_over_long_domain_422_names_the_limit(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#5211: an Add of a name over 512 characters says it is too long."""
+    _, token = await _make_user(db_session, superadmin=True, username="bllongadd")
+    headers = {"Authorization": f"Bearer {token}"}
+    resp = await client.post("/api/v1/dns/blocklists", json={"name": "add-long"}, headers=headers)
+    bl_id = resp.json()["id"]
+    name = ".".join(["a" * 60] * 9) + ".com"
+    for path in ("entries", "exceptions"):
+        resp = await client.post(
+            f"/api/v1/dns/blocklists/{bl_id}/{path}", json={"domain": name}, headers=headers
+        )
+        assert resp.status_code == 422, resp.text
+        assert "too long" in resp.json()["detail"] and "512" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_add_of_a_512_character_name_is_stored_and_audited(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#5211: a name of exactly 512 characters is accepted by a single Add and
+    an Add exception; the audit row's display label, which also carries the
+    list's name, is clipped to its 500-character column instead of failing
+    the save."""
+    from sqlalchemy import select
+
+    from app.models.audit import AuditLog
+
+    _, token = await _make_user(db_session, superadmin=True, username="bl512add")
+    headers = {"Authorization": f"Bearer {token}"}
+    resp = await client.post("/api/v1/dns/blocklists", json={"name": "add-512"}, headers=headers)
+    bl_id = resp.json()["id"]
+    name = ".".join(["a" * 62] * 8) + ".abcd.com"
+    assert len(name) == 512
+    for path in ("entries", "exceptions"):
+        resp = await client.post(
+            f"/api/v1/dns/blocklists/{bl_id}/{path}", json={"domain": name}, headers=headers
+        )
+        assert resp.status_code == 201, resp.text
+    rows = (
+        (
+            await db_session.execute(
+                select(AuditLog.resource_display).where(
+                    AuditLog.resource_type.in_(["dns_blocklist_entry", "dns_blocklist_exception"])
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert rows and all(len(r) <= 500 for r in rows)
+    assert any(r.endswith("…") for r in rows)

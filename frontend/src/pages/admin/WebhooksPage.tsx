@@ -702,10 +702,23 @@ export function WebhooksPage() {
 
   const test = useMutation({
     mutationFn: (id: string) => webhooksApi.test(id),
+    // Each answer is a freshly inserted live region (#5123): a failure after
+    // a delivery, or the same failure twice, is read out again.
+    onMutate: (id) => {
+      setTestFlash((prev) => {
+        const { [id]: _drop, ...rest } = prev;
+        return rest;
+      });
+    },
     onSuccess: (result, id) => {
       setTestFlash((prev) => ({ ...prev, [id]: result }));
+      // A delivery clears itself; a failure stays until the next Test, as
+      // the Settings Test chips do (#4966). The timer only removes the answer
+      // it was set for, never a later Test's.
+      if (result.status !== "ok") return;
       window.setTimeout(() => {
         setTestFlash((prev) => {
+          if (prev[id] !== result) return prev;
           const { [id]: _drop, ...rest } = prev;
           return rest;
         });
@@ -830,6 +843,7 @@ export function WebhooksPage() {
 
                 {testFlash[s.id] && (
                   <div
+                    role={testFlash[s.id]!.status === "ok" ? "status" : "alert"}
                     className={cn(
                       "border-b px-3 py-2 text-xs",
                       testFlash[s.id]!.status === "ok"

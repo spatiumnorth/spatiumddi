@@ -22,6 +22,7 @@ import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, useFreshRow } from "@/hooks/useFreshRow";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
+import { UngroupedServerNote } from "./UngroupedServerNote";
 
 const REASON_LABELS: Record<DHCPMACBlockReason, string> = {
   rogue: "Rogue device",
@@ -146,12 +147,7 @@ export function MacBlocksTab({ groupId }: { groupId: string }) {
   }, [blocks, filter]);
 
   if (!groupId) {
-    return (
-      <p className="p-6 text-center text-sm text-muted-foreground">
-        MAC blocks are configured on the server group — attach this server to a
-        group first.
-      </p>
-    );
+    return <UngroupedServerNote what="MAC blocks" />;
   }
 
   return (

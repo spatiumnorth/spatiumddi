@@ -13,7 +13,7 @@ Three operator-facing surfaces:
   with k3s manifest-side host mount). Returns no sources when the
   bind mount is absent — that's the expected state on docker /
   K8s control planes and on agent-only appliances. Read-only.
-* **Self-test** — runs a battery of checks ("DNS resolves",
+* **Self-test** — runs a battery of checks ("resolver answers",
   "kubeapi reachable via ServiceAccount", "all spatium pods
   healthy", "optional roles present"). Self-test runs inside the
   api worker; the api uses a single uvicorn worker so any check
