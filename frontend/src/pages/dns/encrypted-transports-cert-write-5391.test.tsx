@@ -89,7 +89,7 @@ async function pointer(certWrite: boolean) {
     </QueryClientProvider>,
   );
   const link = await screen.findByRole("link", {
-    name: "Appliance → Fleet → Web UI Certificate",
+    name: "Manage certificates",
   });
   return link.parentElement?.textContent ?? "";
 }

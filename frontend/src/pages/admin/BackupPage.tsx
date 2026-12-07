@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useId, useState } from "react";
+import { tabListProps, tabProps } from "@/components/ui/tabs";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -51,6 +52,7 @@ type Tab = "manual" | "destinations" | "drills" | "factory-reset";
 
 export function BackupPage() {
   const [tab, setTab] = useState<Tab>("manual");
+  const tabsId = useId();
   // Every backup route requires a superadmin (server-side, authoritative);
   // the page only stops offering writes the API will refuse (#2204).
   const { data: me } = useQuery({
@@ -76,7 +78,10 @@ export function BackupPage() {
           <strong>Factory Reset</strong> — wipe configuration back to defaults
           per-section or everything-at-once.
         </p>
-        <div className="-mb-px mt-3 flex gap-1 border-b">
+        <div
+          className="-mb-px mt-3 flex gap-1 border-b"
+          {...tabListProps("Backup sections", { manual: true })}
+        >
           {(
             [
               ["manual", "Manual"],
@@ -88,6 +93,7 @@ export function BackupPage() {
             <button
               key={key}
               type="button"
+              {...tabProps(tabsId, key, tab === key)}
               onClick={() => setTab(key)}
               className={`-mb-px border-b-2 px-3 py-1.5 text-sm ${
                 tab === key

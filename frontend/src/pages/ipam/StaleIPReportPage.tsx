@@ -27,8 +27,21 @@ const BULK_CAP = 5000;
 
 // The route's gate (#2521, #3058, #3906): write on subnets, or a write grant
 // on an address set (#103), whose delegate the route admits and holds to each
-// row its set covers (the rest come back in ``skipped``).
+// row its set covers; every other counted row, including those of subnets
+// it cannot write, is counted as skipped (#5160).
 const DEPRECATE_DENIED = "Requires write permission on subnets";
+
+/** ", skipped K" plus how many of those the caller may not write (#5160):
+ * a delegate's "Deprecate all N" counts rows of the whole filter, and the
+ * server returns the ones outside its grants as skipped. */
+function skippedText(res: StaleIPDeprecateResponse): string {
+  const skipped = res.skipped_count ?? res.skipped.length;
+  if (skipped === 0) return "";
+  const denied = res.skipped_not_permitted ?? 0;
+  return denied > 0
+    ? `, skipped ${skipped} (${denied} outside your write permission)`
+    : `, skipped ${skipped}`;
+}
 
 const inputCls =
   "rounded-md border bg-background px-2 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-ring";
@@ -191,10 +204,7 @@ export function StaleIPReportPage() {
         >
           <span>
             Deprecated {lastResult.deprecated_count} IP(s)
-            {lastResult.skipped.length > 0
-              ? `, skipped ${lastResult.skipped.length}`
-              : ""}
-            .
+            {skippedText(lastResult)}.
             {lastResult.capped
               ? ` Hit the ${BULK_CAP}-row per-call limit — more matches remain. Run "Deprecate all" again to continue.`
               : ""}

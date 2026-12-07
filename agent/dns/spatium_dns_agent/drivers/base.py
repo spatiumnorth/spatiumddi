@@ -98,12 +98,13 @@ class DriverBase(ABC):
         """
 
     def plan_op_batches(self, ops: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-        """Split ``ops`` into consecutive runs that :meth:`apply_record_op_batch`
-        may apply together (#5025).
+        """Split ``ops`` into runs that :meth:`apply_record_op_batch` may apply
+        together (#5025).
 
-        Order is never changed: concatenating the runs gives ``ops`` back. The
-        default is one run per op, so a driver that cannot batch keeps the
-        per-op path."""
+        Every op is in exactly one run, and the ops of one zone keep their
+        order; a driver may move an op ahead of another ZONE's ops to join its
+        zone's run (#5251). The default is one run per op, in order, so a
+        driver that cannot batch keeps the per-op path."""
         return [[op] for op in ops]
 
     def apply_record_op_batch(self, ops: list[dict[str, Any]]) -> list[dict[str, Any] | None]:

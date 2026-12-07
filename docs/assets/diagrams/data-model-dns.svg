@@ -75,7 +75,7 @@
   <text x="195" y="319" text-anchor="middle" font-size="14" font-weight="600" fill="#ffffff">DNSZone</text>
   <text x="290" y="310" font-size="12" font-weight="600" fill="#334155"
         font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">dns_zone</text>
-  <text x="290" y="328" font-size="12" fill="#475569">authoritative / secondary / stub / forward</text>
+  <text x="290" y="328" font-size="12" fill="#475569">primary / secondary / stub / forward</text>
 
   <path d="M 118 336 V 370" stroke="#cbd5e1" stroke-width="2" fill="none"/>
   <path d="M 118 370 H 136" stroke="#cbd5e1" stroke-width="2" fill="none"/>
