@@ -1,3 +1,4 @@
+import { copyOrAlert } from "@/lib/clipboard";
 import { useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import {
@@ -11,6 +12,7 @@ import {
 } from "lucide-react";
 
 import { ReauthFields } from "@/components/ReauthFields";
+import { FormError } from "@/components/ui/form-error";
 import {
   NEEDS_SUPERADMIN,
   permissionGate,
@@ -65,12 +67,9 @@ export function AgentBootstrapKeysSection() {
   });
 
   const copy = async (which: "dns" | "dhcp", value: string) => {
-    try {
-      await navigator.clipboard.writeText(value);
+    if (await copyOrAlert(value)) {
       setCopied(which);
       setTimeout(() => setCopied(null), 1500);
-    } catch {
-      /* clipboard not available — operator can still select+copy */
     }
   };
 
@@ -118,10 +117,13 @@ export function AgentBootstrapKeysSection() {
             </p>
           )}
           {reveal.isError && (
-            <div className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2 text-xs text-destructive">
-              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <FormError className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2 text-xs text-destructive">
+              <AlertCircle
+                aria-hidden="true"
+                className="mt-0.5 h-3.5 w-3.5 shrink-0"
+              />
               <span>{formatApiError(reveal.error)}</span>
-            </div>
+            </FormError>
           )}
           <button
             type="submit"

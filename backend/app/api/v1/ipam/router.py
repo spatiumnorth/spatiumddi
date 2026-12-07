@@ -32,6 +32,7 @@ from app.core.dns_names import (
     MAX_NAME_LEN,
     bind_check_names_error,
     host_in_zone_error,
+    host_in_zone_error_for_user,
     publishable_host_owner_error,
     validate_fqdn,
     validate_host_label,
@@ -461,6 +462,10 @@ _IPAM_GATE = require_any_resource_or_scoped(
     # Type-level grants: the route's own type(s), never "any IPAM type" (#3058).
     route_types=_IPAM_ROUTE_TYPES,
     audit_types=_IPAM_AUDIT_TYPES,
+    # An address is read by its own id, so the subnet is not in the path (#5206):
+    # a read scoped to one subnet reaches the gate, and ``get_address`` checks
+    # it against the address's subnet.
+    scoped_read_routes={"subnet": frozenset({"GET /addresses/{address_id}"})},
 )
 
 router = APIRouter(dependencies=[Depends(_IPAM_GATE)])
@@ -2954,23 +2959,43 @@ async def _operator_ptr_twin(
     return None
 
 
-def _name_too_long_for_zone(ip: IPAddress, zone_domain: str, strict: bool) -> bool:
+def _name_too_long_for_zone(
+    ip: IPAddress,
+    zone_domain: str,
+    strict: bool,
+    *,
+    user: User | None = None,
+    zone_id: uuid.UUID | None = None,
+) -> bool:
     """True when ``<hostname>.<zone>`` is not a publishable DNS name (#2072, #2918).
 
     Past 253 characters, or an owner the record API's check-names rule refuses
     in that zone (an underscore label in the zone's own name).
 
     ``strict`` raises the 422 instead (the request paths); otherwise the
-    caller skips the zone, and this logs why.
+    caller skips the zone, and this logs why. The 422 names the zone only to a
+    ``user`` who can read it.
     """
     err = host_in_zone_error(ip.hostname or "", zone_domain, field="hostname")
     if err is None:
         return False
-    # Read by importers that report what they published (#2921); not a
-    # mapped column, lives for this request.
-    ip._dns_skip_reason = err  # type: ignore[attr-defined]
+    # What the caller is told (the 422, and the reason an importer reports,
+    # #2921) names the zone only if ``user`` can read it. ``err`` keeps the
+    # full text for the server log below.
+    told = err
+    if user is not None and zone_id is not None:
+        told = (
+            host_in_zone_error_for_user(
+                ip.hostname or "",
+                zone_domain,
+                name_zone=user_has_permission(user, "read", "dns_zone", str(zone_id)),
+            )
+            or err
+        )
+    # Not a mapped column, lives for this request.
+    ip._dns_skip_reason = told  # type: ignore[attr-defined]
     if strict:
-        raise HTTPException(status_code=422, detail=err)
+        raise HTTPException(status_code=422, detail=told)
     logger.warning(
         "ipam_dns_name_too_long",
         ip=str(ip.address),
@@ -3116,6 +3141,7 @@ async def _sync_dns_record(
     *,
     backfill_reverse_zone: bool = True,
     strict: bool = False,
+    refusal_user: User | None = None,
     skip_own_alias: bool = False,
     skip_create: frozenset[tuple[str, uuid.UUID]] = frozenset(),
     skip_existing: frozenset[uuid.UUID] = frozenset(),
@@ -3307,7 +3333,9 @@ async def _sync_dns_record(
     primary_too_long = (
         bool(zone_domain)
         and not primary_unpublishable
-        and _name_too_long_for_zone(ip, zone_domain, strict)
+        and _name_too_long_for_zone(
+            ip, zone_domain, strict, user=refusal_user, zone_id=effective_zone_id
+        )
     )
     fqdn = (
         f"{ip.hostname}.{zone_domain}"
@@ -3363,7 +3391,9 @@ async def _sync_dns_record(
                     continue  # #2072 / unpublishable owner — logged above
             elif owner_err is not None:
                 continue  # unpublishable owner — logged above
-            elif _name_too_long_for_zone(ip, target.name.rstrip("."), strict):
+            elif _name_too_long_for_zone(
+                ip, target.name.rstrip("."), strict, user=refusal_user, zone_id=desired_zone_id
+            ):
                 continue  # #2072 — an extra zone the name does not fit in
             authored_zone_ids.append(desired_zone_id)
     desired_zone_ids = authored_zone_ids
@@ -7739,7 +7769,13 @@ class StaleIPDeprecateRequest(BaseModel):
 class StaleIPDeprecateResponse(BaseModel):
     batch_id: uuid.UUID
     deprecated_count: int
+    # The skipped rows the caller may read, by id (at most
+    # ``MAX_BULK_DEPRECATE``). ``skipped_count`` counts every skipped row,
+    # named or not, and ``skipped_not_permitted`` how many of those the
+    # caller's write grants do not cover (#5160).
     skipped: list[uuid.UUID] = []
+    skipped_count: int = 0
+    skipped_not_permitted: int = 0
     # True when ``all_matching`` hit the server-side cap — the operator
     # should re-run to sweep the remainder.
     capped: bool = False
@@ -7761,10 +7797,19 @@ async def deprecate_stale_ips(
     status flips to ``deprecated`` and ``user_modified_at`` is stamped so a
     later discovery / integration sweep won't silently un-deprecate it.
     Each row is also held to the caller's write grants (subnet-wide write
-    or a covering address set); rows outside them are returned in
-    ``skipped``.
+    or a covering address set); rows outside them, including every
+    matching row of a subnet the caller cannot write, are skipped and
+    counted in ``skipped_count`` / ``skipped_not_permitted``, so deprecated
+    plus skipped reaches the report's total (#5160). ``skipped`` names a
+    filter-selected row only when the caller may read its subnet; the rest
+    are counted, never named.
     """
-    from app.services.ipam.stale_ips import MAX_BULK_DEPRECATE, select_stale_ip_ids
+    from app.services.ipam.stale_ips import (
+        MAX_BULK_DEPRECATE,
+        count_stale_ips,
+        select_stale_id_subnet_pairs,
+        select_stale_ip_ids,
+    )
 
     stale_days = max(1, min(body.stale_days, 3650))
     now = datetime.now(UTC)
@@ -7792,7 +7837,24 @@ async def deprecate_stale_ips(
             )
         return set_gate_cache[sid]
 
+    # A filter-selected row is named in ``skipped`` only to a caller who may
+    # read it; hand-picked ``ip_ids`` came from the caller, so echoing them
+    # back says nothing new (#5160).
+    reads_all = user_has_permission(current_user, "read", "subnet") or user_has_permission(
+        current_user, "read", "ip_address"
+    )
+
+    def _nameable(sid: uuid.UUID) -> bool:
+        return (
+            not body.all_matching
+            or reads_all
+            or user_has_permission(current_user, "read", "subnet", sid)
+        )
+
     capped = False
+    unwritable_count = 0
+    skipped: list[uuid.UUID] = []
+    not_permitted = 0
     if body.all_matching:
         # Fetch one past the cap so "exactly at cap, no remainder" doesn't
         # read as capped — a false "re-run to finish" prompt otherwise.
@@ -7808,9 +7870,31 @@ async def deprecate_stale_ips(
         )
         capped = len(ids) > MAX_BULK_DEPRECATE
         ids = ids[:MAX_BULK_DEPRECATE]
+        if writable_subnets is not None:
+            # Rows of subnets the caller cannot write are counted by the
+            # report (and the page's "Deprecate all N") but never selected
+            # above; count them as skipped so every counted row is accounted
+            # for, and name the ones the caller may read (#5160).
+            unwritable_filter: dict[str, Any] = {
+                "stale_days": stale_days,
+                "include_never_seen": body.include_never_seen,
+                "space_id": body.space_id,
+                "block_id": body.block_id,
+                "subnet_id": body.subnet_id,
+                "subnet_ids": scoped_subnets,
+                "exclude_subnet_ids": writable_subnets,
+            }
+            unwritable_count = await count_stale_ips(db, **unwritable_filter)
+            if unwritable_count:
+                for uid, usid in await select_stale_id_subnet_pairs(
+                    db, **unwritable_filter, cap=MAX_BULK_DEPRECATE
+                ):
+                    if _nameable(usid):
+                        skipped.append(uid)
+            not_permitted = unwritable_count
     else:
         ids = list(body.ip_ids or [])
-    if not ids:
+    if not ids and not unwritable_count:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Provide ip_ids or set all_matching=true with a filter that matches rows",
@@ -7823,19 +7907,28 @@ async def deprecate_stale_ips(
         .all()
     )
     deprecated = 0
-    skipped: list[uuid.UUID] = []
+    skipped_count = unwritable_count
+
+    def _skip(ip: IPAddress) -> None:
+        nonlocal skipped_count
+        skipped_count += 1
+        if _nameable(ip.subnet_id) and len(skipped) < MAX_BULK_DEPRECATE:
+            skipped.append(ip.id)
+
     for ip in rows:
         if ip.status != "allocated" or ip.auto_from_lease:
-            skipped.append(ip.id)
+            _skip(ip)
             continue
         if scoped_subnets is not None and ip.subnet_id not in scoped_subnets:
-            skipped.append(ip.id)
+            _skip(ip)
+            not_permitted += 1
             continue
         subnet_writable, set_ranges = await _gate_for(ip.subnet_id)
         if not _user_can_write_ip(
             current_user, int(ipaddress.ip_address(str(ip.address))), subnet_writable, set_ranges
         ):
-            skipped.append(ip.id)
+            _skip(ip)
+            not_permitted += 1
             continue
         # Re-check staleness against the request's window so a row that came
         # back to life after the report page loaded isn't deprecated out from
@@ -7844,7 +7937,7 @@ async def deprecate_stale_ips(
         # ip_ids (the frontend passes the filter it showed the operator).
         is_stale = ip.last_seen_at is not None and ip.last_seen_at < stale_cutoff
         if not is_stale and not (body.include_never_seen and ip.last_seen_at is None):
-            skipped.append(ip.id)
+            _skip(ip)
             continue
         old_status = ip.status
         ip.status = "deprecated"
@@ -7872,7 +7965,7 @@ async def deprecate_stale_ips(
         user=current_user.username,
         batch_id=str(batch_id),
         deprecated=deprecated,
-        skipped=len(skipped),
+        skipped=skipped_count,
         all_matching=body.all_matching,
         capped=capped,
     )
@@ -7880,6 +7973,8 @@ async def deprecate_stale_ips(
         batch_id=batch_id,
         deprecated_count=deprecated,
         skipped=skipped,
+        skipped_count=skipped_count,
+        skipped_not_permitted=not_permitted,
         capped=capped,
     )
 
@@ -10818,7 +10913,15 @@ async def create_address(
 
     # Sync DNS A record
     if not no_dns:
-        await _sync_dns_record(db, ip, subnet, zone_id=explicit_zone, action="create", strict=True)
+        await _sync_dns_record(
+            db,
+            ip,
+            subnet,
+            zone_id=explicit_zone,
+            action="create",
+            strict=True,
+            refusal_user=current_user,
+        )
     # User-specified alias records (CNAME / A) tied to this IP
     if body.aliases and not no_dns:
         await _create_alias_records(db, ip, subnet, body.aliases, zone_id=explicit_zone)
@@ -10991,6 +11094,19 @@ async def get_address(address_id: uuid.UUID, current_user: CurrentUser, db: DB) 
     if ip is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP address not found")
     _enforce_subnet_token_scope(current_user, ip.subnet_id)
+    # The gate admits a read scoped to ONE subnet (#5206) without knowing which
+    # subnet the address is in: it must cover this one, as for the subnet's
+    # address list. A type-level ``subnet`` read stays refused here (#3058: the
+    # by-id read is typed ``ip_address``); a type-level ``ip_address`` read
+    # reads any address.
+    if not type_level_allows(current_user, "read", "ip_address") and not (
+        not type_level_allows(current_user, "read", "subnet")
+        and user_has_permission(current_user, "read", "subnet", ip.subnet_id)
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permission denied: need 'read' on 'ip_address' or on its subnet",
+        )
     # #2625 — the schema promises alias_count / nat_mapping_count / vendor on
     # get as well as list; without this the single GET answered 0 for an
     # address the subnet list counted an alias on.
@@ -11352,7 +11468,15 @@ async def update_address(
         # UUID; otherwise preserve the IP's current forward zone (#493).
         zone_id = uuid.UUID(body.dns_zone_id) if dns_zone_explicit else ip.forward_zone_id
         try:
-            await _sync_dns_record(db, ip, subnet, zone_id=zone_id, action="update", strict=True)
+            await _sync_dns_record(
+                db,
+                ip,
+                subnet,
+                zone_id=zone_id,
+                action="update",
+                strict=True,
+                refusal_user=current_user,
+            )
         except HTTPException as exc:
             # The Edit dialog sends its hostname on every Save, so the sync
             # runs on an edit of an unrelated field too. A name a later rule
@@ -11370,7 +11494,13 @@ async def update_address(
             )
     elif subnet and restoring:
         await _sync_dns_record(
-            db, ip, subnet, zone_id=ip.forward_zone_id, action="create", strict=True
+            db,
+            ip,
+            subnet,
+            zone_id=ip.forward_zone_id,
+            action="create",
+            strict=True,
+            refusal_user=current_user,
         )
     if aliases_back:
         await _restore_aliases_after_orphan(db, current_user, ip, aliases_back)
@@ -12314,6 +12444,22 @@ async def _build_bulk_allocate_candidates(
     return items, warnings, effective_zone
 
 
+def _assert_bulk_allocate_kind(subnet: Subnet) -> None:
+    """Refuse a subnet kind bulk allocate cannot stamp rows into (422).
+
+    Shared by the preview and the commit so the preview never offers
+    addresses the commit then refuses (#5165).
+    """
+    if subnet.kind == "multicast":
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Subnet is multicast; use /multicast/groups/bulk-allocate "
+                "for sequential address stamping."
+            ),
+        )
+
+
 @router.post(
     "/subnets/{subnet_id}/bulk-allocate/preview",
     response_model=BulkAllocatePreviewResponse,
@@ -12329,6 +12475,9 @@ async def bulk_allocate_preview(
     subnet = await db.get(Subnet, subnet_id)
     if subnet is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
+    # The preview applies the same subnet scope as the commit.
+    _enforce_subnet_token_scope(current_user, subnet_id)
+    _assert_bulk_allocate_kind(subnet)
     # The preview reports name collisions in the zone the body names, so it
     # is held to the same zone rule as the commit.
     await _assert_scoped_zones(db, current_user, subnet, [body.dns_zone_id])
@@ -12366,7 +12515,13 @@ async def bulk_allocate_preview(
             for i in items:
                 if i.in_use or i.in_dynamic_pool or i.fqdn_collision or _no_perm(i.address):
                     continue
-                name_err = host_in_zone_error(i.hostname, zone_domain, field="hostname")
+                name_err = host_in_zone_error_for_user(
+                    i.hostname,
+                    zone_domain,
+                    name_zone=user_has_permission(
+                        current_user, "read", "dns_zone", str(preview_zone_id)
+                    ),
+                )
                 if name_err is not None:
                     raise HTTPException(status_code=422, detail=name_err)
     in_use = sum(1 for i in items if i.in_use)
@@ -12423,14 +12578,7 @@ async def bulk_allocate_commit(
     await _assert_scoped_zones(db, current_user, subnet, [body.dns_zone_id])
     await _enforce_zone_token_scope(db, current_user, subnet, [body.dns_zone_id])
     await assert_zones_exist(db, [body.dns_zone_id])
-    if subnet.kind == "multicast":
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                "Subnet is multicast; use /multicast/groups/bulk-allocate "
-                "for sequential address stamping."
-            ),
-        )
+    _assert_bulk_allocate_kind(subnet)
 
     # Address-set write delegation (#103), resolved once for the whole batch.
     subnet_writable = user_has_permission(current_user, "write", "subnet", subnet_id)
@@ -12506,7 +12654,13 @@ async def bulk_allocate_commit(
 
             if body.create_dns_records:
                 await _sync_dns_record(
-                    db, ip, subnet, zone_id=explicit_zone, action="create", strict=True
+                    db,
+                    ip,
+                    subnet,
+                    zone_id=explicit_zone,
+                    action="create",
+                    strict=True,
+                    refusal_user=current_user,
                 )
 
             db.add(
@@ -12817,7 +12971,15 @@ async def allocate_next_ip(
 
     # Sync DNS A record
     if not no_dns:
-        await _sync_dns_record(db, ip, subnet, zone_id=explicit_zone, action="create", strict=True)
+        await _sync_dns_record(
+            db,
+            ip,
+            subnet,
+            zone_id=explicit_zone,
+            action="create",
+            strict=True,
+            refusal_user=current_user,
+        )
     # User-specified alias records (CNAME / A) tied to this IP
     if body.aliases and not no_dns:
         await _create_alias_records(db, ip, subnet, body.aliases, zone_id=explicit_zone)
@@ -13880,7 +14042,13 @@ async def bulk_edit_addresses(
                             dns_cleared.append(ip.id)
                     else:
                         await _sync_dns_record(
-                            db, ip, subnet, zone_id=new_zone_id, action="update", strict=True
+                            db,
+                            ip,
+                            subnet,
+                            zone_id=new_zone_id,
+                            action="update",
+                            strict=True,
+                            refusal_user=current_user,
                         )
 
             audit_rows.append(

@@ -61,7 +61,9 @@ async def test_outcome_readable_after_restore(
         app_db, "AsyncSessionLocal", async_sessionmaker(db_session.bind, expire_on_commit=False)
     )
     # Nothing recorded yet.
-    assert (await client.get("/api/v1/backup/restore/last", headers=admin)).status_code == 404
+    none_yet = await client.get("/api/v1/backup/restore/last", headers=admin)
+    assert none_yet.status_code == 200
+    assert none_yet.json() is None
 
     r = await client.post(
         "/api/v1/backup/restore",

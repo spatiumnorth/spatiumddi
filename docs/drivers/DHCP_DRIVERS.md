@@ -103,11 +103,17 @@ The agent drives Kea by:
 2. Running `kea-dhcp4 -t` / `kea-dhcp6 -t` on the written file to catch validation errors *before* touching the live config. Exit 1 is a rejection; a check that cannot run (missing binary, timeout, crash) fails the apply in the `validate` phase rather than passing it.
 3. Calling `config-reload`, which re-reads the file without dropping in-flight leases.
 
+### Kea version (#5054)
+
+The Alpine `dhcp-kea` image runs **Kea 3.2.1**, pinned to exactly `3.2.1-r1` from the Alpine v3.25/main package branch (alpine 3.24 only ships 3.0.3). 3.2 is the first release whose raw (LPF) socket drops frames that arrive 802.1Q-tagged (ISC ChangeLog 2448), so a NIC no longer answers requests meant for its VLANs. The rendered configuration, the hook libraries, the control sockets, the memfile CSV and every command the agent sends (`config-reload`, `status-get`, `statistic-get-all`, `lease4-get-page`, `config-get`) were re-checked against 3.2.1 with no change needed; `kea-ctrl-agent`, which 3.2 removes, was already not installed. The UBI image builds the same Kea 3.2.1 from ISC's source tarball (sha256 and OpenPGP signature checked).
+
 ### Kea 3.0 path restrictions
 
 Kea 3.0 (CVE-2025-32801/2/3) refuses to start if hook libraries, unix control sockets, lease files or log files sit outside its **compiled-in default directories**. Enforcement is a literal string compare of the config path's parent — there is no `realpath()`, so even `/var/run/kea` vs `/run/kea` fails. Alpine builds Kea with `-Dprefix=/usr -Dlocalstatedir=/var -Drunstatedir=/run`, so the enforced defaults are `/usr/lib/kea/hooks`, `/run/kea`, `/var/lib/kea`, `/var/log/kea` — **exactly** SpatiumDDI's existing layout, which is why the 2.6 → 3.0 jump needed no config changes. Do not relocate any of them. Verify with `kea-dhcp4 -W` ("Hooks directory") and `kea-dhcp4 -T <conf>`.
 
 The IPv6 path renders a `Dhcp6` tree in parallel to `Dhcp4`. Dhcp6 option-name translation lands via `_KEA_OPTION_NAMES_V6` in both `backend/app/drivers/dhcp/kea.py` and the agent's `render_kea._options_from_mapping_v6`; v4-only options (`routers`, `broadcast-address`, `mtu`, `time-offset`, tftp-*) are dropped from v6 scopes with a warning.
+
+**Direct DHCPv6 clients (#5063).** Kea selects an unrelayed DHCPv6 client's subnet by the interface the message arrived on (the client sends from a link-local address, so there is no prefix to match, unlike DHCPv4). `render_kea._scope_to_subnet6` therefore writes `"interface": "<name>"` on a `subnet6` when exactly one host interface holds a global address (ULA included) inside the subnet's prefix, read from the same live `/proc/net/if_inet6` list as the #1140 unicast sockets. It writes none when no interface or more than one matches, when Kea's `interfaces-config` is an explicit list that omits the interface, or when the group is in relay socket mode (`dhcp_socket_type: udp`). A scope with relay addresses is bound too: Kea consults `interface` only for a message that carries no relay link-address, so relayed selection is unchanged. `interfaces-config` entries of the form `iface/addr` count as listening on `iface`. The address list is host state, so a change re-renders through `sync._recheck_v6_unicast`, not through the bundle ETag.
 
 ### Wire shape from control plane → renderer
 
