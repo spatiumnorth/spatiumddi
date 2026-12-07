@@ -9098,13 +9098,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     setTcpClients(o.tcp_clients?.toString() ?? "");
     setClientsPerQuery(o.clients_per_query?.toString() ?? "");
     setMaxClientsPerQuery(o.max_clients_per_query?.toString() ?? "");
-<<<<<<< HEAD
     setRecursiveClients(o.recursive_clients?.toString() ?? "");
     setServeStale(o.serve_stale_enabled);
     setStaleAnswerTtl(o.stale_answer_ttl?.toString() ?? "");
     setMaxStaleTtl(o.max_stale_ttl?.toString() ?? "");
-=======
->>>>>>> origin/release/1.0.3
     setDnsdistEnabled(o.dnsdist_enabled);
     setDnsdistMaxQps(o.dnsdist_max_qps_per_client?.toString() ?? "");
     setDnsdistAction(o.dnsdist_action);
@@ -9358,13 +9355,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       tcp_clients: o.tcp_clients ?? null,
       clients_per_query: o.clients_per_query ?? null,
       max_clients_per_query: o.max_clients_per_query ?? null,
-<<<<<<< HEAD
       recursive_clients: o.recursive_clients ?? null,
       serve_stale_enabled: o.serve_stale_enabled,
       stale_answer_ttl: o.stale_answer_ttl ?? null,
       max_stale_ttl: o.max_stale_ttl ?? null,
-=======
->>>>>>> origin/release/1.0.3
       dnsdist_enabled: o.dnsdist_enabled,
       dnsdist_max_qps_per_client: o.dnsdist_max_qps_per_client ?? null,
       dnsdist_action: o.dnsdist_action,

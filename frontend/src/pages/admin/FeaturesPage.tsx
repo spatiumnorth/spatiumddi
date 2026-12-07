@@ -1,7 +1,4 @@
-<<<<<<< HEAD
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
-=======
->>>>>>> origin/release/1.0.3
 import { useId, useMemo, useState } from "react";
 import { tabListProps, tabProps } from "@/components/ui/tabs";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
