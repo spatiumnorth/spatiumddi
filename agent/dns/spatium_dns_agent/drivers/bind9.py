@@ -773,8 +773,9 @@ def _render_rate_limit_block(opts: dict[str, Any]) -> str:
     options{} block is byte-identical for groups that haven't opted in.
 
     Emitted inside ``options {}``: ``minimal-responses``, ``tcp-clients``,
-    ``clients-per-query``, ``max-clients-per-query`` (each only when set), and
-    the ``rate-limit { … }`` stanza (only when ``rrl_enabled``)."""
+    ``clients-per-query``, ``max-clients-per-query``, ``recursive-clients``
+    (each only when set), ``stale-answer-enable`` with its TTLs (#3567, only
+    when ``serve_stale_enabled``), and the ``rate-limit { … }`` stanza (only when ``rrl_enabled``)."""
     lines: list[str] = []
     if opts.get("minimal_responses"):
         lines.append("    minimal-responses yes;")
@@ -782,10 +783,17 @@ def _render_rate_limit_block(opts: dict[str, Any]) -> str:
         ("tcp_clients", "tcp-clients"),
         ("clients_per_query", "clients-per-query"),
         ("max_clients_per_query", "max-clients-per-query"),
+        ("recursive_clients", "recursive-clients"),
     ):
         val = opts.get(key)
         if val is not None:
             lines.append(f"    {directive} {int(val)};")
+    if opts.get("serve_stale_enabled"):
+        lines.append("    stale-answer-enable yes;")
+        if opts.get("stale_answer_ttl") is not None:
+            lines.append(f"    stale-answer-ttl {int(opts['stale_answer_ttl'])};")
+        if opts.get("max_stale_ttl") is not None:
+            lines.append(f"    max-stale-ttl {int(opts['max_stale_ttl'])};")
     if opts.get("rrl_enabled"):
         rrl = [
             "    rate-limit {",
@@ -6532,43 +6540,96 @@ class Bind9Driver(DriverBase):
 
     # #5025 — a run of ops for one zone shares one RFC 2136 message (one
     # connection, one pair of SOA reads, one zone transaction in named) up to
-    # these bounds; the message stays well under the 64 KiB TCP limit.
+    # these bounds. #5251 — named numbers each message that does not carry a
+    # later SOA itself, so a change (the ops of one zone with one
+    # ``target_serial``) that reaches it in two messages is served one serial
+    # past its target. The bounds therefore only ever close a message BETWEEN
+    # two changes; a change larger than them goes in a message of its own, cut
+    # only at ``_MESSAGE_MAX_BYTES``, which keeps the message under the 65,535
+    # bytes a DNS message over TCP can carry (``_op_size`` is an upper bound of
+    # each op's wire size, and the header, SOA and TSIG fit in the rest).
     _BATCH_MAX_OPS = 200
     _BATCH_MAX_BYTES = 40_000
+    _MESSAGE_MAX_BYTES = 60_000
 
     def plan_op_batches(self, ops: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-        """Group consecutive RRset ops of one zone (#5025); order is untouched.
+        """Group the RRset ops of one zone into messages (#5025, #5251).
 
         Only an op whose whole effect is its own RRset batches. Anything else
         is a run of one, applied exactly as before: DNSSEC ops, the older
         per-value payloads, and an op that can change the zone's apex (the apex
         NS set, or an address the apex glue depends on), whose bookkeeping
-        reads what named serves between ops."""
-        batches: list[list[dict[str, Any]]] = []
-        run: list[dict[str, Any]] = []
-        run_zone: str | None = None
-        run_bytes = 0
+        reads what named serves between ops. Such an op is a barrier for its
+        zone: no run of that zone reaches across it.
+
+        A zone's ops keep their order. Ops of DIFFERENT zones do not: an op is
+        added to the open run of its zone even when ops of other zones came in
+        between, and the run is applied where its first op stood. Zones are
+        independent in named, and a lease's forward and reverse ops arrive
+        interleaved (one A, one PTR, …) under one serial per zone; kept in
+        page order each forward op would be a message of its own, and the zone
+        would be served one serial past its target per op after the first."""
+        entries: list[tuple[str | None, list[dict[str, Any]]]] = []
+        open_runs: dict[str, list[dict[str, Any]]] = {}
         apex_cache: dict[str, tuple[str, set[str]] | None] = {}
         for op in ops:
             zone = self._batchable_zone(op, apex_cache)
-            size = _op_size(op) if zone is not None else 0
-            if run and (
-                zone is None
-                or zone != run_zone
-                or len(run) >= self._BATCH_MAX_OPS
-                or run_bytes + size > self._BATCH_MAX_BYTES
-            ):
-                batches.append(run)
-                run, run_zone, run_bytes = [], None, 0
             if zone is None:
-                batches.append([op])
+                barrier = op.get("zone_name")
+                if barrier:
+                    open_runs.pop(str(barrier).rstrip(".").lower(), None)
+                else:
+                    open_runs.clear()
+                entries.append((None, [op]))
                 continue
+            run = open_runs.get(zone)
+            if run is None:
+                run = open_runs[zone] = []
+                entries.append((zone, run))
             run.append(op)
-            run_zone = zone
-            run_bytes += size
-        if run:
-            batches.append(run)
+        batches: list[list[dict[str, Any]]] = []
+        for zone, run in entries:
+            batches.extend([run] if zone is None else self._pack_run(run))
         return batches
+
+    def _pack_run(self, run: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+        """Cut one zone's run into messages, never inside a change (#5251)
+        unless the change alone exceeds ``_MESSAGE_MAX_BYTES``."""
+        changes: list[list[dict[str, Any]]] = []
+        for op in run:
+            if changes and changes[-1][-1].get("target_serial") == op.get("target_serial"):
+                changes[-1].append(op)
+            else:
+                changes.append([op])
+        messages: list[list[dict[str, Any]]] = []
+        cur: list[dict[str, Any]] = []
+        cur_bytes = 0
+        for change in changes:
+            size = sum(_op_size(op) for op in change)
+            if cur and (
+                len(cur) + len(change) > self._BATCH_MAX_OPS
+                or cur_bytes + size > self._BATCH_MAX_BYTES
+            ):
+                messages.append(cur)
+                cur, cur_bytes = [], 0
+            if len(change) <= self._BATCH_MAX_OPS and size <= self._BATCH_MAX_BYTES:
+                cur.extend(change)
+                cur_bytes += size
+                continue
+            # A change over the bounds: a message (or more) of its own.
+            part: list[dict[str, Any]] = []
+            part_bytes = 0
+            for op in change:
+                op_bytes = _op_size(op)
+                if part and part_bytes + op_bytes > self._MESSAGE_MAX_BYTES:
+                    messages.append(part)
+                    part, part_bytes = [], 0
+                part.append(op)
+                part_bytes += op_bytes
+            messages.append(part)
+        if cur:
+            messages.append(cur)
+        return messages
 
     def _batchable_zone(
         self, op: dict[str, Any], apex_cache: dict[str, tuple[str, set[str]] | None]

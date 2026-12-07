@@ -1185,9 +1185,8 @@ async def test_secret_expiring_le_message_names_where_the_cert_is_managed(
     monkeypatch: pytest.MonkeyPatch,
     appliance_mode: bool,
 ) -> None:
-    """#3045 — the alert sends the operator to the Web UI Certificate entry
-    under Appliance → Fleet (there is no Appliance tab of that name), and only
-    on an appliance-hosted control plane, the one place Fleet shows it."""
+    """#3045 / #5071 — the alert sends the operator to the Certificates page,
+    which every install type has; Docker / Kubernetes also get the API."""
     from datetime import UTC, datetime
 
     from app.config import settings
@@ -1210,10 +1209,9 @@ async def test_secret_expiring_le_message_names_where_the_cert_is_managed(
     subjects = await _matching_secret_expiring_subjects(db_session, rule, now)
     messages = [m for sid, _d, m, _s in subjects if sid == f"appliance_cert_tls:{near.id}"]
     assert len(messages) == 1
-    if appliance_mode:
-        assert "check Appliance → Fleet → Web UI Certificate." in messages[0]
-    else:
-        assert "Web UI Certificate" not in messages[0]
+    assert "check Administration → Certificates" in messages[0]
+    assert "Web UI Certificate" not in messages[0]
+    if not appliance_mode:
         assert "POST /api/v1/appliance/acme/issue" in messages[0]
 
 
@@ -1709,3 +1707,126 @@ def test_nginx_proxies_acme_challenge_in_both_templates() -> None:
         pytest.skip("nginx templates are outside the api image; run from a checkout")
     for t in templates:
         assert "location /.well-known/acme-challenge/" in t.read_text(), str(t)
+
+
+@pytest.mark.asyncio
+async def test_put_account_directory_change_drops_eab_hmac_5303(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    _, token = await _superadmin(db_session)
+    await db_session.commit()
+    url = "/api/v1/appliance/acme/account"
+    old_dir = "https://acme-staging-v02.api.letsencrypt.org/directory"
+    new_dir = "https://acme.example.net/directory"
+    await client.put(
+        url,
+        json={"directory_url": old_dir, "eab_kid": "old-kid", "eab_hmac_b64": "c2VjcmV0"},
+        headers=_hdr(token),
+    )
+    # A different CA with no EAB values: the old CA's key ID and HMAC go.
+    r = await client.put(url, json={"directory_url": new_dir}, headers=_hdr(token))
+    assert r.status_code == 200
+    assert r.json()["eab_kid"] is None
+    assert r.json()["eab_hmac_set"] is False
+    audit = (
+        await db_session.execute(
+            select(AuditLog)
+            .where(AuditLog.resource_type == "acme_client_account", AuditLog.action == "update")
+            .order_by(AuditLog.timestamp.desc())
+        )
+    ).scalars()
+    row = next(iter(audit)).new_value
+    assert row["eab_hmac_cleared"] is True
+    # The dialog sends the key ID blank on a CA change; the audit row still
+    # says the old CA's key ID went, not only its HMAC.
+    assert row["eab_kid_cleared"] is True
+
+    # The new CA's own EAB values sent with the change are kept.
+    await client.put(
+        url,
+        json={"directory_url": old_dir, "eab_kid": "k2", "eab_hmac_b64": "bmV3"},
+        headers=_hdr(token),
+    )
+    r = await client.get(url, headers=_hdr(token))
+    assert r.json()["eab_kid"] == "k2"
+    assert r.json()["eab_hmac_set"] is True
+    # Same directory, no HMAC sent: still kept (write-only).
+    r = await client.put(url, json={"directory_url": old_dir, "eab_kid": "k2"}, headers=_hdr(token))
+    assert r.json()["eab_hmac_set"] is True
+
+
+@pytest.mark.asyncio
+async def test_put_account_same_directory_respelled_keeps_eab_5303(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    # Host case, a trailing slash and an explicit :443 are the same CA: the
+    # stored HMAC and the CA-side account URL stay.
+    _, token = await _superadmin(db_session)
+    await db_session.commit()
+    url = "/api/v1/appliance/acme/account"
+    saved = "https://acme.example.net/directory"
+    await client.put(
+        url,
+        json={"directory_url": saved, "eab_kid": "kid", "eab_hmac_b64": "c2VjcmV0"},
+        headers=_hdr(token),
+    )
+    row = (await db_session.execute(select(ACMEClientAccount))).scalar_one()
+    row.account_url = "https://acme.example.net/acct/1"
+    await db_session.commit()
+    for spelling in (
+        "https://ACME.Example.NET/directory/",
+        "https://acme.example.net:443/directory",
+    ):
+        r = await client.put(
+            url, json={"directory_url": spelling, "eab_kid": "kid"}, headers=_hdr(token)
+        )
+        assert r.status_code == 200
+        assert r.json()["eab_kid"] == "kid"
+        assert r.json()["eab_hmac_set"] is True
+    await db_session.refresh(row)
+    assert row.account_url == "https://acme.example.net/acct/1"
+
+
+@pytest.mark.asyncio
+async def test_put_account_directory_change_drops_resent_kid_5303(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    # A client that re-sends the account it read, with only the directory
+    # changed, does not leave the old CA's key ID behind without its HMAC.
+    _, token = await _superadmin(db_session)
+    await db_session.commit()
+    url = "/api/v1/appliance/acme/account"
+    await client.put(
+        url,
+        json={
+            "directory_url": "https://acme.example.net/directory",
+            "eab_kid": "old-kid",
+            "eab_hmac_b64": "c2VjcmV0",
+        },
+        headers=_hdr(token),
+    )
+    r = await client.put(
+        url,
+        json={"directory_url": "https://acme.example.org/directory", "eab_kid": "old-kid"},
+        headers=_hdr(token),
+    )
+    assert r.status_code == 200
+    assert r.json()["eab_kid"] is None
+    assert r.json()["eab_hmac_set"] is False
+    audit = (
+        (
+            await db_session.execute(
+                select(AuditLog)
+                .where(AuditLog.resource_type == "acme_client_account", AuditLog.action == "update")
+                .order_by(AuditLog.timestamp.desc())
+            )
+        )
+        .scalars()
+        .first()
+    )
+    assert audit is not None
+    assert audit.new_value["eab_kid_cleared"] is True
+    assert audit.new_value["eab_hmac_cleared"] is True
+    # Null for the directory is refused, not read as a switch.
+    r = await client.put(url, json={"directory_url": None}, headers=_hdr(token))
+    assert r.status_code == 422
