@@ -1292,10 +1292,12 @@ worker outage on each rollout, as its frontend already does with
 `Recreate`.
 
 > **The raw HA prototypes in `k8s/ha/`** (`postgres-cluster.yaml`,
-> `redis-sentinel.yaml`, `postgres-docker-compose.yaml`) are non-Helm
-> references — useful if you're assembling manifests by hand rather than using
-> the chart. The chart's `kind`-gated templates supersede them for Helm
-> installs.
+> `redis-sentinel.yaml`) are non-Helm references — useful if you're
+> assembling manifests by hand rather than using the chart. The chart's
+> `kind`-gated templates supersede them for Helm installs. The third file
+> there, `postgres-docker-compose.yaml`, is a Docker Compose overlay, not a
+> Kubernetes manifest, and does not work: Compose HA is unsupported in 1.0
+> (#1236).
 
 ---
 

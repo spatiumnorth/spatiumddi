@@ -129,14 +129,17 @@ from app.services.agents.container_oom import (
     carry_restart_history,
     verdict_needs_write,
 )
-from app.services.api_token_scopes import token_outbound
+from app.services.api_token_scopes import token_outbound, token_write
 from app.services.appliance.apt import apt_bundle
 from app.services.appliance.ca import (
+    ApplianceCAKeyUnreadable,
     ensure_ca,
     generate_session_token,
+    needs_renewal,
     sign_supervisor_cert,
     verify_session_token,
 )
+from app.services.appliance.ca_regenerate import CAKeyStillReadable, regenerate_ca
 from app.services.appliance.cert_auth import (
     RegisterProofRefused,
     RegisterProofUnavailable,
@@ -585,7 +588,7 @@ class SupervisorRegisterRequest(BaseModel):
     pairing_code: str = Field(
         min_length=_CODE_LENGTH,
         max_length=_CODE_LENGTH,
-        description="8-digit pairing code minted by an admin in the Pairing tab.",
+        description="8-digit pairing code minted by an admin in Appliance → Fleet → Pairing codes.",
     )
     hostname: str = Field(
         min_length=1,
@@ -1070,7 +1073,10 @@ async def supervisor_tls_pins(db: DB) -> SupervisorTlsPinsResponse:
     503 until a CA exists, since until then no supervisor holds one to verify
     with.
     """
-    pin_set = await signed_pin_set(db)
+    try:
+        pin_set = await signed_pin_set(db)
+    except ApplianceCAKeyUnreadable as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, exc.detail()) from exc
     if pin_set is None:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -1490,8 +1496,8 @@ async def supervisor_register(
     # local supervisor on full-stack / frontend-core). The operator
     # has no other choice but to approve themselves; doing it inline
     # here saves a click + makes the Fleet row green from the first
-    # render. Operator-typed pairing codes from the Fleet → Pairing
-    # tab keep ``auto_approve=False`` so manual approval stays the
+    # render. Operator-typed pairing codes from the Appliance → Fleet → Pairing
+    # codes section keep ``auto_approve=False`` so manual approval stays the
     # norm for any remote pairing.
     restore_not_applied: str | None = None
     if code_row.auto_approve:
@@ -2640,6 +2646,74 @@ async def supervisor_heartbeat(
         ) from exc
 
 
+async def _renew_cert_if_due(db: AsyncSession, row: Appliance) -> bool:
+    """Re-sign ``row``'s supervisor cert when it is inside the renewal window
+    (#5175). Same operation as the Re-key endpoint (existing public key, new
+    serial + validity), shipped through the heartbeat response's ``cert_pem``.
+
+    Race-safe across api pods: the UPDATE is conditional on the serial this
+    request read, so of N concurrent heartbeats exactly one renews and
+    audits; the others reload the winner's cert. The caller's transaction
+    commits it with the rest of the heartbeat."""
+    if row.state != APPLIANCE_STATE_APPROVED or row.cert_pem is None or not needs_renewal(row):
+        return False
+    try:
+        ca = await ensure_ca(db)
+        cert_pem, serial_hex, issued_at, expires_at = sign_supervisor_cert(
+            ca=ca,
+            appliance_id=row.id,
+            public_key_der=row.public_key_der,
+            public_key_fingerprint=row.public_key_fingerprint,
+            hostname=row.hostname,
+        )
+    except Exception as exc:  # noqa: BLE001
+        # A CA that cannot sign must not take the heartbeat down with it: the
+        # current cert still works until it expires, and the next heartbeat
+        # tries again.
+        logger.warning("appliance_cert_renewal_failed", appliance_id=str(row.id), error=str(exc))
+        return False
+    previous_serial = row.cert_serial
+    claimed = await db.execute(
+        update(Appliance)
+        .where(Appliance.id == row.id, Appliance.cert_serial.is_not_distinct_from(previous_serial))
+        .values(
+            cert_pem=cert_pem,
+            cert_serial=serial_hex,
+            cert_issued_at=issued_at,
+            cert_expires_at=expires_at,
+        )
+    )
+    await db.refresh(row, ["cert_pem", "cert_serial", "cert_issued_at", "cert_expires_at"])
+    if claimed.rowcount != 1:  # type: ignore[attr-defined]
+        return False
+    db.add(
+        AuditLog(
+            user_id=None,
+            user_display_name="system",
+            auth_source="system",
+            action="appliance.cert_renewed",
+            resource_type="appliance",
+            resource_id=str(row.id),
+            resource_display=row.hostname,
+            result="success",
+            new_value={
+                "previous_cert_serial": previous_serial,
+                "new_cert_serial": serial_hex,
+                "expires_at": expires_at.isoformat(),
+                "renewed": "automatically",
+            },
+        )
+    )
+    logger.info(
+        "appliance_cert_renewed_automatically",
+        appliance_id=str(row.id),
+        hostname=row.hostname,
+        new_cert_serial=serial_hex,
+        previous_cert_serial=previous_serial,
+    )
+    return True
+
+
 async def _supervisor_heartbeat(
     body: SupervisorHeartbeatRequest,
     request: Request,
@@ -2653,12 +2727,14 @@ async def _supervisor_heartbeat(
     # as the fallback for pending_approval rows (which don't have a
     # cert yet).
     from app.services.appliance.cert_auth import (  # noqa: PLC0415
+        CertAuthExpired,
         CertAuthFailed,
         CertAuthReplayed,
         authenticate_cert,
     )
 
     cert_principal = None
+    cert_expired: CertAuthExpired | None = None
     try:
         cert_principal = await authenticate_cert(request, db)
     except CertAuthReplayed as exc:
@@ -2672,6 +2748,14 @@ async def _supervisor_heartbeat(
         await asyncio.sleep(_CONSUME_FAILURE_DELAY_S)
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, exc.detail) from exc
     except CertAuthFailed as exc:
+        # #5175 — an expired cert is remembered so that, when the session
+        # token below does not rescue the request, the refusal carries the
+        # ``supervisor_cert_expired`` code instead of the bare "unknown" one.
+        # When the token does rescue it, the heartbeat renews the cert below,
+        # so an appliance whose cert ran out while it was offline recovers on
+        # its first heartbeat back.
+        if isinstance(exc, CertAuthExpired):
+            cert_expired = exc
         # #411 — a cert-auth FAILURE no longer hard-403s. The mTLS verifier
         # is a fallback that supersedes the session token only when the cert
         # actually validates; when it doesn't (no cert delivered yet, clock
@@ -2725,6 +2809,21 @@ async def _supervisor_heartbeat(
         )
         if not valid:
             await asyncio.sleep(_CONSUME_FAILURE_DELAY_S)
+            if (
+                cert_expired is not None
+                and row is not None
+                and row.id == cert_expired.appliance_id
+                and _heartbeat_refusal(row) is None
+            ):
+                # Still a 403, but NOT the revocation marker: the row is fine,
+                # its certificate is not, so the supervisor must not count a
+                # revocation strike. A deleted or revoked row keeps the marker
+                # below, so an expired cert never stops a teardown.
+                raise HTTPException(
+                    status.HTTP_403_FORBIDDEN,
+                    cert_expired.detail,
+                    headers=cert_expired.headers,
+                )
             refusal = _heartbeat_refusal(None)
             assert refusal is not None
             raise refusal
@@ -2739,6 +2838,10 @@ async def _supervisor_heartbeat(
     refusal = _heartbeat_refusal(row)
     if refusal is not None:
         raise refusal
+
+    # #5175 — renew the supervisor cert inside its window, before the
+    # response below ships ``row.cert_pem``.
+    await _renew_cert_if_due(db, row)
 
     # #2961 — the previous heartbeat, so the role_health carry can tell an
     # unbroken run of supervisor heartbeats from one resuming after a gap.
@@ -5166,6 +5269,99 @@ async def rekey_appliance(
         user=current_user.username,
     )
     return _row_to_schema(row)
+
+
+class RegenerateCARequest(BaseModel):
+    confirm: str = Field(..., description='Must be exactly "REGENERATE CA".')
+    force: bool = Field(
+        False,
+        description=(
+            "Regenerate even though the current CA key is readable. Without it "
+            "the request is refused (409 appliance_ca_key_readable)."
+        ),
+    )
+
+
+class RegenerateCAResponse(BaseModel):
+    old_fingerprint: str | None
+    new_fingerprint: str
+    resigned: int
+    skipped: int
+    offline: list[str] = Field(
+        description=(
+            "Re-signed appliances not heard from recently. They receive the new "
+            "certificate on their next heartbeat; any that cannot reconnect "
+            "must be re-paired."
+        )
+    )
+    skipped_hostnames: list[str]
+
+
+REGENERATE_CA_CONFIRMATION = "REGENERATE CA"
+
+
+@router.post(
+    "/ca/regenerate",
+    response_model=RegenerateCAResponse,
+    summary="Regenerate the appliance CA and re-sign every approved appliance (superadmin)",
+)
+@token_write("Replaces the appliance CA and re-signs every approved appliance certificate")
+async def regenerate_appliance_ca(
+    body: RegenerateCARequest, current_user: SuperAdmin, db: DB
+) -> RegenerateCAResponse:
+    """#5169 recovery for an undecryptable CA key. One transaction: new CA,
+    every approved appliance re-signed. Supervisors take the new certificate
+    and CA chain on their next heartbeat; ``offline`` lists the appliances
+    that have not heartbeated recently, which must be re-paired if they cannot
+    reconnect. Refused (409) while the current CA key still decrypts unless
+    ``force`` is set. Audited with fingerprints and counts, never key
+    material."""
+    if body.confirm != REGENERATE_CA_CONFIRMATION:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f'Type "{REGENERATE_CA_CONFIRMATION}" to confirm.',
+        )
+    try:
+        result = await regenerate_ca(db, force=body.force)
+    except CAKeyStillReadable as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, exc.detail()) from exc
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            user_display_name=current_user.display_name,
+            auth_source=current_user.auth_source,
+            action="appliance.ca_regenerated",
+            resource_type="appliance_ca",
+            resource_id="1",
+            resource_display="Appliance CA",
+            result="success",
+            old_value={"ca_fingerprint_sha256": result.old_fingerprint},
+            new_value={
+                "ca_fingerprint_sha256": result.new_fingerprint,
+                "appliances_resigned": result.resigned,
+                "appliances_skipped": result.skipped,
+                "appliances_offline": result.offline,
+                "forced": body.force,
+            },
+        )
+    )
+    await db.commit()
+    logger.info(
+        "appliance_ca_regenerated",
+        resigned=result.resigned,
+        skipped=result.skipped,
+        offline=len(result.offline),
+        forced=body.force,
+        user=current_user.username,
+    )
+    return RegenerateCAResponse(
+        old_fingerprint=result.old_fingerprint,
+        new_fingerprint=result.new_fingerprint,
+        resigned=result.resigned,
+        skipped=result.skipped,
+        offline=result.offline,
+        skipped_hostnames=result.skipped_hostnames,
+    )
 
 
 # ── Admin: role assignment + tags (#170 Wave C2) ──────────────────

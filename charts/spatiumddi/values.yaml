@@ -157,7 +157,7 @@ sharedEnv: []
 # register and idles. Set ``initiallyEnabled: true`` on an install meant to
 # take appliance agent nodes. Applied only when the settings row is first
 # created (a fresh install); it never overrides a later choice in
-# Appliance > Pairing or Settings.
+# Appliance > Fleet > Pairing codes or Settings.
 supervisorRegistration:
   initiallyEnabled: false
 
