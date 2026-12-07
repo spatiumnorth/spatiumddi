@@ -3575,7 +3575,8 @@ cells starting with `=`, `+`, `-` or `@` are prefixed with `'`. Every export
 writes an `audit_log` row (`action=export`, `resource_type=dns_query_log`)
 whose `new_value` holds the filter, format and row count. The filename is
 `dns-queries-<server or group>-<UTC YYYYMMDDTHHMMZ>.<csv|jsonl>`. The DHCP
-activity tab has no export yet.
+activity tab has its own export, described in
+[`DHCP.md`](DHCP.md#logs-dhcp-activity-export-4171).
 
 ---
 

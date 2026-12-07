@@ -385,6 +385,8 @@ through the same resolution (`app/services/logs/agent_logs.py`).
 
 **Filters.** Server / group / all picker, severity, log code (free-form text — operators paste e.g. `DHCP4_LEASE_ALLOC`), MAC, IP, datetime-since, max events, raw substring.
 
+**Export (#4171).** Export CSV / Export JSONL download the rows the current filters select, through `GET /api/v1/logs/dhcp-activity/export.{csv,jsonl}` (streamed, capped at 100,000 newest rows, audited); see [`DHCP.md`](features/DHCP.md#logs-dhcp-activity-export-4171).
+
 ### 4½.3 Storage + retention
 
 Two narrow tables (`dns_query_log_entry`, `dhcp_log_entry`) with composite indexes on `(server_id, ts)`. Migration `d8c5f12a47b9_query_log_entries`. FK cascade drops a server's rows when the server is removed.
