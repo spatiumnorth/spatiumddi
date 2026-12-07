@@ -89,6 +89,9 @@ describe("Subnet planner editor, a failed plan read (#5377)", () => {
     expect((await screen.findByRole("alert")).textContent).toContain(
       "not found",
     );
+    // A missing plan does not come back by asking again.
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Back to plans" })).toBeTruthy();
     cleanup();
     getSubnetPlan.mockImplementation(async () => {
       throw answered(403, "Forbidden");
