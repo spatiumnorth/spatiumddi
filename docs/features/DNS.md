@@ -881,7 +881,7 @@ DNSServerOptions.max_stale_ttl: int | null          -- optional; "max-stale-ttl"
 - **Defaults are a no-op.** With `rrl_enabled=false`, `minimal_responses=false`, and the optional knobs unset, the rendered `named.conf` is byte-identical to before the feature existed — adding it never changes an existing group's behavior until an operator opts in.
 - **PowerDNS:** authoritative `pdns_server` has no RRL equivalent; the project's answer there is a **dnsdist front** (Phase 2 — see below). These RRL/amplification knobs are BIND9-only.
 - **Recommended starting point** for an internet-facing authoritative server: `rrl_enabled=true`, `responses-per-second≈15`, `window=15`, `slip=2`, exempt your own secondaries. Run with `log-only=true` first and watch the drop counters before enforcing.
-- UI: **DNS → Server Group → Server Options → "Rate limiting (RRL) & amplification"** card.
+- UI: **DNS → a server group → Options → "Rate limiting (RRL) & amplification"** card.
 - MCP: `find_dns_rate_limit_settings` (read-only) reports the posture per group.
 - **Observability (Phase 3 — shipped):** the BIND9 agent ships `RateDropped` + `RateSlipped` from the statistics-channels XML as `rate_dropped` / `rate_slipped` on the per-minute `dns_metric_sample`; the server detail modal's Stats tab draws an **"RRL drops/s"** line (shown once a server has dropped anything), and the default-off **`dns_rate_limit_dropping`** alert rule fires when drops over a 15-minute window clear a floor (`min_free_addresses`, default 100) — i.e. the server is actively shedding a flood. Auto-resolves when it subsides.
 
@@ -900,7 +900,7 @@ DNSServerOptions.dnsdist_dynblock_seconds: int           -- dynamic block durati
 
 - The PowerDNS agent renders only the **rate-limit rules** (`MaxQPSIPRule` + `TCAction`/`DropAction`, `dynBlockRulesGroup:setQueryRate`) into a shared `dnsdist-rules.conf`; the dnsdist **front is a separate container** whose entrypoint composes those rules onto its base (`setLocal(:53)` + `newServer → dns-powerdns:53`) and reloads on change. **pdns never moves port** — the front forwards to pdns:53 over the network, fully decoupled from pdns's lifecycle. With dnsdist disabled the front is a plain pass-through (safe no-op).
 - **Deploy the front:** compose `--profile dns-powerdns-with-dnsdist` (alongside `--profile dns-powerdns`); point DNS clients at the front (host `:5455` in the dev compose). **docker-compose only for now** — the k8s/appliance front (a dnsdist Deployment fronting the hostNetwork pdns DaemonSet) is a follow-up.
-- UI: **DNS → Server Group → Server Options → "dnsdist front (PowerDNS)"** card. MCP `find_dns_rate_limit_settings` reports the dnsdist posture alongside RRL.
+- UI: **DNS → a server group → Options → "dnsdist front (PowerDNS)"** card. MCP `find_dns_rate_limit_settings` reports the dnsdist posture alongside RRL.
 
 ### 3.9 Options Precedence
 
@@ -1123,8 +1123,8 @@ DDNS is safe to call repeatedly. If the resolved hostname matches what's already
 1. **Pick a subnet** with a DNS forward + reverse zone already assigned.
 2. Open the subnet editor → **Dynamic DNS (from DHCP)** section → toggle **Enabled**, pick a policy, optionally set a domain override or TTL. Save.
 3. Make sure the subnet's DNS group has at least one healthy server (BIND9 via agent, or Windows DNS — Path A or B).
-4. Ensure **Settings → DHCP Lease Sync** is enabled (the agentless poll loop — currently the only lease source that fires DDNS).
-5. Issue a lease on the Windows DHCP scope covering the subnet. Wait for the next poll (default 5 min) or hit **Sync Leases** on the server detail page.
+4. For an agentless DHCP source (Windows DHCP, FortiGate), ensure **Settings → DHCP Lease Sync** is enabled — that poll loop is how their leases arrive. A Kea agent needs nothing here: it reports leases itself (`POST /api/v1/dhcp/agents/lease-events`) and those fire DDNS too.
+5. Issue a lease on a scope covering the subnet. For a Windows scope, wait for the next poll (default 5 min) or hit **Sync Leases** on the server detail page; a Kea lease is published as soon as the agent reports it.
 6. The IPAM subnet page shows the IP with its hostname; the DNS zone shows the matching A + PTR.
 
 ### Not-yet (planned follow-ups)
@@ -1871,8 +1871,9 @@ measured ~7 s on a 464k-entry feed, because it rewrites every row in one
 transaction); to **By syntax** by refreshing the feed, since stored rows
 do not remember which syntax they came from. The old boolean
 `feed_entries_are_wildcard` is still read in responses (false only for
-**Never**) and still accepted on write (true = **Always**, false =
-**Never**); send `feed_wildcard_mode` instead.
+**Never**) and still accepted on write: on create, true = **Always** and false =
+**Never**; on update it is applied only when it differs from what the list
+reads as, so true leaves a **By syntax** list as it is. Send `feed_wildcard_mode` instead.
 
 Two related behaviours worth knowing:
 
@@ -3133,11 +3134,13 @@ on :53 stays up, so turning DoT on never cuts off existing clients.
 The listeners serve a certificate from the existing
 `appliance_certificate` store — the same one behind the Web UI cert and
 the embedded ACME client (#438). Issue or upload once under
-Appliance → Fleet → Web UI Certificate, then point the group at it
-(`dns_server_options.tls_certificate_id`). On Docker Compose or Kubernetes
-the same store is on Fleet as **TLS certificates** (upload / CSR / Let's
-Encrypt; only activating a certificate as the Web UI certificate is
-appliance-specific), and it is also reachable through the API —
+**Certificates** (left menu, Administration → Identity; the page is
+`/admin/certificates`), then point the group at it
+(`dns_server_options.tls_certificate_id`; the group's certificate picker has a
+**Manage certificates** link to the page). The page is the same on every
+install type — Docker Compose and Kubernetes included — and offers upload /
+CSR / Let's Encrypt; only activating a certificate as the Web UI certificate is
+appliance-specific. The store is also reachable through the API —
 `POST /api/v1/appliance/tls/upload` (PEM + key),
 `POST /api/v1/appliance/tls/csr`, or `POST /api/v1/appliance/acme/issue`
 for Let's Encrypt. The group's certificate picker lists whatever is stored

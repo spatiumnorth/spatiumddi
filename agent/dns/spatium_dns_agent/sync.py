@@ -1509,8 +1509,9 @@ class SyncLoop:
             return False
 
     def _applied_in_batches(self, ops: Sequence[dict[str, Any]]) -> Any:
-        """Yield ``(op, result)`` for each op, in order, applying runs the
-        driver says can share one message as one batch (#5025).
+        """Yield ``(op, result)`` for each op, in the driver's plan order (a
+        zone's ops in their order, #5251), applying runs the driver says can
+        share one message as one batch (#5025).
 
         ``result`` is what ``apply_record_op`` would have returned, or
         ``_UNBATCHED`` for an op to apply on its own. A batch that fails is not
