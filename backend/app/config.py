@@ -234,6 +234,11 @@ class Settings(BaseSettings):
     prometheus_metrics_token: str = ""
     # False restores anonymous scraping. Not recommended: see above.
     prometheus_metrics_require_auth: bool = True
+    # #2146 — DNS / DHCP / IPAM business series on /metrics (see
+    # app.services.business_metrics). Served only on an authenticated
+    # scrape, and to an API token only the families its owner may read: the
+    # labels carry subnet CIDRs and space / group / scope / server names.
+    prometheus_business_metrics_enabled: bool = True
 
     # #4548 — bcrypt hash the first ``admin`` user is created with, instead of
     # admin / admin plus a forced password change. The appliance installer
@@ -291,6 +296,13 @@ class Settings(BaseSettings):
     # outlives the api's 30 s command_timeout) no replica tries that server
     # again for this long. One attempt per server at a time across replicas.
     dns_agent_bundle_inline_fallback_backoff_seconds: int = 600
+    # A config poll that has run longer than this (a slow inline render) pages
+    # no record ops: the agent's request timeout is 60 s, so past it nobody is
+    # listening and the ops would sit in_flight for the 5 min reset (#5351).
+    # Counted from the request's start, as the agent's timeout is, so it
+    # includes the idle hold: keep it above DNS_AGENT_LONGPOLL_TIMEOUT (30 s)
+    # and below the agent's request timeout; 0 disables.
+    dns_agent_dispatch_deadline_seconds: float = 45.0
 
     # DHCP agent
     dhcp_agent_key: str = ""

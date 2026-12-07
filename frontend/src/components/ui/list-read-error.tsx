@@ -2,6 +2,7 @@ import type { ReactNode } from "react";
 
 import { isRefused, listReadErrorMessage } from "@/lib/refusal";
 import { cn } from "@/lib/utils";
+import { handOffFocusOnRemove } from "./focus-return";
 
 /**
  * Shown where a list would be when its read failed, in place of the list's
@@ -91,7 +92,11 @@ export function ListEmpty({
             {" "}
             <button
               type="button"
-              onClick={onClearFilters}
+              onClick={(e) => {
+                // The empty state, and this button, go once rows match (#5121).
+                handOffFocusOnRemove(e.currentTarget);
+                onClearFilters();
+              }}
               className="text-primary underline hover:no-underline"
             >
               Clear filters

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { isAxiosError } from "axios";
-import { ListEmpty } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { useSearchParams } from "react-router-dom";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -26,6 +26,7 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  dnsApi,
   logsApi,
   type AgentLogSource,
   type DhcpAuditDay,
@@ -43,6 +44,7 @@ import {
   ALL_SERVERS,
   type AgentLogSelection,
   defaultSelection,
+  selectionGroupId,
   selectionHost,
   selectionIsValid,
   selectionToScope,
@@ -50,6 +52,11 @@ import {
 import { copyToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import { DNSThreatTab } from "./logs/DNSThreatTab";
+import {
+  ActiveViewChip,
+  ExportControl,
+  ViewFilter,
+} from "./logs/DNSQueryFilterControls";
 
 /**
  * Logs page — central log viewer.
@@ -300,10 +307,10 @@ export function LogsPage() {
         <DHCPActivityTab sources={dhcpAgentSources} />
       )}
       {tab === "events" && !awaitingModules && (
-        <EventLogTab sources={tabSources} />
+        <EventLogTab sources={tabSources} error={sourcesError} />
       )}
       {tab === "audit" && dhcpOn && !awaitingModules && (
-        <DhcpAuditTab sources={tabSources} />
+        <DhcpAuditTab sources={tabSources} error={sourcesError} />
       )}
     </div>
   );
@@ -381,7 +388,14 @@ function EmptyLogsState({ error }: { error?: unknown }) {
 
 // ── Event Log tab ───────────────────────────────────────────────────────────
 
-function EventLogTab({ sources }: { sources: LogSource[] }) {
+function EventLogTab({
+  sources,
+  error,
+}: {
+  sources: LogSource[];
+  /** The Windows source read's error: a refused read is not "none configured" (#5113). */
+  error?: unknown;
+}) {
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [logName, setLogName] = useState<string | null>(null);
   const [maxEvents, setMaxEvents] = useState(100);
@@ -462,15 +476,26 @@ function EventLogTab({ sources }: { sources: LogSource[] }) {
       <div className="flex flex-1 items-center justify-center p-10">
         <div className="max-w-md rounded-lg border border-dashed p-10 text-center">
           <ScrollText className="mx-auto mb-3 h-10 w-10 text-muted-foreground/30" />
-          <p className="text-sm font-medium">No Windows servers configured</p>
-          <p className="mt-2 text-xs text-muted-foreground">
-            The Event Log tab is the Windows Event Viewer surface for the DNS
-            Server / DHCP Server roles — admin + operational events like zone
-            load, scope activation, and AD integration warnings. It requires a
-            Windows DNS or DHCP server registered with WinRM credentials. For
-            BIND9 / PowerDNS / Kea use the <strong>DNS Queries</strong> or{" "}
-            <strong>DHCP Activity</strong> tab instead.
-          </p>
+          {error ? (
+            <p className="text-sm font-medium">
+              <ListReadError error={error} what="Windows log sources" />
+            </p>
+          ) : (
+            <>
+              <p className="text-sm font-medium">
+                No Windows servers configured
+              </p>
+              <p className="mt-2 text-xs text-muted-foreground">
+                The Event Log tab is the Windows Event Viewer surface for the
+                DNS Server / DHCP Server roles — admin + operational events like
+                zone load, scope activation, and AD integration warnings. It
+                requires a Windows DNS or DHCP server registered with WinRM
+                credentials. For BIND9 / PowerDNS / Kea use the{" "}
+                <strong>DNS Queries</strong> or <strong>DHCP Activity</strong>{" "}
+                tab instead.
+              </p>
+            </>
+          )}
         </div>
       </div>
     );
@@ -597,7 +622,14 @@ const WEEKDAYS: DhcpAuditDay[] = [
   "Sun",
 ];
 
-export function DhcpAuditTab({ sources }: { sources: LogSource[] }) {
+export function DhcpAuditTab({
+  sources,
+  error,
+}: {
+  sources: LogSource[];
+  /** The Windows source read's error: a refused read is not "none configured" (#5113). */
+  error?: unknown;
+}) {
   // Add Server on a DHCP server group is a superadmin's (#4314).
   const { isSuperadmin } = usePermissions();
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
@@ -673,16 +705,24 @@ export function DhcpAuditTab({ sources }: { sources: LogSource[] }) {
       <div className="flex flex-1 items-center justify-center p-10">
         <div className="max-w-md rounded-lg border border-dashed p-10 text-center">
           <FileClock className="mx-auto mb-3 h-10 w-10 text-muted-foreground/30" />
-          <p className="text-sm font-medium">
-            No Windows DHCP servers configured
-          </p>
-          <p className="mt-2 text-xs text-muted-foreground">
-            DHCP Audit reads the audit logs of Windows DHCP servers that have
-            WinRM credentials.
-            {isSuperadmin &&
-              " Register one under DHCP → Server Groups first."}{" "}
-            Kea servers&apos; lease events are on the DHCP Activity tab.
-          </p>
+          {error ? (
+            <p className="text-sm font-medium">
+              <ListReadError error={error} what="Windows DHCP servers" />
+            </p>
+          ) : (
+            <>
+              <p className="text-sm font-medium">
+                No Windows DHCP servers configured
+              </p>
+              <p className="mt-2 text-xs text-muted-foreground">
+                DHCP Audit reads the audit logs of Windows DHCP servers that
+                have WinRM credentials.
+                {isSuperadmin &&
+                  " Register one under DHCP → Server Groups first."}{" "}
+                Kea servers&apos; lease events are on the DHCP Activity tab.
+              </p>
+            </>
+          )}
         </div>
       </div>
     );
@@ -1107,13 +1147,31 @@ function formatTime(iso: string): string {
 
 // ── Agent server picker ───────────────────────────────────────────
 
-function EmptyAgentTab({
+export function EmptyAgentTab({
   kind,
   drivers,
 }: {
   kind: "DNS" | "DHCP";
   drivers: string;
 }) {
+  const { can, hasAnyGrantFor } = usePermissions();
+  // A grant scoped to some servers narrows /logs/agent-sources to those
+  // servers, so an empty list for this kind means "none you may read", not
+  // "none exist" (#5113).
+  const narrowed = !can("read", "server") && hasAnyGrantFor("read", "server");
+  if (narrowed) {
+    return (
+      <div className="m-6 rounded-lg border border-dashed p-8 text-center">
+        <p className="text-sm font-medium">
+          Your access does not cover any {kind} server with a SpatiumDDI agent.
+        </p>
+        <p className="mt-2 text-xs text-muted-foreground">
+          Your server permission is limited to specific servers, and none of
+          them is a {kind} server. Ask an administrator for read access to one.
+        </p>
+      </div>
+    );
+  }
   return (
     <div className="m-6 rounded-lg border border-dashed p-8 text-center">
       <p className="text-sm font-medium">
@@ -1214,7 +1272,7 @@ function ServerCell({ name }: { name: string }) {
   );
 }
 
-function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
+export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
   const ready = useFreshAgentSources();
   const [pickedSelection, setSelection] =
     useSessionState<AgentLogSelection | null>("logs-dns-queries-server", null);
@@ -1280,6 +1338,19 @@ function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
     retry: false,
   });
 
+  // The group's configured views (#4170) — the DNS page already loads this
+  // under the same key. Only a single group's views make sense to list, so
+  // "All servers" shows no select (an active view still shows as a chip).
+  const viewGroupId = selectionGroupId(selection, sources);
+  const viewsQuery = useQuery({
+    queryKey: ["dns-views", viewGroupId],
+    queryFn: () => dnsApi.listViews(viewGroupId as string),
+    enabled: !!viewGroupId,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const viewNames = (viewsQuery.data ?? []).map((v) => v.name);
+
   const pickGone = useDropGonePick(dnsQueriesQuery.error, selection, () =>
     setSelection(null),
   );
@@ -1306,12 +1377,16 @@ function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
         <label className="flex items-center gap-1.5 text-xs">
           <span className="text-muted-foreground">QType</span>
           <input
+            id="dns-queries-qtype"
             value={qtype}
             onChange={(e) => setQtype(e.target.value.toUpperCase())}
             placeholder="A / AAAA / MX…"
             className="w-24 rounded-md border bg-background px-2 py-1 text-sm"
           />
         </label>
+        {viewNames.length > 0 && (
+          <ViewFilter views={viewNames} value={view} onChange={setView} />
+        )}
         <label className="flex items-center gap-1.5 text-xs">
           <span className="text-muted-foreground">Client IP</span>
           <input
@@ -1367,11 +1442,29 @@ function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
         </label>
         <MaxEventsPicker value={maxEvents} onChange={setMaxEvents} />
         <FilterSearch value={q} onChange={setQ} />
+        <ActiveViewChip view={view} onClear={() => setView("")} />
         <div className="ml-auto flex items-center gap-2">
+          <ExportControl
+            disabled={!enabled}
+            params={{
+              ...scope,
+              since: sinceIso,
+              q: q.trim() || null,
+              qtype: qtype.trim() || null,
+              client_ip: clientIp.trim() || null,
+              view: view.trim() || null,
+              rcode: rcode.trim() || null,
+            }}
+          />
           {(q || qtype || clientIp || view || rcode || since) && (
             <button
               type="button"
-              onClick={() => {
+              onClick={(e) => {
+                // This tab draws no table, so hand focus to the first
+                // filter box rather than to the bar around Clear (#5121).
+                handOffFocusOnRemove(e.currentTarget, () =>
+                  document.getElementById("dns-queries-qtype"),
+                );
                 setQ("");
                 setQtype("");
                 setClientIp("");

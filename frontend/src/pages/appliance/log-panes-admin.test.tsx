@@ -114,4 +114,12 @@ describe("appliance log panes", () => {
     expect(await screen.findByText("spatium-api-0")).toBeTruthy();
     expect(screen.getByTitle("Stream logs")).toBeTruthy();
   });
+
+  it("describes the DNS self-test check as a resolver probe (#5166)", async () => {
+    grantedAction = "read";
+    wrap(<LogsTab />);
+    const blurb = await screen.findByText(/Runs five checks/);
+    expect(blurb.textContent).toMatch(/configured DNS resolver answers/);
+    expect(blurb.textContent).not.toMatch(/external DNS resolution/);
+  });
 });
