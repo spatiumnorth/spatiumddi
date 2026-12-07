@@ -84,6 +84,7 @@ NO_PERMISSION_DEPENDENCY: dict[str, str] = {
     "POST /api/v1/dhcp/agents/log-entries": _AGENT_JWT,
     "POST /api/v1/dhcp/agents/dhcp-fingerprints": _AGENT_JWT,
     "POST /api/v1/dhcp/agents/dhcp-offers": _AGENT_JWT,
+    "POST /api/v1/dhcp/agents/discover-rates": _AGENT_JWT,
     "POST /api/v1/dhcp/agents/ra-observations": _AGENT_JWT,
     "POST /api/v1/looking-glass/agents/heartbeat": _AGENT_JWT,
     "POST /api/v1/looking-glass/agents/routes": _AGENT_JWT,
