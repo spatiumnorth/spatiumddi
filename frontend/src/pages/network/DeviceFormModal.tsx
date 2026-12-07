@@ -33,6 +33,8 @@ import { FormError } from "@/components/ui/form-error";
 
 // ── Static option lists ──────────────────────────────────────────────
 
+const SNMP_VERSIONS: NetworkSnmpVersion[] = ["v1", "v2c", "v3"];
+
 const V3_AUTH_PROTOCOLS: NetworkV3AuthProtocol[] = [
   "MD5",
   "SHA",
@@ -490,18 +492,50 @@ function DeviceForm({
           <h3 className="text-sm font-semibold">SNMP transport</h3>
           <div className="grid grid-cols-3 gap-3">
             <Field label="Version">
-              <div className="flex gap-1">
-                {(["v1", "v2c", "v3"] as const).map((v) => (
+              <div
+                role="radiogroup"
+                aria-label="SNMP version"
+                className="flex gap-1"
+              >
+                {SNMP_VERSIONS.map((v, i) => (
                   <button
                     key={v}
                     type="button"
+                    role="radio"
+                    aria-checked={snmpVersion === v}
+                    tabIndex={snmpVersion === v ? 0 : -1}
                     onClick={() => setSnmpVersion(v)}
+                    onKeyDown={(e) => {
+                      const n = SNMP_VERSIONS.length;
+                      const to =
+                        e.key === "ArrowRight" || e.key === "ArrowDown"
+                          ? (i + 1) % n
+                          : e.key === "ArrowLeft" || e.key === "ArrowUp"
+                            ? (i - 1 + n) % n
+                            : e.key === "Home"
+                              ? 0
+                              : e.key === "End"
+                                ? n - 1
+                                : -1;
+                      if (to < 0) return;
+                      e.preventDefault();
+                      const next = SNMP_VERSIONS[to];
+                      setSnmpVersion(next);
+                      const sib = e.currentTarget.parentElement?.children[
+                        to
+                      ] as HTMLElement | undefined;
+                      sib?.focus();
+                    }}
                     className={`flex-1 rounded-md border px-2 py-1.5 text-sm uppercase ${
                       snmpVersion === v
-                        ? "bg-primary text-primary-foreground"
+                        ? "bg-primary text-primary-foreground font-semibold"
                         : "hover:bg-muted"
                     }`}
                   >
+                    {/* The check is drawn, not read: aria-checked already
+                        says which one is chosen, and the radio's name stays
+                        "v1" / "v2c" / "v3" whether it is chosen or not. */}
+                    {snmpVersion === v && <span aria-hidden="true">✓ </span>}
                     {v}
                   </button>
                 ))}
