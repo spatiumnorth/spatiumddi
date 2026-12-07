@@ -108,6 +108,15 @@ class ZoneData:
     update_acl: tuple[UpdateAclEntry, ...] = ()
 
 
+class UpdateAclConflictError(ValueError):
+    """An ACL whose entries cannot combine on this driver (#4569).
+
+    Refused when a save changes the ACL, but only warned about when the save
+    leaves a stored ACL untouched: an install that already holds the
+    combination must be able to save the rest of the zone.
+    """
+
+
 @dataclass(frozen=True)
 class UpdateAclEntry:
     """One neutral dynamic-update ACL grant/deny (issue #641).
@@ -235,6 +244,10 @@ class ServerOptions:
     tcp_clients: int | None = None
     clients_per_query: int | None = None
     max_clients_per_query: int | None = None
+    recursive_clients: int | None = None
+    serve_stale_enabled: bool = False
+    stale_answer_ttl: int | None = None
+    max_stale_ttl: int | None = None
     # dnsdist front for PowerDNS (issue #146 Phase 2). Default-off no-op.
     dnsdist_enabled: bool = False
     dnsdist_max_qps_per_client: int | None = None
@@ -685,6 +698,7 @@ __all__ = [
     "ServerOptions",
     "TrustAnchorData",
     "TsigKey",
+    "UpdateAclConflictError",
     "UpdateAclEntry",
     "ViewData",
     "ZoneData",

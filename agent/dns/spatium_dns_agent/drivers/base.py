@@ -97,6 +97,25 @@ class DriverBase(ABC):
         already widened in practice.
         """
 
+    def plan_op_batches(self, ops: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+        """Split ``ops`` into runs that :meth:`apply_record_op_batch` may apply
+        together (#5025).
+
+        Every op is in exactly one run, and the ops of one zone keep their
+        order; a driver may move an op ahead of another ZONE's ops to join its
+        zone's run (#5251). The default is one run per op, in order, so a
+        driver that cannot batch keeps the per-op path."""
+        return [[op] for op in ops]
+
+    def apply_record_op_batch(self, ops: list[dict[str, Any]]) -> list[dict[str, Any] | None]:
+        """Apply one run from :meth:`plan_op_batches` as a unit; one result per
+        op, as :meth:`apply_record_op` returns it.
+
+        Raises when the run could not be applied; the caller then applies each
+        op on its own, so a driver must leave nothing half-applied that an op
+        by op replay would not set right (ops are idempotent)."""
+        return [self.apply_record_op(op) for op in ops]
+
     @abstractmethod
     def start_daemon(self) -> None:
         """Spawn the DNS daemon. Called once at startup."""
@@ -166,6 +185,17 @@ class DriverBase(ABC):
         loop reports both kinds as the same partial apply.
         """
         return list(self._refused_zones)
+
+    def control_plane_confirmed(self) -> None:
+        """The control plane just answered that the live bundle is its current
+        one: a 304 for it, or a 200 whose structure is the one applied.
+
+        The hook for work that must never run off a cached bundle while the
+        control plane is unreachable (non-negotiable #5); the PowerDNS driver
+        deletes the zones the bundle dropped here (#4564). Called on the sync
+        thread, possibly on every poll, so it must be cheap when idle.
+        """
+        return None
 
     def apply_config(self, bundle: dict[str, Any]) -> None:
         """Default orchestration: render → validate → swap+reload.

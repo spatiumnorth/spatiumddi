@@ -9,11 +9,11 @@
 > a running read-only mirror are served by the Windows DNS / Windows
 > DHCP Path A drivers and the integration shelf instead.
 
-Three sibling importers share one design — a per-source parser feeding
+Three sibling importers (plus the phpIPAM sibling of the NetBox one, below) share one design — a per-source parser feeding
 a shared canonical intermediate representation (IR), then a
 source-agnostic two-phase **preview → commit** pipeline. Each lives
 behind a togglable feature module so operators who don't need the
-surface can hide it (Settings → Features).
+surface can hide it (Features & Integrations).
 
 The fourth column below is **not** an importer. The Windows cutover
 (#756) picks up where they stop — the estate is already in
@@ -362,6 +362,103 @@ discovery per non-negotiable #13/#14 — only continuous integration
 
 ---
 
+## phpIPAM → IPAM importer (#4734)
+
+The NetBox importer's sibling for phpIPAM, and the same kind of tool: a
+one-shot **migration**, no `phpipam_target` row, no beat sweep, no
+absence-delete. It reads a live phpIPAM through its REST API and builds
+native IPAM rows through the **same canonical IR and the same commit
+pipeline** as the NetBox importer, so preview, conflict handling,
+audit, provenance and re-run behave identically. The reader is
+`backend/app/services/phpipam_import/`; the router is
+`/api/v1/ipam/import/phpipam/`; the feature module is
+`ipam.import.phpipam` (default-on, like the other day-one importers).
+There is no UI page yet — drive it through the REST API or the Copilot
+tools (`find_phpipam_import_preview`, `propose_commit_phpipam_import`).
+TeemIP is out of scope.
+
+### What it imports
+
+| phpIPAM source | → SpatiumDDI |
+|---|---|
+| `/sections/` | `IPSpace`, one per section (see *Spaces* below) |
+| `/vrf/` | `VRF` (name / rd / description) |
+| `/sections/{id}/subnets/` | `IPBlock` (a subnet that encloses another) **or** `Subnet` (a leaf); folders are skipped |
+| `/subnets/{id}/addresses/` | `IPAddress`: hostname + FQDN, description (+ note), MAC, `is_gateway` → role `gateway`, state → status |
+| `/vlan/` | `VLAN` under a synthesized router; a subnet's `vlanId` links to it |
+| `/{subnets,addresses}/custom_fields/` | `CustomFieldDefinition` (typed: text / number / boolean / date / select) plus the values on each row |
+
+Address **state** goes through the `/tools/tags/` table: *Reserved* →
+`reserved`, a deprecated / decommissioned tag → `deprecated`, anything
+else (Used, Offline, DHCP, custom) → `allocated`. The integration-owned
+`dhcp` status is never produced. The source's own state name, the
+owner and a MAC that is not a MAC are kept in `custom_fields`
+(`phpipam_state`, `phpipam_owner`, `phpipam_mac`).
+
+### Spaces
+
+- **`per_section`** (default) — one `IPSpace` per phpIPAM section.
+  An `IPSpace` has one VRF, so a section whose subnets sit in more than
+  one VRF (or in a VRF and out of any) is split: the VRF-less subnets
+  stay in `<section>`, the others go to `<section> / <vrf>`, which links
+  that VRF. Overlapping CIDRs in different VRFs therefore stay apart.
+  Nested sections are flattened (the preview says how many).
+- **`single`** — everything into one operator-chosen `target_space_id`.
+  Preview warns, and commit refuses with 422, when it is missing.
+
+### What does not map (the preview says so)
+
+Folders; nested-section parentage; VLAN domains (VLANs from every
+domain go under one router, so a VID used in two domains is imported
+once); VLAN and VRF custom fields (SpatiumDDI has no custom fields on
+those rows); devices, locations, circuits, NAT, scan / ping / DNS
+settings; an address in a container subnet that falls in none of its
+leaf subnets; a duplicate CIDR in one space; a VID outside 1–4094.
+Each lands in `warnings` rather than being dropped silently.
+
+### Flow, safety and idempotency
+
+1. **Test connection** (`POST …/test-connection`) authenticates and
+   returns the section / VRF / VLAN counts.
+2. **Preview** (`POST …/preview`) pulls, maps and flags conflicts.
+   **It never writes** and writes no audit row. `filters`
+   (`section_ids`, `family`, `within_include`) slice a large install.
+3. **Commit** (`POST …/commit`) takes the unmodified preview as `plan`.
+   Conflicts are re-detected against current state and **default to
+   skip**; `overwrite` is chosen per conflict key and never replaces a
+   custom-field definition. Each entity writes in its own savepoint with
+   one audit row (`import_source=phpipam`, `phpipam_id`). A re-run is a
+   no-op. A plan stamped `netbox` is refused by this endpoint (400) and
+   the reverse.
+
+Every created row carries `import_source="phpipam"`, `imported_at`, and
+the phpIPAM id in `custom_fields["phpipam_id"]` (the IR field is still
+called `netbox_id`, the #36 wire name).
+
+**Trash.** Nothing is imported into, or parented under, a space, block
+or subnet in the Trash, and a trashed row is neither a conflict nor a
+match: the import creates a fresh live row beside it. A `target_space_id`
+in the Trash is refused (422).
+
+### Connection and credentials
+
+`base_url` (the site root; `/api` and `/api/<app_id>` are stripped),
+`app_id`, and **either** the API app's `token` (the *SSL with app code
+token* security mode) **or** `username` + `password` (exchanged once for
+a session token) travel in the request body, are used for that request
+and are **never stored, logged or echoed**. The phpIPAM API must have
+`mod_rewrite` enabled (`/api/<app_id>/…` URLs). **TLS is verified;**
+`verify_tls=false` is an explicit opt-out that logs a warning on every
+connect. A redirect is never followed, so the credential cannot be
+sent to another host. phpIPAM has no pagination, so a pull is bounded
+by a 64 MiB response cap, the 25 000 prefix + address ceiling, and a
+per-subnet address pull; over the ceiling the preview refuses and asks
+for a narrower filter. The surface is superadmin-only; the URL is
+operator-typed and documented in `docs/PRIVACY.md` (off until you run a
+preview). An advisory SSRF guard logs the resolved address.
+
+---
+
 ## Windows → SpatiumDDI cutover (#756)
 
 The importers land a *copy* of the Windows estate. They prove nothing
@@ -376,7 +473,7 @@ SpatiumDDI already owns, reservations synthesised from live Windows
 leases, and the `is_active` flag on a managed scope.
 
 Behind the `migration.cutover` feature module, which ships **disabled**
-(Settings → Features, group **Tools**) — unlike the three importers, which
+(Features & Integrations, group **Tools**) — unlike the three importers, which
 stay on because a fresh install is exactly when an estate gets imported. A
 cutover is the far end of that journey: it happens after a parity check and a
 parallel run, only on installs leaving Windows
@@ -792,7 +889,7 @@ one-shot migration tool that turns existing zone data into native SpatiumDDI zon
 - Five sources, one canonical IR + commit pipeline:
   - **BIND9** — upload a `.zip` / `.tar.gz` of the `named.conf` tree; the parser reads `named.conf` itself (an `include`d file is not read, and the preview names each include so you can paste its zone declarations into `named.conf`), resolves zone files via four strategies (relative path, absolute path, `directory` option, search), tolerates `view {}` blocks, reads a secondary / stub zone's `masters` / `primaries` list (addresses, `port`, IPv6, named lists; a `key` / `tls` clause is not carried) and imports that zone with its masters and no records (they come from the masters, #4259; one with no readable master is skipped with a warning), and feeds the same canonical-zone shape the other sources do
   - **Windows DNS** — live pull over WinRM via the existing `WindowsDNSDriver`; honours system zones (TrustAnchors / `_msdcs.*`) by routing them through a dedicated branch instead of trying to migrate them
-  - **PowerDNS** — live pull over the authoritative REST API (`X-API-Key` auth, hard cap of 5000 zones / 60 s socket timeout); hoists SOA from rrset content, splits MX / SRV priority into the dedicated columns, drops disabled records + DNSSEC + LUA / ALIAS with distinct warnings
+  - **PowerDNS** — live pull over the authoritative REST API (`X-API-Key` auth, hard cap of 5000 zones / 60 s socket timeout); hoists SOA from rrset content, splits MX / SRV priority into the dedicated columns, drops disabled records + DNSSEC records with distinct warnings; SVCB / HTTPS / DNAME always import, and ALIAS / LUA import only when every server in the target group runs the PowerDNS driver (otherwise they are dropped with a warning naming the target's driver)
   - **Technitium** — live pull over the console REST API (token auth); only `Primary` zones import, with secondary / stub / forwarder / catalog reported as warnings rather than minted as rows SpatiumDDI would then serve authoritatively. Technitium returns structured `rData` whose field names differ from its own *write* API and which renders numeric rdata as enum names, so the importer inverts that back to wire values (`DANE-EE` / `SPKI` / `SHA2-256` → `3 1 1 <hex>`), passing unknown enum members through unchanged
 - Preview-before-commit on every source — operator sees the conflict picker (skip / overwrite / rename) before any rows are written
 - Per-zone savepoint commit so a failure on zone N rolls back N but keeps zones 1..N-1 — no all-or-nothing import abort

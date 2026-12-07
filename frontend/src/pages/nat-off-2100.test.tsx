@@ -173,7 +173,7 @@ describe("Subnet detail", () => {
   it("has the NAT tab and the per-address NAT badge while NAT is on (control)", async () => {
     subnetDetail();
     expect(await screen.findByText("NAT 2")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "NAT" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "NAT" })).toBeTruthy();
   });
 
   it("has neither while NAT is off", async () => {
@@ -181,7 +181,7 @@ describe("Subnet detail", () => {
     subnetDetail();
     await screen.findByText("web01");
     expect(screen.queryByText("NAT 2")).toBeNull();
-    expect(screen.queryByRole("button", { name: "NAT" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "NAT" })).toBeNull();
     expect(natCalls()).toEqual([]);
   });
 
@@ -190,7 +190,7 @@ describe("Subnet detail", () => {
     subnetDetail();
     await screen.findByText("web01");
     expect(screen.queryByText("NAT 2")).toBeNull();
-    expect(screen.queryByRole("button", { name: "NAT" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "NAT" })).toBeNull();
   });
 });
 

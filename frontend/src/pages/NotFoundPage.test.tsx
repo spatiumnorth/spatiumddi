@@ -19,11 +19,19 @@ vi.mock("@/hooks/useFeatureModules", () => ({
   useFeatureModules: () => ({ enabled: (id: string) => !disabled.has(id) }),
 }));
 
+let grants = new Set<string>(["read:certificate_store"]);
+vi.mock("@/hooks/usePermissions", () => ({
+  usePermissions: () => ({
+    can: (a: string, r: string) => grants.has(`${a}:${r}`),
+  }),
+}));
+
 const { NotFoundPage } = await import("./NotFoundPage");
 
 afterEach(() => {
   cleanup();
   disabled = new Set();
+  grants = new Set(["read:certificate_store"]);
 });
 
 function renderAt(path: string) {
@@ -102,5 +110,20 @@ describe("NotFoundPage", () => {
     expect(screen.getByTestId("not-found-path").textContent).toBe(
       "/ipam/%E2%80%AEtxt.exe",
     );
+  });
+
+  // #5071 — the Certificates entry is gated on a read grant, not a module;
+  // the quick links must apply that gate too, as the sidebar does.
+  it("suggests Certificates only to a caller who can read the store", () => {
+    const storeLink = () =>
+      screen
+        .queryAllByRole("link")
+        .some((a) => a.getAttribute("href") === "/admin/certificates");
+    renderAt("/admin/certificate");
+    expect(storeLink()).toBe(true);
+    cleanup();
+    grants = new Set();
+    renderAt("/admin/certificate");
+    expect(storeLink()).toBe(false);
   });
 });

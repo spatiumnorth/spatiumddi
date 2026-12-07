@@ -15,7 +15,7 @@ from sqlalchemy import (
 )
 from sqlalchemy import text as sa_text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, validates
 
 from app.models.base import Base
 
@@ -90,6 +90,16 @@ class AuditLog(Base):
     resource_type: Mapped[str] = mapped_column(String(100), nullable=False)
     resource_id: Mapped[str] = mapped_column(String(255), nullable=False)
     resource_display: Mapped[str] = mapped_column(String(500), nullable=False)
+
+    @validates("resource_display")
+    def _fit_resource_display(self, _key: str, value: str) -> str:
+        # A caller's display label can carry user data (a 512-character
+        # blocklist name plus the list's name, #5211); the column holds 500.
+        # Clip here, on assignment and so before the row hash is computed,
+        # instead of failing the whole mutation at flush.
+        if value is not None and len(value) > 500:
+            return value[:499] + "\u2026"
+        return value
 
     # State change
     old_value: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
