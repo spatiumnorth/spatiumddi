@@ -158,6 +158,8 @@ function createClient(): AxiosInstance {
               ).data,
             staleToken,
           );
+          // 200 with no token = the cookie is gone (#5204): signed out.
+          if (!access_token) throw new Error("no session to refresh");
           setAccessToken(access_token);
           setMustChangePassword(!!force_password_change);
           refreshQueue.forEach(({ resolve }) => resolve(access_token));
@@ -871,7 +873,12 @@ export interface StaleIPDeprecateRequest {
 export interface StaleIPDeprecateResponse {
   batch_id: string;
   deprecated_count: number;
+  /** Skipped rows the caller may read, by id (bounded). */
   skipped: string[];
+  /** Every skipped row, named or not (#5160). */
+  skipped_count?: number;
+  /** Of those, the rows the caller's write grants do not cover. */
+  skipped_not_permitted?: number;
   capped: boolean;
 }
 
@@ -1550,6 +1557,8 @@ export interface TemplateReapplyAllResponse {
   instances_total: number;
   instances_processed: number;
   instances_skipped: number;
+  // #5106: instances this run did not reach; the next run starts on them.
+  instances_remaining: number;
   cap_reached: boolean;
   skipped: { target_id: string; network: string; reason: string }[];
 }
@@ -2589,7 +2598,8 @@ export interface LoginResponse {
 // fields. Typed separately so a refresh caller can't accidentally depend on
 // `mfa_required` / `mfa_token`.
 export interface RefreshResponse {
-  access_token: string;
+  /** null when the request carried no refresh cookie: no session (#5204). */
+  access_token: string | null;
   token_type: string;
   force_password_change: boolean;
 }
@@ -3259,6 +3269,13 @@ export interface BackupTargetKind {
    * server will override.
    */
   inherently_write_only: boolean;
+  /**
+   * The kind's auth modes, each the secret fields that belong to it (Azure:
+   * account key, or connection string). An edit that enters one mode's
+   * secret takes the other modes' stored secrets away (#5151). Optional so
+   * an older API's listing still reads.
+   */
+  secret_alternatives?: string[][];
 }
 
 export interface BackupTarget {
@@ -4081,7 +4098,7 @@ export interface PlatformSettings {
    *  When false, a remote supervisor cannot pair (register 404s).
    *  OS-appliance control-plane installs self-enable this on first boot;
    *  generic Kubernetes/Helm control planes must flip it on (here or via
-   *  the Fleet → Pairing toggle) before an appliance can register. */
+   *  the Appliance → Fleet → Pairing codes toggle) before an appliance can register. */
   supervisor_registration_enabled: boolean;
   /** Maintenance mode (issue #57). System-wide read-only switch.
    *  ``maintenance_started_at`` is server-managed (stamped on enable /
@@ -6916,6 +6933,17 @@ export const dnsApi = {
     api.get<DNSPool>(`/dns/pools/${poolId}`).then((r) => r.data),
   updatePool: (poolId: string, data: Partial<DNSPoolWrite>) =>
     api.put<DNSPool>(`/dns/pools/${poolId}`, data).then((r) => r.data),
+  // #5262 — the pool's changed fields and its member changes in one request
+  // the API applies all or nothing.
+  editPool: (
+    poolId: string,
+    data: {
+      pool: Partial<DNSPoolWrite>;
+      remove_member_ids: string[];
+      update_members: Array<{ id: string } & Partial<DNSPoolMemberWrite>>;
+      add_members: DNSPoolMemberWrite[];
+    },
+  ) => api.put<DNSPool>(`/dns/pools/${poolId}/edit`, data).then((r) => r.data),
   deletePool: (poolId: string) => api.delete(`/dns/pools/${poolId}`),
   checkPoolNow: (poolId: string) =>
     api.post<DNSPool>(`/dns/pools/${poolId}/check-now`).then((r) => r.data),
@@ -14307,6 +14335,18 @@ export const applianceApprovalApi = {
       .then((r) => r.data),
   reject: (id: string) =>
     api.post<void>(`/appliance/appliances/${id}/reject`).then((r) => r.data),
+  // #5169 — replace the appliance CA and re-sign every approved appliance.
+  regenerateCa: () =>
+    api
+      .post<{
+        old_fingerprint: string | null;
+        new_fingerprint: string;
+        resigned: number;
+        skipped: number;
+        offline: string[];
+        skipped_hostnames: string[];
+      }>("/appliance/ca/regenerate", { confirm: "REGENERATE CA" })
+      .then((r) => r.data),
   // Issue #170 Wave E follow-up — soft-delete. Row flips to
   // ``state=revoked`` + ``revoked_at`` stamped; heartbeats return 403,
   // supervisor tears down its service containers, but the row stays
@@ -17021,6 +17061,9 @@ export interface TrashRestoreResponse {
   skipped: { type: string; id: string; display: string; reason: string }[];
   // Rows that stayed in the Trash on purpose (a subnet's records, #2732).
   held_back?: { type: string; id: string; display: string; reason: string }[];
+  // What the restore did differently from the delete it undoes (a reservation
+  // published in the subnet's zone because its own zone is gone, #4754/#5215).
+  warnings?: string[];
 }
 
 export const trashApi = {

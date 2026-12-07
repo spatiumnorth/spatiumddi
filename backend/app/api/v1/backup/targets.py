@@ -491,8 +491,9 @@ async def create_target(
     return _to_response(row)
 
 
-# Config keys that decide where the stored credentials are sent.
-_DESTINATION_KEYS = ("host", "port", "server", "url", "endpoint_url")
+# Config keys that decide where the stored credentials are sent. Azure Blob
+# builds its endpoint from ``account_name`` (#5151), so that counts too.
+_DESTINATION_KEYS = ("host", "port", "server", "url", "endpoint_url", "account_name")
 
 
 def _text(config: dict[str, Any], key: str, default: str) -> str:
@@ -543,7 +544,10 @@ def _weakened_transport_keys(
 
 
 def _require_secrets_with_new_destination(
-    driver: BackupDestination, stored: dict[str, Any], incoming: dict[str, Any]
+    driver: BackupDestination,
+    stored: dict[str, Any],
+    incoming: dict[str, Any],
+    merged: dict[str, Any],
 ) -> None:
     """422 when an edit moves the destination, or weakens how the credential
     travels to it, but keeps a stored credential.
@@ -551,9 +555,11 @@ def _require_secrets_with_new_destination(
     The console leaves a stored secret blank on Edit, so an edit of only the
     host would otherwise carry the credential to the new host unasked; the
     same goes for FTPS to plain FTP, TLS verification off, or host-key
-    checking off.
+    checking off. A stored secret the edit takes away (``merged``, the config
+    as it will be stored, no longer holds it), such as an Azure connection
+    string left for an account key, is not kept, so it is not asked for.
     """
-    secrets = secret_field_names(driver)
+    secrets = [name for name in secret_field_names(driver) if merged.get(name)]
     weakened = _weakened_transport_keys(driver.kind, stored, incoming)
     keys = (*_DESTINATION_KEYS, *weakened)
     supplied: dict[str, Any] = {k: incoming[k] for k in keys if k in incoming}
@@ -664,7 +670,7 @@ async def update_target(
             )
         except DestinationConfigError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        _require_secrets_with_new_destination(driver, row.config or {}, payload["config"])
+        _require_secrets_with_new_destination(driver, row.config or {}, payload["config"], merged)
         # #989 item 3 — same derivation as create. No-op unless the path
         # moved under the removable root and no node was set by hand.
         from app.services.appliance.removable import stamp_node_name  # noqa: PLC0415

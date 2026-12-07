@@ -206,13 +206,39 @@ What the table drives:
 ### Batched record ops (#5025)
 
 The agent drains the op queue a page (5,000 ops) at a time. For each page the
-BIND9 driver's `plan_op_batches` groups **consecutive** ops of the same zone
-into runs (never reordering across zones), and `apply_record_op_batch` sends a
-run as **one** RFC 2136 UPDATE: each op's whole-RRset write (delete the RRset,
-add its members) in order, one SOA serial (the latest `target_serial`), one
-connection and one pair of SOA reads for the run, instead of one of each per
-op. A message applies in order and all-or-nothing, so the zone ends as it
-would after the ops one by one. A run is at most 200 ops and about 40 KB.
+BIND9 driver's `plan_op_batches` groups the ops of each zone into runs, and
+`apply_record_op_batch` sends a run as **one** RFC 2136 UPDATE: each op's
+whole-RRset write (delete the RRset, add its members) in order, one SOA serial
+(the latest `target_serial`), one connection and one pair of SOA reads for the
+run, instead of one of each per op. A message applies in order and
+all-or-nothing, so the zone ends as it would after the ops one by one. A zone's
+ops keep their order; an op may move ahead of another zone's ops to join its
+zone's run (#5251), and an op that cannot batch (below) is a barrier for its
+zone.
+
+**A change reaches `named` in one update (#5251).** `named` numbers each update
+that carries no later SOA itself (`serial-update-method increment`), and the
+agent sends a change's `target_serial` only while it is later than the served
+one (#2835). A change (the ops of one zone with one `target_serial`) that
+reached `named` in two updates was therefore served one serial past the control
+plane's, and read as drift. So:
+
+- a message is closed at about 200 ops or 40 KB only **between** two changes; a
+  change larger than that goes in a message of its own, cut only past about
+  60 KB to stay under the 65,535 bytes a DNS message over TCP can carry;
+- a lease's forward and reverse ops, which arrive interleaved (A, PTR, A, …),
+  make one message per zone, not one per op;
+- a full page carries the rest of every change the transaction it ends in
+  writes: the following ops of that transaction, per zone, while they continue
+  the zone's last change in the page.
+
+What still splits a change: one larger than a single message (about 60 KB of
+records in one zone), and a run that fails and is replayed op by op (below).
+Such a zone serves a serial past the control plane's. Sending explicit
+intermediate serials cannot help: within a UTC day the target is usually the
+served serial plus one, so there is no number left between them for a first
+part to land on. The server reads as drift until a change on a later UTC day
+numbers the zone past it.
 
 An op applies on its own, exactly as before, when it is a DNSSEC op, carries
 the older per-value payload (no `rrset`), or can change the zone's apex (an
