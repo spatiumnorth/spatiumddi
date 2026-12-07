@@ -1,5 +1,6 @@
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
+import { tabListProps, tabProps } from "@/components/ui/tabs";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -87,6 +88,7 @@ export function FeaturesPage() {
     "features-page-tab",
     "features",
   );
+  const tabsId = useId();
   const { data, isLoading, refetch, isFetching } = useQuery({
     queryKey: ["feature-modules"],
     queryFn: featureModulesApi.list,
@@ -287,11 +289,15 @@ export function FeaturesPage() {
       </div>
 
       {/* Tabs — each tab shows a different slice of the catalog. */}
-      <div className="flex shrink-0 items-center gap-1 border-b px-4 pt-2">
+      <div
+        className="flex shrink-0 items-center gap-1 border-b px-4 pt-2"
+        {...tabListProps("Features & Integrations sections", { manual: true })}
+      >
         {TABS.map((t) => (
           <button
             key={t.id}
             type="button"
+            {...tabProps(tabsId, t.id, activeTab === t.id)}
             onClick={() => setActiveTab(t.id)}
             className={cn(
               "rounded-t-md border-b-2 px-3 py-2 text-sm font-medium transition-colors",

@@ -13,7 +13,11 @@ import type { DNSZone } from "@/lib/api";
 
 const z = (id: string, name: string) => ({ id, name }) as unknown as DNSZone;
 const ZONES = [z("p", "example.com"), z("c", "www.example.com")];
-const GROUPS = [{ id: "g1", name: "edge-group", group_type: "internal" }];
+// Two groups: a lone group opens selected and expanded (#5069).
+const GROUPS = [
+  { id: "g1", name: "edge-group", group_type: "internal" },
+  { id: "g2", name: "core-group", group_type: "internal" },
+];
 
 vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
