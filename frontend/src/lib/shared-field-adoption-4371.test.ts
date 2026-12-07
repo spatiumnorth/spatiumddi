@@ -145,7 +145,23 @@ export function definesOwnField(source: string): boolean {
 /** Static `htmlFor="..."` values that cannot name a field: one pointing at a
  *  radio (a group's label must name the group, not its first radio, or a click
  *  on it changes the choice; use a span + role="radiogroup" +
- *  aria-labelledby), and one whose id no element in the file carries (#4786). */
+ *  aria-labelledby), and one whose id no element in the file carries (#4786).
+ *  Also a label that wraps a control of its own while its `htmlFor` names
+ *  another: the wrapped words then name the other control, and a press on
+ *  them goes there too (#5397). */
+/** Elements a label can name: native labelable tags plus the shared
+ *  `Toggle`, which renders a button. */
+const LABELABLE = new Set([
+  "input",
+  "select",
+  "textarea",
+  "button",
+  "meter",
+  "output",
+  "progress",
+  "Toggle",
+]);
+
 export function misdirectedLabels(source: string): string[] {
   const sf = ts.createSourceFile(
     "x.tsx",
@@ -155,6 +171,7 @@ export function misdirectedLabels(source: string): string[] {
     ts.ScriptKind.TSX,
   );
   const targets: string[] = [];
+  const wraps: string[] = [];
   const ids = new Map<string, boolean>(); // id -> is a radio
   const attr = (attrs: ts.JsxAttributes, name: string) =>
     attrs.properties.find(
@@ -177,12 +194,40 @@ export function misdirectedLabels(source: string): string[] {
       if (htmlFor?.initializer && ts.isStringLiteral(htmlFor.initializer))
         targets.push(htmlFor.initializer.text);
     }
+    if (ts.isJsxElement(n) && n.openingElement.tagName.getText() === "label") {
+      const htmlFor = attr(n.openingElement.attributes, "htmlFor");
+      const target = htmlFor?.initializer?.getText();
+      if (target) {
+        const own: string[] = [];
+        const inner = (c: ts.Node) => {
+          if (
+            (ts.isJsxOpeningElement(c) || ts.isJsxSelfClosingElement(c)) &&
+            LABELABLE.has(c.tagName.getText())
+          ) {
+            const type = attr(c.attributes, "type")?.initializer?.getText();
+            if (type !== '"hidden"')
+              own.push(attr(c.attributes, "id")?.initializer?.getText() ?? "");
+          }
+          ts.forEachChild(c, inner);
+        };
+        n.children.forEach(inner);
+        if (own.some((id) => id !== target))
+          wraps.push(`${target.replace(/^"|"$/g, "")} (wraps another control)`);
+      }
+    }
     ts.forEachChild(n, visit);
   };
   visit(sf);
-  return targets.flatMap((t) =>
-    !ids.has(t) ? [`${t} (no such id)`] : ids.get(t) ? [`${t} (a radio)`] : [],
-  );
+  return [
+    ...targets.flatMap((t) =>
+      !ids.has(t)
+        ? [`${t} (no such id)`]
+        : ids.get(t)
+          ? [`${t} (a radio)`]
+          : [],
+    ),
+    ...wraps,
+  ];
 }
 
 describe("form labels use the shared Field (#4371)", () => {
@@ -288,6 +333,25 @@ describe("form labels use the shared Field (#4371)", () => {
       "v (no such id)",
     ]);
     expect(bad("<label htmlFor={id}>V</label><input id={id} />")).toEqual([]);
+  });
+
+  it("detects a label that wraps one control and names another (#5397)", () => {
+    const bad = (body: string) =>
+      misdirectedLabels(`const a = () => (<div>${body}</div>);`);
+    expect(
+      bad('<label htmlFor="n">S <Toggle label="s" /></label><input id="n" />'),
+    ).toEqual(["n (wraps another control)"]);
+    expect(
+      bad('<label htmlFor="n">S <button id="b" /></label><input id="n" />'),
+    ).toEqual(["n (wraps another control)"]);
+    expect(bad('<label htmlFor="n">N <input id="n" /></label>')).toEqual([]);
+    expect(bad("<label htmlFor={id}>N <input id={id} /></label>")).toEqual([]);
+    expect(
+      bad(
+        '<label htmlFor="n">N <input type="hidden" /></label><input id="n" />',
+      ),
+    ).toEqual([]);
+    expect(bad('<label>S <Toggle label="s" /></label>')).toEqual([]);
   });
 
   it("no label names a single radio or a missing id (#4786)", () => {
