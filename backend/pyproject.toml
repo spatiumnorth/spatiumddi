@@ -10,8 +10,8 @@ name = "spatiumddi"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi>=0.165.0",
-    "uvicorn[standard]>=0.32.0",
+    "fastapi>=0.165.1",
+    "uvicorn[standard]>=0.55.0",
     # Below 2.1 until #1187: 2.1.0's new type annotations fail mypy in 23
     # files (#1186). The test suite itself passes on 2.1.
     "sqlalchemy[asyncio]>=2.0.36,<2.1",
@@ -25,17 +25,17 @@ dependencies = [
     "redis[hiredis]>=5.2.0,<7",
     "celery[redis]>=5.4.0",
     "structlog>=24.4.0",
-    "bcrypt>=4.0.0",
+    "bcrypt>=5.1.0",
     "python-multipart>=0.0.18",
-    "pydantic-settings>=2.16.3",
+    "pydantic-settings>=2.16.4",
     "prometheus-client>=0.21.0",
     "joserfc>=1.0.0",
-    "httpx>=0.28.0",
+    "httpx>=0.29.0",
     "cryptography>=43.0.0",
     # TLS cert monitoring (#118) — get_peer_cert_chain() captures the
     # server-presented chain (leaf + intermediates) for the cert detail
     # view; stdlib ssl can't on Python 3.12 (get_*_chain is 3.13+).
-    "pyOpenSSL>=24.0.0",
+    "pyOpenSSL>=26.5.1",
     "ldap3>=2.9.1",
     "python3-saml>=1.16.0",
     "pyrad>=2.6.0",
@@ -49,12 +49,12 @@ dependencies = [
     # failed on every call. It is also the one transport whose logon on the
     # Windows server can authenticate onward to a failover partner, which
     # every Add/Set/Remove-DhcpServerv4Failover* cmdlet has to do.
-    "requests-credssp>=2.0.0",
+    "requests-credssp>=2.1.0",
     "pysnmp~=7.1",
-    "pyotp>=2.9.0",
-    "openai>=3.58.0",
-    "anthropic>=2.13.0",
-    "reportlab>=4.2.0",
+    "pyotp>=2.12.4",
+    "openai>=3.63.0",
+    "anthropic>=2.17.0",
+    "reportlab>=5.1.3",
     "croniter>=3.0.0",
     # Scheduled Wake-on-LAN calendar gate (issue #586 Phase 2). ``icalendar``
     # parses subscribed .ics feeds; ``caldav`` pulls authenticated CalDAV
@@ -68,25 +68,25 @@ dependencies = [
     # normalizes internationalized host/record names to their xn-- A-label
     # form. Already present transitively (httpx / requests); pinned direct
     # because app.core.dns_names imports it.
-    "idna>=3.20",
-    "boto3>=1.44.10",
+    "idna>=3.21",
+    "boto3>=1.44.18",
     "paramiko>=3.4.0",
     "azure-storage-blob>=12.20.0",
     "smbprotocol>=1.13.0",
-    "google-cloud-storage>=2.18.0",
+    "google-cloud-storage>=3.17.3",
     # Cloud integration (issue #37). AWS (infra mirror + Route 53 DNS) is
     # covered by the existing boto3. Azure + GCP infra + DNS need their
     # management SDKs; Cloudflare DNS uses plain REST via httpx (no SDK
     # pin — keeps the dependency surface small + avoids the heavy
     # cloudflare SDK's pydantic-v1 shim).
-    "azure-identity>=1.19.0",
-    "azure-mgmt-network>=28.0.0",
+    "azure-identity>=1.27.1",
+    "azure-mgmt-network>=33.2.0",
     "azure-mgmt-compute>=33.0.0",
     "azure-mgmt-dns>=8.2.0",
     "azure-mgmt-resource>=23.0.0",
-    "google-cloud-compute>=1.58.0",
+    "google-cloud-compute>=1.59.0",
     "google-cloud-dns>=0.35.0",
-    "google-auth>=2.63.1",
+    "google-auth>=2.63.3",
     # docker SDK — only used on the SpatiumDDI OS appliance to send
     # SIGHUP to the frontend container when a new TLS cert is
     # activated (Phase 4b.2, issue #134). The cert deployer is gated
@@ -107,7 +107,7 @@ dev = [
     "pytest-cov>=6.0.0",
     "pytest-xdist>=3.6.0",
     "pytest-split>=0.9.0",
-    "httpx>=0.28.0",
+    "httpx>=0.29.0",
     "ruff>=0.17.6",
     "black>=24.10.0",
     "mypy>=1.13.0",
