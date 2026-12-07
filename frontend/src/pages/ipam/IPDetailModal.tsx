@@ -1229,6 +1229,15 @@ export function DeviceProfileSection({
   const nmapOn = useModuleOn("tools.nmap");
   const scanPerms = usePermissions();
   const canReadScans = scanPerms.can("read", "manage_nmap_scans") && nmapOn;
+  // The dialog withholds edit (and so Re-profile now) from a network,
+  // broadcast, orphan or lease-mirrored address whoever reads it
+  // (IPAMPage's canEdit), so the empty line names no one who may run a
+  // scan from here for such an address (#5391).
+  const statusLocked =
+    addr.status === "network" ||
+    addr.status === "broadcast" ||
+    addr.status === "orphan" ||
+    !!addr.auto_from_lease;
   const scansUnavailable = nmapOn
     ? (scanPerms.unanswered ??
       "You don't have permission to see this IP's profile scan.")
@@ -1513,13 +1522,17 @@ export function DeviceProfileSection({
                   ? (scanPerms.unanswered ??
                     "You don't have permission to run or see profile scans.")
                   : "Nmap scanning is turned off."
-                : !canEdit
+                : !canEdit && statusLocked
                   ? dhcpOn
-                    ? `Auto-profiling triggers on a fresh DHCP lease when the subnet's "Device profiling" toggle is enabled. A user with write permission on the address can run one ad-hoc.`
-                    : "A user with write permission on the address can run one ad-hoc."
-                  : dhcpOn
-                    ? `Auto-profiling triggers on a fresh DHCP lease when the subnet's "Device profiling" toggle is enabled, or run one ad-hoc via the button above.`
-                    : "Run one ad-hoc via the button above."}
+                    ? `Auto-profiling triggers on a fresh DHCP lease when the subnet's "Device profiling" toggle is enabled.`
+                    : null
+                  : !canEdit
+                    ? dhcpOn
+                      ? `Auto-profiling triggers on a fresh DHCP lease when the subnet's "Device profiling" toggle is enabled. A user with write permission on the address can run one ad-hoc.`
+                      : "A user with write permission on the address can run one ad-hoc."
+                    : dhcpOn
+                      ? `Auto-profiling triggers on a fresh DHCP lease when the subnet's "Device profiling" toggle is enabled, or run one ad-hoc via the button above.`
+                      : "Run one ad-hoc via the button above."}
             </p>
           );
         }

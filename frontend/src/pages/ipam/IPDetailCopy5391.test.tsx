@@ -74,6 +74,24 @@ describe("Device profile empty line (#5391)", () => {
     expect(line.textContent).not.toContain("button above");
   });
 
+  it("names no one for an address the dialog never offers a scan on", async () => {
+    // A network / broadcast / orphan / lease-mirrored address has no
+    // Re-profile now for anyone, a superadmin included (IPAMPage canEdit).
+    who.superadmin = true;
+    wrap(
+      <DeviceProfileSection
+        addr={{ ...(ADDR as object), status: "network" } as never}
+        canEdit={false}
+      />,
+    );
+    const line = await screen.findByText(/No active profile yet/);
+    await vi.waitFor(() =>
+      expect(line.textContent).toContain("Auto-profiling"),
+    );
+    expect(line.textContent).not.toContain("ad-hoc");
+    expect(line.textContent).not.toContain("button above");
+  });
+
   it("keeps pointing at the button for a user who may edit", async () => {
     who.superadmin = true;
     wrap(<DeviceProfileSection addr={ADDR} canEdit={true} />);
