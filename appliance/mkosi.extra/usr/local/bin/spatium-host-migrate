@@ -253,6 +253,27 @@ applied_ver=$(cat "$APPLIED_VER_FILE" 2>/dev/null | tr -d '[:space:]' || echo "0
 
 echo "host-migrate: baked_ver=$baked_ver applied_ver=$applied_ver" >> "$LOG"
 
+# ── GRUB menu sync (#5045) ────────────────────────────────────────────────────
+# A slot upgrade writes grub.cfg while the OLD slot runs, with the OLD slot's
+# renderer, and the one-shot grub patches are already in the ledger, so a
+# template change in this release would otherwise reach the box only on the
+# upgrade after it. This slot's own renderer re-renders it when (and only
+# when) the result differs from the file on the ESP, so every future template
+# change is covered without another numbered patch. grubenv is never touched
+# (saved_entry / next_entry stay as they are, trial boot included). A failure
+# is logged and the old grub.cfg is kept (the renderer swaps atomically behind
+# grub-script-check); it never fails the reconcile or blocks the slot commit.
+GRUB_RENDER=${SPATIUM_GRUB_RENDER:-/usr/local/bin/spatium-grub-render}
+if [ -x "$GRUB_RENDER" ]; then
+    set +e
+    "$GRUB_RENDER" --if-changed >> "$LOG" 2>&1
+    grub_rc=$?
+    set -e
+    if [ "$grub_rc" -ne 0 ]; then
+        _warn "host-migrate: grub.cfg re-render skipped (rc=$grub_rc); keeping the existing grub.cfg"
+    fi
+fi
+
 # ── Patch loop ────────────────────────────────────────────────────────────────
 # The version compare is an optimisation: if versions match AND the ledger
 # shows all patches are ok, we can exit early. However, we always check
