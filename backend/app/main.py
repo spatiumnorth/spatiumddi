@@ -237,7 +237,9 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
         "second-person decision capability — to approve a specific request the "
         "operator must ALSO hold the underlying operation's permission (e.g. "
         "``delete,subnet`` to approve a subnet delete), enforced server-side at "
-        "the approve endpoint, and may never approve their own request.",
+        "the approve endpoint, and may never approve their own request. A permanent "
+        "delete, a DHCP server group delete, a Trash purge or a change to the "
+        "approval workflow itself needs an approver who is a superadmin.",
         [
             {"action": "approve", "resource_type": "change_request"},
             {"action": "read", "resource_type": "change_request"},
@@ -712,6 +714,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await seed_dns_pool_health_stale_alert_rule()
     except Exception as exc:  # noqa: BLE001
         logger.debug("dns_pool_health_stale_alert_rule_seed_skipped", reason=str(exc))
+    # Secondary zone transfer alert rules — DISABLED by default (issue #4732).
+    # The operator opts in and sets the thresholds. Idempotent.
+    try:
+        from app.services.alerts import (  # noqa: PLC0415
+            seed_dns_secondary_alert_rules,
+        )
+
+        await seed_dns_secondary_alert_rules()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("dns_secondary_alert_rules_seed_skipped", reason=str(exc))
     # The ``log_forward_dropping`` rule (#4545) is NOT seeded here either: it is
     # inserted once by migration e5a2c8d4f7b1, so deleting it is final.
     # The ``secret_expiring`` rule (#2138) is NOT seeded here: it is inserted
@@ -1319,6 +1331,8 @@ def create_app() -> FastAPI:
         OperationalError as SAOperationalError,
     )
 
+    from app.services.appliance.ca import ApplianceCAKeyUnreadable  # noqa: PLC0415
+
     @app.exception_handler(StarletteHTTPException)
     async def _http_exception_audited(request: Request, exc: StarletteHTTPException) -> Response:
         """The stock HTTPException response, plus (#3644) a ``denied`` audit row
@@ -1327,6 +1341,16 @@ def create_app() -> FastAPI:
         if exc.status_code == 403:
             await audit_unrecorded_denial(request, exc.detail)
         return await http_exception_handler(request, exc)
+
+    @app.exception_handler(ApplianceCAKeyUnreadable)
+    async def _appliance_ca_key_unreadable(
+        request: Request, exc: ApplianceCAKeyUnreadable
+    ) -> Response:
+        """#5169: a stored CA key that no longer decrypts is an operator
+        problem with a documented recovery, not a 500."""
+        from fastapi.responses import JSONResponse  # noqa: PLC0415
+
+        return JSONResponse(status_code=409, content={"detail": exc.detail()})
 
     @app.exception_handler(SAInterfaceError)
     @app.exception_handler(SAOperationalError)

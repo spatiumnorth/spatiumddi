@@ -254,6 +254,9 @@ SECTIONS: tuple[Section, ...] = (
             "dns_server_options",
             "dns_server_runtime_state",
             "dns_server_zone_state",
+            # #4732 — a secondary's own refresh / expiry state per zone;
+            # FKs into dns_server + dns_zone, so it restores with them.
+            "dns_secondary_zone_state",
             # #2654 — each agent's last ingest report per dynamic zone; FKs
             # into dns_server + dns_zone, so it restores with them.
             "dns_ingest_snapshot",
@@ -290,6 +293,9 @@ SECTIONS: tuple[Section, ...] = (
         ),
         tables=(
             "dhcp_server_group",
+            # #1111 — the per-server stored config bundle; cascades from
+            # dhcp_server, so it restores and truncates with it.
+            "dhcp_agent_bundle",
             "dhcp_server",
             # #1110 — observed Windows failover relationships + per-server
             # scope presence. Re-read by the next topology poll, but they
@@ -361,6 +367,8 @@ SECTIONS: tuple[Section, ...] = (
             "router",
             "router_zone",
             "acme_account",
+            "ddi_mirror_target",
+            "ddi_mirror_object",
         ),
     ),
     Section(

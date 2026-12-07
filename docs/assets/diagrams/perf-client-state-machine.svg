@@ -3,7 +3,7 @@
      preserveAspectRatio="xMidYMid meet"
      font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
   <title>Simulated DHCP client per-device state machine</title>
-  <desc>Each simulated device walks OFFLINE, DISCOVERING, ONLINE, RENEWING and REBINDING, driven by the diurnal arrival curve and the T1/T2 lease timers. A rebind timeout or a departure moves it to LEFT, and a re-arrival sends it back to DISCOVERING for a fresh DORA; a DORA that exhausts its retries returns it to OFFLINE.</desc>
+  <desc>Each simulated device walks OFFLINE, DISCOVERING, ONLINE, RENEWING and REBINDING, driven by the diurnal arrival curve and the T1 renew timer; a renew unanswered for 4 s escalates to REBINDING. A rebind unanswered for 4 s or a departure moves it to LEFT, and a re-arrival sends it back to DISCOVERING for a fresh DORA; a DORA that exhausts its retries returns it to OFFLINE.</desc>
   <defs>
     <linearGradient id="perfs-surface" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#f1f5f9"/>
@@ -74,8 +74,8 @@
 
   <!-- RENEWING → REBINDING -->
   <path d="M 640 326 V 404" stroke="#64748b" stroke-width="2" fill="none" marker-end="url(#perfs-arrow)"/>
-  <text x="652" y="356" font-size="11" fill="#475569">(T1 fails)</text>
-  <text x="652" y="374" font-size="11" fill="#475569">at T2 = 1800s</text>
+  <text x="652" y="356" font-size="11" fill="#475569">renew unanswered</text>
+  <text x="652" y="374" font-size="11" fill="#475569">after 4 s</text>
 
   <!-- REBINDING -->
   <rect x="580" y="408" width="200" height="52" rx="12" fill="url(#perfs-worker)"/>
@@ -89,8 +89,8 @@
 
   <!-- REBINDING → LEFT (lapse) -->
   <path d="M 680 460 V 572 H 484" stroke="#64748b" stroke-width="2" fill="none" marker-end="url(#perfs-arrow)"/>
-  <text x="692" y="510" font-size="11" fill="#475569">rebind timeout</text>
-  <text x="692" y="526" font-size="11" fill="#475569">(lease lapses)</text>
+  <text x="692" y="510" font-size="11" fill="#475569">rebind unanswered</text>
+  <text x="692" y="526" font-size="11" fill="#475569">after 4 s: lease lapses</text>
 
   <!-- external departure event -->
   <circle cx="872" cy="588" r="5" fill="#64748b"/>
@@ -109,4 +109,10 @@
   <!-- DISCOVERING → OFFLINE (DORA gave up) -->
   <path d="M 340 186 H 274" stroke="#64748b" stroke-width="2" fill="none" marker-end="url(#perfs-arrow)"/>
   <text x="300" y="210" text-anchor="middle" font-size="11" fill="#475569">retries exhausted</text>
+
+  <!-- transitions not drawn as edges -->
+  <text x="44" y="300" font-size="11" font-weight="600" fill="#334155">Also, not drawn:</text>
+  <text x="44" y="318" font-size="11" fill="#475569">• a NAK in any state → fresh DISCOVER</text>
+  <text x="44" y="336" font-size="11" fill="#475569">• lapsed LEFT → ONLINE if the rebind</text>
+  <text x="56" y="352" font-size="11" fill="#475569">ACK still arrives late</text>
 </svg>
