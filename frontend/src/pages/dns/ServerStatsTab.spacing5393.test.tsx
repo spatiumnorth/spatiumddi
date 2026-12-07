@@ -3,6 +3,9 @@
  *
  * The Stats tab keeps a space between the query count's noun and the word
  * after it: "1,234 queries in window.", not "1,234 queriesin window." (#5393).
+ *
+ * Neither that line nor the empty Logs tab states a fixed "24 h" retention,
+ * which is an admin setting (`log_retention_hours`).
  */
 import {
   act,
@@ -38,6 +41,8 @@ vi.mock("@/lib/api", async () => {
                   top_qnames: [],
                   qtype_distribution: [],
                 });
+              if (name === "logsApi" && method === "dnsQueries")
+                return async () => ({ events: [], truncated: false });
               return pending;
             },
           },
@@ -88,5 +93,29 @@ describe("DNS server Stats tab", () => {
   it("separates a singular count from 'in window.'", async () => {
     const el = await line(1);
     expect(el.textContent).toContain("1 query in window.");
+  });
+
+  // The retention is the admin's `log_retention_hours` setting (1-168 h),
+  // so the tab names the setting rather than a fixed "24 h".
+  it("does not state a fixed retention in the Stats line", async () => {
+    const el = await line(5);
+    expect(el.textContent).not.toMatch(/24\s*h/);
+    expect(el.textContent).toContain("Settings → Data Retention");
+  });
+
+  it("does not state a fixed retention in the empty Logs tab", async () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <ServerDetailModal server={SERVER} onClose={() => {}} />
+      </QueryClientProvider>,
+    );
+    await act(async () => {});
+    fireEvent.click(screen.getByRole("button", { name: /^Logs/ }));
+    const el = await screen.findByText(/No query log entries match/);
+    expect(el.textContent).not.toMatch(/24\s*h/);
+    expect(el.textContent).toContain("Settings → Data Retention");
   });
 });
