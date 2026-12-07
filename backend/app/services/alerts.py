@@ -3573,7 +3573,11 @@ def _k3s_rotation_detail(a: Any) -> str:
         return f" Last renewal attempt failed: {a.k3s_cert_rotate_last_error}."
     if a.k3s_cert_rotate_requested_at is not None:
         return " A renewal is in progress."
-    return " No renewal has been attempted yet; check the supervisor is heartbeating."
+    return (
+        " No renewal has been attempted yet: check the supervisor is heartbeating, and"
+        " that no reboot, OS upgrade or cluster change is holding the node (or, on a"
+        " control plane, another member that is down)."
+    )
 
 
 async def _matching_k3s_api_cert_expiring_subjects(

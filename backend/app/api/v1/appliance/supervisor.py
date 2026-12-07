@@ -554,6 +554,10 @@ class SupervisorCapabilities(BaseModel):
     # re-registration without that signature is refused, so the older,
     # unsigned form is accepted only for supervisors that never sent one.
     register_proof: bool = False
+    # #5368 — this node has the host runner that renews k3s's certificates
+    # (an appliance supervisor that understands ``rotate_k3s_certs``). The
+    # control plane grants a renewal only to a node that reports it.
+    k3s_cert_rotate: bool = False
 
 
 class SupervisorRoleRestore(BaseModel):

@@ -10,8 +10,14 @@ runner to stop k3s, run ``k3s certificate rotate`` and start it again.
 Coordination lives here, not on the hosts: a restart takes a control-plane
 node's etcd member down, so at most ONE node holds an open grant at a time
 (taken under a Postgres advisory lock so concurrent heartbeats cannot both win),
-and none is handed out while a rolling OS upgrade is running. A grant ends when
-the node reports a renewed certificate, reports a failure, or after
+and none is handed out while a rolling OS upgrade is running, or to a node that
+is rebooting, upgrading, restoring an etcd snapshot or joining / leaving the
+cluster. A control-plane member is granted only while every other member is
+heartbeating and idle, and not within ``K3S_CERT_ROTATE_CLUSTER_SETTLE`` of
+another member's attempt, so etcd never loses a second member to this. Only a
+supervisor that reports the ``k3s_cert_rotate`` capability (an appliance with
+the host runner) is granted. A grant ends when the node reports a renewed
+certificate, reports a failure, or after
 ``K3S_CERT_ROTATE_GRANT_TTL``. A failed or timed-out attempt backs off for
 ``K3S_CERT_ROTATE_BACKOFF`` so a node that cannot rotate is not restarted in a
 loop; the failure is kept on the row and shown on Fleet.
@@ -25,7 +31,12 @@ import structlog
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.appliance import Appliance
+from app.models.appliance import (
+    CLUSTER_JOIN_STATE_EVICTING,
+    CLUSTER_JOIN_STATE_JOINING,
+    CLUSTER_JOIN_STATE_LEAVING,
+    Appliance,
+)
 from app.models.audit import AuditLog
 
 logger = structlog.get_logger(__name__)
@@ -38,9 +49,40 @@ K3S_CERT_ROTATE_WINDOW_DAYS = 60
 K3S_CERT_ROTATE_GRANT_TTL = timedelta(minutes=30)
 #: Minimum gap between two attempts on one node after a failed or timed-out one.
 K3S_CERT_ROTATE_BACKOFF = timedelta(hours=6)
+#: After one control-plane member's attempt ends, the next member waits this
+#: long, so the first one's etcd member has rejoined before another stops.
+K3S_CERT_ROTATE_CLUSTER_SETTLE = timedelta(minutes=10)
+#: A control-plane member not heard from for this long counts as down: stopping
+#: a second member while one is already down can cost the etcd quorum.
+K3S_CERT_ROTATE_MEMBER_STALE = timedelta(minutes=5)
+#: The supervisor capability that says this node has the host runner. Only an
+#: appliance supervisor reports it; a docker / k8s one, or an appliance whose
+#: supervisor predates the runner, is never granted (the grant could not run).
+K3S_CERT_ROTATE_CAPABILITY = "k3s_cert_rotate"
+
+_LIFECYCLE_JOIN_STATES = (
+    CLUSTER_JOIN_STATE_JOINING,
+    CLUSTER_JOIN_STATE_LEAVING,
+    CLUSTER_JOIN_STATE_EVICTING,
+)
 
 # Arbitrary stable bigint for ``pg_advisory_xact_lock`` (see bootstrap.py's).
 _GRANT_LOCK_KEY = 5368_0001
+
+
+def _lifecycle_busy(a: Appliance) -> bool:
+    """A reboot, an OS upgrade, a cluster join / leave or an etcd snapshot
+    restore is under way on ``a``.
+
+    Each of those restarts k3s itself (and so renews its certificates), and a
+    k3s stop on top of one is a second outage nobody asked for. A failed
+    upgrade does not count: it can stay set for weeks and must not block the
+    renewal that keeps the node alive meanwhile."""
+    if a.reboot_requested or a.desired_restore_snapshot is not None:
+        return True
+    if a.desired_appliance_version is not None and a.last_upgrade_state != "failed":
+        return True
+    return a.cluster_join_state in _LIFECYCLE_JOIN_STATES
 
 
 def grant_id(row: Appliance) -> int | None:
@@ -68,6 +110,37 @@ def _audit(
             new_value=detail,
         )
     )
+
+
+async def _cluster_ready_for_a_stop(db: AsyncSession, row: Appliance, now: datetime) -> bool:
+    """May a control-plane member stop k3s now without risking etcd quorum?
+
+    Every other member must be heartbeating, have no reboot / upgrade / join
+    under way, and none may have ended a renewal attempt in the last
+    ``K3S_CERT_ROTATE_CLUSTER_SETTLE`` (its etcd member may still be catching
+    up)."""
+    members = (
+        (
+            await db.execute(
+                select(Appliance).where(
+                    Appliance.id != row.id,
+                    Appliance.revoked_at.is_(None),
+                    Appliance.cluster_role.is_not(None),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for m in members:
+        if m.last_seen_at is None or now - m.last_seen_at > K3S_CERT_ROTATE_MEMBER_STALE:
+            return False
+        if _lifecycle_busy(m):
+            return False
+        ended = m.k3s_cert_rotate_last_attempt_at
+        if ended is not None and now - ended < K3S_CERT_ROTATE_CLUSTER_SETTLE:
+            return False
+    return True
 
 
 async def settle_and_grant(
@@ -109,7 +182,15 @@ async def settle_and_grant(
         if reported_result == "failed" and reported_grant == int(started.timestamp()):
             error = (reported_error or "k3s certificate rotation failed")[:512]
         elif now - started >= K3S_CERT_ROTATE_GRANT_TTL:
-            error = "no result from the node within 30 minutes"
+            if reported_result == "ok" and reported_grant == int(started.timestamp()):
+                # The runner restarted k3s cleanly, yet the expiry it reports
+                # has not moved: say that, not "no result".
+                error = (
+                    "k3s restarted after the rotation, but the certificate it "
+                    f"reports still expires {expires.isoformat() if expires else 'unknown'}"
+                )
+            else:
+                error = "no result from the node within 30 minutes"
         if error is not None:
             row.k3s_cert_rotate_requested_at = None
             row.k3s_cert_rotate_last_attempt_at = now
@@ -135,23 +216,34 @@ async def settle_and_grant(
 
     if expires is None or expires > window_end:
         return None
+    if not (row.capabilities or {}).get(K3S_CERT_ROTATE_CAPABILITY):
+        return None
     last = row.k3s_cert_rotate_last_attempt_at
     if last is not None and now - last < K3S_CERT_ROTATE_BACKOFF:
+        return None
+    if _lifecycle_busy(row):
         return None
 
     # One node at a time. Lock first so two heartbeats cannot both see "free".
     await db.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _GRANT_LOCK_KEY})
-    busy = (
+    open_grants = (
         await db.execute(
-            select(Appliance.id).where(
-                Appliance.id != row.id,
+            select(Appliance.id, Appliance.k3s_cert_rotate_requested_at).where(
                 Appliance.revoked_at.is_(None),
                 Appliance.k3s_cert_rotate_requested_at.is_not(None),
                 Appliance.k3s_cert_rotate_requested_at > now - K3S_CERT_ROTATE_GRANT_TTL,
             )
         )
-    ).first()
-    if busy is not None:
+    ).all()
+    for other_id, other_started in open_grants:
+        if other_id == row.id:
+            # Another api replica granted this very node while this heartbeat
+            # waited for the lock: deliver that grant, do not mint a second.
+            row.k3s_cert_rotate_requested_at = other_started
+            return grant_id(row)
+    if open_grants:
+        return None
+    if row.cluster_role is not None and not await _cluster_ready_for_a_stop(db, row, now):
         return None
     from app.services.appliance.firewall_lease import upgrade_in_flight  # noqa: PLC0415
 

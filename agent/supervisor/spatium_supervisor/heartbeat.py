@@ -364,6 +364,10 @@ def _capabilities_payload() -> dict[str, Any]:
         # Registrations are signed with the supervisor's own key; once a row
         # has reported this, an unsigned registration of it is refused.
         "register_proof": True,
+        # #5368 — this appliance ships the spatiumddi-k3s-cert-rotate host
+        # runner and fires it on ``rotate_k3s_certs``; the control plane hands
+        # a renewal grant only to a node that says so.
+        "k3s_cert_rotate": appliance_state.detect_deployment_kind() == "appliance",
     }
     # Every baked appliance has every service image preloaded; the
     # control plane's role-checkbox UI uses these flags to gate

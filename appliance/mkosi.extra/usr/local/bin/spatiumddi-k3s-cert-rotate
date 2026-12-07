@@ -60,6 +60,16 @@ fi
 grant="$(head -n1 "$TRIGGER" | tr -d '[:space:]')"
 rm -f "$TRIGGER"
 
+# The grant id is the only thing read from the trigger, and it is echoed into
+# the status sidecar: accept a plain number and nothing else, and never stop
+# k3s for a trigger that is not one.
+case "$grant" in
+    ''|*[!0-9]*)
+        log "ERROR: trigger does not carry a numeric grant id — ignoring it"
+        exit 1
+        ;;
+esac
+
 report() {  # report <state> <reason>
     printf 'state=%s\ngrant=%s\nreason=%s\nat=%s\n' "$1" "$grant" "$2" "$(date -u +%FT%TZ)" \
         | state_write "$STATUS_SIDECAR"

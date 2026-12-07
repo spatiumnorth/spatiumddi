@@ -19,6 +19,7 @@ from app.models.system_upgrade import SystemUpgradeRun
 from app.services import alerts
 from app.services.appliance.k3s_cert_rotation import (
     K3S_CERT_ROTATE_BACKOFF,
+    K3S_CERT_ROTATE_CLUSTER_SETTLE,
     K3S_CERT_ROTATE_GRANT_TTL,
 )
 from tests.test_supervisor_request_signing_3631 import (  # noqa: F401
@@ -37,6 +38,7 @@ def _iso(days: float) -> str:
 
 
 async def _beat(client: AsyncClient, sup: _Supervisor, **extra: Any) -> Any:
+    extra.setdefault("capabilities", {"k3s_cert_rotate": True})
     body = _hb_body(sup, **extra)
     return await client.post(HEARTBEAT, content=body, headers=sup.headers(HEARTBEAT, body))
 
@@ -213,6 +215,110 @@ async def test_alert_message_names_the_automatic_renewal_and_the_failure(
     assert "renews it automatically" in msg and "60 days" in msg
     assert "Last renewal attempt failed: rotate_failed" in msg
     assert "restart of k3s.service" not in msg
+
+
+async def test_a_node_without_the_runner_is_never_granted(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A docker / k8s supervisor, or one older than the runner, cannot act on a
+    grant: granting it would only time out every few hours and hold the
+    fleet's one slot for 30 minutes each time."""
+    sup = await _supervisor(db_session)
+    r = await _beat(client, sup, k3s_api_cert_expires_at=_iso(40), capabilities={})
+    assert r.json()["rotate_k3s_certs"] is False
+    other = await _supervisor(db_session)
+    assert (await _beat(client, other, k3s_api_cert_expires_at=_iso(40))).json()[
+        "rotate_k3s_certs"
+    ] is True
+
+
+@pytest.mark.parametrize(
+    "busy",
+    ["reboot", "upgrade", "joining", "restore"],
+)
+async def test_no_grant_to_a_node_that_is_rebooting_upgrading_or_joining(
+    client: AsyncClient, db_session: AsyncSession, busy: str
+) -> None:
+    sup = await _supervisor(db_session)
+    if busy == "reboot":
+        sup.row.reboot_requested = True
+    elif busy == "upgrade":
+        sup.row.desired_appliance_version = "2099.01.01-1"
+        sup.row.last_upgrade_state = "in-flight"
+    elif busy == "joining":
+        sup.row.cluster_join_state = "joining"
+    else:
+        sup.row.desired_restore_snapshot = "etcd-snapshot-1"
+    await db_session.commit()
+    r = await _beat(client, sup, k3s_api_cert_expires_at=_iso(40), boot_id="boot-1")
+    assert r.json()["rotate_k3s_certs"] is False
+
+
+async def test_a_failed_upgrade_does_not_block_the_renewal(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    sup = await _supervisor(db_session)
+    sup.row.desired_appliance_version = "2099.01.01-1"
+    sup.row.last_upgrade_state = "failed"
+    await db_session.commit()
+    r = await _beat(client, sup, k3s_api_cert_expires_at=_iso(40), last_upgrade_state="failed")
+    assert r.json()["rotate_k3s_certs"] is True
+
+
+async def test_a_control_plane_member_waits_for_the_others_to_be_up_and_settled(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    a = await _supervisor(db_session)
+    b = await _supervisor(db_session)
+    for s in (a, b):
+        s.row.cluster_role = "member"
+        s.row.last_seen_at = datetime.now(UTC)
+    # The other member has just finished its own renewal: its etcd member may
+    # still be catching up.
+    b.row.k3s_cert_rotate_last_attempt_at = datetime.now(UTC) - timedelta(minutes=1)
+    await db_session.commit()
+    assert (await _beat(client, a, k3s_api_cert_expires_at=_iso(40))).json()[
+        "rotate_k3s_certs"
+    ] is False
+
+    # Settled, but the other member is down: a second stop would cost quorum.
+    b.row.k3s_cert_rotate_last_attempt_at = (
+        datetime.now(UTC) - K3S_CERT_ROTATE_CLUSTER_SETTLE - timedelta(minutes=1)
+    )
+    b.row.last_seen_at = datetime.now(UTC) - timedelta(hours=1)
+    await db_session.commit()
+    assert (await _beat(client, a, k3s_api_cert_expires_at=_iso(40))).json()[
+        "rotate_k3s_certs"
+    ] is False
+
+    # Up and settled: go.
+    b.row.last_seen_at = datetime.now(UTC)
+    await db_session.commit()
+    assert (await _beat(client, a, k3s_api_cert_expires_at=_iso(40))).json()[
+        "rotate_k3s_certs"
+    ] is True
+
+
+async def test_an_ok_result_whose_certificate_did_not_move_says_so(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    sup = await _supervisor(db_session)
+    assert (await _beat(client, sup, k3s_api_cert_expires_at=_iso(40))).json()["rotate_k3s_certs"]
+    sup.row.k3s_cert_rotate_requested_at = (
+        datetime.now(UTC) - K3S_CERT_ROTATE_GRANT_TTL - timedelta(minutes=1)
+    ).replace(microsecond=0)
+    await db_session.commit()
+    grant = int(sup.row.k3s_cert_rotate_requested_at.timestamp())
+    await _beat(
+        client,
+        sup,
+        k3s_api_cert_expires_at=_iso(40),
+        k3s_cert_rotate_result="ok",
+        k3s_cert_rotate_result_grant=grant,
+    )
+    await db_session.refresh(sup.row)
+    assert sup.row.k3s_cert_rotate_requested_at is None
+    assert "still expires" in (sup.row.k3s_cert_rotate_last_error or "")
 
 
 def _load_migration() -> Any:

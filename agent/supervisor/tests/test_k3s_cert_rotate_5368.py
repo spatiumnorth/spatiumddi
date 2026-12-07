@@ -88,3 +88,14 @@ def test_heartbeat_fires_the_grant_it_receives() -> None:
     ).read_text()
     assert 'body_out.get("rotate_k3s_certs")' in src
     assert "maybe_fire_k3s_cert_rotate(rotate_grant)" in src
+
+
+@pytest.mark.parametrize("kind,expected", [("appliance", True), ("docker", False), ("k8s", False)])
+def test_only_an_appliance_advertises_the_runner(
+    monkeypatch: pytest.MonkeyPatch, kind: str, expected: bool
+) -> None:
+    """The control plane grants a renewal only to a node reporting this."""
+    from spatium_supervisor import heartbeat
+
+    monkeypatch.setattr(appliance_state, "detect_deployment_kind", lambda: kind)
+    assert heartbeat._capabilities_payload()["k3s_cert_rotate"] is expected

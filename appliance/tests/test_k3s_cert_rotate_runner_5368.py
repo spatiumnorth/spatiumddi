@@ -22,7 +22,14 @@ UNITS = REPO / "appliance/mkosi.extra/etc/systemd/system"
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="bash required")
 
 
-def _run(tmp_path: Path, *, rotate_ok: bool = True, stop_ok: bool = True, start_ok: bool = True):
+def _run(
+    tmp_path: Path,
+    *,
+    rotate_ok: bool = True,
+    stop_ok: bool = True,
+    start_ok: bool = True,
+    trigger: str | None = None,
+):
     state = tmp_path / "state"
     state.mkdir()
     calls = tmp_path / "calls"
@@ -47,10 +54,26 @@ def _run(tmp_path: Path, *, rotate_ok: bool = True, stop_ok: bool = True, start_
         "SPATIUM_K3S_BIN": str(k3s),
         "SPATIUM_SYSTEMCTL": str(systemctl),
     }
+    if trigger is not None:
+        (state / "k3s-cert-rotate-pending").write_text(trigger)
     proc = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
     order = calls.read_text().splitlines() if calls.exists() else []
-    status = (state / "k3s-cert-rotate-status").read_text()
+    status_file = state / "k3s-cert-rotate-status"
+    status = status_file.read_text() if status_file.exists() else ""
     return proc, order, status, state
+
+
+@pytest.mark.parametrize(
+    "trigger",
+    ["", "abc\n", "12;reboot\n", "1700000000x\n"],
+    ids=["empty", "letters", "shell", "suffix"],
+)
+def test_a_trigger_without_a_numeric_grant_never_stops_k3s(tmp_path: Path, trigger: str) -> None:
+    proc, order, status, state = _run(tmp_path, trigger=trigger)
+    assert proc.returncode == 1
+    assert order == []
+    assert status == ""
+    assert not (state / "k3s-cert-rotate-pending").exists()
 
 
 def test_stops_rotates_then_starts_and_reports_ok(tmp_path: Path) -> None:
