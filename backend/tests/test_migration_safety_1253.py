@@ -52,6 +52,21 @@ def test_concurrent_index_and_small_table_are_clean(tmp_path):
 
 
 @_needs_script
+def test_concurrent_index_after_a_nested_call_is_clean(tmp_path):
+    # postgresql_where=sa.text(...) before the keyword used to end the captured
+    # args at sa.text's ")", so the concurrent build read as blocking.
+    body = (
+        "def upgrade():\n"
+        '    op.create_index("ix_a", "dhcp_lease", ["expires_at"],\n'
+        "        postgresql_where=sa.text(\"state = 'active'\"),\n"
+        "        postgresql_concurrently=True,\n"
+        "    )\n"
+        '    op.create_index("ix_b", "dhcp_lease", ["x"], postgresql_where=sa.text("x > 0"))\n'
+    )
+    assert _rules(tmp_path, body) == ["create_index_blocking"]
+
+
+@_needs_script
 def test_constraint_needs_not_valid_on_large_table(tmp_path):
     body = (
         "def upgrade():\n"

@@ -174,7 +174,9 @@ LARGE_TABLES = frozenset(
 
 UNSAFE_DDL_RE = re.compile(
     r"\bop\.(?P<fn>create_index|create_foreign_key|create_check_constraint)\s*\("
-    r"(?P<args>[^)]*(?:\([^)]*\)[^)]*)*)\)",
+    # [^()] keeps a nested call like sa.text("...") whole, so a keyword after it
+    # (postgresql_concurrently=True) is still inside the captured args.
+    r"(?P<args>[^()]*(?:\([^()]*\)[^()]*)*)\)",
     re.DOTALL,
 )
 STR_ARG_RE = re.compile(r"['\"]([^'\"]+)['\"]")
