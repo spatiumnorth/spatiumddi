@@ -28,6 +28,7 @@ from app.services.dhcp.static_conflicts import resolve_static_identity
 from app.services.dhcp.static_ipam import (
     detach_ipam_for_static,
     publish_handover_ddns,
+    static_hostname_zone_error,
     upsert_ipam_for_static,
 )
 from app.services.dhcp.windows_writethrough import push_static_change
@@ -269,6 +270,13 @@ async def create_static(
         )
     body.mac_address, body.duid = resolve_static_identity(scope, body.mac_address, body.duid)
     await _conflict_check(db, scope, body.ip_address, body.mac_address, duid=body.duid)
+    # #5258 — the zone rules Allocate IP applies; the mirror's publish would
+    # otherwise skip the name with no word.
+    name_err = await static_hostname_zone_error(
+        db, scope, body.hostname, body.ip_address, user=user
+    )
+    if name_err is not None:
+        raise HTTPException(status_code=422, detail=name_err)
     st = DHCPStaticAssignment(
         scope_id=scope_id,
         created_by_user_id=user.id,
@@ -346,6 +354,12 @@ async def update_static(
             exclude_id=st.id,
             duid=new_duid,
         )
+    if "hostname" in changes:
+        name_err = await static_hostname_zone_error(
+            db, scope, changes["hostname"], new_ip, user=user
+        )
+        if name_err is not None:
+            raise HTTPException(status_code=422, detail=name_err)
     before = snapshot(st, changes)
     for k, v in changes.items():
         setattr(st, k, v)

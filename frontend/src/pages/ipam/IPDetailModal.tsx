@@ -406,6 +406,7 @@ export function IPDetailModal({
         <div className="space-y-5 p-4 sm:p-5">
           {wakeMsg && (
             <div
+              role={wakeMsg.ok ? "status" : "alert"}
               className={
                 "flex items-center gap-2 rounded-md border px-3 py-2 text-xs " +
                 (wakeMsg.ok

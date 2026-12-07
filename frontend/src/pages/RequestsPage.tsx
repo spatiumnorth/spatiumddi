@@ -654,10 +654,27 @@ function DecisionModal({
     staleTime: 0,
     gcTime: 0,
   });
-  const shownText =
-    action === "approve" && current.data?.ok
-      ? current.data.preview_text
-      : request.preview_text;
+  // The stored text is only what the requester read at submit. While the
+  // re-check is unanswered, or when it failed, say so and hold the approval
+  // (#5141): the press runs against the estate as it is then, not as stored.
+  const recheckLoading = action === "approve" && current.isLoading;
+  const recheckFailed = action === "approve" && current.isError;
+  // A 4xx other than 408 / 429 does not heal by asking again, and the route
+  // refuses only for reasons approve shares (the same visibility 404, the
+  // same module gate, no read or approve grant), so say the approval would
+  // be refused too rather than offer a Retry that cannot help.
+  const recheckStatus = recheckFailed ? axiosStatus(current.error) : undefined;
+  const recheckRefused =
+    recheckStatus !== undefined &&
+    recheckStatus >= 400 &&
+    recheckStatus < 500 &&
+    recheckStatus !== 408 &&
+    recheckStatus !== 429;
+  // An answer from an earlier read is not used once a later read failed, so
+  // the lines below never contradict the "Couldn't re-check" one.
+  const answered =
+    action === "approve" && !recheckFailed ? current.data : undefined;
+  const shownText = answered?.ok ? answered.preview_text : request.preview_text;
 
   return (
     <Modal title={title} onClose={onClose} wide>
@@ -668,7 +685,34 @@ function DecisionModal({
           </p>
           <TemplateLine request={request} />
         </div>
-        {action === "approve" && current.data?.changed ? (
+        {recheckLoading ? (
+          <p className="text-xs text-muted-foreground">
+            Checking what approving does now… The text above is what the
+            requester read at submit.
+          </p>
+        ) : null}
+        {recheckFailed ? (
+          <p
+            role="alert"
+            className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1.5 text-xs text-rose-600 dark:text-rose-400"
+          >
+            Couldn't re-check what approving does now:{" "}
+            {errMessage(current.error, "the check failed")}.{" "}
+            {recheckRefused
+              ? "The server refused the check, and it refuses an approval for the same reasons, so this request cannot be approved from here."
+              : "The text above is what the requester read at submit, not necessarily what approving does now."}{" "}
+            {recheckRefused ? null : (
+              <button
+                type="button"
+                className="underline"
+                onClick={() => void current.refetch()}
+              >
+                Retry
+              </button>
+            )}
+          </p>
+        ) : null}
+        {answered?.changed ? (
           <p className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-700 dark:text-amber-300">
             This request changed since it was submitted. Approving does what is
             shown above, not what the requester first read:{" "}
@@ -677,11 +721,11 @@ function DecisionModal({
             </span>
           </p>
         ) : null}
-        {action === "approve" && current.data && !current.data.ok ? (
+        {answered && !answered.ok ? (
           <p className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1.5 text-xs text-rose-600 dark:text-rose-400">
             This can no longer be provisioned as requested:{" "}
-            {plainText(current.data.detail ?? "it was refused")} Approving will
-            mark the request failed.
+            {plainText(answered.detail ?? "it was refused")} Approving will mark
+            the request failed.
           </p>
         ) : null}
         {request.justification ? (
@@ -726,7 +770,9 @@ function DecisionModal({
           </HeaderButton>
           <HeaderButton
             variant={action === "approve" ? "primary" : "destructive"}
-            disabled={mutation.isPending || failed}
+            disabled={
+              mutation.isPending || failed || recheckLoading || recheckFailed
+            }
             onClick={() => {
               setError(null);
               mutation.mutate();

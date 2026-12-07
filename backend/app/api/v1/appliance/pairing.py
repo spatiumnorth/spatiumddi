@@ -155,7 +155,7 @@ class PairingCodeCreated(BaseModel):
 # the supervisor only idles; say so at the one place an operator is looking.
 REGISTRATION_OFF_WARNING = (
     "Appliance registration is off, so an appliance using this code cannot "
-    "register yet. Turn on supervisor_registration_enabled (Appliance > Pairing > "
+    "register yet. Turn on supervisor_registration_enabled (Appliance > Fleet > Pairing codes > "
     "Enable registration, or PUT /api/v1/settings) before pairing."
 )
 

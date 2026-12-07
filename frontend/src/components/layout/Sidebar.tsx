@@ -326,9 +326,16 @@ export function Sidebar({
   const { enabled: moduleEnabled } = useFeatureModules();
   // Shared with the command palette (``lib/navigation.ts``) so a
   // module-gated page is hidden identically in both places.
-  const filterByModule = <T extends { module?: string; anyModule?: string[] }>(
+  const { can: canDo } = usePermissions();
+  const filterByModule = <
+    T extends {
+      module?: string;
+      anyModule?: string[];
+      anyPermission?: [string, string][];
+    },
+  >(
     items: T[],
-  ): T[] => filterNav(items, moduleEnabled);
+  ): T[] => filterNav(items, moduleEnabled, canDo);
 
   // Pending approval-queue count → the Change Requests nav badge. Only
   // polls when the (default-off) governance.approvals module is on, so a
@@ -600,7 +607,7 @@ export function Sidebar({
             showDivider
           >
             <SubNavLabel label="Identity" collapsed={effectiveCollapsed} />
-            {adminIdentityNav.map((item) => (
+            {filterByModule(adminIdentityNav).map((item) => (
               <NavItem
                 key={item.to}
                 {...item}
