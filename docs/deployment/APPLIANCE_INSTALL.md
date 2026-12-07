@@ -185,7 +185,7 @@ a real password when prompted.
 
 Two things worth doing straight away:
 
-- **Replace the certificate** under **Appliance → Fleet → Web UI Certificate** —
+- **Replace the certificate** on the **Certificates** page (**Appliance → Fleet → Web UI Certificate** shows the served certificate and links to it) —
   paste a PEM and key, generate a CSR on the server, or issue one from
   Let's Encrypt with the built-in ACME client. The web tier reloads on its
   own.
@@ -266,7 +266,7 @@ from GitHub.
   `/var/lib/spatium-state/spatium-preseed.yaml` (secrets omitted) — that
   file is a valid starting point for an unattended reinstall.
 - **Something else.** [Troubleshooting](../TROUBLESHOOTING.md) has the
-  recovery recipes, and **Admin → Support bundle** produces a scrubbed
+  recovery recipes, and **Administration → Diagnostics → Support bundle** produces a scrubbed
   diagnostics archive for a bug report.
 
 ---

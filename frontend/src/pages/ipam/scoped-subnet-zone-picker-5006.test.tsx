@@ -158,7 +158,7 @@ describe("Edit Subnet DNS tab for a subnet-scoped writer (#5006)", () => {
       ["write", "subnet", "sn-1"],
       ["write", "dns_zone", "z1"],
     ]);
-    fireEvent.click(await screen.findByRole("button", { name: "DNS" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "DNS" }));
     const zone = await screen.findByLabelText("Primary Zone");
     expect(urls).toContain("/ipam/subnets/sn-1/writable-zones");
     fireEvent.change(zone, { target: { value: "z1" } });
@@ -172,7 +172,7 @@ describe("Edit Subnet DNS tab for a subnet-scoped writer (#5006)", () => {
 
   it("offers a viewer with no write no picker", async () => {
     open([["read", "subnet", "sn-1"]]);
-    fireEvent.click(await screen.findByRole("button", { name: "DNS" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "DNS" }));
     await screen.findByLabelText("DNS Server Group");
     await new Promise((r) => setTimeout(r, 80));
     expect(screen.queryByLabelText("Primary Zone")).toBeNull();

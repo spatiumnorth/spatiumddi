@@ -86,6 +86,10 @@ const ALLOWED: Record<string, Entry> = {
   "/src/pages/ipam/SubnetPlannerEditorPage.tsx": structured(),
   "/src/pages/admin/TrashPage.tsx": structured(),
   "/src/pages/admin/CutoverPage.tsx": structured(),
+  "/src/pages/appliance/caKeyUnreadable.ts": structured(
+    1,
+    " (#5169 coded CA-key refusal; null for anything else)",
+  ),
   "/src/pages/network/MulticastGroupsPage.tsx": structured(
     1,
     " (bulk commit conflicts)",
@@ -111,7 +115,6 @@ const ALLOWED: Record<string, Entry> = {
   "/src/pages/admin/PlatformInsightsPage.tsx": notError(),
   "/src/pages/admin/BackupTargetsSection.tsx": notError(),
   "/src/pages/dhcp/WindowsFailoverPanel.tsx": notError(),
-  "/src/pages/RequestsPage.tsx": notError(),
   "/src/pages/admin/DNSImportPage.tsx": pending(3050, 12),
   "/src/pages/admin/DHCPImportPage.tsx": pending(3050, 1),
   "/src/pages/admin/ApiTokensPage.tsx": pending(3056, 2),

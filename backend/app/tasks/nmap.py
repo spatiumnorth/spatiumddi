@@ -31,7 +31,7 @@ def run_scan_task(self: Any, scan_id_str: str) -> dict[str, str]:
 
     The runner persists everything it needs into the row as it goes,
     so this wrapper has no return payload of its own — we just echo
-    the scan id back so celery_result_backend has something to display.
+    the scan id back.
     """
     scan_id = uuid.UUID(scan_id_str)
     logger.info("nmap_run_scan_task_started", scan_id=scan_id_str)

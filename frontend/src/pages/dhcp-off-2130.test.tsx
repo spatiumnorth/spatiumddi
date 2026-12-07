@@ -322,17 +322,17 @@ describe("New Subnet dialog", () => {
 
   it("has DHCP and DDNS tabs while DHCP is on (control)", async () => {
     newSubnet();
-    expect(await screen.findByRole("button", { name: "DHCP" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "DDNS" })).toBeTruthy();
+    expect(await screen.findByRole("tab", { name: "DHCP" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "DDNS" })).toBeTruthy();
   });
 
   it("has neither while DHCP is off, nor device profiling under Advanced", async () => {
     dhcpOff();
     newSubnet();
-    await screen.findByRole("button", { name: "General" });
-    expect(screen.queryByRole("button", { name: "DHCP" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "DDNS" })).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Advanced" }));
+    await screen.findByRole("tab", { name: "General" });
+    expect(screen.queryByRole("tab", { name: "DHCP" })).toBeNull();
+    expect(screen.queryByRole("tab", { name: "DDNS" })).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "Advanced" }));
     expect(screen.queryByText(/Device profiling/)).toBeNull();
     expect(dhcpCalls()).toEqual([]);
   });
@@ -340,8 +340,8 @@ describe("New Subnet dialog", () => {
   it("has neither before the module set has loaded", async () => {
     mods.ready = false;
     newSubnet();
-    await screen.findByRole("button", { name: "General" });
-    expect(screen.queryByRole("button", { name: "DHCP" })).toBeNull();
+    await screen.findByRole("tab", { name: "General" });
+    expect(screen.queryByRole("tab", { name: "DHCP" })).toBeNull();
     expect(dhcpCalls()).toEqual([]);
   });
 });
