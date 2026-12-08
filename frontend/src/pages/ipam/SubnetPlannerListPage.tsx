@@ -333,6 +333,7 @@ function NewPlanModal({ onClose }: { onClose: () => void }) {
           <div className="mb-2 inline-flex overflow-hidden rounded border text-xs">
             <button
               type="button"
+              aria-pressed={rootMode === "new"}
               onClick={() => setRootMode("new")}
               className={
                 rootMode === "new"
@@ -344,6 +345,7 @@ function NewPlanModal({ onClose }: { onClose: () => void }) {
             </button>
             <button
               type="button"
+              aria-pressed={rootMode === "existing"}
               onClick={() => setRootMode("existing")}
               className={
                 rootMode === "existing"

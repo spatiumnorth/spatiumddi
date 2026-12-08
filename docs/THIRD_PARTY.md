@@ -77,7 +77,7 @@ to their control channels, it does not link against them.
 | [PowerDNS Authoritative Server](https://www.powerdns.com/) | `>= 5.0.7-r0` (Alpine) | GPL v2 | DNS agent image | `agent/dns/images/powerdns/Dockerfile` |
 | [Technitium DNS Server](https://technitium.com/dns/) | 15.6.2 (digest-pinned) | GPL v3 | DNS agent image | `agent/dns/images/technitium/Dockerfile` |
 | [PowerDNS dnsdist](https://dnsdist.org/) | `>= 2.0.8-r0` (Alpine) | GPL v2 | DNS agent image | `agent/dns/images/dnsdist/Dockerfile` |
-| [ISC Kea DHCP](https://www.isc.org/kea/) | `3.2.1-r0` (Alpine v3.25 branch, pinned), v4 + v6 | MPL 2.0 | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
+| [ISC Kea DHCP](https://www.isc.org/kea/) | `3.2.1-r1` (Alpine v3.25 branch, pinned), v4 + v6 | MPL 2.0 | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
 | [radvd](https://radvd.litech.org/) | Alpine `radvd` | BSD-style | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
 | [GoBGP](https://github.com/osrg/gobgp) | 4.10.0 (built from source) | Apache 2.0 | Looking Glass image | `agent/looking-glass/images/gobgp/Dockerfile` |
 | [BIND `dig` / `nsupdate`](https://www.isc.org/bind/) | `bind-tools` | MPL 2.0 | DNS + supervisor + API images | several Dockerfiles |
@@ -90,7 +90,7 @@ Notes worth carrying:
 - **dnsdist is not a general DNS server here.** It exists to give PowerDNS
   inbound DoT/DoH, which pdns-auth does not speak natively. See
   [DNS](features/DNS.md).
-- **Kea comes from the Alpine v3.25 package branch, pinned to 3.2.1-r0** ([#5054](https://github.com/spatiumnorth/spatiumddi/issues/5054)):
+- **Kea comes from the Alpine v3.25 package branch, pinned to 3.2.1-r1** ([#5054](https://github.com/spatiumnorth/spatiumddi/issues/5054)):
   Alpine 3.24 ships only Kea 3.0.3, and 3.2 is the first release whose raw
   socket ignores 802.1Q-tagged frames. Only the Kea packages come from v3.25
   (libgcc and libstdc++ stay at the 3.24 build, which satisfies them); the rest of the image is
@@ -261,6 +261,7 @@ Runs in the **frontend image**. Authoritative list:
 | [axios](https://axios-http.com/) | MIT | HTTP client |
 | [Recharts](https://recharts.org/) | MIT | Charts |
 | [lucide-react](https://lucide.dev/) | ISC | Icons |
+| [Material Design Icons](https://pictogrammers.com/library/mdi/) (`@mdi/js` 7.4.47) | Pictogrammers Free License (icons Apache 2.0, code MIT) | Built-in device icons on IP addresses and DNS records (#5022): one SVG path per icon, rendered inline. Chosen over lucide for its hardware vocabulary (printer, cctv, access point, NAS, …); the full set loads only when the icon picker opens. Pinned exactly, because icon names are stored in the database. Brand-logo icons (deprecated in the set's metadata) are excluded |
 | [react-markdown](https://github.com/remarkjs/react-markdown) + remark-gfm | MIT | Copilot message rendering |
 | [dnd-kit](https://dndkit.com/) | MIT | Drag-and-drop |
 | clsx, tailwind-merge | MIT | Class composition |
@@ -384,15 +385,17 @@ page's whois / traceroute report the missing binary). Dropped from the UBI `dhcp
 | [technitium/dns-server](https://hub.docker.com/r/technitium/dns-server) | 15.6.2 (digest-pinned; Ubuntu-based) | GPL v3 | Technitium agent image **runtime** — the one agent image that is not Alpine |
 | [python:3.12-slim](https://www.python.org/) | 3.12 | PSF + Debian | API image |
 | [node](https://nodejs.org/) | 24.22.2-alpine | MIT | Frontend build stage |
-| [nginx](https://nginx.org/) | 1.31.9-alpine | BSD 2-Clause | Frontend runtime |
+| [nginx](https://nginx.org/) | 1.31.10-alpine | BSD 2-Clause | Frontend runtime |
 | [ASP.NET Core runtime](https://dotnet.microsoft.com/) | 10.0 | MIT | Technitium agent image |
 | [tini](https://github.com/krallin/tini) | Alpine/Debian pkg | MIT | PID 1 in every agent image |
 | [jemalloc](https://jemalloc.net/) | Alpine pkg | BSD-2-Clause | Allocator linked into `named` in the BIND9 agent image (#4192) |
 | [su-exec](https://github.com/ncopa/su-exec) / [gosu](https://github.com/tianon/gosu) | Alpine / Debian pkg | MIT / Apache 2.0 | Privilege drop at entrypoint |
 
 Alpine is pinned at **3.24** (#1037 moved it from 3.23). Alpine 3.24 ships
-Python 3.14, so every agent Dockerfile declares `ARG PYTHON_VERSION=3.14` and
-installs its agent into `/usr/local/lib/python${PYTHON_VERSION}/site-packages`;
+Python 3.14, so the Alpine agent Dockerfiles that declare it (BIND9, Kea,
+PowerDNS, GoBGP and the supervisor) carry `ARG PYTHON_VERSION=3.14` and
+install their agent into `/usr/local/lib/python${PYTHON_VERSION}/site-packages`
+(the Technitium image and the BIND9 and Kea `-ubi` images declare 3.12);
 that `ARG` and the Alpine package set must move together, or the image
 crashloops with a `ModuleNotFoundError` rather than failing the build.
 Dependabot ignores Alpine minor and major updates, so the pin only moves by a

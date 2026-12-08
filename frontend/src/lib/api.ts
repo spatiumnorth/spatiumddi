@@ -158,6 +158,8 @@ function createClient(): AxiosInstance {
               ).data,
             staleToken,
           );
+          // 200 with no token = the cookie is gone (#5204): signed out.
+          if (!access_token) throw new Error("no session to refresh");
           setAccessToken(access_token);
           setMustChangePassword(!!force_password_change);
           refreshQueue.forEach(({ resolve }) => resolve(access_token));
@@ -871,7 +873,12 @@ export interface StaleIPDeprecateRequest {
 export interface StaleIPDeprecateResponse {
   batch_id: string;
   deprecated_count: number;
+  /** Skipped rows the caller may read, by id (bounded). */
   skipped: string[];
+  /** Every skipped row, named or not (#5160). */
+  skipped_count?: number;
+  /** Of those, the rows the caller's write grants do not cover. */
+  skipped_not_permitted?: number;
   capped: boolean;
 }
 
@@ -990,6 +997,21 @@ export interface IPAddress {
   device_type?: string | null;
   device_class?: string | null;
   device_manufacturer?: string | null;
+  // #5022 - optional built-in icon. ``icon`` is the explicit ``mdi:<name>``
+  // override (null = automatic); ``effective_icon`` is what to draw after the
+  // server's resolution (explicit, device class, IP role) and ``icon_source``
+  // says which rule won.
+  icon?: string | null;
+  effective_icon?: string | null;
+  icon_source?: "explicit" | "device_class" | "ip_role" | "linked_ip" | "none";
+  // What the row would draw with no explicit icon (for the edit form).
+  automatic_icon?: string | null;
+  automatic_icon_source?:
+    | "explicit"
+    | "device_class"
+    | "ip_role"
+    | "linked_ip"
+    | "none";
   created_at?: string;
   modified_at?: string;
 }
@@ -1550,6 +1572,8 @@ export interface TemplateReapplyAllResponse {
   instances_total: number;
   instances_processed: number;
   instances_skipped: number;
+  // #5106: instances this run did not reach; the next run starts on them.
+  instances_remaining: number;
   cap_reached: boolean;
   skipped: { target_id: string; network: string; reason: string }[];
 }
@@ -2120,6 +2144,8 @@ export const ipamApi = {
       role?: IPRole | "" | null;
       /** TTL on reservations. ``null`` clears, ISO 8601 string sets. */
       reserved_until?: string | null;
+      /** Built-in icon (``mdi:<name>``). Empty string clears (#5022). */
+      icon?: string;
     };
   }) =>
     api
@@ -2176,6 +2202,8 @@ export const ipamApi = {
       aliases?: { name: string; record_type: "CNAME" | "A" }[];
       role?: IPRole;
       reserved_until?: string;
+      /** Built-in icon, ``mdi:<name>`` (#5022). */
+      icon?: string;
       /** Re-submit flag after the user confirms a 409 collision warning. */
       force?: boolean;
     },
@@ -2589,7 +2617,8 @@ export interface LoginResponse {
 // fields. Typed separately so a refresh caller can't accidentally depend on
 // `mfa_required` / `mfa_token`.
 export interface RefreshResponse {
-  access_token: string;
+  /** null when the request carried no refresh cookie: no session (#5204). */
+  access_token: string | null;
   token_type: string;
   force_password_change: boolean;
 }
@@ -3217,11 +3246,11 @@ export const backupApi = {
     return res.data;
   },
 
-  /** Outcome of the most recent restore, from its audit row (#4676). 404
-   *  when none has been recorded. */
+  /** Outcome of the most recent restore, from its audit row (#4676). null
+   *  when none has been recorded (#5149). */
   lastRestore: () =>
     api
-      .get<LastBackupRestoreResponse>("/backup/restore/last")
+      .get<LastBackupRestoreResponse | null>("/backup/restore/last")
       .then((r) => r.data),
 
   /** Backup-section catalog (Phase 2a). Drives the selective-
@@ -3259,6 +3288,13 @@ export interface BackupTargetKind {
    * server will override.
    */
   inherently_write_only: boolean;
+  /**
+   * The kind's auth modes, each the secret fields that belong to it (Azure:
+   * account key, or connection string). An edit that enters one mode's
+   * secret takes the other modes' stored secrets away (#5151). Optional so
+   * an older API's listing still reads.
+   */
+  secret_alternatives?: string[][];
 }
 
 export interface BackupTarget {
@@ -4081,7 +4117,7 @@ export interface PlatformSettings {
    *  When false, a remote supervisor cannot pair (register 404s).
    *  OS-appliance control-plane installs self-enable this on first boot;
    *  generic Kubernetes/Helm control planes must flip it on (here or via
-   *  the Fleet → Pairing toggle) before an appliance can register. */
+   *  the Appliance → Fleet → Pairing codes toggle) before an appliance can register. */
   supervisor_registration_enabled: boolean;
   /** Maintenance mode (issue #57). System-wide read-only switch.
    *  ``maintenance_started_at`` is server-managed (stamped on enable /
@@ -6010,6 +6046,11 @@ export interface DNSServerOptions {
   tcp_clients: number | null;
   clients_per_query: number | null;
   max_clients_per_query: number | null;
+  // Resolver limits + serve-stale (#3567)
+  recursive_clients: number | null;
+  serve_stale_enabled: boolean;
+  stale_answer_ttl: number | null;
+  max_stale_ttl: number | null;
   // dnsdist front for PowerDNS (issue #146 Phase 2)
   dnsdist_enabled: boolean;
   dnsdist_max_qps_per_client: number | null;
@@ -6233,6 +6274,40 @@ export interface DNSZone {
   name_scope_detail?: ZoneNameScopeDetail | null;
   created_at: string;
   modified_at: string;
+}
+
+// ── Secondary zone health (#4732) ────────────────────────────────────────────
+
+export type DNSSecondaryHealthState =
+  | "in_sync"
+  | "lagging"
+  | "stale"
+  | "failing"
+  | "expiring"
+  | "expired"
+  | "never_transferred";
+
+export interface DNSSecondaryHealthEntry {
+  server_id: string;
+  server_name: string;
+  zone_id: string;
+  zone_name: string;
+  state: DNSSecondaryHealthState;
+  detail: string;
+  serial: number | null;
+  lag_serials: number | null;
+  last_refresh_at: string | null;
+  next_refresh_at: string | null;
+  expires_at: string | null;
+  expires_in_seconds: number | null;
+  failed_attempts: number;
+  soa_refresh: number | null;
+  reported_at: string;
+}
+
+export interface DNSSecondaryHealthResponse {
+  items: DNSSecondaryHealthEntry[];
+  summary: Record<string, number>;
 }
 
 // ── Zone server-state (per-server serial reporting) ──────────────────────────
@@ -6561,6 +6636,18 @@ export interface DNSRecord {
   // Non-null when the record is rendered by the DNS pool health-check
   // pipeline. Operator edits / deletes are blocked while non-null.
   pool_member_id: string | null;
+  // #5022 - as on IPAddress; a record inherits its linked IP's icon.
+  icon?: string | null;
+  effective_icon?: string | null;
+  icon_source?: "explicit" | "device_class" | "ip_role" | "linked_ip" | "none";
+  // What the row would draw with no explicit icon (for the edit form).
+  automatic_icon?: string | null;
+  automatic_icon_source?:
+    | "explicit"
+    | "device_class"
+    | "ip_role"
+    | "linked_ip"
+    | "none";
   created_at: string;
   modified_at: string;
 }
@@ -6863,6 +6950,12 @@ export const dnsApi = {
     api
       .get<DNSPerServerZoneStateResponse>(`/dns/servers/${serverId}/zone-state`)
       .then((r) => r.data),
+  getServerSecondaryHealth: (serverId: string) =>
+    api
+      .get<DNSSecondaryHealthResponse>(
+        `/dns/servers/${serverId}/secondary-health`,
+      )
+      .then((r) => r.data),
   getServerPendingOps: (serverId: string, limit = 50) =>
     api
       .get<DNSPendingOpsResponse>(
@@ -6905,6 +6998,17 @@ export const dnsApi = {
     api.get<DNSPool>(`/dns/pools/${poolId}`).then((r) => r.data),
   updatePool: (poolId: string, data: Partial<DNSPoolWrite>) =>
     api.put<DNSPool>(`/dns/pools/${poolId}`, data).then((r) => r.data),
+  // #5262 — the pool's changed fields and its member changes in one request
+  // the API applies all or nothing.
+  editPool: (
+    poolId: string,
+    data: {
+      pool: Partial<DNSPoolWrite>;
+      remove_member_ids: string[];
+      update_members: Array<{ id: string } & Partial<DNSPoolMemberWrite>>;
+      add_members: DNSPoolMemberWrite[];
+    },
+  ) => api.put<DNSPool>(`/dns/pools/${poolId}/edit`, data).then((r) => r.data),
   deletePool: (poolId: string) => api.delete(`/dns/pools/${poolId}`),
   checkPoolNow: (poolId: string) =>
     api.post<DNSPool>(`/dns/pools/${poolId}/check-now`).then((r) => r.data),
@@ -11975,7 +12079,8 @@ export type IntegrationDashboardKind =
   | "paloalto"
   | "fortinet"
   | "meraki"
-  | "netbird";
+  | "netbird"
+  | "ddi_mirror";
 export interface IntegrationsDashboardTargetRow {
   id: string;
   display: string;
@@ -14296,6 +14401,18 @@ export const applianceApprovalApi = {
       .then((r) => r.data),
   reject: (id: string) =>
     api.post<void>(`/appliance/appliances/${id}/reject`).then((r) => r.data),
+  // #5169 — replace the appliance CA and re-sign every approved appliance.
+  regenerateCa: () =>
+    api
+      .post<{
+        old_fingerprint: string | null;
+        new_fingerprint: string;
+        resigned: number;
+        skipped: number;
+        offline: string[];
+        skipped_hostnames: string[];
+      }>("/appliance/ca/regenerate", { confirm: "REGENERATE CA" })
+      .then((r) => r.data),
   // Issue #170 Wave E follow-up — soft-delete. Row flips to
   // ``state=revoked`` + ``revoked_at`` stamped; heartbeats return 403,
   // supervisor tears down its service containers, but the row stays
@@ -16045,6 +16162,200 @@ export const opnsenseApi = {
       .then((r) => r.data),
 };
 
+// ── Commercial-DDI live mirror (issue #4729) ───────────────────────
+
+export type DDIMirrorKind =
+  | "view"
+  | "container"
+  | "network"
+  | "range"
+  | "reservation"
+  | "zone"
+  | "host"
+  | "a"
+  | "ptr";
+
+export type DDIMirrorAction = "create" | "exists" | "differs";
+
+export interface DDIMirrorKindReport {
+  fetched: number;
+  created: number;
+  updated: number;
+  unchanged: number;
+  deleted: number;
+  unmapped: number;
+  complete: boolean;
+  error: string | null;
+}
+
+export interface DDIMirrorReport {
+  kinds: Record<string, DDIMirrorKindReport>;
+  unmapped_examples: string[];
+  unmapped_total: number;
+}
+
+export interface DDIMirrorTarget {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  vendor: string;
+  base_url: string;
+  api_version: string;
+  verify_tls: boolean;
+  ca_bundle_present: boolean;
+  username: string;
+  password_present: boolean;
+  network_view: string;
+  dns_view: string;
+  sync_interval_seconds: number;
+  page_size: number;
+  last_synced_at: string | null;
+  last_sync_error: string | null;
+  last_sync_warning: string | null;
+  source_version: string | null;
+  object_count: number | null;
+  last_report: DDIMirrorReport | null;
+  created_at: string;
+  modified_at: string;
+}
+
+export interface DDIMirrorTargetCreate {
+  name: string;
+  description?: string;
+  enabled?: boolean;
+  vendor?: string;
+  base_url: string;
+  api_version?: string;
+  verify_tls?: boolean;
+  ca_bundle_pem?: string;
+  username: string;
+  password: string;
+  network_view?: string;
+  dns_view?: string;
+  sync_interval_seconds?: number;
+  page_size?: number;
+}
+
+export type DDIMirrorTargetUpdate = Partial<
+  Omit<DDIMirrorTargetCreate, "password">
+> & { password?: string };
+
+export interface DDIMirrorVendor {
+  vendor: string;
+  label: string;
+  supported: boolean;
+  kinds: string[];
+}
+
+export interface DDIMirrorTestResult {
+  ok: boolean;
+  message: string;
+  version: string | null;
+}
+
+export interface DDIMirrorObject {
+  id: string;
+  kind: DDIMirrorKind;
+  name: string;
+  view: string;
+  value: string;
+  comment: string;
+  source_ref: string;
+  data: Record<string, unknown>;
+  modified_at: string;
+}
+
+export interface DDIMirrorCounts {
+  total: number;
+  create: number;
+  exists: number;
+  differs: number;
+}
+
+export interface DDIMirrorRehearsalItem {
+  kind: DDIMirrorKind;
+  name: string;
+  value: string;
+  view: string;
+  action: DDIMirrorAction;
+  differences: string[];
+}
+
+export interface DDIMirrorRehearsal {
+  target_id: string;
+  synced_at: string | null;
+  totals: DDIMirrorCounts;
+  kinds: Record<string, DDIMirrorCounts>;
+  total_items: number;
+  items: DDIMirrorRehearsalItem[];
+}
+
+export const ddiMirrorApi = {
+  vendors: () =>
+    api
+      .get<DDIMirrorVendor[]>("/migration/ddi-mirror/vendors")
+      .then((r) => r.data),
+  list: () =>
+    api
+      .get<DDIMirrorTarget[]>("/migration/ddi-mirror/targets")
+      .then((r) => r.data),
+  create: (data: DDIMirrorTargetCreate) =>
+    api
+      .post<DDIMirrorTarget>("/migration/ddi-mirror/targets", data)
+      .then((r) => r.data),
+  update: (id: string, data: DDIMirrorTargetUpdate) =>
+    api
+      .put<DDIMirrorTarget>(`/migration/ddi-mirror/targets/${id}`, data)
+      .then((r) => r.data),
+  remove: (id: string) => api.delete(`/migration/ddi-mirror/targets/${id}`),
+  testConnection: (body: {
+    target_id?: string;
+    vendor?: string;
+    base_url?: string;
+    api_version?: string;
+    verify_tls?: boolean;
+    ca_bundle_pem?: string;
+    username?: string;
+    password?: string;
+  }) =>
+    api
+      .post<DDIMirrorTestResult>("/migration/ddi-mirror/targets/test", body)
+      .then((r) => r.data),
+  syncNow: (id: string) =>
+    api
+      .post<{
+        status: string;
+        task_id: string;
+      }>(`/migration/ddi-mirror/targets/${id}/sync`)
+      .then((r) => r.data),
+  objects: (
+    id: string,
+    params: { kind?: string; q?: string; limit?: number; offset?: number },
+  ) =>
+    api
+      .get<{
+        total: number;
+        items: DDIMirrorObject[];
+      }>(`/migration/ddi-mirror/targets/${id}/objects`, { params })
+      .then((r) => r.data),
+  rehearsal: (
+    id: string,
+    params: {
+      kind?: string;
+      action?: string;
+      limit?: number;
+      offset?: number;
+    },
+  ) =>
+    api
+      .get<DDIMirrorRehearsal>(
+        `/migration/ddi-mirror/targets/${id}/rehearsal`,
+        { params },
+      )
+      .then((r) => r.data),
+};
+
 // ── Palo Alto PAN-OS / Panorama integration (issue #605) ───────────
 
 export interface PANOSFirewall {
@@ -17010,6 +17321,9 @@ export interface TrashRestoreResponse {
   skipped: { type: string; id: string; display: string; reason: string }[];
   // Rows that stayed in the Trash on purpose (a subnet's records, #2732).
   held_back?: { type: string; id: string; display: string; reason: string }[];
+  // What the restore did differently from the delete it undoes (a reservation
+  // published in the subnet's zone because its own zone is gone, #4754/#5215).
+  warnings?: string[];
 }
 
 export const trashApi = {
@@ -22771,4 +23085,41 @@ export const otApi = {
     api
       .post<OTDeviceImportCommitResponse>("/ot/devices/import/commit", data)
       .then((r) => r.data),
+};
+
+// ── Built-in icons (#5022) ────────────────────────────────────────────────
+
+export type IconDefaultKind = "device_class" | "ip_role";
+
+export interface IconCatalogItem {
+  /** ``mdi:<name>`` */
+  name: string;
+  label: string;
+}
+
+export interface IconDefault {
+  kind: IconDefaultKind;
+  match_value: string;
+  icon: string;
+  /** The shipped mapping; null for a mapping an operator added. */
+  default_icon: string | null;
+  overridden: boolean;
+}
+
+export const iconsApi = {
+  catalog: (params?: { q?: string; page?: number; page_size?: number }) =>
+    api
+      .get<Page<IconCatalogItem>>("/icons/catalog", { params })
+      .then((r) => r.data),
+  listDefaults: () =>
+    api
+      .get<{ items: IconDefault[] }>("/icons/defaults")
+      .then((r) => r.data.items),
+  setDefault: (data: {
+    kind: IconDefaultKind;
+    match_value: string;
+    icon: string;
+  }) => api.put<IconDefault>("/icons/defaults", data).then((r) => r.data),
+  resetDefault: (kind: IconDefaultKind, match_value: string) =>
+    api.delete("/icons/defaults", { params: { kind, match_value } }),
 };

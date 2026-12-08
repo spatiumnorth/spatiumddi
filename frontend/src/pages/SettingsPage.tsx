@@ -27,6 +27,7 @@ import { Toggle } from "@/components/ui/toggle";
 import { AuditForwardTargets } from "@/components/AuditForwardTargets";
 import { InfluxDBTargets } from "@/components/InfluxDBTargets";
 import { TldRegistrySection } from "@/components/TldRegistrySection";
+import { IconDefaultsSection } from "@/components/icons/IconDefaultsSection";
 import { AgentBootstrapKeysSection } from "@/components/AgentBootstrapKeysSection";
 import { BrandLogo } from "@/components/BrandLogo";
 import { usePublicSettings } from "@/hooks/usePublicSettings";
@@ -132,6 +133,7 @@ type SectionId =
   | "reverse-dns"
   | "dns-pull-from-server"
   | "dns-tld-registry"
+  | "icons"
   | "dhcp"
   | "dhcp-lease-sync"
   | "audit-forward"
@@ -239,6 +241,9 @@ const SECTION_FIELDS: Record<SectionId, (keyof PlatformSettings)[]> = {
   // is its own singleton row with its own refresh endpoint, not a
   // PlatformSettings column, so the singleton Save button owns nothing here.
   "dns-tld-registry": [],
+  // Managed through the dedicated IconDefaultsSection (the mappings are rows
+  // of their own, #5022), so the singleton Save button owns nothing here.
+  icons: [],
   dhcp: [
     "dhcp_default_dns_servers",
     "dhcp_default_domain_name",
@@ -1063,6 +1068,25 @@ const SECTIONS: SectionDef[] = [
 
   // ── IPAM ─────────────────────────────────────────────────────────────
   {
+    id: "icons",
+    title: "Icons",
+    group: "IPAM",
+    description:
+      "Which built-in icon an IP address or DNS record shows when it has none of its own, by device class and IP role.",
+    keywords: [
+      "icon",
+      "icons",
+      "device",
+      "class",
+      "role",
+      "printer",
+      "camera",
+      "default",
+      "mapping",
+      "glyph",
+    ],
+  },
+  {
     id: "ip-allocation",
     title: "IP Allocation",
     group: "IPAM",
@@ -1318,7 +1342,7 @@ const SECTIONS: SectionDef[] = [
     title: "Operator Daily Digest",
     group: "AI",
     description:
-      "Once-per-day rollup of audit events, alert activity, and DHCP lease churn — summarised by the highest-priority enabled AI provider and pushed through the existing audit-forward targets (Slack / Teams / Discord / SMTP). Default off; flip on once you have at least one target wired in Audit-forward and at least one AI provider enabled.",
+      "Once-per-day rollup of audit events, alert activity, and DHCP lease churn — summarised by the highest-priority enabled AI provider and pushed through the enabled audit-forward targets (syslog, webhook — generic, Slack, Teams or Discord — or SMTP) whose minimum severity and resource type filters accept an info event of type ai.digest. Default off; flip on once you have at least one such target wired in Audit-forward and at least one AI provider enabled.",
     keywords: [
       "ai",
       "copilot",
@@ -1353,7 +1377,11 @@ export function SettingsPage() {
   const { can, isError: permsFailed, unanswered } = usePermissions();
   const canWrite = isSuperadmin || can("write", "settings");
 
-  const { data, isLoading } = useQuery({
+  const {
+    data,
+    isLoading,
+    isError: settingsFailed,
+  } = useQuery({
     queryKey: ["settings"],
     queryFn: settingsApi.get,
   });
@@ -1515,6 +1543,46 @@ export function SettingsPage() {
   if (isLoading) {
     return (
       <div className="p-8 text-sm text-muted-foreground">Loading settings…</div>
+    );
+  }
+
+  // With no answer at all the page would draw every field off / empty, the
+  // same false face as the public subset below (#5209).
+  if (!data && settingsFailed) {
+    return (
+      <div className="p-8">
+        <div
+          role="alert"
+          className="mx-auto max-w-2xl rounded-lg border bg-card px-5 py-4 text-sm text-muted-foreground"
+        >
+          <h1 className="mb-1 text-sm font-semibold text-foreground">
+            Settings
+          </h1>
+          The platform settings could not be read. Reload to try again.
+        </div>
+      </div>
+    );
+  }
+
+  // A caller without `read`/`write` on `settings` is answered only the public
+  // subset (#4933), which never carries `delegate_writable_fields` while the
+  // full document always does. Drawing that subset would show every omitted
+  // field as off / empty / a hard-coded default as if it were the install's
+  // value (#5209), so say the settings may not be seen instead.
+  if (data && data.delegate_writable_fields === undefined) {
+    return (
+      <div className="p-8">
+        <div
+          role="alert"
+          className="mx-auto max-w-2xl rounded-lg border bg-card px-5 py-4 text-sm text-muted-foreground"
+        >
+          <h1 className="mb-1 text-sm font-semibold text-foreground">
+            Settings
+          </h1>
+          You don&apos;t have permission to see the platform settings (needs
+          read on settings).
+        </div>
+      </div>
     );
   }
 
@@ -2292,6 +2360,8 @@ export function SettingsPage() {
               <AuditForwardTargets isSuperadmin={!!isSuperadmin} />
             )}
 
+            {activeId === "icons" && <IconDefaultsSection />}
+
             {activeId === "dns-tld-registry" && (
               <TldRegistrySection isSuperadmin={!!isSuperadmin} />
             )}
@@ -2542,7 +2612,7 @@ export function SettingsPage() {
             {activeId === "ai-digest" && (
               <Field
                 label="Daily Operator Digest"
-                description="Fires daily at 08:00 UTC. Picks the highest-priority enabled AI provider, summarises the last 24 h of activity, and dispatches the result through every audit-forward target as a `kind=digest` payload (filter on `resource_types: ['ai.digest']` on a target to route digests separately from alerts). Default OFF — turn ON once you have an AI provider and at least one audit-forward target wired up."
+                description="Fires daily at 08:00 UTC. Picks the highest-priority enabled AI provider, summarises the last 24 h of activity, and dispatches the result as an info-severity `kind=digest` payload of resource type `ai.digest` to the enabled audit-forward targets whose own minimum severity and resource type filters accept it. A target set to warn and above, or one whose resource types leave out `ai.digest`, never receives the digest (filter on `resource_types: ['ai.digest']` on a target to route digests separately from alerts). Default OFF — turn ON once you have an AI provider and at least one such audit-forward target wired up."
               >
                 <div className="flex items-center gap-3">
                   <Toggle

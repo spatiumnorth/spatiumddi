@@ -110,7 +110,7 @@ afterEach(() => {
 });
 
 describe("AppliancePage for a certificate-store-only caller (#3067)", () => {
-  it("shows the appliance's store to a caller /appliance/info refuses", async () => {
+  it("shows the served-certificate card to a caller /appliance/info refuses", async () => {
     mocks.getInfo.mockImplementation(refused);
     mocks.version.mockResolvedValue({ version: "t", appliance_mode: true });
     const qc = new QueryClient({
@@ -118,7 +118,7 @@ describe("AppliancePage for a certificate-store-only caller (#3067)", () => {
     });
     render(
       <QueryClientProvider client={qc}>
-        <MemoryRouter initialEntries={["/appliance?tab=tls"]}>
+        <MemoryRouter initialEntries={["/appliance"]}>
           <AppliancePage />
         </MemoryRouter>
       </QueryClientProvider>,
@@ -133,12 +133,10 @@ describe("AppliancePage for a certificate-store-only caller (#3067)", () => {
     // point at one.
     expect(document.body.textContent).not.toContain("Fleet sidebar");
     expect(screen.queryByText("docker/k8s")).toBeNull();
-    expect(screen.getByText("Active")).toBeTruthy();
-    const [servedDelete, dotDelete] = screen
-      .getAllByText("Delete")
-      .map((el) => el.closest("button")!);
-    expect(servedDelete.disabled).toBe(true);
-    expect(dotDelete.disabled).toBe(false);
+    // #5071: the store itself is the Certificates page; Fleet keeps the card.
+    expect(
+      screen.getByRole("link", { name: "Certificates" }).getAttribute("href"),
+    ).toBe("/admin/certificates");
     // Host tabs stay hidden: everything inside them would be refused.
     expect(screen.queryByRole("button", { name: /Cluster/ })).toBeNull();
   });

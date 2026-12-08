@@ -65,6 +65,7 @@ export function UnifiControllerDetailPage() {
 
   const testMut = useMutation({
     mutationFn: () => unifiApi.testConnection({ controller_id: id }),
+    onMutate: () => setTestResult(null),
     onSuccess: (r) => setTestResult(r),
     onError: (e) =>
       setTestResult({
@@ -207,6 +208,7 @@ export function UnifiControllerDetailPage() {
         </div>
         {testResult && (
           <p
+            role={testResult.ok ? "status" : "alert"}
             className={`mt-2 text-xs ${
               testResult.ok
                 ? "text-emerald-600 dark:text-emerald-400"

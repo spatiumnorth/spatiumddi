@@ -339,6 +339,9 @@ chmod 0755 "$BUILDROOT/usr/local/bin/spatium-k3s-node-ip"
 chmod 0755 "$BUILDROOT/etc/NetworkManager/dispatcher.d/50-spatium-k3s-service-route"
 # #395 — host-migration framework: renderer + orchestrator + patch registry.
 chmod 0755 "$BUILDROOT/usr/local/bin/spatium-grub-render"
+# #5027 — rescue.service ExecStart (drop-in); the `-` prefix would swallow a 203/EXEC
+# and leave the recovery entry with no shell at all.
+chmod 0755 "$BUILDROOT/usr/local/bin/spatium-recovery-login"
 # #999 Part C2 — keeps the mirror member's ESP in step with the primary's.
 # Called by spatium-install, spatium-upgrade-slot (apply / set-next-boot /
 # set-default) and spatium-grub-render — i.e. every writer of grub.cfg or
@@ -370,7 +373,12 @@ chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-trigger-guard"
 chmod 0755 "$BUILDROOT/usr/lib/spatiumddi/host-patches"
 chmod 0755 "$BUILDROOT/usr/lib/spatiumddi/host-patches/001-grub-render.sh"
 chmod 0755 "$BUILDROOT/usr/lib/spatiumddi/host-patches/002-k3s-cidr-canonical.sh"
+chmod 0755 "$BUILDROOT/usr/lib/spatiumddi/host-patches/004-live-banner-root-lock.sh"
 chmod 0644 "$BUILDROOT/usr/lib/spatiumddi/host-template-version"
+# The image's own login banner, kept outside /etc: the live session
+# overwrites /etc/motd with its log-capture banner, and the installer and
+# host patch 004 restore the image's text from here.
+install -D -m 0644 "$BUILDROOT/etc/motd" "$BUILDROOT/usr/share/spatiumddi/motd"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-firstboot.service"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatium-install.service"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatium-live-banner.service"

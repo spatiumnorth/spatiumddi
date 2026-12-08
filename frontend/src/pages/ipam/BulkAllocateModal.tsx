@@ -48,6 +48,7 @@ import {
   type Subnet,
 } from "@/lib/api";
 import { zoneKindForName } from "@/lib/dnsNames";
+import { useZoneLabeler } from "@/hooks/useZoneLabeler";
 import {
   expandTemplate,
   hostLabelError,
@@ -264,6 +265,7 @@ export function BulkAllocateModal({
     explicitZoneIds.length > 0
       ? allGroupZones.filter((z) => explicitZoneIds.includes(z.id))
       : allGroupZones;
+  const zoneLabel = useZoneLabeler(availableZones);
 
   // Pre-select the primary zone, as Allocate IP does (#2469 / #3079): the
   // subnet's zones can come from several DNS groups, each its own request, so
@@ -645,7 +647,7 @@ export function BulkAllocateModal({
                   >
                     {availableZones.map((z) => (
                       <option key={z.id} value={z.id}>
-                        {z.name}
+                        {zoneLabel(z)}
                       </option>
                     ))}
                   </select>
@@ -701,7 +703,16 @@ export function BulkAllocateModal({
       )}
 
       {phase === "previewed" && previewData && (
-        <PreviewResults data={previewData} onCollision={onCollision} />
+        <>
+          <PreviewResults data={previewData} onCollision={onCollision} />
+          {/* The commit's refusal is said where the press was made (#5165). */}
+          {serverError && (
+            <FormError className="flex items-start gap-2 rounded border border-red-300 bg-red-50 p-3 dark:border-red-900 dark:bg-red-900/20 dark:text-red-200">
+              <AlertCircle className="mt-0.5 h-4 w-4 flex-shrink-0" />
+              <span>{serverError}</span>
+            </FormError>
+          )}
+        </>
       )}
 
       {phase === "committed" && commitData && (

@@ -1,3 +1,4 @@
+import { armRemovalFocus } from "@/components/ui/focus-return";
 import { countNoun } from "@/lib/count-noun";
 import { useMemo, useState } from "react";
 import { Field } from "@/components/ui/field";
@@ -321,6 +322,7 @@ export function ConformityPage() {
                                   `Delete policy "${p.name}"? This removes the policy and every evaluation result it produced.`,
                                 )
                               ) {
+                                armRemovalFocus();
                                 deletePolicyMut.mutate(p.id);
                               }
                             }}
@@ -740,7 +742,11 @@ function PolicyEditorModal({
     existing?.target_kind ?? "subnet",
   );
   const [classification, setClassification] = useState<string>(
-    String(existing?.target_filter?.classification ?? "pci_scope"),
+    // A stored filter with no classification is "Any" (""), not PCI scope
+    // (#5221); only a new policy starts on PCI scope.
+    existing
+      ? String(existing.target_filter?.classification ?? "")
+      : "pci_scope",
   );
   const [checkKind, setCheckKind] = useState<string>(
     existing?.check_kind ?? "has_field",
@@ -764,11 +770,15 @@ function PolicyEditorModal({
       } catch {
         throw new Error("check_args must be valid JSON");
       }
-      const targetFilter: Record<string, unknown> = {};
-      if (CLASSIFIABLE_TARGET_KINDS.includes(targetKind)) {
-        if (classification) {
-          targetFilter.classification = classification;
-        }
+      // Start from the stored filter so a key this dialog cannot draw (e.g.
+      // `subnet_role`) survives a Save; only the classification is replaced.
+      const targetFilter: Record<string, unknown> = {
+        ...(existing?.target_filter ?? {}),
+      };
+      if (CLASSIFIABLE_TARGET_KINDS.includes(targetKind) && classification) {
+        targetFilter.classification = classification; // keeps its key order
+      } else {
+        delete targetFilter.classification;
       }
       if (existing) {
         const update: ConformityPolicyUpdate = {};
