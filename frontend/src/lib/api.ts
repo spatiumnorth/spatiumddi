@@ -11192,7 +11192,8 @@ export interface DHCPActivityLogResponse extends AgentLogScopeEcho {
 }
 
 // On-demand top-N rollups computed against `dns_query_log_entry`
-// (24 h retention). One round trip returns three dimensions.
+// (kept for `log_retention_hours`, 24 h by default). One round trip
+// returns three dimensions.
 export interface DNSQueryAnalyticsRow {
   key: string;
   count: number;

@@ -526,8 +526,7 @@ function FrameworkCard({
           <p className="text-sm font-semibold">{framework.framework}</p>
           <p className="text-[11px] text-muted-foreground">
             {framework.policies_enabled}/
-            {countNoun(framework.policies_total, "policy", "policies")}
-            enabled
+            {countNoun(framework.policies_total, "policy", "policies")} enabled
           </p>
         </div>
         <button
