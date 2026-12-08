@@ -58,6 +58,7 @@ from app.models.dns import (
     DNSZone,
     DNSZoneUpdateAcl,
 )
+from app.models.ipam import Subnet
 from app.services.dns import dnssec_policy_support, technitium_api_scope
 from app.services.dns.dnssec_signers import SIGNING_DRIVERS, lock_group, signing_server_count
 from app.services.dns.named_conf_validation import is_name_reference, key_reference
@@ -72,11 +73,13 @@ from app.services.dns.server_move import (
     powerdns_zone_type_refusal,
     views_refusal,
 )
+from app.services.dns.sync_check import bound_dns_groups
 from app.services.dns.technitium_options import allow_query_problem, allow_transfer_problem
 from app.services.dns.tsig import ensure_group_tsig_key, group_key_names
 from app.services.dns.tsig_algorithms import key_refusal
 from app.services.dns.view_collisions import ExtraZone, zone_render_collisions
 from app.services.dns.zone_forward_transport import zone_forward_transport_refusal
+from app.services.ipam.zone_binding import stored_zone_uuid
 
 logger = structlog.get_logger(__name__)
 
@@ -245,6 +248,13 @@ class ZoneMovePlan:
     #: servers cannot serve views (one that held views before they were
     #: refused there). Refused, never waived.
     views_refusal: str | None = None
+    #: #5427 — live subnets bound to this zone (it is their effective or stored
+    #: forward zone): their reverse zones and PTRs would stay in the old group
+    #: and the next address would make a second reverse zone in the new one.
+    #: Refused, never waived.
+    bound_subnets_refusal: str | None = None
+    #: The bound subnets' networks (for the preview), capped.
+    bound_subnets: list[str] = field(default_factory=list)
 
     warnings: list[str] = field(default_factory=list)
     #: Acknowledgement keys the commit will demand.
@@ -867,6 +877,18 @@ async def assemble_move_plan(
                 f"zone would stay scoped to it there. {unservable}"
             )
 
+    # ── Subnets bound to the zone (#5427, a refusal) ──
+    bound = await _bound_subnets(db, zone)
+    if bound:
+        plan.bound_subnets = bound[:20]
+        shown = ", ".join(plan.bound_subnets) + (" …" if len(bound) > 20 else "")
+        plan.bound_subnets_refusal = (
+            f"{len(bound)} IPAM subnet(s) are bound to this zone ({shown}). Their reverse "
+            f"zones and PTRs live in group '{plan.source_group_name}' and would be left "
+            f"behind, and the next address would make a second reverse zone in "
+            f"'{target_group.name}'. Re-bind those subnets to another zone first."
+        )
+
     _fill_warnings(plan)
     shared = await shared_provider_sources(db, zone.group_id, target_group.id)
     # The commit also keeps the source copy for a third group's (or a sibling
@@ -966,6 +988,32 @@ def _scan_key_references(
     # As with ACL names, only a key the SOURCE defines is something the
     # move breaks; an undefined one is already broken.
     plan.key_names_lost = sorted(n for n in cited if n in source_keys and n not in target_keys)
+
+
+async def _bound_subnets(db: AsyncSession, zone: DNSZone) -> list[str]:
+    """Networks of the live subnets whose stored or effective forward zone is
+    ``zone`` (#5427). Cheap prefilter: with no subnet, block or space naming the
+    zone, nothing can inherit it."""
+    zid = str(zone.id)
+    named = (
+        await db.execute(
+            text(
+                "SELECT (SELECT count(*) FROM ip_block WHERE dns_zone_id = :z) "
+                "+ (SELECT count(*) FROM ip_space WHERE dns_zone_id = :z)"
+            ),
+            {"z": zid},
+        )
+    ).scalar_one()
+    stmt = select(Subnet).order_by(Subnet.network)
+    if not named:
+        stmt = stmt.where(Subnet.dns_zone_id == zid)
+    out: list[str] = []
+    for subnet in (await db.execute(stmt)).scalars().all():
+        _, forward = await bound_dns_groups(db, subnet)
+        stored = stored_zone_uuid(subnet.dns_zone_id)
+        if (forward is not None and forward.id == zone.id) or stored == zone.id:
+            out.append(str(subnet.network))
+    return out
 
 
 async def _count_pending_ops(db: AsyncSession, zone: DNSZone) -> int:
@@ -1172,6 +1220,8 @@ async def commit_move(
         # a server that ignores the config. Derived in the plan so the
         # preview shows the same refusal.
         raise ZoneMoveError(plan.technitium_api_refusal, status_code=422)
+    if plan.bound_subnets_refusal:
+        raise ZoneMoveError(plan.bound_subnets_refusal, status_code=422)
     if plan.dnssec_signed and plan.dnssec_target_signers > 1:
         raise ZoneMoveError(
             f"This zone is DNSSEC-signed and '{target_group.name}' has "

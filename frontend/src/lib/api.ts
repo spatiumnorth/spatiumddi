@@ -5432,6 +5432,8 @@ export interface ZoneMovePreview {
   /** #4565 — the zone or a record of it would keep a view in a target group
    *  that cannot serve views. Non-null means the commit refuses. */
   views_refusal?: string | null;
+  /** #5427 — IPAM subnets are bound to the zone. Non-null means the commit refuses. */
+  bound_subnets_refusal?: string | null;
   warnings: string[];
   /** Keys the commit will demand: view_widening | dnssec_rollover |
    *  lost_update_grants. */
