@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -172,13 +173,51 @@ LARGE_TABLES = frozenset(
     }
 )
 
-UNSAFE_DDL_RE = re.compile(
+UNSAFE_DDL_START_RE = re.compile(
     r"\bop\.(?P<fn>create_index|create_foreign_key|create_check_constraint)\s*\("
-    # [^()] keeps a nested call like sa.text("...") whole, so a keyword after it
-    # (postgresql_concurrently=True) is still inside the captured args.
-    r"(?P<args>[^()]*(?:\([^()]*\)[^()]*)*)\)",
-    re.DOTALL,
 )
+
+
+class _DDLCall:
+    """One ``op.<fn>(...)`` call: ``fn``, its argument text, and where it starts."""
+
+    def __init__(self, fn: str, args: str, start: int) -> None:
+        self.fn, self.args, self._start = fn, args, start
+
+    def group(self, name: str) -> str:
+        return self.fn if name == "fn" else self.args
+
+    def start(self) -> int:
+        return self._start
+
+
+def _unsafe_ddl_calls(content: str) -> Iterator[_DDLCall]:
+    """Yield each create_index / create_foreign_key / create_check_constraint
+    call with its whole argument text. Parentheses are balanced at any depth,
+    and those inside string literals are skipped, so a predicate like
+    ``sa.text("state IN ('a', 'b')")`` keeps a later
+    ``postgresql_concurrently=True`` inside the call (a regex can only count
+    a fixed nesting depth, which is how such a call went unseen)."""
+    for m in UNSAFE_DDL_START_RE.finditer(content):
+        i, depth, quote = m.end(), 1, ""
+        while i < len(content) and depth:
+            c = content[i]
+            if quote:
+                if c == "\\":
+                    i += 1
+                elif c == quote:
+                    quote = ""
+            elif c in "'\"":
+                quote = c
+            elif c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+            i += 1
+        if depth == 0:
+            yield _DDLCall(m.group("fn"), content[m.end() : i - 1], m.start())
+
+
 STR_ARG_RE = re.compile(r"['\"]([^'\"]+)['\"]")
 CREATE_TABLE_RE = re.compile(r"\bop\.create_table\s*\(\s*['\"](?P<table>[^'\"]+)['\"]")
 
@@ -186,7 +225,7 @@ CREATE_TABLE_RE = re.compile(r"\bop\.create_table\s*\(\s*['\"](?P<table>[^'\"]+)
 def _scan_unsafe_ddl(content: str, path: Path) -> list[Finding]:
     created = {m.group("table") for m in CREATE_TABLE_RE.finditer(content)}
     findings: list[Finding] = []
-    for m in UNSAFE_DDL_RE.finditer(content):
+    for m in _unsafe_ddl_calls(content):
         args = m.group("args")
         # create_index(name, table, ...), create_foreign_key(name, source, ...),
         # create_check_constraint(name, table, ...): the table is the 2nd string.

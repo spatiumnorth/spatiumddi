@@ -67,6 +67,24 @@ def test_concurrent_index_after_a_nested_call_is_clean(tmp_path):
 
 
 @_needs_script
+def test_predicate_with_its_own_parentheses_is_still_seen(tmp_path):
+    # QA on #4094: a predicate holding parentheses of its own (two levels deep
+    # inside create_index) hid the whole call from a fixed-depth regex, so a
+    # blocking build passed. Both blocking calls must be reported, and the
+    # concurrent one beside them must not.
+    body = (
+        "def upgrade():\n"
+        '    op.create_index("ix_a", "dhcp_lease", ["n"], postgresql_where=sa.text("lower(name) IS NOT NULL"))\n'
+        "    op.create_index(\"ix_b\", \"dhcp_lease\", [\"s\"], postgresql_where=sa.text(\"state IN ('a', 'b')\"))\n"
+        '    op.create_index("ix_c", "dhcp_lease", ["n"],\n'
+        '        postgresql_where=sa.text("lower(trim(name)) <> \')\'"),\n'
+        "        postgresql_concurrently=True,\n"
+        "    )\n"
+    )
+    assert _rules(tmp_path, body) == ["create_index_blocking", "create_index_blocking"]
+
+
+@_needs_script
 def test_constraint_needs_not_valid_on_large_table(tmp_path):
     body = (
         "def upgrade():\n"

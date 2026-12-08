@@ -151,6 +151,8 @@ def apply_statement_timeout(connection: Connection, seconds: int | None = None) 
     if seconds > 0:
         connection.execute(text(f"SET statement_timeout = '{int(seconds)}s'"))
         connection.commit()
+        # So an operator reading the migrate log can see the ceiling in force.
+        logger.info("migrate_statement_timeout_set", seconds=int(seconds))
     return seconds
 
 
