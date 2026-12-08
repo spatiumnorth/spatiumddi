@@ -1225,6 +1225,7 @@ class ArchiveManifestPreviewResponse(BaseModel):
     selective_restore_supported: bool
     restorable: bool
     restore_refusal: str | None = None
+    secrets_excluded: bool = False
 
 
 @router.get(
