@@ -39,6 +39,8 @@ import { hydrationAction } from "@/lib/plan-hydration";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { Modal } from "@/components/ui/modal";
+import { ListReadError } from "@/components/ui/list-read-error";
+import { apiErrorStatus } from "@/lib/refusal";
 
 /**
  * Subnet planner editor — left = tree, right = node properties + actions.
@@ -74,7 +76,12 @@ export function SubnetPlannerEditorPage() {
     "Requires write permission on IP blocks and subnets",
   );
 
-  const { data: plan, isLoading } = useQuery({
+  const {
+    data: plan,
+    isLoading,
+    error: planError,
+    refetch: refetchPlan,
+  } = useQuery({
     queryKey: ["subnet-plan", id],
     queryFn: () => ipamApi.getSubnetPlan(id),
   });
@@ -212,6 +219,40 @@ export function SubnetPlannerEditorPage() {
     return m;
   }, [conflicts]);
 
+  // #5377 — a failed read says so, with a retry and a way back, instead of
+  // the spinner below (which is for a read still in flight).
+  if (!plan && planError) {
+    const notFound = apiErrorStatus(planError) === 404;
+    return (
+      <div role="alert" className="space-y-3 p-6 text-sm">
+        {notFound ? (
+          <p className="text-destructive">
+            This plan was not found. It may have been deleted.
+          </p>
+        ) : (
+          <ListReadError error={planError} what="this plan" />
+        )}
+        <div className="flex gap-2">
+          {!notFound && (
+            <button
+              type="button"
+              className="rounded-md border px-3 py-1.5 text-xs hover:bg-accent"
+              onClick={() => void refetchPlan()}
+            >
+              Try again
+            </button>
+          )}
+          <button
+            type="button"
+            className="rounded-md border px-3 py-1.5 text-xs hover:bg-accent"
+            onClick={() => navigate("/ipam/plans")}
+          >
+            Back to plans
+          </button>
+        </div>
+      </div>
+    );
+  }
   if (isLoading || !plan) {
     return (
       <div className="flex h-full items-center justify-center">

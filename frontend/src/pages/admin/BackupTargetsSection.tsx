@@ -407,6 +407,7 @@ function TargetRow({
       )}
       {testMut.data?.ok && (
         <div
+          role="status"
           className={`border-t px-3 py-1.5 text-xs ${
             testMut.data.warning
               ? "bg-amber-500/5 text-amber-700 dark:text-amber-300"

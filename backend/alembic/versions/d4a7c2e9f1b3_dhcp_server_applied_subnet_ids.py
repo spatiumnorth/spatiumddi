@@ -9,7 +9,7 @@ NULL means the agent has not reported one (an older agent, or no apply yet).
 It is UNKNOWN, never "no subnets".
 
 Revision ID: d4a7c2e9f1b3
-Revises: d7b3a95c1e48
+Revises: a7d3f9c1e268
 Create Date: 2026-11-19 12:00:00.000000
 """
 
@@ -19,7 +19,7 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 revision = "d4a7c2e9f1b3"
-down_revision = "d7b3a95c1e48"
+down_revision = "a7d3f9c1e268"
 branch_labels = None
 depends_on = None
 

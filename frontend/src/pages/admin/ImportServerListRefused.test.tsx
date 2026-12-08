@@ -76,7 +76,9 @@ async function show(ui: React.ReactElement) {
 }
 
 async function openTab(name: RegExp) {
-  fireEvent.click(screen.getByRole("button", { name }));
+  fireEvent.click(
+    screen.queryByRole("tab", { name }) ?? screen.getByRole("button", { name }),
+  );
   await act(async () => {});
   await act(async () => {});
 }

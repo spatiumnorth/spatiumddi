@@ -131,18 +131,18 @@ export function DNSBLPage() {
       <section className="rounded-lg border p-4">
         <h2 className="mb-3 text-sm font-semibold">Sweep settings</h2>
         <div className="space-y-3">
-          <label
-            htmlFor="dnsblpage-field"
-            className="flex items-center justify-between gap-4"
-          >
+          <div className="flex items-center justify-between gap-4">
             <div>
-              <div className="text-sm font-medium">Enable daily sweep</div>
+              <label htmlFor="dnsbl-enabled" className="text-sm font-medium">
+                Enable daily sweep
+              </label>
               <div className="text-xs text-muted-foreground">
                 Master switch. No external DNS queries run until this is on and
                 at least one list is enabled below.
               </div>
             </div>
             <Toggle
+              id="dnsbl-enabled"
               label="Enable daily DNSBL sweep"
               checked={!!settings?.dnsbl_monitoring_enabled}
               disabled={!canWrite || saveSettings.isPending}
@@ -151,16 +151,21 @@ export function DNSBLPage() {
                 saveSettings.mutate({ dnsbl_monitoring_enabled: v })
               }
             />
-          </label>
-          <label className="flex items-center justify-between gap-4">
+          </div>
+          <div className="flex items-center justify-between gap-4">
             <div>
-              <div className="text-sm font-medium">Sweep interval (hours)</div>
+              <label
+                htmlFor="dnsbl-interval-hours"
+                className="text-sm font-medium"
+              >
+                Sweep interval (hours)
+              </label>
               <div className="text-xs text-muted-foreground">
                 Beat fires daily; this bounds re-check cadence (6–168).
               </div>
             </div>
             <input
-              id="dnsblpage-field"
+              id="dnsbl-interval-hours"
               type="number"
               min={6}
               max={168}
@@ -173,7 +178,7 @@ export function DNSBLPage() {
                 })
               }
             />
-          </label>
+          </div>
           <div className="flex items-center justify-between gap-4">
             <div className="text-sm font-medium">Last sweep</div>
             <span className="rounded bg-muted px-2 py-1 text-xs font-mono text-muted-foreground">

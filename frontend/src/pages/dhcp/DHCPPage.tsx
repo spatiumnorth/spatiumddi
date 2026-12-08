@@ -2,6 +2,7 @@ import {
   armRemovalFocus,
   handOffFocusOnRemove,
 } from "@/components/ui/focus-return";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { countNoun } from "@/lib/count-noun";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { ServerDeleteAgentNote } from "@/pages/serverDeleteAgentNote";
@@ -452,6 +453,7 @@ function TabButton({
 }) {
   return (
     <button
+      {...tabButtonProps(active)}
       onClick={onClick}
       className={cn(
         "px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors",
@@ -633,7 +635,7 @@ function GroupDetailView({
 
       {isKea && (
         <div className="border-b px-6 bg-card">
-          <div className="flex gap-1">
+          <div className="flex gap-1" {...tabListProps("Server sections")}>
             <TabButton
               active={tab === "servers"}
               onClick={() => setTab("servers")}
@@ -3399,7 +3401,7 @@ function ServerDetailView({
       </div>
 
       <div className="border-b px-6 bg-card">
-        <div className="flex gap-1">
+        <div className="flex gap-1" {...tabListProps("Group sections")}>
           {!groupOwnsConfig && (
             <>
               <TabButton
