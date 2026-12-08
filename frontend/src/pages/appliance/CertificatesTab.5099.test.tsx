@@ -174,7 +174,12 @@ describe("certNoteForReader (#5099)", () => {
       "Auto-generated on first boot. Replace with an uploaded cert, a CSR-signed cert, or a Let's Encrypt cert via Appliance → Fleet → Web UI Certificate.";
     const ca =
       "Adopted from the appliance TLS Secret, which held a CA-issued cert (issuer: R11) with no matching database row — most likely a factory reset or a restore into an empty schema. Recorded as operator-owned so nothing auto-replaces it. It will NOT auto-renew: re-issue or re-upload it via Appliance → Fleet → Web UI Certificate before it expires.";
-    for (const n of [SELF_SIGNED_NOTE, generated, ca]) {
+    // #5373: the wording #5319 gave the adopted self-signed note's tail.
+    const adoptedNow =
+      "Adopted from the appliance TLS Secret on first api start — this is the cert the OS wrote at first boot, kept so the appliance presents one cert identity across the whole boot. Replace it with an uploaded cert, a CSR-signed cert, or a Let's Encrypt cert on the Administration → Certificates page.";
+    const caNow =
+      "It will NOT auto-renew: re-issue or re-upload it on the Administration → Certificates page before it expires.";
+    for (const n of [SELF_SIGNED_NOTE, generated, ca, adoptedNow, caNow]) {
       expect(certNoteForReader(n, true)).toBe(n);
       const r = certNoteForReader(n, false);
       expect(r).not.toMatch(INSTRUCTION);
