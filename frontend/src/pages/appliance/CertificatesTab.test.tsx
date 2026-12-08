@@ -408,3 +408,26 @@ describe("CertificatesTab Let's Encrypt offer (#5070)", () => {
     ).toBeTruthy();
   });
 });
+
+describe("CertificatesTab active certificate's Delete tooltip (#5382)", () => {
+  async function servedDelete() {
+    renderTab(true);
+    await screen.findByText("issued-cert");
+    return screen.getAllByText("Delete")[0].closest("button")!;
+  }
+
+  it("a reader who may not delete is told the permission, not to activate", async () => {
+    grants.current = new Set(["read:certificate_store"]);
+    const btn = await servedDelete();
+    expect(btn.disabled).toBe(true);
+    expect(btn.title).toMatch(/Requires delete permission/);
+    expect(btn.title).not.toMatch(/Activate a different/);
+  });
+
+  it("a user who may delete is told to activate a different certificate first", async () => {
+    grants.current = new Set(["admin:certificate_store"]);
+    const btn = await servedDelete();
+    expect(btn.disabled).toBe(true);
+    expect(btn.title).toMatch(/Activate a different certificate first/);
+  });
+});

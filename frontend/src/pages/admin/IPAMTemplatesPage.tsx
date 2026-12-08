@@ -25,6 +25,7 @@ import { useModuleOn } from "@/hooks/useModuleOn";
 import { useFreshRow, changedFields } from "@/hooks/useFreshRow";
 import { FreshRowError } from "@/components/FreshRowError";
 import { FormError } from "@/components/ui/form-error";
+import { tabListProps, tabProps } from "@/components/ui/tabs";
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
@@ -275,7 +276,10 @@ function TemplateEditor({
           </FormError>
         )}
 
-        <div className="flex flex-wrap gap-1 border-b">
+        <div
+          className="flex flex-wrap gap-1 border-b"
+          {...tabListProps("Template sections")}
+        >
           {(
             [
               ["general", "General"],
@@ -293,6 +297,7 @@ function TemplateEditor({
                 <button
                   key={k}
                   type="button"
+                  {...tabProps("ipamtemplate", k, tab === k)}
                   onClick={() => !disabled && setTab(k)}
                   disabled={disabled}
                   className={`-mb-px border-b-2 px-3 py-1.5 text-sm transition-colors ${
