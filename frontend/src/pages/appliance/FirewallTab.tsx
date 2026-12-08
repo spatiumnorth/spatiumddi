@@ -364,8 +364,10 @@ export function FirewallLogsSection() {
         <div className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-700 dark:text-amber-400">
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           Logging is on, but firewall enforcement is off — no packets are being
-          dropped, so there's nothing to log yet. Turn on enforcement from the
-          Policies section.
+          dropped, so there's nothing to log yet.{" "}
+          {applianceGate.disabled
+            ? "A user with admin permission on the appliance can turn on enforcement from the Policies section."
+            : "Turn on enforcement from the Policies section."}
         </div>
       )}
 

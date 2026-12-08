@@ -8977,6 +8977,12 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   const qc = useQueryClient();
   // Server options take a superadmin (dns/router.py).
   const { isSuperadmin } = useDnsGrants();
+  // The certificate pointer below is worded by the store's own write gate
+  // (CertificatesTab `writeGate`), not by this tab's superadmin gate (#5391).
+  const certPerms = usePermissions();
+  const canManageCerts =
+    certPerms.can("admin", "appliance") ||
+    certPerms.can("write", "certificate_store");
   // Read again on every open (#3739): the cached copy may predate another
   // client's change, and the form is filled from this read, not the cache.
   const {
@@ -10151,7 +10157,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
           >
             Manage certificates
           </Link>{" "}
-          — upload one
+          —{" "}
+          {canManageCerts
+            ? "upload one"
+            : "a user with write permission on the TLS certificate store can upload one"}
           {acmeOn
             ? ", or issue it from Let's Encrypt with the built-in ACME client"
             : ""}

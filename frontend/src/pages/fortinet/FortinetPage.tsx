@@ -46,10 +46,8 @@ export function FortinetPage() {
   // #1340 — every write on this integration takes a superadmin (its
   // router's create / update / delete / sync / test handlers take
   // SuperAdmin), so a read-only user is offered none of them.
-  const superadminGate = permissionGate(
-    usePermissions().isSuperadmin,
-    NEEDS_SUPERADMIN,
-  );
+  const { isSuperadmin } = usePermissions();
+  const superadminGate = permissionGate(isSuperadmin, NEEDS_SUPERADMIN);
   const qc = useQueryClient();
   const {
     data: firewalls = [],
@@ -144,9 +142,11 @@ export function FortinetPage() {
         <div className="mt-3 flex items-start gap-2 rounded-md border border-sky-500/30 bg-sky-500/5 px-3 py-2 text-xs text-sky-800 dark:text-sky-300 max-w-3xl">
           <Rss className="mt-0.5 h-3.5 w-3.5 flex-shrink-0" />
           <span>
-            FortiGate enforcement is credential-free — create a block-list feed
-            (Security → Firewall feeds) and point the FortiGate External Threat
-            Feed at it. No write access to the FortiGate is required.
+            FortiGate enforcement is credential-free —{" "}
+            {isSuperadmin
+              ? "create a block-list feed (Security → Firewall feeds) and point the FortiGate External Threat Feed at it."
+              : "a superadmin can create a block-list feed (Security → Firewall feeds) to point the FortiGate External Threat Feed at."}{" "}
+            No write access to the FortiGate is required.
           </span>
         </div>
       </div>
