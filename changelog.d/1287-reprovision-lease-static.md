@@ -11,3 +11,6 @@
   Kea `lease4_del`. REST endpoints plus copilot preview / propose
   tools; Kea and IPv4 only for now.
   Based on the work of stefanriegel in #1649.
+  A deleted lease's memfile record (`valid_lifetime` 0) is shipped
+  flagged `deleted`: it never re-creates the lease and never rewrites
+  a listed lease's start or end time.
