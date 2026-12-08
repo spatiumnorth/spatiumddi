@@ -811,6 +811,12 @@ _SYSLOG_STATUS_SIDECAR = Path("/var/lib/spatiumddi-host/release-state/syslog-sta
 _SSH_TRIGGER_FILE = Path("/var/lib/spatiumddi-host/release-state/ssh-config-pending")
 _SSH_HASH_SIDECAR = Path("/var/lib/spatiumddi-host/release-state/ssh-config-hash")
 _SSH_KEY_COUNT_SIDECAR = Path("/var/lib/spatiumddi-host/release-state/ssh-key-count")
+# #5486 — authorized_keys lines the host runner found in an UNMANAGED file
+# (the installer's, written before any control plane setting existed) the
+# moment before it replaced the file with the settings-rendered one.
+_SSH_INSTALL_KEYS_SIDECAR = Path("/var/lib/spatiumddi-host/release-state/ssh-install-keys")
+# Bound on what one heartbeat carries; a real install holds a handful.
+_SSH_INSTALL_KEYS_MAX = 32
 # Issue #158 — systemd-resolved equivalents. Same shape as SNMP / NTP /
 # LLDP / syslog / SSH. The trigger carries the rendered resolved.conf
 # drop-in body (a 2-line header) so the host runner can stage it (or
@@ -3331,6 +3337,55 @@ def read_ssh_key_count() -> int | None:
         return None
 
 
+def read_ssh_install_keys() -> list[str] | None:
+    """Install-time authorized_keys lines the host runner captured (#5486).
+
+    The installer writes the admin's key to ``~admin/.ssh/authorized_keys``
+    but never to the control plane's SSH settings, so the first settings-
+    rendered apply used to drop it. The runner leaves those lines in a
+    sidecar the moment before it replaces the file; this reports them so the
+    control plane can merge them into its settings. ``None`` = nothing to
+    report (no sidecar, unreadable, or not an appliance)."""
+    if not _SSH_INSTALL_KEYS_SIDECAR.exists():
+        return None
+    try:
+        text = _SSH_INSTALL_KEYS_SIDECAR.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    keys: list[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        # Light shape check only (``<type> <blob> [comment]``); the control
+        # plane applies the strict validation.
+        if line and not line.startswith("#") and len(line.split()) >= 2 and line not in keys:
+            keys.append(line)
+    return keys[:_SSH_INSTALL_KEYS_MAX] or None
+
+
+def ack_ssh_install_keys(bundle_block: object) -> bool:
+    """Remove the install-keys sidecar once the control plane has taken the
+    keys (#5486): True when it was removed.
+
+    "Taken" means the rendered bundle that came back on this heartbeat
+    carries every reported key. Judged from the bundle rather than from a
+    separate acknowledgement, so a control plane that predates the import
+    never matches and the sidecar stays for a later heartbeat. Removing it
+    is what keeps the import one-shot: a key the operator later deletes from
+    the settings is not reported, and so not merged, again."""
+    keys = read_ssh_install_keys()
+    if keys is None or not isinstance(bundle_block, dict):
+        return False
+    rendered = str(bundle_block.get("authorized_keys") or "")
+    blobs = {line.split()[1] for line in rendered.splitlines() if len(line.split()) >= 2}
+    if not all(k.split()[1] in blobs for k in keys):
+        return False
+    try:
+        _SSH_INSTALL_KEYS_SIDECAR.unlink()
+    except OSError:
+        return False
+    return True
+
+
 def maybe_fire_resolver_reload(bundle_block: object) -> bool:
     """Issue #158 — write the resolver-config trigger when the control
     plane's rendered systemd-resolved drop-in hash differs from the last
@@ -5416,6 +5471,9 @@ def collect() -> dict[str, object]:
         # host-side runner's count sidecar. None on non-appliance deploys
         # so the backend leaves the column alone.
         "ssh_key_count": read_ssh_key_count() if is_appliance else None,
+        # #5486 — install-time authorized_keys the control plane has not yet
+        # imported. None when there are none (or off-appliance).
+        "ssh_install_keys": read_ssh_install_keys() if is_appliance else None,
         # Issue #158 — systemd-resolved state from the host-side runner's
         # status sidecar (override / automatic / failed). None on
         # non-appliance deploys so the backend leaves the column alone.

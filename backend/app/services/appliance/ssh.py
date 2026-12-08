@@ -213,6 +213,49 @@ def render_authorized_keys(settings: PlatformSettings) -> str:
     return "\n".join(lines) + "\n"
 
 
+def merge_install_keys(
+    settings: PlatformSettings, reported: list[str], hostname: str
+) -> list[dict[str, str]]:
+    """Merge install-time authorized keys a host reported into the settings (#5486).
+
+    The installer writes the admin's key to the host but not to
+    ``ssh_authorized_keys``, so the first settings-rendered apply replaced the
+    file and dropped it. The supervisor now reports what the host runner found
+    in an unmanaged file; this adds each well-formed key the settings do not
+    already hold (matched by key blob, so a comment difference is not a new
+    key) and returns the entries added. The caller audits and commits.
+
+    One-shot by construction rather than by a flag here: the host reports only
+    while its file is unmanaged and stops once the supervisor sees the rendered
+    bundle carry the keys, so a key the operator later deletes is not
+    reported, and so not added, again.
+    """
+    held = {
+        str(e.get("public_key") or "").split()[1]
+        for e in (settings.ssh_authorized_keys or [])
+        if isinstance(e, dict) and len(str(e.get("public_key") or "").split()) >= 2
+    }
+    added: list[dict[str, str]] = []
+    for line in reported:
+        key = str(line or "").strip()
+        if not is_valid_public_key(key):
+            continue
+        blob = key.split()[1]
+        if blob in held:
+            continue
+        held.add(blob)
+        added.append(
+            {
+                "name": "install-time key",
+                "public_key": key,
+                "comment": f"imported from {hostname}"[:200],
+            }
+        )
+    if added:
+        settings.ssh_authorized_keys = [*(settings.ssh_authorized_keys or []), *added]
+    return added
+
+
 def _password_auth_on(settings: PlatformSettings) -> bool:
     """Read the password-auth flag, treating ``None`` as the documented
     default (ON). SQLAlchemy column ``default=True`` only fires on INSERT

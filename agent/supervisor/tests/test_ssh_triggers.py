@@ -135,3 +135,38 @@ def test_read_ssh_key_count_parses_sidecar(
     # Garbage → None.
     sidecar.write_text("nope\n")
     assert appliance_state.read_ssh_key_count() is None
+
+
+# ── #5486 — install-time keys ────────────────────────────────────────
+
+
+@pytest.fixture
+def install_keys(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    p = tmp_path / "ssh-install-keys"
+    monkeypatch.setattr(appliance_state, "_SSH_INSTALL_KEYS_SIDECAR", p)
+    return p
+
+
+def test_read_install_keys_none_without_sidecar(install_keys: Path) -> None:
+    assert appliance_state.read_ssh_install_keys() is None
+
+
+def test_read_install_keys_parses_and_dedupes(install_keys: Path) -> None:
+    install_keys.write_text(
+        "# note\nssh-ed25519 AAAA admin@laptop\n\nssh-ed25519 AAAA admin@laptop\ngarbage\n"
+    )
+    assert appliance_state.read_ssh_install_keys() == ["ssh-ed25519 AAAA admin@laptop"]
+
+
+def test_ack_removes_sidecar_only_when_bundle_carries_keys(install_keys: Path) -> None:
+    install_keys.write_text("ssh-ed25519 AAAA admin@laptop\n")
+    # A control plane that predates the import: key absent from the bundle.
+    assert appliance_state.ack_ssh_install_keys({"authorized_keys": "# Managed\n"}) is False
+    assert install_keys.exists()
+    assert appliance_state.ack_ssh_install_keys(None) is False
+    assert install_keys.exists()
+    carried = {"authorized_keys": "# Managed\nssh-ed25519 AAAA admin@laptop  # spatium:x\n"}
+    assert appliance_state.ack_ssh_install_keys(carried) is True
+    assert not install_keys.exists()
+    # Already gone: nothing to do, and no error.
+    assert appliance_state.ack_ssh_install_keys(carried) is False

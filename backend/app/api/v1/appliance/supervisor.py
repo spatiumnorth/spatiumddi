@@ -186,7 +186,12 @@ from app.services.appliance.slot_image_target import (
     stamp_desired_slot_image,
 )
 from app.services.appliance.snmp import snmp_bundle
-from app.services.appliance.ssh import effective_ssh_scope, ssh_bundle
+from app.services.appliance.ssh import (
+    effective_ssh_scope,
+    key_fingerprint,
+    merge_install_keys,
+    ssh_bundle,
+)
 from app.services.appliance.storage_health import (
     StorageFinding,
     evaluate_storage,
@@ -1877,6 +1882,10 @@ class SupervisorHeartbeatRequest(BaseModel):
     # applied to ``~admin/.ssh/authorized_keys``. PER-HOST. None = not
     # collected (leave the stored column alone); a value (incl. 0) persists.
     ssh_key_count: int | None = None
+    # #5486 — authorized_keys lines the host runner found in an unmanaged
+    # file (the installer's) before replacing it with the rendered one. The
+    # control plane merges them into the SSH settings. None / absent = none.
+    ssh_install_keys: list[str] | None = Field(default=None, max_length=32)
     # Issue #158 — systemd-resolved state the host runner reports after
     # applying the resolver config. None = not collected (leave the stored
     # column alone); a value persists. ``override`` = spatiumddi.conf
@@ -2959,6 +2968,35 @@ async def _supervisor_heartbeat(
     # collected (leave the column alone); a value (incl. 0) persists.
     if body.ssh_key_count is not None:
         row.ssh_key_count = body.ssh_key_count
+    # #5486 — fold the install-time keys into the SSH settings (audited; the
+    # wake after the commit below reaches the rest of the fleet).
+    ssh_keys_imported = False
+    if body.ssh_install_keys:
+        ssh_cfg = (
+            await db.execute(select(PlatformSettings).where(PlatformSettings.id == 1))
+        ).scalar_one_or_none()
+        if ssh_cfg is not None:
+            ssh_added = merge_install_keys(ssh_cfg, body.ssh_install_keys, row.hostname or "")
+            if ssh_added:
+                ssh_keys_imported = True
+                db.add(
+                    AuditLog(
+                        user_id=None,
+                        user_display_name=row.hostname,
+                        auth_source="supervisor",
+                        action="appliance.ssh_install_keys_imported",
+                        resource_type="appliance",
+                        resource_id=str(row.id),
+                        resource_display=row.hostname,
+                        result="success",
+                        new_value={
+                            "keys": [
+                                {"name": k["name"], "fingerprint": key_fingerprint(k["public_key"])}
+                                for k in ssh_added
+                            ]
+                        },
+                    )
+                )
     # Issue #158 — applied systemd-resolved state (per-host). None = not
     # collected (leave the column alone); a value persists.
     if body.resolver_status is not None:
@@ -3564,6 +3602,8 @@ async def _supervisor_heartbeat(
             row.clear_upgrade_requested_at = None
 
     await db.commit()
+    if ssh_keys_imported:
+        await publish_wake(HOSTCONFIG_ALL)
 
     # #358 Phase 1b — heartbeat long-poll. When the supervisor opts in
     # (wait_seconds > 0) and there's no concrete pending host command,

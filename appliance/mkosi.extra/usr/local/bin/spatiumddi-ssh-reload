@@ -84,6 +84,7 @@ state_write() {
 TRIGGER=/var/lib/spatiumddi/release-state/ssh-config-pending
 HASH_SIDECAR=/var/lib/spatiumddi/release-state/ssh-config-hash
 COUNT_SIDECAR=/var/lib/spatiumddi/release-state/ssh-key-count
+INSTALL_KEYS_SIDECAR=/var/lib/spatiumddi/release-state/ssh-install-keys
 LOG_DIR=/var/log/spatiumddi
 LOG="$LOG_DIR/ssh-reload.log"
 # #995 item 18 — the admin account is operator-chosen at install, not
@@ -364,6 +365,31 @@ fail() {
     mv -T "$TRIGGER" "${TRIGGER}.failed.$(date +%s)"
     exit 1
 }
+
+# Install-time keys (#5486). The installer (and cloud-init) write the admin's
+# authorized_keys directly, before any control plane setting exists. The first
+# apply below REPLACES that file with the settings-rendered one, so a key the
+# operator chose at install would vanish unless the control plane learns of it
+# first. A file without our banner is such an unmanaged file: hand its key
+# lines to the supervisor through a sidecar, which reports them on its next
+# heartbeat; the control plane merges them into the SSH settings once, and the
+# supervisor removes the sidecar when the rendered bundle carries them.
+# Once this runner has written the file it carries the banner, so a key the
+# operator later removes from the settings is never captured again.
+capture_install_keys() {
+    [ -s "$AK_FILE" ] || return 0
+    if grep -q '^# Managed by SpatiumDDI' "$AK_FILE" 2>/dev/null; then
+        return 0
+    fi
+    local keys
+    keys=$(grep -v '^[[:space:]]*\(#\|$\)' "$AK_FILE" 2>/dev/null || true)
+    [ -n "$keys" ] || return 0
+    if printf '%s\n' "$keys" | state_write "$INSTALL_KEYS_SIDECAR" 0600; then
+        echo "  captured install-time authorized_keys for the control plane"
+    fi
+    return 0
+}
+capture_install_keys
 
 case "$MARKER" in
     enabled)
