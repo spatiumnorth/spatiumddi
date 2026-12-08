@@ -223,7 +223,12 @@ async def get_hold(hold_id: uuid.UUID, current_user: CurrentUser, db: DB) -> Hol
     return _to_response(await _get(db, hold_id))
 
 
-@router.post("", response_model=HoldResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "",
+    response_model=HoldResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_permission("write", "subnet"))],
+)
 @token_write("Creates a hold that blocks subnet allocation in the CIDR")
 async def create_hold(body: HoldCreate, current_user: CurrentUser, db: DB) -> HoldResponse:
     _need(current_user, "write")  # also holds a bound token out via token_scope_allows(
@@ -293,7 +298,11 @@ async def _containing_block(db: DB, space_id: uuid.UUID, network: str) -> IPBloc
     return best
 
 
-@router.put("/{hold_id}", response_model=HoldResponse)
+@router.put(
+    "/{hold_id}",
+    response_model=HoldResponse,
+    dependencies=[Depends(require_permission("write", "subnet"))],
+)
 @token_write("Edits a hold (reason, expiry, owner)")
 async def update_hold(
     hold_id: uuid.UUID, body: HoldUpdate, current_user: CurrentUser, db: DB
@@ -324,7 +333,11 @@ async def update_hold(
     return _to_response(row)
 
 
-@router.post("/{hold_id}/release", response_model=HoldResponse)
+@router.post(
+    "/{hold_id}/release",
+    response_model=HoldResponse,
+    dependencies=[Depends(require_permission("write", "subnet"))],
+)
 @token_write("Releases a hold, freeing the CIDR for allocation")
 async def release_hold(hold_id: uuid.UUID, current_user: CurrentUser, db: DB) -> HoldResponse:
     _need(current_user, "write")
@@ -338,7 +351,11 @@ async def release_hold(hold_id: uuid.UUID, current_user: CurrentUser, db: DB) ->
     return _to_response(row)
 
 
-@router.post("/{hold_id}/convert", response_model=HoldResponse)
+@router.post(
+    "/{hold_id}/convert",
+    response_model=HoldResponse,
+    dependencies=[Depends(require_permission("write", "subnet"))],
+)
 @token_write("Turns a hold into a normal subnet (usual create steps)")
 async def convert_hold(
     hold_id: uuid.UUID, body: HoldConvert, current_user: CurrentUser, db: DB
