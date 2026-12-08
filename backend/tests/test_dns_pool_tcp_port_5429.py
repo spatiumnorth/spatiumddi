@@ -65,3 +65,25 @@ async def test_update_refuses_tcp_without_port_but_unrelated_edit_ok(
     await db_session.commit()
     r = await client.put(url, headers=h, json={"description": "x"})
     assert r.status_code == 200, r.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("port", [0, -1, 65536, 70000])
+async def test_out_of_range_port_is_422(
+    client: AsyncClient, db_session: AsyncSession, port: int
+) -> None:
+    h, gid, zid = await _setup(db_session)
+    r = await client.post(
+        _url(gid, zid), headers=h, json={**BODY, "hc_type": "tcp", "hc_target_port": port}
+    )
+    assert r.status_code == 422, r.text
+    r = await client.post(_url(gid, zid), headers=h, json={**BODY, "hc_type": "http"})
+    assert r.status_code == 201, r.text
+    url = f"/api/v1/dns/pools/{r.json()['id']}"
+    r = await client.put(url, headers=h, json={"hc_target_port": port})
+    assert r.status_code == 422, r.text
+    pool = await db_session.get(DNSPool, uuid.UUID(url.rsplit("/", 1)[1]))
+    await db_session.refresh(pool)
+    assert pool.hc_target_port is None
+    r = await client.put(url, headers=h, json={"hc_target_port": 65535})
+    assert r.status_code == 200, r.text

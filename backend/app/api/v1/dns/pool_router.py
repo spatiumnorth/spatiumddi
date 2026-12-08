@@ -149,7 +149,9 @@ class PoolWrite(BaseModel):
     ttl: int = Field(default=30, ge=1, le=86400)
     enabled: bool = True
     hc_type: str = "tcp"
-    hc_target_port: int | None = None
+    # #5429 — 1-65535 as the dialog's input; the checker cannot connect to 0
+    # and a port over 65535 raised out of the TCP check.
+    hc_target_port: int | None = Field(default=None, ge=1, le=65535)
     hc_path: str = "/"
     hc_method: str = "GET"
     hc_verify_tls: bool = False
@@ -200,7 +202,7 @@ class PoolUpdate(BaseModel):
     ttl: int | None = Field(default=None, ge=1, le=86400)
     enabled: bool | None = None
     hc_type: str | None = None
-    hc_target_port: int | None = None
+    hc_target_port: int | None = Field(default=None, ge=1, le=65535)
     hc_path: str | None = None
     hc_method: str | None = None
     hc_verify_tls: bool | None = None
