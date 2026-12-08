@@ -113,4 +113,44 @@ async def test_address_in_a_zone_of_another_view_gets_its_ptr_there_5470(
         )
     ).scalars()
     assert "www.ext.test." in set(ptrs)
+    # One PTR for the address in all, none in the subnet's own-view zone.
+    all_ptrs = (
+        (
+            await db_session.execute(
+                select(DNSRecord)
+                .where(DNSRecord.record_type == "PTR", DNSRecord.value == "www.ext.test.")
+                .execution_options(populate_existing=True)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert [r.zone_id for r in all_ptrs] == [zones[outside_id].id]
     assert isinstance(zones[outside_id], DNSZone)
+
+
+@pytest.mark.asyncio
+async def test_view_move_leaves_a_sibling_subnet_in_another_view_alone_5468(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers = await _admin_headers(db_session)
+    grp, (inside, outside) = await _group(db_session, views=True)
+    fwd = _zone(grp.id, "fw.test.", "forward", inside.id)
+    other = _zone(grp.id, "ot.test.", "forward", outside.id)
+    db_session.add_all([fwd, other])
+    await db_session.flush()
+    space, block = await _space_block(db_session, "10.0.0.0/16")
+    await db_session.commit()
+    kw = {"dns_group_id": str(grp.id)}
+    await _mk_subnet(client, headers, space, block, "10.0.40.0/23", dns_zone_id=str(fwd.id), **kw)
+    await _mk_subnet(client, headers, space, block, "10.0.42.0/24", dns_zone_id=str(other.id), **kw)
+    inside_id, outside_id = inside.id, outside.id
+    resp = await client.put(
+        f"/api/v1/dns/groups/{grp.id}/zones/{fwd.id}", headers=headers, json={"view_id": None}
+    )
+    assert resp.status_code == 200, resp.text
+    db_session.expire_all()
+    for n in ["40.0.10.in-addr.arpa.", "41.0.10.in-addr.arpa."]:
+        assert [z.view_id for z in await _zones(db_session, n)] == [None]
+    assert [z.view_id for z in await _zones(db_session, "42.0.10.in-addr.arpa.")] == [outside_id]
+    assert inside_id
