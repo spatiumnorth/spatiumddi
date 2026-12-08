@@ -44,6 +44,41 @@ def test_a_zone_without_names_still_gets_its_timers() -> None:
     assert _zone_apex("rev.arpa", {"records": []}) is None
 
 
+def test_a_nameless_zone_is_written_once_then_left_alone(tmp_path: Path) -> None:
+    """Every Primary zone now carries an apex. The first pass writes its timers;
+    the next must write nothing, or each apply bumps the zone's serial, and the
+    daemon's own NS stays: an empty NS set is "not ours", not "none"."""
+    fake = _SerialFake({})
+    d = _driver(tmp_path, fake)
+    zone = {
+        "name": "0.0.10.in-addr.arpa.",
+        "type": "primary",
+        "ttl": 3600,
+        "refresh": 3600,
+        "retry": 600,
+        "expire": 86400,
+        "minimum": 300,
+        "records": [],
+    }
+    d.render({"zones": [zone], "options": {}})
+    payload = json.loads((d.state_dir / "rendered.new" / "zones.json").read_text())
+    d._reconcile_zones("tok-1", payload)
+    soa = fake.soa["0.0.10.in-addr.arpa"]
+    assert (soa["refresh"], soa["retry"], soa["expire"], soa["minimum"]) == (
+        3600,
+        600,
+        86400,
+        300,
+    )
+    assert fake.soa_ttl["0.0.10.in-addr.arpa"] == 3600
+    served = soa["serial"]
+    before = len(fake.writes)
+    d._reconcile_zones("tok-1", payload)
+    assert [w for w in fake.writes[before:] if w[1].get("type") in ("SOA", "NS")] == []
+    assert fake.soa["0.0.10.in-addr.arpa"]["serial"] == served
+    assert fake.ns["0.0.10.in-addr.arpa"] == ["pod-1.local"]
+
+
 def test_a_refused_zones_serial_is_not_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

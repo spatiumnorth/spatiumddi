@@ -8,7 +8,7 @@ NS set and SOA on both, or a zone moved between the two drivers is rewritten.
 
 from __future__ import annotations
 
-import importlib.util
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -16,18 +16,20 @@ import pytest
 
 from app.services.technitium.apex import zone_apex
 
-_AGENT = Path(__file__).parents[2] / "agent/dns/spatium_dns_agent/drivers/technitium.py"
+_AGENT_ROOT = Path(__file__).parents[2] / "agent/dns"
+_AGENT = _AGENT_ROOT / "spatium_dns_agent/drivers/technitium.py"
 
 
 def _agent_zone_apex() -> Any:
-    spec = importlib.util.spec_from_file_location("_agent_technitium_apex_parity", _AGENT)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
+    # Imported as the package it is: the driver's relative imports fail when it
+    # is loaded as a bare file, and a skip on that failure made this test skip
+    # on every run, CI's included, while it reported nothing wrong.
+    sys.path.insert(0, str(_AGENT_ROOT))
     try:
-        spec.loader.exec_module(module)
-    except ImportError as exc:  # the agent's own dependencies are not installed here
-        pytest.skip(f"agent module not importable: {exc}")
-    return module._zone_apex
+        from spatium_dns_agent.drivers import technitium
+    finally:
+        sys.path.remove(str(_AGENT_ROOT))
+    return technitium._zone_apex
 
 
 _ZONES = [

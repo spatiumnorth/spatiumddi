@@ -225,6 +225,23 @@ async def test_a_nameless_zones_timers_are_written_and_the_daemons_names_stand(
 
 
 @pytest.mark.asyncio
+async def test_a_nameless_zone_already_served_with_its_timers_is_not_rewritten(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every zone now has an apex, so one already in line must cost no write:
+    each SOA update moves Technitium's serial, and a pass that wrote it anyway
+    would bump every reverse zone on every apply."""
+    apex = zone_apex(
+        _ZONE,
+        {"records": [], "ttl": 900, "refresh": 900, "retry": 300, "expire": 604800, "minimum": 900},
+    )
+    assert apex is not None
+    drv, fake = _driver(monkeypatch, [_read(_soa(7), _ns("dns-host"))])
+    assert await drv.apply_zone_apex(_SRV, "example.com.", apex, serial=5) == 7
+    assert _paths(fake) == ["zones/records/get"]
+
+
+@pytest.mark.asyncio
 async def test_the_ns_changes_come_before_the_soa_write(monkeypatch: pytest.MonkeyPatch) -> None:
     """Each NS write moves Technitium's serial on, so a SOA written first
     would be overtaken and the zone would end above ours (#1774)."""
