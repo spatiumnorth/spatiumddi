@@ -1,4 +1,5 @@
 import { useEffect, useId, useMemo, useState } from "react";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { Link, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Activity, Download, Loader2, Trash2 } from "lucide-react";
@@ -150,7 +151,10 @@ export function PacketCapturePage() {
             </div>
 
             <div className="flex flex-col rounded-lg border bg-card">
-              <div className="flex items-center gap-1 border-b px-2">
+              <div
+                className="flex items-center gap-1 border-b px-2"
+                {...tabListProps("Capture sections")}
+              >
                 <TabButton
                   active={tab === "live"}
                   onClick={() => setTab("live")}
@@ -217,6 +221,7 @@ function TabButton({
   return (
     <button
       type="button"
+      {...tabButtonProps(active)}
       onClick={onClick}
       disabled={disabled}
       className={cn(

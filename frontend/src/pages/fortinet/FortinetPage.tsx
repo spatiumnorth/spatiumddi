@@ -46,10 +46,8 @@ export function FortinetPage() {
   // #1340 — every write on this integration takes a superadmin (its
   // router's create / update / delete / sync / test handlers take
   // SuperAdmin), so a read-only user is offered none of them.
-  const superadminGate = permissionGate(
-    usePermissions().isSuperadmin,
-    NEEDS_SUPERADMIN,
-  );
+  const { isSuperadmin } = usePermissions();
+  const superadminGate = permissionGate(isSuperadmin, NEEDS_SUPERADMIN);
   const qc = useQueryClient();
   const {
     data: firewalls = [],
@@ -144,9 +142,11 @@ export function FortinetPage() {
         <div className="mt-3 flex items-start gap-2 rounded-md border border-sky-500/30 bg-sky-500/5 px-3 py-2 text-xs text-sky-800 dark:text-sky-300 max-w-3xl">
           <Rss className="mt-0.5 h-3.5 w-3.5 flex-shrink-0" />
           <span>
-            FortiGate enforcement is credential-free — create a block-list feed
-            (Security → Firewall feeds) and point the FortiGate External Threat
-            Feed at it. No write access to the FortiGate is required.
+            FortiGate enforcement is credential-free —{" "}
+            {isSuperadmin
+              ? "create a block-list feed (Security → Firewall feeds) and point the FortiGate External Threat Feed at it."
+              : "a superadmin can create a block-list feed (Security → Firewall feeds) to point the FortiGate External Threat Feed at."}{" "}
+            No write access to the FortiGate is required.
           </span>
         </div>
       </div>
@@ -448,7 +448,11 @@ function ObjectsModal({
 }) {
   // #5099 — Sync Now takes a superadmin (its route does too).
   const { isSuperadmin } = usePermissions();
-  const { data: objects = [], isLoading } = useQuery<FirewallObject[]>({
+  const {
+    data: objects = [],
+    isLoading,
+    error: objectsError,
+  } = useQuery<FirewallObject[]>({
     queryKey: ["fortinet-objects", firewall.id],
     queryFn: () => fortinetApi.listObjects(firewall.id),
   });
@@ -462,9 +466,11 @@ function ObjectsModal({
           </p>
         ) : objects.length === 0 ? (
           <p className="p-6 text-center text-sm text-muted-foreground">
-            {isSuperadmin
-              ? "No address objects mirrored from this firewall yet. Run a sync first."
-              : "No address objects mirrored from this firewall yet. A superadmin can run a sync."}
+            <ListEmpty error={objectsError} what="the mirrored objects">
+              {isSuperadmin
+                ? "No address objects mirrored from this firewall yet. Run a sync first."
+                : "No address objects mirrored from this firewall yet. A superadmin can run a sync."}
+            </ListEmpty>
           </p>
         ) : (
           <div className="max-h-[60vh] overflow-auto rounded-md border">

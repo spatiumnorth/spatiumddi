@@ -1,4 +1,5 @@
 import { copyOrAlert } from "@/lib/clipboard";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { pluralize } from "@/lib/count-noun";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -71,7 +72,8 @@ import {
  * - **Zones** — per-zone serial drift (target vs. what this server reports)
  * - **Sync** — pending / in-flight / failed `DNSRecordOp` rows
  * - **Events** — recent audit-log rows scoped to this server
- * - **Logs** — last N parsed BIND9 query log lines (24 h retention)
+ * - **Logs** — last N parsed BIND9 query log lines (kept for the
+ *   configurable ``log_retention_hours``, 24 h by default)
  * - **Stats** — query rate timeseries + top qnames + qtype distribution
  * - **Config** — the rendered `named.conf` + zone files actually on disk
  */
@@ -128,7 +130,7 @@ export function ServerDetailModal({
           {server.driver === "technitium_api" && (
             <span
               className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400"
-              title="technitium_api is experimental in 1.0: one server per group, zones SpatiumDDI creates, no DNS pools, no group or zone options."
+              title="technitium_api is experimental in 1.0: one server per group, zones SpatiumDDI creates, no DNS pools, no group options, no zone transfer / notify / query ACLs."
             >
               Experimental
             </span>
@@ -191,7 +193,10 @@ export function ServerDetailModal({
             }}
           />
         )}
-        <div className="flex flex-wrap gap-1 border-b">
+        <div
+          className="flex flex-wrap gap-1 border-b"
+          {...tabListProps("Server sections")}
+        >
           <TabButton
             active={tab === "overview"}
             onClick={() => setTab("overview")}
@@ -276,6 +281,7 @@ function TabButton({
   return (
     <button
       type="button"
+      {...tabButtonProps(active)}
       onClick={onClick}
       className={
         "flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors " +
@@ -898,7 +904,7 @@ function LogsTab({ serverId }: { serverId: string }) {
         <p className="rounded-md border bg-card p-4 text-center text-sm text-muted-foreground">
           No query log entries match — agents tail{" "}
           <code className="font-mono">/var/log/named/queries.log</code> and ship
-          parsed lines on a 24&nbsp;h retention window.
+          parsed lines, kept for the period set in Settings → Data Retention.
         </p>
       ) : (
         <div className="overflow-hidden rounded-md border">
@@ -1135,10 +1141,11 @@ function StatsTab({ serverId }: { serverId: string }) {
       )}
       {analytics.data && (
         <p className="text-[11px] text-muted-foreground">
-          Top-N rollups computed against the parsed BIND9 query log (24&nbsp;h
-          retention) — {analytics.data.total_queries.toLocaleString()}{" "}
-          {pluralize(analytics.data.total_queries, "query", "queries")}
-          in window.
+          Top-N rollups computed against the parsed BIND9 query log (kept for
+          the period set in Settings → Data Retention) —{" "}
+          {analytics.data.total_queries.toLocaleString()}{" "}
+          {pluralize(analytics.data.total_queries, "query", "queries")} in
+          window.
         </p>
       )}
     </div>
