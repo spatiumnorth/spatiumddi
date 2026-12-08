@@ -1345,9 +1345,12 @@ if envs["SERVER_NAME"]["valueFrom"]["fieldRef"]["fieldPath"] != "metadata.name":
     bad.append("SERVER_NAME is no longer the pod name, so replicas would collide")
 if len(ns["spec"]["volumeClaimTemplates"]) != 2:
     bad.append("ns replicas must each get their own claims via volumeClaimTemplates")
-pdbs = [d for d in docs if d["kind"] == "PodDisruptionBudget"]
+# Agent PDBs only: #1250 gives the multi-replica control-plane workloads
+# (api / worker / frontend) their own budgets in the same render.
+pdbs = [d for d in docs if d["kind"] == "PodDisruptionBudget"
+        and d["metadata"].get("labels", {}).get("app.kubernetes.io/component") in ("dns-agent", "dhcp-agent")]
 if len(pdbs) != 1:
-    bad.append(f"expected exactly 1 PDB (ns only; solo is single-replica), got {[p['metadata']['name'] for p in pdbs]}")
+    bad.append(f"expected exactly 1 agent PDB (ns only; solo is single-replica), got {[p['metadata']['name'] for p in pdbs]}")
 else:
     p = pdbs[0]
     if p["spec"].get("maxUnavailable") != 1:
