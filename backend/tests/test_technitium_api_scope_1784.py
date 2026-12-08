@@ -280,7 +280,7 @@ async def test_pool_create_and_member_refused_on_technitium_api(
         await client.post(
             f"/api/v1/dns/groups/{g.id}/zones/{z.id}/pools",
             headers=_h(t),
-            json={"name": "web", "record_name": "www"},
+            json={"name": "web", "record_name": "www", "hc_type": "none"},
         )
     )
     _assert_refused(
@@ -303,7 +303,7 @@ async def test_pool_create_unaffected_on_bind9(
     r = await client.post(
         f"/api/v1/dns/groups/{g.id}/zones/{z.id}/pools",
         headers=_h(t),
-        json={"name": "web", "record_name": "www"},
+        json={"name": "web", "record_name": "www", "hc_type": "none"},
     )
     assert r.status_code == 201, r.text
 
