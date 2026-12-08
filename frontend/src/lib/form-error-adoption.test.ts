@@ -148,8 +148,11 @@ export function plainRedChips(source: string): string[] {
 // "text-emerald-600" : "text-destructive"}`}`. No scan above reads a class
 // that is not a literal, so every Test Connection dialog drew its failure
 // unannounced (#5123). Such a line needs a role (status when ok, alert not).
+// Any `className={...}` expression counts, not just a template or cn(): the IP
+// detail Wake line built its class as `{"a " + (msg.ok ? "x" : "y")}` and a
+// scan keyed on `{\`` / `{cn(` walked past it (#5213).
 const RESULT_OPENING =
-  /<(?<tag>span|p|div)\b(?<attrs>[^<>]*?\bclassName=(?:\{`|\{cn\()[^<>]*?)>/g;
+  /<(?<tag>span|p|div)\b(?<attrs>[^<>]*?\bclassName=\{[^<>]*?)>/g;
 
 export function plainResultLines(source: string): string[] {
   const out: string[] = [];
@@ -163,12 +166,55 @@ export function plainResultLines(source: string): string[] {
   return out;
 }
 
+// A red box that holds a button or a nested block, on a page with no dialog:
+// the sign-in refusal, the import tabs' errors, Features' toggle refusal. The
+// scans above skip a box with a nested element (PLAIN_BOX) or a file without a
+// dialog (plainTintedBoxes), so each drew unannounced (#5212). Any element
+// tinted red (`border-X/n bg-X/n`) opened right after an error-ish `cond &&`
+// needs a role, in any file; so does a red `<ul>` list of refusals.
+const RED_BOX_OPENING =
+  /\{(?<cond>[^{}\n]*?(?:[eE]rr|[fF]ail|[rR]efus)[^{}\n]*?)\s*&&\s*\(?\s*<(?<tag>div|p|section|aside)\b(?<attrs>[^<>]*?\bclassName="(?<cls>[^"]*)"[^<>]*)>/g;
+const RED_LIST_OPENING =
+  /\{(?<cond>[^{}\n]*?(?:[eE]rr|[fF]ail|[rR]efus)[^{}\n]*?)\s*&&\s*\(?\s*<ul\b(?<attrs>[^<>]*?\bclassName="(?<cls>[^"]*)"[^<>]*)>/g;
+
+export function plainRedTintedBoxes(source: string): string[] {
+  const out: string[] = [];
+  for (const m of source.matchAll(RED_BOX_OPENING)) {
+    const { cond, attrs, cls } = m.groups as {
+      cond: string;
+      attrs: string;
+      cls: string;
+    };
+    if (NOT_A_REFUSAL.test(cond)) continue;
+    if (!/\bborder-(destructive|red-\d+|rose-\d+)\/\d+/.test(cls)) continue;
+    if (!/\bbg-(destructive|red-\d+|rose-\d+)\/\d+/.test(cls)) continue;
+    if (/role=/.test(attrs)) continue;
+    out.push(cond.trim());
+  }
+  for (const m of source.matchAll(RED_LIST_OPENING)) {
+    const { cond, attrs, cls } = m.groups as {
+      cond: string;
+      attrs: string;
+      cls: string;
+    };
+    if (NOT_A_REFUSAL.test(cond)) continue;
+    if (!/\btext-(destructive|red-\d+|rose-\d+)/.test(cls)) continue;
+    if (/role=/.test(attrs)) continue;
+    out.push(`${cond.trim()} (list)`);
+  }
+  return out;
+}
+
 // Boxes that are stored or passive state, shown on page load rather than in
 // response to something the operator just did. A role="alert" there would be
 // announced on every load (FleetTab and ClusterUpgradeTab render many rows), so
 // they are exempt by name, with the reason. Everything else the scan finds must
 // carry a role (#4765).
 const STANDING_STATE: Record<string, { names: string[]; why: string }> = {
+  "components/ServicesPanel.tsx": {
+    names: ["query.data?.error"],
+    why: "the inventory fetch's own failure, drawn on load rather than after an action",
+  },
   "pages/RequestsPage.tsx": {
     names: ["r.error"],
     why: "a failed request's stored reason, one per table row",
@@ -211,6 +257,8 @@ for (const f of files(SRC)) {
     ...plainRedChips(text),
     ...plainResultLines(text),
   ];
+  // The #5212 scan overlaps the ones above for a box they already read.
+  for (const h of plainRedTintedBoxes(text)) if (!all.includes(h)) all.push(h);
   const skip = [...(STANDING_STATE[rel]?.names ?? [])];
   const hits = all.filter((h) => !skip.includes(h));
   if (hits.length) found.set(rel, hits);
@@ -308,6 +356,27 @@ describe("dialog refusals are announced (#3821)", () => {
     expect(plainResultLines(run)).toEqual(["line 1"]);
     const cnBox = `function X(){ return <div className={cn("p-2", r.ok ? "bg-emerald-50" : "bg-rose-50 text-rose-800")}>x</div>; }`;
     expect(plainResultLines(cnBox)).toEqual(["line 1"]);
+    const concat = `<div className={"a " + (m.ok ? "text-emerald-700" : "text-destructive")}>x</div>`;
+    expect(plainResultLines(concat)).toEqual(["line 1"]);
+    expect(
+      plainResultLines(concat.replace("<div ", '<div role="alert" ')),
+    ).toEqual([]);
+  });
+
+  it("detects a red box with a button or nested block, and a red list (#5212)", () => {
+    const box = `function Page(){ return <div>{error && (<div className="flex rounded-md border border-destructive/30 bg-destructive/10 text-destructive"><span>{error}</span><button type="button">x</button></div>)}</div>; }`;
+    expect(plainRedTintedBoxes(box)).toEqual(["error"]);
+    expect(
+      plainRedTintedBoxes(
+        box.replace("<div className", '<div role="alert" className'),
+      ),
+    ).toEqual([]);
+    const red = `function P(){ return <div>{toggleError && (<div className="border border-red-500/40 bg-red-500/10 text-red-700">{toggleError}</div>)}</div>; }`;
+    expect(plainRedTintedBoxes(red)).toEqual(["toggleError"]);
+    const list = `function P(){ return <div>{policyErrors.length > 0 && (<ul className="list-disc text-sm text-destructive"><li>x</li></ul>)}</div>; }`;
+    expect(plainRedTintedBoxes(list)).toEqual([
+      "policyErrors.length > 0 (list)",
+    ]);
   });
 
   it("no error or refusal box is drawn without a role", () => {

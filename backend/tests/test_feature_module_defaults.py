@@ -84,8 +84,10 @@ EXPECTED_DEFAULTS: dict[str, bool] = {
     "dhcp.import": True,
     # ── Tools ───────────────────────────────────────────────────────
     "migration.cutover": False,
+    "migration.ddi_mirror": False,
     # ── IPAM ────────────────────────────────────────────────────────
     "ipam.import.netbox": True,
+    "ipam.import.phpipam": True,
     # #2100 — off on a FRESH install, but ``default_on_if_rows_in`` resolves
     # it on (without seeding a row) wherever ``nat_mapping`` already holds
     # data, so an upgraded install that uses NAT keeps it. This file pins

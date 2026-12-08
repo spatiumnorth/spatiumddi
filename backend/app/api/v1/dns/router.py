@@ -239,6 +239,10 @@ from app.services.dns.resolver_presets import (
     encrypted_only_presets,
     find_forwarder_conflict,
 )
+from app.services.dns.reverse_zone import (
+    auto_reverse_zones_in_view_of,
+    rehome_auto_reverse_zones,
+)
 from app.services.dns.serial import bump_zone_serial
 from app.services.dns.server_move import (
     CATALOG_UNSUPPORTED_DRIVERS,
@@ -327,12 +331,14 @@ from app.services.dns_io import (
 from app.services.dns_io import spreadsheet as sheet_io
 from app.services.dns_io.parser import ParsedZone
 from app.services.feature_modules import require_module
+from app.services.icons import attach_record_icons, validate_icon
 from app.services.ipam.zone_binding import prune_group_ids, prune_zone_ids
 from app.services.lock_order import (
     address_ids_of_records,
     lock_addresses_before,
     lock_zone_rows,
 )
+from app.services.log_stream_forward import prune_filter_ids
 from app.services.soft_delete import (
     SoftDeleteBatch,
     add_to_batch,
@@ -383,6 +389,7 @@ _DNS_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "GET /servers/{server_id}/rndc-status": _G,
     # a server's view of every zone in its group, and its queued record ops
     "GET /servers/{server_id}/zone-state": ("dns_group", "dns_zone"),
+    "GET /servers/{server_id}/secondary-health": ("dns_group", "dns_zone"),
     "GET /servers/{server_id}/pending-ops": ("dns_group", "dns_record"),
     "POST /servers/{server_id}/apply-record": _R,
     # options, forwarders, trust anchors, DNSSEC policies
@@ -443,6 +450,7 @@ _DNS_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "GET /groups/{group_id}/zones/export": ("dns_zone", "dns_record"),
     "GET /groups/{group_id}/zones/{zone_id}/export": ("dns_zone", "dns_record"),
     "GET /groups/{group_id}/zones/{zone_id}/drift": ("dns_zone", "dns_record", "dns_group"),
+    "GET /groups/{group_id}/zones/{zone_id}/secondary-health": ("dns_zone", "dns_group"),
     "GET /groups/{group_id}/zones/{zone_id}/delegation-preview": ("dns_zone", "dns_record"),
     "POST /groups/{group_id}/zones/{zone_id}/delegate-from-parent": ("dns_zone", "dns_record"),
     # records
@@ -1339,6 +1347,11 @@ class ServerOptionsUpdate(BaseModel):
     tcp_clients: int | None = Field(default=None, ge=1, le=10000)
     clients_per_query: int | None = Field(default=None, ge=1, le=1000)
     max_clients_per_query: int | None = Field(default=None, ge=1, le=10000)
+    # Resolver limits + serve-stale (#3567)
+    recursive_clients: int | None = Field(default=None, ge=1, le=1000000)
+    serve_stale_enabled: bool | None = None
+    stale_answer_ttl: int | None = Field(default=None, ge=1, le=86400)
+    max_stale_ttl: int | None = Field(default=None, ge=1, le=31536000)
     # dnsdist front for PowerDNS (#146 Phase 2)
     dnsdist_enabled: bool | None = None
     dnsdist_max_qps_per_client: int | None = Field(default=None, ge=1, le=1000000)
@@ -1481,6 +1494,10 @@ class ServerOptionsResponse(BaseModel):
     tcp_clients: int | None
     clients_per_query: int | None
     max_clients_per_query: int | None
+    recursive_clients: int | None
+    serve_stale_enabled: bool
+    stale_answer_ttl: int | None
+    max_stale_ttl: int | None
     dnsdist_enabled: bool
     dnsdist_max_qps_per_client: int | None
     dnsdist_action: str
@@ -2084,6 +2101,14 @@ class RecordCreate(BaseModel):
     port: int | None = None
     view_id: uuid.UUID | None = None
     tags: dict[str, Any] = Field(default_factory=dict)
+    # #5022 — explicit built-in icon (``mdi:<name>``). Null / omitted = automatic
+    # (follows the linked IPAM address).
+    icon: str | None = None
+
+    @field_validator("icon", mode="before")
+    @classmethod
+    def validate_icon(cls, v: Any) -> Any:
+        return validate_icon(v)
 
     @field_validator("record_type")
     @classmethod
@@ -2115,6 +2140,14 @@ class RecordUpdate(BaseModel):
     port: int | None = None
     view_id: uuid.UUID | None = None
     tags: dict[str, Any] | None = None
+    # #5022 — explicit icon; null (or "") clears it back to automatic.
+    icon: str | None = None
+
+    @field_validator("icon", mode="before")
+    @classmethod
+    def validate_icon(cls, v: Any) -> Any:
+        return validate_icon(v)
+
     # #1211 — a generated client cannot send an explicit null, so a nullable
     # field is cleared by naming it here. ``ttl`` goes back to the zone default.
     clear: list[Literal["ttl", "priority", "weight", "port"]] = Field(
@@ -2154,6 +2187,18 @@ class RecordResponse(BaseModel):
     # pipeline. Operator edits / deletes are blocked while non-null.
     pool_member_id: uuid.UUID | None = None
     tags: dict[str, Any] = Field(default_factory=dict)
+    # #5022 — ``icon`` is the explicit choice; ``effective_icon`` is what to
+    # draw (explicit, else the linked IPAM address's effective icon) and
+    # ``icon_source`` says which. The list / create / update handlers fill the
+    # linked part (``attach_record_icons``); elsewhere only an explicit icon
+    # resolves.
+    icon: str | None = None
+    effective_icon: str | None = None
+    icon_source: str = "none"
+    # What the record would draw with no explicit icon (the linked address's
+    # effective icon), for the edit form's "Automatic (currently: ...)".
+    automatic_icon: str | None = None
+    automatic_icon_source: str = "none"
     created_at: datetime
     modified_at: datetime
     # #1538 — set when the record's agentless provider op did not land on
@@ -2164,6 +2209,12 @@ class RecordResponse(BaseModel):
     provider_warning: str | None = None
 
     model_config = {"from_attributes": True}
+
+    @model_validator(mode="after")
+    def _explicit_icon(self) -> RecordResponse:
+        if self.icon:
+            self.effective_icon, self.icon_source = self.icon, "explicit"
+        return self
 
 
 class ServedApexSoa(BaseModel):
@@ -2779,6 +2830,10 @@ async def delete_group(group_id: uuid.UUID, db: DB, current_user: SuperAdmin) ->
     # Its Trash zones go with it by FK cascade; IPAM names zones with no
     # foreign key, so their ids are pruned here too (#3443).
     await prune_zone_ids(db, [z.id for z in trashed_zones])
+    # Target stream filters name groups / servers by id with no FK (#5219).
+    await prune_filter_ids(
+        db, "dns_server_group_ids", [group.id], user=current_user, deleted=group.name
+    )
     collect_wake(dns_group_channel(group.id))
     await db.delete(group)
     await db.commit()
@@ -4925,6 +4980,9 @@ NULLABLE_OPTION_FIELDS = (
     "tcp_clients",
     "clients_per_query",
     "max_clients_per_query",
+    "recursive_clients",
+    "stale_answer_ttl",
+    "max_stale_ttl",
     "dnsdist_max_qps_per_client",
     "dnsdist_dynblock_qps",
     "tls_certificate_id",
@@ -6993,6 +7051,81 @@ async def get_server_zone_state(
     )
 
 
+class SecondaryHealthEntry(BaseModel):
+    """One secondary server's copy of one zone (#4732)."""
+
+    server_id: uuid.UUID
+    server_name: str
+    zone_id: uuid.UUID
+    zone_name: str
+    # in_sync | lagging | stale | failing | expiring | expired | never_transferred
+    state: str
+    detail: str
+    serial: int | None
+    lag_serials: int | None
+    last_refresh_at: datetime | None
+    next_refresh_at: datetime | None
+    expires_at: datetime | None
+    expires_in_seconds: int | None
+    failed_attempts: int
+    soa_refresh: int | None
+    reported_at: datetime
+
+
+class SecondaryHealthResponse(BaseModel):
+    items: list[SecondaryHealthEntry]
+    summary: dict[str, int]
+
+
+def _secondary_health_response(rows: list[Any]) -> SecondaryHealthResponse:
+    items = [
+        SecondaryHealthEntry(**{k: getattr(h, k) for k in SecondaryHealthEntry.model_fields})
+        for h in rows
+    ]
+    summary: dict[str, int] = {"total": len(items)}
+    for it in items:
+        summary[it.state] = summary.get(it.state, 0) + 1
+    return SecondaryHealthResponse(items=items, summary=summary)
+
+
+@router.get(
+    "/groups/{group_id}/zones/{zone_id}/secondary-health",
+    response_model=SecondaryHealthResponse,
+)
+async def get_zone_secondary_health(
+    group_id: uuid.UUID, zone_id: uuid.UUID, db: DB, current_user: CurrentUser
+) -> SecondaryHealthResponse:
+    """Per-secondary health of one zone: the serial each server holds, when it
+    last refreshed, when it expires, and whether it is in sync, lagging,
+    stale, failing or expiring (#4732). Read-only; from what each secondary's
+    agent reports. An empty list means no server has reported the zone."""
+    from app.services.dns.secondary_health import load_health  # noqa: PLC0415
+
+    zone = await _require_zone(group_id, zone_id, db, current_user)
+    return _secondary_health_response(await load_health(db, zone_id=zone.id))
+
+
+@router.get(
+    "/servers/{server_id}/secondary-health",
+    response_model=SecondaryHealthResponse,
+)
+async def get_server_secondary_health(
+    server_id: uuid.UUID, db: DB, current_user: CurrentUser
+) -> SecondaryHealthResponse:
+    """Health of every secondary zone this server holds (#4732)."""
+    from app.services.dns.secondary_health import load_health  # noqa: PLC0415
+
+    server = await db.get(DNSServer, server_id)
+    if server is None:
+        raise HTTPException(status_code=404, detail="Server not found")
+    rows = await load_health(db, server_id=server_id)
+    # GHSA-46mq-mpwf-xxwv: a dns_zone-scoped token sees only its bound zones.
+    token_zone_ids = _zone_token_id_filter(current_user)
+    if token_zone_ids is not None:
+        rows = [r for r in rows if r.zone_id in set(token_zone_ids)]
+    return _secondary_health_response(rows)
+
+
 class PendingOpEntry(BaseModel):
     op_id: uuid.UUID
     zone_name: str
@@ -7537,14 +7670,78 @@ async def update_zone(
     ) or any(k in changes and changes[k] != getattr(zone, k) for k in _ZONE_FILE_TIMER_FIELDS)
     # #2275 — re-pinning or renaming can put the zone into a view that already
     # renders a zone of that name (clearing view_id makes it shared: every view).
+    # #5147 — the reverse zones IPAM made for the subnets bound to this zone sit
+    # in its view (#4941), so they move with it: left behind, the PTRs are served
+    # only to the old view's clients. The guard covers their names too, so a move
+    # onto a reverse zone already there is refused whole.
+    rehome: list[DNSZone] = []
+    if "view_id" in changes and changes["view_id"] != zone.view_id:
+        rehome, shared = await auto_reverse_zones_in_view_of(db, zone, changes["view_id"])
+        if shared:
+            rev, other = shared[0]
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Reverse zone {rev.name} moves with this zone, but it also holds "
+                    f"the PTR records of subnets whose forward zone {other.name} stays "
+                    "in this view. Move that zone too, or move this one to no view."
+                ),
+            )
+        if rehome:
+            target = changes["view_id"]
+            taken = (
+                (
+                    await db.execute(
+                        select(DNSZone.name).where(
+                            DNSZone.group_id == zone.group_id,
+                            DNSZone.name.in_([r.name for r in rehome]),
+                            DNSZone.id.not_in([r.id for r in rehome]),
+                            (
+                                DNSZone.view_id.is_(None)
+                                if target is None
+                                else DNSZone.view_id == target
+                            ),
+                        )
+                    )
+                )
+                .scalars()
+                .first()
+            )
+            if taken is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"Reverse zone {taken} moves with this zone, and the target "
+                        f"{'(no view)' if target is None else 'view'} already holds a zone "
+                        f"named {taken}. Delete or move that zone first."
+                    ),
+                )
+        for rev in rehome:
+            if changes["view_id"] is None:
+                continue
+            try:
+                await _enforce_no_records_in_other_view(
+                    db, rev.id, changes["view_id"], already_pinned=True
+                )
+            except HTTPException as exc:
+                raise HTTPException(
+                    status_code=exc.status_code,
+                    detail=f"Reverse zone {rev.name} moves with this zone. {exc.detail}",
+                ) from exc
     render_guard = (
-        await RenderGuard.capture(db, group_id, [zone.name, changes.get("name") or zone.name])
+        await RenderGuard.capture(
+            db,
+            group_id,
+            [zone.name, changes.get("name") or zone.name, *(r.name for r in rehome)],
+        )
         if {"view_id", "name"} & changes.keys()
         else None
     )
     before = {k: getattr(zone, k, None) for k in changes}
     for k, v in changes.items():
         setattr(zone, k, v)
+    if rehome:
+        await rehome_auto_reverse_zones(db, rehome, changes["view_id"], zone, current_user)
     if render_guard is not None:
         await render_guard.check(db, f"update zone {zone.name!r}")
     if soa_changed:
@@ -10635,6 +10832,7 @@ async def list_records(
     stmt = apply_tag_filter(stmt, DNSRecord.tags, tag)
     stmt = stmt.order_by(DNSRecord.name, DNSRecord.record_type)
     rows, total = await paginate(db, stmt, page=page, page_size=page_size)
+    await attach_record_icons(db, rows)
     return RecordPage(
         items=[RecordResponse.model_validate(r) for r in rows],
         total=total,
@@ -11001,6 +11199,7 @@ async def create_record(
             resource_type="dns_record",
             resource_id=str(record.id),
             resource_display=fqdn,
+            new_value={"icon": record.icon} if record.icon else None,
             result="error" if provider_warning else "success",
         )
     )
@@ -11010,6 +11209,7 @@ async def create_record(
     # outcome is only known now.
     provider_warning = provider_warning or _agentless_op_warning(op)
     record.provider_warning = provider_warning  # type: ignore[attr-defined]
+    await attach_record_icons(db, [record])
     return record
 
 
@@ -11039,7 +11239,7 @@ async def update_record(
     # (422, via _normalize_record_struct_fields), other types hold no value.
     changes = resolve_update_changes(
         body,
-        clearable={"view_id", "ttl", "priority", "weight", "port"},
+        clearable={"view_id", "ttl", "priority", "weight", "port", "icon"},
         non_nullable={"name", "value", "tags"},
     )
     if record.record_type.upper() == "MX" and "priority" in changes and changes["priority"] is None:
@@ -11050,8 +11250,34 @@ async def update_record(
     changes = {k: v for k, v in changes.items() if getattr(record, k) != v}
     if not changes:
         record.provider_warning = None  # type: ignore[attr-defined]
+        await attach_record_icons(db, [record])
         return record
-    if set(changes) - {"ttl"}:
+    before_icon = record.icon
+    if set(changes) == {"icon"}:
+        # #5022 — an icon is a display attribute, not DNS data: no zone serial
+        # bump, no op for the agent or provider, and no LUA gate.
+        record.icon = changes["icon"]
+        db.add(
+            AuditLog(
+                user_id=current_user.id,
+                user_display_name=current_user.display_name,
+                auth_source=current_user.auth_source,
+                action="update",
+                resource_type="dns_record",
+                resource_id=str(record.id),
+                resource_display=record.fqdn,
+                changed_fields=["icon"],
+                old_value={"icon": before_icon},
+                new_value={"icon": record.icon},
+                result="success",
+            )
+        )
+        await db.commit()
+        await _refresh_record_or_404(db, record)
+        record.provider_warning = None  # type: ignore[attr-defined]
+        await attach_record_icons(db, [record])
+        return record
+    if set(changes) - {"ttl", "icon"}:
         await _require_superadmin_for_lua(
             db, current_user, [record.record_type], what="change a LUA record other than its TTL"
         )
@@ -11201,6 +11427,8 @@ async def update_record(
             resource_id=str(record.id),
             resource_display=record.fqdn,
             changed_fields=list(changes.keys()),
+            old_value={"icon": before_icon} if "icon" in changes else None,
+            new_value={"icon": record.icon} if "icon" in changes else None,
             result="error" if provider_warning else "success",
         )
     )
@@ -11212,6 +11440,7 @@ async def update_record(
         next((o for o in rename_ops if o.last_error), None) or op
     )
     record.provider_warning = provider_warning  # type: ignore[attr-defined]
+    await attach_record_icons(db, [record])
     return record
 
 

@@ -513,6 +513,7 @@ function EnrolmentQr({
         <div className="inline-flex rounded-md border p-0.5 text-xs">
           <button
             type="button"
+            aria-pressed={mode === "enrol"}
             onClick={() => setMode("enrol")}
             className={cn(
               "rounded px-2 py-1",
@@ -525,6 +526,7 @@ function EnrolmentQr({
           </button>
           <button
             type="button"
+            aria-pressed={mode === "token"}
             onClick={() => setMode("token")}
             className={cn(
               "rounded px-2 py-1",
@@ -1090,7 +1092,10 @@ export function ApiTokensPage() {
           title="Revoke API token?"
           message={
             revokeTarget
-              ? `Revoke ${revokeTarget.name}? Calls using this token fail at once; you can re-enable it later.`
+              ? `Revoke ${revokeTarget.name}? Calls using this token fail at once; ${revokeAftermath(
+                  revokeTarget,
+                  isSuperadmin,
+                )}`
               : null
           }
           confirmLabel="Revoke"
@@ -1209,6 +1214,22 @@ function ownerLabel(t: ApiToken): string {
 
 function isExpired(iso: string | null | undefined): boolean {
   return !!iso && new Date(iso).getTime() <= Date.now();
+}
+
+// What the Revoke confirm may promise about getting the token back (#5098):
+// the server refuses a re-enable by anyone but a superadmin (403), of an
+// expired token (422), and of a disabled owner's token (409).
+function revokeAftermath(t: ApiToken, isSuperadmin: boolean): string {
+  if (isExpired(t.expires_at)) {
+    return "it has expired, so it cannot be re-enabled and you would have to create a new token.";
+  }
+  if (!isSuperadmin) {
+    return "only a superadmin can re-enable it, so you would have to create a new token.";
+  }
+  if (t.owner_is_active === false) {
+    return "its owner is disabled, so you can re-enable it only after re-enabling the owner.";
+  }
+  return "you can re-enable it later.";
 }
 
 function ExpiryCell({ iso }: { iso: string }) {

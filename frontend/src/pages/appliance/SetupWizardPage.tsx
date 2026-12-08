@@ -126,7 +126,7 @@ export function SetupWizardPage() {
               : "Currently serving the self-signed default — replace with a real cert or Let's Encrypt"
           }
           actionLabel="Manage certificate"
-          onAction={() => navigate("/appliance?tab=tls")}
+          onAction={() => navigate("/admin/certificates")}
           icon={KeyRound}
         />
         <Step

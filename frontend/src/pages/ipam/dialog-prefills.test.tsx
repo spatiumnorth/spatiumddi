@@ -41,7 +41,12 @@ vi.mock("@/lib/api", async () => {
               typeof method === "symbol"
                 ? undefined
                 : (...args: unknown[]) =>
-                    (answers[name]?.[method] ?? pending)(...args),
+                    (
+                      answers[name]?.[method] ??
+                      (method === "effectiveBlockFields"
+                        ? () => Promise.resolve({ custom_fields: {} })
+                        : pending)
+                    )(...args),
           },
         ),
       ]),
@@ -415,7 +420,7 @@ async function pickTemplate(id: string) {
 }
 
 function tab(name: string) {
-  fireEvent.click(screen.getByRole("button", { name }));
+  fireEvent.click(screen.getByRole("tab", { name }));
 }
 
 /** The `<select>` under a section's caption (`<p>DHCP Server Group</p>`). */
