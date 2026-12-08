@@ -839,7 +839,7 @@ async def commit_subnet_merge(
     # Address sets, the OT zone and the SET NULL links follow the merged
     # subnet (#3957): nothing keyed to a source is RESTRICT, so whatever is
     # not carried here goes with the delete below.
-    services_carried = await carry_for_merge(
+    services_carried, wol_carried = await carry_for_merge(
         db, [s.id for s in sources], target.id, merged_subnet.id
     )
 
@@ -878,6 +878,8 @@ async def commit_subnet_merge(
         summary.append(
             f"Moved {services_carried} network service attachment(s) onto the merged subnet"
         )
+    if wol_carried:
+        summary.append(f"Re-pointed {wol_carried} Wake-on-LAN schedule(s) onto the merged subnet")
 
     logger.info(
         "subnet_merged",
