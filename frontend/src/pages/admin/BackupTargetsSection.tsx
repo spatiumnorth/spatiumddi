@@ -1048,10 +1048,21 @@ function TargetFormModal({
   const enteredModes = authModes.filter((alt) =>
     alt.some((n) => (config[n] ?? "").trim()),
   );
+  // Likewise a secret the kind's current field value leaves unused (HTTPS
+  // PUT's credential under auth "none", #5434).
+  const unusedByField = (name: string) =>
+    (kindMeta?.unused_secrets_when ?? []).some(
+      (r) =>
+        r.secrets.includes(name) &&
+        (String(config[r.field] ?? "")
+          .trim()
+          .toLowerCase() || r.default) === r.value,
+    );
   const droppedByMode = (name: string) =>
-    enteredModes.length === 1 &&
-    !enteredModes[0].includes(name) &&
-    authModes.some((alt) => alt.includes(name));
+    unusedByField(name) ||
+    (enteredModes.length === 1 &&
+      !enteredModes[0].includes(name) &&
+      authModes.some((alt) => alt.includes(name)));
   const mustEnter = (name: string) =>
     mode === "edit" &&
     reask.asks(Boolean(existing?.config?.[name])) &&
