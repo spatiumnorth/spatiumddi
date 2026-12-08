@@ -57,6 +57,8 @@ from app.api.v1.firewall_feeds.router import router as firewall_feeds_router
 from app.api.v1.fortinet.router import router as fortinet_router
 from app.api.v1.groups.router import router as groups_router
 from app.api.v1.groups.time_bound_grants import router as time_bound_grants_router
+from app.api.v1.icons.deps import fresh_icon_overrides
+from app.api.v1.icons.router import router as icons_router
 from app.api.v1.ipam.integration_space_audit import router as integration_space_audit_router
 from app.api.v1.ipam.router import router as ipam_router
 from app.api.v1.kubernetes import router as kubernetes_router
@@ -92,6 +94,7 @@ from app.api.v1.search.router import router as search_router
 from app.api.v1.services import router as services_router
 from app.api.v1.sessions.router import router as sessions_router
 from app.api.v1.settings.router import router as settings_router
+from app.api.v1.summary import router as summary_router
 from app.api.v1.system import router as system_router
 from app.api.v1.tags import router as tags_router
 from app.api.v1.tailscale import router as tailscale_router
@@ -318,7 +321,11 @@ include_token_scoped(
     # off (the gate answers 404, which re-bootstraps agents).
     # GHSA-46mq-mpwf-xxwv: a zone-scoped token is held to its zones on
     # every route keyed on {zone_id}, before any handler runs.
-    dependencies=[Depends(require_module("core.dns")), Depends(wake_publishing)],
+    dependencies=[
+        Depends(require_module("core.dns")),
+        Depends(wake_publishing),
+        Depends(fresh_icon_overrides),
+    ],
 )
 api_v1_router.include_router(dns_agents_router, prefix="/dns", tags=["dns-agents"])
 api_v1_router.include_router(
@@ -392,7 +399,7 @@ include_token_scoped(
     # #358 — IPAM→DNS auto-sync calls enqueue_record_op; publish on commit.
     # GHSA-46mq-mpwf-xxwv: a subnet-scoped token is held to its subnets on
     # every route keyed on {subnet_id} / {address_id}.
-    dependencies=[Depends(wake_publishing)],
+    dependencies=[Depends(wake_publishing), Depends(fresh_icon_overrides)],
 )
 api_v1_router.include_router(
     kubernetes_router,
@@ -572,6 +579,7 @@ api_v1_router.include_router(
     tags=["reports"],
     dependencies=[Depends(require_module("reports.top_n"))],
 )
+api_v1_router.include_router(icons_router, prefix="/icons", tags=["icons"])
 api_v1_router.include_router(roles_router, prefix="/roles", tags=["roles"])
 api_v1_router.include_router(
     saved_views_router,
@@ -622,6 +630,7 @@ api_v1_router.include_router(
 )
 api_v1_router.include_router(upgrades_router, prefix="/upgrades", tags=["upgrades"])
 api_v1_router.include_router(users_router, prefix="/users", tags=["users"])
+api_v1_router.include_router(summary_router, prefix="/summary", tags=["summary"])
 api_v1_router.include_router(version_router, prefix="/version", tags=["version"])
 # #2895 — the About page's data sources; signed-in callers only (see the module).
 api_v1_router.include_router(about_router, prefix="/about", tags=["about"])
