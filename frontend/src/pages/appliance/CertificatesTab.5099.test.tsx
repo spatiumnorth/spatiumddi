@@ -10,6 +10,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 const certs = vi.hoisted(() => [] as Array<Record<string, unknown>>);
@@ -52,8 +53,13 @@ vi.mock("@/hooks/usePermissions", async (importOriginal) => ({
     isLoading: false,
   }),
 }));
+const modules = vi.hoisted(() => ({ acme: true }));
 vi.mock("@/hooks/useFeatureModules", () => ({
-  useFeatureModules: () => ({ enabled: () => true }),
+  useFeatureModules: () => ({
+    ready: true,
+    enabled: (id: string) =>
+      id === "security.certificates" ? modules.acme : true,
+  }),
 }));
 
 import { CertificatesTab } from "./CertificatesTab";
@@ -80,6 +86,7 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   grants.current = new Set(["*"]);
+  modules.acme = true;
   certs.length = 0;
 });
 
@@ -90,7 +97,9 @@ async function renderTab(isApplianceHost: boolean, rows: typeof certs) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={qc}>
-      <CertificatesTab />
+      <MemoryRouter>
+        <CertificatesTab />
+      </MemoryRouter>
     </QueryClientProvider>,
   );
   await waitFor(() =>
@@ -165,6 +174,34 @@ describe("certificate section copy follows the store write gate (#5099)", () => 
     grants.current = new Set(["write:certificate_store"]);
     await renderTab(true, [ADOPTED]);
     expect(document.body.textContent).toContain(SELF_SIGNED_NOTE);
+  });
+});
+
+describe("stored note and the Certificates module (#5372)", () => {
+  it("names Let's Encrypt with the module on, drops it with the module off", async () => {
+    await renderTab(true, [ADOPTED]);
+    expect(document.body.textContent).toContain("Let's Encrypt cert");
+    cleanup();
+    modules.acme = false;
+    await renderTab(true, [ADOPTED]);
+    const note = Array.from(document.querySelectorAll("p")).find((p) =>
+      (p.textContent ?? "").startsWith("Adopted from"),
+    )!;
+    expect(note.textContent).not.toContain("Let's Encrypt");
+    expect(note.textContent).toContain(
+      "Replace it with an uploaded cert or a CSR-signed cert via",
+    );
+  });
+
+  it("drops it for a reader too, and leaves other notes alone", () => {
+    const r = certNoteForReader(SELF_SIGNED_NOTE, false, false);
+    expect(r).not.toContain("Let's Encrypt");
+    expect(r).toContain(
+      "replace it with an uploaded cert or a CSR-signed cert",
+    );
+    expect(certNoteForReader("an operator's own note", true, false)).toBe(
+      "an operator's own note",
+    );
   });
 });
 

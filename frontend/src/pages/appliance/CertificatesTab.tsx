@@ -1,4 +1,5 @@
 import { certNoteForReader } from "./certNote";
+import { useModuleOn } from "@/hooks/useModuleOn";
 import { copyOrAlert } from "@/lib/clipboard";
 import { useEffect, useId, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -454,6 +455,7 @@ function CertificateCard({
   onPasteCert: () => void;
   activating: boolean;
 }) {
+  const acmeOn = useModuleOn("security.certificates");
   const expiresInDays =
     cert.valid_to !== null
       ? Math.floor(
@@ -547,7 +549,7 @@ function CertificateCard({
 
           {cert.notes && (
             <p className="mt-2 text-xs italic text-muted-foreground">
-              {certNoteForReader(cert.notes, !writeGate.disabled)}
+              {certNoteForReader(cert.notes, !writeGate.disabled, acmeOn)}
             </p>
           )}
         </div>

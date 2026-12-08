@@ -6,6 +6,10 @@
  * certificate store (or admin on the appliance), so a reader without it is
  * shown who may instead. The notes are stored, so an install keeps the words
  * it was written with; matching them here rewords old rows as well as new.
+ *
+ * #5372 — the same notes name Let's Encrypt as a way to replace the cert.
+ * With the Certificates (ACME) module off the page offers no such action, so
+ * it is dropped from the list at read time, for every reader.
  */
 const WHO = "a user with write permission on the TLS certificate store can";
 
@@ -24,7 +28,18 @@ const REWRITES: ReadonlyArray<readonly [string, string]> = [
   ],
 ];
 
-export function certNoteForReader(notes: string, canWrite: boolean): string {
-  if (canWrite) return notes;
-  return REWRITES.reduce((s, [from, to]) => s.split(from).join(to), notes);
+const WITH_LE = ", a CSR-signed cert, or a Let's Encrypt cert";
+const WITHOUT_LE = " or a CSR-signed cert";
+
+export function certNoteForReader(
+  notes: string,
+  canWrite: boolean,
+  acmeOn = true,
+): string {
+  let out = notes;
+  if (!canWrite) {
+    out = REWRITES.reduce((s, [from, to]) => s.split(from).join(to), out);
+  }
+  if (!acmeOn) out = out.split(WITH_LE).join(WITHOUT_LE);
+  return out;
 }
