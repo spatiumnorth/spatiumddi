@@ -214,7 +214,7 @@ describe("Logs tabs", () => {
     bothOff();
     logs();
     const tab = (name: RegExp) => screen.queryByRole("button", { name });
-    await screen.findByRole("button", { name: /^Event Log/ });
+    await screen.findByRole("tab", { name: /^Event Log/ });
     expect(tab(/^DNS Queries/)).toBeNull();
     expect(tab(/^DNS Threat/)).toBeNull();
     expect(tab(/^DHCP Activity/)).toBeNull();

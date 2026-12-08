@@ -63,6 +63,7 @@ import {
   merakiApi,
   cloudApi,
   netbirdApi,
+  vsphereApi,
   ddiMirrorApi,
   tailscaleApi,
   unifiApi,
@@ -92,6 +93,7 @@ import {
   type MerakiOrg,
   type CloudEndpoint,
   type NetbirdInstance,
+  type VSphereTarget,
   type DDIMirrorTarget,
   type TailscaleTenant,
   type UnifiController,
@@ -111,6 +113,7 @@ import {
   type SecurityDashboardSummary,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { tabListProps, tabProps } from "@/components/ui/tabs";
 import { countNoun } from "@/lib/count-noun";
 import { includeInUtilization } from "@/lib/utilization";
 import { useSessionState } from "@/lib/useSessionState";
@@ -1693,6 +1696,7 @@ export function DashboardPage() {
   const tailscaleEnabled = settings?.integration_tailscale_enabled ?? false;
   const unifiEnabled = settings?.integration_unifi_enabled ?? false;
   const netbirdEnabled = settings?.integration_netbird_enabled ?? false;
+  const vsphereEnabled = settings?.integration_vsphere_enabled ?? false;
   // #4729 — migration tooling, so its switch is the feature module, not an
   // ``integration_*_enabled`` settings flag.
   const ddiMirrorEnabled = useModuleOn("migration.ddi_mirror");
@@ -1731,6 +1735,15 @@ export function DashboardPage() {
       queryFn: netbirdApi.listInstances,
       enabled: netbirdEnabled,
     });
+
+  const { data: vsphereTargets = [], error: vsphereTargetsError } = useQuery<
+    VSphereTarget[]
+  >({
+    queryKey: ["vsphere-targets"],
+    queryFn: vsphereApi.listTargets,
+    enabled: vsphereEnabled,
+    refetchInterval: pollUnlessRefused(30_000),
+  });
 
   const { data: proxmoxNodes = [], error: proxmoxNodesError } = useQuery<
     ProxmoxNode[]
@@ -2113,7 +2126,10 @@ export function DashboardPage() {
             subsystem-scoped panels (charts, server lists, integration
             status) without overcrowding the home view. */}
         <div className="border-b overflow-x-auto">
-          <div className="flex gap-1 min-w-max whitespace-nowrap">
+          <div
+            className="flex gap-1 min-w-max whitespace-nowrap"
+            {...tabListProps("Dashboard sections")}
+          >
             {(
               [
                 { key: "overview", label: "Overview", Icon: Activity },
@@ -2142,6 +2158,7 @@ export function DashboardPage() {
                 <button
                   key={key}
                   type="button"
+                  {...tabProps("dashboard", key, tab === key)}
                   onClick={() => selectTab(key)}
                   className={cn(
                     "inline-flex shrink-0 items-center gap-1.5 border-b-2 px-3 py-2 text-sm font-medium -mb-px transition-colors",
@@ -2984,6 +3001,7 @@ export function DashboardPage() {
             tailscaleEnabled ||
             unifiEnabled ||
             netbirdEnabled ||
+            vsphereEnabled ||
             ddiMirrorEnabled) && (
             <div className="space-y-1.5">
               {ipamFilterActive && (
@@ -3015,6 +3033,8 @@ export function DashboardPage() {
                 unifiControllers={unifiControllers}
                 netbirdEnabled={netbirdEnabled}
                 netbirdInstances={netbirdInstances}
+                vsphereEnabled={vsphereEnabled}
+                vsphereTargets={vsphereTargets}
                 ddiMirrorEnabled={ddiMirrorEnabled}
                 ddiMirrorTargets={ddiMirrorTargets}
                 // A failed refetch over rows already read keeps the rows.
@@ -3038,6 +3058,7 @@ export function DashboardPage() {
                   meraki: merakiOrgs.length ? null : merakiOrgsError,
                   cloud: cloudEndpoints.length ? null : cloudEndpointsError,
                   unifi: unifiControllers.length ? null : unifiControllersError,
+                  vsphere: vsphereTargets.length ? null : vsphereTargetsError,
                   ddiMirror: ddiMirrorTargets.length
                     ? null
                     : ddiMirrorTargetsError,
@@ -3752,6 +3773,8 @@ function IntegrationsPanel({
   unifiControllers,
   netbirdEnabled,
   netbirdInstances,
+  vsphereEnabled,
+  vsphereTargets,
   ddiMirrorEnabled,
   ddiMirrorTargets,
   errors = {},
@@ -3778,6 +3801,8 @@ function IntegrationsPanel({
   unifiControllers: UnifiController[];
   netbirdEnabled: boolean;
   netbirdInstances: NetbirdInstance[];
+  vsphereEnabled: boolean;
+  vsphereTargets: VSphereTarget[];
   ddiMirrorEnabled: boolean;
   ddiMirrorTargets: DDIMirrorTarget[];
   /** Each list read's error, by column: a refused list is not an empty one (#4855). */
@@ -3794,6 +3819,7 @@ function IntegrationsPanel({
   const hasTailscale = tailscaleEnabled;
   const hasUnifi = unifiEnabled;
   const hasNetbird = netbirdEnabled;
+  const hasVsphere = vsphereEnabled;
   const hasDdiMirror = ddiMirrorEnabled;
   const cols = [
     hasK8s,
@@ -3807,6 +3833,7 @@ function IntegrationsPanel({
     hasTailscale,
     hasUnifi,
     hasNetbird,
+    hasVsphere,
     hasDdiMirror,
   ].filter(Boolean).length;
   const totalTargets =
@@ -3821,6 +3848,7 @@ function IntegrationsPanel({
     tailscaleTenants.length +
     unifiControllers.length +
     netbirdInstances.length +
+    vsphereTargets.length +
     ddiMirrorTargets.length;
   return (
     <div className="rounded-lg border bg-card">
@@ -3851,6 +3879,8 @@ function IntegrationsPanel({
           cols === 10 && "md:grid-cols-10 md:divide-x md:divide-y-0",
           cols === 11 && "md:grid-cols-11 md:divide-x md:divide-y-0",
           cols === 12 && "md:grid-cols-12 md:divide-x md:divide-y-0",
+          cols >= 13 &&
+            "md:grid-cols-[repeat(13,minmax(0,1fr))] md:divide-x md:divide-y-0",
         )}
       >
         {hasK8s && (
@@ -4355,6 +4385,47 @@ function IntegrationsPanel({
                         t.peer_count != null
                           ? `${t.peer_count} peer${t.peer_count === 1 ? "" : "s"}`
                           : "—"
+                      }
+                      lastSyncedAt={t.last_synced_at}
+                      lastSyncError={t.last_sync_error}
+                      intervalSeconds={t.sync_interval_seconds}
+                      enabled={t.enabled}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+        {hasVsphere && (
+          <div className="min-w-0">
+            <Link
+              to="/vsphere"
+              className="flex items-center gap-1.5 bg-muted/30 px-4 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground hover:bg-muted/50"
+            >
+              <Boxes className="h-3 w-3" />
+              vSphere ({errors.vsphere ? "–" : vsphereTargets.length})
+              <span className="ml-auto text-[10px] text-muted-foreground/70">
+                view all →
+              </span>
+            </Link>
+            {vsphereTargets.length === 0 || errors.vsphere ? (
+              <p className="px-4 py-3 text-[11px] italic text-muted-foreground">
+                <ListEmpty error={errors.vsphere} what="vCenters">
+                  No vCenters registered.
+                </ListEmpty>
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <div className="min-w-[520px] divide-y">
+                  {vsphereTargets.map((t) => (
+                    <IntegrationRow
+                      key={t.id}
+                      to={`/vsphere`}
+                      name={t.name}
+                      subtitle={t.host}
+                      meta={
+                        t.vm_count != null ? countNoun(t.vm_count, "VM") : "—"
                       }
                       lastSyncedAt={t.last_synced_at}
                       lastSyncError={t.last_sync_error}

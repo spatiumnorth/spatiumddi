@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { isAxiosError } from "axios";
@@ -245,7 +246,10 @@ export function LogsPage() {
             Sources
           </button>
         </div>
-        <div className="mt-3 flex flex-wrap gap-1 border-b -mb-4">
+        <div
+          className="mt-3 flex flex-wrap gap-1 border-b -mb-4"
+          {...tabListProps("Log sources")}
+        >
           {dnsTabsShown && (
             <TabButton
               active={tab === "dns-queries"}
@@ -333,6 +337,7 @@ function TabButton({
 }) {
   return (
     <button
+      {...tabButtonProps(active)}
       onClick={onClick}
       title={hint}
       className={cn(

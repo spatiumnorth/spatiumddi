@@ -1044,6 +1044,9 @@ export interface AddressSearchIdsResponse {
   capped: boolean;
 }
 
+/** Page size ``ipamApi.listAddresses`` reads a whole subnet in (#1256). */
+export const ADDRESS_PAGE_SIZE = 1000;
+
 /** Optional query params for the per-subnet address list + the
  *  cross-subnet search (issue #517 / #519 / #520). All fields are
  *  optional; an empty object reproduces the legacy full-list behavior. */
@@ -1292,7 +1295,8 @@ export interface BlockMoveIntegrationBlocker {
     | "netbird"
     | "paloalto"
     | "fortinet"
-    | "meraki";
+    | "meraki"
+    | "vsphere";
 }
 
 export interface BlockMovePreviewResponse {
@@ -1981,12 +1985,33 @@ export const ipamApi = {
       )
       .then((r) => r.data),
 
-  listAddresses: (subnetId: string, params?: AddressQueryParams) =>
-    api
-      .get<IPAddress[]>(`/ipam/subnets/${subnetId}/addresses`, {
-        params,
-      })
-      .then((r) => r.data),
+  /** A subnet's addresses. With an explicit ``limit`` this is ONE request
+   *  (the caller is windowing). Without one it reads the whole match set in
+   *  ``ADDRESS_PAGE_SIZE`` pages, because the server caps an unwindowed call
+   *  (#1256) — a dialog that needs only a few rows should say so with
+   *  ``status_filter`` / ``limit`` rather than load them all. */
+  listAddresses: async (
+    subnetId: string,
+    params?: AddressQueryParams,
+  ): Promise<IPAddress[]> => {
+    const url = `/ipam/subnets/${subnetId}/addresses`;
+    if (params?.limit !== undefined) {
+      return (await api.get<IPAddress[]>(url, { params })).data;
+    }
+    const rows: IPAddress[] = [];
+    for (;;) {
+      const r = await api.get<IPAddress[]>(url, {
+        params: { ...params, limit: ADDRESS_PAGE_SIZE, offset: rows.length },
+      });
+      rows.push(...r.data);
+      const total = Number(r.headers?.["x-total-count"] ?? NaN);
+      if (
+        r.data.length < ADDRESS_PAGE_SIZE ||
+        (Number.isFinite(total) && rows.length >= total)
+      )
+        return rows;
+    }
+  },
   /** Cross-subnet IP search (issue #520). Results are permission-scoped
    *  server-side — only IPs in subnets the caller can read come back. */
   searchAddresses: (params: AddressSearchParams) =>
@@ -3958,6 +3983,7 @@ export type PlatformSettingsPublic = Pick<
   | "integration_cloud_enabled"
   | "integration_opnsense_enabled"
   | "integration_netbird_enabled"
+  | "integration_vsphere_enabled"
   | "integration_panos_enabled"
   | "integration_fortinet_enabled"
   | "integration_meraki_enabled"
@@ -4041,6 +4067,7 @@ export interface PlatformSettings {
   integration_fortinet_enabled: boolean;
   integration_meraki_enabled: boolean;
   integration_netbird_enabled: boolean;
+  integration_vsphere_enabled: boolean;
   /** Domain WHOIS refresh cadence (hours). Beat ticks hourly; the
    *  task itself reads this on every fire so cadence changes take
    *  effect on the next tick without restarting beat. 1–168 h range
@@ -11192,7 +11219,8 @@ export interface DHCPActivityLogResponse extends AgentLogScopeEcho {
 }
 
 // On-demand top-N rollups computed against `dns_query_log_entry`
-// (24 h retention). One round trip returns three dimensions.
+// (kept for `log_retention_hours`, 24 h by default). One round trip
+// returns three dimensions.
 export interface DNSQueryAnalyticsRow {
   key: string;
   count: number;
@@ -12080,6 +12108,7 @@ export type IntegrationDashboardKind =
   | "fortinet"
   | "meraki"
   | "netbird"
+  | "vsphere"
   | "ddi_mirror";
 export interface IntegrationsDashboardTargetRow {
   id: string;
@@ -17285,6 +17314,127 @@ export const netbirdApi = {
         status: string;
         task_id: string;
       }>(`/netbird/instances/${id}/sync`)
+      .then((r) => r.data),
+};
+
+export interface VSphereDiscoveryVM {
+  vm: string;
+  name: string;
+  power_state: string;
+  guest_state: string;
+  nic_count: number;
+  ips: string[];
+  issue: string | null;
+  hint: string | null;
+}
+
+export interface VSphereDiscovery {
+  summary: {
+    vm_total: number;
+    vm_reporting: number;
+    vm_tools_not_running: number;
+    vm_powered_off: number;
+    vm_unreadable: number;
+    vm_no_ip: number;
+    host_total: number;
+    host_with_ip_name: number;
+    addresses_skipped_no_subnet: number;
+  };
+  vms: VSphereDiscoveryVM[];
+  generated_at: string;
+}
+
+export interface VSphereTarget {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  host: string;
+  port: number;
+  verify_tls: boolean;
+  ca_bundle_present: boolean;
+  username: string;
+  password_present: boolean;
+  ipam_space_id: string;
+  mirror_vms: boolean;
+  mirror_hosts: boolean;
+  sync_interval_seconds: number;
+  last_synced_at: string | null;
+  last_sync_error: string | null;
+  vcenter_version: string | null;
+  host_count: number | null;
+  vm_count: number | null;
+  last_discovery: VSphereDiscovery | null;
+  created_at: string;
+  modified_at: string;
+}
+
+export interface VSphereTargetCreate {
+  name: string;
+  description?: string;
+  enabled?: boolean;
+  host: string;
+  port?: number;
+  verify_tls?: boolean;
+  ca_bundle_pem?: string;
+  username: string;
+  password: string;
+  ipam_space_id: string;
+  mirror_vms?: boolean;
+  mirror_hosts?: boolean;
+  sync_interval_seconds?: number;
+}
+
+export interface VSphereTargetUpdate {
+  name?: string;
+  description?: string;
+  enabled?: boolean;
+  host?: string;
+  port?: number;
+  verify_tls?: boolean;
+  ca_bundle_pem?: string;
+  username?: string;
+  password?: string;
+  ipam_space_id?: string;
+  mirror_vms?: boolean;
+  mirror_hosts?: boolean;
+  sync_interval_seconds?: number;
+}
+
+export interface VSphereTestResult {
+  ok: boolean;
+  message: string;
+  vcenter_version: string | null;
+  host_count: number | null;
+  vm_count: number | null;
+}
+
+export const vsphereApi = {
+  listTargets: () =>
+    api.get<VSphereTarget[]>("/vsphere/targets").then((r) => r.data),
+  createTarget: (data: VSphereTargetCreate) =>
+    api.post<VSphereTarget>("/vsphere/targets", data).then((r) => r.data),
+  updateTarget: (id: string, data: VSphereTargetUpdate) =>
+    api.put<VSphereTarget>(`/vsphere/targets/${id}`, data).then((r) => r.data),
+  deleteTarget: (id: string) => api.delete(`/vsphere/targets/${id}`),
+  testConnection: (body: {
+    target_id?: string;
+    host?: string;
+    port?: number;
+    verify_tls?: boolean;
+    ca_bundle_pem?: string;
+    username?: string;
+    password?: string;
+  }) =>
+    api
+      .post<VSphereTestResult>("/vsphere/targets/test", body)
+      .then((r) => r.data),
+  syncNow: (id: string) =>
+    api
+      .post<{
+        status: string;
+        task_id: string;
+      }>(`/vsphere/targets/${id}/sync`)
       .then((r) => r.data),
 };
 
