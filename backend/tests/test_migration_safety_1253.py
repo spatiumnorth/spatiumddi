@@ -15,9 +15,7 @@ from app.models.audit import AuditLog
 _SCRIPT = pathlib.Path(__file__).resolve().parents[2] / "scripts" / "lint_migrations.py"
 
 # The dev container copies only ``backend/``; CI tests from a full checkout.
-_needs_script = pytest.mark.skipif(
-    not _SCRIPT.exists(), reason="scripts/ not in this checkout"
-)
+_needs_script = pytest.mark.skipif(not _SCRIPT.exists(), reason="scripts/ not in this checkout")
 
 
 def _linter():
