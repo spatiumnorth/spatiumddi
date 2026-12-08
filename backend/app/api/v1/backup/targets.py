@@ -979,11 +979,27 @@ async def _set_listing_note(
 async def list_target_archives(
     target_id: uuid.UUID, db: DB, current_user: SuperAdmin, response: Response
 ) -> list[ArchiveListingResponse]:
-    """List archives stored at this target, newest-first."""
+    """List archives stored at this target, newest-first.
+
+    409 for a kind that cannot list at all (``inherently_write_only``, #5435).
+    """
     row = await db.get(BackupTarget, target_id)
     if row is None:
         raise HTTPException(status_code=404, detail="backup target not found")
     driver = get_destination(row.kind)
+    # #5435 — a kind with no listing verb returns ``[]`` from the driver on
+    # purpose (retention must not fail), but as the answer to this route that
+    # reads as "the destination holds nothing". Say it cannot list instead.
+    if driver.inherently_write_only:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"SpatiumDDI cannot list the archives at a {row.kind} destination: "
+                "the receiver has no listing verb, so an empty list would not mean it "
+                "holds none. Check the receiver itself; the last successful run's "
+                "archive is named on the destination row."
+            ),
+        )
     try:
         plain_config = decrypt_config_secrets(driver, row.config)
         archives = await driver.list_archives(config=plain_config)
