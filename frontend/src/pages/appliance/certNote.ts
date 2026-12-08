@@ -13,18 +13,22 @@
  */
 const WHO = "a user with write permission on the TLS certificate store can";
 
+// Each pattern matches the stable start of the clause, never the words after
+// it: #5319 reworded the tail ("via Appliance → Fleet → …" to "on the
+// Administration → Certificates page") and a tail-anchored match stopped
+// rewording the note (#5373).
 const REWRITES: ReadonlyArray<readonly [string, string]> = [
   [
-    "Replace it with an uploaded cert, a CSR-signed cert, or a Let's Encrypt cert via",
-    `A user with write permission on the TLS certificate store can replace it with an uploaded cert, a CSR-signed cert, or a Let's Encrypt cert via`,
+    "Replace it with an uploaded cert",
+    "A user with write permission on the TLS certificate store can replace it with an uploaded cert",
   ],
   [
-    "Replace with an uploaded cert, a CSR-signed cert, or a Let's Encrypt cert via",
-    `A user with write permission on the TLS certificate store can replace it with an uploaded cert, a CSR-signed cert, or a Let's Encrypt cert via`,
+    "Replace with an uploaded cert",
+    "A user with write permission on the TLS certificate store can replace it with an uploaded cert",
   ],
   [
-    "It will NOT auto-renew: re-issue or re-upload it via",
-    `It will NOT auto-renew: ${WHO} re-issue or re-upload it via`,
+    "It will NOT auto-renew: re-issue or re-upload it",
+    `It will NOT auto-renew: ${WHO} re-issue or re-upload it`,
   ],
 ];
 
