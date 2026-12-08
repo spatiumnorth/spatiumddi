@@ -56,8 +56,10 @@ import {
   Radio,
   Boxes,
 } from "lucide-react";
+import { dndAccessibility } from "@/lib/dndAccessibility";
 import {
   DndContext,
+  KeyboardSensor,
   PointerSensor,
   useSensor,
   useSensors,
@@ -12588,6 +12590,15 @@ export const TREE_CHIP_CLS = "block min-w-0 max-w-[6rem] shrink truncate";
  *  sets `aria-disabled="true"`, which on a row that selects when clicked tells
  *  a screen reader (and Playwright's enabled check) that the row itself is
  *  unavailable; a read-only user's whole tree would read as disabled. */
+const treeDndAccessibility = dndAccessibility((item) => {
+  const d = item.data.current as
+    | { subnet?: Subnet; block?: IPBlock }
+    | undefined;
+  const cidr = d?.subnet?.network ?? d?.block?.network;
+  if (!cidr) return undefined;
+  return d?.subnet ? `subnet ${cidr}` : `block ${cidr}`;
+}, "the row");
+
 function treeDragAttributes(
   attrs: DraggableAttributes,
   draggable: boolean,
@@ -12622,17 +12633,21 @@ export function SubnetRow({
   const perms = usePermissions();
   const canEditSubnet = perms.can("write", "subnet", subnet.id);
   const canDeleteSubnet = perms.can("delete", "subnet");
-  const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
-    id: `subnet:${subnet.id}`,
-    data: { kind: "subnet", subnet },
-    disabled: !canEditSubnet,
-  });
+  const { attributes, listeners, setNodeRef, setActivatorNodeRef, isDragging } =
+    useDraggable({
+      id: `subnet:${subnet.id}`,
+      data: { kind: "subnet", subnet },
+      disabled: !canEditSubnet,
+    });
 
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild>
         <div
-          ref={setNodeRef}
+          ref={(el) => {
+            setNodeRef(el);
+            setActivatorNodeRef(el);
+          }}
           {...treeDragAttributes(attributes, canEditSubnet)}
           {...listeners}
           onClick={onSelect}
@@ -14750,6 +14765,7 @@ export function BlockTreeRow({
     attributes: dragAttrs,
     listeners: dragListeners,
     setNodeRef: setDragRef,
+    setActivatorNodeRef,
     isDragging,
   } = useDraggable({
     id: `block:${node.block.id}`,
@@ -14763,6 +14779,7 @@ export function BlockTreeRow({
 
   const setRefs = (el: HTMLDivElement | null) => {
     setDragRef(el);
+    setActivatorNodeRef(el);
     setDropRef(el);
   };
 
@@ -17629,6 +17646,7 @@ export function SpaceSection({
   const canWriteSubnets = perms.can("write", "subnet");
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(KeyboardSensor),
   );
 
   const {
@@ -17947,7 +17965,11 @@ export function SpaceSection({
 
       {/* Tree with vertical connecting line */}
       {(expanded || filtering) && (
-        <DndContext sensors={sensors} onDragEnd={handleDragEnd}>
+        <DndContext
+          sensors={sensors}
+          accessibility={treeDndAccessibility}
+          onDragEnd={handleDragEnd}
+        >
           <div
             role="tree"
             aria-label={`${space.name} — blocks and subnets`}

@@ -2,8 +2,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Field } from "@/pages/dhcp/_shared";
 import { useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { dndAccessibility } from "@/lib/dndAccessibility";
 import {
   DndContext,
+  KeyboardSensor,
   type DragEndEvent,
   PointerSensor,
   closestCenter,
@@ -184,7 +186,13 @@ export function SubnetPlannerEditorPage() {
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
+    useSensor(KeyboardSensor),
   );
+
+  const plannerAccessibility = dndAccessibility((item) => {
+    const n = tree ? findNode(tree, String(item.id)) : null;
+    return n ? `${n.kind} ${n.network}` : undefined;
+  }, "the node");
 
   function handleDragEnd(e: DragEndEvent) {
     if (!tree) return;
@@ -365,6 +373,7 @@ export function SubnetPlannerEditorPage() {
       <div className="flex flex-1 overflow-hidden">
         <DndContext
           sensors={sensors}
+          accessibility={plannerAccessibility}
           collisionDetection={closestCenter}
           onDragEnd={handleDragEnd}
         >
