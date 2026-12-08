@@ -37,6 +37,7 @@ SUBNET_COLUMNS = [
     "vlan_id",
     "vxlan_id",
     "status",
+    "tags",
     "total_ips",
     "allocated_ips",
     "utilization_percent",
@@ -61,6 +62,7 @@ ADDRESS_COLUMNS = [
     "mac_address",
     "description",
     "icon",
+    "tags",
     "last_seen_at",
 ]
 
@@ -160,6 +162,7 @@ async def _collect(
             "description": b.description,
             "utilization_percent": b.utilization_percent,
             "allocated_ips": b.allocated_ips,
+            "tags": b.tags or {},
             "custom_fields": b.custom_fields or {},
         }
         for b in blocks_raw
@@ -178,6 +181,7 @@ async def _collect(
             "total_ips": _true_total_ips(s),
             "allocated_ips": s.allocated_ips,
             "utilization_percent": s.utilization_percent,
+            "tags": s.tags or {},
             "custom_fields": s.custom_fields or {},
         }
         for s in subnets
@@ -201,6 +205,7 @@ async def _collect(
                     # #5022 — the explicit icon only; an automatic one is
                     # derived on read and would pin on import.
                     "icon": a.icon,
+                    "tags": a.tags or {},
                     "last_seen_at": _dt(a.last_seen_at),
                     "custom_fields": a.custom_fields or {},
                 }
@@ -265,6 +270,15 @@ def _xlsx_number(value: Any) -> Any:
     return value
 
 
+def _col_cell(key: str, value: Any) -> Any:
+    """A fixed-column value as a CSV / XLSX cell. ``tags`` is an object, written
+    as compact JSON text (empty as a blank cell) that the importer decodes
+    (#5381); every other column is a scalar."""
+    if key == "tags":
+        return custom_field_json(value) if value else None
+    return _sanitize_cell(value)
+
+
 def _cf_cell(value: Any) -> Any:
     """A custom-field value as a spreadsheet / CSV cell. A list or object (the
     API stores any JSON) is written as compact JSON text: openpyxl refuses to
@@ -313,7 +327,7 @@ def _addresses_to_csv(addresses: list[dict[str, Any]]) -> bytes:
     writer = csv.DictWriter(buf, fieldnames=headers, extrasaction="ignore")
     writer.writerow({h: _sanitize_cell(h) for h in headers})
     for row in addresses:
-        out = {k: _sanitize_cell(row.get(k)) for k in ADDRESS_COLUMNS}
+        out = {k: _col_cell(k, row.get(k)) for k in ADDRESS_COLUMNS}
         for k in cf_keys:
             out[k] = _cf_cell((row.get("custom_fields") or {}).get(k))
         writer.writerow(out)
@@ -344,7 +358,7 @@ def _to_csv(bundle: ExportBundle) -> bytes:
     writer = csv.DictWriter(buf, fieldnames=headers, extrasaction="ignore")
     writer.writerow({h: _sanitize_cell(h) for h in headers})
     for row in bundle.subnets:
-        out = {k: _sanitize_cell(row.get(k)) for k in SUBNET_COLUMNS}
+        out = {k: _col_cell(k, row.get(k)) for k in SUBNET_COLUMNS}
         for k in cf_keys:
             out[k] = _cf_cell((row.get("custom_fields") or {}).get(k))
         writer.writerow(out)
@@ -384,14 +398,22 @@ def _to_xlsx(bundle: ExportBundle) -> bytes:
     headers = SUBNET_COLUMNS + cf_keys
     ws.append([_sanitize_cell(h) for h in headers])
     for row in bundle.subnets:
-        base = [_xlsx_number(_sanitize_cell(row.get(k))) for k in SUBNET_COLUMNS]
+        base = [_xlsx_number(_col_cell(k, row.get(k))) for k in SUBNET_COLUMNS]
         cf = row.get("custom_fields") or {}
         ws.append(base + [_cf_cell(cf.get(k)) for k in cf_keys])
 
     # Blocks sheet
     blocks_ws = wb.create_sheet("blocks")
     blocks_ws.append(
-        ["id", "parent_block_id", "network", "name", "description", "utilization_percent"]
+        [
+            "id",
+            "parent_block_id",
+            "network",
+            "name",
+            "description",
+            "utilization_percent",
+            "tags",
+        ]
     )
     for b in bundle.blocks:
         blocks_ws.append(
@@ -402,6 +424,7 @@ def _to_xlsx(bundle: ExportBundle) -> bytes:
                 _sanitize_cell(b.get("name")),
                 _sanitize_cell(b.get("description")),
                 b.get("utilization_percent"),
+                _col_cell("tags", b.get("tags")),
             ]
         )
 
@@ -418,7 +441,7 @@ def _to_xlsx(bundle: ExportBundle) -> bytes:
                     addr_cf_keys.append(k)
         addr_ws.append([_sanitize_cell(h) for h in ADDRESS_COLUMNS + addr_cf_keys])
         for a in bundle.addresses:
-            base = [_sanitize_cell(a.get(k)) for k in ADDRESS_COLUMNS]
+            base = [_col_cell(k, a.get(k)) for k in ADDRESS_COLUMNS]
             cf = a.get("custom_fields") or {}
             addr_ws.append(base + [_cf_cell(cf.get(k)) for k in addr_cf_keys])
 
