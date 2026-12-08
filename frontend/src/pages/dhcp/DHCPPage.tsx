@@ -3,7 +3,7 @@ import {
   handOffFocusOnRemove,
 } from "@/components/ui/focus-return";
 import { countNoun } from "@/lib/count-noun";
-import { ListReadError } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { ServerDeleteAgentNote } from "@/pages/serverDeleteAgentNote";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { humanTime } from "../network/_shared";
@@ -509,7 +509,11 @@ function GroupDetailView({
   const [tab, setTab] = useSessionStateGroupTab(group.id);
   const { enabled: moduleEnabled } = useFeatureModules();
   const raEnabled = moduleEnabled("ipv6.router_advertisements");
-  const { data: servers = [], isFetching } = useQuery({
+  const {
+    data: servers = [],
+    isFetching,
+    error: groupServersError,
+  } = useQuery({
     queryKey: ["dhcp-servers", group.id],
     queryFn: () => dhcpApi.listServers(group.id),
     refetchInterval: 30_000,
@@ -707,6 +711,7 @@ function GroupDetailView({
         {(!isKea || tab === "servers") && (
           <>
             <GroupServersList
+              serversError={groupServersError}
               servers={servers}
               onAddServer={onAddServer}
               onSelectServer={onSelectServer}
@@ -755,7 +760,11 @@ export function RespondersTab({ groupId }: { groupId: string }) {
     usePermissions().can("write", "dhcp_server"),
     "Requires write permission on DHCP servers",
   );
-  const { data: responders = [], isFetching } = useQuery({
+  const {
+    data: responders = [],
+    isFetching,
+    error: respondersError,
+  } = useQuery({
     queryKey: ["dhcp-responders", groupId],
     queryFn: () => dhcpApi.listResponders(groupId),
   });
@@ -802,7 +811,13 @@ export function RespondersTab({ groupId }: { groupId: string }) {
                   colSpan={7}
                   className="p-6 text-center text-sm text-muted-foreground"
                 >
-                  {isFetching ? "Loading…" : "No responders observed."}
+                  {isFetching ? (
+                    "Loading…"
+                  ) : (
+                    <ListEmpty error={respondersError} what="the responders">
+                      No responders observed.
+                    </ListEmpty>
+                  )}
                 </td>
               </tr>
             )}
@@ -871,7 +886,11 @@ export function RouterAdvertisementsTab({ groupId }: { groupId: string }) {
     queryKey: ["ra-config", groupId],
     queryFn: () => dhcpApi.raConfigPreview(groupId),
   });
-  const { data: routers = [], isFetching } = useQuery({
+  const {
+    data: routers = [],
+    isFetching,
+    error: routersError,
+  } = useQuery({
     queryKey: ["ra-routers", groupId],
     queryFn: () => dhcpApi.listObservedRARouters(groupId),
   });
@@ -986,7 +1005,13 @@ export function RouterAdvertisementsTab({ groupId }: { groupId: string }) {
                     colSpan={7}
                     className="p-6 text-center text-sm text-muted-foreground"
                   >
-                    {isFetching ? "Loading…" : "No routers observed."}
+                    {isFetching ? (
+                      "Loading…"
+                    ) : (
+                      <ListEmpty error={routersError} what="the routers">
+                        No routers observed.
+                      </ListEmpty>
+                    )}
                   </td>
                 </tr>
               )}
@@ -1075,12 +1100,15 @@ const SERVER_STATUS_DOT_CLS: Record<string, string> = {
 
 export function GroupServersList({
   servers,
+  serversError,
   onAddServer,
   onSelectServer,
   onEditServer,
   onDeleteServer,
 }: {
   servers: DHCPServer[];
+  /** The server list query's error: a failed read is not "No servers." */
+  serversError?: unknown;
   onAddServer: () => void;
   onSelectServer: (s: DHCPServer) => void;
   onEditServer: (s: DHCPServer) => void;
@@ -1188,9 +1216,11 @@ export function GroupServersList({
 
       {servers.length === 0 ? (
         <p className="text-sm text-muted-foreground italic">
-          No servers.
-          {!superadminGate.disabled &&
-            " Add one manually or start a Kea agent container."}
+          <ListEmpty error={serversError} what="the servers">
+            No servers.
+            {!superadminGate.disabled &&
+              " Add one manually or start a Kea agent container."}
+          </ListEmpty>
         </p>
       ) : (
         <div className="space-y-2">
@@ -2281,7 +2311,7 @@ export function ClientClassesTab({ groupId }: { groupId: string }) {
   // the HTTP method's action (``delete`` for a delete).
   const dhcpGate = useDhcpGate();
   const qc = useQueryClient();
-  const { data: classes = [] } = useQuery({
+  const { data: classes = [], error: classesError } = useQuery({
     queryKey: ["dhcp-client-classes", groupId],
     queryFn: () =>
       groupId ? dhcpApi.listClientClasses(groupId) : Promise.resolve([]),
@@ -2318,7 +2348,9 @@ export function ClientClassesTab({ groupId }: { groupId: string }) {
       <div className="rounded-lg border">
         {classes.length === 0 ? (
           <p className="p-6 text-center text-sm text-muted-foreground">
-            No client classes defined.
+            <ListEmpty error={classesError} what="the client classes">
+              No client classes defined.
+            </ListEmpty>
           </p>
         ) : (
           <div className="overflow-x-auto">
@@ -2418,7 +2450,7 @@ export function OptionTemplatesTab({ groupId }: { groupId: string }) {
   // the HTTP method's action (``delete`` for a delete).
   const dhcpGate = useDhcpGate();
   const qc = useQueryClient();
-  const { data: templates = [] } = useQuery({
+  const { data: templates = [], error: templatesError } = useQuery({
     queryKey: ["dhcp-option-templates", groupId],
     queryFn: () =>
       groupId ? dhcpApi.listOptionTemplates(groupId) : Promise.resolve([]),
@@ -2460,7 +2492,9 @@ export function OptionTemplatesTab({ groupId }: { groupId: string }) {
       <div className="rounded-lg border">
         {templates.length === 0 ? (
           <p className="p-6 text-center text-sm text-muted-foreground">
-            No option templates defined.
+            <ListEmpty error={templatesError} what="the option templates">
+              No option templates defined.
+            </ListEmpty>
           </p>
         ) : (
           <div className="overflow-x-auto">
