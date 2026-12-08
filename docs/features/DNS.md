@@ -3610,3 +3610,37 @@ health-checked DNS round-robin.
   - Manual enable / disable per member, like a load-balancer pool
 - **Driver-agnostic** — members render as regular A/AAAA records via the normal record pipeline, so BIND9 + Windows DNS serve them unchanged
 - **Tradeoff (UI-warned)** — TTL races. DNS is cached client-side; a member dropping out doesn't take effect until TTL expires. This is not a real L4/L7 load balancer. Default TTL is 30 s with an inline pointer to the LB-mapping roadmap item.
+
+## 24. Query-log detections — DNS threat analytics (#699)
+
+Four independent detections run over the query log SpatiumDDI already
+collects (§21 and [OBSERVABILITY.md](../OBSERVABILITY.md), the agent log viewer).
+There is no extra capture and no response inspection: the BIND9 query log
+records the question, never the answer. The module is
+`security.dns_threat`; its REST surface lives under `/api/v1/dns-threat/`.
+
+| Detection | What it looks for |
+|---|---|
+| **Tunneling** (iodine / dnscat2 / dnsteal) | Long, high-entropy labels, many unique subdomains under one parent domain, and an elevated TXT / NULL / CNAME ratio. |
+| **DGA** | A *crop* of implausible registrable names. Structurally the inverse of tunneling (many different parents, not many children under one), so it scores separately. |
+| **C2 beaconing** | Inter-arrival regularity. A callback on a timer barely varies, which almost nothing human-driven does. It catches a beacon using one short, ordinary name that scores zero on content. |
+| **RPZ hit attribution** | A single blocked lookup is not a problem, but a host generating thousands of them is an infected machine announcing itself. Per-hit rows are in §21.4. |
+
+Surfaces:
+
+- A **Threat** tab on the Logs page, and a card on the Security dashboard,
+  both deep-linked to the client IP.
+- An alert rule that fires from the detections (see
+  [OBSERVABILITY.md §9.1](../OBSERVABILITY.md#91-in-app-alerts-framework-native)).
+
+Two things to know before turning it on:
+
+- **It is default-off, because it reads the names clients look up.** The
+  module is enabled per install under Settings → Features, in line with
+  the [privacy statement](../PRIVACY.md).
+- **It needs query logging on at least one DNS group.** With no query log
+  there is nothing to score.
+
+Reading the detections needs the `read` action on `server` (see
+[PERMISSIONS.md](../PERMISSIONS.md)); the delegated DNS Editor role does
+not hold it.

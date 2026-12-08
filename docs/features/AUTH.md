@@ -101,7 +101,7 @@ unknown name, whose time also includes the round trips to the providers.
     session viewer follows a row that was rotated after the list was
     fetched to its live successor, and revokes that.
 - `admin` / `admin` is seeded on first start with `force_password_change=True`.
-  Reset the password from the CLI with the one-liner in the README.
+  Reset the password from the CLI with the one-liner in [Resetting the admin password](../TROUBLESHOOTING.md#resetting-the-admin-password).
 
 ### Sign-in throttles
 
