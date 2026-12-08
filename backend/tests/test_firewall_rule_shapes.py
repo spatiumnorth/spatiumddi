@@ -200,3 +200,29 @@ async def test_api_accepts_renderable_shapes(
     pid = await _policy(client, h)
     r = await client.post(f"{FW}/policies/{pid}/rules", headers=h, json={"seq": 10, **body})
     assert r.status_code == 201, r.text
+
+
+async def test_stored_icmp_rows_still_list(client: AsyncClient, db_session: AsyncSession) -> None:
+    """A row saved before the write-side checks (icmp with ports, icmp on v6)
+    is read back, not a 500 from the response model."""
+    from app.models.firewall import FirewallRule
+
+    h = await _admin(db_session)
+    pid = await _policy(client, h)
+    db_session.add_all(
+        FirewallRule(
+            policy_id=uuid.UUID(pid),
+            seq=seq,
+            action="accept",
+            protocol="icmp",
+            ports=ports,
+            source_kind="any",
+            source_cidrs=[],
+            family=family,
+        )
+        for seq, ports, family in ((10, [8], "both"), (20, [], "v6"))
+    )
+    await db_session.commit()
+    for url in (f"{FW}/policies", f"{FW}/policies/{pid}"):
+        r = await client.get(url, headers=h)
+        assert r.status_code == 200, r.text
