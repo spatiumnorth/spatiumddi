@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const updateAssignments = vi.fn();
 const update = vi.fn();
+const edit = vi.fn();
 const list = vi.fn();
 const get = vi.fn();
 
@@ -28,6 +29,7 @@ vi.mock("@/lib/api", async () => {
       get: (...a: unknown[]) => get(...a),
       update: (...a: unknown[]) => update(...a),
       updateAssignments: (...a: unknown[]) => updateAssignments(...a),
+      edit: (...a: unknown[]) => edit(...a),
     },
     dnsApi: {
       ...actual.dnsApi,
@@ -78,6 +80,7 @@ function open() {
   list.mockResolvedValue([l]);
   get.mockResolvedValue(l);
   updateAssignments.mockResolvedValue({});
+  edit.mockResolvedValue({});
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={qc}>
@@ -106,11 +109,16 @@ describe("blocklist scope lives in Edit (#4182)", () => {
     await userEvent.click(whole);
     await userEvent.click(screen.getByRole("checkbox", { name: /guest/ }));
     await userEvent.click(screen.getByRole("button", { name: /^Save/ }));
-    await waitFor(() => expect(updateAssignments).toHaveBeenCalled());
-    expect(updateAssignments).toHaveBeenCalledWith("l1", {
-      remove_server_group_ids: ["g1"],
-      add_view_ids: ["v1"],
-    });
+    await waitFor(() => expect(edit).toHaveBeenCalled());
+    expect(edit).toHaveBeenCalledWith(
+      "l1",
+      {},
+      {
+        remove_server_group_ids: ["g1"],
+        add_view_ids: ["v1"],
+      },
+    );
     expect(update).not.toHaveBeenCalled();
+    expect(updateAssignments).not.toHaveBeenCalled();
   });
 });

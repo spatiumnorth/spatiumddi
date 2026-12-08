@@ -8970,6 +8970,26 @@ export const dnsBlocklistApi = {
       .put<DNSBlockList>(`/dns/blocklists/${id}/assignments`, data)
       .then((r) => r.data),
 
+  // The list's fields and its scope in one all-or-nothing request (#5430).
+  edit: (
+    id: string,
+    blocklist: Partial<DNSBlockList>,
+    assignments: {
+      server_group_ids?: string[];
+      view_ids?: string[];
+      add_server_group_ids?: string[];
+      remove_server_group_ids?: string[];
+      add_view_ids?: string[];
+      remove_view_ids?: string[];
+    },
+  ) =>
+    api
+      .put<DNSBlockList>(`/dns/blocklists/${id}/edit`, {
+        blocklist,
+        assignments,
+      })
+      .then((r) => r.data),
+
   refresh: (id: string) =>
     api
       .post<{

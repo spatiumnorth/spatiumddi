@@ -147,14 +147,17 @@ describe("Edit Blocking List (#3365)", () => {
 
   it("shows the stored category and sends only the changed description", async () => {
     const update = vi.fn(() => Promise.resolve(fresh));
-    answers.dnsBlocklistApi = { get: () => Promise.resolve(fresh), update };
+    answers.dnsBlocklistApi = {
+      get: () => Promise.resolve(fresh),
+      edit: update,
+    };
     open(<BlocklistModal list={stale} onClose={() => {}} />);
     const desc = await screen.findByDisplayValue("d");
     expect(screen.getByDisplayValue("xp-other")).toBeTruthy();
     fireEvent.change(desc, { target: { value: "new" } });
     save();
     await waitFor(() => expect(update).toHaveBeenCalled());
-    expect(update).toHaveBeenCalledWith("b-1", { description: "new" });
+    expect(update).toHaveBeenCalledWith("b-1", { description: "new" }, {});
   });
 });
 
