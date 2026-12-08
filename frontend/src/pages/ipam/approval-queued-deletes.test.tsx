@@ -120,7 +120,7 @@ async function confirmMoveToTrash() {
 }
 
 async function walkDelete(openLabel: RegExp) {
-  fireEvent.click(await screen.findByRole("button", { name: "Danger zone" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "Danger zone" }));
   // Permissions arrive asynchronously; a click on the still-disabled
   // button is a silent no-op and the Continue lookup then fails.
   const del = screen.getByRole("button", {
@@ -221,7 +221,7 @@ describe("a delete the approval queue took", () => {
       />,
     );
     // Permissions arrive asynchronously; the button is disabled until then.
-    fireEvent.click(await screen.findByRole("button", { name: "Danger zone" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Danger zone" }));
     const del = screen.getByRole("button", {
       name: /^Delete this subnet/,
     }) as HTMLButtonElement;

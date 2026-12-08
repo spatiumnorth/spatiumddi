@@ -48,6 +48,7 @@ import {
   type Subnet,
 } from "@/lib/api";
 import { zoneKindForName } from "@/lib/dnsNames";
+import { useZoneLabeler } from "@/hooks/useZoneLabeler";
 import {
   expandTemplate,
   hostLabelError,
@@ -264,6 +265,7 @@ export function BulkAllocateModal({
     explicitZoneIds.length > 0
       ? allGroupZones.filter((z) => explicitZoneIds.includes(z.id))
       : allGroupZones;
+  const zoneLabel = useZoneLabeler(availableZones);
 
   // Pre-select the primary zone, as Allocate IP does (#2469 / #3079): the
   // subnet's zones can come from several DNS groups, each its own request, so
@@ -645,7 +647,7 @@ export function BulkAllocateModal({
                   >
                     {availableZones.map((z) => (
                       <option key={z.id} value={z.id}>
-                        {z.name}
+                        {zoneLabel(z)}
                       </option>
                     ))}
                   </select>
