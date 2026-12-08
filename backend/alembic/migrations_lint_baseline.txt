@@ -423,6 +423,7 @@ backend/alembic/versions/c4f81e2a9d37_user_session_rotation_grace.py:drop_column
 backend/alembic/versions/c4f81e2a9d37_user_session_rotation_grace.py:drop_column:45
 backend/alembic/versions/c4f8a2e61d37_dns_zone_forward_transport.py:drop_column:49
 backend/alembic/versions/c4f8a2e61d37_dns_zone_forward_transport.py:drop_column:50
+backend/alembic/versions/c5a1e7d94b20_acme_order_directory_url.py:drop_column:24
 backend/alembic/versions/c5a7e2f9b1d6_dns_rrl_metrics.py:drop_column:36
 backend/alembic/versions/c5a7e2f9b1d6_dns_rrl_metrics.py:drop_column:37
 backend/alembic/versions/c5e8a1f3d027_agent_ingest_receipt_and_spool_status.py:drop_column:63
