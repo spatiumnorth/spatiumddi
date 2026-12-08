@@ -513,11 +513,10 @@ function ProviderEditor({
             </div>
 
             <div>
-              <label
-                htmlFor="aiproviders-field"
-                className="mb-1 flex items-center justify-between text-xs font-medium text-muted-foreground"
-              >
-                <span>Override (leave blank to use default)</span>
+              <div className="mb-1 flex items-center justify-between text-xs font-medium text-muted-foreground">
+                <label htmlFor="aiproviders-field">
+                  Override (leave blank to use default)
+                </label>
                 {form.system_prompt_override &&
                   form.system_prompt_override.length > 0 && (
                     <button
@@ -529,7 +528,7 @@ function ProviderEditor({
                       Reset to default
                     </button>
                   )}
-              </label>
+              </div>
               <textarea
                 id="aiproviders-field"
                 value={form.system_prompt_override ?? ""}
