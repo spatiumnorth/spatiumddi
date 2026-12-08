@@ -19,7 +19,7 @@ live reservation a row is linked to: without that, the first IPAM edit of the
 row would mirror an empty DUID back and switch the reservation to its MAC.
 
 Revision ID: f3a7c1d94e52
-Revises: d7a3c5e91f20
+Revises: d7b3a95c1e48
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "f3a7c1d94e52"
-down_revision: str | None = "d7a3c5e91f20"
+down_revision: str | None = "d7b3a95c1e48"
 branch_labels: str | None = None
 depends_on: str | None = None
 
