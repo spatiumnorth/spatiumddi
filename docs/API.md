@@ -213,6 +213,16 @@ wire for every existing client, and a validator complaint is loud where
 the generated-code failure is silent. Decoding loses nothing: an absent
 key and an explicit null both land as `nil` / `undefined`.
 
+**Clearing a field: the `clear` list (#1211).** Because the schema says
+nothing about `null` and generators encode a `nil` optional by omitting the
+key (which an update reads as "unchanged"), a generated client has no way to
+send an explicit null. The update bodies for the fields that matter therefore
+take `"clear": [...]`, a plain string array published with its allowed
+members: `IPAddressUpdate` (`mac_address`), `SubnetUpdate` (`gateway`) and
+`RecordUpdate` (`ttl` back to the zone default, `priority`, `weight`,
+`port`). It has the same effect as sending the field as `null`, which still
+works. Listing a field and giving it a value in the same request is a 422.
+
 **Timestamps are RFC 3339 with exactly three fractional digits.**
 
 ```
@@ -621,8 +631,13 @@ in the browser or via query params on the specific endpoint.
 `GET /api/v1/ipam/subnets/{id}/addresses` stays backward-compatible
 (still a bare `list[IPAddressResponse]`) but now accepts optional
 `q` / `hostname` / `mac` / `sort` / `order` / `limit` / `offset`, and
-sets an `X-Total-Count` response header (CORS-exposed) when the result
-is windowed. For **cross-subnet** address queries use the envelope
+always sets an `X-Total-Count` response header (CORS-exposed) with the
+number of matching rows before the window. **Capped (#1256):** a call
+with no `limit` returns at most 10,000 rows, and `limit` itself may not
+exceed 10,000 (422). When the cap cuts a list short the response carries
+`X-Result-Truncated: true` and a `Warning: 299` header; page with
+`limit` / `offset` until `offset + len(rows) >= X-Total-Count`. Clients
+that read the whole list with no parameters must page. For **cross-subnet** address queries use the envelope
 endpoints `GET /api/v1/ipam/addresses/search` (paginated, joined
 subnet/space context) and `GET /api/v1/ipam/addresses/search/ids`
 (a capped id list for select-all-matches). Both are permission-scoped
