@@ -54,8 +54,8 @@ resolves as the latest on its own (#1182).
 
 ### Prerequisites
 
-- Kubernetes 1.31+
-- Helm 3.8+ (required for OCI registry support)
+- Kubernetes 1.31+ (the chart's declared floor; CI tests the charts on 1.36)
+- Helm 3.8+, which is required for OCI registry support. CI lints and renders the charts with Helm 4, and the appliance installs them with Helm 4, so Helm 4 is the tested version
 - A `StorageClass` supporting `ReadWriteOnce` (Postgres, Redis, and agent
   state all use PVCs)
 - An Ingress controller or `LoadBalancer` for external access (optional —

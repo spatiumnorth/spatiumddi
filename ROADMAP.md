@@ -8,14 +8,20 @@ committed). This page summarises the board; the board is authoritative.
 
 ## Current release line
 
-- **1.0.0.** Shipped on 20 November 2026, built from `1.0.0-rc.3`: the
-  first stable SemVer release.
-- **1.0.1.** In soak (`1.0.1-soak.1` was released on 21 November 2026) and
-  shipping next, with the fixes found in 1.0.0, including three PowerDNS
-  fixes ([#4564](https://github.com/spatiumnorth/spatiumddi/issues/4564),
+- **1.0.0.** Shipped on 20 November 2026, built from `1.0.0-rc.3`; the
+  start of the stable SemVer line.
+- **1.0.1.** Shipped on 27 November 2026, with the fixes found in 1.0.0,
+  including three PowerDNS fixes
+  ([#4564](https://github.com/spatiumnorth/spatiumddi/issues/4564),
   [#4565](https://github.com/spatiumnorth/spatiumddi/issues/4565),
   [#4562](https://github.com/spatiumnorth/spatiumddi/issues/4562)).
   [Milestone 1.0.1](https://github.com/spatiumnorth/spatiumddi/milestone/3).
+- **1.0.2.** Shipped on 3 December 2026; the current release.
+- **1.0.3.** Release candidate `1.0.3-rc.1` is out. The final release
+  follows the release candidates; no date is set.
+
+Fixes ship as 1.0.x patch releases. What each one changed is in
+[`CHANGELOG.md`](CHANGELOG.md).
 
 ## Next: 1.1.0
 

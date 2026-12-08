@@ -7,7 +7,7 @@ title: Operator Copilot
 
 AI assistant grounded in your live IPAM / DNS / DHCP / Network data. Hosted-API or fully on-prem (Ollama). One provider config, **hundreds of tools**, real conversations about your network.
 
-The README carries the short version; this page is the reference for how the Copilot behaves: provider failover, per-provider prompts and tool allowlists, the tool registry, the MCP endpoint, the chat surface, reliability guards and token caps. See also [System Administration](SYSTEM_ADMIN.md) for the Admin → AI pages, and [Architecture](../ARCHITECTURE.md).
+The README names the feature in one line; this page is the reference for how the Copilot behaves: provider failover, per-provider prompts and tool allowlists, the tool registry, the MCP endpoint, the chat surface, reliability guards and token caps. See also [System Administration](SYSTEM_ADMIN.md) for the Admin → AI pages, and [Architecture](../ARCHITECTURE.md).
 
 ## Provider + model
 
@@ -51,6 +51,7 @@ The per-category bullets below are a representative tour, not an exhaustive enum
 ## Chat surface
 
 - **Floating chat drawer** — slide-in panel with sessionStorage-backed state (close + reopen lands on the same conversation, draft text survives), Markdown + GFM tables + code blocks, blinking caret during streaming. Opens via the floating "Ask AI" button, the Cmd-K palette entry, or the per-row "Ask AI about this" affordances on every IPAM / DNS / DHCP / alerts row
+- **Apply-gated write proposals** — the proposal tools that need an operator Apply include `propose_create_ip_address`, `propose_create_dns_record`, `propose_create_dhcp_static`, `propose_create_alert_rule`, `propose_run_nmap_scan`, `propose_run_packet_capture`, `propose_wake_host`, `propose_create_wol_schedule`, `propose_create_lg_peer` and `propose_archive_session`, plus proposals for conformity policies, webhooks, DNSSEC, multicast, SNMP / NTP and the DNS and DHCP import commits
 - **Per-message footer** — token-count + copy + info popover (sent timestamp, tokens in / out, latency, role) on every assistant reply; matches the OpenWebUI footer pattern
 - **Daily token + cost chip** — live in the drawer header; refetches automatically when you delete chats
 - **Multi-select session history** — checkbox column on every history row; "Select all" + "Delete N" + "Delete all" toolbar; bulk delete fans out per-id and updates the daily tally on success

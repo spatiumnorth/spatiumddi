@@ -1126,6 +1126,28 @@ The left-side IPAM menu expands into a unified tree view. There are no separate 
 
 Clicking a subnet opens its IP address list panel on the right. Unallocated ranges inside the subnet appear there as gap rows; for large subnets (larger than a /16) free ranges are hidden by default behind a "Hide free ranges" toggle.
 
+### Keyboard shortcuts
+
+`?` opens a help overlay listing every binding. It is rendered from one
+shared map (`frontend/src/lib/shortcuts.ts`) rather than a hand-written
+copy that goes stale: the global-search handler and its trigger keycap both
+read the same definition, so retuning a combo moves the handler, the keycap
+and the help together. Shortcuts stand down inside text inputs and do not
+stack over an open dialog.
+
+### Saved views
+
+A saved view is a per-user, named filter / sort / column preset: "every
+circuit with this provider whose term expires inside 90 days" becomes one
+click.
+
+- Set a **default** view per page, applied when the page opens.
+- Views are **personal only** and never shared across users.
+- Wired into the Services, Circuits, Sites and Certificates list pages
+  today; other pages opt in with two props.
+- REST: `/api/v1/saved-views` (module `ui.saved_views`, see
+  [API.md](../API.md#5-feature-module-gating)).
+
 ### Subnet Column Customization
 
 The subnet list table supports:
@@ -1542,6 +1564,15 @@ addresses. You can set them in:
 - a subnet / block **template**'s tags (copied into the Tags field when the
   template is picked);
 - **import** (CSV / JSON / XLSX) and the REST API / MCP.
+
+**Platform-wide.** The same `tags JSONB` column exists across IPAM (spaces,
+blocks, subnets, addresses), network modeling (ASNs, VRFs, circuits,
+services, overlays, customers, sites, providers), DNS (zones, records) and
+DHCP (scopes, pools, static assignments). Every list view shows tag chips,
+and the pills on the IP detail modal navigate to a filtered IPAM view. REST
+list endpoints accept a `?tag=` filter (see
+[API.md](../API.md#63-filtering-by-tag)), and `GET /api/v1/tags/keys` and
+`/tags/values` feed the tag-picker typeahead.
 
 The update endpoints replace the whole `tags` object, so a dialog sends `tags`
 only when you changed it; an edit that leaves the field alone keeps the stored
