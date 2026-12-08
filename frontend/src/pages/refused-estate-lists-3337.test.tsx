@@ -197,7 +197,7 @@ describe("IPAM", () => {
       listSubnets: no,
     };
     open(<IPAMPage />);
-    fireEvent.click(await screen.findByText("space1"));
+    fireEvent.click((await screen.findAllByText("space1"))[0]);
     await waitFor(() =>
       expect(
         screen.getAllByText(
@@ -216,7 +216,7 @@ describe("IPAM", () => {
       listSubnets: ok([]),
     };
     open(<IPAMPage />);
-    fireEvent.click(await screen.findByText("space1"));
+    fireEvent.click((await screen.findAllByText("space1"))[0]);
     await screen.findByText("No blocks yet.");
   });
 
