@@ -802,6 +802,10 @@ the api image (postgresql-client-16, see backend/Dockerfile).
       value: {{ include "spatiumddi.postgresUser" . | quote }}
     - name: PGDATABASE
       value: {{ include "spatiumddi.postgresDatabase" . | quote }}
+  # #1250 — hardened like the main container beside it: pg_isready and the
+  # alembic head check use no file capability, so the full shape applies.
+  securityContext:
+    {{- include "spatiumddi.backendContainerContext" (dict "root" . "full" true) | nindent 4 }}
   resources:
     {{- include "spatiumddi.initContainerResources" . | nindent 4 }}
 {{- end -}}
@@ -872,6 +876,10 @@ URL comes from commonEnv.
       done
   env:
     {{- include "spatiumddi.commonEnv" . | nindent 4 }}
+  # #1250 — hardened like the main container beside it: pg_isready and the
+  # alembic head check use no file capability, so the full shape applies.
+  securityContext:
+    {{- include "spatiumddi.backendContainerContext" (dict "root" . "full" true) | nindent 4 }}
   resources:
     {{- include "spatiumddi.initContainerResources" . | nindent 4 }}
 {{- end -}}
