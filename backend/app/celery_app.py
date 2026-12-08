@@ -211,6 +211,7 @@ celery_app = SpatiumCelery(
         "app.tasks.proxmox_sync",
         "app.tasks.opnsense_sync",
         "app.tasks.panos_sync",
+        "app.tasks.ddi_mirror_sync",
         "app.tasks.fortinet_sync",
         "app.tasks.meraki_sync",
         "app.tasks.tailscale_sync",
@@ -240,6 +241,7 @@ celery_app = SpatiumCelery(
         "app.tasks.wol_scheduler",
         "app.tasks.wol_calendar",
         "app.tasks.agent_bundles",
+        "app.tasks.dhcp_agent_bundles",
     ],
 )
 
@@ -301,6 +303,7 @@ celery_app.conf.update(
         "app.tasks.proxmox_sync.*": {"queue": "default"},
         "app.tasks.opnsense_sync.*": {"queue": "default"},
         "app.tasks.panos_sync.*": {"queue": "default"},
+        "app.tasks.ddi_mirror_sync.*": {"queue": "default"},
         "app.tasks.fortinet_sync.*": {"queue": "default"},
         "app.tasks.meraki_sync.*": {"queue": "default"},
         "app.tasks.block_sync.*": {"queue": "default"},
@@ -344,6 +347,8 @@ celery_app.conf.update(
         # latency-bound ipam/dns/dhcp work, and so an operator can give
         # them a dedicated worker (concurrency 1, its own memory cap).
         "app.tasks.agent_bundles.*": {"queue": "bundles"},
+        # #1111 — DHCP agent bundle renders share the bundles queue.
+        "app.tasks.dhcp_agent_bundles.*": {"queue": "bundles"},
     },
     beat_schedule={
         # #1111 — every 30 s, enqueue a render for any enabled agent-based
@@ -352,6 +357,13 @@ celery_app.conf.update(
         # one after commit; this is the belt and braces for a lost broker
         # message or a worker restart mid-render, bounding staleness to
         # one tick — the class of the long-poll's own 12 s wake tick.
+        # #1111 — DHCP: every 15 s, render any agent server whose stored
+        # bundle is missing, behind its dirty sequence or older than
+        # ``dhcp_agent_bundle_refresh_seconds``.
+        "dhcp-agent-bundle-sweep": {
+            "task": "app.tasks.dhcp_agent_bundles.render_stale_sweep",
+            "schedule": schedule(run_every=15.0),
+        },
         "dns-agent-bundle-sweep": {
             "task": "app.tasks.agent_bundles.render_missing_sweep",
             "schedule": schedule(run_every=30.0),
@@ -677,6 +689,13 @@ celery_app.conf.update(
         # the ``integrations.paloalto`` module.
         "panos-sync-sweep": {
             "task": "app.tasks.panos_sync.sweep_panos_firewalls",
+            "schedule": schedule(run_every=30.0),
+        },
+        # Commercial-DDI live mirror (#4729) — same 30 s beat, per-target
+        # interval gate (default 15 min: it is bulk data). Gated overall by the
+        # ``migration.ddi_mirror`` module.
+        "ddi-mirror-sync-sweep": {
+            "task": "app.tasks.ddi_mirror_sync.sweep_ddi_mirror_targets",
             "schedule": schedule(run_every=30.0),
         },
         # Fortinet FortiGate (#606) — same 30 s beat, per-firewall interval
