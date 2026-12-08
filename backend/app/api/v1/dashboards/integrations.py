@@ -13,10 +13,10 @@ sweep loop is genuinely behind, not just mid-cycle.
 
 Recent reconciler errors (#5437) are the audit log's error rows (a crashed
 sync, and the DDI mirror's failed runs) filtered to the matching
-``resource_type`` set, plus one row per enabled target whose ``last_sync_error``
-is set. An ordinary failed sync returns with ``summary.error`` and writes only
-that column, never an audit row, so the target rows are the one source every
-integration shares. Capped at 20 rows.
+``resource_type`` set, plus one row per enabled target of an enabled module
+whose ``last_sync_error`` is set. An ordinary failed sync returns with
+``summary.error`` and writes only that column, never an audit row, so the
+target rows are the one source every integration shares. Capped at 20 rows.
 
 Recent reconciler warnings (#2577) are the audit rows a sync writes when it
 releases what its target owned outside the target's IP space — after the
@@ -443,11 +443,10 @@ async def integrations_summary(db: DB, current_user: CurrentUser) -> Integration
     failed_targets: list[tuple[str, Any]] = []
     for kind, label, module_id, model, rtype in readable:
         targets = list((await db.execute(select(model))).scalars().all())
-        failed_targets.extend(
-            (rtype, t)
-            for t in targets
-            if getattr(t, "enabled", True) and getattr(t, "last_sync_error", None)
-        )
+        # Only while the module is on: an off module's card is hidden and its
+        # reconciler no longer runs, so the error would never clear.
+        if module_id in enabled_modules:
+            failed_targets.extend((rtype, t) for t in targets if t.enabled and t.last_sync_error)
         panels.append(
             _build_panel(
                 kind=kind,
