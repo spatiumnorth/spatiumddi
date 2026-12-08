@@ -56,6 +56,7 @@ const KINDS: BackupTargetKind[] = [
       f("url", "Receiver URL"),
       f("auth", "Authentication"),
       f("credential", "Token / password / header value", true),
+      f("verify_tls", "Verify TLS certificate"),
     ],
   },
 ];
@@ -72,6 +73,7 @@ async function openEdit() {
         url: "https://192.0.2.10/a.zip",
         auth: "bearer",
         credential: "<set>",
+        verify_tls: "true",
       },
       passphrase_set: true,
       passphrase_hint: "",
@@ -114,5 +116,24 @@ describe("HTTPS PUT credential under auth none (#5434)", () => {
     expect(
       screen.queryByText("Re-enter the credential for the new address."),
     ).toBeNull();
+  });
+
+  it("a weaker transport asks for the credential while auth is bearer, not under none", async () => {
+    const c = await openEdit();
+    fireEvent.change(input(c, "Verify TLS certificate"), {
+      target: { value: "false" },
+    });
+    expect(save()).toHaveProperty("disabled", true);
+    fireEvent.change(input(c, "Authentication"), { target: { value: "none" } });
+    expect(save()).toHaveProperty("disabled", false);
+  });
+
+  it("a blank Authentication reads as the default none", async () => {
+    const c = await openEdit();
+    fireEvent.change(input(c, "Receiver URL"), {
+      target: { value: "https://192.0.2.11/a.zip" },
+    });
+    fireEvent.change(input(c, "Authentication"), { target: { value: "" } });
+    expect(save()).toHaveProperty("disabled", false);
   });
 });
