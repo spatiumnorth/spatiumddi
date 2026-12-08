@@ -248,7 +248,23 @@ def test_sanitize_keeps_a_host_name_nft_may_resolve() -> None:
     assert sanitize_firewall_extra(keep) == (keep, [])
 
 
-@pytest.mark.skipif(shutil.which("nft") is None, reason="nft not installed")
+def _nft_check_usable() -> bool:
+    # A CI runner can carry the nft binary without CAP_NET_ADMIN, and then
+    # `nft -c` fails with "Operation not permitted" on every input: a probe
+    # with an empty table tells that apart from a refused line.
+    if shutil.which("nft") is None:
+        return False
+    r = subprocess.run(
+        ["nft", "-c", "-f", "-"],
+        input="table inet probe {\n}\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return r.returncode == 0
+
+
+@pytest.mark.skipif(not _nft_check_usable(), reason="nft not installed or not permitted")
 @pytest.mark.parametrize("line", _VALID_LINES)
 def test_accepted_lines_pass_nft_check(line: str) -> None:
     # Every line the lint lets through as error-free must load in real nft.
