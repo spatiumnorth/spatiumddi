@@ -699,7 +699,10 @@ class TechnitiumAPIDriver(CloudDNSDriverBase):
         The SOA is written only when it differs (fields or a serial behind
         ``serial``), because each update bumps the serial. NS targets are added
         before the old ones are removed, so the zone is never left without a
-        name server when a call fails halfway.
+        name server when a call fails halfway. The NS changes come BEFORE the
+        SOA write: each of them moves the server's serial on by one, so a SOA
+        written first would be overtaken and the server would end above
+        ``serial`` (two above on a new zone, #1774).
 
         The return is READ BACK from the server after the writes: ``None`` when
         it could not be read. Never the serial that was asked for.
@@ -746,22 +749,6 @@ class TechnitiumAPIDriver(CloudDNSDriverBase):
                 differs = True
             behind = serial is not None and int(serial) > current_serial
             wrote = differs or behind
-            if differs or behind:
-                params: dict[str, Any] = {
-                    "zone": bare,
-                    "domain": bare,
-                    "type": "SOA",
-                    "serial": (
-                        max(current_serial, int(serial)) if serial is not None else current_serial
-                    ),
-                    "ttl": ttl if ttl is not None else soa.get("ttl"),
-                    "primaryNameServer": fields["primaryNameServer"],
-                    "responsiblePerson": fields["responsiblePerson"],
-                    **{f: current.get(f) for f in SOA_TIMERS},
-                }
-                params.update(desired_soa)
-                await self._call(client, "zones/records/update", f"SOA update for {bare!r}", params)
-
             live_ns = {
                 str(self._as_dict(r.get("rData")).get("nameServer") or "").rstrip(".").lower(): r
                 for r in at_apex
@@ -816,6 +803,22 @@ class TechnitiumAPIDriver(CloudDNSDriverBase):
                         f"apex NS delete for {bare!r}",
                         {"zone": bare, "domain": bare, "type": "NS", "nameServer": target},
                     )
+            if differs or behind:
+                params: dict[str, Any] = {
+                    "zone": bare,
+                    "domain": bare,
+                    "type": "SOA",
+                    "serial": (
+                        max(current_serial, int(serial)) if serial is not None else current_serial
+                    ),
+                    "ttl": ttl if ttl is not None else soa.get("ttl"),
+                    "primaryNameServer": fields["primaryNameServer"],
+                    "responsiblePerson": fields["responsiblePerson"],
+                    **{f: current.get(f) for f in SOA_TIMERS},
+                }
+                params.update(desired_soa)
+                await self._call(client, "zones/records/update", f"SOA update for {bare!r}", params)
+
             if not wrote:
                 # Nothing was written, so the serial just read is the one served.
                 return current_serial or None

@@ -81,11 +81,11 @@ def zone_apex(zone_name: str, zone: dict[str, Any]) -> dict[str, Any] | None:
     Same precedence as the BIND9 renderer (#1153): the zone's own apex NS
     records are the NS set, else its ``primary_ns``. MNAME is ``primary_ns``,
     else the first declared NS. A field the zone does not set is left out,
-    so the daemon's value stands; a zone that sets neither apex NS, Primary
-    NS nor Admin Email returns None and its apex is not touched at all. The
-    bundle ships every zone's SOA timers since #1171, defaults included, so
-    they cannot mean the zone set anything: they ride along only with an
-    apex the zone does set.
+    so the daemon's value stands. A zone that sets no apex NS, Primary NS or
+    Admin Email (an auto-created reverse zone) still returns its SOA timers
+    and TTL, with an empty NS set and no MNAME / RNAME, so Technitium keeps
+    its own names but serves the zone's refresh / retry / expire / minimum
+    (#1774). None only when the zone carries nothing to write.
     """
     zname = zone_name.rstrip(".").lower()
     declared: list[str] = []
@@ -122,13 +122,13 @@ def zone_apex(zone_name: str, zone: dict[str, Any]) -> dict[str, Any] | None:
     rname = responsible_person(zone.get("admin_email"))
     if rname:
         soa["responsiblePerson"] = rname
-    if not ns and not soa:
-        return None
     for field in SOA_TIMERS:
         timer = zone.get(field)
         if isinstance(timer, int) and not isinstance(timer, bool) and timer >= 0:
             soa[field] = timer
     ttl = zone.get("ttl")
+    if not ns and not soa and not (isinstance(ttl, int) and not isinstance(ttl, bool) and ttl > 0):
+        return None
     apex: dict[str, Any] = {"ns": ns, "soa": soa}
     if declared and declared_ttls:
         # One TTL for the whole set (Technitium keeps one per RRset), the

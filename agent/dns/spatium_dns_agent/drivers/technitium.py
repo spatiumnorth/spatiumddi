@@ -1384,11 +1384,11 @@ def _zone_apex(zone_name: str, zone: dict[str, Any]) -> dict[str, Any] | None:
     Same precedence as the BIND9 renderer (#1153): the zone's own apex NS
     records are the NS set, else its ``primary_ns``. MNAME is ``primary_ns``,
     else the first declared NS. A field the zone does not set is left out,
-    so the daemon's value stands; a zone that sets neither apex NS, Primary
-    NS nor Admin Email returns None and its apex is not touched at all. The
-    bundle ships every zone's SOA timers since #1171, defaults included, so
-    they cannot mean the zone set anything: they ride along only with an
-    apex the zone does set.
+    so the daemon's value stands. A zone that sets no apex NS, Primary NS or
+    Admin Email (an auto-created reverse zone) still returns its SOA timers
+    and TTL, with an empty NS set and no MNAME / RNAME, so Technitium keeps
+    its own names but serves the zone's refresh / retry / expire / minimum
+    (#1774). None only when the zone carries nothing to write.
     """
     zname = zone_name.rstrip(".").lower()
     declared: list[str] = []
@@ -1425,13 +1425,13 @@ def _zone_apex(zone_name: str, zone: dict[str, Any]) -> dict[str, Any] | None:
     rname = _responsible_person(zone.get("admin_email"))
     if rname:
         soa["responsiblePerson"] = rname
-    if not ns and not soa:
-        return None
     for field in _SOA_TIMERS:
         timer = zone.get(field)
         if isinstance(timer, int) and not isinstance(timer, bool) and timer >= 0:
             soa[field] = timer
     ttl = zone.get("ttl")
+    if not ns and not soa and not (isinstance(ttl, int) and not isinstance(ttl, bool) and ttl > 0):
+        return None
     apex: dict[str, Any] = {"ns": ns, "soa": soa}
     if declared and declared_ttls:
         # One TTL for the whole set (Technitium keeps one per RRset), the
@@ -2483,6 +2483,9 @@ class TechnitiumDriver(DriverBase):
     # The ledger file did not exist this pass (lost / replaced state dir, or
     # a first run), so an absent name is "not recorded", not "not ours" (#4441).
     _ledger_lost: bool = False
+    # Zones this agent refused because the operator made them on the daemon
+    # (#1775). Rebuilt each pass; their serial is not ours to report (#1779).
+    _disowned_zones: frozenset[str] = frozenset()
 
     def _note_apply_failure(self, what: str) -> None:
         if self._apply_failures is not None:
@@ -2772,6 +2775,8 @@ class TechnitiumDriver(DriverBase):
         counters had long diverged. A zone the daemon does not hold, or whose
         SOA cannot be read, is left out and so is not reported; an unreadable
         API returns an empty map: nothing is better than something unverified.
+        A zone the agent refused because the operator made it on the daemon
+        is left out too: its serial is theirs, not SpatiumDDI's.
         """
         return self._read_served_serials(
             [str(z["name"]) for z in bundle.get("zones") or [] if z.get("name")]
@@ -2841,6 +2846,10 @@ class TechnitiumDriver(DriverBase):
         for name in names:
             bare = name.rstrip(".").lower()
             if not bare or bare in out:
+                continue
+            if bare in self._disowned_zones:
+                # Refused (#1775): the daemon's zone of that name is the
+                # operator's, so its serial is not SpatiumDDI's to report.
                 continue
             try:
                 body = self._call(
@@ -3051,6 +3060,7 @@ class TechnitiumDriver(DriverBase):
         # file can no longer say whether we put it there. ``None`` = unknown.
         self._owned_before = None
         self._ledger_lost = False
+        self._disowned_zones = frozenset()
         try:
             managed = {str(n).lower() for n in json.loads(path.read_text())}
             self._owned_before = frozenset(managed)
@@ -4835,49 +4845,12 @@ class TechnitiumDriver(DriverBase):
             if r.get("type") == "NS"
         }
 
+        # The NS changes go BEFORE the SOA write: each one moves the daemon's
+        # serial on by one, so a SOA written first (carrying ours) would be
+        # overtaken and a new zone would end above the control plane's (#1774).
         soa_changed = False
         desired_soa = apex.get("soa") or {}
         ttl = apex.get("ttl")
-        if soa is not None and (desired_soa or ttl is not None or serial is not None):
-            current = soa.get("rData") or {}
-            current_serial = current.get("serial")
-            serial_behind = (
-                serial is not None
-                and isinstance(current_serial, int)
-                and not isinstance(current_serial, bool)
-                and serial > current_serial
-            )
-            current_fields: dict[str, Any] = {
-                key: str(current.get(key) or "").rstrip(".").lower()
-                for key in ("primaryNameServer", "responsiblePerson")
-            }
-            current_fields.update({f: current.get(f) for f in _SOA_TIMERS})
-            differs = any(current_fields.get(k) != v for k, v in desired_soa.items())
-            if ttl is not None and soa.get("ttl") != ttl:
-                differs = True
-            if differs or serial_behind:
-                params: dict[str, Any] = {
-                    "zone": zone,
-                    "domain": zone,
-                    "type": "SOA",
-                    "serial": serial if serial_behind else current_serial,
-                    "ttl": ttl if ttl is not None else soa.get("ttl"),
-                    **{k: current_fields[k] for k in ("primaryNameServer", "responsiblePerson")},
-                    **{f: current.get(f) for f in _SOA_TIMERS},
-                    # An update without it clears the owner marker (#1775).
-                    "comments": _OWNER_MARKER,
-                }
-                params.update(desired_soa)
-                body = self._call(token, "POST", "zones/records/update", params).json()
-                if body.get("status") == "ok":
-                    soa_changed = True
-                else:
-                    log.warning(
-                        "technitium_zone_soa_update_failed",
-                        zone=zone,
-                        error=body.get("errorMessage"),
-                    )
-
         added: list[str] = []
         removed: list[str] = []
         retimed: list[str] = []
@@ -4955,6 +4928,46 @@ class TechnitiumDriver(DriverBase):
                             name_server=target,
                             error=body.get("errorMessage"),
                         )
+        if soa is not None and (desired_soa or ttl is not None or serial is not None):
+            current = soa.get("rData") or {}
+            current_serial = current.get("serial")
+            serial_behind = (
+                serial is not None
+                and isinstance(current_serial, int)
+                and not isinstance(current_serial, bool)
+                and serial > current_serial
+            )
+            current_fields: dict[str, Any] = {
+                key: str(current.get(key) or "").rstrip(".").lower()
+                for key in ("primaryNameServer", "responsiblePerson")
+            }
+            current_fields.update({f: current.get(f) for f in _SOA_TIMERS})
+            differs = any(current_fields.get(k) != v for k, v in desired_soa.items())
+            if ttl is not None and soa.get("ttl") != ttl:
+                differs = True
+            if differs or serial_behind:
+                params: dict[str, Any] = {
+                    "zone": zone,
+                    "domain": zone,
+                    "type": "SOA",
+                    "serial": serial if serial_behind else current_serial,
+                    "ttl": ttl if ttl is not None else soa.get("ttl"),
+                    **{k: current_fields[k] for k in ("primaryNameServer", "responsiblePerson")},
+                    **{f: current.get(f) for f in _SOA_TIMERS},
+                    # An update without it clears the owner marker (#1775).
+                    "comments": _OWNER_MARKER,
+                }
+                params.update(desired_soa)
+                body = self._call(token, "POST", "zones/records/update", params).json()
+                if body.get("status") == "ok":
+                    soa_changed = True
+                else:
+                    log.warning(
+                        "technitium_zone_soa_update_failed",
+                        zone=zone,
+                        error=body.get("errorMessage"),
+                    )
+
         if soa_changed or added or removed or retimed:
             log.info(
                 "technitium_zone_apex_reconciled",
@@ -5072,6 +5085,7 @@ class TechnitiumDriver(DriverBase):
         Left in (an adopted zone from an older agent, say), the next pass
         would read it as ours and wipe its records.
         """
+        self._disowned_zones |= {zone.rstrip(".").lower()}
         path = self._managed_zones_path()
         try:
             names = {str(n).lower() for n in json.loads(path.read_text())}

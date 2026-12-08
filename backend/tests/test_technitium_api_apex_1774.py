@@ -185,7 +185,57 @@ async def test_a_missing_zone_is_refused_before_any_write(monkeypatch: pytest.Mo
 
 
 def test_a_zone_that_sets_nothing_leaves_the_apex_alone() -> None:
-    assert zone_apex(_ZONE, {"records": [], "ttl": 3600, "refresh": 7200}) is None
+    assert zone_apex(_ZONE, {"records": []}) is None
+
+
+def test_a_zone_without_names_still_carries_its_timers_and_ttl() -> None:
+    """An auto-created reverse zone has no Primary NS / Admin Email / NS, but
+    its refresh / retry / expire / minimum and TTL still reach the server."""
+    apex = zone_apex(
+        _ZONE,
+        {
+            "records": [],
+            "ttl": 3600,
+            "refresh": 7200,
+            "retry": 600,
+            "expire": 86400,
+            "minimum": 300,
+        },
+    )
+    assert apex == {
+        "ns": [],
+        "soa": {"refresh": 7200, "retry": 600, "expire": 86400, "minimum": 300},
+        "ttl": 3600,
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_nameless_zones_timers_are_written_and_the_daemons_names_stand(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    apex = zone_apex(_ZONE, {"records": [], "refresh": 3600, "retry": 600, "minimum": 300})
+    assert apex is not None
+    drv, fake = _driver(monkeypatch, [_read(_soa(1), _ns("dns-host")), _ok({}), _read(_soa(2))])
+    await drv.apply_zone_apex(_SRV, "example.com.", apex)
+    soa = _sent(fake, "zones/records/update")[0]
+    assert (soa["refresh"], soa["retry"], soa["minimum"]) == (3600, 600, 300)
+    assert soa["primaryNameServer"] == "dns-host"
+    assert _sent(fake, "zones/records/add") == []
+    assert _sent(fake, "zones/records/delete") == []
+
+
+@pytest.mark.asyncio
+async def test_the_ns_changes_come_before_the_soa_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each NS write moves Technitium's serial on, so a SOA written first
+    would be overtaken and the zone would end above ours (#1774)."""
+    drv, fake = _driver(
+        monkeypatch,
+        [_read(_soa(1), _ns("dns-host")), _ok({}), _ok({}), _ok({}), _read(_soa(50))],
+    )
+    await drv.apply_zone_apex(_SRV, "example.com.", _apex(), serial=50)
+    paths = _paths(fake)
+    assert paths.index("zones/records/delete") < paths.index("zones/records/update")
+    assert paths.index("zones/records/add") < paths.index("zones/records/update")
 
 
 # ── the routes ──────────────────────────────────────────────────────────

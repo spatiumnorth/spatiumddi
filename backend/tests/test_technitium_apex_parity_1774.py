@@ -33,6 +33,7 @@ def _agent_zone_apex() -> Any:
 _ZONES = [
     {},
     {"ttl": 3600, "refresh": 7200},
+    {"ttl": 3600, "refresh": 7200, "retry": 600, "expire": 86400, "minimum": 300, "records": []},
     {"primary_ns": "ns1.example.com.", "admin_email": "hostmaster.example.com."},
     {
         "primary_ns": "ns1",
