@@ -174,8 +174,17 @@ export function plainResultLines(source: string): string[] {
 const PASS_CHIP_OPENING =
   /\{\s*[\w.]+\s*&&\s*[\w.]+\.status\s*===\s*"(?:ok|sent)"\s*&&\s*\(?\s*<(?<tag>span|p|div)\b(?<attrs>[^<>]*)>/g;
 
+// The same pass drawn as a box keyed on `.ok`, its tint chosen by `.warning ?`
+// (the backup destination Test, #5358).
+const PASS_BOX_OPENING =
+  /\{\s*[\w.?]+\.ok\s*&&\s*\(?\s*<(?:div|p|span)\b(?<attrs>[^<>]*?\.warning\s*\?[^<>]*)>/g;
+
 export function plainPassingChips(source: string): string[] {
   const out: string[] = [];
+  for (const m of source.matchAll(PASS_BOX_OPENING)) {
+    if (/role=/.test((m.groups as { attrs: string }).attrs)) continue;
+    out.push(`line ${source.slice(0, m.index).split("\n").length}`);
+  }
   for (const m of source.matchAll(PASS_CHIP_OPENING)) {
     if (/role=/.test((m.groups as { attrs: string }).attrs)) continue;
     const inner = source.slice(m.index + m[0].length, m.index + 600);
@@ -394,6 +403,14 @@ describe("dialog refusals are announced (#3821)", () => {
     expect(plainPassingChips(chip.replace('"ok"', '"sent"'))).toEqual([
       "line 1",
     ]);
+  });
+
+  it("detects a passing box tinted by its warning, without a role (#5358)", () => {
+    const box = `{t.data?.ok && (<div className={\`px-3 \${t.data.warning ? "a" : "b"}\`}>x</div>)}`;
+    expect(plainPassingChips(box)).toEqual(["line 1"]);
+    expect(
+      plainPassingChips(box.replace("<div ", '<div role="status" ')),
+    ).toEqual([]);
   });
 
   it("detects a red box with a button or nested block, and a red list (#5212)", () => {
