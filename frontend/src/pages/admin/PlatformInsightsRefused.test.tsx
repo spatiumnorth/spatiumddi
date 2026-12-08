@@ -92,7 +92,7 @@ describe("Platform Insights over refused reads", () => {
 
   it("does the same on the Redis tab", async () => {
     await show();
-    fireEvent.click(screen.getByRole("button", { name: /^Redis/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /^Redis/ }));
     await minute();
     for (const [name, m] of Object.entries(redis)) {
       expect(m, name).toHaveBeenCalledTimes(1);
@@ -104,7 +104,7 @@ describe("Platform Insights over refused reads", () => {
 
   it("stops polling the Services inventory once refused", async () => {
     await show();
-    fireEvent.click(screen.getByRole("button", { name: /^Services/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /^Services/ }));
     await minute();
     expect(services.list).toHaveBeenCalledTimes(1);
   });

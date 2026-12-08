@@ -79,7 +79,7 @@ async function line(total: number) {
     </QueryClientProvider>,
   );
   await act(async () => {});
-  fireEvent.click(screen.getByRole("button", { name: /^Stats/ }));
+  fireEvent.click(screen.getByRole("tab", { name: /^Stats/ }));
   await act(async () => {});
   return await screen.findByText(/Top-N rollups/);
 }
@@ -113,7 +113,7 @@ describe("DNS server Stats tab", () => {
       </QueryClientProvider>,
     );
     await act(async () => {});
-    fireEvent.click(screen.getByRole("button", { name: /^Logs/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /^Logs/ }));
     const el = await screen.findByText(/No query log entries match/);
     expect(el.textContent).not.toMatch(/24\s*h/);
     expect(el.textContent).toContain("Settings → Data Retention");

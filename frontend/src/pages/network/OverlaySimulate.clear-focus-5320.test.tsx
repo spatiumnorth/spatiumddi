@@ -81,7 +81,7 @@ describe("Overlay Simulate Clear (#5320)", () => {
       </main>,
     );
     const user = userEvent.setup();
-    await user.click(await screen.findByRole("button", { name: /Simulate/ }));
+    await user.click(await screen.findByRole("tab", { name: /Simulate/ }));
     await user.click(await screen.findByRole("checkbox"));
     const clear = await screen.findByRole("button", { name: "Clear" });
     clear.focus();

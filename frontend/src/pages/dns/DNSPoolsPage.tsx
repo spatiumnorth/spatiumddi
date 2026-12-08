@@ -19,6 +19,7 @@ import {
   type DNSServerGroup,
   type DNSZone,
 } from "@/lib/api";
+import { useZoneLabeler } from "@/hooks/useZoneLabeler";
 import { FormError } from "@/components/ui/form-error";
 import { Modal } from "@/components/ui/modal";
 import { ListReadError } from "@/components/ui/list-read-error";
@@ -328,7 +329,7 @@ function PoolRow({
 
 // ── Picker modal — pick group + zone before launching PoolModal ───────────
 
-function PickGroupZoneModal({
+export function PickGroupZoneModal({
   onPick,
   onClose,
 }: {
@@ -357,6 +358,9 @@ function PickGroupZoneModal({
       z.kind !== "reverse" &&
       !z.tailscale_tenant_id,
   );
+
+  // #5428: two zones of one name in two views read the same by name alone.
+  const zoneLabel = useZoneLabeler(eligibleZones);
 
   const group = groups.find((g) => g.id === groupId);
   const zone = eligibleZones.find((z) => z.id === zoneId);
@@ -411,7 +415,7 @@ function PickGroupZoneModal({
             </option>
             {eligibleZones.map((z) => (
               <option key={z.id} value={z.id}>
-                {z.name.replace(/\.$/, "")} ({z.zone_type})
+                {zoneLabel(z).replace(/\.(?= \(|$)/, "")} ({z.zone_type})
               </option>
             ))}
           </select>
