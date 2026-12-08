@@ -1309,7 +1309,7 @@ function DnsSettingsSection({
   // (#5006). The server still decides which zones come back.
   const subnetWriter = !!subnetId && can("write", "subnet", subnetId);
   const canListZones = canReadZones || subnetWriter;
-  const { data: allGroups = [] } = useQuery({
+  const { data: allGroups = [], error: allGroupsError } = useQuery({
     queryKey: ["dns-groups"],
     queryFn: dnsApi.listGroups,
     enabled: dnsOn && canReadGroups,
@@ -1449,7 +1449,9 @@ function DnsSettingsSection({
             </select>
           ) : allGroups.length === 0 ? (
             <p className="text-xs text-muted-foreground italic">
-              No groups configured.
+              <ListEmpty error={allGroupsError} what="the DNS server groups">
+                No groups configured.
+              </ListEmpty>
             </p>
           ) : (
             <select
@@ -1625,7 +1627,7 @@ function DhcpSettingsSection({
   // never as "No DHCP server groups configured.".
   const dhcpPerms = usePermissions();
   const canReadGroups = dhcpPerms.can("read", "dhcp_server");
-  const { data: allGroups = [] } = useQuery({
+  const { data: allGroups = [], error: allGroupsError } = useQuery({
     queryKey: ["dhcp-groups"],
     queryFn: () => dhcpApi.listGroups(),
     staleTime: 0,
@@ -1723,7 +1725,9 @@ function DhcpSettingsSection({
             </select>
           ) : allGroups.length === 0 ? (
             <p className="text-xs text-muted-foreground italic">
-              No DHCP server groups configured.
+              <ListEmpty error={allGroupsError} what="the DHCP server groups">
+                No DHCP server groups configured.
+              </ListEmpty>
             </p>
           ) : (
             <select

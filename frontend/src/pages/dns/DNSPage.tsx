@@ -38,7 +38,7 @@ import {
 } from "@tanstack/react-query";
 import { ZoneSerialsLine } from "./ZoneSerialsLine";
 import { servedApexWords } from "./servedApexWords";
-import { ListReadError } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import {
   Globe,
   Plus,
@@ -6998,7 +6998,11 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
     },
   });
 
-  const { data: servers = [], isFetching } = useQuery({
+  const {
+    data: servers = [],
+    isFetching,
+    error: serversError,
+  } = useQuery({
     queryKey: ["dns-servers", group.id],
     queryFn: () => dnsApi.listServers(group.id),
     // Refetch frequently so the health dot stays fresh as the Celery
@@ -7116,9 +7120,11 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
       )}
       {servers.length === 0 && !isFetching && (
         <p className="text-sm text-muted-foreground italic">
-          No servers.
-          {!serverGate.disabled &&
-            " Add one manually or start a DNS agent container."}
+          <ListEmpty error={serversError} what="the servers">
+            No servers.
+            {!serverGate.disabled &&
+              " Add one manually or start a DNS agent container."}
+          </ListEmpty>
         </p>
       )}
       <div className="space-y-2">

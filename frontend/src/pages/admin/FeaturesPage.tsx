@@ -30,6 +30,7 @@ import { cn } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { Toggle } from "@/components/ui/toggle";
+import { ListReadError } from "@/components/ui/list-read-error";
 import { BreakGlassModal } from "./BreakGlassModal";
 
 // The module whose disable is gated by the #62 self-governance lock. Enabling
@@ -89,7 +90,7 @@ export function FeaturesPage() {
     "features",
   );
   const tabsId = useId();
-  const { data, isLoading, refetch, isFetching } = useQuery({
+  const { data, isLoading, error, refetch, isFetching } = useQuery({
     queryKey: ["feature-modules"],
     queryFn: featureModulesApi.list,
   });
@@ -272,7 +273,7 @@ export function FeaturesPage() {
           </div>
         </div>
         <div className="shrink-0 text-xs text-muted-foreground">
-          {enabledCount} of {totalCount} enabled
+          {data ? `${enabledCount} of ${totalCount} enabled` : null}
         </div>
         <button
           type="button"
@@ -548,7 +549,15 @@ export function FeaturesPage() {
             );
           });
         })()}
-        {!isLoading && grouped.length === 0 && (
+        {!isLoading && !data && !!error && (
+          <div
+            role="alert"
+            className="rounded-md border bg-muted/20 p-6 text-center text-sm"
+          >
+            <ListReadError error={error} what="the feature modules" />
+          </div>
+        )}
+        {!isLoading && !!data && grouped.length === 0 && (
           <div className="rounded-md border bg-muted/20 p-6 text-center text-sm text-muted-foreground">
             No modules in this tab.
           </div>
