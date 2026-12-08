@@ -29,6 +29,19 @@ vi.mock("@/lib/api", async () => {
           {
             get: (_t, method) => {
               if (typeof method === "symbol") return undefined;
+              if (name === "logsApi" && method === "listAgentSources")
+                return () =>
+                  Promise.resolve([
+                    {
+                      server_id: "s1",
+                      server_name: "dns1",
+                      server_kind: "dns",
+                      driver: "bind9",
+                      host: "h",
+                    },
+                  ]);
+              if (name === "logsApi" && method === "listSources")
+                return () => Promise.resolve([]);
               if (name === "authApi" && method === "myPermissions")
                 return () =>
                   Promise.resolve({ is_superadmin: true, grants: [] });
@@ -47,6 +60,11 @@ vi.mock("@/hooks/useFeatureModules", () => ({
 
 const { DashboardPage } = await import("@/pages/DashboardPage");
 const { DNSImportPage } = await import("@/pages/admin/DNSImportPage");
+const { LogsPage } = await import("@/pages/LogsPage");
+const { ServerDetailModal: DnsServerModal } =
+  await import("@/pages/dns/ServerDetailModal");
+const { ServerDetailModal: DhcpServerModal } =
+  await import("@/pages/dhcp/ServerDetailModal");
 const { IPAMTemplatesPage } = await import("@/pages/admin/IPAMTemplatesPage");
 
 afterEach(() => {
@@ -98,5 +116,41 @@ describe("tab strips announce the shown tab (#5409)", () => {
     expect(selected(list)).toEqual(["General"]);
     fireEvent.click(screen.getByRole("tab", { name: "Stamp values" }));
     expect(selected(list)).toEqual(["Stamp values"]);
+  });
+
+  it("Logs: Event Log is the one selected tab after a press", async () => {
+    await show(<LogsPage />);
+    const list = await screen.findByRole("tablist", { name: "Log sources" });
+    expect(selected(list)).toEqual(["DNS Queries1"]);
+    fireEvent.click(screen.getByRole("tab", { name: /Event Log/ }));
+    expect(selected(list)).toEqual(["Event Log"]);
+  });
+
+  it("DNS and DHCP server dialogs: sections are tabs, Events selected after a press", async () => {
+    for (const [ui, kind] of [
+      [
+        <DnsServerModal
+          key="d"
+          server={{ id: "s1", name: "dns1", roles: [] } as never}
+          onClose={() => {}}
+        />,
+        "dns",
+      ],
+      [
+        <DhcpServerModal
+          key="h"
+          server={{ id: "s1", name: "dhcp1", roles: [] } as never}
+          onClose={() => {}}
+        />,
+        "dhcp",
+      ],
+    ] as const) {
+      await show(ui);
+      const list = screen.getByRole("tablist", { name: "Server sections" });
+      expect(selected(list), kind).toEqual(["Overview"]);
+      fireEvent.click(screen.getByRole("tab", { name: "Events" }));
+      expect(selected(list), kind).toEqual(["Events"]);
+      cleanup();
+    }
   });
 });

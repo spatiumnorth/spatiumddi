@@ -1,4 +1,5 @@
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { copyOrAlert } from "@/lib/clipboard";
 import { countNoun, pluralize } from "@/lib/count-noun";
 import { useMemo, useState, type ReactNode } from "react";
@@ -352,7 +353,10 @@ export function WakeSchedulesPage() {
       </div>
 
       <div className="flex-1 overflow-auto p-6">
-        <div className="mb-4 flex items-center gap-1 border-b">
+        <div
+          className="mb-4 flex items-center gap-1 border-b"
+          {...tabListProps("Wake sections")}
+        >
           <TabButton
             active={tab === "schedules"}
             onClick={() => setTab("schedules")}
@@ -393,6 +397,7 @@ function TabButton({
   return (
     <button
       type="button"
+      {...tabButtonProps(active)}
       onClick={onClick}
       className={cn(
         "-mb-px border-b-2 px-4 py-2 text-sm transition-colors",
