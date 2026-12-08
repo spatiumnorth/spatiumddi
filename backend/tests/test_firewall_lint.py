@@ -181,6 +181,22 @@ _VALID_LINES = [
     "ip saddr 10.0.0.0/8 tcp sport 22 drop",
     "ip saddr 10.0.0.0/8 icmp type echo-request accept",
     "ip saddr @trusted tcp dport 80 accept",
+    # shapes the lint does not model must not be refused (#5478 review)
+    "tcp dport @webports accept",
+    "tcp dport . ip saddr @pairs accept",
+    "ip saddr . tcp dport { 10.0.0.1 . 80, 10.0.0.2 . 443 } accept",
+    "tcp dport vmap { 80 : accept, 443 : accept }",
+    "tcp dport 0x1f90 accept",
+    "ct state established,related accept",
+    'iifname { "eth1", "eth2" } accept',
+    'ip saddr 10.9.0.0/16 log prefix "spatium x " accept',
+    "ip saddr 10.0.0.0/8 tcp dport 8443 limit rate 10/second accept",
+    "tcp dport 8443 reject with tcp reset",
+    "ip6 saddr ::1 tcp dport 9100 accept",
+    "ip6 saddr 2001:db8::1-2001:db8::9 tcp dport 80 accept",
+    "meta l4proto { tcp, udp } accept",
+    "tcp dport 2222 drop",
+    "tcp dport 220 drop",
 ]
 
 
@@ -219,12 +235,26 @@ def test_sanitize_drops_only_nft_refused_lines() -> None:
     assert sanitize_firewall_extra(None) == (None, [])
 
 
+@pytest.mark.parametrize("line", _VALID_LINES)
+def test_sanitize_keeps_every_valid_line(line: str) -> None:
+    text = f"{line}\n"
+    assert sanitize_firewall_extra(text) == (text, [])
+
+
+def test_sanitize_keeps_a_host_name_nft_may_resolve() -> None:
+    # Refused on save, but a stored one may load where the lookup gives one
+    # address; only literal garbage (10.0.0.300) is dropped.
+    keep = "ip saddr example.com tcp dport 80 accept\n"
+    assert sanitize_firewall_extra(keep) == (keep, [])
+
+
 @pytest.mark.skipif(shutil.which("nft") is None, reason="nft not installed")
 @pytest.mark.parametrize("line", _VALID_LINES)
 def test_accepted_lines_pass_nft_check(line: str) -> None:
     # Every line the lint lets through as error-free must load in real nft.
     ruleset = (
-        "table inet t {\n set trusted { type ipv4_addr; }\n chain c {\n"
+        "table inet t {\n set trusted { type ipv4_addr; }\n set webports { type inet_service; }\n"
+        " set pairs { type inet_service . ipv4_addr; }\n chain c {\n"
         f" type filter hook input priority 0;\n {line}\n }}\n}}\n"
     )
     r = subprocess.run(
@@ -329,3 +359,21 @@ async def test_stored_refused_line_is_not_sent_to_the_node(db_session: AsyncSess
     ra = await _build_role_assignment(db_session, a)
     assert ra.firewall_extra == f"{good}\n"
     assert a.firewall_extra.startswith("tcp dport 99999")  # stored text untouched
+
+
+async def test_skipped_line_warning_is_logged_once_per_value(db_session: AsyncSession) -> None:
+    from structlog.testing import capture_logs
+
+    from app.api.v1.appliance.supervisor import _build_role_assignment
+
+    a = await _approved_appliance(db_session)
+    a.firewall_extra = "tcp dport 99999 accept\n"
+    await db_session.flush()
+    with capture_logs() as logs:
+        for _ in range(3):
+            await _build_role_assignment(db_session, a)
+    assert [e["event"] for e in logs].count("firewall_extra_lines_skipped") == 1
+    a.firewall_extra = "tcp dport 99998 accept\n"
+    with capture_logs() as logs:
+        await _build_role_assignment(db_session, a)
+    assert [e["event"] for e in logs].count("firewall_extra_lines_skipped") == 1

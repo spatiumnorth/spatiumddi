@@ -191,7 +191,15 @@ def _values_after(toks: list[str], idx: int) -> list[str]:
 
 
 def _port_value(text: str) -> int | None:
-    return int(text) if text.isascii() and text.isdigit() else None
+    if text.isascii() and text.isdigit():
+        return int(text)
+    # nft also takes hex integers (``0x1f90``).
+    if text.isascii() and text[:2].lower() == "0x" and len(text) > 2:
+        try:
+            return int(text, 16)
+        except ValueError:
+            return None
+    return None
 
 
 def _check_ports(i: int, toks: list[str], findings: list[LintFinding]) -> list[tuple[int, int]]:
@@ -202,6 +210,8 @@ def _check_ports(i: int, toks: list[str], findings: list[LintFinding]) -> list[t
         if t not in ("dport", "sport"):
             continue
         for el in _values_after(toks, idx):
+            if el.startswith("@"):  # named set — defined elsewhere, unverifiable
+                continue
             if el.isascii() and el.isalpha():
                 # Service name: nft resolves it via /etc/services at load time.
                 if el == "ssh":
@@ -262,16 +272,14 @@ def _check_addresses(i: int, toks: list[str], findings: list[LintFinding]) -> No
         for el in _values_after(toks, idx):
             why = _address_problem(el, version)
             if why:
-                # A dotless bare word may be a host name, which nft resolves at
-                # load time and may accept: refuse it on save, but don't drop a
-                # stored one on the read side (``nft_refuses`` stays False).
+                # A word with a letter in it may be a host name, which nft
+                # resolves at load time and loads when the lookup gives one
+                # address: refuse it on save, but don't drop a stored one on
+                # the read side (``nft_refuses`` stays False). Digits-and-dots
+                # (``10.0.0.300``) and anything with a colon are never names.
+                literal = ":" in el or all(ch.isdigit() or ch in "./-" for ch in el) and "." in el
                 findings.append(
-                    LintFinding(
-                        i,
-                        "error",
-                        f"invalid {t} value {el!r} — {why}",
-                        any(ch in el for ch in ".:"),
-                    )
+                    LintFinding(i, "error", f"invalid {t} value {el!r} — {why}", literal)
                 )
 
 
@@ -335,8 +343,15 @@ def _lint_line(i: int, line: str, findings: list[LintFinding]) -> None:
             )
 
     toks = [t for t, _ in body]
-    dports = _check_ports(i, toks, findings)
-    _check_addresses(i, toks, findings)
+    # A concatenation (``ip saddr . tcp dport { 10.0.0.1 . 80 }``) or a map
+    # (``tcp dport vmap { 22 : accept }``) puts more than one value in an
+    # element; this lint models only plain values, so it leaves those lines to
+    # ``nft -c`` rather than refuse something nft loads.
+    if ("." in toks) or any(t in ("vmap", "map") for t in toks) or ":" in toks:
+        dports: list[tuple[int, int]] = []
+    else:
+        dports = _check_ports(i, toks, findings)
+        _check_addresses(i, toks, findings)
 
     if any(a in toks for a in _BLOCKING_ACTIONS) and any(
         lo <= _MGMT_PORT <= hi for lo, hi in dports

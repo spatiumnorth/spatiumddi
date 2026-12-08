@@ -4058,6 +4058,10 @@ async def firewall_render_inputs(db: DB, row: Appliance) -> dict[str, Any]:
     }
 
 
+# appliance id -> sha256 of the firewall_extra a skipped-lines warning was logged for.
+_FIREWALL_EXTRA_WARNED: dict[str, str] = {}
+
+
 async def _build_role_assignment(db: DB, row: Appliance) -> SupervisorRoleAssignment:
     """Resolve the assigned roles + group identities for a supervisor
     heartbeat response. Best-effort — a missing group falls through
@@ -4147,11 +4151,16 @@ async def _build_role_assignment(db: DB, row: Appliance) -> SupervisorRoleAssign
     # admin read model keeps showing the stored text) and say why.
     firewall_extra, refused = sanitize_firewall_extra(row.firewall_extra)
     if refused:
-        logger.warning(
-            "firewall_extra_lines_skipped",
-            appliance_id=str(row.id),
-            findings=[f"line {f.line}: {f.message}" for f in refused],
-        )
+        # Once per stored value, not once per heartbeat (a node beats every
+        # few seconds and the value stays the same until an admin edits it).
+        stamp = hashlib.sha256((row.firewall_extra or "").encode()).hexdigest()
+        if _FIREWALL_EXTRA_WARNED.get(str(row.id)) != stamp:
+            _FIREWALL_EXTRA_WARNED[str(row.id)] = stamp
+            logger.warning(
+                "firewall_extra_lines_skipped",
+                appliance_id=str(row.id),
+                findings=[f"line {f.line}: {f.message}" for f in refused],
+            )
 
     return SupervisorRoleAssignment(
         roles=assigned_roles,
