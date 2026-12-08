@@ -2819,8 +2819,11 @@ function DnssecCard({
             : unmanagedNote}
         </div>
       )}
-      <div className="flex items-center justify-between gap-3">
-        <div>
+      <div
+        data-testid="dnssec-card-header"
+        className="flex flex-wrap items-center justify-between gap-3"
+      >
+        <div className="min-w-0 flex-1 basis-48">
           <div className="text-sm font-medium">DNSSEC</div>
           <div className="text-xs text-muted-foreground">
             {enabled ? (
@@ -2850,7 +2853,10 @@ function DnssecCard({
             )}
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div
+          data-testid="dnssec-card-actions"
+          className="flex min-w-0 max-w-full flex-wrap items-center gap-2 [&>button]:shrink-0 [&>button]:whitespace-nowrap"
+        >
           {enabled ? (
             <>
               <button
@@ -2882,7 +2888,7 @@ function DnssecCard({
               <select
                 value={policyId}
                 onChange={(e) => setPolicyId(e.target.value)}
-                className="rounded border bg-background px-2 py-1 text-xs"
+                className="min-w-0 max-w-full rounded border bg-background px-2 py-1 text-xs"
                 aria-label="DNSSEC signing policy"
                 title="DNSSEC signing policy (applied by BIND9 and Technitium; PowerDNS ignores it)"
                 {...permissionGate(isSuperadmin, NEEDS_SUPERADMIN)}
