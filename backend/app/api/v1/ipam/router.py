@@ -3779,6 +3779,11 @@ async def _sync_dns_record(
 
             # Honours the subnet's stored skip_reverse_zone opt-out (#2735).
             await ensure_reverse_zones_for_subnet(db, subnet, None)
+            if zone is not None and zone.view_id is not None:
+                # #5470 — the PTR goes into a reverse zone of the view of the
+                # zone the address is written to (#4797), which an additional
+                # zone of another view makes different from the subnet's.
+                await ensure_reverse_zones_for_subnet(db, subnet, None, view_zone_id=zone.id)
         except Exception:  # noqa: BLE001 — best-effort, don't block IP allocation
             pass
 
