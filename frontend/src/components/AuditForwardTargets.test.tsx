@@ -307,11 +307,18 @@ describe("Test result wording (#4237)", () => {
       ),
     ).toBeTruthy();
     expect(screen.queryByText(/^delivered to/)).toBeNull();
+    // Announced politely, the UDP caveat included (#5358).
+    expect(screen.getByRole("status").textContent).toContain(
+      "delivery cannot be confirmed",
+    );
   });
 
   it("a confirmed delivery still says delivered", async () => {
     await runTest({ status: "ok", target: "collector" });
     expect(screen.getByText("delivered to collector")).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toContain(
+      "delivered to collector",
+    );
   });
 });
 
@@ -351,7 +358,7 @@ describe("a Test result is announced (#4966)", () => {
     }
   });
 
-  it("does not announce a successful Test", async () => {
+  it("announces a successful Test politely, not as an alert (#5358)", async () => {
     api.test.mockResolvedValue({
       status: "ok",
       target: "collector.example.test",
@@ -374,6 +381,7 @@ describe("a Test result is announced (#4966)", () => {
     });
     await screen.findByText(/delivered to/);
     expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("status").textContent).toContain("delivered to");
   });
 });
 
