@@ -1288,6 +1288,13 @@ no-op. A request carrying both the full set and deltas for one relationship,
 or the same id in its add and remove, is refused with 422. An empty body
 changes nothing and writes no audit row.
 
+The Edit Blocking List dialog saves the list's own fields and its scope in
+one request, `PUT /api/v1/dns/blocklists/{id}/edit` with a body of
+`{"blocklist": {…}, "assignments": {…}}` (the two halves take what
+`PUT /api/v1/dns/blocklists/{id}` and `…/assignments` take). It applies both
+or neither: a refused scope, such as a view another client deleted, stores
+none of the list's changes and writes no audit row (#5430).
+
 A **view** is a set of clients, identified by source address. `match_clients`
 is a BIND address-match-list: addresses, CIDR prefixes, a named ACL from
 the ACLs tab, or one of `any` / `none` / `localhost` / `localnets`, each

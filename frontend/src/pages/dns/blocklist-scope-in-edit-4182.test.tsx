@@ -121,4 +121,27 @@ describe("blocklist scope lives in Edit (#4182)", () => {
     expect(update).not.toHaveBeenCalled();
     expect(updateAssignments).not.toHaveBeenCalled();
   });
+
+  it("a field change and a scope change go in one request (#5430)", async () => {
+    open();
+    await userEvent.click(
+      await screen.findByRole("button", { name: /Edit blocking list/ }),
+    );
+    const name = await screen.findByDisplayValue("ads-list");
+    await userEvent.clear(name);
+    await userEvent.type(name, "ads-2");
+    await userEvent.click(screen.getByRole("checkbox", { name: /guest/ }));
+    await userEvent.click(screen.getByRole("button", { name: /^Save/ }));
+    await waitFor(() => expect(edit).toHaveBeenCalled());
+    // A refused scope must store none of the list's edits, so the list's
+    // fields never travel in a request of their own.
+    expect(edit).toHaveBeenCalledTimes(1);
+    expect(edit).toHaveBeenCalledWith(
+      "l1",
+      { name: "ads-2" },
+      { add_view_ids: ["v1"] },
+    );
+    expect(update).not.toHaveBeenCalled();
+    expect(updateAssignments).not.toHaveBeenCalled();
+  });
 });

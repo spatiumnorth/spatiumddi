@@ -13,10 +13,23 @@ from httpx import AsyncClient
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import agent_wake
+from app.core.agent_wake import dns_group_channel
 from app.core.security import create_access_token, hash_password
 from app.models.audit import AuditLog
 from app.models.auth import User
-from app.models.dns import DNSBlockList, DNSServerGroup, DNSView
+from app.models.dns import DNSBlockList, DNSBlockListEntry, DNSServerGroup, DNSView
+
+
+@pytest.fixture
+def published(monkeypatch: pytest.MonkeyPatch) -> list[set[str]]:
+    sent: list[set[str]] = []
+
+    async def fake(*channels: str) -> None:
+        sent.append(set(channels))
+
+    monkeypatch.setattr(agent_wake, "publish_wake", fake)
+    return sent
 
 
 async def _admin(db: AsyncSession, superadmin: bool = True) -> dict[str, str]:
@@ -116,3 +129,68 @@ async def test_edit_requires_superadmin(client: AsyncClient, db_session: AsyncSe
         f"/api/v1/dns/blocklists/{lid}/edit", headers=h, json={"blocklist": {"description": "x"}}
     )
     assert r.status_code == 403, r.text
+
+
+@pytest.mark.asyncio
+async def test_edit_wakes_the_group_it_joins_and_the_one_it_leaves(
+    client: AsyncClient, db_session: AsyncSession, published: list[set[str]]
+) -> None:
+    h, lid, g, _ = await _setup(client, db_session)
+    g2 = DNSServerGroup(name=f"g5430b-{uuid.uuid4().hex[:6]}")
+    db_session.add(g2)
+    await db_session.flush()
+    url = f"/api/v1/dns/blocklists/{lid}/edit"
+    r = await client.put(url, headers=h, json={"assignments": {"server_group_ids": [str(g.id)]}})
+    assert r.status_code == 200, r.text
+    published.clear()
+    r = await client.put(
+        url,
+        headers=h,
+        json={
+            "blocklist": {"description": "moved"},
+            "assignments": {
+                "add_server_group_ids": [str(g2.id)],
+                "remove_server_group_ids": [str(g.id)],
+            },
+        },
+    )
+    assert r.status_code == 200, r.text
+    woke = set().union(*published)
+    assert dns_group_channel(g2.id) in woke, "the joined group was not woken"
+    assert dns_group_channel(g.id) in woke, "the group left behind was not woken"
+
+
+@pytest.mark.asyncio
+async def test_refused_edit_wakes_nothing_and_undoes_the_feed_restamp(
+    client: AsyncClient, db_session: AsyncSession, published: list[set[str]]
+) -> None:
+    """A refusal raised after the wildcard restamp's UPDATE ran undoes it too."""
+    h, lid, g, _ = await _setup(client, db_session)
+    url = f"/api/v1/dns/blocklists/{lid}/edit"
+    r = await client.put(url, headers=h, json={"assignments": {"server_group_ids": [str(g.id)]}})
+    assert r.status_code == 200, r.text
+    db_session.add(
+        DNSBlockListEntry(
+            list_id=uuid.UUID(lid), domain="feed.example.com", source="feed", is_wildcard=False
+        )
+    )
+    await db_session.commit()
+    published.clear()
+    r = await client.put(
+        url,
+        headers=h,
+        json={
+            "blocklist": {"feed_wildcard_mode": "always"},
+            "assignments": {"add_view_ids": [str(uuid.uuid4())]},
+        },
+    )
+    assert r.status_code == 404, r.text
+    assert published == []
+    await db_session.rollback()
+    bl = await db_session.get(DNSBlockList, uuid.UUID(lid))
+    await db_session.refresh(bl)
+    assert bl.feed_wildcard_mode == "by_syntax"
+    wild = await db_session.scalar(
+        select(DNSBlockListEntry.is_wildcard).where(DNSBlockListEntry.list_id == uuid.UUID(lid))
+    )
+    assert wild is False
