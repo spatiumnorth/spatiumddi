@@ -197,6 +197,16 @@ class RuleIn(BaseModel):
             raise ValueError(
                 "a rule may not DROP port 22 (ssh) — the mgmt floor is not " "removable by a rule"
             )
+        if self.protocol in ("icmp", "icmpv6"):
+            if self.ports:
+                raise ValueError(f"{self.protocol} has no ports; leave ports empty")
+            if (self.protocol == "icmp" and self.family == "v6") or (
+                self.protocol == "icmpv6" and self.family == "v4"
+            ):
+                raise ValueError(
+                    f"{self.protocol} can never match family {self.family!r}; "
+                    f"use {'v4' if self.protocol == 'icmp' else 'v6'} or both"
+                )
         if self.source_kind == "cidr":
             if not self.source_cidrs:
                 raise ValueError("source_kind='cidr' requires source_cidrs")
