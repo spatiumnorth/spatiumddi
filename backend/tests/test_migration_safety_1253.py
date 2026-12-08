@@ -15,7 +15,9 @@ from app.models.audit import AuditLog
 _SCRIPT = pathlib.Path(__file__).resolve().parents[2] / "scripts" / "lint_migrations.py"
 
 # The dev container copies only ``backend/``; CI tests from a full checkout.
-_needs_script = pytest.mark.skipif(not _SCRIPT.exists(), reason="scripts/ not in this checkout")
+_needs_script = pytest.mark.skipif(
+    not _SCRIPT.exists(), reason="scripts/ not in this checkout"
+)
 
 
 def _linter():
@@ -80,6 +82,25 @@ def test_predicate_with_its_own_parentheses_is_still_seen(tmp_path):
         "        postgresql_where=sa.text(\"lower(trim(name)) <> ')'\"),\n"
         "        postgresql_concurrently=True,\n"
         "    )\n"
+    )
+    assert _rules(tmp_path, body) == ["create_index_blocking", "create_index_blocking"]
+
+
+@_needs_script
+def test_apostrophe_in_a_comment_does_not_hide_the_call(tmp_path):
+    # QA on #4094: a quote inside a ``#`` comment was read as the start of a
+    # string, so the call never closed and a blocking build passed. A ``#``
+    # inside a real string is still part of the string.
+    body = (
+        "def upgrade():\n"
+        "    op.create_index(\n"
+        '        "ix_t",\n'
+        '        "dhcp_lease",\n'
+        '        ["x"],\n'
+        "        # Postgres can't build this one concurrently here\n"
+        '        postgresql_where=sa.text("x > 0"),\n'
+        "    )\n"
+        '    op.create_index("ix_u", "dhcp_lease", ["y"], postgresql_where=sa.text("y <> \'#\'"))\n'
     )
     assert _rules(tmp_path, body) == ["create_index_blocking", "create_index_blocking"]
 

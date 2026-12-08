@@ -194,7 +194,8 @@ class _DDLCall:
 def _unsafe_ddl_calls(content: str) -> Iterator[_DDLCall]:
     """Yield each create_index / create_foreign_key / create_check_constraint
     call with its whole argument text. Parentheses are balanced at any depth,
-    and those inside string literals are skipped, so a predicate like
+    and those inside string literals and ``#`` comments are skipped, so a
+    predicate like
     ``sa.text("state IN ('a', 'b')")`` keeps a later
     ``postgresql_concurrently=True`` inside the call (a regex can only count
     a fixed nesting depth, which is how such a call went unseen)."""
@@ -207,6 +208,12 @@ def _unsafe_ddl_calls(content: str) -> Iterator[_DDLCall]:
                     i += 1
                 elif c == quote:
                     quote = ""
+            elif c == "#":
+                # A comment runs to the end of the line; an apostrophe in
+                # one ("can't") must not open a string that hides the call.
+                nl = content.find("\n", i)
+                i = len(content) if nl == -1 else nl
+                continue
             elif c in "'\"":
                 quote = c
             elif c == "(":
@@ -494,9 +501,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     findings = scan_all()
-    scanned = sum(
-        1 for p in MIGRATIONS_DIR.glob("*.py") if p.name != "__init__.py"
-    )
+    scanned = sum(1 for p in MIGRATIONS_DIR.glob("*.py") if p.name != "__init__.py")
 
     if args.baseline:
         write_baseline(findings)
