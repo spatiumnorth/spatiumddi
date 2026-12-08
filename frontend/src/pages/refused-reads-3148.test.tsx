@@ -140,7 +140,7 @@ describe("refused reads are not shown as results (#3148)", () => {
         onClose={() => {}}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /^Stats/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /^Stats/ }));
     await act(async () => {
       await new Promise((r) => setTimeout(r, 100));
     });
@@ -181,7 +181,7 @@ describe("refused reads are not shown as results (#3148)", () => {
         onClose={() => {}}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /^Stats/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /^Stats/ }));
     await act(async () => {
       await new Promise((r) => setTimeout(r, 100));
     });

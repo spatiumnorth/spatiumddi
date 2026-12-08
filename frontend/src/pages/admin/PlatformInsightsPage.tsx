@@ -1,4 +1,5 @@
 import { countNoun } from "@/lib/count-noun";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -728,8 +729,9 @@ export function PlatformInsightsPage() {
         </div>
 
         <div className="border-b">
-          <div className="flex gap-1">
+          <div className="flex gap-1" {...tabListProps("Insights sections")}>
             <button
+              {...tabButtonProps(tab === "postgres")}
               onClick={() => setTab("postgres")}
               className={cn(
                 "border-b-2 px-3 py-2 text-sm font-medium -mb-px transition-colors",
@@ -742,6 +744,7 @@ export function PlatformInsightsPage() {
               Postgres
             </button>
             <button
+              {...tabButtonProps(tab === "redis")}
               onClick={() => setTab("redis")}
               className={cn(
                 "border-b-2 px-3 py-2 text-sm font-medium -mb-px transition-colors",
@@ -754,6 +757,7 @@ export function PlatformInsightsPage() {
               Redis
             </button>
             <button
+              {...tabButtonProps(tab === "containers")}
               onClick={() => setTab("containers")}
               className={cn(
                 "border-b-2 px-3 py-2 text-sm font-medium -mb-px transition-colors",
@@ -766,6 +770,7 @@ export function PlatformInsightsPage() {
               Containers
             </button>
             <button
+              {...tabButtonProps(tab === "services")}
               onClick={() => setTab("services")}
               className={cn(
                 "border-b-2 px-3 py-2 text-sm font-medium -mb-px transition-colors",
@@ -778,6 +783,7 @@ export function PlatformInsightsPage() {
               Services
             </button>
             <button
+              {...tabButtonProps(tab === "conformity")}
               onClick={() => setTab("conformity")}
               className={cn(
                 "border-b-2 px-3 py-2 text-sm font-medium -mb-px transition-colors",
@@ -790,6 +796,7 @@ export function PlatformInsightsPage() {
               Conformity
             </button>
             <button
+              {...tabButtonProps(tab === "copilot")}
               onClick={() => setTab("copilot")}
               className={cn(
                 "border-b-2 px-3 py-2 text-sm font-medium -mb-px transition-colors",
