@@ -773,8 +773,9 @@ def _render_rate_limit_block(opts: dict[str, Any]) -> str:
     options{} block is byte-identical for groups that haven't opted in.
 
     Emitted inside ``options {}``: ``minimal-responses``, ``tcp-clients``,
-    ``clients-per-query``, ``max-clients-per-query`` (each only when set), and
-    the ``rate-limit { … }`` stanza (only when ``rrl_enabled``)."""
+    ``clients-per-query``, ``max-clients-per-query``, ``recursive-clients``
+    (each only when set), ``stale-answer-enable`` with its TTLs (#3567, only
+    when ``serve_stale_enabled``), and the ``rate-limit { … }`` stanza (only when ``rrl_enabled``)."""
     lines: list[str] = []
     if opts.get("minimal_responses"):
         lines.append("    minimal-responses yes;")
@@ -782,10 +783,17 @@ def _render_rate_limit_block(opts: dict[str, Any]) -> str:
         ("tcp_clients", "tcp-clients"),
         ("clients_per_query", "clients-per-query"),
         ("max_clients_per_query", "max-clients-per-query"),
+        ("recursive_clients", "recursive-clients"),
     ):
         val = opts.get(key)
         if val is not None:
             lines.append(f"    {directive} {int(val)};")
+    if opts.get("serve_stale_enabled"):
+        lines.append("    stale-answer-enable yes;")
+        if opts.get("stale_answer_ttl") is not None:
+            lines.append(f"    stale-answer-ttl {int(opts['stale_answer_ttl'])};")
+        if opts.get("max_stale_ttl") is not None:
+            lines.append(f"    max-stale-ttl {int(opts['max_stale_ttl'])};")
     if opts.get("rrl_enabled"):
         rrl = [
             "    rate-limit {",
@@ -3193,6 +3201,31 @@ def _zonestatus_signed_serial(out: str) -> int | None:
         key, _, value = line.strip().partition(":")
         if key == "signed serial" and value.strip().isdigit():
             return int(value.strip())
+    return None
+
+
+def _zonestatus_time(out: str, key: str) -> str | None:
+    """A timestamp line from ``rndc zonestatus`` as ISO-8601 UTC, or None.
+
+    named prints ``next refresh:`` / ``expires:`` / ``last loaded:`` as an
+    RFC 1123 date (``Thu, 12 Oct 2023 11:46:35 GMT``); a zone that has not
+    transferred yet has no ``expires:`` line at all, which stays None rather
+    than a made-up time (#4732).
+    """
+    from datetime import UTC  # noqa: PLC0415
+    from email.utils import parsedate_to_datetime  # noqa: PLC0415
+
+    for line in out.splitlines():
+        k, _, value = line.strip().partition(":")
+        if k != key or not value.strip():
+            continue
+        try:
+            parsed = parsedate_to_datetime(value.strip())
+        except (TypeError, ValueError):
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC).isoformat()
     return None
 
 
@@ -6532,43 +6565,96 @@ class Bind9Driver(DriverBase):
 
     # #5025 — a run of ops for one zone shares one RFC 2136 message (one
     # connection, one pair of SOA reads, one zone transaction in named) up to
-    # these bounds; the message stays well under the 64 KiB TCP limit.
+    # these bounds. #5251 — named numbers each message that does not carry a
+    # later SOA itself, so a change (the ops of one zone with one
+    # ``target_serial``) that reaches it in two messages is served one serial
+    # past its target. The bounds therefore only ever close a message BETWEEN
+    # two changes; a change larger than them goes in a message of its own, cut
+    # only at ``_MESSAGE_MAX_BYTES``, which keeps the message under the 65,535
+    # bytes a DNS message over TCP can carry (``_op_size`` is an upper bound of
+    # each op's wire size, and the header, SOA and TSIG fit in the rest).
     _BATCH_MAX_OPS = 200
     _BATCH_MAX_BYTES = 40_000
+    _MESSAGE_MAX_BYTES = 60_000
 
     def plan_op_batches(self, ops: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-        """Group consecutive RRset ops of one zone (#5025); order is untouched.
+        """Group the RRset ops of one zone into messages (#5025, #5251).
 
         Only an op whose whole effect is its own RRset batches. Anything else
         is a run of one, applied exactly as before: DNSSEC ops, the older
         per-value payloads, and an op that can change the zone's apex (the apex
         NS set, or an address the apex glue depends on), whose bookkeeping
-        reads what named serves between ops."""
-        batches: list[list[dict[str, Any]]] = []
-        run: list[dict[str, Any]] = []
-        run_zone: str | None = None
-        run_bytes = 0
+        reads what named serves between ops. Such an op is a barrier for its
+        zone: no run of that zone reaches across it.
+
+        A zone's ops keep their order. Ops of DIFFERENT zones do not: an op is
+        added to the open run of its zone even when ops of other zones came in
+        between, and the run is applied where its first op stood. Zones are
+        independent in named, and a lease's forward and reverse ops arrive
+        interleaved (one A, one PTR, …) under one serial per zone; kept in
+        page order each forward op would be a message of its own, and the zone
+        would be served one serial past its target per op after the first."""
+        entries: list[tuple[str | None, list[dict[str, Any]]]] = []
+        open_runs: dict[str, list[dict[str, Any]]] = {}
         apex_cache: dict[str, tuple[str, set[str]] | None] = {}
         for op in ops:
             zone = self._batchable_zone(op, apex_cache)
-            size = _op_size(op) if zone is not None else 0
-            if run and (
-                zone is None
-                or zone != run_zone
-                or len(run) >= self._BATCH_MAX_OPS
-                or run_bytes + size > self._BATCH_MAX_BYTES
-            ):
-                batches.append(run)
-                run, run_zone, run_bytes = [], None, 0
             if zone is None:
-                batches.append([op])
+                barrier = op.get("zone_name")
+                if barrier:
+                    open_runs.pop(str(barrier).rstrip(".").lower(), None)
+                else:
+                    open_runs.clear()
+                entries.append((None, [op]))
                 continue
+            run = open_runs.get(zone)
+            if run is None:
+                run = open_runs[zone] = []
+                entries.append((zone, run))
             run.append(op)
-            run_zone = zone
-            run_bytes += size
-        if run:
-            batches.append(run)
+        batches: list[list[dict[str, Any]]] = []
+        for zone, run in entries:
+            batches.extend([run] if zone is None else self._pack_run(run))
         return batches
+
+    def _pack_run(self, run: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+        """Cut one zone's run into messages, never inside a change (#5251)
+        unless the change alone exceeds ``_MESSAGE_MAX_BYTES``."""
+        changes: list[list[dict[str, Any]]] = []
+        for op in run:
+            if changes and changes[-1][-1].get("target_serial") == op.get("target_serial"):
+                changes[-1].append(op)
+            else:
+                changes.append([op])
+        messages: list[list[dict[str, Any]]] = []
+        cur: list[dict[str, Any]] = []
+        cur_bytes = 0
+        for change in changes:
+            size = sum(_op_size(op) for op in change)
+            if cur and (
+                len(cur) + len(change) > self._BATCH_MAX_OPS
+                or cur_bytes + size > self._BATCH_MAX_BYTES
+            ):
+                messages.append(cur)
+                cur, cur_bytes = [], 0
+            if len(change) <= self._BATCH_MAX_OPS and size <= self._BATCH_MAX_BYTES:
+                cur.extend(change)
+                cur_bytes += size
+                continue
+            # A change over the bounds: a message (or more) of its own.
+            part: list[dict[str, Any]] = []
+            part_bytes = 0
+            for op in change:
+                op_bytes = _op_size(op)
+                if part and part_bytes + op_bytes > self._MESSAGE_MAX_BYTES:
+                    messages.append(part)
+                    part, part_bytes = [], 0
+                part.append(op)
+                part_bytes += op_bytes
+            messages.append(part)
+        if cur:
+            messages.append(cur)
+        return messages
 
     def _batchable_zone(
         self, op: dict[str, Any], apex_cache: dict[str, tuple[str, set[str]] | None]
@@ -6779,6 +6865,51 @@ class Bind9Driver(DriverBase):
             keys = [k for k in keys if k not in skip]
         served = _parallel_map(lambda k: self._served_soa(k + ".")[2], keys)
         return {k: v for k, v in zip(keys, served) if v is not None}
+
+    def periodic_secondary_state(self) -> list[dict[str, Any]]:
+        """One entry per secondary / stub zone named holds a copy of (#4732):
+        the serial it serves, when its next refresh and its expiry are due
+        (``rndc zonestatus``), and the SOA timers it is running on (read off
+        the SOA it serves, since a secondary runs on the primary's, not the
+        control plane's).
+
+        ``expires`` is the last successful refresh plus the SOA expire, so the
+        control plane derives the time of the last transfer that worked from
+        it; a zone that never transferred has no ``expires`` and reports
+        ``null`` for it, never a guess. rndc names no failure reason, so
+        none is reported. A zone named has dropped (``zone not loaded``:
+        expired, or never transferred) is reported ``loaded: false``; one
+        ``rndc`` cannot answer for any other way is left out. The reads run
+        on the bounded apply pool.
+        """
+        if not shutil.which("rndc"):
+            return []
+        keys = list(getattr(self, "_rendered_secondaries", []))
+
+        def read(key: str) -> dict[str, Any] | None:
+            scopes = self._zone_rndc_scopes(key + ".")
+            rc, out, err = _rndc_run(self._rndc_base(), "zonestatus", *scopes[0])
+            if rc != 0:
+                # named drops a secondary copy that expired (and one that has
+                # not transferred yet) and then answers ``zone not loaded``:
+                # that is the state to report, not silence, or the control
+                # plane keeps judging the last snapshot taken before it expired.
+                if "not loaded" in f"{out}\n{err}":
+                    return {"zone_name": key, "loaded": False}
+                return None
+            soa = self._served_soa(key + ".")[0]
+            return {
+                "zone_name": key,
+                "serial": _zonestatus_serial(out),
+                "expires_at": _zonestatus_time(out, "expires"),
+                "next_refresh_at": _zonestatus_time(out, "next refresh"),
+                "last_loaded_at": _zonestatus_time(out, "last loaded"),
+                "soa_refresh": int(soa.refresh) if soa is not None else None,
+                "soa_retry": int(soa.retry) if soa is not None else None,
+                "soa_expire": int(soa.expire) if soa is not None else None,
+            }
+
+        return [r for r in _parallel_map(read, keys) if r is not None]
 
     def _apex_state(self, key: str) -> dict[str, Any] | None:
         """The apex inputs noted for zone ``key``: as the last op left them,

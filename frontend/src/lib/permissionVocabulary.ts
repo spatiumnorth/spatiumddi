@@ -67,6 +67,7 @@ export const GRANT_RESOURCE_TYPES = [
   "dnsbl",
   "e911_location",
   "e911_resolution_log",
+  "icon",
   "looking_glass_collector",
   "manage_asns",
   "manage_domains",
@@ -96,4 +97,5 @@ export const GRANT_RESOURCE_TYPES = [
   "fortinet_firewall",
   "netbird_instance",
   "firewall_feed",
+  "ddi_mirror_target",
 ] as const;

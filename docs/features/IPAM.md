@@ -54,7 +54,7 @@ Both IP blocks and subnets are displayed in a **tree view** in the UI, mirroring
 
 ```
 Subnet
-  id, space_id, block_id (nullable)
+  id, space_id, block_id (required, ON DELETE RESTRICT)
   network: cidr              -- e.g., 10.1.2.0/24
   name, description
   
@@ -177,6 +177,35 @@ IPAddress
 ```
 
 Returns the allocated IPAddress. Allocation is atomic (uses DB-level `SELECT ... FOR UPDATE` on the subnet row to prevent race conditions). The picker skips network/broadcast placeholders and any IP inside a dynamic DHCP pool.
+
+### Icons (#5022)
+
+An IP address can carry an optional built-in icon, drawn first in the address table, in the
+detail modal header and in the edit forms. It is a display aid only: an icon never carries meaning
+alone (the hostname, role and device class stay), it adds no DNS record, and choosing one does not
+stamp `user_modified_at`, so integration reconcilers still own the row's other fields.
+
+The API returns three fields on every address: `icon` (your explicit choice, `mdi:<name>` or
+null), `effective_icon` (what to draw) and `icon_source` (`explicit`, `device_class`, `ip_role`
+or `none`). With no explicit icon the server resolves, first match wins: the device-class default
+(the class, then the device type, matched case-insensitively), then the IP-role default (gateway,
+bmc, lb, ...). An ordinary host with an unknown class gets no icon rather than a placeholder.
+
+* Set it in the address create / edit forms, or for many rows in bulk edit (**Automatic** clears
+  it). Through the API, send `icon` on create, `PUT /ipam/addresses/{id}`, the next-IP allocator
+  or `POST /ipam/addresses/bulk-edit` (`""` or null clears on create and update; bulk edit
+  clears on `""` only, as for `role`, because null there means "leave this field alone"). Setting one needs the write
+  permission the row already takes.
+* `GET /api/v1/icons/catalog?q=&page=&page_size=` lists the names the API accepts (about 7,000
+  from the Material Design Icons community set, brand logos excluded); an unknown name is a 422.
+* The shipped device-class and IP-role defaults are editable in
+  **Settings -> Icons** (`GET|PUT|DELETE /api/v1/icons/defaults`). A row is stored only for an
+  entry you changed, so a later change to a shipped mapping still reaches entries you never
+  touched. Changing a mapping needs the `icon` permission (superadmin by default).
+* The explicit icon is in the IPAM CSV / JSON / XLSX export and import (`icon` column); an
+  unknown name skips that row with the reason. A column toggle hides the icon column per user.
+* Copilot: `find_icons` searches the catalog, `propose_set_icon` stages a change (you click
+  Apply), and `find_ip` / `find_ip_addresses` return `effective_icon`.
 
 ### Wake-on-LAN (#533)
 
@@ -1008,7 +1037,12 @@ hand-picked set, or `all_matching=true` with the report filter to
 deprecate every matching row in one shot (capped at `MAX_BULK_DEPRECATE`
 = 5000; the response `capped` flag tells the operator to re-run for the
 remainder). System placeholders and DHCP mirrors are skipped even if an
-id slips through. **Deprecating does not free the address (#2421):** a
+id slips through. Each row is held to the caller's write grants; a caller
+who may write only some subnets or an address set gets every other
+matching row back as skipped (#5160): `skipped_count` counts all of them,
+`skipped_not_permitted` those outside the caller's write grants, and
+`skipped` lists by id (at most 5000) only the rows of subnets the caller
+may read. **Deprecating does not free the address (#2421):** a
 `deprecated` row is a retained record, so it still counts as allocated on
 its subnet and Next available never offers it. Delete the row to give the
 address back. The page lives at **Stale IPs** in the sidebar.
@@ -1018,6 +1052,14 @@ holds at least `threshold_percent` (re-used as a raw count) allocated
 IPs older than `threshold_days` (default 90). It reads the same signal
 but excludes never-seen rows so the passive feed stays high-confidence;
 operators chase the full list, including never-seen, from the report.
+
+### Where a subnet's auto reverse zone goes (#5145, #5146, #5147)
+
+A subnet's reverse zone is made where its PTRs are written:
+
+- **In its forward zone's view** (#4941), whether the subnet names that zone itself or inherits it from its block or space (#5145). A zone of the same name pinned to another view is not the subnet's.
+- **Never inside a wider reverse zone of the group** (#5146). A server answers a name from the deepest zone it holds, so a `/24` zone made inside a `/16` reverse zone (or inside a forwarder, secondary or stub of the group) would silently take the range over. The covering zone owns the names: no zone is made, and the PTRs go into it when it is a primary. Under a forwarder, secondary or stub no PTR is written, and the subnet's Sync DNS preview names the zone that owns the names.
+- **With its forward zone** (#5147). Edit Zone moving a forward zone to another view, or to no view, re-pins the auto reverse zones of its subnets the same way, each with its own audit row. The move is refused whole (409), naming the zone, if a zone of that name already stands in the target view, or if an aggregated reverse zone it would carry also holds the PTRs of a subnet whose forward zone stays in the old view (move that zone too, or move to no view, which serves the shared zone in every view).
 
 ### Reverse-DNS auto-population (issue #41)
 
@@ -2147,7 +2189,10 @@ columns; ``force=True`` overwrites unconditionally, except that
 tags and custom fields are merged (the template's keys win, keys the
 template does not hold stay, #4420), and is the path
 ``/reapply-all`` uses to refresh drift across every recorded
-instance (cap 200). ``IPBlockCreate.template_id`` /
+instance (at most 200 changed per call; instances come in a fixed
+order and one that already matches the template does not count, so a
+rerun reaches the rest and ``instances_remaining`` says how many,
+#5106). ``IPBlockCreate.template_id`` /
 ``SubnetCreate.template_id`` add optional pre-fill on the create
 paths; carrier rows now carry an ``applied_template_id`` SET-NULL
 FK so a "reapply across instances" sweep can find every row touched.
@@ -2204,13 +2249,19 @@ already wires this up for every delete / allocate / create flow.
   *or* subnets returns `409` with a breakdown (*"Block 10.0.0.0/8
   still contains 3 child block(s) and 5 subnet(s)"*).
   `backend/app/api/v1/ipam/router.py`.
-- **Subnet delete refused when non-empty.** A subnet with user-owned
-  IPs (anything other than `network`, `broadcast`, `orphan`, or
-  DHCP-lease-mirrored `auto_from_lease` rows) or any DHCP scope
-  attached is rejected with `409`. Pass `?force=true` to cascade;
-  the same pre-delete cleanup (WinRM remove-scope, Kea bundle
-  rebuild) still runs so nothing is orphaned on a running server.
-  `backend/app/api/v1/ipam/router.py`.
+- **Subnet delete refused when non-empty — permanent delete only.**
+  The default `DELETE /api/v1/ipam/subnets/{id}` is a soft delete: it
+  moves the subnet and its DHCP scopes to the Trash, where they can be
+  restored, and never refuses, whatever the subnet holds. Only the
+  permanent delete (`?permanent=true`, super-admin only) checks for
+  contents: a subnet with user-owned IPs (anything other than
+  `network`, `broadcast`, `orphan`, or DHCP-lease-mirrored
+  `auto_from_lease` rows) or any DHCP scope attached is rejected with
+  `409`. Pass `?permanent=true&force=true` to cascade; the same
+  pre-delete cleanup (WinRM remove-scope, Kea bundle rebuild) still
+  runs so nothing is orphaned on a running server. See also
+  [Troubleshooting: Subnet delete is refused](../TROUBLESHOOTING.md#subnet-delete-is-refused).
+  `backend/app/services/ai/operations_risky.py` (`delete_subnet`).
 
 ### Block hierarchy
 

@@ -1243,6 +1243,7 @@ def require_any_resource_or_scoped(
     instance_routes: dict[str, tuple[str, str, frozenset[str], frozenset[str]]] | None = None,
     route_types: dict[str, tuple[str, ...]] | None = None,
     audit_types: dict[str, str] | None = None,
+    scoped_read_routes: dict[str, frozenset[str]] | None = None,
 ) -> Callable[..., Awaitable[User]]:
     """Router gate that also admits instance-scoped delegates.
 
@@ -1278,6 +1279,12 @@ def require_any_resource_or_scoped(
     rows are audited under, where that is not the permission's type (the plan
     routes: gated on ``ip_block``, audited as ``subnet_plan``); a refusal on it
     is written under that type. Used with ``route_types`` only.
+
+    ``scoped_read_routes`` (#5206) maps a type to the ``"GET /path"`` templates
+    that name a child of that type's resources by the child's own id (an
+    address, whose subnet is not in the path), admitted for a ``read`` when the
+    caller holds ANY read grant on the type. Like ``instance_routes``'
+    collection route, the handler must then check the grant against the row.
     """
 
     async def _dep(
@@ -1310,6 +1317,10 @@ def require_any_resource_or_scoped(
             request, current_user, method_action, instance_routes
         ):
             return current_user
+        if method_action == "read" and scoped_read_routes:
+            for rt, routes in scoped_read_routes.items():
+                if key in routes and _has_any_read_grant(current_user, rt):
+                    return current_user
         if route_types is not None:
             first = needed[0] if needed else "*"
             await _record_denial(
