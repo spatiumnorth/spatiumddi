@@ -111,6 +111,7 @@ import {
   type SecurityDashboardSummary,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { tabListProps, tabProps } from "@/components/ui/tabs";
 import { countNoun } from "@/lib/count-noun";
 import { includeInUtilization } from "@/lib/utilization";
 import { useSessionState } from "@/lib/useSessionState";
@@ -2113,7 +2114,10 @@ export function DashboardPage() {
             subsystem-scoped panels (charts, server lists, integration
             status) without overcrowding the home view. */}
         <div className="border-b overflow-x-auto">
-          <div className="flex gap-1 min-w-max whitespace-nowrap">
+          <div
+            className="flex gap-1 min-w-max whitespace-nowrap"
+            {...tabListProps("Dashboard sections")}
+          >
             {(
               [
                 { key: "overview", label: "Overview", Icon: Activity },
@@ -2142,6 +2146,7 @@ export function DashboardPage() {
                 <button
                   key={key}
                   type="button"
+                  {...tabProps("dashboard", key, tab === key)}
                   onClick={() => selectTab(key)}
                   className={cn(
                     "inline-flex shrink-0 items-center gap-1.5 border-b-2 px-3 py-2 text-sm font-medium -mb-px transition-colors",
