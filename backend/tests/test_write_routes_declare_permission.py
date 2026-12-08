@@ -155,6 +155,7 @@ NO_PERMISSION_DEPENDENCY: dict[str, str] = {
     "PATCH /api/v1/conformity/policies/{policy_id}": "_require_admin in the handler",
     "DELETE /api/v1/conformity/policies/{policy_id}": "_require_admin in the handler",
     "POST /api/v1/conformity/policies/{policy_id}/evaluate": "_require_admin in the handler",
+    "POST /api/v1/conformity/policies/{policy_id}/clone": "_require_admin in the handler",
     "POST /api/v1/appliance/firewall/policies": "_require_admin in the handler (appliance/firewall.py)",
     "PATCH /api/v1/appliance/firewall/policies/{policy_id}": "_require_admin in the handler",
     "DELETE /api/v1/appliance/firewall/policies/{policy_id}": "_require_admin in the handler",

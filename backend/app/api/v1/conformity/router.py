@@ -41,6 +41,7 @@ from app.services.conformity.checks import (
     CHECK_CATALOG,
     CHECK_REGISTRY,
 )
+from app.services.conformity.clone import clone_policy_row
 from app.services.conformity.current import (
     current_status_counts,
     retire_pass_if_rescoped,
@@ -344,22 +345,8 @@ async def clone_policy(
     src = await db.get(ConformityPolicy, policy_id)
     if src is None:
         raise HTTPException(status_code=404, detail="Policy not found")
-    name = (body.name if body else None) or f"Copy of {src.name}"[:255]
-    p = ConformityPolicy(
-        name=name,
-        description=src.description,
-        framework=src.framework,
-        reference=src.reference,
-        severity=src.severity,
-        target_kind=src.target_kind,
-        target_filter=dict(src.target_filter or {}),
-        check_kind=src.check_kind,
-        check_args=dict(src.check_args or {}),
-        enabled=False,
-        eval_interval_hours=src.eval_interval_hours,
-        fail_alert_rule_id=src.fail_alert_rule_id,
-        is_builtin=False,
-    )
+    p = clone_policy_row(src, body.name if body else None)
+    name = p.name
     db.add(p)
     await db.flush()
     db.add(

@@ -104,3 +104,20 @@ async def test_clone_requires_admin(client: AsyncClient, db_session) -> None:
     headers = await _user(db_session, superadmin=False)
     r = await client.post(f"/api/v1/conformity/policies/{src.id}/clone", headers=headers)
     assert r.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_copilot_clone_op_copies_builtin(db_session) -> None:
+    from app.services.ai.operations import get_operation
+    from app.services.ai.operations_writes import CloneConformityPolicyArgs
+
+    src = await _builtin(db_session)
+    await _user(db_session, superadmin=True)
+    user = (await db_session.execute(select(User))).scalars().first()
+    op = get_operation("clone_conformity_policy")
+    assert op is not None
+    res = await op.apply(db_session, user, CloneConformityPolicyArgs(policy_id=src.id))
+    row = await db_session.get(ConformityPolicy, uuid.UUID(res["id"]))
+    assert row is not None
+    assert row.is_builtin is False and row.enabled is False
+    assert row.check_args == src.check_args and row.name == f"Copy of {src.name}"
