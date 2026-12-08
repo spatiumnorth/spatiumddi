@@ -325,7 +325,10 @@ function formatError(
 // Typed API helpers
 
 export type DdnsHostnamePolicy =
-  "client_provided" | "client_or_generated" | "always_generate" | "disabled";
+  | "client_provided"
+  | "client_or_generated"
+  | "always_generate"
+  | "disabled";
 
 export interface IPSpace {
   id: string;
@@ -726,7 +729,10 @@ export interface Subnet {
   // per ``ddns_hostname_policy``. See docs/features/DNS.md §7.
   ddns_enabled?: boolean;
   ddns_hostname_policy?:
-    "client_provided" | "client_or_generated" | "always_generate" | "disabled";
+    | "client_provided"
+    | "client_or_generated"
+    | "always_generate"
+    | "disabled";
   ddns_domain_override?: string | null;
   ddns_ttl?: number | null;
   // When True, the four fields above are ignored and the effective DDNS
@@ -1001,7 +1007,11 @@ export interface IPAddress {
   // What the row would draw with no explicit icon (for the edit form).
   automatic_icon?: string | null;
   automatic_icon_source?:
-    "explicit" | "device_class" | "ip_role" | "linked_ip" | "none";
+    | "explicit"
+    | "device_class"
+    | "ip_role"
+    | "linked_ip"
+    | "none";
   created_at?: string;
   modified_at?: string;
 }
@@ -1045,7 +1055,12 @@ export interface AddressQueryParams {
   /** Repeatable ``k:v`` tag filters. */
   tag?: string[];
   sort?:
-    "address" | "hostname" | "status" | "mac" | "last_seen" | "description";
+    | "address"
+    | "hostname"
+    | "status"
+    | "mac"
+    | "last_seen"
+    | "description";
   order?: "asc" | "desc";
   limit?: number;
   offset?: number;
@@ -1635,10 +1650,9 @@ export const ipamApi = {
     params?: { include_snoozed?: boolean },
   ) =>
     api
-      .get<AggregationSuggestion[]>(
-        `/ipam/blocks/${blockId}/aggregation-suggestions`,
-        { params },
-      )
+      .get<
+        AggregationSuggestion[]
+      >(`/ipam/blocks/${blockId}/aggregation-suggestions`, { params })
       .then((r) => r.data),
   snoozeAggregationCandidate: (candidate_key: string, days: number = 30) =>
     api
@@ -1747,10 +1761,9 @@ export const ipamApi = {
   // Per-subnet utilization history — daily snapshots for the trend chart (#44).
   getUtilizationHistory: (id: string, days = 90) =>
     api
-      .get<SubnetUtilizationPoint[]>(
-        `/ipam/subnets/${id}/utilization-history`,
-        { params: { days } },
-      )
+      .get<
+        SubnetUtilizationPoint[]
+      >(`/ipam/subnets/${id}/utilization-history`, { params: { days } })
       .then((r) => r.data),
   // IP discovery reconciliation report (issue #23).
   getReconciliation: (id: string, staleMinutes?: number) =>
@@ -2619,7 +2632,10 @@ export interface MfaStatusResponse {
    *  provider; a forced re-login at its OIDC / SAML IdP; or, only when the
    *  provider is gone or off, a recent sign-in. */
   enrol_requires:
-    "password" | "provider_password" | "provider_reauth" | "recent_sign_in";
+    | "password"
+    | "provider_password"
+    | "provider_reauth"
+    | "recent_sign_in";
   /** The provider named by `provider_password` / `provider_reauth`. */
   enrol_provider_name: string | null;
   /** For `recent_sign_in`: false means sign out and back in first. */
@@ -4453,10 +4469,17 @@ export interface InfluxDBTestResult {
 
 export type AuditForwardKind = "syslog" | "webhook" | "smtp";
 export type AuditForwardWebhookFlavor =
-  "generic" | "slack" | "teams" | "discord";
+  | "generic"
+  | "slack"
+  | "teams"
+  | "discord";
 export type AuditForwardSmtpSecurity = "none" | "starttls" | "ssl";
 export type AuditForwardFormat =
-  "rfc5424_json" | "rfc5424_cef" | "rfc5424_leef" | "rfc3164" | "json_lines";
+  | "rfc5424_json"
+  | "rfc5424_cef"
+  | "rfc5424_leef"
+  | "rfc3164"
+  | "json_lines";
 export type AuditForwardProtocol = "udp" | "tcp" | "tls";
 export type AuditForwardSeverity = "info" | "warn" | "error" | "denied";
 
@@ -4927,7 +4950,10 @@ export const authProvidersApi = {
 // ── AI Providers (issue #90 — Operator Copilot) ────────────────────────────────
 
 export type AIProviderKind =
-  "openai_compat" | "anthropic" | "google" | "azure_openai";
+  | "openai_compat"
+  | "anthropic"
+  | "google"
+  | "azure_openai";
 
 export const AI_PROVIDER_KIND_LABELS: Record<AIProviderKind, string> = {
   openai_compat: "OpenAI-compatible (OpenAI / Ollama / vLLM / OpenWebUI / …)",
@@ -6445,7 +6471,10 @@ export interface ZoneTemplate {
 
 // Applying a template to an existing zone (#2183).
 export type ApplyTemplateStatus =
-  "add" | "present" | "conflict" | "unsupported";
+  | "add"
+  | "present"
+  | "conflict"
+  | "unsupported";
 
 export interface ApplyTemplateItem {
   name: string;
@@ -6624,7 +6653,11 @@ export interface DNSRecord {
   // What the row would draw with no explicit icon (for the edit form).
   automatic_icon?: string | null;
   automatic_icon_source?:
-    "explicit" | "device_class" | "ip_role" | "linked_ip" | "none";
+    | "explicit"
+    | "device_class"
+    | "ip_role"
+    | "linked_ip"
+    | "none";
   created_at: string;
   modified_at: string;
 }
@@ -6834,10 +6867,12 @@ export const dnsApi = {
     data: Partial<DNSServer> & {
       api_key?: string;
       windows_credentials?:
-        Partial<WindowsDNSCredentials> | Record<string, never>;
+        | Partial<WindowsDNSCredentials>
+        | Record<string, never>;
       // None = leave alone, {} = clear, dict = replace.
       cloud_credentials?:
-        Record<string, string | boolean> | Record<string, never>;
+        | Record<string, string | boolean>
+        | Record<string, never>;
     },
   ) =>
     api
@@ -7197,9 +7232,9 @@ export const dnsApi = {
       .then((r) => r.data),
   applyDelegation: (groupId: string, zoneId: string) =>
     api
-      .post<DNSRecord[]>(
-        `/dns/groups/${groupId}/zones/${zoneId}/delegate-from-parent`,
-      )
+      .post<
+        DNSRecord[]
+      >(`/dns/groups/${groupId}/zones/${zoneId}/delegate-from-parent`)
       .then((r) => r.data),
 
   // Zone templates (starter zones with parameterised records)
@@ -7793,7 +7828,10 @@ export interface BlocklistApplyProfileResponse {
 // ── DNS configuration importer (issue #128) ─────────────────────────
 
 export type DNSImportSource =
-  "bind9" | "windows_dns" | "powerdns" | "technitium";
+  | "bind9"
+  | "windows_dns"
+  | "powerdns"
+  | "technitium";
 export type DNSImportConflictAction = "skip" | "overwrite" | "rename";
 
 export interface DNSImportedRecord {
@@ -9188,7 +9226,9 @@ export interface DHCPServerGroup {
    *  becomes a Kea backup and can take over the primary role, so it is left
    *  to the operator). Null when it is derivable or nothing is missing. */
   ha_autofill_skipped_reason?:
-    "bridged_network_mode" | "more_than_two_kea_members" | null;
+    | "bridged_network_mode"
+    | "more_than_two_kea_members"
+    | null;
   // Member servers (rolled up by the /server-groups response).
   servers: DHCPServerGroupMember[];
   created_at: string;
@@ -10239,9 +10279,9 @@ export const dhcpApi = {
 
   listOptionTemplates: (groupId: string) =>
     api
-      .get<DHCPOptionTemplate[]>(
-        `/dhcp/server-groups/${groupId}/option-templates`,
-      )
+      .get<
+        DHCPOptionTemplate[]
+      >(`/dhcp/server-groups/${groupId}/option-templates`)
       .then((r) => r.data),
   createOptionTemplate: (groupId: string, data: DHCPOptionTemplateWrite) =>
     api
@@ -10323,9 +10363,9 @@ export const dhcpApi = {
       .then((r) => r.data),
   seedPhoneProfileStarterPack: (groupId: string) =>
     api
-      .post<PhoneProfile[]>(
-        `/dhcp/server-groups/${groupId}/phone-profiles/seed-starter-pack`,
-      )
+      .post<
+        PhoneProfile[]
+      >(`/dhcp/server-groups/${groupId}/phone-profiles/seed-starter-pack`)
       .then((r) => r.data),
 
   listMacBlocks: (groupId: string) =>
@@ -10779,7 +10819,11 @@ export interface DHCPApplyTemplateResponse {
 }
 
 export type DHCPMACBlockReason =
-  "rogue" | "lost_stolen" | "quarantine" | "policy" | "other";
+  | "rogue"
+  | "lost_stolen"
+  | "quarantine"
+  | "policy"
+  | "other";
 
 export interface DHCPMACBlockIPAMMatch {
   ip_address: string;
@@ -11020,7 +11064,13 @@ export interface DhcpAuditRow {
 }
 
 export type DhcpAuditDay =
-  "Mon" | "Tue" | "Wed" | "Thu" | "Fri" | "Sat" | "Sun";
+  | "Mon"
+  | "Tue"
+  | "Wed"
+  | "Thu"
+  | "Fri"
+  | "Sat"
+  | "Sun";
 
 export interface DhcpAuditRequest {
   server_id: string;
@@ -11651,7 +11701,9 @@ export type AlertServerType = "dns" | "dhcp" | "any";
 // ``COMPLIANCE_CLASSIFICATIONS`` / ``COMPLIANCE_CHANGE_SCOPES`` in
 // ``backend/app/services/alerts.py``.
 export type AlertClassification =
-  "pci_scope" | "hipaa_scope" | "internet_facing";
+  | "pci_scope"
+  | "hipaa_scope"
+  | "internet_facing";
 export type AlertChangeScope = "any_change" | "create" | "delete";
 
 export interface AlertRule {
@@ -13191,7 +13243,10 @@ export const firewallApi = {
 // /api/v1/appliance/tls. Phase 4b.1 ships upload + list + activate +
 // delete; CSR generation lands in 4b.3, Let's Encrypt in 4b.4.
 export type CertificateSource =
-  "uploaded" | "csr" | "letsencrypt" | "self-signed";
+  | "uploaded"
+  | "csr"
+  | "letsencrypt"
+  | "self-signed";
 
 export interface ApplianceCertificate {
   id: string;
@@ -13227,7 +13282,11 @@ export interface CertificateUploadPayload {
 }
 
 export type CSRKeyType =
-  "rsa-2048" | "rsa-3072" | "rsa-4096" | "ec-p256" | "ec-p384";
+  | "rsa-2048"
+  | "rsa-3072"
+  | "rsa-4096"
+  | "ec-p256"
+  | "ec-p384";
 
 export interface CSRGeneratePayload {
   name: string;
@@ -13457,7 +13516,10 @@ export const applianceReleasesApi = {
 // ── Appliance: A/B slot upgrade (Phase 8b-3, issue #138) ──────────
 export type ApplianceSlot = "slot_a" | "slot_b";
 export type ApplianceSlotUpgradeState =
-  "ready" | "in-flight" | "done" | "failed";
+  | "ready"
+  | "in-flight"
+  | "done"
+  | "failed";
 
 export interface ApplianceSlotStatus {
   appliance_mode: boolean;
@@ -13514,7 +13576,11 @@ export interface SchemaRollbackCheck {
 // ── Appliance: fleet upgrade orchestration (Phase 8f, issue #138) ──
 export type FleetAgentKind = "dns" | "dhcp";
 export type ApplianceDeploymentKind =
-  "appliance" | "docker" | "k8s" | "unknown" | null;
+  | "appliance"
+  | "docker"
+  | "k8s"
+  | "unknown"
+  | null;
 
 export interface FleetAgentRow {
   kind: FleetAgentKind;
@@ -13653,7 +13719,12 @@ export const applianceFleetApi = {
 // failed | halted | aborted with rich per-node progress along the way.
 
 export type ClusterUpgradeState =
-  "planned" | "running" | "succeeded" | "failed" | "halted" | "aborted";
+  | "planned"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "halted"
+  | "aborted";
 
 export type ClusterUpgradeFailureCategory =
   | "preflight_fail"
@@ -13865,7 +13936,11 @@ export const clusterUpgradesApi = {
 // POST /api/v1/appliance/supervisor/register (Wave A2). Legacy
 // /pair is gone in Wave A3.
 export type PairingCodeState =
-  "pending" | "claimed" | "expired" | "revoked" | "disabled";
+  | "pending"
+  | "claimed"
+  | "expired"
+  | "revoked"
+  | "disabled";
 
 export interface PairingCodeCreate {
   persistent: boolean;
@@ -17744,20 +17819,38 @@ export const natApi = {
 // ── Network discovery (SNMP-based router/switch/AP polling) ────────────
 
 export type NetworkDeviceType =
-  "router" | "switch" | "ap" | "firewall" | "l3_switch" | "other";
+  | "router"
+  | "switch"
+  | "ap"
+  | "firewall"
+  | "l3_switch"
+  | "other";
 
 export type NetworkSnmpVersion = "v1" | "v2c" | "v3";
 
 export type NetworkV3SecurityLevel = "noAuthNoPriv" | "authNoPriv" | "authPriv";
 
 export type NetworkV3AuthProtocol =
-  "MD5" | "SHA" | "SHA224" | "SHA256" | "SHA384" | "SHA512";
+  | "MD5"
+  | "SHA"
+  | "SHA224"
+  | "SHA256"
+  | "SHA384"
+  | "SHA512";
 
 export type NetworkV3PrivProtocol =
-  "DES" | "3DES" | "AES128" | "AES192" | "AES256";
+  | "DES"
+  | "3DES"
+  | "AES128"
+  | "AES192"
+  | "AES256";
 
 export type NetworkPollStatus =
-  "pending" | "success" | "partial" | "failed" | "timeout";
+  | "pending"
+  | "success"
+  | "partial"
+  | "failed"
+  | "timeout";
 
 export interface NetworkDeviceRead {
   id: string;
@@ -18084,18 +18177,18 @@ export const networkApi = {
   // here so all network-discovery client wrappers live in one place.
   getAddressNetworkContext: (addressId: string) =>
     api
-      .get<NetworkContextEntry[]>(
-        `/ipam/addresses/${addressId}/network-context`,
-      )
+      .get<
+        NetworkContextEntry[]
+      >(`/ipam/addresses/${addressId}/network-context`)
       .then((r) => r.data),
   // Batched: one round-trip per subnet, returns {ip_id: [entries...]}.
   // Drives the "Network" column on the IPAM IP listing without an
   // N+1 fan-out of per-IP requests.
   getSubnetNetworkContext: (subnetId: string) =>
     api
-      .get<Record<string, NetworkContextEntry[]>>(
-        `/ipam/subnets/${subnetId}/network-context`,
-      )
+      .get<
+        Record<string, NetworkContextEntry[]>
+      >(`/ipam/subnets/${subnetId}/network-context`)
       .then((r) => r.data),
 };
 
@@ -18113,7 +18206,11 @@ export type NmapPreset =
   | "custom";
 
 export type NmapScanStatus =
-  "queued" | "running" | "completed" | "failed" | "cancelled";
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled";
 
 export interface NmapPortResult {
   port: number;
@@ -18319,7 +18416,11 @@ export async function* streamNmapScan(
 
 export type PcapVantageKind = "server" | "appliance";
 export type PcapStatus =
-  "queued" | "running" | "completed" | "failed" | "cancelled";
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled";
 
 export interface PcapCaptureRead {
   id: string;
@@ -18649,7 +18750,12 @@ export interface FirewallLogsResult {
 
 export type ASNKind = "public" | "private";
 export type ASNRegistry =
-  "arin" | "ripe" | "apnic" | "lacnic" | "afrinic" | "unknown";
+  | "arin"
+  | "ripe"
+  | "apnic"
+  | "lacnic"
+  | "afrinic"
+  | "unknown";
 export type ASNWhoisState = "ok" | "drift" | "unreachable" | "n/a";
 
 export interface ASNRead {
@@ -18676,7 +18782,10 @@ export interface ASNRead {
 // validity is unknown), ``expiring_soon`` (<30 days), ``expired``,
 // ``not_found`` (the trust anchor stopped emitting the ROA).
 export type ASNRpkiRoaState =
-  "valid" | "expiring_soon" | "expired" | "not_found";
+  | "valid"
+  | "expiring_soon"
+  | "expired"
+  | "not_found";
 
 export interface ASNRpkiRoa {
   id: string;
@@ -18951,11 +19060,19 @@ export interface BGPCommunityUpdate {
 // stays out of scope. Not yet exercised against a live gobgpd VPNv4/VPNv6
 // session — see the collector's own "verified live" convention.
 export type BGPLGAddressFamily =
-  "ipv4-unicast" | "ipv6-unicast" | "vpnv4" | "vpnv6";
+  | "ipv4-unicast"
+  | "ipv6-unicast"
+  | "vpnv4"
+  | "vpnv6";
 
 // idle | connect | active | opensent | openconfirm | established (GoBGP FSM).
 export type BGPLGSessionState =
-  "idle" | "connect" | "active" | "opensent" | "openconfirm" | "established";
+  | "idle"
+  | "connect"
+  | "active"
+  | "opensent"
+  | "openconfirm"
+  | "established";
 
 export type BGPLGRpkiStatus = "valid" | "invalid" | "unknown";
 
@@ -19562,7 +19679,12 @@ export const sitesApi = {
 };
 
 export type ProviderKind =
-  "transit" | "peering" | "carrier" | "cloud" | "registrar" | "sdwan_vendor";
+  | "transit"
+  | "peering"
+  | "carrier"
+  | "cloud"
+  | "registrar"
+  | "sdwan_vendor";
 
 export interface ProviderRead {
   id: string;
@@ -19780,7 +19902,12 @@ export const circuitsApi = {
 // server-side from ``not_after``.
 
 export type TLSCertState =
-  "unknown" | "ok" | "expiring" | "expired" | "mismatch" | "unreachable";
+  | "unknown"
+  | "ok"
+  | "expiring"
+  | "expired"
+  | "mismatch"
+  | "unreachable";
 
 export type TLSCertSource = "manual" | "discovered";
 
@@ -20096,9 +20223,13 @@ export const dnsblApi = {
 // SAP), Phase 4 adds Operator Copilot tools.
 
 export type MulticastMembershipRole =
-  "producer" | "consumer" | "rendezvous_point";
+  | "producer"
+  | "consumer"
+  | "rendezvous_point";
 export type MulticastMembershipSource =
-  "manual" | "igmp_snooping" | "sap_announce";
+  | "manual"
+  | "igmp_snooping"
+  | "sap_announce";
 export type MulticastPortTransport = "udp" | "rtp" | "tcp" | "srt";
 
 export interface MulticastGroupRead {
@@ -20327,9 +20458,9 @@ export const multicastApi = {
 
   listMemberships: (groupId: string) =>
     api
-      .get<MulticastMembershipRead[]>(
-        `/multicast/groups/${groupId}/memberships`,
-      )
+      .get<
+        MulticastMembershipRead[]
+      >(`/multicast/groups/${groupId}/memberships`)
       .then((r) => r.data),
   listMembershipsByIP: (ipAddressId: string) =>
     api
@@ -20595,7 +20726,10 @@ export type OverlayKind =
 
 export type OverlayStatus = "active" | "building" | "suspended" | "decom";
 export type OverlayPathStrategy =
-  "active_active" | "active_backup" | "load_balance" | "app_aware";
+  | "active_active"
+  | "active_backup"
+  | "load_balance"
+  | "app_aware";
 export type OverlaySiteRole = "hub" | "spoke" | "transit" | "gateway";
 export type RoutingMatchKind =
   | "application"
@@ -21057,7 +21191,10 @@ export const supportBundleApi = {
 
 /** Selector mode — mirrors ``resolver.VALID_MODES``. */
 export type WolSelectorMode =
-  "address_tags" | "subnet" | "subnet_tags" | "hosts";
+  | "address_tags"
+  | "subnet"
+  | "subnet_tags"
+  | "hosts";
 
 /**
  * Calendar-gate polarity (Phase 2, #586). ``none`` = the external calendar
@@ -21479,10 +21616,9 @@ export const wakeSchedulesApi = {
   /** Preview the cached events reaching into the next ``days`` window. */
   getCalendarEvents: (id: string, params?: { days?: number; limit?: number }) =>
     api
-      .get<WolCalendarEvent[]>(
-        `/wake-scheduler/calendars/${id}/upcoming-events`,
-        { params },
-      )
+      .get<
+        WolCalendarEvent[]
+      >(`/wake-scheduler/calendars/${id}/upcoming-events`, { params })
       .then((r) => r.data),
 };
 
@@ -21871,7 +22007,10 @@ export const avApi = {
 // ── BACnet/IP devices (#541) ─────────────────────────────────────────
 
 export type BACnetSegmentation =
-  "both" | "transmit" | "receive" | "no-segmentation";
+  | "both"
+  | "transmit"
+  | "receive"
+  | "no-segmentation";
 
 export type BACnetDeviceSource = "manual" | "whois" | "mirror" | "import";
 
@@ -22724,7 +22863,13 @@ export type OTRole =
   | "other";
 
 export type OTDeviceSource =
-  "manual" | "import" | "enip" | "dcp" | "modbus" | "opcua" | "profiling";
+  | "manual"
+  | "import"
+  | "enip"
+  | "dcp"
+  | "modbus"
+  | "opcua"
+  | "profiling";
 
 /** Purdue model level. Travels the wire as a canonical **string** because
  *  3.5 (the manufacturing / enterprise DMZ) is a real level and the column
