@@ -20,7 +20,7 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
@@ -138,6 +138,9 @@ class PoolMemberResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+TCP_PORT_REQUIRED = "A TCP health check needs a target port (hc_target_port)."
+
+
 class PoolWrite(BaseModel):
     name: str
     description: str = ""
@@ -146,7 +149,9 @@ class PoolWrite(BaseModel):
     ttl: int = Field(default=30, ge=1, le=86400)
     enabled: bool = True
     hc_type: str = "tcp"
-    hc_target_port: int | None = None
+    # #5429 — 1-65535 as the dialog's input; the checker cannot connect to 0
+    # and a port over 65535 raised out of the TCP check.
+    hc_target_port: int | None = Field(default=None, ge=1, le=65535)
     hc_path: str = "/"
     hc_method: str = "GET"
     hc_verify_tls: bool = False
@@ -182,6 +187,14 @@ class PoolWrite(BaseModel):
             raise ValueError(f"hc_type must be one of {sorted(VALID_HC_TYPES)}")
         return v
 
+    @model_validator(mode="after")
+    def _tcp_needs_port(self) -> PoolWrite:
+        # #5429 — the pool dialog refuses this; a check with no port can never
+        # pass, so the pool would never serve its name.
+        if self.hc_type == "tcp" and self.hc_target_port is None:
+            raise ValueError(TCP_PORT_REQUIRED)
+        return self
+
 
 class PoolUpdate(BaseModel):
     name: str | None = None
@@ -189,7 +202,7 @@ class PoolUpdate(BaseModel):
     ttl: int | None = Field(default=None, ge=1, le=86400)
     enabled: bool | None = None
     hc_type: str | None = None
-    hc_target_port: int | None = None
+    hc_target_port: int | None = Field(default=None, ge=1, le=65535)
     hc_path: str | None = None
     hc_method: str | None = None
     hc_verify_tls: bool | None = None
@@ -510,6 +523,13 @@ def _apply_pool_update(pool: DNSPool, body: PoolUpdate) -> bool:
         },
     )
     # Fields the renderer reads: enabled gates every record, ttl stamps them.
+    # #5429 — refuse a TCP check left without a port, but only when this edit
+    # touches the check: a pool stored that way can still be disabled / renamed.
+    if "hc_type" in payload or "hc_target_port" in payload:
+        if (payload.get("hc_type", pool.hc_type) or "").lower() == "tcp" and payload.get(
+            "hc_target_port", pool.hc_target_port
+        ) is None:
+            raise HTTPException(status_code=422, detail=TCP_PORT_REQUIRED)
     rrset_changed = any(k in payload and getattr(pool, k) != payload[k] for k in ("enabled", "ttl"))
     for k, v in payload.items():
         setattr(pool, k, v)
