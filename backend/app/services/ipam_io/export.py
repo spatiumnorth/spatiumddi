@@ -61,6 +61,7 @@ ADDRESS_COLUMNS = [
     "mac_address",
     "duid",
     "description",
+    "icon",
     "last_seen_at",
 ]
 
@@ -199,6 +200,9 @@ async def _collect(
                     "mac_address": str(a.mac_address) if a.mac_address else None,
                     "duid": a.duid,
                     "description": a.description,
+                    # #5022 — the explicit icon only; an automatic one is
+                    # derived on read and would pin on import.
+                    "icon": a.icon,
                     "last_seen_at": _dt(a.last_seen_at),
                     "custom_fields": a.custom_fields or {},
                 }
