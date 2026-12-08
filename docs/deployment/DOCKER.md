@@ -26,10 +26,13 @@
 | 8077 | Frontend (nginx) | HTTP | Host-published default; configurable via `HTTP_PORT` env var (container listens on 80) |
 | 443 | Frontend (nginx) | HTTPS | When TLS is configured (see §5) |
 | 8000 | API (uvicorn) | HTTP | Published on `127.0.0.1` only by default (`API_BIND`, `API_PORT`); browsers and remote agents use the frontend |
+| 1053 | `dns-bind9` (profile `dns-bind9`) | UDP + TCP | Host port for the bundled BIND9. `DNS_HOST_PORT` changes it (see the 5353 note in §10) |
+| 5453 | `dns-powerdns` (profile `dns-powerdns`) | UDP + TCP | Host port for the bundled PowerDNS |
+| 6053 | `dns-technitium` (profile `dns-technitium`) | UDP + TCP | Host port for the bundled Technitium |
 | 5432 | PostgreSQL | TCP | Internal only — never expose externally |
 | 6379 | Redis | TCP | Internal only — never expose externally |
 
-All services communicate on the `spatiumddi` Docker bridge network. Only the frontend and API ports are published to the host.
+All services communicate on the `spatiumddi` Docker bridge network. Only the frontend and API ports are published to the host, plus the DNS and DHCP ports of whichever service profiles you turn on (see §2, *Running the built-in DNS and DHCP containers*).
 
 ---
 
@@ -64,6 +67,50 @@ The API automatically creates a default admin user on first startup if no users 
 - **Force password change:** Yes — you will be redirected to the change-password page on first login.
 
 Access the UI at `http://your-host-or-ip:8077/` (or `http://localhost:8077/` if running locally). The host port is set by `HTTP_PORT` (default `8077`).
+
+
+### Running the built-in DNS and DHCP containers
+
+The managed-service containers ship under Compose profiles; opt in when you want them:
+
+```bash
+docker compose --profile dns-bind9 up -d                 # BIND9 (default)
+docker compose --profile dns-powerdns up -d              # PowerDNS (issue #127)
+docker compose --profile dns-technitium up -d            # Technitium (issue #746)
+docker compose --profile dns-bind9 --profile dhcp up -d  # BIND9 + DHCP
+```
+
+`--profile dns` still works as a back-compat alias for `dns-bind9`. Pick the DNS driver that matches the server group on the control plane: every driver-specific feature (PowerDNS ALIAS / LUA, Technitium DoQ and encrypted-HTTPS/QUIC forwarding, BIND9 views and RPZ) gates on every server in the group running that driver.
+
+Or set `COMPOSE_PROFILES=dns-bind9,dhcp` in your `.env`, and a plain `docker compose up -d` enables both. The DNS container needs `DNS_AGENT_KEY` in `.env` (`openssl rand -hex 32`).
+
+That starts `dns-bind9` bound to host port `1053` (udp + tcp), `dns-powerdns` on `5453`, or `dns-technitium` on `6053`. The agent registers with the control plane automatically using `DNS_AGENT_KEY` and appears in the UI under **DNS → Server Groups**.
+
+> **Upgrading from a release that used port 5353?** The DNS host port default changed from `5353` to `1053` in release `2026.05.11-1`, because 5353 is the well-known mDNS port and collides with avahi (default-on in Ubuntu desktop, Fedora and most lab distros). Either point your clients at the new port (`dig -p 1053 …`), or keep the old behaviour with `DNS_HOST_PORT=5353` in your `.env` and recreate the container.
+
+Create a zone and a record in the UI, then verify with `dig`:
+
+```bash
+dig @127.0.0.1 -p 1053 <your-record>.<your-zone> A +short
+dig @127.0.0.1 -p 1053 -x <your-ip> +short    # reverse (PTR)
+```
+
+Record changes reach BIND9 over RFC 2136, typically in under a second and with no daemon restart. Zone, ACL and view changes trigger a config reload.
+
+**Production**: point the agent at your real control plane, expose `53/udp` and `53/tcp`, and run one container per DNS server you want in the group. All servers in a group share the same TSIG key for dynamic updates. DoT / DoH on Compose uses the `docker-compose.dns-encrypted.yml` overlay; see [DNS.md §20.2.1](../features/DNS.md).
+
+### Seeding demo data
+
+To populate a fresh install with a representative dataset (a DNS group with zones and records, a DHCP scope and pool, ASNs and BGP peerings, VRFs, IP space with blocks, subnets and about 30 IPs, SNMP-stubbed network devices, VLANs, domains, custom fields, IPAM templates, alert rules, and a few shared AI prompts), run the seeder. It is useful for screenshots, demos, or trying the AI Copilot:
+
+```bash
+python3 scripts/seed_demo.py http://localhost:8000 admin <your-password>
+```
+
+- **Idempotent.** Re-running the seed swallows 409s and PATCHes existing rows, so foreign-key pointers converge as new entities are added in later releases.
+- **Failures are loud.** Any other refused request is printed as it happens and listed again at the end, and the script then exits 2 instead of reporting `Seed complete`.
+- **Out of scope**: AI providers (secrets), webhooks (per-deployment URLs), audit-forward targets and API tokens. Those need real credentials from you.
+- The Codespaces demo runs this seeder for you; see [Getting Started](../GETTING_STARTED.md#try-the-demo-github-codespaces).
 
 ---
 
@@ -262,10 +309,41 @@ are active. If you enable the DNS / DHCP / Looking Glass containers through
 them with `--profile` on the command line instead, pass the same `--profile`
 flags to both `pull` and `up -d`, or those containers keep running the old
 images against the newly migrated control plane.
-To upgrade to a specific release rather than the newest, set
-`SPATIUMDDI_VERSION` in `.env` first; see the README's *Upgrading* section.
 
 If you skipped the backup and need to roll back: every restore takes a `pre-restore-{ts}.zip` safety dump under `/var/lib/spatiumddi/backups/` automatically (passphrase is the literal string `pre-restore-safety`). That gets you back to wherever the last restore landed — but it does **not** cover an upgrade you ran without a restore in between, so the build-and-download nudge above is the durable hedge.
+
+### Versions: track latest, or pin a release
+
+Every component (api, worker, beat, frontend, dns-bind9, dhcp-kea) ships at the same tag. Releases up to the bridge are CalVer (`YYYY.MM.DD-N`); from 1.0.0 they are SemVer (`MAJOR.MINOR.PATCH`), and every SemVer release is newer than every CalVer one. The image tag is controlled by `SPATIUMDDI_VERSION` in your `.env`.
+
+> **Reaching 1.0.0 from a CalVer release.** Upgrade to the bridge, the last CalVer release, first. The code that decides whether a version is newer runs in the version you upgrade *from*, and only the bridge and later know that `1.0.0` comes after `2026.x`: an older install is never offered 1.0.0, and its upgrade preflight refuses it. The 1.0.0 release notes name the bridge; see also [Upgrading to 1.0.0](APPLIANCE.md#upgrading-to-100).
+
+**Track latest** is the default: your `.env` ships with `SPATIUMDDI_VERSION=latest`, and the four commands above are the whole upgrade.
+
+**Pin a release** for production, where you want it reproducible with no surprise upgrades:
+
+```bash
+# In your .env:
+SPATIUMDDI_VERSION=1.0.2
+
+# Then:
+docker compose pull
+docker compose run --rm migrate
+docker compose up -d
+```
+
+Bump the pinned version when you are ready to upgrade and re-run the same three commands.
+
+> Pin with the current `docker-compose.yml`: it pulls from `ghcr.io/spatiumnorth/`, where every release tag is published. A copy taken from a release tag up to and including `2026.09.04-1`, or from a checkout older than the organization move (#1100), names `ghcr.io/spatiumddi/` instead, which now answers `denied`. `git pull` first, or change `ghcr.io/spatiumddi/` to `ghcr.io/spatiumnorth/` in your copy.
+
+### Notes
+
+- **Backups.** Besides the Build + download button above, you can pick a configured remote destination's **Run now**. Ten destination kinds ship (local volume, S3, SCP, Azure Blob, SMB, FTP, GCS, WebDAV, NFS, HTTPS PUT), plus selective per-section restore, cross-install secret rewrap and an alembic upgrade on restore. See §9 and [SYSTEM_ADMIN.md](../features/SYSTEM_ADMIN.md).
+- **`docker compose run --rm migrate`** runs alembic against your current schema and is safe to run on every upgrade: it exits as a no-op when there are no new migrations.
+- **Downgrades are not supported.** Database migrations are forward-only. If a release introduces a schema change, you cannot roll back to a tag that predates it without restoring a database backup. Snapshot Postgres before a major-version upgrade you are not sure about.
+- **Read the CHANGELOG.** The entry for your target version carries any release-specific upgrade notes (for example, operators on Kea HA must read theirs before upgrading).
+- **The sidebar shows the running version** in the bottom-left corner and an `update available` badge when a newer GitHub release exists. The version probe runs hourly.
+
 
 ### Moving stored credentials onto a dedicated key
 

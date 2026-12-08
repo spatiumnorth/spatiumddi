@@ -7,7 +7,7 @@ title: Getting Started
 
 SpatiumDDI has a few internal dependencies between modules (records need zones, scopes need subnets, etc.). This guide walks you through the **recommended order** to get from a fresh install to a useful working system — whether your DNS/DHCP servers are the built-in Kea + BIND9 containers, a Windows Server DC, or a mix.
 
-> If you haven't installed SpatiumDDI yet, start with the [Docker Compose quick start](deployment/DOCKER.md) or [README Quick start](https://github.com/spatiumnorth/spatiumddi/blob/main/README.md#quick-start-with-docker-compose), then come back here.
+> If you haven't installed SpatiumDDI yet, start with the [Docker Compose quick start](deployment/DOCKER.md) or [OS appliance install](deployment/APPLIANCE_INSTALL.md), then come back here.
 
 ---
 
@@ -58,6 +58,18 @@ The analogy stops there; desks don't expire, but DHCP [leases](#dhcp-lease) do.
 **Control plane vs data plane.** SpatiumDDI itself never answers a DNS query or a DHCP request. It is the [control plane](#control-plane-and-data-plane): the API, database and UI that decide what the configuration should be. The actual answering is done by the data plane — BIND9/Kea containers it deploys, or Windows servers it drives remotely. Managed containers cache their last-known-good configuration locally, so the data plane keeps serving even if the control plane is down.
 
 </details>
+
+---
+
+## Try the demo (GitHub Codespaces)
+
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/spatiumnorth/spatiumddi)
+
+One click brings up a full SpatiumDDI stack in a fresh Codespace. It builds the images from `main`, runs the migrations, and seeds realistic IPAM, DNS, DHCP and network-modeling demo data (see [Seeding demo data](deployment/DOCKER.md#seeding-demo-data)) so every screen has something to look at. Sign in with **`admin` / `admin`**.
+
+- **Locked-down mode.** The demo Codespace runs with `DEMO_MODE` on, which locks the surfaces that could be misused, server-side. These return 403: nmap, packet capture, the AI Copilot, every read-only integration mirror (Kubernetes, Docker, Proxmox, Tailscale, NetBird, UniFi, Cloud, OPNsense, Palo Alto, Fortinet, Meraki), active block sync and firewall feeds, webhook subscriptions, backup target creation, factory reset, and password change. IPAM, DNS and DHCP create / edit / delete on the seeded data stays open so you can try it.
+- **Cold start** is about 5 to 8 minutes (the image build) on a 4-core machine.
+- **Cost and data.** The free-tier hours come from your own GitHub account, and wiping the data only affects your own copy. To start fresh, delete the Codespace and click the badge again.
 
 ---
 

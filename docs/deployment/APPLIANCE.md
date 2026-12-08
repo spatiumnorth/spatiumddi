@@ -220,6 +220,80 @@ The `/appliance` section in the SpatiumDDI UI talks to k3s directly via the api 
 
 The api pod's ServiceAccount keeps minimal RBAC: namespace-scoped pods + pods/log read, the specific `spatium-appliance-tls` Secret patch, and the frontend Deployment annotation patch. The only cluster-scoped grant is **read-only** `nodes` + `nodes/proxy [get]` (added in #402) so the Cluster Overview dashboard can read per-node kubelet stats. Nothing destructive.
 
+### The management hub, tab by tab, and the console keys
+
+The **Appliance** section in the sidebar opens a management hub with six
+tabs. The host-only ones hide on Docker and Kubernetes control planes;
+**Fleet** stays, so an operator can still drive remote appliance agents.
+
+- **Fleet.** The roster of every registered appliance (control-plane nodes
+  and service agents). Approve or reject pending pairings, assign DNS / DHCP
+  roles and server groups, watch per-service health, schedule per-box atomic
+  A/B OS slot upgrades and reboots, re-key, and delete. Promote and demote
+  control-plane cluster members and set the MetalLB control-plane VIP from the
+  roster drilldown (see [Control-plane high availability](#control-plane-high-availability-272)).
+  A left sidebar holds the fleet-wide configuration surfaces:
+  - **Pairing codes**: single-use onboarding codes.
+  - **Rolling Upgrade**: a coordinated, one-node-at-a-time OS and app upgrade
+    of the whole cluster (preflight, CNPG switchover, drain, slot apply,
+    reboot, health gate, uncordon, chart `image.tag` bump, migrate Job), from
+    an air-gap mirror PVC or a GitHub release source, with Halt / Resume /
+    Abort, plus the GitHub release catalog.
+  - **Upgrade images**: the air-gap slot-image mirror.
+  - **Web UI Certificate**: pasted PEM and key, an in-server CSR, or Let's
+    Encrypt. nginx reloads in about 15 s.
+  - **NTP** (chrony, propagated to every agent) and **SNMP** (v2c community
+    with a CIDR allowlist, or v3 USM).
+- **Cluster.** The k3s cluster underneath: a **Pods** view (running workloads
+  with per-pod restart and SSE live logs) and **etcd snapshots**
+  (disaster-recovery state and a guided single-node restore), both driven off
+  the in-cluster kube-API via the api pod's ServiceAccount. Appliance host only.
+- **Firewall.** Declarative per-role and per-appliance nftables policy compiled
+  into each node's drop-in, a staged-preview diff of any node's effective
+  merged ruleset, an enforcement master switch that closes LAN-wide etcd and
+  kubelet reachability, and a realtime firewall-log viewer. Module-gated on
+  `appliance.firewall`.
+- **Logs & Diagnostics.** The host-log viewer, the self-test runner (DNS
+  resolution, kube-API reachability, pod health, role presence), a one-click
+  diagnostic bundle with secrets redacted, and the **Web UI reachability
+  self-check**: would a *new, off-box* TCP connection to 443 (and 80) actually
+  be accepted? Curling your own LAN IP rides `iif lo accept` and succeeds even
+  when the port is firewalled. The check reads the live nftables ruleset at
+  first boot, every 5 minutes, and after every firewall apply. An accept scoped
+  by `web_ui_allowed_cidrs` reports *scoped*, never *blocked*; anything the
+  model cannot reason about reports *indeterminate*; and only a genuine block
+  renders, in bold red on the console next to the Web UI URL it invalidates.
+  Appliance host only.
+- **Maintenance.** The maintenance-mode toggle (drains DNS / DHCP traffic before
+  host work) plus reboot and shutdown with confirmation. Appliance host only.
+- **Network & Host.** Hostname, DNS resolvers, IPv4 / IPv6 mode (DHCP or
+  static), the nftables drop-in editor, SSH-key upload, proxy config, the
+  console-mode selector and a reboot-pending banner. Appliance host only.
+
+**Console cockpit.** The appliance's physical or serial console shows a
+six-box KPI ribbon (cluster, etcd, Postgres, API, platform, slot), live
+vitals, pod health and a journalctl tail. It is useful when the web UI is
+down. The F-keys:
+
+| Key | Action |
+|---|---|
+| F1 | Local login |
+| F2 | `htop` |
+| F3 | `kubectl get pods -A` (pod log viewer) |
+| F4 | `nmtui` for networking |
+| F5 / F6 | Confirmed reboot / shutdown |
+| F7 | Health drill-down with guarded recovery actions |
+| F9 | Cancel a pending reboot (shown only while one is queued) |
+
+The post-boot console (dashboard, verbose dashboard or plain login) is
+selectable from **Appliance → Network & Host**; see *Console mode* below.
+
+**Without a working web UI**, SSH in as the OS admin user you created during
+install. `kubectl` is on `PATH` (with bash completion and a `k` alias), and
+`kubectl get pods -A` is the fastest "what is broken" check.
+`journalctl -u spatiumddi-firstboot` shows the first-boot setup log, and
+`kubectl -n spatium logs <pod>` any pod's stdout and stderr.
+
 ### Reconfiguring the network after install
 
 The console's **F4** opens `nmtui`. What is not obvious, and used to be
@@ -541,8 +615,8 @@ single-node appliance restarting cluster DNS is a footgun.
 
 **Joining a control plane that runs from the Helm chart** (plain Kubernetes or OpenShift) needs two control-plane settings first, supervisor registration and the agent keys; see [Join an appliance agent node to a Helm or OpenShift control plane](KUBERNETES.md#join-an-appliance-agent-node-to-a-helm-or-openshift-control-plane).
 
-For a step-by-step user-facing version, see the README's
-["Quick start with the OS appliance ISO" section](https://github.com/spatiumnorth/spatiumddi/blob/main/README.md#quick-start-with-the-os-appliance-iso-recommended).
+For a step-by-step user-facing version, see
+[Add DNS / DHCP nodes](APPLIANCE_INSTALL.md#5-add-dns--dhcp-nodes) in the install walkthrough.
 
 ---
 

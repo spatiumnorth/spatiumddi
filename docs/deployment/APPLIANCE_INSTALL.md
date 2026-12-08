@@ -83,7 +83,7 @@ https://github.com/spatiumnorth/spatiumddi/releases/latest/download/spatiumddi-a
 Every night that `main` moves, a `nightly-YYYY.MM.DD` pre-release ships the
 same artifacts, kept for seven days — useful for trying a fix before it is
 tagged, never for production. To build the ISO yourself, `make
-appliance-dev-iso` produces one in `appliance/build/`; see
+appliance-dev-iso` produces one in `appliance/build/`. Add `APPLIANCE_ARCH=linux/arm64` for the arm64 image: on an Apple Silicon Mac that is a native build, and the quickest way to test the appliance locally (UTM, Apple Virtualization backend). See
 [APPLIANCE.md](APPLIANCE.md#3-appliance-build-process) for prerequisites.
 
 ---
@@ -214,6 +214,30 @@ the clients are — install **Additional node** on each service box:
 3. After its first boot the node appears in **Appliance → Fleet** as
    *pending*. **Approve** it — this signs the node's certificate — then
    assign its roles and server groups. The pod schedules within ~30 s.
+
+**Point agents at the VIP, not a node IP.** When the installer asks for the
+control plane URL and the control plane is, or will become, a multi-node
+cluster, use the MetalLB control-plane VIP rather than any single node's
+address. An agent pinned to one node's IP loses its control plane whenever
+that node is down, even though the cluster is healthy on the survivors.
+Control-plane cluster members need no such care: their supervisor
+heartbeats the in-cluster API Service rather than a fixed node IP.
+
+**Bootstrap key instead of a pairing code (advanced).** For re-installs,
+air-gapped sites with a saved key, or when a pairing code expired before you
+reached the installer, pick the key method at the installer's **Bootstrap
+method** prompt and paste the 64-character hex key. Reveal it on the control
+plane under **Settings → Security → Agent bootstrap keys** (password
+re-confirmation, audited). See
+[APPLIANCE.md](APPLIANCE.md#bootstrap-key-advanced) for when to use which.
+
+**Watching it register.** The agent appliance's console dashboard shows a
+**Pairing** row: green when registered, yellow while in progress, and red with
+a regenerate-the-code hint on failure. Once approved, pick the node's roles
+(`dns-bind9`, `dns-powerdns`, `dns-technitium` or `dhcp`; the DNS engines are
+mutually exclusive). The supervisor labels the k3s node
+(`spatium.io/role-<role>=true`) and the matching DaemonSet schedules the role
+pod, typically 25 to 35 seconds from the click.
 
 The agents cache their last-known-good configuration on disk and keep
 serving if the control plane is unreachable, so a control-plane restart is
