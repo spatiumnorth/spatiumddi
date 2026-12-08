@@ -45,6 +45,7 @@ AUDITED_TOKEN_BINDING_TOOLS = frozenset(
         "list_dns_records",
         "find_zone_dnssec_info",
         "find_dns_zone_drift",
+        "find_dns_secondary_health",
         "find_zone_update_acls",
         "find_scheduled_dns_changes",
         "preview_zone_template",
@@ -66,6 +67,8 @@ AUDITED_TOKEN_BINDING_TOOLS = frozenset(
         "ask_yes_no",
         "help_write_permission",
         "maintenance_status",
+        # Sections need a type-wide grant; an instance-bound token gets none (#2143).
+        "get_platform_summary",
     }
 )
 
