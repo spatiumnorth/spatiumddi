@@ -599,7 +599,11 @@ async def _seed_structured_cf(db_session: AsyncSession, name: str) -> IPSpace:
         network="10.40.1.0/24",
         name="s",
         total_ips=254,
-        custom_fields={"labels": ["a", "b"], "owner": {"team": "net", "oncall": True}, "env": "prod"},
+        custom_fields={
+            "labels": ["a", "b"],
+            "owner": {"team": "net", "oncall": True},
+            "env": "prod",
+        },
     )
     db_session.add(subnet)
     await db_session.flush()
