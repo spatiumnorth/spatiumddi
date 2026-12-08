@@ -1,7 +1,7 @@
 """VMware vSphere integration — target table + IPAM provenance + settings toggle (#4740).
 
 Revision ID: a7d3f9c1e268
-Revises: b7e2d94f1a63
+Revises: d7b3a95c1e48
 Create Date: 2026-11-27 12:00:00
 
 One row per vCenter Server (``vsphere_target``). ``vsphere_target_id`` FK on
@@ -21,7 +21,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "a7d3f9c1e268"
-down_revision: str | None = "b7e2d94f1a63"
+down_revision: str | None = "d7b3a95c1e48"
 branch_labels = None
 depends_on = None
 
