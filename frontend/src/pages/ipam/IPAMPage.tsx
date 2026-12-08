@@ -3232,6 +3232,7 @@ export function CreateSubnetModal({
             <button
               key={m}
               type="button"
+              aria-pressed={subnetMode === m}
               onClick={() => switchMode(m)}
               className={cn(
                 "flex-1 rounded-md border px-3 py-1.5 text-sm",
@@ -15416,6 +15417,7 @@ export function BlockDetailView({
               <div className="inline-flex overflow-hidden rounded border text-[10px]">
                 <button
                   type="button"
+                  aria-pressed={allocationView === "band"}
                   onClick={() => setAllocationView("band")}
                   className={
                     allocationView === "band"
@@ -15427,6 +15429,7 @@ export function BlockDetailView({
                 </button>
                 <button
                   type="button"
+                  aria-pressed={allocationView === "treemap"}
                   onClick={() => setAllocationView("treemap")}
                   className={
                     allocationView === "treemap"
