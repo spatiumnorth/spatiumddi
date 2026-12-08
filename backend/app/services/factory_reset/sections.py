@@ -129,6 +129,7 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "asn",
             "ipam_template",
             "custom_field_definition",
+            "icon_default",
             "ip_mac_history",
         ),
         cascade_dependents=(
@@ -230,6 +231,7 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "dhcp_server_group",
             "dhcp_log_entry",
             "dhcp_metric_sample",
+            "dhcp_discover_rate",
             "dhcp_config_op",
             "dhcp_fingerprint",
         ),
@@ -314,6 +316,7 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "fortinet_firewall",
             "meraki_org",
             "netbird_instance",
+            "vsphere_target",
             "opnsense_router",
             "panos_firewall",
             "ddi_mirror_target",

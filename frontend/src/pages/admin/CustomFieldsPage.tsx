@@ -550,6 +550,7 @@ export function CustomFieldsPage() {
       {/* Filter */}
       <div className="flex gap-2">
         <button
+          aria-pressed={filterType === "all"}
           onClick={() => setFilterType("all")}
           className={`rounded-md px-3 py-1 text-sm ${filterType === "all" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-accent"}`}
         >
@@ -561,6 +562,7 @@ export function CustomFieldsPage() {
         ).map((rt) => (
           <button
             key={rt}
+            aria-pressed={filterType === rt}
             onClick={() => setFilterType(rt)}
             className={`rounded-md px-3 py-1 text-sm ${filterType === rt ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-accent"}`}
           >

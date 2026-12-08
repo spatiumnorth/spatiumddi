@@ -117,6 +117,8 @@ SECTIONS: tuple[Section, ...] = (
             "custom_field_definition",
             "feature_module",
             "ipam_template",
+            # #5022 — operator overrides of the shipped default icons.
+            "icon_default",
             "alert_rule",
             "alert_event",
             "conformity_policy",
@@ -357,6 +359,7 @@ SECTIONS: tuple[Section, ...] = (
             "proxmox_node",
             "tailscale_tenant",
             "unifi_controller",
+            "vsphere_target",
             "network_device",
             "network_interface",
             "network_arp_entry",
@@ -441,7 +444,7 @@ SECTIONS: tuple[Section, ...] = (
             "backup; restoring this only matters when you need "
             "historical chart data after a disaster recovery."
         ),
-        tables=("dns_metric_sample", "dhcp_metric_sample"),
+        tables=("dns_metric_sample", "dhcp_metric_sample", "dhcp_discover_rate"),
         volatile=True,
     ),
     Section(
