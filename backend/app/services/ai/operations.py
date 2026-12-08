@@ -53,6 +53,7 @@ from app.models.auth import User
 from app.models.ipam import IP_STATUSES_CREATE_SETTABLE, IPAddress, IPBlock, Subnet
 from app.services.dns.name_targets import absolute_target_error
 from app.services.dns.new_object_defaults import default_zone_ttl
+from app.services.dns.server_move import powerdns_zone_type_refusal
 from app.services.dns.sync_check import ipam_authors_zone
 from app.services.dns.zone_synthesis import unauthored_zone_error
 from app.services.ipam.address_create_rules import (
@@ -130,6 +131,11 @@ class Operation:
     # inline too. ``tests/test_operation_permission_declared.py`` fails for any
     # operation that sets neither.
     requires_superadmin: bool = False
+    # A superadmin step INSIDE the operation (#4790): given the args, True when
+    # this request needs a superadmin approver (a permanent delete). ``apply``
+    # refuses with the same ``OperationPermissionError`` (so the request stays
+    # pending for a superadmin) and the queue's ``can_approve`` asks it too.
+    superadmin_when: Callable[[Any], bool] | None = None
     # Optional submit-time refusal, run ONLY by the request portal
     # (``submit_request``) after ``preview`` passes. It raises a 4xx
     # ``HTTPException`` for what the REST create would refuse (#2903). Kept
@@ -175,6 +181,11 @@ class PreviewResult:
     twin gives that caller. The approve spine raises it as a 403 and leaves
     the request pending for an approver who can reach the target, instead of
     failing the request as if the target were gone (#2934).
+
+    ``zone_id`` is the DNS zone the previewed record would land in, if any.
+    It is never shown: a portal request's stored text names no zone, so the
+    current preview compares this id with the one at submit to tell that the
+    subnet has been bound to another zone since (#3934).
     """
 
     ok: bool
@@ -182,6 +193,7 @@ class PreviewResult:
     preview_text: str = ""
     idempotent: bool = False
     forbidden_detail: str | None = None
+    zone_id: str | None = None
 
 
 _OPERATIONS: dict[str, Operation] = {}
@@ -253,6 +265,33 @@ def enforce_operation_permission(user: User, op: Operation) -> None:
     raise OperationPermissionError(action, resource_type)
 
 
+def superadmin_step_refusal(user: User, what: str) -> OperationPermissionError | None:
+    """Refusal for a superadmin-only step inside an operation (#4790).
+
+    An ``OperationPermissionError``, not the 403 ``ensure_superadmin`` raises:
+    the approvals spine ends a request ``failed`` on an ``HTTPException`` but
+    leaves it pending on this, because the refusal is about THIS approver and a
+    superadmin may still approve it. ``what`` names the step in the words.
+    """
+    from app.core.permissions import is_effective_superadmin  # noqa: PLC0415
+
+    if is_effective_superadmin(user):
+        return None
+    return OperationPermissionError(
+        "superadmin",
+        "change_request",
+        f"{what} needs a superadmin approver; the approver is not a superadmin. "
+        "A superadmin can still approve this request.",
+    )
+
+
+def ensure_superadmin_step(user: User, what: str) -> None:
+    """Raise :func:`superadmin_step_refusal`'s error when it refuses."""
+    refusal = superadmin_step_refusal(user, what)
+    if refusal is not None:
+        raise refusal
+
+
 # ── Target resources: read visibility + per-resource apply gates ───────────
 #
 # ``enforce_operation_permission`` checks the operation's type-wide grant.
@@ -310,14 +349,35 @@ def hidden_target_preview(
 _PREVIEW_FOR_REQUESTER: ContextVar[bool] = ContextVar("preview_for_requester", default=False)
 
 
+# A preview whose text is STORED on a portal request is read later by every
+# approver, whatever they may read, so it never names a DNS zone: the zone is
+# named only by a preview run live for the person reading it.
+_PREVIEW_ZONE_FREE: ContextVar[bool] = ContextVar("preview_zone_free", default=False)
+
+
 @contextmanager
-def previewing_for_requester() -> Iterator[None]:
-    """Run a preview for a portal requester (see ``_PREVIEW_FOR_REQUESTER``)."""
+def previewing_for_requester(*, zone_free: bool = False) -> Iterator[None]:
+    """Run a preview for a portal requester (see ``_PREVIEW_FOR_REQUESTER``).
+
+    ``zone_free`` is for a preview whose text is stored on the request.
+    """
     token = _PREVIEW_FOR_REQUESTER.set(True)
+    zone_token = _PREVIEW_ZONE_FREE.set(zone_free)
     try:
         yield
     finally:
+        _PREVIEW_ZONE_FREE.reset(zone_token)
         _PREVIEW_FOR_REQUESTER.reset(token)
+
+
+@contextmanager
+def previewing_zone_free() -> Iterator[None]:
+    """Word a preview as the one stored on a portal request is (no zone name)."""
+    token = _PREVIEW_ZONE_FREE.set(True)
+    try:
+        yield
+    finally:
+        _PREVIEW_ZONE_FREE.reset(token)
 
 
 def preview_is_for_requester() -> bool:
@@ -408,6 +468,29 @@ async def _require_address_writable(
         raise refusal
 
 
+def _static_dhcp_write_refusal(
+    user: User, args: CreateIPAddressArgs
+) -> OperationPermissionError | None:
+    """The reservation-write gate of a ``static_dhcp`` address request (#3646).
+
+    Shared by the apply and the portal's ``can_approve`` (#4789), so the queue
+    offers Approve to exactly the approvers whose press is not refused.
+    """
+    if args.status != "static_dhcp" or not args.mac_address:
+        return None
+    from app.core.permissions import user_has_permission  # noqa: PLC0415 — avoid cycle
+
+    if user_has_permission(user, "write", "dhcp_static"):
+        return None
+    return OperationPermissionError(
+        "write",
+        "dhcp_static",
+        "The approver has no 'write' permission on DHCP reservations "
+        f"(dhcp_static), so no reservation can be made for {args.address}. "
+        "Another approver who holds it can approve this request.",
+    )
+
+
 async def _address_target_refusal(
     db: AsyncSession, user: User, args: CreateIPAddressArgs
 ) -> OperationPermissionError | None:
@@ -419,7 +502,8 @@ async def _address_target_refusal(
         return None  # the apply refuses it as invalid, for every approver alike
     if subnet is None:
         return None
-    return await _address_write_refusal(db, user, subnet, addr)
+    refusal = await _address_write_refusal(db, user, subnet, addr)
+    return refusal or _static_dhcp_write_refusal(user, args)
 
 
 def expires_at_default() -> datetime:
@@ -620,6 +704,7 @@ async def _preview_create_ip_address(
         # Truncate to keep the preview readable.
         d = args.description if len(args.description) < 80 else args.description[:77] + "..."
         parts.append(f"desc={d!r}")
+    record_zone_id: str | None = None
     if args.hostname:
         # #2900 — say what apply will publish, the way the REST create does:
         # the A / AAAA record lands in the subnet's effective forward zone.
@@ -629,11 +714,31 @@ async def _preview_create_ip_address(
         zone_id = await _resolve_effective_zone(db, subnet)
         zone = await db.get(DNSZone, zone_id) if zone_id else None
         rtype = "AAAA" if addr_obj.version == 6 else "A"
+        # The zone is named only to a user who can read it.
+        shows_zone = (
+            zone is not None
+            and not _PREVIEW_ZONE_FREE.get()
+            and _can_read_target(user, "dns_zone", zone.id)
+        )
+        if zone is not None:
+            name_refusal = _hostname_zone_refusal(user, zone, args.hostname)
+            if name_refusal is not None:
+                # A refusal stored on a request (its failure) names no zone either.
+                refused = (
+                    name_refusal.requester_text  # type: ignore[attr-defined]
+                    if _PREVIEW_ZONE_FREE.get()
+                    else name_refusal.detail  # type: ignore[attr-defined]
+                )
+                return PreviewResult(ok=False, detail=str(refused))
         if zone is not None and not ipam_authors_zone(zone):
             # #3833 — IPAM writes records only into a primary zone it serves
             # (#1633), so the address is created with its fqdn but no record.
             # Say so rather than promise one the approval will not write.
-            why = unauthored_zone_error(zone, "creat")
+            why = (
+                unauthored_zone_error(zone, "creat")
+                if shows_zone
+                else "the subnet's DNS zone is not one SpatiumDDI serves as primary"
+            )
             parts.append(f"no {rtype} record is published ({why})")
         elif zone is not None:
             # #3647 — the address sync skips a forward record beside a CNAME
@@ -649,29 +754,50 @@ async def _preview_create_ip_address(
                 db, zone.id, view_id=None, name=args.hostname, record_type=rtype
             )
             if clash is not None:
-                owner = f"{args.hostname}.{zone.name.rstrip('.')}"
+                owner = f"{args.hostname}.{zone.name.rstrip('.')}" if shows_zone else args.hostname
                 return PreviewResult(
                     ok=False,
                     detail=describe_cname_conflict(
                         rtype, owner, clash, requester_safe=preview_is_for_requester()
                     ),
                 )
-            parts.append(f"publishes {rtype} {args.hostname}.{zone.name.rstrip('.')}")
-    return PreviewResult(ok=True, detail="ready", preview_text=", ".join(parts) + suffix)
+            parts.append(
+                f"publishes {rtype} {args.hostname}.{zone.name.rstrip('.')}"
+                if shows_zone
+                else f"publishes {rtype} {args.hostname} in its DNS zone"
+            )
+        if zone is not None:
+            record_zone_id = str(zone.id)
+    return PreviewResult(
+        ok=True,
+        detail="ready",
+        preview_text=", ".join(parts) + suffix,
+        zone_id=record_zone_id,
+    )
 
 
-def _describe_address_warnings(warnings: list[dict[str, Any]], subnet: Subnet) -> str:
+def _describe_address_warnings(
+    warnings: list[dict[str, Any]],
+    subnet: Subnet,
+    user: User,
+    forward_zone_id: object = None,
+) -> str:
     """The create's confirm-or-force warnings as words for a request.
 
     The portal has no ``force`` (an approver does not override a collision), so
     each is a refusal. Another address is never named: the requester may not
-    hold read on it.
+    hold read on it, and a DNS zone is named only to a user who can read it.
     """
     parts: list[str] = []
     for w in warnings:
         kind = w.get("kind") or w.get("type")
         if kind == "fqdn_collision":
-            parts.append(f"the name {w.get('fqdn')} is already in use in that DNS zone")
+            fqdn = str(w.get("fqdn") or "")
+            if forward_zone_id is not None and _can_read_target(user, "dns_zone", forward_zone_id):
+                parts.append(f"the name {fqdn} is already in use in that DNS zone")
+            else:
+                # The host label only: the fqdn carries the zone's name.
+                parts.append(f"the name {fqdn.split('.', 1)[0]} is already in use in its DNS zone")
         elif kind == "mac_collision":
             parts.append(
                 f"MAC {w.get('mac_address')} is already recorded on another address in this IP space"
@@ -683,10 +809,18 @@ def _describe_address_warnings(warnings: list[dict[str, Any]], subnet: Subnet) -
             # Not the pool's bounds: the requester may hold no read on the scope.
             parts.append(f"{w.get('address')} is inside a DHCP dynamic pool")
         elif kind == "public_facing_private_ip":
-            parts.append(
-                f"{w.get('address') or 'a private address'} would be published into zone "
-                f"'{w.get('zone')}', which is in a public-facing DNS server group"
-            )
+            subject = w.get("address") or "a private address"
+            # A request publishes into its subnet's forward zone only (no extras).
+            if forward_zone_id is not None and _can_read_target(user, "dns_zone", forward_zone_id):
+                parts.append(
+                    f"{subject} would be published into zone "
+                    f"'{w.get('zone')}', which is in a public-facing DNS server group"
+                )
+            else:
+                parts.append(
+                    f"{subject} would be published into a DNS zone in a public-facing "
+                    "DNS server group"
+                )
         else:
             parts.append(str(w.get("message") or kind))
     return (
@@ -720,8 +854,28 @@ async def _static_dhcp_scope_error(
     return await new_reservation_refusal(db, probe, user=user)
 
 
+def _hostname_zone_refusal(user: User, zone: Any, hostname: str) -> Exception | None:
+    """The 422 for a hostname ``zone`` cannot hold, or None.
+
+    The text is worded for ``user`` (the zone is named only if they can read
+    it); the requester who later reads a failed request gets the zone-free
+    wording as ``requester_text``.
+    """
+    from app.core.dns_names import host_in_zone_error_for_user  # noqa: PLC0415
+    from app.services.refusal import HTTPRefusal  # noqa: PLC0415
+
+    zone_name = zone.name.rstrip(".")
+    err = host_in_zone_error_for_user(
+        hostname, zone_name, name_zone=_can_read_target(user, "dns_zone", zone.id)
+    )
+    if err is None:
+        return None
+    unnamed = host_in_zone_error_for_user(hostname, zone_name, name_zone=False) or err
+    return HTTPRefusal(422, err, requester_text=unnamed)
+
+
 async def _address_request_refusal(
-    db: AsyncSession, subnet: Subnet, args: CreateIPAddressArgs
+    db: AsyncSession, subnet: Subnet, args: CreateIPAddressArgs, user: User
 ) -> Exception | None:
     """The REST create's collision / pool / name-length refusals, for a request.
 
@@ -734,15 +888,14 @@ async def _address_request_refusal(
         _resolve_effective_zone,
         address_create_warnings,
     )
-    from app.core.dns_names import host_in_zone_error  # noqa: PLC0415
     from app.models.dns import DNSZone  # noqa: PLC0415
 
     zone_id = await _resolve_effective_zone(db, subnet) if args.hostname else None
     zone = await db.get(DNSZone, zone_id) if zone_id else None
     if args.hostname and zone is not None:
-        err = host_in_zone_error(args.hostname, zone.name.rstrip("."), field="hostname")
-        if err is not None:
-            return HTTPException(status_code=422, detail=err)
+        refusal = _hostname_zone_refusal(user, zone, args.hostname)
+        if refusal is not None:
+            return refusal
     warnings = await address_create_warnings(
         db,
         subnet,
@@ -753,7 +906,12 @@ async def _address_request_refusal(
         forward_zone_id=zone.id if zone is not None else None,
     )
     if warnings:
-        return HTTPException(status_code=409, detail=_describe_address_warnings(warnings, subnet))
+        return HTTPException(
+            status_code=409,
+            detail=_describe_address_warnings(
+                warnings, subnet, user, zone.id if zone is not None else None
+            ),
+        )
     return None
 
 
@@ -783,7 +941,7 @@ async def _validate_submit_create_ip_address(
     reason = await _static_dhcp_scope_error(db, subnet, args)
     if reason is not None:
         raise HTTPException(status_code=422, detail=reason)
-    refusal = await _address_request_refusal(db, subnet, args)
+    refusal = await _address_request_refusal(db, subnet, args, user)
     if refusal is not None:
         raise refusal
 
@@ -868,17 +1026,9 @@ async def _apply_create_ip_address(
     # permission error, which leaves the request pending for one who may. A
     # plain ValueError would end it ``failed`` for good over a refusal that is
     # about THIS approver, not the request.
-    if args.status == "static_dhcp" and args.mac_address:
-        from app.core.permissions import user_has_permission  # noqa: PLC0415 — avoid cycle
-
-        if not user_has_permission(user, "write", "dhcp_static"):
-            raise OperationPermissionError(
-                "write",
-                "dhcp_static",
-                "The approver has no 'write' permission on DHCP reservations "
-                f"(dhcp_static), so no reservation can be made for {args.address}. "
-                "Another approver who holds it can approve this request.",
-            )
+    reservation_refusal = _static_dhcp_write_refusal(user, args)
+    if reservation_refusal is not None:
+        raise reservation_refusal
 
     # #3250 — a static_dhcp request that can get no reservation fails here,
     # before anything is written, rather than ending provisioned without one.
@@ -890,7 +1040,7 @@ async def _apply_create_ip_address(
         # #3248 — the create's collision / pool checks. A named address meets
         # them inside ``create_address``; this path inserts directly, and the
         # approver cannot force past them.
-        refusal = await _address_request_refusal(db, subnet, args)
+        refusal = await _address_request_refusal(db, subnet, args, user)
         if refusal is not None:
             raise ValueError(str(refusal.detail))  # type: ignore[attr-defined]
 
@@ -907,8 +1057,20 @@ async def _apply_create_ip_address(
         # the caller's ``collecting_wakes()``.
         from app.api.v1.ipam.router import (  # local import — avoid cycle
             IPAddressCreate,
+            _resolve_effective_zone,
             create_address,
         )
+        from app.models.dns import DNSZone  # noqa: PLC0415
+
+        # The requester reads a failed request: refuse a name the zone cannot
+        # hold here, with the wording a requester may read, before the REST
+        # create words it for the approver.
+        zone_id = await _resolve_effective_zone(db, subnet)
+        zone = await db.get(DNSZone, zone_id) if zone_id else None
+        if zone is not None:
+            name_refusal = _hostname_zone_refusal(user, zone, args.hostname)
+            if name_refusal is not None:
+                raise name_refusal
 
         created = await create_address(
             subnet.id,
@@ -3634,6 +3796,10 @@ async def _preview_create_dns_zone(
     )
     if conflict is not None:
         return PreviewResult(ok=False, detail=conflict)
+    # #4570 — the REST create's PowerDNS zone-type refusal.
+    conflict = powerdns_zone_type_refusal(drivers, args.zone_type)
+    if conflict is not None:
+        return PreviewResult(ok=False, detail=conflict)
     if args.dnssec_enabled:
         # #1762 — single-signer rule; read-only here, re-checked under lock
         # at apply.
@@ -3712,6 +3878,10 @@ async def _apply_create_dns_zone(
     conflict = _technitium_api_zone_arg_conflict(
         args, drivers, await _effective_zone_ttl(db, args, grp.id)
     )
+    if conflict is not None:
+        raise ValueError(conflict)
+    # #4570 — re-checked at apply, like the gates above.
+    conflict = powerdns_zone_type_refusal(drivers, args.zone_type)
     if conflict is not None:
         raise ValueError(conflict)
     # #1762 — the single-signer rule the REST create applies, re-checked at
@@ -3898,15 +4068,27 @@ async def _preview_create_dhcp_static(
     except ValueError:
         return PreviewResult(ok=False, detail=f"Invalid IP {args.ip_address!r}.")
 
+    # The scope's subnet is not a reference the caller named, so a reader of
+    # the scope alone may not be able to read it: the preview then words its
+    # refusals and its summary without the subnet's network.
+    shows_network = _can_read_target(user, "subnet", subnet.id)
     try:
         net = ipaddress.ip_network(str(subnet.network), strict=False)
     except ValueError:
-        return PreviewResult(ok=False, detail=f"Scope subnet {subnet.network!r} is unparseable.")
+        named = repr(subnet.network) if shows_network else "the scope's subnet"
+        return PreviewResult(ok=False, detail=f"Scope subnet {named} is unparseable.")
     if addr_obj not in net:
-        return PreviewResult(
-            ok=False,
-            detail=(f"IP {args.ip_address} is outside scope subnet {subnet.network}."),
-        )
+        named = f"scope subnet {subnet.network}" if shows_network else "the scope's subnet"
+        return PreviewResult(ok=False, detail=f"IP {args.ip_address} is outside {named}.")
+
+    # #5258 — a name the zone cannot hold is refused at apply, as by REST.
+    from app.services.dhcp.static_ipam import static_hostname_zone_error  # noqa: PLC0415
+
+    name_err = await static_hostname_zone_error(
+        db, scope, args.hostname, args.ip_address, user=user
+    )
+    if name_err is not None:
+        return PreviewResult(ok=False, detail=name_err)
 
     # Conflict probe — do NOT reject in preview; surface as a hint so
     # the operator can decide whether to abort or replace.
@@ -3925,8 +4107,9 @@ async def _preview_create_dhcp_static(
     if existing is not None:
         suffix = " — note: a static for this IP or MAC already exists; apply will fail"
 
+    scope_label = subnet.network if shows_network else scope.id
     parts = [
-        f"Create DHCP static reservation in scope `{scope.name or subnet.network}`",
+        f"Create DHCP static reservation in scope `{scope.name or scope_label}`",
         f"ip={args.ip_address}",
         f"mac={args.mac_address}",
     ]
@@ -3953,6 +4136,24 @@ async def _validate_submit_create_dhcp_static(
     await check_static_conflicts(
         db, scope, args.ip_address, args.mac_address.lower(), name_other_scope=False
     )
+    await _assert_static_hostname_fits_zone(db, scope, args, user)
+
+
+async def _assert_static_hostname_fits_zone(
+    db: AsyncSession, scope: Any, args: CreateDHCPStaticArgs, user: User
+) -> None:
+    """422 for a hostname the reservation's zone cannot hold, as REST create (#5258).
+
+    The refusal names the zone only to a user who can read it."""
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.services.dhcp.static_ipam import static_hostname_zone_error  # noqa: PLC0415
+
+    name_err = await static_hostname_zone_error(
+        db, scope, args.hostname, args.ip_address, user=user
+    )
+    if name_err is not None:
+        raise HTTPException(status_code=422, detail=name_err)
 
 
 async def _apply_create_dhcp_static(
@@ -3983,13 +4184,14 @@ async def _apply_create_dhcp_static(
     addr_obj = ipaddress.ip_address(args.ip_address)
     net = ipaddress.ip_network(str(subnet.network), strict=False)
     if addr_obj not in net:
-        raise ValueError(f"IP {args.ip_address} is outside scope subnet {subnet.network}.")
+        raise ValueError(f"IP {args.ip_address} is outside the scope's subnet.")
 
     # #2901 — the REST create's conflict check (a MAC already reserved in the
     # group, a malformed IP). Raises a 4xx HTTPException; both callers roll
     # back on it. An approve records the request ``failed`` with the detail
     # (#2911); a proposal apply reports it as the proposal's error.
     await check_static_conflicts(db, scope, args.ip_address, args.mac_address.lower())
+    await _assert_static_hostname_fits_zone(db, scope, args, user)
 
     row = DHCPStaticAssignment(
         scope_id=scope.id,
@@ -4739,6 +4941,7 @@ async def _apply_approve_appliance(
     )
     from app.models.audit import AuditLog  # noqa: PLC0415
     from app.services.appliance.ca import (  # noqa: PLC0415
+        ApplianceCAKeyUnreadable,
         ensure_ca,
         sign_supervisor_cert,
     )
@@ -4758,13 +4961,16 @@ async def _apply_approve_appliance(
         return {"appliance_id": str(row.id), "already_approved": True}
 
     ca = await ensure_ca(db)
-    cert_pem, serial_hex, issued_at, expires_at = sign_supervisor_cert(
-        ca=ca,
-        appliance_id=row.id,
-        public_key_der=row.public_key_der,
-        public_key_fingerprint=row.public_key_fingerprint,
-        hostname=row.hostname,
-    )
+    try:
+        cert_pem, serial_hex, issued_at, expires_at = sign_supervisor_cert(
+            ca=ca,
+            appliance_id=row.id,
+            public_key_der=row.public_key_der,
+            public_key_fingerprint=row.public_key_fingerprint,
+            hostname=row.hostname,
+        )
+    except ApplianceCAKeyUnreadable as exc:
+        raise ValueError(f"[{exc.code}] {exc.message}") from exc
     row.cert_pem = cert_pem
     row.cert_serial = serial_hex
     row.cert_issued_at = issued_at
@@ -5036,7 +5242,7 @@ async def _assign_role_dhcp_module_problem(
         return None
     return (
         "Cannot assign the 'dhcp' role: the DHCP module (core.dhcp) is "
-        "disabled. Enable it under Administration > Features & "
+        "disabled. Enable it under Features & "
         "Integrations, or remove the role."
     )
 
@@ -5055,7 +5261,7 @@ async def _assign_role_dns_module_problem(
         return None
     return (
         f"Cannot assign the {added[0]!r} role: the DNS module (core.dns) is "
-        "disabled. Enable it under Administration > Features & "
+        "disabled. Enable it under Features & "
         "Integrations, or remove the role."
     )
 
@@ -5092,11 +5298,12 @@ async def _assign_role_catalog_problem(
 ) -> str | None:
     """#1858 — same refusal as the REST role-assign route: a Technitium
     appliance must not be pointed at a DNS group holding a TSIG key
-    Technitium cannot use (hmac-sha224). Only on a change, so a
+    Technitium cannot use (hmac-sha224); #4681 — nor a PowerDNS one at a
+    group holding a forward or stub zone. Only on a change, so a
     pre-existing assignment can still be re-saved."""
     from app.models.dns import DNSServerGroup  # noqa: PLC0415
 
-    if "dns-technitium" not in args.roles:
+    if "dns-technitium" not in args.roles and "dns-powerdns" not in args.roles:
         return None
     if "dns_group_id" in args.model_fields_set:
         try:
@@ -5107,10 +5314,21 @@ async def _assign_role_catalog_problem(
         group_id = row.assigned_dns_group_id
     if group_id is None:
         return None
-    if "dns-technitium" in (row.assigned_roles or []) and group_id == row.assigned_dns_group_id:
-        return None
     group = await db.get(DNSServerGroup, group_id)
     if group is None:
+        return None
+    if "dns-powerdns" in args.roles:
+        # #4681 — an engine change to PowerDNS keeps the group; same refusal
+        # as the REST route (and as adding a PowerDNS server to the group).
+        from app.services.dns.server_move import group_powerdns_refusal  # noqa: PLC0415
+
+        if (
+            "dns-powerdns" not in (row.assigned_roles or [])
+            or group_id != row.assigned_dns_group_id
+        ):
+            return await group_powerdns_refusal(db, group)
+        return None
+    if "dns-technitium" in (row.assigned_roles or []) and group_id == row.assigned_dns_group_id:
         return None
     # #1858 — a key Technitium cannot use.
     from app.services.dns.tsig_algorithms import group_key_refusal  # noqa: PLC0415
@@ -5671,6 +5889,8 @@ async def _preview_approve_change_request(
     )
     from app.services.approvals.service import (  # noqa: PLC0415
         REQUESTER_GONE_MESSAGE,
+        SCOPE_CHANGED_MESSAGE,
+        approval_refusal,
         get_change_request,
     )
 
@@ -5708,6 +5928,12 @@ async def _preview_approve_change_request(
         enforce_operation_permission(user, op)
     except OperationPermissionError as exc:
         return PreviewResult(ok=False, detail=str(exc))
+    # The checks the apply makes beyond the ones above, including the
+    # superadmin step of a permanent delete / Trash purge / approval-control
+    # change (#5238): refuse up front instead of leaving the request pending.
+    refusal = approval_refusal(user, cr)
+    if refusal is not None:
+        return PreviewResult(ok=False, detail=str(refusal))
     # Re-run the underlying op's preview as the stale-state guard.
     try:
         inner_args = op.args_model.model_validate(cr.args or {})
@@ -5720,6 +5946,12 @@ async def _preview_approve_change_request(
         return PreviewResult(ok=False, detail=inner.forbidden_detail)
     if not inner.ok:
         return PreviewResult(ok=False, detail=f"Stale change request: {inner.detail}")
+    # The orchestrator's scope-drift guard (step 5b, #5142): a gate row whose
+    # preview no longer matches what was queued is refused at Apply, so do not
+    # queue a proposal that can only be refused. An idempotent preview resolves
+    # as executed there, so it is not drift.
+    if cr.origin == "gate" and not inner.idempotent and inner.preview_text != cr.preview_text:
+        return PreviewResult(ok=False, detail=SCOPE_CHANGED_MESSAGE)
     preview_text = (
         f"Approve + execute change request `{cr.id}` "
         f"({cr.operation} on {cr.resource_display}), requested by "

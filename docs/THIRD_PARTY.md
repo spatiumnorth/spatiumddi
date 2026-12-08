@@ -32,7 +32,7 @@ Neither file enumerates every transitive dependency. They cover components that
 are **bundled, shipped, or directly depended on** — the things an operator can
 point at in a running system, and the things a license auditor asks about. The
 full transitive set for the Python and npm layers lives in
-`backend/pyproject.toml` + `frontend/package-lock.json`; for the OS layer, ask
+`backend/requirements.txt` (the pinned Python set) + `frontend/package-lock.json`; for the OS layer, ask
 the package manager on a running appliance (see
 [Verifying a running system](#verifying-a-running-system)).
 
@@ -77,7 +77,7 @@ to their control channels, it does not link against them.
 | [PowerDNS Authoritative Server](https://www.powerdns.com/) | `>= 5.0.7-r0` (Alpine) | GPL v2 | DNS agent image | `agent/dns/images/powerdns/Dockerfile` |
 | [Technitium DNS Server](https://technitium.com/dns/) | 15.6.2 (digest-pinned) | GPL v3 | DNS agent image | `agent/dns/images/technitium/Dockerfile` |
 | [PowerDNS dnsdist](https://dnsdist.org/) | `>= 2.0.8-r0` (Alpine) | GPL v2 | DNS agent image | `agent/dns/images/dnsdist/Dockerfile` |
-| [ISC Kea DHCP](https://www.isc.org/kea/) | `>= 3.0.3-r0` (Alpine), v4 + v6 | MPL 2.0 | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
+| [ISC Kea DHCP](https://www.isc.org/kea/) | `3.2.1-r1` (Alpine v3.25 branch, pinned), v4 + v6 | MPL 2.0 | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
 | [radvd](https://radvd.litech.org/) | Alpine `radvd` | BSD-style | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
 | [GoBGP](https://github.com/osrg/gobgp) | 4.10.0 (built from source) | Apache 2.0 | Looking Glass image | `agent/looking-glass/images/gobgp/Dockerfile` |
 | [BIND `dig` / `nsupdate`](https://www.isc.org/bind/) | `bind-tools` | MPL 2.0 | DNS + supervisor + API images | several Dockerfiles |
@@ -90,7 +90,13 @@ Notes worth carrying:
 - **dnsdist is not a general DNS server here.** It exists to give PowerDNS
   inbound DoT/DoH, which pdns-auth does not speak natively. See
   [DNS](features/DNS.md).
-- **Kea 3.0 imposes path restrictions** on hook libraries and socket paths as a
+- **Kea comes from the Alpine v3.25 package branch, pinned to 3.2.1-r1** ([#5054](https://github.com/spatiumnorth/spatiumddi/issues/5054)):
+  Alpine 3.24 ships only Kea 3.0.3, and 3.2 is the first release whose raw
+  socket ignores 802.1Q-tagged frames. Only the Kea packages come from v3.25
+  (libgcc and libstdc++ stay at the 3.24 build, which satisfies them); the rest of the image is
+  Alpine 3.24. The Dockerfile drops the v3.25 repository once the base image
+  moves to alpine:3.25.
+- **Kea 3.0 and later impose path restrictions** on hook libraries and socket paths as a
   result of CVE-2025-32801/2/3. The Dockerfile carries a prominent warning
   about this; the paths in it are load-bearing, not stylistic.
 
@@ -167,7 +173,8 @@ official upstream images instead.
 ## Control-plane backend (Python)
 
 Runs in the **API image**. Authoritative list, with versions:
-`backend/pyproject.toml`. The two API-docs bundles are not Python
+`backend/requirements.txt` (the pinned set the API image installs against, #3693);
+`backend/pyproject.toml` holds the direct requirements as ranges. The two API-docs bundles are not Python
 packages: they are vendored in `backend/app/static/api-docs/` and pinned in
 `versions.json`.
 
@@ -254,6 +261,7 @@ Runs in the **frontend image**. Authoritative list:
 | [axios](https://axios-http.com/) | MIT | HTTP client |
 | [Recharts](https://recharts.org/) | MIT | Charts |
 | [lucide-react](https://lucide.dev/) | ISC | Icons |
+| [Material Design Icons](https://pictogrammers.com/library/mdi/) (`@mdi/js` 7.4.47) | Pictogrammers Free License (icons Apache 2.0, code MIT) | Built-in device icons on IP addresses and DNS records (#5022): one SVG path per icon, rendered inline. Chosen over lucide for its hardware vocabulary (printer, cctv, access point, NAS, …); the full set loads only when the icon picker opens. Pinned exactly, because icon names are stored in the database. Brand-logo icons (deprecated in the set's metadata) are excluded |
 | [react-markdown](https://github.com/remarkjs/react-markdown) + remark-gfm | MIT | Copilot message rendering |
 | [dnd-kit](https://dndkit.com/) | MIT | Drag-and-drop |
 | clsx, tailwind-merge | MIT | Class composition |
@@ -285,11 +293,13 @@ The bootable image is Debian 13 (trixie), built with
 | [mdadm](https://git.kernel.org/pub/scm/utils/mdadm/mdadm.git/) | GPL v2 | Builds + manages the software-RAID1 mirror install (#999 Part C); also what makes an array creatable at all, since `/proc/mdstat` is a kernel interface but creating one needs the userspace tool |
 | [multipath-tools](https://github.com/opensvc/multipath-tools) (incl. kpartx) | LGPL v2.1 (library), GPL v2 (tools) | Presents a SAN LUN's paths as one `/dev/mapper/mpathX` device so it can be an install target with failover, and maps the partitions inside it (#999 Part C3) |
 | [lvm2](https://sourceware.org/lvm2/) | GPL v2 / LGPL v2.1 | Device-mapper userspace that multipath-tools depends on |
+| [smartmontools](https://www.smartmontools.org) | GPL v2 or later | `smartctl --json -a`, run hourly on the appliance host by `spatiumddi-smart-collect`, so the Fleet view can show each disk's SMART health, wear and temperature and the disk alert rules can fire before a disk fails (#4731). Local reads only |
 | [exfatprogs](https://github.com/exfatprogs/exfatprogs) | GPL v2 | `fsck.exfat` / `mkfs.exfat` for removable USB backup disks (#989 item 3). The kernel mounts exFAT with no userspace helper, but a disk yanked without ejecting can come back dirty and only `fsck.exfat` can say so — without it an operator's only recourse at the console is to reformat |
 | [rsync](https://rsync.samba.org/) | GPL v3 | Rootfs mirror to target disk |
 | [qemu-guest-agent](https://www.qemu.org/) / [open-vm-tools](https://github.com/vmware/open-vm-tools) | GPL v2 / GPL v2 + BSD | Hypervisor integration; both no-op off their platform |
 | [zstd](https://facebook.github.io/zstd/) | BSD 3-Clause / GPL v2 | Image + airgap tarball compression |
 | [jq](https://jqlang.github.io/jq/), [curl](https://curl.se/), less, htop, tcpdump, dnsutils | MIT / curl / GPL / BSD / MPL 2.0 | Operator diagnostics |
+| [pyca/bcrypt](https://github.com/pyca/bcrypt) (python3-bcrypt) | Apache-2.0 | The installer hashes the web UI admin password (#4548) |
 | [Rich](https://github.com/Textualize/rich) + [psutil](https://github.com/giampaolo/psutil) (python3-rich, python3-psutil) | MIT / BSD 3-Clause | The console dashboard on tty1 |
 
 **There is no Docker on the appliance.** It was removed in #183 Phase 7 — the
@@ -313,6 +323,7 @@ sandboxed argv builder, never a shell string.
 | [PostgreSQL client 16](https://www.postgresql.org/) | PostgreSQL License | `pg_dump` / `pg_restore` for backup + restore |
 | [xmlsec1](https://www.aleksey.com/xmlsec/) (libxmlsec1-openssl) | MIT | SAML assertion signature verification |
 | [libnfs](https://github.com/sahlberg/libnfs) (libnfs14) | LGPL v2.1 | `nfs` backup destination ([#971](https://github.com/spatiumnorth/spatiumddi/issues/971)) |
+| [Git](https://git-scm.com/) (git) + [OpenSSH](https://www.openssh.com/) client (openssh-client) | GPL v2 / BSD-style | `git` backup destination ([#3211](https://github.com/spatiumnorth/spatiumddi/issues/3211)) — run as subprocesses, not linked |
 
 **libnfs is LGPL and dynamically linked, deliberately.** The `nfs` backup
 destination binds `libnfs.so.14` through `ctypes` at runtime — no compilation, no
@@ -346,7 +357,7 @@ from checksummed upstream source tarballs in a builder stage (each
 | [ISC BIND 9](https://www.isc.org/bind/) | 9.20.30 (built from source, UBI image) | MPL 2.0 | `dns-bind9` UBI image |
 | [libuv](https://libuv.org/) | 1.52.1 (built from source, UBI image) | MIT | `dns-bind9` UBI image |
 | [Userspace RCU](https://liburcu.org/) | 0.15.6 (built from source, UBI image) | LGPL v2.1 (dynamically linked) | `dns-bind9` UBI image |
-| [ISC Kea DHCP](https://www.isc.org/kea/) | 3.0.5 (built from source, UBI image) | MPL 2.0 | `dhcp-kea` UBI image |
+| [ISC Kea DHCP](https://www.isc.org/kea/) | 3.2.1 (built from source, UBI image) | MPL 2.0 | `dhcp-kea` UBI image |
 | [log4cplus](https://github.com/log4cplus/log4cplus) | 2.2.1 (built from source, UBI image) | BSD-2-Clause / Apache 2.0 | `dhcp-kea` UBI image |
 | [jemalloc](https://jemalloc.net/) | 5.3.0 (built from source, UBI image) | BSD-2-Clause | Allocator `named` is linked to in the `dns-bind9` UBI image (#4192) |
 | [radvd](https://radvd.litech.org/) | 2.21 (built from source, UBI image) | BSD-style | `dhcp-kea` UBI image (opt-in `RADVD_MANAGED=1`) |
@@ -373,17 +384,22 @@ page's whois / traceroute report the missing binary). Dropped from the UBI `dhcp
 | [Debian slim](https://www.debian.org/) | trixie / bookworm | DFSG (mixed) | Appliance builder, Technitium agent build stage |
 | [technitium/dns-server](https://hub.docker.com/r/technitium/dns-server) | 15.6.2 (digest-pinned; Ubuntu-based) | GPL v3 | Technitium agent image **runtime** — the one agent image that is not Alpine |
 | [python:3.12-slim](https://www.python.org/) | 3.12 | PSF + Debian | API image |
-| [node](https://nodejs.org/) | 22-alpine | MIT | Frontend build stage |
-| [nginx](https://nginx.org/) | 1.31.8-alpine | BSD 2-Clause | Frontend runtime |
+| [node](https://nodejs.org/) | 24.22.2-alpine | MIT | Frontend build stage |
+| [nginx](https://nginx.org/) | 1.31.10-alpine | BSD 2-Clause | Frontend runtime |
 | [ASP.NET Core runtime](https://dotnet.microsoft.com/) | 10.0 | MIT | Technitium agent image |
 | [tini](https://github.com/krallin/tini) | Alpine/Debian pkg | MIT | PID 1 in every agent image |
 | [jemalloc](https://jemalloc.net/) | Alpine pkg | BSD-2-Clause | Allocator linked into `named` in the BIND9 agent image (#4192) |
 | [su-exec](https://github.com/ncopa/su-exec) / [gosu](https://github.com/tianon/gosu) | Alpine / Debian pkg | MIT / Apache 2.0 | Privilege drop at entrypoint |
 
-Alpine is pinned at **3.23, not 3.24**, and that pin is load-bearing: 3.24 ships
-Python 3.13 while the agent Dockerfiles install into 3.12 paths, which produces a
-`ModuleNotFoundError` crashloop rather than a build failure. Dependabot is
-configured to hold the pin.
+Alpine is pinned at **3.24** (#1037 moved it from 3.23). Alpine 3.24 ships
+Python 3.14, so the Alpine agent Dockerfiles that declare it (BIND9, Kea,
+PowerDNS, GoBGP and the supervisor) carry `ARG PYTHON_VERSION=3.14` and
+install their agent into `/usr/local/lib/python${PYTHON_VERSION}/site-packages`
+(the Technitium image and the BIND9 and Kea `-ubi` images declare 3.12);
+that `ARG` and the Alpine package set must move together, or the image
+crashloops with a `ModuleNotFoundError` rather than failing the build.
+Dependabot ignores Alpine minor and major updates, so the pin only moves by a
+deliberate edit.
 
 ## Build and test toolchain
 
@@ -396,6 +412,8 @@ because CI gates depend on specific behaviour from several.
 | [Go](https://go.dev/) | BSD 3-Clause | Builds GoBGP from source in the Looking Glass image |
 | [skopeo](https://github.com/containers/skopeo) | Apache 2.0 | skopeo v1.20.0 in a container: registry-to-archive fallback in the appliance image bake (#2393) |
 | [Trivy](https://trivy.dev/) | Apache 2.0 | Image CVE gate (HIGH/CRITICAL, `--ignore-unfixed`). Trivy v0.70.0, installed in CI from the GitHub release archive by `.github/actions/install-trivy` (#3464) |
+| [cosign](https://github.com/sigstore/cosign) | Apache 2.0 | Keyless release signing and attestations (#1251). cosign v3.1.6, installed in CI by `.github/actions/sign-image` |
+| [Syft](https://github.com/anchore/syft) | Apache 2.0 | SPDX SBOM per release image (#1251). Syft v1.57.2, installed in CI by `.github/actions/sign-image` |
 | [pytest](https://pytest.org/) + pytest-asyncio / cov / xdist / split | MIT | Backend test suite |
 | [ruff](https://docs.astral.sh/ruff/) / [black](https://black.readthedocs.io/) / [mypy](https://mypy-lang.org/) | MIT | Backend lint + typecheck |
 | [ESLint](https://eslint.org/) / [Prettier](https://prettier.io/) / typescript-eslint | MIT | Frontend lint |

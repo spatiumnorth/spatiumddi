@@ -106,7 +106,8 @@ class DHCPServerGroup(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     # Kea HA hook tuning — rendered into libdhcp_ha.so config when the
     # group is an HA pair. Defaults mirror Kea's documented ones except the
-    # heartbeat, which is 2000 ms rather than Kea's 10000 (#3779, #3854).
+    # heartbeat (2000 ms, Kea's is 10000; #3779, #3854) and max-unacked-clients
+    # (5, Kea's is 10; #5105).
     heartbeat_delay_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=2000)
     max_response_delay_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=60000)
     max_ack_delay_ms: Mapped[int] = mapped_column(Integer, nullable=False, default=10000)
@@ -264,7 +265,8 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=True,
         index=True,
     )
-    # status: active | unreachable | syncing | error | pending
+    # status: active | unreachable | syncing | error | pending. An agentless
+    # server is created ``pending`` until its first health check (#5010).
     status: Mapped[str] = mapped_column(String(50), nullable=False, default="active")
     last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # #2306 — why the most recent scheduled lease pull failed (agentless
@@ -277,6 +279,12 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     last_health_check_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
+    )
+    # #4759 — a MAC deny list has been pushed to this agentless server and
+    # not yet cleared. Lets the periodic sync skip the WinRM round trip when
+    # no block applies and nothing is left to remove.
+    mac_blocks_pushed: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa_text("false")
     )
 
     # Agent bookkeeping (mirrors DNSServer — see docs/deployment/DNS_AGENT.md)
@@ -404,6 +412,12 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     maintenance_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     config_etag: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # #1111 — bumped in the transaction of every change that feeds this
+    # server's config bundle; ``DHCPAgentBundle.dirty_watermark`` is the value
+    # the stored bundle was rendered at (``services.dhcp.agent_bundle``).
+    bundle_dirty_seq: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
     config_pushed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -1164,6 +1178,12 @@ class DHCPLease(UUIDPrimaryKeyMixin, Base):
         Index("ix_dhcp_lease_server_mac", "server_id", "mac_address"),
         Index("ix_dhcp_lease_server_duid", "server_id", "duid"),
         Index("ix_dhcp_lease_state", "state"),
+        # The expiry sweep's ``state = 'active' AND expires_at < cutoff`` (#1255).
+        Index(
+            "ix_dhcp_lease_active_expires_at",
+            "expires_at",
+            postgresql_where=sa_text("state = 'active'"),
+        ),
         # #2262 — one row per lease identity per server, matching
         # ``agents._lease_identity``: a DHCPv4 lease is (address, MAC), a
         # DHCPv6 lease (address, DUID, IAID). Deliberately NOT unique on
@@ -1592,6 +1612,43 @@ class RAObservedRouter(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
 
 
+class DHCPDiscoverRate(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """The latest DISCOVER-rate reading for one MAC or one relay on a server (#4737).
+
+    The DHCP agent's opt-in DISCOVER watch counts DISCOVERs per client MAC and
+    per relay (``giaddr``) in a fixed window and ships only the sources above a
+    floor. One row per ``(server, kind, subject)`` holds the most recent
+    window; the ``dhcp_discover_flood`` alert reads rows whose window ended
+    recently. ``kind`` is ``mac`` (``subject`` is the client MAC) or ``relay``
+    (``subject`` is the relay address, ``distinct_macs`` is how many different
+    client MACs it forwarded in the window).
+
+    A reading is the present, not history, so a row is replaced by the next
+    window and pruned when it is a day old.
+    """
+
+    __tablename__ = "dhcp_discover_rate"
+    __table_args__ = (
+        UniqueConstraint("server_id", "kind", "subject", name="uq_dhcp_discover_rate_subject"),
+        Index("ix_dhcp_discover_rate_window_end", "window_end"),
+    )
+
+    server_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("dhcp_server.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    kind: Mapped[str] = mapped_column(String(8), nullable=False)
+    subject: Mapped[str] = mapped_column(String(64), nullable=False)
+    # The relay the DISCOVERs arrived through (NULL = broadcast on the
+    # server's own segment). For a ``relay`` row this equals ``subject``.
+    giaddr: Mapped[str | None] = mapped_column(INET, nullable=True)
+    discovers: Mapped[int] = mapped_column(Integer, nullable=False)
+    distinct_macs: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    window_seconds: Mapped[int] = mapped_column(Integer, nullable=False)
+    window_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 class RARouterAllowlist(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """An operator-approved IPv6 RA source router (issue #524).
 
@@ -1632,7 +1689,44 @@ def _generate_ha_peer_credential(
         target.ha_peer_credential_encrypted = encrypted_credential()
 
 
+class DHCPAgentBundle(UUIDPrimaryKeyMixin, Base):
+    """The rendered config bundle of one agent-based DHCP server (#1111).
+
+    Built by the worker (``tasks.dhcp_agent_bundles``) and served by the agent
+    long-poll instead of rebuilding the group's scopes, pools and
+    reservations on the api's request loop once per agent per tick. One row
+    per server, replaced in place. ``bundle_etag`` is the driver bundle's own
+    ``compute_etag`` (the long-poll still mixes the per-server fleet and host
+    config blocks into the served ETag); ``body`` is the agent's wire
+    ``bundle`` object as compact JSON text. ``dirty_watermark`` is
+    ``DHCPServer.bundle_dirty_seq`` as the render read it; ``renderer_revision``
+    is ``agent_bundle.RENDERER_REVISION`` of the code that rendered it.
+    """
+
+    __tablename__ = "dhcp_agent_bundle"
+    __table_args__ = (UniqueConstraint("server_id", name="uq_dhcp_agent_bundle_server"),)
+
+    server_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("dhcp_server.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    dirty_watermark: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    renderer_revision: Mapped[int] = mapped_column(Integer, nullable=False)
+    bundle_etag: Mapped[str] = mapped_column(String(128), nullable=False)
+    # False when the bundle carries no failover block (the long-poll clears
+    # the server's reported HA state for such a bundle, #3241).
+    has_failover: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    body: Mapped[str] = mapped_column(Text, nullable=False)
+    rendered_by: Mapped[str] = mapped_column(String(16), nullable=False)
+    render_ms: Mapped[int] = mapped_column(Integer, nullable=False)
+    built_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 __all__ = [
+    "DHCPAgentBundle",
     "DHCPServerGroup",
     "DHCPServer",
     "DHCPScope",

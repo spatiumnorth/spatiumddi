@@ -1,3 +1,4 @@
+import { copyOrAlert } from "@/lib/clipboard";
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -57,6 +58,7 @@ import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { RpkiPill } from "@/components/network/bgp-route-table";
 import { FormError } from "@/components/ui/form-error";
+import { IconCell } from "@/components/icons/IconCell";
 
 // ── Helpers ──────────────────────────────────────────────────────────
 
@@ -86,7 +88,7 @@ const STATUS_COLORS: Record<string, string> = {
 };
 
 function copy(text: string) {
-  void navigator.clipboard.writeText(text);
+  void copyOrAlert(text);
 }
 
 function fmtTs(ts?: string | null): string {
@@ -246,6 +248,11 @@ export function IPDetailModal({
         >
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
+              <IconCell
+                icon={addr.effective_icon}
+                source={addr.icon_source}
+                size={20}
+              />
               <h2 {...titleProps} className="font-mono text-xl font-semibold">
                 {addr.address}
               </h2>
@@ -405,6 +412,7 @@ export function IPDetailModal({
         <div className="space-y-5 p-4 sm:p-5">
           {wakeMsg && (
             <div
+              role={wakeMsg.ok ? "status" : "alert"}
               className={
                 "flex items-center gap-2 rounded-md border px-3 py-2 text-xs " +
                 (wakeMsg.ok
@@ -530,7 +538,7 @@ export function IPDetailModal({
               isDefaultGatewayHostname(addr.hostname) &&
               (hasForwardZone ?? !!addr.forward_zone_id) && (
                 <div className="sm:col-span-2">
-                  <GatewayHostnameNote />
+                  <GatewayHostnameNote canEdit={canEdit} />
                 </div>
               )}
           </div>
