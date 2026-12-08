@@ -30,6 +30,7 @@ circuited by ``detect_deployment_kind()``'s appliance gate.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -3337,6 +3338,39 @@ def read_ssh_key_count() -> int | None:
         return None
 
 
+_SSH_KEY_TYPES = frozenset(
+    {
+        "ssh-ed25519",
+        "ssh-rsa",
+        "ssh-dss",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "sk-ssh-ed25519@openssh.com",
+        "sk-ecdsa-sha2-nistp256@openssh.com",
+    }
+)
+
+
+def _is_plain_public_key(line: str) -> bool:
+    """True for ``<known type> <base64 blob> [printable comment]`` whose blob
+    names the same type. Anything else, including an options prefix such as
+    ``command="…"``, is not a key this reports (#5486)."""
+    if len(line) > 8192 or not re.fullmatch(r"[\x20-\x7e]+", line):
+        return False
+    parts = line.split()
+    if len(parts) < 2 or parts[0] not in _SSH_KEY_TYPES:
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", parts[1]):
+        return False
+    try:
+        raw = base64.b64decode(parts[1], validate=True)
+    except ValueError:
+        return False
+    n = int.from_bytes(raw[:4], "big")
+    return 0 < n <= len(raw) - 4 and raw[4 : 4 + n].decode("ascii", "replace") == parts[0]
+
+
 def read_ssh_install_keys() -> list[str] | None:
     """Install-time authorized_keys lines the host runner captured (#5486).
 
@@ -3355,9 +3389,10 @@ def read_ssh_install_keys() -> list[str] | None:
     keys: list[str] = []
     for line in text.splitlines():
         line = line.strip()
-        # Light shape check only (``<type> <blob> [comment]``); the control
-        # plane applies the strict validation.
-        if line and not line.startswith("#") and len(line.split()) >= 2 and line not in keys:
+        # Same shape the control plane accepts: an option-free
+        # ``<type> <blob> [comment]`` line. A line it would refuse is never
+        # reported, or it would never be taken and the sidecar never removed.
+        if _is_plain_public_key(line) and line not in keys:
             keys.append(line)
     return keys[:_SSH_INSTALL_KEYS_MAX] or None
 

@@ -389,7 +389,63 @@ capture_install_keys() {
     fi
     return 0
 }
-capture_install_keys
+
+# Until the control plane has taken the captured keys (the supervisor removes
+# the sidecar then), the file this apply writes keeps them: the rendered file
+# is built from settings that do not hold them yet, and replacing the file
+# without them leaves the admin with no key for as long as the next heartbeat
+# takes, or indefinitely against a control plane older than the import.
+# Only well-formed, option-free key lines are kept (the type must come first,
+# so ``command="…" ssh-rsa …`` is dropped), and a blob the rendered file
+# already holds is not repeated. Once the sidecar is gone the next render is
+# settings alone, so a key the operator removes afterwards does not linger.
+# $1 = rendered authorized_keys file, edited in place.
+keep_install_keys() {
+    [ -s "$INSTALL_KEYS_SIDECAR" ] || return 0
+    python3 - "$1" "$INSTALL_KEYS_SIDECAR" <<'PYEOF' || true
+import base64
+import re
+import sys
+
+ak_path, side_path = sys.argv[1:3]
+TYPES = (
+    "ssh-ed25519", "ssh-rsa", "ssh-dss", "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com",
+)
+with open(ak_path, encoding="utf-8", errors="replace") as fh:
+    body = fh.read()
+held = {ln.split()[1] for ln in body.splitlines()
+        if ln.strip() and not ln.lstrip().startswith("#") and len(ln.split()) >= 2}
+extra = []
+with open(side_path, encoding="utf-8", errors="replace") as fh:
+    for line in fh.read().splitlines()[:32]:
+        parts = line.strip().split()
+        if len(parts) < 2 or parts[0] not in TYPES:
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", parts[1]):
+            continue
+        try:
+            raw = base64.b64decode(parts[1], validate=True)
+            n = int.from_bytes(raw[:4], "big")
+            if raw[4:4 + n].decode("ascii", "replace") != parts[0]:
+                continue
+        except Exception:
+            continue
+        comment = " ".join(parts[2:])
+        if not re.fullmatch(r"[\x20-\x7e]*", comment) or parts[1] in held:
+            continue
+        held.add(parts[1])
+        extra.append(f"{parts[0]} {parts[1]} {comment}".rstrip()
+                     + "  # spatium:install-time (pending import)")
+if extra:
+    if body and not body.endswith("\n"):
+        body += "\n"
+    with open(ak_path, "w", encoding="utf-8") as fh:
+        fh.write(body + "\n".join(extra) + "\n")
+PYEOF
+    return 0
+}
 
 case "$MARKER" in
     enabled)
@@ -417,6 +473,13 @@ PYEOF
         then
             fail "failed to split authorized_keys / sshd_conf body"
         fi
+
+        # Install-time keys (#5486): hand the unmanaged file's keys to the
+        # control plane, and keep them in what is written until it has them.
+        # Only here: the disabled branch never renders a key list, so a
+        # capture there could not be acknowledged by a bundle.
+        capture_install_keys
+        keep_install_keys "$AK_TMP"
 
         # LOCKOUT SAFETY (host-side mirror of the server PUT guard). Count
         # the non-comment, non-blank authorized_keys lines; refuse to apply

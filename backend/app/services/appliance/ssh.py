@@ -238,7 +238,7 @@ def merge_install_keys(
     added: list[dict[str, str]] = []
     for line in reported:
         key = str(line or "").strip()
-        if not is_valid_public_key(key):
+        if len(key) > 8192 or not is_valid_public_key(key):
             continue
         blob = key.split()[1]
         if blob in held:
@@ -248,7 +248,7 @@ def merge_install_keys(
             {
                 "name": "install-time key",
                 "public_key": key,
-                "comment": f"imported from {hostname}"[:200],
+                "comment": "imported from " + re.sub(r"[^\x20-\x7e]", "?", hostname)[:150],
             }
         )
     if added:

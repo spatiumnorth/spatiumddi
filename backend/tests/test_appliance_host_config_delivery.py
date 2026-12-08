@@ -398,3 +398,22 @@ async def test_heartbeat_install_key_already_held_is_not_duplicated(
     assert r.json()["ssh_settings"]["key_count"] == 1
     await db_session.refresh(s)
     assert len(s.ssh_authorized_keys) == 1
+
+
+def test_merge_install_keys_refuses_options_and_sanitises_hostname() -> None:
+    """Only an option-free key line is merged (``command=...`` before the type is
+    not a key), and a hostname with control characters cannot reach the
+    rendered line through the entry's comment."""
+    from types import SimpleNamespace
+
+    from app.services.appliance.ssh import merge_install_keys
+
+    cfg = SimpleNamespace(ssh_authorized_keys=[])
+    good = _ed25519_key("admin@laptop")
+    added = merge_install_keys(
+        cfg,  # type: ignore[arg-type]
+        [f'command="/bin/true" {good}', good],
+        "node\nssh-rsa injected",
+    )
+    assert [a["public_key"] for a in added] == [good]
+    assert "\n" not in added[0]["comment"]

@@ -140,6 +140,14 @@ def test_read_ssh_key_count_parses_sidecar(
 # ── #5486 — install-time keys ────────────────────────────────────────
 
 
+def _key(comment: str = "admin@laptop", fill: bytes = b"\x00") -> str:
+    import base64
+
+    name = b"ssh-ed25519"
+    blob = len(name).to_bytes(4, "big") + name + (32).to_bytes(4, "big") + fill * 32
+    return "ssh-ed25519 " + base64.b64encode(blob).decode() + " " + comment
+
+
 @pytest.fixture
 def install_keys(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     p = tmp_path / "ssh-install-keys"
@@ -152,20 +160,33 @@ def test_read_install_keys_none_without_sidecar(install_keys: Path) -> None:
 
 
 def test_read_install_keys_parses_and_dedupes(install_keys: Path) -> None:
+    k = _key()
+    install_keys.write_text(f"# note\n{k}\n\n{k}\ngarbage\n")
+    assert appliance_state.read_ssh_install_keys() == [k]
+
+
+def test_read_install_keys_drops_option_prefixed_and_bad_lines(install_keys: Path) -> None:
+    good = _key()
     install_keys.write_text(
-        "# note\nssh-ed25519 AAAA admin@laptop\n\nssh-ed25519 AAAA admin@laptop\ngarbage\n"
+        f'command="/bin/evil" {good}\nssh-ed25519 AAAA x\nssh-rsa {good.split()[1]} x\n{good}\n'
     )
-    assert appliance_state.read_ssh_install_keys() == ["ssh-ed25519 AAAA admin@laptop"]
+    assert appliance_state.read_ssh_install_keys() == [good]
+
+
+def test_read_install_keys_caps_count(install_keys: Path) -> None:
+    install_keys.write_text("\n".join(_key(fill=bytes([i])) for i in range(40)) + "\n")
+    assert len(appliance_state.read_ssh_install_keys() or []) == 32
 
 
 def test_ack_removes_sidecar_only_when_bundle_carries_keys(install_keys: Path) -> None:
-    install_keys.write_text("ssh-ed25519 AAAA admin@laptop\n")
+    k = _key()
+    install_keys.write_text(k + "\n")
     # A control plane that predates the import: key absent from the bundle.
     assert appliance_state.ack_ssh_install_keys({"authorized_keys": "# Managed\n"}) is False
     assert install_keys.exists()
     assert appliance_state.ack_ssh_install_keys(None) is False
     assert install_keys.exists()
-    carried = {"authorized_keys": "# Managed\nssh-ed25519 AAAA admin@laptop  # spatium:x\n"}
+    carried = {"authorized_keys": f"# Managed\n{k}  # spatium:x\n"}
     assert appliance_state.ack_ssh_install_keys(carried) is True
     assert not install_keys.exists()
     # Already gone: nothing to do, and no error.
