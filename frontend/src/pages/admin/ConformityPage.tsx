@@ -13,6 +13,7 @@ import {
   Pencil,
   Play,
   Plus,
+  Copy,
   PowerOff,
   ShieldCheck,
   Trash2,
@@ -114,6 +115,18 @@ export function ConformityPage() {
       qc.invalidateQueries({ queryKey: ["conformity-policies"] });
       qc.invalidateQueries({ queryKey: ["conformity-summary"] });
       qc.invalidateQueries({ queryKey: ["conformity-results"] });
+    },
+  });
+
+  const cloneMut = useMutation({
+    mutationFn: (p: ConformityPolicy) => conformityApi.clonePolicy(p.id),
+    onSuccess: (copy) => {
+      qc.invalidateQueries({ queryKey: ["conformity-policies"] });
+      qc.invalidateQueries({ queryKey: ["conformity-summary"] });
+      setEditing(copy);
+    },
+    onError: (e: unknown) => {
+      alert(formatApiError(e, "Clone failed"));
     },
   });
 
@@ -309,6 +322,17 @@ export function ConformityPage() {
                           {...adminGate}
                         >
                           <Pencil className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          title="Clone"
+                          aria-label="Clone"
+                          onClick={() => cloneMut.mutate(p)}
+                          className="rounded p-1 hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+                          disabled={cloneMut.isPending}
+                          {...adminGate}
+                        >
+                          <Copy className="h-4 w-4" />
                         </button>
                         {!p.is_builtin && (
                           <button
@@ -839,7 +863,7 @@ function PolicyEditorModal({
         {isBuiltin && (
           <div className="rounded-md border border-amber-300/50 bg-amber-50 p-3 text-[11px] dark:bg-amber-900/20">
             Built-in policy. Identity (name / framework / target / check) is
-            locked — clone first to author a variant.
+            locked — use Clone on its row to make an editable copy.
           </div>
         )}
         <Field label="Name">
