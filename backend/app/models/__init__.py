@@ -37,7 +37,9 @@ from app.models.cutover import (
     CutoverItem,
     CutoverPlan,
 )
+from app.models.ddi_mirror import DDIMirrorObject, DDIMirrorTarget
 from app.models.dhcp import (
+    DHCPAgentBundle,
     DHCPClientClass,
     DHCPConfigOp,
     DHCPFailoverRelationship,
@@ -65,6 +67,7 @@ from app.models.dns import (
     DNSBlockListException,
     DNSIngestSnapshot,
     DNSRecord,
+    DNSSecondaryZoneState,
     DNSServer,
     DNSServerGroup,
     DNSServerOptions,
@@ -100,6 +103,7 @@ from app.models.firewall import (
 )
 from app.models.firewall_feed import FirewallFeed
 from app.models.fortinet import FortinetFirewall
+from app.models.icon import IconDefault
 from app.models.influxdb import InfluxDBTarget
 from app.models.ipam import (
     CustomFieldDefinition,
@@ -239,6 +243,7 @@ __all__ = [
     "BrandingAsset",
     "DNSServerGroup",
     "DNSServer",
+    "DNSSecondaryZoneState",
     "DNSServerZoneState",
     "DNSIngestSnapshot",
     "DNSServerOptions",
@@ -258,6 +263,7 @@ __all__ = [
     "Router",
     "VLAN",
     "VRF",
+    "DHCPAgentBundle",
     "DHCPServerGroup",
     "DHCPServer",
     "DHCPFailoverRelationship",
@@ -292,6 +298,8 @@ __all__ = [
     "NetbirdInstance",
     "OPNsenseRouter",
     "PANOSFirewall",
+    "DDIMirrorObject",
+    "DDIMirrorTarget",
     "ProxmoxNode",
     "ReleaseSchemaHead",
     "SystemUpgradeRun",
@@ -308,6 +316,7 @@ __all__ = [
     "MulticastMembership",
     "NmapScan",
     "PacketCapture",
+    "IconDefault",
     "SavedView",
     "TLSCertTarget",
     "TLSCertProbe",
