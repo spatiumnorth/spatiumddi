@@ -142,6 +142,9 @@ class PoolMemberResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+TCP_PORT_REQUIRED = "A TCP health check needs a target port (hc_target_port)."
+
+
 class PoolWrite(BaseModel):
     name: str
     description: str = ""
@@ -150,7 +153,9 @@ class PoolWrite(BaseModel):
     ttl: int = Field(default=30, ge=1, le=86400)
     enabled: bool = True
     hc_type: str = "tcp"
-    hc_target_port: int | None = None
+    # #5429 — 1-65535 as the dialog's input; the checker cannot connect to 0
+    # and a port over 65535 raised out of the TCP check.
+    hc_target_port: int | None = Field(default=None, ge=1, le=65535)
     hc_path: str = "/"
     hc_method: str = "GET"
     hc_verify_tls: bool = False
@@ -194,6 +199,14 @@ class PoolWrite(BaseModel):
             raise ValueError(f"hc_type must be one of {sorted(VALID_HC_TYPES)}")
         return v
 
+    @model_validator(mode="after")
+    def _tcp_needs_port(self) -> PoolWrite:
+        # #5429 — the pool dialog refuses this; a check with no port can never
+        # pass, so the pool would never serve its name.
+        if self.hc_type == "tcp" and self.hc_target_port is None:
+            raise ValueError(TCP_PORT_REQUIRED)
+        return self
+
 
 class PoolUpdate(BaseModel):
     name: str | None = None
@@ -206,7 +219,7 @@ class PoolUpdate(BaseModel):
     ttl: int | None = Field(default=None, ge=1, le=86400)
     enabled: bool | None = None
     hc_type: str | None = None
-    hc_target_port: int | None = None
+    hc_target_port: int | None = Field(default=None, ge=1, le=65535)
     hc_path: str | None = None
     hc_method: str | None = None
     hc_verify_tls: bool | None = None
@@ -571,6 +584,13 @@ async def _apply_pool_update(db: DB, pool: DNSPool, body: PoolUpdate) -> bool:
             refusal = await pool_name_refusal(db, zone, new_name, pool.record_type)
             if refusal is not None:
                 raise HTTPException(status_code=refusal[0], detail=refusal[1])
+    # #5429 — refuse a TCP check left without a port, but only when this edit
+    # touches the check: a pool stored that way can still be disabled / renamed.
+    if "hc_type" in payload or "hc_target_port" in payload:
+        if (payload.get("hc_type", pool.hc_type) or "").lower() == "tcp" and payload.get(
+            "hc_target_port", pool.hc_target_port
+        ) is None:
+            raise HTTPException(status_code=422, detail=TCP_PORT_REQUIRED)
     # Fields the renderer reads: enabled gates every record, ttl stamps them,
     # the record name is the owner of every one.
     rrset_changed = any(

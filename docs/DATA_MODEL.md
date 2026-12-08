@@ -275,6 +275,7 @@ Supporting tables:
 | `DHCPPXEProfile` / `DHCPPXEArchMatch` | `dhcp_pxe_profile` / `dhcp_pxe_arch_match` | PXE / iPXE per-arch provisioning |
 | `DHCPPhoneProfile` / `DHCPPhoneProfileScope` | `dhcp_phone_profile` / `dhcp_phone_profile_scope` | VoIP phone option profiles |
 | `DHCPObservedResponder` / `DHCPResponderAllowlist` | `dhcp_observed_responder` / `dhcp_responder_allowlist` | rogue-DHCP detection |
+| `DHCPDiscoverRate` | `dhcp_discover_rate` | latest per-MAC / per-relay DISCOVER-rate reading from the agent DISCOVER watch (#4737) |
 | `DHCPFingerprint` | `dhcp_fingerprint` | passive fingerprint records (`dhcp_fingerprint.py`) |
 
 ---
@@ -381,6 +382,7 @@ an endpoint cleans up its mirrored rows).
 | `KubernetesCluster` | `kubernetes_cluster` | nodes / services / LB IPs |
 | `DockerHost` | `docker_host` | container network IPs |
 | `ProxmoxNode` | `proxmox_node` | bridges / SDN VNets / guest IPs |
+| `VSphereTarget` | `vsphere_target` | vCenter VM guest IPs + ESXi hosts named by IP (#4740) |
 | `TailscaleTenant` | `tailscale_tenant` | tailnet device IPs |
 | `UnifiController` | `unifi_controller` | UniFi networks + clients |
 | `CloudEndpoint` | `cloud_endpoint` | AWS / Azure / GCP instance / public / LB IPs |
@@ -388,9 +390,17 @@ an endpoint cleans up its mirrored rows).
 
 The reconciler FKs live on the IPAM rows: e.g.
 `IPAddress.kubernetes_cluster_id`, `docker_host_id`, `proxmox_node_id`,
-`tailscale_tenant_id`, `unifi_controller_id`, `cloud_endpoint_id`,
+`tailscale_tenant_id`, `vsphere_target_id`, `unifi_controller_id`, `cloud_endpoint_id`,
 `opnsense_router_id` (all `CASCADE`), with parallel columns on `IPBlock`
 and `Subnet` where the mirror creates structure.
+
+The commercial-DDI mirror (#4729) is the exception to that last paragraph: it
+mirrors into its own store, never into IPAM. `DDIMirrorTarget`
+(`ddi_mirror_target`: source URL, Fernet-encrypted password, interval, last sync
+state and per-run report) owns `DDIMirrorObject` rows (`ddi_mirror_object`: kind,
+the source's own object ref, name, view, value, comment, extra data) through a
+`CASCADE` FK, unique on `(target_id, kind, source_ref)`. No IPAM / DNS / DHCP
+table carries a column for it.
 
 The NetBox importer (`models` provenance columns, not a continuous
 mirror) and the cloud DNS drivers are documented in

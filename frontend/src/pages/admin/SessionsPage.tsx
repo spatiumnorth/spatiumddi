@@ -4,6 +4,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { LogOut, Monitor, RefreshCcw } from "lucide-react";
 import { authApi, sessionsApi, type UserSessionRow } from "@/lib/api";
 import { cn, zebraBodyCls } from "@/lib/utils";
+import { ListEmpty } from "@/components/ui/list-read-error";
 
 const headerCls =
   "flex shrink-0 items-center gap-1.5 rounded-md border bg-background px-3 py-1.5 text-sm hover:bg-muted disabled:opacity-50";
@@ -62,7 +63,7 @@ export function SessionsPage() {
   const [includeExpired, setIncludeExpired] = useState(false);
   const qc = useQueryClient();
 
-  const { data, isLoading, refetch, isFetching } = useQuery({
+  const { data, isLoading, error, refetch, isFetching } = useQuery({
     queryKey: ["sessions", scope, includeExpired],
     queryFn: () =>
       scope === "all"
@@ -173,7 +174,9 @@ export function SessionsPage() {
                     colSpan={8}
                     className="px-4 py-6 text-center text-muted-foreground"
                   >
-                    No sessions match the current filter.
+                    <ListEmpty error={error} what="the sessions">
+                      No sessions match the current filter.
+                    </ListEmpty>
                   </td>
                 </tr>
               )}

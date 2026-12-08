@@ -397,6 +397,12 @@ export const integrationsNav: NavEntry[] = [
     module: "integrations.tailscale",
   },
   { label: "UniFi", icon: Wifi, to: "/unifi", module: "integrations.unifi" },
+  {
+    label: "VMware vSphere",
+    icon: Boxes,
+    to: "/vsphere",
+    module: "integrations.vsphere",
+  },
 ];
 
 export const adminIdentityNav: NavEntry[] = [
@@ -454,6 +460,7 @@ export const adminConfigurationNav: NavEntry[] = [
       "dns.import",
       "ipam.import.netbox",
       "migration.cutover",
+      "migration.ddi_mirror",
     ],
   },
   {

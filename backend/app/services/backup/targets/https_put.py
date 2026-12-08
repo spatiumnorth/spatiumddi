@@ -288,6 +288,8 @@ class HttpsPutDestination(BackupDestination):
         ),
     )
 
+    unused_secrets_when = (("auth", "none", "none", ("credential",)),)
+
     def unused_secret_fields(self, config: dict[str, Any]) -> frozenset[str]:
         # Auth ``none`` sends no credential; one left stored would be
         # carried silently and come back into use if auth is switched
