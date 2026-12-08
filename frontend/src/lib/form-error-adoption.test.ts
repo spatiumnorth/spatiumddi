@@ -166,6 +166,27 @@ export function plainResultLines(source: string): string[] {
   return out;
 }
 
+// A passing Test chip keyed on its status in the condition, outside the tag:
+// `{ts && ts.status === "ok" && (<span className="...">{ts.msg}</span>)}`. The
+// scans above read only a class that carries the colour, so a green or muted
+// chip passed them and a screen reader never heard the pass, nor the UDP
+// "delivery cannot be confirmed" (#5358). It is a polite role="status".
+const PASS_CHIP_OPENING =
+  /\{\s*[\w.]+\s*&&\s*[\w.]+\.status\s*===\s*"(?:ok|sent)"\s*&&\s*\(?\s*<(?<tag>span|p|div)\b(?<attrs>[^<>]*)>/g;
+
+export function plainPassingChips(source: string): string[] {
+  const out: string[] = [];
+  for (const m of source.matchAll(PASS_CHIP_OPENING)) {
+    if (/role=/.test((m.groups as { attrs: string }).attrs)) continue;
+    const inner = source.slice(m.index + m[0].length, m.index + 600);
+    const end = inner.indexOf(`</${m.groups!.tag}>`);
+    if (!/\{[\w.]*\.msg\}/.test(end < 0 ? inner : inner.slice(0, end)))
+      continue;
+    out.push(`line ${source.slice(0, m.index).split("\n").length}`);
+  }
+  return out;
+}
+
 // A red box that holds a button or a nested block, on a page with no dialog:
 // the sign-in refusal, the import tabs' errors, Features' toggle refusal. The
 // scans above skip a box with a nested element (PLAIN_BOX) or a file without a
@@ -256,6 +277,7 @@ for (const f of files(SRC)) {
     ...plainAmberBlockingBoxes(text),
     ...plainRedChips(text),
     ...plainResultLines(text),
+    ...plainPassingChips(text),
   ];
   // The #5212 scan overlaps the ones above for a box they already read.
   for (const h of plainRedTintedBoxes(text)) if (!all.includes(h)) all.push(h);
@@ -361,6 +383,17 @@ describe("dialog refusals are announced (#3821)", () => {
     expect(
       plainResultLines(concat.replace("<div ", '<div role="alert" ')),
     ).toEqual([]);
+  });
+
+  it("detects a passing Test chip without a role (#5358)", () => {
+    const chip = `{ts && ts.status === "ok" && (<span className="ml-2 text-emerald-600">{ts.msg}</span>)}`;
+    expect(plainPassingChips(chip)).toEqual(["line 1"]);
+    expect(
+      plainPassingChips(chip.replace("<span ", '<span role="status" ')),
+    ).toEqual([]);
+    expect(plainPassingChips(chip.replace('"ok"', '"sent"'))).toEqual([
+      "line 1",
+    ]);
   });
 
   it("detects a red box with a button or nested block, and a red list (#5212)", () => {
