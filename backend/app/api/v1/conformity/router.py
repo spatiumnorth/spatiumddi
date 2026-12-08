@@ -36,6 +36,7 @@ from app.core.responses import PdfResponse
 from app.models.audit import AuditLog
 from app.models.conformity import ConformityPolicy, ConformityResult
 from app.services import alerts as alert_service
+from app.services.api_token_scopes import token_write
 from app.services.conformity import evaluate_policy
 from app.services.conformity.checks import (
     CHECK_CATALOG,
@@ -329,6 +330,7 @@ class PolicyClone(BaseModel):
     response_model=PolicyResponse,
     status_code=status.HTTP_201_CREATED,
 )
+@token_write("Creates a new conformity policy row copied from an existing one")
 async def clone_policy(
     policy_id: uuid.UUID,
     db: DB,
