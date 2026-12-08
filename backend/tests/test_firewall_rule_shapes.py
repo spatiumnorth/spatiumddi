@@ -121,6 +121,12 @@ def test_nft_loads_every_accepted_shape() -> None:
     nft = os.environ.get("NFT_BIN") or shutil.which("nft")
     if not nft:
         pytest.skip("no nft binary in this image; the grammar test above stands in")
+    probe = subprocess.run(
+        [nft, "-c", "-f", "-"], input="table inet probe {\n}\n", capture_output=True, text=True
+    )
+    if probe.returncode != 0:
+        # Binary present but no CAP_NET_ADMIN (CI runners): nft -c refuses everything.
+        pytest.skip(f"nft -c not usable here: {probe.stderr.strip()}")
     rules = [_rule(*s[:4], action=s[4]) for s in _shapes()]
     text = (
         "table inet spatium_t {\n chain c {\n"
