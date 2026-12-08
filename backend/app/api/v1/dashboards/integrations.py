@@ -40,6 +40,7 @@ from app.api.deps import DB, CurrentUser
 from app.core.permissions import require_any_permission, user_has_permission
 from app.models.audit import AuditLog
 from app.models.cloud import CloudEndpoint
+from app.models.ddi_mirror import DDIMirrorTarget
 from app.models.docker import DockerHost
 from app.models.fortinet import FortinetFirewall
 from app.models.kubernetes import KubernetesCluster
@@ -166,6 +167,7 @@ _INTEGRATION_RESOURCE_TYPES = (
     "panos_firewall",
     "fortinet_firewall",
     "meraki_org",
+    "ddi_mirror_target",
 )
 
 
@@ -351,7 +353,22 @@ _PANELS: tuple[tuple[str, str, str, Any, str], ...] = (
         "fortinet_firewall",
     ),
     ("meraki", "Cisco Meraki (MX)", "integrations.meraki", MerakiOrg, "meraki_org"),
+    # #4729 — the commercial-DDI mirror is migration tooling, so its module is
+    # ``migration.ddi_mirror`` rather than ``integrations.*``; it is still a
+    # read-only pull reconciler with per-target rows and belongs on this tab.
+    (
+        "ddi_mirror",
+        "Commercial DDI mirror",
+        "migration.ddi_mirror",
+        DDIMirrorTarget,
+        "ddi_mirror_target",
+    ),
 )
+
+
+# The tab lists panels alphabetically by their label, as the sidebar lists
+# integrations (#5076); _PANELS itself stays in the order they were added.
+_PANELS_BY_LABEL = tuple(sorted(_PANELS, key=lambda row: row[1].casefold()))
 
 
 @router.get(
@@ -371,11 +388,13 @@ async def integrations_summary(db: DB, current_user: CurrentUser) -> Integration
     now = datetime.now(UTC)
     enabled_modules = await get_enabled_modules(db)
 
-    readable = [row for row in _PANELS if user_has_permission(current_user, "read", row[4])]
+    readable = [
+        row for row in _PANELS_BY_LABEL if user_has_permission(current_user, "read", row[4])
+    ]
     readable_types = [row[4] for row in readable]
     withheld = [
         WithheldIntegration(kind=row[0], label=row[1])
-        for row in _PANELS
+        for row in _PANELS_BY_LABEL
         if row not in readable and row[2] in enabled_modules
     ]
 

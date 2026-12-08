@@ -93,10 +93,12 @@ vi.mock("@/hooks/usePermissions", async (importOriginal) => ({
     isLoading: false,
   }),
 }));
+const acmeModule = vi.hoisted(() => ({ on: true }));
 vi.mock("@/hooks/useFeatureModules", () => ({
-  useFeatureModules: () => ({ enabled: () => true }),
+  useFeatureModules: () => ({ enabled: () => acmeModule.on }),
 }));
 
+import { MemoryRouter } from "react-router-dom";
 import { CertificatesTab } from "./CertificatesTab";
 
 beforeEach(() => {
@@ -112,6 +114,7 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   grants.current = new Set(["*"]);
+  acmeModule.on = true;
 });
 
 function renderTab(isApplianceHost: boolean) {
@@ -119,7 +122,9 @@ function renderTab(isApplianceHost: boolean) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
-      <CertificatesTab />
+      <MemoryRouter>
+        <CertificatesTab />
+      </MemoryRouter>
     </QueryClientProvider>,
   );
 }
@@ -332,5 +337,74 @@ describe("CertificatesTab, a CSR-pending row's Paste signed cert (#3419)", () =>
     await screen.findByText("pending-csr");
     const paste = screen.getByText("Paste signed cert").closest("button")!;
     expect(paste.disabled).toBe(false);
+  });
+});
+
+describe("CertificatesTab Let's Encrypt offer (#5070)", () => {
+  const WHERE =
+    /Features & Integrations → Certificates \(ACME \/ Let's Encrypt\)/;
+
+  it.each([true, false])(
+    "module off: no button, links the Features toggle (appliance=%s)",
+    async (isAppliance) => {
+      acmeModule.on = false;
+      renderTab(isAppliance);
+      await screen.findByText("issued-cert");
+      expect(screen.queryByText("Issue via Let's Encrypt")).toBeNull();
+      const link = screen.getByRole("link", { name: WHERE });
+      expect(link.getAttribute("href")).toBe("/admin/features");
+      expect(screen.queryByText(/or issue one with Let's Encrypt/)).toBeNull();
+    },
+  );
+
+  it("module off, not a superadmin: names the toggle without a link", async () => {
+    acmeModule.on = false;
+    grants.current = new Set([
+      "write:certificate_store",
+      "read:certificate_store",
+    ]);
+    renderTab(false);
+    await screen.findByText("issued-cert");
+    expect(screen.getByText(WHERE)).toBeTruthy();
+    expect(screen.queryByRole("link", { name: WHERE })).toBeNull();
+    expect(screen.getByText(/a superadmin has to turn on/)).toBeTruthy();
+  });
+
+  it("module off, empty store: the empty state does not offer Let's Encrypt", async () => {
+    acmeModule.on = false;
+    vi.mocked(applianceTlsApi.list).mockResolvedValueOnce([]);
+    renderTab(false);
+    await screen.findByText("No certificates yet");
+    expect(screen.queryByText(/Let's Encrypt\./)).toBeNull();
+    expect(
+      screen.getByText(/generate a CSR so a CA can sign one\.$/),
+    ).toBeTruthy();
+  });
+
+  it.each([true, false])(
+    "module on: button plus the public-domain note (appliance=%s)",
+    async (isAppliance) => {
+      renderTab(isAppliance);
+      await screen.findByText("issued-cert");
+      expect(screen.getByText("Issue via Let's Encrypt")).toBeTruthy();
+      expect(
+        screen.getByText(/only issues for names under a domain you own/),
+      ).toBeTruthy();
+      expect(screen.getByText(/sign it with your own CA/)).toBeTruthy();
+      expect(screen.queryByText(/CNAME/)).toBeNull();
+      expect(screen.queryByText(/Features & Integrations/)).toBeNull();
+    },
+  );
+
+  it("module on, read-only reader: the note names who may generate a CSR (#5099)", async () => {
+    grants.current = new Set(["read:certificate_store"]);
+    renderTab(true);
+    await screen.findByText("issued-cert");
+    expect(screen.queryByText(/generate a CSR here and sign it/)).toBeNull();
+    expect(
+      screen.getByText(
+        /a user with write permission on the TLS certificate store can generate a CSR here/,
+      ),
+    ).toBeTruthy();
   });
 });

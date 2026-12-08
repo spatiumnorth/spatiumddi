@@ -1,3 +1,4 @@
+import { copyOrAlert } from "@/lib/clipboard";
 import { pluralize } from "@/lib/count-noun";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -558,6 +559,57 @@ function ZonesTab({ serverId }: { serverId: string }) {
           </table>
         </div>
       )}
+      <SecondaryHealth serverId={serverId} />
+    </div>
+  );
+}
+
+// #4732 — what this server's own daemon says about the zones it receives by
+// transfer. Renders nothing until the agent has reported a secondary zone.
+function SecondaryHealth({ serverId }: { serverId: string }) {
+  const { data } = useQuery({
+    queryKey: ["dns-server-secondary-health", serverId],
+    queryFn: () => dnsApi.getServerSecondaryHealth(serverId),
+    refetchInterval: 60_000,
+  });
+  if (!data || data.items.length === 0) return null;
+  const bad = (s: string) => s !== "in_sync" && s !== "lagging";
+  return (
+    <div className="space-y-1">
+      <h3 className="text-xs font-medium text-muted-foreground">
+        Secondary health
+      </h3>
+      <div className="overflow-hidden rounded-md border">
+        <table className="w-full text-sm">
+          <thead className="border-b bg-muted/30 text-xs">
+            <tr>
+              <th className="px-3 py-2 text-left font-medium">Zone</th>
+              <th className="px-3 py-2 text-left font-medium">State</th>
+              <th className="px-3 py-2 text-right font-medium">Serial</th>
+              <th className="px-3 py-2 text-right font-medium">Expires</th>
+            </tr>
+          </thead>
+          <tbody>
+            {data.items.map((h) => (
+              <tr key={h.zone_id} className="border-b last:border-0">
+                <td className="px-3 py-1.5 font-medium">{h.zone_name}</td>
+                <td
+                  className={`px-3 py-1.5 text-xs ${bad(h.state) ? "text-red-500" : "text-muted-foreground"}`}
+                  title={h.detail}
+                >
+                  {h.state.replace("_", " ")}
+                </td>
+                <td className="px-3 py-1.5 text-right font-mono text-xs">
+                  {h.serial ?? "—"}
+                </td>
+                <td className="px-3 py-1.5 text-right text-xs text-muted-foreground">
+                  {h.expires_at ? new Date(h.expires_at).toLocaleString() : "—"}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }
@@ -1232,7 +1284,7 @@ function ConfigTab({ serverId }: { serverId: string }) {
   );
 }
 
-function FileViewer({ file }: { file: DNSRenderedConfigFile }) {
+export function FileViewer({ file }: { file: DNSRenderedConfigFile }) {
   const [copied, setCopied] = useState(false);
   return (
     <div className="rounded-md border bg-card">
@@ -1241,7 +1293,8 @@ function FileViewer({ file }: { file: DNSRenderedConfigFile }) {
         <button
           type="button"
           onClick={() => {
-            navigator.clipboard.writeText(file.content).then(() => {
+            void copyOrAlert(file.content).then((ok) => {
+              if (!ok) return;
               setCopied(true);
               setTimeout(() => setCopied(false), 1500);
             });

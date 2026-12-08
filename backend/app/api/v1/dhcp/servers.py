@@ -56,6 +56,7 @@ from app.services.agents.memory_status import (
 from app.services.agents.spool_status import SpoolStatus
 from app.services.api_token_scopes import token_outbound
 from app.services.appliance.ownership import owning_appliance_for_dhcp_server
+from app.services.dhcp import discover_rates
 from app.services.dhcp.cloud_writethrough import push_cloud_scope_upsert
 from app.services.dhcp.config_bundle import build_config_bundle
 from app.services.dhcp.option_spelling import group_drivers, scopes_losing_raw_options
@@ -66,6 +67,7 @@ from app.services.dhcp.stats import (
     active_lease_count,
 )
 from app.services.ipam.utilization import recount_subnets_and_blocks
+from app.services.log_stream_forward import prune_filter_ids
 
 router = APIRouter(
     prefix="/servers",
@@ -668,6 +670,10 @@ async def create_server(body: ServerCreate, db: DB, user: SuperAdmin) -> ServerR
     # dance entirely so the UI doesn't show a bogus "Approve" button.
     if is_agentless(body.driver):
         s.agent_approved = True
+        # #5010 — nothing has probed this server yet; "active" (the column
+        # default) would claim a health nobody checked. The first health
+        # check, queued below, sets active or unreachable.
+        s.status = "pending"
     db.add(s)
     await db.flush()
 
@@ -692,7 +698,21 @@ async def create_server(body: ServerCreate, db: DB, user: SuperAdmin) -> ServerR
         collect_wake(dhcp_group_channel(s.server_group_id))
     await db.commit()
     await db.refresh(s)
+    if s.status == "pending":
+        _queue_first_health_check(s.id)
     return ServerResponse.from_model(s)
+
+
+def _queue_first_health_check(server_id: uuid.UUID) -> None:
+    """Probe a just-created agentless server now (#5010) rather than at the
+    next sweep. Fire-and-forget: a broker outage must not fail the create —
+    the periodic sweep picks the server up."""
+    from app.tasks.dhcp_health import check_dhcp_server_health  # noqa: PLC0415
+
+    try:
+        check_dhcp_server_health.delay(str(server_id))
+    except Exception:  # noqa: BLE001
+        logger.warning("dhcp_first_health_check_not_queued", server_id=str(server_id))
 
 
 @router.get("/{server_id}", response_model=ServerResponse)
@@ -741,6 +761,11 @@ async def update_server(
         refusal = await server_join_refusal(db, s, target_group)
         if refusal is not None:
             raise HTTPException(status_code=422, detail=refusal)
+    # The stored credential belongs to the driver it was entered for (a WinRM
+    # login, a FortiGate token, nothing for Kea) and the dialog draws only the
+    # chosen driver's fields, so a driver switch drops it instead of asking for
+    # it on a move (#5136, #5137); the new driver's are entered as on create.
+    driver_switched = target_driver != s.driver
     require_secret_with_destination_change(
         s,
         {
@@ -748,7 +773,7 @@ async def update_server(
             "credentials": sent_server_credential(body.windows_credentials, body.cloud_credentials),
         },
         destination=("host", "port"),
-        secrets={"credentials": s.credentials_encrypted},
+        secrets={"credentials": None if driver_switched else s.credentials_encrypted},
     )
     before = snapshot(s, changes)
     for k, v in changes.items():
@@ -795,6 +820,9 @@ async def update_server(
     #   * dict with any subset of fields → decrypt-merge-reencrypt (so the
     #     UI can change just the transport/port/tls without re-typing the
     #     password).
+    credentials_dropped = driver_switched and bool(s.credentials_encrypted)
+    if driver_switched:
+        s.credentials_encrypted = None
     winrm_diff: dict[str, dict[str, Any]] = {}
     if body.windows_credentials is not None:
         if isinstance(body.windows_credentials, WindowsCredentialsInput):
@@ -882,6 +910,8 @@ async def update_server(
         audit_payload["cloud_credentials_updated"] = changes["cloud_credentials_updated"]
     if "cloud_credentials_cleared" in changes:
         audit_payload["cloud_credentials_cleared"] = True
+    if credentials_dropped:
+        audit_payload["credentials_cleared_on_driver_switch"] = True
 
     write_audit(
         db,
@@ -924,6 +954,7 @@ async def delete_server(server_id: uuid.UUID, db: DB, user: SuperAdmin) -> None:
         resource_id=str(s.id),
         resource_display=s.name,
     )
+    await prune_filter_ids(db, "dhcp_server_ids", [s.id], user=user, deleted=s.name)  # #5219
     await db.delete(s)
     if gid is not None:
         collect_wake(dhcp_group_channel(gid))
@@ -1842,6 +1873,52 @@ class DHCPServerStatsResponse(BaseModel):
     range: str
     bucket_seconds: int
     rate_buckets: list[DHCPRateBucket]
+
+
+class DiscoverSource(BaseModel):
+    """One client MAC or relay the DISCOVER watch reported (#4737)."""
+
+    kind: str  # "mac" | "relay"
+    subject: str  # the client MAC, or the relay address
+    giaddr: str | None = None
+    discovers: int
+    per_minute: float
+    distinct_macs: int | None = None  # relays only
+    window_seconds: int
+    window_end: datetime
+    subnet: str | None = None
+    scope_name: str | None = None
+
+
+class DiscoverSourcesResponse(BaseModel):
+    server_id: uuid.UUID
+    sources: list[DiscoverSource]
+
+
+@router.get("/{server_id}/discover-sources", response_model=DiscoverSourcesResponse)
+async def get_server_discover_sources(
+    server_id: uuid.UUID,
+    db: DB,
+    _: CurrentUser,
+    kind: str | None = Query(None, pattern="^(mac|relay)$"),
+    min_per_minute: float = Query(0, ge=0, le=1_000_000),
+) -> DiscoverSourcesResponse:
+    """The client MACs and relays the agent's DISCOVER watch reported recently (#4737).
+
+    The same readings the ``dhcp_discover_flood`` alert evaluates, highest rate
+    first. A source resolving to a scope in the Trash, or to one with no live
+    dynamic pool, is left out, as it is for the alert. Empty for an agent that
+    does not run the watch. Read-only: no audit row.
+    """
+    if await db.get(DHCPServer, server_id) is None:
+        raise HTTPException(status_code=404, detail="Server not found")
+    readings = await discover_rates.list_readings(
+        db, kind=kind, server_id=server_id, min_per_minute=min_per_minute
+    )
+    return DiscoverSourcesResponse(
+        server_id=server_id,
+        sources=[DiscoverSource(**discover_rates.source_dict(r)) for r in readings],
+    )
 
 
 @router.get("/{server_id}/memory-history", response_model=MemoryHistory)

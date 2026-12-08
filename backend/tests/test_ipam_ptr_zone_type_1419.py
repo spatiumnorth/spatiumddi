@@ -254,13 +254,13 @@ async def test_a_forwarder_inside_a_primary_reverse_zone_owns_its_names(
 
 
 @pytest.mark.asyncio
-async def test_a_primary_reverse_zone_beneath_a_forwarder_still_takes_the_ptrs(
+async def test_no_primary_reverse_zone_is_made_beneath_a_forwarder(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
-    """The other way round: a forwarder for all of ``10.in-addr.arpa.``, and
-    the subnet's own reverse zone, which IPAM auto-creates as a primary,
-    beneath it. The primary is the most specific zone, so it owns the names
-    and takes the gateway's and the host's PTRs, as before the fix."""
+    """A forwarder for all of ``10.in-addr.arpa.`` owns the subnet's reverse
+    names. Before #5146 the auto-create made a primary of the subnet's /24
+    beneath it, which took every lookup of the range from the owning server;
+    now it makes none, and IPAM writes no PTR into the forwarder (#1419)."""
     headers = await _headers(db_session)
     grp, fwd, space, block = await _setup(db_session)
     forwarder = _zone(grp, "10.in-addr.arpa.", "forward")
@@ -271,22 +271,19 @@ async def test_a_primary_reverse_zone_beneath_a_forwarder_still_takes_the_ptrs(
     await _allocate(client, headers, sid, "10.98.95.10", "host")
 
     auto = (
-        await db_session.execute(
-            select(DNSZone).where(
-                DNSZone.group_id == grp.id, DNSZone.name == "95.98.10.in-addr.arpa."
+        (
+            await db_session.execute(
+                select(DNSZone).where(
+                    DNSZone.group_id == grp.id, DNSZone.name == "95.98.10.in-addr.arpa."
+                )
             )
         )
-    ).scalar_one()
-    assert (auto.zone_type, auto.kind) == ("primary", "reverse")
-    assert await _ptrs(db_session, auto.id) == [
-        ("1", "PTR", f"gateway.{fwd.name}"),
-        ("10", "PTR", f"host.{fwd.name}"),
-    ]
+        .scalars()
+        .all()
+    )
+    assert auto == []
     assert await _ptrs(db_session, forwarder.id) == []
     assert await _ops(db_session, forwarder.name) == []
-    report = await _preview(client, headers, sid)
-    assert report["reverse_zone_id"] == str(auto.id)
-    assert (report["missing"], report["mismatched"], report["stale"]) == ([], [], [])
 
 
 # ── A zone that stops being SpatiumDDI's, and rows an earlier release wrote ───
