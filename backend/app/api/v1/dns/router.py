@@ -108,6 +108,7 @@ from app.models.appliance import ApplianceCertificate
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dns import (
+    DEFAULT_ALLOW_QUERY_CACHE,
     DEFAULT_ALLOW_RECURSION,
     DNS_TTL_MAX,
     DNSSEC_ALGORITHMS,
@@ -5025,6 +5026,13 @@ async def _stage_options_update(
     # everyone.
     if "allow_recursion" in changes and not any(str(e).strip() for e in changes["allow_recursion"]):
         changes["allow_recursion"] = list(DEFAULT_ALLOW_RECURSION)
+    # #3572: the same for allow_query_cache. An empty list renders
+    # ``allow-query-cache { none; }`` and refuses recursion to every client,
+    # while the Options box shows its empty state as the default.
+    if "allow_query_cache" in changes and not any(
+        str(e).strip() for e in changes["allow_query_cache"]
+    ):
+        changes["allow_query_cache"] = list(DEFAULT_ALLOW_QUERY_CACHE)
     # NULL is a meaningful "clear back to BIND default" for the optional RRL /
     # amplification knobs, but exclude_none drops it — so re-inject when the
     # operator explicitly sent null (mirrors the update_zone color /
