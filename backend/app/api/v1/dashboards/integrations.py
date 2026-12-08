@@ -40,6 +40,7 @@ from app.api.deps import DB, CurrentUser
 from app.core.permissions import require_any_permission, user_has_permission
 from app.models.audit import AuditLog
 from app.models.cloud import CloudEndpoint
+from app.models.ddi_mirror import DDIMirrorTarget
 from app.models.docker import DockerHost
 from app.models.fortinet import FortinetFirewall
 from app.models.kubernetes import KubernetesCluster
@@ -50,6 +51,7 @@ from app.models.panos import PANOSFirewall
 from app.models.proxmox import ProxmoxNode
 from app.models.tailscale import TailscaleTenant
 from app.models.unifi import UnifiController
+from app.models.vsphere import VSphereTarget
 from app.services.feature_modules import get_enabled_modules
 from app.services.integration_credentials import (
     CREDENTIAL_PROBLEM_STATES,
@@ -166,6 +168,8 @@ _INTEGRATION_RESOURCE_TYPES = (
     "panos_firewall",
     "fortinet_firewall",
     "meraki_org",
+    "vsphere_target",
+    "ddi_mirror_target",
 )
 
 
@@ -351,6 +355,17 @@ _PANELS: tuple[tuple[str, str, str, Any, str], ...] = (
         "fortinet_firewall",
     ),
     ("meraki", "Cisco Meraki (MX)", "integrations.meraki", MerakiOrg, "meraki_org"),
+    ("vsphere", "VMware vSphere", "integrations.vsphere", VSphereTarget, "vsphere_target"),
+    # #4729 — the commercial-DDI mirror is migration tooling, so its module is
+    # ``migration.ddi_mirror`` rather than ``integrations.*``; it is still a
+    # read-only pull reconciler with per-target rows and belongs on this tab.
+    (
+        "ddi_mirror",
+        "Commercial DDI mirror",
+        "migration.ddi_mirror",
+        DDIMirrorTarget,
+        "ddi_mirror_target",
+    ),
 )
 
 
