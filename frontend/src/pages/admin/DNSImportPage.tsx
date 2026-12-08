@@ -35,6 +35,7 @@ import {
   formatApiError,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { tabListProps, tabProps } from "@/components/ui/tabs";
 import { HeaderButton } from "@/components/ui/header-button";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { ZoneScopePill } from "@/components/ZoneScopePill";
@@ -169,11 +170,15 @@ export function DNSImportPage() {
       </div>
 
       <div className="border-b">
-        <div className="flex flex-wrap gap-1 px-4">
+        <div
+          className="flex flex-wrap gap-1 px-4"
+          {...tabListProps("Import source")}
+        >
           {TABS.map((t) => (
             <button
               key={t.id}
               type="button"
+              {...tabProps("dnsimport", t.id, tab === t.id)}
               onClick={() => t.available && setTab(t.id)}
               disabled={!t.available}
               className={cn(

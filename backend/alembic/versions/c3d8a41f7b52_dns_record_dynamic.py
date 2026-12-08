@@ -11,7 +11,7 @@ record read over AXFR (Path A, BIND9, Technitium), which carries no
 timestamp. Nothing is backfilled.
 
 Revision ID: c3d8a41f7b52
-Revises: d7b3a95c1e48
+Revises: a7d3f9c1e268
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "c3d8a41f7b52"
-down_revision: str | None = "d7b3a95c1e48"
+down_revision: str | None = "a7d3f9c1e268"
 branch_labels = None
 depends_on = None
 

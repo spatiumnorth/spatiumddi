@@ -94,6 +94,7 @@ from app.api.v1.search.router import router as search_router
 from app.api.v1.services import router as services_router
 from app.api.v1.sessions.router import router as sessions_router
 from app.api.v1.settings.router import router as settings_router
+from app.api.v1.summary import router as summary_router
 from app.api.v1.system import router as system_router
 from app.api.v1.tags import router as tags_router
 from app.api.v1.tailscale import router as tailscale_router
@@ -105,6 +106,7 @@ from app.api.v1.users.router import router as users_router
 from app.api.v1.version import router as version_router
 from app.api.v1.vlans.router import router as vlans_router
 from app.api.v1.vrfs import router as vrfs_router
+from app.api.v1.vsphere import router as vsphere_router
 from app.api.v1.webhooks import router as webhooks_router
 from app.api.v1.wol_schedules import router as wake_scheduler_router
 from app.core.agent_wake import wake_publishing
@@ -566,6 +568,12 @@ api_v1_router.include_router(
     dependencies=[Depends(require_module("integrations.proxmox"))],
 )
 api_v1_router.include_router(
+    vsphere_router,
+    prefix="/vsphere",
+    tags=["vsphere"],
+    dependencies=[Depends(require_module("integrations.vsphere"))],
+)
+api_v1_router.include_router(
     reports_router,
     prefix="/reports",
     tags=["reports"],
@@ -622,6 +630,7 @@ api_v1_router.include_router(
 )
 api_v1_router.include_router(upgrades_router, prefix="/upgrades", tags=["upgrades"])
 api_v1_router.include_router(users_router, prefix="/users", tags=["users"])
+api_v1_router.include_router(summary_router, prefix="/summary", tags=["summary"])
 api_v1_router.include_router(version_router, prefix="/version", tags=["version"])
 # #2895 — the About page's data sources; signed-in callers only (see the module).
 api_v1_router.include_router(about_router, prefix="/about", tags=["about"])
