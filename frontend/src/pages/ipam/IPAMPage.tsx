@@ -13080,8 +13080,8 @@ export function ConfirmDestroyModal({
 
 /** Resolves ``space.vrf_id`` against the VRF list (cached) and renders the
  * linked VRF's name + RD + RTs as badges. Falls back to the legacy freeform
- * ``vrf_name`` / ``route_distinguisher`` / ``route_targets`` columns for
- * backward-compat with rows created before issue #86 phase 1. */
+ * ``vrf_name`` / ``route_distinguisher`` / ``route_targets`` columns only for
+ * a space with no ``vrf_id`` (rows created before issue #86 phase 1). */
 export function SpaceVrfBadges({
   space,
   onEdit,
@@ -13108,12 +13108,19 @@ export function SpaceVrfBadges({
     ? (vrfs ?? []).find((v) => v.id === space.vrf_id)
     : null;
 
-  const vrfName = linkedVrf?.name ?? space.vrf_name ?? null;
+  // The freeform columns are the pre-#86 values and nothing updates them
+  // when the space is relinked, so they are read only for a space with no
+  // VRF link (#5398). A linked space whose VRF is unreadable shows the
+  // "linked, not shown" chip and no old name / RD / targets.
+  const legacy = !space.vrf_id;
+  const vrfName = linkedVrf?.name ?? (legacy ? space.vrf_name : null) ?? null;
   const rd =
-    linkedVrf?.route_distinguisher ?? space.route_distinguisher ?? null;
+    linkedVrf?.route_distinguisher ??
+    (legacy ? space.route_distinguisher : null) ??
+    null;
   const importTargets = linkedVrf?.import_targets ?? null;
   const exportTargets = linkedVrf?.export_targets ?? null;
-  const legacyTargets = !linkedVrf ? (space.route_targets ?? null) : null;
+  const legacyTargets = legacy ? (space.route_targets ?? null) : null;
 
   const hasAny =
     vrfName ||
