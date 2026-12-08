@@ -17,13 +17,14 @@
   <a href="https://www.spatiumddi.com"><img src="https://img.shields.io/badge/docs-spatiumddi.com-informational" alt="Docs"/></a>
   <a href="docs/PRIVACY.md"><img src="https://img.shields.io/badge/telemetry-none-2ea44f" alt="Telemetry: none"/></a>
   <a href="https://catalog.redhat.com/en/software/container-stacks/detail/6af49e43879a2dda6c257559"><img src="https://img.shields.io/badge/Red%20Hat%20OpenShift-Partner%20Validated-EE0000?logo=redhatopenshift&logoColor=white" alt="Red Hat OpenShift: Partner Validated"/></a>
+  <a href="https://discord.com/invite/ANJAnvg2Dd"><img src="https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white" alt="Discord"/></a>
 </p>
 
-**Contents:** [Try it](#try-it) · [Why it exists](#why-spatiumddi-exists) · [What it does](#what-it-does) · [Who it is for](#who-it-is-for) · [How it compares](#how-it-compares) · [Deployment options](#deployment-options) · [FAQ](#faq) · [Architecture](#architecture) · [Privacy](#privacy-your-data-stays-yours) · [Documentation](#documentation) · [Project status](#project-status) · [Support](#support-the-project) · [Contributing](#contributing) · [License](#license)
+**Contents:** [Try it](#try-it) · [Why it exists](#why-spatiumddi-exists) · [What it does](#what-it-does) · [Who it is for](#who-it-is-for) · [How it compares](#how-it-compares) · [Deployment options](#deployment-options) · [FAQ](#faq) · [Architecture](#architecture) · [Privacy](#privacy-your-data-stays-yours) · [Documentation](#documentation) · [Upgrading](#upgrading) · [Project status](#project-status) · [Support](#support-the-project) · [Contributing](#contributing) · [License](#license)
 
 ---
 
-> **SpatiumDDI 1.0.2 is the current release.** Upgrading from a CalVer release (`2026.x`)? Read [Upgrading to 1.0.0](docs/deployment/APPLIANCE.md#upgrading-to-100) first: you go through the `2026.10.02-1` bridge release. Install the [latest release](https://github.com/spatiumnorth/spatiumddi/releases/latest), take a backup before every upgrade, and consider [commercial support](https://www.spatiumnorth.com/spatiumddi/pricing) for a production rollout. Feedback is welcome: open an issue or start a discussion on GitHub.
+> Install the [latest release](https://github.com/spatiumnorth/spatiumddi/releases/latest), take a backup before every upgrade, and consider [commercial support](https://www.spatiumnorth.com/spatiumddi/pricing) for a production rollout. Feedback is welcome: open an issue or start a discussion on GitHub.
 
 <p align="center">
   <a href="docs/assets/screenshots/dashboard.png"><img src="docs/assets/screenshots/dashboard.png" alt="SpatiumDDI dashboard — utilisation, VLAN, DNS and DHCP status at a glance" width="900"/></a>
@@ -55,8 +56,16 @@ Open `http://localhost:8077`. To run the bundled DNS and DHCP servers as well, s
 
 ### 3. OS appliance ISO
 
+<p>
+  <a href="https://github.com/spatiumnorth/spatiumddi/releases/latest/download/spatiumddi-appliance-amd64.iso"><img src="https://img.shields.io/badge/Download%20ISO-amd64%20(Intel%20%2F%20AMD)-2ea44f?logo=linux&logoColor=white" alt="Download the amd64 ISO"/></a>
+  <a href="https://github.com/spatiumnorth/spatiumddi/releases/latest/download/spatiumddi-appliance-arm64.iso"><img src="https://img.shields.io/badge/Download%20ISO-arm64%20(Apple%20Silicon%2C%20Graviton%2C%20Ampere)-0969da?logo=arm&logoColor=white" alt="Download the arm64 ISO"/></a>
+</p>
+
+Or from a shell:
+
 ```bash
-curl -LO https://github.com/spatiumnorth/spatiumddi/releases/latest/download/spatiumddi-appliance-amd64.iso
+curl -LO https://github.com/spatiumnorth/spatiumddi/releases/latest/download/spatiumddi-appliance-amd64.iso   # x86-64
+curl -LO https://github.com/spatiumnorth/spatiumddi/releases/latest/download/spatiumddi-appliance-arm64.iso   # arm64
 ```
 
 - Boot the ISO in a VM (Proxmox, VMware, Hyper-V, QEMU, UTM) or from a USB stick on bare metal. amd64 boots BIOS or UEFI; the `arm64` ISO is UEFI only.
@@ -250,6 +259,12 @@ Full docs at **[www.spatiumddi.com](https://www.spatiumddi.com)**, republished o
 - **Reference**: [Privacy](docs/PRIVACY.md) · [Third-party components](docs/THIRD_PARTY.md) · [NOTICE](NOTICE)
 
 Common tasks: [upgrade a Compose install](docs/deployment/DOCKER.md#8-upgrading) · [reset the admin password](docs/TROUBLESHOOTING.md#resetting-the-admin-password) · [Swagger UI and the versioned `openapi.json`](docs/API.md#2-interactive-documentation) · [run the Copilot on Ollama](docs/features/COPILOT.md#self-host-with-ollama-in-five-minutes) · [turn on DoT / DoH](docs/features/DNS.md).
+
+## Upgrading
+
+Take a backup before every upgrade. The appliance upgrades from **/appliance → Fleet** (Rolling Upgrade, or Upgrade images) as an atomic A/B slot upgrade that carries the OS and the containers together ([details](docs/deployment/APPLIANCE.md)); Docker Compose and Kubernetes upgrade by pinning the new image tag ([Docker](docs/deployment/DOCKER.md), [Kubernetes](docs/deployment/KUBERNETES.md)).
+
+Coming from a CalVer release (`2026.x`)? Read [Upgrading to 1.0.0](docs/deployment/APPLIANCE.md#upgrading-to-100) first: you go through the `2026.10.02-1` bridge release before any 1.x.
 
 ## Project status
 
