@@ -3320,6 +3320,16 @@ export interface BackupTargetKind {
    * an older API's listing still reads.
    */
   secret_alternatives?: string[][];
+  /**
+   * Secrets the save drops while a config field has a value (HTTPS PUT: the
+   * credential under auth "none"), so the form does not ask for them (#5434).
+   */
+  unused_secrets_when?: {
+    field: string;
+    default: string;
+    value: string;
+    secrets: string[];
+  }[];
 }
 
 export interface BackupTarget {
