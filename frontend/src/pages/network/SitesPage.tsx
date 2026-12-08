@@ -915,6 +915,7 @@ export function SitesPage() {
             <div className="inline-flex overflow-hidden rounded-md border text-sm">
               <button
                 type="button"
+                aria-pressed={view === "table"}
                 onClick={() => setView("table")}
                 className={cn(
                   "inline-flex items-center gap-1.5 px-2.5 py-1.5",
@@ -929,6 +930,7 @@ export function SitesPage() {
               </button>
               <button
                 type="button"
+                aria-pressed={view === "tree"}
                 onClick={() => setView("tree")}
                 className={cn(
                   "inline-flex items-center gap-1.5 border-l px-2.5 py-1.5",

@@ -1309,7 +1309,7 @@ function DnsSettingsSection({
   // (#5006). The server still decides which zones come back.
   const subnetWriter = !!subnetId && can("write", "subnet", subnetId);
   const canListZones = canReadZones || subnetWriter;
-  const { data: allGroups = [] } = useQuery({
+  const { data: allGroups = [], error: allGroupsError } = useQuery({
     queryKey: ["dns-groups"],
     queryFn: dnsApi.listGroups,
     enabled: dnsOn && canReadGroups,
@@ -1449,7 +1449,9 @@ function DnsSettingsSection({
             </select>
           ) : allGroups.length === 0 ? (
             <p className="text-xs text-muted-foreground italic">
-              No groups configured.
+              <ListEmpty error={allGroupsError} what="the DNS server groups">
+                No groups configured.
+              </ListEmpty>
             </p>
           ) : (
             <select
@@ -1625,7 +1627,7 @@ function DhcpSettingsSection({
   // never as "No DHCP server groups configured.".
   const dhcpPerms = usePermissions();
   const canReadGroups = dhcpPerms.can("read", "dhcp_server");
-  const { data: allGroups = [] } = useQuery({
+  const { data: allGroups = [], error: allGroupsError } = useQuery({
     queryKey: ["dhcp-groups"],
     queryFn: () => dhcpApi.listGroups(),
     staleTime: 0,
@@ -1723,7 +1725,9 @@ function DhcpSettingsSection({
             </select>
           ) : allGroups.length === 0 ? (
             <p className="text-xs text-muted-foreground italic">
-              No DHCP server groups configured.
+              <ListEmpty error={allGroupsError} what="the DHCP server groups">
+                No DHCP server groups configured.
+              </ListEmpty>
             </p>
           ) : (
             <select
@@ -3232,6 +3236,7 @@ export function CreateSubnetModal({
             <button
               key={m}
               type="button"
+              aria-pressed={subnetMode === m}
               onClick={() => switchMode(m)}
               className={cn(
                 "flex-1 rounded-md border px-3 py-1.5 text-sm",
@@ -8682,13 +8687,14 @@ export function OrphansModal({
   const qc = useQueryClient();
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [purgeError, setPurgeError] = useState<string | null>(null);
+  // Only the orphans — not the whole subnet (#1256).
   const {
     data: addrs,
     isLoading,
     error: addrsError,
   } = useQuery({
-    queryKey: ["addresses", subnetId],
-    queryFn: () => ipamApi.listAddresses(subnetId),
+    queryKey: ["addresses", subnetId, "orphans"],
+    queryFn: () => ipamApi.listAddresses(subnetId, { status_filter: "orphan" }),
   });
   const orphans = (addrs ?? []).filter((a) => a.status === "orphan");
 
@@ -9087,14 +9093,19 @@ function EditSubnetModalForm({
     tabChoice === "dns" && !dnsOn ? "general" : tabChoice;
 
   // Detect whether network/broadcast records currently exist
-  const { data: addresses } = useQuery({
-    queryKey: ["addresses", subnet.id],
-    queryFn: () => ipamApi.listAddresses(subnet.id),
+  // One row of each is enough to know (#1256).
+  const { data: autoAddressProbe } = useQuery({
+    queryKey: ["addresses", subnet.id, "auto-probe"],
+    queryFn: async () => {
+      const [net, bc] = await Promise.all(
+        ["network", "broadcast"].map((status_filter) =>
+          ipamApi.listAddresses(subnet.id, { status_filter, limit: 1 }),
+        ),
+      );
+      return net.length + bc.length > 0;
+    },
   });
-  const hasAutoAddresses =
-    addresses?.some(
-      (a) => a.status === "network" || a.status === "broadcast",
-    ) ?? true;
+  const hasAutoAddresses = autoAddressProbe ?? true;
   const [autoAddresses, setAutoAddresses] = useState<boolean | null>(null);
   // Use detected value as the default; allow override
   const effectiveAutoAddresses =
@@ -12029,7 +12040,8 @@ export function BulkEditAddressesModal({
   const { data: subnetAddresses = [] } = useQuery({
     queryKey: ["addresses", subnetId ?? "none"],
     queryFn: () => ipamApi.listAddresses(subnetId as string),
-    enabled: !!subnetId,
+    // Only "replace all tags" reads existing tag keys (#1256).
+    enabled: !!subnetId && replaceAllTags,
   });
   const selectedIpSet = new Set(ipIds);
   const existingTagKeys = new Set<string>();
@@ -13068,8 +13080,8 @@ export function ConfirmDestroyModal({
 
 /** Resolves ``space.vrf_id`` against the VRF list (cached) and renders the
  * linked VRF's name + RD + RTs as badges. Falls back to the legacy freeform
- * ``vrf_name`` / ``route_distinguisher`` / ``route_targets`` columns for
- * backward-compat with rows created before issue #86 phase 1. */
+ * ``vrf_name`` / ``route_distinguisher`` / ``route_targets`` columns only for
+ * a space with no ``vrf_id`` (rows created before issue #86 phase 1). */
 export function SpaceVrfBadges({
   space,
   onEdit,
@@ -13096,12 +13108,19 @@ export function SpaceVrfBadges({
     ? (vrfs ?? []).find((v) => v.id === space.vrf_id)
     : null;
 
-  const vrfName = linkedVrf?.name ?? space.vrf_name ?? null;
+  // The freeform columns are the pre-#86 values and nothing updates them
+  // when the space is relinked, so they are read only for a space with no
+  // VRF link (#5398). A linked space whose VRF is unreadable shows the
+  // "linked, not shown" chip and no old name / RD / targets.
+  const legacy = !space.vrf_id;
+  const vrfName = linkedVrf?.name ?? (legacy ? space.vrf_name : null) ?? null;
   const rd =
-    linkedVrf?.route_distinguisher ?? space.route_distinguisher ?? null;
+    linkedVrf?.route_distinguisher ??
+    (legacy ? space.route_distinguisher : null) ??
+    null;
   const importTargets = linkedVrf?.import_targets ?? null;
   const exportTargets = linkedVrf?.export_targets ?? null;
-  const legacyTargets = !linkedVrf ? (space.route_targets ?? null) : null;
+  const legacyTargets = legacy ? (space.route_targets ?? null) : null;
 
   const hasAny =
     vrfName ||
@@ -15416,6 +15435,7 @@ export function BlockDetailView({
               <div className="inline-flex overflow-hidden rounded border text-[10px]">
                 <button
                   type="button"
+                  aria-pressed={allocationView === "band"}
                   onClick={() => setAllocationView("band")}
                   className={
                     allocationView === "band"
@@ -15427,6 +15447,7 @@ export function BlockDetailView({
                 </button>
                 <button
                   type="button"
+                  aria-pressed={allocationView === "treemap"}
                   onClick={() => setAllocationView("treemap")}
                   className={
                     allocationView === "treemap"
@@ -19135,7 +19156,16 @@ export function IPAMPage() {
                 Nothing in the tree matches “{treeFilter.trim()}”.{" "}
                 <button
                   type="button"
-                  onClick={() => setTreeFilter("")}
+                  onClick={(e) => {
+                    // Hand focus to the filter box before the line (and this
+                    // button) unmount, as the box's own clear button does.
+                    handOffFocusOnRemove(e.currentTarget, () =>
+                      document.querySelector<HTMLInputElement>(
+                        'input[aria-label="Filter the IP space tree by CIDR or name"]',
+                      ),
+                    );
+                    setTreeFilter("");
+                  }}
                   className="text-primary hover:underline"
                 >
                   Clear the filter

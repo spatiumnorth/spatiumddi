@@ -1,3 +1,4 @@
+import { recordTypeServable } from "@/lib/recordTypeGates";
 import { isNameTargetType, resolveTarget } from "@/lib/dns-target";
 import {
   armRemovalFocus,
@@ -37,7 +38,7 @@ import {
 } from "@tanstack/react-query";
 import { ZoneSerialsLine } from "./ZoneSerialsLine";
 import { servedApexWords } from "./servedApexWords";
-import { ListReadError } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import {
   Globe,
   Plus,
@@ -2081,14 +2082,15 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
           <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-300">
             <strong>Technitium (remote API) — Experimental in 1.0:</strong> one
             server per group, zones SpatiumDDI creates, no DNS pools and no
-            group or zone options (the API refuses them). Agentless. For a
-            Technitium server <em>you already run</em> — nothing is deployed,
-            and record CRUD runs from the SpatiumDDI control plane against its
-            HTTP API. Enter the API URL and a permanent token below; they're
-            stored Fernet-encrypted and never returned by the API. Use the
-            agent-managed <code>technitium</code> driver instead if you want
-            SpatiumDDI to run the daemon. DNSSEC, forwarders and the native
-            blocklists are agent-managed only for now.
+            group options or zone transfer / notify / query ACLs (the API
+            refuses them). Agentless. For a Technitium server{" "}
+            <em>you already run</em> — nothing is deployed, and record CRUD runs
+            from the SpatiumDDI control plane against its HTTP API. Enter the
+            API URL and a permanent token below; they're stored Fernet-encrypted
+            and never returned by the API. Use the agent-managed{" "}
+            <code>technitium</code> driver instead if you want SpatiumDDI to run
+            the daemon. DNSSEC, forwarders and the native blocklists are
+            agent-managed only for now.
           </div>
         )}
         {cloudDriver && (
@@ -3134,17 +3136,15 @@ function ZoneModalForm({
   const [pickedTtl, setPickedTtl] = useState<string | null>(
     zone ? String(zone.ttl ?? 3600) : null,
   );
-  // The agentless Technitium driver applies only a Primary zone at the
-  // stock TTL (above), so a stored default it would refuse is not offered.
+  // The agentless Technitium driver applies only a Primary zone, so a stored
+  // default zone type it would refuse is not offered.
   const zoneType =
     pickedZoneType ??
     (technitiumApi || powerdns
       ? "primary"
       : (dnsDefaults?.dns_default_zone_type ?? "primary"));
   const setZoneType = setPickedZoneType;
-  const ttl =
-    pickedTtl ??
-    String(technitiumApi ? 3600 : (dnsDefaults?.dns_default_ttl ?? 3600));
+  const ttl = pickedTtl ?? String(dnsDefaults?.dns_default_ttl ?? 3600);
   const setTtl = setPickedTtl;
   // #1310 — on create, a primary zone's Kind follows its name until the
   // operator picks one. A name under in-addr.arpa / ip6.arpa is a
@@ -3253,7 +3253,7 @@ function ZoneModalForm({
   // On edit only a changed value is held to it (the API's rule too): a zone
   // stored before the check re-sends its value on every save, and an edit to
   // its TTL must still go through. Such a value is flagged, not blocked.
-  const primaryNsErr = technitiumApi ? null : primaryNsError(primaryNs);
+  const primaryNsErr = primaryNsError(primaryNs);
   const primaryNsBlocks =
     primaryNsErr !== null && (!zone || primaryNs !== (zone.primary_ns ?? ""));
 
@@ -3279,7 +3279,6 @@ function ZoneModalForm({
     // #2075 — a Primary NS that is not a host name stops BIND loading the
     // zone; a stored legacy value saved unchanged is let through (flagged).
     if (primaryNsBlocks && primaryNsErr) problems.push(primaryNsErr);
-    // #2073 / #2074 — the hidden field (technitium_api) keeps its default.
     const zoneTtl = parseTtlInput(ttl);
     if (zoneTtl === null || typeof zoneTtl === "string") {
       problems.push(`Default TTL ${zoneTtl ?? "is required"}`);
@@ -3569,62 +3568,50 @@ function ZoneModalForm({
             </select>
           </Field>
         )}
-        {technitiumApi && (
-          <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
-            This group runs the experimental <code>technitium_api</code> driver,
-            which writes only the zone itself: Primary NS, admin email and the
-            default TTL are not sent to the Technitium server, so they are not
-            editable here.
-          </p>
-        )}
-        {!technitiumApi && (
-          <div className="grid grid-cols-2 gap-3">
-            <Field label="Primary NS">
-              <input
-                className={inputCls}
-                value={primaryNs}
-                onChange={(e) => setPrimaryNs(e.target.value)}
-                placeholder="ns1.example.com."
-                aria-invalid={primaryNsBlocks || undefined}
-              />
-              {primaryNsErr &&
-                (primaryNsBlocks ? (
-                  <p className="text-xs text-destructive mt-0.5">
-                    {primaryNsErr}
-                  </p>
-                ) : (
-                  <p className="text-xs text-amber-600 dark:text-amber-400 mt-0.5">
-                    {primaryNsErr}. Stored before this was checked; a BIND9
-                    server serves the zone&apos;s first NS record (or
-                    ns1.&lt;zone&gt;) in its place. Change it to a host name.
-                  </p>
-                ))}
-            </Field>
-            <Field label="Admin Email">
-              <input
-                className={inputCls}
-                value={adminEmail}
-                onChange={(e) => setAdminEmail(e.target.value)}
-                placeholder="hostmaster.example.com."
-              />
-            </Field>
-          </div>
-        )}
         <div className="grid grid-cols-2 gap-3">
-          {!technitiumApi && (
-            <Field label="Default TTL (seconds)">
-              <input
-                type="number"
-                min={0}
-                max={DNS_TTL_MAX}
-                step={1}
-                className={inputCls}
-                value={ttl}
-                onChange={(e) => setTtl(e.target.value)}
-                placeholder="3600"
-              />
-            </Field>
-          )}
+          <Field label="Primary NS">
+            <input
+              className={inputCls}
+              value={primaryNs}
+              onChange={(e) => setPrimaryNs(e.target.value)}
+              placeholder="ns1.example.com."
+              aria-invalid={primaryNsBlocks || undefined}
+            />
+            {primaryNsErr &&
+              (primaryNsBlocks ? (
+                <p className="text-xs text-destructive mt-0.5">
+                  {primaryNsErr}
+                </p>
+              ) : (
+                <p className="text-xs text-amber-600 dark:text-amber-400 mt-0.5">
+                  {primaryNsErr}. Stored before this was checked; a BIND9 server
+                  serves the zone&apos;s first NS record (or ns1.&lt;zone&gt;)
+                  in its place. Change it to a host name.
+                </p>
+              ))}
+          </Field>
+          <Field label="Admin Email">
+            <input
+              className={inputCls}
+              value={adminEmail}
+              onChange={(e) => setAdminEmail(e.target.value)}
+              placeholder="hostmaster.example.com."
+            />
+          </Field>
+        </div>
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="Default TTL (seconds)">
+            <input
+              type="number"
+              min={0}
+              max={DNS_TTL_MAX}
+              step={1}
+              className={inputCls}
+              value={ttl}
+              onChange={(e) => setTtl(e.target.value)}
+              placeholder="3600"
+            />
+          </Field>
           <Field label="DNSSEC">
             {zone ? (
               <div className="mt-1 text-xs text-muted-foreground">
@@ -3843,9 +3830,20 @@ function RecordModalForm({
   // #3637 — a LUA snippet runs inside pdns_server, so writing one is
   // superadmin-only on the server (create and change of its value).
   const { isSuperadmin: canWriteLua } = usePermissions();
-  const recordTypes = canWriteLua
-    ? RECORD_TYPES
-    : RECORD_TYPES.filter((t) => t !== "LUA" || type === "LUA");
+  const { data: groupListForTypes } = useQuery({
+    queryKey: ["dns-groups"],
+    queryFn: () => dnsApi.listGroups(),
+    staleTime: 30_000,
+  });
+  const driversForTypes =
+    groupListForTypes?.find((g) => g.id === groupId)?.server_drivers ?? [];
+  // #1778 — don't offer a type the group's drivers can't serve (the API 422s
+  // it); the record's own type stays so an existing row can still be edited.
+  const recordTypes = (
+    canWriteLua
+      ? RECORD_TYPES
+      : RECORD_TYPES.filter((t) => t !== "LUA" || type === "LUA")
+  ).filter((t) => t === type || recordTypeServable(t, driversForTypes));
   // #5021 — what a name target (CNAME / MX / ...) resolves to in this zone.
   const nameTarget = isNameTargetType(type)
     ? resolveTarget(value, zoneName)
@@ -7000,7 +6998,11 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
     },
   });
 
-  const { data: servers = [], isFetching } = useQuery({
+  const {
+    data: servers = [],
+    isFetching,
+    error: serversError,
+  } = useQuery({
     queryKey: ["dns-servers", group.id],
     queryFn: () => dnsApi.listServers(group.id),
     // Refetch frequently so the health dot stays fresh as the Celery
@@ -7118,9 +7120,11 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
       )}
       {servers.length === 0 && !isFetching && (
         <p className="text-sm text-muted-foreground italic">
-          No servers.
-          {!serverGate.disabled &&
-            " Add one manually or start a DNS agent container."}
+          <ListEmpty error={serversError} what="the servers">
+            No servers.
+            {!serverGate.disabled &&
+              " Add one manually or start a DNS agent container."}
+          </ListEmpty>
         </p>
       )}
       <div className="space-y-2">
@@ -8971,6 +8975,12 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   const qc = useQueryClient();
   // Server options take a superadmin (dns/router.py).
   const { isSuperadmin } = useDnsGrants();
+  // The certificate pointer below is worded by the store's own write gate
+  // (CertificatesTab `writeGate`), not by this tab's superadmin gate (#5391).
+  const certPerms = usePermissions();
+  const canManageCerts =
+    certPerms.can("admin", "appliance") ||
+    certPerms.can("write", "certificate_store");
   // Read again on every open (#3739): the cached copy may predate another
   // client's change, and the form is filled from this read, not the cache.
   const {
@@ -10145,7 +10155,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
           >
             Manage certificates
           </Link>{" "}
-          — upload one
+          —{" "}
+          {canManageCerts
+            ? "upload one"
+            : "a user with write permission on the TLS certificate store can upload one"}
           {acmeOn
             ? ", or issue it from Let's Encrypt with the built-in ACME client"
             : ""}
@@ -13956,7 +13969,7 @@ function ExperimentalBadge() {
   return (
     <span
       className="inline-flex items-center rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-400"
-      title="technitium_api is experimental in 1.0: one server per group, zones SpatiumDDI creates, no DNS pools, no group or zone options."
+      title="technitium_api is experimental in 1.0: one server per group, zones SpatiumDDI creates, no DNS pools, no group options, no zone transfer / notify / query ACLs."
     >
       Experimental
     </span>
