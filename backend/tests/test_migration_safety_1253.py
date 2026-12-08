@@ -75,9 +75,9 @@ def test_predicate_with_its_own_parentheses_is_still_seen(tmp_path):
     body = (
         "def upgrade():\n"
         '    op.create_index("ix_a", "dhcp_lease", ["n"], postgresql_where=sa.text("lower(name) IS NOT NULL"))\n'
-        "    op.create_index(\"ix_b\", \"dhcp_lease\", [\"s\"], postgresql_where=sa.text(\"state IN ('a', 'b')\"))\n"
+        '    op.create_index("ix_b", "dhcp_lease", ["s"], postgresql_where=sa.text("state IN (\'a\', \'b\')"))\n'
         '    op.create_index("ix_c", "dhcp_lease", ["n"],\n'
-        '        postgresql_where=sa.text("lower(trim(name)) <> \')\'"),\n'
+        "        postgresql_where=sa.text(\"lower(trim(name)) <> ')'\"),\n"
         "        postgresql_concurrently=True,\n"
         "    )\n"
     )
