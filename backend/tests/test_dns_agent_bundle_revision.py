@@ -166,6 +166,11 @@ PINNED_DIGESTS: dict[int, dict[str, str]] = {
         "plain": "cd9566fad7b5c887701f82063e3a704b9ea3d2e438608d6f36288c2fe1383587",
         "views": "4d3114d90cdd5cd076d1c484c1b848c84049abbe1de78bcd0e39620d063e2142",
     },
+    # #3577: the options block carries the eight extra RRL knobs.
+    20: {
+        "plain": "9554aa12d4d5b289e7fc50652fc2e2ff6f7da45da7c0094dfbb1985514685c41",
+        "views": "a4d30bc01f43d40c0a480fd5889c2381a548e11dbce409ba6fd521087e0f25a9",
+    },
 }
 
 
