@@ -152,6 +152,15 @@ sharedEnv: []
 # until every node runs the target: a HelmChartConfig pins a scalar, but
 # replaces a list whole. Empty (the default, and every install that is not an
 # appliance) renders no APPLIANCE_VERSION, which the api reads as unknown.
+# #4659 — Appliance registration (``supervisor_registration_enabled``). Off by
+# default (#1356, #2798): an appliance joining with a pairing code cannot
+# register and idles. Set ``initiallyEnabled: true`` on an install meant to
+# take appliance agent nodes. Applied only when the settings row is first
+# created (a fresh install); it never overrides a later choice in
+# Appliance > Fleet > Pairing codes or Settings.
+supervisorRegistration:
+  initiallyEnabled: false
+
 applianceVersion: ""
 
 api:
@@ -793,6 +802,19 @@ migrate:
   tolerations:
   affinity:
 
+# ── Grafana dashboards (#4739) ───────────────────────────────────────────────
+# Renders the DNS / DHCP / IPAM / Overview dashboards under dashboards/ as
+# ConfigMaps for the Grafana sidecar (kube-prometheus-stack, grafana chart).
+# Default off: most installs have no Grafana sidecar. ``namespace`` must be one
+# the sidecar watches (kube-prometheus-stack: its own, or searchNamespace=ALL).
+grafanaDashboards:
+  enabled: false
+  namespace: ""          # default: the release namespace
+  label: grafana_dashboard
+  labelValue: "1"
+  annotations: {}
+    # grafana_folder: SpatiumDDI   # sidecar folder (needs sidecar.dashboards.folderAnnotation)
+
 # ── Ingress (for the frontend; API is routed through the frontend nginx) ─────
 ingress:
   enabled: false
@@ -924,6 +946,14 @@ postgresql:
     # reaches clusters created before #702. Set false to withhold the
     # privilege — drills then report a clear "role lacks CREATEDB" error.
     appRoleCreateDb: true
+    # Make the application role a member of ``pg_monitor`` (#4610), the
+    # read-only monitoring role. Without it Postgres hides every standby's
+    # state and LSNs from the app's role, so the rolling-upgrade preflight's
+    # replication_lag check and the Cluster screen's streaming check can see
+    # replicas but not verify them. Applied via ``managed.roles`` so it also
+    # reaches existing clusters. Set false to withhold it; both then report
+    # "not verified" instead of a measured result.
+    appRoleMonitor: true
     # Replica count. 3 is the smallest etcd-quorum-friendly default
     # (primary + sync replica + async replica). 5 / 7 for larger
     # clusters. CNPG enforces odd counts implicitly via its leader-
@@ -1318,7 +1348,9 @@ dnsAgents:
       repository: ghcr.io/spatiumnorth/dns-technitium
       tag: ""                    # empty → use Chart.appVersion
   # PSK carrying DNS_AGENT_KEY. Prefer `existingSecret`; `value` lives here
-  # only to make lab walk-throughs runnable in one command.
+  # only to make lab walk-throughs runnable in one command. The api + worker
+  # get the key even with `enabled: false` (#4648, appliance agent nodes);
+  # with neither set the chart generates <fullname>-agent-keys and keeps it.
   agentKey:
     existingSecret: ""           # external secret with key DNS_AGENT_KEY
     value: ""
@@ -1341,6 +1373,29 @@ dnsAgents:
     #   role: primary            # primary | secondary
     #   group: internal-resolvers
     #   storage: { agentState: 1Gi, dnsState: 2Gi }
+    #   # #4175 — N agents from ONE entry. Each replica is a pod of the
+    #   # entry's StatefulSet: it registers as its own server (named after
+    #   # the pod, <entry>-0, <entry>-1, ...) in `group`, with its own PVCs
+    #   # holding its cached config, and the StatefulSet's OrderedReady
+    #   # RollingUpdate restarts them one at a time. Default 1 renders exactly
+    #   # what earlier releases did. Scaling DOWN leaves the removed pods'
+    #   # server rows and PVCs behind: delete them in the UI / with kubectl.
+    #   replicas: 3
+    #   # Hard one-per-node rule across THIS entry's replicas (the chart's own
+    #   # component-wide anti-affinity is only preferred). A replica that
+    #   # cannot find a free node stays Pending.
+    #   requiredAntiAffinity: true
+    #   # Spread the entry's replicas over a topology. A constraint with no
+    #   # labelSelector gets one scoped to this entry.
+    #   topologySpreadConstraints:
+    #     - { maxSkew: 1, topologyKey: topology.kubernetes.io/zone, whenUnsatisfiable: ScheduleAnyway }
+    #   # PodDisruptionBudget for the entry, rendered only when replicas > 1.
+    #   # maxUnavailable (default 1) or minAvailable; scoped to this entry's
+    #   # pods alone.
+    #   podDisruptionBudget: { enabled: true, maxUnavailable: 1 }
+    #   # Label the pods spatiumddi.org/agent-group=<group> so a Service of
+    #   # your own can select one group's agents across entries.
+    #   groupLabel: true
     #   # Optional placement. Agents only PREFER separate nodes; pin with
     #   # nodeSelector to keep one per node across drains.
     #   nodeSelector: { kubernetes.io/hostname: node-a }
@@ -1358,8 +1413,9 @@ dnsAgents:
     #   storageClass: fast-ssd   # overrides dnsAgents.storageClass
     #   service: { type: LoadBalancer }
     #   # LoadBalancer Services keep the client address by default
-    #   # (externalTrafficPolicy: Local — each server is a single-replica
-    #   # StatefulSet, so the announcing node is the pod's node anyway);
+    #   # (externalTrafficPolicy: Local — at replicas: 1 the announcing node is
+    #   # the pod's node; at replicas > 1 BGP announces from every node with a
+    #   # ready pod, L2 from one of them);
     #   # set externalTrafficPolicy: Cluster to opt out. The remaining
     #   # fields are rendered when set (#1548):
     #   # service:
@@ -1425,6 +1481,8 @@ dhcpAgents:
   # Per server: ``servers[].storageClass``. On an existing install see README
   # "Adopting storageClass on an existing install" (orphan-delete the sts first).
   storageClass: ""
+  # Same contract as dnsAgents.agentKey (#4648): injected into the api +
+  # worker as DHCP_AGENT_KEY whether or not `enabled`; unset = generated.
   agentKey:
     existingSecret: ""           # external secret with key SPATIUM_AGENT_KEY
     value: ""
@@ -1434,6 +1492,11 @@ dhcpAgents:
     #   group: default
     #   storage: { agentState: 1Gi, keaState: 2Gi }
     #   storageClass: fast-ssd   # overrides dhcpAgents.storageClass (#3206)
+    #   # #4175 — replicas is fixed at 1 for DHCP: setting it above 1 fails the
+    #   # render, because Kea HA needs exactly two peers that know each other's
+    #   # URLs. Declare two entries and configure HA in the DHCP server group.
+    #   # topologySpreadConstraints, requiredAntiAffinity and groupLabel work as
+    #   # on dnsAgents.servers.
     #   # Placement (#3206). ``affinity`` is merged with the chart's preferred
     #   # one-per-node anti-affinity; only your own podAntiAffinity replaces it.
     #   nodeSelector: { kubernetes.io/hostname: node-a }

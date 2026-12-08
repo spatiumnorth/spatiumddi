@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Modal } from "@/components/ui/modal";
 import { Field } from "@/components/ui/field";
 import { v6ScopeNoHaNote } from "@/lib/dhcpHa";
+import { StaleEntriesError } from "./dhcpOptionKeys";
 
 export { Modal, Field };
 
@@ -43,6 +44,8 @@ export type ApiError = { response?: { data?: { detail?: unknown } } };
 
 // eslint-disable-next-line react-refresh/only-export-components
 export function errMsg(e: unknown, fallback = "Request failed"): string {
+  // A Save refused before it was sent (#5178) carries its own reason.
+  if (e instanceof StaleEntriesError) return e.message;
   const ae = e as ApiError;
   const d = ae?.response?.data?.detail;
   if (typeof d === "string") return d;

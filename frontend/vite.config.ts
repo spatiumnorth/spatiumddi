@@ -5,6 +5,7 @@ import type { Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from "fs";
 import license, { type Dependency } from "rollup-plugin-license";
+import { mdiVirtual } from "./vite-plugin-mdi.ts";
 
 const pkg = JSON.parse(
   readFileSync(new URL("./package.json", import.meta.url), "utf-8"),
@@ -129,6 +130,8 @@ function thirdPartyText(dependencies: Dependency[]): string {
 export default defineConfig({
   plugins: [
     react(),
+    // #5022 - virtual modules for the lazy Material Design Icons set.
+    mdiVirtual(),
     // #2895 — Vite strips licence comments from the minified bundle, so
     // MIT / BSD / ISC notices stop travelling with the copies we serve.
     // This lists exactly the packages that ended up in the bundle (not
@@ -174,7 +177,7 @@ export default defineConfig({
     // Node 26 ships its own global `localStorage` (Web Storage), which
     // is undefined unless --localstorage-file is given and shadows
     // jsdom's, so tests calling localStorage.clear() throw. Turn
-    // Node's off for the test workers so jsdom's is used. Node 22.4+
+    // Node's off for the test workers so jsdom's is used. Node 22.4+ (CI runs Node 24)
     // accepts the flag as a no-op for behaviour (the feature is off
     // by default there). Node 20 doesn't know the flag and refuses to
     // start a worker given it, so pass it only where it is accepted.

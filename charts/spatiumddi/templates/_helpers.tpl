@@ -392,13 +392,31 @@ preferred one-agent-per-node anti-affinity is MERGED into the per-server
 wins (an explicit opt-out). With no per-server ``affinity`` the block is the
 literal the templates always rendered.
 
-  {{- include "spatiumddi.agentAffinity" (dict "root" $root "component" "dns-agent" "override" $server.affinity) | nindent 6 }}
+``required: true`` (#4175, ``servers[].requiredAntiAffinity``) adds a REQUIRED
+one-per-node term scoped to this entry (``entry`` is the server name, matched
+on ``app.kubernetes.io/instance-name``), so the replicas of one entry can never
+share a node. It is appended to the entry's own ``podAntiAffinity`` when it
+supplies one, else it sits beside the chart's preferred component-wide term.
+
+  {{- include "spatiumddi.agentAffinity" (dict "root" $root "component" "dns-agent" "override" $server.affinity "required" $server.requiredAntiAffinity "entry" $server.name) | nindent 6 }}
 */}}
 {{- define "spatiumddi.agentAffinity" -}}
 {{- $override := default (dict) .override -}}
 {{- $label := dict "app.kubernetes.io/name" (include "spatiumddi.name" .root) "app.kubernetes.io/component" .component -}}
 affinity:
-{{- if $override }}
+{{- if .required }}
+  {{- $merged := deepCopy $override -}}
+  {{- $pa := deepCopy (default (dict) (get $merged "podAntiAffinity")) -}}
+  {{- if not (hasKey $merged "podAntiAffinity") -}}
+    {{- $term := dict "labelSelector" (dict "matchLabels" $label) "topologyKey" "kubernetes.io/hostname" -}}
+    {{- $_ := set $pa "preferredDuringSchedulingIgnoredDuringExecution" (list (dict "weight" 100 "podAffinityTerm" $term)) -}}
+  {{- end -}}
+  {{- $entryLabel := merge (dict "app.kubernetes.io/instance-name" (toString .entry)) $label -}}
+  {{- $req := dict "labelSelector" (dict "matchLabels" $entryLabel) "topologyKey" "kubernetes.io/hostname" -}}
+  {{- $_ := set $pa "requiredDuringSchedulingIgnoredDuringExecution" (append (default (list) (get $pa "requiredDuringSchedulingIgnoredDuringExecution")) $req) -}}
+  {{- $_ := set $merged "podAntiAffinity" $pa -}}
+  {{- toYaml $merged | nindent 2 }}
+{{- else if $override }}
   {{- $merged := deepCopy $override -}}
   {{- if not (hasKey $merged "podAntiAffinity") -}}
     {{- $term := dict "labelSelector" (dict "matchLabels" $label) "topologyKey" "kubernetes.io/hostname" -}}
@@ -416,6 +434,63 @@ affinity:
               app.kubernetes.io/component: {{ .component }}
           topologyKey: kubernetes.io/hostname
 {{- end }}
+{{- end -}}
+
+{{/*
+Agent entry helpers (#4175). ``servers[].replicas`` is the StatefulSet's replica
+count: an integer >= 1, default 1. Each replica registers as its own server (the
+pod name is its identity, its PVCs are its cached config) in the entry's group.
+A DHCP entry stays at 1: Kea HA needs exactly two peers that know each other's
+URLs, which N identical replicas of one entry cannot be given (declare two
+entries and wire the peers in the group instead).
+
+  {{- $replicas := include "spatiumddi.agentReplicas" (dict "kind" "dns" "server" $server) | int }}
+*/}}
+{{- define "spatiumddi.agentReplicas" -}}
+{{- $r := 1 -}}
+{{- if not (kindIs "invalid" .server.replicas) -}}{{- $r = .server.replicas -}}{{- end -}}
+{{- if not (or (kindIs "float64" $r) (kindIs "int64" $r) (kindIs "int" $r)) -}}
+{{- fail (printf "%sAgents server %q: replicas must be an integer >= 1 (got %v)" .kind .server.name $r) -}}
+{{- end -}}
+{{- $r = float64 $r -}}
+{{- if not (and (eq (floor $r) $r) (ge $r 1.0)) -}}
+{{- fail (printf "%sAgents server %q: replicas must be an integer >= 1 (got %v)" .kind .server.name $r) -}}
+{{- end -}}
+{{- if and (eq .kind "dhcp") (gt $r 1.0) -}}
+{{- fail (printf "dhcpAgents server %q: replicas > 1 is not supported — Kea HA needs exactly two peers that know each other's URLs, so a DHCP entry is a single pod; declare two entries and configure HA in the DHCP server group" .server.name) -}}
+{{- end -}}
+{{- int $r -}}
+{{- end -}}
+
+{{/*
+``topologySpreadConstraints:`` of an agent entry (#4175). A constraint without
+its own ``labelSelector`` gets one scoped to this entry, so the entry's replicas
+spread against each other rather than against every agent in the release. Emits
+nothing when the entry sets none.
+*/}}
+{{- define "spatiumddi.agentSpread" -}}
+{{- if .constraints -}}
+{{- $sel := dict "matchLabels" (dict "app.kubernetes.io/name" (include "spatiumddi.name" .root) "app.kubernetes.io/component" .component "app.kubernetes.io/instance-name" (toString .entry)) -}}
+{{- $out := list -}}
+{{- range .constraints -}}
+{{- $c := deepCopy . -}}
+{{- if not (hasKey $c "labelSelector") -}}{{- $_ := set $c "labelSelector" $sel -}}{{- end -}}
+{{- $out = append $out $c -}}
+{{- end -}}
+topologySpreadConstraints:
+{{- toYaml $out | nindent 2 }}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Optional group label on an agent's pods (#4175, ``servers[].groupLabel: true``):
+``spatiumddi.org/agent-group: <group>`` so a Service can select one group's
+agents across entries. The value is sanitised to a valid label value.
+*/}}
+{{- define "spatiumddi.agentGroupLabel" -}}
+{{- if .server.groupLabel -}}
+spatiumddi.org/agent-group: {{ regexReplaceAll "[^A-Za-z0-9_.-]+" (.server.group | default "default" | toString) "-" | trunc 63 | trimAll "-_." | quote }}
+{{- end -}}
 {{- end -}}
 
 {{/*
@@ -661,6 +736,19 @@ $(REDIS_PASSWORD) reference secrets; everything else is inline.
       name: {{ include "spatiumddi.appSecretName" . }}
       key: metrics-token
       optional: true
+{{- /* #4659 — initial Appliance registration state on a fresh install only. */}}
+- name: INITIAL_SUPERVISOR_REGISTRATION
+  value: {{ ((.Values.supervisorRegistration).initiallyEnabled | default false) | quote }}
+
+# #4548 — bcrypt hash the very first `admin` user is created with, instead of
+# admin / admin (and without a forced password change). Optional: absent on
+# every install that did not choose one, which keeps the old default account.
+- name: INITIAL_ADMIN_PASSWORD_HASH
+  valueFrom:
+    secretKeyRef:
+      name: {{ include "spatiumddi.appSecretName" . }}
+      key: initial-admin-password-hash
+      optional: true
 - name: DATABASE_URL
   value: "postgresql+asyncpg://{{ include "spatiumddi.postgresUser" . }}:$(POSTGRES_PASSWORD)@{{ include "spatiumddi.postgresHost" . }}:{{ include "spatiumddi.postgresPort" . }}/{{ include "spatiumddi.postgresDatabase" . }}"
 {{- if eq (include "spatiumddi.redisIsSentinel" .) "true" }}
@@ -717,29 +805,40 @@ $(REDIS_PASSWORD) reference secrets; everything else is inline.
 - name: CELERY_RESULT_BACKEND
   value: "redis://{{ include "spatiumddi.redisHost" . }}:{{ include "spatiumddi.redisPort" . }}/2"
 {{- end }}
-{{- if .Values.dnsAgents.enabled }}
-{{/* DNS agent PSK — agents bootstrap-register against the api with
-     this key, so the api / worker pods need it to verify the
-     incoming registration handshake. The Secret is rendered by
-     templates/dns-agent.yaml under the same name + key. */}}
+{{/* #4648 — the agent PSKs are injected whether or not the chart runs
+     in-cluster agents: an appliance agent node joined to a Helm control
+     plane registers with the same keys. The Secret is resolved by
+     spatiumddi.dnsAgentKeySecret / dhcpAgentKeySecret (operator-supplied,
+     else chart-generated).
+
+     #5111 — the ref is `optional` ONLY where the chart cannot guarantee the
+     Secret: an operator-named existingSecret, or a render that cannot see
+     the cluster and so generates nothing (helm template / GitOps diff with
+     no key set). Everywhere else the ref is required, so the kubelet holds
+     the container until the Secret exists and then starts it WITH the key.
+     An optional ref starts the container keyless when the Secret is briefly
+     absent (a boot back into a chart that deleted it) and never restarts it
+     once helm re-creates the Secret: the pod template is unchanged. */}}
 - name: DNS_AGENT_KEY
   valueFrom:
     secretKeyRef:
-      name: {{ .Values.dnsAgents.agentKey.existingSecret | default (printf "%s-dns-agent-key" (include "spatiumddi.fullname" .)) }}
+      name: {{ include "spatiumddi.dnsAgentKeySecret" . }}
       key: DNS_AGENT_KEY
-{{- end }}
-{{- if .Values.dhcpAgents.enabled }}
+      {{- if include "spatiumddi.agentKeyRefOptional" (dict "ctx" . "existing" .Values.dnsAgents.agentKey.existingSecret "name" (include "spatiumddi.dnsAgentKeySecret" .)) }}
+      optional: true
+      {{- end }}
 {{/* DHCP agent PSK. Agent side env var is SPATIUM_AGENT_KEY, but the
      control plane reads DHCP_AGENT_KEY (see backend/app/api/v1/dhcp/
-     agents.py). The dhcp-agent Secret stores under SPATIUM_AGENT_KEY
-     so we name the env var differently while pointing at the same
-     value. */}}
+     agents.py). The Secret stores under SPATIUM_AGENT_KEY so we name
+     the env var differently while pointing at the same value. */}}
 - name: DHCP_AGENT_KEY
   valueFrom:
     secretKeyRef:
-      name: {{ .Values.dhcpAgents.agentKey.existingSecret | default (printf "%s-dhcp-agent-key" (include "spatiumddi.fullname" .)) }}
+      name: {{ include "spatiumddi.dhcpAgentKeySecret" . }}
       key: SPATIUM_AGENT_KEY
-{{- end -}}
+      {{- if include "spatiumddi.agentKeyRefOptional" (dict "ctx" . "existing" .Values.dhcpAgents.agentKey.existingSecret "name" (include "spatiumddi.dhcpAgentKeySecret" .)) }}
+      optional: true
+      {{- end }}
 {{- end -}}
 
 {{/*
@@ -819,8 +918,19 @@ URL comes from commonEnv.
         # Revision lines only: a failure prints a multi-line explanation.
         CUR=$(printf '%s\n' "$OUT" | awk '$1 ~ /^[0-9a-f]+$/ {print $1}' | sort | tr '\n' ',')
         if [ -n "$CUR" ] && [ "$CUR" = "$HEADS" ]; then
-          echo "alembic at head ($CUR)"
-          break
+          # #4678 — a restore replays the archive's head before it migrates
+          # up, so head alone is not enough while one is running. Exit 3
+          # means it is; anything else (no module, no database, an error)
+          # passes, so this can only ever add waiting.
+          GATE=0
+          python -m app.core.restore_gate || GATE=$?
+          if [ "$GATE" -ne 3 ]; then
+            echo "alembic at head ($CUR)"
+            break
+          fi
+          echo "alembic at head ($CUR), but a backup restore is running; waiting"
+          sleep 3
+          continue
         fi
         # #1227 — a database a NEWER release migrated never reaches this
         # image's head, so this loop cannot end on its own. env.py names the
@@ -1119,7 +1229,9 @@ volumeClaimTemplates are immutable, so setting dnsAgents/dhcpAgents
 .storageClass (or servers[].storageClass) on an existing install can only be
 applied after the StatefulSet is deleted with --cascade=orphan.
 
-Takes (dict "root" $ "name" <statefulset name> "class" <class this render sets>).
+Takes (dict "root" $ "name" <statefulset name> "class" <class this render sets>
+"found" <dict with "names" and "details" lists to append to>); it never fails
+itself, spatiumddi.checkAgentClaimClasses reports everything at once.
 Fires only when this render SETS a class and the live object has a claim
 template whose class is absent or different. An install that never set a
 class renders no storageClassName and never reaches the comparison. `lookup`
@@ -1136,9 +1248,45 @@ render that changes nothing.
 {{- range $t := (dig "spec" "volumeClaimTemplates" (list) $live) -}}
 {{- $old := dig "spec" "storageClassName" "" $t -}}
 {{- if ne $old $.class -}}
-{{- fail (printf "StatefulSet %q has a %q claim template with storageClassName %s, and this render sets %q. Kubernetes forbids updating a StatefulSet's volumeClaimTemplates, so this upgrade would be refused. Delete the StatefulSet without deleting its pod or PVCs, then upgrade again:\n  kubectl delete sts %s -n %s --cascade=orphan\nExisting PVCs keep their old class; only new claims get %q. See the chart README, \"Adopting storageClass on an existing install\"." $.name (dig "metadata" "name" "?" $t) (ternary "unset" (quote $old) (eq $old "")) $.class $.name $.root.Release.Namespace $.class) -}}
+{{- $_ := set $.found "names" (append (index $.found "names") $.name) -}}
+{{- $_ := set $.found "details" (append (index $.found "details") (printf "StatefulSet %q has a %q claim template with storageClassName %s, and this render sets %q." $.name (dig "metadata" "name" "?" $t) (ternary "unset" (quote $old) (eq $old "")) $.class)) -}}
 {{- end -}}
 {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+Every agent StatefulSet (DNS and DHCP) whose claim class would change, in ONE
+refusal. Called once from dns-agent.yaml, outside its enabled gate, because a
+fail inside the per-server loops names only the first StatefulSet it meets and
+a three-agent install then needs three rounds of upgrade, refuse, delete,
+retry (#4682). Mirrors the object-name and class resolution of the two loops.
+*/}}
+{{- define "spatiumddi.checkAgentClaimClasses" -}}
+{{- $root := . -}}
+{{- $found := dict "names" (list) "details" (list) -}}
+{{- if .Values.dnsAgents.enabled -}}
+{{- range $server := .Values.dnsAgents.servers -}}
+{{- $flavor := $server.flavor | default "bind9" -}}
+{{- $instance := include "spatiumddi.agentObjectName" (dict "root" $root "instance" (printf "dns-%s-%s" $flavor $server.name) "prefix" $root.Values.dnsAgents.prefixWithFullname) -}}
+{{- $class := $server.storageClass | default $root.Values.dnsAgents.storageClass -}}
+{{- include "spatiumddi.checkAgentClaimClass" (dict "root" $root "name" $instance "class" $class "found" $found) -}}
+{{- end -}}
+{{- end -}}
+{{- if .Values.dhcpAgents.enabled -}}
+{{- range $server := .Values.dhcpAgents.servers -}}
+{{- $flavor := $server.flavor | default "kea" -}}
+{{- $instance := include "spatiumddi.agentObjectName" (dict "root" $root "instance" (printf "dhcp-%s-%s" $flavor $server.name) "prefix" $root.Values.dhcpAgents.prefixWithFullname) -}}
+{{- $class := $server.storageClass | default $root.Values.dhcpAgents.storageClass -}}
+{{- include "spatiumddi.checkAgentClaimClass" (dict "root" $root "name" $instance "class" $class "found" $found) -}}
+{{- end -}}
+{{- end -}}
+{{- if index $found "names" -}}
+{{- $cmds := list -}}
+{{- range $n := index $found "names" -}}
+{{- $cmds = append $cmds (printf "  kubectl delete sts %s -n %s --cascade=orphan" $n $root.Release.Namespace) -}}
+{{- end -}}
+{{- fail (printf "%s\nKubernetes forbids updating a StatefulSet's volumeClaimTemplates, so this upgrade would be refused. Delete each of these StatefulSets without deleting its pods or PVCs, then upgrade again:\n%s\nExisting PVCs keep their old class; only new claims get the new one. See the chart README, \"Adopting storageClass on an existing install\"." (join "\n" (index $found "details")) (join "\n" ($cmds | uniq))) -}}
 {{- end -}}
 {{- end -}}
 
@@ -1283,4 +1431,56 @@ subjects:
     name: {{ . }}
     namespace: {{ $root.Release.Namespace }}
   {{- end }}
+{{- end -}}
+
+{{/*
+#4648 — name of the Secret carrying the DNS / DHCP agent PSK, shared by the
+api / worker env and the in-cluster agents. Precedence: agentKey.existingSecret;
+agentKey.value (the legacy chart-rendered <fullname>-{dns,dhcp}-agent-key
+Secret); an operator-precreated <fullname>-{dns,dhcp}-agent-key found by
+`lookup` (the pre-#4648 convention); else the chart-generated
+<fullname>-agent-keys (templates/agent-keys-secret.yaml).
+*/}}
+{{/*
+#5111 — can this render see a cluster? True on any reachable cluster, empty on
+helm template / a GitOps diff. Shared by agent-keys-secret.yaml (generate only
+when true) and the api / worker key refs (required only when true).
+*/}}
+{{- define "spatiumddi.agentKeysClusterVisible" -}}
+{{- $name := printf "%s-agent-keys" (include "spatiumddi.fullname" .) -}}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace $name -}}
+{{- if or $existing (lookup "v1" "ServiceAccount" .Release.Namespace "default") (lookup "v1" "ConfigMap" .Release.Namespace "") -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+#5111 — "true" when an agent-key secretKeyRef must stay `optional`: the operator
+names the Secret (existingSecret), or the chart-generated Secret cannot be
+generated on this render. Empty (required ref) otherwise.
+*/}}
+{{- define "spatiumddi.agentKeyRefOptional" -}}
+{{- if .existing -}}true
+{{- else if and (eq .name (printf "%s-agent-keys" (include "spatiumddi.fullname" .ctx))) (not (include "spatiumddi.agentKeysClusterVisible" .ctx)) -}}true
+{{- end -}}
+{{- end -}}
+
+{{- define "spatiumddi.dnsAgentKeySecret" -}}
+{{- $legacy := printf "%s-dns-agent-key" (include "spatiumddi.fullname" .) -}}
+{{- if .Values.dnsAgents.agentKey.existingSecret -}}
+{{- .Values.dnsAgents.agentKey.existingSecret -}}
+{{- else if or .Values.dnsAgents.agentKey.value (lookup "v1" "Secret" .Release.Namespace $legacy) -}}
+{{- $legacy -}}
+{{- else -}}
+{{- printf "%s-agent-keys" (include "spatiumddi.fullname" .) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "spatiumddi.dhcpAgentKeySecret" -}}
+{{- $legacy := printf "%s-dhcp-agent-key" (include "spatiumddi.fullname" .) -}}
+{{- if .Values.dhcpAgents.agentKey.existingSecret -}}
+{{- .Values.dhcpAgents.agentKey.existingSecret -}}
+{{- else if or .Values.dhcpAgents.agentKey.value (lookup "v1" "Secret" .Release.Namespace $legacy) -}}
+{{- $legacy -}}
+{{- else -}}
+{{- printf "%s-agent-keys" (include "spatiumddi.fullname" .) -}}
+{{- end -}}
 {{- end -}}

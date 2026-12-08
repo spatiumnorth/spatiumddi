@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { Link, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -20,6 +21,8 @@ import { HeaderButton } from "@/components/ui/header-button";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { RdapPanel } from "@/components/network/rdap-panel";
 import { cn } from "@/lib/utils";
+import { ListReadError } from "@/components/ui/list-read-error";
+import { isRefused } from "@/lib/refusal";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { CommunitiesTab } from "./CommunitiesTab";
 import { PeeringsTab } from "./PeeringsTab";
@@ -173,16 +176,28 @@ export function AsnDetailPage() {
     enabled: !!id && tab === "rpki",
   });
 
-  const { data: spaces } = useQuery({
+  // #4636 — the built-in Network Editor reads ASNs but not IP spaces /
+  // blocks; a refused read is said, not drawn as "linked to none".
+  const {
+    data: spaces,
+    error: spacesError,
+    isError: spacesFailed,
+  } = useQuery({
     queryKey: ["ipam-spaces"],
     queryFn: () => ipamApi.listSpaces(),
     enabled: !!id && tab === "ipam",
+    retry: (n, err) => !isRefused(err) && n < 3,
   });
 
-  const { data: blocks } = useQuery({
+  const {
+    data: blocks,
+    error: blocksError,
+    isError: blocksFailed,
+  } = useQuery({
     queryKey: ["ipam-blocks"],
     queryFn: () => ipamApi.listBlocks(),
     enabled: !!id && tab === "ipam",
+    retry: (n, err) => !isRefused(err) && n < 3,
   });
 
   const { data: alertEvents } = useQuery({
@@ -350,12 +365,12 @@ export function AsnDetailPage() {
         </div>
 
         {refreshMut.isError && (
-          <div className="mt-2 text-xs text-destructive">
+          <div role="alert" className="mt-2 text-xs text-destructive">
             {errMsg(refreshMut.error, "WHOIS refresh failed")}
           </div>
         )}
         {refreshRpkiMut.isError && (
-          <div className="mt-2 text-xs text-destructive">
+          <div role="alert" className="mt-2 text-xs text-destructive">
             {errMsg(refreshRpkiMut.error, "RPKI refresh failed")}
           </div>
         )}
@@ -367,11 +382,15 @@ export function AsnDetailPage() {
           </div>
         )}
 
-        <div className="mt-4 -mb-px flex gap-1 border-b">
+        <div
+          className="mt-4 -mb-px flex gap-1 border-b"
+          {...tabListProps("ASN sections")}
+        >
           {TABS.map(([key, label]) => (
             <button
               key={key}
               type="button"
+              {...tabButtonProps(tab === key)}
               onClick={() => setTab(key)}
               className={`-mb-px border-b-2 px-3 py-1.5 text-sm ${
                 tab === key
@@ -545,7 +564,11 @@ export function AsnDetailPage() {
               <h2 className="mb-2 text-sm font-semibold">IP Spaces</h2>
               {linkedSpaces.length === 0 ? (
                 <p className="text-xs text-muted-foreground">
-                  No linked spaces/blocks
+                  {spacesFailed ? (
+                    <ListReadError error={spacesError} what="IP spaces" />
+                  ) : spaces ? (
+                    "No linked spaces/blocks"
+                  ) : null}
                 </p>
               ) : (
                 <div className="rounded-lg border">
@@ -582,7 +605,11 @@ export function AsnDetailPage() {
               <h2 className="mb-2 text-sm font-semibold">IP Blocks</h2>
               {linkedBlocks.length === 0 ? (
                 <p className="text-xs text-muted-foreground">
-                  No linked spaces/blocks
+                  {blocksFailed ? (
+                    <ListReadError error={blocksError} what="IP blocks" />
+                  ) : blocks ? (
+                    "No linked spaces/blocks"
+                  ) : null}
                 </p>
               ) : (
                 <div className="rounded-lg border">

@@ -1,3 +1,5 @@
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
 import { useMemo, useState } from "react";
@@ -182,11 +184,15 @@ export function OverlayDetailPage() {
           </div>
         </div>
 
-        <div className="mt-4 -mb-px flex gap-1 border-b">
+        <div
+          className="mt-4 -mb-px flex gap-1 border-b"
+          {...tabListProps("Overlay sections")}
+        >
           {TABS.map(([key, label]) => (
             <button
               key={key}
               type="button"
+              {...tabButtonProps(tab === key)}
               onClick={() => setTab(key)}
               className={`-mb-px border-b-2 px-3 py-1.5 text-sm ${
                 tab === key
@@ -775,10 +781,14 @@ function SiteEditorModal({
       <div className="space-y-3">
         {!existing && (
           <div>
-            <label className="text-xs font-medium text-muted-foreground">
+            <label
+              htmlFor="overlay-detail-site"
+              className="text-xs font-medium text-muted-foreground"
+            >
               Site
             </label>
             <select
+              id="overlay-detail-site"
               className={inputCls}
               value={siteId}
               onChange={(e) => setSiteId(e.target.value)}
@@ -796,10 +806,14 @@ function SiteEditorModal({
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div>
-            <label className="text-xs font-medium text-muted-foreground">
+            <label
+              htmlFor="overlay-detail-role"
+              className="text-xs font-medium text-muted-foreground"
+            >
               Role
             </label>
             <select
+              id="overlay-detail-role"
               className={inputCls}
               value={role}
               onChange={(e) => setRole(e.target.value as OverlaySiteRole)}
@@ -812,10 +826,14 @@ function SiteEditorModal({
             </select>
           </div>
           <div>
-            <label className="text-xs font-medium text-muted-foreground">
+            <label
+              htmlFor="overlay-detail-edge-device-optional"
+              className="text-xs font-medium text-muted-foreground"
+            >
               Edge device (optional)
             </label>
             <select
+              id="overlay-detail-edge-device-optional"
               className={inputCls}
               value={deviceId ?? ""}
               onChange={(e) => setDeviceId(e.target.value || null)}
@@ -829,10 +847,14 @@ function SiteEditorModal({
             </select>
           </div>
           <div className="sm:col-span-2">
-            <label className="text-xs font-medium text-muted-foreground">
+            <label
+              htmlFor="overlay-detail-loopback-tloc-subnet-optional"
+              className="text-xs font-medium text-muted-foreground"
+            >
               Loopback / TLOC subnet (optional)
             </label>
             <select
+              id="overlay-detail-loopback-tloc-subnet-optional"
               className={inputCls}
               value={loopbackSubnetId ?? ""}
               onChange={(e) => setLoopbackSubnetId(e.target.value || null)}
@@ -848,7 +870,10 @@ function SiteEditorModal({
         </div>
 
         <div>
-          <label className="text-xs font-medium text-muted-foreground">
+          <label
+            htmlFor="overlay-detail-add-circuit"
+            className="text-xs font-medium text-muted-foreground"
+          >
             Preferred circuits (failover order)
           </label>
           <div className="mt-1 rounded-md border">
@@ -913,6 +938,7 @@ function SiteEditorModal({
             )}
           </div>
           <select
+            id="overlay-detail-add-circuit"
             className={cn(inputCls, "mt-2")}
             value=""
             onChange={(e) => {
@@ -931,10 +957,14 @@ function SiteEditorModal({
         </div>
 
         <div>
-          <label className="text-xs font-medium text-muted-foreground">
+          <label
+            htmlFor="overlay-detail-notes"
+            className="text-xs font-medium text-muted-foreground"
+          >
             Notes
           </label>
           <textarea
+            id="overlay-detail-notes"
             className={cn(inputCls, "min-h-[60px]")}
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
@@ -1061,8 +1091,10 @@ function PoliciesTab({ overlayId }: { overlayId: string }) {
                   colSpan={7}
                   className="px-3 py-6 text-center text-muted-foreground"
                 >
-                  No policies yet — create one to override the default path
-                  strategy.
+                  No policies yet
+                  {!writeGate.disabled &&
+                    " — create one to override the default path strategy"}
+                  .
                 </td>
               </tr>
             )}
@@ -1308,10 +1340,14 @@ function PolicyEditorModal({
     >
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <div className="sm:col-span-2">
-          <label className="text-xs font-medium text-muted-foreground">
+          <label
+            htmlFor="overlay-detail-name"
+            className="text-xs font-medium text-muted-foreground"
+          >
             Name
           </label>
           <input
+            id="overlay-detail-name"
             className={inputCls}
             value={name}
             onChange={(e) => setName(e.target.value)}
@@ -1320,10 +1356,14 @@ function PolicyEditorModal({
           />
         </div>
         <div>
-          <label className="text-xs font-medium text-muted-foreground">
+          <label
+            htmlFor="overlay-detail-priority"
+            className="text-xs font-medium text-muted-foreground"
+          >
             Priority
           </label>
           <input
+            id="overlay-detail-priority"
             type="number"
             min={0}
             max={10000}
@@ -1347,10 +1387,14 @@ function PolicyEditorModal({
           </label>
         </div>
         <div>
-          <label className="text-xs font-medium text-muted-foreground">
+          <label
+            htmlFor="overlay-detail-match-kind"
+            className="text-xs font-medium text-muted-foreground"
+          >
             Match kind
           </label>
           <select
+            id="overlay-detail-match-kind"
             className={inputCls}
             value={matchKind}
             onChange={(e) => {
@@ -1366,11 +1410,15 @@ function PolicyEditorModal({
           </select>
         </div>
         <div>
-          <label className="text-xs font-medium text-muted-foreground">
+          <label
+            htmlFor="overlay-detail-match-value"
+            className="text-xs font-medium text-muted-foreground"
+          >
             Match value
           </label>
           {matchKind === "application" ? (
             <select
+              id="overlay-detail-match-value"
               className={inputCls}
               value={matchValue}
               onChange={(e) => setMatchValue(e.target.value)}
@@ -1394,10 +1442,14 @@ function PolicyEditorModal({
           </p>
         </div>
         <div>
-          <label className="text-xs font-medium text-muted-foreground">
+          <label
+            htmlFor="overlay-detail-action"
+            className="text-xs font-medium text-muted-foreground"
+          >
             Action
           </label>
           <select
+            id="overlay-detail-action"
             className={inputCls}
             value={action}
             onChange={(e) => {
@@ -1413,11 +1465,15 @@ function PolicyEditorModal({
           </select>
         </div>
         <div>
-          <label className="text-xs font-medium text-muted-foreground">
+          <label
+            htmlFor="overlay-detail-action-target"
+            className="text-xs font-medium text-muted-foreground"
+          >
             Action target
           </label>
           {action === "steer_to_transport_class" ? (
             <select
+              id="overlay-detail-action-target"
               className={inputCls}
               value={actionTarget}
               onChange={(e) => setActionTarget(e.target.value)}
@@ -1454,10 +1510,14 @@ function PolicyEditorModal({
           </p>
         </div>
         <div className="sm:col-span-2">
-          <label className="text-xs font-medium text-muted-foreground">
+          <label
+            htmlFor="overlay-detail-notes-2"
+            className="text-xs font-medium text-muted-foreground"
+          >
             Notes
           </label>
           <textarea
+            id="overlay-detail-notes-2"
             className={cn(inputCls, "min-h-[60px]")}
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
@@ -1545,10 +1605,13 @@ function SimulateTab({ overlayId }: { overlayId: string }) {
     <div className="space-y-4">
       <div className="rounded-md border bg-muted/20 p-4">
         <p className="text-sm">
-          Pure read-only what-if. Toggle one or more circuits to "down" and run
-          the simulation to see the effective routing — per site, the surviving
-          preferred-circuit chain + the new primary; per policy, whether it's
-          impacted and the operator-readable consequence.
+          Pure read-only what-if.{" "}
+          {writeGate.disabled
+            ? 'A user with write permission on overlay networks can mark circuits "down" and run the simulation to see the effective routing'
+            : 'Toggle one or more circuits to "down" and run the simulation to see the effective routing'}{" "}
+          — per site, the surviving preferred-circuit chain + the new primary;
+          per policy, whether it's impacted and the operator-readable
+          consequence.
         </p>
         <p className="mt-2 text-xs text-muted-foreground">
           Only circuits referenced by this overlay's sites are listed. Nothing
@@ -1604,7 +1667,8 @@ function SimulateTab({ overlayId }: { overlayId: string }) {
         {downCircuits.size > 0 && (
           <button
             type="button"
-            onClick={() => {
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
               setDownCircuits(new Set());
               setResult(null);
             }}

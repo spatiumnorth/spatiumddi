@@ -190,7 +190,7 @@ const dnsGroupReads = {
 async function openGroupTab(tab: RegExp): Promise<QueryClient> {
   const client = open(<DNSPage />);
   fireEvent.click(await screen.findByText("grp1"));
-  fireEvent.click(await screen.findByRole("button", { name: tab }));
+  fireEvent.click(await screen.findByRole("tab", { name: tab }));
   return client;
 }
 
@@ -230,7 +230,7 @@ const SITES: Site[] = [
     },
     // The tab label counts the pools; the Pools view, once opened, lists them.
     reach: async () => {
-      fireEvent.click(await screen.findByRole("button", { name: /^Pools/ }));
+      fireEvent.click(await screen.findByRole("tab", { name: /^Pools/ }));
     },
     reached: () => screen.findByText("Pools (GSLB-lite)"),
     count: () => drawn(/^Pools \(\d+\)$/),
@@ -305,7 +305,12 @@ const SITES: Site[] = [
     keys: ["dhcp-servers"],
     open: async (mode) => {
       answers.dhcpApi = {
-        listGroups: ok([{ id: "dg1", name: "dhcp1", description: "" }]),
+        // Two groups: a lone one is opened on arrival (#5069), and this
+        // case reaches the servers by expanding the group itself.
+        listGroups: ok([
+          { id: "dg1", name: "dhcp1", description: "" },
+          { id: "dg2", name: "dhcp2", description: "" },
+        ]),
         listServers: reply(mode, []),
       };
       return open(<DHCPPage />);
@@ -313,7 +318,7 @@ const SITES: Site[] = [
     // The count is drawn beside the group's name; its servers, once expanded.
     reach: async () => {
       await screen.findByText("dhcp1");
-      fireEvent.click(screen.getByTitle("Expand"));
+      fireEvent.click(screen.getAllByTitle("Expand")[0]!);
     },
     reached: () => screen.findByTitle("Collapse"),
     count: () => {

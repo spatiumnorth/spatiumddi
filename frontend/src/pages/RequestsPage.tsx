@@ -41,6 +41,7 @@ import {
 } from "@/lib/api";
 import { usePermissions } from "@/hooks/usePermissions";
 import { cn, zebraBodyCls } from "@/lib/utils";
+import { ListReadError } from "@/components/ui/list-read-error";
 import { Modal } from "@/components/ui/modal";
 import { closePopupOnEscape } from "@/components/ui/use-draggable-modal";
 import { HeaderButton } from "@/components/ui/header-button";
@@ -236,10 +237,13 @@ function fieldsFrom(kind: RequestKind): FieldSpec[] {
  * The submitted value is the UUID; the user only ever sees labels.
  */
 export function ResourcePicker({
+  id,
   resource,
   value,
   onChange,
 }: {
+  /** Id for the search input, so a `<label htmlFor>` names it. */
+  id?: string;
   resource: string;
   value: string;
   onChange: (id: string) => void;
@@ -254,12 +258,13 @@ export function ResourcePicker({
     return () => clearTimeout(t);
   }, [search]);
 
-  const { data, isFetching } = useQuery<ResourceOptionsResponse>({
-    queryKey: ["resource-options", resource, debounced],
-    queryFn: () => requestsApi.resourceOptions(resource, debounced),
-    enabled: open,
-    staleTime: 30_000,
-  });
+  const { data, isFetching, isError, error } =
+    useQuery<ResourceOptionsResponse>({
+      queryKey: ["resource-options", resource, debounced],
+      queryFn: () => requestsApi.resourceOptions(resource, debounced),
+      enabled: open,
+      staleTime: 30_000,
+    });
   const options = data?.options ?? [];
 
   if (value && selectedLabel) {
@@ -296,8 +301,11 @@ export function ResourcePicker({
       }}
     >
       <input
+        id={id}
         className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm"
         placeholder="Type to search…"
+        // The route's `q` takes at most 200 characters and 422s a longer one.
+        maxLength={200}
         value={search}
         onChange={(e) => {
           setSearch(e.target.value);
@@ -310,11 +318,15 @@ export function ResourcePicker({
         <div className="absolute z-50 mt-1 max-h-56 w-full overflow-y-auto rounded-md border border-border bg-background shadow-lg">
           {options.length === 0 ? (
             <div className="px-2 py-1.5 text-xs text-muted-foreground">
-              {isFetching
-                ? "Searching…"
-                : data?.truncated
-                  ? "Large list — keep typing to narrow the search"
-                  : "No matches you can read"}
+              {isFetching ? (
+                "Searching…"
+              ) : isError ? (
+                <ListReadError error={error} what="the options" />
+              ) : data?.truncated ? (
+                "Large list — keep typing to narrow the search"
+              ) : (
+                "No matches you can read"
+              )}
             </div>
           ) : (
             options.map((o) => (
@@ -353,9 +365,12 @@ export function ResourcePicker({
 
 function NewRequestModal({
   kinds,
+  kindsError,
   onClose,
 }: {
   kinds: RequestKind[];
+  /** The request type list's read error, so a failed read is not a bare "Select…". */
+  kindsError?: unknown;
   onClose: () => void;
 }) {
   const qc = useQueryClient();
@@ -410,10 +425,14 @@ function NewRequestModal({
     <Modal title="New request" onClose={onClose} wide>
       <div className="space-y-4">
         <div>
-          <label className="mb-1 block text-xs font-medium text-muted-foreground">
+          <label
+            htmlFor="requests-what-do-you-need"
+            className="mb-1 block text-xs font-medium text-muted-foreground"
+          >
             What do you need?
           </label>
           <select
+            id="requests-what-do-you-need"
             className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm"
             value={kindId}
             onChange={(e) => {
@@ -429,6 +448,11 @@ function NewRequestModal({
               </option>
             ))}
           </select>
+          {kindsError ? (
+            <p className="mt-1 text-xs">
+              <ListReadError error={kindsError} what="the request types" />
+            </p>
+          ) : null}
           {kind ? (
             <p className="mt-1 text-xs text-muted-foreground">
               {kind.description}
@@ -440,7 +464,10 @@ function NewRequestModal({
           <div className="grid gap-3 sm:grid-cols-2">
             {fields.map((f) => (
               <div key={f.name} className="min-w-0">
-                <label className="mb-1 block text-xs font-medium text-muted-foreground">
+                <label
+                  htmlFor={`request-field-${f.name}`}
+                  className="mb-1 block text-xs font-medium text-muted-foreground"
+                >
                   {f.title}
                   {f.required ? (
                     <span className="ml-0.5 text-rose-500">*</span>
@@ -448,6 +475,7 @@ function NewRequestModal({
                 </label>
                 {f.resource ? (
                   <ResourcePicker
+                    id={`request-field-${f.name}`}
                     resource={f.resource}
                     value={values[f.name] ?? ""}
                     onChange={(id) =>
@@ -456,6 +484,7 @@ function NewRequestModal({
                   />
                 ) : f.enum ? (
                   <select
+                    id={`request-field-${f.name}`}
                     className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm"
                     value={values[f.name] ?? ""}
                     onChange={(e) =>
@@ -471,6 +500,7 @@ function NewRequestModal({
                   </select>
                 ) : (
                   <input
+                    id={`request-field-${f.name}`}
                     className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm"
                     value={values[f.name] ?? ""}
                     onChange={(e) =>
@@ -489,10 +519,14 @@ function NewRequestModal({
         ) : null}
 
         <div>
-          <label className="mb-1 block text-xs font-medium text-muted-foreground">
+          <label
+            htmlFor="requests-why-do-you-need-this"
+            className="mb-1 block text-xs font-medium text-muted-foreground"
+          >
             Why do you need this?
           </label>
           <textarea
+            id="requests-why-do-you-need-this"
             rows={3}
             maxLength={NOTE_MAX}
             className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm"
@@ -620,10 +654,27 @@ function DecisionModal({
     staleTime: 0,
     gcTime: 0,
   });
-  const shownText =
-    action === "approve" && current.data?.ok
-      ? current.data.preview_text
-      : request.preview_text;
+  // The stored text is only what the requester read at submit. While the
+  // re-check is unanswered, or when it failed, say so and hold the approval
+  // (#5141): the press runs against the estate as it is then, not as stored.
+  const recheckLoading = action === "approve" && current.isLoading;
+  const recheckFailed = action === "approve" && current.isError;
+  // A 4xx other than 408 / 429 does not heal by asking again, and the route
+  // refuses only for reasons approve shares (the same visibility 404, the
+  // same module gate, no read or approve grant), so say the approval would
+  // be refused too rather than offer a Retry that cannot help.
+  const recheckStatus = recheckFailed ? axiosStatus(current.error) : undefined;
+  const recheckRefused =
+    recheckStatus !== undefined &&
+    recheckStatus >= 400 &&
+    recheckStatus < 500 &&
+    recheckStatus !== 408 &&
+    recheckStatus !== 429;
+  // An answer from an earlier read is not used once a later read failed, so
+  // the lines below never contradict the "Couldn't re-check" one.
+  const answered =
+    action === "approve" && !recheckFailed ? current.data : undefined;
+  const shownText = answered?.ok ? answered.preview_text : request.preview_text;
 
   return (
     <Modal title={title} onClose={onClose} wide>
@@ -634,7 +685,34 @@ function DecisionModal({
           </p>
           <TemplateLine request={request} />
         </div>
-        {action === "approve" && current.data?.changed ? (
+        {recheckLoading ? (
+          <p className="text-xs text-muted-foreground">
+            Checking what approving does now… The text above is what the
+            requester read at submit.
+          </p>
+        ) : null}
+        {recheckFailed ? (
+          <p
+            role="alert"
+            className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1.5 text-xs text-rose-600 dark:text-rose-400"
+          >
+            Couldn't re-check what approving does now:{" "}
+            {errMessage(current.error, "the check failed")}.{" "}
+            {recheckRefused
+              ? "The server refused the check, and it refuses an approval for the same reasons, so this request cannot be approved from here."
+              : "The text above is what the requester read at submit, not necessarily what approving does now."}{" "}
+            {recheckRefused ? null : (
+              <button
+                type="button"
+                className="underline"
+                onClick={() => void current.refetch()}
+              >
+                Retry
+              </button>
+            )}
+          </p>
+        ) : null}
+        {answered?.changed ? (
           <p className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-700 dark:text-amber-300">
             This request changed since it was submitted. Approving does what is
             shown above, not what the requester first read:{" "}
@@ -643,11 +721,11 @@ function DecisionModal({
             </span>
           </p>
         ) : null}
-        {action === "approve" && current.data && !current.data.ok ? (
+        {answered && !answered.ok ? (
           <p className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1.5 text-xs text-rose-600 dark:text-rose-400">
             This can no longer be provisioned as requested:{" "}
-            {plainText(current.data.detail ?? "it was refused")} Approving will
-            mark the request failed.
+            {plainText(answered.detail ?? "it was refused")} Approving will mark
+            the request failed.
           </p>
         ) : null}
         {request.justification ? (
@@ -668,10 +746,14 @@ function DecisionModal({
           </p>
         ) : null}
         <div>
-          <label className="mb-1 block text-xs font-medium text-muted-foreground">
+          <label
+            htmlFor="requests-note-optional"
+            className="mb-1 block text-xs font-medium text-muted-foreground"
+          >
             Note (optional)
           </label>
           <textarea
+            id="requests-note-optional"
             rows={2}
             maxLength={NOTE_MAX}
             className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm"
@@ -688,7 +770,9 @@ function DecisionModal({
           </HeaderButton>
           <HeaderButton
             variant={action === "approve" ? "primary" : "destructive"}
-            disabled={mutation.isPending || failed}
+            disabled={
+              mutation.isPending || failed || recheckLoading || recheckFailed
+            }
             onClick={() => {
               setError(null);
               mutation.mutate();
@@ -955,6 +1039,7 @@ export default function RequestsPage() {
       {showNew ? (
         <NewRequestModal
           kinds={catalog.data ?? []}
+          kindsError={catalog.error}
           onClose={() => setShowNew(false)}
         />
       ) : null}

@@ -39,6 +39,7 @@ import {
   Route,
   Server,
   Bird,
+  Database,
   Shield,
   ShieldAlert,
   ShieldCheck,
@@ -62,6 +63,8 @@ import {
   merakiApi,
   cloudApi,
   netbirdApi,
+  vsphereApi,
+  ddiMirrorApi,
   tailscaleApi,
   unifiApi,
   platformHealthApi,
@@ -90,6 +93,8 @@ import {
   type MerakiOrg,
   type CloudEndpoint,
   type NetbirdInstance,
+  type VSphereTarget,
+  type DDIMirrorTarget,
   type TailscaleTenant,
   type UnifiController,
   type PlatformHealthResponse,
@@ -108,6 +113,8 @@ import {
   type SecurityDashboardSummary,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { tabListProps, tabProps } from "@/components/ui/tabs";
+import { countNoun } from "@/lib/count-noun";
 import { includeInUtilization } from "@/lib/utilization";
 import { useSessionState } from "@/lib/useSessionState";
 import { safeLocalStorage } from "@/lib/safeStorage";
@@ -620,6 +627,7 @@ function AttentionAgentsPanel({
   servers,
   dnsGroups,
   dhcpGroups,
+  dhcpGroupsFailed = false,
 }: {
   servers: {
     id: string;
@@ -636,6 +644,9 @@ function AttentionAgentsPanel({
   }[];
   dnsGroups: DNSServerGroup[];
   dhcpGroups: DHCPServerGroup[];
+  /** The DHCP groups read failed (#5138): a server that names a group we
+   *  could not read is unknown, not "ungrouped". */
+  dhcpGroupsFailed?: boolean;
 }) {
   function groupFor(s: (typeof servers)[number]): {
     id: string | null;
@@ -646,6 +657,8 @@ function AttentionAgentsPanel({
       return { id: g?.id ?? null, name: g?.name ?? "ungrouped" };
     }
     const g = dhcpGroups.find((x) => x.id === s.server_group_id);
+    if (!g && dhcpGroupsFailed && s.server_group_id)
+      return { id: s.server_group_id, name: "—" };
     return { id: g?.id ?? null, name: g?.name ?? "ungrouped" };
   }
 
@@ -1614,6 +1627,9 @@ export function DashboardPage() {
       staleTime: 30_000,
     })),
   });
+  // A per-group read that failed with nothing cached has no rows to count:
+  // its group's zones / servers are unknown, not none (#4887).
+  const zoneReadError = zoneQueries.find((q) => q.error && !q.data)?.error;
   const totalZones = zoneQueries.reduce(
     (sum, q) => sum + (q.data?.length ?? 0),
     0,
@@ -1626,6 +1642,9 @@ export function DashboardPage() {
     })),
   });
   const allDnsServers: DNSServer[] = serverQueries.flatMap((q) => q.data ?? []);
+  const dnsServerReadError = serverQueries.find(
+    (q) => q.error && !q.data,
+  )?.error;
 
   // DHCP
   const { data: dhcpServers = [], error: dhcpServersError } = useQuery<
@@ -1638,7 +1657,7 @@ export function DashboardPage() {
   });
   // Single groups fetch — drives both the DHCP server-row group-name
   // lookup and the HA panel (groups with >= 2 Kea members).
-  const { data: dhcpGroups = [] } = useQuery({
+  const { data: dhcpGroups = [], error: dhcpGroupsError } = useQuery({
     queryKey: ["dhcp-groups"],
     queryFn: dhcpApi.listGroups,
     refetchInterval: pollUnlessRefused(30_000),
@@ -1677,77 +1696,115 @@ export function DashboardPage() {
   const tailscaleEnabled = settings?.integration_tailscale_enabled ?? false;
   const unifiEnabled = settings?.integration_unifi_enabled ?? false;
   const netbirdEnabled = settings?.integration_netbird_enabled ?? false;
-  const { data: k8sClusters = [] } = useQuery<KubernetesCluster[]>({
+  const vsphereEnabled = settings?.integration_vsphere_enabled ?? false;
+  // #4729 — migration tooling, so its switch is the feature module, not an
+  // ``integration_*_enabled`` settings flag.
+  const ddiMirrorEnabled = useModuleOn("migration.ddi_mirror");
+  const { data: k8sClusters = [], error: k8sClustersError } = useQuery<
+    KubernetesCluster[]
+  >({
     queryKey: ["kubernetes-clusters"],
     queryFn: kubernetesApi.listClusters,
     enabled: kubernetesEnabled,
     refetchInterval: pollUnlessRefused(30_000),
   });
-  const { data: dockerHosts = [] } = useQuery<DockerHost[]>({
+  const { data: dockerHosts = [], error: dockerHostsError } = useQuery<
+    DockerHost[]
+  >({
     queryKey: ["docker-hosts"],
     queryFn: dockerApi.listHosts,
     enabled: dockerEnabled,
     refetchInterval: pollUnlessRefused(30_000),
   });
-  const { data: tailscaleTenants = [] } = useQuery<TailscaleTenant[]>({
-    queryKey: ["tailscale-tenants"],
-    queryFn: tailscaleApi.listTenants,
-    enabled: tailscaleEnabled,
-  });
-  const { data: netbirdInstances = [] } = useQuery<NetbirdInstance[]>({
-    queryKey: ["netbird-instances"],
-    queryFn: netbirdApi.listInstances,
-    enabled: netbirdEnabled,
+  const { data: tailscaleTenants = [], error: tailscaleTenantsError } =
+    useQuery<TailscaleTenant[]>({
+      queryKey: ["tailscale-tenants"],
+      queryFn: tailscaleApi.listTenants,
+      enabled: tailscaleEnabled,
+    });
+  const { data: ddiMirrorTargets = [], error: ddiMirrorTargetsError } =
+    useQuery<DDIMirrorTarget[]>({
+      queryKey: ["ddi-mirror-targets"],
+      queryFn: ddiMirrorApi.list,
+      enabled: ddiMirrorEnabled,
+      refetchInterval: pollUnlessRefused(30_000),
+    });
+  const { data: netbirdInstances = [], error: netbirdInstancesError } =
+    useQuery<NetbirdInstance[]>({
+      queryKey: ["netbird-instances"],
+      queryFn: netbirdApi.listInstances,
+      enabled: netbirdEnabled,
+    });
+
+  const { data: vsphereTargets = [], error: vsphereTargetsError } = useQuery<
+    VSphereTarget[]
+  >({
+    queryKey: ["vsphere-targets"],
+    queryFn: vsphereApi.listTargets,
+    enabled: vsphereEnabled,
+    refetchInterval: pollUnlessRefused(30_000),
   });
 
-  const { data: proxmoxNodes = [] } = useQuery<ProxmoxNode[]>({
+  const { data: proxmoxNodes = [], error: proxmoxNodesError } = useQuery<
+    ProxmoxNode[]
+  >({
     queryKey: ["proxmox-nodes"],
     queryFn: proxmoxApi.listNodes,
     enabled: proxmoxEnabled,
     refetchInterval: pollUnlessRefused(30_000),
   });
 
-  const { data: opnsenseRouters = [] } = useQuery<OPNsenseRouter[]>({
+  const { data: opnsenseRouters = [], error: opnsenseRoutersError } = useQuery<
+    OPNsenseRouter[]
+  >({
     queryKey: ["opnsense-routers"],
     queryFn: opnsenseApi.listRouters,
     enabled: opnsenseEnabled,
     refetchInterval: pollUnlessRefused(30_000),
   });
 
-  const { data: panosFirewalls = [] } = useQuery<PANOSFirewall[]>({
+  const { data: panosFirewalls = [], error: panosFirewallsError } = useQuery<
+    PANOSFirewall[]
+  >({
     queryKey: ["panos-firewalls"],
     queryFn: panosApi.list,
     enabled: panosEnabled,
     refetchInterval: pollUnlessRefused(30_000),
   });
 
-  const { data: fortinetFirewalls = [] } = useQuery<FortinetFirewall[]>({
-    queryKey: ["fortinet-firewalls"],
-    queryFn: fortinetApi.list,
-    enabled: fortinetEnabled,
-    refetchInterval: pollUnlessRefused(30_000),
-  });
+  const { data: fortinetFirewalls = [], error: fortinetFirewallsError } =
+    useQuery<FortinetFirewall[]>({
+      queryKey: ["fortinet-firewalls"],
+      queryFn: fortinetApi.list,
+      enabled: fortinetEnabled,
+      refetchInterval: pollUnlessRefused(30_000),
+    });
 
-  const { data: merakiOrgs = [] } = useQuery<MerakiOrg[]>({
+  const { data: merakiOrgs = [], error: merakiOrgsError } = useQuery<
+    MerakiOrg[]
+  >({
     queryKey: ["meraki-orgs"],
     queryFn: merakiApi.list,
     enabled: merakiEnabled,
     refetchInterval: pollUnlessRefused(30_000),
   });
 
-  const { data: cloudEndpoints = [] } = useQuery<CloudEndpoint[]>({
+  const { data: cloudEndpoints = [], error: cloudEndpointsError } = useQuery<
+    CloudEndpoint[]
+  >({
     queryKey: ["cloud-endpoints"],
     queryFn: cloudApi.listEndpoints,
     enabled: cloudEnabled,
     refetchInterval: pollUnlessRefused(30_000),
   });
 
-  const { data: unifiControllers = [] } = useQuery<UnifiController[]>({
-    queryKey: ["unifi-controllers"],
-    queryFn: unifiApi.listControllers,
-    enabled: unifiEnabled,
-    refetchInterval: pollUnlessRefused(30_000),
-  });
+  const { data: unifiControllers = [], error: unifiControllersError } =
+    useQuery<UnifiController[]>({
+      queryKey: ["unifi-controllers"],
+      queryFn: unifiApi.listControllers,
+      enabled: unifiEnabled,
+      refetchInterval: pollUnlessRefused(30_000),
+    });
 
   // Platform health — covers api / postgres / redis / celery workers /
   // celery beat. Unlike DNS/DHCP server health (which is user-managed),
@@ -1912,7 +1969,8 @@ export function DashboardPage() {
   // The same for the faces that count one read's rows (#3234): the value is
   // a dash and the sub-line says why, never a zero.
   const subnetsWhy = subnetsError ? unreadableWhy(subnetsError) : undefined;
-  const zonesWhy = dnsGroupsError ? unreadableWhy(dnsGroupsError) : undefined;
+  const zonesReadError = dnsGroupsError ?? zoneReadError;
+  const zonesWhy = zonesReadError ? unreadableWhy(zonesReadError) : undefined;
   const serversWhy =
     dnsGroupsError || dhcpServersError
       ? unreadableWhy(dnsGroupsError ?? dhcpServersError)
@@ -2068,7 +2126,10 @@ export function DashboardPage() {
             subsystem-scoped panels (charts, server lists, integration
             status) without overcrowding the home view. */}
         <div className="border-b overflow-x-auto">
-          <div className="flex gap-1 min-w-max whitespace-nowrap">
+          <div
+            className="flex gap-1 min-w-max whitespace-nowrap"
+            {...tabListProps("Dashboard sections")}
+          >
             {(
               [
                 { key: "overview", label: "Overview", Icon: Activity },
@@ -2097,6 +2158,7 @@ export function DashboardPage() {
                 <button
                   key={key}
                   type="button"
+                  {...tabProps("dashboard", key, tab === key)}
                   onClick={() => selectTab(key)}
                   className={cn(
                     "inline-flex shrink-0 items-center gap-1.5 border-b-2 px-3 py-2 text-sm font-medium -mb-px transition-colors",
@@ -2310,6 +2372,7 @@ export function DashboardPage() {
               servers={attentionServers}
               dnsGroups={dnsGroups}
               dhcpGroups={dhcpGroups}
+              dhcpGroupsFailed={!!dhcpGroupsError}
             />
           </WidgetErrorBoundary>
         )}
@@ -2377,7 +2440,7 @@ export function DashboardPage() {
                 to="/ipam"
               />
             )}
-            {!dnsGroupsError && (
+            {!zonesReadError && (
               <InventoryStat
                 value={totalZones}
                 label="DNS zones"
@@ -2765,8 +2828,10 @@ export function DashboardPage() {
                   DNS Servers ({allDnsServers.length})
                 </h3>
                 <span className="text-[11px] text-muted-foreground">
-                  {totalZones} zone{totalZones === 1 ? "" : "s"} ·{" "}
-                  {dnsGroups.length} group{dnsGroups.length === 1 ? "" : "s"}
+                  {zonesWhy
+                    ? "zones unavailable"
+                    : `${totalZones} zone${totalZones === 1 ? "" : "s"}`}{" "}
+                  · {dnsGroups.length} group{dnsGroups.length === 1 ? "" : "s"}
                 </span>
               </div>
             </div>
@@ -2800,9 +2865,12 @@ export function DashboardPage() {
         {tab === "dns" && dnsOn && allDnsServers.length === 0 && (
           <div className="rounded-lg border border-dashed p-10 text-center">
             <Globe2 className="mx-auto mb-3 h-10 w-10 text-muted-foreground/30" />
-            {dnsGroupsError ? (
+            {dnsGroupsError || dnsServerReadError ? (
               <p className="text-sm text-muted-foreground">
-                <ListReadError error={dnsGroupsError} what="DNS servers" />
+                <ListReadError
+                  error={dnsGroupsError ?? dnsServerReadError}
+                  what="DNS servers"
+                />
               </p>
             ) : (
               <>
@@ -2826,13 +2894,28 @@ export function DashboardPage() {
                   DHCP Servers ({dhcpServers.length})
                 </h3>
                 <span className="text-[11px] text-muted-foreground">
-                  {dhcpGroups.length} group
-                  {dhcpGroups.length === 1 ? "" : "s"}
-                  {haGroups.length > 0 &&
-                    ` · ${haGroups.length} HA pair${haGroups.length === 1 ? "" : "s"}`}
+                  {dhcpGroupsError ? (
+                    "groups unavailable"
+                  ) : (
+                    <>
+                      {dhcpGroups.length} group
+                      {dhcpGroups.length === 1 ? "" : "s"}
+                      {haGroups.length > 0 &&
+                        ` · ${haGroups.length} HA pair${haGroups.length === 1 ? "" : "s"}`}
+                    </>
+                  )}
                 </span>
               </div>
             </div>
+            {dhcpGroupsError && (
+              <div
+                role="alert"
+                className="border-b px-4 py-2 text-xs"
+                data-testid="dhcp-groups-error"
+              >
+                <ListReadError error={dhcpGroupsError} what="DHCP groups" />
+              </div>
+            )}
             <div className="overflow-x-auto">
               <div className="min-w-[520px] divide-y">
                 {dhcpServers.map((s) => {
@@ -2848,7 +2931,12 @@ export function DashboardPage() {
                       status={
                         !s.agent_approved ? "pending" : (s.status ?? "unknown")
                       }
-                      groupName={group?.name ?? "ungrouped"}
+                      groupName={
+                        group?.name ??
+                        (dhcpGroupsError && s.server_group_id
+                          ? "—"
+                          : "ungrouped")
+                      }
                       lastSeen={s.last_health_check_at}
                       maintenance={s.maintenance_mode}
                       configApplyStatus={s.config_apply_status}
@@ -2912,7 +3000,9 @@ export function DashboardPage() {
             cloudEnabled ||
             tailscaleEnabled ||
             unifiEnabled ||
-            netbirdEnabled) && (
+            netbirdEnabled ||
+            vsphereEnabled ||
+            ddiMirrorEnabled) && (
             <div className="space-y-1.5">
               {ipamFilterActive && (
                 <p className="px-1 text-[10px] uppercase tracking-wide text-muted-foreground">
@@ -2943,6 +3033,36 @@ export function DashboardPage() {
                 unifiControllers={unifiControllers}
                 netbirdEnabled={netbirdEnabled}
                 netbirdInstances={netbirdInstances}
+                vsphereEnabled={vsphereEnabled}
+                vsphereTargets={vsphereTargets}
+                ddiMirrorEnabled={ddiMirrorEnabled}
+                ddiMirrorTargets={ddiMirrorTargets}
+                // A failed refetch over rows already read keeps the rows.
+                errors={{
+                  k8s: k8sClusters.length ? null : k8sClustersError,
+                  docker: dockerHosts.length ? null : dockerHostsError,
+                  tailscale: tailscaleTenants.length
+                    ? null
+                    : tailscaleTenantsError,
+                  netbird: netbirdInstances.length
+                    ? null
+                    : netbirdInstancesError,
+                  proxmox: proxmoxNodes.length ? null : proxmoxNodesError,
+                  opnsense: opnsenseRouters.length
+                    ? null
+                    : opnsenseRoutersError,
+                  panos: panosFirewalls.length ? null : panosFirewallsError,
+                  fortinet: fortinetFirewalls.length
+                    ? null
+                    : fortinetFirewallsError,
+                  meraki: merakiOrgs.length ? null : merakiOrgsError,
+                  cloud: cloudEndpoints.length ? null : cloudEndpointsError,
+                  unifi: unifiControllers.length ? null : unifiControllersError,
+                  vsphere: vsphereTargets.length ? null : vsphereTargetsError,
+                  ddiMirror: ddiMirrorTargets.length
+                    ? null
+                    : ddiMirrorTargetsError,
+                }}
               />
             </div>
           )}
@@ -3653,6 +3773,11 @@ function IntegrationsPanel({
   unifiControllers,
   netbirdEnabled,
   netbirdInstances,
+  vsphereEnabled,
+  vsphereTargets,
+  ddiMirrorEnabled,
+  ddiMirrorTargets,
+  errors = {},
 }: {
   kubernetesEnabled: boolean;
   dockerEnabled: boolean;
@@ -3676,6 +3801,12 @@ function IntegrationsPanel({
   unifiControllers: UnifiController[];
   netbirdEnabled: boolean;
   netbirdInstances: NetbirdInstance[];
+  vsphereEnabled: boolean;
+  vsphereTargets: VSphereTarget[];
+  ddiMirrorEnabled: boolean;
+  ddiMirrorTargets: DDIMirrorTarget[];
+  /** Each list read's error, by column: a refused list is not an empty one (#4855). */
+  errors?: Record<string, unknown>;
 }) {
   const hasK8s = kubernetesEnabled;
   const hasDocker = dockerEnabled;
@@ -3688,6 +3819,8 @@ function IntegrationsPanel({
   const hasTailscale = tailscaleEnabled;
   const hasUnifi = unifiEnabled;
   const hasNetbird = netbirdEnabled;
+  const hasVsphere = vsphereEnabled;
+  const hasDdiMirror = ddiMirrorEnabled;
   const cols = [
     hasK8s,
     hasDocker,
@@ -3700,6 +3833,8 @@ function IntegrationsPanel({
     hasTailscale,
     hasUnifi,
     hasNetbird,
+    hasVsphere,
+    hasDdiMirror,
   ].filter(Boolean).length;
   const totalTargets =
     clusters.length +
@@ -3712,7 +3847,9 @@ function IntegrationsPanel({
     cloudEndpoints.length +
     tailscaleTenants.length +
     unifiControllers.length +
-    netbirdInstances.length;
+    netbirdInstances.length +
+    vsphereTargets.length +
+    ddiMirrorTargets.length;
   return (
     <div className="rounded-lg border bg-card">
       <div className="flex items-center justify-between border-b px-4 py-2.5">
@@ -3722,8 +3859,9 @@ function IntegrationsPanel({
             Integrations
           </h3>
           <span className="text-[11px] text-muted-foreground">
-            {totalTargets} target
-            {totalTargets === 1 ? "" : "s"}
+            {Object.values(errors).some(Boolean)
+              ? "some could not be read"
+              : `${totalTargets} target${totalTargets === 1 ? "" : "s"}`}
           </span>
         </div>
       </div>
@@ -3740,6 +3878,9 @@ function IntegrationsPanel({
           cols === 9 && "md:grid-cols-9 md:divide-x md:divide-y-0",
           cols === 10 && "md:grid-cols-10 md:divide-x md:divide-y-0",
           cols === 11 && "md:grid-cols-11 md:divide-x md:divide-y-0",
+          cols === 12 && "md:grid-cols-12 md:divide-x md:divide-y-0",
+          cols >= 13 &&
+            "md:grid-cols-[repeat(13,minmax(0,1fr))] md:divide-x md:divide-y-0",
         )}
       >
         {hasK8s && (
@@ -3749,14 +3890,16 @@ function IntegrationsPanel({
               className="flex items-center gap-1.5 bg-muted/30 px-4 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground hover:bg-muted/50"
             >
               <Boxes className="h-3 w-3" />
-              Kubernetes ({clusters.length})
+              Kubernetes ({errors.k8s ? "–" : clusters.length})
               <span className="ml-auto text-[10px] text-muted-foreground/70">
                 view all →
               </span>
             </Link>
-            {clusters.length === 0 ? (
+            {clusters.length === 0 || errors.k8s ? (
               <p className="px-4 py-3 text-[11px] italic text-muted-foreground">
-                No clusters registered.
+                <ListEmpty error={errors.k8s} what="clusters">
+                  No clusters registered.
+                </ListEmpty>
               </p>
             ) : (
               <div className="overflow-x-auto">
@@ -3768,7 +3911,9 @@ function IntegrationsPanel({
                       name={c.name}
                       subtitle={c.api_server_url}
                       meta={
-                        c.node_count != null ? `${c.node_count} nodes` : "—"
+                        c.node_count != null
+                          ? countNoun(c.node_count, "node")
+                          : "—"
                       }
                       lastSyncedAt={c.last_synced_at}
                       lastSyncError={c.last_sync_error}
@@ -3788,14 +3933,16 @@ function IntegrationsPanel({
               className="flex items-center gap-1.5 bg-muted/30 px-4 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground hover:bg-muted/50"
             >
               <ContainerIcon className="h-3 w-3" />
-              Docker ({hosts.length})
+              Docker ({errors.docker ? "–" : hosts.length})
               <span className="ml-auto text-[10px] text-muted-foreground/70">
                 view all →
               </span>
             </Link>
-            {hosts.length === 0 ? (
+            {hosts.length === 0 || errors.docker ? (
               <p className="px-4 py-3 text-[11px] italic text-muted-foreground">
-                No hosts registered.
+                <ListEmpty error={errors.docker} what="hosts">
+                  No hosts registered.
+                </ListEmpty>
               </p>
             ) : (
               <div className="overflow-x-auto">
@@ -3808,7 +3955,7 @@ function IntegrationsPanel({
                       subtitle={h.endpoint}
                       meta={
                         h.container_count != null
-                          ? `${h.container_count} containers`
+                          ? countNoun(h.container_count, "container")
                           : "—"
                       }
                       lastSyncedAt={h.last_synced_at}
@@ -3829,14 +3976,16 @@ function IntegrationsPanel({
               className="flex items-center gap-1.5 bg-muted/30 px-4 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground hover:bg-muted/50"
             >
               <HardDrive className="h-3 w-3" />
-              Proxmox ({proxmoxNodes.length})
+              Proxmox ({errors.proxmox ? "–" : proxmoxNodes.length})
               <span className="ml-auto text-[10px] text-muted-foreground/70">
                 view all →
               </span>
             </Link>
-            {proxmoxNodes.length === 0 ? (
+            {proxmoxNodes.length === 0 || errors.proxmox ? (
               <p className="px-4 py-3 text-[11px] italic text-muted-foreground">
-                No endpoints registered.
+                <ListEmpty error={errors.proxmox} what="endpoints">
+                  No endpoints registered.
+                </ListEmpty>
               </p>
             ) : (
               <div className="overflow-x-auto">
@@ -3872,14 +4021,16 @@ function IntegrationsPanel({
               className="flex items-center gap-1.5 bg-muted/30 px-4 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground hover:bg-muted/50"
             >
               <Shield className="h-3 w-3" />
-              OPNsense ({opnsenseRouters.length})
+              OPNsense ({errors.opnsense ? "–" : opnsenseRouters.length})
               <span className="ml-auto text-[10px] text-muted-foreground/70">
                 view all →
               </span>
             </Link>
-            {opnsenseRouters.length === 0 ? (
+            {opnsenseRouters.length === 0 || errors.opnsense ? (
               <p className="px-4 py-3 text-[11px] italic text-muted-foreground">
-                No firewalls registered.
+                <ListEmpty error={errors.opnsense} what="firewalls">
+                  No firewalls registered.
+                </ListEmpty>
               </p>
             ) : (
               <div className="overflow-x-auto">
@@ -3917,14 +4068,16 @@ function IntegrationsPanel({
               className="flex items-center gap-1.5 bg-muted/30 px-4 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground hover:bg-muted/50"
             >
               <ShieldAlert className="h-3 w-3" />
-              Palo Alto ({panosFirewalls.length})
+              Palo Alto ({errors.panos ? "–" : panosFirewalls.length})
               <span className="ml-auto text-[10px] text-muted-foreground/70">
                 view all →
               </span>
             </Link>
-            {panosFirewalls.length === 0 ? (
+            {panosFirewalls.length === 0 || errors.panos ? (
               <p className="px-4 py-3 text-[11px] italic text-muted-foreground">
-                No firewalls registered.
+                <ListEmpty error={errors.panos} what="firewalls">
+                  No firewalls registered.
+                </ListEmpty>
               </p>
             ) : (
               <div className="overflow-x-auto">
@@ -3963,14 +4116,16 @@ function IntegrationsPanel({
               className="flex items-center gap-1.5 bg-muted/30 px-4 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground hover:bg-muted/50"
             >
               <Flame className="h-3 w-3" />
-              Fortinet ({fortinetFirewalls.length})
+              Fortinet ({errors.fortinet ? "–" : fortinetFirewalls.length})
               <span className="ml-auto text-[10px] text-muted-foreground/70">
                 view all →
               </span>
             </Link>
-            {fortinetFirewalls.length === 0 ? (
+            {fortinetFirewalls.length === 0 || errors.fortinet ? (
               <p className="px-4 py-3 text-[11px] italic text-muted-foreground">
-                No firewalls registered.
+                <ListEmpty error={errors.fortinet} what="firewalls">
+                  No firewalls registered.
+                </ListEmpty>
               </p>
             ) : (
               <div className="overflow-x-auto">
@@ -4007,14 +4162,16 @@ function IntegrationsPanel({
               className="flex items-center gap-1.5 bg-muted/30 px-4 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground hover:bg-muted/50"
             >
               <Network className="h-3 w-3" />
-              Meraki ({merakiOrgs.length})
+              Meraki ({errors.meraki ? "–" : merakiOrgs.length})
               <span className="ml-auto text-[10px] text-muted-foreground/70">
                 view all →
               </span>
             </Link>
-            {merakiOrgs.length === 0 ? (
+            {merakiOrgs.length === 0 || errors.meraki ? (
               <p className="px-4 py-3 text-[11px] italic text-muted-foreground">
-                No organizations registered.
+                <ListEmpty error={errors.meraki} what="organizations">
+                  No organizations registered.
+                </ListEmpty>
               </p>
             ) : (
               <div className="overflow-x-auto">
@@ -4051,14 +4208,16 @@ function IntegrationsPanel({
               className="flex items-center gap-1.5 bg-muted/30 px-4 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground hover:bg-muted/50"
             >
               <Cloud className="h-3 w-3" />
-              Cloud ({cloudEndpoints.length})
+              Cloud ({errors.cloud ? "–" : cloudEndpoints.length})
               <span className="ml-auto text-[10px] text-muted-foreground/70">
                 view all →
               </span>
             </Link>
-            {cloudEndpoints.length === 0 ? (
+            {cloudEndpoints.length === 0 || errors.cloud ? (
               <p className="px-4 py-3 text-[11px] italic text-muted-foreground">
-                No accounts registered.
+                <ListEmpty error={errors.cloud} what="accounts">
+                  No accounts registered.
+                </ListEmpty>
               </p>
             ) : (
               <div className="overflow-x-auto">
@@ -4098,14 +4257,16 @@ function IntegrationsPanel({
               className="flex items-center gap-1.5 bg-muted/30 px-4 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground hover:bg-muted/50"
             >
               <Waypoints className="h-3 w-3" />
-              Tailscale ({tailscaleTenants.length})
+              Tailscale ({errors.tailscale ? "–" : tailscaleTenants.length})
               <span className="ml-auto text-[10px] text-muted-foreground/70">
                 view all →
               </span>
             </Link>
-            {tailscaleTenants.length === 0 ? (
+            {tailscaleTenants.length === 0 || errors.tailscale ? (
               <p className="px-4 py-3 text-[11px] italic text-muted-foreground">
-                No tenants registered.
+                <ListEmpty error={errors.tailscale} what="tenants">
+                  No tenants registered.
+                </ListEmpty>
               </p>
             ) : (
               <div className="overflow-x-auto">
@@ -4150,14 +4311,16 @@ function IntegrationsPanel({
               className="flex items-center gap-1.5 bg-muted/30 px-4 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground hover:bg-muted/50"
             >
               <Wifi className="h-3 w-3" />
-              UniFi ({unifiControllers.length})
+              UniFi ({errors.unifi ? "–" : unifiControllers.length})
               <span className="ml-auto text-[10px] text-muted-foreground/70">
                 view all →
               </span>
             </Link>
-            {unifiControllers.length === 0 ? (
+            {unifiControllers.length === 0 || errors.unifi ? (
               <p className="px-4 py-3 text-[11px] italic text-muted-foreground">
-                No controllers registered.
+                <ListEmpty error={errors.unifi} what="controllers">
+                  No controllers registered.
+                </ListEmpty>
               </p>
             ) : (
               <div className="overflow-x-auto">
@@ -4198,14 +4361,16 @@ function IntegrationsPanel({
               className="flex items-center gap-1.5 bg-muted/30 px-4 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground hover:bg-muted/50"
             >
               <Bird className="h-3 w-3" />
-              NetBird ({netbirdInstances.length})
+              NetBird ({errors.netbird ? "–" : netbirdInstances.length})
               <span className="ml-auto text-[10px] text-muted-foreground/70">
                 view all →
               </span>
             </Link>
-            {netbirdInstances.length === 0 ? (
+            {netbirdInstances.length === 0 || errors.netbird ? (
               <p className="px-4 py-3 text-[11px] italic text-muted-foreground">
-                No instances registered.
+                <ListEmpty error={errors.netbird} what="instances">
+                  No instances registered.
+                </ListEmpty>
               </p>
             ) : (
               <div className="overflow-x-auto">
@@ -4223,6 +4388,91 @@ function IntegrationsPanel({
                       }
                       lastSyncedAt={t.last_synced_at}
                       lastSyncError={t.last_sync_error}
+                      intervalSeconds={t.sync_interval_seconds}
+                      enabled={t.enabled}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+        {hasVsphere && (
+          <div className="min-w-0">
+            <Link
+              to="/vsphere"
+              className="flex items-center gap-1.5 bg-muted/30 px-4 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground hover:bg-muted/50"
+            >
+              <Boxes className="h-3 w-3" />
+              vSphere ({errors.vsphere ? "–" : vsphereTargets.length})
+              <span className="ml-auto text-[10px] text-muted-foreground/70">
+                view all →
+              </span>
+            </Link>
+            {vsphereTargets.length === 0 || errors.vsphere ? (
+              <p className="px-4 py-3 text-[11px] italic text-muted-foreground">
+                <ListEmpty error={errors.vsphere} what="vCenters">
+                  No vCenters registered.
+                </ListEmpty>
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <div className="min-w-[520px] divide-y">
+                  {vsphereTargets.map((t) => (
+                    <IntegrationRow
+                      key={t.id}
+                      to={`/vsphere`}
+                      name={t.name}
+                      subtitle={t.host}
+                      meta={
+                        t.vm_count != null ? countNoun(t.vm_count, "VM") : "—"
+                      }
+                      lastSyncedAt={t.last_synced_at}
+                      lastSyncError={t.last_sync_error}
+                      intervalSeconds={t.sync_interval_seconds}
+                      enabled={t.enabled}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+        {hasDdiMirror && (
+          <div className="min-w-0">
+            <Link
+              to="/admin/ddi-mirror"
+              className="flex items-center gap-1.5 bg-muted/30 px-4 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground hover:bg-muted/50"
+            >
+              <Database className="h-3 w-3" />
+              DDI mirror ({errors.ddiMirror ? "–" : ddiMirrorTargets.length})
+              <span className="ml-auto text-[10px] text-muted-foreground/70">
+                view all →
+              </span>
+            </Link>
+            {ddiMirrorTargets.length === 0 || errors.ddiMirror ? (
+              <p className="px-4 py-3 text-[11px] italic text-muted-foreground">
+                <ListEmpty error={errors.ddiMirror} what="mirror sources">
+                  No sources registered.
+                </ListEmpty>
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <div className="min-w-[520px] divide-y">
+                  {ddiMirrorTargets.map((t) => (
+                    <IntegrationRow
+                      key={t.id}
+                      to={`/admin/ddi-mirror`}
+                      name={t.name}
+                      subtitle={t.base_url}
+                      meta={
+                        t.object_count != null
+                          ? countNoun(t.object_count, "object")
+                          : "—"
+                      }
+                      lastSyncedAt={t.last_synced_at}
+                      lastSyncError={t.last_sync_error}
+                      lastSyncWarning={t.last_sync_warning}
                       intervalSeconds={t.sync_interval_seconds}
                       enabled={t.enabled}
                     />
@@ -4574,7 +4824,7 @@ function NewDevicesKpi() {
   const { enabled, ready } = useFeatureModules();
   const moduleOn = enabled("security.new_device_watch");
 
-  const { data } = useQuery({
+  const { data, error } = useQuery({
     queryKey: ["new-devices", "summary", "kpi"],
     queryFn: () => newDeviceApi.summary(),
     enabled: ready && moduleOn,
@@ -4594,12 +4844,20 @@ function NewDevicesKpi() {
       <p className="text-[11px] uppercase tracking-wider text-muted-foreground">
         New devices (24h)
       </p>
-      <p className={cn("mt-2 text-3xl font-bold tabular-nums", cls.value)}>
-        {last24h}
-      </p>
-      <p className="text-[11px] text-muted-foreground">
-        {data?.new_count ?? 0} awaiting review · click to triage
-      </p>
+      {error && !data ? (
+        <p className="mt-2 text-[11px]">
+          <ListReadError error={error} what="new devices" />
+        </p>
+      ) : (
+        <>
+          <p className={cn("mt-2 text-3xl font-bold tabular-nums", cls.value)}>
+            {last24h}
+          </p>
+          <p className="text-[11px] text-muted-foreground">
+            {data?.new_count ?? 0} awaiting review · click to triage
+          </p>
+        </>
+      )}
     </Link>
   );
 }
@@ -4643,7 +4901,7 @@ function ComplianceKpi({
           ? isRefused(error)
             ? "you may not read subnets"
             : "couldn't load subnets"
-          : `${pct}% of ${total} subnets · click to filter`}
+          : `${pct}% of ${countNoun(total, "subnet")} · click to filter`}
       </p>
     </Link>
   );
@@ -4773,9 +5031,13 @@ export function ConformityPanel() {
             {summary?.frameworks.length ?? 0}
           </p>
           <p className="text-[11px] text-muted-foreground">
-            {summary?.frameworks.reduce((s, f) => s + f.policies_enabled, 0) ??
-              0}{" "}
-            policies enabled
+            {countNoun(
+              summary?.frameworks.reduce((s, f) => s + f.policies_enabled, 0) ??
+                0,
+              "policy",
+              "policies",
+            )}{" "}
+            enabled
           </p>
         </div>
         <div className="rounded-lg border bg-card p-4">
@@ -4819,7 +5081,10 @@ export function ConformityPanel() {
             </Link>
           </div>
           {pdfError && (
-            <p className="text-[11px] text-red-600 dark:text-red-400">
+            <p
+              role="alert"
+              className="text-[11px] text-red-600 dark:text-red-400"
+            >
               {pdfError}
             </p>
           )}
@@ -4845,7 +5110,8 @@ export function ConformityPanel() {
               >
                 <p className="text-xs font-semibold">{fw.framework}</p>
                 <p className="text-[11px] text-muted-foreground">
-                  {fw.policies_enabled}/{fw.policies_total} policies enabled
+                  {fw.policies_enabled}/
+                  {countNoun(fw.policies_total, "policy", "policies")} enabled
                 </p>
                 <p
                   className={cn(
@@ -4945,6 +5211,7 @@ export function ConformityPanel() {
 //     soon (left), circuit alerts + orphan services + overlay
 //     impact (right).
 function NetworkPanel() {
+  const canAddAsn = usePermissions().can("write", "manage_asns");
   const { data, isLoading, isError, error } = useQuery<NetworkDashboardSummary>(
     {
       queryKey: ["dashboards", "network"],
@@ -5000,7 +5267,7 @@ function NetworkPanel() {
             hint={NV}
           />
         ) : (
-          <RpkiExpiringKpi data={data} />
+          <RpkiExpiringKpi data={data} canAddAsn={canAddAsn} />
         )}
         {!w.asn && !rpkiUntracked && rpkiExpiryUnmeasured(data) ? (
           <NetworkKpi
@@ -5023,11 +5290,7 @@ function NetworkPanel() {
                   : "good"
             }
             hint={w.asn ? NV : rpkiUntracked ? "no ROAs tracked" : undefined}
-            title={
-              rpkiUntracked
-                ? "No RPKI ROAs have been pulled yet. Add a public ASN and the hourly refresh will populate them."
-                : undefined
-            }
+            title={rpkiUntracked ? rpkiUntrackedTitle(canAddAsn) : undefined}
             to="/network/asns"
           />
         )}
@@ -5272,7 +5535,24 @@ const RPKI_NO_LIFETIME_HINT = "source has no ROA lifetimes";
 const RPKI_NO_LIFETIME_TITLE =
   "The configured ROA source does not publish each ROA's certificate lifetime, so expiry is not measured. This is not an all-clear.";
 
-function RpkiExpiringKpi({ data }: { data: NetworkDashboardSummary }) {
+// The "add a public ASN" half is drawn only for a user New ASN is offered to
+// (#4588).
+function rpkiUntrackedTitle(canAddAsn: boolean): string {
+  return (
+    "No RPKI ROAs have been pulled yet." +
+    (canAddAsn
+      ? " Add a public ASN and the hourly refresh will populate them."
+      : "")
+  );
+}
+
+function RpkiExpiringKpi({
+  data,
+  canAddAsn,
+}: {
+  data: NetworkDashboardSummary;
+  canAddAsn: boolean;
+}) {
   const STALE_AFTER_MS = 24 * 60 * 60 * 1000;
   const checkedAt = data.rpki_last_checked_at;
   const ageMs = checkedAt ? Date.now() - new Date(checkedAt).getTime() : null;
@@ -5286,7 +5566,7 @@ function RpkiExpiringKpi({ data }: { data: NetworkDashboardSummary }) {
         tone="default"
         to="/network/asns"
         hint="no ROAs tracked"
-        title="No RPKI ROAs have been pulled yet. Add a public ASN and the hourly refresh will populate them."
+        title={rpkiUntrackedTitle(canAddAsn)}
       />
     );
   }
@@ -5466,7 +5746,10 @@ function IntegrationsDashboardTabPanel() {
               </span>
             </div>
             {e.error_detail && (
-              <p className="mt-0.5 truncate font-mono text-[10px] text-red-600 dark:text-red-400">
+              <p
+                role="alert"
+                className="mt-0.5 truncate font-mono text-[10px] text-red-600 dark:text-red-400"
+              >
                 {e.error_detail}
               </p>
             )}
@@ -5866,7 +6149,7 @@ function SecurityPanel() {
             {data.api_tokens_expiring_count}
           </p>
           <p className="text-[11px] text-muted-foreground">
-            of {data.api_tokens_total} tokens · within 30 d
+            of {countNoun(data.api_tokens_total, "token")} · within 30 d
           </p>
         </Link>
         <Link

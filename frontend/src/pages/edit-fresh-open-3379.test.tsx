@@ -237,16 +237,11 @@ describe("Edit DNS pool (#3379)", () => {
   } as unknown as DNSPool;
 
   it("keeps a member added elsewhere and sends only the changed description", async () => {
-    const updatePool = vi.fn(() => Promise.resolve(fresh));
-    const deletePoolMember = vi.fn(() => Promise.resolve());
-    const updatePoolMember = vi.fn(() => Promise.resolve());
-    const addPoolMember = vi.fn(() => Promise.resolve());
+    // #5262: the pool and its member changes go in one editPool request.
+    const editPool = vi.fn(() => Promise.resolve(fresh));
     answers.dnsApi = {
       getPool: () => Promise.resolve(fresh),
-      updatePool,
-      deletePoolMember,
-      updatePoolMember,
-      addPoolMember,
+      editPool,
     };
     answers.sitesApi = { list: () => Promise.resolve({ items: [] }) };
     open(
@@ -262,11 +257,13 @@ describe("Edit DNS pool (#3379)", () => {
     expect(screen.getByDisplayValue("10.0.0.2")).toBeTruthy();
     fireEvent.change(desc, { target: { value: "new" } });
     save();
-    await waitFor(() => expect(updatePool).toHaveBeenCalled());
-    expect(updatePool).toHaveBeenCalledWith("p-1", { description: "new" });
-    expect(deletePoolMember).not.toHaveBeenCalled();
-    expect(updatePoolMember).not.toHaveBeenCalled();
-    expect(addPoolMember).not.toHaveBeenCalled();
+    await waitFor(() => expect(editPool).toHaveBeenCalled());
+    expect(editPool).toHaveBeenCalledWith("p-1", {
+      pool: { description: "new" },
+      remove_member_ids: [],
+      update_members: [],
+      add_members: [],
+    });
   });
 
   it("an untouched Save sends nothing", async () => {
@@ -611,16 +608,11 @@ describe("#3379 validation: what each set-replacing Save sends", () => {
   } as unknown as DNSPool;
 
   it("pool: a member removed in the dialog is deleted, and an edited member sends only the changed field", async () => {
-    const updatePool = vi.fn(() => Promise.resolve(pool));
-    const deletePoolMember = vi.fn(() => Promise.resolve());
-    const updatePoolMember = vi.fn(() => Promise.resolve());
-    const addPoolMember = vi.fn(() => Promise.resolve());
+    // #5262: the pool and its member changes go in one editPool request.
+    const editPool = vi.fn(() => Promise.resolve(pool));
     answers.dnsApi = {
       getPool: () => Promise.resolve(pool),
-      updatePool,
-      deletePoolMember,
-      updatePoolMember,
-      addPoolMember,
+      editPool,
     };
     answers.sitesApi = { list: () => Promise.resolve({ items: [] }) };
     open(
@@ -639,14 +631,15 @@ describe("#3379 validation: what each set-replacing Save sends", () => {
     fireEvent.click(second);
     fireEvent.click(screen.getAllByTitle("Remove")[0]);
     save();
-    await waitFor(() => expect(updatePoolMember).toHaveBeenCalled());
-    expect(deletePoolMember).toHaveBeenCalledTimes(1);
-    expect(deletePoolMember).toHaveBeenCalledWith("m-1");
+    await waitFor(() => expect(editPool).toHaveBeenCalledTimes(1));
     // Only `enabled`: re-sending address / weight / scope would undo a
     // change made to them elsewhere since the dialog opened.
-    expect(updatePoolMember).toHaveBeenCalledWith("m-2", { enabled: false });
-    expect(updatePool).not.toHaveBeenCalled();
-    expect(addPoolMember).not.toHaveBeenCalled();
+    expect(editPool).toHaveBeenCalledWith("p-1", {
+      pool: {},
+      remove_member_ids: ["m-1"],
+      update_members: [{ id: "m-2", enabled: false }],
+      add_members: [],
+    });
   });
 
   const entry = (id: string, cidr: string) => ({

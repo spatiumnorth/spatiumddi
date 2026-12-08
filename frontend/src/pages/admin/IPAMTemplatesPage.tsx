@@ -1,3 +1,4 @@
+import { armRemovalFocus } from "@/components/ui/focus-return";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -24,6 +25,7 @@ import { useModuleOn } from "@/hooks/useModuleOn";
 import { useFreshRow, changedFields } from "@/hooks/useFreshRow";
 import { FreshRowError } from "@/components/FreshRowError";
 import { FormError } from "@/components/ui/form-error";
+import { tabListProps, tabProps } from "@/components/ui/tabs";
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
@@ -274,7 +276,10 @@ function TemplateEditor({
           </FormError>
         )}
 
-        <div className="flex flex-wrap gap-1 border-b">
+        <div
+          className="flex flex-wrap gap-1 border-b"
+          {...tabListProps("Template sections")}
+        >
           {(
             [
               ["general", "General"],
@@ -292,6 +297,7 @@ function TemplateEditor({
                 <button
                   key={k}
                   type="button"
+                  {...tabProps("ipamtemplate", k, tab === k)}
                   onClick={() => !disabled && setTab(k)}
                   disabled={disabled}
                   className={`-mb-px border-b-2 px-3 py-1.5 text-sm transition-colors ${
@@ -309,10 +315,14 @@ function TemplateEditor({
         {tab === "general" && (
           <div className="grid grid-cols-2 gap-4">
             <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="ipamtemplates-name"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
                 Name
               </label>
               <input
+                id="ipamtemplates-name"
                 value={form.name}
                 onChange={(e) => set("name", e.target.value)}
                 className={inputCls}
@@ -320,10 +330,14 @@ function TemplateEditor({
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="ipamtemplates-applies-to"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
                 Applies To
               </label>
               <select
+                id="ipamtemplates-applies-to"
                 value={form.applies_to}
                 onChange={(e) =>
                   set("applies_to", e.target.value as IPAMTemplateAppliesTo)
@@ -342,10 +356,14 @@ function TemplateEditor({
               )}
             </div>
             <div className="col-span-2">
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="ipamtemplates-description"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
                 Description
               </label>
               <input
+                id="ipamtemplates-description"
                 value={form.description}
                 onChange={(e) => set("description", e.target.value)}
                 className={inputCls}
@@ -357,10 +375,14 @@ function TemplateEditor({
         {tab === "stamp" && (
           <div className="space-y-4">
             <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="ipamtemplates-tags-json-object"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
                 Tags (JSON object)
               </label>
               <textarea
+                id="ipamtemplates-tags-json-object"
                 value={form.tagsJson}
                 onChange={(e) => set("tagsJson", e.target.value)}
                 rows={4}
@@ -368,10 +390,14 @@ function TemplateEditor({
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="ipamtemplates-custom-fields-json-object"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
                 Custom fields (JSON object)
               </label>
               <textarea
+                id="ipamtemplates-custom-fields-json-object"
                 value={form.cfsJson}
                 onChange={(e) => set("cfsJson", e.target.value)}
                 rows={4}
@@ -381,10 +407,14 @@ function TemplateEditor({
             <div className="grid grid-cols-2 gap-4">
               {dnsOn && (
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-muted-foreground">
+                  <label
+                    htmlFor="ipamtemplates-dns-server-group"
+                    className="mb-1 block text-xs font-medium text-muted-foreground"
+                  >
                     DNS server group
                   </label>
                   <select
+                    id="ipamtemplates-dns-server-group"
                     value={form.dns_group_id}
                     onChange={(e) => set("dns_group_id", e.target.value)}
                     className={inputCls}
@@ -400,10 +430,14 @@ function TemplateEditor({
               )}
               {dhcpOn && (
                 <div>
-                  <label className="mb-1 block text-xs font-medium text-muted-foreground">
+                  <label
+                    htmlFor="ipamtemplates-dhcp-server-group"
+                    className="mb-1 block text-xs font-medium text-muted-foreground"
+                  >
                     DHCP server group
                   </label>
                   <select
+                    id="ipamtemplates-dhcp-server-group"
                     value={form.dhcp_group_id}
                     onChange={(e) => set("dhcp_group_id", e.target.value)}
                     className={inputCls}
@@ -420,10 +454,14 @@ function TemplateEditor({
             </div>
             {dnsOn && (
               <div>
-                <label className="mb-1 block text-xs font-medium text-muted-foreground">
+                <label
+                  htmlFor="ipamtemplates-default-dns-zone-optional"
+                  className="mb-1 block text-xs font-medium text-muted-foreground"
+                >
                   Default DNS zone (optional)
                 </label>
                 <input
+                  id="ipamtemplates-default-dns-zone-optional"
                   value={form.dns_zone_id}
                   onChange={(e) => set("dns_zone_id", e.target.value)}
                   placeholder="zone UUID — operator can leave blank"
@@ -446,10 +484,14 @@ function TemplateEditor({
             </label>
             <div className="grid grid-cols-2 gap-4">
               <div>
-                <label className="mb-1 block text-xs font-medium text-muted-foreground">
+                <label
+                  htmlFor="ipamtemplates-hostname-policy"
+                  className="mb-1 block text-xs font-medium text-muted-foreground"
+                >
                   Hostname policy
                 </label>
                 <select
+                  id="ipamtemplates-hostname-policy"
                   value={form.ddns_hostname_policy}
                   onChange={(e) => set("ddns_hostname_policy", e.target.value)}
                   className={inputCls}
@@ -463,10 +505,14 @@ function TemplateEditor({
                 </select>
               </div>
               <div>
-                <label className="mb-1 block text-xs font-medium text-muted-foreground">
+                <label
+                  htmlFor="ipamtemplates-ttl-override-sec"
+                  className="mb-1 block text-xs font-medium text-muted-foreground"
+                >
                   TTL override (sec)
                 </label>
                 <input
+                  id="ipamtemplates-ttl-override-sec"
                   value={form.ddns_ttl}
                   onChange={(e) => set("ddns_ttl", e.target.value)}
                   placeholder="(zone default)"
@@ -474,10 +520,14 @@ function TemplateEditor({
                 />
               </div>
               <div className="col-span-2">
-                <label className="mb-1 block text-xs font-medium text-muted-foreground">
+                <label
+                  htmlFor="ipamtemplates-domain-override-optional"
+                  className="mb-1 block text-xs font-medium text-muted-foreground"
+                >
                   Domain override (optional)
                 </label>
                 <input
+                  id="ipamtemplates-domain-override-optional"
                   value={form.ddns_domain_override}
                   onChange={(e) => set("ddns_domain_override", e.target.value)}
                   placeholder="e.g. dev.example.com"
@@ -616,8 +666,10 @@ export function ReapplyConfirmModal({
           </p>
           {result.cap_reached && (
             <p className="text-amber-600">
-              More instances exist than the 200 handled per call; run Reapply
-              again for the rest.
+              {result.instances_remaining} instance
+              {result.instances_remaining === 1 ? " was" : "s were"} not
+              reached: each run changes at most 200. Run Reapply again to
+              continue; it passes over the instances already stamped.
             </p>
           )}
           {result.skipped.length > 0 && (
@@ -650,8 +702,9 @@ export function ReapplyConfirmModal({
           <code className="mx-1">force=True</code>, overwriting any operator
           overrides of the template&apos;s fields. Tags and custom fields are
           merged: the template&apos;s keys are set, and keys the template does
-          not hold are kept. Capped at 200 instances per call. An instance whose
-          child layout cannot be carved is skipped and left as it was.
+          not hold are kept. One run changes at most 200 instances; run it again
+          for the rest. An instance whose child layout cannot be carved is
+          skipped and left as it was.
         </p>
         <p>
           Type the template name to confirm:{" "}
@@ -981,8 +1034,10 @@ export function IPAMTemplatesPage() {
                           confirm(
                             `Delete template "${t.name}"? Applied instances are not removed; their applied_template_id is cleared.`,
                           )
-                        )
+                        ) {
+                          armRemovalFocus();
                           deleteMut.mutate(t.id);
+                        }
                       }}
                       className="rounded-md border px-2 py-1 text-xs text-muted-foreground hover:text-destructive hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
                       aria-label={`Delete template ${t.name}`}
