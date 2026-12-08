@@ -479,6 +479,15 @@ async def compute_zone_drift(
         db_by_key = {_key(r, zone.name, relative_targets=rel): r for r in db_rows_cmp}
         on_wire = without_agent_ns_glue(on_wire, srv, zone.name, set(db_by_key))
         on_wire = without_server_apex_ns(on_wire, srv, zone.name, set(db_by_key))
+        # #1778 — a transfer returns every type the daemon holds, including
+        # ones this driver does not advertise and so can never create or
+        # edit (URI on Technitium). Listing them as "extra on server" is a
+        # permanent difference nothing here can resolve.
+        caps_fn = getattr(driver, "capabilities", None)
+        advertised = caps_fn().get("record_types") if caps_fn else None
+        if advertised:
+            served = {str(t).upper() for t in advertised}
+            on_wire = [r for r in on_wire if r.record_type.upper() in served]
         wire_by_key = {_key(r, zone.name, relative_targets=rel): r for r in on_wire}
         entry.extra_on_server = [
             _to_drift_record(r) for k, r in wire_by_key.items() if k not in db_by_key
