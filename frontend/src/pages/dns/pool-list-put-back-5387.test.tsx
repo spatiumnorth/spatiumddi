@@ -14,6 +14,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { AxiosError } from "axios";
 import type { DNSPool, DNSServerGroup, DNSZone } from "@/lib/api";
 
 const mk = (cidrs: string[], codes: number[], members = true) =>
@@ -69,7 +70,16 @@ vi.mock("@/lib/api", async () => {
         // First read is the dialog opening; later reads are the Save's.
         if (reads.n === 1) return Promise.resolve(OPENED);
         if (stored === "fail") return Promise.reject(new Error("net"));
-        if (stored === "gone") return Promise.resolve(undefined);
+        if (stored === "gone")
+          return Promise.reject(
+            new AxiosError("Not Found", "ERR_BAD_REQUEST", undefined, null, {
+              status: 404,
+              statusText: "Not Found",
+              headers: {},
+              config: {} as never,
+              data: { detail: "Pool not found" },
+            }),
+          );
         return Promise.resolve(stored);
       },
     },
@@ -167,7 +177,7 @@ describe("edit pool keeps another client's list entries (#5387)", () => {
     expect(editPool).not.toHaveBeenCalled();
   });
 
-  it("says so when the pool is gone or unreadable, and sends nothing", async () => {
+  it("says so when the pool was deleted (404), and sends nothing", async () => {
     stored = "gone";
     await open();
     fireEvent.change(cidrBox(), {

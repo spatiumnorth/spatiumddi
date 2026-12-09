@@ -26,6 +26,7 @@ import {
   type SiteRead,
   formatApiError,
 } from "@/lib/api";
+import { isAxiosError } from "axios";
 import { Modal } from "@/components/ui/modal";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { FreshRowError } from "@/components/FreshRowError";
@@ -628,7 +629,11 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
           let now: DNSPool | undefined;
           try {
             now = await dnsApi.getPool(pool!.id);
-          } catch {
+          } catch (e) {
+            if (isAxiosError(e) && e.response?.status === 404)
+              throw new Error(
+                "The pool was not found, and may have been deleted. Nothing was saved.",
+              );
             throw new Error(
               "Could not re-read the pool to check that nobody else changed its lists, so nothing was saved. Try again.",
             );
