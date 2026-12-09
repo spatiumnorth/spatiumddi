@@ -140,7 +140,7 @@ def test_the_block_rides_on_the_heartbeat(agent_cfg: AgentConfig, monkeypatch) -
     monkeypatch.setattr(hb_mod, "memory_report", lambda pids: dict(BLOCK))
     hb = HeartbeatClient(agent_cfg, ["tok"])
     sent: list[dict[str, Any]] = []
-    monkeypatch.setattr(hb, "_client", lambda: _Client(sent, refuse=False))
+    monkeypatch.setattr(hb, "_client", lambda timeout=15.0: _Client(sent, refuse=False))
     hb.send_once()
     assert sent[0]["memory"] == BLOCK
 
@@ -149,7 +149,7 @@ def test_nothing_readable_sends_no_block(agent_cfg: AgentConfig, monkeypatch) ->
     monkeypatch.setattr(hb_mod, "memory_report", lambda pids: None)
     hb = HeartbeatClient(agent_cfg, ["tok"])
     sent: list[dict[str, Any]] = []
-    monkeypatch.setattr(hb, "_client", lambda: _Client(sent, refuse=False))
+    monkeypatch.setattr(hb, "_client", lambda timeout=15.0: _Client(sent, refuse=False))
     hb.send_once()
     assert "memory" not in sent[0]
 
@@ -160,7 +160,7 @@ def test_an_older_control_plane_that_refuses_the_block_still_gets_heartbeats(
     monkeypatch.setattr(hb_mod, "memory_report", lambda pids: dict(BLOCK))
     hb = HeartbeatClient(agent_cfg, ["tok"])
     sent: list[dict[str, Any]] = []
-    monkeypatch.setattr(hb, "_client", lambda: _Client(sent, refuse=True))
+    monkeypatch.setattr(hb, "_client", lambda timeout=15.0: _Client(sent, refuse=True))
     hb.send_once()
     assert "memory" in sent[0] and "memory" not in sent[1]
     hb.send_once()

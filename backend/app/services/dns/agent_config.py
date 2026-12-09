@@ -2505,6 +2505,9 @@ async def page_pending_ops(
     (``record_ops.reset_unacknowledged_ops``), and an op backing off is
     retired (``superseded``) once a newer op for its RRset ships.
 
+    #5366 — and never more than ``dns_agent_max_in_flight`` unacknowledged
+    ops per server: nothing ships while that many are ``in_flight``.
+
     One PAGE of the queue, never the whole backlog: the agent applies a page
     and acks it on its next heartbeat; the page it was shipped is
     ``in_flight`` meanwhile, so the next long-poll (which returns
@@ -2543,6 +2546,23 @@ async def page_pending_ops(
         return [], 0
     now = datetime.now(UTC)
     batch = max(1, int(settings.dns_agent_ops_batch))
+    # #5366 — ship no more than the agent can acknowledge: ops already
+    # ``in_flight`` count against the cap, and a page only fills what is left.
+    # Acks free room (the heartbeat wakes this poll), so the queue still
+    # drains; it just cannot outrun the acks past the 5-minute reset.
+    in_flight = int(
+        (
+            await db.execute(
+                select(func.count()).where(
+                    DNSRecordOp.server_id == server.id, DNSRecordOp.state == "in_flight"
+                )
+            )
+        ).scalar_one()
+    )
+    room = max(1, int(settings.dns_agent_max_in_flight)) - in_flight
+    if room <= 0:
+        return [], 0
+    batch = min(batch, room)
     conds: list[Any] = [
         DNSRecordOp.server_id == server.id,
         DNSRecordOp.state == "pending",

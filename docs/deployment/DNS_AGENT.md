@@ -371,6 +371,19 @@ re-sending the whole body. An agent of an older release never short-circuits
 on an unchanged ETag (it saves, compares `structural_etag`, drains the ops);
 one of this release does, as below.
 
+*Acknowledgements keep pace ([#5366](https://github.com/spatiumnorth/spatiumddi/issues/5366), [#5367](https://github.com/spatiumnorth/spatiumddi/issues/5367)).*
+Acks ride the heartbeat, so a fast agent can apply ops faster than it can
+acknowledge them. The control plane therefore ships no more than
+`DNS_AGENT_MAX_IN_FLIGHT` (20,000) unacknowledged ops per server and wakes the
+poll when a heartbeat's acks free room. A heartbeat resets at most 2,000
+ops that were never acknowledged for 5 minutes; the rest follow on the next
+one. The agent sends a heartbeat early once 1,000 acks are queued, queues an
+op's ack once, gives a heartbeat that carries acks 45 s, and halves its ack
+batch (down to 250) after a timeout, since the control plane commits a
+heartbeat the agent gave up on. A resent ack is a no-op. No wire format
+changed: an older agent only drains at its own ack rate, and an older control
+plane simply ships without the cap.
+
 *Draining a long queue ([#5025](https://github.com/spatiumnorth/spatiumddi/issues/5025)).*
 Re-sending, re-parsing and re-saving the body for every 5,000-op page was most
 of the time a bulk load took to drain (250 MB per page at 1M devices, and the

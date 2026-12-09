@@ -32,7 +32,9 @@ from app.core.agent_wake import (
     WAKE_TICK_SECONDS,
     WakeResult,
     collecting_wakes,
+    dns_server_channel,
     dns_wake_channels,
+    publish_wake,
     wake_subscription,
 )
 from app.core.dns_names import validate_hostname
@@ -109,6 +111,7 @@ from app.services.dns.record_ops import (
     reassert_after_retried_deletes,
     reset_unacknowledged_ops,
     return_ops_dispatched_elsewhere,
+    stale_in_flight_ids,
 )
 from app.services.dns.row_locks import (
     lock_op_ids,
@@ -1373,7 +1376,10 @@ async def agent_heartbeat(
     # #1929 — the ops this heartbeat writes are locked before the server row
     # (``row_locks``): its first write to the server row is flushed by the
     # next statement, so the lock has to come before any of them.
-    await lock_heartbeat_ops(db, server.id, body.ops_ack, now)
+    # #5367 — the stale set is bounded, so a backlog cannot stretch this one
+    # transaction past the agent's HTTP timeout.
+    stale_ids = await stale_in_flight_ids(db, server.id, now=now)
+    await lock_heartbeat_ops(db, server.id, body.ops_ack, now, stale_ids)
     server.last_seen_at = now
     server.last_health_check_at = now
     # #2853 — a disabled server stays ``disabled`` (the health task's verdict):
@@ -1514,7 +1520,7 @@ async def agent_heartbeat(
     # (it restarted, or the long-poll response was lost) to the retry path.
     # After the acks, so an ack arriving now is not reset under it; here and
     # not in the long-poll, because this transaction always commits.
-    await reset_unacknowledged_ops(db, server.id, now=now)
+    await reset_unacknowledged_ops(db, server.id, now=now, only_ids=stale_ids)
 
     rotated_token = None
     rotated_exp = None
@@ -1538,6 +1544,10 @@ async def agent_heartbeat(
         rotated_expires_at=rotated_exp,
     )
     group_id = server.group_id
+    if body.ops_ack:
+        # #5366 — acks free room under the in-flight cap; wake this server's
+        # long-poll so it ships the next page now, not at the next tick.
+        await publish_wake(dns_server_channel(server.id))
     await _reassert_after_commit(db, server.id, retried_deletes)
     # #1171 — the heartbeat that finishes a roll (the group's last BIND9 agent
     # now renders the zones' own SOA timers), or brings an older agent back,
