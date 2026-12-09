@@ -848,7 +848,9 @@ Custom fields are exposed under the `custom_fields` JSONB key on IP blocks, subn
 Supported input formats:
 - **CSV**: columns: `network`, `name`, `gateway`, `vlan_id`, `description` + any custom field columns. `\n`, `\r\n` and a bare `\r` (classic Mac) line endings are all read; a CSV the reader cannot read is a 422 with its reason (#1637)
 - **JSON**: array of subnet objects (matches API schema)
-- **IPAM vendor exports**: generic CSV (network, name, gateway, vlan_id), SolarWinds IPAM CSV, Netbox JSON
+- **XLSX**: a workbook with a `subnets` sheet at minimum, and optional `spaces`, `blocks` and `addresses` sheets
+
+The range import reads `.csv`, `.json` and `.xlsx` only. It has no SolarWinds reader, and a NetBox JSON export is not an input: NetBox comes in through the [NetBox importer](MIGRATION.md), which reads a live NetBox by URL and API token. A NetBox REST envelope uploaded here previews as "No rows in payload", and a bare list of NetBox prefixes fails every row with "Missing 'network' field".
 
 Import behavior:
 - **Dry run first**: always show a preview table of what will be created/updated before committing
@@ -1181,7 +1183,7 @@ The same column customization applies to IP address lists, DHCP scope lists, and
 ### Gateway Auto-Assignment
 
 When creating a subnet, the **first usable IP** (network address + 1) is automatically designated as the gateway (`status = reserved`, `description = "Gateway"`). This can be:
-- Changed to any other IP in the subnet. Editing the gateway (Edit Subnet, or the subnet import's `overwrite`) follows New Subnet's rules: the network and broadcast address are refused with a 422, the new address gets its own reserved `Gateway` row (so Next available never offers it) and its PTR, and the old default `Gateway` row is retired with its PTR — a renamed or otherwise operator-owned row is kept. An address that already holds a `reserved` row (the router recorded as a reservation) keeps that row; any other row there (a host, a DHCP lease, a discovered address) refuses the move with a 409 naming it, as Resize does. A subnet made without placeholder rows (`skip_auto_addresses`, /31, multicast) gets no gateway row, as on New Subnet (#3317, #3318)
+- Changed to any other IP in the subnet. Editing the gateway (Edit Subnet, or the subnet import's `overwrite`) follows New Subnet's rules: the network and broadcast address are refused (a 422 on Edit Subnet; the import refuses that row, lists it in its result and goes on with the others, and only `strategy="fail"` stops the batch), the new address gets its own reserved `Gateway` row (so Next available never offers it) and its PTR, and the old default `Gateway` row is retired with its PTR — a renamed or otherwise operator-owned row is kept. An address that already holds a `reserved` row (the router recorded as a reservation) keeps that row; any other row there (a host, a DHCP lease, a discovered address) refuses the move with a 409 naming it, as Resize does. A subnet made without placeholder rows (`skip_auto_addresses`, /31, multicast) gets no gateway row, as on New Subnet (#3317, #3318)
 - Deleted if no gateway is needed (e.g., transit link)
 - Overridden during import
 
@@ -1293,7 +1295,7 @@ GET /api/v1/new-devices/sightings?classification=known&search=<mac>
 Each row carries the MAC, the IP it was seen on, that IP's subnet, the OUI
 vendor, and `first_seen` / `last_seen`. `classification=new` is the
 unacknowledged review queue; `known` is the history. The surface is gated on
-the `security.new_devices` feature module.
+the `security.new_device_watch` feature module.
 
 Pair it with `GET /api/v1/dhcp/lease-history?mac=<mac>` (see
 [`DHCP.md`](DHCP.md)) for the DHCP side of the same question — that one is
@@ -1672,8 +1674,12 @@ Storage, allocation, and the UI paths support IPv6 today. Specifically:
 - Create-block and create-subnet placeholder text includes an IPv6
   example (`e.g. 10.0.0.0/8 or 2001:db8::/32`).
 - Next-available allocation works on v6 subnets: `POST /api/v1/ipam/subnets/{id}/next`
-  honours `sequential` / `random` / `eui64` strategies, defaulting to
-  `Subnet.ipv6_allocation_policy`. EUI-64 derives per RFC 4291 §2.5.1
+  honours `random` / `eui64` strategies, defaulting to
+  `Subnet.ipv6_allocation_policy`. An explicit `sequential` gives way to the
+  subnet's policy when that policy is `random` (a new subnet's default) or
+  `eui64`, because `sequential` is also the request's default and the code
+  cannot tell an ask from none; only a subnet whose policy is `sequential`
+  walks in order. EUI-64 derives per RFC 4291 §2.5.1
   (`_eui64_from_mac`); random uses a CSPRNG suffix with collision retry
   and skips the all-zero subnet-router anycast address. `_pick_next_available_ip`
   drives both the commit path and `GET /api/v1/ipam/subnets/{id}/next-ip-preview`
@@ -1932,7 +1938,7 @@ range, so the operator sees pool extents as first-class structure.
 |---|---|
 | ``POST /subnets/{id}/addresses`` (manual) | Allowed inside a dynamic pool, but returns a **force-overridable collision warning** (`409` with `{warnings, requires_confirmation}`, `kind: "dynamic_pool"`) so the operator confirms and knows to also pin a matching static reservation (#631). Excluded / reserved pools raise no warning. |
 | ``POST /subnets/{id}/next`` | ``_pick_next_available_ip`` skips dynamic ranges during its linear search. |
-| ``GET  /subnets/{id}/next-ip-preview?strategy=sequential\|random`` | Read-only peek. Returns ``{address, strategy}``; ``address: null`` means IPv6 (not supported) or exhausted subnet. No lock, no write. |
+| ``GET  /subnets/{id}/next-ip-preview?strategy=sequential\|random`` | Read-only peek. Returns ``{address, strategy}``; IPv6 subnets are previewed through the same picker as the commit, and `strategy` also accepts `eui64`. ``address: null`` means the subnet is exhausted, the caller holds no writable range in it, or a capped search found nothing (the sequential window of 65,536 hosts; 32 random draws). No lock, no write. |
 
 **UI.** ``AddAddressModal`` in **next** mode fetches the preview on
 open and shows ``Next available: 10.0.1.42 (skips dynamic DHCP
@@ -2242,13 +2248,15 @@ already wires this up for every delete / allocate / create flow.
 
 ### Delete guards
 
-- **IP space delete refused when non-empty.** A space with any blocks
-  or subnets can't be dropped; clear them first. `409` in
-  `backend/app/api/v1/ipam/router.py`.
-- **Block delete refused when non-empty.** A block with child blocks
-  *or* subnets returns `409` with a breakdown (*"Block 10.0.0.0/8
-  still contains 3 child block(s) and 5 subnet(s)"*).
-  `backend/app/api/v1/ipam/router.py`.
+- **Space and block delete are soft by default.** The default
+  `DELETE /api/v1/ipam/spaces/{id}` and `DELETE /api/v1/ipam/blocks/{id}`
+  move the whole subtree to the Trash and never refuse for what the space or
+  block holds. Only the permanent delete (`?permanent=true`, super-admin
+  only) answers `409` while blocks or subnets remain, rows in the Trash
+  included (*"Block 10.0.0.0/8 still contains 3 child block(s) and 5
+  subnet(s)"*). `backend/app/api/v1/ipam/router.py`;
+  `backend/app/services/ai/operations_risky.py` (`delete_space`,
+  `delete_block`).
 - **Subnet delete refused when non-empty — permanent delete only.**
   The default `DELETE /api/v1/ipam/subnets/{id}` is a soft delete: it
   moves the subnet and its DHCP scopes to the Trash, where they can be
@@ -2276,15 +2284,16 @@ already wires this up for every delete / allocate / create flow.
   fully contained in the parent's CIDR. Enforced on create + on
   reparent. `422`.
 - **Block overlap at the same level.** Sibling blocks in the same
-  space cannot have overlapping CIDRs (duplicates or otherwise).
-  Checked via `_assert_no_block_overlap`. `422`.
+  space cannot overlap or duplicate each other. Checked via
+  `_assert_no_block_overlap`. `409`. The exception is a new block that is a
+  strict supernet of siblings: it is accepted and the siblings move under it.
 
 ### Subnets
 
 - **Subnet must fit inside its parent block.** `422`.
 - **Subnet overlap within a space.** Two subnets in the same IP space
   cannot overlap, regardless of which block they sit under. Checked
-  via `_assert_no_overlap`. `422`.
+  via `_assert_no_overlap`. `409`.
 - **Gateway must be a valid IP inside the subnet.** Malformed IPs
   return `422`; a parseable IP outside the CIDR returns `422`.
 - **VLAN reference must resolve.** A `vlan_ref_id` that doesn't
@@ -2404,7 +2413,7 @@ IPv4 + IPv6 multicast groups as first-class entities.
 
 - RFC 5771 IANA registry seeded as platform-provided rows (e.g. `224.0.0.1` All-Hosts, `224.0.0.5` OSPF, …)
 - Operator catalog of business-defined groups (per-IPSpace) with description, owner, scope (link-local / admin-local / org-local / global)
-- **PIM rendezvous-point domains** — `pim_rp_domain` table tracking RP routers + group ranges they serve
+- **PIM rendezvous-point domains** — `multicast_domain` table; each domain's rendezvous point is a network device
 - **IPAM tree integration** — creating a group in an IPSpace auto-creates the enclosing `224.0.0.0/4` (v4) or `ff00::/8` (v6) IPBlock when none exists; a startup hook backfills blocks for pre-existing groups so the upgrade is seamless
 - **Tree rendering** — multicast IPBlocks render with a violet 📡 Radio icon in both the tree row and BlockDetailView identity row; inside a multicast block, a "Multicast Groups" panel surfaces the streams whose addresses fall within the block's CIDR (queries `multicast_group` directly — no mirror IPAddress rows)
 - **Click-through** opens the multicast page pre-scoped to the IPSpace via `?space=<uuid>`
