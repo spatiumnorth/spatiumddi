@@ -79,7 +79,7 @@ async function openSimulate(g: [string, string][]) {
       </MemoryRouter>
     </QueryClientProvider>,
   );
-  fireEvent.click(await screen.findByRole("button", { name: /Simulate/ }));
+  fireEvent.click(await screen.findByRole("tab", { name: /Simulate/ }));
   await screen.findByRole("button", { name: /Run simulation/ });
   await new Promise((r) => setTimeout(r, 50));
 }

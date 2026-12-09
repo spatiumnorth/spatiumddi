@@ -43,7 +43,11 @@ from app.models.ipam import (
     IPSpace,
     Subnet,
 )
-from app.services.ipam.address_create_rules import boundary_address_refusal
+from app.services.icons import validate_icon
+from app.services.ipam.address_create_rules import (
+    assert_subnet_takes_addresses,
+    boundary_address_refusal,
+)
 from app.services.ipam.resize import _total_ips
 from app.services.ipam.subnet_placeholders import (
     add_gateway_row,
@@ -900,6 +904,14 @@ def _row_address_fields(
     if (d := row.get("description")) is not None:
         d = str(d).strip()
         fields["description"] = d
+    if (ic := row.get("icon")) is not None:
+        # #5022 — blank leaves the row's icon alone; a name outside the
+        # built-in catalog skips the row with a reason, like a bad hostname.
+        if isinstance(ic, str) and ic.strip():
+            try:
+                fields["icon"] = validate_icon(ic)
+            except ValueError as exc:
+                return None, {}, str(exc)
     if (t := row.get("tags")) is not None:
         if isinstance(t, dict):
             fields["tags"] = t
@@ -927,6 +939,24 @@ async def preview_address_import(
     subnet = await _load_subnet(db, subnet_id)
     preview = ImportPreview(space_id=str(subnet.id), space_name=str(subnet.network))
     preview.skipped_columns = sorted(payload.skipped_columns)
+
+    # #5376 — the REST address create refuses a multicast subnet; the import
+    # applies the same rule (reused, not copied) and reports every row as an
+    # error so the preview promises no write the commit will refuse.
+    try:
+        assert_subnet_takes_addresses(subnet)
+    except HTTPException as refusal:
+        for row in payload.addresses:
+            preview.errors.append(
+                DiffRow(
+                    kind="address",
+                    action="error",
+                    network=str(row.get("address") or row.get("ip") or ""),
+                    reason=str(refusal.detail),
+                    details=dict(row),
+                )
+            )
+        return preview
 
     subnet_net = ipaddress.ip_network(str(subnet.network), strict=False)
     existing = await _load_existing_addresses(db, subnet.id)
@@ -1183,6 +1213,9 @@ async def commit_address_import(
 
     await _coerce_multi_select_cells(db, payload)
     subnet = await _load_subnet(db, subnet_id)
+    # #5376 — same refusal as POST /ipam/addresses: a multicast subnet holds
+    # stream identities, so nothing is written (422, as the create path).
+    assert_subnet_takes_addresses(subnet)
     result_obj = AddressImportResult(subnet_id=str(subnet.id))
 
     async def _sync_dhcp(ip_row: IPAddress, canonical: str) -> None:
@@ -1273,6 +1306,7 @@ async def commit_address_import(
                         str(existing_ip.mac_address) if existing_ip.mac_address else None
                     ),
                     "description": existing_ip.description,
+                    "icon": existing_ip.icon,
                 }
                 had_hostname = bool(existing_ip.hostname)
                 for k, v in fields.items():
@@ -1359,6 +1393,7 @@ async def commit_address_import(
             hostname=fields.get("hostname"),
             mac_address=fields.get("mac_address"),
             description=fields.get("description") or "",
+            icon=fields.get("icon"),
             tags=fields.get("tags") or {},
             custom_fields=fields.get("custom_fields") or {},
         )

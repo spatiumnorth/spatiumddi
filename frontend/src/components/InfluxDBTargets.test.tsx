@@ -343,7 +343,7 @@ describe("a Test result is announced (#4966)", () => {
     }
   });
 
-  it("does not announce a successful Test", async () => {
+  it("announces a successful Test politely, not as an alert (#5358)", async () => {
     api.test.mockResolvedValue({
       ok: true,
       message: "wrote 1 point",
@@ -358,5 +358,6 @@ describe("a Test result is announced (#4966)", () => {
     });
     await screen.findByText(/wrote 1 point/);
     expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("status").textContent).toContain("wrote 1 point");
   });
 });

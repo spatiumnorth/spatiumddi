@@ -43,9 +43,9 @@ SpatiumDDI ships five authoritative DNS drivers (Technitium in two shapes — se
 
 **Pick PowerDNS when** you need ALIAS records (CNAME-at-apex without the BIND-side workaround), LUA records (geo-routing / weighted answers / `pickrandom` / `ifportup`), or the simpler one-toggle online DNSSEC story. The shipped image (`ghcr.io/spatiumnorth/dns-powerdns`) bundles `pdns 5.0 + pdns-backend-lmdb` for an agent-isolated zone store with no external Postgres dependency. See [issue #127](https://github.com/spatiumnorth/spatiumddi/issues/127) for the full driver rationale.
 
-**Pick Technitium when** you want a minimal-footprint REST-driven authoritative host and don't need ALIAS/LUA. It covers primary / secondary / stub / forward zones, TSIG-authenticated zone transfer, and the standard record types (A/AAAA/CNAME/MX/TXT/NS/PTR/SRV/CAA/TLSA/SSHFP/NAPTR/URI/SVCB/HTTPS/DNAME). Catalog zones work as a **producer** on the agent-managed driver ([#1766](https://github.com/spatiumnorth/spatiumddi/issues/1766)): the agent configures the catalog zone's transfer and notify and has every member zone override the catalog's own settings, so enabling the catalog no longer undoes the #734 transfer grant — see [`docs/drivers/DNS_DRIVERS.md` §4B.3a](../drivers/DNS_DRIVERS.md). Its real differentiator is native DNS-over-TLS/HTTPS/QUIC with no dnsdist-style sidecar (PowerDNS's approach), *and* encrypted upstream forwarding over all three — BIND9 forwards over DoT only, and PowerDNS does not forward at all. That wiring shipped in [#741](https://github.com/spatiumnorth/spatiumddi/issues/741); see §20 below. The live-pull importer ([#744](https://github.com/spatiumnorth/spatiumddi/issues/744)) shipped too (DNSSEC signing is supported on agent-managed Technitium since #1767, not on the agentless `technitium_api` driver). The one thing still outstanding is query-log shipping — [#742](https://github.com/spatiumnorth/spatiumddi/issues/742) — so a Technitium group's queries don't reach the Logs page's DNS Queries tab yet.
+**Pick Technitium when** you want a minimal-footprint REST-driven authoritative host and don't need ALIAS/LUA. It covers primary / secondary / stub / forward zones, TSIG-authenticated zone transfer, and the standard record types (A/AAAA/CNAME/MX/TXT/NS/PTR/SRV/CAA/TLSA/SSHFP/NAPTR/SVCB/HTTPS/DNAME; `LOC` is refused on Technitium groups and `URI` is not modelled, so the importer reports it as skipped — [#1778](https://github.com/spatiumnorth/spatiumddi/issues/1778)). Catalog zones work as a **producer** on the agent-managed driver ([#1766](https://github.com/spatiumnorth/spatiumddi/issues/1766)): the agent configures the catalog zone's transfer and notify and has every member zone override the catalog's own settings, so enabling the catalog no longer undoes the #734 transfer grant — see [`docs/drivers/DNS_DRIVERS.md` §4B.3a](../drivers/DNS_DRIVERS.md). Its real differentiator is native DNS-over-TLS/HTTPS/QUIC with no dnsdist-style sidecar (PowerDNS's approach), *and* encrypted upstream forwarding over all three — BIND9 forwards over DoT only, and PowerDNS does not forward at all. That wiring shipped in [#741](https://github.com/spatiumnorth/spatiumddi/issues/741); see §20 below. The live-pull importer ([#744](https://github.com/spatiumnorth/spatiumddi/issues/744)) shipped too (DNSSEC signing is supported on agent-managed Technitium since #1767, not on the agentless `technitium_api` driver). The one thing still outstanding is query-log shipping — [#742](https://github.com/spatiumnorth/spatiumddi/issues/742) — so a Technitium group's queries don't reach the Logs page's DNS Queries tab yet.
 
-**Pick `technitium_api` when the Technitium server already exists** and should stay where it is. It is the same daemon and a different *ownership* model: agentless, nothing deployed, and the control plane drives Technitium's HTTP API directly with an operator-supplied bearer token — the same shape as Windows DNS Path B. Zones and records only; DNSSEC, encrypted transports, forwarders and blocklists stay managed in Technitium's own console, because those are the agent-managed driver's surface. **Experimental in 1.0.** Supported: one server per group, Primary zones SpatiumDDI creates (an existing zone of the same name is adopted only if it is an empty Primary), and records on them. Not supported, and refused with a 422 rather than accepted and ignored: DNS pools, SOA fields beyond the defaults, zone ACLs / transfer / notify, group options, catalog zones, and blocklists. An existing group that already breaks these limits keeps serving and shows a warning ([#1784](https://github.com/spatiumnorth/spatiumddi/issues/1784); full support is tracked for 1.1.0). Add it under **Add DNS server → Technitium (agentless, remote API)** with the API URL (`https://host:53443`, or `:5380` for plain HTTP) and a permanent token from Administration → Sessions → Create Token. Technitium **15.0 or later** is required (earlier versions have no Bearer auth). Create that token against a dedicated user that is a member of the **DNS Administrators** group rather than the admin account — it inherits that user's permissions, including per-zone ACLs. "Zones: Modify" alone is not enough: it cannot delete zones and sees no zone created before the user existed, so the connection test reports 0 zones. Shipped in [#810](https://github.com/spatiumnorth/spatiumddi/issues/810); internals in [`DNS_DRIVERS.md` §4C](../drivers/DNS_DRIVERS.md).
+**Pick `technitium_api` when the Technitium server already exists** and should stay where it is. It is the same daemon and a different *ownership* model: agentless, nothing deployed, and the control plane drives Technitium's HTTP API directly with an operator-supplied bearer token — the same shape as Windows DNS Path B. Zones and records only; DNSSEC, encrypted transports, forwarders and blocklists stay managed in Technitium's own console, because those are the agent-managed driver's surface. **Experimental in 1.0.** Supported: one server per group, Primary zones SpatiumDDI creates (an existing zone of the same name is adopted only if it is an empty Primary), records on them, and each zone's SOA (Primary NS, Admin Email, timers, TTL), apex NS set and serial, which are written on create and on every change to them. Not supported, and refused with a 422 rather than accepted and ignored: DNS pools, zone ACLs / transfer / notify, group options, catalog zones, and blocklists. An existing group that already breaks these limits keeps serving and shows a warning ([#1784](https://github.com/spatiumnorth/spatiumddi/issues/1784); full support is tracked for 1.1.0). Add it under **Add DNS server → Technitium (agentless, remote API)** with the API URL (`https://host:53443`, or `:5380` for plain HTTP) and a permanent token from Administration → Sessions → Create Token. Technitium **15.0 or later** is required (earlier versions have no Bearer auth). Create that token against a dedicated user that is a member of the **DNS Administrators** group rather than the admin account — it inherits that user's permissions, including per-zone ACLs. "Zones: Modify" alone is not enough: it cannot delete zones and sees no zone created before the user existed, so the connection test reports 0 zones. Shipped in [#810](https://github.com/spatiumnorth/spatiumddi/issues/810); internals in [`DNS_DRIVERS.md` §4C](../drivers/DNS_DRIVERS.md).
 
 > A group is single-driver, so `technitium` and `technitium_api` servers live in separate groups. If you want SpatiumDDI to run the daemon, use `technitium`; if it is already running, use `technitium_api`.
 
@@ -318,14 +318,19 @@ older control plane ignores it and logs `bind9_catalog_consumer_ignored` (or
 
 The catalog exists for **BIND secondaries outside the group**, an operator's
 own servers that should pick up every zone SpatiumDDI adds without per-zone
-config. On BIND9 the catalog zone itself is transferable by any client (on
-PowerDNS it carries the group's transfer grant); its member zones keep the
-group's transfer grant (§3.6), so the external secondary signs
-member transfers with the group's TSIG key (shown under **Group TSIG key** in
-the group editor) or with a key or address the operator adds to the group's
-or zone's `allow_transfer`. A PowerDNS primary grants a key only when
-`allow_transfer` names it (`key <name>`), the group key included (#4568). On
-the external BIND (9.18 or later):
+config. The catalog is the group's whole zone inventory, so on both BIND9 and
+PowerDNS it carries the same grant as its member zones (§3.6): the group's
+TSIG key plus whatever the operator put in the group's `allow_transfer`. A
+PowerDNS primary grants a key only when `allow_transfer` names it
+(`key <name>`), the group key included (#4568). On BIND9 the same list is also
+the catalog's `allow-query`, since a secondary's SOA refresh check is a query.
+The external secondary therefore signs with the group's TSIG key (shown under
+**Group TSIG key** in the group editor) or comes from a key or address the
+operator added to `allow_transfer`.
+Before #3578 the BIND9 catalog was transferable by any client; a secondary
+that pulled it unsigned from an address `allow_transfer` does not list now
+gets REFUSED and keeps its last copy of the catalog, until it is given the
+key or the address. On the external BIND (9.18 or later):
 
 ```
 key "<group key name>" { algorithm hmac-sha256; secret "<group key secret>"; };
@@ -349,8 +354,9 @@ zone "catalog.spatium.invalid." {
 NOTIFY for the catalog zone (its only NS is `invalid.`), so the external
 server sees new zones at the catalog's SOA refresh (24 h) or on
 `rndc refresh catalog.spatium.invalid.`. Catalog zones are skipped on a BIND9
-group with views (the flat render only), and are refused on Technitium
-(#1782).
+group with views (the flat render only; named refuses a top-level zone next
+to views), and the group editor shows a warning when both are on (#3578).
+They are refused on Technitium (#1782).
 
 ### Control-plane memory for large groups (#2227)
 
@@ -693,6 +699,7 @@ DNSTrustAnchor
 ```
 
 - **BIND9:** `dnssec-validation auto|yes|no;` in `options {}` or per-view; trust anchors are rendered as a top-level `trust-anchors { ... };` statement (`static-key` / `initial-key`, flags 257, protocol 3; DNSKEY anchors only, no DS), shipped in the bundle so adding or removing one re-renders `named.conf` (#2266). BIND 9.20 refuses to load `yes` with no anchor, so on a group holding a BIND9 server (an empty group counts) setting `yes` without one, removing the last anchor while `yes`, adding a BIND9 server to such a group, and a `yes` platform default for new groups are all 422 (#3560); the message offers `auto` (the built-in root anchor) or adding an anchor. A row already stored that way is rendered as `auto` so the group keeps converging, and the options response carries a `dnssec_warnings` entry saying so, shown on the group's Options tab. The Options tab disables `yes` (with the reason) until the group has an anchor, and Settings does not offer it as a default. PowerDNS and Technitium accept `yes` unchanged. A root (`.`) anchor must be `initial-key`: a `static-key` root anchor is a 422 in every validation mode (#3609), because BIND 9.20 refuses it beside `auto` ("static trust anchor for root zone cannot be used with 'dnssec-validation auto'") and warns that it "WILL FAIL after key rollover" under `yes`. A static root anchor stored before that refusal is rendered as `initial-key` (RFC 5011 tracking from the same key, which loads under `auto`, `yes` and `no`) and the options response carries a `dnssec_warnings` entry saying so; switching such a group to `auto` and adding a BIND9 server to it therefore stay allowed. Static anchors for other zones are accepted as before
+- **UI (#3572):** the group's Options tab edits `also-notify`, `allow-notify`, `allow-query-cache` and `blackhole` (Notify and Query & Transfer ACLs cards) and has a trust-anchor editor in the DNSSEC card (list, add, delete; superadmin only, like the rest of Options). A control the group's drivers cannot apply (`blackhole` / `allow-query-cache` on PowerDNS or Technitium, `allow-notify` on Technitium, trust anchors on any non-BIND9 server) is disabled with the reason; one holding a stored non-default value stays enabled so it can be cleared. The API's refusals and address-match validation are unchanged and shown inline
 - **PowerDNS / Technitium / agentless drivers:** have no equivalent, so adding a trust anchor to a group with such a server is a 422. Values are validated (zone name, algorithm 1-255, key tag, base64 key) because they land verbatim in `named.conf`
 - The root DNSSEC trust anchor (ICANN KSK) is pre-loaded automatically when `dnssec_validation: auto`
 - UI shows DNSSEC chain validation status for each zone
@@ -975,7 +982,7 @@ A subnet gets one reverse zone per `/24` it spans (#1840), never one enclosing z
 
 `A`, `AAAA`, `CNAME`, `MX`, `TXT`, `NS`, `PTR`, `SRV`, `CAA`, `TLSA`, `SSHFP`, `NAPTR`, `LOC`, `SVCB`, `HTTPS`, `DNAME`
 
-Plus the PowerDNS-only `ALIAS` (CNAME-at-apex) and `LUA` (computed responses) types, which are driver-gated (and `LUA` writes are also superadmin-only) — see §0 and `_DRIVER_GATED_RECORD_TYPES` in `backend/app/api/v1/dns/router.py`.
+`LOC` is driver-gated too: it is accepted only on groups whose servers are all BIND9 or PowerDNS (422 otherwise, #1778). Plus the PowerDNS-only `ALIAS` (CNAME-at-apex) and `LUA` (computed responses) types, which are driver-gated (and `LUA` writes are also superadmin-only) — see §0 and `_DRIVER_GATED_RECORD_TYPES` in `backend/app/api/v1/dns/router.py`.
 
 ### Record Model
 
@@ -1013,6 +1020,21 @@ now drops the deleted *row* (the op payload names it as `record_id`), so twins
 that already exist — made before this check, or by an import or the IPAM sync,
 which do not refuse — keep serving whichever copy is deleted. The wire never
 carries the same RR twice.
+
+### Record icons (#5022)
+
+A record can carry an optional built-in icon (`mdi:<name>`), drawn first in the record list; set
+it in the record create / edit dialog or send `icon` on the record create / update calls (null or
+`""` clears it). It is a display aid only: an icon-only edit changes no DNS data, so it bumps no
+zone serial and queues nothing for the agent or provider, and it is audited with the old and new
+value. Records have no bulk edit, so there is no bulk path.
+
+The record list returns `icon` (explicit), `effective_icon` and `icon_source` (`explicit`,
+`linked_ip` or `none`). With no explicit icon a record shows the effective icon of the IPAM
+address it is linked to, so a printer's A record shows the printer; there is no per-type default,
+the type badge already says it. An address in a trashed subnet does not feed a live record. The
+catalog and the editable default mappings are described under
+[IPAM icons](IPAM.md#icons-5022).
 
 ---
 
@@ -1247,7 +1269,7 @@ lists to `nxdomain`, which changes nothing they answer.
 - Per-list enable/disable toggle
 - Allow-list exceptions (whitelist specific domains)
 - Manual domain addition to block list
-- "Test a domain" — check if a domain would be blocked
+- "Test a domain" — `GET /api/v1/dns/blocklists/match?domain=&group_id=&view_id=` (#4250) reports which lists hold an entry or exception covering a name and whether it is blocked for that group / view. A wildcard entry covers its subdomains, an exact entry only itself, and the most specific of entry and exception wins: an exception for `a.example.com` carves it (and what is under it) out of a wildcard entry for `example.com`, which keeps blocking the rest. A manual exception applies to every list assigned to the same group / view, not only the list it was added to. The DNS Queries details modal uses it for **Block domain…**, **Allow domain…** and the "Blocked by" line
 
 ### Scoping — where a list applies (issue #876)
 
@@ -3786,3 +3808,48 @@ health-checked DNS round-robin.
   - Manual enable / disable per member, like a load-balancer pool
 - **Driver-agnostic** — members render as regular A/AAAA records via the normal record pipeline, so BIND9 + Windows DNS serve them unchanged
 - **Tradeoff (UI-warned)** — TTL races. DNS is cached client-side; a member dropping out doesn't take effect until TTL expires. This is not a real L4/L7 load balancer. Default TTL is 30 s with an inline pointer to the LB-mapping roadmap item.
+
+## 24. Secondary zone health (issue #4732)
+
+Drift (§12) and the zone-transfer log look at the primary. Nothing said whether
+a **secondary** received a zone and kept it current: one whose transfers fail
+keeps serving its old copy until the SOA expire timer runs out and then answers
+SERVFAIL.
+
+**What is reported.** A BIND9 agent reads each secondary / stub zone it holds
+from `rndc zonestatus` (the serial, `next refresh`, `expires`) and the SOA
+timers off the SOA it serves, and posts them every two minutes to
+`POST /api/v1/dns/agents/secondary-state`. They are stored per server and zone
+in `dns_secondary_zone_state`; every time column is NULL until reported, and
+NULL is "unknown", never "fine". Other drivers do not report yet.
+
+**What is derived.** `expires` is the last good refresh plus the SOA expire, so
+the control plane works the last successful refresh out from it, and a refresh
+is due one SOA refresh after that and retried every SOA retry. Missed attempts
+are therefore an **estimate** from the secondary's own timers; rndc names no
+failure reason, so none is shown. named never refreshes or retries faster than
+5 minutes whatever the SOA says, so those two timers are floored at 300 s, and a
+report is judged as of the moment it was taken. A copy named has dropped
+(`zone not loaded`, once it expires) is reported `loaded: false`, which closes
+its expiry. `expiring` needs a missed refresh as well as an expiry inside the
+rule's window. Verified against BIND 9.20.30 / 9.20.31. States: `in_sync`, `lagging` (behind the
+newest copy any server of the group holds), `stale`, `failing`, `expiring`,
+`expired`, `never_transferred`.
+
+**Where it shows.** Server detail, Zones tab, **Secondary health**;
+`GET /api/v1/dns/servers/{id}/secondary-health` and
+`GET /api/v1/dns/groups/{gid}/zones/{zid}/secondary-health`; and the
+`find_dns_secondary_health` Copilot tool.
+
+**Alerts**, both seeded **disabled** (Alerts, then enable). One event per
+secondary server and zone, so a single failing server is named:
+
+* `dns_secondary_transfer_failed`: an estimated N consecutive missed refreshes
+  (default 3), or an expired copy (critical).
+* `dns_secondary_zone_stale`: no successful refresh within N x the SOA refresh
+  (default 3), or the copy expires within the window (default 1 day, critical).
+
+A zone in the Trash, a paused server, a server in maintenance or being removed,
+and a report older than 30 minutes are never evaluated (a silent agent is
+`server_unreachable`'s). Restoring the zone resumes evaluation; purging it
+deletes its rows and closes its alerts.

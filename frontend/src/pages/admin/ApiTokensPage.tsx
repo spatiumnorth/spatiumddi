@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { Field } from "@/components/ui/field";
 import { useModuleOn } from "@/hooks/useModuleOn";
+import { useZoneLabeler } from "@/hooks/useZoneLabeler";
 import { usePermissions } from "@/hooks/usePermissions";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -26,7 +27,7 @@ import {
   formatApiError,
 } from "@/lib/api";
 import { ReauthFields } from "@/components/ReauthFields";
-import { ListReadError } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { copyToClipboard } from "@/lib/clipboard";
 import {
   buildEnrolmentUri,
@@ -47,7 +48,7 @@ const inputCls =
 
 // ── Create Token Modal ─────────────────────────────────────────────────────
 
-function CreateTokenModal({
+export function CreateTokenModal({
   onClose,
   onCreated,
 }: {
@@ -108,6 +109,9 @@ function CreateTokenModal({
     queryFn: () => dnsApi.listZones(bindGroupId),
     enabled: dnsOn && bindType === "dns_zone" && !!bindGroupId,
   });
+
+  // #5428: two zones of one name in two views read the same by name alone.
+  const zoneLabel = useZoneLabeler(zonesQ.data ?? []);
 
   const resourceGrants: ApiTokenResourceGrant[] =
     bindType !== "none" && bindResourceId
@@ -352,7 +356,7 @@ function CreateTokenModal({
                       <option value="">Select a zone…</option>
                       {(zonesQ.data ?? []).map((z) => (
                         <option key={z.id} value={z.id}>
-                          {z.name}
+                          {zoneLabel(z)}
                         </option>
                       ))}
                     </select>
@@ -866,7 +870,11 @@ function ReenableTokenModal({
 
 export function ApiTokensPage() {
   const qc = useQueryClient();
-  const { data: tokens = [], isLoading } = useQuery({
+  const {
+    data: tokens = [],
+    isLoading,
+    error: tokensError,
+  } = useQuery({
     queryKey: ["api-tokens"],
     queryFn: apiTokensApi.list,
   });
@@ -923,8 +931,10 @@ export function ApiTokensPage() {
             <p className="px-4 py-6 text-sm text-muted-foreground">Loading…</p>
           ) : tokens.length === 0 ? (
             <p className="px-4 py-6 text-sm text-muted-foreground">
-              No tokens yet. Create one to use SpatiumDDI's REST API from
-              scripts or CI.
+              <ListEmpty error={tokensError} what="the API tokens">
+                No tokens yet. Create one to use SpatiumDDI's REST API from
+                scripts or CI.
+              </ListEmpty>
             </p>
           ) : (
             <table className="w-full text-sm">

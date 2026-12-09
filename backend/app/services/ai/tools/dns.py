@@ -44,6 +44,8 @@ from app.services.dns.blocklist_feed_health import feed_sync_state
 from app.services.dns.name_scope import classify_zone_name
 from app.services.dns.tld_registry import effective_registry
 from app.services.dns.zone_apex import served_apex_for_zones
+from app.services.dns_blocklist_match import match_domain
+from app.services.icons import attach_record_icons, refresh_overrides
 
 _ZONE_NAME_SCOPES = frozenset({"public", "reserved", "undelegated", "reverse"})
 
@@ -276,6 +278,8 @@ async def query_dns_records(
         )
     stmt = stmt.order_by(DNSRecord.fqdn.asc()).limit(args.limit)
     rows = (await db.execute(stmt)).scalars().all()
+    await refresh_overrides(db)
+    await attach_record_icons(db, rows)
     return [
         {
             "id": str(r.id),
@@ -288,6 +292,9 @@ async def query_dns_records(
             "priority": r.priority,
             "weight": r.weight,
             "port": r.port,
+            # #5022 — what the UI draws, and the explicit choice behind it.
+            "icon": r.icon,
+            "effective_icon": r.effective_icon,
         }
         for r in rows
     ]
@@ -434,6 +441,77 @@ async def find_dns_servers(
         }
         for s, group_name in rows
     ]
+
+
+class FindDnsSecondaryHealthArgs(BaseModel):
+    zone_id: str | None = Field(default=None, description="Only this zone (UUID).")
+    server_id: str | None = Field(default=None, description="Only this DNS server (UUID).")
+    state: str | None = Field(
+        default=None,
+        description=(
+            "Only copies in this state: in_sync, lagging, stale, failing, "
+            "expiring, expired or never_transferred."
+        ),
+    )
+    limit: int = Field(default=200, ge=1, le=1000)
+
+
+@register_tool(
+    name="find_dns_secondary_health",
+    honours_token_binding=True,
+    permission=("read", "dns_zone"),
+    description=(
+        "Per-secondary health of zones a DNS server receives by transfer: for "
+        "each secondary server and zone, the serial it holds, when it last "
+        "refreshed, when it is next due and when its copy expires, and a state "
+        "(in_sync / lagging / stale / failing / expiring / expired / "
+        "never_transferred). Answers 'is my secondary receiving this zone?' "
+        "and 'which secondary is about to stop answering?'. From what each "
+        "secondary's agent reports (BIND9 only); no row means the server has "
+        "not reported that zone. Read-only."
+    ),
+    args_model=FindDnsSecondaryHealthArgs,
+    category="dns",
+    module="core.dns",
+)
+async def find_dns_secondary_health(
+    db: AsyncSession, user: User, args: FindDnsSecondaryHealthArgs
+) -> list[dict[str, Any]]:
+    from app.services.dns.secondary_health import load_health  # noqa: PLC0415
+
+    try:
+        zone_id = uuid.UUID(args.zone_id) if args.zone_id else None
+        server_id = uuid.UUID(args.server_id) if args.server_id else None
+    except ValueError:
+        return []
+    rows = await load_health(db, zone_id=zone_id, server_id=server_id)
+    out: list[dict[str, Any]] = []
+    for h in rows:
+        if args.state and h.state != args.state:
+            continue
+        if not token_allows_zone(user, h.zone_id):
+            continue
+        out.append(
+            {
+                "server_id": str(h.server_id),
+                "server_name": h.server_name,
+                "zone_id": str(h.zone_id),
+                "zone_name": h.zone_name,
+                "state": h.state,
+                "detail": h.detail,
+                "serial": h.serial,
+                "lag_serials": h.lag_serials,
+                "last_refresh_at": h.last_refresh_at.isoformat() if h.last_refresh_at else None,
+                "next_refresh_at": h.next_refresh_at.isoformat() if h.next_refresh_at else None,
+                "expires_at": h.expires_at.isoformat() if h.expires_at else None,
+                "expires_in_seconds": h.expires_in_seconds,
+                "failed_attempts": h.failed_attempts,
+                "reported_at": h.reported_at.isoformat(),
+            }
+        )
+        if len(out) >= args.limit:
+            break
+    return out
 
 
 class GetDnsGroupMemoryEstimateArgs(BaseModel):
@@ -1015,6 +1093,71 @@ async def list_dns_blocklists(
         }
         for r in rows
     ]
+
+
+# ── find_blocklist_matches ────────────────────────────────────────────
+
+
+class FindBlocklistMatchesArgs(BaseModel):
+    domain: str = Field(description="The name to look up, e.g. ads.tracker.example.com.")
+    group_id: str | None = Field(
+        default=None,
+        description="DNS server group UUID the query was served by. Lists assigned to it apply.",
+    )
+    view_id: str | None = Field(
+        default=None,
+        description="DNS view UUID, when the query was served from a view. Lists assigned to it apply.",
+    )
+
+    @field_validator("group_id", "view_id")
+    @classmethod
+    def _uuid(cls, v: str | None) -> str | None:
+        if v is not None:
+            uuid.UUID(v)
+        return v
+
+
+@register_tool(
+    name="find_blocklist_matches",
+    permission=("read", "dns_blocklist"),
+    description=(
+        "Which DNS blocking lists cover one domain name, and is it blocked? "
+        "Looks at the name and each parent suffix: an exact entry covers only "
+        "itself, a wildcard entry covers its subdomains too, and an exception "
+        "carves a name out when it is at least as specific as the entry. "
+        "Returns effective (blocked / allowed / none, over the lists applied to "
+        "group_id / view_id), the matching entries (list, entry domain, wildcard, "
+        "feed or manual, applies_here, excepted) and the matching exceptions. "
+        "Use for 'why is this site blocked?', 'which list blocks "
+        "ads.example.com?' or 'would this name be blocked for the guest view?'."
+    ),
+    args_model=FindBlocklistMatchesArgs,
+    category="dns",
+    module="core.dns",
+)
+async def find_blocklist_matches(
+    db: AsyncSession, user: User, args: FindBlocklistMatchesArgs
+) -> dict[str, Any]:
+    try:
+        res = await match_domain(
+            db,
+            args.domain,
+            group_id=uuid.UUID(args.group_id) if args.group_id else None,
+            view_id=uuid.UUID(args.view_id) if args.view_id else None,
+        )
+    except ValueError:
+        return {"error": "not a blocklist-able name (needs at least two labels)"}
+    return {
+        "domain": res.domain,
+        "effective": res.effective,
+        "matches": [
+            {**vars(m), "list_id": str(m.list_id), "entry_id": str(m.entry_id)} for m in res.matches
+        ],
+        "exceptions": [
+            {**vars(e), "list_id": str(e.list_id), "exception_id": str(e.exception_id)}
+            for e in res.exceptions
+        ],
+    }
 
 
 # ── list_dns_pools ────────────────────────────────────────────────────
