@@ -91,7 +91,7 @@ from app.core.stored_secret_guard import (
     require_secret_with_destination_change,
     sent_server_credential,
 )
-from app.core.update_nulls import changed_keys, resolve_update_changes
+from app.core.update_nulls import apply_clear_list, changed_keys, resolve_update_changes
 from app.drivers._winrm import validate_transport, winrm_settings_diff
 from app.drivers.dns import _DRIVERS as _DNS_DRIVERS
 from app.drivers.dns import (
@@ -108,6 +108,7 @@ from app.models.appliance import ApplianceCertificate
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dns import (
+    DEFAULT_ALLOW_QUERY_CACHE,
     DEFAULT_ALLOW_RECURSION,
     DNS_TTL_MAX,
     DNSSEC_ALGORITHMS,
@@ -158,6 +159,7 @@ from app.services.dns import (
     dnssec_policy_support,
     dnssec_signers,
     option_support,
+    technitium_api_apex,
     technitium_api_scope,
 )
 from app.services.dns.agent_instance import duplicate_active as duplicate_agent_active
@@ -565,6 +567,12 @@ _DRIVER_GATED_RECORD_TYPES: dict[str, frozenset[str]] = {
     # agentless one translates all three in both directions via
     # ``app.services.technitium.rdata``.
     "SVCB": frozenset({"bind9", "powerdns", "technitium", "technitium_api"}),
+    # LOC is rendered only by the zone-file / pdns writers. Technitium has no
+    # structured LOC parameters (only raw ``rdata`` hex, which neither driver
+    # sends), the Windows driver formats no LOC for RFC 2136, and the hosted
+    # providers advertise none, so on any of them the create returned 201 and
+    # the op then failed for good (#1778).
+    "LOC": frozenset({"bind9", "powerdns"}),
     "HTTPS": frozenset({"bind9", "powerdns", "technitium", "technitium_api"}),
     "DNAME": frozenset({"bind9", "powerdns", "technitium", "technitium_api"}),
 }
@@ -814,6 +822,11 @@ class ServerGroupResponse(BaseModel):
     # which cannot do them (Technitium). Existing groups keep rendering as
     # before; this is the visible warning.
     catalog_unsupported_warning: str | None = None
+    # #3578 — set when catalog zones are on for a group that has views. A BIND9
+    # catalog zone is a top-level zone, which named refuses next to views, so
+    # the agent publishes no catalog for such a group; this is the visible
+    # warning rather than a silently absent catalog.
+    catalog_views_warning: str | None = None
     # #1784 — set when the group holds an experimental ``technitium_api``
     # server, and says where an already-existing group falls outside the
     # supported scope (second server, pools). #4565 — also set when the group
@@ -839,6 +852,7 @@ class ServerGroupResponse(BaseModel):
         g: DNSServerGroup,
         drivers: list[str] | None = None,
         warnings: list[str] | None = None,
+        has_views: bool = False,
     ) -> ServerGroupResponse:
         return cls(
             id=g.id,
@@ -858,6 +872,11 @@ class ServerGroupResponse(BaseModel):
                 if g.catalog_zones_enabled and set(drivers or []) & CATALOG_UNSUPPORTED_DRIVERS
                 else None
             ),
+            catalog_views_warning=(
+                CATALOG_VIEWS_WARNING
+                if g.catalog_zones_enabled and has_views and "bind9" in (drivers or [])
+                else None
+            ),
             scope_warnings=list(warnings or []),
             unapplied_fields={
                 field: OptionSupportEntry(**entry)
@@ -868,6 +887,23 @@ class ServerGroupResponse(BaseModel):
             created_at=g.created_at,
             modified_at=g.modified_at,
         )
+
+
+CATALOG_VIEWS_WARNING = (
+    "Catalog zones are on, but this group has DNS views. BIND9 does not allow "
+    "a catalog zone next to views, so no catalog is published for this group. "
+    "Remove the views or turn catalog zones off."
+)
+
+
+async def _groups_with_views(db: DB, group_ids: list[uuid.UUID]) -> set[uuid.UUID]:
+    """Which of these groups hold at least one DNS view, in ONE query (#3578)."""
+    if not group_ids:
+        return set()
+    rows = await db.execute(
+        select(DNSView.group_id).where(DNSView.group_id.in_(group_ids)).distinct()
+    )
+    return {gid for (gid,) in rows.all()}
 
 
 async def _drivers_by_group(db: DB, group_ids: list[uuid.UUID]) -> dict[uuid.UUID, list[str]]:
@@ -2148,6 +2184,17 @@ class RecordUpdate(BaseModel):
     def validate_icon(cls, v: Any) -> Any:
         return validate_icon(v)
 
+    # #1211 — a generated client cannot send an explicit null, so a nullable
+    # field is cleared by naming it here. ``ttl`` goes back to the zone default.
+    clear: list[Literal["ttl", "priority", "weight", "port"]] = Field(
+        default_factory=list, exclude=True
+    )
+
+    @model_validator(mode="after")
+    def _apply_clear(self) -> RecordUpdate:
+        apply_clear_list(self, self.clear)
+        return self
+
     @field_validator("name")
     @classmethod
     def validate_owner(cls, v: str | None) -> str | None:
@@ -2508,7 +2555,11 @@ async def list_groups(db: DB, current_user: CurrentUser) -> list[ServerGroupResp
     groups = list(result.scalars().all())
     drivers = await _drivers_by_group(db, [g.id for g in groups])
     warns = await _scope_warnings_by_group(db, [g.id for g in groups], drivers)
-    return [ServerGroupResponse.from_model(g, drivers.get(g.id), warns.get(g.id)) for g in groups]
+    with_views = await _groups_with_views(db, [g.id for g in groups])
+    return [
+        ServerGroupResponse.from_model(g, drivers.get(g.id), warns.get(g.id), g.id in with_views)
+        for g in groups
+    ]
 
 
 @router.post("/groups", response_model=ServerGroupResponse, status_code=status.HTTP_201_CREATED)
@@ -2557,7 +2608,12 @@ async def get_group(group_id: uuid.UUID, db: DB, _: CurrentUser) -> ServerGroupR
         raise HTTPException(status_code=404, detail="Server group not found")
     drivers = await _drivers_by_group(db, [group.id])
     warns = await _scope_warnings_by_group(db, [group.id], drivers)
-    out = ServerGroupResponse.from_model(group, drivers.get(group.id), warns.get(group.id))
+    out = ServerGroupResponse.from_model(
+        group,
+        drivers.get(group.id),
+        warns.get(group.id),
+        group.id in await _groups_with_views(db, [group.id]),
+    )
     est = await group_memory_estimate(db, group.id)
     if est is not None:
         out.memory_estimate = DNSMemoryEstimateResponse.from_estimate(est)
@@ -2664,7 +2720,12 @@ async def update_group(
     await db.refresh(group)
     drivers = await _drivers_by_group(db, [group.id])
     warns = await _scope_warnings_by_group(db, [group.id], drivers)
-    return ServerGroupResponse.from_model(group, drivers.get(group.id), warns.get(group.id))
+    return ServerGroupResponse.from_model(
+        group,
+        drivers.get(group.id),
+        warns.get(group.id),
+        group.id in await _groups_with_views(db, [group.id]),
+    )
 
 
 @router.post("/groups/{group_id}/group-tsig-key/rotate", response_model=ServerGroupResponse)
@@ -2701,7 +2762,12 @@ async def rotate_group_key(
     await db.refresh(group)
     drivers = await _drivers_by_group(db, [group.id])
     warns = await _scope_warnings_by_group(db, [group.id], drivers)
-    return ServerGroupResponse.from_model(group, drivers.get(group.id), warns.get(group.id))
+    return ServerGroupResponse.from_model(
+        group,
+        drivers.get(group.id),
+        warns.get(group.id),
+        group.id in await _groups_with_views(db, [group.id]),
+    )
 
 
 @router.delete("/groups/{group_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -5007,6 +5073,13 @@ async def _stage_options_update(
     # everyone.
     if "allow_recursion" in changes and not any(str(e).strip() for e in changes["allow_recursion"]):
         changes["allow_recursion"] = list(DEFAULT_ALLOW_RECURSION)
+    # #3572: the same for allow_query_cache. An empty list renders
+    # ``allow-query-cache { none; }`` and refuses recursion to every client,
+    # while the Options box shows its empty state as the default.
+    if "allow_query_cache" in changes and not any(
+        str(e).strip() for e in changes["allow_query_cache"]
+    ):
+        changes["allow_query_cache"] = list(DEFAULT_ALLOW_QUERY_CACHE)
     # NULL is a meaningful "clear back to BIND default" for the optional RRL /
     # amplification knobs, but exclude_none drops it — so re-inject when the
     # operator explicitly sent null (mirrors the update_zone color /
@@ -7744,6 +7817,23 @@ async def update_zone(
     # Left for the commit, this UPDATE ran after the lock and deadlocked with
     # a record writer holding the row (see ``_replace_update_acl_rows``).
     await db.flush()
+    if soa_changed:
+        # #1774: a technitium_api server holds the zone in a daemon the bundle
+        # never reaches, so a changed SOA / NS / TTL is written to it now, before
+        # the commit, as the create is. A refusal is a 502 and the row rolls back.
+        for api_server in await technitium_api_apex.technitium_api_servers(db, zone.group_id):
+            try:
+                await technitium_api_apex.sync_zone_apex(
+                    db, zone, api_server, get_driver(api_server.driver)
+                )
+            except Exception as exc:  # noqa: BLE001 — surfaced verbatim
+                raise HTTPException(
+                    status_code=502,
+                    detail=(
+                        f"Failed to update zone {zone.name} on {api_server.name}: "
+                        f"{_exc_text(exc).rstrip('. ')}. The change was not saved in SpatiumDDI."
+                    ),
+                ) from exc
     db.add(
         AuditLog(
             user_id=current_user.id,
@@ -10258,6 +10348,27 @@ async def _push_zone_to_agentless_servers(
                     this_op == "create" and server.id in (adopt_existing_server_ids or set())
                 ),
             )
+            if this_op == "create" and server.driver == technitium_api_apex.DRIVER:
+                # #1774: the create gives Technitium's own SOA and NS; the
+                # zone's apex goes in before the zone counts as created.
+                try:
+                    await technitium_api_apex.sync_zone_apex(db, zone, server, driver)
+                except Exception:
+                    if result is not False:
+                        # This request made the zone: take it back out, or the
+                        # failure leaves it live on the server and absent here.
+                        try:
+                            await driver.apply_zone_change(
+                                server, zone, "delete", managed_records=[]
+                            )
+                        except Exception as undo_exc:  # noqa: BLE001 — reported by the raise below
+                            logger.warning(
+                                "dns.zone.apex_failure_rollback_failed",
+                                server=str(server.id),
+                                zone=zone.name,
+                                error=_exc_text(undo_exc),
+                            )
+                    raise
         else:
             result = await driver.apply_zone_change(server, zone, this_op)
         return result is not False

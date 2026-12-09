@@ -1,4 +1,5 @@
 import { certNoteForReader } from "./certNote";
+import { useModuleOn } from "@/hooks/useModuleOn";
 import { copyOrAlert } from "@/lib/clipboard";
 import { useEffect, useId, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -454,6 +455,7 @@ function CertificateCard({
   onPasteCert: () => void;
   activating: boolean;
 }) {
+  const acmeOn = useModuleOn("security.certificates");
   const expiresInDays =
     cert.valid_to !== null
       ? Math.floor(
@@ -547,7 +549,7 @@ function CertificateCard({
 
           {cert.notes && (
             <p className="mt-2 text-xs italic text-muted-foreground">
-              {certNoteForReader(cert.notes, !writeGate.disabled)}
+              {certNoteForReader(cert.notes, !writeGate.disabled, acmeOn)}
             </p>
           )}
         </div>
@@ -629,10 +631,14 @@ function CertificateCard({
               (isApplianceHost && cert.is_active) || deleteGate.disabled
             }
             className="inline-flex items-center gap-1 rounded-md border bg-background px-2 py-1 text-xs text-destructive hover:bg-destructive/10 disabled:cursor-not-allowed disabled:opacity-50"
+            // A denial's reason wins (#5382): a reader who may not delete
+            // cannot activate either, so "Activate a different certificate
+            // first" would point at a step they may not take.
             title={
-              isApplianceHost && cert.is_active
+              deleteGate.title ??
+              (isApplianceHost && cert.is_active
                 ? "Activate a different certificate first"
-                : (deleteGate.title ?? "Delete this certificate")
+                : "Delete this certificate")
             }
           >
             <Trash2 className="h-3 w-3" />

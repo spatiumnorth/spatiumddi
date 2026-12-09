@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { ListReadError } from "@/components/ui/list-read-error";
 import { UpdateCheckError } from "@/components/UpdateCheckError";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
@@ -344,7 +345,7 @@ function OUIRefreshModal({ onClose }: { onClose: () => void }) {
   // Poll the status endpoint until the task reaches a terminal state.
   // PENDING vs STARTED aren't distinguishable up-front so we keep
   // polling every 2s and stop as soon as ``ready`` flips true.
-  const { data: taskStatus } = useQuery<OUITaskStatus>({
+  const { data: taskStatus, error: pollError } = useQuery<OUITaskStatus>({
     queryKey: ["oui-refresh-task", taskId],
     queryFn: () => settingsApi.getOUIRefreshStatus(taskId!),
     enabled: !!taskId && !hardError,
@@ -409,6 +410,12 @@ function OUIRefreshModal({ onClose }: { onClose: () => void }) {
   if (hardError) {
     stageIcon = <AlertCircle className="h-5 w-5" />;
     stageText = hardError;
+    stageClass = "text-destructive";
+  } else if (!taskStatus && pollError) {
+    // The poll keeps trying every 2 s, but "Queued" over a read that failed
+    // says the worker has not picked the task up, which nothing knows.
+    stageIcon = <AlertCircle className="h-5 w-5" />;
+    stageText = `Couldn't read the refresh's progress: ${formatApiError(pollError, "the request failed")}`;
     stageClass = "text-destructive";
   } else if (!taskStatus || !taskStatus.ready) {
     stageIcon = <Loader2 className="h-5 w-5 animate-spin" />;
@@ -502,7 +509,7 @@ function OUIRefreshModal({ onClose }: { onClose: () => void }) {
   );
 }
 
-// #2273 — every window a nightly prune task reads. Ranges mirror the
+// #2273 — every window a prune task reads (hourly for log_retention_hours and appliance_revoked_retention_days, daily for the rest). Ranges mirror the
 // server-side limits in ``SettingsUpdate``; the API rejects anything outside
 // them with a 422. ``offAtZero`` rows treat 0 as "never delete".
 type RetentionKey =
@@ -528,7 +535,7 @@ const RETENTION_ROWS: {
     key: "log_retention_hours",
     label: "DNS query & DHCP activity logs",
     description:
-      "Agent-shipped query and activity log rows. 1–168 hours. Capped at a week: the nightly prune is one DELETE, and a longer window makes it larger. Ship to Loki or a SIEM for longer history.",
+      "Agent-shipped query and activity log rows. 1–168 hours. Capped at a week: the hourly prune is one DELETE, and a longer window makes it larger. Ship to Loki or a SIEM for longer history.",
     unit: "hours",
     min: 1,
     max: 168,
@@ -661,7 +668,11 @@ function OUILookupSection({
   inputCls: string;
 }) {
   const [showRefreshModal, setShowRefreshModal] = useState(false);
-  const { data: status } = useQuery({
+  const {
+    data: status,
+    error: statusError,
+    isLoading: statusLoading,
+  } = useQuery({
     queryKey: ["oui-status"],
     queryFn: settingsApi.getOUIStatus,
     refetchInterval: 30_000,
@@ -721,10 +732,17 @@ function OUILookupSection({
         description="Timestamp of the most recent successful fetch."
       >
         <span className="rounded bg-muted px-2 py-1 text-xs font-mono text-muted-foreground">
-          {status?.last_updated_at
-            ? new Date(status.last_updated_at).toLocaleString()
-            : "never"}
+          {!status
+            ? "—"
+            : status.last_updated_at
+              ? new Date(status.last_updated_at).toLocaleString()
+              : "never"}
         </span>
+        {!status && !statusLoading && !!statusError && (
+          <p role="alert" className="mt-1 text-xs">
+            <ListReadError error={statusError} what="the OUI status" />
+          </p>
+        )}
         {status?.last_error_at && (
           <p
             role="alert"
@@ -741,7 +759,7 @@ function OUILookupSection({
         description="Number of OUI prefixes currently loaded."
       >
         <span className="rounded bg-muted px-2 py-1 text-xs font-mono text-muted-foreground">
-          {(status?.vendor_count ?? 0).toLocaleString()}
+          {status ? (status.vendor_count ?? 0).toLocaleString() : "—"}
         </span>
       </Field>
       <Field
@@ -908,7 +926,7 @@ const SECTIONS: SectionDef[] = [
     title: "Data Retention",
     group: "Application",
     description:
-      "How long SpatiumDDI keeps what it collects: query and activity logs, metrics, lease history, trash, packet captures, deleted appliances, and the E911 location-lookup trail. A nightly sweep deletes anything older. Audit log entries are never pruned.",
+      "How long SpatiumDDI keeps what it collects: query and activity logs, metrics, lease history, trash, packet captures, deleted appliances, and the E911 location-lookup trail. Sweeps delete anything older: hourly for query and activity logs and deleted appliances, daily for the rest. Audit log entries are never pruned.",
     keywords: [
       "retention",
       "retain",

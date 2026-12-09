@@ -1046,6 +1046,9 @@ export interface AddressSearchIdsResponse {
   capped: boolean;
 }
 
+/** Page size ``ipamApi.listAddresses`` reads a whole subnet in (#1256). */
+export const ADDRESS_PAGE_SIZE = 1000;
+
 /** Optional query params for the per-subnet address list + the
  *  cross-subnet search (issue #517 / #519 / #520). All fields are
  *  optional; an empty object reproduces the legacy full-list behavior. */
@@ -1294,7 +1297,8 @@ export interface BlockMoveIntegrationBlocker {
     | "netbird"
     | "paloalto"
     | "fortinet"
-    | "meraki";
+    | "meraki"
+    | "vsphere";
 }
 
 export interface BlockMovePreviewResponse {
@@ -1983,12 +1987,33 @@ export const ipamApi = {
       )
       .then((r) => r.data),
 
-  listAddresses: (subnetId: string, params?: AddressQueryParams) =>
-    api
-      .get<IPAddress[]>(`/ipam/subnets/${subnetId}/addresses`, {
-        params,
-      })
-      .then((r) => r.data),
+  /** A subnet's addresses. With an explicit ``limit`` this is ONE request
+   *  (the caller is windowing). Without one it reads the whole match set in
+   *  ``ADDRESS_PAGE_SIZE`` pages, because the server caps an unwindowed call
+   *  (#1256) — a dialog that needs only a few rows should say so with
+   *  ``status_filter`` / ``limit`` rather than load them all. */
+  listAddresses: async (
+    subnetId: string,
+    params?: AddressQueryParams,
+  ): Promise<IPAddress[]> => {
+    const url = `/ipam/subnets/${subnetId}/addresses`;
+    if (params?.limit !== undefined) {
+      return (await api.get<IPAddress[]>(url, { params })).data;
+    }
+    const rows: IPAddress[] = [];
+    for (;;) {
+      const r = await api.get<IPAddress[]>(url, {
+        params: { ...params, limit: ADDRESS_PAGE_SIZE, offset: rows.length },
+      });
+      rows.push(...r.data);
+      const total = Number(r.headers?.["x-total-count"] ?? NaN);
+      if (
+        r.data.length < ADDRESS_PAGE_SIZE ||
+        (Number.isFinite(total) && rows.length >= total)
+      )
+        return rows;
+    }
+  },
   /** Cross-subnet IP search (issue #520). Results are permission-scoped
    *  server-side — only IPs in subnets the caller can read come back. */
   searchAddresses: (params: AddressSearchParams) =>
@@ -2419,7 +2444,72 @@ function _buildImportForm(
   return form;
 }
 
+// #2251 — Populate IPAM from existing DNS records.
+export interface PopulateFromDnsBody {
+  space_id?: string;
+  block_id?: string;
+  subnet_id?: string;
+  zone_ids?: string[];
+  status?: "allocated" | "reserved" | "deprecated";
+  dynamic_action?: "skip" | "dhcp" | "static";
+  link_ptr?: boolean;
+  resolutions?: Record<string, string>;
+  exclude?: string[];
+  category?: string;
+  offset?: number;
+  limit?: number;
+}
+export interface PopulateRecord {
+  id: string;
+  zone_id: string;
+  zone_name: string;
+  name: string;
+  fqdn: string;
+  record_type: string;
+  dynamic: boolean | null;
+}
+export interface PopulateItem {
+  address: string;
+  subnet_id: string;
+  subnet: string;
+  category: "new" | "link" | "linked" | "conflict" | "dynamic" | "skipped";
+  reason: string;
+  hostname: string;
+  existing_ip_id: string | null;
+  existing_hostname: string | null;
+  ptr: "none" | "match" | "mismatch";
+  records: PopulateRecord[];
+}
+export interface PopulateFromDnsPreview {
+  records_scanned: number;
+  subnets_in_scope: number;
+  zones: { id: string; name: string }[];
+  counts: Record<string, number>;
+  reasons: Record<string, number>;
+  dynamic_unknown: number;
+  outside: { network: string; records: number; sample: string[] }[];
+  outside_total: number;
+  total_items: number;
+  items: PopulateItem[];
+}
+export interface PopulateFromDnsCommit {
+  created: number;
+  linked: number;
+  updated: number;
+  skipped: number;
+  errors: string[];
+}
+
 export const ipamIoApi = {
+  previewPopulateFromDns: (body: PopulateFromDnsBody) =>
+    api
+      .post<PopulateFromDnsPreview>("/ipam/import/dns/preview", body)
+      .then((r) => r.data),
+  commitPopulateFromDns: (body: PopulateFromDnsBody) =>
+    api
+      .post<PopulateFromDnsCommit>("/ipam/import/dns/commit", body)
+      .then((r) => r.data),
+
   preview: (
     file: File,
     opts: { space_id?: string; space_name?: string; strategy: ImportStrategy },
@@ -3299,6 +3389,16 @@ export interface BackupTargetKind {
    * an older API's listing still reads.
    */
   secret_alternatives?: string[][];
+  /**
+   * Secrets the save drops while a config field has a value (HTTPS PUT: the
+   * credential under auth "none"), so the form does not ask for them (#5434).
+   */
+  unused_secrets_when?: {
+    field: string;
+    default: string;
+    value: string;
+    secrets: string[];
+  }[];
 }
 
 export interface BackupTarget {
@@ -3962,6 +4062,7 @@ export type PlatformSettingsPublic = Pick<
   | "integration_cloud_enabled"
   | "integration_opnsense_enabled"
   | "integration_netbird_enabled"
+  | "integration_vsphere_enabled"
   | "integration_panos_enabled"
   | "integration_fortinet_enabled"
   | "integration_meraki_enabled"
@@ -4045,6 +4146,7 @@ export interface PlatformSettings {
   integration_fortinet_enabled: boolean;
   integration_meraki_enabled: boolean;
   integration_netbird_enabled: boolean;
+  integration_vsphere_enabled: boolean;
   /** Domain WHOIS refresh cadence (hours). Beat ticks hourly; the
    *  task itself reads this on every fire so cadence changes take
    *  effect on the next tick without restarting beat. 1–168 h range
@@ -5476,6 +5578,7 @@ export interface DNSServerGroup {
   /** #1782 — set when catalog zones are on for a group with a driver that
    *  cannot do them (Technitium). */
   catalog_unsupported_warning?: string | null;
+  catalog_views_warning?: string | null;
   /** #1784 — set for a group holding the experimental `technitium_api`
    *  driver; says where an existing group falls outside its supported scope
    *  (second server, pools). #4565 — also set for a group holding views its
@@ -10031,6 +10134,29 @@ export const dhcpApi = {
   // its scope/device is gone (the scope-delete path handles that automatically).
   deleteLease: (serverId: string, leaseId: string) =>
     api.delete(`/dhcp/servers/${serverId}/leases/${leaseId}`),
+  // Fleet-wide exact-IP lease lookup (the IPAM row → lease hop, #1287).
+  findLeasesByIp: (ip: string) =>
+    api
+      .get<Page<DHCPLease>>("/dhcp/leases", { params: { ip, page_size: 20 } })
+      .then((r) => r.data),
+  // Re-provision a dynamic lease onto a static address (#1287). Preview is
+  // read-only; commit re-validates everything and is SuperAdmin-only.
+  previewReprovision: (
+    leaseId: string,
+    params?: { target_ip?: string; hostname?: string },
+  ) =>
+    api
+      .get<ReprovisionPlan>(`/dhcp/leases/${leaseId}/reprovision/preview`, {
+        params,
+      })
+      .then((r) => r.data),
+  commitReprovision: (
+    leaseId: string,
+    body: { target_ip: string; hostname?: string | null },
+  ) =>
+    api
+      .post<ReprovisionPlan>(`/dhcp/leases/${leaseId}/reprovision`, body)
+      .then((r) => r.data),
 
   // Per-server detail (powers the DHCP ServerDetailModal — issue #181)
   getServerPendingOps: (serverId: string, limit = 50) =>
@@ -10854,6 +10980,33 @@ export interface DHCPMACBlockWrite {
   expires_at?: string | null;
 }
 
+export interface ReprovisionPlan {
+  lease_id: string;
+  scope_id: string;
+  subnet: string;
+  mac_address: string;
+  old_ip: string;
+  old_hostname: string;
+  target_ip: string;
+  /** requested | reserved_pool | outside_dynamic_pools */
+  target_source: string;
+  target_reason: string;
+  hostname: string;
+  fqdn: string | null;
+  dns_create: string[];
+  dns_remove: string[];
+  ipam_remove: string[];
+  ipam_create: string;
+  /** kept_until_moved | removed_now */
+  old_lease: string;
+  servers: string[];
+  expected_move: string;
+  t1_at: string | null;
+  warnings: string[];
+  static_assignment_id?: string | null;
+  ip_address_id?: string | null;
+}
+
 export interface DHCPLease {
   id: string;
   server_id: string;
@@ -11197,7 +11350,8 @@ export interface DHCPActivityLogResponse extends AgentLogScopeEcho {
 }
 
 // On-demand top-N rollups computed against `dns_query_log_entry`
-// (24 h retention). One round trip returns three dimensions.
+// (kept for `log_retention_hours`, 24 h by default). One round trip
+// returns three dimensions.
 export interface DNSQueryAnalyticsRow {
   key: string;
   count: number;
@@ -12085,6 +12239,7 @@ export type IntegrationDashboardKind =
   | "fortinet"
   | "meraki"
   | "netbird"
+  | "vsphere"
   | "ddi_mirror";
 export interface IntegrationsDashboardTargetRow {
   id: string;
@@ -17286,6 +17441,127 @@ export const netbirdApi = {
         status: string;
         task_id: string;
       }>(`/netbird/instances/${id}/sync`)
+      .then((r) => r.data),
+};
+
+export interface VSphereDiscoveryVM {
+  vm: string;
+  name: string;
+  power_state: string;
+  guest_state: string;
+  nic_count: number;
+  ips: string[];
+  issue: string | null;
+  hint: string | null;
+}
+
+export interface VSphereDiscovery {
+  summary: {
+    vm_total: number;
+    vm_reporting: number;
+    vm_tools_not_running: number;
+    vm_powered_off: number;
+    vm_unreadable: number;
+    vm_no_ip: number;
+    host_total: number;
+    host_with_ip_name: number;
+    addresses_skipped_no_subnet: number;
+  };
+  vms: VSphereDiscoveryVM[];
+  generated_at: string;
+}
+
+export interface VSphereTarget {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  host: string;
+  port: number;
+  verify_tls: boolean;
+  ca_bundle_present: boolean;
+  username: string;
+  password_present: boolean;
+  ipam_space_id: string;
+  mirror_vms: boolean;
+  mirror_hosts: boolean;
+  sync_interval_seconds: number;
+  last_synced_at: string | null;
+  last_sync_error: string | null;
+  vcenter_version: string | null;
+  host_count: number | null;
+  vm_count: number | null;
+  last_discovery: VSphereDiscovery | null;
+  created_at: string;
+  modified_at: string;
+}
+
+export interface VSphereTargetCreate {
+  name: string;
+  description?: string;
+  enabled?: boolean;
+  host: string;
+  port?: number;
+  verify_tls?: boolean;
+  ca_bundle_pem?: string;
+  username: string;
+  password: string;
+  ipam_space_id: string;
+  mirror_vms?: boolean;
+  mirror_hosts?: boolean;
+  sync_interval_seconds?: number;
+}
+
+export interface VSphereTargetUpdate {
+  name?: string;
+  description?: string;
+  enabled?: boolean;
+  host?: string;
+  port?: number;
+  verify_tls?: boolean;
+  ca_bundle_pem?: string;
+  username?: string;
+  password?: string;
+  ipam_space_id?: string;
+  mirror_vms?: boolean;
+  mirror_hosts?: boolean;
+  sync_interval_seconds?: number;
+}
+
+export interface VSphereTestResult {
+  ok: boolean;
+  message: string;
+  vcenter_version: string | null;
+  host_count: number | null;
+  vm_count: number | null;
+}
+
+export const vsphereApi = {
+  listTargets: () =>
+    api.get<VSphereTarget[]>("/vsphere/targets").then((r) => r.data),
+  createTarget: (data: VSphereTargetCreate) =>
+    api.post<VSphereTarget>("/vsphere/targets", data).then((r) => r.data),
+  updateTarget: (id: string, data: VSphereTargetUpdate) =>
+    api.put<VSphereTarget>(`/vsphere/targets/${id}`, data).then((r) => r.data),
+  deleteTarget: (id: string) => api.delete(`/vsphere/targets/${id}`),
+  testConnection: (body: {
+    target_id?: string;
+    host?: string;
+    port?: number;
+    verify_tls?: boolean;
+    ca_bundle_pem?: string;
+    username?: string;
+    password?: string;
+  }) =>
+    api
+      .post<VSphereTestResult>("/vsphere/targets/test", body)
+      .then((r) => r.data),
+  syncNow: (id: string) =>
+    api
+      .post<{
+        status: string;
+        task_id: string;
+      }>(`/vsphere/targets/${id}/sync`)
       .then((r) => r.data),
 };
 

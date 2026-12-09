@@ -692,8 +692,9 @@ export function ReputationSection({ address }: { address: string }) {
   // not write on the address: an IPAM Editor holds the second and not the
   // first, so gating on the address's canEdit offered a check the server
   // refused (#1879's sweep).
+  const canWriteDnsbl = usePermissions().can("write", "dnsbl");
   const checkGate = permissionGate(
-    usePermissions().can("write", "dnsbl"),
+    canWriteDnsbl,
     "Requires write permission on DNSBL",
   );
   const { enabled } = useFeatureModules();
@@ -769,8 +770,10 @@ export function ReputationSection({ address }: { address: string }) {
         </div>
       ) : entries.length === 0 ? (
         <div className="rounded border border-dashed px-2 py-1.5 text-[11px] text-muted-foreground">
-          No blocklists are enabled. Enable lists in Administration → DNS
-          Blocklists to check this IP.
+          No blocklists are enabled.{" "}
+          {canWriteDnsbl
+            ? "Enable lists in Administration → DNS Blocklists to check this IP."
+            : "A user with write permission on DNS blocklists can enable lists in Administration → DNS Blocklists to check this IP."}
         </div>
       ) : (
         <div className="space-y-1">
@@ -1220,7 +1223,7 @@ function MulticastMembershipRow({
 // and looks up the device class via fingerbank. For now Phase 1 owns
 // the whole block.
 
-function DeviceProfileSection({
+export function DeviceProfileSection({
   addr,
   canEdit,
 }: {
@@ -1237,6 +1240,15 @@ function DeviceProfileSection({
   const nmapOn = useModuleOn("tools.nmap");
   const scanPerms = usePermissions();
   const canReadScans = scanPerms.can("read", "manage_nmap_scans") && nmapOn;
+  // The dialog withholds edit (and so Re-profile now) from a network,
+  // broadcast, orphan or lease-mirrored address whoever reads it
+  // (IPAMPage's canEdit), so the empty line names no one who may run a
+  // scan from here for such an address (#5391).
+  const statusLocked =
+    addr.status === "network" ||
+    addr.status === "broadcast" ||
+    addr.status === "orphan" ||
+    !!addr.auto_from_lease;
   const scansUnavailable = nmapOn
     ? (scanPerms.unanswered ??
       "You don't have permission to see this IP's profile scan.")
@@ -1521,9 +1533,17 @@ function DeviceProfileSection({
                   ? (scanPerms.unanswered ??
                     "You don't have permission to run or see profile scans.")
                   : "Nmap scanning is turned off."
-                : dhcpOn
-                  ? `Auto-profiling triggers on a fresh DHCP lease when the subnet's "Device profiling" toggle is enabled, or run one ad-hoc via the button above.`
-                  : "Run one ad-hoc via the button above."}
+                : !canEdit && statusLocked
+                  ? dhcpOn
+                    ? `Auto-profiling triggers on a fresh DHCP lease when the subnet's "Device profiling" toggle is enabled.`
+                    : null
+                  : !canEdit
+                    ? dhcpOn
+                      ? `Auto-profiling triggers on a fresh DHCP lease when the subnet's "Device profiling" toggle is enabled. A user with write permission on the address can run one ad-hoc.`
+                      : "A user with write permission on the address can run one ad-hoc."
+                    : dhcpOn
+                      ? `Auto-profiling triggers on a fresh DHCP lease when the subnet's "Device profiling" toggle is enabled, or run one ad-hoc via the button above.`
+                      : "Run one ad-hoc via the button above."}
             </p>
           );
         }

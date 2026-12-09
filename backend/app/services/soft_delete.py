@@ -1277,7 +1277,16 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
             )
         ).scalar_one_or_none()
         if existing is not None:
-            return "An active DHCP scope already exists for this group + subnet"
+            # Name the holder (#5504) so the operator can open it, remove it
+            # and retry; an unnamed scope is told by its id. Deactivating it
+            # would not help: this check counts inactive scopes too.
+            label = f"{existing.name!r}" if existing.name else str(existing.id)
+            subnet = await db.get(Subnet, existing.subnet_id)
+            where = f" on {subnet.network}" if subnet is not None else ""
+            return (
+                f"An active DHCP scope already exists for this group + subnet: "
+                f"scope {label}{where}. Remove it first, then restore this scope."
+            )
         # #844's group-wide prefix guard, the one create and the inactive →
         # active flip run (#2733). A trashed scope frees its prefix in the
         # group, so a scope on the same CIDR of another IP space may have been
