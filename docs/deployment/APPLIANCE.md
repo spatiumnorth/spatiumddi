@@ -1725,7 +1725,7 @@ The in-process watchdog is the one layer the appliance ships; the external host-
 
 Cache invalidates on `apply_role_assignment` running (state just changed → re-probe next heartbeat rather than wait 5 min).
 
-**No external watchdog ships.** An earlier design had a host-side script and a systemd timer restart the supervisor container, but the appliance carries neither: its systemd timers are chrony-status, firewall-revert, helm-stuck-recover, image-prune and webui-selfcheck, and the image has no Docker for such a unit to require. The supervisor runs as a pod of a k3s DaemonSet, so a crashed process is restarted by the kubelet. What remains of the idea:
+**No external watchdog ships.** An earlier design had a host-side script and a systemd timer restart the supervisor container, but the appliance carries neither: its systemd timers are chrony-status, firewall-revert, helm-stuck-recover, image-prune, netif-tick, smart-collect and webui-selfcheck, and the image has no Docker for such a unit to require. The supervisor runs as a pod of a k3s DaemonSet, so a crashed process is restarted by the kubelet. What remains of the idea:
 
 - The supervisor stamps `/var/persist/spatium-supervisor/last-loop-at` at the top of every heartbeat-loop iteration.
 - The physical console reads that file for its `Watchdog` line: green `Loop ticking`, yellow `Loop stale`. It also shows a red `Restart cap hit` when `/var/lib/spatiumddi/release-state/supervisor-watchdog-alert` exists, but nothing on the appliance writes that file, so you should not see it.
