@@ -59,6 +59,7 @@ ADDRESS_COLUMNS = [
     "hostname",
     "fqdn",
     "mac_address",
+    "duid",
     "description",
     "icon",
     "last_seen_at",
@@ -197,6 +198,7 @@ async def _collect(
                     "hostname": a.hostname,
                     "fqdn": current_fqdn(a.hostname, a.fqdn),
                     "mac_address": str(a.mac_address) if a.mac_address else None,
+                    "duid": a.duid,
                     "description": a.description,
                     # #5022 — the explicit icon only; an automatic one is
                     # derived on read and would pin on import.
