@@ -3852,7 +3852,7 @@ function IntegrationsPanel({
     vsphereTargets.length +
     ddiMirrorTargets.length;
   return (
-    <div className="rounded-lg border bg-card">
+    <div className="overflow-hidden rounded-lg border bg-card">
       <div className="flex items-center justify-between border-b px-4 py-2.5">
         <div className="flex items-center gap-2">
           <Plug className="h-3.5 w-3.5 text-muted-foreground" />
