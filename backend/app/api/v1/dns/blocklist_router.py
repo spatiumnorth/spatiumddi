@@ -597,7 +597,12 @@ async def _refuse_blocklist_inert_groups(db: DB, group_ids: set[uuid.UUID]) -> N
         )
 
 
-async def _inert_group_names(db: DB, group_ids: set[uuid.UUID]) -> dict[uuid.UUID, str]:
+async def _inert_group_names(
+    db: DB, group_ids: set[uuid.UUID], *, include_empty: bool = False
+) -> dict[uuid.UUID, str]:
+    """Groups among ``group_ids`` that render no blocklist. A group with no
+    server renders nothing too, but assigning to one stays allowed (the server
+    may come later), so only the warning passes ``include_empty`` (#5394)."""
     if not group_ids:
         return {}
     rows = (
@@ -608,7 +613,9 @@ async def _inert_group_names(db: DB, group_ids: set[uuid.UUID]) -> dict[uuid.UUI
     capable: dict[uuid.UUID, bool] = {}
     for gid, driver in rows:
         capable[gid] = capable.get(gid, False) or blocklist_capable(driver)
-    inert = {gid for gid, ok in capable.items() if not ok}
+    inert = {
+        gid for gid in (group_ids if include_empty else capable) if not capable.get(gid, False)
+    }
     if not inert:
         return {}
     rows = (
@@ -627,7 +634,7 @@ async def _with_memory_warnings(db: DB, lists: list[DNSBlockList]) -> list[Block
         db, [gid for bl in lists for gid in sorted(_blocklist_group_ids(bl))]
     )
     inert_by_id = await _inert_group_names(
-        db, {gid for bl in lists for gid in _blocklist_group_ids(bl)}
+        db, {gid for bl in lists for gid in _blocklist_group_ids(bl)}, include_empty=True
     )
     for resp, bl in zip(out, lists, strict=True):
         hit = next((warns[g] for g in sorted(_blocklist_group_ids(bl)) if g in warns), None)

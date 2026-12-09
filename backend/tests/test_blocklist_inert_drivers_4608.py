@@ -90,7 +90,8 @@ async def test_capable_and_mixed_groups_accepted(
         headers=h,
     )
     assert r.status_code == 200, r.text
-    assert r.json()["unapplied_warning"] is None
+    # Accepted, but the group with no server is named as rendering nothing (#5394).
+    assert r.json()["unapplied_warning"].endswith("empty4608.")
 
 
 @pytest.mark.asyncio
@@ -114,3 +115,19 @@ async def test_stored_assignment_warns_and_stays_removable(
     r = await client.put(url, json={"remove_server_group_ids": [str(g.id)]}, headers=h)
     assert r.status_code == 200
     assert r.json()["unapplied_warning"] is None
+
+
+@pytest.mark.asyncio
+async def test_group_with_no_server_warns_5394(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _admin(db_session)
+    empty = await _group(db_session, "empty5394")
+    lid = await _list(client, h)
+    r = await client.put(
+        f"/api/v1/dns/blocklists/{lid}/assignments",
+        json={"server_group_ids": [str(empty.id)]},
+        headers=h,
+    )
+    assert r.status_code == 200, r.text
+    assert "empty5394" in r.json()["unapplied_warning"]
