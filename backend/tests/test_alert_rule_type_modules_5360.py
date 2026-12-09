@@ -77,3 +77,22 @@ async def test_circuit_alert_resolves_when_circuits_module_turns_off(
         assert events[0].resolved_at is not None
     finally:
         feature_modules.invalidate_cache()
+
+
+async def test_child_module_rule_type_resolves_off_with_parent(
+    db_session: AsyncSession,
+) -> None:
+    """``ip_blocklisted`` belongs to security.dnsbl, which requires core.dns:
+    the resolved set (not the raw row) decides, so DNS off turns it off too."""
+    assert alerts_svc.rule_type_module(alerts_svc.RULE_TYPE_IP_BLOCKLISTED) == "security.dnsbl"
+    try:
+        await _set_module(db_session, "core.dns", True)
+        await _set_module(db_session, "security.dnsbl", True)
+        enabled = await feature_modules.get_enabled_modules(db_session)
+        assert "security.dnsbl" in enabled
+
+        await _set_module(db_session, "core.dns", False)
+        enabled = await feature_modules.get_enabled_modules(db_session)
+        assert "security.dnsbl" not in enabled
+    finally:
+        feature_modules.invalidate_cache()
