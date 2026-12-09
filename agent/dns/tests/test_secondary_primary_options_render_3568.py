@@ -196,3 +196,22 @@ def test_tls_only_without_a_dot_listener_falls_back_to_plain(tmp_path: Path) -> 
 def test_flag_off_renders_no_transport(tmp_path: Path) -> None:
     conf = _render(tmp_path, _dot_bundle([]))
     assert "transport tls" not in conf
+
+
+def test_tls_only_reaches_the_catalog_zone_too(tmp_path: Path) -> None:
+    # The catalog's own allow-transfer overrides the options clause, so it
+    # must carry the transport too; its allow-query stays transport-free.
+    b = _dot_bundle([], allow_transfer_tls_only=True)
+    b["catalog"] = {"mode": "producer", "zone_name": "cat.test.", "members": []}
+    conf = _render(tmp_path, b)
+    line = next(ln for ln in conf.splitlines() if ln.startswith('zone "cat.test."'))
+    assert "allow-transfer transport tls {" in line
+    assert "allow-query {" in line and "allow-query transport" not in line
+
+
+def test_catalog_stays_plain_with_the_flag_off(tmp_path: Path) -> None:
+    b = _dot_bundle([])
+    b["catalog"] = {"mode": "producer", "zone_name": "cat.test.", "members": []}
+    conf = _render(tmp_path, b)
+    line = next(ln for ln in conf.splitlines() if ln.startswith('zone "cat.test."'))
+    assert "transport tls" not in line

@@ -4139,7 +4139,9 @@ class Bind9Driver(DriverBase):
             # grant as the member zones, the group's TSIG keys plus the
             # operator's ``allow_transfer``, for transfers and for queries
             # (a secondary's SOA refresh check is a query, so
-            # ``allow-query { none; }`` would stall it).
+            # ``allow-query { none; }`` would stall it). Its own clause
+            # overrides the options one, so it takes the TLS-only flag too,
+            # or a key holder could fetch the inventory over plain TCP (#3568).
             catalog = bundle.get("catalog") or None
             if catalog and catalog.get("mode") == "producer":
                 cname = catalog["zone_name"]
@@ -4147,7 +4149,7 @@ class Bind9Driver(DriverBase):
                 abs_zfile = self.state_dir / self.rendered_dir_name / rel
                 conf += (
                     f'zone "{cname}" {{ type master; file "{abs_zfile}"; '
-                    f"{_render_allow_transfer(opts.get('allow_transfer'), key_grants)}"
+                    f"{_render_allow_transfer(opts.get('allow_transfer'), key_grants, xfer_tls_only)}"
                     f"{_render_allow_transfer(opts.get('allow_transfer'), key_grants, clause='allow-query')}"
                     "notify yes; };\n"
                 )
