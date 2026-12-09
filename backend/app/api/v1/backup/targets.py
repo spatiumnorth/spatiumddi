@@ -996,8 +996,9 @@ async def list_target_archives(
             detail=(
                 f"SpatiumDDI cannot list the archives at a {row.kind} destination: "
                 "the receiver has no listing verb, so an empty list would not mean it "
-                "holds none. Check the receiver itself; the last successful run's "
-                "archive is named on the destination row."
+                "holds none. Check the receiver itself. The destination row names "
+                "the archive its last run wrote only when that run succeeded; a "
+                "failed run clears it."
             ),
         )
     try:
