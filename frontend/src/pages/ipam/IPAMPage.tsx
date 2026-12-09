@@ -13,6 +13,7 @@ import { FormError } from "@/components/ui/form-error";
 import { DHCPSubnetPanel } from "@/pages/dhcp/DHCPSubnetPanel";
 import { CreateScopeModal } from "@/pages/dhcp/CreateScopeModal";
 import { Field } from "@/pages/dhcp/_shared";
+import { ReprovisionAddressModal } from "@/pages/dhcp/ReprovisionLeaseModal";
 import { IconCell } from "@/components/icons/IconCell";
 import { IconField } from "@/components/icons/IconField";
 import { SHOW_ICONS_KEY, useLocalBoolPref } from "@/lib/useLocalPref";
@@ -124,7 +125,7 @@ import {
   handleApprovalQueued,
 } from "@/lib/approvalQueue";
 import { cascadeList } from "@/lib/delete-cascade";
-import { copyToClipboard } from "@/lib/clipboard";
+import { copyOrAlert, copyToClipboard } from "@/lib/clipboard";
 import {
   customFieldChecked,
   customFieldDisplay,
@@ -1310,7 +1311,7 @@ function DnsSettingsSection({
   // (#5006). The server still decides which zones come back.
   const subnetWriter = !!subnetId && can("write", "subnet", subnetId);
   const canListZones = canReadZones || subnetWriter;
-  const { data: allGroups = [] } = useQuery({
+  const { data: allGroups = [], error: allGroupsError } = useQuery({
     queryKey: ["dns-groups"],
     queryFn: dnsApi.listGroups,
     enabled: dnsOn && canReadGroups,
@@ -1450,7 +1451,9 @@ function DnsSettingsSection({
             </select>
           ) : allGroups.length === 0 ? (
             <p className="text-xs text-muted-foreground italic">
-              No groups configured.
+              <ListEmpty error={allGroupsError} what="the DNS server groups">
+                No groups configured.
+              </ListEmpty>
             </p>
           ) : (
             <select
@@ -1626,7 +1629,7 @@ function DhcpSettingsSection({
   // never as "No DHCP server groups configured.".
   const dhcpPerms = usePermissions();
   const canReadGroups = dhcpPerms.can("read", "dhcp_server");
-  const { data: allGroups = [] } = useQuery({
+  const { data: allGroups = [], error: allGroupsError } = useQuery({
     queryKey: ["dhcp-groups"],
     queryFn: () => dhcpApi.listGroups(),
     staleTime: 0,
@@ -1724,7 +1727,9 @@ function DhcpSettingsSection({
             </select>
           ) : allGroups.length === 0 ? (
             <p className="text-xs text-muted-foreground italic">
-              No DHCP server groups configured.
+              <ListEmpty error={allGroupsError} what="the DHCP server groups">
+                No DHCP server groups configured.
+              </ListEmpty>
             </p>
           ) : (
             <select
@@ -5702,6 +5707,8 @@ export function SubnetDetail({
 
   const [editingAddress, setEditingAddress] = useState<IPAddress | null>(null);
   const [viewingAddress, setViewingAddress] = useState<IPAddress | null>(null);
+  // #1287 — re-provision a lease-mirror row onto a static address.
+  const [reprovisionIp, setReprovisionIp] = useState<string | null>(null);
   const [scanFromDetail, setScanFromDetail] = useState<IPAddress | null>(null);
   const [showFilters, setShowFilters] = useState(false);
   // Per-user sticky toggle to hide the protocol-padding rows (network /
@@ -7835,13 +7842,13 @@ export function SubnetDetail({
                             <ContextMenuLabel>{addr.address}</ContextMenuLabel>
                             <ContextMenuSeparator />
                             <ContextMenuItem
-                              onSelect={() => copyToClipboard(addr.address)}
+                              onSelect={() => void copyOrAlert(addr.address)}
                             >
                               Copy IP
                             </ContextMenuItem>
                             {addr.fqdn && (
                               <ContextMenuItem
-                                onSelect={() => copyToClipboard(addr.fqdn!)}
+                                onSelect={() => void copyOrAlert(addr.fqdn!)}
                               >
                                 Copy FQDN
                               </ContextMenuItem>
@@ -7849,7 +7856,7 @@ export function SubnetDetail({
                             {addr.mac_address && (
                               <ContextMenuItem
                                 onSelect={() =>
-                                  copyToClipboard(addr.mac_address!)
+                                  void copyOrAlert(addr.mac_address!)
                                 }
                               >
                                 Copy MAC
@@ -7906,6 +7913,15 @@ export function SubnetDetail({
                                 <ContextMenuItem disabled>
                                   Managed by DHCP — read-only
                                 </ContextMenuItem>
+                                {perms.isSuperadmin && (
+                                  <ContextMenuItem
+                                    onSelect={() =>
+                                      setReprovisionIp(addr.address)
+                                    }
+                                  >
+                                    Re-provision to static…
+                                  </ContextMenuItem>
+                                )}
                               </>
                             )}
                           </ContextMenuContent>
@@ -8053,6 +8069,12 @@ export function SubnetDetail({
         <EditAddressModal
           address={editingAddress}
           onClose={() => setEditingAddress(null)}
+        />
+      )}
+      {reprovisionIp && (
+        <ReprovisionAddressModal
+          ip={reprovisionIp}
+          onClose={() => setReprovisionIp(null)}
         />
       )}
       {viewingAddress && (
@@ -9275,9 +9297,14 @@ function EditSubnetModalForm({
       };
       const diff = changedFields(was, body);
       // The API replaces the whole map it is sent: apply only the keys this
-      // dialog changed onto what is stored now (#5084).
-      await mergeMapsIntoDiff(diff, was, body, () =>
-        ipamApi.getSubnet(subnet.id),
+      // dialog changed onto what is stored now (#5084); the additional zone ids
+      // are a set, so only the zones added or removed are applied (#5389).
+      await mergeMapsIntoDiff(
+        diff,
+        was,
+        body,
+        () => ipamApi.getSubnet(subnet.id),
+        ["dns_additional_zone_ids"],
       );
       if (manageAuto !== undefined)
         Object.assign(diff, { manage_auto_addresses: manageAuto });
@@ -13077,8 +13104,8 @@ export function ConfirmDestroyModal({
 
 /** Resolves ``space.vrf_id`` against the VRF list (cached) and renders the
  * linked VRF's name + RD + RTs as badges. Falls back to the legacy freeform
- * ``vrf_name`` / ``route_distinguisher`` / ``route_targets`` columns for
- * backward-compat with rows created before issue #86 phase 1. */
+ * ``vrf_name`` / ``route_distinguisher`` / ``route_targets`` columns only for
+ * a space with no ``vrf_id`` (rows created before issue #86 phase 1). */
 export function SpaceVrfBadges({
   space,
   onEdit,
@@ -13105,12 +13132,19 @@ export function SpaceVrfBadges({
     ? (vrfs ?? []).find((v) => v.id === space.vrf_id)
     : null;
 
-  const vrfName = linkedVrf?.name ?? space.vrf_name ?? null;
+  // The freeform columns are the pre-#86 values and nothing updates them
+  // when the space is relinked, so they are read only for a space with no
+  // VRF link (#5398). A linked space whose VRF is unreadable shows the
+  // "linked, not shown" chip and no old name / RD / targets.
+  const legacy = !space.vrf_id;
+  const vrfName = linkedVrf?.name ?? (legacy ? space.vrf_name : null) ?? null;
   const rd =
-    linkedVrf?.route_distinguisher ?? space.route_distinguisher ?? null;
+    linkedVrf?.route_distinguisher ??
+    (legacy ? space.route_distinguisher : null) ??
+    null;
   const importTargets = linkedVrf?.import_targets ?? null;
   const exportTargets = linkedVrf?.export_targets ?? null;
-  const legacyTargets = !linkedVrf ? (space.route_targets ?? null) : null;
+  const legacyTargets = legacy ? (space.route_targets ?? null) : null;
 
   const hasAny =
     vrfName ||
@@ -13355,8 +13389,15 @@ function EditSpaceModalForm({
       );
       // The API replaces the whole tag map it is sent: apply only the tags
       // this dialog changed onto what is stored now (#5084).
-      await mergeMapsIntoDiff(diff, { tags: space.tags ?? {} }, now, () =>
-        ipamApi.getSpace(space.id),
+      await mergeMapsIntoDiff(
+        diff,
+        {
+          tags: space.tags ?? {},
+          dns_additional_zone_ids: space.dns_additional_zone_ids ?? [],
+        },
+        now,
+        () => ipamApi.getSpace(space.id),
+        ["dns_additional_zone_ids"],
       );
       if (Object.keys(diff).length === 0) return space;
       return ipamApi.updateSpace(space.id, diff);
@@ -14348,8 +14389,15 @@ function EditBlockModalForm({
       };
       const diff = changedFields(was, now);
       // The API replaces the whole map it is sent: apply only the keys this
-      // dialog changed onto what is stored now (#5084).
-      await mergeMapsIntoDiff(diff, was, now, () => ipamApi.getBlock(block.id));
+      // dialog changed onto what is stored now (#5084); the additional zone ids
+      // are a set, so only the zones added or removed are applied (#5389).
+      await mergeMapsIntoDiff(
+        diff,
+        was,
+        now,
+        () => ipamApi.getBlock(block.id),
+        ["dns_additional_zone_ids"],
+      );
       // A blanked name is dropped from the body as it always was (a block
       // keeps its name); it is not a change to send.
       if (diff.name === undefined) delete diff.name;

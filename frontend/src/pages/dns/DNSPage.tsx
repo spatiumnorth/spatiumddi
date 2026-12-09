@@ -1,3 +1,4 @@
+import { recordTypeServable } from "@/lib/recordTypeGates";
 import { isNameTargetType, resolveTarget } from "@/lib/dns-target";
 import {
   armRemovalFocus,
@@ -37,7 +38,7 @@ import {
 } from "@tanstack/react-query";
 import { ZoneSerialsLine } from "./ZoneSerialsLine";
 import { servedApexWords } from "./servedApexWords";
-import { ListReadError } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import {
   Globe,
   Plus,
@@ -150,6 +151,7 @@ import {
   formatDialogError,
   tlsCertsApi,
   type DNSServerOptions,
+  type DNSTrustAnchor,
   type DNSServerGroup,
   type DNSServer,
   type DNSZone,
@@ -177,7 +179,7 @@ import {
 } from "@/lib/blocklistFeedSkipped";
 import { ResizablePane } from "@/components/ui/resizable-pane";
 import { isRefused } from "@/lib/refusal";
-import { copyToClipboard } from "@/lib/clipboard";
+import { copyOrAlert, copyToClipboard } from "@/lib/clipboard";
 import { useSecretCloseGuard } from "@/hooks/useSecretCloseGuard";
 import {
   DNS_TTL_MAX,
@@ -2081,14 +2083,15 @@ function ServerModalForm({ groupId, server, onClose }: ServerModalProps) {
           <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-800 dark:text-emerald-300">
             <strong>Technitium (remote API) — Experimental in 1.0:</strong> one
             server per group, zones SpatiumDDI creates, no DNS pools and no
-            group or zone options (the API refuses them). Agentless. For a
-            Technitium server <em>you already run</em> — nothing is deployed,
-            and record CRUD runs from the SpatiumDDI control plane against its
-            HTTP API. Enter the API URL and a permanent token below; they're
-            stored Fernet-encrypted and never returned by the API. Use the
-            agent-managed <code>technitium</code> driver instead if you want
-            SpatiumDDI to run the daemon. DNSSEC, forwarders and the native
-            blocklists are agent-managed only for now.
+            group options or zone transfer / notify / query ACLs (the API
+            refuses them). Agentless. For a Technitium server{" "}
+            <em>you already run</em> — nothing is deployed, and record CRUD runs
+            from the SpatiumDDI control plane against its HTTP API. Enter the
+            API URL and a permanent token below; they're stored Fernet-encrypted
+            and never returned by the API. Use the agent-managed{" "}
+            <code>technitium</code> driver instead if you want SpatiumDDI to run
+            the daemon. DNSSEC, forwarders and the native blocklists are
+            agent-managed only for now.
           </div>
         )}
         {cloudDriver && (
@@ -2817,8 +2820,11 @@ function DnssecCard({
             : unmanagedNote}
         </div>
       )}
-      <div className="flex items-center justify-between gap-3">
-        <div>
+      <div
+        data-testid="dnssec-card-header"
+        className="flex flex-wrap items-center justify-between gap-3"
+      >
+        <div className="min-w-0 flex-1 basis-48">
           <div className="text-sm font-medium">DNSSEC</div>
           <div className="text-xs text-muted-foreground">
             {enabled ? (
@@ -2848,7 +2854,10 @@ function DnssecCard({
             )}
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div
+          data-testid="dnssec-card-actions"
+          className="flex min-w-0 max-w-full flex-wrap items-center gap-2 [&>button]:shrink-0 [&>button]:whitespace-nowrap"
+        >
           {enabled ? (
             <>
               <button
@@ -2880,7 +2889,7 @@ function DnssecCard({
               <select
                 value={policyId}
                 onChange={(e) => setPolicyId(e.target.value)}
-                className="rounded border bg-background px-2 py-1 text-xs"
+                className="min-w-0 max-w-full rounded border bg-background px-2 py-1 text-xs"
                 aria-label="DNSSEC signing policy"
                 title="DNSSEC signing policy (applied by BIND9 and Technitium; PowerDNS ignores it)"
                 {...permissionGate(isSuperadmin, NEEDS_SUPERADMIN)}
@@ -3134,17 +3143,15 @@ function ZoneModalForm({
   const [pickedTtl, setPickedTtl] = useState<string | null>(
     zone ? String(zone.ttl ?? 3600) : null,
   );
-  // The agentless Technitium driver applies only a Primary zone at the
-  // stock TTL (above), so a stored default it would refuse is not offered.
+  // The agentless Technitium driver applies only a Primary zone, so a stored
+  // default zone type it would refuse is not offered.
   const zoneType =
     pickedZoneType ??
     (technitiumApi || powerdns
       ? "primary"
       : (dnsDefaults?.dns_default_zone_type ?? "primary"));
   const setZoneType = setPickedZoneType;
-  const ttl =
-    pickedTtl ??
-    String(technitiumApi ? 3600 : (dnsDefaults?.dns_default_ttl ?? 3600));
+  const ttl = pickedTtl ?? String(dnsDefaults?.dns_default_ttl ?? 3600);
   const setTtl = setPickedTtl;
   // #1310 — on create, a primary zone's Kind follows its name until the
   // operator picks one. A name under in-addr.arpa / ip6.arpa is a
@@ -3253,7 +3260,7 @@ function ZoneModalForm({
   // On edit only a changed value is held to it (the API's rule too): a zone
   // stored before the check re-sends its value on every save, and an edit to
   // its TTL must still go through. Such a value is flagged, not blocked.
-  const primaryNsErr = technitiumApi ? null : primaryNsError(primaryNs);
+  const primaryNsErr = primaryNsError(primaryNs);
   const primaryNsBlocks =
     primaryNsErr !== null && (!zone || primaryNs !== (zone.primary_ns ?? ""));
 
@@ -3279,7 +3286,6 @@ function ZoneModalForm({
     // #2075 — a Primary NS that is not a host name stops BIND loading the
     // zone; a stored legacy value saved unchanged is let through (flagged).
     if (primaryNsBlocks && primaryNsErr) problems.push(primaryNsErr);
-    // #2073 / #2074 — the hidden field (technitium_api) keeps its default.
     const zoneTtl = parseTtlInput(ttl);
     if (zoneTtl === null || typeof zoneTtl === "string") {
       problems.push(`Default TTL ${zoneTtl ?? "is required"}`);
@@ -3569,62 +3575,50 @@ function ZoneModalForm({
             </select>
           </Field>
         )}
-        {technitiumApi && (
-          <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
-            This group runs the experimental <code>technitium_api</code> driver,
-            which writes only the zone itself: Primary NS, admin email and the
-            default TTL are not sent to the Technitium server, so they are not
-            editable here.
-          </p>
-        )}
-        {!technitiumApi && (
-          <div className="grid grid-cols-2 gap-3">
-            <Field label="Primary NS">
-              <input
-                className={inputCls}
-                value={primaryNs}
-                onChange={(e) => setPrimaryNs(e.target.value)}
-                placeholder="ns1.example.com."
-                aria-invalid={primaryNsBlocks || undefined}
-              />
-              {primaryNsErr &&
-                (primaryNsBlocks ? (
-                  <p className="text-xs text-destructive mt-0.5">
-                    {primaryNsErr}
-                  </p>
-                ) : (
-                  <p className="text-xs text-amber-600 dark:text-amber-400 mt-0.5">
-                    {primaryNsErr}. Stored before this was checked; a BIND9
-                    server serves the zone&apos;s first NS record (or
-                    ns1.&lt;zone&gt;) in its place. Change it to a host name.
-                  </p>
-                ))}
-            </Field>
-            <Field label="Admin Email">
-              <input
-                className={inputCls}
-                value={adminEmail}
-                onChange={(e) => setAdminEmail(e.target.value)}
-                placeholder="hostmaster.example.com."
-              />
-            </Field>
-          </div>
-        )}
         <div className="grid grid-cols-2 gap-3">
-          {!technitiumApi && (
-            <Field label="Default TTL (seconds)">
-              <input
-                type="number"
-                min={0}
-                max={DNS_TTL_MAX}
-                step={1}
-                className={inputCls}
-                value={ttl}
-                onChange={(e) => setTtl(e.target.value)}
-                placeholder="3600"
-              />
-            </Field>
-          )}
+          <Field label="Primary NS">
+            <input
+              className={inputCls}
+              value={primaryNs}
+              onChange={(e) => setPrimaryNs(e.target.value)}
+              placeholder="ns1.example.com."
+              aria-invalid={primaryNsBlocks || undefined}
+            />
+            {primaryNsErr &&
+              (primaryNsBlocks ? (
+                <p className="text-xs text-destructive mt-0.5">
+                  {primaryNsErr}
+                </p>
+              ) : (
+                <p className="text-xs text-amber-600 dark:text-amber-400 mt-0.5">
+                  {primaryNsErr}. Stored before this was checked; a BIND9 server
+                  serves the zone&apos;s first NS record (or ns1.&lt;zone&gt;)
+                  in its place. Change it to a host name.
+                </p>
+              ))}
+          </Field>
+          <Field label="Admin Email">
+            <input
+              className={inputCls}
+              value={adminEmail}
+              onChange={(e) => setAdminEmail(e.target.value)}
+              placeholder="hostmaster.example.com."
+            />
+          </Field>
+        </div>
+        <div className="grid grid-cols-2 gap-3">
+          <Field label="Default TTL (seconds)">
+            <input
+              type="number"
+              min={0}
+              max={DNS_TTL_MAX}
+              step={1}
+              className={inputCls}
+              value={ttl}
+              onChange={(e) => setTtl(e.target.value)}
+              placeholder="3600"
+            />
+          </Field>
           <Field label="DNSSEC">
             {zone ? (
               <div className="mt-1 text-xs text-muted-foreground">
@@ -3843,9 +3837,20 @@ function RecordModalForm({
   // #3637 — a LUA snippet runs inside pdns_server, so writing one is
   // superadmin-only on the server (create and change of its value).
   const { isSuperadmin: canWriteLua } = usePermissions();
-  const recordTypes = canWriteLua
-    ? RECORD_TYPES
-    : RECORD_TYPES.filter((t) => t !== "LUA" || type === "LUA");
+  const { data: groupListForTypes } = useQuery({
+    queryKey: ["dns-groups"],
+    queryFn: () => dnsApi.listGroups(),
+    staleTime: 30_000,
+  });
+  const driversForTypes =
+    groupListForTypes?.find((g) => g.id === groupId)?.server_drivers ?? [];
+  // #1778 — don't offer a type the group's drivers can't serve (the API 422s
+  // it); the record's own type stays so an existing row can still be edited.
+  const recordTypes = (
+    canWriteLua
+      ? RECORD_TYPES
+      : RECORD_TYPES.filter((t) => t !== "LUA" || type === "LUA")
+  ).filter((t) => t === type || recordTypeServable(t, driversForTypes));
   // #5021 — what a name target (CNAME / MX / ...) resolves to in this zone.
   const nameTarget = isNameTargetType(type)
     ? resolveTarget(value, zoneName)
@@ -6246,12 +6251,12 @@ export function ZoneDetailView({
                         </ContextMenuLabel>
                         <ContextMenuSeparator />
                         <ContextMenuItem
-                          onSelect={() => copyToClipboard(r.name)}
+                          onSelect={() => void copyOrAlert(r.name)}
                         >
                           Copy Name
                         </ContextMenuItem>
                         <ContextMenuItem
-                          onSelect={() => copyToClipboard(r.value)}
+                          onSelect={() => void copyOrAlert(r.value)}
                         >
                           Copy Value
                         </ContextMenuItem>
@@ -7000,7 +7005,11 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
     },
   });
 
-  const { data: servers = [], isFetching } = useQuery({
+  const {
+    data: servers = [],
+    isFetching,
+    error: serversError,
+  } = useQuery({
     queryKey: ["dns-servers", group.id],
     queryFn: () => dnsApi.listServers(group.id),
     // Refetch frequently so the health dot stays fresh as the Celery
@@ -7118,9 +7127,11 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
       )}
       {servers.length === 0 && !isFetching && (
         <p className="text-sm text-muted-foreground italic">
-          No servers.
-          {!serverGate.disabled &&
-            " Add one manually or start a DNS agent container."}
+          <ListEmpty error={serversError} what="the servers">
+            No servers.
+            {!serverGate.disabled &&
+              " Add one manually or start a DNS agent container."}
+          </ListEmpty>
         </p>
       )}
       <div className="space-y-2">
@@ -8964,6 +8975,176 @@ export function RevealedSecretModal({
 
 // ── Options Tab ───────────────────────────────────────────────────────────────
 
+/** Trust anchors for ``dnssec-validation yes`` (#3572). Adds and deletes go
+ *  straight to the API (they are their own rows, not part of the options
+ *  PUT); the server holds every rule, this only pre-checks the obvious. */
+function TrustAnchorEditor({
+  groupId,
+  anchors,
+  locked,
+  canWrite,
+}: {
+  groupId: string;
+  anchors: DNSTrustAnchor[];
+  locked: boolean;
+  canWrite: boolean;
+}) {
+  const qc = useQueryClient();
+  const [zone, setZone] = useState(".");
+  const [algorithm, setAlgorithm] = useState("8");
+  const [keyTag, setKeyTag] = useState("");
+  const [publicKey, setPublicKey] = useState("");
+  const [initialKey, setInitialKey] = useState(true);
+  const [localErr, setLocalErr] = useState<string | null>(null);
+  const refresh = () =>
+    qc.invalidateQueries({ queryKey: ["dns-options", groupId] });
+  const addMut = useMutation({
+    mutationFn: (d: Omit<DNSTrustAnchor, "id" | "added_at">) =>
+      dnsApi.addTrustAnchor(groupId, d),
+    onSuccess: () => {
+      refresh();
+      setKeyTag("");
+      setPublicKey("");
+    },
+  });
+  const delMut = useMutation({
+    mutationFn: (id: string) => dnsApi.deleteTrustAnchor(groupId, id),
+    onSuccess: refresh,
+  });
+  function add() {
+    setLocalErr(null);
+    const tag = Number(keyTag);
+    if (
+      keyTag.trim() === "" ||
+      !Number.isInteger(tag) ||
+      tag < 0 ||
+      tag > 65535
+    )
+      return setLocalErr("Key tag must be a whole number from 0 to 65535.");
+    const alg = Number(algorithm);
+    if (!Number.isInteger(alg) || alg < 1 || alg > 255)
+      return setLocalErr(
+        "Algorithm must be a DNSSEC algorithm number (1-255).",
+      );
+    if (!/^[A-Za-z0-9+/\s]+={0,2}$/.test(publicKey.trim()))
+      return setLocalErr("Public key must be the base64 DNSKEY public key.");
+    addMut.mutate({
+      zone_name: zone.trim() || ".",
+      algorithm: alg,
+      key_tag: tag,
+      public_key: publicKey.trim(),
+      is_initial_key: initialKey,
+    });
+  }
+  const err =
+    localErr ??
+    (addMut.isError
+      ? formatApiError(addMut.error, "Could not add the anchor")
+      : null);
+  return (
+    <div className="space-y-2 border-t pt-3" data-testid="trust-anchors">
+      <h5 className="text-xs font-medium">Trust anchors (BIND9)</h5>
+      {anchors.length === 0 ? (
+        <p className="text-xs text-muted-foreground">No trust anchors.</p>
+      ) : (
+        <ul className="space-y-1">
+          {anchors.map((a) => (
+            <li
+              key={a.id}
+              className="flex items-center justify-between gap-2 rounded border px-2 py-1 text-xs"
+            >
+              <span className="min-w-0 break-all">
+                <span className="font-mono">{a.zone_name}</span> · alg{" "}
+                {a.algorithm} · tag {a.key_tag} ·{" "}
+                {a.is_initial_key ? "initial-key" : "static-key"}
+              </span>
+              <button
+                type="button"
+                aria-label={`Delete trust anchor ${a.zone_name} ${a.key_tag}`}
+                disabled={delMut.isPending || !canWrite}
+                {...permissionGate(canWrite, NEEDS_SUPERADMIN)}
+                onClick={() => delMut.mutate(a.id)}
+                className="text-destructive hover:underline disabled:opacity-50"
+              >
+                Delete
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {delMut.isError && (
+        <FormError>{formatApiError(delMut.error, "Delete failed")}</FormError>
+      )}
+      {locked ? (
+        <p className="text-xs text-muted-foreground">
+          Only BIND9 applies trust anchors; this group has a server that would
+          ignore them, so none can be added.
+        </p>
+      ) : (
+        <div className="space-y-2">
+          <div className="grid grid-cols-3 gap-2">
+            <Field label="Zone">
+              <input
+                className={inputCls}
+                value={zone}
+                onChange={(e) => setZone(e.target.value)}
+                placeholder="."
+              />
+            </Field>
+            <Field label="Algorithm">
+              <input
+                type="number"
+                min={1}
+                max={255}
+                className={inputCls}
+                value={algorithm}
+                onChange={(e) => setAlgorithm(e.target.value)}
+              />
+            </Field>
+            <Field label="Key tag">
+              <input
+                type="number"
+                min={0}
+                max={65535}
+                className={inputCls}
+                value={keyTag}
+                onChange={(e) => setKeyTag(e.target.value)}
+              />
+            </Field>
+          </div>
+          <Field label="Public key (base64 DNSKEY)">
+            <textarea
+              className={inputCls}
+              rows={2}
+              value={publicKey}
+              onChange={(e) => setPublicKey(e.target.value)}
+            />
+          </Field>
+          <label className="flex items-center gap-2 text-xs">
+            <input
+              type="checkbox"
+              className="h-4 w-4"
+              checked={initialKey}
+              onChange={(e) => setInitialKey(e.target.checked)}
+            />
+            initial-key (RFC 5011 managed; required for the root zone)
+          </label>
+          {err && <FormError>{err}</FormError>}
+          <button
+            type="button"
+            disabled={addMut.isPending || !canWrite}
+            {...permissionGate(canWrite, NEEDS_SUPERADMIN)}
+            onClick={add}
+            className="rounded-md border px-3 py-1 text-xs hover:bg-muted disabled:opacity-50"
+          >
+            {addMut.isPending ? "Adding…" : "Add trust anchor"}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 const OPTIONS_RELOAD_HINT =
   "Press Load current options to see the stored lists (your unsaved changes here are dropped), then make your change again.";
 
@@ -9056,6 +9237,8 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     rendersBind9 &&
     (opts?.trust_anchors?.length ?? 0) === 0 &&
     opts?.dnssec_validation !== "yes";
+  // Trust anchors are rendered by BIND9 only (#2266).
+  const anchorsLocked = groupServers.some((s) => s.driver !== "bind9");
   const lockTitle = (field: string) =>
     lock(field)
       ? `Not applied by ${support[field].drivers.join(" / ")}: ${support[field].note}.`
@@ -9072,6 +9255,13 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   const [notifyEnabled, setNotifyEnabled] = useState("yes");
   const [allowQuery, setAllowQuery] = useState("any");
   const [allowTransfer, setAllowTransfer] = useState("none");
+  // #3572 — the BIND9 settings the API accepted but the form never showed.
+  const [alsoNotify, setAlsoNotify] = useState("");
+  const [allowNotify, setAllowNotify] = useState("");
+  const [allowQueryCache, setAllowQueryCache] = useState(
+    "localhost, localnets",
+  );
+  const [blackhole, setBlackhole] = useState("");
   const [queryLogEnabled, setQueryLogEnabled] = useState(false);
   const [responseLogEnabled, setResponseLogEnabled] = useState(false);
   const [queryLogChannel, setQueryLogChannel] = useState("file");
@@ -9140,6 +9330,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     setNotifyEnabled(o.notify_enabled);
     setAllowQuery(o.allow_query.join(", "));
     setAllowTransfer(o.allow_transfer.join(", "));
+    setAlsoNotify((o.also_notify ?? []).join(", "));
+    setAllowNotify((o.allow_notify ?? []).join(", "));
+    setAllowQueryCache((o.allow_query_cache ?? []).join(", "));
+    setBlackhole((o.blackhole ?? []).join(", "));
     setQueryLogEnabled(o.query_log_enabled);
     setResponseLogEnabled(o.response_log_enabled);
     setQueryLogChannel(o.query_log_channel);
@@ -9344,6 +9538,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       notify_enabled: notifyEnabled,
       allow_query: list(allowQuery),
       allow_transfer: list(allowTransfer),
+      also_notify: list(alsoNotify),
+      allow_notify: list(allowNotify),
+      allow_query_cache: list(allowQueryCache),
+      blackhole: list(blackhole),
       query_log_enabled: queryLogEnabled,
       // Only meaningful with query logging on; the API 422s the other
       // combination, so never send it (#914).
@@ -9397,6 +9595,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       notify_enabled: o.notify_enabled,
       allow_query: o.allow_query,
       allow_transfer: o.allow_transfer,
+      also_notify: o.also_notify ?? [],
+      allow_notify: o.allow_notify ?? [],
+      allow_query_cache: o.allow_query_cache ?? [],
+      blackhole: o.blackhole ?? [],
       query_log_enabled: o.query_log_enabled,
       response_log_enabled: o.query_log_enabled && o.response_log_enabled,
       query_log_channel: o.query_log_channel,
@@ -9455,6 +9657,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
         allow_recursion: "Allow recursion",
         allow_query: "Allow query",
         allow_transfer: "Allow transfer",
+        also_notify: "Also notify",
+        allow_notify: "Allow notify",
+        allow_query_cache: "Allow query cache",
+        blackhole: "Blackhole",
         rrl_exempt_clients: "RRL exempt clients",
       },
       OPTIONS_RELOAD_HINT,
@@ -9810,8 +10016,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
               auto — validate using built-in managed keys (recommended)
             </option>
             <option value="yes" disabled={dnssecYesLocked}>
-              yes — validate; only against trust anchors added via the API
-              (BIND9)
+              yes — validate; only against the trust anchors below (BIND9)
             </option>
             <option value="no">no — do not validate DNSSEC signatures</option>
           </select>
@@ -9819,15 +10024,20 @@ export function OptionsTab({ groupId }: { groupId: string }) {
         {dnssecYesLocked && (
           <p className="text-xs text-muted-foreground">
             &quot;yes&quot; needs a trust anchor first: BIND 9.20 will not load
-            it without one. Add an anchor with POST
-            /dns/groups/&#123;id&#125;/options/trust-anchors, or use
-            &quot;auto&quot; (BIND&apos;s built-in root key). A root
-            (&quot;.&quot;) anchor must be initial-key (is_initial_key: true,
-            the default): a static root anchor is refused, because BIND will not
-            load it beside &quot;auto&quot; and it stops validating at the next
-            root key rollover.
+            it without one. Add an anchor below, or use &quot;auto&quot;
+            (BIND&apos;s built-in root key). A root (&quot;.&quot;) anchor must
+            be initial-key (is_initial_key: true, the default): a static root
+            anchor is refused, because BIND will not load it beside
+            &quot;auto&quot; and it stops validating at the next root key
+            rollover.
           </p>
         )}
+        <TrustAnchorEditor
+          groupId={groupId}
+          anchors={opts?.trust_anchors ?? []}
+          locked={anchorsLocked}
+          canWrite={isSuperadmin}
+        />
         {(opts?.dnssec_warnings?.length ?? 0) > 0 && (
           <div className="mt-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
             {opts?.dnssec_warnings?.map((w) => (
@@ -10529,6 +10739,39 @@ export function OptionsTab({ groupId }: { groupId: string }) {
             )}
           </select>
         </Field>
+        <Field label="also-notify (comma-separated addresses, optional port)">
+          <input
+            className={inputCls}
+            value={alsoNotify}
+            onChange={(e) => {
+              setAlsoNotify(e.target.value);
+              setDirty(true);
+            }}
+            placeholder="192.0.2.10, 192.0.2.11 port 5353"
+          />
+          <p className="text-xs text-muted-foreground">
+            Extra servers sent a NOTIFY for every zone in this group, on top of
+            the zone&apos;s NS records. A zone can add its own list. Blank =
+            none.
+          </p>
+        </Field>
+        <Field label="allow-notify (comma-separated CIDRs / ACL names)">
+          <input
+            className={inputCls}
+            value={allowNotify}
+            disabled={lock("allow_notify")}
+            title={lockTitle("allow_notify")}
+            onChange={(e) => {
+              setAllowNotify(e.target.value);
+              setDirty(true);
+            }}
+            placeholder="blank = only the zone's primaries"
+          />
+          <p className="text-xs text-muted-foreground">
+            Senders a secondary zone accepts NOTIFY from besides its configured
+            primaries. Blank = primaries only.
+          </p>
+        </Field>
       </div>
 
       <div className={card}>
@@ -10565,6 +10808,41 @@ export function OptionsTab({ groupId }: { groupId: string }) {
             }}
             placeholder="none"
           />
+        </Field>
+        <Field label="allow-query-cache (comma-separated CIDRs / ACL names)">
+          <input
+            className={inputCls}
+            value={allowQueryCache}
+            disabled={lock("allow_query_cache")}
+            title={lockTitle("allow_query_cache")}
+            onChange={(e) => {
+              setAllowQueryCache(e.target.value);
+              setDirty(true);
+            }}
+            placeholder="localhost, localnets"
+          />
+          <p className="text-xs text-muted-foreground">
+            Who may read answers out of the resolver cache (BIND9). The default
+            is localhost and localnets; allow-recursion above is what decides
+            who may ask for recursion.
+          </p>
+        </Field>
+        <Field label="blackhole (comma-separated CIDRs / ACL names)">
+          <input
+            className={inputCls}
+            value={blackhole}
+            disabled={lock("blackhole")}
+            title={lockTitle("blackhole")}
+            onChange={(e) => {
+              setBlackhole(e.target.value);
+              setDirty(true);
+            }}
+            placeholder="none"
+          />
+          <p className="text-xs text-muted-foreground">
+            Clients whose queries are dropped without any answer, and which this
+            server never queries. BIND9 only. Blank = none.
+          </p>
         </Field>
       </div>
 
@@ -11572,7 +11850,7 @@ export function ZonesTab({
                 Open Zone
               </ContextMenuItem>
               <ContextMenuItem
-                onSelect={() => copyToClipboard(z.name.replace(/\.$/, ""))}
+                onSelect={() => void copyOrAlert(z.name.replace(/\.$/, ""))}
               >
                 Copy Name
               </ContextMenuItem>
@@ -13965,7 +14243,7 @@ function ExperimentalBadge() {
   return (
     <span
       className="inline-flex items-center rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-400"
-      title="technitium_api is experimental in 1.0: one server per group, zones SpatiumDDI creates, no DNS pools, no group or zone options."
+      title="technitium_api is experimental in 1.0: one server per group, zones SpatiumDDI creates, no DNS pools, no group options, no zone transfer / notify / query ACLs."
     >
       Experimental
     </span>

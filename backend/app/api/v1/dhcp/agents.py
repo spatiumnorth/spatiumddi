@@ -297,6 +297,10 @@ class LeaseEvent(BaseModel):
     starts_at: datetime | None = None
     ends_at: datetime | None = None
     expires_at: datetime | None = None
+    # A memfile deletion record (``lease4-del`` / ``lease6-del``, #1287): the
+    # lease is gone on the server. It carries no real times, never creates a
+    # lease row, and only retires one the control plane still lists.
+    deleted: bool = False
 
     @field_validator("hostname")
     @classmethod
@@ -1520,7 +1524,21 @@ async def agent_lease_events(
         # — which filters `expires_at IS NOT NULL` — can never reap the row.
         expires_at = ev.expires_at or ev.ends_at
         lease = lease_by_key.get(key)
-        if lease is None:
+        if ev.deleted:
+            # #1287 — a deletion record never creates a lease (re-provision
+            # had just removed it) and never rewrites a listed one's start.
+            # A lease still listed is retired as expired, ending now at the
+            # latest, so the normal expired path retracts its mirror + DDNS.
+            if lease is None:
+                stale.add(idx)
+                continue
+            lease.state = "expired"
+            if lease.ends_at is None or _utc(lease.ends_at) > now:
+                lease.ends_at = now
+            if lease.expires_at is None or _utc(lease.expires_at) > now:
+                lease.expires_at = now
+            lease.last_seen_at = now
+        elif lease is None:
             lease = DHCPLease(
                 server_id=server.id,
                 ip_address=ev.ip_address,
