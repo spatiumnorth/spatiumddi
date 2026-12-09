@@ -129,7 +129,7 @@ async def _duids(engine: AsyncEngine, schema: str) -> dict[uuid.UUID, str | None
 
 def test_the_revision_follows_the_release_head() -> None:
     m = _migration()
-    assert (m.revision, m.down_revision) == (_REVISION, "c3d8a41f7b52")
+    assert (m.revision, m.down_revision) == (_REVISION, "c4d8a1f6b329")
 
 
 @pytest.mark.asyncio
