@@ -1,4 +1,5 @@
 import { copyOrAlert } from "@/lib/clipboard";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { pluralize } from "@/lib/count-noun";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -129,7 +130,7 @@ export function ServerDetailModal({
           {server.driver === "technitium_api" && (
             <span
               className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400"
-              title="technitium_api is experimental in 1.0: one server per group, zones SpatiumDDI creates, no DNS pools, no group or zone options."
+              title="technitium_api is experimental in 1.0: one server per group, zones SpatiumDDI creates, no DNS pools, no group options, no zone transfer / notify / query ACLs."
             >
               Experimental
             </span>
@@ -192,7 +193,10 @@ export function ServerDetailModal({
             }}
           />
         )}
-        <div className="flex flex-wrap gap-1 border-b">
+        <div
+          className="flex flex-wrap gap-1 border-b"
+          {...tabListProps("Server sections")}
+        >
           <TabButton
             active={tab === "overview"}
             onClick={() => setTab("overview")}
@@ -277,6 +281,7 @@ function TabButton({
   return (
     <button
       type="button"
+      {...tabButtonProps(active)}
       onClick={onClick}
       className={
         "flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors " +

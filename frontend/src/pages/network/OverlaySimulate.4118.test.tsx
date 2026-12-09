@@ -99,7 +99,7 @@ async function openSimulate(g: [string, string][]) {
       </MemoryRouter>
     </QueryClientProvider>,
   );
-  fireEvent.click(await screen.findByRole("button", { name: /Simulate/ }));
+  fireEvent.click(await screen.findByRole("tab", { name: /Simulate/ }));
   return (await screen.findByRole("button", {
     name: /Run simulation/,
   })) as HTMLButtonElement;

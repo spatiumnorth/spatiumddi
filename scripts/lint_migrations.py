@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -145,6 +146,119 @@ ADD_COLUMN_RE = re.compile(
     re.DOTALL,
 )
 
+# Safe-DDL rule (#1253). On a table that grows without bound a plain
+# ``CREATE INDEX`` blocks every write for the whole build, and an ``ADD
+# CONSTRAINT`` without ``NOT VALID`` scans the table under a lock that blocks
+# writes; both queue every later query behind them. Use
+# ``postgresql_concurrently=True`` inside ``op.get_context().autocommit_block()``
+# for the index, and ``postgresql_not_valid=True`` + a later
+# ``VALIDATE CONSTRAINT`` for the constraint. Tables created in the same file
+# are empty and exempt.
+LARGE_TABLES = frozenset(
+    {
+        "audit_log",
+        "ip_address",
+        "ip_mac_history",
+        "subnet_utilization_history",
+        "network_fdb_entry",
+        "alert_event",
+        "dns_record",
+        "dns_query_log_entry",
+        "dns_rpz_hit",
+        "dns_metric_sample",
+        "dhcp_metric_sample",
+        "dhcp_lease",
+        "dhcp_lease_history",
+        "dhcp_log_entry",
+    }
+)
+
+UNSAFE_DDL_START_RE = re.compile(
+    r"\bop\.(?P<fn>create_index|create_foreign_key|create_check_constraint)\s*\("
+)
+
+
+class _DDLCall:
+    """One ``op.<fn>(...)`` call: ``fn``, its argument text, and where it starts."""
+
+    def __init__(self, fn: str, args: str, start: int) -> None:
+        self.fn, self.args, self._start = fn, args, start
+
+    def group(self, name: str) -> str:
+        return self.fn if name == "fn" else self.args
+
+    def start(self) -> int:
+        return self._start
+
+
+def _unsafe_ddl_calls(content: str) -> Iterator[_DDLCall]:
+    """Yield each create_index / create_foreign_key / create_check_constraint
+    call with its whole argument text. Parentheses are balanced at any depth,
+    and those inside string literals and ``#`` comments are skipped, so a
+    predicate like
+    ``sa.text("state IN ('a', 'b')")`` keeps a later
+    ``postgresql_concurrently=True`` inside the call (a regex can only count
+    a fixed nesting depth, which is how such a call went unseen)."""
+    for m in UNSAFE_DDL_START_RE.finditer(content):
+        i, depth, quote = m.end(), 1, ""
+        while i < len(content) and depth:
+            c = content[i]
+            if quote:
+                if c == "\\":
+                    i += 1
+                elif c == quote:
+                    quote = ""
+            elif c == "#":
+                # A comment runs to the end of the line; an apostrophe in
+                # one ("can't") must not open a string that hides the call.
+                nl = content.find("\n", i)
+                i = len(content) if nl == -1 else nl
+                continue
+            elif c in "'\"":
+                quote = c
+            elif c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+            i += 1
+        if depth == 0:
+            yield _DDLCall(m.group("fn"), content[m.end() : i - 1], m.start())
+
+
+STR_ARG_RE = re.compile(r"['\"]([^'\"]+)['\"]")
+CREATE_TABLE_RE = re.compile(r"\bop\.create_table\s*\(\s*['\"](?P<table>[^'\"]+)['\"]")
+
+
+def _scan_unsafe_ddl(content: str, path: Path) -> list[Finding]:
+    created = {m.group("table") for m in CREATE_TABLE_RE.finditer(content)}
+    findings: list[Finding] = []
+    for m in _unsafe_ddl_calls(content):
+        args = m.group("args")
+        # create_index(name, table, ...), create_foreign_key(name, source, ...),
+        # create_check_constraint(name, table, ...): the table is the 2nd string.
+        strings = STR_ARG_RE.findall(args)
+        kw = re.search(r"(?:table_name|source_table)\s*=\s*['\"]([^'\"]+)['\"]", args)
+        table = kw.group(1) if kw else (strings[1] if len(strings) > 1 else "")
+        if table not in LARGE_TABLES or table in created:
+            continue
+        if m.group("fn") == "create_index":
+            if re.search(r"postgresql_concurrently\s*=\s*True", args):
+                continue
+            rule = "create_index_blocking"
+        else:
+            if re.search(r"postgresql_not_valid\s*=\s*True", args):
+                continue
+            rule = "add_constraint_validating"
+        findings.append(
+            Finding(
+                path=str(path.relative_to(REPO_ROOT)),
+                rule=rule,
+                line=_line_of(content, m.start()),
+                detail=_snippet(content, m.start()),
+            )
+        )
+    return findings
+
 
 # ---------------------------------------------------------------------------
 # Data shapes
@@ -253,6 +367,7 @@ def scan_file(path: Path) -> list[Finding]:
             )
 
     findings.extend(_scan_alter_not_null(content, path))
+    findings.extend(_scan_unsafe_ddl(content, path))
 
     # Deterministic ordering for stable baseline diffs.
     findings.sort(key=lambda f: (f.path, f.line, f.rule))
@@ -331,6 +446,16 @@ def reason_for(rule: str) -> str:
             "tightening NOT NULL on an existing column — backfill every NULL row first; "
             "one-shot will crash on any remaining NULL"
         )
+    if rule == "create_index_blocking":
+        return (
+            "CREATE INDEX on a large table blocks writes for the whole build — use "
+            "postgresql_concurrently=True inside op.get_context().autocommit_block()"
+        )
+    if rule == "add_constraint_validating":
+        return (
+            "adding a constraint to a large table scans it under a write-blocking lock — "
+            "use postgresql_not_valid=True, then VALIDATE CONSTRAINT in a later step"
+        )
     for _re, r, reason in PATTERNS:
         if r == rule:
             return reason
@@ -376,9 +501,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     findings = scan_all()
-    scanned = sum(
-        1 for p in MIGRATIONS_DIR.glob("*.py") if p.name != "__init__.py"
-    )
+    scanned = sum(1 for p in MIGRATIONS_DIR.glob("*.py") if p.name != "__init__.py")
 
     if args.baseline:
         write_baseline(findings)

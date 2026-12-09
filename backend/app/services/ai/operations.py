@@ -51,6 +51,8 @@ from app.core.mac import canonicalize_mac
 from app.models.address_set import AddressSet, validate_address_set_shape
 from app.models.auth import User
 from app.models.ipam import IP_STATUSES_CREATE_SETTABLE, IPAddress, IPBlock, Subnet
+from app.services.dhcp.normalize import canonical_duid
+from app.services.dhcp.static_conflicts import resolve_static_identity
 from app.services.dns.name_targets import absolute_target_error
 from app.services.dns.new_object_defaults import default_zone_ttl
 from app.services.dns.server_move import powerdns_zone_type_refusal
@@ -476,7 +478,7 @@ def _static_dhcp_write_refusal(
     Shared by the apply and the portal's ``can_approve`` (#4789), so the queue
     offers Approve to exactly the approvers whose press is not refused.
     """
-    if args.status != "static_dhcp" or not args.mac_address:
+    if args.status != "static_dhcp" or not (args.mac_address or args.duid):
         return None
     from app.core.permissions import user_has_permission  # noqa: PLC0415 — avoid cycle
 
@@ -530,7 +532,8 @@ class CreateIPAddressArgs(BaseModel):
         default="allocated",
         description=(
             "IP status: 'allocated' (default), 'reserved', or "
-            "'static_dhcp'. Static_dhcp requires mac_address."
+            "'static_dhcp'. Static_dhcp requires mac_address, or duid on an "
+            "IPv6 address."
         ),
     )
     hostname: str | None = Field(default=None, max_length=255, description="Hostname (e.g. web01)")
@@ -543,6 +546,13 @@ class CreateIPAddressArgs(BaseModel):
         ),
     )
     mac_address: str | None = Field(default=None, description="MAC address in any standard format")
+    duid: str | None = Field(
+        default=None,
+        description=(
+            "DHCPv6 DUID (hex octets, ':' separated) for a static_dhcp IPv6 "
+            "address; the reservation is keyed on it and needs no MAC"
+        ),
+    )
     description: str = Field(default="", description="Free-form description")
 
     # The same field rules as the REST create (``IPAddressCreate``): the
@@ -576,6 +586,13 @@ class CreateIPAddressArgs(BaseModel):
         if v is None or v.strip() == "":
             return None
         return canonicalize_mac(v)
+
+    @field_validator("duid")
+    @classmethod
+    def _duid(cls, v: str | None) -> str | None:
+        if v is None or v.strip() == "":
+            return None
+        return canonical_duid(v)
 
 
 async def _hostname_from_fqdn(
@@ -700,6 +717,8 @@ async def _preview_create_ip_address(
         parts.append(f"fqdn={args.fqdn}")
     if args.mac_address:
         parts.append(f"mac={args.mac_address}")
+    if args.duid:
+        parts.append(f"duid={args.duid}")
     if args.description:
         # Truncate to keep the preview readable.
         d = args.description if len(args.description) < 80 else args.description[:77] + "..."
@@ -935,7 +954,7 @@ async def _validate_submit_create_ip_address(
     if fqdn_err is not None:  # preview already refused; defensive
         raise HTTPException(status_code=422, detail=fqdn_err)
     assert_subnet_takes_addresses(subnet)
-    assert_static_dhcp_has_mac(args.status, args.mac_address)
+    assert_static_dhcp_has_mac(args.status, args.mac_address, args.duid, args.address)
     assert_not_boundary_address(subnet, args.address)
     await assert_address_unallocated(db, subnet.id, args.address)
     reason = await _static_dhcp_scope_error(db, subnet, args)
@@ -1019,8 +1038,14 @@ async def _apply_create_ip_address(
             f"(status={existing.status})"
         )
 
-    if args.status == "static_dhcp" and not args.mac_address:
-        raise ValueError("mac_address is required when status is 'static_dhcp'")
+    if args.duid and ":" not in args.address:
+        raise ValueError("duid is only valid on an IPv6 address")
+    if args.status == "static_dhcp" and not args.mac_address and not args.duid:
+        raise ValueError(
+            "mac_address or duid is required when status is 'static_dhcp'"
+            if ":" in args.address
+            else "mac_address is required when status is 'static_dhcp'"
+        )
 
     # #3646 — an approver who may not write reservations is refused as a
     # permission error, which leaves the request pending for one who may. A
@@ -1079,6 +1104,7 @@ async def _apply_create_ip_address(
                 status=args.status,
                 hostname=args.hostname,
                 mac_address=args.mac_address,
+                duid=args.duid,
                 description=args.description or "",
             ),
             user,
@@ -1117,6 +1143,7 @@ async def _apply_create_ip_address(
         hostname=args.hostname,
         fqdn=args.fqdn,
         mac_address=args.mac_address,
+        duid=args.duid,
         description=args.description or "",
         created_by_user_id=user.id,
     )
@@ -3564,7 +3591,7 @@ class CreateDNSZoneArgs(BaseModel):
 
 async def _effective_zone_ttl(db: AsyncSession, args: CreateDNSZoneArgs, group_id: UUID) -> int:
     """The TTL the zone will carry: the caller's, else the group's default
-    (Settings' Default Zone TTL; the stock value on ``technitium_api``) (#3087)."""
+    (Settings' Default Zone TTL) (#3087)."""
     if args.ttl is not None:
         return args.ttl
     return await default_zone_ttl(db, group_id)
@@ -3585,10 +3612,7 @@ def _technitium_api_zone_arg_conflict(
         return None
     try:
         technitium_api_scope.refuse_non_primary(args.zone_type)
-        technitium_api_scope.refuse_unapplied_zone_changes(
-            {"ttl": ttl, "primary_ns": args.primary_ns, "admin_email": args.admin_email},
-            None,
-        )
+        technitium_api_scope.refuse_unapplied_zone_changes({}, None)
     except HTTPException as exc:
         return str(exc.detail)
     return None
@@ -3941,7 +3965,20 @@ class CreateDHCPStaticArgs(BaseModel):
         json_schema_extra={"x-resource": "dhcp_scope"},
     )
     ip_address: str = Field(description="IP to reserve (must fall inside the scope).")
-    mac_address: str = Field(description="MAC address (any standard format).")
+    mac_address: str | None = Field(
+        default=None,
+        description=(
+            "MAC address (any standard format). Required on an IPv4 scope; on an "
+            "IPv6 scope give this or a duid."
+        ),
+    )
+    duid: str | None = Field(
+        default=None,
+        description=(
+            "DHCPv6 DUID (hex octets, ':' separated) for a reservation on an "
+            "IPv6 scope. When set, the reservation is keyed on it instead of the MAC."
+        ),
+    )
     hostname: str | None = Field(default=None, max_length=255, description="Optional hostname.")
     description: str = Field(default="", description="Free-form description.")
 
@@ -3954,8 +3991,17 @@ class CreateDHCPStaticArgs(BaseModel):
 
     @field_validator("mac_address")
     @classmethod
-    def _mac(cls, v: str) -> str:
+    def _mac(cls, v: str | None) -> str | None:
+        if v is None or v.strip() == "":
+            return None
         return canonicalize_mac(v)
+
+    @field_validator("duid")
+    @classmethod
+    def _duid(cls, v: str | None) -> str | None:
+        if v is None or v.strip() == "":
+            return None
+        return canonical_duid(v)
 
 
 async def _preview_create_dhcp_static(
@@ -4006,6 +4052,12 @@ async def _preview_create_dhcp_static(
         named = f"scope subnet {subnet.network}" if shows_network else "the scope's subnet"
         return PreviewResult(ok=False, detail=f"IP {args.ip_address} is outside {named}.")
 
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    try:
+        resolve_static_identity(scope, args.mac_address, args.duid)
+    except HTTPException as exc:
+        return PreviewResult(ok=False, detail=str(exc.detail))
     # #5258 — a name the zone cannot hold is refused at apply, as by REST.
     from app.services.dhcp.static_ipam import static_hostname_zone_error  # noqa: PLC0415
 
@@ -4017,14 +4069,16 @@ async def _preview_create_dhcp_static(
 
     # Conflict probe — do NOT reject in preview; surface as a hint so
     # the operator can decide whether to abort or replace.
+    identity_conds = []
+    if args.mac_address:
+        identity_conds.append(DHCPStaticAssignment.mac_address == args.mac_address.lower())
+    if args.duid:
+        identity_conds.append(DHCPStaticAssignment.duid == args.duid)
     existing = (
         await db.execute(
             select(DHCPStaticAssignment).where(
                 DHCPStaticAssignment.scope_id == scope.id,
-                or_(
-                    DHCPStaticAssignment.ip_address == args.ip_address,
-                    DHCPStaticAssignment.mac_address == args.mac_address.lower(),
-                ),
+                or_(DHCPStaticAssignment.ip_address == args.ip_address, *identity_conds),
             )
         )
     ).first()
@@ -4036,8 +4090,11 @@ async def _preview_create_dhcp_static(
     parts = [
         f"Create DHCP static reservation in scope `{scope.name or scope_label}`",
         f"ip={args.ip_address}",
-        f"mac={args.mac_address}",
     ]
+    if args.mac_address:
+        parts.append(f"mac={args.mac_address}")
+    if args.duid:
+        parts.append(f"duid={args.duid}")
     if args.hostname:
         parts.append(f"hostname={args.hostname}")
     if args.description:
@@ -4058,9 +4115,8 @@ async def _validate_submit_create_dhcp_static(
     scope = await db.get(DHCPScope, args.scope_id)
     if scope is None:  # preview already refused; defensive
         return
-    await check_static_conflicts(
-        db, scope, args.ip_address, args.mac_address.lower(), name_other_scope=False
-    )
+    mac, duid = resolve_static_identity(scope, args.mac_address, args.duid)
+    await check_static_conflicts(db, scope, args.ip_address, mac, name_other_scope=False, duid=duid)
     await _assert_static_hostname_fits_zone(db, scope, args, user)
 
 
@@ -4115,13 +4171,15 @@ async def _apply_create_dhcp_static(
     # group, a malformed IP). Raises a 4xx HTTPException; both callers roll
     # back on it. An approve records the request ``failed`` with the detail
     # (#2911); a proposal apply reports it as the proposal's error.
-    await check_static_conflicts(db, scope, args.ip_address, args.mac_address.lower())
+    mac, duid = resolve_static_identity(scope, args.mac_address, args.duid)
+    await check_static_conflicts(db, scope, args.ip_address, mac, duid=duid)
     await _assert_static_hostname_fits_zone(db, scope, args, user)
 
     row = DHCPStaticAssignment(
         scope_id=scope.id,
         ip_address=args.ip_address,
-        mac_address=args.mac_address.lower(),
+        mac_address=mac,
+        duid=duid,
         hostname=args.hostname or "",
         description=args.description or "",
         created_by_user_id=user.id,
@@ -4144,11 +4202,12 @@ async def _apply_create_dhcp_static(
         # Bare type, as the REST create audits — keys ``dhcp.static.created`` (#3936).
         resource_type="dhcp_static_assignment",
         resource_id=str(row.id),
-        resource_display=f"{args.ip_address} ({args.mac_address})",
+        resource_display=f"{args.ip_address} ({mac or duid})",
         new_value={
             "scope_id": str(scope.id),
             "ip_address": args.ip_address,
-            "mac_address": args.mac_address.lower(),
+            "mac_address": mac,
+            "duid": duid,
             "hostname": args.hostname,
             "via": "ai_proposal",
         },
@@ -4159,7 +4218,8 @@ async def _apply_create_dhcp_static(
         "id": str(row.id),
         "scope_id": str(scope.id),
         "ip_address": args.ip_address,
-        "mac_address": args.mac_address.lower(),
+        "mac_address": mac,
+        "duid": duid,
     }
 
 
@@ -4167,7 +4227,7 @@ register(
     Operation(
         name="create_dhcp_static",
         description=(
-            "Create a DHCP static reservation (MAC → IP) inside a "
+            "Create a DHCP static reservation (MAC or, for DHCPv6, DUID → IP) inside a "
             "scope. Always route via propose_create_dhcp_static — the "
             "reservation propagates to the Kea / Windows DHCP backend "
             "on apply, so operator approval is required."
@@ -4176,6 +4236,103 @@ register(
         preview=_preview_create_dhcp_static,
         apply=_apply_create_dhcp_static,
         validate_submit=_validate_submit_create_dhcp_static,
+        category="dhcp",
+        required_permission=("write", "dhcp_static"),
+    )
+)
+
+
+# ── reprovision_lease (#1287) ─────────────────────────────────────────
+
+
+class ReprovisionLeaseArgs(BaseModel):
+    """Args for the ``reprovision_lease`` operation."""
+
+    lease_id: str = Field(description="UUID of the DHCPv4 lease to move to a static address.")
+    target_ip: str | None = Field(
+        default=None,
+        description=(
+            "Static address to move the device to. Leave empty to take the first "
+            "free address in the scope's reserved pools (else outside the dynamic pools)."
+        ),
+    )
+    hostname: str | None = Field(
+        default=None, description="New host name (single label); default: the lease's."
+    )
+
+
+async def _preview_reprovision_lease(
+    db: AsyncSession, user: User, args: ReprovisionLeaseArgs
+) -> PreviewResult:
+    from uuid import UUID as _UUID  # noqa: PLC0415
+
+    from app.services.dhcp.reprovision import (  # noqa: PLC0415
+        ReprovisionError,
+        preview_reprovision,
+    )
+
+    try:
+        plan = await preview_reprovision(
+            db, _UUID(args.lease_id), target_ip=args.target_ip, hostname=args.hostname
+        )
+    except ValueError:
+        return PreviewResult(ok=False, detail=f"Invalid lease id {args.lease_id!r}.")
+    except ReprovisionError as exc:
+        return PreviewResult(ok=False, detail=exc.detail)
+    lines = [
+        f"Move {plan.mac_address} from {plan.old_ip} to {plan.target_ip} "
+        f"({plan.target_reason}) as a DHCP reservation"
+        + (f" named {plan.fqdn or plan.hostname}" if plan.hostname else ""),
+    ]
+    if plan.dns_create:
+        lines.append("Create: " + "; ".join(plan.dns_create))
+    if plan.dns_remove:
+        when = "now" if plan.old_lease == "removed_now" else "once the device has moved"
+        lines.append(f"Remove ({when}): " + "; ".join(plan.dns_remove))
+    if plan.old_lease == "removed_now":
+        lines.append(f"Delete the expired lease on {', '.join(plan.servers)}.")
+    lines.append(plan.expected_move)
+    lines.extend(f"Note: {w}" for w in plan.warnings)
+    return PreviewResult(ok=True, detail="ready", preview_text="\n".join(lines))
+
+
+async def _apply_reprovision_lease(
+    db: AsyncSession, user: User, args: ReprovisionLeaseArgs
+) -> dict[str, Any]:
+    from uuid import UUID as _UUID  # noqa: PLC0415
+
+    from app.core.permissions import is_effective_superadmin  # noqa: PLC0415
+    from app.services.dhcp.reprovision import (  # noqa: PLC0415
+        ReprovisionError,
+        commit_reprovision,
+    )
+
+    enforce_operation_permission(user, _OPERATIONS["reprovision_lease"])
+    # Superadmin, like the REST commit and the two steps it replaces.
+    if not is_effective_superadmin(user):
+        raise OperationPermissionError("admin", "dhcp_lease")
+    if not args.target_ip:
+        raise ValueError("target_ip is required to apply; re-run the proposal.")
+    try:
+        return await commit_reprovision(
+            db, user, _UUID(args.lease_id), target_ip=args.target_ip, hostname=args.hostname
+        )
+    except ReprovisionError as exc:
+        raise ValueError(exc.detail) from exc
+
+
+register(
+    Operation(
+        name="reprovision_lease",
+        description=(
+            "Move a device with a dynamic DHCPv4 lease to a static address (Kea): "
+            "a reservation for its MAC, A + PTR under the new name, and the old "
+            "lease, its IPAM mirror and DNS removed. Route via "
+            "propose_reprovision_lease; the operator approves."
+        ),
+        args_model=ReprovisionLeaseArgs,
+        preview=_preview_reprovision_lease,
+        apply=_apply_reprovision_lease,
         category="dhcp",
         required_permission=("write", "dhcp_static"),
     )
