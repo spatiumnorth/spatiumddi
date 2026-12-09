@@ -91,7 +91,8 @@ async def test_capable_and_mixed_groups_accepted(
     )
     assert r.status_code == 200, r.text
     # Accepted, but the group with no server is named as rendering nothing (#5394).
-    assert r.json()["unapplied_warning"].endswith("empty4608.")
+    assert "empty4608" in r.json()["unapplied_warning"]
+    assert "until a server joins" in r.json()["unapplied_warning"]
 
 
 @pytest.mark.asyncio
@@ -131,3 +132,4 @@ async def test_group_with_no_server_warns_5394(
     )
     assert r.status_code == 200, r.text
     assert "empty5394" in r.json()["unapplied_warning"]
+    assert "until a server joins" in r.json()["unapplied_warning"]
