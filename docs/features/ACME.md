@@ -73,10 +73,12 @@ zone's FQDN is your choice; a common pattern is
 **this subzone** to SpatiumDDI from your upstream registrar — the
 rest of your zone can stay wherever it already lives.
 
-The zone must have at least one **primary** DNS server attached
-(server's `is_primary=True` flag). Record ops fan out from the
-primary; without one, the server responds with 503 because it has
-nowhere to write.
+The zone's server group must have at least one **enabled** DNS server; no
+primary flag is needed. In an agent-based group every enabled server gets the
+record; in an agentless group one server writes it (the flagged primary, or the
+one the election picks). If the group has no enabled server, `/update` still
+stores the TXT record and answers 200, the same answer as an idempotent retry,
+but nothing serves it and the CA's validation fails.
 
 ### 2. Delegation from your upstream registrar
 
@@ -361,10 +363,13 @@ next attempt.
 - **504 on `/update`.** Primary DNS server is unreachable from the
   control plane or the agent isn't heartbeating. Check
   *DNS → Servers → Status*.
-- **401 on `/update` with known-good credentials.** Either the
-  subdomain in the request body doesn't match the authenticated
-  account (common copy-paste error), the source IP isn't in
-  `allowed_source_cidrs`, or the account was revoked.
+- **401 on `/update` with known-good credentials.** Either the source
+  IP isn't in `allowed_source_cidrs`, or the account was revoked.
+  Missing `X-Api-User` / `X-Api-Key` headers and unknown credentials
+  also answer 401.
+- **400 "subdomain does not match authenticated account".** The
+  `subdomain` in the request body is not the one the account owns
+  (common copy-paste error).
 - **CA validation still fails after `/update` returns 200.** The TXT
   is live on SpatiumDDI's primary — check the CNAME chain from
   `_acme-challenge.<your-fqdn>` outward with `dig +trace` and verify

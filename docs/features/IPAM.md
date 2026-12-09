@@ -1568,11 +1568,13 @@ addresses. You can set them in:
 **Platform-wide.** The same `tags JSONB` column exists across IPAM (spaces,
 blocks, subnets, addresses), network modeling (ASNs, VRFs, circuits,
 services, overlays, customers, sites, providers), DNS (zones, records) and
-DHCP (scopes, pools, static assignments). Every list view shows tag chips,
-and the pills on the IP detail modal navigate to a filtered IPAM view. REST
-list endpoints accept a `?tag=` filter (see
-[API.md](../API.md#63-filtering-by-tag)), and `GET /api/v1/tags/keys` and
-`/tags/values` feed the tag-picker typeahead.
+DHCP (scopes, static assignments; pools carry no tags). Every list view shows tag chips,
+and the pills on the IP detail modal navigate to a filtered IPAM view. Most
+REST list endpoints accept a `?tag=` filter (see
+[API.md](../API.md#63-filtering-by-tag)); the customers, sites and providers
+lists do not, and ignore it. `GET /api/v1/tags/keys` and
+`/tags/values` feed the tag-picker typeahead from the tables the filter covers,
+so they never offer a customer's, site's or provider's tags.
 
 The update endpoints replace the whole `tags` object, so a dialog sends `tags`
 only when you changed it; an edit that leaves the field alone keeps the stored

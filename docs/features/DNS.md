@@ -3636,7 +3636,7 @@ Surfaces:
 Two things to know before turning it on:
 
 - **It is default-off, because it reads the names clients look up.** The
-  module is enabled per install under Settings → Features, in line with
+  module is enabled per install under Features & Integrations (`/admin/features`), in line with
   the [privacy statement](../PRIVACY.md).
 - **It needs query logging on at least one DNS group.** With no query log
   there is nothing to score.
