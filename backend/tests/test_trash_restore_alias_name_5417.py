@@ -66,3 +66,61 @@ async def test_a_plain_record_is_unaffected_by_the_alias_rule(
     resp = await client.post(f"/api/v1/admin/trash/dns_record/{first_id}/restore", headers=headers)
     assert resp.status_code == 200, resp.text
     assert uuid.UUID(str(first_id))
+
+
+@pytest.mark.asyncio
+async def test_a_subnet_restore_is_refused_when_its_alias_name_was_taken(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The issue's path: Delete Subnet, add the alias name to another address,
+    Restore the subnet. Refused whole, naming the holder; nothing comes back."""
+    from tests.test_ipam_alias_cname_exclusive_2080 import _setup  # noqa: PLC0415
+
+    headers, sid, zone = await _setup(client, db_session)
+    group_id, zone_id = str(zone.group_id), str(zone.id)
+    sub = (await client.get(f"/api/v1/ipam/subnets/{sid}", headers=headers)).json()
+    r = await client.post(
+        f"/api/v1/ipam/subnets/{sid}/addresses",
+        headers=headers,
+        json={
+            "address": "10.98.5.5",
+            "hostname": "host-a",
+            "aliases": [{"name": "www", "record_type": "A"}],
+        },
+    )
+    assert r.status_code == 201, r.text
+    r = await client.post(
+        "/api/v1/ipam/subnets",
+        headers=headers,
+        json={
+            "space_id": sub["space_id"],
+            "block_id": sub["block_id"],
+            "network": "10.98.6.0/24",
+            "dns_group_id": group_id,
+            "dns_zone_id": zone_id,
+            "skip_reverse_zone": True,
+        },
+    )
+    assert r.status_code == 201, r.text
+    sid_b = r.json()["id"]
+    r = await client.post(
+        f"/api/v1/ipam/subnets/{sid_b}/addresses",
+        headers=headers,
+        json={"address": "10.98.6.21", "hostname": "host-b"},
+    )
+    assert r.status_code == 201, r.text
+    b1 = r.json()["id"]
+    url = f"/api/v1/ipam/addresses/{b1}/aliases"
+    body = {"name": "www", "record_type": "A"}
+    assert (await client.post(url, headers=headers, json=body)).status_code == 409
+
+    assert (await client.delete(f"/api/v1/ipam/subnets/{sid}", headers=headers)).status_code == 204
+    r = await client.post(url, headers=headers, json=body)
+    assert r.status_code == 201, r.text
+
+    r = await client.post(f"/api/v1/admin/trash/subnet/{sid}/restore", headers=headers)
+    assert r.status_code == 409, r.text
+    [conflict] = r.json()["detail"]["conflicts"]
+    assert "www" in conflict["display"]
+    assert "an alias of address 10.98.6.21" in conflict["reason"]
+    assert (await client.get(f"/api/v1/ipam/subnets/{sid}", headers=headers)).status_code == 404
