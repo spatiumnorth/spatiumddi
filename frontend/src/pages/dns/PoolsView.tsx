@@ -30,7 +30,7 @@ import { Modal } from "@/components/ui/modal";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, useFreshRow } from "@/hooks/useFreshRow";
-import { applySetDelta } from "@/lib/setDelta";
+import { mergeMemberList } from "@/lib/keyedMerge";
 import {
   NEEDS_SUPERADMIN,
   permissionGate,
@@ -638,7 +638,7 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
               "The pool was not found, and may have been deleted.",
             );
           if (diff.hc_expected_status_codes) {
-            const merged = applySetDelta(
+            const merged = mergeMemberList(
               pool!.hc_expected_status_codes,
               diff.hc_expected_status_codes,
               now.hc_expected_status_codes,
@@ -658,7 +658,7 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
               throw new Error(
                 `Member ${was.address} was removed by someone else since this dialog opened. Nothing was saved. Close the dialog and open it again to see the current pool.`,
               );
-            const merged = applySetDelta(
+            const merged = mergeMemberList(
               was.serving_cidrs ?? [],
               u.serving_cidrs,
               cur.serving_cidrs ?? [],

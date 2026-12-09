@@ -119,12 +119,14 @@ export async function mergeMapsIntoDiff(
  * the members the operator added are added to what is stored now, and the
  * ones the operator removed are removed from it, so a member another client
  * added or removed since the dialog opened stays as that client left it.
+ * Works for any list of strings or numbers (address sets, CIDRs, status
+ * codes; #5387).
  */
-export function mergeMemberList(
-  was: readonly string[],
-  mine: readonly string[],
-  fresh: readonly string[],
-): string[] {
+export function mergeMemberList<T extends string | number>(
+  was: readonly T[],
+  mine: readonly T[],
+  fresh: readonly T[],
+): T[] {
   const w = new Set(was);
   const m = new Set(mine);
   const removed = new Set(was.filter((x) => !m.has(x)));
