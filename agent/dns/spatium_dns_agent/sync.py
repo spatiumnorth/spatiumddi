@@ -1640,7 +1640,7 @@ class SyncLoop:
         it; that delete moves nothing in the bundle, so no 200 would follow.
         Forgetting both etags makes the next poll fetch and apply it again.
         """
-        hook = getattr(self.driver, "released_foreign_zones", None)
+        hook = getattr(getattr(self, "driver", None), "released_foreign_zones", None)
         if not callable(hook):
             return
         try:
