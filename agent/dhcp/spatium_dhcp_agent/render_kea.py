@@ -750,7 +750,7 @@ def _scope_to_subnet6(
         dyn = [
             p
             for p in (scope.get("pools") or [])
-            if p.get("pool_type", "dynamic") == "dynamic"
+            if (p.get("pool_type") or "dynamic") == "dynamic"
         ]
         if dyn:
             out["pools"] = [_dynamic_pool(p, address_family="ipv6") for p in dyn]
@@ -758,7 +758,7 @@ def _scope_to_subnet6(
         pd = [
             p
             for p in (scope.get("pools") or [])
-            if p.get("pool_type", "dynamic") == "pd"
+            if (p.get("pool_type") or "dynamic") == "pd"
         ]
         if pd:
             rendered_pd = [r for r in (_pd_pool_v6(p) for p in pd) if r is not None]
@@ -1006,7 +1006,7 @@ def _scope_to_subnet(scope: dict[str, Any]) -> dict[str, Any]:
     dyn = [
         p
         for p in (scope.get("pools") or [])
-        if p.get("pool_type", "dynamic") == "dynamic"
+        if (p.get("pool_type") or "dynamic") == "dynamic"
     ]
     if dyn:
         out["pools"] = [_dynamic_pool(p, address_family="ipv4") for p in dyn]
