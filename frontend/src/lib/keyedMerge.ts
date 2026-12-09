@@ -79,18 +79,12 @@ export function mergeKeyedMap(
  */
 export async function mergeMapsIntoDiff(
   diff: Record<string, unknown>,
-  was: {
-    custom_fields?: Record<string, unknown> | null;
-    tags?: Record<string, unknown> | null;
-  },
-  mine: {
-    custom_fields?: Record<string, unknown> | null;
-    tags?: Record<string, unknown> | null;
-  },
-  load: () => Promise<{
-    custom_fields?: Record<string, unknown> | null;
-    tags?: Record<string, unknown> | null;
-  }>,
+  was: Record<string, unknown>,
+  mine: Record<string, unknown>,
+  load: () => Promise<Record<string, unknown>>,
+  // List fields that are sets (zone ids): the Save applies only the entries
+  // the operator added and removed onto the stored list (#5389).
+  setFields: readonly string[] = [],
 ): Promise<void> {
   const fields = (
     [
@@ -98,16 +92,32 @@ export async function mergeMapsIntoDiff(
       ["tags", "tag"],
     ] as const
   ).filter(([f]) => diff[f] !== undefined);
-  if (fields.length === 0) return;
+  // A list that is null on either side is the inherit toggle at work, which
+  // is the operator's own explicit state, so it is sent as the form holds it.
+  const sets = setFields.filter(
+    (f) => Array.isArray(diff[f]) && Array.isArray(was[f]),
+  );
+  if (fields.length === 0 && sets.length === 0) return;
   const stored = await load();
   for (const [f, what] of fields) {
-    const fresh = stored[f] ?? {};
+    const fresh = (stored[f] ?? {}) as Record<string, unknown>;
     const merged = mergeKeyedMap(
-      was[f] ?? {},
-      mine[f] ?? {},
+      (was[f] ?? {}) as Record<string, unknown>,
+      (mine[f] ?? {}) as Record<string, unknown>,
       fresh,
       what === "tag" ? "The tag" : "The custom field",
       f === "custom_fields",
+    );
+    if (same(merged, fresh)) delete diff[f];
+    else diff[f] = merged;
+  }
+  for (const f of sets) {
+    const fresh = stored[f];
+    if (!Array.isArray(fresh)) continue;
+    const merged = mergeMemberList(
+      was[f] as string[],
+      mine[f] as string[],
+      fresh as string[],
     );
     if (same(merged, fresh)) delete diff[f];
     else diff[f] = merged;

@@ -1770,10 +1770,7 @@ function DhcpSettingsSection({
  * sanity-check the pattern before enabling.
  */
 type DdnsPolicy =
-  | "client_provided"
-  | "client_or_generated"
-  | "always_generate"
-  | "disabled";
+  "client_provided" | "client_or_generated" | "always_generate" | "disabled";
 
 /**
  * Device profiling — auto-nmap on new DHCP leases. Subnet-only setting
@@ -6367,15 +6364,11 @@ export function SubnetDetail({
                     variant: "space",
                     onClick: onSelectSpace,
                   },
-                  ...(blockAncestors ?? []).map(
-                    (b): BreadcrumbItem => ({
-                      label: b.network + (b.name ? ` (${b.name})` : ""),
-                      variant: "block",
-                      onClick: onSelectBlock
-                        ? () => onSelectBlock(b)
-                        : undefined,
-                    }),
-                  ),
+                  ...(blockAncestors ?? []).map((b): BreadcrumbItem => ({
+                    label: b.network + (b.name ? ` (${b.name})` : ""),
+                    variant: "block",
+                    onClick: onSelectBlock ? () => onSelectBlock(b) : undefined,
+                  })),
                   ...(block
                     ? [
                         {
@@ -9078,12 +9071,7 @@ function EditSubnetModalForm({
   );
   const [siteId, setSiteId] = useState<string | null>(subnet.site_id ?? null);
   type SubnetEditTab =
-    | "general"
-    | "dns"
-    | "dhcp"
-    | "ddns"
-    | "advanced"
-    | "danger";
+    "general" | "dns" | "dhcp" | "ddns" | "advanced" | "danger";
   const dhcpOn = useModuleOn("core.dhcp");
   // #2135 — the DNS tab is hidden while core.dns is off; a tab left
   // selected (the default, for a space) falls back to one that exists.
@@ -9278,9 +9266,14 @@ function EditSubnetModalForm({
       };
       const diff = changedFields(was, body);
       // The API replaces the whole map it is sent: apply only the keys this
-      // dialog changed onto what is stored now (#5084).
-      await mergeMapsIntoDiff(diff, was, body, () =>
-        ipamApi.getSubnet(subnet.id),
+      // dialog changed onto what is stored now (#5084); the additional zone ids
+      // are a set, so only the zones added or removed are applied (#5389).
+      await mergeMapsIntoDiff(
+        diff,
+        was,
+        body,
+        () => ipamApi.getSubnet(subnet.id),
+        ["dns_additional_zone_ids"],
       );
       if (manageAuto !== undefined)
         Object.assign(diff, { manage_auto_addresses: manageAuto });
@@ -10466,7 +10459,8 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
         now,
       );
       // The API replaces the whole map it is sent: apply only the keys this
-      // dialog changed onto what is stored now (#5084).
+      // dialog changed onto what is stored now (#5084); the additional zone ids
+      // are a set, so only the zones added or removed are applied (#5389).
       await mergeMapsIntoDiff(
         diff,
         {
@@ -13365,8 +13359,15 @@ function EditSpaceModalForm({
       );
       // The API replaces the whole tag map it is sent: apply only the tags
       // this dialog changed onto what is stored now (#5084).
-      await mergeMapsIntoDiff(diff, { tags: space.tags ?? {} }, now, () =>
-        ipamApi.getSpace(space.id),
+      await mergeMapsIntoDiff(
+        diff,
+        {
+          tags: space.tags ?? {},
+          dns_additional_zone_ids: space.dns_additional_zone_ids ?? [],
+        },
+        now,
+        () => ipamApi.getSpace(space.id),
+        ["dns_additional_zone_ids"],
       );
       if (Object.keys(diff).length === 0) return space;
       return ipamApi.updateSpace(space.id, diff);
@@ -13722,20 +13723,16 @@ type TreeItem =
 
 function sortedTreeItems(node: BlockNode): TreeItem[] {
   const items: TreeItem[] = [
-    ...node.children.map(
-      (c): TreeItem => ({
-        kind: "block",
-        node: c,
-        key: String(c.block.network),
-      }),
-    ),
-    ...node.subnets.map(
-      (s): TreeItem => ({
-        kind: "subnet",
-        subnet: s,
-        key: String(s.network),
-      }),
-    ),
+    ...node.children.map((c): TreeItem => ({
+      kind: "block",
+      node: c,
+      key: String(c.block.network),
+    })),
+    ...node.subnets.map((s): TreeItem => ({
+      kind: "subnet",
+      subnet: s,
+      key: String(s.network),
+    })),
   ];
   items.sort((a, b) => compareNetwork(a.key, b.key));
   return items;
@@ -14358,8 +14355,15 @@ function EditBlockModalForm({
       };
       const diff = changedFields(was, now);
       // The API replaces the whole map it is sent: apply only the keys this
-      // dialog changed onto what is stored now (#5084).
-      await mergeMapsIntoDiff(diff, was, now, () => ipamApi.getBlock(block.id));
+      // dialog changed onto what is stored now (#5084); the additional zone ids
+      // are a set, so only the zones added or removed are applied (#5389).
+      await mergeMapsIntoDiff(
+        diff,
+        was,
+        now,
+        () => ipamApi.getBlock(block.id),
+        ["dns_additional_zone_ids"],
+      );
       // A blanked name is dropped from the body as it always was (a block
       // keeps its name); it is not a change to send.
       if (diff.name === undefined) delete diff.name;
@@ -15227,13 +15231,11 @@ export function BlockDetailView({
 
   const crumbs: BreadcrumbItem[] = [
     { label: spaceName, variant: "space", onClick: onSelectSpace },
-    ...ancestors.map(
-      (a): BreadcrumbItem => ({
-        label: a.network + (a.name ? ` (${a.name})` : ""),
-        variant: "block",
-        onClick: () => onSelectBlock(a),
-      }),
-    ),
+    ...ancestors.map((a): BreadcrumbItem => ({
+      label: a.network + (a.name ? ` (${a.name})` : ""),
+      variant: "block",
+      onClick: () => onSelectBlock(a),
+    })),
     {
       label: blockLabel(block.network, block.name),
       variant: "block",
@@ -16287,14 +16289,12 @@ function flattenToTableRows(nodes: BlockNode[], depth = 0): TreeTableItem[] {
       key: `b-${node.block.id}`,
     },
     ...flattenToTableRows(node.children, depth + 1),
-    ...node.subnets.map(
-      (s): TreeTableItem => ({
-        type: "subnet",
-        depth: depth + 1,
-        subnet: s,
-        key: `s-${s.id}`,
-      }),
-    ),
+    ...node.subnets.map((s): TreeTableItem => ({
+      type: "subnet",
+      depth: depth + 1,
+      subnet: s,
+      key: `s-${s.id}`,
+    })),
   ]);
 }
 
@@ -17834,8 +17834,7 @@ export function SpaceSection({
       | { kind: "block" | "subnet"; block?: IPBlock; subnet?: Subnet }
       | undefined;
     const dstData = over.data.current as
-      | { kind: "block"; block: IPBlock }
-      | undefined;
+      { kind: "block"; block: IPBlock } | undefined;
     if (!srcData || !dstData) return;
     const targetBlock = dstData.block;
     // #3392 — a drag is a write; the rows are not draggable without the grant,
