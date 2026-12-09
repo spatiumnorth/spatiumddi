@@ -113,6 +113,13 @@ function setTags(v: unknown) {
     { target: { value: JSON.stringify(v) } },
   );
 }
+function setCfs(v: unknown) {
+  fireEvent.click(screen.getByRole("tab", { name: /Stamp values/ }));
+  fireEvent.change(
+    screen.getByLabelText("Custom fields (JSON object)", { exact: false }),
+    { target: { value: JSON.stringify(v) } },
+  );
+}
 const save = () =>
   fireEvent.click(screen.getByRole("button", { name: /^save/i }));
 
@@ -154,6 +161,29 @@ describe("#5375", () => {
     setTags({ a: "2" });
     save();
     expect(await screen.findByText(/not found/i)).toBeTruthy();
+    expect(updateTemplate).not.toHaveBeenCalled();
+  });
+
+  it("keeps a custom field another client added when this Save changed a different one", async () => {
+    await openEdit();
+    stored = {
+      ...base,
+      custom_fields: { cf: "x", theirs: "t" },
+    } as IPAMTemplate;
+    setCfs({ cf: "y" });
+    save();
+    await waitFor(() => expect(updateTemplate).toHaveBeenCalled());
+    expect(updateTemplate).toHaveBeenCalledWith("t1", {
+      custom_fields: { cf: "y", theirs: "t" },
+    });
+  });
+
+  it("refuses with words when both changed the same custom field", async () => {
+    await openEdit();
+    stored = { ...base, custom_fields: { cf: "theirs" } } as IPAMTemplate;
+    setCfs({ cf: "mine" });
+    save();
+    expect(await screen.findByText(/changed by someone else/)).toBeTruthy();
     expect(updateTemplate).not.toHaveBeenCalled();
   });
 });
