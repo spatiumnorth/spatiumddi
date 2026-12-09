@@ -3518,9 +3518,14 @@ def refire_firewall_if_status_stale(
         tmp = trigger_file.with_suffix(".new")
         tmp.write_text(f"{body_hash}\n{body}", encoding="utf-8")
         tmp.replace(trigger_file)
-        marker.write_text(stamp + "\n", encoding="utf-8")
     except OSError:
         return False
+    try:
+        marker.write_text(stamp + "\n", encoding="utf-8")
+    except OSError:
+        # The trigger is already out; an unwritable marker only costs one more
+        # re-fire after the runner consumes it, never a missed apply.
+        pass
     return True
 
 

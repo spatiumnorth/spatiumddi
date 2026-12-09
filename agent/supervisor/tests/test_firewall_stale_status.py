@@ -151,3 +151,15 @@ def test_off_ok_with_matching_hash_does_not_fire(fw, monkeypatch) -> None:
         {"roles": ["dns_bind9"]}, structlog.get_logger("t"), []
     )
     assert not trigger.exists()
+
+
+def test_on_unwritable_marker_still_reports_the_fire(fw, monkeypatch) -> None:
+    """The trigger is out even if the loop-guard marker cannot be written."""
+    trigger, applied, status = fw
+    b = _bundle()
+    applied.write_text(b["config_hash"] + "\n")
+    status.write_text("error:dry-run-post\n")
+    marker = trigger.with_name(trigger.name + ".repair-fired")
+    marker.mkdir()  # write_text on a directory raises OSError
+    assert appliance_state.maybe_fire_firewall_reload(b) is True
+    assert trigger.exists()
