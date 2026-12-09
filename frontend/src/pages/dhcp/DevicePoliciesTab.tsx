@@ -19,11 +19,7 @@ import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, useFreshRow } from "@/hooks/useFreshRow";
 import { deletePolicyDescription } from "./devicePolicyCopy";
-import {
-  SaveRefusedError,
-  mergeKeyed,
-  mergeStringList,
-} from "./dhcpOptionKeys";
+import { mergeKeyed, mergeStringList } from "./dhcpOptionKeys";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { FormError } from "@/components/ui/form-error";
 
@@ -348,10 +344,9 @@ function DevicePolicyForm({
         const stored = (await dhcpApi.listDevicePolicies(groupId)).find(
           (p) => p.id === policy!.id,
         );
-        if (!stored)
-          throw new SaveRefusedError(
-            "This policy was not found and may have been deleted. Nothing was saved.",
-          );
+        // A policy deleted meanwhile is not found: send as is, and the API's
+        // own 404 is what the dialog shows.
+        if (!stored) return dhcpApi.updateDevicePolicy(policy!.id, diff);
         const isMap = (v: unknown): v is Record<string, unknown> =>
           typeof v === "object" && v !== null && !Array.isArray(v);
         if (diff.options && isMap(diff.options)) {

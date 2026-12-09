@@ -155,14 +155,16 @@ describe("Edit Device Policy stale Save (#5388)", () => {
     expect(updateDevicePolicy).not.toHaveBeenCalled();
   });
 
-  it("says so when the policy is gone at Save", async () => {
+  it("shows the API's reason when the policy is gone at Save", async () => {
     await open([]);
+    updateDevicePolicy.mockRejectedValueOnce({
+      response: { data: { detail: "Device policy not found" } },
+    });
     setOptions({
       "domain-name": "first.example.test",
       "ntp-servers": "192.0.2.20",
     });
     save();
-    expect(await screen.findByText(/may have been deleted/)).toBeTruthy();
-    expect(updateDevicePolicy).not.toHaveBeenCalled();
+    expect(await screen.findByText(/Device policy not found/)).toBeTruthy();
   });
 });
