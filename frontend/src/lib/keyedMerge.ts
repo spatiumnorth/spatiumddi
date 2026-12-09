@@ -138,39 +138,3 @@ export function mergeMemberList(
   }
   return out;
 }
-
-/**
- * Apply an operator's edit of an ordered choice list (a select field's
- * options) onto what is stored now (#5390). The choices the operator added
- * are appended to the stored list and the ones the operator removed are
- * dropped from it, so a choice another client added or removed since the
- * dialog opened stays as that client left it, and the stored order is kept.
- *
- * An edit that only reordered the same choices has no delta to apply: it is
- * sent as the operator arranged it when the stored list is still the one the
- * dialog read, and throws when it is not (the order would put back the other
- * client's change). `was` is the list the dialog read, `mine` the form's.
- */
-export function mergeChoiceList(
-  was: readonly string[],
-  mine: readonly string[],
-  fresh: readonly string[],
-): string[] {
-  const w = new Set(was);
-  const m = new Set(mine);
-  const added = mine.filter((x, i) => !w.has(x) && mine.indexOf(x) === i);
-  const removed = new Set(was.filter((x) => !m.has(x)));
-  if (added.length === 0 && removed.size === 0) {
-    if (JSON.stringify(fresh) !== JSON.stringify(was))
-      throw new Error(
-        "The choices were changed by someone else since this dialog opened, " +
-          "and you reordered them. Nothing was saved. Close the dialog and " +
-          "open it again to see the stored choices, then make your change.",
-      );
-    return [...mine];
-  }
-  const out = fresh.filter((x) => !removed.has(x));
-  const kept = new Set(out);
-  for (const x of added) if (!kept.has(x)) out.push(x);
-  return out;
-}

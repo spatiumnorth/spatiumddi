@@ -139,6 +139,25 @@ describe("#5390", () => {
     expect(updateField).not.toHaveBeenCalled();
   });
 
+  it("says the field no longer exists when the re-read is a 404", async () => {
+    reads = [
+      base,
+      Object.assign(new Error("nf"), { response: { status: 404 } }),
+    ];
+    await editOptions("Alpha, Beta, Delta");
+    expect(await screen.findByText(/no longer exists/)).toBeTruthy();
+    expect(updateField).not.toHaveBeenCalled();
+  });
+
+  it("treats a choice typed twice as one", async () => {
+    reads = [base, withOptions(["Alpha", "Beta", "Gamma"])];
+    await editOptions("Alpha, Beta, Delta, Delta");
+    await waitFor(() => expect(updateField).toHaveBeenCalled());
+    expect(updateField).toHaveBeenCalledWith("f1", {
+      options: ["Alpha", "Beta", "Gamma", "Delta"],
+    });
+  });
+
   it("says so, and sends nothing, when the field cannot be re-read", async () => {
     reads = [base, new Error("404")];
     await editOptions("Alpha, Beta, Delta");

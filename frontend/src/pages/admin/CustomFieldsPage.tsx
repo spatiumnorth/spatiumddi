@@ -10,7 +10,7 @@ import {
 import { Plus, Pencil, Trash2, X, Check } from "lucide-react";
 import { usePermissions } from "@/hooks/usePermissions";
 import { useFreshRow, changedFields } from "@/hooks/useFreshRow";
-import { mergeChoiceList } from "@/lib/keyedMerge";
+import { mergeMemberList } from "@/lib/keyedMerge";
 import { FreshRowError } from "@/components/FreshRowError";
 import { useModalDialog } from "@/components/ui/use-draggable-modal";
 import { FormError } from "@/components/ui/form-error";
@@ -65,6 +65,32 @@ const EMPTY_FORM: FieldForm = {
   display_order: 0,
   description: "",
 };
+
+/**
+ * An edited choice list applied onto the stored one (#5390): the operator's
+ * added and removed choices (`mergeMemberList`, the stored order kept). A
+ * reorder-only edit has no delta, so it is sent as arranged when the stored
+ * list is still the one the dialog read, and refused when it is not.
+ */
+function mergeChoices(
+  was: readonly string[],
+  mine: readonly string[],
+  fresh: readonly string[],
+): string[] {
+  const w = new Set(was);
+  const m = new Set(mine);
+  if (mine.every((x) => w.has(x)) && was.every((x) => m.has(x))) {
+    if (JSON.stringify(fresh) !== JSON.stringify(was))
+      throw new Error(
+        "The choices were changed by someone else since this dialog opened, " +
+          "and you reordered them. Nothing was saved. Close the dialog and " +
+          "open it again to see the stored choices, then make your change.",
+      );
+    // A choice typed twice is one choice.
+    return mine.filter((x, i) => mine.indexOf(x) === i);
+  }
+  return mergeMemberList(was, mine, fresh);
+}
 
 // Edit reads the field when it opens (#3863), not from the list's copy.
 function EditFieldModal({
@@ -510,9 +536,9 @@ export function CustomFieldsPage() {
       if (data.options !== undefined) {
         try {
           const stored = await customFieldsApi.get(base.id);
-          const merged = mergeChoiceList(
+          const merged = mergeChoices(
             base.options ?? [],
-            data.options,
+            data.options ?? [],
             stored.options ?? [],
           );
           if (JSON.stringify(merged) === JSON.stringify(stored.options ?? []))
@@ -522,7 +548,10 @@ export function CustomFieldsPage() {
           setModalError(
             e instanceof Error && e.message.startsWith("The choices")
               ? e.message
-              : "Could not re-read the field to check that nobody else changed its choices, so nothing was saved. Try again.",
+              : (e as { response?: { status?: number } })?.response?.status ===
+                  404
+                ? "This custom field no longer exists; it may have been deleted since the dialog opened. Nothing was saved. Close the dialog and refresh the list."
+                : "Could not re-read the field to check that nobody else changed its choices, so nothing was saved. Try again.",
           );
           return;
         }
