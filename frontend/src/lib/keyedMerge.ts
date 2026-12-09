@@ -92,9 +92,9 @@ export function mergeKeyedMap(
  */
 export async function mergeMapsIntoDiff(
   diff: Record<string, unknown>,
-  was: Record<string, unknown>,
-  mine: Record<string, unknown>,
-  load: () => Promise<Record<string, unknown>>,
+  was: object,
+  mine: object,
+  load: () => Promise<object>,
   // List fields that are sets (zone ids): the Save applies only the entries
   // the operator added and removed onto the stored list (#5389).
   setFields: readonly string[] = [],
@@ -107,16 +107,18 @@ export async function mergeMapsIntoDiff(
   ).filter(([f]) => diff[f] !== undefined);
   // A list that is null on either side is the inherit toggle at work, which
   // is the operator's own explicit state, so it is sent as the form holds it.
+  const wasRow = was as Record<string, unknown>;
+  const mineRow = mine as Record<string, unknown>;
   const sets = setFields.filter(
-    (f) => Array.isArray(diff[f]) && Array.isArray(was[f]),
+    (f) => Array.isArray(diff[f]) && Array.isArray(wasRow[f]),
   );
   if (fields.length === 0 && sets.length === 0) return;
-  const stored = await load();
+  const stored = (await load()) as Record<string, unknown>;
   for (const [f, what] of fields) {
     const fresh = (stored[f] ?? {}) as Record<string, unknown>;
     const merged = mergeKeyedMap(
-      (was[f] ?? {}) as Record<string, unknown>,
-      (mine[f] ?? {}) as Record<string, unknown>,
+      (wasRow[f] ?? {}) as Record<string, unknown>,
+      (mineRow[f] ?? {}) as Record<string, unknown>,
       fresh,
       what === "tag" ? "The tag" : "The custom field",
       f === "custom_fields",
@@ -133,8 +135,8 @@ export async function mergeMapsIntoDiff(
       throw new StaleInheritError(f);
     }
     const merged = mergeMemberList(
-      was[f] as string[],
-      mine[f] as string[],
+      wasRow[f] as string[],
+      mineRow[f] as string[],
       fresh as string[],
     );
     if (same(merged, fresh)) delete diff[f];
