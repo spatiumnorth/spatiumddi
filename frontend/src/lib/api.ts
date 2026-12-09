@@ -13600,6 +13600,14 @@ export interface SchemaRollbackCheck {
   head_source: "recorded" | "bundled" | null;
   database_revision: string | null;
   message: string;
+  // #5357 — present on the 409 when a pre-upgrade snapshot goes back to the
+  // target release; its put-back is the way back that works.
+  pre_upgrade_snapshot?: {
+    filename: string;
+    created_at: string | null;
+    from_head: string;
+    to_head: string;
+  } | null;
 }
 
 // ── Appliance: fleet upgrade orchestration (Phase 8f, issue #138) ──

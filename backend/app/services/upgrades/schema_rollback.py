@@ -35,8 +35,8 @@ others: a nightly that predates the table, or a slot whose version was never
 reported, cannot be judged, and refusing on "do not know" would block every
 rollback on an install that has never recorded anything. Only
 ``incompatible`` refuses, and the operator can still proceed with an explicit
-acknowledgement, because rolling back and then restoring a pre-upgrade copy of
-the database by hand is a legitimate plan.
+acknowledgement, because rolling back and then putting the pre-upgrade snapshot
+back (#5101) is a legitimate plan.
 """
 
 from __future__ import annotations
@@ -185,8 +185,11 @@ def judge(
             f"release migrated it to. {target_version} was built with {target_head} and "
             "cannot run on it: its migrate step would fail with \"Can't locate "
             'revision", and its api, worker and beat would never start. Stay on this '
-            "release, or go back only with a plan to restore a copy of the database "
-            "taken before the upgrade. On a single node, going back to a 1.0.0 beta also "
+            "release, or go back only with a plan for the database: put the pre-upgrade "
+            "snapshot back (POST /api/v1/backup/pre-upgrade-snapshot/put-back, when the "
+            "migrate step took one), because restoring a backup is refused while the "
+            "host and the console run different releases. On a single node, going back "
+            "to a 1.0.0 beta also "
             "takes the API and the web UI away (#3780): boot this release again from the "
             "console with 'spatium-upgrade-slot set-next-boot' and a reboot. "
             "See 'Rolling back' in docs/deployment/APPLIANCE.md.",
@@ -281,13 +284,23 @@ def enforce(check: SchemaRollbackCheck, *, acknowledged: bool) -> None:
         detail: dict[str, Any] = {
             "code": REFUSAL_CODE,
             **check.to_dict(),
-            "hint": "Resend with acknowledge_schema_rollback=true to proceed anyway.",
+            "hint": "Resend with acknowledge_schema_rollback=true to proceed anyway. "
+            "A restore of a backup is refused after the rollback; boot the newer "
+            "release again and restore there, or reinstall the older release and "
+            "restore its own backup.",
         }
         snapshot = matching_pre_upgrade_snapshot(check)
         if snapshot is not None:
             # The third choice (#5101): roll back, then put the database as it
             # was before the upgrade back with the snapshot's put-back.
             detail["pre_upgrade_snapshot"] = snapshot
+            detail["hint"] = (
+                "Resend with acknowledge_schema_rollback=true to proceed anyway, then "
+                "put the database back with POST /api/v1/backup/pre-upgrade-snapshot/"
+                f"put-back (confirm_filename {snapshot['filename']!r}); everything "
+                f"changed after {snapshot['created_at']} is lost. A restore of a "
+                "backup is refused after the rollback."
+            )
         raise HTTPException(status.HTTP_409_CONFLICT, detail)
 
 
