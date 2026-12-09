@@ -1,3 +1,4 @@
+import { integrationsGridClasses } from "@/lib/integrationsGrid";
 import {
   Children,
   useCallback,
@@ -3865,24 +3866,7 @@ function IntegrationsPanel({
           </span>
         </div>
       </div>
-      <div
-        className={cn(
-          "grid divide-y",
-          cols === 2 && "md:grid-cols-2 md:divide-x md:divide-y-0",
-          cols === 3 && "md:grid-cols-3 md:divide-x md:divide-y-0",
-          cols === 4 && "md:grid-cols-4 md:divide-x md:divide-y-0",
-          cols === 5 && "md:grid-cols-5 md:divide-x md:divide-y-0",
-          cols === 6 && "md:grid-cols-6 md:divide-x md:divide-y-0",
-          cols === 7 && "md:grid-cols-7 md:divide-x md:divide-y-0",
-          cols === 8 && "md:grid-cols-8 md:divide-x md:divide-y-0",
-          cols === 9 && "md:grid-cols-9 md:divide-x md:divide-y-0",
-          cols === 10 && "md:grid-cols-10 md:divide-x md:divide-y-0",
-          cols === 11 && "md:grid-cols-11 md:divide-x md:divide-y-0",
-          cols === 12 && "md:grid-cols-12 md:divide-x md:divide-y-0",
-          cols >= 13 &&
-            "md:grid-cols-[repeat(13,minmax(0,1fr))] md:divide-x md:divide-y-0",
-        )}
-      >
+      <div className={integrationsGridClasses(cols)}>
         {hasK8s && (
           <div className="min-w-0">
             <Link
