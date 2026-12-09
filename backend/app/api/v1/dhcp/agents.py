@@ -1543,7 +1543,11 @@ async def agent_lease_events(
             db.add(lease)
             lease_by_key[key] = lease
         else:
-            lease.hostname = ev.hostname
+            # #5510: Kea's reclaimed copy of a lease carries an empty
+            # host name; an expired/released row keeps the last name it
+            # was seen with. A live lease's name still follows the wire.
+            if ev.hostname or ev.state == "active":
+                lease.hostname = ev.hostname
             if ev.mac_address:
                 # A v6 lease's hardware address can arrive on a later report
                 # than the lease itself; keep it once known (#1141).
