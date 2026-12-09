@@ -63,9 +63,8 @@ vi.mock("@/hooks/usePermissions", () => ({
   }),
 }));
 
-const { EditBlockModal, EditSpaceModal, EditSubnetModal } = await import(
-  "./IPAMPage"
-);
+const { EditBlockModal, EditSpaceModal, EditSubnetModal } =
+  await import("./IPAMPage");
 
 afterEach(() => {
   cleanup();
