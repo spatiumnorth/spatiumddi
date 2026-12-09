@@ -78,7 +78,7 @@ class _Proc:
         pass
 
 
-def _run(monkeypatch, starts: int, stderr_text: str, stdout: str = "", lived: float = 0.0):
+def _run(monkeypatch, starts: int, stderr_text: str, stdout: str = "", lived: Any = 0.0):
     """Run the tail for ``starts`` kubectl launches; return (argvs, waits, lines)."""
     ns = _console()
     tail_cls = ns["AppLogTail"]
@@ -90,7 +90,7 @@ def _run(monkeypatch, starts: int, stderr_text: str, stdout: str = "", lived: fl
 
     def popen(argv, stdout=None, stderr=None, **_):
         argvs.append(argv)
-        clock[0] += lived
+        clock[0] += lived[len(argvs) - 1] if isinstance(lived, list) else lived
         return _Proc(stdout_text, stderr, stderr_text)
 
     stdout_text = stdout
@@ -134,3 +134,16 @@ def test_stable_stream_resets_back_off(monkeypatch):
 def test_reason_shown_once_not_per_restart(monkeypatch):
     _, _, lines = _run(monkeypatch, 4, REFUSED)
     assert lines == ["app  kubectl logs: " + REFUSED]
+
+
+def test_back_off_restarts_after_a_stable_stream_not_just_flat(monkeypatch):
+    # three quick exits climb the ladder, one 45 s stream resets it, the next
+    # quick exit starts from the bottom again (the all-stable case above also
+    # passes with a flat 2 s sleep).
+    _, waits, _ = _run(monkeypatch, 5, "", lived=[0.0, 0.0, 0.0, 45.0, 0.0])
+    assert waits == [2, 5, 10, 2, 5]
+
+
+def test_stop_during_the_wait_launches_nothing_more(monkeypatch):
+    argvs, waits, _ = _run(monkeypatch, 1, REFUSED)
+    assert len(argvs) == 1 and waits == [2]
