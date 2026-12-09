@@ -10,6 +10,7 @@ import {
 import { Plus, Pencil, Trash2, X, Check } from "lucide-react";
 import { usePermissions } from "@/hooks/usePermissions";
 import { useFreshRow, changedFields } from "@/hooks/useFreshRow";
+import { mergeChoiceList } from "@/lib/keyedMerge";
 import { FreshRowError } from "@/components/FreshRowError";
 import { useModalDialog } from "@/components/ui/use-draggable-modal";
 import { FormError } from "@/components/ui/form-error";
@@ -490,7 +491,7 @@ export function CustomFieldsPage() {
 
   // `base` is the field as read when Edit opened (#3863): the Save sends only
   // what the operator changed against it.
-  function handleSave(form: FieldForm, base?: CustomField) {
+  async function handleSave(form: FieldForm, base?: CustomField) {
     setModalError("");
     if (modal?.mode === "create") {
       createMutation.mutate(customFieldCreatePayload(form));
@@ -502,6 +503,33 @@ export function CustomFieldsPage() {
       if (Object.keys(data).length === 0) {
         setModal(null);
         return;
+      }
+      // The choices go out as one whole list the API stores as sent (#5390):
+      // re-read the field and apply only the choices the operator added or
+      // removed onto what is stored now.
+      if (data.options !== undefined) {
+        try {
+          const stored = await customFieldsApi.get(base.id);
+          const merged = mergeChoiceList(
+            base.options ?? [],
+            data.options,
+            stored.options ?? [],
+          );
+          if (JSON.stringify(merged) === JSON.stringify(stored.options ?? []))
+            delete data.options;
+          else data.options = merged;
+        } catch (e) {
+          setModalError(
+            e instanceof Error && e.message.startsWith("The choices")
+              ? e.message
+              : "Could not re-read the field to check that nobody else changed its choices, so nothing was saved. Try again.",
+          );
+          return;
+        }
+        if (Object.keys(data).length === 0) {
+          setModal(null);
+          return;
+        }
       }
       updateMutation.mutate({ id: base.id, data });
     }
