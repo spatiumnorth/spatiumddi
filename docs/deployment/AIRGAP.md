@@ -33,12 +33,13 @@ The ISO carries every container image the appliance runs, and k3s imports
 them from the local disk at start. Nothing is pulled from a registry at
 install or at boot.
 
-- **Network.** Give the appliance's network a router (default route) address,
-  even if that router forwards nothing. Today k3s refuses to start on a host
-  with no default route, so on a network with no gateway the first boot never
-  finishes and there is no web UI. DHCP that supplies a router, or a static
-  address with a gateway, is enough. This is being fixed in 1.0.2 ([#4801](https://github.com/spatiumnorth/spatiumddi/issues/4801)); until
-  you are on that release, use the workaround.
+- **Network.** From 1.0.2 the appliance starts on a network with no default
+  route (an isolated or air-gapped segment with no gateway)
+  ([#4801](https://github.com/spatiumnorth/spatiumddi/issues/4801)). On
+  releases before 1.0.2, k3s refuses to start on a host with no default
+  route, so the first boot never finishes and there is no web UI: give the
+  network a router address, even one that forwards nothing (DHCP that
+  supplies a router, or a static address with a gateway, is enough).
 - **Time source.** The installer's **Time source** screen defaults to a public
   pool. Leave it blank for "no sources", or enter an internal NTP server (see
   [`APPLIANCE.md`](APPLIANCE.md)). After install, the fleet-wide chrony
@@ -179,18 +180,15 @@ faults; 1.0.2
 [#4801](https://github.com/spatiumnorth/spatiumddi/issues/4801)) changes them
 as noted per item. Treat them as known rather than as breakage.
 
-Suggested PR: `docs(airgap): describe the 1.0.2 offline messages (#5168)`,
-body `Fixes #5168` once the release/1.0.3 PR (Refs #5168) is merged, or
-`Refs #5168` if it lands first.
-
 - **GitHub unreachable** chip (grey) and a note on the Updates page, until
   the check is turned off; on releases before 1.0.2 it is an amber
   **Update check failed** chip and banner
   ([#4799](https://github.com/spatiumnorth/spatiumddi/issues/4799)). Turning
   the check off removes the message.
-- **No default route** on the appliance: covered in section 2. Being fixed in 1.0.2
-  ([#4801](https://github.com/spatiumnorth/spatiumddi/issues/4801)); until
-  then give the network a router address.
+- **No default route** on the appliance: covered in section 2. From 1.0.2
+  the appliance starts without one
+  ([#4801](https://github.com/spatiumnorth/spatiumddi/issues/4801)); on
+  earlier releases give the network a router address.
 - **Appliance self-test** (Logs & Diagnostics): from 1.0.2 the DNS check
   asks the configured resolver about the host's own name and passes on any
   reply, so it passes offline; its detail says "external DNS is not tested".
