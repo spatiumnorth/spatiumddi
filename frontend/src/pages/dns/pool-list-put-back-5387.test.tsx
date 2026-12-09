@@ -98,7 +98,8 @@ afterEach(() => {
 
 const field = (label: string) =>
   screen.getByText(label, { selector: "label" }).nextElementSibling as
-    HTMLInputElement | HTMLSelectElement;
+    | HTMLInputElement
+    | HTMLSelectElement;
 
 async function open() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
