@@ -111,6 +111,14 @@ export class StaleEntriesError extends Error {
   }
 }
 
+/** A Save refused before it was sent, with a reason to show as it is. */
+export class SaveRefusedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SaveRefusedError";
+  }
+}
+
 /**
  * Three-way merge of a keyed collection (#5178). `was` is what the dialog read
  * when it opened, `mine` what the operator left in the form, `fresh` what is
