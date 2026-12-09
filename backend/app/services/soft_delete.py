@@ -563,6 +563,77 @@ async def _record_cname_conflicts(
     return found
 
 
+def _live_alias_name_clash_exists() -> Any:
+    """``EXISTS`` a live record at the name and type of an IP alias row (#5417).
+
+    The set-based form of the alias doors' rule (``_alias_record_at`` in the
+    IPAM router): zone, owner name (case-insensitively) and type, the value
+    ignored and every view counted, since an alias renders into all of them.
+    """
+    live = aliased(DNSRecord)
+    return (
+        select(live.id)
+        .where(
+            live.deleted_at.is_(None),
+            live.zone_id == DNSRecord.zone_id,
+            func.lower(live.name) == func.lower(DNSRecord.name),
+            func.upper(live.record_type) == func.upper(DNSRecord.record_type),
+            live.id != DNSRecord.id,
+            DNSRecord.ip_alias.is_(True),
+        )
+        .exists()
+    )
+
+
+async def _record_alias_name_conflicts(
+    db: AsyncSession, batch_id: uuid.UUID
+) -> dict[uuid.UUID, tuple[str, str]]:
+    """The batch's IP aliases whose name a live record took meanwhile (#5417).
+
+    Add alias, Allocate IP and Next available refuse an alias whose zone, name
+    and type another record holds (#2122); while an alias sat in the Trash its
+    name was free, and Restore ran only the record API's rules (an identical
+    twin, a CNAME beside data), so a second A alias at the name came back
+    beside the first, unsaid. Returns ``{record id: (label, reason)}`` with the
+    alias doors' own message.
+    """
+    live = aliased(DNSRecord)
+    stmt: Any = (
+        select(DNSRecord, live)
+        .join(
+            live,
+            and_(
+                live.deleted_at.is_(None),
+                live.zone_id == DNSRecord.zone_id,
+                func.lower(live.name) == func.lower(DNSRecord.name),
+                func.upper(live.record_type) == func.upper(DNSRecord.record_type),
+                live.id != DNSRecord.id,
+            ),
+        )
+        .where(DNSRecord.deletion_batch_id == batch_id, DNSRecord.ip_alias.is_(True))
+        .order_by(live.created_at)
+        .execution_options(include_deleted=True)
+    )
+    found: dict[uuid.UUID, tuple[str, str]] = {}
+    for rec, other in (await db.execute(stmt)).tuples():
+        if rec.id in found:
+            continue
+        rtype = rec.record_type.upper()
+        article = "an" if rtype.startswith("A") else "a"
+        holder = f"{article} {rtype} record"
+        if other.ip_address_id is not None:
+            held_ip = await db.get(IPAddress, other.ip_address_id)
+            if held_ip is not None:
+                role = "an alias of" if other.ip_alias else "the host record of"
+                holder = f"{article} {rtype} record, {role} address {held_ip.address}"
+        found[rec.id] = (
+            _record_label(rec.fqdn, rec.record_type),
+            f"{rec.fqdn} already holds {holder}, so this {rtype} alias would not be "
+            "restored beside it. Remove that record or pick another alias name first.",
+        )
+    return found
+
+
 async def _record_view_conflicts(
     db: AsyncSession, batch_id: uuid.UUID
 ) -> dict[uuid.UUID, tuple[str, str]]:
@@ -847,6 +918,7 @@ async def restore_batch(
     record_cname_conflicts: dict[uuid.UUID, str] = {}
     record_view_conflicts: dict[uuid.UUID, str] = {}
     record_alias_conflicts: dict[uuid.UUID, str] = {}
+    record_alias_name_conflicts: dict[uuid.UUID, str] = {}
     if conflict_check is not None:
         for rid, (label, reason) in (await _record_view_conflicts(db, batch_id)).items():
             record_view_conflicts[rid] = reason
@@ -859,6 +931,13 @@ async def restore_batch(
                 {"type": "dns_record", "id": str(rid), "display": label, "reason": reason}
             )
         record_conflicts = await _record_conflicts(db, batch_id)
+        for rid, (label, reason) in (await _record_alias_name_conflicts(db, batch_id)).items():
+            if rid in record_conflicts:
+                continue  # already refused as a twin
+            record_alias_name_conflicts[rid] = reason
+            result.conflicts.append(
+                {"type": "dns_record", "id": str(rid), "display": label, "reason": reason}
+            )
         for rid, (label, reason) in (await _record_cname_conflicts(db, batch_id)).items():
             if rid in record_conflicts:
                 continue  # already refused as a twin
@@ -965,6 +1044,7 @@ async def restore_batch(
         and r.id not in record_cname_conflicts
         and r.id not in record_view_conflicts
         and r.id not in record_alias_conflicts
+        and r.id not in record_alias_name_conflicts
     )
 
     if result.conflicts and not skip_conflicts:
@@ -1037,6 +1117,9 @@ async def restore_batch(
         sync = "evaluate"
         if record_cname_conflicts:
             where.append(~_live_cname_clash_exists())
+            sync = "fetch"
+        if record_alias_name_conflicts:
+            where.append(~_live_alias_name_clash_exists())
             sync = "fetch"
         if record_conflicts:
             # Only with skip_conflicts. The duplicates are excluded by the same
