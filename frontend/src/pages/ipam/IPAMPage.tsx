@@ -124,7 +124,7 @@ import {
   handleApprovalQueued,
 } from "@/lib/approvalQueue";
 import { cascadeList } from "@/lib/delete-cascade";
-import { copyToClipboard } from "@/lib/clipboard";
+import { copyOrAlert, copyToClipboard } from "@/lib/clipboard";
 import {
   customFieldChecked,
   customFieldDisplay,
@@ -7838,13 +7838,13 @@ export function SubnetDetail({
                             <ContextMenuLabel>{addr.address}</ContextMenuLabel>
                             <ContextMenuSeparator />
                             <ContextMenuItem
-                              onSelect={() => copyToClipboard(addr.address)}
+                              onSelect={() => void copyOrAlert(addr.address)}
                             >
                               Copy IP
                             </ContextMenuItem>
                             {addr.fqdn && (
                               <ContextMenuItem
-                                onSelect={() => copyToClipboard(addr.fqdn!)}
+                                onSelect={() => void copyOrAlert(addr.fqdn!)}
                               >
                                 Copy FQDN
                               </ContextMenuItem>
@@ -7852,7 +7852,7 @@ export function SubnetDetail({
                             {addr.mac_address && (
                               <ContextMenuItem
                                 onSelect={() =>
-                                  copyToClipboard(addr.mac_address!)
+                                  void copyOrAlert(addr.mac_address!)
                                 }
                               >
                                 Copy MAC
