@@ -817,7 +817,8 @@ export function IPAMTemplatesPage() {
       const mine = {
         tags: body.tags as Record<string, unknown> | undefined,
         custom_fields: body.custom_fields as
-          Record<string, unknown> | undefined,
+          | Record<string, unknown>
+          | undefined,
       };
       await mergeMapsIntoDiff(diff, base, mine, () => ipamApi.getTemplate(id));
       if (Object.keys(diff).length === 0) return null;
