@@ -33,7 +33,7 @@
 
 ## Try it
 
-Three ways in, shortest first. All three sign in with **`admin` / `admin`** and make you set a real password on first login.
+Three ways in, shortest first. They do not sign in the same way: the Codespaces demo uses **`admin` / `admin`** and never asks for a change, Docker Compose starts on `admin` / `admin` and makes you set a real password on first login, and the appliance installer asks for the web UI password, so its `admin` account starts on the password you chose with no forced change.
 
 ### 1. Demo in your browser (GitHub Codespaces)
 
@@ -52,7 +52,7 @@ docker compose run --rm migrate
 docker compose up -d
 ```
 
-Open `http://localhost:8077`. To run the bundled DNS and DHCP servers as well, set `DNS_AGENT_KEY` and `COMPOSE_PROFILES=dns-bind9,dhcp` in `.env` before `up`. Ports, TLS, upgrades, pinning a release and the other DNS engines are in [docs/deployment/DOCKER.md](docs/deployment/DOCKER.md).
+Open `http://localhost:8077` and sign in as `admin` / `admin`; you are asked for a new password straight away. To run the bundled DNS and DHCP servers as well, set `DNS_AGENT_KEY` and `DHCP_AGENT_KEY` (`openssl rand -hex 32` for each) and `COMPOSE_PROFILES=dns-bind9,dhcp` in `.env` before `up`; the DHCP server cannot register without its key. Ports, TLS, upgrades, pinning a release and the other DNS engines are in [docs/deployment/DOCKER.md](docs/deployment/DOCKER.md).
 
 ### 3. OS appliance ISO
 

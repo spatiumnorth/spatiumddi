@@ -78,7 +78,7 @@ One click brings up a full SpatiumDDI stack in a fresh Codespace. It builds the 
 Have these in hand before step 1:
 
 - **A running SpatiumDDI.** The quickest path is the [OS appliance ISO](deployment/APPLIANCE_INSTALL.md): boot it, answer the installer, and the full stack is on HTTPS a few minutes after the reboot with nothing to install by hand. Prefer containers you manage yourself? A Docker host with Docker Engine 25+ and Docker Compose v2.20+, 2 vCPU and 4 GiB RAM minimum (4 vCPU and 8 GiB recommended), ports 8077 (frontend) and optionally 8000 (API) free — see the [Docker prerequisites](deployment/DOCKER.md#prerequisites). Kubernetes is the third option; see the [deployment topologies](deployment/TOPOLOGIES.md).
-- **Admin access** to that host, and credentials to log in to SpatiumDDI (`admin` / `admin` on first boot; you will be forced to change it).
+- **Admin access** to that host, and credentials to log in to SpatiumDDI (an appliance starts on the web UI password you set in its installer, with no forced change; Docker Compose and Helm start on `admin` / `admin` and force a change at first login; the Codespaces demo uses `admin` / `admin` and never asks for a change).
 - **Your list of subnets and [VLANs](#vlan)**, even a rough one, in [CIDR](#cidr) notation (`10.20.21.0/24`). You will enter these in steps 6–8, and a written plan beats improvising in the create form.
 - **Whether you have existing Windows DNS or DHCP.** This decides your backend choice in steps 3 and 5. If yes, you will need [WinRM](#winrm) enabled and a service account on the Windows side — read [WINDOWS.md](deployment/WINDOWS.md) first, since those prerequisites need Windows-admin time. If no, the built-in [agent](#agent-and-agentless) containers cover everything.
 - **Whether you need SSO on day one.** If people other than you will log in from the start, decide the provider (LDAP / OIDC / SAML) now — OIDC and SAML need the External URL set correctly in step 1 before their redirect flows work. Local accounts work fine without any of this.
@@ -115,7 +115,7 @@ Steps 3–10 each carry a short worked example so you can watch one setup come t
 
 *What this does: sets the platform-wide defaults that every later form pre-fills — deciding them once here saves re-typing them on every zone and scope you create.*
 
-After logging in as `admin` / `admin` and changing your password:
+After signing in as `admin` (and changing the password, if you were asked to):
 
 1. Go to **Settings**.
 2. Set **Branding & URL** — especially **External URL** if you're going to use OIDC or SAML (those redirect flows need it).

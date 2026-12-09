@@ -82,7 +82,7 @@ docker compose --profile dns-bind9 --profile dhcp up -d  # BIND9 + DHCP
 
 `--profile dns` still works as a back-compat alias for `dns-bind9`. Pick the DNS driver that matches the server group on the control plane: every driver-specific feature (PowerDNS ALIAS / LUA, Technitium DoQ and encrypted-HTTPS/QUIC forwarding, BIND9 views and RPZ) gates on every server in the group running that driver.
 
-Or set `COMPOSE_PROFILES=dns-bind9,dhcp` in your `.env`, and a plain `docker compose up -d` enables both. The DNS container needs `DNS_AGENT_KEY` in `.env` (`openssl rand -hex 32`).
+Or set `COMPOSE_PROFILES=dns-bind9,dhcp` in your `.env`, and a plain `docker compose up -d` enables both. The DNS container needs `DNS_AGENT_KEY` in `.env` (`openssl rand -hex 32`), and the DHCP container needs `DHCP_AGENT_KEY` the same way: while it is empty the API answers every DHCP agent registration with 503 "DHCP_AGENT_KEY is not configured on the control plane".
 
 That starts `dns-bind9` bound to host port `1053` (udp + tcp), `dns-powerdns` on `5453`, or `dns-technitium` on `6053`. The agent registers with the control plane automatically using `DNS_AGENT_KEY` and appears in the UI under **DNS → Server Groups**.
 

@@ -1772,7 +1772,7 @@ visible.
 - **Redaction.** Headers and secret-shaped payload fields are redacted, and the
   `context_json` blob is capped at 16 KB.
 - **Admin viewer** at `/admin/diagnostics/errors`, with Acknowledge, Suppress
-  (1 hour, 1 day or 1 week), Delete, and **Submit bug**, which opens a
+  (the row's button suppresses for 24 hours; the API takes 1 to 720 hours), Delete, and **Submit bug**, which opens a
   pre-filled GitHub issue template URL.
 - **Retention.** A daily prune sweep deletes rows older than the configured
   retention window. The Observability logs section of
