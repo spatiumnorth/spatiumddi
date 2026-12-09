@@ -2104,6 +2104,16 @@ class AppLogTail(threading.Thread):
     the bare component name."""
 
     _SELECTOR = "app.kubernetes.io/instance=spatium-control"
+    # ``--all-containers`` counts every container of every pod the selector
+    # matches, init containers and finished job pods included, and kubectl
+    # refuses at once when that exceeds --max-log-requests (#5364). 12 was
+    # crossed by a single finished migration pod; leave generous headroom.
+    _MAX_LOG_REQUESTS = 64
+    # Seconds to wait before restarting kubectl after it exits quickly (k3s
+    # down, selector refused). A stream that stayed up for _STABLE_AFTER
+    # seconds resets the ladder.
+    _RESTART_DELAYS = (2, 5, 10, 20, 60)
+    _STABLE_AFTER = 30.0
     _PROBE_RE = re.compile(r"/health/(ready|live)|/healthz|kube-probe")
     _PREFIX_RE = re.compile(r"^\[pod/\S*?spatiumddi-([a-z0-9]+)-\S*?\]\s*")
 
@@ -2256,19 +2266,28 @@ class AppLogTail(threading.Thread):
 
     def run(self) -> None:
         env = {**os.environ, "KUBECONFIG": "/etc/rancher/k3s/k3s.yaml"}
+        attempt = 0
+        last_reason = ""
         while not self._stop.is_set():
             argv = [
                 "/usr/local/bin/k3s", "kubectl", "logs",
                 "-n", "spatium", "--all-containers", "--prefix",
                 "--since", "15s", "--tail", "4",
-                "--max-log-requests", "12", "-f", "-l", self._SELECTOR,
+                "--max-log-requests", str(self._MAX_LOG_REQUESTS),
+                "-f", "-l", self._SELECTOR,
             ]
+            # stderr goes to a file, not a pipe: nothing reads it while the
+            # stream runs, and a full pipe would block kubectl.
+            errf = tempfile.TemporaryFile(mode="w+", encoding="utf-8",
+                                          errors="replace")
+            started = time.monotonic()
             try:
                 self._proc = subprocess.Popen(
-                    argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    argv, stdout=subprocess.PIPE, stderr=errf,
                     text=True, bufsize=1, env=env,
                 )
             except (FileNotFoundError, OSError):
+                errf.close()
                 return  # no k3s / kubectl — app log simply absent
             assert self._proc.stdout is not None
             for line in self._proc.stdout:
@@ -2292,8 +2311,24 @@ class AppLogTail(threading.Thread):
                 self.lines.append("app  " + line[:240])
             self._proc = None
             if self._stop.is_set():
+                errf.close()
                 return
-            time.sleep(2)
+            # Show kubectl's reason once per distinct message, not per restart.
+            try:
+                errf.seek(0)
+                err_lines = errf.read().strip().splitlines()
+            except (OSError, ValueError):
+                err_lines = []  # unreadable stderr — keep the back-off only
+            errf.close()
+            reason = _sanitize_console_text(err_lines[-1])[:200] if err_lines else ""
+            if reason and reason != last_reason:
+                self.lines.append("app  kubectl logs: " + reason)
+            last_reason = reason
+            if time.monotonic() - started >= self._STABLE_AFTER:
+                attempt = 0
+            delay = self._RESTART_DELAYS[min(attempt, len(self._RESTART_DELAYS) - 1)]
+            attempt += 1
+            self._stop.wait(delay)
 
 
 class JournalTail(threading.Thread):

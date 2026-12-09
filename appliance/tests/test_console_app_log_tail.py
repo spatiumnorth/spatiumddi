@@ -1,0 +1,136 @@
+"""The console's Live log app tail does not spin on kubectl failures (#5364).
+
+``AppLogTail.run`` restarted ``kubectl logs -f`` 2 s after every exit, with
+no back-off and stderr discarded: a selector matching more than 12 log
+streams (one finished migration pod was enough) or a k3s outage made every
+console start kubectl every 2 s. These tests run the shipped class with
+``subprocess.Popen`` stubbed. The console imports rich and psutil at load
+time, so the class is lifted out of the script, as in
+test_console_dashboard_load.py.
+"""
+
+from __future__ import annotations
+
+import __future__
+import ast
+import io
+import os
+import re
+import subprocess
+import tempfile
+import threading
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any
+
+CONSOLE = (
+    Path(__file__).resolve().parents[1] / "mkosi.extra/usr/local/bin/spatium-console"
+)
+_FUNCS = {"_sanitize_console_text"}
+_CLASSES = {"JournalTail", "AppLogTail"}
+_ASSIGNS = {"_ANSI_RE", "_CTRL_RE"}
+
+
+def _console() -> dict[str, Any]:
+    tree = ast.parse(CONSOLE.read_text(encoding="utf-8"))
+    body = []
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in _FUNCS:
+            body.append(node)
+        elif isinstance(node, ast.ClassDef) and node.name in _CLASSES:
+            body.append(node)
+        elif isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id in _ASSIGNS for t in node.targets):
+                body.append(node)
+    namespace: dict[str, Any] = {
+        "os": os,
+        "re": re,
+        "subprocess": subprocess,
+        "tempfile": tempfile,
+        "threading": threading,
+        "time": time,
+        "deque": deque,
+        "Iterable": Any,
+    }
+    code = compile(
+        ast.Module(body=body, type_ignores=[]),
+        str(CONSOLE),
+        "exec",
+        flags=__future__.annotations.compiler_flag,
+        dont_inherit=True,
+    )
+    exec(code, namespace)  # noqa: S102 — the shipped console's own class
+    return namespace
+
+
+class _Proc:
+    def __init__(self, stdout: str, stderr: Any, stderr_text: str) -> None:
+        self.stdout = io.StringIO(stdout)
+        if stderr_text and hasattr(stderr, "write"):
+            stderr.write(stderr_text)
+            stderr.flush()
+
+    def poll(self) -> int:
+        return 1
+
+    def terminate(self) -> None:
+        pass
+
+
+def _run(monkeypatch, starts: int, stderr_text: str, stdout: str = "", lived: float = 0.0):
+    """Run the tail for ``starts`` kubectl launches; return (argvs, waits, lines)."""
+    ns = _console()
+    tail_cls = ns["AppLogTail"]
+    sink: deque[str] = deque(maxlen=50)
+    tail = tail_cls(sink)
+    argvs: list[list[str]] = []
+    waits: list[float] = []
+    clock = [1000.0]
+
+    def popen(argv, stdout=None, stderr=None, **_):
+        argvs.append(argv)
+        clock[0] += lived
+        return _Proc(stdout_text, stderr, stderr_text)
+
+    stdout_text = stdout
+
+    def wait(delay):
+        waits.append(delay)
+        if len(argvs) >= starts:
+            tail._stop.set()
+        return tail._stop.is_set()
+
+    monkeypatch.setattr(ns["subprocess"], "Popen", popen)
+    monkeypatch.setattr(tail._stop, "wait", wait)
+    ns["time"] = type("T", (), {"monotonic": staticmethod(lambda: clock[0]), "sleep": staticmethod(wait)})
+    tail.run.__func__.__globals__["time"] = ns["time"]
+    tail.run()
+    return argvs, waits, list(sink)
+
+
+REFUSED = (
+    "error: you are attempting to follow 13 log streams, "
+    "but maximum allowed concurrency is 12"
+)
+
+
+def test_max_log_requests_has_headroom_over_a_finished_pod(monkeypatch):
+    argvs, _, _ = _run(monkeypatch, 1, "")
+    n = int(argvs[0][argvs[0].index("--max-log-requests") + 1])
+    assert n > 13  # 13 streams was the refused case
+
+
+def test_quick_exits_back_off(monkeypatch):
+    _, waits, _ = _run(monkeypatch, 6, REFUSED)
+    assert waits == [2, 5, 10, 20, 60, 60]
+
+
+def test_stable_stream_resets_back_off(monkeypatch):
+    _, waits, _ = _run(monkeypatch, 3, "", lived=45.0)
+    assert waits == [2, 2, 2]
+
+
+def test_reason_shown_once_not_per_restart(monkeypatch):
+    _, _, lines = _run(monkeypatch, 4, REFUSED)
+    assert lines == ["app  kubectl logs: " + REFUSED]
