@@ -3474,6 +3474,56 @@ def read_firewall_base_marker() -> str | None:
     return _read_release_state_line(_FIREWALL_BASE_MARKER_SIDECAR)
 
 
+def refire_firewall_if_status_stale(
+    trigger_file: Path,
+    body_hash: str,
+    body: str,
+) -> bool:
+    """#5533 — re-fire a body whose hash the runner already applied, when the
+    runner's last verdict is not ``ok``.
+
+    The runner writes the applied hash only after a good load, so a body whose
+    hash equals it WAS live once. A later refused body (``error:dry-run-post``
+    and friends) restores the old drop-in and leaves the hash alone but the
+    status failed; when the operator then removes the bad line the desired body
+    is byte-identical to the applied one, the hash short-circuit returns, and
+    the failed status stays forever. One more apply clears it.
+
+    Bounded: a marker beside the trigger records the ``<hash> <status>`` pair
+    we re-fired for, so a re-fire that ends in the same status does not loop
+    (a body that genuinely fails has a hash the runner never applied, so it
+    never reaches this path at all; it goes through the normal backoff-guarded
+    fire). A different status, or a return to ``ok`` and a later failure,
+    earns another single re-fire. Returns True iff a trigger was written.
+
+    Not covered: a hand-deleted ``spatium-role.nft``. /etc/nftables.d is not
+    mounted into the supervisor pod, so the missing file cannot be seen here.
+    """
+    marker = trigger_file.with_name(trigger_file.name + ".repair-fired")
+    status = read_firewall_applied_status()
+    if not status or status == "ok":
+        try:
+            marker.unlink()
+        except OSError:
+            # No marker, or unremovable: either way nothing to repair now.
+            pass
+        return False
+    if trigger_file.exists():
+        return False  # runner hasn't consumed the last trigger yet
+    stamp = f"{body_hash} {status}"
+    if _read_release_state_line(marker) == stamp:
+        return False  # already re-fired for this exact failure
+    try:
+        trigger_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = trigger_file.with_suffix(".new")
+        tmp.write_text(f"{body_hash}\n{body}", encoding="utf-8")
+        tmp.replace(trigger_file)
+        marker.write_text(stamp + "\n", encoding="utf-8")
+    except OSError:
+        return False
+    return True
+
+
 def maybe_fire_firewall_reload(bundle_block: object) -> bool:
     """Issue #285 Phase 2a — pipe the control plane's SERVER-rendered firewall
     drop-in to the host runner.
@@ -3524,6 +3574,16 @@ def maybe_fire_firewall_reload(bundle_block: object) -> bool:
     # already applied → byte-identical server render → same hash) now
     # lives inside _fire_host_config, along with backoff on a stuck apply
     # (see maybe_fire_snmp_reload).
+    if _read_release_state_line(_FIREWALL_APPLIED_HASH_SIDECAR) == config_hash:
+        # #5533 — hashes match but the last verdict may be a stale error.
+        return refire_firewall_if_status_stale(
+            _FIREWALL_TRIGGER_FILE, config_hash, firewall_conf
+        ) or _fire_host_config(
+            _FIREWALL_TRIGGER_FILE,
+            _FIREWALL_APPLIED_HASH_SIDECAR,
+            config_hash,
+            f"{config_hash}\n{firewall_conf}",
+        )
     return _fire_host_config(
         _FIREWALL_TRIGGER_FILE,
         _FIREWALL_APPLIED_HASH_SIDECAR,
