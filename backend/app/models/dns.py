@@ -1515,6 +1515,11 @@ class DNSRecord(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
         ForeignKey("ip_address.id", ondelete="SET NULL"),
         nullable=True,
     )
+    # #2251 — registered dynamically (DDNS / DHCP) rather than written by a
+    # person. True / False when the pull saw the Windows aging timestamp
+    # (Path B); NULL = unknown (AXFR carries no timestamp, and rows pulled
+    # before the column existed).
+    dynamic: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     # #5022 — the operator's explicit icon (``mdi:<name>``). NULL = automatic:
     # the effective icon follows the linked IPAM address.
     icon: Mapped[str | None] = mapped_column(String(80), nullable=True)
