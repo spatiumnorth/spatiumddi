@@ -49,6 +49,7 @@ from app.core.permissions import (
     type_level_allows,
     user_has_permission,
 )
+from app.core.update_nulls import apply_clear_list
 from app.models.address_set import AddressSet
 from app.models.audit import AuditLog
 from app.models.auth import User
@@ -102,6 +103,7 @@ from app.services.e911.delete_guard import (
     refuse_if_e911_bound,
 )
 from app.services.feature_modules import is_module_enabled, require_module
+from app.services.icons import resolve_ip_icon, validate_icon
 from app.services.ipam.address_create_rules import (
     assert_address_unallocated,
     assert_not_boundary_address,
@@ -403,6 +405,9 @@ _IPAM_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "POST /import/commit": _BLOCK_OCCUPANCY,
     "POST /import/addresses/preview": _SUBNET,
     "POST /import/addresses/commit": _SUBNET,
+    # #2251 — Populate from DNS: IPAM rows only, so the subnet owns the write.
+    "POST /import/dns/preview": _SUBNET,
+    "POST /import/dns/commit": _SUBNET,
     # An export or report carries the space, its blocks, subnets and addresses.
     "GET /export": ("ip_space", "ip_block", "subnet", "ip_address"),
     "GET /export.pdf": ("ip_space", "ip_block", "subnet", "ip_address"),
@@ -3777,6 +3782,11 @@ async def _sync_dns_record(
 
             # Honours the subnet's stored skip_reverse_zone opt-out (#2735).
             await ensure_reverse_zones_for_subnet(db, subnet, None)
+            if zone is not None and zone.view_id is not None:
+                # #5470 — the PTR goes into a reverse zone of the view of the
+                # zone the address is written to (#4797), which an additional
+                # zone of another view makes different from the subnet's.
+                await ensure_reverse_zones_for_subnet(db, subnet, None, view_zone_id=zone.id)
         except Exception:  # noqa: BLE001 — best-effort, don't block IP allocation
             pass
 
@@ -4725,6 +4735,14 @@ class SubnetUpdate(BaseModel):
     subnet_role: str | None = None
     customer_id: uuid.UUID | None = None
     site_id: uuid.UUID | None = None
+    # #1211 — a generated client cannot send an explicit null, so a nullable
+    # field is cleared by naming it here (same effect as ``"gateway": null``).
+    clear: list[Literal["gateway"]] = Field(default_factory=list, exclude=True)
+
+    @model_validator(mode="after")
+    def _apply_clear(self) -> "SubnetUpdate":
+        apply_clear_list(self, self.clear)
+        return self
 
     @field_validator("discovery_interval_minutes")
     @classmethod
@@ -5124,6 +5142,8 @@ class IPAddressCreate(BaseModel):
     # ``IP_ROLES_SHARED`` (anycast / vip / vrrp) bypass the
     # MAC-collision warning.
     role: str | None = None
+    # #5022 — explicit built-in icon (``mdi:<name>``). Null / omitted = automatic.
+    icon: str | None = None
     # Reservation TTL — only honoured when ``status='reserved'``.
     # When set, the ``sweep_expired_reservations`` Celery beat task
     # flips the row back to ``available`` after the timestamp passes.
@@ -5165,6 +5185,11 @@ class IPAddressCreate(BaseModel):
     def validate_role(cls, v: Any) -> Any:
         return _validate_role(v)
 
+    @field_validator("icon", mode="before")
+    @classmethod
+    def validate_icon(cls, v: Any) -> Any:
+        return validate_icon(v)
+
     @field_validator("dns_zone_id")
     @classmethod
     def _validate_dns_zone_id(cls, v: str | None) -> str | None:
@@ -5189,12 +5214,23 @@ class IPAddressUpdate(BaseModel):
     # the field to leave the existing list untouched.
     extra_zone_ids: list[str] | None = None
     role: str | None = None
+    # #5022 — explicit icon; null (or "") clears it back to automatic. Never
+    # stamps ``user_modified_at``.
+    icon: str | None = None
     reserved_until: datetime | None = None
     # Planned decommission date (issue #46). Explicit null clears it —
     # the update path uses exclude_unset so null-clear works directly.
     decom_date: date | None = None
     # See IPAddressCreate.force.
     force: bool = False
+    # #1211 — a generated client cannot send an explicit null, so a nullable
+    # field is cleared by naming it here (same effect as ``"mac_address": null``).
+    clear: list[Literal["mac_address"]] = Field(default_factory=list, exclude=True)
+
+    @model_validator(mode="after")
+    def _apply_clear(self) -> "IPAddressUpdate":
+        apply_clear_list(self, self.clear)
+        return self
 
     @field_validator("hostname")
     @classmethod
@@ -5229,6 +5265,11 @@ class IPAddressUpdate(BaseModel):
     @classmethod
     def validate_role(cls, v: Any) -> Any:
         return _validate_role(v)
+
+    @field_validator("icon", mode="before")
+    @classmethod
+    def validate_icon(cls, v: Any) -> Any:
+        return validate_icon(v)
 
     @field_validator("dns_zone_id")
     @classmethod
@@ -5305,10 +5346,38 @@ class IPAddressResponse(BaseModel):
     device_type: str | None = None
     device_class: str | None = None
     device_manufacturer: str | None = None
+    # #5022 — ``icon`` is the explicit choice; ``effective_icon`` is what to
+    # draw (explicit, else the device-class default, else the IP-role default)
+    # and ``icon_source`` says which one it was.
+    icon: str | None = None
+    effective_icon: str | None = None
+    icon_source: str = "none"
+    # What the row would draw with no explicit icon, so an edit form can say
+    # "Automatic (currently: ...)" while an explicit icon is set or being cleared.
+    automatic_icon: str | None = None
+    automatic_icon_source: str = "none"
     created_at: datetime
     modified_at: datetime
 
     model_config = {"from_attributes": True}
+
+    @model_validator(mode="after")
+    def _resolve_icon(self) -> "IPAddressResponse":
+        auto = resolve_ip_icon(
+            icon=None,
+            device_class=self.device_class,
+            device_type=self.device_type,
+            role=self.role,
+        )
+        self.automatic_icon, self.automatic_icon_source = auto.icon, auto.source
+        resolved = resolve_ip_icon(
+            icon=self.icon,
+            device_class=self.device_class,
+            device_type=self.device_type,
+            role=self.role,
+        )
+        self.effective_icon, self.icon_source = resolved.icon, resolved.source
+        return self
 
     @field_validator("address", "mac_address", mode="before")
     @classmethod
@@ -5383,6 +5452,8 @@ class NextIPRequest(BaseModel):
     extra_zone_ids: list[str] = []
     aliases: list[AliasInput] = []
     role: str | None = None
+    # #5022 — see ``IPAddressCreate.icon``.
+    icon: str | None = None
     reserved_until: datetime | None = None
     # Planned decommission date (issue #46). Null = no scheduled decom.
     # Mirrors ``IPAddressCreate.decom_date`` (#523).
@@ -5420,6 +5491,11 @@ class NextIPRequest(BaseModel):
     @classmethod
     def validate_role(cls, v: Any) -> Any:
         return _validate_role(v)
+
+    @field_validator("icon", mode="before")
+    @classmethod
+    def validate_icon(cls, v: Any) -> Any:
+        return validate_icon(v)
 
     @field_validator("dns_zone_id")
     @classmethod
@@ -10679,6 +10755,14 @@ async def _readable_subnet_ids(
     return [sid for sid in candidate_ids if user_has_permission(user, "read", "subnet", sid)]
 
 
+# Most rows ``GET /subnets/{id}/addresses`` returns in one response (#1256).
+# It is both the ceiling on an explicit ``limit`` and the implicit window of a
+# call that sends none, so "fetch everything" can no longer be one request on a
+# subnet with hundreds of thousands of materialised rows. Page with
+# ``limit`` / ``offset`` (``X-Total-Count`` says when to stop).
+_ADDRESS_LIST_CAP = 10_000
+
+
 @router.get("/subnets/{subnet_id}/addresses", response_model=list[IPAddressResponse])
 async def list_addresses(
     subnet_id: uuid.UUID,
@@ -10692,17 +10776,22 @@ async def list_addresses(
     mac: str | None = None,
     sort: str | None = None,
     order: str = "asc",
-    limit: int | None = Query(default=None, ge=1),
+    limit: int | None = Query(default=None, ge=1, le=_ADDRESS_LIST_CAP),
     offset: int = Query(default=0, ge=0),
 ) -> list[IPAddress]:
     """List a subnet's IPs.
 
-    Backward compatible: with no filter / sort / paging params this returns
-    the full inet-sorted ``list[IPAddressResponse]`` as before. New optional
-    params (#517) add substring search (``q``), targeted ``hostname`` / ``mac``
-    filters, column ``sort`` + ``order``, and ``limit`` / ``offset`` windowing.
+    Still a bare inet-sorted ``list[IPAddressResponse]`` (#517), with optional
+    substring search (``q``), targeted ``hostname`` / ``mac`` filters, column
+    ``sort`` + ``order`` and ``limit`` / ``offset`` windowing.
     ``X-Total-Count`` always carries the total matching rows *before* the
     limit/offset window (exposed to the browser via CORS ``expose_headers``).
+
+    A call with no ``limit`` is capped at ``_ADDRESS_LIST_CAP`` rows (#1256)
+    rather than returning every row. When that cap cuts the list short the
+    response says so: ``X-Result-Truncated: true`` and a ``Warning`` header,
+    with ``X-Total-Count`` still the full match count. An explicit ``limit`` is
+    bounded by the same cap.
     """
     if await db.get(Subnet, subnet_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
@@ -10719,18 +10808,24 @@ async def list_addresses(
     query = base.order_by(*_address_order_by(sort, order))
     if offset:
         query = query.offset(offset)
-    if limit is not None:
-        query = query.limit(limit)
+    window = limit if limit is not None else _ADDRESS_LIST_CAP
+    query = query.limit(window)
     rows = list((await db.execute(query)).scalars().all())
 
-    # X-Total-Count carries the match total *before* the window. When no window
-    # is applied (the default, backward-compatible per-subnet call) the returned
-    # rows ARE the full match set, so skip the extra COUNT(*) on that hot path.
-    if limit is None and not offset:
+    # X-Total-Count carries the match total *before* the window. When the
+    # returned rows are provably the whole match set (no offset, and fewer
+    # rows than the window) skip the extra COUNT(*) on that hot path.
+    if not offset and len(rows) < window:
         total = len(rows)
     else:
         total = await db.scalar(select(func.count()).select_from(base.subquery())) or 0
     response.headers["X-Total-Count"] = str(total)
+    if limit is None and offset + len(rows) < total:
+        response.headers["X-Result-Truncated"] = "true"
+        response.headers["Warning"] = (
+            f'299 - "Address list truncated to {_ADDRESS_LIST_CAP} of {total} rows; '
+            'page with limit and offset"'
+        )
 
     await _enrich_addresses(db, rows)
     return rows
@@ -11380,6 +11475,8 @@ async def update_address(
     # the reconcilers know to skip overwrites of those fields.
     soft_fields = {"hostname", "description", "status", "mac_address"}
     soft_field_actually_changed = False
+    if "icon" in changes:
+        old["icon"] = ip.icon
     for field, value in changes.items():
         if field in soft_fields and getattr(ip, field) != value:
             soft_field_actually_changed = True
@@ -12960,6 +13057,7 @@ async def allocate_next_ip(
         custom_fields=body.custom_fields,
         tags=body.tags,
         role=body.role,
+        icon=body.icon,
         reserved_until=body.reserved_until,
         extra_zone_ids=[] if no_dns else body.extra_zone_ids,
         decom_date=body.decom_date,
@@ -13800,7 +13898,14 @@ class IPAddressBulkChanges(BaseModel):
     # Field presence (model_dump exclude_none) is the opt-in signal,
     # so the client should omit fields it doesn't intend to change.
     role: str | None = None
+    # #5022 — "" clears the icon back to automatic, like ``role``.
+    icon: str | None = None
     reserved_until: datetime | None = None
+
+    @field_validator("icon", mode="before")
+    @classmethod
+    def _validate_icon(cls, v: Any) -> Any:
+        return validate_icon(v)
 
     @field_validator("status")
     @classmethod
@@ -13895,7 +14000,7 @@ async def bulk_edit_addresses(
     # Per-field opt-in: the change set carries ONLY the fields the
     # client explicitly set. ``role`` and ``reserved_until`` flow
     # through as scalars; an empty string on ``role`` clears.
-    scalar_field_names = ("status", "description", "role", "reserved_until")
+    scalar_field_names = ("status", "description", "role", "icon", "reserved_until")
     scalar_changes: dict[str, Any] = {}
     for k in scalar_field_names:
         if k not in changes:

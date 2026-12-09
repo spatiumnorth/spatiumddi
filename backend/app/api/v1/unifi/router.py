@@ -165,6 +165,15 @@ class ControllerUpdate(BaseModel):
     include_vpn: bool | None = None
     sync_interval_seconds: int | None = None
 
+    @field_validator("sync_interval_seconds")
+    @classmethod
+    def _floor_interval(cls, v: int | None) -> int | None:
+        # Same floor as Create (#5384): an edit must not store an interval
+        # the create would refuse.
+        if v is not None and v < 30:
+            raise ValueError("sync_interval_seconds must be ≥ 30")
+        return v
+
     _check_api_key = field_validator("api_key")(header_secret)
 
 

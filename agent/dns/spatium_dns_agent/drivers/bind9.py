@@ -509,8 +509,12 @@ def _render_allow_transfer(
     acl: list[Any] | None,
     key_grants: list[str],
     tls_only: bool = False,
+    clause: str = "allow-transfer",
 ) -> str:
     """Build an ``allow-transfer { ... };`` clause (issue #734).
+
+    ``clause`` renames the statement: the catalog zone's ``allow-query`` is
+    the same address-match list as its transfer grant (#3578).
 
     ``acl`` is the operator's own list in BIND's vocabulary (``["any"]``,
     ``["10.0.0.0/8", "192.0.2.1"]``, ``["none"]``, …) from
@@ -540,16 +544,17 @@ def _render_allow_transfer(
     ``tls_only`` (#3568, XFR-over-TLS) renders ``allow-transfer transport tls
     { … };``: BIND then applies the list to transfers over TLS, served by the
     DoT listener, and no longer to the plain TCP ones. The caller passes it
-    only while that listener is rendered.
+    only while that listener is rendered. It applies to ``allow-transfer``
+    only: BIND's ``allow-query`` takes no ``transport`` keyword.
     """
-    transport = "transport tls " if tls_only else ""
+    transport = "transport tls " if tls_only and clause == "allow-transfer" else ""
     items = list(key_grants)
     tokens = _safe_conf_entries(acl)
     if any(t.lower() != "none" for t in tokens):
         items += [f"{t};" for t in tokens]
     if not items:
-        return f"allow-transfer {transport}{{ none; }}; "
-    return f'allow-transfer {transport}{{ {" ".join(items)} }}; '
+        return f"{clause} {transport}{{ none; }}; "
+    return f'{clause} {transport}{{ {" ".join(items)} }}; '
 
 
 _UPDATE_POLICY_NAMED_SCOPES = frozenset({"subdomain", "name", "wildcard", "self"})
@@ -3251,6 +3256,31 @@ def _zonestatus_signed_serial(out: str) -> int | None:
     return None
 
 
+def _zonestatus_time(out: str, key: str) -> str | None:
+    """A timestamp line from ``rndc zonestatus`` as ISO-8601 UTC, or None.
+
+    named prints ``next refresh:`` / ``expires:`` / ``last loaded:`` as an
+    RFC 1123 date (``Thu, 12 Oct 2023 11:46:35 GMT``); a zone that has not
+    transferred yet has no ``expires:`` line at all, which stays None rather
+    than a made-up time (#4732).
+    """
+    from datetime import UTC  # noqa: PLC0415
+    from email.utils import parsedate_to_datetime  # noqa: PLC0415
+
+    for line in out.splitlines():
+        k, _, value = line.strip().partition(":")
+        if k != key or not value.strip():
+            continue
+        try:
+            parsed = parsedate_to_datetime(value.strip())
+        except (TypeError, ValueError):
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC).isoformat()
+    return None
+
+
 def _first_line(*texts: str | None, skip_warnings: bool = False) -> str:
     """The first non-blank line across ``texts``.
 
@@ -4049,14 +4079,15 @@ class Bind9Driver(DriverBase):
                 conf += _zone_stanza(zone, "")
 
             # BIND9 catalog zone (RFC 9432) — flat path only, producer only.
-            # Catalog + views is an unsupported combo in this cut (views
-            # render their own per-view zones); the producer assumes
-            # top-level zones, which BIND9 forbids alongside views. The
-            # catalog is published for secondaries outside the group: it is
-            # transferable by any client (``allow-transfer { any; }``, signed
-            # or not), while its member zones keep the options-level grant,
-            # so an external secondary signs member transfers with a key the
-            # group grants (#734).
+            # Catalog + views is an unsupported combo (views render their own
+            # per-view zones; BIND9 forbids top-level zones alongside views),
+            # so a group with views gets no catalog; the control plane warns
+            # on the group (#3578). The catalog is the group's whole zone
+            # inventory, so it is NOT world-readable: it carries the same
+            # grant as the member zones, the group's TSIG keys plus the
+            # operator's ``allow_transfer``, for transfers and for queries
+            # (a secondary's SOA refresh check is a query, so
+            # ``allow-query { none; }`` would stall it).
             catalog = bundle.get("catalog") or None
             if catalog and catalog.get("mode") == "producer":
                 cname = catalog["zone_name"]
@@ -4064,7 +4095,9 @@ class Bind9Driver(DriverBase):
                 abs_zfile = self.state_dir / self.rendered_dir_name / rel
                 conf += (
                     f'zone "{cname}" {{ type master; file "{abs_zfile}"; '
-                    f"allow-transfer {{ any; }}; notify yes; }};\n"
+                    f"{_render_allow_transfer(opts.get('allow_transfer'), key_grants)}"
+                    f"{_render_allow_transfer(opts.get('allow_transfer'), key_grants, clause='allow-query')}"
+                    "notify yes; };\n"
                 )
                 self._write_catalog_zone_file(new_dir / rel, catalog)
             elif catalog and catalog.get("mode") == "consumer":
@@ -6901,6 +6934,51 @@ class Bind9Driver(DriverBase):
             keys = [k for k in keys if k not in skip]
         served = _parallel_map(lambda k: self._served_soa(k + ".")[2], keys)
         return {k: v for k, v in zip(keys, served) if v is not None}
+
+    def periodic_secondary_state(self) -> list[dict[str, Any]]:
+        """One entry per secondary / stub zone named holds a copy of (#4732):
+        the serial it serves, when its next refresh and its expiry are due
+        (``rndc zonestatus``), and the SOA timers it is running on (read off
+        the SOA it serves, since a secondary runs on the primary's, not the
+        control plane's).
+
+        ``expires`` is the last successful refresh plus the SOA expire, so the
+        control plane derives the time of the last transfer that worked from
+        it; a zone that never transferred has no ``expires`` and reports
+        ``null`` for it, never a guess. rndc names no failure reason, so
+        none is reported. A zone named has dropped (``zone not loaded``:
+        expired, or never transferred) is reported ``loaded: false``; one
+        ``rndc`` cannot answer for any other way is left out. The reads run
+        on the bounded apply pool.
+        """
+        if not shutil.which("rndc"):
+            return []
+        keys = list(getattr(self, "_rendered_secondaries", []))
+
+        def read(key: str) -> dict[str, Any] | None:
+            scopes = self._zone_rndc_scopes(key + ".")
+            rc, out, err = _rndc_run(self._rndc_base(), "zonestatus", *scopes[0])
+            if rc != 0:
+                # named drops a secondary copy that expired (and one that has
+                # not transferred yet) and then answers ``zone not loaded``:
+                # that is the state to report, not silence, or the control
+                # plane keeps judging the last snapshot taken before it expired.
+                if "not loaded" in f"{out}\n{err}":
+                    return {"zone_name": key, "loaded": False}
+                return None
+            soa = self._served_soa(key + ".")[0]
+            return {
+                "zone_name": key,
+                "serial": _zonestatus_serial(out),
+                "expires_at": _zonestatus_time(out, "expires"),
+                "next_refresh_at": _zonestatus_time(out, "next refresh"),
+                "last_loaded_at": _zonestatus_time(out, "last loaded"),
+                "soa_refresh": int(soa.refresh) if soa is not None else None,
+                "soa_retry": int(soa.retry) if soa is not None else None,
+                "soa_expire": int(soa.expire) if soa is not None else None,
+            }
+
+        return [r for r in _parallel_map(read, keys) if r is not None]
 
     def _apex_state(self, key: str) -> dict[str, Any] | None:
         """The apex inputs noted for zone ``key``: as the last op left them,

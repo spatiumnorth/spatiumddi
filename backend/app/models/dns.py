@@ -85,6 +85,48 @@ class DNSServerZoneState(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
 
 
+class DNSSecondaryZoneState(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """What one secondary's own daemon says about one secondary zone (#4732).
+
+    ``DNSServerZoneState`` holds the serial a server serves; this holds the
+    rest of what the receiving side knows: when the zone expires and is next
+    due a refresh, and the SOA timers the secondary is running on. Every
+    time column is NULL until the agent reports it, and NULL means unknown,
+    never "fine" (a zone that has not transferred yet has no ``expires_at``).
+
+    One row per ``(server_id, zone_id)``, replaced by each report. The rows
+    cascade with the server and the zone, so purging either clears them.
+    """
+
+    __tablename__ = "dns_secondary_zone_state"
+    __table_args__ = (
+        UniqueConstraint("server_id", "zone_id", name="uq_dns_secondary_zone_state"),
+        Index("ix_dns_secondary_zone_state_zone", "zone_id"),
+    )
+
+    server_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("dns_server.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    zone_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("dns_zone.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    serial: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    next_refresh_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_loaded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    soa_refresh: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    soa_retry: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    soa_expire: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reported_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
 class DNSIngestSnapshot(Base):
     """What one agent last reported for one dynamic zone's external records (#2654).
 
@@ -845,12 +887,8 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # DNSSEC — auto | yes | no
     dnssec_validation: Mapped[str] = mapped_column(String(10), nullable=False, default="auto")
 
-    # The four ``gss_tsig_*`` columns (#3561) are no longer mapped: they were
-    # stored and never rendered. They stay in the database for one release so
-    # a rolling upgrade's old api pods, which still map them, keep serving
-    # (expand/contract, docs/DEVELOPMENT.md); ``gss_tsig_enabled`` carries a
-    # ``false`` server default, so inserts from this model still satisfy its
-    # NOT NULL. The contract migration that drops them comes in the next release.
+    # No ``gss_tsig_*`` columns: they were stored and never rendered, unmapped
+    # in #3561 and dropped in #3592 (migration ``d4a7c18e6b92``).
 
     # Notify — yes | no | explicit | master-only | primary-only
     notify_enabled: Mapped[str] = mapped_column(String(20), nullable=False, default="yes")
@@ -1495,6 +1533,14 @@ class DNSRecord(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
         ForeignKey("ip_address.id", ondelete="SET NULL"),
         nullable=True,
     )
+    # #2251 — registered dynamically (DDNS / DHCP) rather than written by a
+    # person. True / False when the pull saw the Windows aging timestamp
+    # (Path B); NULL = unknown (AXFR carries no timestamp, and rows pulled
+    # before the column existed).
+    dynamic: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # #5022 — the operator's explicit icon (``mdi:<name>``). NULL = automatic:
+    # the effective icon follows the linked IPAM address.
+    icon: Mapped[str | None] = mapped_column(String(80), nullable=True)
     created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("user.id", ondelete="SET NULL"), nullable=True
     )

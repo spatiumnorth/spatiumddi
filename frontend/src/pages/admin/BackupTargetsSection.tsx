@@ -407,6 +407,7 @@ function TargetRow({
       )}
       {testMut.data?.ok && (
         <div
+          role="status"
           className={`border-t px-3 py-1.5 text-xs ${
             testMut.data.warning
               ? "bg-amber-500/5 text-amber-700 dark:text-amber-300"
@@ -1048,10 +1049,21 @@ function TargetFormModal({
   const enteredModes = authModes.filter((alt) =>
     alt.some((n) => (config[n] ?? "").trim()),
   );
+  // Likewise a secret the kind's current field value leaves unused (HTTPS
+  // PUT's credential under auth "none", #5434).
+  const unusedByField = (name: string) =>
+    (kindMeta?.unused_secrets_when ?? []).some(
+      (r) =>
+        r.secrets.includes(name) &&
+        (String(config[r.field] ?? "")
+          .trim()
+          .toLowerCase() || r.default) === r.value,
+    );
   const droppedByMode = (name: string) =>
-    enteredModes.length === 1 &&
-    !enteredModes[0].includes(name) &&
-    authModes.some((alt) => alt.includes(name));
+    unusedByField(name) ||
+    (enteredModes.length === 1 &&
+      !enteredModes[0].includes(name) &&
+      authModes.some((alt) => alt.includes(name)));
   const mustEnter = (name: string) =>
     mode === "edit" &&
     reask.asks(Boolean(existing?.config?.[name])) &&

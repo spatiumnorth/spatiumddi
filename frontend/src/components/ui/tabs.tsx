@@ -82,3 +82,14 @@ export function tabPanelProps(prefix: string, key: string) {
     "aria-labelledby": tabId(prefix, key),
   };
 }
+
+/** Spread on a tab button that has no stable key / panel wiring of its own
+ * (a local ``TabButton``): the tab role, the selected state and the roving
+ * tab stop. Pair it with ``tabListProps`` on the strip (#5409). */
+export function tabButtonProps(selected: boolean) {
+  return {
+    role: "tab" as const,
+    "aria-selected": selected,
+    tabIndex: selected ? 0 : -1,
+  };
+}
