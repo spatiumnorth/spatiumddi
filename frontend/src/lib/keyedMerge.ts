@@ -34,6 +34,19 @@ export class StaleKeysError extends Error {
   }
 }
 
+/** A list the operator edited was switched to "inherited" by another client. */
+export class StaleInheritError extends Error {
+  constructor(readonly field: string) {
+    super(
+      "The DNS settings were switched to inherit from the parent by someone " +
+        "else since this dialog opened, and you changed the list too. " +
+        "Nothing was saved. Close the dialog and open it again to see the " +
+        "stored values, then make your change.",
+    );
+    this.name = "StaleInheritError";
+  }
+}
+
 /**
  * `was` is what the dialog read when it opened, `mine` what the operator left
  * in the form, `fresh` what is stored now. Only keys the operator added,
@@ -113,7 +126,12 @@ export async function mergeMapsIntoDiff(
   }
   for (const f of sets) {
     const fresh = stored[f];
-    if (!Array.isArray(fresh)) continue;
+    if (!Array.isArray(fresh)) {
+      // Another client switched the list back to inherited while this dialog
+      // was open: the zones picked here would land on a row that now takes
+      // them from its parent, so say so rather than write them.
+      throw new StaleInheritError(f);
+    }
     const merged = mergeMemberList(
       was[f] as string[],
       mine[f] as string[],

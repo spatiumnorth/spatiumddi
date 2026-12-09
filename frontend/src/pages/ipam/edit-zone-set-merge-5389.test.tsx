@@ -265,5 +265,19 @@ describe.each(cases)(
       await screen.findByText(/not found/i);
       expect(update).not.toHaveBeenCalled();
     });
+    it("refuses with words when another client switched DNS to inherited", async () => {
+      const { s, update } = setup();
+      await pickers();
+      s.other({
+        dns_inherit_settings: true,
+        dns_group_ids: null,
+        dns_zone_id: null,
+        dns_additional_zone_ids: null,
+      } as never);
+      add("z3");
+      await press("Save");
+      await screen.findByText(/switched to inherit from the parent/i);
+      expect(update).not.toHaveBeenCalled();
+    });
   },
 );
