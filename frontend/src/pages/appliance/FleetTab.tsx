@@ -50,7 +50,10 @@ import {
   type SchemaRollbackCheck,
   formatApiError,
 } from "@/lib/api";
-import { schemaRollbackRefusal } from "@/lib/schema-rollback";
+import {
+  schemaRollbackAckLabel,
+  schemaRollbackRefusal,
+} from "@/lib/schema-rollback";
 import {
   hostUpgradeActivity,
   upgradeAlreadyStartedRefusal,
@@ -6755,15 +6758,7 @@ function ApplianceOsUpgradeSection({
 }
 
 // #5357 — what the schema-rollback confirmation tells the operator about the
-// way back. A restore of a backup is refused after the rollback, so the words
-// name the snapshot's put-back (filename + time) when the 409 carried one, and
-// otherwise the two ways that work.
-export function schemaRollbackAckLabel(check: SchemaRollbackCheck): string {
-  return check.pre_upgrade_snapshot
-    ? "I will put the pre-upgrade snapshot back after the rollback"
-    : "I understand the control plane will not start on that release";
-}
-
+// way back (the checkbox wording lives in lib/schema-rollback.ts).
 export function SchemaRollbackWayBack({
   check,
   hostname,

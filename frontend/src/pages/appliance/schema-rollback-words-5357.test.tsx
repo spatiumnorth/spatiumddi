@@ -7,7 +7,8 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import type { SchemaRollbackCheck } from "@/lib/api";
-import { SchemaRollbackWayBack, schemaRollbackAckLabel } from "./FleetTab";
+import { SchemaRollbackWayBack } from "./FleetTab";
+import { schemaRollbackAckLabel } from "@/lib/schema-rollback";
 
 afterEach(cleanup);
 

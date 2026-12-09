@@ -468,3 +468,16 @@ def test_rollback_409_hint_names_putback_not_a_restore_5357(rolled_back):
 
     assert "put-back" in UNKNOWN_REVISION_HINT
     assert "restore a copy" not in UNKNOWN_REVISION_HINT
+
+
+def test_rollback_409_hint_without_created_at_has_no_none_5357(rolled_back, monkeypatch):
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(
+        sr,
+        "matching_pre_upgrade_snapshot",
+        lambda _c: {"filename": NAME, "created_at": None, "from_head": FROM, "to_head": TO},
+    )
+    with pytest.raises(HTTPException) as exc:
+        sr.enforce(_incompatible(), acknowledged=False)
+    assert "None" not in exc.value.detail["hint"]

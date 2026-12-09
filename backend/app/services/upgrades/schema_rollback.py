@@ -294,11 +294,12 @@ def enforce(check: SchemaRollbackCheck, *, acknowledged: bool) -> None:
             # The third choice (#5101): roll back, then put the database as it
             # was before the upgrade back with the snapshot's put-back.
             detail["pre_upgrade_snapshot"] = snapshot
+            taken = snapshot["created_at"] or "the snapshot was taken"
             detail["hint"] = (
                 "Resend with acknowledge_schema_rollback=true to proceed anyway, then "
                 "put the database back with POST /api/v1/backup/pre-upgrade-snapshot/"
                 f"put-back (confirm_filename {snapshot['filename']!r}); everything "
-                f"changed after {snapshot['created_at']} is lost. A restore of a "
+                f"changed after {taken} is lost. A restore of a "
                 "backup is refused after the rollback."
             )
         raise HTTPException(status.HTTP_409_CONFLICT, detail)
