@@ -13,6 +13,7 @@ import { FormError } from "@/components/ui/form-error";
 import { DHCPSubnetPanel } from "@/pages/dhcp/DHCPSubnetPanel";
 import { CreateScopeModal } from "@/pages/dhcp/CreateScopeModal";
 import { Field } from "@/pages/dhcp/_shared";
+import { ReprovisionAddressModal } from "@/pages/dhcp/ReprovisionLeaseModal";
 import { IconCell } from "@/components/icons/IconCell";
 import { IconField } from "@/components/icons/IconField";
 import { SHOW_ICONS_KEY, useLocalBoolPref } from "@/lib/useLocalPref";
@@ -5705,6 +5706,8 @@ export function SubnetDetail({
 
   const [editingAddress, setEditingAddress] = useState<IPAddress | null>(null);
   const [viewingAddress, setViewingAddress] = useState<IPAddress | null>(null);
+  // #1287 — re-provision a lease-mirror row onto a static address.
+  const [reprovisionIp, setReprovisionIp] = useState<string | null>(null);
   const [scanFromDetail, setScanFromDetail] = useState<IPAddress | null>(null);
   const [showFilters, setShowFilters] = useState(false);
   // Per-user sticky toggle to hide the protocol-padding rows (network /
@@ -7909,6 +7912,15 @@ export function SubnetDetail({
                                 <ContextMenuItem disabled>
                                   Managed by DHCP — read-only
                                 </ContextMenuItem>
+                                {perms.isSuperadmin && (
+                                  <ContextMenuItem
+                                    onSelect={() =>
+                                      setReprovisionIp(addr.address)
+                                    }
+                                  >
+                                    Re-provision to static…
+                                  </ContextMenuItem>
+                                )}
                               </>
                             )}
                           </ContextMenuContent>
@@ -8056,6 +8068,12 @@ export function SubnetDetail({
         <EditAddressModal
           address={editingAddress}
           onClose={() => setEditingAddress(null)}
+        />
+      )}
+      {reprovisionIp && (
+        <ReprovisionAddressModal
+          ip={reprovisionIp}
+          onClose={() => setReprovisionIp(null)}
         />
       )}
       {viewingAddress && (
@@ -9278,9 +9296,14 @@ function EditSubnetModalForm({
       };
       const diff = changedFields(was, body);
       // The API replaces the whole map it is sent: apply only the keys this
-      // dialog changed onto what is stored now (#5084).
-      await mergeMapsIntoDiff(diff, was, body, () =>
-        ipamApi.getSubnet(subnet.id),
+      // dialog changed onto what is stored now (#5084); the additional zone ids
+      // are a set, so only the zones added or removed are applied (#5389).
+      await mergeMapsIntoDiff(
+        diff,
+        was,
+        body,
+        () => ipamApi.getSubnet(subnet.id),
+        ["dns_additional_zone_ids"],
       );
       if (manageAuto !== undefined)
         Object.assign(diff, { manage_auto_addresses: manageAuto });
@@ -13365,8 +13388,15 @@ function EditSpaceModalForm({
       );
       // The API replaces the whole tag map it is sent: apply only the tags
       // this dialog changed onto what is stored now (#5084).
-      await mergeMapsIntoDiff(diff, { tags: space.tags ?? {} }, now, () =>
-        ipamApi.getSpace(space.id),
+      await mergeMapsIntoDiff(
+        diff,
+        {
+          tags: space.tags ?? {},
+          dns_additional_zone_ids: space.dns_additional_zone_ids ?? [],
+        },
+        now,
+        () => ipamApi.getSpace(space.id),
+        ["dns_additional_zone_ids"],
       );
       if (Object.keys(diff).length === 0) return space;
       return ipamApi.updateSpace(space.id, diff);
@@ -14358,8 +14388,15 @@ function EditBlockModalForm({
       };
       const diff = changedFields(was, now);
       // The API replaces the whole map it is sent: apply only the keys this
-      // dialog changed onto what is stored now (#5084).
-      await mergeMapsIntoDiff(diff, was, now, () => ipamApi.getBlock(block.id));
+      // dialog changed onto what is stored now (#5084); the additional zone ids
+      // are a set, so only the zones added or removed are applied (#5389).
+      await mergeMapsIntoDiff(
+        diff,
+        was,
+        now,
+        () => ipamApi.getBlock(block.id),
+        ["dns_additional_zone_ids"],
+      );
       // A blanked name is dropped from the body as it always was (a block
       // keeps its name); it is not a change to send.
       if (diff.name === undefined) delete diff.name;

@@ -105,3 +105,11 @@ describe("mergeMemberList (#5084)", () => {
     ]);
   });
 });
+
+describe("mergeMemberList on numbers (#5387)", () => {
+  it("applies an added and a removed status code onto a fresh list", () => {
+    expect(mergeMemberList([200, 301], [200, 204], [200, 301, 302])).toEqual([
+      200, 302, 204,
+    ]);
+  });
+});

@@ -2257,6 +2257,11 @@ already wires this up for every delete / allocate / create flow.
   subnet(s)"*). `backend/app/api/v1/ipam/router.py`;
   `backend/app/services/ai/operations_risky.py` (`delete_space`,
   `delete_block`).
+- **Re-provision a lease-mirror row to static (#1287).** A
+  `auto_from_lease` row's context menu offers **Re-provision to static…**
+  (superadmin): the same preview-then-commit move to a reserved-range
+  address that the DHCP lease list offers; see
+  [DHCP.md](DHCP.md#re-provision-a-lease-to-a-static-address-issue-1287).
 - **Subnet delete refused when non-empty — permanent delete only.**
   The default `DELETE /api/v1/ipam/subnets/{id}` is a soft delete: it
   moves the subnet and its DHCP scopes to the Trash, where they can be
