@@ -1,7 +1,7 @@
 """Multi-tenancy phase 1: the ``tenant`` table and tenant bindings (#4263).
 
 Revision ID: d7a3b9c15e48
-Revises: d7b3a95c1e48
+Revises: c4e8a1d7b392
 Create Date: 2026-11-27 12:00:00
 
 Adds ``tenant`` and a nullable ``tenant_id`` on ``ip_space``, ``group`` and
@@ -21,7 +21,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "d7a3b9c15e48"
-down_revision: str | None = "d7b3a95c1e48"
+down_revision: str | None = "c4e8a1d7b392"
 branch_labels = None
 depends_on = None
 
