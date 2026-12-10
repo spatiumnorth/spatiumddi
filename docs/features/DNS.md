@@ -318,14 +318,19 @@ older control plane ignores it and logs `bind9_catalog_consumer_ignored` (or
 
 The catalog exists for **BIND secondaries outside the group**, an operator's
 own servers that should pick up every zone SpatiumDDI adds without per-zone
-config. On BIND9 the catalog zone itself is transferable by any client (on
-PowerDNS it carries the group's transfer grant); its member zones keep the
-group's transfer grant (§3.6), so the external secondary signs
-member transfers with the group's TSIG key (shown under **Group TSIG key** in
-the group editor) or with a key or address the operator adds to the group's
-or zone's `allow_transfer`. A PowerDNS primary grants a key only when
-`allow_transfer` names it (`key <name>`), the group key included (#4568). On
-the external BIND (9.18 or later):
+config. The catalog is the group's whole zone inventory, so on both BIND9 and
+PowerDNS it carries the same grant as its member zones (§3.6): the group's
+TSIG key plus whatever the operator put in the group's `allow_transfer`. A
+PowerDNS primary grants a key only when `allow_transfer` names it
+(`key <name>`), the group key included (#4568). On BIND9 the same list is also
+the catalog's `allow-query`, since a secondary's SOA refresh check is a query.
+The external secondary therefore signs with the group's TSIG key (shown under
+**Group TSIG key** in the group editor) or comes from a key or address the
+operator added to `allow_transfer`.
+Before #3578 the BIND9 catalog was transferable by any client; a secondary
+that pulled it unsigned from an address `allow_transfer` does not list now
+gets REFUSED and keeps its last copy of the catalog, until it is given the
+key or the address. On the external BIND (9.18 or later):
 
 ```
 key "<group key name>" { algorithm hmac-sha256; secret "<group key secret>"; };
@@ -349,8 +354,9 @@ zone "catalog.spatium.invalid." {
 NOTIFY for the catalog zone (its only NS is `invalid.`), so the external
 server sees new zones at the catalog's SOA refresh (24 h) or on
 `rndc refresh catalog.spatium.invalid.`. Catalog zones are skipped on a BIND9
-group with views (the flat render only), and are refused on Technitium
-(#1782).
+group with views (the flat render only; named refuses a top-level zone next
+to views), and the group editor shows a warning when both are on (#3578).
+They are refused on Technitium (#1782).
 
 ### Control-plane memory for large groups (#2227)
 
@@ -470,6 +476,10 @@ DNSView
   match_clients: [CIDR list]     -- source IPs that see this view
   match_destinations: [CIDR list]
   recursion: bool
+  forwarders: [ip[@port]] | null -- the view's own default forwarders; null = the group's (#3523)
+  forward_policy: first | only | null   -- null = the group's
+  forward_transport: do53 | tls  -- the view's OWN transport (not the group's)
+  forward_tls_hostname: str | null      -- DoT certificate name, when forward_transport = tls
   zones: [DNSZone]               -- zones present in this view (may differ per view)
   order: int                     -- views are evaluated in order (first match wins)
 ```
@@ -1259,7 +1269,7 @@ lists to `nxdomain`, which changes nothing they answer.
 - Per-list enable/disable toggle
 - Allow-list exceptions (whitelist specific domains)
 - Manual domain addition to block list
-- "Test a domain" — check if a domain would be blocked
+- "Test a domain" — `GET /api/v1/dns/blocklists/match?domain=&group_id=&view_id=` (#4250) reports which lists hold an entry or exception covering a name and whether it is blocked for that group / view. A wildcard entry covers its subdomains, an exact entry only itself, and the most specific of entry and exception wins: an exception for `a.example.com` carves it (and what is under it) out of a wildcard entry for `example.com`, which keeps blocking the rest. A manual exception applies to every list assigned to the same group / view, not only the list it was added to. The DNS Queries details modal uses it for **Block domain…**, **Allow domain…** and the "Blocked by" line
 
 ### Scoping — where a list applies (issue #876)
 
@@ -1351,6 +1361,22 @@ view "guest" {
   A view name is capped at **45 characters**, not 63: the per-view RPZ zone
   is named `spatium-blocklist-<view>.rpz.`, and that 18-character prefix
   has to fit inside the 63-octet DNS label limit with it.
+- **A view can have its own default forwarders**
+  ([#3523](https://github.com/spatiumnorth/spatiumddi/issues/3523)): BIND9 takes
+  `forwarders { … }; forward first|only;` inside a `view {}` block, overriding
+  the group's `options {}` for the clients the view matches (a guest VLAN to a
+  filtering resolver, staff to the internal resolver). Empty inherits the
+  group's, so a group that sets none renders byte-identically to before. The
+  transport is the view's own, like a forward zone's (#2121): it does not
+  inherit the group's `forward_transport`, and DoT needs `forward_tls_hostname`.
+  The policy falls back to the group's and is written out explicitly in the
+  block, so a group at `forward only` cannot leave a `first` view `only`.
+  Validation is the group's: `ip[@port]` entries, one certificate name per
+  forwarder set (#877), no encrypted-only upstream (Mullvad) over plain DNS.
+  **BIND9 only**: a group that also holds a PowerDNS, Technitium or Windows
+  server refuses (422) a view with forwarders, since those drivers have no
+  per-view forwarding. This is per-view *default* forwarding; per-domain
+  forwarding per view is a `forward` zone pinned to the view.
 - **Deleting a view** leaves its zones in place (they fall back to being
   served from the remaining views) but any list scoped *only* to it stops
   applying anywhere.

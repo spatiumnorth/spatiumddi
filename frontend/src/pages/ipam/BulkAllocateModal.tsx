@@ -873,10 +873,13 @@ function PreviewResults({
 function CommitResults({ data }: { data: BulkAllocateCommitResponse }) {
   return (
     <>
-      <div className="flex items-center gap-2 rounded border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-900 dark:border-emerald-900 dark:bg-emerald-900/20 dark:text-emerald-200">
+      <div
+        role="status"
+        className="flex items-center gap-2 rounded border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-900 dark:border-emerald-900 dark:bg-emerald-900/20 dark:text-emerald-200"
+      >
         <CheckCircle2 className="h-5 w-5" />
         <span className="font-medium">
-          Created {data.created} IP{data.created === 1 ? "" : "s"}.
+          Created {countNoun(data.created, "IP")}.
         </span>
       </div>
       {data.summary.length > 0 && (

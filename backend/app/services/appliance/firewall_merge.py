@@ -712,6 +712,17 @@ def compile_firewall_from_policies(
     return "\n".join(lines) + "\n"
 
 
+def _l4_match(proto: str, portset: str) -> str:
+    """The nft protocol/port match for one overlay rule.
+
+    A bare ``tcp accept`` or ``icmp accept`` is a syntax error in nft, so a
+    rule with no ports (and every icmp rule) matches on ``meta l4proto``.
+    """
+    if portset and proto in ("tcp", "udp"):
+        return f"{proto} dport {portset}"
+    return f"meta l4proto {'ipv6-icmp' if proto == 'icmpv6' else proto}"
+
+
 def _compile_overlay(
     fleet_policy: _Policy | None,
     appliance_policy: _Policy | None,
@@ -735,7 +746,13 @@ def _compile_overlay(
     groups: dict[tuple, dict[str, Any]] = {}
     order: list[tuple] = []
     for r in collected:
-        portset = _portset(tuple(sorted(int(p) for p in r.ports))) if r.ports else ""
+        # icmp / icmpv6 have no ports; a stored row that carries some (the API
+        # refuses them now) renders without, rather than as ``icmp dport 8``.
+        portset = (
+            _portset(tuple(sorted(int(p) for p in r.ports)))
+            if r.ports and r.protocol in ("tcp", "udp")
+            else ""
+        )
         key = (r.action, r.protocol, portset, r.comment or "")
         if key not in groups:
             groups[key] = {"v4": set(), "v6": set(), "any": False}
@@ -752,16 +769,16 @@ def _compile_overlay(
     for key in order:
         action, proto, portset, comment = key
         g = groups[key]
-        dport = f" dport {portset}" if portset else ""
+        match = _l4_match(proto, portset)
         if g["any"] or (not g["v4"] and not g["v6"]):
             c = f' comment "{comment}"' if comment else ""
-            lines.append(f"{proto}{dport} {action}{c}")
+            lines.append(f"{match} {action}{c}")
         else:
             _emit_family_rule(
                 lines,
                 sorted(g["v4"]),
                 sorted(g["v6"]),
-                f"{proto}{dport} {action}",
+                f"{match} {action}",
                 comment or proto,
             )
     return lines
