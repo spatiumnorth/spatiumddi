@@ -922,7 +922,7 @@ def _maybe_apply_firewall(
     # control-plane node's body always has one, so it never touches the kube
     # API here; a node whose body has none pays exactly one 2s-bounded GET per
     # heartbeat, which is the price of never trusting a stale "not a member".
-    if not firewall_peer_audit.body_opens_etcd_peers(body):
+    if not firewall_peer_audit.body_opens_cluster_ports(body):
         is_etcd_member = firewall_peer_audit.local_node_is_etcd_member()
 
         # The live peer set, read once and shared by both defences below.
@@ -967,7 +967,7 @@ def _maybe_apply_firewall(
             body, is_etcd_member=is_etcd_member, live_peers=live_peers
         ):
             reason = (
-                "rendered drop-in has no etcd peer rule but this node is a live "
+                "rendered drop-in does not open 2380, 6443 and 10250 to every live peer but this node is a live "
                 "etcd member; keeping the last-good ruleset"
             )
             log.error(
@@ -1108,7 +1108,7 @@ def _server_firewall_body_is_usable(
         return False
 
     conf = str(fw_settings.get("firewall_conf") or "")
-    if firewall_peer_audit.body_opens_etcd_peers(conf):
+    if firewall_peer_audit.body_opens_cluster_ports(conf):
         # A body we are willing to pipe is, by construction, one that keeps
         # this node in raft — drop any earlier refusal marker, or a node that
         # healed keeps reporting a divergence it no longer has. The in-pod
@@ -1129,7 +1129,7 @@ def _server_firewall_body_is_usable(
         return True
 
     reason = (
-        "server-rendered drop-in has no etcd peer rule but this node is a live "
+        "server-rendered drop-in does not open 2380, 6443 and 10250 to every live peer but this node is a live "
         "etcd member; re-deriving peers locally"
     )
     log.error(

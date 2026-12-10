@@ -822,3 +822,82 @@ def test_unreadable_membership_still_refuses_a_peerless_body(
         )
         is False
     )
+
+
+# ── #5481 — 6443 / 10250 and the live peer set ───────────────────────────────
+
+# Builtin rule 20 (kubeapi) disabled on a multi-node cluster: 2380 + 10250 stay
+# open to the peers, 6443 is gone.
+NO_KUBEAPI_BODY = """\
+tcp dport 22 accept comment "mgmt-ssh"
+ip saddr { 192.168.0.199, 192.168.0.125 } tcp dport { 2379, 2380, 10250 } \
+accept comment "k3s-peer"
+"""
+
+# A firewall_extra line opening 2380 to ONE address; the real peer rule is gone.
+EXTRA_2380_ONLY_BODY = """\
+tcp dport 22 accept comment "mgmt-ssh"
+ip saddr { 192.168.0.199 } tcp dport 2380 accept comment "extra"
+ip saddr { 10.42.0.0/16 } tcp dport 6443 accept comment "k3s-api"
+"""
+
+PEERS = ["192.168.0.199/32", "192.168.0.125/32"]
+
+# What the renderer emits: the peers are in the 6443 scope too.
+FULL_BODY = CP_BODY.replace(
+    "ip saddr { 10.42.0.0/16 }", "ip saddr { 192.168.0.199, 192.168.0.125, 10.42.0.0/16 }"
+)
+
+
+def test_a_body_without_6443_is_refused_on_a_live_member() -> None:
+    assert fpa.body_opens_etcd_peers(NO_KUBEAPI_BODY) is True  # the old check passed
+    assert (
+        fpa.would_self_partition(NO_KUBEAPI_BODY, is_etcd_member=True, live_peers=PEERS)
+        is True
+    )
+
+
+def test_a_body_without_10250_is_refused_on_a_live_member() -> None:
+    body = FULL_BODY.replace("{ 2379, 2380, 10250 }", "{ 2379, 2380 }")
+    assert fpa.would_self_partition(body, is_etcd_member=True, live_peers=PEERS) is True
+
+
+def test_an_extra_line_for_one_peer_does_not_satisfy_the_check() -> None:
+    assert (
+        fpa.would_self_partition(
+            EXTRA_2380_ONLY_BODY, is_etcd_member=True, live_peers=PEERS
+        )
+        is True
+    )
+
+
+def test_a_body_covering_every_live_peer_is_allowed() -> None:
+    assert fpa.would_self_partition(FULL_BODY, is_etcd_member=True, live_peers=PEERS) is False
+
+
+def test_a_peer_missing_from_the_saddr_scope_is_refused() -> None:
+    assert (
+        fpa.would_self_partition(
+            FULL_BODY, is_etcd_member=True, live_peers=PEERS + ["192.168.0.77/32"]
+        )
+        is True
+    )
+
+
+def test_a_cidr_scope_covers_a_host_peer() -> None:
+    body = FULL_BODY.replace("192.168.0.199, 192.168.0.125", "192.168.0.0/24")
+    assert fpa.would_self_partition(body, is_etcd_member=True, live_peers=PEERS) is False
+
+
+def test_the_real_renderer_body_covers_its_own_peers() -> None:
+    from spatium_supervisor.firewall_renderer import render_drop_in
+
+    body = render_drop_in(
+        {"roles": ["control_plane"], "cluster_role": "control-plane"},
+        PEERS,
+        pod_cidrs=["10.42.0.0/16"],
+        service_cidrs=["10.43.0.0/16"],
+        cp_member_count=3,
+    ).body
+    assert fpa.body_opens_cluster_ports(body) is True
+    assert fpa.body_covers_peers(body, PEERS) is True

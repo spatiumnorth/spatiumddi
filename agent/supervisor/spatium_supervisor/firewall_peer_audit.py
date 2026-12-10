@@ -63,6 +63,14 @@ _DPORT_RE = re.compile(r"\bdport\s+(\{[^}]*\}|\S+)")
 # a range endpoint like "2379-2380" still counts.
 _ETCD_PEER_PORT_RE = re.compile(rf"(?<!\d){_ETCD_PEER_PORT}(?!\d)")
 
+# #5481 — the other two ports a control-plane member's peers need: the
+# apiserver and the kubelet. Same single-source rule as the etcd port.
+_APISERVER_PORT = firewall_renderer._K3S_APISERVER_TCP
+_KUBELET_PORT = firewall_renderer._K3S_KUBELET_TCP
+_CLUSTER_PORTS = (firewall_renderer.ETCD_PEER_PORT, _APISERVER_PORT, _KUBELET_PORT)
+# Source scope of one rule: `ip saddr { a, b }`, `ip6 saddr x`.
+_SADDR_RE = re.compile(r"\bip6?\s+saddr\s+(\{[^}]*\}|\S+)")
+
 # Sub-2s so a wedged apiserver can't stall the heartbeat loop — the same
 # reasoning (and value) as k8s_api.check_kubeapi_ready, whose default we would
 # otherwise inherit at 10s. ``None`` is never cached, so a 10s connect timeout
@@ -391,6 +399,60 @@ def body_opens_etcd_peers(body: str) -> bool:
     return False
 
 
+def _accept_rules_for_port(body: str, port: int) -> list[str]:
+    """Code (comments stripped) of every accept line whose dport covers `port`.
+    Same stripping and whole-number rules as body_opens_etcd_peers."""
+    port_re = re.compile(rf"(?<!\d){port}(?!\d)")
+    out: list[str] = []
+    for raw in body.splitlines():
+        code = _NFT_COMMENT_RE.sub("", raw).split("#", 1)[0].strip()
+        if not code or "accept" not in code:
+            continue
+        if any(port_re.search(m.group(1)) for m in _DPORT_RE.finditer(code)):
+            out.append(code)
+    return out
+
+
+def body_opens_cluster_ports(body: str) -> bool:
+    """True when the body has an accept rule for EACH of 2380, 6443 and 10250.
+
+    #5481 — 2380 alone let a body that dropped the ``kubeapi`` rule (6443 shut
+    to peers and pods) or the peer rule's kubelet port through the guard."""
+    return all(_accept_rules_for_port(body, p) for p in _CLUSTER_PORTS)
+
+
+def _peer_covered(body: str, port: int, peer: str) -> bool:
+    """Is `peer` (a host CIDR) inside the source scope of some accept rule for
+    `port`? A rule with no saddr clause is open to every source."""
+    try:
+        peer_net = ipaddress.ip_network(peer, strict=False)
+    except ValueError:
+        return True  # unparseable: cannot attribute, stay out of the way
+    for code in _accept_rules_for_port(body, port):
+        scopes = _SADDR_RE.findall(code)
+        if not scopes:
+            return True
+        for scope in scopes:
+            for tok in re.split(r"[\s,{}]+", scope):
+                try:
+                    net = ipaddress.ip_network(tok, strict=False)
+                except ValueError:
+                    continue
+                if net.version == peer_net.version and peer_net.subnet_of(net):
+                    return True
+    return False
+
+
+def body_covers_peers(body: str, live_peers: Iterable[str]) -> bool:
+    """True when every live peer may reach 2380, 6443 and 10250 under `body`.
+
+    #5481 — a ``firewall_extra`` line accepting 2380 from one address satisfied
+    the bare port check while the other members stayed shut out."""
+    return all(
+        _peer_covered(body, port, peer) for peer in live_peers for port in _CLUSTER_PORTS
+    )
+
+
 def observed_peer_cidrs(self_ips: Iterable[str]) -> list[str] | None:
     """Host CIDRs for every live control-plane node except this one, read from
     the cluster itself.
@@ -420,7 +482,11 @@ def observed_peer_cidrs(self_ips: Iterable[str]) -> list[str] | None:
 
 def would_self_partition(body: str, *, is_etcd_member: bool | None,
                          live_peers: list[str] | None = None) -> bool:
-    """True when applying `body` would close etcd's peer port on a live member.
+    """True when applying `body` would close a cluster port on a live member.
+
+    #5481 — covers 6443 (apiserver) and 10250 (kubelet) as well as 2380, and,
+    when the live peer set is known, requires every live peer to be inside the
+    source scope of each of those rules, not merely some rule to exist.
 
     PURE — membership is passed in, never probed here, so a caller performs at
     most one apiserver read per firewall dispatch and the decision is trivially
@@ -442,7 +508,9 @@ def would_self_partition(body: str, *, is_etcd_member: bool | None,
         return False
     if live_peers is not None and not live_peers:
         return False
-    return not body_opens_etcd_peers(body)
+    if not body_opens_cluster_ports(body):
+        return True
+    return bool(live_peers) and not body_covers_peers(body, live_peers)
 
 
 def warn_on_peer_drift(
