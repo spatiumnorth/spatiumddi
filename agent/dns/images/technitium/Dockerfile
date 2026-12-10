@@ -122,6 +122,84 @@ RUN echo "apt snapshot ${APT_SNAPSHOT}" >/dev/null \
  && mkdir -p /var/lib/spatium-dns-agent /etc/dns /var/log/technitium \
  && chown -R spatium:spatium /var/lib/spatium-dns-agent /etc/dns /var/log/technitium
 
+# #5568 — replace the Microsoft.Bcl.Cryptography Technitium bundles.
+#
+# Technitium 15.6.2 ships Microsoft.Bcl.Cryptography 10.0.2 in its application
+# directory (a NuGet dependency of Microsoft.IdentityModel.Tokens), which Trivy
+# flags HIGH: CVE-2026-128145, fixed in 10.0.16. It is not part of the .NET
+# runtime the apt package above patches, and Technitium has not shipped a
+# release that moves it, so fetch the fixed package from nuget.org at BUILD time
+# (never at runtime), verify a pinned sha512 of the .nupkg, and overwrite the
+# bundled DLL. The sha512 is the value nuget.org publishes for the package
+# (catalog `packageHash`, base64) in hex; it is arch-neutral, so one pin serves
+# amd64 and arm64.
+#
+# Trivy reads DnsServerApp.deps.json, not the DLL, so the entry there is moved
+# to the new version too (package version, assembly/file version, sha512, path).
+# Nothing in Technitium references this assembly by version (on net10.0 the
+# types forward into the shared framework), so the higher assembly version
+# binds without a redirect.
+#
+# TO DROP: when TECHNITIUM_VERSION ships Microsoft.Bcl.Cryptography >= 10.0.16.
+# The step refuses to run against any other bundled version, so a Technitium
+# bump fails the build here until this block is reviewed and removed (or the
+# ARGs re-pinned) instead of silently downgrading or skipping.
+ARG BCL_CRYPTO_VERSION=10.0.16
+ARG BCL_CRYPTO_FILE_VERSION=10.0.1626.57010
+ARG BCL_CRYPTO_SHA512=5063759ff00818efd431826b74353f5808893118d250602d27e6b76e59acfcf9306cf2c29f721f262b081a751be68b4f9904c8bdf9934833e9245b54d0a35a8a
+ARG BCL_CRYPTO_REPLACES=10.0.2
+RUN python3 - <<'PY'
+import base64, hashlib, io, json, os, sys, urllib.request, zipfile
+
+app = "/opt/technitium/dns"
+dll = os.path.join(app, "Microsoft.Bcl.Cryptography.dll")
+deps_path = os.path.join(app, "DnsServerApp.deps.json")
+new = os.environ.get("BCL_CRYPTO_VERSION", "")
+old = os.environ.get("BCL_CRYPTO_REPLACES", "")
+want = os.environ.get("BCL_CRYPTO_SHA512", "")
+assert new and old and want
+name = "Microsoft.Bcl.Cryptography"
+old_key, new_key = f"{name}/{old}", f"{name}/{new}"
+
+if not os.path.isfile(dll):
+    sys.exit(f"{dll} is missing: Technitium moved the assembly; review #5568's override.")
+deps = json.load(open(deps_path))
+if old_key not in deps["libraries"]:
+    have = [k for k in deps["libraries"] if k.startswith(name + "/")]
+    sys.exit(f"Technitium bundles {have}, not {old_key}: drop or re-pin the #5568 override.")
+
+url = f"https://api.nuget.org/v3-flatcontainer/{name.lower()}/{new}/{name.lower()}.{new}.nupkg"
+blob = urllib.request.urlopen(url, timeout=60).read()
+got = hashlib.sha512(blob).hexdigest()
+if got != want:
+    sys.exit(f"{url}: sha512 {got} != pinned {want}")
+member = f"lib/net10.0/{name}.dll"
+data = zipfile.ZipFile(io.BytesIO(blob)).read(member)
+tmp = dll + ".new"
+open(tmp, "wb").write(data)
+os.replace(tmp, dll)
+
+pkg_hash = "sha512-" + base64.b64encode(bytes.fromhex(got)).decode()
+lib = deps["libraries"].pop(old_key)
+lib.update(sha512=pkg_hash, path=f"{name.lower()}/{new}", hashPath=f"{name.lower()}.{new}.nupkg.sha512")
+deps["libraries"][new_key] = lib
+for target in deps["targets"].values():
+    entry = target.pop(old_key, None)
+    if entry is not None:
+        rt = entry["runtime"].pop(member)
+        # .NET servicing keeps 10.0.0.<patch> as the assembly version.
+        rt.update(assemblyVersion="10.0.0." + new.split(".")[2],
+                  fileVersion=os.environ["BCL_CRYPTO_FILE_VERSION"])
+        entry["runtime"][member] = rt
+        target[new_key] = entry
+    for pkg in target.values():
+        deps_of = pkg.get("dependencies", {})
+        if deps_of.get(name) == old:
+            deps_of[name] = new
+json.dump(deps, open(deps_path, "w"), indent=2)
+print(f"replaced {old_key} with {new_key}")
+PY
+
 COPY --from=agent-build /install /usr/local
 COPY agent/dns/images/technitium/entrypoint.sh /usr/local/bin/spatium-dns-entrypoint
 RUN chmod +x /usr/local/bin/spatium-dns-entrypoint
