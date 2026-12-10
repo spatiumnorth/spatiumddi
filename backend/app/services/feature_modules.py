@@ -691,6 +691,17 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         description="Watch external TLS endpoints for expiry / chain validity / SAN drift; auto-discover probe targets from DNS A/AAAA records; alert on approaching expiry, broken chains, unreachable endpoints, and unexpected cert changes. Read-only monitoring — distinct from the ACME client that issues the appliance's own cert.",
         default_enabled=False,
     ),
+    # Default-OFF (#1069, #4735): armed, this sends the operator's watched
+    # domain names to a third-party CT search service (crt.sh) on a schedule,
+    # which discloses them. Nothing is sent until the operator both turns the
+    # module on and adds a domain to watch; no zone is ever sent automatically.
+    ModuleSpec(
+        id="security.ct_watch",
+        label="Certificate Transparency watch",
+        group="Security",
+        description="Scheduled lookup of your chosen domains in public Certificate Transparency logs (via crt.sh), alerting on a certificate newly logged by an issuer you did not expect — including certificates issued but never deployed, which the endpoint probe cannot see. OFF-PREM: every lookup sends the watched domain name to crt.sh. Nothing is looked up until you add a domain.",
+        default_enabled=False,
+    ),
     # Governance — change-gating + approval workflows. Default-off so
     # existing installs see zero behaviour change until opted in (#62).
     ModuleSpec(

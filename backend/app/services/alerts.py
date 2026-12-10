@@ -711,6 +711,11 @@ RULE_TYPE_TLS_CERT_CHANGED = "tls_cert_changed"
 # Cert-rotation deviation (#118 Phase 3) — the issuing CA changed (a
 # normally-ACME cert coming back from a different issuer); transition-once.
 RULE_TYPE_TLS_CERT_ISSUER_CHANGED = "tls_cert_issuer_changed"
+# Scheduled Certificate Transparency watch (#4735) — a certificate newly
+# logged for a watched domain by an issuer that is not on the operator's
+# allow-list. Opened by ``app.services.ct_watch.engine`` (one event per
+# certificate), never by ``evaluate_all``.
+RULE_TYPE_CT_UNEXPECTED_CERT = "ct_unexpected_certificate"
 # DNSBL / RBL reputation (#528) — recurring-condition latch: fires while a
 # public-facing IP is listed on ≥1 enabled blocklist, auto-resolves when the
 # sweep finds it delisted (the shared open/resolve loop handles both).
@@ -866,6 +871,7 @@ RULE_TYPES = frozenset(
         RULE_TYPE_TLS_CERT_UNREACHABLE,
         RULE_TYPE_TLS_CERT_CHANGED,
         RULE_TYPE_TLS_CERT_ISSUER_CHANGED,
+        RULE_TYPE_CT_UNEXPECTED_CERT,
         RULE_TYPE_IP_BLOCKLISTED,
         RULE_TYPE_RESTORE_DRILL_FAILED,
         RULE_TYPE_BACKUP_FAILED,
@@ -888,6 +894,8 @@ _EXTERNALLY_DRIVEN_RULE_TYPES: frozenset[str] = frozenset(
         RULE_TYPE_SCHEMA_BEHIND_HEAD,
         # ``app.tasks.acme.renew_due_certificates`` (#1529).
         RULE_TYPE_ACME_MANUAL_RENEWAL,
+        # ``app.services.ct_watch.engine`` via ``app.tasks.ct_watch`` (#4735).
+        RULE_TYPE_CT_UNEXPECTED_CERT,
         # The rolling-upgrade orchestrator (``services/upgrades/alerts.py``).
         _CLUSTER_UPGRADE_FAILED,
     }
@@ -8519,6 +8527,42 @@ async def seed_tls_cert_alert_rules() -> None:
                     notify_smtp=False,
                 )
             )
+        await session.commit()
+
+
+async def seed_ct_watch_alert_rule() -> None:
+    """Seed the ``ct_unexpected_certificate`` rule (#4735), DISABLED.
+
+    Off until the operator both turns the CT watch module on and enables the
+    rule; keyed on ``rule_type`` so a rename or enable is never overridden.
+    """
+    from app.db import AsyncSessionLocal  # noqa: PLC0415
+    from app.models.alerts import AlertRule  # noqa: PLC0415
+
+    async with AsyncSessionLocal() as session:
+        existing = await session.scalar(
+            select(AlertRule).where(AlertRule.rule_type == RULE_TYPE_CT_UNEXPECTED_CERT)
+        )
+        if existing is not None:
+            return
+        session.add(
+            AlertRule(
+                name="Unexpected certificate in Certificate Transparency logs",
+                description=(
+                    "Fires once for each certificate newly logged to Certificate "
+                    "Transparency for a watched domain whose issuer is not on the CT "
+                    "watch allow-list (an issued-but-never-deployed certificate the "
+                    "endpoint probe cannot see). The first lookup of a domain records "
+                    "history silently. Events stay open until acknowledged."
+                ),
+                rule_type=RULE_TYPE_CT_UNEXPECTED_CERT,
+                severity="warning",
+                enabled=False,
+                notify_syslog=True,
+                notify_webhook=True,
+                notify_smtp=False,
+            )
+        )
         await session.commit()
 
 

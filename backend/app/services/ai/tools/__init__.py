@@ -25,6 +25,7 @@ from app.services.ai.tools import (  # noqa: F401, E402
     changes,
     conformity,
     copilot,
+    ct_watch,
     cutover,
     ddi_mirror,
     dhcp,

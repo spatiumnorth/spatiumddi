@@ -745,6 +745,12 @@ _SPECS: list[tuple[str, str, str, list[ParamSpec]]] = [
         "Security",
         [],
     ),
+    (
+        a.RULE_TYPE_CT_UNEXPECTED_CERT,
+        "Unexpected certificate in Certificate Transparency logs",
+        "Security",
+        [],
+    ),
     (a.RULE_TYPE_ACME_MANUAL_RENEWAL, "ACME certificate needs manual renewal", "Security", []),
 ]
 
