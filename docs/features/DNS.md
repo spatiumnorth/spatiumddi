@@ -3868,14 +3868,14 @@ travel on the same stream as queries, with the same batching and the same
 outage spool, and the control plane parses them at ingest into one row per
 `started` / `completed` / `refused` / `failed` line: time, server, zone, view,
 client address and port, AXFR or IXFR, the TSIG key the client signed with,
-serial and bytes. BIND logs the key only on the `started` line, so a
-`completed` row inherits it. NOTIFY lines are not kept (they are the primary
+serial and bytes. A signed transfer carries the key on both its
+`started` and `ended` lines. NOTIFY lines are not kept (they are the primary
 talking to its own secondaries). The agent's own loopback AXFRs (the dynamic
 zone ingest-back, #641) are not stored; a loopback refusal is. A refused request
 for a zone the group does not hold is kept, unattached to any zone: that is what
-a probe looks like. Because `security` also carries every denied query, a busy
-open resolver ships more lines than the transfers alone; the control plane
-discards what it does not parse. BIND9 only; PowerDNS, Windows DNS and
+a probe looks like. Because `security` also carries every denied query and
+bad TSIG signature, the agent's shipper drops those lines before its buffer and
+outage spool; only transfer lines of that category are shipped. BIND9 only; PowerDNS, Windows DNS and
 Technitium are follow-ups, and the cloud drivers have no transfers.
 
 **Where it shows.** The **Transfers** tab on a zone, `GET

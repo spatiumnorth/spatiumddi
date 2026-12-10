@@ -133,6 +133,10 @@ def _in_trash(ev: DNSZoneTransferEvent, zone: DNSZone | None) -> bool:
     return zone is not None and zone.deleted_at is not None
 
 
+def _key(name: str | None) -> str:
+    return (name or "").strip().rstrip(".").lower()
+
+
 def _contained(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, nets: list[IPNet]) -> bool:
     return any(ip.version == n.version and ip in n for n in nets)
 
@@ -179,8 +183,13 @@ async def load_unexpected_transfers(
             ip = ipaddress.ip_address(str(ev.client_ip))
         except ValueError:
             continue
-        if gp.key_name and ev.tsig_key == gp.key_name:
+        # BIND writes a key name without its root dot, the group stores either.
+        if gp.key_name and _key(ev.tsig_key) == _key(gp.key_name):
             continue
+        # A dual-stack listener reports an IPv4 peer as ::ffff:a.b.c.d, which
+        # no IPv4 entry would otherwise contain.
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
         if _contained(ip, list(_LOOPBACKS) + gp.servers):
             continue
         if zone is not None:

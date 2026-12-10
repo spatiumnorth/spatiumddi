@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -233,7 +234,7 @@ async def test_ingest_stores_events_against_the_zone(db_session: AsyncSession) -
     }
     done = rows[("completed", "192.0.2.5")]
     assert done.zone_id == zone.id and done.bytes_sent == 312
-    # BIND logs the key only on the started line; the ended row inherits it.
+    # The ended line of a signed transfer carries the key too (checked live).
     assert done.tsig_key == "xfer-key"
     assert rows[("started", "192.0.2.5")].tsig_key == "xfer-key"
     assert rows[("refused", "192.0.2.77")].zone_id in (zone.id, None)
@@ -511,3 +512,69 @@ async def test_find_zone_transfers_tool(db_session: AsyncSession) -> None:
         await find_zone_transfers(db_session, user, FindZoneTransfersArgs(zone_id="not-a-uuid"))
         == []
     )
+
+
+# ── captured from a real BIND 9.20 named, not written from the docs ──────
+
+_REAL_LOG = Path(__file__).parent / "fixtures" / "bind9_xfer_real_4495.log"
+
+
+def test_parser_on_real_named_lines() -> None:
+    """Allowed AXFR, AXFR-style IXFR fallback, TSIG, refusals, a request for a
+    zone nobody serves, and the same under a view: every line named wrote."""
+    parsed = [
+        (ln, bind9_parser.parse_transfer_line(ln)) for ln in _REAL_LOG.read_text().splitlines()
+    ]
+    by: dict[tuple[str, str | None, str | None, str], Any] = {}
+    for _, p in parsed:
+        if p:
+            by.setdefault((p.result, p.client_ip, p.transfer_type, p.zone_name), p)
+    assert ("started", "172.31.77.11", "AXFR", "open.test.") in by
+    done = by[("completed", "172.31.77.11", "AXFR", "open.test.")]
+    assert (done.bytes_sent, done.serial) == (191, 7)
+    assert done.ts.year == 2026 and done.ts.tzinfo is not None
+    assert ("refused", "172.31.77.12", "AXFR", "open.test.") in by
+    assert ("refused", "172.31.77.12", "IXFR", "open.test.") in by
+    # A signed transfer carries the key on BOTH lines.
+    signed = by[("completed", "172.31.77.11", "AXFR", "example.com.")]
+    assert signed.tsig_key == "xfer-key" and signed.bytes_sent == 274
+    nz = by[("refused", "172.31.77.11", None, "nozone.test.")]
+    assert nz.serial is None
+    viewed = [p for _, p in parsed if p and p.view == "ext"]
+    assert {p.result for p in viewed} == {"started", "completed", "refused"}
+    # The two lines that are not a transfer event are not one: the journal
+    # fallback notice and a bad TSIG signature.
+    skipped = [ln for ln, p in parsed if p is None]
+    assert len(skipped) == 2
+    assert any("falling back to AXFR" in ln for ln in skipped)
+    assert any("invalid signature" in ln for ln in skipped)
+
+
+@pytest.mark.asyncio
+async def test_a_replayed_spool_batch_stores_nothing_twice(db_session: AsyncSession) -> None:
+    """The agent re-sends a batch under the same ``batch_id`` until it is
+    acknowledged; the transfer rows must not double."""
+    _, server, zone = await _setup(db_session)
+    name = zone.name.rstrip(".")
+    lines = [_started("192.0.2.5", 41234, name), _ended("192.0.2.5", 41234, name)]
+    batch = QueryLogBatch(lines=lines, batch_id=uuid.uuid4().hex)
+    first = dict(await agent_query_log_entries(batch, db_session, auth=(server, {})))
+    again = dict(await agent_query_log_entries(batch, db_session, auth=(server, {})))
+    assert first["transfers_inserted"] == 2
+    assert again.get("duplicate") is True or again.get("transfers_inserted", 0) == 0
+    rows = (await db_session.execute(select(DNSZoneTransferEvent))).scalars().all()
+    assert len(rows) == 2
+
+
+@pytest.mark.asyncio
+async def test_unexpected_client_rule_ipv4_mapped_peer_and_key_spelling(
+    db_session: AsyncSession,
+) -> None:
+    grp, server, zone = await _setup(db_session, allow_transfer=["192.0.2.0/24"])
+    grp.tsig_key_name = "Group-Key."
+    await _event(db_session, server, zone, result="completed", ip="::ffff:192.0.2.9")
+    await _event(db_session, server, zone, result="completed", ip="203.0.113.5", tsig="group-key")
+    await _event(db_session, server, zone, result="completed", ip="::ffff:203.0.113.6")
+    rule = await _rule(db_session, alerts_svc.RULE_TYPE_DNS_TRANSFER_UNEXPECTED_CLIENT)
+    got = await alerts_svc._matching_dns_transfer_unexpected_client_subjects(db_session, rule)
+    assert [sid for sid, *_ in got] == [f"{zone.id}:203.0.113.6"]

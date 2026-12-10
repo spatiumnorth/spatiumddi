@@ -194,9 +194,9 @@ _RESPONSE_LOG_CATEGORY = """\
 
 # Zone-transfer lines (issue #4495). A transfer served is logged to
 # ``xfer-out``; a refusal to ``security``, the category that also carries
-# every denied QUERY, so on a resolver under attack this channel is busier
-# than the transfers alone would make it (the control plane drops what it
-# does not parse). Both keep their default destinations: before this they
+# every denied QUERY, so on a resolver under attack this file is busier than
+# the transfers alone would make it: the shipper drops those lines before its
+# buffer and spool (``is_security_noise``). Both keep their default destinations: before this they
 # went nowhere else, and an operator reading named's stderr must still find
 # them there. Same channel as the queries again, so the shipper that already
 # tails the file carries them and the outage spool (#1077) covers them.

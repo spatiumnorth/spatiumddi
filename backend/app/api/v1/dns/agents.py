@@ -2689,9 +2689,9 @@ class _TransferIngest:
     Resolves the zone once per (name, view) per batch: a transfer burst is
     many lines for few zones. ``zone_id`` stays NULL for a name this group
     does not hold, which is still evidence (a probe asks for zones nobody
-    configured). BIND logs the TSIG key only on the ``started`` line, so the
-    key is remembered per client connection for the ``ended`` line that
-    follows, where the alert evaluators need it.
+    configured). BIND 9.20 logs the TSIG key on both lines of a signed
+    transfer; the key seen on ``started`` is still remembered per client
+    connection for an ``ended`` line from a build that omits it.
     """
 
     def __init__(self, db: AsyncSession, server: DNSServer) -> None:

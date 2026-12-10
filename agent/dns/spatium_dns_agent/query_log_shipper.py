@@ -41,6 +41,7 @@ Resilience:
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -71,6 +72,21 @@ FILE_WAIT_INTERVAL = 5.0
 # Upper bound on batches flushed in one loop tick, so a large burst can't
 # starve rotation checks / stop() for long.
 MAX_FLUSHES_PER_TICK = MAX_BUFFER_LINES // MAX_BATCH
+
+
+# named's ``security`` category (routed to this file for zone-transfer refusals,
+# #4495) also carries every DENIED QUERY, bad TSIG signature and refused update:
+# on a resolver under scan, orders of magnitude more lines than transfers. The
+# control plane would discard them, but only after they crossed the wire and
+# the outage spool, so they are dropped here, before the buffer. BIND has no
+# narrower category for a refused transfer; what it logs under ``security``
+# that is not about a transfer is never wanted.
+_SECURITY_NOISE_RE = re.compile(r"'[^']*' denied\b|request has invalid signature|\bsecurity:")
+
+
+def is_security_noise(line: str) -> bool:
+    """True for a ``security``-category line that is not a zone transfer."""
+    return "transfer" not in line and _SECURITY_NOISE_RE.search(line) is not None
 
 
 class QueryLogShipper:
@@ -174,7 +190,10 @@ class QueryLogShipper:
                 drop = MAX_BUFFER_LINES // 2
                 self._buffer = self._buffer[drop:]
                 log.warning("dns_query_log_buffer_trimmed", dropped=drop)
-            self._buffer.append(line.rstrip("\n"))
+            line = line.rstrip("\n")
+            if is_security_noise(line):
+                continue
+            self._buffer.append(line)
 
     def _should_flush(self) -> bool:
         if not self._buffer:

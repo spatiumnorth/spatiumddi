@@ -13,6 +13,8 @@ config rather than on the stored options.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from spatium_dns_agent.drivers.bind9 import (
     _render_logging_block,
     _render_query_log_option,
@@ -229,3 +231,43 @@ def test_shipper_ships_a_transfer_line_with_query_logging_off(tmp_path, agent_cf
         fh.write(line + "\n")
     qs._read_available()
     assert qs._buffer == [line]
+
+
+# Lines captured from a real BIND 9.20 named (see the fixture), not written
+# from the docs: what the shipper drops and keeps decides what reaches the spool.
+_REAL = Path(__file__).parent / "fixtures" / "bind9_xfer_real_4495.log"
+
+
+def test_shipper_drops_denied_queries_but_keeps_transfer_lines(tmp_path, agent_cfg) -> None:
+    """``security`` carries every denied query; on a scanned resolver that would
+    flood the buffer and the outage spool with lines nobody reads (#4495)."""
+    from spatium_dns_agent.query_log_shipper import is_security_noise
+
+    noise = [
+        "10-Dec-2026 16:20:42.805 security: info: client @0x7f33 172.31.77.12#33479 "
+        "(example.com): query 'example.com/A/IN' denied",
+        "10-Dec-2026 16:20:43.805 security: info: client @0x7f33 172.31.77.12#33480 "
+        "(example.com): query (cache) 'example.com/A/IN' denied",
+        "10-Dec-2026 16:19:49.189 security: error: client @0x7f9f 172.31.77.12#40638: "
+        "request has invalid signature: TSIG xfer-key: tsig verify failure (BADSIG)",
+    ]
+    wanted = [ln for ln in _REAL.read_text().splitlines() if "transfer" in ln]
+    assert wanted and not any(is_security_noise(ln) for ln in wanted)
+    assert all(is_security_noise(ln) for ln in noise)
+    # A query line for a name that happens to say "denied" / "security" is kept.
+    q = (
+        "10-Dec-2026 10:00:00.000 queries: info: client @0x1 10.0.0.1#1 (x): "
+        "query: security.example IN A +"
+    )
+    assert not is_security_noise(q)
+
+    from spatium_dns_agent.query_log_shipper import QueryLogShipper as Q
+
+    log = tmp_path / "queries.log"
+    log.write_text("")
+    qs = Q(agent_cfg, ["tok"], path=str(log))
+    assert qs._open()
+    with log.open("a") as fh:
+        fh.write("\n".join([*noise, *wanted, q]) + "\n")
+    qs._read_available()
+    assert qs._buffer == [*wanted, q]
