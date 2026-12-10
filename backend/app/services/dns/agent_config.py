@@ -1701,6 +1701,9 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         ),
         "stale_answer_ttl": getattr(opts, "stale_answer_ttl", None) if opts else None,
         "max_stale_ttl": getattr(opts, "max_stale_ttl", None) if opts else None,
+        "ixfr_from_differences": getattr(opts, "ixfr_from_differences", None) if opts else None,
+        "max_journal_size": getattr(opts, "max_journal_size", None) if opts else None,
+        "notify_defer": getattr(opts, "notify_defer", None) if opts else None,
         # dnsdist front for PowerDNS (issue #146 Phase 2). The PowerDNS agent
         # renders dnsdist.conf from these; the sidecar watches + reloads it.
         "dnsdist_enabled": (bool(getattr(opts, "dnsdist_enabled", False)) if opts else False),

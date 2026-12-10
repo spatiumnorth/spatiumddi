@@ -146,6 +146,9 @@ _POWERDNS_NOT_APPLIED: dict[str, str] = {
     "serve_stale_enabled": "PowerDNS authoritative has no resolver cache to serve stale from",
     "stale_answer_ttl": "PowerDNS authoritative has no resolver cache to serve stale from",
     "max_stale_ttl": "PowerDNS authoritative has no resolver cache to serve stale from",
+    "ixfr_from_differences": "the PowerDNS agent does not apply ixfr-from-differences",
+    "max_journal_size": "PowerDNS keeps no BIND-style journal to cap",
+    "notify_defer": "PowerDNS has no NOTIFY deferral setting",
     "doq_enabled": "the PowerDNS dnsdist front has no DNS-over-QUIC listener",
     "doq_port": "the PowerDNS dnsdist front has no DNS-over-QUIC listener",
 }
@@ -248,6 +251,9 @@ _BIND9_APPLIED = frozenset(
         "serve_stale_enabled",
         "stale_answer_ttl",
         "max_stale_ttl",
+        "ixfr_from_differences",
+        "max_journal_size",
+        "notify_defer",
     }
 )
 _POWERDNS_APPLIED = frozenset(

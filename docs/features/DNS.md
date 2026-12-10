@@ -872,6 +872,9 @@ DNSServerOptions.recursive_clients: int | null      -- optional; "recursive-clie
 DNSServerOptions.serve_stale_enabled: bool          -- default false; "stale-answer-enable yes;" (answer from expired cache)
 DNSServerOptions.stale_answer_ttl: int | null       -- optional; "stale-answer-ttl", only rendered while serve-stale is on
 DNSServerOptions.max_stale_ttl: int | null          -- optional; "max-stale-ttl", only rendered while serve-stale is on
+DNSServerOptions.ixfr_from_differences: str | null  -- optional; yes|no|primary|secondary, "ixfr-from-differences" (IXFR to external secondaries)
+DNSServerOptions.max_journal_size: int | null       -- optional; bytes (4096..1 TiB), "max-journal-size" for DDNS-heavy zones
+DNSServerOptions.notify_defer: int | null           -- optional; seconds (1..86400), "notify-defer" to batch NOTIFY after bulk imports
 ```
 
 - **BIND9:** renders into `options {}`:

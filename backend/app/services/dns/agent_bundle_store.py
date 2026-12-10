@@ -116,7 +116,10 @@ _MAX_ERROR = 2000
 # 19 (#3567): every bundle's options carry ``recursive_clients``,
 #   ``serve_stale_enabled``, ``stale_answer_ttl`` and ``max_stale_ttl``. The
 #   ETag moves once at the upgrade for every group.
-RENDERER_REVISION = 19
+# 20 (#3576): every bundle's options carry ``ixfr_from_differences``,
+#   ``max_journal_size`` and ``notify_defer``. The ETag moves once at the
+#   upgrade for every group.
+RENDERER_REVISION = 20
 
 
 def _serves(revision: int | None) -> bool:

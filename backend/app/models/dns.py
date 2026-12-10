@@ -952,6 +952,15 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     serve_stale_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     stale_answer_ttl: Mapped[int | None] = mapped_column(Integer, nullable=True)
     max_stale_ttl: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Transfer efficiency + NOTIFY batching (#3576). ``ixfr_from_differences``
+    # (yes / no / primary / secondary) makes named build IXFR journals from the
+    # zone-file diffs of a reload, so external secondaries get IXFR, not AXFR;
+    # ``max_journal_size`` (bytes) caps the journal of a DDNS-heavy zone;
+    # ``notify_defer`` (seconds) holds NOTIFY back so a bulk import sends one.
+    # Null renders nothing (BIND's own defaults).
+    ixfr_from_differences: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    max_journal_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    notify_defer: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     # ── dnsdist front for PowerDNS (#146 Phase 2) ──────────────────────────
     # PowerDNS Authoritative has no RRL equivalent, so the project's answer is

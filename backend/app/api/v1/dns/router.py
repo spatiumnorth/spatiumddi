@@ -598,6 +598,7 @@ _DRIVER_GATED_OPERATIONS: dict[str, frozenset[str]] = {
 VALID_FORWARD_POLICIES = {"first", "only"}
 VALID_DNSSEC = set(DNSSEC_VALIDATION_MODES)
 VALID_NOTIFY = {"yes", "no", "explicit", "master-only", "primary-only"}
+VALID_IXFR_FROM_DIFFERENCES = {"yes", "no", "primary", "secondary"}
 VALID_DNSDIST_ACTIONS = {"truncate", "drop"}
 # Upstream forwarding transport (issue #50). No "https" member: BIND has no
 # client-side HTTP transport, so DoH-upstream isn't expressible on the BIND9
@@ -1388,6 +1389,11 @@ class ServerOptionsUpdate(BaseModel):
     serve_stale_enabled: bool | None = None
     stale_answer_ttl: int | None = Field(default=None, ge=1, le=86400)
     max_stale_ttl: int | None = Field(default=None, ge=1, le=31536000)
+    # Transfer efficiency + NOTIFY batching (#3576). The journal floor is
+    # named's own minimum useful size; the ceiling is 1 TiB.
+    ixfr_from_differences: str | None = None
+    max_journal_size: int | None = Field(default=None, ge=4096, le=1099511627776)
+    notify_defer: int | None = Field(default=None, ge=1, le=86400)
     # dnsdist front for PowerDNS (#146 Phase 2)
     dnsdist_enabled: bool | None = None
     dnsdist_max_qps_per_client: int | None = Field(default=None, ge=1, le=1000000)
@@ -1476,6 +1482,15 @@ class ServerOptionsUpdate(BaseModel):
             raise ValueError(f"notify_enabled must be one of {sorted(VALID_NOTIFY)}")
         return v
 
+    @field_validator("ixfr_from_differences")
+    @classmethod
+    def validate_ixfr_from_differences(cls, v: str | None) -> str | None:
+        if v is not None and v not in VALID_IXFR_FROM_DIFFERENCES:
+            raise ValueError(
+                f"ixfr_from_differences must be one of {sorted(VALID_IXFR_FROM_DIFFERENCES)}"
+            )
+        return v
+
     @field_validator("rrl_exempt_clients")
     @classmethod
     def normalize_rrl_exempt_clients(cls, v: list[str] | None) -> list[str] | None:
@@ -1534,6 +1549,9 @@ class ServerOptionsResponse(BaseModel):
     serve_stale_enabled: bool
     stale_answer_ttl: int | None
     max_stale_ttl: int | None
+    ixfr_from_differences: str | None
+    max_journal_size: int | None
+    notify_defer: int | None
     dnsdist_enabled: bool
     dnsdist_max_qps_per_client: int | None
     dnsdist_action: str
@@ -5079,6 +5097,9 @@ NULLABLE_OPTION_FIELDS = (
     "recursive_clients",
     "stale_answer_ttl",
     "max_stale_ttl",
+    "ixfr_from_differences",
+    "max_journal_size",
+    "notify_defer",
     "dnsdist_max_qps_per_client",
     "dnsdist_dynblock_qps",
     "tls_certificate_id",

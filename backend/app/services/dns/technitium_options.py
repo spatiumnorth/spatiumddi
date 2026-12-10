@@ -41,6 +41,9 @@ UNSUPPORTED_OPTIONS: dict[str, tuple[Any, str]] = {
     "serve_stale_enabled": (False, _NO_SERVE_STALE),
     "stale_answer_ttl": (None, _NO_SERVE_STALE),
     "max_stale_ttl": (None, _NO_SERVE_STALE),
+    "ixfr_from_differences": (None, "Technitium has no ixfr-from-differences setting"),
+    "max_journal_size": (None, "Technitium keeps no BIND-style journal to cap"),
+    "notify_defer": (None, "Technitium has no NOTIFY deferral setting"),
     "allow_query_cache": (
         ["localhost", "localnets"],
         "Technitium has no separate cache-access ACL (allow_recursion is the "
