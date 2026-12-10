@@ -13,7 +13,7 @@ Data-only; no schema change. ``downgrade`` is a no-op (the original values
 are not recoverable and were never valid).
 
 Revision ID: d5e7a2c94b16
-Revises: d3568a7f1c42
+Revises: c4e8a1d7b392
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from __future__ import annotations
 from alembic import op
 
 revision: str = "d5e7a2c94b16"
-down_revision: str | None = "d3568a7f1c42"
+down_revision: str | None = "c4e8a1d7b392"
 branch_labels = None
 depends_on = None
 
