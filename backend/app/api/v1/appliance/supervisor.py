@@ -201,6 +201,7 @@ from app.services.appliance.var_disk import (
     var_disk_fields,
     var_disk_reading,
 )
+from app.services.appliance.web_ui_scope import effective_web_ui_cidrs
 from app.services.dhcp.ha_firewall import dhcp_ha_firewall_inputs
 from app.services.host_timezone import canonical_host_timezone
 from app.services.upgrades import shared_tags as upgrade_shared_tags
@@ -3839,7 +3840,11 @@ async def _supervisor_heartbeat(
         vip_configured=bool(metallb_vip),
         firewall_enabled=bool(cfg_row.firewall_enabled) if cfg_row else False,
         appliance_id=row.id,
-        web_ui_allowed_cidrs=(list(cfg_row.web_ui_allowed_cidrs or []) if cfg_row else []),
+        web_ui_allowed_cidrs=(
+            await effective_web_ui_cidrs(db, list(cfg_row.web_ui_allowed_cidrs or []))
+            if cfg_row
+            else []
+        ),
         # #1009 — the EFFECTIVE ssh scope, not the typed list: empty unless
         # the operator turned lockdown on. Non-empty is what retires the
         # baked port-22 floor, so it must be resolved in exactly one place
@@ -3966,7 +3971,11 @@ async def _supervisor_heartbeat(
         cluster_peer_cidrs=cluster_peer_cidrs,
         firewall_pod_cidrs=firewall_pod_cidrs,
         firewall_service_cidrs=firewall_service_cidrs,
-        web_ui_allowed_cidrs=(list(cfg_row.web_ui_allowed_cidrs or []) if cfg_row else []),
+        web_ui_allowed_cidrs=(
+            await effective_web_ui_cidrs(db, list(cfg_row.web_ui_allowed_cidrs or []))
+            if cfg_row
+            else []
+        ),
         # #1009 — the EFFECTIVE ssh scope, not the typed list: empty unless
         # the operator turned lockdown on. Non-empty is what retires the
         # baked port-22 floor, so it must be resolved in exactly one place
@@ -4049,7 +4058,12 @@ async def firewall_render_inputs(db: DB, row: Appliance) -> dict[str, Any]:
         "cp_member_count": await _committed_cp_count(db),
         "vip_configured": bool((cfg_row.control_plane_vip or "") if cfg_row else ""),
         "firewall_enabled": bool(cfg_row.firewall_enabled) if cfg_row else False,
-        "web_ui_allowed_cidrs": (list(cfg_row.web_ui_allowed_cidrs or []) if cfg_row else []),
+        # #5480 — registered agents/appliances are added to the operator's list.
+        "web_ui_allowed_cidrs": (
+            await effective_web_ui_cidrs(db, list(cfg_row.web_ui_allowed_cidrs or []))
+            if cfg_row
+            else []
+        ),
         # #1009 — mirrors web_ui_allowed_cidrs: the supervisor's in-pod
         # fallback renderer needs the same input the server-authoritative
         # render used, or the two would disagree about the floor.

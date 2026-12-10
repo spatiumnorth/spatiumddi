@@ -80,7 +80,7 @@ export function WebUIAccessCard({
             <div className="text-xs text-muted-foreground">
               {w.open
                 ? "The Web UI (HTTP/HTTPS) is reachable from any source IP. Restrict it to specific networks to lock it down without an external firewall."
-                : "Only these source ranges reach the Web UI — both each appliance's node IP (nftables :80/:443) and the control-plane VIP (MetalLB)."}{" "}
+                : "Only these source ranges reach the Web UI — both each appliance's node IP (nftables :80/:443) and the control-plane VIP (MetalLB). Registered DNS/DHCP agents and appliances are always admitted automatically."}{" "}
               Your IP: <code>{w.caller_ip ?? "unknown"}</code>
               {excluded && (
                 <span className="font-medium text-rose-600 dark:text-rose-400">
