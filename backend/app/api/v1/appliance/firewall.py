@@ -63,12 +63,14 @@ from app.services.appliance.access import (
     covers,
     effective_doors,
 )
+from app.services.appliance.firewall import _FIREWALL_LOG_RULE
 from app.services.appliance.firewall_lease import upgrade_in_flight
 from app.services.appliance.firewall_merge import (
     MergeContext,
     PolicySet,
     _Policy,
     _Rule,
+    bump_policy_generation,
     compile_firewall_from_policies,
     load_appliance_policy,
     load_policy_set,
@@ -403,6 +405,15 @@ async def list_policies(
     return list((await db.execute(q)).scalars().all())
 
 
+async def _policy_changed() -> None:
+    """After a committed policy / rule / alias write: drop this replica's
+    snapshot, invalidate the other replicas' (#5483), and wake every node's
+    heartbeat hold so the new body lands at once, not on the next beat."""
+    reset_policy_cache()
+    await bump_policy_generation()
+    await publish_wake(HOSTCONFIG_ALL)
+
+
 @router.post("/policies", response_model=PolicyResponse, status_code=status.HTTP_201_CREATED)
 async def create_policy(body: PolicyCreate, db: DB, current_user: CurrentUser) -> FirewallPolicy:
     _require_admin(current_user)
@@ -443,7 +454,7 @@ async def create_policy(body: PolicyCreate, db: DB, current_user: CurrentUser) -
         )
     )
     await db.commit()
-    reset_policy_cache()
+    await _policy_changed()
     return await _get_policy(db, p.id)
 
 
@@ -492,7 +503,7 @@ async def update_policy(
             )
         )
     await db.commit()
-    reset_policy_cache()
+    await _policy_changed()
     return await _get_policy(db, policy_id)
 
 
@@ -519,7 +530,7 @@ async def delete_policy(policy_id: uuid.UUID, db: DB, current_user: CurrentUser)
     )
     await db.execute(delete(FirewallPolicy).where(FirewallPolicy.id == policy_id))
     await db.commit()
-    reset_policy_cache()
+    await _policy_changed()
 
 
 # ── Rule CRUD (rules editable even on builtins) ─────────────────────
@@ -556,7 +567,7 @@ async def replace_rules(
         )
     )
     await db.commit()
-    reset_policy_cache()
+    await _policy_changed()
     return await _get_policy(db, policy_id)
 
 
@@ -586,7 +597,7 @@ async def add_rule(
     )
     await db.commit()
     await db.refresh(rule)
-    reset_policy_cache()
+    await _policy_changed()
     return rule
 
 
@@ -614,7 +625,7 @@ async def update_rule(
     )
     await db.commit()
     await db.refresh(rule)
-    reset_policy_cache()
+    await _policy_changed()
     return rule
 
 
@@ -639,7 +650,7 @@ async def delete_rule(
     )
     await db.execute(delete(FirewallRule).where(FirewallRule.id == rule_id))
     await db.commit()
-    reset_policy_cache()
+    await _policy_changed()
 
 
 # ── Alias CRUD ──────────────────────────────────────────────────────
@@ -673,7 +684,7 @@ async def create_alias(body: AliasCreate, db: DB, current_user: CurrentUser) -> 
     )
     await db.commit()
     await db.refresh(a)
-    reset_policy_cache()
+    await _policy_changed()
     return a
 
 
@@ -711,7 +722,7 @@ async def update_alias(
     )
     await db.commit()
     await db.refresh(a)
-    reset_policy_cache()
+    await _policy_changed()
     return a
 
 
@@ -737,7 +748,7 @@ async def delete_alias(alias_id: uuid.UUID, db: DB, current_user: CurrentUser) -
     )
     await db.execute(delete(FirewallAlias).where(FirewallAlias.id == alias_id))
     await db.commit()
-    reset_policy_cache()
+    await _policy_changed()
 
 
 # ── Effective render + staged preview (read-only) ───────────────────
@@ -934,7 +945,7 @@ class PreviewResponse(BaseModel):
 
 
 def _render_for(inputs: dict[str, Any], ps: PolicySet, ap: _Policy | None) -> str:
-    return compile_firewall_from_policies(
+    body = compile_firewall_from_policies(
         inputs["role_assignment"],
         inputs["cluster_peer_cidrs"],
         pod_cidrs=inputs["pod_cidrs"],
@@ -946,6 +957,10 @@ def _render_for(inputs: dict[str, Any], ps: PolicySet, ap: _Policy | None) -> st
         web_ui_allowed_cidrs=inputs.get("web_ui_allowed_cidrs") or [],
         ssh_scope_cidrs=inputs.get("ssh_scope_cidrs") or [],
     )
+    if inputs.get("firewall_logging_enabled"):
+        # Same tail firewall_bundle appends, so config_hash == what the node gets.
+        body = body.rstrip("\n") + "\n" + _FIREWALL_LOG_RULE + "\n"
+    return body
 
 
 @router.get("/appliances/{appliance_id}/effective", response_model=EffectiveResponse)
@@ -1215,6 +1230,8 @@ async def set_logging(
             )
         )
     await db.commit()
+    # The log rule is part of the rendered body — wake the fleet so it lands now.
+    await publish_wake(HOSTCONFIG_ALL)
     return await _enforcement_status(db)
 
 
@@ -1317,7 +1334,7 @@ async def apply_posture(
         )
     )
     await db.commit()
-    reset_policy_cache()
+    await _policy_changed()
     return await _get_policy(db, fleet.id)
 
 

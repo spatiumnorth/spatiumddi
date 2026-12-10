@@ -4054,6 +4054,9 @@ async def firewall_render_inputs(db: DB, row: Appliance) -> dict[str, Any]:
         # fallback renderer needs the same input the server-authoritative
         # render used, or the two would disagree about the floor.
         "ssh_scope_cidrs": (effective_ssh_scope(cfg_row) if cfg_row else []),
+        # #5483 — the log rule is part of the body the node receives, so the
+        # Effective render must carry it too.
+        "firewall_logging_enabled": (bool(cfg_row.firewall_logging_enabled) if cfg_row else False),
     }
 
 

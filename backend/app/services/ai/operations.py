@@ -5686,9 +5686,13 @@ async def _preview_toggle_firewall_policy(
 async def _apply_toggle_firewall_policy(
     db: AsyncSession, user: User, args: ToggleFirewallPolicyArgs
 ) -> dict[str, Any]:
+    from app.core.agent_wake import HOSTCONFIG_ALL, publish_wake  # noqa: PLC0415
     from app.models.audit import AuditLog  # noqa: PLC0415
     from app.models.firewall import FirewallPolicy  # noqa: PLC0415
-    from app.services.appliance.firewall_merge import reset_policy_cache  # noqa: PLC0415
+    from app.services.appliance.firewall_merge import (  # noqa: PLC0415
+        bump_policy_generation,
+        reset_policy_cache,
+    )
 
     # SECURITY (#400, C2): RBAC backstop — the fleet-firewall routes
     # gate on require_permission("admin", "appliance").
@@ -5714,6 +5718,8 @@ async def _apply_toggle_firewall_policy(
     )
     await db.commit()
     reset_policy_cache()
+    await bump_policy_generation()
+    await publish_wake(HOSTCONFIG_ALL)
     return {"policy_id": str(p.id), "name": p.name, "enabled": p.enabled}
 
 
