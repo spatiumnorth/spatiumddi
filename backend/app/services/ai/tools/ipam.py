@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -742,6 +743,112 @@ async def find_ip(db: AsyncSession, user: User, args: FindIPArgs) -> dict[str, A
             }
         )
     return {"matches": out}
+
+
+# ── find_ip_timeline ──────────────────────────────────────────────────
+
+
+class FindIPTimelineArgs(BaseModel):
+    address: str | None = Field(
+        default=None,
+        description="IPv4 or IPv6 address. Pass ``address_id`` instead when the address exists in several IP spaces.",
+    )
+    address_id: str | None = Field(
+        default=None, description="UUID of the IP address row (from ``find_ip``)."
+    )
+    sources: list[str] | None = Field(
+        default=None,
+        description="Restrict to any of: ipam, dns, dhcp, discovery. Default: every source you may read.",
+    )
+    since: str | None = Field(default=None, description="ISO-8601 timestamp: oldest event.")
+    until: str | None = Field(default=None, description="ISO-8601 timestamp: newest event.")
+    limit: int = Field(default=50, description="Events to return, 1-200.")
+    cursor: str | None = Field(default=None, description="``next_cursor`` of the previous call.")
+
+
+def _parse_ts(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+@register_tool(
+    name="find_ip_timeline",
+    honours_token_binding=True,
+    permission=("read", "ip_address"),
+    description=(
+        "What happened to one IP address, newest first: IPAM edits and status "
+        "changes, DNS record changes published for it, DHCP leases granted / "
+        "released / expired with the MAC and host name, and discovery "
+        "sightings (MAC first seen / changed, last seen). Use it for 'who "
+        "had this IP at <time>' and 'what changed on this address'. Each "
+        "source is returned only if the caller may read it; "
+        "``sources_available`` says which."
+    ),
+    args_model=FindIPTimelineArgs,
+    category="ipam",
+)
+async def find_ip_timeline(
+    db: AsyncSession, user: User, args: FindIPTimelineArgs
+) -> dict[str, Any]:
+    from app.services.ipam import timeline  # noqa: PLC0415
+
+    if args.address_id:
+        try:
+            wanted_id = uuid.UUID(args.address_id)
+        except ValueError:
+            return {"error": f"invalid address_id: {args.address_id!r}"}
+        stmt = select(IPAddress).where(IPAddress.id == wanted_id, live_subnet_clause())
+    elif args.address:
+        try:
+            ipaddress.ip_address(args.address.split("/", 1)[0])
+        except ValueError:
+            return {"error": f"invalid IP address: {args.address!r}"}
+        stmt = select(IPAddress).where(
+            func.host(IPAddress.address) == func.host(cast(literal(args.address), INET)),
+            live_subnet_clause(),
+        )
+    else:
+        return {"error": "pass address or address_id"}
+    rows = [
+        ip
+        for ip in (await db.execute(stmt)).scalars().all()
+        if token_allows_subnet(user, ip.subnet_id)
+    ]
+    if not rows:
+        return {"error": "no such IP address"}
+    if len(rows) > 1:
+        return {
+            "error": "the address exists in several IP spaces; pass address_id",
+            "matches": [{"id": str(ip.id), "subnet_id": str(ip.subnet_id)} for ip in rows],
+        }
+    ip = rows[0]
+    unknown = sorted(set(args.sources or []) - set(timeline.SOURCES))
+    if unknown:
+        return {"error": f"unknown sources {unknown}; expected any of {list(timeline.SOURCES)}"}
+    try:
+        since, until = _parse_ts(args.since), _parse_ts(args.until)
+        access = await timeline.allowed_sources(db, user, ip)
+        events, nxt = await timeline.build_timeline(
+            db,
+            ip,
+            access,
+            sources=set(args.sources) if args.sources else None,
+            since=since,
+            until=until,
+            cursor=args.cursor,
+            limit=max(1, min(args.limit, timeline.MAX_LIMIT)),
+        )
+    except ValueError as exc:
+        return {"error": f"bad timestamp or cursor: {exc}"}
+    return {
+        "address": str(ip.address),
+        "address_id": str(ip.id),
+        "sources_available": sorted(access.sources),
+        "events": [e.as_dict() for e in events],
+        "next_cursor": nxt,
+    }
 
 
 # ── find_ip_addresses (cross-subnet search) ───────────────────────────

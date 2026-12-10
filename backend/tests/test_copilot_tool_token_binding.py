@@ -59,6 +59,7 @@ AUDITED_TOKEN_BINDING_TOOLS = frozenset(
         "find_stale_ips",
         "find_ip",
         "find_ip_addresses",
+        "find_ip_timeline",
         "find_by_tag",
         # Shared search engine, which narrows results to the bound instances.
         "global_search",

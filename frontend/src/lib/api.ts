@@ -1109,6 +1109,35 @@ export interface MacHistoryEntry {
   vendor?: string | null;
 }
 
+/** One entry of an address's merged history (#4733). */
+export type TimelineSource = "ipam" | "dns" | "dhcp" | "discovery";
+
+export interface TimelineEvent {
+  id: string;
+  timestamp: string;
+  source: TimelineSource;
+  kind: string;
+  title: string;
+  actor: string | null;
+  detail: Record<string, unknown>;
+  link: { type: string; id: string } | null;
+}
+
+export interface TimelinePage {
+  items: TimelineEvent[];
+  next_cursor: string | null;
+  /** Sources the caller may read; the rest are not offered. */
+  sources_available: TimelineSource[];
+}
+
+export interface TimelineQuery {
+  source?: TimelineSource[];
+  since?: string;
+  until?: string;
+  cursor?: string;
+  limit?: number;
+}
+
 export interface SubnetAlias {
   id: string;
   zone_id: string;
@@ -2128,6 +2157,39 @@ export const ipamApi = {
     api
       .get<MacHistoryEntry[]>(`/ipam/addresses/${addressId}/mac-history`)
       .then((r) => r.data),
+  /** One merged, newest-first history of the address (#4733). */
+  getTimeline: (addressId: string, query: TimelineQuery = {}) =>
+    api
+      .get<TimelinePage>(`/ipam/addresses/${addressId}/timeline`, {
+        params: query,
+        paramsSerializer: { indexes: null },
+      })
+      .then((r) => r.data),
+  /** Download the (filtered) timeline as CSV or JSON. */
+  exportTimeline: async (
+    addressId: string,
+    format: "csv" | "json",
+    query: Pick<TimelineQuery, "source" | "since" | "until"> = {},
+  ) => {
+    const res = await api
+      .get(`/ipam/addresses/${addressId}/timeline/export`, {
+        params: { ...query, format },
+        paramsSerializer: { indexes: null },
+        responseType: "blob",
+      })
+      .catch(rethrowBlobError);
+    const disp = (res.headers["content-disposition"] as string) || "";
+    const match = disp.match(/filename="?([^";]+)"?/i);
+    const filename = match ? match[1] : `ip-timeline-${addressId}.${format}`;
+    const url = URL.createObjectURL(new Blob([res.data as BlobPart]));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  },
   addAlias: (
     addressId: string,
     data: { name: string; record_type: "CNAME" | "A" },
