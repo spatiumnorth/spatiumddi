@@ -43,7 +43,7 @@ from fastapi import HTTPException
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel
 
-from app.services.audit_redact import is_secret_field_name
+from app.services.audit_redact import is_secret_field_name, redact_audit_value
 
 
 def resolve_update_changes(
@@ -224,10 +224,13 @@ def audit_diff(
         if k in before:
             old[k] = audit_value(before[k])
         new[k] = audit_value(changes[k])
+    # A value that nests a credential under an innocent top-level name (an
+    # option dict, free-form tags, a URL carrying user:pass@) never reaches the
+    # table: the stored row is also forwarded to syslog / webhooks verbatim.
     return {
         "changed_fields": keys,
-        "old_value": old or None,
-        "new_value": new or None,
+        "old_value": redact_audit_value(old) if old else None,
+        "new_value": redact_audit_value(new) if new else None,
     }
 
 

@@ -3165,7 +3165,16 @@ def _server_audit_kwargs(
 ) -> dict[str, Any]:
     """``AuditLog`` kwargs of a server update: old -> new of each changed
     field (#883) plus the group-move / WinRM detail ``new_value`` carries."""
-    kwargs = audit_diff(before, changes)
+    # The credential markers (``windows_credentials_updated`` ...) are handler
+    # bookkeeping, not columns: named in changed_fields, never diffed (their
+    # names look secret and would come out as ``..._set_set``).
+    plain = {
+        k: v
+        for k, v in changes.items()
+        if not k.startswith(("windows_credentials_", "cloud_credentials_"))
+    }
+    kwargs = audit_diff(before, plain)
+    kwargs["changed_fields"] += [k for k in changes if k not in plain]
     extra = _server_update_audit_value(move_result, winrm_diff)
     if extra:
         kwargs["new_value"] = {**(kwargs["new_value"] or {}), **extra}
