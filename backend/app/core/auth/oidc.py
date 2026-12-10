@@ -18,7 +18,7 @@ import httpx
 import structlog
 from joserfc import jwt
 from joserfc._keys import KeySetSerialization
-from joserfc.errors import JoseError
+from joserfc.errors import ExpiredTokenError, InvalidClaimError, JoseError
 from joserfc.jwk import KeySet
 from joserfc.jwt import JWTClaimsRegistry
 
@@ -32,6 +32,19 @@ logger = structlog.get_logger(__name__)
 class OIDCServiceError(Exception):
     """Raised on discovery / token / verification failures."""
 
+
+class OIDCClockSkewError(OIDCServiceError):
+    """The ID token's ``exp`` / ``nbf`` / ``iat`` disagrees with this host's clock.
+
+    A fresh token from the code exchange is never legitimately expired or
+    issued in the future, so this means the clocks of this host and the IdP
+    differ. It gets its own login-error code so the operator is pointed at NTP
+    rather than at the provider configuration (#5539).
+    """
+
+
+#: Time claims whose rejection means the two clocks disagree (#5539).
+_TIME_CLAIMS = frozenset({"exp", "nbf", "iat"})
 
 #: How far before a step-up flow started an ``auth_time`` may fall, for clock
 #: skew between this server and the IdP. A compliant IdP re-authenticates
@@ -236,6 +249,13 @@ async def exchange_code(
         )
         registry.validate(token.claims)
     except JoseError as exc:
+        if isinstance(exc, ExpiredTokenError) or (
+            isinstance(exc, InvalidClaimError)
+            and exc.claim in _TIME_CLAIMS
+            # Not "must be a NumericDate": a malformed claim is not skew.
+            and ("future" in str(exc) or "not yet valid" in str(exc))
+        ):
+            raise OIDCClockSkewError(f"ID token invalid (clock skew?): {exc}") from exc
         raise OIDCServiceError(f"ID token invalid: {exc}") from exc
 
     claims = token.claims

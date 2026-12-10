@@ -327,3 +327,54 @@ class TestInvalidateCaches:
         from app.core.auth.oidc import invalidate_caches
 
         invalidate_caches("nonexistent-provider-xyz")  # must not raise
+
+
+class TestClockSkew5539:
+    """A time-claim refusal is a clock problem and says so (#5539)."""
+
+    @pytest.fixture(autouse=True)
+    def _clear(self):
+        from app.core.auth.oidc import invalidate_caches
+
+        invalidate_caches("skew-provider")
+        yield
+        invalidate_caches("skew-provider")
+
+    @pytest.fixture
+    def cfg(self):
+        from app.core.auth.oidc import OIDCConfig
+
+        return OIDCConfig(
+            discovery_url=f"{ISSUER}/.well-known/openid-configuration",
+            client_id=CLIENT_ID,
+            client_secret="secret",
+            scopes=["openid"],
+            claim_username="preferred_username",
+            claim_email="email",
+            claim_display_name="name",
+            claim_groups="groups",
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "claims",
+        [{"exp_offset": -7200}, {"iat": int(time.time()) + 7200}],
+        ids=["expired", "iat-in-future"],
+    )
+    async def test_time_claim_refusal_is_clock_skew(self, cfg, claims):
+        from app.core.auth.oidc import OIDCClockSkewError, exchange_code
+
+        token = _mint(**claims)
+        with patch("app.core.auth.oidc.httpx.AsyncClient", _patched_client(_make_transport(token))):
+            with pytest.raises(OIDCClockSkewError, match="clock skew"):
+                await exchange_code(cfg, "skew-provider", "code", "https://app/cb", NONCE)
+
+    @pytest.mark.asyncio
+    async def test_other_refusals_are_not_clock_skew(self, cfg):
+        from app.core.auth.oidc import OIDCClockSkewError, OIDCServiceError, exchange_code
+
+        token = _mint(aud="some-other-client")
+        with patch("app.core.auth.oidc.httpx.AsyncClient", _patched_client(_make_transport(token))):
+            with pytest.raises(OIDCServiceError) as ei:
+                await exchange_code(cfg, "skew-provider", "code", "https://app/cb", NONCE)
+        assert not isinstance(ei.value, OIDCClockSkewError)
