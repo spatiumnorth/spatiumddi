@@ -696,6 +696,8 @@ EXPORT_COLUMNS: tuple[str, ...] = (
     "view",
     "rcode",
     "answer_count",
+    "answer_source",
+    "answer_upstream",
     "raw",
 )
 _EXPORT_AUDIT_RESOURCE = "dns_query_log"
@@ -715,6 +717,8 @@ def _export_record(row: Any, server_name: str) -> dict[str, Any]:
         "view": row.view,
         "rcode": row.rcode,
         "answer_count": row.answer_count,
+        "answer_source": row.answer_source,
+        "answer_upstream": row.answer_upstream,
         "raw": row.raw,
     }
 

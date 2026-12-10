@@ -3582,7 +3582,8 @@ GET /api/v1/logs/dns-queries/export.jsonl?group_id=…&since=2026-11-14T00:00:00
 ```
 
 Columns: `ts` (UTC, ISO 8601), `server`, `client_ip`, `client_port`, `qname`,
-`qclass`, `qtype`, `flags`, `view`, `rcode`, `answer_count`, `raw`. A blank
+`qclass`, `qtype`, `flags`, `view`, `rcode`, `answer_count`,
+`answer_source`, `answer_upstream`, `raw`. A blank
 `rcode` means the outcome was never recorded, as in the grid. The file is
 streamed, newest first, capped at 100,000 rows; the response headers
 `X-Export-Rows`, `X-Export-Row-Cap` and `X-Export-Truncated` say what it

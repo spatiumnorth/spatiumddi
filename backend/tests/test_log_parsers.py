@@ -460,3 +460,16 @@ def test_bind9_never_reports_an_answer_source() -> None:
     assert parsed is not None
     assert parsed.answer_source is None
     assert parsed.answer_upstream is None
+
+
+def test_pdns_5_cache_miss_is_authoritative() -> None:
+    # pdns 5.0.7, as the agent image ships it, writes no "N RR(s)" line: an
+    # answer from its own zone ends in "packetcache MISS" (#4459 walk).
+    line = (
+        "Remote 192.0.2.5 wants 'before.ok.example.test|A', do = 0, "
+        "bufsize = 1232: packetcache MISS"
+    )
+    parsed = parse_pdns_query_line(line)
+    assert parsed is not None
+    assert parsed.answer_source == "authoritative"
+    assert parsed.answer_upstream is None

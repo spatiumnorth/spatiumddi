@@ -14,6 +14,11 @@ Sample line shapes pdns 4.9 emits::
     May 08 02:11:22 Remote 192.0.2.5:54321 wants 'www.example.com|A', do = 0, bufsize = 4096: 1 RR(s)
     May 08 02:11:22 Remote 127.0.0.1:54321 wants 'foo.example.com|AAAA', do = 1, bufsize = 4096: packetcache HIT
 
+pdns 5.0 (the version the agent image ships) writes no ``N RR(s)`` line;
+an answer built from its own zones ends in ``packetcache MISS``::
+
+    Remote 192.0.2.5 wants 'www.example.com|A', do = 0, bufsize = 1232: packetcache MISS
+
 PowerDNS does not stamp a year on its timestamps (it uses syslog-
 style ``Month DD HH:MM:SS`` derived from the C runtime). We treat
 the line as occurring in the current UTC year — if a line crosses
@@ -192,12 +197,18 @@ def _answer_source(tail: str) -> str | None:
       daemon built a non-empty answer from its own backend. ``0 RR(s)``
       is NXDOMAIN / NODATA / REFUSED and says nothing about which, so it
       stays ``None`` rather than being called authoritative.
+    * ``packetcache MISS`` -> ``authoritative`` (pdns 5.0, which writes no
+      ``N RR(s)``): an Authoritative server has no upstream and no other
+      cache, so a miss was answered from its own backend (seen on the
+      #4459 walk with 5.0.7).
 
     Anything else, including a missing verdict, is ``None`` (unknown).
     """
     verdict = tail.rsplit(":", 1)[-1].strip()
     if verdict == "packetcache HIT":
         return "cache"
+    if verdict == "packetcache MISS":
+        return "authoritative"
     m = _PDNS_RR_RE.match(verdict)
     if m and int(m.group("n")) >= 1:
         return "authoritative"
