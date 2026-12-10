@@ -131,6 +131,8 @@ SECTIONS: tuple[Section, ...] = (
             # columns survive a cross-install restore but whose row does
             # not is the same silent failure from the other direction.
             "influxdb_target",
+            # #4494 — scheduled report email; operator config.
+            "report_schedule",
         ),
     ),
     Section(

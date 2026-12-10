@@ -16,6 +16,7 @@ import { reportsApi } from "@/lib/api";
 import { HeaderButton } from "@/components/ui/header-button";
 import { humanTime } from "@/pages/network/_shared";
 import { cn } from "@/lib/utils";
+import { ReportSchedulesPanel } from "@/components/ReportSchedulesPanel";
 
 /**
  * Top-N reports (issue #47). Four fixed ranked-table cards derived
@@ -25,6 +26,9 @@ import { cn } from "@/lib/utils";
  * * Owners (customers) by IP count
  * * Most-modified resources (7-day window)
  * * Noisiest DNS clients (24-hour query-log window)
+ *
+ * Scheduled email delivery of these reports (#4494) is managed in
+ * ``ReportSchedulesPanel`` below the cards.
  *
  * Read-only — every card is a ``useQuery`` against ``reportsApi`` with
  * loading / empty / error fallbacks. The whole surface is gated by the
@@ -54,6 +58,8 @@ export function ReportsPage() {
           <TopModifiedCard />
           <TopDNSClientsCard />
         </div>
+
+        <ReportSchedulesPanel />
       </div>
     </div>
   );

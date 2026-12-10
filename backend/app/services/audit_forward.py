@@ -828,8 +828,12 @@ async def _send_smtp(
     subject: str,
     body: str,
     reply_to: str | None = None,
+    attachments: list[tuple[str, str, bytes]] | None = None,
 ) -> None:
     """Send a single text email via stdlib ``smtplib`` in a thread.
+
+    ``attachments`` is a list of ``(filename, mime_subtype, data)`` text
+    attachments (scheduled reports, #4494); alert and audit mail sends none.
 
     Async-friendly via ``asyncio.to_thread`` — alert volumes are low
     enough that a dedicated async SMTP client (``aiosmtplib``) doesn't
@@ -852,6 +856,8 @@ async def _send_smtp(
         if reply_to:
             msg["Reply-To"] = reply_to
         msg.set_content(body)
+        for filename, subtype, data in attachments or []:
+            msg.add_attachment(data, maintype="text", subtype=subtype, filename=filename)
 
         if security == "ssl":
             with smtplib.SMTP_SSL(host, port, timeout=10) as smtp:
@@ -1324,6 +1330,7 @@ async def _load_targets_held() -> list[dict[str, Any]]:
                     continue
             out.append(
                 {
+                    "id": str(t.id),
                     "name": t.name,
                     "kind": "smtp",
                     "smtp_host": t.smtp_host,

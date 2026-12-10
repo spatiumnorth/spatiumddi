@@ -18,6 +18,7 @@ from __future__ import annotations
 from typing import Any
 
 from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.reports.router import (
@@ -29,6 +30,7 @@ from app.api.v1.reports.router import (
 )
 from app.core.permissions import user_has_permission
 from app.models.auth import User
+from app.models.report_schedule import ReportSchedule
 from app.services.ai.tools.base import register_tool
 
 _MODULE = "reports.top_n"
@@ -177,3 +179,55 @@ async def find_top_dns_clients(
 ) -> list[dict[str, Any]]:
     rows = await compute_top_dns_clients(db, limit=args.limit)
     return [r.model_dump() for r in rows]
+
+
+# ── find_report_schedules ──────────────────────────────────────────────
+
+
+class FindReportSchedulesArgs(BaseModel):
+    limit: int = Field(default=50, ge=1, le=200, description="Max schedules to return.")
+
+
+@register_tool(
+    name="find_report_schedules",
+    permission=("read", "report_schedule"),
+    module=_MODULE,
+    description=(
+        "List the scheduled report emails (#4494): name, report kind, "
+        "cadence (weekly / monthly, UTC), recipients, enabled flag, next "
+        "run, and the last run's status and error. Use for 'which reports "
+        "go out by email?' or 'did last week's report send?'. Read-only; "
+        "creating or sending schedules is done in Reports → Schedules."
+    ),
+    args_model=FindReportSchedulesArgs,
+    category=_CATEGORY,
+    writes=False,
+    default_enabled=True,
+)
+async def find_report_schedules(
+    db: AsyncSession, user: User, args: FindReportSchedulesArgs  # noqa: ARG001 — read-only
+) -> list[dict[str, Any]]:
+    rows = (
+        (await db.execute(select(ReportSchedule).order_by(ReportSchedule.name).limit(args.limit)))
+        .scalars()
+        .all()
+    )
+    return [
+        {
+            "id": str(r.id),
+            "name": r.name,
+            "report_kind": r.report_kind,
+            "format": r.format,
+            "cadence": r.cadence,
+            "day_of_week": r.day_of_week,
+            "day_of_month": r.day_of_month,
+            "hour_utc": r.hour_utc,
+            "recipients": list(r.recipients or []),
+            "enabled": r.enabled,
+            "next_run_at": r.next_run_at.isoformat() if r.next_run_at else None,
+            "last_run_at": r.last_run_at.isoformat() if r.last_run_at else None,
+            "last_status": r.last_status,
+            "last_error": r.last_error,
+        }
+        for r in rows
+    ]

@@ -405,13 +405,38 @@ Dashboard tiles showing platform-wide stats:
 - DNS query rates by server
 - Recent audit log summary (top actors, most-changed resources)
 
-Reports are on demand today: the `/reports` page (top subnets by
-utilization, owners by IP count, most-modified resources; #47), the
-auditor-facing change report `GET /api/v1/audit/export.pdf` (#48), the
-IPAM PDF export `GET /api/v1/ipam/export.pdf` (#82) and the conformity
-PDF. **There is no scheduled report delivery yet**: nothing builds a
-report on a schedule or sends one by email, webhook or object storage.
-That is tracked as a planned feature ([#4494](https://github.com/spatiumnorth/spatiumddi/issues/4494)).
+Reports are on demand in the console: the `/reports` page (top subnets by
+utilization, owners by IP count, most-modified resources, noisiest DNS
+clients; #47), the auditor-facing change report `GET /api/v1/audit/export.pdf`
+(#48), the IPAM PDF export `GET /api/v1/ipam/export.pdf` (#82) and the
+conformity PDF.
+
+**Scheduled delivery by email (#4494).** The four Top-N reports can also be
+mailed weekly or monthly. Reports → *Scheduled delivery* (or
+`/api/v1/reports/schedules`) takes a name, the report, a cadence (weekly on a
+weekday, or monthly on day 1 to 28, at an hour in UTC), the recipients, a
+format (a CSV attachment plus the table in the mail, or the table only) and
+the SMTP target to send through. There is no mail setup of its own: the host,
+credentials and sender are those of an SMTP target under Settings → Audit
+forwarding, and the recipients are the schedule's, not the target's. Nothing
+is sent until a schedule exists, and the mail goes only to the relay you
+configured ([PRIVACY.md](../PRIVACY.md)).
+
+Each run renders with the schedule owner's permissions at that moment: the
+user who last saved the schedule. The schedule needs `read` on the report's
+own resource when it is saved, and the owner must still hold it when it runs;
+a run whose owner has lost it, or was deleted, sends nothing and records
+`denied`. *Send now* sends the report at once to the same recipients and does
+not move the next run. The row shows the last run's outcome (`ok`, `failed`
+or `denied`) and its error, and every run, scheduled or manual, is an audit
+row. A beat task checks every 15 minutes and claims a due schedule atomically
+before it sends, so two beat replicas or a retry never mail twice; the price
+is at-most-once delivery, so a send that fails is not retried until the next
+occurrence (use *Send now*). Managing schedules takes the `report_schedule`
+permission ([PERMISSIONS.md](../PERMISSIONS.md)). Not included yet: PDF
+output, a per-schedule time zone (all times are UTC), and the audit summary,
+certificate and credential expiry reports, which have no Top-N endpoint to
+reuse.
 
 ### 2.9 Backup and Restore
 
