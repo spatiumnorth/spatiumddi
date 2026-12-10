@@ -39,7 +39,8 @@ from app.models.network import NetworkDevice
 from app.models.network_service import NetworkService
 from app.models.overlay import OverlayNetwork
 from app.models.vrf import VRF
-from app.services.ai.operations_writes import PopulateIpamFromDnsArgs
+from app.services.ai import operations
+from app.services.ai.operations_writes import DecommissionHostArgs, PopulateIpamFromDnsArgs
 from app.services.ai.tools.base import register_tool, tool_permission_allows
 from app.services.ai.tools.scope import token_allows_subnet, token_subnet_ids, token_zone_ids
 from app.services.icons import refresh_overrides, resolve_ip_icon
@@ -1392,3 +1393,128 @@ async def preview_populate_ipam_from_dns(
         "outside_subnet_groups": plan.outside[:50],
         "sample": [e.as_dict() for e in plan.entries[:50]],
     }
+
+
+# ── find_host_footprint / propose_decommission_host (#4493) ────────────
+
+
+class FindHostFootprintArgs(BaseModel):
+    address_id: str | None = Field(default=None, description="ip_address UUID (from find_ip).")
+    ip: str | None = Field(default=None, description="An IP address of the host.")
+    mac: str | None = Field(default=None, description="A MAC address of the host.")
+    hostname: str | None = Field(default=None, description="Host name or FQDN.")
+
+
+def _footprint_anchor(args: FindHostFootprintArgs) -> dict[str, Any]:
+    try:
+        aid = uuid.UUID(args.address_id) if args.address_id else None
+    except ValueError as exc:
+        raise ValueError(f"address_id is not a valid UUID: {args.address_id!r}") from exc
+    return {"address_id": aid, "ip": args.ip, "mac": args.mac, "hostname": args.hostname}
+
+
+@register_tool(
+    name="find_host_footprint",
+    honours_token_binding=True,
+    permission=("read", "subnet"),
+    description=(
+        "Everything IPAM, DNS and DHCP hold for one host, without changing anything: its "
+        "addresses (a second or IPv6 address, found by shared MAC / name), the DNS records "
+        "that point at it (A / AAAA / PTR / CNAME / SRV / MX), its DHCP reservations and MAC "
+        "blocks. Give one of address_id, ip, mac or hostname. Each row says why it is listed, "
+        "whether it is removed together with an address, and whether it can be removed "
+        "(locked rows belong to an integration). Only rows you may read are shown. Use this "
+        "before propose_decommission_host."
+    ),
+    args_model=FindHostFootprintArgs,
+    category="ipam",
+)
+async def find_host_footprint(
+    db: AsyncSession, user: User, args: FindHostFootprintArgs
+) -> dict[str, Any]:
+    from app.api.v1.ipam.host_footprint import build_footprint  # noqa: PLC0415
+
+    try:
+        fp = await build_footprint(db, user, **_footprint_anchor(args))
+    except ValueError as exc:
+        return {"error": str(exc)}
+    return {
+        "count": len(fp.items),
+        "truncated": fp.truncated,
+        "note": fp.note,
+        "items": [
+            {
+                "kind": i.kind,
+                "id": i.id,
+                "label": i.label,
+                "detail": i.detail,
+                "relation": i.relation,
+                "version": i.version,
+                "removed_with_address": i.implicit_with,
+                "removable": i.selectable and i.implicit_with is None,
+                "refusal": i.refusal,
+                "recoverable_from_trash": i.recoverable,
+            }
+            for i in fp.items
+        ],
+    }
+
+
+@register_tool(
+    name="propose_decommission_host",
+    permission=("delete", "subnet"),
+    description=(
+        "Prepare a proposal to decommission a host: remove every removable row "
+        "find_host_footprint lists for it (through the "
+        "normal delete paths. The operator must click Apply; nothing is removed before "
+        "that. Returns kind='proposal'; surface the preview and wait for the decision."
+    ),
+    args_model=FindHostFootprintArgs,
+    writes=False,  # the propose tool is read-only; apply is the write
+    category="ipam",
+    default_enabled=False,  # broad blast radius (CLAUDE.md #13)
+)
+async def propose_decommission_host(
+    db: AsyncSession, user: User, args: FindHostFootprintArgs
+) -> dict[str, Any]:
+    from app.api.v1.ipam.host_footprint import build_footprint  # noqa: PLC0415
+    from app.services.ai.tools.proposals import _persist_proposal, _proposal_result  # noqa: PLC0415
+
+    op = operations.get_operation("decommission_host")
+    if op is None:
+        return {"error": "Operation 'decommission_host' is not registered"}
+    try:
+        anchor = _footprint_anchor(args)
+        fp = await build_footprint(db, user, **anchor)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    # Rows that go with an address ride along with it; locked / refused rows
+    # are left out rather than failing the whole proposal.
+    chosen = [i for i in fp.items if i.selectable or i.implicit_with]
+    removable_addrs = {i.id for i in chosen if i.kind == "ip_address"}
+    chosen = [i for i in chosen if not i.implicit_with or i.implicit_with in removable_addrs]
+    if not chosen:
+        return {
+            "kind": "proposal_rejected",
+            "operation": "decommission_host",
+            "detail": "Nothing removable was found for this host.",
+        }
+    op_args = DecommissionHostArgs(
+        **anchor,
+        items=[{"kind": i.kind, "id": uuid.UUID(i.id), "version": i.version} for i in chosen],
+    )
+    preview = await op.preview(db, user, op_args)
+    if not preview.ok:
+        return {
+            "kind": "proposal_rejected",
+            "operation": "decommission_host",
+            "detail": preview.detail,
+        }
+    proposal = await _persist_proposal(
+        db,
+        user=user,
+        operation="decommission_host",
+        args=op_args.model_dump(mode="json"),
+        preview_text=preview.preview_text,
+    )
+    return _proposal_result(proposal, preview_text=preview.preview_text)

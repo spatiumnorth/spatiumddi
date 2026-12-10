@@ -2885,3 +2885,118 @@ register(
         required_permission=("write", "subnet"),
     )
 )
+
+
+# ── decommission_host (#4493) ──────────────────────────────────────────
+
+
+class DecommissionHostItem(BaseModel):
+    kind: str = Field(description="ip_address | dns_record | dhcp_static | dhcp_mac_block")
+    id: uuid.UUID
+    version: str = Field(description="The row's ``version`` from find_host_footprint.")
+
+
+class DecommissionHostArgs(BaseModel):
+    """Args for ``decommission_host``: the host's anchor plus the footprint rows
+    to remove, each pinned to the version the proposer saw."""
+
+    address_id: uuid.UUID | None = None
+    ip: str | None = None
+    mac: str | None = None
+    hostname: str | None = None
+    items: list[DecommissionHostItem] = Field(min_length=1, max_length=500)
+
+    @model_validator(mode="after")
+    def _has_anchor(self) -> DecommissionHostArgs:
+        if self.address_id is None and not (self.ip or self.mac or self.hostname):
+            raise ValueError("Give one of address_id, ip, mac or hostname.")
+        return self
+
+
+async def _decommission_footprint(db: AsyncSession, user: User, args: DecommissionHostArgs) -> Any:
+    from app.api.v1.ipam.host_footprint import build_footprint  # noqa: PLC0415
+
+    return await build_footprint(
+        db, user, address_id=args.address_id, ip=args.ip, mac=args.mac, hostname=args.hostname
+    )
+
+
+async def _preview_decommission_host(
+    db: AsyncSession, user: User, args: DecommissionHostArgs
+) -> PreviewResult:
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.api.v1.ipam.host_footprint import (  # noqa: PLC0415
+        DecommissionItemIn,
+        DecommissionRequest,  # noqa: PLC0415
+        _preflight,
+    )
+
+    try:
+        fp = await _decommission_footprint(db, user, args)
+        body = DecommissionRequest(
+            address_id=args.address_id,
+            ip=args.ip,
+            mac=args.mac,
+            hostname=args.hostname,
+            items=[DecommissionItemIn(kind=i.kind, id=i.id, version=i.version) for i in args.items],
+        )
+        chosen = _preflight(fp, body)
+    except ValueError as exc:
+        return PreviewResult(ok=False, detail=str(exc))
+    except HTTPException as exc:
+        return PreviewResult(ok=False, detail=str(exc.detail))
+    lines = [f"- {i.kind}: {i.label} ({i.detail})" for i in chosen]
+    return PreviewResult(
+        ok=True,
+        detail="ready",
+        preview_text=(
+            f"Decommission host: remove {len(chosen)} row(s) through the normal delete paths "
+            "(addresses and DNS records go to the Trash; DHCP reservations and MAC blocks are "
+            "removed outright).\n" + "\n".join(lines)
+        ),
+    )
+
+
+async def _apply_decommission_host(
+    db: AsyncSession, user: User, args: DecommissionHostArgs
+) -> dict[str, Any]:
+    _enforce_declared_gate(user, "decommission_host")
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.api.v1.ipam.host_footprint import (  # noqa: PLC0415
+        DecommissionItemIn,
+        decommission_host,
+    )
+
+    try:
+        result = await decommission_host(
+            db,
+            user,
+            address_id=args.address_id,
+            ip=args.ip,
+            mac=args.mac,
+            hostname=args.hostname,
+            items=[DecommissionItemIn(kind=i.kind, id=i.id, version=i.version) for i in args.items],
+        )
+    except HTTPException as exc:
+        await db.rollback()
+        raise ValueError(str(exc.detail)) from exc
+    return result.model_dump()
+
+
+register(
+    Operation(
+        name="decommission_host",
+        description=(
+            "Remove a host's whole footprint (addresses, DNS records, DHCP reservations, MAC "
+            "blocks) through the normal delete paths (#4493). Always go through "
+            "propose_decommission_host — never call this directly."
+        ),
+        args_model=DecommissionHostArgs,
+        preview=_preview_decommission_host,
+        apply=_apply_decommission_host,
+        category="ipam",
+        required_permission=("delete", "subnet"),
+    )
+)
