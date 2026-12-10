@@ -58,6 +58,10 @@ from app.models.nmap import NmapScan
 from app.models.ot import OTDevice, OTZone
 from app.services import alerts as alert_service
 from app.services.av.ranges import check_allocation_conflict
+from app.services.dhcp.dual_served import (
+    KIND_RANGE_OVERLAP,
+    dual_served_findings,
+)
 from app.services.dicom.titles import is_vendor_default
 from app.services.ipam.probe_policy import resolve_probe_policy
 from app.services.ot.zones import (
@@ -1419,6 +1423,55 @@ async def check_fragile_subnet_probed(
     )
 
 
+# ── Check: DHCP served by two systems (#4724) ──────────────────────
+
+
+@register("dhcp_single_system")
+async def check_dhcp_single_system(
+    db: AsyncSession,
+    *,
+    target: object | None,
+    target_kind: str,
+    args: dict[str, Any],
+    now: datetime,
+) -> CheckOutcome:
+    """One system answers DHCP for the subnet.
+
+    Two uncoordinated systems (a Kea group and a Windows group, or either and
+    a firewall mirroring DHCP leases onto the subnet) both answer a DISCOVER,
+    so a client gets two offers with different options. A failover pair — Kea
+    HA, or a Windows failover relationship — is one system and passes.
+
+    ``fail`` when the systems' address ranges overlap (they can hand out the
+    same address); ``warn`` when they overlap only on the prefix (disjoint or
+    unknown ranges: still two offers, mitigated only by relay separation).
+    Only ``fail`` opens an alert. ``not_applicable`` when fewer than two
+    systems serve the subnet. Reads stored state only; nothing is probed.
+    """
+    _ = args, target_kind
+    if target is None or not isinstance(target, Subnet):
+        return CheckOutcome.not_applicable(
+            "Target row missing or wrong kind for dhcp_single_system"
+        )
+    findings = await dual_served_findings(db, subnet_ids=[target.id], now=now)
+    if not findings:
+        return CheckOutcome.passed("No second DHCP system serves this subnet")
+    f = findings[0]
+    names = ", ".join(s.name for s in f.sides)
+    diag = f.public()
+    if f.severity == KIND_RANGE_OVERLAP:
+        return CheckOutcome.fail(
+            f"Served by {len(f.sides)} independent DHCP systems ({names}) with overlapping "
+            "address ranges — both can hand out the same address",
+            diag,
+        )
+    return CheckOutcome.warn(
+        f"Served by {len(f.sides)} independent DHCP systems ({names}) on one prefix — "
+        "clients receive an offer from each",
+        diag,
+    )
+
+
 # ── Checks: DICOM AE registry (#723) ────────────────────────────────
 
 
@@ -2065,6 +2118,12 @@ CHECK_CATALOG: list[dict[str, Any]] = [
     {
         "name": "fragile_subnet_probed",
         "label": "Subnet with fragile devices is marked do-not-probe",
+        "supports": ["subnet"],
+        "args": [],
+    },
+    {
+        "name": "dhcp_single_system",
+        "label": "Subnet is answered by one DHCP system",
         "supports": ["subnet"],
         "args": [],
     },
