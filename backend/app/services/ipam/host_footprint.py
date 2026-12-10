@@ -59,6 +59,26 @@ KIND_RECORD = "dns_record"
 KIND_STATIC = "dhcp_static"
 KIND_MAC_BLOCK = "dhcp_mac_block"
 
+# MACs that name no single host: the unset / broadcast placeholders and the
+# virtual MACs of first-hop redundancy (VRRP, HSRP, GLBP). Many unrelated
+# addresses carry them, so they never expand the footprint and never match a
+# reservation or MAC block (a MAC block on one would be a block on a router pair).
+_PLACEHOLDER_MACS = frozenset({"00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"})
+_SHARED_MAC_PREFIXES = (
+    "00:00:5e:00:01:",  # VRRP IPv4
+    "00:00:5e:00:02:",  # VRRP IPv6
+    "00:00:0c:07:ac:",  # HSRP v1
+    "00:00:0c:9f:f",  # HSRP v2
+    "00:07:b4:00:",  # GLBP
+)
+
+
+def is_shared_mac(mac: str | None) -> bool:
+    """True for a MAC that does not identify one host (see above)."""
+    m = (mac or "").lower()
+    return not m or m in _PLACEHOLDER_MACS or m.startswith(_SHARED_MAC_PREFIXES)
+
+
 _ADDRESS_RECORD_TYPES = ("A", "AAAA")
 _TARGET_RECORD_TYPES = ("CNAME", "SRV", "MX")
 
@@ -87,6 +107,11 @@ class FootprintItem:
     recoverable: bool = True
     # Kind-specific coordinates the commit needs (zone / group of a record).
     context: dict[str, str] = field(default_factory=dict)
+    # Whether the UI ticks it at first. False for everything the one-hop
+    # expansion or a pointing record dragged in: it may belong to another host.
+    default_selected: bool = True
+    # Why it is not ticked, shown next to the row.
+    warning: str | None = None
 
 
 @dataclass
@@ -159,6 +184,11 @@ async def gather_footprint(
     """
     if address_id is None and not (ip or mac or hostname):
         raise ValueError("Give one of address_id, ip, mac or hostname.")
+    if mac and is_shared_mac(canonicalize_mac(mac)):
+        raise ValueError(
+            "That MAC is a placeholder or a shared virtual MAC (VRRP / HSRP / GLBP); "
+            "it does not identify one host. Anchor on an address instead."
+        )
     try:
         anchors = await _anchor_addresses(
             db, address_id=address_id, ip=ip, mac=mac, hostname=hostname
@@ -169,13 +199,22 @@ async def gather_footprint(
     truncated = len(anchors) > MAX_PER_KIND
     anchors = anchors[:MAX_PER_KIND]
 
-    macs: set[str] = {str(a.mac_address).lower() for a in anchors if a.mac_address}
+    macs: set[str] = {
+        str(a.mac_address).lower() for a in anchors if not is_shared_mac(str(a.mac_address or ""))
+    }
     if mac:
         macs.add(canonicalize_mac(mac))
     names: set[str] = {_norm_name(a.fqdn) for a in anchors if a.fqdn}
     if hostname and "." in hostname:
         names.add(_norm_name(hostname))
     names.discard("")
+    # What the ANCHOR itself names; ``macs`` / ``names`` grow with the expansion.
+    anchor_ids = {a.id for a in anchors}
+    anchor_macs = set(macs)
+    anchor_names = set(names)
+    # One explicit address is a confident anchor; a name / IP / MAC that matches
+    # several (a name reused in two spaces, an IP in two VRFs) is not.
+    confident = address_id is not None or len(anchors) == 1
 
     # One-hop expansion over the shared MAC / FQDN.
     expand = []
@@ -212,7 +251,7 @@ async def gather_footprint(
     items: list[FootprintItem] = []
     for a in visible:
         subnet = subnets.get(a.subnet_id)
-        anchored = a.id == address_id
+        anchored = a.id in anchor_ids
         owner = owning_integration(a)
         locked = None
         if owner is not None:
@@ -237,6 +276,16 @@ async def gather_footprint(
                     )
                 ),
                 version=_version(a),
+                default_selected=anchored and confident,
+                warning=(
+                    None
+                    if anchored and confident
+                    else (
+                        "Found through a shared MAC or name; it may belong to another host."
+                        if not anchored
+                        else "Several addresses match this anchor; tick the right one."
+                    )
+                ),
                 selectable=locked is None,
                 refusal=locked,
                 refusal_kind="locked" if locked else None,
@@ -252,9 +301,17 @@ async def gather_footprint(
     item_for_addr = {a.id: str(a.id) for a in visible}
 
     if user_has_permission(user, "read", "dns_record"):
-        items.extend(await _gather_records(db, addr_ids, addr_strs, names, item_for_addr, visible))
+        items.extend(
+            await _gather_records(
+                db, addr_ids, addr_strs, names, item_for_addr, visible, anchor_ids, anchor_names
+            )
+        )
     if user_has_permission(user, "read", "dhcp_static"):
-        items.extend(await _gather_statics(db, visible, addr_strs, macs, item_for_addr))
+        items.extend(
+            await _gather_statics(
+                db, visible, addr_strs, macs, item_for_addr, anchor_ids, anchor_macs
+            )
+        )
     if user_has_permission(user, "read", "dhcp_mac_block") and macs:
         for blk in (
             await db.execute(
@@ -270,6 +327,12 @@ async def gather_footprint(
                     relation="MAC block on the host's MAC",
                     version=_version(blk),
                     recoverable=False,
+                    default_selected=str(blk.mac_address).lower() in anchor_macs and confident,
+                    warning=(
+                        None
+                        if str(blk.mac_address).lower() in anchor_macs and confident
+                        else "On a MAC found through the expansion, not the selected host's own."
+                    ),
                     context={"group_id": str(blk.group_id)},
                 )
             )
@@ -285,7 +348,11 @@ async def _gather_records(
     names: set[str],
     item_for_addr: dict[uuid.UUID, str],
     addresses: list[IPAddress],
+    anchor_ids: set[uuid.UUID],
+    anchor_names: set[str],
 ) -> list[FootprintItem]:
+    anchor_strs = {_addr_str(a) for a in addresses if a.id in anchor_ids}
+    anchor_variants = _name_variants(anchor_names)
     variants = _name_variants(names)
     ptr_names = {ipaddress.ip_address(s).reverse_pointer.lower() for s in addr_strs}
     ptr_variants = _name_variants(ptr_names)
@@ -338,6 +405,32 @@ async def _gather_records(
         else:
             relation = "record for the host"
         owned_elsewhere = dns_record_owned_elsewhere(rec)
+        # Ticked at first only when it belongs to the ANCHOR's own address or
+        # name. A CNAME / SRV / MX pointing at the host is somebody else's
+        # record (other services may resolve through it), and a record that
+        # belongs only to an expanded address is another host's until proven.
+        points_at = rec.record_type in _TARGET_RECORD_TYPES and (
+            (rec.value or "").strip().lower() in anchor_variants
+            or (rec.value or "").strip().lower() in _name_variants(names)
+        )
+        own_anchor = (
+            (rec.ip_address_id in anchor_ids)
+            or (rec.record_type in _ADDRESS_RECORD_TYPES and rec.value in anchor_strs)
+            or (
+                rec.record_type in _ADDRESS_RECORD_TYPES + ("PTR", "CNAME")
+                and (rec.fqdn or "").lower() in anchor_variants
+            )
+            or (rec.record_type == "PTR" and (rec.fqdn or "").lower() in _anchor_ptrs(anchor_strs))
+        )
+        if points_at:
+            warn: str | None = (
+                f"A {rec.record_type} that points at this host. Other services may resolve "
+                "through it; remove it only if the target is going away for good."
+            )
+        elif not own_anchor:
+            warn = "Belongs to an address found through a shared MAC or name, not the selected one."
+        else:
+            warn = None
         out.append(
             FootprintItem(
                 kind=KIND_RECORD,
@@ -354,6 +447,8 @@ async def _gather_records(
                     else None
                 ),
                 refusal_kind="locked" if owned_elsewhere else None,
+                default_selected=warn is None,
+                warning=warn,
                 context={"zone_id": str(zone.id), "group_id": str(zone.group_id)},
             )
         )
@@ -366,7 +461,10 @@ async def _gather_statics(
     addr_strs: set[str],
     macs: set[str],
     item_for_addr: dict[uuid.UUID, str],
+    anchor_ids: set[uuid.UUID],
+    anchor_macs: set[str],
 ) -> list[FootprintItem]:
+    anchor_strs = {_addr_str(a) for a in addresses if a.id in anchor_ids}
     back_ids: dict[str, uuid.UUID] = {}
     for a in addresses:
         if a.static_assignment_id:
@@ -395,9 +493,22 @@ async def _gather_statics(
         owner_id = st.ip_address_id if st.ip_address_id in item_for_addr else None
         if owner_id is None:
             owner_id = back_ids.get(str(st.id))
+        mine = (
+            st.ip_address_id in anchor_ids
+            or (owner_id in anchor_ids if owner_id else False)
+            or str(st.ip_address) in anchor_strs
+            or (st.mac_address is not None and str(st.mac_address).lower() in anchor_macs)
+        )
         out.append(
             FootprintItem(
                 kind=KIND_STATIC,
+                default_selected=mine,
+                warning=(
+                    None
+                    if mine
+                    else "Belongs to an address found through a shared MAC or name, "
+                    "not the selected one."
+                ),
                 id=str(st.id),
                 label=f"{st.mac_address or st.client_id or st.duid} → {st.ip_address}",
                 detail=st.hostname or "",
@@ -411,3 +522,8 @@ async def _gather_statics(
             )
         )
     return out
+
+
+def _anchor_ptrs(addr_strs: set[str]) -> set[str]:
+    out = {ipaddress.ip_address(s).reverse_pointer.lower() for s in addr_strs}
+    return _name_variants(out)

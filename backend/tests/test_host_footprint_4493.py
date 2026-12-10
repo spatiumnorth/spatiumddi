@@ -413,6 +413,66 @@ async def test_copilot_tools_and_operation(client: AsyncClient, db_session: Asyn
     row = await db_session.get(AIOperationProposal, uuid.UUID(proposal["proposal_id"]))
     assert row is not None
     result = await op.apply(db_session, user, op.args_model.model_validate(row.args))
-    assert result["failed"] == 0 and result["deleted"] >= 4
+    assert result["failed"] == 0 and result["deleted"] >= 3
+    # Only the selected host's own rows were proposed: the same-MAC address and
+    # the CNAME pointing at the name are the operator's call in the dialog.
+    sent = {i["id"] for i in row.args["items"]}
+    assert str(cname.id) not in sent and _b["id"] not in sent
+    assert a["id"] in sent
     db_session.expire_all()
     assert await db_session.get(DHCPMACBlock, block.id) is None
+
+
+@pytest.mark.asyncio
+async def test_expanded_and_pointing_rows_start_unselected(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers, _sid, _zone, a, b, cname, static, block = await _host(client, db_session)
+    items = (await client.get(FP, headers=headers, params={"address_id": a["id"]})).json()["items"]
+    by_id = {i["id"]: i for i in items}
+    assert by_id[a["id"]]["default_selected"] is True and by_id[a["id"]]["warning"] is None
+    # Found only through the shared MAC: not the selected host's own.
+    assert by_id[b["id"]]["default_selected"] is False and by_id[b["id"]]["warning"]
+    # A CNAME pointing at the host belongs to whoever created it.
+    assert by_id[str(cname.id)]["default_selected"] is False and by_id[str(cname.id)]["warning"]
+    # Reservation and MAC block on the selected host's own MAC stay ticked.
+    assert by_id[str(static.id)]["default_selected"] is True
+    assert by_id[str(block.id)]["default_selected"] is True
+    # A name anchor that matches several addresses is not a confident anchor.
+    many = (await client.get(FP, headers=headers, params={"mac": MAC})).json()["items"]
+    assert not any(i["default_selected"] for i in many if i["kind"] == "ip_address")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", ["00:00:00:00:00:00", "00:00:5e:00:01:0a", "00:00:0c:07:ac:05"])
+async def test_placeholder_and_virtual_macs_do_not_expand(
+    client: AsyncClient, db_session: AsyncSession, shared: str
+) -> None:
+    headers, sid, _zone = await _setup(client, db_session)
+    a = await _alloc(client, headers, sid, "10.98.5.20", "router-a", mac_address=shared)
+    b = await _alloc(client, headers, sid, "10.98.5.21", "router-b", mac_address=shared, force=True)
+    assert a.status_code == 201 and b.status_code == 201, (a.text, b.text)
+    block_grp = DHCPServerGroup(name=f"g-{uuid.uuid4().hex[:6]}", description="")
+    db_session.add(block_grp)
+    await db_session.flush()
+    db_session.add(DHCPMACBlock(group_id=block_grp.id, mac_address=shared, reason="other"))
+    await db_session.commit()
+    r = await client.get(FP, headers=headers, params={"address_id": a.json()["id"]})
+    assert r.status_code == 200, r.text
+    ids = {i["id"] for i in r.json()["items"]}
+    assert a.json()["id"] in ids and b.json()["id"] not in ids
+    assert not [i for i in r.json()["items"] if i["kind"] == "dhcp_mac_block"]
+    # A shared MAC cannot be the anchor either.
+    assert (await client.get(FP, headers=headers, params={"mac": shared})).status_code == 422
+
+
+def test_no_underlying_delete_is_approval_gated() -> None:
+    """Decommission removes addresses, records, reservations and MAC blocks
+    through their plain delete handlers, none of which is behind the two-person
+    rule (#62). If one becomes gateable, the decommission must be routed
+    through ``gate_or_execute`` (or refuse) before this list is edited."""
+    from app.services.approvals.policy import GATEABLE_RESOURCE_TYPES, gateable_pairs
+
+    removed_types = {"ip_address", "dns_record", "dhcp_static", "dhcp_mac_block"}
+    assert not removed_types & GATEABLE_RESOURCE_TYPES
+    assert not {rt for _a, rt in gateable_pairs()} & removed_types

@@ -39,6 +39,8 @@ const item = (over: Partial<HostFootprintItem>): HostFootprintItem => ({
   refusal_kind: null,
   recoverable: true,
   context: {},
+  default_selected: true,
+  warning: null,
   ...over,
 });
 
@@ -56,6 +58,21 @@ const ITEMS = [
     selectable: false,
   }),
   item({ id: "r1" }),
+  item({
+    id: "cn",
+    label: "alias.example.test CNAME",
+    default_selected: false,
+    warning: "A CNAME that points at this host.",
+  }),
+  item({
+    kind: "ip_address",
+    id: "a3",
+    label: "10.0.0.7",
+    relation: "same MAC",
+    default_selected: false,
+    warning:
+      "Found through a shared MAC or name; it may belong to another host.",
+  }),
   item({
     kind: "dhcp_mac_block",
     id: "b1",
@@ -113,6 +130,19 @@ describe("DecommissionHostModal", () => {
     expect((locked as HTMLInputElement).checked).toBe(false);
     expect(screen.getByText(/Mirrors a dynamic DHCP lease/)).toBeTruthy();
     expect(screen.getByText(/Removed with it/)).toBeTruthy();
+  });
+
+  it("starts rows found by expansion or pointing at the host unticked, with the warning", async () => {
+    show();
+    const alias = await screen.findByLabelText(
+      "DNS record alias.example.test CNAME",
+    );
+    expect((alias as HTMLInputElement).checked).toBe(false);
+    expect((alias as HTMLInputElement).disabled).toBe(false);
+    const other = screen.getByLabelText("IP address 10.0.0.7");
+    expect((other as HTMLInputElement).checked).toBe(false);
+    expect(screen.getByText(/may belong to another host/)).toBeTruthy();
+    expect(screen.getByText(/points at this host/)).toBeTruthy();
   });
 
   it("commits only the ticked rows and shows a refusal inside the confirm", async () => {

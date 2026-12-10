@@ -1602,6 +1602,10 @@ export interface HostFootprintItem {
   /** False for reservations and MAC blocks, which their delete routes remove outright. */
   recoverable: boolean;
   context: Record<string, string>;
+  /** Ticked at first. False for rows the shared-MAC / name expansion or a pointing record pulled in. */
+  default_selected: boolean;
+  /** Why the row is not ticked by default; shown beside it. */
+  warning: string | null;
 }
 
 export interface HostFootprint {

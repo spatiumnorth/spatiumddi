@@ -62,11 +62,15 @@ export function DecommissionHostModal({
   const [confirming, setConfirming] = useState(false);
   const [outcome, setOutcome] = useState<DecommissionHostResponse | null>(null);
 
-  // Start with every row the caller may remove ticked.
+  // Start with the selected host's own rows ticked. Rows found only through a
+  // shared MAC / name, or CNAME / SRV / MX records pointing at the host, may
+  // belong to someone else: they start unticked, with their warning.
   useEffect(() => {
     setTicked(
       new Set(
-        items.filter((i) => i.selectable && !i.implicit_with).map((i) => i.id),
+        items
+          .filter((i) => i.selectable && !i.implicit_with && i.default_selected)
+          .map((i) => i.id),
       ),
     );
   }, [items]);
@@ -230,6 +234,11 @@ export function DecommissionHostModal({
                         {i.detail && (
                           <span className="block break-all text-xs text-muted-foreground">
                             {i.detail}
+                          </span>
+                        )}
+                        {i.warning && (
+                          <span className="block text-xs text-amber-600 dark:text-amber-400">
+                            {i.warning}
                           </span>
                         )}
                         {i.refusal && (

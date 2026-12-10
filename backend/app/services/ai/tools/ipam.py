@@ -1454,6 +1454,8 @@ async def find_host_footprint(
                 "removable": i.selectable and i.implicit_with is None,
                 "refusal": i.refusal,
                 "recoverable_from_trash": i.recoverable,
+                "default_selected": i.default_selected,
+                "warning": i.warning,
             }
             for i in fp.items
         ],
@@ -1490,7 +1492,11 @@ async def propose_decommission_host(
         return {"error": str(exc)}
     # Rows that go with an address ride along with it; locked / refused rows
     # are left out rather than failing the whole proposal.
+    # Rows found only through a shared MAC / name, or pointing at the host from
+    # elsewhere (``default_selected`` False), are not proposed: the operator
+    # ticks those in the dialog, they may belong to another host.
     chosen = [i for i in fp.items if i.selectable or i.implicit_with]
+    chosen = [i for i in chosen if i.implicit_with or i.default_selected]
     removable_addrs = {i.id for i in chosen if i.kind == "ip_address"}
     chosen = [i for i in chosen if not i.implicit_with or i.implicit_with in removable_addrs]
     if not chosen:

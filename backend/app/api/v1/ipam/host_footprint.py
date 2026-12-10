@@ -91,6 +91,8 @@ class FootprintItemOut(BaseModel):
     refusal_kind: str | None
     recoverable: bool
     context: dict[str, str]
+    default_selected: bool
+    warning: str | None
 
 
 class FootprintResponse(BaseModel):
@@ -145,6 +147,8 @@ def _out(item: FootprintItem) -> FootprintItemOut:
         refusal_kind=item.refusal_kind,
         recoverable=item.recoverable,
         context=item.context,
+        default_selected=item.default_selected and item.selectable,
+        warning=item.warning,
     )
 
 
