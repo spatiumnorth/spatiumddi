@@ -45,7 +45,7 @@ logger = structlog.get_logger(__name__)
 BATCH_SIZE = 5000
 
 # Tables whose rows are detached from the server and kept.
-HISTORY_TABLES = ("dns_query_log_entry", "dns_rpz_hit")
+HISTORY_TABLES = ("dns_query_log_entry", "dns_rpz_hit", "dns_zone_transfer_event")
 
 # Tables whose rows go with the server. Fixed names, never user input.
 OPERATIONAL_TABLES = (

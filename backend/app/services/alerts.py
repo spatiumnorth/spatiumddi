@@ -619,6 +619,16 @@ RULE_TYPE_DNS_POOL_HEALTH_STALE = "dns_pool_health_stale"
 RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED = "dns_secondary_transfer_failed"
 RULE_TYPE_DNS_SECONDARY_ZONE_STALE = "dns_secondary_zone_stale"
 
+# Issue #4495 — the serving side of a zone transfer, from the primary's own
+# ``xfer-out`` / ``security`` log. ``dns_transfer_refused`` fires per zone and
+# client once ``threshold_percent`` (default 3) requests were refused within an
+# hour; ``dns_transfer_unexpected_client`` per zone and client for a transfer
+# completed in the last day to an address that is not one of the group's
+# servers or a listed secondary. Both ship disabled; collection does not wait
+# for them.
+RULE_TYPE_DNS_TRANSFER_REFUSED = "dns_transfer_refused"
+RULE_TYPE_DNS_TRANSFER_UNEXPECTED_CLIENT = "dns_transfer_unexpected_client"
+
 # Issue #4545 — a syslog forward target that opted into the DNS query log or
 # the DHCP activity log dropped entries because its collector could not keep up
 # (queue cap reached, or delivery kept failing). Subject = audit_forward_target.
@@ -840,6 +850,8 @@ RULE_TYPES = frozenset(
         RULE_TYPE_DNS_POOL_HEALTH_STALE,
         RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED,
         RULE_TYPE_DNS_SECONDARY_ZONE_STALE,
+        RULE_TYPE_DNS_TRANSFER_REFUSED,
+        RULE_TYPE_DNS_TRANSFER_UNEXPECTED_CLIENT,
         RULE_TYPE_LOG_FORWARD_DROPPING,
         RULE_TYPE_DNSSEC_MULTI_SIGNER,
         RULE_TYPE_NODE_PRESSURE,
@@ -4986,6 +4998,55 @@ async def _matching_dns_secondary_zone_stale_subjects(
     return matches
 
 
+async def _matching_dns_transfer_refused_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+    now: datetime | None = None,
+) -> list[tuple[str, str, str, str | None]]:
+    """``dns_transfer_refused`` — one event per zone and client address with at
+    least ``threshold_percent`` (default 3) zone-transfer requests refused in
+    the last hour (#4495). Auto-resolves once the hour passes quiet."""
+    from app.services.dns import zone_transfers as zt  # noqa: PLC0415
+
+    threshold = max(rule.threshold_percent or zt.DEFAULT_REFUSED_THRESHOLD, 1)
+    return [
+        (
+            f"{r.zone_key}:{r.client_ip}",
+            f"{r.client_ip} for {r.zone_name}",
+            f"{r.count} zone-transfer request(s) for '{r.zone_name}' from {r.client_ip} were "
+            f"refused in the last hour by {', '.join(r.server_names)}. The client is not "
+            f"allowed to transfer the zone; if it is a secondary of yours, add it to the "
+            f"zone's allow-transfer list, otherwise something is probing for the zone.",
+            "warning",
+        )
+        for r in await zt.load_refused_transfers(db, threshold=threshold, now=now)
+    ]
+
+
+async def _matching_dns_transfer_unexpected_client_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+    now: datetime | None = None,
+) -> list[tuple[str, str, str, str | None]]:
+    """``dns_transfer_unexpected_client`` — one event per zone and client
+    address that completed a transfer in the last day without being one of the
+    group's servers or a listed secondary (#4495)."""
+    from app.services.dns import zone_transfers as zt  # noqa: PLC0415
+
+    return [
+        (
+            f"{u.zone_key}:{u.client_ip}",
+            f"{u.client_ip} for {u.zone_name}",
+            f"{u.client_ip} transferred zone '{u.zone_name}' {u.count} time(s) from "
+            f"{', '.join(u.server_names)} and is neither one of the group's servers nor "
+            f"in the zone's allow-transfer or also-notify list. Anyone who can reach the "
+            f"server may be allowed to read the whole zone.",
+            "warning",
+        )
+        for u in await zt.load_unexpected_transfers(db, now=now)
+    ]
+
+
 def _daemon_degraded_source_text(reason: str) -> str:
     """The closing sentences of an ``agent_daemon_degraded`` message, worded by
     who actually reported (#2962). The agent's own report is the only case in
@@ -7277,6 +7338,58 @@ async def seed_dns_pool_health_stale_alert_rule() -> None:
         await session.commit()
 
 
+_DNS_TRANSFER_RULES: tuple[tuple[str, str, str, str], ...] = (
+    (
+        RULE_TYPE_DNS_TRANSFER_REFUSED,
+        "DNS zone transfer refused",
+        "warning",
+        "Fires for each zone and client address whose zone-transfer requests "
+        "were refused several times within an hour, from the primary's own "
+        "log: a secondary missing from the allow-transfer list, or something "
+        "probing for a zone. Resolves when the hour passes quiet.",
+    ),
+    (
+        RULE_TYPE_DNS_TRANSFER_UNEXPECTED_CLIENT,
+        "DNS zone transferred to an unexpected client",
+        "warning",
+        "Fires for each zone and client address that completed a transfer in "
+        "the last day without being one of the group's servers or a listed "
+        "secondary (allow-transfer / also-notify), or signed with the group's "
+        "own TSIG key.",
+    ),
+)
+
+
+async def seed_dns_transfer_alert_rules() -> None:
+    """Seed the #4495 rules, DISABLED by default.
+
+    Collection of the transfer events does not depend on them; the operator
+    opts in once they know which peers are theirs. Keyed on ``name``; one the
+    operator renamed or enabled is never overridden.
+    """
+    from app.db import AsyncSessionLocal  # noqa: PLC0415
+    from app.models.alerts import AlertRule  # noqa: PLC0415
+
+    async with AsyncSessionLocal() as session:
+        for rule_type, name, severity, description in _DNS_TRANSFER_RULES:
+            existing = await session.scalar(select(AlertRule).where(AlertRule.name == name))
+            if existing is not None:
+                continue
+            session.add(
+                AlertRule(
+                    name=name,
+                    description=description,
+                    rule_type=rule_type,
+                    severity=severity,
+                    enabled=False,
+                    notify_syslog=True,
+                    notify_webhook=True,
+                    notify_smtp=False,
+                )
+            )
+        await session.commit()
+
+
 _DNS_SECONDARY_RULES: tuple[tuple[str, str, str, str], ...] = (
     (
         RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED,
@@ -8878,6 +8991,8 @@ _RULE_TYPE_MODULE: dict[str, str] = {
     RULE_TYPE_DNS_POOL_HEALTH_STALE: "core.dns",
     RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED: "core.dns",
     RULE_TYPE_DNS_SECONDARY_ZONE_STALE: "core.dns",
+    RULE_TYPE_DNS_TRANSFER_REFUSED: "core.dns",
+    RULE_TYPE_DNS_TRANSFER_UNEXPECTED_CLIENT: "core.dns",
     RULE_TYPE_VOICE_LEASE_COUNT_BELOW: "core.dhcp",
     RULE_TYPE_STALE_RESERVATION: "core.dhcp",
     RULE_TYPE_UNKNOWN_MAC_IN_STATIC_RANGE: "core.dhcp",
@@ -9212,6 +9327,15 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                 zone_stale = await _matching_dns_secondary_zone_stale_subjects(db, rule, now)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in zone_stale]
                 subject_type = "dns_secondary_zone"
+            elif rule.rule_type == RULE_TYPE_DNS_TRANSFER_REFUSED:
+                refused = await _matching_dns_transfer_refused_subjects(db, rule, now)
+                matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in refused]
+                # "<zone id or name:zone>:<client ip>": one subject per pair.
+                subject_type = "dns_zone_transfer"
+            elif rule.rule_type == RULE_TYPE_DNS_TRANSFER_UNEXPECTED_CLIENT:
+                unexpected = await _matching_dns_transfer_unexpected_client_subjects(db, rule, now)
+                matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in unexpected]
+                subject_type = "dns_zone_transfer"
             elif rule.rule_type == RULE_TYPE_AGENT_CONFIG_REJECTED:
                 rejected = await _matching_agent_config_rejected_subjects(db, rule)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in rejected]

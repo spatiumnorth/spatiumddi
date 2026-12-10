@@ -79,6 +79,7 @@ from app.models.dns import (
 from app.models.dns_rpz_hit import DNSRPZHit
 from app.models.dns_threat import DNSClientWindow
 from app.models.dns_threat_mute import DNSThreatMute
+from app.models.dns_zone_transfer import DNSZoneTransferEvent
 from app.models.dnsbl import DNSBLList, DNSBLListing, DNSBLPinnedIP
 from app.models.docker import DockerHost
 from app.models.domain import Domain
@@ -353,6 +354,7 @@ __all__ = [
     "WolCalendar",
     "WolCalendarEvent",
     "DNSRPZHit",
+    "DNSZoneTransferEvent",
     "CutoverPlan",
     "CutoverItem",
     "CutoverChecklistItem",

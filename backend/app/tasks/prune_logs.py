@@ -32,6 +32,7 @@ from app.celery_app import celery_app
 from app.config import settings
 from app.db import task_session
 from app.models.dns_rpz_hit import DNSRPZHit
+from app.models.dns_zone_transfer import DNSZoneTransferEvent
 from app.models.logs import DHCPLogEntry, DNSQueryLogEntry
 from app.models.settings import PlatformSettings
 from app.services.agents.ingest_receipt import RECEIPT_RETENTION_DAYS, prune_receipts
@@ -57,6 +58,13 @@ DEFAULT_RETENTION_HOURS = 24
 # Matches the threat rollup's WINDOW_RETENTION_DAYS deliberately: both
 # are behavioural evidence about clients and should age out together.
 RPZ_HIT_RETENTION_DAYS = 30
+
+# Zone-transfer events (#4495) get their own window, not the 24 h query-log
+# one: like an RPZ hit a transfer is a rare, summary-shaped event, and "who
+# transferred this zone last week" is unanswerable inside a day. They are an
+# audit-style trail of who read the whole zone, so the window matches the
+# RPZ one rather than being a setting nobody will change.
+ZONE_TRANSFER_RETENTION_DAYS = 30
 
 
 async def log_retention_hours(db: AsyncSession) -> int:
@@ -111,6 +119,7 @@ async def _sweep_with_session(db: AsyncSession) -> dict[str, Any]:
     retention_hours = await log_retention_hours(db)
     cutoff = datetime.now(UTC) - timedelta(hours=retention_hours)
     rpz_cutoff = datetime.now(UTC) - timedelta(days=RPZ_HIT_RETENTION_DAYS)
+    transfer_cutoff = datetime.now(UTC) - timedelta(days=ZONE_TRANSFER_RETENTION_DAYS)
     counts = {
         "dns_query_log_removed": await _prune_table(
             db, "dns_query_log_entry", delete(DNSQueryLogEntry).where(DNSQueryLogEntry.ts < cutoff)
@@ -120,6 +129,11 @@ async def _sweep_with_session(db: AsyncSession) -> dict[str, Any]:
         ),
         "dns_rpz_hit_removed": await _prune_table(
             db, "dns_rpz_hit", delete(DNSRPZHit).where(DNSRPZHit.ts < rpz_cutoff)
+        ),
+        "dns_zone_transfer_removed": await _prune_table(
+            db,
+            "dns_zone_transfer_event",
+            delete(DNSZoneTransferEvent).where(DNSZoneTransferEvent.ts < transfer_cutoff),
         ),
     }
     try:
@@ -136,6 +150,7 @@ async def _sweep_with_session(db: AsyncSession) -> dict[str, Any]:
         "failed_tables": failed,
         "retention_hours": retention_hours,
         "rpz_retention_days": RPZ_HIT_RETENTION_DAYS,
+        "zone_transfer_retention_days": ZONE_TRANSFER_RETENTION_DAYS,
         "receipt_retention_days": RECEIPT_RETENTION_DAYS,
     }
 

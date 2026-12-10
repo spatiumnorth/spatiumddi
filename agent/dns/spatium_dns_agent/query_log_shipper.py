@@ -7,6 +7,11 @@ This thread follows the file like ``tail -F``, batches up to
 ``MAX_BATCH`` lines or ``BATCH_INTERVAL`` seconds (whichever comes
 first), and POSTs to ``/api/v1/dns/agents/query-log-entries``.
 
+The same file carries BIND9's zone-transfer lines (``xfer-out`` and
+``security`` categories, #4495), whether or not query logging is on: the
+renderer always defines the channel. They ride this shipper, its batching
+and its outage spool unchanged; the control plane tells the shapes apart.
+
 Resilience:
 
 * If the file doesn't exist yet (operator hasn't enabled query

@@ -12,7 +12,7 @@ import zipfile
 import zlib
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, Literal, Self
 
@@ -453,6 +453,7 @@ _DNS_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "GET /groups/{group_id}/zones/{zone_id}/export": ("dns_zone", "dns_record"),
     "GET /groups/{group_id}/zones/{zone_id}/drift": ("dns_zone", "dns_record", "dns_group"),
     "GET /groups/{group_id}/zones/{zone_id}/secondary-health": ("dns_zone", "dns_group"),
+    "GET /groups/{group_id}/zones/{zone_id}/transfers": ("dns_zone", "dns_group"),
     "GET /groups/{group_id}/zones/{zone_id}/delegation-preview": ("dns_zone", "dns_record"),
     "POST /groups/{group_id}/zones/{zone_id}/delegate-from-parent": ("dns_zone", "dns_record"),
     # records
@@ -7286,6 +7287,98 @@ async def get_zone_secondary_health(
 
     zone = await _require_zone(group_id, zone_id, db, current_user)
     return _secondary_health_response(await load_health(db, zone_id=zone.id))
+
+
+class ZoneTransferEntry(BaseModel):
+    id: int
+    ts: datetime
+    server_id: uuid.UUID | None
+    server_name: str | None
+    zone_name: str
+    view: str | None
+    client_ip: str | None
+    client_port: int | None
+    transfer_type: str | None
+    result: str
+    tsig_key: str | None
+    serial: int | None
+    bytes_sent: int | None
+
+
+class ZoneTransferListResponse(BaseModel):
+    items: list[ZoneTransferEntry]
+    total: int
+    limit: int
+    offset: int
+
+
+def zone_transfer_entry(row: Any) -> ZoneTransferEntry:
+    return ZoneTransferEntry(
+        id=row.id,
+        ts=row.ts,
+        server_id=row.server_id,
+        server_name=row.server_name,
+        zone_name=row.zone_name,
+        view=row.view,
+        client_ip=str(row.client_ip) if row.client_ip is not None else None,
+        client_port=row.client_port,
+        transfer_type=row.transfer_type,
+        result=row.result,
+        tsig_key=row.tsig_key,
+        serial=row.serial,
+        bytes_sent=row.bytes_sent,
+    )
+
+
+@router.get(
+    "/groups/{group_id}/zones/{zone_id}/transfers",
+    response_model=ZoneTransferListResponse,
+)
+async def list_zone_transfers(
+    group_id: uuid.UUID,
+    zone_id: uuid.UUID,
+    db: DB,
+    current_user: CurrentUser,
+    result: Literal["started", "completed", "refused", "failed"] | None = Query(
+        None, description="only transfers with this outcome"
+    ),
+    client_ip: str | None = Query(None, description="only this client address"),
+    hours: int = Query(168, ge=1, le=24 * 30, description="trailing window"),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+) -> ZoneTransferListResponse:
+    """Zone-transfer requests this zone's servers served or refused, newest
+    first (#4495). From each BIND9 server's own ``xfer-out`` / ``security``
+    log; a zone nobody has asked to transfer has an empty list, and a server
+    whose agent predates the feature has contributed nothing. Kept 30 days."""
+    from app.models.dns_zone_transfer import DNSZoneTransferEvent as Ev  # noqa: PLC0415
+
+    zone = await _require_zone(group_id, zone_id, db, current_user)
+    conds = [Ev.zone_id == zone.id, Ev.ts >= datetime.now(UTC) - timedelta(hours=hours)]
+    if result is not None:
+        conds.append(Ev.result == result)
+    if client_ip:
+        try:
+            conds.append(Ev.client_ip == str(ipaddress.ip_address(client_ip.strip())))
+        except ValueError:
+            raise HTTPException(status_code=422, detail="client_ip is not an IP address") from None
+    total = int((await db.execute(select(func.count()).select_from(Ev).where(*conds))).scalar_one())
+    rows = (
+        (
+            await db.execute(
+                select(Ev)
+                .where(*conds)
+                .order_by(Ev.ts.desc(), Ev.id.desc())
+                .limit(limit)
+                .offset(offset)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return ZoneTransferListResponse(
+        items=[zone_transfer_entry(r) for r in rows], total=total, limit=limit, offset=offset
+    )
 
 
 @router.get(

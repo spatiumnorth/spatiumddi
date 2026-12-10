@@ -433,7 +433,7 @@ SECTIONS: tuple[Section, ...] = (
             "restore would start paging about hosts an operator already "
             "reviewed and cleared."
         ),
-        tables=("dns_client_window", "dns_threat_mute", "dns_rpz_hit"),
+        tables=("dns_client_window", "dns_threat_mute", "dns_rpz_hit", "dns_zone_transfer_event"),
     ),
     Section(
         key="metrics",

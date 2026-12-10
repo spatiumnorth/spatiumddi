@@ -301,9 +301,11 @@ __all__ = [
     "ParsedQueryLine",
     "ParsedRPZLine",
     "ParsedResponseLine",
+    "ParsedTransferLine",
     "parse_query_line",
     "parse_response_line",
     "parse_rpz_line",
+    "parse_transfer_line",
 ]
 
 
@@ -691,5 +693,131 @@ def parse_response_line(
         additional_count=int(body_m.group("additional")),
         flags=body_m.group("flags") or None,
         view=view,
+        raw=line,
+    )
+
+
+# ── Zone transfers (issue #4495) ──────────────────────────────────────
+#
+# named logs a zone transfer it serves to ``xfer-out`` and a refusal to
+# ``security``; the agent routes both to the query-log file it already
+# ships, so these lines arrive interleaved with query lines. Shapes (BIND
+# 9.18 / 9.20, with ``print-category`` / ``print-severity`` optionally on):
+#
+#   client @0x7f.. 192.0.2.5#41234/key xfer-key (example.com): view ext: \
+#       transfer of 'example.com/IN': AXFR started: TSIG xfer-key (serial 7)
+#   client @0x7f.. 192.0.2.5#41234 (example.com): transfer of \
+#       'example.com/IN': AXFR ended: 1 messages, 6 records, 312 bytes, ...
+#   client @0x7f.. 192.0.2.9#40000 (example.com): zone transfer \
+#       'example.com/AXFR/IN' denied
+#
+# NOTIFY lines (category ``notify``) are not routed here and are not kept:
+# they are the primary talking to its own secondaries, not a client asking.
+
+_XFER_HEAD_RE: Final = re.compile(
+    r"\bclient\s+(?:@\S+\s+)?(?P<ip>[^\s#]+)#(?P<port>\d+)(?:/key\s+(?P<key>[^\s:()]+))?"
+)
+_XFER_VIEW_RE: Final = re.compile(r"\bview\s+(?P<view>[^\s:]+):")
+_XFER_ZONE_RE: Final = re.compile(r"'(?P<zone>[^'/\s]+)/")
+_XFER_STARTED_RE: Final = re.compile(
+    r"transfer of '[^']*':\s+(?P<type>AXFR|IXFR)(?:-style IXFR)?\s+started"
+    r"(?::\s+TSIG\s+(?P<tsig>\S+))?"
+)
+_XFER_ENDED_RE: Final = re.compile(
+    r"transfer of '[^']*':\s+(?P<type>AXFR|IXFR)(?:-style IXFR)?\s+ended"
+)
+_XFER_DENIED_RE: Final = re.compile(
+    r"zone transfer '[^']*?/(?P<type>AXFR|IXFR)/[^']*'\s+denied"
+    r"|bad zone transfer request: '[^']*'"
+)
+_XFER_FAILED_RE: Final = re.compile(
+    r"transfer of '[^']*':\s+(?P<why>(?:(?!started|ended).)*?"
+    r"(?:fail|abort|error|reset|timed out|send:))",
+    re.IGNORECASE,
+)
+_XFER_BYTES_RE: Final = re.compile(r"(?P<bytes>\d+)\s+bytes,")
+_XFER_SERIAL_RE: Final = re.compile(r"\(serial\s+(?P<serial>\d+)\)")
+
+
+@dataclass(frozen=True)
+class ParsedTransferLine:
+    ts: datetime
+    zone_name: str
+    view: str | None
+    client_ip: str | None
+    client_port: int | None
+    transfer_type: str | None
+    result: str
+    tsig_key: str | None
+    serial: int | None
+    bytes_sent: int | None
+    raw: str
+
+
+def parse_transfer_line(
+    line: str, *, fallback_ts: datetime | None = None
+) -> ParsedTransferLine | None:
+    """Parse one BIND9 zone-transfer log line, or ``None`` if it isn't one.
+
+    ``None`` for every other shape is the contract the ingest relies on to
+    tell the line kinds apart on the shared channel. A line with no zone
+    name is not kept: nothing could be attributed to it.
+    """
+    line = line.rstrip("\r\n")
+    if not line.strip():
+        return None
+    if len(line) > _MAX_LINE_LEN:
+        line = line[:_MAX_LINE_LEN]
+    # Cheap reject: every query-log line pays this probe.
+    if "transfer" not in line:
+        return None
+
+    result: str
+    xfer_type: str | None = None
+    tsig: str | None = None
+    if m := _XFER_STARTED_RE.search(line):
+        result, xfer_type, tsig = "started", m.group("type"), m.group("tsig")
+    elif m := _XFER_ENDED_RE.search(line):
+        result, xfer_type = "completed", m.group("type")
+    elif m := _XFER_DENIED_RE.search(line):
+        result, xfer_type = "refused", m.groupdict().get("type")
+    elif _XFER_FAILED_RE.search(line):
+        result = "failed"
+    else:
+        return None
+
+    zone_m = _XFER_ZONE_RE.search(line)
+    if zone_m is None:
+        return None
+    zone = zone_m.group("zone").lower()
+    if not zone.endswith("."):
+        zone += "."
+
+    ts: datetime | None = None
+    m_ts = _BIND_TS_RE.match(line)
+    if m_ts:
+        ts = _parse_bind_ts(m_ts.group("ts"))
+    else:
+        m_iso = _ISO_TS_RE.match(line)
+        if m_iso:
+            ts = _parse_iso_ts(m_iso.group("ts"))
+    if ts is None:
+        ts = fallback_ts or datetime.now(UTC)
+
+    head = _XFER_HEAD_RE.search(line)
+    view_m = _XFER_VIEW_RE.search(line)
+    bytes_m = _XFER_BYTES_RE.search(line) if result == "completed" else None
+    serial_m = _XFER_SERIAL_RE.search(line)
+    return ParsedTransferLine(
+        ts=ts,
+        zone_name=zone[:255],
+        view=view_m.group("view") if view_m else None,
+        client_ip=head.group("ip") if head else None,
+        client_port=int(head.group("port")) if head else None,
+        transfer_type=xfer_type,
+        result=result,
+        tsig_key=(tsig or (head.group("key") if head else None)),
+        serial=int(serial_m.group("serial")) if serial_m else None,
+        bytes_sent=int(bytes_m.group("bytes")) if bytes_m else None,
         raw=line,
     )

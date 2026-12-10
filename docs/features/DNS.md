@@ -3853,3 +3853,49 @@ A zone in the Trash, a paused server, a server in maintenance or being removed,
 and a report older than 30 minutes are never evaluated (a silent agent is
 `server_unreachable`'s). Restoring the zone resumes evaluation; purging it
 deletes its rows and closes its alerts.
+
+## 25. Zone transfer log (issue #4495)
+
+A BIND9 server logs every zone transfer it serves and every request it refuses.
+SpatiumDDI used to collect none of it, so "who transferred this zone?" and "who
+asked and was turned away?" had no answer short of reading `named`'s own log.
+
+**What is collected.** The BIND9 agent routes named's `xfer-out` and `security`
+log categories to the file its query-log shipper already tails
+(`/var/log/named/queries.log`), whether or not query logging is on; both
+categories also keep their default destinations (syslog / stderr). The lines
+travel on the same stream as queries, with the same batching and the same
+outage spool, and the control plane parses them at ingest into one row per
+`started` / `completed` / `refused` / `failed` line: time, server, zone, view,
+client address and port, AXFR or IXFR, the TSIG key the client signed with,
+serial and bytes. BIND logs the key only on the `started` line, so a
+`completed` row inherits it. NOTIFY lines are not kept (they are the primary
+talking to its own secondaries). The agent's own loopback AXFRs (the dynamic
+zone ingest-back, #641) are not stored; a loopback refusal is. A refused request
+for a zone the group does not hold is kept, unattached to any zone: that is what
+a probe looks like. Because `security` also carries every denied query, a busy
+open resolver ships more lines than the transfers alone; the control plane
+discards what it does not parse. BIND9 only; PowerDNS, Windows DNS and
+Technitium are follow-ups, and the cloud drivers have no transfers.
+
+**Where it shows.** The **Transfers** tab on a zone, `GET
+/api/v1/dns/groups/{gid}/zones/{zid}/transfers` (filters `result`, `client_ip`,
+`hours`; `limit` up to 500 and `offset`), gated like the rest of the zone, and
+the `find_zone_transfers` Copilot tool (on by default). Kept for 30 days, like
+RPZ hits, not the 24 hour query-log window: a transfer is a rare event and "who
+read the zone last week" is the question. There is no setting for it.
+
+**Alerts**, both seeded **disabled** (Alerts, then enable; collection does not
+wait for them). One event per zone and client address:
+
+* `dns_transfer_refused`: at least N requests refused within an hour (default 3).
+* `dns_transfer_unexpected_client`: a transfer completed in the last day to an
+  address that is not one of the group's servers (host or last agent address),
+  loopback, or an address or network in the zone's `allow_transfer` /
+  `also_notify` (the group's where the zone leaves it unset; a named ACL is
+  expanded), and not signed with the group's own TSIG key (the control plane's
+  own AXFRs, such as the drift report, identify themselves that way). `any` and
+  `none` are keywords, not peers.
+
+A zone in the Trash is never evaluated. Per-server log lines are only as
+current as the agent, so a server on an older agent contributes nothing.

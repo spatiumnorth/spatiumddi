@@ -623,6 +623,9 @@ class BIND9Driver(DNSDriver):
             # name so the query-log ingest never has to know which
             # daemon wrote a line (non-negotiable #10).
             "response_log": True,
+            # ``xfer-out`` / ``security`` zone-transfer log lines, shipped
+            # on the query-log stream and stored per zone (#4495).
+            "xfer_log": True,
             "dnssec_inline_signing": True,
             "incremental_updates": "rfc2136",
             "zone_types": ["primary", "secondary", "stub", "forward"],

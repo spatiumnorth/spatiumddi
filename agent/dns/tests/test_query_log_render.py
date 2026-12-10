@@ -20,10 +20,19 @@ from spatium_dns_agent.drivers.bind9 import (
 )
 
 
-def test_logging_off_renders_nothing() -> None:
-    assert _render_logging_block({}) == ""
-    assert _render_logging_block({"query_log_enabled": False}) == ""
-    # An existing group must render a byte-identical named.conf.
+def test_logging_off_renders_only_the_transfer_categories() -> None:
+    """Zone-transfer lines are collected whether or not queries are (#4495),
+    so the channel exists; but a ``queries`` category must not, or named
+    switches query logging on at start."""
+    for opts in ({}, {"query_log_enabled": False}):
+        out = _render_logging_block(opts)
+        assert "channel queries_channel" in out
+        assert "category xfer-out { queries_channel;" in out
+        assert "category security { queries_channel;" in out
+        assert "category queries" not in out
+        assert "query-errors" not in out
+        assert "rpz" not in out
+        assert out.rstrip().endswith("};")
     assert _render_response_log_option({"response_log_enabled": True}) == ""
     assert _render_query_log_option({}) == ""
     assert _render_query_log_option({"query_log_enabled": False}) == ""
@@ -49,6 +58,7 @@ def test_query_logging_routes_the_rpz_categories() -> None:
     assert "category query-errors { queries_channel; };" in out
     assert "category rpz { queries_channel; };" in out
     assert "category rpz-passthru { queries_channel; };" in out
+    assert "category xfer-out { queries_channel;" in out
     assert out.rstrip().endswith("};")
 
 
@@ -72,7 +82,7 @@ def test_response_logging_alone_renders_nothing() -> None:
     the query-log block — so this combination has nowhere to write. The
     control plane 422s it; the renderer is the second line of defence."""
     opts = {"query_log_enabled": False, "response_log_enabled": True}
-    assert _render_logging_block(opts) == ""
+    assert "category responses" not in _render_logging_block(opts)
     assert _render_response_log_option(opts) == ""
 
 
@@ -177,3 +187,45 @@ def test_logging_sync_survives_an_old_named(tmp_path, monkeypatch) -> None:
     driver = _driver(tmp_path, "options {\n    responselog yes;\n};\n")
     driver._sync_logging_runtime(["rndc"])  # must not raise
     assert len(calls) == 2, "a failed querylog must not stop the responselog call"
+
+
+# ── Zone-transfer lines (issue #4495) ─────────────────────────────────
+
+
+def test_transfer_channel_is_the_file_the_shipper_tails() -> None:
+    """The shipper reads DEFAULT_QUERY_LOG_PATH; a channel writing anywhere
+    else would collect transfers into a file nobody ships."""
+    from spatium_dns_agent.drivers.bind9 import _QUERY_LOG_FILE
+    from spatium_dns_agent.query_log_shipper import DEFAULT_QUERY_LOG_PATH
+
+    assert _QUERY_LOG_FILE == DEFAULT_QUERY_LOG_PATH
+    assert f'file "{_QUERY_LOG_FILE}"' in _render_logging_block({})
+
+
+def test_transfer_categories_keep_the_default_destinations() -> None:
+    """Before this the lines went to named's own destinations; routing them to
+    the shipped file must not take them away from stderr / syslog."""
+    out = _render_logging_block({})
+    for cat in ("xfer-out", "security"):
+        line = next(ln for ln in out.splitlines() if f"category {cat} " in ln)
+        for dest in ("queries_channel", "default_syslog", "default_stderr"):
+            assert dest in line
+
+
+def test_shipper_ships_a_transfer_line_with_query_logging_off(tmp_path, agent_cfg) -> None:
+    """The file is tailed whether or not queries are logged, so a transfer
+    line reaches the batch the control plane parses."""
+    from spatium_dns_agent.query_log_shipper import QueryLogShipper
+
+    log = tmp_path / "queries.log"
+    log.write_text("")
+    qs = QueryLogShipper(agent_cfg, ["tok"], path=str(log))
+    assert qs._open()
+    line = (
+        "10-Dec-2026 10:00:01.123 security: error: client @0x7f 192.0.2.9#40000 "
+        "(example.com): zone transfer 'example.com/AXFR/IN' denied"
+    )
+    with log.open("a") as fh:
+        fh.write(line + "\n")
+    qs._read_available()
+    assert qs._buffer == [line]
