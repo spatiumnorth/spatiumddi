@@ -631,9 +631,10 @@ def compile_firewall_from_policies(
     # is per-node (the seeded role rules carry NULL comments by design).
     role_tcp: set[int] = set()
     role_udp: set[int] = set()
-    # #5479 — role rules that are NOT an unscoped accept (a source-scoped
-    # accept, or any drop) used to be skipped here, so an edit to them was
-    # saved and never rendered. They are emitted below, drops first.
+    # #5479 — role rules that are NOT an unscoped tcp/udp accept with ports
+    # (a source-scoped accept, any drop, an icmp rule, a portless rule) used
+    # to be skipped here, so an edit to them was saved and never rendered.
+    # They are emitted below, drops first, in the overlay's nft shapes.
     role_scoped: list[_Rule] = []
     for role in ctx.roles:
         pol = ps.roles.get(role)
@@ -642,8 +643,13 @@ def compile_firewall_from_policies(
         for r in pol.rules:
             if not r.enabled:
                 continue
-            if r.action != "accept" or r.source_kind != "any":
-                if r.protocol in ("tcp", "udp") and r.ports and _guard_ok(r.render_guard, ctx):
+            if (
+                r.action != "accept"
+                or r.source_kind != "any"
+                or r.protocol not in ("tcp", "udp")
+                or not r.ports
+            ):
+                if _guard_ok(r.render_guard, ctx):
                     role_scoped.append(r)
                 continue
             if r.protocol == "udp":
@@ -679,8 +685,12 @@ def compile_firewall_from_policies(
     # nft is first-match-wins: a role drop must precede the role accepts.
     role_scoped.sort(key=lambda r: 0 if r.action == "drop" else 1)
     for r in role_scoped:
-        portset = _portset(tuple(sorted(int(p) for p in r.ports)))
-        suffix = f"{r.protocol} dport {portset} {r.action}"
+        portset = (
+            _portset(tuple(sorted(int(p) for p in r.ports)))
+            if r.ports and r.protocol in ("tcp", "udp")
+            else ""
+        )
+        suffix = f"{_l4_match(r.protocol, portset)} {r.action}"
         if r.source_kind == "any":
             lines.append(f'{suffix} comment "role:{ctx.profile}"')
             continue
