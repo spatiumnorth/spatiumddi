@@ -173,6 +173,7 @@ import {
   type ResolverPreset,
 } from "@/lib/api";
 import {
+  allowListCaption,
   blockedDomainsCaption,
   feedSkippedTitle,
   feedSkippedTotal,
@@ -14204,8 +14205,7 @@ export function BlocklistDetail({
             <Shield className="h-3.5 w-3.5" /> Allow-list (Exceptions)
           </div>
           <span className="text-xs text-muted-foreground">
-            Domains added here are never blocked, even if they match a blocked
-            entry.
+            {allowListCaption(list)}
           </span>
         </div>
         <div className="flex items-center gap-2 border-b p-2">
