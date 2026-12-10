@@ -3584,6 +3584,25 @@ omitting them, and the copilot tool spells the reason out in the field
 itself. A server with the toggle off shows one honest bar instead of an
 empty panel that reads as "no failures".
 
+### 21.3a How the answer was produced (issue #4251)
+
+`dns_query_log_entry.answer_source` (`authoritative` / `cache` /
+`forwarded` / `recursion`) and `answer_upstream` say how the server
+produced the answer. The details modal shows them as "Answered by" and
+the filter bar filters on them (`answer_source` on
+`POST /api/v1/logs/dns-queries`; the value `unknown` selects rows with none).
+
+| Driver | `answer_source` |
+|---|---|
+| PowerDNS Authoritative | yes, from its own per-query verdict: `packetcache HIT` is `cache`; a non-empty `N RR(s)` answer is `authoritative`. `0 RR(s)` is left unknown, since it is NXDOMAIN, NODATA or REFUSED and the line does not say which |
+| BIND9 | no. The `queries` and `responses` categories carry nothing about cache, zone or upstream (the trailing address is the interface the query arrived on). Reporting it needs dnstap, which the BIND image is not built with; tracked in #3580 |
+| Technitium, Windows DNS, cloud drivers | no query log shipped |
+
+`NULL` means the server did not say, never "authoritative": nothing is
+inferred from zone membership or the rcode. `answer_upstream` is stored
+and returned but no driver fills it yet; it is the slot for dnstap's
+forwarder / resolver addresses.
+
 ### 21.4 Individual RPZ hits
 
 `GET /api/v1/dns-threat/rpz/hits` returns the per-hit rows behind the
@@ -3644,7 +3663,8 @@ GET /api/v1/logs/dns-queries/export.jsonl?group_id=…&since=2026-11-14T00:00:00
 ```
 
 Columns: `ts` (UTC, ISO 8601), `server`, `client_ip`, `client_port`, `qname`,
-`qclass`, `qtype`, `flags`, `view`, `rcode`, `answer_count`, `raw`. A blank
+`qclass`, `qtype`, `flags`, `view`, `rcode`, `answer_count`,
+`answer_source`, `answer_upstream`, `raw`. A blank
 `rcode` means the outcome was never recorded, as in the grid. The file is
 streamed, newest first, capped at 100,000 rows; the response headers
 `X-Export-Rows`, `X-Export-Row-Cap` and `X-Export-Truncated` say what it
