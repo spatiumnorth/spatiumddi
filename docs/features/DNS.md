@@ -1885,6 +1885,28 @@ Editing a list sends the masked URL back unchanged, which keeps the stored
 one; to change the URL, type it in full with its credentials — a URL that
 still contains `***` in a credential position is refused (422).
 
+#### Per-service blocking (content filtering, #3298)
+
+Enable the **Content filtering** module (Settings → Features, default off) and
+the Blocklists tab gains a **Services** button. It opens a toggle grid of
+services (YouTube, TikTok, Roblox, Discord, …) grouped by category; picking
+services for a manual blocklist keeps that list's `service` entries equal to
+the services' domains, and the list is scoped through its view / server-group
+assignments like any other.
+
+The service domain lists are AdGuard's HostlistsRegistry `services.json`
+(GPL-3.0). They are **not** shipped: the grid is empty until a SuperAdmin turns
+on the separate **services feed** switch, after which the control plane fetches
+that one file once a day (see [PRIVACY.md](../PRIVACY.md)) and caches it. Each
+rule is read as adblock syntax by the same parser the adblock-format feeds use,
+so `||name^` blocks the name and its subdomains, `|name^` the name alone, and a
+rule DNS cannot express (a `$` modifier that narrows it, a regex, a mid-name
+`*`) is skipped and counted on the service, never guessed at. A domain added or
+removed upstream follows the next refresh. If the feed is unreachable the last
+good catalogue and every entry stay as they were and the error is shown.
+A name an operator already holds on the list as a manual or feed entry is left
+as that entry. Not yet built: schedules, per-client groups, a block page.
+
 #### Do feed entries block subdomains?
 
 It depends on the entry's own syntax, and it is a **per-list** setting —

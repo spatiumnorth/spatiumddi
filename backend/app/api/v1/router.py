@@ -42,6 +42,7 @@ from app.api.v1.diagnostics import router as diagnostics_router
 from app.api.v1.dicom import router as dicom_router
 from app.api.v1.dns.agents import router as dns_agents_router
 from app.api.v1.dns.blocklist_router import router as dns_blocklist_router
+from app.api.v1.dns.content_filter_router import router as dns_content_filter_router
 from app.api.v1.dns.pool_router import router as dns_pool_router
 from app.api.v1.dns.router import router as dns_router
 from app.api.v1.dns_import.router import router as dns_import_router
@@ -334,6 +335,12 @@ api_v1_router.include_router(
     tags=["dns-blocklists"],
     # #358 — RPZ blocklist edits shift the structural ETag; publish on commit.
     dependencies=[Depends(require_module("core.dns")), Depends(wake_publishing)],
+)
+api_v1_router.include_router(
+    dns_content_filter_router,
+    prefix="/dns",
+    tags=["dns-content-filter"],
+    dependencies=[Depends(require_module("dns.content_filtering")), Depends(wake_publishing)],
 )
 api_v1_router.include_router(
     dns_import_router,

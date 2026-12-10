@@ -9069,6 +9069,67 @@ export const cutoverApi = {
       .then((r) => r.data),
 };
 
+// ── Content filtering (#3298) ───────────────────────────────────────────────
+
+export interface ContentFilterFeed {
+  enabled: boolean;
+  service_count: number;
+  fetched_at: string | null;
+  last_attempt_at: string | null;
+  last_status: string | null;
+  last_error: string | null;
+}
+
+export interface ContentFilterService {
+  id: string;
+  name: string;
+  group: string;
+  domain_count: number;
+  skipped_rules: number;
+}
+
+export interface ContentFilterCatalog {
+  feed: ContentFilterFeed;
+  services: ContentFilterService[];
+}
+
+export interface ContentFilterSelectionResult {
+  list_id: string;
+  service_ids: string[];
+  added: number;
+  removed: number;
+  updated: number;
+  conflicts: number;
+}
+
+export const dnsContentFilterApi = {
+  services: () =>
+    api
+      .get<ContentFilterCatalog>("/dns/content-filter/services")
+      .then((r) => r.data),
+  setFeed: (enabled: boolean) =>
+    api
+      .put<ContentFilterFeed>("/dns/content-filter/feed", { enabled })
+      .then((r) => r.data),
+  refresh: () =>
+    api
+      .post<ContentFilterFeed>("/dns/content-filter/refresh")
+      .then((r) => r.data),
+  getSelection: (listId: string) =>
+    api
+      .get<{
+        service_ids: string[];
+      }>(`/dns/content-filter/blocklists/${listId}`)
+      .then((r) => r.data.service_ids),
+  setSelection: (listId: string, serviceIds: string[]) =>
+    api
+      .put<ContentFilterSelectionResult>(
+        `/dns/content-filter/blocklists/${listId}`,
+        { service_ids: serviceIds },
+      )
+      .then((r) => r.data),
+};
+
 export const dnsBlocklistApi = {
   list: () => api.get<DNSBlockList[]>("/dns/blocklists").then((r) => r.data),
   catalog: () =>

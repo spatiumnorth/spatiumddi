@@ -274,6 +274,8 @@ SECTIONS: tuple[Section, ...] = (
             "dns_blocklist_exception",
             "dns_blocklist_group_assoc",
             "dns_blocklist_view_assoc",
+            "dns_content_filter_catalog",
+            "dns_content_filter_selection",
             "dns_pool",
             "dns_pool_member",
             "dns_tsig_key",

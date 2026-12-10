@@ -2033,6 +2033,60 @@ class DNSBlockListException(UUIDPrimaryKeyMixin, Base):
     blocklist: Mapped["DNSBlockList"] = relationship("DNSBlockList", back_populates="exceptions")
 
 
+# ── Content filtering (#3298) ───────────────────────────────────────────────
+#
+# Per-service blocking (YouTube, TikTok, gaming, ...). The per-service domain
+# lists come from AdGuard's HostlistsRegistry ``services.json`` (GPL-3.0),
+# fetched at RUNTIME by an install whose operator turned the feed on and
+# cached here, never shipped with SpatiumDDI. A selected service materialises
+# as ``source = "service"`` entries on an ordinary blocklist, so the existing
+# RPZ rendering and view / group scoping carry it.
+
+
+class DNSContentFilterCatalog(Base):
+    """The cached services catalog. Exactly one row, ``id = 1``.
+
+    ``enabled`` is the operator's opt-in for the outbound fetch (default off:
+    docs/PRIVACY.md). ``services`` is the last SUCCESSFUL parse; a failed
+    refresh only touches the ``last_*`` columns, so the cache and every
+    materialised entry survive an unreachable feed.
+    """
+
+    __tablename__ = "dns_content_filter_catalog"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa_text("false")
+    )
+    # [{"id", "name", "group", "domains": [...], "literals": [...], "skipped": {...}}]
+    services: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB, nullable=True)
+    fetched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # success | error | NULL (never fetched)
+    last_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class DNSContentFilterSelection(UUIDPrimaryKeyMixin, Base):
+    """A service the operator picked for one blocklist."""
+
+    __tablename__ = "dns_content_filter_selection"
+    __table_args__ = (
+        UniqueConstraint("list_id", "service_id", name="uq_dns_content_filter_selection"),
+    )
+
+    list_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("dns_blocklist.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    service_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
 # ── DNSSEC (issue #49) ──────────────────────────────────────────────────────
 #
 # BIND9 9.16+ inline signing via ``dnssec-policy``. BIND owns the private
