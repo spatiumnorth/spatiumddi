@@ -305,6 +305,15 @@
       "note": "Frontend build stage and CI's two `setup-node` steps; Node 24 is the Active LTS line (#2236). The `setup-node` inputs are the copies Dependabot cannot see. The image tag is not digest-pinned, matching nginx beside it. Choose a release at least two weeks old."
     },
 
+    "npm-lockfile-guard": {
+      "version": "10.9.9",
+      "pinned_in": [
+        { "path": ".github/workflows/ci.yml", "match": "npx --yes npm@{version} ci --dry-run --ignore-scripts", "count": 1 }
+      ],
+      "upstream": { "kind": "none" },
+      "note": "The npm CI's \"Lockfile in sync\" step runs under (#5505). Deliberately npm 10, not the runner's npm 11: npm 11 tolerates a lock that npm 10's `npm ci` refuses, and npm 10 is what node 22 (frontend/Dockerfile.ubi, LTS installs) ships. Bump only when the oldest supported node's bundled npm moves."
+    },
+
     "nginx": {
       "version": "1.31.10-alpine",
       "pinned_in": [

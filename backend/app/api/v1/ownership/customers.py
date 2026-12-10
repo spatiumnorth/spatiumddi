@@ -72,9 +72,9 @@ class CustomerCreate(BaseModel):
 
 class CustomerUpdate(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=255)
-    account_number: str | None = None
-    contact_email: str | None = None
-    contact_phone: str | None = None
+    account_number: str | None = Field(default=None, max_length=64)
+    contact_email: str | None = Field(default=None, max_length=255)
+    contact_phone: str | None = Field(default=None, max_length=64)
     contact_address: str | None = None
     status: Literal["active", "inactive", "decommissioning"] | None = None
     notes: str | None = None
