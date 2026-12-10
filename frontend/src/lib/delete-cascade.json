@@ -29,6 +29,7 @@
   "exempt": {
     "dhcp_phone_profile_scope": "link row: the phone profile keeps existing, only its scope binding goes",
     "dns_acl_entry": "the entries of an ACL; they are the ACL, not a separate object",
+    "dns_query_log_counter": "per-minute log-volume counters for the server; they age out with the query log and hold no operator data",
     "dns_agent_bundle": "the cached config bundle built for an agent, regenerated from the database",
     "dns_blocklist_group_assoc": "link row between a blocklist and a group; the blocklist keeps existing",
     "dns_blocklist_view_assoc": "link row between a blocklist and a view; the blocklist keeps existing",
