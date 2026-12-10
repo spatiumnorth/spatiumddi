@@ -13,6 +13,7 @@ import { ListEmpty } from "@/components/ui/list-read-error";
 import { HeaderButton } from "@/components/ui/header-button";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
+import { countNoun } from "@/lib/count-noun";
 import { cn } from "@/lib/utils";
 
 const PAGE_SIZE = 100;
@@ -297,7 +298,7 @@ export function DanglingRecordsPage() {
       {total > PAGE_SIZE && (
         <div className="flex items-center justify-between text-sm">
           <span className="text-muted-foreground">
-            Page {page} of {lastPage} ({total} records)
+            Page {page} of {lastPage} ({countNoun(total, "record")})
           </span>
           <div className="flex gap-2">
             <HeaderButton
