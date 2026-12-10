@@ -1,4 +1,5 @@
 import { armRemovalFocus } from "@/components/ui/focus-return";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -196,7 +197,10 @@ export function DiagnosticsErrorsPage() {
       </div>
 
       <div className="border-b bg-card px-6">
-        <div className="-mb-px flex gap-1">
+        <div
+          className="-mb-px flex gap-1"
+          {...tabListProps("Diagnostics sections")}
+        >
           {(
             [
               ["errors", "Errors"],
@@ -206,6 +210,7 @@ export function DiagnosticsErrorsPage() {
             <button
               key={key}
               type="button"
+              {...tabButtonProps(tab === key)}
               onClick={() => setTab(key)}
               className={`-mb-px border-b-2 px-3 py-1.5 text-sm ${
                 tab === key

@@ -250,6 +250,17 @@ async def list_backup_archives_at_target(
 
     try:
         driver = get_destination(target.kind)
+        # #5435 — a kind with no listing verb returns [] on purpose; that is
+        # not "no archives", so say it cannot list.
+        if driver.inherently_write_only:
+            return {
+                "error": (
+                    f"SpatiumDDI cannot list the archives at target {target.name!r} "
+                    f"({target.kind}): the receiver has no listing verb, so an empty "
+                    "list would not mean it holds none."
+                ),
+                "last_run_filename": target.last_run_filename,
+            }
         plain_config = decrypt_config_secrets(driver, target.config)
         archives = await driver.list_archives(config=plain_config)
     except SecretFieldError as exc:

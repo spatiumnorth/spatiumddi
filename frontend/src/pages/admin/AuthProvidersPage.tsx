@@ -1,4 +1,7 @@
 import { useMemo, useRef, useState } from "react";
+import { Link } from "react-router-dom";
+import { ListEmpty } from "@/components/ui/list-read-error";
+import { usePermissions } from "@/hooks/usePermissions";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
@@ -1378,14 +1381,17 @@ function TestConnectionPanel({
 
 function MappingsSection({ providerId }: { providerId: string }) {
   const qc = useQueryClient();
-  const { data: mappings = [] } = useQuery({
+  const { data: mappings = [], error: mappingsError } = useQuery({
     queryKey: ["auth-providers", providerId, "mappings"],
     queryFn: () => authProvidersApi.listMappings(providerId),
   });
-  const { data: groups = [] } = useQuery({
+  const { data: groups = [], error: groupsError } = useQuery({
     queryKey: ["groups"],
     queryFn: groupsApi.list,
   });
+  // The Groups page mutates on `admin` over `group` (backend groups router).
+  const { can } = usePermissions();
+  const canManageGroups = can("admin", "group");
 
   const [draftExternal, setDraftExternal] = useState("");
   const [draftGroupId, setDraftGroupId] = useState("");
@@ -1536,7 +1542,9 @@ function MappingsSection({ providerId }: { providerId: string }) {
 
       {mappings.length === 0 ? (
         <p className="text-xs italic text-muted-foreground">
-          No mappings configured yet.
+          <ListEmpty error={mappingsError} what="the group mappings">
+            No mappings configured yet.
+          </ListEmpty>
         </p>
       ) : (
         <table className="w-full text-sm">
@@ -1626,9 +1634,20 @@ function MappingsSection({ providerId }: { providerId: string }) {
 
       {groups.length === 0 ? (
         <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
-          No internal groups exist yet. Group CRUD UI ships with Wave C (RBAC);
-          for now you can insert rows directly into the <code>group</code>{" "}
-          table.
+          <ListEmpty error={groupsError} what="the internal groups">
+            No internal groups exist yet, and a mapping needs one to point at.{" "}
+            {canManageGroups ? (
+              <>
+                Create one on the{" "}
+                <Link to="/admin/groups" className="underline">
+                  Groups page
+                </Link>
+                , then come back to add the mapping.
+              </>
+            ) : (
+              "Ask an administrator who can manage groups to create one, then come back to add the mapping."
+            )}
+          </ListEmpty>
         </p>
       ) : (
         <div className="flex items-end gap-2 border-t pt-3">
@@ -2202,7 +2221,11 @@ export function AuthProvidersPage() {
   });
   const isSuperadmin = me?.is_superadmin ?? false;
 
-  const { data: providers = [], isLoading } = useQuery({
+  const {
+    data: providers = [],
+    isLoading,
+    error: providersError,
+  } = useQuery({
     queryKey: ["auth-providers"],
     queryFn: authProvidersApi.list,
   });
@@ -2442,8 +2465,10 @@ export function AuthProvidersPage() {
           <div className="p-6 text-sm text-muted-foreground">Loading…</div>
         ) : providers.length === 0 ? (
           <div className="p-8 text-center text-sm text-muted-foreground">
-            No providers configured. Click <strong>Add Provider</strong> to
-            configure LDAP, OIDC, SAML, RADIUS, or TACACS+.
+            <ListEmpty error={providersError} what="the auth providers">
+              No providers configured. Click <strong>Add Provider</strong> to
+              configure LDAP, OIDC, SAML, RADIUS, or TACACS+.
+            </ListEmpty>
           </div>
         ) : (
           <table className="w-full text-sm">

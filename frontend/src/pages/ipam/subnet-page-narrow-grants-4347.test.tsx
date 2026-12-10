@@ -143,7 +143,7 @@ describe("Edit Subnet DDNS tab with the effective read refused (#4348)", () => {
     answer("ipamApi", "getSubnet", () => Promise.resolve(subnet));
     answer("ipamApi", "getEffectiveSubnetDdns", refused);
     open(<EditSubnetModal subnet={subnet} onClose={() => {}} />);
-    fireEvent.click(await screen.findByRole("button", { name: /DDNS/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /DDNS/ }));
     expect(
       await screen.findByText(
         "The parent's DDNS settings are not visible to your role.",

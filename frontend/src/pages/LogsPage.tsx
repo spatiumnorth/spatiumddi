@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { isAxiosError } from "axios";
-import { ListEmpty } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { useSearchParams } from "react-router-dom";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -52,6 +53,14 @@ import {
 import { copyToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import { DNSThreatTab } from "./logs/DNSThreatTab";
+import {
+  ActionFooter,
+  BlockedByLine,
+  ClientPanel,
+  NotFromListNote,
+  UndoBanner,
+} from "./logs/DNSQueryActions";
+import { useDnsQueryTriage, type TriageDone } from "./logs/dnsQueryTriage";
 import {
   ActiveViewChip,
   ExportControl,
@@ -245,7 +254,10 @@ export function LogsPage() {
             Sources
           </button>
         </div>
-        <div className="mt-3 flex flex-wrap gap-1 border-b -mb-4">
+        <div
+          className="mt-3 flex flex-wrap gap-1 border-b -mb-4"
+          {...tabListProps("Log sources")}
+        >
           {dnsTabsShown && (
             <TabButton
               active={tab === "dns-queries"}
@@ -307,10 +319,10 @@ export function LogsPage() {
         <DHCPActivityTab sources={dhcpAgentSources} />
       )}
       {tab === "events" && !awaitingModules && (
-        <EventLogTab sources={tabSources} />
+        <EventLogTab sources={tabSources} error={sourcesError} />
       )}
       {tab === "audit" && dhcpOn && !awaitingModules && (
-        <DhcpAuditTab sources={tabSources} />
+        <DhcpAuditTab sources={tabSources} error={sourcesError} />
       )}
     </div>
   );
@@ -333,6 +345,7 @@ function TabButton({
 }) {
   return (
     <button
+      {...tabButtonProps(active)}
       onClick={onClick}
       title={hint}
       className={cn(
@@ -388,7 +401,14 @@ function EmptyLogsState({ error }: { error?: unknown }) {
 
 // ── Event Log tab ───────────────────────────────────────────────────────────
 
-function EventLogTab({ sources }: { sources: LogSource[] }) {
+function EventLogTab({
+  sources,
+  error,
+}: {
+  sources: LogSource[];
+  /** The Windows source read's error: a refused read is not "none configured" (#5113). */
+  error?: unknown;
+}) {
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [logName, setLogName] = useState<string | null>(null);
   const [maxEvents, setMaxEvents] = useState(100);
@@ -469,15 +489,26 @@ function EventLogTab({ sources }: { sources: LogSource[] }) {
       <div className="flex flex-1 items-center justify-center p-10">
         <div className="max-w-md rounded-lg border border-dashed p-10 text-center">
           <ScrollText className="mx-auto mb-3 h-10 w-10 text-muted-foreground/30" />
-          <p className="text-sm font-medium">No Windows servers configured</p>
-          <p className="mt-2 text-xs text-muted-foreground">
-            The Event Log tab is the Windows Event Viewer surface for the DNS
-            Server / DHCP Server roles — admin + operational events like zone
-            load, scope activation, and AD integration warnings. It requires a
-            Windows DNS or DHCP server registered with WinRM credentials. For
-            BIND9 / PowerDNS / Kea use the <strong>DNS Queries</strong> or{" "}
-            <strong>DHCP Activity</strong> tab instead.
-          </p>
+          {error ? (
+            <p className="text-sm font-medium">
+              <ListReadError error={error} what="Windows log sources" />
+            </p>
+          ) : (
+            <>
+              <p className="text-sm font-medium">
+                No Windows servers configured
+              </p>
+              <p className="mt-2 text-xs text-muted-foreground">
+                The Event Log tab is the Windows Event Viewer surface for the
+                DNS Server / DHCP Server roles — admin + operational events like
+                zone load, scope activation, and AD integration warnings. It
+                requires a Windows DNS or DHCP server registered with WinRM
+                credentials. For BIND9 / PowerDNS / Kea use the{" "}
+                <strong>DNS Queries</strong> or <strong>DHCP Activity</strong>{" "}
+                tab instead.
+              </p>
+            </>
+          )}
         </div>
       </div>
     );
@@ -604,7 +635,14 @@ const WEEKDAYS: DhcpAuditDay[] = [
   "Sun",
 ];
 
-export function DhcpAuditTab({ sources }: { sources: LogSource[] }) {
+export function DhcpAuditTab({
+  sources,
+  error,
+}: {
+  sources: LogSource[];
+  /** The Windows source read's error: a refused read is not "none configured" (#5113). */
+  error?: unknown;
+}) {
   // Add Server on a DHCP server group is a superadmin's (#4314).
   const { isSuperadmin } = usePermissions();
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
@@ -680,16 +718,24 @@ export function DhcpAuditTab({ sources }: { sources: LogSource[] }) {
       <div className="flex flex-1 items-center justify-center p-10">
         <div className="max-w-md rounded-lg border border-dashed p-10 text-center">
           <FileClock className="mx-auto mb-3 h-10 w-10 text-muted-foreground/30" />
-          <p className="text-sm font-medium">
-            No Windows DHCP servers configured
-          </p>
-          <p className="mt-2 text-xs text-muted-foreground">
-            DHCP Audit reads the audit logs of Windows DHCP servers that have
-            WinRM credentials.
-            {isSuperadmin &&
-              " Register one under DHCP → Server Groups first."}{" "}
-            Kea servers&apos; lease events are on the DHCP Activity tab.
-          </p>
+          {error ? (
+            <p className="text-sm font-medium">
+              <ListReadError error={error} what="Windows DHCP servers" />
+            </p>
+          ) : (
+            <>
+              <p className="text-sm font-medium">
+                No Windows DHCP servers configured
+              </p>
+              <p className="mt-2 text-xs text-muted-foreground">
+                DHCP Audit reads the audit logs of Windows DHCP servers that
+                have WinRM credentials.
+                {isSuperadmin &&
+                  " Register one under DHCP → Server Groups first."}{" "}
+                Kea servers&apos; lease events are on the DHCP Activity tab.
+              </p>
+            </>
+          )}
         </div>
       </div>
     );
@@ -1114,13 +1160,31 @@ function formatTime(iso: string): string {
 
 // ── Agent server picker ───────────────────────────────────────────
 
-function EmptyAgentTab({
+export function EmptyAgentTab({
   kind,
   drivers,
 }: {
   kind: "DNS" | "DHCP";
   drivers: string;
 }) {
+  const { can, hasAnyGrantFor } = usePermissions();
+  // A grant scoped to some servers narrows /logs/agent-sources to those
+  // servers, so an empty list for this kind means "none you may read", not
+  // "none exist" (#5113).
+  const narrowed = !can("read", "server") && hasAnyGrantFor("read", "server");
+  if (narrowed) {
+    return (
+      <div className="m-6 rounded-lg border border-dashed p-8 text-center">
+        <p className="text-sm font-medium">
+          Your access does not cover any {kind} server with a SpatiumDDI agent.
+        </p>
+        <p className="mt-2 text-xs text-muted-foreground">
+          Your server permission is limited to specific servers, and none of
+          them is a {kind} server. Ask an administrator for read access to one.
+        </p>
+      </div>
+    );
+  }
   return (
     <div className="m-6 rounded-lg border border-dashed p-8 text-center">
       <p className="text-sm font-medium">
@@ -1228,9 +1292,15 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
   const selection = effectiveSelection(pickedSelection, sources);
   const [maxEvents, setMaxEvents] = useState(200);
   const [since, setSince] = useState<string>("");
-  const [q, setQ] = useState("");
+  // ``?client=`` / ``?q=`` seed the filters (the details modal's "Copy link
+  // to this filter", #4250). Read once: typing a filter does not rewrite the
+  // URL, so the link is what the operator copies, not a live mirror.
+  const [urlParams] = useSearchParams();
+  const [q, setQ] = useState(() => urlParams.get("q") ?? "");
   const [qtype, setQtype] = useState<string>("");
-  const [clientIp, setClientIp] = useState<string>("");
+  const [clientIp, setClientIp] = useState<string>(
+    () => urlParams.get("client") ?? "",
+  );
   const [view, setView] = useState<string>("");
   const [rcode, setRcode] = useState<string>("");
   const [answerSource, setAnswerSource] = useState<string>("");
@@ -1511,6 +1581,7 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
                 key={row.id}
                 row={row}
                 showServer={showServer}
+                sources={sources}
                 onFilterClient={(ip) => setClientIp(ip)}
                 onFilterQname={(name) => setQ(name)}
               />
@@ -1727,10 +1798,14 @@ export function DNSQueryRow({
   showServer = false,
   onFilterClient,
   onFilterQname,
+  sources,
 }: {
   row: DNSQueryLogRow;
   /** Render the Server column (#2120) — the read merged several servers. */
   showServer?: boolean;
+  /** Agent sources, so the details modal can tell which group and driver
+   *  answered the row (#4250). Without it the block actions stay disabled. */
+  sources?: AgentLogSource[];
   onFilterClient?: (ip: string) => void;
   onFilterQname?: (qname: string) => void;
 }) {
@@ -1749,6 +1824,9 @@ export function DNSQueryRow({
           onClose={closeDetails}
           onFilterClient={onFilterClient}
           onFilterQname={onFilterQname}
+          source={sources?.find(
+            (s) => s.server_id === row.server_id && s.server_kind === "dns",
+          )}
         />
       )}
       <span
@@ -2213,12 +2291,16 @@ function DNSQueryDetailModal({
   onClose,
   onFilterClient,
   onFilterQname,
+  source,
 }: {
   row: DNSQueryLogRow;
   onClose: () => void;
   onFilterClient?: (ip: string) => void;
   onFilterQname?: (qname: string) => void;
+  source?: AgentLogSource;
 }) {
+  const triage = useDnsQueryTriage(row, source);
+  const [done, setDone] = useState<TriageDone | null>(null);
   const rcode = row.rcode ?? null;
   const answers = row.answer_count ?? null;
   const result = describeRcode(rcode, answers);
@@ -2227,6 +2309,14 @@ function DNSQueryDetailModal({
     : null;
   return (
     <Modal title="DNS query details" onClose={onClose} wide>
+      {done && (
+        <UndoBanner
+          done={done}
+          canDelete={triage.perms.can("delete", "dns_blocklist")}
+          canWrite={triage.perms.can("write", "dns_blocklist")}
+          onChange={setDone}
+        />
+      )}
       <dl className="grid grid-cols-[110px_1fr] gap-x-4 gap-y-2">
         <DetailField label="Timestamp" mono>
           {formatFullTimestamp(row.ts)}
@@ -2263,6 +2353,8 @@ function DNSQueryDetailModal({
               {result.note}
             </span>
           )}
+          <BlockedByLine triage={triage} />
+          <NotFromListNote triage={triage} rcode={rcode} />
         </DetailField>
         <DetailField label="Answers" mono>
           {answers ?? <Missing />}
@@ -2294,37 +2386,16 @@ function DNSQueryDetailModal({
           {row.flags ?? <Missing />}
         </DetailField>
       </dl>
+      <ClientPanel ip={row.client_ip} />
       <RawLineBlock raw={row.raw} />
-      {((onFilterClient && row.client_ip) || (onFilterQname && row.qname)) && (
-        <div className="mt-4 flex flex-wrap justify-end gap-2">
-          {onFilterClient && row.client_ip && (
-            <button
-              type="button"
-              onClick={() => {
-                onFilterClient(row.client_ip!);
-                onClose();
-              }}
-              className="inline-flex items-center gap-1.5 rounded-md border bg-background px-3 py-1.5 text-xs hover:bg-accent/50"
-            >
-              <Search className="h-3.5 w-3.5" />
-              Filter by client
-            </button>
-          )}
-          {onFilterQname && row.qname && (
-            <button
-              type="button"
-              onClick={() => {
-                onFilterQname(row.qname!);
-                onClose();
-              }}
-              className="inline-flex items-center gap-1.5 rounded-md border bg-background px-3 py-1.5 text-xs hover:bg-accent/50"
-            >
-              <Search className="h-3.5 w-3.5" />
-              Filter by qname
-            </button>
-          )}
-        </div>
-      )}
+      <ActionFooter
+        row={row}
+        triage={triage}
+        onFilterClient={onFilterClient}
+        onFilterQname={onFilterQname}
+        onClose={onClose}
+        onDone={setDone}
+      />
     </Modal>
   );
 }

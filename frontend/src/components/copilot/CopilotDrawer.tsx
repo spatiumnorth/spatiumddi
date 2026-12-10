@@ -1503,9 +1503,17 @@ export function ProposalCard({
   // (#62) and returns ``result.queued_for_approval``: nothing has changed
   // yet, so it must not read as done (#1915).
   const queued = applied && proposal?.result?.queued_for_approval === true;
+  // An approve whose execution failed (#5280): the change request ended
+  // ``failed`` and the server recorded the reason in ``error``.
+  const execFailed = applied && proposal?.result?.state === "failed";
 
   let badge: { text: string; cls: string };
-  if (queued) {
+  if (execFailed) {
+    badge = {
+      text: "failed",
+      cls: "bg-destructive/10 text-destructive border-destructive/30",
+    };
+  } else if (queued) {
     badge = {
       text: "awaiting approval",
       cls: "bg-blue-500/10 text-blue-600 border-blue-500/30",

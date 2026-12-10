@@ -145,6 +145,27 @@ describe("Backup page", () => {
     expect(screen.getByText(/Only the sections you tick/)).toBeTruthy();
   });
 
+  it("the section strip is a tablist that says which tab is shown (#5261)", async () => {
+    me.mockResolvedValue({ is_superadmin: true });
+    list.mockResolvedValue([]);
+    withClient(<BackupPage />);
+    await screen.findByText("Restore from file");
+    expect(
+      screen.getByRole("tablist", { name: "Backup sections" }),
+    ).toBeTruthy();
+    const sel = () =>
+      screen
+        .getAllByRole("tab")
+        .filter((t) => t.getAttribute("aria-selected") === "true")
+        .map((t) => t.textContent);
+    expect(sel()).toEqual(["Manual"]);
+    fireEvent.click(screen.getByRole("tab", { name: "Destinations" }));
+    expect(sel()).toEqual(["Destinations"]);
+    expect(
+      screen.getAllByRole("tab").filter((t) => t.tabIndex === 0),
+    ).toHaveLength(1);
+  });
+
   it("names the destination kinds honestly (#2200)", async () => {
     me.mockResolvedValue({ is_superadmin: true });
     list.mockResolvedValue([]);
@@ -154,7 +175,7 @@ describe("Backup page", () => {
     expect(document.body.textContent).not.toMatch(
       /local volume|S3|SCP|Azure|network share|object store/i,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Destinations" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Destinations" }));
     await screen.findByText(/No backup targets configured/);
     expect(document.body.textContent).not.toMatch(/local volume/i);
   });
@@ -174,7 +195,7 @@ describe("Backup page", () => {
     update.mockRejectedValue(refusal(409, "a drill is already running"));
     withClient(<BackupPage />);
     await screen.findByText("Restore from file");
-    fireEvent.click(screen.getByRole("button", { name: "Restore Drills" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Restore Drills" }));
     fireEvent.click(await screen.findByRole("button", { name: "Schedule" }));
     // A Save with nothing changed sends nothing (#4271), so change something.
     fireEvent.click(await screen.findByRole("checkbox"));
@@ -194,7 +215,7 @@ describe("Backup page", () => {
     testTarget.mockRejectedValue(refusal(404, "backup target not found"));
     withClient(<BackupPage />);
     await screen.findByText("Restore from file");
-    fireEvent.click(screen.getByRole("button", { name: "Destinations" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Destinations" }));
     fireEvent.click(await screen.findByTitle("Run now"));
     await waitFor(() =>
       expect(screen.getByText("a run is already in progress")).toBeTruthy(),
@@ -214,10 +235,10 @@ describe("Backup page", () => {
     listDrills.mockRejectedValue(refusal(403, "Superadmin required"));
     withClient(<BackupPage />);
     await screen.findByText(/don.t have permission to use backup/);
-    fireEvent.click(screen.getByRole("button", { name: "Destinations" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Destinations" }));
     const add = await screen.findByRole("button", { name: /Add target/ });
     expect(add.matches(":disabled")).toBe(true);
-    fireEvent.click(screen.getByRole("button", { name: "Restore Drills" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Restore Drills" }));
     await screen.findByText(/permission to see backup targets/i);
     expect(screen.queryByText(/No backup targets configured yet/)).toBeNull();
     // The drill history read was refused too (#2948): not "No drills".

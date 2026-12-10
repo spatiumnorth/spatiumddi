@@ -139,7 +139,7 @@ describe("Edit Block labels (#3340)", () => {
     answer("ipamApi", "getBlock", () => Promise.resolve(stored));
     open(<EditBlockModal block={stored} onClose={() => {}} />);
     await screen.findByLabelText("Name");
-    fireEvent.click(screen.getByRole("button", { name: "Networking" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Networking" }));
     for (const name of ["VRF", "Origin ASN (BGP)", "Customer", "Site"]) {
       expect(screen.getByLabelText(name).tagName, name).toBe("SELECT");
     }
