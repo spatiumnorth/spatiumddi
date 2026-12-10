@@ -1271,6 +1271,10 @@ _CONTAINER_CHECKS = (
     "_token_subnet_scope_uuids(",
     "token_scope_allows(",
     "_enforce_zone_token_scope(",
+    # Bulk address delete (#717): per row, ``token_scope_allows`` drops an id
+    # outside a subnet-bound token's grant from what is gated or frozen, and the
+    # delete itself skips it with a reason (the documented bulk behaviour).
+    "_ids_user_may_delete(",
 )
 
 #: Routes whose body carries such an id and that need no handler check, with

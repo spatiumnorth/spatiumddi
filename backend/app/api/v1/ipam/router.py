@@ -13716,15 +13716,6 @@ async def bulk_delete_addresses(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="ip_ids must not be empty",
         )
-    # A subnet-bound token (#374) is held to its subnets BEFORE anything is
-    # gated, queued or run: ids outside the grant are refused, never frozen
-    # onto a change request for an approver with broader grants to replay.
-    for sid in set(
-        (await db.execute(select(IPAddress.subnet_id).where(IPAddress.id.in_(body.ip_ids))))
-        .scalars()
-        .all()
-    ):
-        _enforce_subnet_token_scope(current_user, sid)
     op = get_operation("bulk_delete_addresses")
     assert op is not None  # registered at import
     # What is frozen on a request is only what the REQUESTER may delete, now.

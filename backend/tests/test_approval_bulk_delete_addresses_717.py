@@ -456,8 +456,9 @@ async def test_a_changed_list_can_still_be_rejected_or_resubmitted(
 async def test_scoped_token_cannot_submit_out_of_scope_ids_for_approval(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
-    """A subnet-bound token is held to its subnet before anything is gated: ids
-    in another subnet are refused, so no change request freezes them."""
+    """A subnet-bound token's ids outside its subnet are never frozen onto the
+    change request, so an approver with broader grants cannot replay them; the
+    in-scope ids still reach the gate (the bulk delete skips, not refuses)."""
     from app.models.auth import User
     from tests.test_token_path_scope_sweep import _token
 
@@ -479,11 +480,9 @@ async def test_scoped_token_cannot_submit_out_of_scope_ids_for_approval(
     await db_session.commit()
 
     r = await _bulk(client, tok, [*ips_a, *ips_b])
-    assert r.status_code == 403, r.text
-    assert await _cr_count(db_session) == 0
+    assert r.status_code == 202, r.text
+    cr = await db_session.get(ChangeRequest, uuid.UUID(r.json()["change_request_id"]))
+    assert cr is not None
+    assert sorted(cr.args["ip_ids"]) == sorted(str(i.id) for i in ips_a)
     assert await _status(db_session, ips_b[0]) == "allocated"
     assert [await _status(db_session, i) for i in ips_a] == ["allocated", "allocated"]
-    # In scope, the token still reaches the gate.
-    r = await _bulk(client, tok, ips_a)
-    assert r.status_code == 202, r.text
-    assert await _cr_count(db_session) == 1
