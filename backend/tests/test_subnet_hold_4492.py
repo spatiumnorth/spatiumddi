@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import create_access_token, hash_password
 from app.models.audit import AuditLog
-from app.models.auth import User
+from app.models.auth import Group, Role, User
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.models.subnet_hold import SubnetHold
 from app.services.ai.tools import REGISTRY
@@ -273,3 +273,76 @@ async def test_allocate_subnet_skips_and_refuses_held_cidr(
         headers=auth_headers,
     )
     assert r.status_code == 409
+
+
+# ── A hold needs write on its block, as a subnet create does (#3425) ─────────
+
+
+async def _limited(db: AsyncSession, permissions: list[dict]) -> dict:
+    user = User(
+        username=f"hw-{uuid.uuid4().hex[:8]}",
+        email=f"hw-{uuid.uuid4().hex[:8]}@t.io",
+        display_name="hold writer",
+        hashed_password=hash_password("password123"),
+    )
+    role = Role(name=f"role-{uuid.uuid4().hex[:8]}", permissions=permissions)
+    group = Group(name=f"grp-{uuid.uuid4().hex[:8]}")
+    group.roles = [role]
+    user.groups = [group]
+    db.add_all([role, group, user])
+    await db.flush()
+    return {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+
+
+async def test_a_hold_needs_write_on_its_block(
+    client: AsyncClient, db_session: AsyncSession, auth_headers: dict
+) -> None:
+    space, a = await _space_block(db_session)  # block A, 10.0.0.0/16
+    b = IPBlock(space_id=space.id, network="10.1.0.0/16", name="B")
+    db_session.add(b)
+    await db_session.flush()
+    writer = await _limited(
+        db_session,
+        [
+            {"action": "read", "resource_type": "subnet"},
+            {"action": "write", "resource_type": "subnet"},
+            {"action": "write", "resource_type": "ip_block", "resource_id": str(a.id)},
+        ],
+    )
+    await db_session.commit()
+
+    # Create in a block the writer cannot write: 403, nothing stored, and the
+    # refusal does not name the block's CIDR to a caller who cannot read it.
+    r = await client.post(
+        "/api/v1/ipam/holds",
+        json={"space_id": str(space.id), "network": "10.1.8.0/22", "reason": "r"},
+        headers=writer,
+    )
+    assert r.status_code == 403, r.text
+    assert str(b.id) in r.json()["detail"] and "10.1.0.0/16" not in r.json()["detail"]
+    assert (
+        await db_session.execute(select(SubnetHold).where(SubnetHold.network == "10.1.8.0/22"))
+    ).scalar_one_or_none() is None
+
+    # In the block the writer may write, the same create works.
+    r = await client.post(
+        "/api/v1/ipam/holds",
+        json={"space_id": str(space.id), "network": "10.0.8.0/22", "reason": "r"},
+        headers=writer,
+    )
+    assert r.status_code == 201, r.text
+
+    # An administrator's hold in B cannot be edited or released by the writer.
+    r = await client.post(
+        "/api/v1/ipam/holds",
+        json={"space_id": str(space.id), "network": "10.1.16.0/22", "reason": "admin"},
+        headers=auth_headers,
+    )
+    assert r.status_code == 201, r.text
+    hid = r.json()["id"]
+    r = await client.put(f"/api/v1/ipam/holds/{hid}", json={"reason": "mine"}, headers=writer)
+    assert r.status_code == 403, r.text
+    r = await client.post(f"/api/v1/ipam/holds/{hid}/release", headers=writer)
+    assert r.status_code == 403, r.text
+    r = await client.get(f"/api/v1/ipam/holds/{hid}", headers=auth_headers)
+    assert r.json()["status"] == "active" and r.json()["reason"] == "admin"

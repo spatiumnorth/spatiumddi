@@ -154,6 +154,23 @@ def _need(user: User, action: str) -> None:
         )
 
 
+async def _require_block_write(db: DB, user: User, block: IPBlock | None) -> None:
+    """A hold places a CIDR under ``block``, as a subnet create does, so it
+    needs ``write`` on that block, resource-scoped, beside the ``subnet``
+    grant (#3425). Without it a subnet-only writer could hold, edit or
+    release space in a block they cannot write and so block everyone else's
+    subnet creates there. A hold whose block is gone has nothing to check."""
+    if block is None:
+        return
+    from app.api.v1.ipam.router import require_target_block_write  # noqa: PLC0415
+
+    require_target_block_write(user, block)
+
+
+async def _hold_block(db: DB, row: SubnetHold) -> IPBlock | None:
+    return await db.get(IPBlock, row.block_id) if row.block_id is not None else None
+
+
 async def _get(db: DB, hold_id: uuid.UUID) -> SubnetHold:
     row = await db.get(SubnetHold, hold_id)
     if row is None:
@@ -256,6 +273,7 @@ async def create_hold(body: HoldCreate, current_user: CurrentUser, db: DB) -> Ho
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"No block in this space contains {canonical}",
         )
+    await _require_block_write(db, current_user, block)
     from app.api.v1.ipam.router import _assert_no_overlap  # noqa: PLC0415
 
     await _assert_no_overlap(db, body.space_id, canonical)  # subnets + holds
@@ -309,6 +327,7 @@ async def update_hold(
 ) -> HoldResponse:
     _need(current_user, "write")
     row = await _get(db, hold_id)
+    await _require_block_write(db, current_user, await _hold_block(db, row))
     _require_active(row)
     old = _snapshot(row)
     if body.reason is not None:
@@ -342,6 +361,7 @@ async def update_hold(
 async def release_hold(hold_id: uuid.UUID, current_user: CurrentUser, db: DB) -> HoldResponse:
     _need(current_user, "write")
     row = await _get(db, hold_id)
+    await _require_block_write(db, current_user, await _hold_block(db, row))
     _require_active(row)
     old = _snapshot(row)
     row.status = "released"
