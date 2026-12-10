@@ -40,6 +40,8 @@ export function DualServedBanner({
         {overlap
           ? "Their address ranges overlap, so both can hand out the same address."
           : "Clients on this subnet receive an offer from each."}
+        {data.sides.some((s) => s.ranges_inferred) &&
+          " A firewall's range is inferred from the leases it has handed out recently, not read from its pool."}
       </span>
     </div>
   );

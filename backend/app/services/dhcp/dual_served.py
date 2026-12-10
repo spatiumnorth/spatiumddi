@@ -50,7 +50,7 @@ import ipaddress
 import uuid
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -397,7 +397,7 @@ async def _collect_sides(
     await _merge_declared_pairs(db, sides, servers)
 
     # 4. Firewalls mirroring DHCP leases onto a subnet SpatiumDDI also serves.
-    await _add_firewall_sides(db, sides, wanted)
+    await _add_firewall_sides(db, sides, wanted, now)
     return sides
 
 
@@ -470,16 +470,39 @@ def _is_pair(
     return False
 
 
+#: A mirror that has not synced within this many of its own intervals (and at
+#: least ``_MIN_FRESH``) is treated as gone: its lease rows linger in IPAM until
+#: the target is deleted, and a decommissioned firewall must not warn forever.
+_FRESH_INTERVALS = 5
+_MIN_FRESH = timedelta(hours=1)
+#: Lease states (the reconciler writes ``(<state>)`` into the row description)
+#: that no longer hand an address to a client.
+_DEAD_LEASE_STATES = ("expired", "declined", "free", "abandoned")
+
+
+def _mirror_counts(fw: Any, now: datetime) -> bool:
+    """Whether a firewall target's lease mirror is current evidence of DHCP."""
+    if not fw.enabled or not fw.mirror_dhcp_leases or fw.last_synced_at is None:
+        return False
+    window = max(_MIN_FRESH, timedelta(seconds=_FRESH_INTERVALS * (fw.sync_interval_seconds or 60)))
+    return now - fw.last_synced_at <= window
+
+
 async def _add_firewall_sides(
     db: AsyncSession,
     sides: dict[uuid.UUID, list[Side]],
     wanted: set[uuid.UUID] | None,
+    now: datetime,
 ) -> None:
     """A firewall that hands out DHCP leases on a subnet we also serve.
 
     Only subnets that already have a SpatiumDDI side are looked at: a firewall
     on its own is just one system. Cheap by construction — the lease scan is
-    restricted to those subnets.
+    restricted to those subnets. Only an enabled target with ``mirror_dhcp_leases``
+    on and a recent sync counts, and expired / declined leases are ignored, so a
+    decommissioned or paused firewall does not warn from rows it left behind.
+    The firewall's range is inferred from the contiguous runs of its leased
+    addresses, never from its configured pool (the mirrors do not read one).
     """
     target_ids = {sid for sid, ss in sides.items() if ss}
     if not target_ids:
@@ -497,22 +520,25 @@ async def _add_firewall_sides(
                     IPAddress.subnet_id.in_(target_ids),
                     IPAddress.status == "dhcp",
                     col.is_not(None),
+                    *[~IPAddress.description.ilike(f"%({st})%") for st in _DEAD_LEASE_STATES],
                 )
                 .order_by(IPAddress.subnet_id, col)
             )
         ).all()
         if not rows:
             continue
-        names = {
-            r[0]: r[1]
-            for r in (
-                await db.execute(
-                    select(model.id, model.name).where(model.id.in_({r[1] for r in rows}))
-                )
-            ).all()
+        fws = {
+            fw.id: fw
+            for fw in (await db.execute(select(model).where(model.id.in_({r[1] for r in rows}))))
+            .scalars()
+            .all()
+            if _mirror_counts(fw, now)
         }
+        names = {fid: fw.name for fid, fw in fws.items()}
         leased: dict[tuple[uuid.UUID, uuid.UUID], set[int]] = {}
         for subnet_id, fw_id, addr in rows:
+            if fw_id not in fws:
+                continue
             try:
                 n = int(ipaddress.ip_address(str(addr).split("/")[0]))
             except ValueError:

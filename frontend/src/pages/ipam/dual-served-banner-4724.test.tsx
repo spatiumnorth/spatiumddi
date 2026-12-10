@@ -57,6 +57,15 @@ describe("DualServedBanner", () => {
     expect(banner.textContent).toContain("receive an offer from each");
   });
 
+  it("says a firewall's range is inferred from its leases", async () => {
+    const f = finding("prefix_overlap");
+    (f.sides[1] as { ranges_inferred?: boolean }).ranges_inferred = true;
+    vi.spyOn(dhcpApi, "getSubnetDualServed").mockResolvedValue(f);
+    mount();
+    const banner = await screen.findByTestId("dual-served-banner");
+    expect(banner.textContent).toContain("inferred from the leases");
+  });
+
   it("renders nothing for a single system, a failed read, or when disabled", async () => {
     const spy = vi
       .spyOn(dhcpApi, "getSubnetDualServed")

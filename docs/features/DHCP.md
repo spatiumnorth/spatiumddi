@@ -1578,7 +1578,13 @@ failover verdict (#1110) only sees one group's members; this compares every
 - a firewall mirroring DHCP leases onto the subnet (OPNsense, FortiGate,
   PAN-OS). The mirrors store leases, not pool ranges, so the firewall's range
   is inferred from the leased addresses; Meraki (reservations only) and UniFi
-  (range kept only as description text) are not read.
+  (range kept only as description text) are not read. Only an enabled target
+  with lease mirroring on and a sync within the last 5 intervals (at least an
+  hour) counts, and expired / declined leases are ignored, so a paused or
+  decommissioned firewall's leftover rows never warn. A firewall that only
+  relays DHCP records no leases and is never a side. A single lease is a range
+  of one address: it warns (prefix overlap), and fails only if it sits inside
+  the other system's pool.
 
 A failover pair is one system: Kea HA (one group), Windows members of one group,
 or two Windows groups whose servers a failover relationship covering the scope

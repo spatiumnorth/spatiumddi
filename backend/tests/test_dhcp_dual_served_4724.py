@@ -267,17 +267,31 @@ async def test_stale_windows_observation_is_ignored(db_session: AsyncSession) ->
     assert await dual_served_findings(db_session, subnet_ids=[subnet.id]) == []
 
 
-async def _firewall_lease(db: AsyncSession, subnet: Subnet, addr: str) -> OPNsenseRouter:
+async def _firewall_lease(
+    db: AsyncSession,
+    subnet: Subnet,
+    addr: str,
+    description: str = "OPNsense DHCPv4 lease (active)",
+) -> OPNsenseRouter:
     fw = OPNsenseRouter(
         name=f"opn-{uuid.uuid4().hex[:4]}",
         host="fw.example",
         api_key="k",
         api_secret_encrypted=b"x",
         ipam_space_id=subnet.space_id,
+        last_synced_at=datetime.now(UTC),
     )
     db.add(fw)
     await db.flush()
-    db.add(IPAddress(subnet_id=subnet.id, address=addr, status="dhcp", opnsense_router_id=fw.id))
+    db.add(
+        IPAddress(
+            subnet_id=subnet.id,
+            address=addr,
+            status="dhcp",
+            description=description,
+            opnsense_router_id=fw.id,
+        )
+    )
     await db.flush()
     return fw
 
@@ -436,3 +450,38 @@ async def test_mcp_tool_lists_findings_and_respects_subnet_read(
     assert len(await find_dhcp_dual_served_subnets(db_session, admin, args)) == 2
     rows = await find_dhcp_dual_served_subnets(db_session, scoped, args)
     assert [r["subnet_id"] for r in rows] == [str(s1.id)]
+
+
+@pytest.mark.asyncio
+async def test_disabled_stale_or_expired_firewall_leases_do_not_warn(
+    db_session: AsyncSession,
+) -> None:
+    from datetime import timedelta
+
+    sub = await _subnet(db_session)
+    await _group(db_session, sub, name="kea")
+    fw = await _firewall_lease(db_session, sub, "10.70.0.60")
+    assert len(await dual_served_findings(db_session, subnet_ids=[sub.id])) == 1
+
+    fw.enabled = False
+    await db_session.flush()
+    assert await dual_served_findings(db_session, subnet_ids=[sub.id]) == []
+
+    fw.enabled = True
+    fw.last_synced_at = datetime.now(UTC) - timedelta(days=3)
+    await db_session.flush()
+    assert await dual_served_findings(db_session, subnet_ids=[sub.id]) == []
+
+    fw.last_synced_at = None
+    await db_session.flush()
+    assert await dual_served_findings(db_session, subnet_ids=[sub.id]) == []
+
+    fw.last_synced_at = datetime.now(UTC)
+    fw.mirror_dhcp_leases = False
+    await db_session.flush()
+    assert await dual_served_findings(db_session, subnet_ids=[sub.id]) == []
+
+    expired = await _subnet(db_session)
+    await _group(db_session, expired, name="kea-x")
+    await _firewall_lease(db_session, expired, "10.70.0.61", "OPNsense DHCPv4 lease (expired)")
+    assert await dual_served_findings(db_session, subnet_ids=[expired.id]) == []
