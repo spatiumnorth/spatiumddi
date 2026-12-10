@@ -62,7 +62,7 @@ RPZ_HIT_RETENTION_DAYS = 30
 # Zone-transfer events (#4495) get their own window, not the 24 h query-log
 # one: like an RPZ hit a transfer is a rare, summary-shaped event, and "who
 # transferred this zone last week" is unanswerable inside a day. They are an
-# audit-style trail of who read the whole zone, so the window matches the
+# record of who read the whole zone, so the window matches the
 # RPZ one rather than being a setting nobody will change.
 ZONE_TRANSFER_RETENTION_DAYS = 30
 

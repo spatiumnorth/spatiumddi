@@ -74,6 +74,9 @@ _NOT_SECRETS: dict[tuple[str, str], str] = {
         "E911 trail budget caller: an API token id, user id or source IP, never a token value"
     ),
     ("cutover_checklist_item", "key"): "checklist item identifier",
+    ("dns_zone_transfer_event", "tsig_key"): (
+        "the TSIG key NAME BIND logged for the transfer (#4495), never the key secret"
+    ),
     ("dhcp_server_scope_state", "config_hash"): "config digest",
     ("dns_ingest_snapshot", "record_keys"): "record name, type and value as served in DNS",
     ("dns_server_group", "tsig_key_name"): "key name, not the secret",
