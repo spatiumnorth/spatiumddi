@@ -47,6 +47,11 @@ def validate_answer_ranges(values: list[str], *, field: str = "deny_answer_range
     for raw in values:
         text = str(raw).strip()
         try:
+            # ``ip_network`` accepts an IPv6 zone id (``fe80::1%eth0``) and
+            # echoes it back; named.conf does not, and one bad statement stops
+            # the whole config from loading.
+            if "%" in text:
+                raise ValueError("zone id")
             net = ipaddress.ip_network(text, strict=False)
         except ValueError as exc:
             raise ViewValidationError(

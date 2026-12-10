@@ -83,7 +83,7 @@ def test_injected_elements_are_dropped_not_rendered(tmp_path: Path) -> None:
             _view(
                 "guest",
                 deny_answers={
-                    "addresses": ["10.0.0.0/8; }; options { x", "not-an-ip", "192.168.1.5"],
+                    "addresses": ["10.0.0.0/8; }; options { x", "not-an-ip", "fe80::1%eth0", "192.168.1.5"],
                     "except_from": ['x"; }; zone "evil', "ok.example.com", "a b"],
                 },
             )
@@ -92,7 +92,7 @@ def test_injected_elements_are_dropped_not_rendered(tmp_path: Path) -> None:
     guest = _block(conf, "guest")
     assert "deny-answer-addresses { 192.168.1.5/32; }" in guest
     assert 'except-from { "ok.example.com"; }' in guest
-    assert "evil" not in conf and "not-an-ip" not in conf
+    assert "evil" not in conf and "not-an-ip" not in conf and "%" not in conf
 
 
 def test_no_usable_address_renders_no_filter(tmp_path: Path) -> None:

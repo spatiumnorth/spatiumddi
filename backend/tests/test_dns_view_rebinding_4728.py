@@ -142,7 +142,7 @@ async def test_custom_ranges_replace_the_preset_and_update_moves_the_bundle(
 async def test_bad_lists_are_refused_with_the_field(client: AsyncClient, db_session: AsyncSession):
     hdr = await _user(db_session, superadmin=True)
     group = await _group(db_session)
-    for bad in ("not-an-ip", "10.0.0.0/33", '10.0.0.0/8; }; include "x'):
+    for bad in ("not-an-ip", "fe80::1%eth0", "10.0.0.0/33", '10.0.0.0/8; }; include "x'):
         r = await _post(client, hdr, group.id, "g1", deny_answer_ranges=[bad])
         assert r.status_code == 422, (bad, r.text)
         assert r.json()["detail"]["field"] == "deny_answer_ranges"

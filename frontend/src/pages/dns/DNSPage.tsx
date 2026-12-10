@@ -7520,7 +7520,9 @@ export function ViewsTab({ group }: { group: DNSServerGroup }) {
           <p className="mt-1">
             A view serves different answers to different clients, matched on the
             query's source address. Use one to run split-horizon DNS, or to
-            apply a blocking list to just one VLAN.
+            apply a blocking list to just one VLAN. Rebinding protection is a
+            per-view setting, so a group with no views has none: create a view
+            to turn it on.
           </p>
           <p className="mt-1">
             Note that once any view exists, <em>every</em> zone in this group is
@@ -8161,8 +8163,10 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
             </label>
             <p className="text-[11px] text-muted-foreground">
               Applies to answers this view fetches from other servers, never to
-              the zones it serves itself. A refused answer is returned as
-              SERVFAIL. Off by default.
+              the zones it serves itself. That includes forward zones and the
+              view&apos;s forwarders: an internal server you forward to that
+              answers with a private address is refused too, so list its domain
+              below. A refused answer is returned as SERVFAIL. Off by default.
             </p>
             {denyPrivate && (
               <>

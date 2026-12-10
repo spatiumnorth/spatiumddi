@@ -1385,8 +1385,13 @@ view "guest" {
   rebinding protection): with `deny_answer_private` on, the agent renders
   `deny-answer-addresses { … } except-from { "…"; };` inside the `view {}`
   block, and the view answers SERVFAIL when a remote server returns an address in
-  the list. It applies to answers fetched by recursion, never to zones the view
-  serves itself. `deny_answer_ranges` empty (the default) means the built-in
+  the list. It applies to answers fetched from other servers, never to zones the
+  view serves itself or to response-policy (RPZ) rewrites (checked against BIND
+  9.20). **Forward zones and the view's forwarders are remote answers**: an
+  internal server you forward a domain to that returns private addresses is
+  refused unless that domain is in `deny_answer_except_from`, so list every such
+  domain before turning this on. It is a per-view setting; a group with no views
+  has no rebinding protection. `deny_answer_ranges` empty (the default) means the built-in
   preset: RFC 1918, RFC 6598 (CGNAT), loopback, link-local, `0.0.0.0/8`, IPv6
   `::1`, ULA and `fe80::/10`; the NAT64 prefix is left out so DNS64 answers
   survive. `deny_answer_except_from` lists domain names (plain names, no

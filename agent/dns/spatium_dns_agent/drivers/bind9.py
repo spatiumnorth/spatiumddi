@@ -1010,7 +1010,10 @@ def _view_deny_answers(view: dict[str, Any]) -> str:
     addrs: list[str] = []
     for raw in block.get("addresses") or []:
         try:
-            addrs.append(str(ipaddress.ip_network(str(raw).strip(), strict=False)))
+            text = str(raw).strip()
+            if "%" in text:  # an IPv6 zone id parses, but named.conf refuses it
+                raise ValueError(text)
+            addrs.append(str(ipaddress.ip_network(text, strict=False)))
         except ValueError:
             log.warning("bind9_deny_answer_address_skipped", view=view.get("name"), value=str(raw))
     if not addrs:
