@@ -403,8 +403,9 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "ports, memberships) and the vertical descriptors layered "
             "on it — AV-over-IP flow profiles + reserved ranges, "
             "BACnet/IP devices + BBMD tables, industrial-OT devices + "
-            "Purdue zoning, and the DICOM AE Title registry + peer "
-            "map. The underlying IPAM addresses and subnets "
+            "Purdue zoning, the DICOM AE Title registry + peer "
+            "map, and the LoRaWAN gateway + NetID + DevAddr-block "
+            "registry. The underlying IPAM addresses and subnets "
             "are untouched; only the vertical metadata is destroyed."
         ),
         phrase="DESTROY-VERTICALS",
@@ -415,6 +416,9 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "bacnet_device",
             "dicom_peer",
             "dicom_ae",
+            "lorawan_devaddr_block",
+            "lorawan_netid",
+            "lorawan_gateway",
             "ot_device",
             "ot_zone",
             "multicast_membership",

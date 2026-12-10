@@ -28,6 +28,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.av import AVFlowProfile, AVReservedRange
 from app.models.bacnet import BACnetDevice
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
+from app.models.lorawan import LoRaWANDevAddrBlock, LoRaWANGateway, LoRaWANNetID
 from app.models.multicast import MulticastGroup
 from app.models.ot import OTDevice, OTZone
 from app.services.conformity.checks import (
@@ -541,6 +542,191 @@ async def test_ot_zone_check_not_applicable_without_devices(db_session: AsyncSes
     assert outcome.status == STATUS_NOT_APPLICABLE, outcome.detail
 
 
+# ── LoRaWAN checks (#4747, part of #543) ──────────────────────────────
+
+_CHECK_LORAWAN_DUPE_EUI = "lorawan_duplicate_gateway_eui"
+_CHECK_LORAWAN_NO_ADDRESS = "lorawan_gateway_no_address"
+_CHECK_LORAWAN_OUTSIDE_PREFIX = "lorawan_block_outside_netid_prefix"
+_CHECK_LORAWAN_OVERLAP = "lorawan_devaddr_block_overlap"
+_CHECK_LORAWAN_PUBLIC_RESERVED = "lorawan_public_netid_reserved"
+
+
+async def _make_netid(db: AsyncSession, netid_value: int) -> LoRaWANNetID:
+    row = LoRaWANNetID(netid_value=netid_value, netid_type=(netid_value >> 21) & 7)
+    db.add(row)
+    await db.flush()
+    return row
+
+
+async def _make_block(
+    db: AsyncSession, netid: LoRaWANNetID, start: int, end: int
+) -> LoRaWANDevAddrBlock:
+    row = LoRaWANDevAddrBlock(netid_id=netid.id, start_devaddr=start, end_devaddr=end)
+    db.add(row)
+    await db.flush()
+    return row
+
+
+async def _make_gateway(
+    db: AsyncSession, gateway_eui: str, ip: IPAddress | None = None
+) -> LoRaWANGateway:
+    row = LoRaWANGateway(
+        gateway_eui=gateway_eui,
+        ip_address_id=ip.id if ip is not None else None,
+        subnet_id=ip.subnet_id if ip is not None else None,
+    )
+    db.add(row)
+    await db.flush()
+    return row
+
+
+async def test_lorawan_unique_euis_pass(db_session: AsyncSession) -> None:
+    space = await _make_space(db_session)
+    subnet = await _make_subnet(db_session, space)
+    ip = await _make_ip(db_session, subnet, "10.0.0.5")
+    await _make_gateway(db_session, "0" * 16, ip)
+    await _make_gateway(db_session, "1" * 16, ip)
+
+    outcome = await _run(
+        _CHECK_LORAWAN_DUPE_EUI, target=None, target_kind="platform", db=db_session
+    )
+    assert outcome.status == STATUS_PASS, outcome.detail
+
+
+async def test_lorawan_duplicate_eui_fails(db_session: AsyncSession) -> None:
+    """``uq_lorawan_gateway_eui`` should make this unreachable — which is
+    exactly why the check exists for the path that bypasses it."""
+    space = await _make_space(db_session)
+    subnet = await _make_subnet(db_session, space)
+    first_ip = await _make_ip(db_session, subnet, "10.0.0.5")
+    second_ip = await _make_ip(db_session, subnet, "10.0.0.6")
+
+    await db_session.execute(
+        text("ALTER TABLE lorawan_gateway DROP CONSTRAINT uq_lorawan_gateway_eui")
+    )
+    try:
+        await _make_gateway(db_session, "f" * 16, first_ip)
+        await _make_gateway(db_session, "f" * 16, second_ip)
+
+        outcome = await _run(
+            _CHECK_LORAWAN_DUPE_EUI, target=None, target_kind="platform", db=db_session
+        )
+        assert outcome.status == STATUS_FAIL, outcome.detail
+        assert outcome.diagnostic["duplicate_euis"] == ["f" * 16]
+    finally:
+        await db_session.execute(text("DELETE FROM lorawan_gateway"))
+        await db_session.execute(
+            text(
+                "ALTER TABLE lorawan_gateway ADD CONSTRAINT uq_lorawan_gateway_eui "
+                "UNIQUE (gateway_eui)"
+            )
+        )
+
+
+async def test_lorawan_duplicate_check_not_applicable_off_platform(
+    db_session: AsyncSession,
+) -> None:
+    outcome = await _run(_CHECK_LORAWAN_DUPE_EUI, target=None, target_kind="subnet", db=db_session)
+    assert outcome.status == STATUS_NOT_APPLICABLE, outcome.detail
+
+
+async def test_lorawan_gateway_with_address_passes(db_session: AsyncSession) -> None:
+    space = await _make_space(db_session)
+    subnet = await _make_subnet(db_session, space)
+    ip = await _make_ip(db_session, subnet, "10.0.0.5")
+    await _make_gateway(db_session, "a" * 16, ip)
+
+    outcome = await _run(
+        _CHECK_LORAWAN_NO_ADDRESS, target=None, target_kind="platform", db=db_session
+    )
+    assert outcome.status == STATUS_PASS, outcome.detail
+
+
+async def test_lorawan_gateway_without_address_warns(db_session: AsyncSession) -> None:
+    await _make_gateway(db_session, "b" * 16, ip=None)
+
+    outcome = await _run(
+        _CHECK_LORAWAN_NO_ADDRESS, target=None, target_kind="platform", db=db_session
+    )
+    assert outcome.status == STATUS_WARN, outcome.detail
+    assert outcome.diagnostic["gateways"][0]["eui"] == "b" * 16
+
+
+async def test_lorawan_block_inside_prefix_passes(db_session: AsyncSession) -> None:
+    netid = await _make_netid(db_session, 0x000000)  # Type 0, NwkID 0: [0, 2**25-1]
+    await _make_block(db_session, netid, 0, 100)
+
+    outcome = await _run(
+        _CHECK_LORAWAN_OUTSIDE_PREFIX, target=None, target_kind="platform", db=db_session
+    )
+    assert outcome.status == STATUS_PASS, outcome.detail
+
+
+async def test_lorawan_block_outside_prefix_fails(db_session: AsyncSession) -> None:
+    netid = await _make_netid(db_session, 0x000000)  # range tops out at 2**25-1
+    await _make_block(db_session, netid, 0, (1 << 25))  # one past the end
+
+    outcome = await _run(
+        _CHECK_LORAWAN_OUTSIDE_PREFIX, target=None, target_kind="platform", db=db_session
+    )
+    assert outcome.status == STATUS_FAIL, outcome.detail
+    assert len(outcome.diagnostic["blocks"]) == 1
+
+
+async def test_lorawan_blocks_no_overlap_passes(db_session: AsyncSession) -> None:
+    netid = await _make_netid(db_session, 0x000000)
+    await _make_block(db_session, netid, 0, 99)
+    await _make_block(db_session, netid, 100, 199)
+
+    outcome = await _run(_CHECK_LORAWAN_OVERLAP, target=None, target_kind="platform", db=db_session)
+    assert outcome.status == STATUS_PASS, outcome.detail
+
+
+async def test_lorawan_blocks_overlap_fails(db_session: AsyncSession) -> None:
+    netid = await _make_netid(db_session, 0x000000)
+    await _make_block(db_session, netid, 0, 100)
+    await _make_block(db_session, netid, 50, 150)
+
+    outcome = await _run(_CHECK_LORAWAN_OVERLAP, target=None, target_kind="platform", db=db_session)
+    assert outcome.status == STATUS_FAIL, outcome.detail
+    assert len(outcome.diagnostic["overlaps"]) == 1
+
+
+async def test_lorawan_blocks_overlap_across_netids_fails(db_session: AsyncSession) -> None:
+    """Two Type-3 NetIDs whose ID fields differ only above the 11-bit NwkID
+    own the same DevAddr range, so overlap is install-wide, not per-NetID."""
+    netid_a = await _make_netid(db_session, 0x600005)
+    netid_b = await _make_netid(db_session, 0x600005 | (1 << 11))
+    await _make_block(db_session, netid_a, 0, 100)
+    await _make_block(db_session, netid_b, 50, 150)
+
+    outcome = await _run(_CHECK_LORAWAN_OVERLAP, target=None, target_kind="platform", db=db_session)
+    assert outcome.status == STATUS_FAIL, outcome.detail
+
+
+async def test_lorawan_public_netid_reserved(db_session: AsyncSession) -> None:
+    ok = await _make_netid(db_session, 0x000000)
+    outcome = await _run(
+        _CHECK_LORAWAN_PUBLIC_RESERVED, target=None, target_kind="platform", db=db_session
+    )
+    assert outcome.status == STATUS_PASS, outcome.detail
+
+    ok.is_public = True
+    await db_session.flush()
+    outcome = await _run(
+        _CHECK_LORAWAN_PUBLIC_RESERVED, target=None, target_kind="platform", db=db_session
+    )
+    assert outcome.status == STATUS_FAIL, outcome.detail
+
+    ok.is_public = False
+    await _make_netid(db_session, 0x000002)
+    await db_session.flush()
+    outcome = await _run(
+        _CHECK_LORAWAN_PUBLIC_RESERVED, target=None, target_kind="platform", db=db_session
+    )
+    assert outcome.status == STATUS_PASS, outcome.detail
+
+
 # ── Registry ↔ catalog parity ─────────────────────────────────────────
 
 
@@ -564,5 +750,10 @@ async def test_every_vertical_check_is_registered() -> None:
         _CHECK_BACNET_VENDOR,
         _CHECK_OT_BOUNDARY,
         _CHECK_OT_ZONE,
+        _CHECK_LORAWAN_DUPE_EUI,
+        _CHECK_LORAWAN_NO_ADDRESS,
+        _CHECK_LORAWAN_OUTSIDE_PREFIX,
+        _CHECK_LORAWAN_OVERLAP,
+        _CHECK_LORAWAN_PUBLIC_RESERVED,
     ):
         assert name in CHECK_REGISTRY

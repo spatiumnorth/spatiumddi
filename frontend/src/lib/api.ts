@@ -22492,6 +22492,215 @@ export const bacnetApi = {
       .then((r) => r.data),
 };
 
+// ── LoRaWAN registry (#4747, part of #543) ────────────────────────────
+//
+// Gateways + address-planning only (NetID / DevAddr blocks). No device
+// rows (DevEUI/JoinEUI/activation) — that is its own deferred phase.
+// No root (AppKey/NwkKey) or session keys are ever accepted here.
+
+export type LoRaWANChannelPlan =
+  | "EU868"
+  | "US915"
+  | "CN470"
+  | "AU915"
+  | "AS923"
+  | "KR920"
+  | "IN865"
+  | "RU864"
+  | "EU433"
+  | "other";
+
+export type LoRaWANGatewaySource = "manual" | "import";
+
+export interface LoRaWANNetID {
+  id: string;
+  netid_value: number;
+  /** Top 3 bits of ``netid_value``; fixes the DevAddr prefix + NwkID
+   *  width per LoRa Alliance Backend Interfaces (TS002) Table 2. */
+  netid_type: number;
+  is_public: boolean;
+  /** The 32-bit DevAddr range this NetID owns, inclusive. */
+  prefix_start_devaddr: number;
+  prefix_end_devaddr: number;
+  name: string;
+  notes: string;
+  tags: Record<string, unknown>;
+  custom_fields: Record<string, unknown>;
+  created_at: string;
+  modified_at: string;
+}
+
+export interface LoRaWANNetIDCreate {
+  netid_value: number;
+  is_public?: boolean;
+  name?: string;
+  notes?: string;
+  tags?: Record<string, unknown>;
+  custom_fields?: Record<string, unknown>;
+}
+
+export interface LoRaWANNetIDUpdate {
+  is_public?: boolean;
+  name?: string;
+  notes?: string;
+  tags?: Record<string, unknown>;
+  custom_fields?: Record<string, unknown>;
+}
+
+export interface LoRaWANDevAddrBlock {
+  id: string;
+  netid_id: string;
+  start_devaddr: number;
+  end_devaddr: number;
+  name: string;
+  notes: string;
+  tags: Record<string, unknown>;
+  custom_fields: Record<string, unknown>;
+  created_at: string;
+  modified_at: string;
+}
+
+export interface LoRaWANDevAddrBlockCreate {
+  start_devaddr: number;
+  end_devaddr: number;
+  name?: string;
+  notes?: string;
+  tags?: Record<string, unknown>;
+  custom_fields?: Record<string, unknown>;
+}
+
+export interface LoRaWANDevAddrBlockUpdate {
+  start_devaddr?: number;
+  end_devaddr?: number;
+  name?: string;
+  notes?: string;
+  tags?: Record<string, unknown>;
+  custom_fields?: Record<string, unknown>;
+}
+
+export interface LoRaWANGateway {
+  id: string;
+  /** EUI-64, 16 lower-case hex characters. */
+  gateway_eui: string;
+  ip_address_id: string | null;
+  subnet_id: string | null;
+  address: string | null;
+  hostname: string | null;
+  name: string;
+  vendor: string;
+  model_name: string;
+  location: string;
+  channel_plan: LoRaWANChannelPlan | null;
+  port: number;
+  seen_via: LoRaWANGatewaySource;
+  last_seen_at: string | null;
+  notes: string;
+  tags: Record<string, unknown>;
+  custom_fields: Record<string, unknown>;
+  created_at: string;
+  modified_at: string;
+}
+
+export interface LoRaWANGatewayCreate {
+  gateway_eui: string;
+  ip_address_id?: string | null;
+  name?: string;
+  vendor?: string;
+  model_name?: string;
+  location?: string;
+  channel_plan?: LoRaWANChannelPlan | null;
+  port?: number;
+  seen_via?: LoRaWANGatewaySource;
+  notes?: string;
+  tags?: Record<string, unknown>;
+  custom_fields?: Record<string, unknown>;
+}
+
+export interface LoRaWANGatewayUpdate {
+  gateway_eui?: string;
+  ip_address_id?: string | null;
+  name?: string;
+  vendor?: string;
+  model_name?: string;
+  location?: string;
+  channel_plan?: LoRaWANChannelPlan | null;
+  port?: number;
+  seen_via?: LoRaWANGatewaySource;
+  notes?: string;
+  tags?: Record<string, unknown>;
+  custom_fields?: Record<string, unknown>;
+}
+
+export interface LoRaWANGatewayListQuery {
+  limit?: number;
+  offset?: number;
+  subnet_id?: string;
+  channel_plan?: LoRaWANChannelPlan;
+  tag?: string[];
+  q?: string;
+}
+
+export interface LoRaWANGatewayListResponse {
+  items: LoRaWANGateway[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface LoRaWANNetIDListResponse {
+  items: LoRaWANNetID[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export const lorawanApi = {
+  listNetIDs: (params?: { limit?: number; offset?: number; tag?: string[] }) =>
+    api
+      .get<LoRaWANNetIDListResponse>("/lorawan/netids", { params })
+      .then((r) => r.data),
+  createNetID: (data: LoRaWANNetIDCreate) =>
+    api.post<LoRaWANNetID>("/lorawan/netids", data).then((r) => r.data),
+  getNetID: (id: string) =>
+    api.get<LoRaWANNetID>(`/lorawan/netids/${id}`).then((r) => r.data),
+  updateNetID: (id: string, data: LoRaWANNetIDUpdate) =>
+    api.patch<LoRaWANNetID>(`/lorawan/netids/${id}`, data).then((r) => r.data),
+  removeNetID: (id: string) => api.delete(`/lorawan/netids/${id}`),
+
+  listBlocks: (netidId: string) =>
+    api
+      .get<LoRaWANDevAddrBlock[]>(`/lorawan/netids/${netidId}/blocks`)
+      .then((r) => r.data),
+  createBlock: (netidId: string, data: LoRaWANDevAddrBlockCreate) =>
+    api
+      .post<LoRaWANDevAddrBlock>(`/lorawan/netids/${netidId}/blocks`, data)
+      .then((r) => r.data),
+  updateBlock: (id: string, data: LoRaWANDevAddrBlockUpdate) =>
+    api
+      .patch<LoRaWANDevAddrBlock>(`/lorawan/blocks/${id}`, data)
+      .then((r) => r.data),
+  removeBlock: (id: string) => api.delete(`/lorawan/blocks/${id}`),
+
+  listGateways: (params?: LoRaWANGatewayListQuery) =>
+    api
+      .get<LoRaWANGatewayListResponse>("/lorawan/gateways", { params })
+      .then((r) => r.data),
+  createGateway: (data: LoRaWANGatewayCreate) =>
+    api.post<LoRaWANGateway>("/lorawan/gateways", data).then((r) => r.data),
+  getGateway: (id: string) =>
+    api.get<LoRaWANGateway>(`/lorawan/gateways/${id}`).then((r) => r.data),
+  updateGateway: (id: string, data: LoRaWANGatewayUpdate) =>
+    api
+      .patch<LoRaWANGateway>(`/lorawan/gateways/${id}`, data)
+      .then((r) => r.data),
+  removeGateway: (id: string) => api.delete(`/lorawan/gateways/${id}`),
+  // 404 = "no LoRaWAN gateway recorded for this IP" — a normal answer.
+  byAddress: (ipAddressId: string) =>
+    api
+      .get<LoRaWANGateway>(`/lorawan/gateways/by-address/${ipAddressId}`)
+      .then((r) => r.data),
+};
+
 // ── DICOM AE registry (#723) ─────────────────────────────────────────
 
 export type DICOMRole = "scp" | "scu" | "both";

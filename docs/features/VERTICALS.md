@@ -329,6 +329,35 @@ surest way to end up storing PHI by accident.
 
 ---
 
+## LoRaWAN registry (#4747)
+
+`network.lorawan`, default **off**. Gateways anchored to IPAM, the 24-bit NetIDs an operator holds, and the DevAddr blocks carved out of each one. Registry and conformity only: no device rows, no probing, and SpatiumDDI never stores root keys (AppKey / NwkKey) or session keys, because the network server or join server holds them and this module has no field for them. Joins, ADR, payload decoding and RF coverage stay with the network server.
+
+### NetID Type decides the DevAddr range
+
+A NetID's top 3 bits are its Type (0 to 7). Per the LoRa Alliance Backend Interfaces specification (TS002, DevAddr format by NetID Type, with the published errata for Types 3 and 4), the Type fixes the DevAddr's leading prefix (Type *i* is *i* one-bits then a zero), how many low bits of the NetID become the NwkID, and how many bits remain for the NwkAddr:
+
+| Type | Prefix | NwkID bits | NwkAddr bits |
+|---|---|---|---|
+| 0 | `0` | 6 | 25 |
+| 1 | `10` | 6 | 24 |
+| 2 | `110` | 9 | 20 |
+| 3 | `1110` | 11 | 17 |
+| 4 | `11110` | 12 | 15 |
+| 5 | `111110` | 13 | 13 |
+| 6 | `1111110` | 15 | 10 |
+| 7 | `11111110` | 17 | 7 |
+
+`DevAddr = prefix + NwkID + NwkAddr`, so every NetID owns one fixed DevAddr range, shown on the NetID row. A DevAddr block must sit inside that range, and blocks must not overlap each other. The API refuses both at write time; overlap is checked install-wide, because two same-Type NetIDs that differ only above the NwkID width own the same range.
+
+### Gateways
+
+A gateway is keyed on its 64-bit EUI, stored as 16 lower-case hex characters, and unique in the database. Its IPAM address is optional on purpose: a gateway can be catalogued before its backhaul address exists, and the conformity check below lists it until it is anchored. Deleting the IPAM address unlinks the gateway rather than deleting it. The channel plan (EU868, US915 and so on) is declared metadata only.
+
+### Conformity
+
+`lorawan_duplicate_gateway_eui`, `lorawan_gateway_no_address` (advisory), `lorawan_block_outside_netid_prefix`, `lorawan_devaddr_block_overlap` and `lorawan_public_netid_reserved` (a NetID marked public that uses 0x000000 or 0x000001, the values reserved for private and experimental networks). The seeded policies ship disabled.
+
 ## Fragile-device probe suppression (#722)
 
 Not a vertical, and deliberately **not** behind a feature module: it is a

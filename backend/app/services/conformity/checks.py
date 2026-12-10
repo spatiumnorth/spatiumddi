@@ -52,6 +52,7 @@ from app.models.bacnet import BACnetDevice
 from app.models.dicom import DICOMApplicationEntity
 from app.models.e911 import EmergencyResponseLocation, ERLBinding
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
+from app.models.lorawan import LoRaWANDevAddrBlock, LoRaWANGateway, LoRaWANNetID
 from app.models.multicast import MulticastGroup
 from app.models.network import NetworkDevice, NetworkInterface
 from app.models.nmap import NmapScan
@@ -60,6 +61,7 @@ from app.services import alerts as alert_service
 from app.services.av.ranges import check_allocation_conflict
 from app.services.dicom.titles import is_vendor_default
 from app.services.ipam.probe_policy import resolve_probe_policy
+from app.services.lorawan.registry import netid_prefix_range
 from app.services.ot.zones import (
     effective_zone_for_address,
     purdue_mismatch,
@@ -1908,6 +1910,225 @@ async def check_e911_port_binding_evidence_fresh(
     )
 
 
+# ── Checks: LoRaWAN registry (#4747, part of #543) ──────────────────
+
+
+@register("lorawan_duplicate_gateway_eui")
+async def check_lorawan_duplicate_gateway_eui(
+    db: AsyncSession,
+    *,
+    target: object | None,
+    target_kind: str,
+    args: dict[str, Any],
+    now: datetime,
+) -> CheckOutcome:
+    """No two LoRaWAN gateways share an EUI-64.
+
+    ``uq_lorawan_gateway_eui`` should make this impossible, so a finding
+    means a row arrived by a path that bypassed the ORM — mirrors
+    ``bacnet_duplicate_device_instance``.
+    """
+    _ = target, args, now
+    if target_kind != "platform":
+        return CheckOutcome.not_applicable(f"requires target_kind=platform (got {target_kind})")
+    dupes = list(
+        (
+            await db.execute(
+                select(LoRaWANGateway.gateway_eui, func.count(LoRaWANGateway.id).label("n"))
+                .group_by(LoRaWANGateway.gateway_eui)
+                .having(func.count(LoRaWANGateway.id) > 1)
+            )
+        ).all()
+    )
+    if not dupes:
+        return CheckOutcome.passed("Every LoRaWAN gateway EUI is unique")
+    return CheckOutcome.fail(
+        detail=(
+            f"{len(dupes)} LoRaWAN gateway EUI(s) are held by more than one gateway: "
+            f"{', '.join(r._mapping['gateway_eui'] for r in dupes[:20])}"
+        ),
+        diagnostic={"duplicate_euis": [r._mapping["gateway_eui"] for r in dupes[:20]]},
+    )
+
+
+@register("lorawan_gateway_no_address")
+async def check_lorawan_gateway_no_address(
+    db: AsyncSession,
+    *,
+    target: object | None,
+    target_kind: str,
+    args: dict[str, Any],
+    now: datetime,
+) -> CheckOutcome:
+    """Every gateway is anchored to an IPAM address.
+
+    Advisory: a gateway can legitimately be catalogued before its
+    backhaul address is provisioned, but an unanchored gateway has no
+    DHCP reservation, DNS name, or subnet context behind it — this is
+    the "go finish commissioning this one" list.
+    """
+    _ = target, args, now
+    if target_kind != "platform":
+        return CheckOutcome.not_applicable(f"requires target_kind=platform (got {target_kind})")
+    rows = (
+        await db.execute(
+            select(LoRaWANGateway.gateway_eui, LoRaWANGateway.name).where(
+                LoRaWANGateway.ip_address_id.is_(None)
+            )
+        )
+    ).all()
+    if not rows:
+        return CheckOutcome.passed("Every LoRaWAN gateway is anchored to an IPAM address")
+    return CheckOutcome.warn(
+        detail=f"{len(rows)} LoRaWAN gateway(s) have no IPAM address anchor",
+        diagnostic={
+            "gateways": [
+                {"eui": r._mapping["gateway_eui"], "name": r._mapping["name"]} for r in rows[:20]
+            ]
+        },
+    )
+
+
+@register("lorawan_block_outside_netid_prefix")
+async def check_lorawan_block_outside_netid_prefix(
+    db: AsyncSession,
+    *,
+    target: object | None,
+    target_kind: str,
+    args: dict[str, Any],
+    now: datetime,
+) -> CheckOutcome:
+    """Every DevAddr block falls inside its own NetID's Type-derived prefix.
+
+    The API already refuses this at write time (``_assert_block_in_prefix``
+    in ``app.api.v1.lorawan.router``); a finding here means a row arrived
+    by a path that bypassed it — a restore, or a future importer.
+    """
+    _ = target, args, now
+    if target_kind != "platform":
+        return CheckOutcome.not_applicable(f"requires target_kind=platform (got {target_kind})")
+    rows = (
+        await db.execute(
+            select(
+                LoRaWANDevAddrBlock.id,
+                LoRaWANDevAddrBlock.name,
+                LoRaWANDevAddrBlock.start_devaddr,
+                LoRaWANDevAddrBlock.end_devaddr,
+                LoRaWANNetID.netid_value,
+            ).join(LoRaWANNetID, LoRaWANNetID.id == LoRaWANDevAddrBlock.netid_id)
+        )
+    ).all()
+    offenders = []
+    for row in rows:
+        m = row._mapping
+        prefix_start, prefix_end = netid_prefix_range(m["netid_value"])
+        if m["start_devaddr"] < prefix_start or m["end_devaddr"] > prefix_end:
+            offenders.append(
+                {
+                    "block_id": str(m["id"]),
+                    "name": m["name"],
+                    "range": f"{m['start_devaddr']:#010x}-{m['end_devaddr']:#010x}",
+                    "netid": f"{m['netid_value']:#08x}",
+                }
+            )
+    if not offenders:
+        return CheckOutcome.passed("Every DevAddr block sits inside its NetID's own range")
+    return CheckOutcome.fail(
+        detail=f"{len(offenders)} DevAddr block(s) fall outside their NetID's own range",
+        diagnostic={"blocks": offenders[:20]},
+    )
+
+
+@register("lorawan_devaddr_block_overlap")
+async def check_lorawan_devaddr_block_overlap(
+    db: AsyncSession,
+    *,
+    target: object | None,
+    target_kind: str,
+    args: dict[str, Any],
+    now: datetime,
+) -> CheckOutcome:
+    """No two DevAddr blocks overlap, under the same NetID or different ones.
+
+    The API already refuses this at write time
+    (``_assert_no_block_overlap``); a finding here means a row arrived
+    by a path that bypassed it. Install-wide on purpose: a DevAddr is one
+    32-bit value, and two same-Type NetIDs whose ID fields differ only
+    above the NwkID width own the same DevAddr range (see
+    ``find_overlapping_block``).
+    """
+    _ = target, args, now
+    if target_kind != "platform":
+        return CheckOutcome.not_applicable(f"requires target_kind=platform (got {target_kind})")
+    rows = (
+        await db.execute(
+            select(
+                LoRaWANDevAddrBlock.start_devaddr,
+                LoRaWANDevAddrBlock.end_devaddr,
+            ).order_by(LoRaWANDevAddrBlock.start_devaddr, LoRaWANDevAddrBlock.end_devaddr)
+        )
+    ).all()
+    pairs: list[dict[str, Any]] = []
+    furthest: tuple[int, int] | None = None
+    for row in rows:
+        start, end = row._mapping["start_devaddr"], row._mapping["end_devaddr"]
+        if furthest is not None and start <= furthest[1]:
+            pairs.append(
+                {
+                    "a": f"{furthest[0]:#010x}-{furthest[1]:#010x}",
+                    "b": f"{start:#010x}-{end:#010x}",
+                }
+            )
+        if furthest is None or end > furthest[1]:
+            furthest = (start, end)
+    if not pairs:
+        return CheckOutcome.passed("No DevAddr blocks overlap")
+    return CheckOutcome.fail(
+        detail=f"{len(pairs)} overlapping DevAddr block pair(s) found",
+        diagnostic={"overlaps": pairs[:20]},
+    )
+
+
+# LoRa Alliance reserves the Type-0 NetIDs 0x000000 and 0x000001 for
+# private and experimental networks (LoRaWAN Backend Interfaces TS002,
+# NetID allocation); a network declared public must not sit on them.
+_LORAWAN_RESERVED_NETIDS: frozenset[int] = frozenset({0x000000, 0x000001})
+
+
+@register("lorawan_public_netid_reserved")
+async def check_lorawan_public_netid_reserved(
+    db: AsyncSession,
+    *,
+    target: object | None,
+    target_kind: str,
+    args: dict[str, Any],
+    now: datetime,
+) -> CheckOutcome:
+    """A NetID declared public is not one of the reserved private/experimental ones."""
+    _ = target, args, now
+    if target_kind != "platform":
+        return CheckOutcome.not_applicable(f"requires target_kind=platform (got {target_kind})")
+    rows = (
+        await db.execute(
+            select(LoRaWANNetID.netid_value, LoRaWANNetID.name).where(
+                LoRaWANNetID.is_public.is_(True),
+                LoRaWANNetID.netid_value.in_(_LORAWAN_RESERVED_NETIDS),
+            )
+        )
+    ).all()
+    if not rows:
+        return CheckOutcome.passed("No public NetID uses a reserved private/experimental value")
+    return CheckOutcome.fail(
+        detail=f"{len(rows)} NetID(s) marked public use a reserved private/experimental value",
+        diagnostic={
+            "netids": [
+                {"netid": f"{r._mapping['netid_value']:#08x}", "name": r._mapping["name"]}
+                for r in rows
+            ]
+        },
+    )
+
+
 CHECK_CATALOG: list[dict[str, Any]] = [
     {
         "name": "has_field",
@@ -2122,6 +2343,36 @@ CHECK_CATALOG: list[dict[str, Any]] = [
     {
         "name": "e911_port_binding_evidence_fresh",
         "label": "Switch-port ERL bindings sit on devices that are still polled",
+        "supports": ["platform"],
+        "args": [],
+    },
+    {
+        "name": "lorawan_duplicate_gateway_eui",
+        "label": "LoRaWAN gateway EUIs are unique",
+        "supports": ["platform"],
+        "args": [],
+    },
+    {
+        "name": "lorawan_gateway_no_address",
+        "label": "LoRaWAN gateways are anchored to an IPAM address (advisory)",
+        "supports": ["platform"],
+        "args": [],
+    },
+    {
+        "name": "lorawan_block_outside_netid_prefix",
+        "label": "DevAddr blocks sit inside their NetID's own prefix range",
+        "supports": ["platform"],
+        "args": [],
+    },
+    {
+        "name": "lorawan_devaddr_block_overlap",
+        "label": "No two DevAddr blocks overlap",
+        "supports": ["platform"],
+        "args": [],
+    },
+    {
+        "name": "lorawan_public_netid_reserved",
+        "label": "Public NetIDs avoid the reserved private/experimental values",
         "supports": ["platform"],
         "args": [],
     },
