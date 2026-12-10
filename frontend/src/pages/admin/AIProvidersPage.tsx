@@ -1,4 +1,7 @@
-import { armRemovalFocus } from "@/components/ui/focus-return";
+import {
+  armRemovalFocus,
+  handOffFocusOnRemove,
+} from "@/components/ui/focus-return";
 import { pluralize } from "@/lib/count-noun";
 import { useState } from "react";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
@@ -510,11 +513,10 @@ function ProviderEditor({
             </div>
 
             <div>
-              <label
-                htmlFor="aiproviders-field"
-                className="mb-1 flex items-center justify-between text-xs font-medium text-muted-foreground"
-              >
-                <span>Override (leave blank to use default)</span>
+              <div className="mb-1 flex items-center justify-between text-xs font-medium text-muted-foreground">
+                <label htmlFor="aiproviders-field">
+                  Override (leave blank to use default)
+                </label>
                 {form.system_prompt_override &&
                   form.system_prompt_override.length > 0 && (
                     <button
@@ -526,7 +528,7 @@ function ProviderEditor({
                       Reset to default
                     </button>
                   )}
-              </label>
+              </div>
               <textarea
                 id="aiproviders-field"
                 value={form.system_prompt_override ?? ""}
@@ -735,9 +737,25 @@ export function AIProvidersPage() {
     },
   });
 
+  const [deleteErr, setDeleteErr] = useState<string>("");
   const deleteMut = useMutation({
-    mutationFn: (id: string) => aiApi.deleteProvider(id),
+    mutationFn: ({ id }: { id: string; name: string }) =>
+      aiApi.deleteProvider(id),
+    onMutate: () => setDeleteErr(""),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["ai-providers"] }),
+    // A refused delete says why where the operator is (#5407), and the list
+    // is read again so a row that is already gone goes too.
+    onError: (err: unknown, { name }) => {
+      const status = (err as { response?: { status?: number } })?.response
+        ?.status;
+      setDeleteErr(
+        `Couldn't delete ${name}: ` +
+          (status === 404
+            ? "it was not found, and may have been deleted"
+            : formatApiError(err, "the request failed")),
+      );
+      qc.invalidateQueries({ queryKey: ["ai-providers"] });
+    },
   });
 
   const testEditorMut = useMutation({
@@ -979,7 +997,7 @@ export function AIProvidersPage() {
                       onClick={() => {
                         if (confirm(`Delete provider "${p.name}"?`)) {
                           armRemovalFocus();
-                          deleteMut.mutate(p.id);
+                          deleteMut.mutate({ id: p.id, name: p.name });
                         }
                       }}
                       className="rounded-md border px-2 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-destructive"
@@ -992,6 +1010,12 @@ export function AIProvidersPage() {
             </tbody>
           </table>
         </div>
+
+        {deleteErr && (
+          <FormError className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+            {deleteErr}
+          </FormError>
+        )}
 
         {editorErr && !editor && (
           <FormError className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
@@ -1021,7 +1045,10 @@ export function AIProvidersPage() {
                 </span>
               )}
               <button
-                onClick={() => setTestResult(null)}
+                onClick={(e) => {
+                  handOffFocusOnRemove(e.currentTarget);
+                  setTestResult(null);
+                }}
                 className="ml-auto text-xs opacity-70 hover:opacity-100"
               >
                 dismiss

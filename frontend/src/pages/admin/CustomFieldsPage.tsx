@@ -10,6 +10,7 @@ import {
 import { Plus, Pencil, Trash2, X, Check } from "lucide-react";
 import { usePermissions } from "@/hooks/usePermissions";
 import { useFreshRow, changedFields } from "@/hooks/useFreshRow";
+import { mergeMemberList } from "@/lib/keyedMerge";
 import { FreshRowError } from "@/components/FreshRowError";
 import { useModalDialog } from "@/components/ui/use-draggable-modal";
 import { FormError } from "@/components/ui/form-error";
@@ -64,6 +65,32 @@ const EMPTY_FORM: FieldForm = {
   display_order: 0,
   description: "",
 };
+
+/**
+ * An edited choice list applied onto the stored one (#5390): the operator's
+ * added and removed choices (`mergeMemberList`, the stored order kept). A
+ * reorder-only edit has no delta, so it is sent as arranged when the stored
+ * list is still the one the dialog read, and refused when it is not.
+ */
+function mergeChoices(
+  was: readonly string[],
+  mine: readonly string[],
+  fresh: readonly string[],
+): string[] {
+  const w = new Set(was);
+  const m = new Set(mine);
+  if (mine.every((x) => w.has(x)) && was.every((x) => m.has(x))) {
+    if (JSON.stringify(fresh) !== JSON.stringify(was))
+      throw new Error(
+        "The choices were changed by someone else since this dialog opened, " +
+          "and you reordered them. Nothing was saved. Close the dialog and " +
+          "open it again to see the stored choices, then make your change.",
+      );
+    // A choice typed twice is one choice.
+    return mine.filter((x, i) => mine.indexOf(x) === i);
+  }
+  return mergeMemberList(was, mine, fresh);
+}
 
 // Edit reads the field when it opens (#3863), not from the list's copy.
 function EditFieldModal({
@@ -490,7 +517,7 @@ export function CustomFieldsPage() {
 
   // `base` is the field as read when Edit opened (#3863): the Save sends only
   // what the operator changed against it.
-  function handleSave(form: FieldForm, base?: CustomField) {
+  async function handleSave(form: FieldForm, base?: CustomField) {
     setModalError("");
     if (modal?.mode === "create") {
       createMutation.mutate(customFieldCreatePayload(form));
@@ -502,6 +529,36 @@ export function CustomFieldsPage() {
       if (Object.keys(data).length === 0) {
         setModal(null);
         return;
+      }
+      // The choices go out as one whole list the API stores as sent (#5390):
+      // re-read the field and apply only the choices the operator added or
+      // removed onto what is stored now.
+      if (data.options !== undefined) {
+        try {
+          const stored = await customFieldsApi.get(base.id);
+          const merged = mergeChoices(
+            base.options ?? [],
+            data.options ?? [],
+            stored.options ?? [],
+          );
+          if (JSON.stringify(merged) === JSON.stringify(stored.options ?? []))
+            delete data.options;
+          else data.options = merged;
+        } catch (e) {
+          setModalError(
+            e instanceof Error && e.message.startsWith("The choices")
+              ? e.message
+              : (e as { response?: { status?: number } })?.response?.status ===
+                  404
+                ? "This custom field no longer exists; it may have been deleted since the dialog opened. Nothing was saved. Close the dialog and refresh the list."
+                : "Could not re-read the field to check that nobody else changed its choices, so nothing was saved. Try again.",
+          );
+          return;
+        }
+        if (Object.keys(data).length === 0) {
+          setModal(null);
+          return;
+        }
       }
       updateMutation.mutate({ id: base.id, data });
     }
@@ -550,6 +607,7 @@ export function CustomFieldsPage() {
       {/* Filter */}
       <div className="flex gap-2">
         <button
+          aria-pressed={filterType === "all"}
           onClick={() => setFilterType("all")}
           className={`rounded-md px-3 py-1 text-sm ${filterType === "all" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-accent"}`}
         >
@@ -561,6 +619,7 @@ export function CustomFieldsPage() {
         ).map((rt) => (
           <button
             key={rt}
+            aria-pressed={filterType === rt}
             onClick={() => setFilterType(rt)}
             className={`rounded-md px-3 py-1 text-sm ${filterType === rt ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-accent"}`}
           >

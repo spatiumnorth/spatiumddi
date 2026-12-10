@@ -88,6 +88,7 @@ function WindowPicker({
         <button
           key={w.key}
           type="button"
+          aria-pressed={value === w.key}
           onClick={() => onChange(w.key)}
           className={
             "rounded px-2 py-0.5 transition-colors " +

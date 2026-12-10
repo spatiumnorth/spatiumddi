@@ -69,6 +69,7 @@ from app.models.network_service import NetworkService, NetworkServiceResource
 from app.models.overlay import OverlayNetwork
 from app.models.ownership import Site
 from app.models.settings import PlatformSettings
+from app.models.subnet_hold import SubnetHold
 from app.models.tls_cert import (
     STATE_MISMATCH,
     STATE_UNREACHABLE,
@@ -515,6 +516,14 @@ _POSTGRES_INSTANCE_RULE_NAME = "PostgreSQL instance not Ready or not streaming"
 # segment for retirement and forgot" failure mode.
 RULE_TYPE_DECOM_EXPIRING = "decom_expiring"
 
+# Issue #4492 — a CIDR held for a future project. Subject = subnet_hold. Fires
+# when an *active* hold's ``expires_at`` falls within ``threshold_days``
+# (default 30), with the same escalation as the other ``*_expiring`` rules; a
+# hold already past its expiry (it keeps holding until an operator releases or
+# converts it) is critical. Resolves when the hold is released, converted or
+# extended.
+RULE_TYPE_SUBNET_HOLD_EXPIRING = "subnet_hold_expiring"
+
 # DNS query-behaviour anomalies — issue #371. Subject = dns_server. Evaluated
 # on the 60 s tick against the per-server ``dns_metric_sample`` rcode deltas
 # the agents already report (no new collection). Both reuse the generic
@@ -568,6 +577,17 @@ RULE_TYPE_DNS_RATE_LIMIT_DROPPING = "dns_rate_limit_dropping"
 # ``receive_drop`` is counted by the worker, after the queue.
 RULE_TYPE_DHCP_PACKETS_DROPPED = "dhcp_packets_dropped"
 
+# Issue #4737 — one client MAC sending DHCPDISCOVERs at a rate no real client
+# does, or many distinct MACs arriving through one relay in a window: a
+# misbehaving device or a MAC-rotating flood that drains a pool while the
+# utilisation alerts (which only fire once it is nearly full) and rogue-DHCP
+# detection (which looks for unexpected servers) stay quiet. Reads the
+# per-source counts the agent's opt-in DISCOVER watch ships
+# (``dhcp_discover_rate``). Subject = one MAC or relay on one server. Seeded
+# DISABLED: the right threshold depends on the site, and an agent that does not
+# run the watch has nothing to report.
+RULE_TYPE_DHCP_DISCOVER_FLOOD = "dhcp_discover_flood"
+
 # Issue #1110 — a DHCP scope served by two or more servers that do not
 # coordinate: Windows DHCP members holding it with no failover relationship
 # covering it on both, over overlapping ranges; or a Windows member holding a
@@ -591,7 +611,7 @@ RULE_TYPE_DHCP_RELAY_VIP_DIRECT_SOCKET = "dhcp_relay_vip_direct_socket"
 
 # Issue #2313 — a blocklist feed whose refresh has not SUCCEEDED within three
 # of its own update intervals. A family filter that stopped refreshing keeps
-# enforcing the list it last had, and nothing else says so.
+# enforcing the list it last had (where a server renders it), and nothing else says so.
 RULE_TYPE_DNS_BLOCKLIST_FEED_STALE = "dns_blocklist_feed_stale"
 
 # Issue #2312 — a DNS pool whose members' health verdicts have not been
@@ -599,6 +619,14 @@ RULE_TYPE_DNS_BLOCKLIST_FEED_STALE = "dns_blocklist_feed_stale"
 # last seen healthy is still rendered), so a stopped health-check dispatcher
 # leaves a dead member in the answer set with nothing else saying so.
 RULE_TYPE_DNS_POOL_HEALTH_STALE = "dns_pool_health_stale"
+
+# Issue #4732 — the receiving side of a zone transfer, per secondary server and
+# zone, from what the secondary's own agent reports. ``dns_secondary_transfer_failed``
+# fires once an estimated N consecutive refresh attempts have been missed;
+# ``dns_secondary_zone_stale`` when no refresh has worked within a multiple of
+# the SOA refresh, or the copy expires within the window. Both ship disabled.
+RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED = "dns_secondary_transfer_failed"
+RULE_TYPE_DNS_SECONDARY_ZONE_STALE = "dns_secondary_zone_stale"
 
 # Issue #4545 — a syslog forward target that opted into the DNS query log or
 # the DHCP activity log dropped entries because its collector could not keep up
@@ -804,6 +832,7 @@ RULE_TYPES = frozenset(
         RULE_TYPE_STALE_IP_COUNT,
         RULE_TYPE_DHCP_POOL_EXHAUSTION,
         RULE_TYPE_DHCP_PACKETS_DROPPED,
+        RULE_TYPE_DHCP_DISCOVER_FLOOD,
         RULE_TYPE_FIREWALL_APPLY_STALLED,
         RULE_TYPE_SECRET_EXPIRING,
         RULE_TYPE_AGENT_CONFIG_REJECTED,
@@ -818,6 +847,8 @@ RULE_TYPES = frozenset(
         RULE_TYPE_DHCP_RELAY_VIP_DIRECT_SOCKET,
         RULE_TYPE_DNS_BLOCKLIST_FEED_STALE,
         RULE_TYPE_DNS_POOL_HEALTH_STALE,
+        RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED,
+        RULE_TYPE_DNS_SECONDARY_ZONE_STALE,
         RULE_TYPE_LOG_FORWARD_DROPPING,
         RULE_TYPE_DNSSEC_MULTI_SIGNER,
         RULE_TYPE_NODE_PRESSURE,
@@ -829,6 +860,7 @@ RULE_TYPES = frozenset(
         RULE_TYPE_APPLIANCE_HEARTBEAT_STALE,
         RULE_TYPE_POSTGRES_INSTANCE_UNHEALTHY,
         RULE_TYPE_DECOM_EXPIRING,
+        RULE_TYPE_SUBNET_HOLD_EXPIRING,
         RULE_TYPE_DNS_NXDOMAIN_SPIKE,
         RULE_TYPE_DNS_QUERY_RATE_SPIKE,
         RULE_TYPE_DNS_RATE_LIMIT_DROPPING,
@@ -910,6 +942,14 @@ _DNS_RATE_LIMIT_DROP_MIN_DEFAULT = 100
 # about it only past a threshold.
 _DHCP_PACKET_LOSS_WINDOW = timedelta(minutes=15)
 _DHCP_PACKET_LOSS_MIN_DEFAULT = 1
+
+# #4737 — ``threshold_percent`` is reused as DISCOVERs per minute from ONE MAC,
+# ``min_free_addresses`` as distinct MACs through ONE relay in a window. An
+# ordinary client sends a handful of DISCOVERs while it waits for an OFFER, then
+# stops; 30 a minute is a device that never stops. The relay signal is off
+# until the operator sets it: how many MACs a relay legitimately carries in a
+# minute is a fact about the site (a lecture hall joining at 09:00).
+_DHCP_DISCOVER_PER_MIN_DEFAULT = 30
 
 # Issue #285 Phase 2d — how long a control-plane-rendered firewall hash may
 # go un-applied (ok-status) before it's "stalled". Comfortably larger than
@@ -2322,6 +2362,77 @@ async def _matching_dns_rate_limit_dropping_subjects(
     return matches
 
 
+async def _matching_dhcp_discover_flood_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+) -> list[tuple[str, str, str]]:
+    """Client MACs (and relays) whose DISCOVER rate would drain a pool (#4737).
+
+    Two signals off the readings the agent's DISCOVER watch ships. A MAC fires
+    at ``threshold_percent`` DISCOVERs per minute (default
+    :data:`_DHCP_DISCOVER_PER_MIN_DEFAULT`); a relay fires when it forwarded
+    DISCOVERs for at least ``min_free_addresses`` distinct MACs in a window
+    (off while empty -- see the default's comment).
+
+    A reading resolves to the live scope its relay address falls in
+    (:func:`app.services.dhcp.discover_rates.resolve_scope`) and is skipped,
+    not alarmed on, when that scope is in the Trash or has no live dynamic
+    pool: there is nothing there for the flood to exhaust, and an alert for it
+    would only be noise the operator cannot act on. A direct broadcast, or a
+    relay outside every scope, cannot be attributed and is reported against
+    its server. Restoring the scope brings the alert back on the next
+    window, because the reading was never deleted. Servers whose agent does
+    not run the watch have no readings and are never mentioned.
+
+    Open-while-true: auto-resolves once the source stops (its reading goes
+    stale after :data:`app.services.dhcp.discover_rates.FRESH_SECONDS`) or
+    falls under the threshold.
+    """
+    from app.services.dhcp import discover_rates  # noqa: PLC0415
+
+    per_min = (
+        rule.threshold_percent
+        if rule.threshold_percent is not None
+        else _DHCP_DISCOVER_PER_MIN_DEFAULT
+    )
+    relay_macs = rule.min_free_addresses
+    matches: list[tuple[str, str, str]] = []
+    for reading in await discover_rates.list_readings(db):
+        rate = reading.rate
+        server = reading.server
+        where = server.name
+        if reading.match.scope is not None and reading.match.subnet is not None:
+            where = f"{reading.match.subnet.network} ({reading.match.scope.name}) on {server.name}"
+        if rate.kind == discover_rates.KIND_MAC:
+            if reading.per_minute < per_min:
+                continue
+            matches.append(
+                (
+                    f"mac:{server.id}:{rate.subject}",
+                    f"{rate.subject} — {where}",
+                    f"Client {rate.subject} sent {rate.discovers} DHCPDISCOVERs in "
+                    f"{rate.window_seconds} s ({reading.per_minute:.0f}/min, threshold "
+                    f"{_thr(per_min)}/min) to {where}. A real client stops once it is "
+                    "offered an address; a device that does not, or one rotating its MAC, "
+                    "drains the pool.",
+                )
+            )
+        elif rate.kind == discover_rates.KIND_RELAY and relay_macs is not None:
+            if (rate.distinct_macs or 0) < relay_macs:
+                continue
+            matches.append(
+                (
+                    f"relay:{server.id}:{rate.subject}",
+                    f"relay {rate.subject} — {where}",
+                    f"Relay {rate.subject} forwarded DHCPDISCOVERs for {rate.distinct_macs} "
+                    f"distinct client MACs in {rate.window_seconds} s ({rate.discovers} "
+                    f"DISCOVERs, threshold {_thr(relay_macs)} MACs) to {where}. Many "
+                    "MACs from one port is the signature of a MAC-rotating flood.",
+                )
+            )
+    return matches
+
+
 async def _matching_dhcp_packets_dropped_subjects(
     db: AsyncSession,
     rule: AlertRule,
@@ -3693,7 +3804,10 @@ async def _matching_secret_expiring_subjects(
         message = (
             f"Supervisor mTLS certificate for appliance {a.hostname} "
             f"{_descriptor(days)} ({a.cert_expires_at.isoformat()}, threshold "
-            f"{_thr(threshold_days)} d). Re-key it from the Fleet drilldown."
+            f"{_thr(threshold_days)} d). Certificates renew on the appliance's "
+            f"heartbeat, so a certificate this close to expiry means the "
+            f"appliance is not heartbeating; check it, or re-key it from "
+            f"the Fleet drilldown."
         )
         matches.append((f"appliance_cert:{a.id}", f"{a.hostname} supervisor cert", message, sev))
 
@@ -4731,6 +4845,11 @@ async def _matching_dns_blocklist_feed_stale_subjects(
         )
         # Fixed text only: the stored fetch error can quote the feed URL, which
         # may carry credentials, and alert events are widely readable/forwarded.
+        keep = (
+            " A server that renders this list keeps enforcing the entries it last had."
+            if bl.last_success_at
+            else ""
+        )
         err = " The last refresh attempt failed." if bl.last_sync_status == "error" else ""
         matches.append(
             (
@@ -4738,8 +4857,7 @@ async def _matching_dns_blocklist_feed_stale_subjects(
                 bl.name,
                 f"Blocklist feed '{bl.name}' {how}; it refreshes every "
                 f"{bl.update_interval_hours} h and is now past "
-                f"{STALE_AFTER_INTERVALS} intervals. Servers keep enforcing the entries "
-                f"it last had.{err}",
+                f"{STALE_AFTER_INTERVALS} intervals.{keep}{err}",
                 "warning",
             )
         )
@@ -4795,6 +4913,88 @@ async def _matching_dns_pool_health_stale_subjects(
                 f"({pool.hc_interval_seconds} s each; oldest {oldest} ago). The pool "
                 f"health-check task is not running.{consequence}",
                 "warning",
+            )
+        )
+    return matches
+
+
+async def _matching_dns_secondary_transfer_failed_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+    now: datetime | None = None,
+) -> list[tuple[str, str, str, str | None]]:
+    """``dns_secondary_transfer_failed`` — one event per secondary server and
+    zone whose refresh attempts have been missed ``threshold_percent`` times
+    in a row (default 3), or whose copy has expired (#4732).
+
+    The count is an estimate from the secondary's own timers (see
+    ``services.dns.secondary_health``), not one the daemon kept, and rndc
+    names no reason, so the message does not either. A zone in the Trash, a
+    paused or removing server, and a report older than half an hour are not
+    read. Auto-resolves when a refresh succeeds.
+    """
+    from app.services.dns import secondary_health as sh  # noqa: PLC0415
+
+    threshold = max(rule.threshold_percent or sh.DEFAULT_FAILURE_THRESHOLD, 1)
+    matches: list[tuple[str, str, str, str | None]] = []
+    for h in await sh.load_health(db, now=now, live_only=True):
+        if h.state != "expired" and h.failed_attempts < threshold:
+            continue
+        if h.state == "expired":
+            sev = "critical"
+            what = "has expired and the server now answers SERVFAIL for it"
+        else:
+            sev = "warning"
+            what = f"has missed about {h.failed_attempts} refresh attempts in a row"
+        matches.append(
+            (
+                f"{h.server_id}:{h.zone_id}",
+                f"{h.zone_name} on {h.server_name}",
+                f"Secondary '{h.server_name}': zone '{h.zone_name}' {what}. "
+                f"It keeps serving its last copy until it expires.",
+                sev,
+            )
+        )
+    return matches
+
+
+async def _matching_dns_secondary_zone_stale_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+    now: datetime | None = None,
+) -> list[tuple[str, str, str, str | None]]:
+    """``dns_secondary_zone_stale`` — one event per secondary server and zone
+    with no successful refresh within ``threshold_percent`` times the SOA
+    refresh (default 3), or whose copy expires within ``threshold_days``
+    (default 1), or has not been transferred at all for that long (#4732).
+    """
+    from app.services.dns import secondary_health as sh  # noqa: PLC0415
+
+    multiple = max(rule.threshold_percent or sh.DEFAULT_STALE_MULTIPLE, 1)
+    days = max(rule.threshold_days or sh.DEFAULT_EXPIRY_DAYS, 1)
+    matches: list[tuple[str, str, str, str | None]] = []
+    for h in await sh.load_health(
+        db,
+        now=now,
+        live_only=True,
+        stale_multiple=multiple,
+        expiry_window=timedelta(days=days),
+    ):
+        if h.state in ("expired", "expiring"):
+            sev = "critical"
+        elif h.state == "stale" or (
+            h.state in ("failing", "never_transferred")
+            and (h.refresh_age_seconds or 0) > multiple * (h.soa_refresh or 3600)
+        ):
+            sev = "warning"
+        else:
+            continue
+        matches.append(
+            (
+                f"{h.server_id}:{h.zone_id}",
+                f"{h.zone_name} on {h.server_name}",
+                f"Secondary '{h.server_name}': zone '{h.zone_name}' is out of date: {h.detail}.",
+                sev,
             )
         )
     return matches
@@ -5880,6 +6080,60 @@ async def _matching_decom_expiring_subjects(
             f"(decom_date {s.decom_date.isoformat()}, threshold {_thr(threshold_days)} d)"
         )
         matches.append((str(s.id), display, message, sev))
+    return matches
+
+
+async def _matching_subnet_hold_expiring_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+    now: datetime,
+) -> list[tuple[str, str, str, str]]:
+    """Return ``[(subject_id, display, message, severity)]`` for the
+    ``subnet_hold_expiring`` rule type (#4492). Only ``active`` holds with an
+    ``expires_at`` count; a hold past its expiry is still holding, so it is
+    reported as overdue at critical severity."""
+    threshold_days = rule.threshold_days or _DEFAULT_EXPIRING_THRESHOLD_DAYS
+    cutoff = now + timedelta(days=threshold_days)
+
+    rows = (
+        (
+            await db.execute(
+                select(SubnetHold)
+                .where(SubnetHold.status == "active")
+                .where(SubnetHold.expires_at.is_not(None))
+                .where(SubnetHold.expires_at <= cutoff)
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    matches: list[tuple[str, str, str, str]] = []
+    for h in rows:
+        if h.expires_at is None:
+            continue
+        expires = h.expires_at if h.expires_at.tzinfo else h.expires_at.replace(tzinfo=UTC)
+        days_to_expiry = (expires.date() - now.date()).days
+        sev = _escalate_severity_for_expiring(
+            rule.severity,
+            threshold_days=threshold_days,
+            days_to_expiry=days_to_expiry,
+        )
+        network = str(h.network)
+        if expires <= now:
+            descriptor = "expired and is still holding the CIDR"
+        elif days_to_expiry == 0:
+            descriptor = "expires today"
+        elif days_to_expiry == 1:
+            descriptor = "expires tomorrow"
+        else:
+            descriptor = f"expires in {days_to_expiry} day(s)"
+        reason = f" ({h.reason})" if h.reason else ""
+        message = (
+            f"Hold on {network}{reason} {descriptor} "
+            f"(expires_at {expires.date().isoformat()}, threshold {_thr(threshold_days)} d)"
+        )
+        matches.append((str(h.id), network, message, sev))
     return matches
 
 
@@ -7034,8 +7288,8 @@ async def seed_dns_blocklist_feed_stale_alert_rule() -> None:
                 description=(
                     "Fires for each enabled blocklist feed whose refresh has not "
                     "succeeded within three of its own update intervals (a feed that "
-                    "never succeeded is measured from its creation). The servers keep "
-                    "enforcing the entries the list last had. Lists set to manual "
+                    "never succeeded is measured from its creation). A server that renders "
+                    "the list keeps enforcing the entries it last had. Lists set to manual "
                     "refresh are ignored. Resolves on the next successful refresh."
                 ),
                 rule_type=RULE_TYPE_DNS_BLOCKLIST_FEED_STALE,
@@ -7088,6 +7342,59 @@ async def seed_dns_pool_health_stale_alert_rule() -> None:
                 notify_smtp=False,
             )
         )
+        await session.commit()
+
+
+_DNS_SECONDARY_RULES: tuple[tuple[str, str, str, str], ...] = (
+    (
+        RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED,
+        "DNS secondary zone transfer failing",
+        "warning",
+        "Fires for each secondary server and zone whose refresh attempts have "
+        "failed several times in a row (estimated from the secondary's own SOA "
+        "timers), or whose copy has expired. A secondary keeps serving its old "
+        "copy until it expires and then answers SERVFAIL. Resolves when a "
+        "transfer succeeds.",
+    ),
+    (
+        RULE_TYPE_DNS_SECONDARY_ZONE_STALE,
+        "DNS secondary zone stale",
+        "warning",
+        "Fires for each secondary server and zone with no successful refresh "
+        "within a multiple of its SOA refresh interval, or whose copy expires "
+        "within the configured window. Resolves on the next successful transfer.",
+    ),
+)
+
+
+async def seed_dns_secondary_alert_rules() -> None:
+    """Seed the #4732 rules, DISABLED by default.
+
+    Neither reads anything on an install with no secondary zone, and each
+    needs a threshold the operator should choose for their estate, so the
+    operator opts in. Keyed on ``name``; one the operator renamed or enabled
+    is never overridden.
+    """
+    from app.db import AsyncSessionLocal  # noqa: PLC0415
+    from app.models.alerts import AlertRule  # noqa: PLC0415
+
+    async with AsyncSessionLocal() as session:
+        for rule_type, name, severity, description in _DNS_SECONDARY_RULES:
+            existing = await session.scalar(select(AlertRule).where(AlertRule.name == name))
+            if existing is not None:
+                continue
+            session.add(
+                AlertRule(
+                    name=name,
+                    description=description,
+                    rule_type=rule_type,
+                    severity=severity,
+                    enabled=False,
+                    notify_syslog=True,
+                    notify_webhook=True,
+                    notify_smtp=False,
+                )
+            )
         await session.commit()
 
 
@@ -7300,6 +7607,57 @@ async def seed_dhcp_packets_dropped_alert_rule() -> None:
                 rule_type=RULE_TYPE_DHCP_PACKETS_DROPPED,
                 severity="warning",
                 enabled=True,
+                notify_syslog=True,
+                notify_webhook=True,
+                notify_smtp=False,
+            )
+        )
+        await session.commit()
+
+
+_DHCP_DISCOVER_FLOOD_RULE_NAME = "DHCP DISCOVER flood"
+
+
+async def seed_dhcp_discover_flood_alert_rule() -> None:
+    """Seed the #4737 rule, DISABLED by default.
+
+    Off for two reasons that are not the "optional subsystem" one. The threshold
+    is a fact about the site, and a default that is right for an office is
+    noise on a conference network. And the rule reads nothing until the DHCP
+    agent runs the DISCOVER watch (``DHCP_DISCOVER_WATCH_ENABLED=1``, which
+    needs ``CAP_NET_RAW`` like the other sniffers), so enabling it on an
+    install that does not is silent rather than wrong.
+
+    Keyed on ``name``; an operator who enables, edits or renames it is never
+    overridden.
+    """
+    from app.db import AsyncSessionLocal  # noqa: PLC0415
+    from app.models.alerts import AlertRule  # noqa: PLC0415
+
+    async with AsyncSessionLocal() as session:
+        existing = await session.scalar(
+            select(AlertRule).where(AlertRule.name == _DHCP_DISCOVER_FLOOD_RULE_NAME)
+        )
+        if existing is not None:
+            return
+        session.add(
+            AlertRule(
+                name=_DHCP_DISCOVER_FLOOD_RULE_NAME,
+                description=(
+                    "Fires when one client MAC sends DHCPDISCOVERs faster than the "
+                    "threshold per minute, or (optionally) when one relay forwards "
+                    "DISCOVERs for many distinct MACs in a window -- the shapes of a "
+                    "misbehaving device and of a MAC-rotating flood, both of which "
+                    "drain a pool long before the pool-utilisation alerts fire. "
+                    "Needs the DHCP agent's DISCOVER watch "
+                    "(DHCP_DISCOVER_WATCH_ENABLED=1); a server whose agent does not "
+                    "run it has nothing to report and is never alarmed on. "
+                    "Auto-resolves once the source stops."
+                ),
+                rule_type=RULE_TYPE_DHCP_DISCOVER_FLOOD,
+                threshold_percent=_DHCP_DISCOVER_PER_MIN_DEFAULT,
+                severity="warning",
+                enabled=False,
                 notify_syslog=True,
                 notify_webhook=True,
                 notify_smtp=False,
@@ -8569,22 +8927,23 @@ async def seed_dns_dga_alert_rule() -> None:
 # silence. Revisit if the responders surface is ever lifted out of the
 # gated router.
 #
-# Deliberately NOT listed: ``cluster_dns_degraded`` (CoreDNS inside k3s,
-# nothing to do with the DNS subsystem SpatiumDDI serves),
-# ``server_unreachable`` (one rule spanning dns_server, dhcp_server AND
-# looking_glass_collector, so no single module owns it), and the
-# ``domain_*`` registrar rules (a Domain is a registrar/RDAP record that
-# outlives any zone we serve). The three ``dns_*_suspected`` rules and
-# ``rogue_ra`` are keyed to their own modules, which in turn require the
-# core module — so they resolve off either way.
+# Rule types that are deliberately NOT keyed to a feature module are listed in
+# ``_MODULE_EXEMPT_RULE_TYPES`` below, each group with its reason, and
+# ``test_alert_rule_type_modules_5360`` fails when a rule type is in neither
+# place (#5360). The three ``dns_*_suspected`` rules and ``rogue_ra`` are keyed
+# to their own modules, which in turn require the core module — so they
+# resolve off either way.
 _RULE_TYPE_MODULE: dict[str, str] = {
     RULE_TYPE_DHCP_POOL_EXHAUSTION: "core.dhcp",
     RULE_TYPE_DHCP_PACKETS_DROPPED: "core.dhcp",
+    RULE_TYPE_DHCP_DISCOVER_FLOOD: "core.dhcp",
     RULE_TYPE_DHCP_SCOPE_UNCOORDINATED: "core.dhcp",
     RULE_TYPE_DHCP_RELAY_VIP_DIRECT_SOCKET: "core.dhcp",
     RULE_TYPE_DNSSEC_MULTI_SIGNER: "core.dns",
     RULE_TYPE_DNS_BLOCKLIST_FEED_STALE: "core.dns",
     RULE_TYPE_DNS_POOL_HEALTH_STALE: "core.dns",
+    RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED: "core.dns",
+    RULE_TYPE_DNS_SECONDARY_ZONE_STALE: "core.dns",
     RULE_TYPE_VOICE_LEASE_COUNT_BELOW: "core.dhcp",
     RULE_TYPE_STALE_RESERVATION: "core.dhcp",
     RULE_TYPE_UNKNOWN_MAC_IN_STATIC_RANGE: "core.dhcp",
@@ -8595,7 +8954,90 @@ _RULE_TYPE_MODULE: dict[str, str] = {
     RULE_TYPE_DNS_TUNNELING: "security.dns_threat",
     RULE_TYPE_DNS_BEACONING: "security.dns_threat",
     RULE_TYPE_DNS_DGA: "security.dns_threat",
+    # #5360 — the rest of the feature-owned rule types. Each is the rule type
+    # of a module whose scheduled jobs the same toggle already stops, so its
+    # stored rows would otherwise keep ageing into the rule's threshold.
+    RULE_TYPE_TLS_CERT_EXPIRING: "security.tls_certs",
+    RULE_TYPE_TLS_CERT_CHAIN_INVALID: "security.tls_certs",
+    RULE_TYPE_TLS_CERT_UNREACHABLE: "security.tls_certs",
+    RULE_TYPE_TLS_CERT_CHANGED: "security.tls_certs",
+    RULE_TYPE_TLS_CERT_ISSUER_CHANGED: "security.tls_certs",
+    RULE_TYPE_CIRCUIT_TERM_EXPIRING: "network.circuit",
+    RULE_TYPE_CIRCUIT_STATUS_CHANGED: "network.circuit",
+    RULE_TYPE_SERVICE_TERM_EXPIRING: "network.service",
+    RULE_TYPE_SERVICE_RESOURCE_ORPHANED: "network.service",
+    RULE_TYPE_ASN_HOLDER_DRIFT: "network.asn",
+    RULE_TYPE_ASN_WHOIS_UNREACHABLE: "network.asn",
+    RULE_TYPE_RPKI_ROA_EXPIRING: "network.asn",
+    RULE_TYPE_RPKI_ROA_EXPIRED: "network.asn",
+    RULE_TYPE_BGP_PREFIX_HIJACK: "network.asn",
+    RULE_TYPE_BGP_MORE_SPECIFIC: "network.asn",
+    RULE_TYPE_BGP_LG_SESSION_DOWN: "network.looking_glass",
+    RULE_TYPE_BGP_LG_RPKI_INVALID_ROUTE: "network.looking_glass",
+    RULE_TYPE_BGP_LG_UNEXPECTED_ORIGIN: "network.looking_glass",
+    RULE_TYPE_BGP_LG_MORE_SPECIFIC: "network.looking_glass",
+    RULE_TYPE_BGP_LG_ROUTE_FLAP: "network.looking_glass",
+    RULE_TYPE_BGP_LG_MISSING_ADVERTISEMENT: "network.looking_glass",
+    RULE_TYPE_DOMAIN_EXPIRING: "network.domains",
+    RULE_TYPE_DOMAIN_NS_DRIFT: "network.domains",
+    RULE_TYPE_DOMAIN_REGISTRAR_CHANGED: "network.domains",
+    RULE_TYPE_DOMAIN_DNSSEC_CHANGED: "network.domains",
+    RULE_TYPE_WOL_WAKE_FAILED: "tools.wake_scheduler",
+    RULE_TYPE_NEW_MAC_SEEN: "security.new_device_watch",
+    RULE_TYPE_IP_BLOCKLISTED: "security.dnsbl",
 }
+
+# Rule types with no feature module of their own, so a module toggle never
+# stops them. Every ``RULE_TYPES`` member is in ``_RULE_TYPE_MODULE`` or here
+# (guard test, #5360); a new rule type has to make that choice.
+_MODULE_EXEMPT_RULE_TYPES: frozenset[str] = frozenset(
+    {
+        # ``rogue_dhcp`` matters MOST to an install that does not run DHCP:
+        # its rows arrive on the ungated agent router, and any server
+        # answering DHCP there is unauthorised. Alerting beats silence even
+        # though the drill-down page 404s with the module off.
+        RULE_TYPE_ROGUE_DHCP,
+        # One rule spanning dns_server, dhcp_server AND looking_glass_collector,
+        # so no single module owns it.
+        RULE_TYPE_SERVER_UNREACHABLE,
+        # CoreDNS inside k3s, nothing to do with the DNS subsystem we serve.
+        RULE_TYPE_CLUSTER_DNS_DEGRADED,
+        # Core IPAM / platform rules: no togglable module owns them.
+        RULE_TYPE_SUBNET_UTILIZATION,
+        RULE_TYPE_SUBNET_HOLD_EXPIRING,
+        RULE_TYPE_STALE_IP_COUNT,
+        RULE_TYPE_IP_FREE_BUT_RESPONDING,
+        RULE_TYPE_DECOM_EXPIRING,
+        RULE_TYPE_COMPLIANCE_CHANGE,
+        # Platform health: control plane, appliance, backups, agents, secrets.
+        RULE_TYPE_AUDIT_CHAIN_BROKEN,
+        RULE_TYPE_SCHEMA_BEHIND_HEAD,
+        RULE_TYPE_ACME_MANUAL_RENEWAL,
+        RULE_TYPE_K3S_API_CERT_EXPIRING,
+        RULE_TYPE_SECRET_EXPIRING,  # filters Tailscale tokens itself
+        # Reads the separate enforcement switch, not the module.
+        RULE_TYPE_FIREWALL_APPLY_STALLED,
+        RULE_TYPE_AGENT_CONFIG_REJECTED,
+        RULE_TYPE_AGENT_SPOOL_TRIMMED,
+        RULE_TYPE_DNS_MEMORY_PRESSURE,
+        RULE_TYPE_AGENT_DAEMON_DEGRADED,
+        RULE_TYPE_AGENT_BUNDLE_RENDER_FAILED,
+        RULE_TYPE_DNS_RECORD_OP_FAILED,
+        RULE_TYPE_DNS_AGENT_DUPLICATE_INSTANCE,
+        RULE_TYPE_DHCP_AGENT_DUPLICATE_INSTANCE,
+        RULE_TYPE_LOG_FORWARD_DROPPING,
+        RULE_TYPE_NODE_PRESSURE,
+        RULE_TYPE_APPLIANCE_STORAGE_DEGRADED,
+        RULE_TYPE_APPLIANCE_DISK_USAGE,
+        RULE_TYPE_APPLIANCE_DISK_SMART_FAILING,
+        RULE_TYPE_APPLIANCE_DISK_WEAR_HIGH,
+        RULE_TYPE_APPLIANCE_HEARTBEAT_STALE,
+        RULE_TYPE_POSTGRES_INSTANCE_UNHEALTHY,
+        RULE_TYPE_RESTORE_DRILL_FAILED,
+        RULE_TYPE_BACKUP_FAILED,
+        RULE_TYPE_BACKUP_STALE,
+    }
+)
 
 
 # #2261 — ``pg_try_advisory_xact_lock`` key serialising evaluator passes
@@ -8754,6 +9196,10 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                 base = await _matching_dhcp_packets_dropped_subjects(db, rule)
                 matches = [(sid, disp, msg, None) for sid, disp, msg in base]
                 subject_type = "dhcp_server"
+            elif rule.rule_type == RULE_TYPE_DHCP_DISCOVER_FLOOD:
+                base = await _matching_dhcp_discover_flood_subjects(db, rule)
+                matches = [(sid, disp, msg, None) for sid, disp, msg in base]
+                subject_type = "dhcp_discover_source"
             elif rule.rule_type == RULE_TYPE_DNS_RATE_LIMIT_DROPPING:
                 base = await _matching_dns_rate_limit_dropping_subjects(db, rule)
                 matches = [(sid, disp, msg, None) for sid, disp, msg in base]
@@ -8906,6 +9352,15 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                 stale_pools = await _matching_dns_pool_health_stale_subjects(db, rule, now)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in stale_pools]
                 subject_type = "dns_pool"
+            elif rule.rule_type == RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED:
+                xfer_failed = await _matching_dns_secondary_transfer_failed_subjects(db, rule, now)
+                matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in xfer_failed]
+                # "<server id>:<zone id>": one subject per secondary and zone.
+                subject_type = "dns_secondary_zone"
+            elif rule.rule_type == RULE_TYPE_DNS_SECONDARY_ZONE_STALE:
+                zone_stale = await _matching_dns_secondary_zone_stale_subjects(db, rule, now)
+                matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in zone_stale]
+                subject_type = "dns_secondary_zone"
             elif rule.rule_type == RULE_TYPE_AGENT_CONFIG_REJECTED:
                 rejected = await _matching_agent_config_rejected_subjects(db, rule)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in rejected]
@@ -8997,6 +9452,10 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                 expiring = await _matching_decom_expiring_subjects(db, rule, now)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in expiring]
                 subject_type = "subnet"
+            elif rule.rule_type == RULE_TYPE_SUBNET_HOLD_EXPIRING:
+                expiring = await _matching_subnet_hold_expiring_subjects(db, rule, now)
+                matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in expiring]
+                subject_type = "subnet_hold"
             elif rule.rule_type == RULE_TYPE_TLS_CERT_EXPIRING:
                 expiring = await _matching_tls_cert_expiring_subjects(db, rule, now)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in expiring]

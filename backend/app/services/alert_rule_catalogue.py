@@ -146,7 +146,7 @@ def _recency(default: int, what: str) -> ParamSpec:
     )
 
 
-def _floor(label: str, default: int, hint: str) -> ParamSpec:
+def _floor(label: str, default: int | None, hint: str) -> ParamSpec:
     # ``min_free_addresses`` is reused as an absolute floor by these rules;
     # the API validator requires >= 1.
     return ParamSpec(
@@ -201,6 +201,7 @@ _SPECS: list[tuple[str, str, str, list[ParamSpec]]] = [
         ],
     ),
     (a.RULE_TYPE_DECOM_EXPIRING, "Subnet decommission approaching", "IPAM", [_expiry()]),
+    (a.RULE_TYPE_SUBNET_HOLD_EXPIRING, "Subnet hold expiring", "IPAM", [_expiry()]),
     (
         a.RULE_TYPE_IP_FREE_BUT_RESPONDING,
         "IP marked free but responding",
@@ -303,6 +304,29 @@ _SPECS: list[tuple[str, str, str, list[ParamSpec]]] = [
                 "Fires when the kernel socket dropped at least this many packets "
                 "over the window.",
             )
+        ],
+    ),
+    (
+        a.RULE_TYPE_DHCP_DISCOVER_FLOOD,
+        "DHCP DISCOVER flood (one MAC or relay)",
+        "DHCP",
+        [
+            _count(
+                "DISCOVERs per minute from one MAC",
+                a._DHCP_DISCOVER_PER_MIN_DEFAULT,
+                "Fires when one client MAC sends DHCPDISCOVERs at this rate or "
+                "faster. A real client sends a few while it waits for an OFFER, "
+                "then stops. Needs the DHCP agent's DISCOVER watch "
+                "(DHCP_DISCOVER_WATCH_ENABLED=1).",
+                min_=1,
+            ),
+            _floor(
+                "Distinct MACs per relay (optional)",
+                None,
+                "Also fire when one relay forwarded DISCOVERs for at least this "
+                "many different client MACs in one window (a MAC-rotating flood). "
+                "Leave empty to watch the per-MAC rate only.",
+            ),
         ],
     ),
     (a.RULE_TYPE_DHCP_AGENT_DUPLICATE_INSTANCE, "Two DHCP agents on one server", "DHCP", []),
@@ -412,6 +436,44 @@ _SPECS: list[tuple[str, str, str, list[ParamSpec]]] = [
     ),
     (a.RULE_TYPE_DNS_BLOCKLIST_FEED_STALE, "DNS blocklist feed stale", "DNS", []),
     (a.RULE_TYPE_DNS_POOL_HEALTH_STALE, "DNS pool health checks stale", "DNS", []),
+    (
+        a.RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED,
+        "DNS secondary zone transfer failing",
+        "DNS",
+        [
+            _count(
+                "Consecutive missed refreshes",
+                3,
+                "Fires once a secondary has missed this many refresh attempts in a "
+                "row, estimated from its own SOA refresh and retry timers (the "
+                "daemon names no count or reason). An expired copy always fires, "
+                "critical. Default 3.",
+                min_=1,
+                max_=1000,
+            )
+        ],
+    ),
+    (
+        a.RULE_TYPE_DNS_SECONDARY_ZONE_STALE,
+        "DNS secondary zone stale",
+        "DNS",
+        [
+            _count(
+                "Stale after (x SOA refresh)",
+                3,
+                "Fires when no refresh has succeeded within this many times the "
+                "zone's SOA refresh interval. Default 3.",
+                min_=1,
+                max_=1000,
+            ),
+            _days(
+                "Expiring within (days)",
+                1,
+                "Also fires, critical, when the copy expires within this many days "
+                "without a refresh. Default 1.",
+            ),
+        ],
+    ),
     (
         a.RULE_TYPE_LOG_FORWARD_DROPPING,
         "Log stream forwarding dropping entries",

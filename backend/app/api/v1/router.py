@@ -33,6 +33,7 @@ from app.api.v1.conformity import router as conformity_router
 from app.api.v1.custom_fields.router import router as custom_fields_router
 from app.api.v1.cutover import router as cutover_router
 from app.api.v1.dashboards import router as dashboards_router
+from app.api.v1.ddi_mirror import router as ddi_mirror_router
 from app.api.v1.dhcp import router as dhcp_router
 from app.api.v1.dhcp.agents import router as dhcp_agents_router
 from app.api.v1.dhcp.ra_routers import router as ra_routers_router
@@ -56,6 +57,8 @@ from app.api.v1.firewall_feeds.router import router as firewall_feeds_router
 from app.api.v1.fortinet.router import router as fortinet_router
 from app.api.v1.groups.router import router as groups_router
 from app.api.v1.groups.time_bound_grants import router as time_bound_grants_router
+from app.api.v1.icons.deps import fresh_icon_overrides
+from app.api.v1.icons.router import router as icons_router
 from app.api.v1.ipam.integration_space_audit import router as integration_space_audit_router
 from app.api.v1.ipam.router import router as ipam_router
 from app.api.v1.kubernetes import router as kubernetes_router
@@ -80,6 +83,7 @@ from app.api.v1.ownership import (
 )
 from app.api.v1.panos import router as panos_router
 from app.api.v1.pcap import router as pcap_router
+from app.api.v1.phpipam_import.router import router as phpipam_import_router
 from app.api.v1.presence import router as presence_router
 from app.api.v1.proxmox import router as proxmox_router
 from app.api.v1.reports import router as reports_router
@@ -90,6 +94,8 @@ from app.api.v1.search.router import router as search_router
 from app.api.v1.services import router as services_router
 from app.api.v1.sessions.router import router as sessions_router
 from app.api.v1.settings.router import router as settings_router
+from app.api.v1.subnet_holds import router as subnet_holds_router
+from app.api.v1.summary import router as summary_router
 from app.api.v1.system import router as system_router
 from app.api.v1.tags import router as tags_router
 from app.api.v1.tailscale import router as tailscale_router
@@ -101,6 +107,7 @@ from app.api.v1.users.router import router as users_router
 from app.api.v1.version import router as version_router
 from app.api.v1.vlans.router import router as vlans_router
 from app.api.v1.vrfs import router as vrfs_router
+from app.api.v1.vsphere import router as vsphere_router
 from app.api.v1.webhooks import router as webhooks_router
 from app.api.v1.wol_schedules import router as wake_scheduler_router
 from app.core.agent_wake import wake_publishing
@@ -315,7 +322,11 @@ include_token_scoped(
     # off (the gate answers 404, which re-bootstraps agents).
     # GHSA-46mq-mpwf-xxwv: a zone-scoped token is held to its zones on
     # every route keyed on {zone_id}, before any handler runs.
-    dependencies=[Depends(require_module("core.dns")), Depends(wake_publishing)],
+    dependencies=[
+        Depends(require_module("core.dns")),
+        Depends(wake_publishing),
+        Depends(fresh_icon_overrides),
+    ],
 )
 api_v1_router.include_router(dns_agents_router, prefix="/dns", tags=["dns-agents"])
 api_v1_router.include_router(
@@ -381,6 +392,7 @@ api_v1_router.include_router(groups_router, prefix="/groups", tags=["groups"])
 # resource-bound token is refused on it. Mounted before the IPAM router so no
 # parameterised IPAM path can shadow the literal one.
 api_v1_router.include_router(integration_space_audit_router, prefix="/ipam", tags=["ipam"])
+api_v1_router.include_router(subnet_holds_router, prefix="/ipam/holds", tags=["ipam"])
 include_token_scoped(
     api_v1_router,
     ipam_router,
@@ -389,7 +401,7 @@ include_token_scoped(
     # #358 — IPAM→DNS auto-sync calls enqueue_record_op; publish on commit.
     # GHSA-46mq-mpwf-xxwv: a subnet-scoped token is held to its subnets on
     # every route keyed on {subnet_id} / {address_id}.
-    dependencies=[Depends(wake_publishing)],
+    dependencies=[Depends(wake_publishing), Depends(fresh_icon_overrides)],
 )
 api_v1_router.include_router(
     kubernetes_router,
@@ -440,6 +452,14 @@ api_v1_router.include_router(
     dependencies=[Depends(require_module("migration.cutover")), Depends(wake_publishing)],
 )
 api_v1_router.include_router(
+    ddi_mirror_router,
+    prefix="/migration/ddi-mirror",
+    tags=["ddi-mirror"],
+    # 404 when the module is off. NO wake_publishing: the mirror writes only its
+    # own store and never touches an agent config bundle.
+    dependencies=[Depends(require_module("migration.ddi_mirror"))],
+)
+api_v1_router.include_router(
     netbox_import_router,
     prefix="/ipam/import/netbox",
     tags=["netbox-import"],
@@ -448,6 +468,14 @@ api_v1_router.include_router(
     # no agent long-poll to wake (contrast dns_import / dhcp_import which
     # DO carry wake_publishing).
     dependencies=[Depends(require_module("ipam.import.netbox"))],
+)
+api_v1_router.include_router(
+    phpipam_import_router,
+    prefix="/ipam/import/phpipam",
+    tags=["phpipam-import"],
+    # 404 when the module is off. NO wake_publishing: phpIPAM, like NetBox,
+    # seeds IPAM rows only and touches no DNS / DHCP agent config bundle.
+    dependencies=[Depends(require_module("ipam.import.phpipam"))],
 )
 api_v1_router.include_router(
     network_router,
@@ -542,11 +570,18 @@ api_v1_router.include_router(
     dependencies=[Depends(require_module("integrations.proxmox"))],
 )
 api_v1_router.include_router(
+    vsphere_router,
+    prefix="/vsphere",
+    tags=["vsphere"],
+    dependencies=[Depends(require_module("integrations.vsphere"))],
+)
+api_v1_router.include_router(
     reports_router,
     prefix="/reports",
     tags=["reports"],
     dependencies=[Depends(require_module("reports.top_n"))],
 )
+api_v1_router.include_router(icons_router, prefix="/icons", tags=["icons"])
 api_v1_router.include_router(roles_router, prefix="/roles", tags=["roles"])
 api_v1_router.include_router(
     saved_views_router,
@@ -597,6 +632,7 @@ api_v1_router.include_router(
 )
 api_v1_router.include_router(upgrades_router, prefix="/upgrades", tags=["upgrades"])
 api_v1_router.include_router(users_router, prefix="/users", tags=["users"])
+api_v1_router.include_router(summary_router, prefix="/summary", tags=["summary"])
 api_v1_router.include_router(version_router, prefix="/version", tags=["version"])
 # #2895 — the About page's data sources; signed-in callers only (see the module).
 api_v1_router.include_router(about_router, prefix="/about", tags=["about"])

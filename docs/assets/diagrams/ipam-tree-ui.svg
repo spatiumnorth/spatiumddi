@@ -61,7 +61,7 @@
         font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace">10.0.1.0/24</text>
   <rect x="246" y="195" width="66" height="18" rx="9" fill="#cffafe"/>
   <text x="279" y="208" text-anchor="middle" font-size="11" font-weight="600" fill="#0e7490">Subnet</text>
-  <text x="324" y="209" font-size="11" fill="#475569">Servers · VLAN 10</text>
+  <text x="324" y="209" font-size="11" fill="#475569">Servers</text>
 
   <!-- 10.0.2.0/24 (Subnet) -->
   <rect x="118" y="235" width="6" height="2" rx="1" fill="#94a3b8"/>

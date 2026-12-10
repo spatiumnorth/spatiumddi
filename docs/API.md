@@ -213,6 +213,16 @@ wire for every existing client, and a validator complaint is loud where
 the generated-code failure is silent. Decoding loses nothing: an absent
 key and an explicit null both land as `nil` / `undefined`.
 
+**Clearing a field: the `clear` list (#1211).** Because the schema says
+nothing about `null` and generators encode a `nil` optional by omitting the
+key (which an update reads as "unchanged"), a generated client has no way to
+send an explicit null. The update bodies for the fields that matter therefore
+take `"clear": [...]`, a plain string array published with its allowed
+members: `IPAddressUpdate` (`mac_address`), `SubnetUpdate` (`gateway`) and
+`RecordUpdate` (`ttl` back to the zone default, `priority`, `weight`,
+`port`). It has the same effect as sending the field as `null`, which still
+works. Listing a field and giving it a value in the same request is a 422.
+
 **Timestamps are RFC 3339 with exactly three fractional digits.**
 
 ```
@@ -388,10 +398,14 @@ password-recovery allowlist (`/auth/change-password`, `/auth/logout`,
 `POST /api/v1/auth/refresh`
 
 takes no body: the refresh token is read from the `spatium_refresh` cookie
-the login set. Without the cookie the answer is 401 "Missing refresh token".
-It returns a fresh `{ access_token, token_type, force_password_change }`
-and sets the rotated
-refresh token as the cookie again. Refresh is **rotating**: the presented
+the login set. It returns a fresh `{ access_token, token_type, force_password_change }`
+and sets the rotated refresh token as the cookie again. A cookie that is
+presented but invalid, expired, idle or revoked is 401. A request with no
+cookie at all has no session to renew: it answers
+`200 {"access_token": null, ...}` and sets no cookie, so a client must read a
+null `access_token` as "signed out", not as success. (Before 1.0.3 it answered
+401 "Missing refresh token", which a browser logs as a failed request on every
+first visit to the sign-in page, #5204.) Refresh is **rotating**: the presented
 refresh token's session is revoked and a new session (and new refresh
 token) is issued. Each access token carries the issuing session's UUID
 as its `jti` claim, so revoking the session (`POST /api/v1/auth/logout`
@@ -617,8 +631,13 @@ in the browser or via query params on the specific endpoint.
 `GET /api/v1/ipam/subnets/{id}/addresses` stays backward-compatible
 (still a bare `list[IPAddressResponse]`) but now accepts optional
 `q` / `hostname` / `mac` / `sort` / `order` / `limit` / `offset`, and
-sets an `X-Total-Count` response header (CORS-exposed) when the result
-is windowed. For **cross-subnet** address queries use the envelope
+always sets an `X-Total-Count` response header (CORS-exposed) with the
+number of matching rows before the window. **Capped (#1256):** a call
+with no `limit` returns at most 10,000 rows, and `limit` itself may not
+exceed 10,000 (422). When the cap cuts a list short the response carries
+`X-Result-Truncated: true` and a `Warning: 299` header; page with
+`limit` / `offset` until `offset + len(rows) >= X-Total-Count`. Clients
+that read the whole list with no parameters must page. For **cross-subnet** address queries use the envelope
 endpoints `GET /api/v1/ipam/addresses/search` (paginated, joined
 subnet/space context) and `GET /api/v1/ipam/addresses/search/ids`
 (a capped id list for select-all-matches). Both are permission-scoped
@@ -739,7 +758,69 @@ A signed-in caller (a session or an API token) gets the full answer:
 }
 ```
 
+### 7.3 One-call status snapshot for pollers
+
+`GET /api/v1/summary` returns the state of the whole install in one read-only
+call, so a poller (Home Assistant, a status page, Uptime Kuma, a Grafana JSON
+source) makes one request a minute instead of about twenty. It works with a
+`read`-scoped API token, makes no outbound call, and costs a constant number of
+queries however large the estate is. The result is cached in-process for about
+5 seconds, so `generated_at` can lag that much.
+
+```json
+{
+  "generated_at": "2026-11-04T17:51:06.123Z",
+  "platform": {"version": "1.0.0", "health": "ok", "maintenance_mode": false,
+               "update_available": false, "latest_version": null,
+               "release_check_enabled": true},
+  "ipam": {"spaces": 2, "subnets": 41,
+           "tracked_subnets": [{"id": "…", "network": "10.9.0.0/24", "name": "iot",
+                                "utilization_percent": 50.0,
+                                "allocated_ips": 127, "total_ips": 254}]},
+  "new_devices": {"new": 3, "new_randomized": 1, "new_last_24h": 2,
+                  "acknowledged": 0, "known": 55, "allowlist": 4},
+  "dns": {"window_minutes": 5,
+          "groups": [{"id": "…", "name": "internal", "servers_total": 2,
+                      "servers_online": 2, "servers_config_failing": 0,
+                      "queries_total": 300, "queries_per_second": 1.0,
+                      "nxdomain_rate": 0.0667, "servfail_rate": 0.0333}],
+          "blocklists": [{"id": "…", "name": "OISD", "enabled": true, "group_ids": ["…"]}],
+          "rpz_blocked_24h": 1204},
+  "dhcp": {"groups": [{"id": "…", "name": "lan", "servers_total": 1,
+                       "servers_online": 1, "servers_config_failing": 0,
+                       "active_leases": 87}],
+           "fullest_pools": [{"pool_id": "…", "name": "dyn", "scope_id": "…",
+                              "scope_name": "10.0.0.0/24", "group_id": "…",
+                              "assigned": 90, "total": 100, "occupancy_percent": 90.0}]},
+  "alerts": {"open_total": 3, "open_by_severity": {"critical": 1, "warning": 2},
+             "newest": []},
+  "withheld": {}
+}
+```
+
+**Each section is gated on the permission its own list route needs**, and one the
+caller may not read is `null` with the reason in `withheld`; the call itself is
+never refused for it. The gates: `ipam` needs read on `ip_space` and `subnet`;
+`new_devices` read on `ip_address` (and the `security.new_device_watch` module); `dns`
+read on `dns_group` (and `core.dns`), with `dns.blocklists` needing
+`dns_blocklist` and `dns.rpz` needing `server` plus the DNS-threat module;
+`dhcp` read on `dhcp_server` (and `core.dhcp`), with `dhcp.pools` needing
+`dhcp_pool`; `alerts` read on `alert`. `platform` is for any signed-in caller.
+Reasons are `permission`, `module_disabled` and `token_scoped`. A sub-field
+withheld inside a shown section appears as `section.field`
+(`dns.blocklists`, `dns.rpz`, `dhcp.pools`).
+
+An API token bound to specific subnets or zones (`resource_grants`, #374) cannot
+be narrowed to them by a whole-estate count, so a section is shown to it only
+when it holds a type-wide grant (no `resource_id`) for every type that section
+reads; otherwise it is `token_scoped`.
+
+Subnets are pinned for the `ipam.tracked_subnets` list by tagging them
+`ha: track` (or the single key `ha:track`), at most 100. The same snapshot is
+the `get_platform_summary` Copilot tool.
+
 ---
+
 
 ## 8. Errors
 

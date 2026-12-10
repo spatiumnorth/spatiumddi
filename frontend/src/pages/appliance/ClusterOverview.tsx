@@ -897,6 +897,7 @@ function TopPods({
             <button
               key={m}
               type="button"
+              aria-pressed={mode === m}
               onClick={() => setMode(m)}
               className={`px-2 py-1 ${
                 mode === m

@@ -35,6 +35,7 @@ import {
   formatApiError,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { tabListProps, tabProps } from "@/components/ui/tabs";
 import { HeaderButton } from "@/components/ui/header-button";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { ZoneScopePill } from "@/components/ZoneScopePill";
@@ -169,11 +170,15 @@ export function DNSImportPage() {
       </div>
 
       <div className="border-b">
-        <div className="flex flex-wrap gap-1 px-4">
+        <div
+          className="flex flex-wrap gap-1 px-4"
+          {...tabListProps("Import source")}
+        >
           {TABS.map((t) => (
             <button
               key={t.id}
               type="button"
+              {...tabProps("dnsimport", t.id, tab === t.id)}
               onClick={() => t.available && setTab(t.id)}
               disabled={!t.available}
               className={cn(
@@ -305,7 +310,10 @@ function BindTab() {
   return (
     <div className="space-y-4">
       {state.error && (
-        <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+        >
           <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" />
           <div>{state.error}</div>
         </div>
@@ -457,7 +465,10 @@ function WindowsDNSTab() {
   return (
     <div className="space-y-4">
       {state.error && (
-        <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+        >
           <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" />
           <div>{state.error}</div>
         </div>
@@ -812,7 +823,10 @@ function CloudDNSTab({ initialServerId }: { initialServerId?: string }) {
   return (
     <div className="space-y-4">
       {state.error && (
-        <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+        >
           <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" />
           <div>{state.error}</div>
         </div>
@@ -1168,7 +1182,10 @@ function PowerDNSTab() {
   return (
     <div className="space-y-4">
       {state.error && (
-        <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+        >
           <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" />
           <div>{state.error}</div>
         </div>
@@ -1540,7 +1557,10 @@ function TechnitiumTab() {
   return (
     <div className="space-y-4">
       {state.error && (
-        <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+        >
           <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0" />
           <div>{state.error}</div>
         </div>
