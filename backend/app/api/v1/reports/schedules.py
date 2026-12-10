@@ -24,6 +24,7 @@ from app.models.audit import AuditLog
 from app.models.audit_forward import AuditForwardTarget
 from app.models.auth import User
 from app.models.report_schedule import ReportSchedule
+from app.services.api_token_scopes import token_write
 from app.services.report_schedules import (
     MAX_RECIPIENTS,
     REPORT_KINDS,
@@ -317,6 +318,7 @@ async def get_report_schedule(schedule_id: uuid.UUID, db: DB) -> ReportScheduleR
 
 
 @router.post("/schedules", response_model=ReportScheduleRead, status_code=status.HTTP_201_CREATED)
+@token_write("Creates a report schedule that emails reports on a timer")
 async def create_report_schedule(
     body: ReportScheduleBody, db: DB, user: Writer
 ) -> ReportScheduleRead:
@@ -396,6 +398,7 @@ async def delete_report_schedule(schedule_id: uuid.UUID, db: DB, user: Deleter) 
 
 
 @router.post("/schedules/{schedule_id}/send-now", response_model=SendNowResult)
+@token_write("Sends a report by email to the schedule's recipients (outbound)")
 async def send_report_schedule_now(schedule_id: uuid.UUID, db: DB, user: Writer) -> SendNowResult:
     """Send the report now, to the schedule's recipients, rendered with the
     owner's permissions. Does not move the next scheduled run."""
