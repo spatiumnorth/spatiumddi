@@ -1,14 +1,18 @@
 import { useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { RefreshCw, Unlink } from "lucide-react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
+import { RefreshCw, Trash2, Unlink } from "lucide-react";
 
 import {
   dnsApi,
+  formatApiError,
   type DanglingReason,
   type DanglingRecordParams,
 } from "@/lib/api";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { HeaderButton } from "@/components/ui/header-button";
+import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { cn } from "@/lib/utils";
 
 const PAGE_SIZE = 100;
@@ -41,14 +45,20 @@ const inputCls =
 
 /**
  * Dangling DNS records (issue #4723): A / AAAA records pointing at an IP IPAM
- * says nobody holds. Read-only — it is the cleanup preview. Deleting is done
- * per zone, from its Records tab (soft delete, restorable from Trash).
+ * says nobody holds. Select rows, review the exact records in the confirm
+ * dialog, and delete them through the zone's bulk-delete route (soft delete to
+ * Trash, wire retraction and audit all apply).
  */
 export function DanglingRecordsPage() {
   const [reason, setReason] = useState<DanglingReason | "">("");
   const [staleDays, setStaleDays] = useState(90);
   const [includeNeverSeen, setIncludeNeverSeen] = useState(false);
   const [page, setPage] = useState(1);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [confirming, setConfirming] = useState(false);
+  const qc = useQueryClient();
+  const perms = usePermissions();
+  const canDelete = perms.can("delete", "dns_record");
 
   const params = useMemo<DanglingRecordParams>(
     () => ({
@@ -66,6 +76,40 @@ export function DanglingRecordsPage() {
   });
 
   const items = report.data?.items ?? [];
+  const chosen = items.filter((r) => selected.has(r.record_id));
+  const toggle = (id: string) =>
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  // One bulk-delete call per zone: the route is zone-scoped.
+  const cleanup = useMutation({
+    mutationFn: async (rows: typeof chosen) => {
+      const byZone = new Map<string, typeof chosen>();
+      for (const r of rows) {
+        const k = `${r.group_id}/${r.zone_id}`;
+        byZone.set(k, [...(byZone.get(k) ?? []), r]);
+      }
+      let deleted = 0;
+      for (const grp of byZone.values()) {
+        const res = await dnsApi.bulkDeleteRecords(
+          grp[0].group_id,
+          grp[0].zone_id,
+          grp.map((r) => r.record_id),
+        );
+        deleted += res.deleted;
+      }
+      return deleted;
+    },
+    onSuccess: () => {
+      setSelected(new Set());
+      setConfirming(false);
+      qc.invalidateQueries({ queryKey: ["dns-dangling-records"] });
+      qc.invalidateQueries({ queryKey: ["dns-records"] });
+    },
+  });
   const total = report.data?.total ?? 0;
   const lastPage = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
@@ -77,21 +121,38 @@ export function DanglingRecordsPage() {
             <Unlink className="h-5 w-5 shrink-0" /> Dangling records
           </h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            A and AAAA records whose address IPAM says nobody holds. Nothing is
-            deleted here: review the list, then delete the records from their
-            zone. A deleted record goes to Trash and can be restored.
+            A and AAAA records whose address IPAM says nobody holds. Select rows
+            to preview the exact records, then confirm. A deleted record goes to
+            Trash and can be restored.
           </p>
         </div>
-        <HeaderButton
-          variant="secondary"
-          onClick={() => report.refetch()}
-          disabled={report.isFetching}
-        >
-          <RefreshCw
-            className={cn("h-4 w-4", report.isFetching && "animate-spin")}
-          />
-          Refresh
-        </HeaderButton>
+        <div className="flex gap-2">
+          <HeaderButton
+            variant="secondary"
+            onClick={() => {
+              cleanup.reset();
+              setConfirming(true);
+            }}
+            disabled={chosen.length === 0}
+            {...permissionGate(
+              canDelete,
+              "Requires delete permission on DNS records",
+            )}
+          >
+            <Trash2 className="h-4 w-4" />
+            Delete selected ({chosen.length})
+          </HeaderButton>
+          <HeaderButton
+            variant="secondary"
+            onClick={() => report.refetch()}
+            disabled={report.isFetching}
+          >
+            <RefreshCw
+              className={cn("h-4 w-4", report.isFetching && "animate-spin")}
+            />
+            Refresh
+          </HeaderButton>
+        </div>
       </div>
 
       <div className="flex flex-wrap items-end gap-4 rounded-md border bg-muted/20 p-3">
@@ -149,6 +210,20 @@ export function DanglingRecordsPage() {
         <table className="w-full min-w-[760px] text-sm">
           <thead className="bg-muted/40 text-left text-xs uppercase text-muted-foreground">
             <tr>
+              <th className="w-8 px-3 py-2">
+                <input
+                  type="checkbox"
+                  aria-label="Select all on this page"
+                  checked={items.length > 0 && chosen.length === items.length}
+                  onChange={(e) =>
+                    setSelected(
+                      e.target.checked
+                        ? new Set(items.map((r) => r.record_id))
+                        : new Set(),
+                    )
+                  }
+                />
+              </th>
               <th className="px-3 py-2">Record</th>
               <th className="px-3 py-2">Type</th>
               <th className="px-3 py-2">Points at</th>
@@ -160,7 +235,7 @@ export function DanglingRecordsPage() {
             {report.isLoading ? (
               <tr>
                 <td
-                  colSpan={5}
+                  colSpan={6}
                   className="px-3 py-8 text-center text-muted-foreground"
                 >
                   Loading…
@@ -169,7 +244,7 @@ export function DanglingRecordsPage() {
             ) : items.length === 0 ? (
               <tr>
                 <td
-                  colSpan={5}
+                  colSpan={6}
                   className="px-3 py-8 text-center text-muted-foreground"
                 >
                   <ListEmpty error={report.error} what="dangling records">
@@ -181,11 +256,24 @@ export function DanglingRecordsPage() {
             ) : (
               items.map((r) => (
                 <tr key={r.record_id} className="border-t">
+                  <td className="px-3 py-2">
+                    <input
+                      type="checkbox"
+                      aria-label={`Select ${r.fqdn} ${r.value}`}
+                      checked={selected.has(r.record_id)}
+                      onChange={() => toggle(r.record_id)}
+                    />
+                  </td>
                   <td className="px-3 py-2 font-mono text-xs">{r.fqdn}</td>
                   <td className="px-3 py-2">{r.record_type}</td>
                   <td className="px-3 py-2 font-mono text-xs">{r.value}</td>
                   <td className="px-3 py-2">
-                    {r.zone_name}
+                    <Link
+                      className="text-primary hover:underline"
+                      to={`/dns?group=${r.group_id}&zone=${r.zone_id}`}
+                    >
+                      {r.zone_name}
+                    </Link>
                     {r.view_name ? (
                       <span className="text-muted-foreground">
                         {" "}
@@ -229,6 +317,36 @@ export function DanglingRecordsPage() {
           </div>
         </div>
       )}
+      <ConfirmModal
+        open={confirming}
+        title={`Delete ${chosen.length} dangling record${chosen.length === 1 ? "" : "s"}?`}
+        tone="destructive"
+        confirmLabel="Move to Trash"
+        loading={cleanup.isPending}
+        error={
+          cleanup.isError
+            ? formatApiError(cleanup.error, "Delete failed")
+            : null
+        }
+        message={
+          <div className="space-y-2">
+            <p>
+              These records are moved to Trash and retracted from the DNS
+              servers. A superadmin can restore them from Administration →
+              Trash.
+            </p>
+            <ul className="max-h-60 overflow-auto rounded border p-2 font-mono text-xs">
+              {chosen.map((r) => (
+                <li key={r.record_id}>
+                  {r.fqdn} {r.record_type} {r.value} ({r.zone_name})
+                </li>
+              ))}
+            </ul>
+          </div>
+        }
+        onConfirm={() => cleanup.mutate(chosen)}
+        onClose={() => setConfirming(false)}
+      />
     </div>
   );
 }

@@ -56,15 +56,20 @@ def _row_reason(
     today: date,
     stale_cutoff: datetime,
     include_never_seen: bool,
+    auto_from_lease: bool = False,
+    do_not_probe: bool = False,
 ) -> str | None:
     """The reason one IPAM row makes a record dangling, or ``None`` if healthy."""
     if status == "deprecated" or (decom_date is not None and decom_date <= today):
         return "decommissioned"
     if status == "available":
         return "unallocated"
-    if status in STALE_CANDIDATE_STATUSES:
+    # A DHCP-lease mirror comes and goes with the server (the stale-IP report
+    # leaves it out too), and discovery never probes a do_not_probe subnet
+    # (#722), so "never seen" there says nothing about the host.
+    if status in STALE_CANDIDATE_STATUSES and not auto_from_lease:
         if last_seen_at is None:
-            return "dead" if include_never_seen else None
+            return "dead" if include_never_seen and not do_not_probe else None
         if last_seen_at < stale_cutoff:
             return "dead"
     return None
@@ -77,6 +82,17 @@ def _addr_key(raw: Any) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
         return None
 
 
+def _covered(addr: Any, networks: dict[tuple[int, int], set[int]]) -> bool:
+    bits = addr.max_prefixlen
+    for (version, plen), nets in networks.items():
+        if version != addr.version:
+            continue
+        mask = ((1 << plen) - 1) << (bits - plen)
+        if (int(addr) & mask) in nets:
+            return True
+    return False
+
+
 async def build_dangling_record_report(
     db: AsyncSession,
     *,
@@ -86,13 +102,16 @@ async def build_dangling_record_report(
     zone_id: uuid.UUID | None = None,
     reason: str | None = None,
     zone_ids: Collection[uuid.UUID] | None = None,
+    include_ipam_detail: bool = True,
     page: int = 1,
     page_size: int = 100,
 ) -> dict[str, Any]:
     """Paginated report of A / AAAA records whose IP is unallocated or dead.
 
     ``zone_ids`` limits the scan to those zones (a zone-bound token); ``None``
-    applies no limit. ``counts`` tallies every flagged record per reason
+    applies no limit. ``include_ipam_detail=False`` blanks the IPAM evidence
+    (row / subnet ids, subnet, status, dates) for a caller who may not read
+    IPAM; the reason stays. ``counts`` tallies every flagged record per reason
     before ``reason`` and paging narrow the list, so the filter chips can
     show what each would hold.
     """
@@ -144,15 +163,18 @@ async def build_dangling_record_report(
     # Addresses with no row: is any live subnet around them? Loaded once, and
     # only when at least one address needs it.
     uncovered = [a for a in addresses if a not in rows_by_addr]
-    networks: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+    # Containment is a masked lookup per distinct prefix length, not a scan of
+    # every subnet per address.
+    networks: dict[tuple[int, int], set[int]] = {}
     if uncovered:
         for (cidr,) in (
             await db.execute(select(Subnet.network).where(Subnet.deleted_at.is_(None)))
         ).all():
             try:
-                networks.append(ipaddress.ip_network(str(cidr), strict=False))
+                net = ipaddress.ip_network(str(cidr), strict=False)
             except ValueError:
                 continue  # an unparseable stored CIDR contains nothing
+            networks.setdefault((net.version, net.prefixlen), set()).add(int(net.network_address))
 
     view_ids = {rec.view_id for rec, _, _ in candidates if rec.view_id is not None}
     view_names: dict[uuid.UUID, str] = {}
@@ -178,19 +200,23 @@ async def build_dangling_record_report(
                     today=today,
                     stale_cutoff=stale_cutoff,
                     include_never_seen=include_never_seen,
+                    auto_from_lease=r.auto_from_lease,
+                    do_not_probe=sn.do_not_probe,
                 )
-                for r, _ in ip_rows
+                for r, sn in ip_rows
             ]
             bad = [(x, r) for x, r in zip(reasons, ip_rows, strict=True) if x is not None]
             if len(bad) < len(ip_rows):
                 continue  # one healthy row is enough
             bad.sort(key=lambda t: _REASON_RANK[t[0]])
             found_reason, picked = bad[0]
-        elif any(addr.version == n.version and addr in n for n in networks):
+        elif _covered(addr, networks):
             found_reason = "unallocated"
         else:
             found_reason = "no_subnet"
         ip_row = picked[0] if picked else None
+        if not include_ipam_detail:
+            ip_row, picked = None, None
         flagged.append(
             {
                 "record_id": str(rec.id),

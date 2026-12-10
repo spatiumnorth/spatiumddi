@@ -1015,6 +1015,7 @@ async def find_dangling_dns_records(
         zone_id=zone_uuid,
         reason=args.reason,
         zone_ids=token_zone_ids(user),
+        include_ipam_detail=_missing_read(user, "ip_address", "subnet") is None,
         page=1,
         page_size=args.limit,
     )

@@ -3875,9 +3875,15 @@ paged with `page` / `page_size`; `counts` tallies every flagged record per
 reason. Records in a view carry `view_id` / `view_name`. Records mirrored from
 an integration (Kubernetes, Tailscale, NetBird) or managed by a DNS pool are
 left out, since the next sync would re-create them. A zone-bound API token sees
-only its own zones.
+only its own zones. A `dead` verdict skips `auto_from_lease` rows and, for
+never-seen rows, subnets marked `do_not_probe` (#722): discovery never probed
+them. The IPAM evidence fields (`ip_address_id`, `subnet`, `ip_status`, dates)
+are returned only to a caller who can also read `ip_address` and `subnet`; the
+reason is always returned.
 
-The report is the cleanup **preview** and deletes nothing. To clean up, send a
+The report endpoint deletes nothing. The **Dangling records** page (DNS section)
+lets you tick rows, shows the exact records in a confirm dialog and then calls
+each zone's bulk-delete. To do it by API, send a
 zone's flagged `record_id`s to that zone's `POST .../records/bulk-delete`: it
 soft-deletes to Trash (one batch restore), retracts the records from the
 servers and audits each one. Also the `find_dangling_dns_records` Copilot tool.

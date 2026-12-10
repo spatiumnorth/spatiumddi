@@ -340,3 +340,74 @@ async def test_mcp_tool_reports_the_same(db_session: AsyncSession) -> None:
         FindDanglingDNSRecordsArgs(group_id=str(grp.id), reason="no_subnet"),
     )
     assert [i["name"] for i in out["items"]] == ["nosubnet"]
+
+
+@pytest.mark.asyncio
+async def test_lease_mirror_and_do_not_probe_are_not_dead(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Never-seen is not evidence on a no-probe subnet or on a lease mirror."""
+    headers = await _admin(db_session)
+    _grp, zone = await _dns(db_session)
+    quiet = await _subnet(db_session, "198.51.100.0/24")
+    quiet.do_not_probe = True
+    plain = await _subnet(db_session, "192.0.2.0/24")
+    db_session.add_all(
+        [
+            IPAddress(subnet_id=quiet.id, address="198.51.100.5", status="allocated"),
+            IPAddress(subnet_id=plain.id, address="192.0.2.5", status="allocated"),
+            IPAddress(
+                subnet_id=plain.id,
+                address="192.0.2.6",
+                status="allocated",
+                auto_from_lease=True,
+                last_seen_at=OLD,
+            ),
+        ]
+    )
+    db_session.add_all(
+        [
+            _rec(zone, "quiet", "198.51.100.5"),
+            _rec(zone, "plain", "192.0.2.5"),
+            _rec(zone, "lease", "192.0.2.6"),
+        ]
+    )
+    await db_session.commit()
+    resp = await client.get(URL, params={"include_never_seen": "true"}, headers=headers)
+    assert _by_name(resp.json()) == {"plain": "dead"}
+
+
+@pytest.mark.asyncio
+async def test_ipam_evidence_needs_ipam_read(client: AsyncClient, db_session: AsyncSession) -> None:
+    """A DNS-only reader sees the reason, not the IPAM row / subnet behind it."""
+    _grp, zone = await _dns(db_session)
+    subnet = await _subnet(db_session, "192.0.2.0/24")
+    db_session.add(IPAddress(subnet_id=subnet.id, address="192.0.2.13", status="deprecated"))
+    db_session.add(_rec(zone, "old", "192.0.2.13"))
+
+    async def holder(perms: list[str]) -> dict[str, str]:
+        user = User(
+            username=f"dr-{uuid.uuid4().hex[:8]}",
+            email=f"{uuid.uuid4().hex[:8]}@t.io",
+            display_name="x",
+            hashed_password=hash_password("x"),
+        )
+        role = Role(
+            name=f"r-{uuid.uuid4().hex[:8]}",
+            permissions=[{"action": "read", "resource_type": t} for t in perms],
+        )
+        group = Group(name=f"g-{uuid.uuid4().hex[:8]}")
+        group.roles = [role]
+        user.groups = [group]
+        db_session.add_all([role, group, user])
+        await db_session.flush()
+        return {"Authorization": f"Bearer {create_access_token(str(user.id))}"}
+
+    dns_only = await holder(["dns_zone", "dns_record"])
+    with_ipam = await holder(["dns_zone", "dns_record", "ip_address", "subnet"])
+    await db_session.commit()
+    lean = (await client.get(URL, headers=dns_only)).json()["items"][0]
+    full = (await client.get(URL, headers=with_ipam)).json()["items"][0]
+    assert lean["reason"] == full["reason"] == "decommissioned"
+    assert lean["subnet"] is None and lean["ip_status"] is None and lean["subnet_id"] is None
+    assert full["subnet"] == "192.0.2.0/24" and full["ip_status"] == "deprecated"

@@ -10987,6 +10987,10 @@ async def get_dangling_records(
             reason=reason,
             # A zone-bound token's report covers its own zones only.
             zone_ids=_zone_token_id_filter(current_user),
+            # The IPAM evidence is IPAM data: without read on addresses and
+            # subnets the caller gets the reason only.
+            include_ipam_detail=type_level_allows(current_user, "read", "ip_address")
+            and type_level_allows(current_user, "read", "subnet"),
             page=page,
             page_size=page_size,
         )
