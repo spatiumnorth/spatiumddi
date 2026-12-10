@@ -958,7 +958,7 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     stale_answer_ttl: Mapped[int | None] = mapped_column(Integer, nullable=True)
     max_stale_ttl: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # #3570: ``stale-refresh-time`` (rendered only while serve-stale is on),
-    # ``max-recursion-queries`` (BIND 9.20 default 50) and ``max-query-count``
+    # ``max-recursion-queries`` (BIND default) and ``max-query-count``
     # (9.20.5+, default 200). Null renders nothing.
     stale_refresh_time: Mapped[int | None] = mapped_column(Integer, nullable=True)
     max_recursion_queries: Mapped[int | None] = mapped_column(Integer, nullable=True)

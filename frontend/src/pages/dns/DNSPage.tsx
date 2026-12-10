@@ -10489,7 +10489,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
                   setMaxRecursionQueries(e.target.value);
                   setDirty(true);
                 }}
-                placeholder="default (50)"
+                placeholder="BIND default"
               />
             </Field>
             <Field label="max-query-count">
@@ -10504,7 +10504,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
                   setMaxQueryCount(e.target.value);
                   setDirty(true);
                 }}
-                placeholder="default (200)"
+                placeholder="BIND default"
               />
             </Field>
           </div>
@@ -11070,8 +11070,12 @@ export function OptionsTab({ groupId }: { groupId: string }) {
           />
           <p className="text-xs text-muted-foreground">
             Clients whose dynamic updates a secondary forwards to its primary
-            (BIND9 only). A grant: blank = none, the default. A secondary zone
-            can set its own list through the API.
+            (BIND9 only). A grant: blank = none, the default. The primary sees
+            the forwarded update as coming from this secondary, so listing{" "}
+            <code>any</code> or a wide range lets those clients through any
+            address-based allow-update on the primary; prefer a narrow range or{" "}
+            <code>key &lt;name&gt;</code>. A secondary zone can set its own list
+            through the API.
           </p>
         </Field>
       </div>

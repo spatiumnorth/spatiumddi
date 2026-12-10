@@ -439,6 +439,20 @@ def _safe_conf_entries(entries: Any) -> list[str]:
     return out
 
 
+#: Allow-list for the ``allow-update-forwarding`` grant (#3570): an optionally
+#: negated address, prefix, ACL name or ``key <name>``. Stricter than
+#: ``_UNSAFE_CONF_CHARS`` because this list hands out update relay: quotes,
+#: comment openers and other free text never reach named.conf.
+_ACL_ENTRY_RE = re.compile(
+    r"^!?\s*(?:key\s+[A-Za-z0-9._-]+|[A-Za-z0-9][A-Za-z0-9.:_/-]*|::[A-Za-z0-9.:/-]*)$"
+)
+
+
+def _update_forwarding_entries(entries: Any) -> list[str]:
+    """Entries of an update-forwarding list that fit the allow-list."""
+    return [e for e in _safe_conf_entries(entries) if _ACL_ENTRY_RE.match(e)]
+
+
 def _render_blackhole(opts: dict[str, Any]) -> str:
     """The options-level ``blackhole { … };`` statement (#2263).
 
@@ -465,7 +479,7 @@ def _render_update_forwarding(opts: dict[str, Any]) -> str:
     the statement are dropped by ``_safe_conf_entries``. Empty renders nothing
     and BIND keeps its own ``{ none; }``.
     """
-    entries = _safe_conf_entries(opts.get("allow_update_forwarding"))
+    entries = _update_forwarding_entries(opts.get("allow_update_forwarding"))
     if not entries:
         return ""
     return f"    allow-update-forwarding {{ {'; '.join(entries)}; }};\n"
@@ -523,11 +537,15 @@ def _zone_update_forwarding_clause(zone: dict[str, Any]) -> str:
     ``None`` inherits the options-level list; an empty list is entries-less
     and renders nothing too. Only secondary zones accept the statement.
     """
-    if zone.get("allow_update_forwarding") is None:
+    raw = zone.get("allow_update_forwarding")
+    if raw is None:
         return ""
-    entries = _safe_conf_entries(zone.get("allow_update_forwarding"))
+    entries = _update_forwarding_entries(raw)
     if not entries:
-        return ""
+        # Listed but nothing survived the allow-list: deny, never fall back to
+        # the group's (possibly wider) grant. A genuinely empty list inherits,
+        # like the zone's other address-match lists.
+        return "allow-update-forwarding { none; }; " if raw else ""
     return f"allow-update-forwarding {{ {'; '.join(entries)}; }}; "
 
 

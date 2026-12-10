@@ -137,6 +137,30 @@ def test_zone_update_forwarding_drops_an_unsafe_entry(tmp_path: Path) -> None:
     assert 'zone "x"' not in conf
 
 
+@pytest.mark.parametrize(
+    "entry", ['10.0.0.1 /*', '10.0.0.1 "x"', "10.0.0.1 // c", "10.0.0.1 # c", "a b"]
+)
+def test_update_forwarding_entry_outside_the_allow_list_is_dropped(
+    tmp_path: Path, entry: str
+) -> None:
+    group = _named_conf(
+        tmp_path, _bundle([], allow_update_forwarding=[entry, "192.0.2.9", "!key k1"])
+    )
+    assert "allow-update-forwarding { 192.0.2.9; !key k1; };" in group
+    assert entry not in group
+
+
+def test_zone_list_with_nothing_safe_denies_instead_of_inheriting(tmp_path: Path) -> None:
+    conf = _named_conf(
+        tmp_path,
+        _bundle(
+            [_zone("sec.test", "secondary", allow_update_forwarding=["x; y"])],
+            allow_update_forwarding=["any"],
+        ),
+    )
+    assert "allow-update-forwarding { none; };" in _stanza(conf, "sec.test")
+
+
 # ── serve-stale refresh + recursion limits ──────────────────────────────
 
 
