@@ -19,6 +19,8 @@ IMPORTS
         FROM SNMPv2-SMI
     TEXTUAL-CONVENTION, DisplayString, TruthValue, DateAndTime
         FROM SNMPv2-TC
+    SnmpAdminString
+        FROM SNMP-FRAMEWORK-MIB
     MODULE-COMPLIANCE, OBJECT-GROUP, NOTIFICATION-GROUP
         FROM SNMPv2-CONF
     InetAddressType, InetAddress, InetAddressPrefixLength
@@ -45,7 +47,9 @@ spatiumDdiMIB MODULE-IDENTITY
          Every object is read-only. Counters are Counter64 and count
          from the start of the daemon, so a restart of the daemon
          resets them; a management station must handle that as a
-         counter discontinuity.
+         counter discontinuity. Counter64 cannot be carried by
+         SNMPv1: the counters are served over SNMPv2c and SNMPv3
+         only.
 
          Objects that describe a service (the DNS and DHCP groups)
          are present only on a node that runs that service.
@@ -125,7 +129,11 @@ SpddiHostConfigPlaneType ::= TEXTUAL-CONVENTION
         ssh(5),
         resolver(6),
         firewall(7),
-        timezone(8)
+        timezone(8),
+        apt(9),
+        consoleMode(10),
+        removable(11),
+        netif(12)
     }
 
 SpddiHostConfigStateType ::= TEXTUAL-CONVENTION
@@ -134,13 +142,17 @@ SpddiHostConfigStateType ::= TEXTUAL-CONVENTION
         "The apply status of one host-configuration plane.
 
          applied   the desired configuration is in effect.
-         retrying  the last apply attempt failed and is being
-                   retried; this is usually transient.
-         failing   the apply keeps failing and needs attention."
+         retrying  the first apply attempt did not take effect and
+                   the apply is being retried; this is usually
+                   transient.
+         failing   the apply keeps failing and needs attention.
+         applying  the configuration was handed to the node's
+                   runner and no failure has been seen yet."
     SYNTAX INTEGER {
         applied(1),
         retrying(2),
-        failing(3)
+        failing(3),
+        applying(4)
     }
 
 SpddiConfigApplyStatusType ::= TEXTUAL-CONVENTION
@@ -165,6 +177,14 @@ SpddiConfigApplyStatusType ::= TEXTUAL-CONVENTION
         noPrevious(4),
         notReported(5)
     }
+
+SpddiOptDateAndTime ::= TEXTUAL-CONVENTION
+    DISPLAY-HINT "2d-1d-1d,1d:1d:1d.1d,1a1d:1d"
+    STATUS current
+    DESCRIPTION
+        "A DateAndTime value, or a zero-length string where no time
+         is known. DateAndTime itself cannot be empty."
+    SYNTAX OCTET STRING (SIZE (0 | 8 | 11))
 
 SpddiServiceType ::= TEXTUAL-CONVENTION
     STATUS current
@@ -310,7 +330,7 @@ spddiLastUpgradeState OBJECT-TYPE
     ::= { spddiPlatform 6 }
 
 spddiLastUpgradeTime OBJECT-TYPE
-    SYNTAX      DateAndTime
+    SYNTAX      SpddiOptDateAndTime
     MAX-ACCESS  read-only
     STATUS      current
     DESCRIPTION
@@ -352,8 +372,10 @@ spddiRoleIndex OBJECT-TYPE
     STATUS      current
     DESCRIPTION
         "An arbitrary index that identifies the role on this node.
-         It is stable while the node keeps the role, and is not
-         preserved across a reboot of the SNMP agent."
+         The agent assigns it the first time it sees the role,
+         keeps it in persistent storage, and never gives it to
+         another role, so it survives a restart of the agent and a
+         reboot of the node."
     ::= { spddiRoleEntry 1 }
 
 spddiRoleName OBJECT-TYPE
@@ -432,8 +454,9 @@ spddiHostConfigAttempts OBJECT-TYPE
     MAX-ACCESS  read-only
     STATUS      current
     DESCRIPTION
-        "The number of consecutive failed apply attempts for the
-         plane. 0 while spddiHostConfigState is applied."
+        "The number of times the node has tried to apply the
+         plane's current configuration without it taking effect.
+         0 while spddiHostConfigState is applied."
     ::= { spddiHostConfigEntry 3 }
 
 -- ---------------------------------------------------------------------
@@ -694,7 +717,7 @@ spddiDhcpScopeEntry OBJECT-TYPE
 
 SpddiDhcpScopeEntry ::= SEQUENCE {
     spddiDhcpScopeIndex          Unsigned32,
-    spddiDhcpScopeName           DisplayString,
+    spddiDhcpScopeName           SnmpAdminString,
     spddiDhcpScopeSubnetType     InetAddressType,
     spddiDhcpScopeSubnet         InetAddress,
     spddiDhcpScopePrefixLength   InetAddressPrefixLength,
@@ -709,11 +732,15 @@ spddiDhcpScopeIndex OBJECT-TYPE
     STATUS      current
     DESCRIPTION
         "An arbitrary index that identifies the scope on this node.
-         It is not preserved across a reboot of the SNMP agent."
+         The agent assigns it the first time it sees the scope,
+         keeps it in persistent storage keyed by the scope's
+         identity, not its name or subnet, and never gives it to
+         another scope, so it survives a restart of the agent and
+         a rename of the scope."
     ::= { spddiDhcpScopeEntry 1 }
 
 spddiDhcpScopeName OBJECT-TYPE
-    SYNTAX      DisplayString (SIZE (0..255))
+    SYNTAX      SnmpAdminString (SIZE (0..255))
     MAX-ACCESS  read-only
     STATUS      current
     DESCRIPTION
@@ -812,8 +839,11 @@ spddiDhcpPoolIndex OBJECT-TYPE
     STATUS      current
     DESCRIPTION
         "An arbitrary index that identifies the pool within its
-         scope. It is not preserved across a reboot of the SNMP
-         agent."
+         scope. The agent assigns it the first time it sees the
+         pool, keeps it in persistent storage keyed by the pool's
+         identity, and never gives it to another pool of the same
+         scope, so it survives a restart of the agent and a change
+         of the pool's range."
     ::= { spddiDhcpPoolEntry 1 }
 
 spddiDhcpPoolStartType OBJECT-TYPE
@@ -887,7 +917,7 @@ spddiDhcpHaState OBJECT-TYPE
 -- ---------------------------------------------------------------------
 
 spddiAlertRule OBJECT-TYPE
-    SYNTAX      DisplayString (SIZE (0..255))
+    SYNTAX      SnmpAdminString (SIZE (0..255))
     MAX-ACCESS  accessible-for-notify
     STATUS      current
     DESCRIPTION
@@ -903,7 +933,7 @@ spddiAlertSeverity OBJECT-TYPE
     ::= { spddiNotifyObjects 2 }
 
 spddiAlertSubject OBJECT-TYPE
-    SYNTAX      DisplayString (SIZE (0..255))
+    SYNTAX      SnmpAdminString (SIZE (0..255))
     MAX-ACCESS  accessible-for-notify
     STATUS      current
     DESCRIPTION
@@ -912,7 +942,7 @@ spddiAlertSubject OBJECT-TYPE
     ::= { spddiNotifyObjects 3 }
 
 spddiAlertMessage OBJECT-TYPE
-    SYNTAX      DisplayString (SIZE (0..255))
+    SYNTAX      SnmpAdminString (SIZE (0..255))
     MAX-ACCESS  accessible-for-notify
     STATUS      current
     DESCRIPTION
@@ -946,7 +976,7 @@ spddiNotifyConfigStatus OBJECT-TYPE
     ::= { spddiNotifyObjects 7 }
 
 spddiNotifyConfigError OBJECT-TYPE
-    SYNTAX      DisplayString (SIZE (0..255))
+    SYNTAX      SnmpAdminString (SIZE (0..255))
     MAX-ACCESS  accessible-for-notify
     STATUS      current
     DESCRIPTION
