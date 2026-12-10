@@ -85,7 +85,7 @@ async def build_dangling_record_report(
     )
     cand_stmt = (
         select(
-            DNSRecord.id.label("record_id"),
+            DNSRecord.id.label("id"),
             DNSRecord.name.label("name"),
             DNSRecord.fqdn.label("fqdn"),
             DNSRecord.record_type.label("record_type"),
@@ -234,7 +234,7 @@ async def build_dangling_record_report(
     page_stmt = (
         select(flagged)
         .where(flagged.c.reason.is_not(None))
-        .order_by(flagged.c.fqdn, flagged.c.record_type, flagged.c.record_id)
+        .order_by(flagged.c.fqdn, flagged.c.record_type, flagged.c.id)
         .limit(page_size)
         .offset((page - 1) * page_size)
     )
@@ -259,7 +259,7 @@ async def build_dangling_record_report(
         decom = r["decom_date"] if detail else None
         items.append(
             {
-                "record_id": str(r["record_id"]),
+                "record_id": str(r["id"]),
                 "group_id": str(r["group_id"]),
                 "zone_id": str(r["zone_id"]),
                 "zone_name": r["zone_name"],
