@@ -382,6 +382,7 @@ backend/alembic/versions/c3a81f9d6b42_oui_vendor_lookup.py:drop_column:73
 backend/alembic/versions/c3a81f9d6b42_oui_vendor_lookup.py:drop_column:74
 backend/alembic/versions/c3a81f9d6b42_oui_vendor_lookup.py:drop_table:75
 backend/alembic/versions/c3d8a1f9e62b_acme_http_challenge.py:drop_table:56
+backend/alembic/versions/c3d8a41f7b52_dns_record_dynamic.py:drop_column:33
 backend/alembic/versions/c3e8b57a2f14_unifi_router_link.py:drop_column:48
 backend/alembic/versions/c3e9a2b71f48_dns_server_runtime_state.py:drop_table:42
 backend/alembic/versions/c3f1a7e09d52_api_token_resource_grants.py:drop_column:33
@@ -399,6 +400,10 @@ backend/alembic/versions/c4a8e1f26d93_subnet_show_free_ranges.py:drop_column:31
 backend/alembic/versions/c4a8e2f7b913_dns_blocklist_last_success_at.py:drop_column:39
 backend/alembic/versions/c4d1e7f90a2b_dns_agent_bundle.py:drop_column:127
 backend/alembic/versions/c4d1e7f90a2b_dns_agent_bundle.py:drop_table:129
+backend/alembic/versions/c4d8a1f6b329_dns_view_forwarders.py:drop_column:47
+backend/alembic/versions/c4d8a1f6b329_dns_view_forwarders.py:drop_column:48
+backend/alembic/versions/c4d8a1f6b329_dns_view_forwarders.py:drop_column:49
+backend/alembic/versions/c4d8a1f6b329_dns_view_forwarders.py:drop_column:50
 backend/alembic/versions/c4d8e1a7b9f2_dhcp_agentless_intervals.py:drop_column:72
 backend/alembic/versions/c4d8e1a7b9f2_dhcp_agentless_intervals.py:drop_column:73
 backend/alembic/versions/c4d8e1a7b9f2_dhcp_agentless_intervals.py:drop_column:74
@@ -859,6 +864,10 @@ backend/alembic/versions/f2b6d4a91c37_dnssec_bind9.py:drop_column:115
 backend/alembic/versions/f2b6d4a91c37_dnssec_bind9.py:drop_constraint_fk:114
 backend/alembic/versions/f2b6d4a91c37_dnssec_bind9.py:drop_table:117
 backend/alembic/versions/f2b6d4a91c37_dnssec_bind9.py:drop_table:119
+backend/alembic/versions/f3a7c1d94e52_dhcp_static_duid_only.py:alter_column_not_null:102
+backend/alembic/versions/f3a7c1d94e52_dhcp_static_duid_only.py:alter_column_type:105
+backend/alembic/versions/f3a7c1d94e52_dhcp_static_duid_only.py:alter_column_type:37
+backend/alembic/versions/f3a7c1d94e52_dhcp_static_duid_only.py:drop_column:96
 backend/alembic/versions/f3a8c2d491e7_password_policy.py:drop_column:132
 backend/alembic/versions/f3a8c2d491e7_password_policy.py:drop_column:133
 backend/alembic/versions/f3a8c2d491e7_password_policy.py:drop_column:134

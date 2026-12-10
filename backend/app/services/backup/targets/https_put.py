@@ -450,7 +450,8 @@ class HttpsPutDestination(BackupDestination):
         scheduled run's retention step into a failed run. The places
         where "no listing" genuinely changes the answer — the restore
         drill and pull-mode download — check ``write_only`` and say so
-        explicitly instead of inferring it from emptiness.
+        explicitly instead of inferring it from emptiness. So does the
+        ``GET /backup/targets/{id}/archives`` route (409, #5435).
         """
         return []
 

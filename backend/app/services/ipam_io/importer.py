@@ -43,6 +43,7 @@ from app.models.ipam import (
     IPSpace,
     Subnet,
 )
+from app.services.dhcp.normalize import canonical_duid
 from app.services.icons import validate_icon
 from app.services.ipam.address_create_rules import (
     assert_subnet_takes_addresses,
@@ -901,6 +902,16 @@ def _row_address_fields(
             if not _MAC_RE.match(m):
                 return None, {}, f"Invalid MAC address {m!r}"
             fields["mac_address"] = m
+    if (du := row.get("duid")) is not None:
+        du = str(du).strip() or None
+        if du:
+            # DHCPv6 DUID (#3900): identifies a static_dhcp IPv6 address.
+            if ipaddress.ip_address(canonical).version != 6:
+                return None, {}, f"DUID {du!r} is only valid on an IPv6 address"
+            try:
+                fields["duid"] = canonical_duid(du)
+            except ValueError as exc:
+                return None, {}, f"Invalid DUID {du!r}: {exc}"
     if (d := row.get("description")) is not None:
         d = str(d).strip()
         fields["description"] = d
@@ -982,7 +993,8 @@ async def preview_address_import(
             if existing_ip is not None and existing_ip.mac_address
             else None
         )
-        if status != "static_dhcp" or not mac:
+        duid = fields.get("duid") or (existing_ip.duid if existing_ip is not None else None)
+        if status != "static_dhcp" or not (mac or duid):
             return {}
         # #1629 (GHSA-44ph) — the commit-side sync gates on the acting
         # user's ``dhcp_static`` grant; preview the same outcome when
@@ -1305,6 +1317,7 @@ async def commit_address_import(
                     "mac_address": (
                         str(existing_ip.mac_address) if existing_ip.mac_address else None
                     ),
+                    "duid": existing_ip.duid,
                     "description": existing_ip.description,
                     "icon": existing_ip.icon,
                 }
@@ -1392,6 +1405,7 @@ async def commit_address_import(
             status=ip_status,
             hostname=fields.get("hostname"),
             mac_address=fields.get("mac_address"),
+            duid=fields.get("duid"),
             description=fields.get("description") or "",
             icon=fields.get("icon"),
             tags=fields.get("tags") or {},
@@ -1426,7 +1440,7 @@ async def commit_address_import(
             except Exception as exc:  # noqa: BLE001
                 # Don't fail the whole import — user can re-run DNS Sync after.
                 result_obj.errors.append(f"{canonical}: DNS sync failed: {exc}")
-        if ip_status == "static_dhcp" and new_ip.mac_address:
+        if ip_status == "static_dhcp" and (new_ip.mac_address or new_ip.duid):
             await _sync_dhcp(new_ip, canonical)
         result_obj.created += 1
 
