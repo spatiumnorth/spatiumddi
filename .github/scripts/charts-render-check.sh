@@ -273,6 +273,7 @@ UMBRELLA_ALL_ON=(
     --set api.serviceControlRBAC.enabled=true
     --set api.upgradeOrchestratorRBAC.enabled=true
     --set api.applianceHostMounts.enabled=true
+    --set api.tlsListener.enabled=true
     --set frontend.tls.enabled=true
     --set redis.auth.enabled=true
 )
@@ -543,6 +544,7 @@ APPLIANCE_CP_HARD=(
     --set frontend.hostNetwork=true
     --set api.service.trafficDistribution=PreferSameNode
     --set api.service.nodeLocal=true
+    --set api.tlsListener.enabled=true
     --set api.autoscaling.enabled=false
 )
 for n in 1 3; do
@@ -1759,26 +1761,57 @@ render metallb-all-on "$METALLB" "${METALLB_ALL_ON[@]}"
 # purpose (see the script's docstring).
 python3 "$ROOT/.github/scripts/chart-webhooks-fail-open.py" "$OUT/metallb-all-on.yaml" --require \
     || failures=$((failures + 1))
-# BGP mode (#566 D1) — the supervisor flips ``frrk8s.enabled`` on together
+# BGP mode (#566 D1) — the supervisor flips ``frrk8s.external`` on together
 # with ``bgp.enabled`` the moment a peer is configured, so this shape reaches
 # real appliances and has to be rendered. The two frr-k8s workloads are
-# exempted from the seccomp check ONLY: the frr-k8s 0.0.21 subchart exposes no
-# pod-securityContext knob, so no values override can supply a profile.
+# exempted from the seccomp check ONLY: the frr-k8s chart (its own dependency
+# since #2245) exposes no pod-securityContext knob, so no values override can
+# supply a profile.
 # Exempting them by name is strictly better than not rendering the chart,
 # which is how their missing priority class and BestEffort QoS survived #965.
-# The same subchart gives its four ``cp-*`` init containers no resources knob
-# either (#3208), so the init-resources check exempts frr-k8s by name too.
-POSTURE_ARGS="--require-priority --allow-no-seccomp frr-k8s,frr-k8s-statuscleaner --allow-no-init-resources frr-k8s"
+# frr-k8s >= 0.0.23 does carry a resources knob for its four ``cp-*`` init
+# containers (#3208 exempted the 0.0.21 chart, which had none), so no
+# init-resources exemption is needed here any more.
+POSTURE_ARGS="--require-priority --allow-no-seccomp frr-k8s,frr-k8s-statuscleaner"
 # One peer, because the API refuses BGP mode without one: without it this
 # render held no BGPPeer at all, so the CR every BGP appliance carries was
 # never schema-checked.
 METALLB_BGP=(
-    --set metallb.frrk8s.enabled=true
+    --set metallb.frrk8s.external=true
     --set metallb.bgp.peers[0].myASN=64512
     --set metallb.bgp.peers[0].peerASN=64513
     --set metallb.bgp.peers[0].peerAddress=10.0.0.1
 )
 render metallb-bgp "$METALLB" "${METALLB_ALL_ON[@]}" "${METALLB_BGP[@]}"
+# #2245 — the frr-k8s status cleaner is a hostNetwork single-replica Deployment
+# that binds the webhook port, so a surge rollout never schedules on one node
+# and ``helm upgrade --wait`` times out. --retire-first fails closed if the
+# render has no status cleaner. The negative control turns exactly the
+# status cleaner's ``maxSurge: 0`` into a surge (a ``/a/,/b/d`` range would
+# re-open at the next Deployment's ``strategy:`` and eat the rest of the
+# render), and runs WITHOUT --retire-first, so the refusal has to come from
+# the hostNetwork rule itself rather than from the component allowlist.
+echo "── frr-k8s status cleaner retires first (metallb, #2245)"
+python3 "$ROOT/.github/scripts/chart-rollout-strategy.py" --retire-first statuscleaner \
+    "$OUT/metallb-bgp.yaml" || failures=$((failures + 1))
+sed 's/^      maxSurge: 0$/      maxSurge: 1/' "$OUT/metallb-bgp.yaml" \
+    > "$OUT/neg-statuscleaner-strategy.yaml"
+if [ "$(grep -c '^kind: ' "$OUT/neg-statuscleaner-strategy.yaml")" != \
+    "$(grep -c '^kind: ' "$OUT/metallb-bgp.yaml")" ] \
+    || cmp -s "$OUT/metallb-bgp.yaml" "$OUT/neg-statuscleaner-strategy.yaml"; then
+    echo "   FAIL: the negative control did not change only the status cleaner's strategy" >&2
+    failures=$((failures + 1))
+elif neg_out="$(python3 "$ROOT/.github/scripts/chart-rollout-strategy.py" \
+    "$OUT/neg-statuscleaner-strategy.yaml" 2>&1)"; then
+    echo "   FAIL: chart-rollout-strategy.py accepted a hostNetwork status cleaner that surges" >&2
+    failures=$((failures + 1))
+elif grep -q 'statuscleaner: a hostNetwork Deployment' <<<"$neg_out"; then
+    echo "   ok: refused a hostNetwork status cleaner that surges"
+else
+    echo "   FAIL: the status cleaner was refused, but not by the hostNetwork rule:" >&2
+    echo "$neg_out" >&2
+    failures=$((failures + 1))
+fi
 POSTURE_ARGS=""
 coverage "$METALLB" "${METALLB_ALL_ON[@]}" "${METALLB_BGP[@]}"
 
