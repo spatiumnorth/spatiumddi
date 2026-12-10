@@ -6,7 +6,9 @@
   learn why a name failed), whether hits are logged, a `max-policy-ttl`
   and `recursive-only`. They are fields on the list's edit form and the
   blocklist API. A policy zone merges every list a group or view draws
-  on, so each zone option takes the first list (by name) that sets it. A
+  on, so each zone option takes the first list (by name) that sets it; the
+  losing list's API response and detail page name the winner
+  (`rpz_option_conflicts`). A
   list that sets none renders as before. Setting one on a list applied
   to a group with a non-BIND9 server is refused.
 

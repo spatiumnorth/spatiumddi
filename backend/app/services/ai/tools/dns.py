@@ -1028,6 +1028,10 @@ class ListDNSBlockListsArgs(BaseModel):
         "file_upload), feed_url + feed_format when remote, "
         "block_mode (nxdomain / sinkhole — sinkhole answers with "
         "sinkhole_ip, else 0.0.0.0 and ::), "
+        "BIND9 RPZ options, null = not set: rpz_policy (nxdomain / "
+        "nodata / drop, overrides block_mode), rpz_ede, rpz_log, "
+        "rpz_max_policy_ttl, rpz_recursive_only (the last four apply "
+        "per RPZ zone; the first enabled list by name that sets one wins), "
         "feed_wildcard_mode (by_syntax = each feed entry follows its "
         "source syntax: adblock ||name^ blocks subdomains too, a hosts "
         "line or bare domain blocks only that name; always = every "
@@ -1082,6 +1086,11 @@ async def list_dns_blocklists(
             "block_mode": r.block_mode,
             "feed_wildcard_mode": r.feed_wildcard_mode,
             "sinkhole_ip": r.sinkhole_ip,
+            "rpz_policy": r.rpz_policy,
+            "rpz_ede": r.rpz_ede,
+            "rpz_log": r.rpz_log,
+            "rpz_max_policy_ttl": r.rpz_max_policy_ttl,
+            "rpz_recursive_only": r.rpz_recursive_only,
             "enabled": r.enabled,
             "entry_count": r.entry_count,
             "feed_parse_skipped": r.feed_parse_skipped,

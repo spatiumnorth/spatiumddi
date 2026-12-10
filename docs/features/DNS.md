@@ -1262,7 +1262,9 @@ mode included; redirect entries (SafeSearch) keep their own answer. The other
 four become options on the `zone` element of `response-policy`
 (`ede`, `log`, `max-policy-ttl`, `recursive-only`). One policy zone merges every
 list a group or view draws on, so each is resolved per zone: the first list, in
-name order, that sets it wins, and a disabled list contributes nothing. They
+name order (a view's own lists first), that sets it wins, and a disabled list
+contributes nothing. A list whose option loses reports it in
+`rpz_option_conflicts` on the blocklist API and the list detail page. They
 are refused when the list would apply to a group with a non-BIND9 server.
 `ede` needs BIND 9.20.
 

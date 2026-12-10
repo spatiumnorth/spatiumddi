@@ -163,15 +163,16 @@ def _stable_list_order(lists: list[DNSBlockList]) -> list[DNSBlockList]:
     return sorted(lists, key=lambda bl: bl.name)
 
 
-def rpz_zone_options(lists: list[DNSBlockList] | None) -> dict[str, Any]:
-    """The ``response-policy`` zone options for the RPZ zone ``lists`` feed (#3575).
+def rpz_zone_option_sources(
+    lists: list[DNSBlockList] | None,
+) -> dict[str, tuple[Any, DNSBlockList]]:
+    """Each ``response-policy`` zone option of the RPZ zone ``lists`` feed
+    (#3575), with the list that supplies it.
 
     One zone merges every enabled list, so each option is the first value set
-    by a list in ``lists`` order (name order; a view's own lists first). Only
-    options that are set appear, so a zone whose lists set none ships the
-    bundle it always did.
+    by a list in ``lists`` order (name order; a view's own lists first).
     """
-    out: dict[str, Any] = {}
+    out: dict[str, tuple[Any, DNSBlockList]] = {}
     for bl in lists or []:
         if not bl.enabled:
             continue
@@ -182,8 +183,14 @@ def rpz_zone_options(lists: list[DNSBlockList] | None) -> dict[str, Any]:
             ("recursive_only", bl.rpz_recursive_only),
         ):
             if value is not None and key not in out:
-                out[key] = value
+                out[key] = (value, bl)
     return out
+
+
+def rpz_zone_options(lists: list[DNSBlockList] | None) -> dict[str, Any]:
+    """The zone options as the bundle ships them. Only options that are set
+    appear, so a zone whose lists set none ships the bundle it always did."""
+    return {k: v for k, (v, _bl) in rpz_zone_option_sources(lists).items()}
 
 
 async def effective_lists_for_view(

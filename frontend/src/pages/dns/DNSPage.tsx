@@ -14049,6 +14049,17 @@ export function BlocklistDetail({
           {list.unapplied_warning}
         </p>
       )}
+      {/* #3575 — one RPZ zone takes each option from the first list by name
+          that sets it, so an option set here may be ignored. */}
+      {(list.rpz_option_conflicts ?? []).map((c) => (
+        <p
+          key={`${c.zone}-${c.option}`}
+          role="note"
+          className="text-xs text-amber-700 dark:text-amber-400"
+        >
+          {`RPZ option ${c.option} is ignored in ${c.zone}: list "${c.winner}" also sets it (${String(c.winner_value)}) and wins by name.`}
+        </p>
+      ))}
 
       {/* Blocked domains (the list itself) */}
       <div className="rounded-md border-2 border-destructive/30">

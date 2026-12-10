@@ -262,3 +262,28 @@ async def test_policy_override_wins_over_block_mode(db_session: AsyncSession, st
     await db_session.commit()
     entries = (await _bundle_zones(db_session, server, stream=stream))[0]["entries"]
     assert [(e["block_mode"], "sinkhole_ip" in e) for e in entries] == [("drop", False)]
+
+
+@pytest.mark.asyncio
+async def test_conflicting_zone_options_are_reported(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Two lists in one zone set different ``ede``: the first by name wins in
+    the bundle, and the loser's response names the winner instead of looking
+    like its setting took effect."""
+    h = await _admin(db_session)
+    group, server = await _server(db_session, 0xA000, "conflict")
+    a = await _blocklist(db_session, 0xA0000, "a-first", ENTRY, rpz_ede="blocked", rpz_log=False)
+    b = await _blocklist(db_session, 0xA1000, "b-second", ENTRY, rpz_ede="censored", rpz_log=False)
+    await _assign(db_session, a, group=group)
+    await _assign(db_session, b, group=group)
+    await db_session.commit()
+    zones = await _bundle_zones(db_session, server, stream=False)
+    assert zones[0]["rpz_options"] == {"ede": "blocked", "log": False}
+    loser = (await client.get(f"{URL}/{b.id}", headers=h)).json()
+    assert loser["rpz_option_conflicts"] == [
+        {"option": "ede", "winner": "a-first", "winner_value": "blocked", "zone": "group conflict"}
+    ]
+    assert (await client.get(f"{URL}/{a.id}", headers=h)).json()["rpz_option_conflicts"] == []
+    listed = {x["name"]: x for x in (await client.get(URL, headers=h)).json()}
+    assert listed["b-second"]["rpz_option_conflicts"][0]["winner"] == "a-first"

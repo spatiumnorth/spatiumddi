@@ -71,6 +71,9 @@ from app.services.dns_blocklist import (
     build_effective_for_group,
     build_effective_for_view,
     dedupe_domains,
+    effective_lists_for_group,
+    effective_lists_for_view,
+    rpz_zone_option_sources,
 )
 from app.services.dns_blocklist_match import match_domain
 from app.services.dns_blocklist_parse import MAX_STORED_DOMAIN
@@ -442,6 +445,11 @@ class BlockListResponse(BaseModel):
     # through a view) has no server that renders a blocklist (PowerDNS, Windows
     # DNS, a cloud driver): the list blocks nothing there.
     unapplied_warning: str | None = None
+    # #3575 — one RPZ zone merges every list it draws on, and each zone option
+    # takes the first enabled list's (by name) value. An entry here means an
+    # option THIS list sets is ignored in some zone: ``{"option": "ede",
+    # "winner": "<list name>", "winner_value": ..., "zone": "<group or view>"}``.
+    rpz_option_conflicts: list[dict[str, Any]] = []
 
     model_config = {"from_attributes": True}
 
@@ -754,8 +762,45 @@ async def _with_memory_warnings(db: DB, lists: list[DNSBlockList]) -> list[Block
     return out
 
 
+async def _rpz_option_conflicts(db: DB, bl: DNSBlockList) -> list[dict[str, Any]]:
+    """The zone options ``bl`` sets that another list overrides (#3575), per
+    zone ``bl`` feeds: its groups' zones and the zones of those groups' views."""
+    if not bl.enabled or not _sets_rpz_option(bl):
+        return []
+    zones: list[tuple[str, list[DNSBlockList]]] = []
+    views = (
+        (await db.execute(select(DNSView).where(DNSView.group_id.in_(_blocklist_group_ids(bl)))))
+        .scalars()
+        .all()
+        if _blocklist_group_ids(bl)
+        else []
+    )
+    for gid in sorted(_blocklist_group_ids(bl), key=str):
+        lists = await effective_lists_for_group(db, gid)
+        group = await db.get(DNSServerGroup, gid)
+        if lists and group is not None:
+            zones.append((f"group {group.name}", lists))
+    for v in sorted(views, key=lambda x: x.name):
+        vlists = await effective_lists_for_view(db, v.id)
+        if vlists:
+            zones.append((f"view {v.name}", vlists))
+    out: list[dict[str, Any]] = []
+    for zone, lists in zones:
+        if bl.id not in {x.id for x in lists}:
+            continue
+        for key, (value, owner) in rpz_zone_option_sources(lists).items():
+            mine = getattr(bl, "rpz_" + key)
+            if owner.id != bl.id and mine is not None and mine != value:
+                out.append(
+                    {"option": key, "winner": owner.name, "winner_value": value, "zone": zone}
+                )
+    return out
+
+
 async def _respond(db: DB, bl: DNSBlockList) -> BlockListResponse:
-    return (await _with_memory_warnings(db, [bl]))[0]
+    resp = (await _with_memory_warnings(db, [bl]))[0]
+    resp.rpz_option_conflicts = await _rpz_option_conflicts(db, bl)
+    return resp
 
 
 def _blocklist_group_ids(bl: DNSBlockList) -> set[uuid.UUID]:
@@ -1445,7 +1490,11 @@ async def list_blocklists(db: DB, _: CurrentUser) -> list[BlockListResponse]:
         )
         .order_by(DNSBlockList.name)
     )
-    return await _with_memory_warnings(db, list(result.scalars().all()))
+    rows = list(result.scalars().all())
+    out = await _with_memory_warnings(db, rows)
+    for resp, bl in zip(out, rows, strict=True):
+        resp.rpz_option_conflicts = await _rpz_option_conflicts(db, bl)
+    return out
 
 
 @router.post(
