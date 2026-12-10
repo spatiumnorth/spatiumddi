@@ -779,6 +779,7 @@ def _layer_breakdown(body: str) -> dict[str, list[str]]:
         "control_plane": [],
         "overlay": [],
         "firewall_extra": [],
+        "logging": [],
     }
     current = "header"
     for line in body.splitlines():
@@ -786,7 +787,11 @@ def _layer_breakdown(body: str) -> dict[str, list[str]]:
         if hit:
             current = hit
             continue
-        if line.strip() and not line.startswith("#"):
+        if line == _FIREWALL_LOG_RULE:
+            # The drop-log tail has no section header of its own, so without
+            # this it reads as part of whichever layer rendered last (#5483).
+            layers["logging"].append(line)
+        elif line.strip() and not line.startswith("#"):
             layers[current].append(line)
     return layers
 

@@ -324,26 +324,25 @@ _GEN_TIMEOUT = 0.5
 
 
 async def _policy_generation() -> str | None:
-    client = None
-    try:
-        from app.config import settings
-        from app.core.redis_client import make_async_redis
+    """The current counter, ``""`` if never bumped, ``None`` if Redis can't say.
 
-        client = make_async_redis(
-            settings.redis_url,
-            socket_connect_timeout=_GEN_TIMEOUT,
-            socket_timeout=_GEN_TIMEOUT,
-        )
-        val = await client.get(_GEN_KEY)
+    Read on every heartbeat render, so it rides the process's pooled client
+    (#3693: a fresh client per call pays a TCP connect + handshake each time)
+    under the same kwargs as the health probes, which keeps the single shared
+    slot from thrashing. ``wait_for`` is the hard bound: a dead Sentinel set
+    would otherwise cost one connect timeout per sentinel.
+    """
+    try:
+        import asyncio
+
+        from app.config import settings
+        from app.core.redis_client import shared_async_redis
+
+        client = shared_async_redis(settings.redis_url, socket_connect_timeout=2, socket_timeout=2)
+        val = await asyncio.wait_for(client.get(_GEN_KEY), timeout=_GEN_TIMEOUT)
         return "" if val is None else str(val)
     except Exception:  # noqa: BLE001 — advisory; fall back to the TTL
         return None
-    finally:
-        if client is not None:
-            try:
-                await client.aclose()
-            except Exception:  # noqa: BLE001
-                pass
 
 
 async def bump_policy_generation() -> None:
