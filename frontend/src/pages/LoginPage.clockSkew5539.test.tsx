@@ -45,6 +45,9 @@ describe("LoginPage OIDC clock skew (#5539)", () => {
     render(<LoginPage />);
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toContain("NTP");
+    expect(alert.textContent).toContain(
+      "time window does not match this server's clock",
+    );
     expect(alert.textContent).not.toContain("Check provider configuration");
   });
 });

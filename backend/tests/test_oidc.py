@@ -358,22 +358,32 @@ class TestClockSkew5539:
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "claims",
-        [{"exp_offset": -7200}, {"iat": int(time.time()) + 7200}],
-        ids=["expired", "iat-in-future"],
+        [
+            {"exp_offset": -7200},
+            {"iat": int(time.time()) + 7200},
+            {"nbf": int(time.time()) + 7200},
+        ],
+        ids=["expired", "iat-in-future", "nbf-not-yet-valid"],
     )
     async def test_time_claim_refusal_is_clock_skew(self, cfg, claims):
         from app.core.auth.oidc import OIDCClockSkewError, exchange_code
 
         token = _mint(**claims)
         with patch("app.core.auth.oidc.httpx.AsyncClient", _patched_client(_make_transport(token))):
-            with pytest.raises(OIDCClockSkewError, match="clock skew"):
+            with pytest.raises(OIDCClockSkewError, match="time window does not match"):
                 await exchange_code(cfg, "skew-provider", "code", "https://app/cb", NONCE)
 
     @pytest.mark.asyncio
-    async def test_other_refusals_are_not_clock_skew(self, cfg):
+    @pytest.mark.parametrize(
+        "claims",
+        [{"aud": "some-other-client"}, {"iat": "yesterday"}, {"nbf": "soon"}],
+        ids=["wrong-aud", "iat-not-numeric", "nbf-not-numeric"],
+    )
+    async def test_other_refusals_are_not_clock_skew(self, cfg, claims):
+        """A malformed time claim is a provider defect, not skew."""
         from app.core.auth.oidc import OIDCClockSkewError, OIDCServiceError, exchange_code
 
-        token = _mint(aud="some-other-client")
+        token = _mint(**claims)
         with patch("app.core.auth.oidc.httpx.AsyncClient", _patched_client(_make_transport(token))):
             with pytest.raises(OIDCServiceError) as ei:
                 await exchange_code(cfg, "skew-provider", "code", "https://app/cb", NONCE)

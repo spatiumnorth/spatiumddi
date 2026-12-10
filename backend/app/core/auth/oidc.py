@@ -34,12 +34,14 @@ class OIDCServiceError(Exception):
 
 
 class OIDCClockSkewError(OIDCServiceError):
-    """The ID token's ``exp`` / ``nbf`` / ``iat`` disagrees with this host's clock.
+    """The ID token's ``exp`` / ``nbf`` / ``iat`` window does not contain this
+    host's clock. The token is still refused.
 
-    A fresh token from the code exchange is never legitimately expired or
-    issued in the future, so this means the clocks of this host and the IdP
-    differ. It gets its own login-error code so the operator is pointed at NTP
-    rather than at the provider configuration (#5539).
+    The token comes straight from the token endpoint, so a stale one is far
+    more likely to mean the two clocks disagree than a replay; it gets its own
+    login-error code so the operator is pointed at NTP rather than at the
+    provider configuration (#5539). The wording says the window does not match
+    this host's clock, not that the clock is certainly wrong.
     """
 
 
@@ -255,7 +257,9 @@ async def exchange_code(
             # Not "must be a NumericDate": a malformed claim is not skew.
             and ("future" in str(exc) or "not yet valid" in str(exc))
         ):
-            raise OIDCClockSkewError(f"ID token invalid (clock skew?): {exc}") from exc
+            raise OIDCClockSkewError(
+                f"ID token invalid (its time window does not match this host's clock): {exc}"
+            ) from exc
         raise OIDCServiceError(f"ID token invalid: {exc}") from exc
 
     claims = token.claims
