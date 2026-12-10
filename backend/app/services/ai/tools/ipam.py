@@ -1415,7 +1415,6 @@ def _footprint_anchor(args: FindHostFootprintArgs) -> dict[str, Any]:
 
 @register_tool(
     name="find_host_footprint",
-    honours_token_binding=True,
     permission=("read", "subnet"),
     description=(
         "Everything IPAM, DNS and DHCP hold for one host, without changing anything: its "
@@ -1432,12 +1431,16 @@ def _footprint_anchor(args: FindHostFootprintArgs) -> dict[str, Any]:
 async def find_host_footprint(
     db: AsyncSession, user: User, args: FindHostFootprintArgs
 ) -> dict[str, Any]:
+    from fastapi import HTTPException  # noqa: PLC0415
+
     from app.api.v1.ipam.host_footprint import build_footprint  # noqa: PLC0415
 
     try:
         fp = await build_footprint(db, user, **_footprint_anchor(args))
     except ValueError as exc:
         return {"error": str(exc)}
+    except HTTPException as exc:  # a subnet- or zone-bound token
+        return {"error": str(exc.detail)}
     return {
         "count": len(fp.items),
         "truncated": fp.truncated,

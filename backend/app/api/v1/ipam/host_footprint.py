@@ -50,7 +50,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB, CurrentUser
 from app.api.v1.dhcp._audit import write_audit
-from app.core.permissions import user_has_permission
+from app.core.permissions import token_scoped_resource_ids, user_has_permission
 from app.models.dhcp import DHCPStaticAssignment
 from app.models.dns import DNSRecord
 from app.models.ipam import IPAddress
@@ -153,6 +153,24 @@ def _out(item: FootprintItem) -> FootprintItemOut:
     )
 
 
+def _refuse_bound_token(user: Any) -> None:
+    """403 for an API token bound to specific subnets or zones.
+
+    A footprint is found by MAC / name / IP across every subnet and zone, and
+    its rows (and the ids a decommission names) are not scoped to one
+    instance, so a bound token is refused rather than handed rows outside its
+    grant. Sessions, unbound tokens and wildcard grants pass.
+    """
+    if any(token_scoped_resource_ids(user, rt) is not None for rt in ("subnet", "dns_zone")):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "API token is bound to specific subnets or zones; a host footprint "
+                "spans them all and needs a credential that is not"
+            ),
+        )
+
+
 def _refuse(item: FootprintItem, kind: str, reason: str) -> None:
     item.selectable = False
     item.refusal = reason
@@ -219,6 +237,7 @@ async def build_footprint(
     hostname: str | None = None,
 ) -> Footprint:
     """The footprint with each row's selectability for ``user`` filled in."""
+    _refuse_bound_token(user)
     fp = await gather_footprint(db, user, address_id=address_id, ip=ip, mac=mac, hostname=hostname)
     await _annotate_permissions(db, user, fp)
     return fp
@@ -488,6 +507,7 @@ async def decommission_host_route(
 ) -> DecommissionResponse:
     """Remove the ticked rows of a host's footprint through the normal delete
     paths. See the module docstring for the refuse-first, per-row semantics."""
+    _refuse_bound_token(current_user)
     return await decommission_host(
         db,
         current_user,

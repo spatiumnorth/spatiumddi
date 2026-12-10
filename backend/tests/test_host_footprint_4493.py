@@ -476,3 +476,39 @@ def test_no_underlying_delete_is_approval_gated() -> None:
     removed_types = {"ip_address", "dns_record", "dhcp_static", "dhcp_mac_block"}
     assert not removed_types & GATEABLE_RESOURCE_TYPES
     assert not {rt for _a, rt in gateable_pairs()} & removed_types
+
+
+@pytest.mark.asyncio
+async def test_bound_token_is_refused_on_preview_and_decommission(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A subnet- or zone-bound token cannot reach rows outside its grant via a
+    host footprint (found by MAC / name across subnets) or a decommission body."""
+    from tests.test_token_path_scope_sweep import _owner, _token
+
+    headers, sid, zone, a, _b, _cname, _static, _block = await _host(client, db_session)
+    owner = await _owner(db_session)
+    sub_tok = await _token(
+        db_session, owner, [{"action": "*", "resource_type": "subnet", "resource_id": sid}]
+    )
+    zone_tok = await _token(
+        db_session,
+        owner,
+        [{"action": "*", "resource_type": "dns_zone", "resource_id": str(zone.id)}],
+    )
+    await db_session.commit()
+    for tok in (sub_tok, zone_tok):
+        h = {"Authorization": f"Bearer {tok}"}
+        r = await client.get(f"/api/v1/ipam/host-footprint?address_id={a['id']}", headers=h)
+        assert r.status_code == 403, r.text
+        r = await client.post(
+            "/api/v1/ipam/host-footprint/decommission",
+            json={
+                "address_id": a["id"],
+                "items": [{"kind": "ip_address", "id": a["id"], "version": "x"}],
+            },
+            headers=h,
+        )
+        assert r.status_code == 403, r.text
+    row = await db_session.get(IPAddress, uuid.UUID(a["id"]))
+    assert row is not None and row.status != "orphan"
