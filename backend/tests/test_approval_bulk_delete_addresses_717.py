@@ -21,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.alerts import AlertEvent, AlertRule
 from app.models.change_request import ApprovalPolicy, ChangeRequest
+from app.models.dhcp import DHCPScope, DHCPServerGroup, DHCPStaticAssignment
 from app.models.ipam import IPAddress, Subnet
 from app.services.alerts import (
     RULE_TYPE_CHANGE_REQUEST_PENDING,
@@ -366,3 +367,87 @@ async def test_pending_alert_silent_with_module_off(
 
     await _enable_module(db_session, enabled=False)
     assert await _matching_change_request_pending_subjects(db_session, rule) == []
+
+
+async def test_request_holds_only_what_the_requester_may_delete(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A requester without ``delete`` on reservations cannot use a broader approver."""
+    await _enable_module(db_session)
+    await _policy(db_session)
+    subnet = await _subnet(db_session, "10.0.5.0/24")
+    plain = await _ips(db_session, subnet, 2)
+    linked = IPAddress(subnet_id=subnet.id, address="10.0.5.99", status="static_dhcp")
+    db_session.add(linked)
+    grp = DHCPServerGroup(name=f"g-{uuid.uuid4().hex[:6]}")
+    db_session.add(grp)
+    await db_session.flush()
+    scope = DHCPScope(group_id=grp.id, subnet_id=subnet.id, is_active=True)
+    db_session.add(scope)
+    await db_session.flush()
+    db_session.add(
+        DHCPStaticAssignment(
+            scope_id=scope.id,
+            ip_address="10.0.5.99",
+            mac_address="aa:bb:cc:00:11:22",
+            hostname="printer",
+            ip_address_id=linked.id,
+        )
+    )
+    await db_session.flush()
+    _, rtoken = await _user(db_session, name="r", permissions=_REQUESTER_PERMS)
+    _, atoken = await _user(
+        db_session,
+        name="a",
+        permissions=[*_APPROVER_PERMS, {"action": "delete", "resource_type": "dhcp_static"}],
+    )
+
+    r = await _bulk(client, rtoken, [*plain, linked])
+    assert r.status_code == 202, r.text
+    cr_id = r.json()["change_request_id"]
+    cr = await db_session.get(ChangeRequest, uuid.UUID(cr_id))
+    assert cr is not None
+    assert sorted(cr.args["ip_ids"]) == sorted(str(i.id) for i in plain)
+
+    a = await client.post(
+        f"/api/v1/change-requests/{cr_id}/approve", headers=_auth(atoken), json={}
+    )
+    assert a.status_code == 200, a.text
+    assert [await _status(db_session, i) for i in plain] == ["orphan"] * 2
+    assert await _status(db_session, linked) == "static_dhcp"
+
+    # Nothing the requester may delete: nothing is queued, nothing deleted.
+    before = await _cr_count(db_session)
+    r2 = await _bulk(client, rtoken, [linked])
+    assert r2.status_code == 200, r2.text
+    assert r2.json()["deleted_count"] == 0
+    assert await _cr_count(db_session) == before
+    assert await _status(db_session, linked) == "static_dhcp"
+
+
+async def test_a_changed_list_can_still_be_rejected_or_resubmitted(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    await _enable_module(db_session)
+    await _policy(db_session)
+    ips = await _ips(db_session, await _subnet(db_session, "10.0.5.0/24"), 3)
+    _, rtoken = await _user(db_session, name="r", permissions=_REQUESTER_PERMS)
+    _, atoken = await _user(db_session, name="a", permissions=_APPROVER_PERMS)
+
+    cr_id = (await _bulk(client, rtoken, ips)).json()["change_request_id"]
+    await db_session.delete(ips[0])
+    await db_session.flush()
+    hdr = _auth(atoken)
+    assert (
+        await client.post(f"/api/v1/change-requests/{cr_id}/approve", headers=hdr, json={})
+    ).status_code == 409
+    rej = await client.post(
+        f"/api/v1/change-requests/{cr_id}/reject", headers=hdr, json={"decision_note": "stale"}
+    )
+    assert rej.status_code == 200 and rej.json()["state"] == "rejected"
+
+    # Re-submitted with the current list, it approves.
+    cr2 = (await _bulk(client, rtoken, ips[1:])).json()["change_request_id"]
+    ok = await client.post(f"/api/v1/change-requests/{cr2}/approve", headers=hdr, json={})
+    assert ok.status_code == 200, ok.text
+    assert [await _status(db_session, i) for i in ips[1:]] == ["orphan"] * 2
