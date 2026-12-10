@@ -73,6 +73,9 @@ _NOT_SECRETS: dict[tuple[str, str], str] = {
     ("e911_resolution_log", "caller_key"): (
         "E911 trail budget caller: an API token id, user id or source IP, never a token value"
     ),
+    ("dns_query_log_counter", "key"): (
+        "per-minute query counter key: a qtype, rcode, client IP or query name, never a credential"
+    ),
     ("cutover_checklist_item", "key"): "checklist item identifier",
     ("dhcp_server_scope_state", "config_hash"): "config digest",
     ("dns_ingest_snapshot", "record_keys"): "record name, type and value as served in DNS",
