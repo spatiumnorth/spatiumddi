@@ -71,6 +71,7 @@ from app.models.dhcp import (
 )
 from app.models.ipam import IPAddress, Subnet, SubnetDomain
 from app.services.dhcp.config_bundle import build_config_bundle
+from app.services.ipam.holds import hold_conflicts
 from app.services.ipam.subnet_boundary import (
     boundary_addresses,
     boundary_host_conflicts,
@@ -430,6 +431,13 @@ async def preview_subnet_merge(
                 )
             )
 
+    # A merged CIDR must not take a CIDR held for a future project (#4492).
+    if merged is not None:
+        conflicts.extend(
+            MergeConflict(type="subnet_hold", detail=d)
+            for d in await hold_conflicts(db, sources[0].space_id, str(merged))
+        )
+
     # Metadata compatibility.
     conflicts.extend(_check_metadata_compat(sources))
     carry_conflicts, carry_warnings = merge_conflicts_and_warnings(sources)
@@ -516,6 +524,36 @@ async def preview_subnet_merge(
                     f"{len(scopes)} DHCP scope(s) found across the source "
                     "subnets. Merge supports at most one scope per merge "
                     "set in V1 — delete or relocate the others first."
+                ),
+            )
+        )
+
+    # A scope in the Trash on a source is not carried (the soft-delete
+    # filter hides it above), so the source's delete would take it by the
+    # FK cascade with its pools and reservations, past any Restore (#5131).
+    trashed = (
+        (
+            await db.execute(
+                select(DHCPScope.id, DHCPScope.name)
+                .where(
+                    DHCPScope.subnet_id.in_([s.id for s in sources]),
+                    DHCPScope.deleted_at.is_not(None),
+                )
+                .execution_options(include_deleted=True)
+            )
+        )
+        .tuples()
+        .all()
+    )
+    for trashed_id, trashed_name in trashed:
+        conflicts.append(
+            MergeConflict(
+                type="dhcp_scope_in_trash",
+                detail=(
+                    f"DHCP scope {trashed_name!r} ({trashed_id}) is in the Trash on "
+                    "a source subnet and would be permanently deleted with it. "
+                    "Restore it (Administration, Trash) or delete it "
+                    "permanently there first."
                 ),
             )
         )
@@ -809,7 +847,9 @@ async def commit_subnet_merge(
     # Address sets, the OT zone and the SET NULL links follow the merged
     # subnet (#3957): nothing keyed to a source is RESTRICT, so whatever is
     # not carried here goes with the delete below.
-    await carry_for_merge(db, [s.id for s in sources], target.id, merged_subnet.id)
+    services_carried = await carry_for_merge(
+        db, [s.id for s in sources], target.id, merged_subnet.id
+    )
 
     # Delete sources last.
     deleted_ids: list[uuid.UUID] = []
@@ -842,6 +882,10 @@ async def commit_subnet_merge(
         summary.append("Re-bound 1 DHCP scope to the merged subnet")
     if dhcp_servers_notified:
         summary.append(f"Notified {dhcp_servers_notified} DHCP server(s) to re-render config")
+    if services_carried:
+        summary.append(
+            f"Moved {services_carried} network service attachment(s) onto the merged subnet"
+        )
 
     logger.info(
         "subnet_merged",

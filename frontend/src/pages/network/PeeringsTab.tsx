@@ -1,4 +1,5 @@
 import { armRemovalFocus } from "@/components/ui/focus-return";
+import { ListEmpty } from "@/components/ui/list-read-error";
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -333,7 +334,7 @@ export function PeeringsTab({ asnId }: { asnId: string }) {
     perms.can("delete", "manage_asns"),
     "Requires delete permission on ASNs",
   );
-  const { data: peerings = [] } = useQuery({
+  const { data: peerings = [], error: peeringsError } = useQuery({
     queryKey: ["asn-peerings", asnId],
     queryFn: () => asnsApi.listPeerings({ asn_id: asnId }),
   });
@@ -376,7 +377,9 @@ export function PeeringsTab({ asnId }: { asnId: string }) {
 
       {peerings.length === 0 ? (
         <p className="rounded-lg border p-8 text-center text-sm text-muted-foreground">
-          No BGP peerings recorded for this ASN.
+          <ListEmpty error={peeringsError} what="the BGP peerings">
+            No BGP peerings recorded for this ASN.
+          </ListEmpty>
         </p>
       ) : (
         <div className="rounded-lg border">

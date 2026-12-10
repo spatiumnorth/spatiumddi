@@ -23,6 +23,7 @@
     "multicast_membership": "multicast memberships",
     "ot_device": "OT devices",
     "ot_zone": "OT zones",
+    "subnet_hold": "subnet holds",
     "subnet_plan": "subnet plans",
     "vlan_mapping": "VLAN mappings"
   },
@@ -38,6 +39,7 @@
     "dns_record_op": "queued record operations for agents; transient",
     "dns_server": "the group delete is refused while it holds servers, so it never cascades",
     "dns_server_runtime_state": "per-server runtime status reported by an agent, not operator-entered",
+    "dns_secondary_zone_state": "per-secondary transfer status reported by an agent, not operator-entered",
     "dns_server_zone_state": "per-server zone sync status reported by an agent, not operator-entered",
     "dns_trust_anchor": "validation trust anchors held on the group's views; part of the view's configuration",
     "erl_binding": "the delete is refused while an E911 location binding names the row, so it never cascades",
@@ -82,7 +84,12 @@
     "ip_space": {
       "root": "ip_space",
       "includes": ["ip_block"],
-      "tables": ["subnet_plan", "vlan_mapping", "av_reserved_range"],
+      "tables": [
+        "subnet_plan",
+        "vlan_mapping",
+        "av_reserved_range",
+        "subnet_hold"
+      ],
       "extra": []
     },
     "multicast_group": {

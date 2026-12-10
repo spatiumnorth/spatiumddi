@@ -26,12 +26,19 @@ const api = {
   update: vi.fn(),
   del: vi.fn(),
   test: vi.fn(),
+  dhcpGroups: vi.fn(),
+  dhcpServers: vi.fn(),
 };
 
 vi.mock("@/lib/api", async () => {
   const actual = await vi.importActual<typeof import("@/lib/api")>("@/lib/api");
   return {
     ...actual,
+    dhcpApi: {
+      ...actual.dhcpApi,
+      listGroups: () => api.dhcpGroups(),
+      listServers: () => api.dhcpServers(),
+    },
     settingsApi: {
       ...actual.settingsApi,
       listAuditTargets: () => api.list(),
@@ -101,6 +108,8 @@ afterEach(() => {
   api.update.mockReset();
   api.del.mockReset();
   api.test.mockReset();
+  api.dhcpGroups.mockReset();
+  api.dhcpServers.mockReset();
 });
 
 describe("webhook secrets in the target form", () => {
@@ -298,11 +307,18 @@ describe("Test result wording (#4237)", () => {
       ),
     ).toBeTruthy();
     expect(screen.queryByText(/^delivered to/)).toBeNull();
+    // Announced politely, the UDP caveat included (#5358).
+    expect(screen.getByRole("status").textContent).toContain(
+      "delivery cannot be confirmed",
+    );
   });
 
   it("a confirmed delivery still says delivered", async () => {
     await runTest({ status: "ok", target: "collector" });
     expect(screen.getByText("delivered to collector")).toBeTruthy();
+    expect(screen.getByRole("status").textContent).toContain(
+      "delivered to collector",
+    );
   });
 });
 
@@ -342,7 +358,7 @@ describe("a Test result is announced (#4966)", () => {
     }
   });
 
-  it("does not announce a successful Test", async () => {
+  it("announces a successful Test politely, not as an alert (#5358)", async () => {
     api.test.mockResolvedValue({
       status: "ok",
       target: "collector.example.test",
@@ -365,5 +381,112 @@ describe("a Test result is announced (#4966)", () => {
     });
     await screen.findByText(/delivered to/);
     expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("status").textContent).toContain("delivered to");
+  });
+});
+
+describe("a format that cannot carry a log stream (#5136)", () => {
+  const SYSLOG = {
+    ...TARGET,
+    kind: "syslog",
+    host: "192.0.2.20",
+    url_set: false,
+    url_display: null,
+    auth_header_set: false,
+    stream_dns_query_log: true,
+  } as unknown as AuditForwardTarget;
+
+  it("draws the stream boxes unticked, says saving turns them off, and saves the format alone", async () => {
+    api.list.mockResolvedValue([SYSLOG]);
+    api.update.mockResolvedValue(SYSLOG);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <AuditForwardTargets isSuperadmin />
+      </QueryClientProvider>,
+    );
+    await screen.findByText("collector");
+    fireEvent.click(screen.getByTitle("Edit"));
+    const dnsBox = (await screen.findByLabelText(
+      "Forward the DNS query log",
+    )) as HTMLInputElement;
+    expect(dnsBox.checked).toBe(true);
+    fireEvent.change(screen.getByDisplayValue("RFC 5424 + JSON"), {
+      target: { value: "rfc5424_cef" },
+    });
+    expect(dnsBox.disabled).toBe(true);
+    expect(dnsBox.checked).toBe(false);
+    expect(
+      screen.getByText(/saving in this format turns them off/),
+    ).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByText("Save"));
+    });
+    expect(api.update).toHaveBeenCalledWith("t1", { format: "rfc5424_cef" });
+  });
+  it("says a switch to a webhook turns the stream off (#5136)", async () => {
+    api.list.mockResolvedValue([SYSLOG]);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <AuditForwardTargets isSuperadmin />
+      </QueryClientProvider>,
+    );
+    await screen.findByText("collector");
+    fireEvent.click(screen.getByTitle("Edit"));
+    await screen.findByLabelText("Forward the DNS query log");
+    expect(screen.queryByRole("note")).toBeNull();
+    fireEvent.change(screen.getByDisplayValue("Syslog"), {
+      target: { value: "webhook" },
+    });
+    expect(screen.queryByLabelText("Forward the DNS query log")).toBeNull();
+    expect(screen.getByRole("note").textContent).toMatch(
+      /turns off its DNS query log stream/,
+    );
+  });
+});
+
+describe("a stream filter naming a deleted group (#5219)", () => {
+  it("shows the stored id as deleted and lets the operator clear it", async () => {
+    const gone = "11111111-1111-4111-8111-111111111111";
+    const t = {
+      ...TARGET,
+      kind: "syslog" as const,
+      host: "192.0.2.10",
+      url_set: false,
+      auth_header_set: false,
+      stream_dhcp_activity_log: true,
+      log_stream_filters: { dhcp_server_group_ids: [gone] },
+    };
+    api.list.mockResolvedValue([t]);
+    api.update.mockResolvedValue(t);
+    api.dhcpGroups.mockResolvedValue([
+      { id: "22222222-2222-4222-8222-222222222222", name: "other" },
+    ]);
+    api.dhcpServers.mockResolvedValue([]);
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <AuditForwardTargets isSuperadmin />
+      </QueryClientProvider>,
+    );
+    await screen.findByTitle("Edit");
+    fireEvent.click(screen.getByTitle("Edit"));
+    const stale = await screen.findByTestId("stale-filter-id");
+    expect(stale.textContent).toContain(gone);
+    expect(stale.textContent).toContain("(deleted)");
+    fireEvent.click(stale.querySelector("input") as HTMLInputElement);
+    await act(async () => {
+      fireEvent.click(screen.getByText("Save"));
+    });
+    expect(api.update).toHaveBeenCalledWith("t1", {
+      log_stream_filters: null,
+    });
   });
 });

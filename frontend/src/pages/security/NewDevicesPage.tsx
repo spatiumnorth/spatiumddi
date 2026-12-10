@@ -1,3 +1,4 @@
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -375,7 +376,10 @@ export function NewDevicesPage() {
           <span>{actionNotice}</span>
           <button
             type="button"
-            onClick={() => setActionNotice(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setActionNotice(null);
+            }}
             className="text-emerald-700/70 hover:text-emerald-700 dark:text-emerald-400/70"
           >
             Dismiss

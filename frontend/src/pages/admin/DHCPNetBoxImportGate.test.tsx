@@ -88,7 +88,7 @@ describe("DHCP + NetBox import follow the API's superadmin gate", () => {
     signInAs("viewer");
     await show(<DHCPImportPage />);
     for (const tab of [/^ISC DHCP/, /^Kea/, /^Windows DHCP/]) {
-      fireEvent.click(screen.getByRole("button", { name: tab }));
+      fireEvent.click(screen.getByRole("tab", { name: tab }));
       await act(async () => {});
       const b = screen.getByRole("button", { name: /Preview import/ });
       expect((b as HTMLButtonElement).disabled).toBe(true);

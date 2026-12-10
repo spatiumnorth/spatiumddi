@@ -160,7 +160,11 @@ function VerboseBootCard() {
     queryFn: settingsApi.get,
   });
   const isSuperadmin = me?.is_superadmin ?? false;
-  const mode = settings?.console_mode ?? "dashboard";
+  // `console_mode` is outside the public subset `GET /settings` answers a
+  // caller without read on `settings` (#4933), such as the Appliance
+  // Operator. Its absence is not "dashboard": draw no mode as active (#5209).
+  const unreadable = !!settings && settings.console_mode === undefined;
+  const mode = settings?.console_mode;
   const save = useMutation({
     mutationFn: (v: "dashboard" | "verbose_dashboard" | "text_console") =>
       settingsApi.update({ console_mode: v }),
@@ -224,6 +228,12 @@ function VerboseBootCard() {
         <p className="rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-700 dark:text-amber-400">
           Saved — applies on the next reboot. Reboot the appliance (Maintenance
           tab) to switch the console now.
+        </p>
+      )}
+      {unreadable && (
+        <p role="status" className="text-xs text-muted-foreground">
+          You don&apos;t have permission to see which boot console this
+          appliance uses (needs read on settings).
         </p>
       )}
       {!isSuperadmin && (

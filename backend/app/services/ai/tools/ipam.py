@@ -39,8 +39,10 @@ from app.models.network import NetworkDevice
 from app.models.network_service import NetworkService
 from app.models.overlay import OverlayNetwork
 from app.models.vrf import VRF
+from app.services.ai.operations_writes import PopulateIpamFromDnsArgs
 from app.services.ai.tools.base import register_tool, tool_permission_allows
 from app.services.ai.tools.scope import token_allows_subnet, token_subnet_ids, token_zone_ids
+from app.services.icons import refresh_overrides, resolve_ip_icon
 from app.services.integration_ownership import owning_integration
 from app.services.ipam.host_name import current_fqdn, fqdn_matches
 from app.services.ipam.live_address import live_subnet_clause
@@ -717,6 +719,14 @@ async def find_stale_ips(db: AsyncSession, user: User, args: FindStaleIPsArgs) -
 # ── find_ip ───────────────────────────────────────────────────────────
 
 
+def _effective_icon(ip: IPAddress) -> str | None:
+    """What the UI draws for this address (#5022): explicit, else the device
+    class / IP role default. The tools refresh the operator overrides first."""
+    return resolve_ip_icon(
+        icon=ip.icon, device_class=ip.device_class, device_type=ip.device_type, role=ip.role
+    ).icon
+
+
 class FindIPArgs(BaseModel):
     address: str = Field(
         description=(
@@ -759,6 +769,7 @@ async def find_ip(db: AsyncSession, user: User, args: FindIPArgs) -> dict[str, A
     ]
     if not rows:
         return {"matches": []}
+    await refresh_overrides(db)
     # OUI vendor enrichment — bulk_lookup_vendors short-circuits to {}
     # when the lookup feature is disabled, so this is a no-op cost on
     # deployments that haven't seeded the OUI table.
@@ -785,12 +796,15 @@ async def find_ip(db: AsyncSession, user: User, args: FindIPArgs) -> dict[str, A
                 "hostname": ip.hostname,
                 "fqdn": current_fqdn(ip.hostname, ip.fqdn),
                 "mac_address": str(ip.mac_address) if ip.mac_address else None,
+                "duid": ip.duid,
                 "mac_vendor": vendor,
                 "is_voip_phone": is_voip_phone_vendor(vendor),
                 "description": ip.description,
                 "last_seen_at": ip.last_seen_at.isoformat() if ip.last_seen_at else None,
                 "last_seen_method": ip.last_seen_method,
                 "tags": ip.tags or {},
+                "icon": ip.icon,
+                "effective_icon": _effective_icon(ip),
             }
         )
     return {"matches": out}
@@ -896,6 +910,7 @@ async def find_ip_addresses(
     stmt = stmt.order_by(IPAddress.address).limit(args.limit)
 
     rows = (await db.execute(stmt)).all()
+    await refresh_overrides(db)
     ip_objs = [r[0] for r in rows]
     vendors = await bulk_lookup_vendors(
         db, [str(ip.mac_address) if ip.mac_address else None for ip in ip_objs]
@@ -921,6 +936,8 @@ async def find_ip_addresses(
                 "subnet_name": sub_name or None,
                 "space_name": sp_name or None,
                 "tags": ip.tags or {},
+                "icon": ip.icon,
+                "effective_icon": _effective_icon(ip),
             }
         )
     return {"matches": matches, "returned": len(matches), "capped": len(matches) >= args.limit}
@@ -1071,7 +1088,8 @@ _TAG_KIND_TABLE: dict[str, tuple[type, bool, Any]] = {
         lambda r: {
             "id": str(r.id),
             "ip_address": str(r.ip_address),
-            "mac_address": str(r.mac_address),
+            "mac_address": str(r.mac_address) if r.mac_address else None,
+            "duid": r.duid,
             "hostname": r.hostname,
             "tags": r.tags or {},
         },
@@ -1309,6 +1327,92 @@ async def find_address_sets(
     ]
 
 
+class FindSubnetHoldsArgs(BaseModel):
+    expired: bool | None = Field(
+        default=None, description="True: only active holds past their expiry date."
+    )
+    expiring_within_days: int | None = Field(
+        default=None, ge=0, le=3650, description="Only holds expiring within N days."
+    )
+    include_closed: bool = Field(default=False, description="Also list converted / released holds.")
+    limit: int = Field(default=200, ge=1, le=1000)
+
+
+@register_tool(
+    name="find_subnet_holds",
+    permission=("read", "subnet"),
+    description=(
+        "List CIDRs held for a future project (#4492): network, reason, owner, "
+        "expiry and whether the hold has expired. An expired hold still blocks "
+        "allocation until released or converted."
+    ),
+    args_model=FindSubnetHoldsArgs,
+    category="ipam",
+)
+async def find_subnet_holds(
+    db: AsyncSession, user: User, args: FindSubnetHoldsArgs
+) -> list[dict[str, Any]]:
+    from datetime import UTC, datetime, timedelta  # noqa: PLC0415
+
+    from app.models.subnet_hold import SubnetHold  # noqa: PLC0415
+
+    now = datetime.now(UTC)
+    stmt = select(SubnetHold)
+    if not args.include_closed:
+        stmt = stmt.where(SubnetHold.status == "active")
+    if args.expired:
+        stmt = stmt.where(SubnetHold.expires_at.is_not(None), SubnetHold.expires_at <= now)
+    if args.expiring_within_days is not None:
+        stmt = stmt.where(
+            SubnetHold.expires_at.is_not(None),
+            SubnetHold.expires_at <= now + timedelta(days=args.expiring_within_days),
+        )
+    stmt = stmt.order_by(SubnetHold.network, SubnetHold.id).limit(args.limit)
+    rows = (await db.execute(stmt)).scalars().all()
+    return [
+        {
+            "id": str(h.id),
+            "network": str(h.network),
+            "space_id": str(h.space_id),
+            "reason": h.reason,
+            "status": h.status,
+            "expires_at": h.expires_at.isoformat() if h.expires_at else None,
+            "expired": h.status == "active" and h.expires_at is not None and h.expires_at <= now,
+            "owner_user_id": str(h.owner_user_id) if h.owner_user_id else None,
+            "owner_group_id": str(h.owner_group_id) if h.owner_group_id else None,
+        }
+        for h in rows
+    ]
+
+
+class CountSubnetHoldsArgs(BaseModel):
+    pass
+
+
+@register_tool(
+    name="count_subnet_holds",
+    permission=("read", "subnet"),
+    description="Count of active subnet holds and how many are past their expiry date.",
+    args_model=CountSubnetHoldsArgs,
+    category="ipam",
+)
+async def count_subnet_holds(
+    db: AsyncSession, user: User, args: CountSubnetHoldsArgs
+) -> dict[str, Any]:
+    from datetime import UTC, datetime  # noqa: PLC0415
+
+    from app.models.subnet_hold import SubnetHold  # noqa: PLC0415
+
+    now = datetime.now(UTC)
+    rows = (
+        await db.execute(select(SubnetHold.expires_at).where(SubnetHold.status == "active"))
+    ).all()
+    return {
+        "active": len(rows),
+        "expired": sum(1 for (e,) in rows if e is not None and e <= now),
+    }
+
+
 class CountAddressSetsArgs(BaseModel):
     pass
 
@@ -1400,3 +1504,43 @@ async def find_ip_hygiene_findings(
         squat_days=args.squat_days,
         limit=args.limit,
     )
+
+
+# ── Populate IPAM from DNS — read-only preview (#2251) ────────────────
+
+
+@register_tool(
+    name="preview_populate_ipam_from_dns",
+    honours_token_binding=True,
+    permission=("write", "subnet"),
+    description=(
+        "Preview what 'populate IPAM from existing DNS records' would do, WITHOUT doing it: "
+        "which A / AAAA records in the chosen zones would become new IPAM addresses, which "
+        "would be linked to an address that already exists, and which are held back "
+        "(conflicting names, DDNS / DHCP-registered dynamic records, records outside every "
+        "subnet). Pass exactly one of space_id / block_id / subnet_id and optionally "
+        "zone_ids. Read-only; the commit writes no DNS either. Applying it is "
+        "propose_populate_ipam_from_dns or the IPAM UI."
+    ),
+    args_model=PopulateIpamFromDnsArgs,
+    category="ipam",
+)
+async def preview_populate_ipam_from_dns(
+    db: AsyncSession, user: User, args: PopulateIpamFromDnsArgs
+) -> dict[str, Any]:
+    from app.services.ai.operations_writes import populate_ipam_from_dns_plan  # noqa: PLC0415
+    from app.services.ipam.populate_from_dns import PopulateError  # noqa: PLC0415
+
+    try:
+        plan, _opts = await populate_ipam_from_dns_plan(db, user, args)
+    except PopulateError as exc:
+        return {"error": exc.detail}
+    return {
+        "records_scanned": plan.records_scanned,
+        "subnets_in_scope": plan.subnets_in_scope,
+        "counts": plan.counts(),
+        "reasons": plan.reasons(),
+        "dynamic_unknown": plan.dynamic_unknown,
+        "outside_subnet_groups": plan.outside[:50],
+        "sample": [e.as_dict() for e in plan.entries[:50]],
+    }

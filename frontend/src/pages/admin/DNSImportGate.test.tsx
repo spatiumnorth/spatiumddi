@@ -94,7 +94,7 @@ async function startControls(): Promise<HTMLButtonElement[]> {
     /^Technitium/,
     /^Windows DNS/,
   ]) {
-    fireEvent.click(screen.getByRole("button", { name: tab }));
+    fireEvent.click(screen.getByRole("tab", { name: tab }));
     await act(async () => {});
     found.push(
       ...(screen.queryAllByRole("button", {

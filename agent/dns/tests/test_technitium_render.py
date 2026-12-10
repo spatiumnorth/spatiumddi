@@ -1264,8 +1264,8 @@ def test_sync_tsig_keys_wire_format(tmp_path: Path) -> None:
             {"name": "k2", "secret": "s2", "algorithm": "HMAC-SHA512"},
         ],
     )
-    assert calls[0][2] == "settings/set"
-    assert calls[0][3]["tsigKeys"] == "k1|s1|hmac-sha256|k2|s2|hmac-sha512"
+    assert calls[-1][2] == "settings/set"
+    assert calls[-1][3]["tsigKeys"] == "k1|s1|hmac-sha256|k2|s2|hmac-sha512"
 
 
 def test_sync_tsig_keys_drops_unsupported_algorithm(tmp_path: Path) -> None:
@@ -1278,7 +1278,7 @@ def test_sync_tsig_keys_drops_unsupported_algorithm(tmp_path: Path) -> None:
             {"name": "good", "secret": "s", "algorithm": "hmac-sha256"},
         ],
     )
-    assert calls[0][3]["tsigKeys"] == "good|s|hmac-sha256"
+    assert calls[-1][3]["tsigKeys"] == "good|s|hmac-sha256"
 
 
 def test_get_zone_records_filters_daemon_managed_apex(tmp_path: Path) -> None:
@@ -2555,7 +2555,7 @@ def test_empty_tsig_key_set_is_pushed(tmp_path: Path) -> None:
     d = TechnitiumDriver(state_dir=tmp_path)
     calls = _install_fake_request(d, lambda *_: {"status": "ok"})
     d._sync_tsig_keys("t", [])
-    assert calls and calls[0][3]["tsigKeys"] == ""
+    assert calls and calls[-1][3]["tsigKeys"] == ""
 
 
 def test_doh_path_override_warns_because_it_is_unsupported(tmp_path: Path) -> None:
@@ -3121,11 +3121,9 @@ def test_render_apex_declared_ns_records_win(tmp_path: Path) -> None:
     assert [r["domain"] for r in out["records"] if r["type"] == "NS"] == ["sub.example.test"]
 
 
-def test_render_apex_absent_when_zone_sets_nothing(tmp_path: Path) -> None:
-    """A zone with no Primary NS or Admin Email keeps the daemon's apex
-    untouched — the behaviour before the apex was managed. The bundle ships
-    every zone's SOA timers since #1171 (the defaults, here), so they alone
-    must not make an apex."""
+def test_render_apex_carries_timers_when_zone_sets_no_names(tmp_path: Path) -> None:
+    """A zone with no Primary NS or Admin Email (an auto-created reverse zone)
+    keeps the daemon's names but still gets its SOA timers and TTL (#1774)."""
     out = _render_zone(
         tmp_path,
         {
@@ -3139,10 +3137,12 @@ def test_render_apex_absent_when_zone_sets_nothing(tmp_path: Path) -> None:
             "records": [],
         },
     )
-    assert "apex" not in out
-    out = _render_zone(
-        tmp_path, {"name": "bare.test.", "type": "primary", "ttl": 3600, "records": []}
-    )
+    assert out["apex"] == {
+        "ns": [],
+        "soa": {"refresh": 3600, "retry": 600, "expire": 86400, "minimum": 300},
+        "ttl": 3600,
+    }
+    out = _render_zone(tmp_path, {"name": "bare.test.", "type": "primary", "records": []})
     assert "apex" not in out
 
 
@@ -4354,7 +4354,7 @@ def test_every_algorithm_technitium_accepts_is_installed(tmp_path: Path, algorit
     d = TechnitiumDriver(state_dir=tmp_path)
     calls = _install_fake_request(d, lambda *_: {"status": "ok"})
     d._sync_tsig_keys("t", [{"name": "k", "secret": "s", "algorithm": algorithm}])
-    assert calls[0][3]["tsigKeys"] == f"k|s|{algorithm}"
+    assert calls[-1][3]["tsigKeys"] == f"k|s|{algorithm}"
 
 
 def test_hmac_sha224_is_not_installed_or_pinned_and_is_reported(tmp_path: Path) -> None:
