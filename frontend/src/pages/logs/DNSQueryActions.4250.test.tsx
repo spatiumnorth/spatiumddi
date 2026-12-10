@@ -215,6 +215,7 @@ const ALL = [
   "read:dns_zone",
   "read:use_network_tools",
   "read:ip_address",
+  "read:subnet",
   "read:dhcp_server",
 ];
 
@@ -261,7 +262,7 @@ describe("Block domain", () => {
     const effect = screen.getByTestId("block-effect").textContent!;
     expect(effect).toContain("ads.tracker.example.com and every subdomain");
     expect(effect).toContain("Local blocks");
-    expect(effect).toContain("whole group dns-internal");
+    expect(effect).toContain("the whole group dns-internal");
     expect(effect).toContain("NXDOMAIN");
     fireEvent.click(
       screen.getByRole("button", {
@@ -651,6 +652,14 @@ describe("client panel", () => {
     await screen.findByTestId("client-lease");
     expect(screen.queryByTestId("client-ipam")).toBeNull();
     expect(api.searchAddresses).not.toHaveBeenCalled();
+  });
+
+  it("does not claim absence when the viewer cannot read subnets (#5524)", async () => {
+    grant(...ALL.filter((g) => g !== "read:subnet"));
+    show();
+    const ipam = await screen.findByTestId("client-ipam");
+    expect(ipam.textContent).not.toContain("Not in IPAM");
+    expect(ipam.textContent).toContain("No IPAM address you can see");
   });
 
   it("says so when both are out of reach", async () => {

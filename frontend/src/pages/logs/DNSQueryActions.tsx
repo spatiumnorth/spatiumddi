@@ -111,6 +111,9 @@ export function ClientPanel({ ip }: { ip: string | null }) {
   const { enabled: moduleOn } = useFeatureModules();
   const canIpam = perms.can("read", "ip_address");
   const canLease = perms.can("read", "dhcp_server") && moduleOn("core.dhcp");
+  // The address search only returns IPs in subnets the caller may read, so
+  // without read on subnets an empty result is not proof of absence (#5524).
+  const canSubnet = perms.can("read", "subnet");
 
   const ipamQ = useQuery({
     queryKey: ["dns-client-ipam", ip],
@@ -176,7 +179,11 @@ export function ClientPanel({ ip }: { ip: string | null }) {
                   </Link>
                 </>
               ) : (
-                <span className="text-muted-foreground">Not in IPAM</span>
+                <span className="text-muted-foreground">
+                  {canSubnet
+                    ? "Not in IPAM"
+                    : "No IPAM address you can see (needs read on subnets)"}
+                </span>
               )}
             </dd>
           </>
@@ -459,11 +466,11 @@ function MoreMenu({ row, triage }: { row: DNSQueryLogRow; triage: Triage }) {
 function scopeLabel(l: DNSBlockList, t: Triage, row: DNSQueryLogRow): string {
   const parts: string[] = [];
   for (const gid of l.applied_group_ids) {
-    parts.push(`whole group ${t.groupNames.get(gid) ?? gid.slice(0, 8)}`);
+    parts.push(`the whole group ${t.groupNames.get(gid) ?? gid.slice(0, 8)}`);
   }
   for (const vid of l.applied_view_ids) {
     parts.push(
-      vid === t.viewId && row.view ? `view ${row.view}` : "another view",
+      vid === t.viewId && row.view ? `the view ${row.view}` : "another view",
     );
   }
   return parts.join(", ") || "no group or view";
