@@ -11,6 +11,9 @@ import {
 import { usePermissions, permissionGate } from "@/hooks/usePermissions";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { FormError } from "@/components/ui/form-error";
+import { FreshEdit } from "@/components/FreshEdit";
+import { ListReadError } from "@/components/ui/list-read-error";
+import { changedFields } from "@/hooks/useFreshRow";
 import { HeaderButton } from "@/components/ui/header-button";
 import { Modal } from "@/components/ui/modal";
 import { Toggle } from "@/components/ui/toggle";
@@ -83,7 +86,6 @@ export function ReportSchedulesPanel() {
       setRemoving(null);
       qc.invalidateQueries({ queryKey: ["report-schedules"] });
     },
-    onError: (e) => setNotice(formatApiError(e, "Delete failed")),
   });
 
   if (!canRead) return null;
@@ -118,7 +120,7 @@ export function ReportSchedulesPanel() {
           </p>
         )}
         {list.isError ? (
-          <p className="text-xs text-destructive">Failed to load schedules.</p>
+          <ListReadError error={list.error} what="scheduled reports" />
         ) : items.length === 0 ? (
           <p className="text-xs text-muted-foreground">
             No scheduled reports yet.
@@ -154,6 +156,7 @@ export function ReportSchedulesPanel() {
                       "Never"
                     ) : (
                       <span
+                        role="status"
                         className={
                           s.last_status === "ok" ? "" : "text-destructive"
                         }
@@ -207,12 +210,28 @@ export function ReportSchedulesPanel() {
           </table>
         )}
       </div>
-      {editing !== null && (
+      {editing === "new" && (
         <ScheduleModal
-          existing={editing === "new" ? null : editing}
+          existing={null}
           kinds={kinds.data ?? []}
           onClose={() => setEditing(null)}
         />
+      )}
+      {editing !== null && editing !== "new" && (
+        <FreshEdit
+          row={editing}
+          queryKeys={[["report-schedules"]]}
+          title="Edit scheduled report"
+          onClose={() => setEditing(null)}
+        >
+          {(fresh) => (
+            <ScheduleModal
+              existing={fresh}
+              kinds={kinds.data ?? []}
+              onClose={() => setEditing(null)}
+            />
+          )}
+        </FreshEdit>
       )}
       <ConfirmModal
         open={removing !== null}
@@ -221,8 +240,14 @@ export function ReportSchedulesPanel() {
         confirmLabel="Delete"
         tone="destructive"
         loading={remove.isPending}
+        error={
+          remove.error ? formatApiError(remove.error, "Delete failed") : null
+        }
         onConfirm={() => removing && remove.mutate(removing.id)}
-        onClose={() => setRemoving(null)}
+        onClose={() => {
+          remove.reset();
+          setRemoving(null);
+        }}
       />
     </div>
   );
@@ -282,9 +307,12 @@ function ScheduleModal({
         smtp_target_id: smtp,
         enabled,
       };
-      return existing
-        ? reportSchedulesApi.update(existing.id, body)
-        : reportSchedulesApi.create(body);
+      if (!existing) return reportSchedulesApi.create(body);
+      // Only what the operator changed, against the row read on open (#4379).
+      const patch = changedFields(existing, body);
+      return Object.keys(patch).length === 0
+        ? Promise.resolve(existing)
+        : reportSchedulesApi.update(existing.id, patch);
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["report-schedules"] });

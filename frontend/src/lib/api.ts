@@ -12544,9 +12544,9 @@ export const reportSchedulesApi = {
     api
       .post<ReportScheduleRead>("/reports/schedules", body)
       .then((r) => r.data),
-  update: (id: string, body: ReportScheduleWrite) =>
+  update: (id: string, body: Partial<ReportScheduleWrite>) =>
     api
-      .put<ReportScheduleRead>(`/reports/schedules/${id}`, body)
+      .patch<ReportScheduleRead>(`/reports/schedules/${id}`, body)
       .then((r) => r.data),
   remove: (id: string) => api.delete(`/reports/schedules/${id}`),
   sendNow: (id: string) =>

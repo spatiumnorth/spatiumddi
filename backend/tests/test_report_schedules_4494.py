@@ -186,6 +186,35 @@ async def test_crud_audit_and_validation(client: AsyncClient, db_session, monkey
 
 
 @pytest.mark.asyncio
+async def test_patch_updates_only_sent_fields(client: AsyncClient, db_session, monkeypatch):
+    _, h = await _user(db_session, None, admin=True)
+    t = await _smtp_target(db_session, monkeypatch)
+    sid = (await client.post(BASE, json=_body(t), headers=h)).json()["id"]
+    before = (await client.get(f"{BASE}/{sid}", headers=h)).json()
+
+    r = await client.patch(f"{BASE}/{sid}", json={"hour_utc": 5}, headers=h)
+    assert r.status_code == 200, r.text
+    after = r.json()
+    assert after["hour_utc"] == 5
+    for k in ("name", "recipients", "cadence", "day_of_week", "format", "report_kind"):
+        assert after[k] == before[k]
+
+    # Cadence switch needs its day; with it, the other day is cleared.
+    assert (
+        await client.patch(f"{BASE}/{sid}", json={"cadence": "monthly"}, headers=h)
+    ).status_code == 422
+    r = await client.patch(
+        f"{BASE}/{sid}", json={"cadence": "monthly", "day_of_month": 4}, headers=h
+    )
+    assert r.status_code == 200 and r.json()["day_of_week"] is None
+    for bad in ({"name": None}, {"hour_utc": 99}, {"bogus": 1}, {"recipients": ["x"]}):
+        assert (await client.patch(f"{BASE}/{sid}", json=bad, headers=h)).status_code == 422
+    assert (
+        await client.patch(f"{BASE}/{uuid.uuid4()}", json={"hour_utc": 1}, headers=h)
+    ).status_code == 404
+
+
+@pytest.mark.asyncio
 async def test_rbac(client: AsyncClient, db_session, monkeypatch):
     t = await _smtp_target(db_session, monkeypatch)
     _, none_h = await _user(db_session, [])

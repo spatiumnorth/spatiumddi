@@ -14,7 +14,8 @@ from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field, field_validator, model_validator
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from sqlalchemy import func, select
 
 from app.api.deps import DB
@@ -93,6 +94,24 @@ class ReportScheduleBody(BaseModel):
                 raise ValueError("day_of_month (1-28) is required for a monthly schedule")
             self.day_of_week = None
         return self
+
+
+class ReportScheduleUpdate(BaseModel):
+    """PATCH body: any subset of the writable fields. Merged onto the stored
+    row and validated as a whole, so a cadence switch still needs its day."""
+
+    model_config = {"extra": "forbid"}
+
+    name: str | None = None
+    report_kind: ReportKindName | None = None
+    format: Literal["csv", "inline"] | None = None
+    cadence: Literal["weekly", "monthly"] | None = None
+    day_of_week: int | None = None
+    day_of_month: int | None = None
+    hour_utc: int | None = None
+    recipients: list[str] | None = None
+    smtp_target_id: uuid.UUID | None = None
+    enabled: bool | None = None
 
 
 class ReportScheduleRead(BaseModel):
@@ -321,6 +340,45 @@ async def update_report_schedule(
     old = _snapshot(row)
     # Whoever edits a schedule takes it over: reports render with the
     # current owner's permissions, so a saved edit is the owner's assertion.
+    row.owner_user_id = user.id
+    _apply(row, body)
+    _audit(db, user, "update", row, old=old, new=_snapshot(row))
+    await db.commit()
+    await db.refresh(row)
+    return _read(row)
+
+
+@router.patch("/schedules/{schedule_id}", response_model=ReportScheduleRead)
+async def patch_report_schedule(
+    schedule_id: uuid.UUID, patch: ReportScheduleUpdate, db: DB, user: Writer
+) -> ReportScheduleRead:
+    """Update only the fields sent, so an edit made from a stale copy of the
+    row cannot put back what another client saved since."""
+    row = await _get(db, schedule_id)
+    sent = patch.model_dump(exclude_unset=True)
+    merged: dict[str, Any] = {
+        "name": row.name,
+        "report_kind": row.report_kind,
+        "format": row.format,
+        "cadence": row.cadence,
+        "day_of_week": row.day_of_week,
+        "day_of_month": row.day_of_month,
+        "hour_utc": row.hour_utc,
+        "recipients": list(row.recipients),
+        "smtp_target_id": row.smtp_target_id,
+        "enabled": row.enabled,
+    }
+    for key, val in sent.items():
+        # Only the two day fields are nullable; null elsewhere is a bad body.
+        if val is None and key not in ("day_of_week", "day_of_month"):
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"{key} must not be null")
+        merged[key] = val
+    try:
+        body = ReportScheduleBody.model_validate(merged)
+    except ValidationError as e:
+        raise RequestValidationError(e.errors()) from e
+    await _check_body(db, user, body, self_id=row.id)
+    old = _snapshot(row)
     row.owner_user_id = user.id
     _apply(row, body)
     _audit(db, user, "update", row, old=old, new=_snapshot(row))
