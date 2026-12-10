@@ -26,10 +26,12 @@ import {
   type SiteRead,
   formatApiError,
 } from "@/lib/api";
+import { isAxiosError } from "axios";
 import { Modal } from "@/components/ui/modal";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, useFreshRow } from "@/hooks/useFreshRow";
+import { mergeMemberList } from "@/lib/keyedMerge";
 import {
   NEEDS_SUPERADMIN,
   permissionGate,
@@ -617,6 +619,64 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
           if (Object.keys(fields).length > 0) updates.push({ id, ...fields });
         }
         const addMembers = members.filter((m) => !m.id);
+        // Both lists are sets and the API stores a list as sent, so apply the
+        // operator's added and removed entries onto a fresh read rather than
+        // sending the list as read at open (#5387).
+        if (
+          diff.hc_expected_status_codes ||
+          updates.some((u) => u.serving_cidrs)
+        ) {
+          let now: DNSPool | undefined;
+          try {
+            now = await dnsApi.getPool(pool!.id);
+          } catch (e) {
+            if (isAxiosError(e) && e.response?.status === 404)
+              throw new Error(
+                "The pool was not found, and may have been deleted. Nothing was saved.",
+              );
+            throw new Error(
+              "Could not re-read the pool to check that nobody else changed its lists, so nothing was saved. Try again.",
+            );
+          }
+          if (!now)
+            throw new Error(
+              "The pool was not found, and may have been deleted.",
+            );
+          if (diff.hc_expected_status_codes) {
+            const merged = mergeMemberList(
+              pool!.hc_expected_status_codes,
+              diff.hc_expected_status_codes,
+              now.hc_expected_status_codes,
+            );
+            if (
+              JSON.stringify(merged) ===
+              JSON.stringify(now.hc_expected_status_codes)
+            )
+              delete diff.hc_expected_status_codes;
+            else diff.hc_expected_status_codes = merged;
+          }
+          for (const u of [...updates]) {
+            if (!u.serving_cidrs) continue;
+            const was = existing.get(u.id)!;
+            const cur = now.members.find((m) => m.id === u.id);
+            if (!cur)
+              throw new Error(
+                `Member ${was.address} was removed by someone else since this dialog opened. Nothing was saved. Close the dialog and open it again to see the current pool.`,
+              );
+            const merged = mergeMemberList(
+              was.serving_cidrs ?? [],
+              u.serving_cidrs,
+              cur.serving_cidrs ?? [],
+            );
+            if (
+              JSON.stringify(merged) === JSON.stringify(cur.serving_cidrs ?? [])
+            )
+              delete u.serving_cidrs;
+            else u.serving_cidrs = merged;
+            if (Object.keys(u).length === 1)
+              updates.splice(updates.indexOf(u), 1);
+          }
+        }
         // Nothing changed: no request, as before.
         if (
           Object.keys(diff).length === 0 &&

@@ -183,7 +183,8 @@ def _row_display(obj: Any) -> str:
     if isinstance(obj, DHCPPool):
         return f"{obj.pool_type} pool {obj.start_ip}-{obj.end_ip}"
     if isinstance(obj, DHCPStaticAssignment):
-        return f"{obj.mac_address} → {obj.ip_address}"
+        # A DUID-only DHCPv6 reservation (#3900) has no MAC to name it by.
+        return f"{obj.mac_address or obj.duid} → {obj.ip_address}"
     return str(getattr(obj, "id", obj))
 
 
@@ -1283,7 +1284,16 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
             )
         ).scalar_one_or_none()
         if existing is not None:
-            return "An active DHCP scope already exists for this group + subnet"
+            # Name the holder (#5504) so the operator can open it, remove it
+            # and retry; an unnamed scope is told by its id. Deactivating it
+            # would not help: this check counts inactive scopes too.
+            label = f"{existing.name!r}" if existing.name else str(existing.id)
+            subnet = await db.get(Subnet, existing.subnet_id)
+            where = f" on {subnet.network}" if subnet is not None else ""
+            return (
+                f"An active DHCP scope already exists for this group + subnet: "
+                f"scope {label}{where}. Remove it first, then restore this scope."
+            )
         # #844's group-wide prefix guard, the one create and the inactive →
         # active flip run (#2733). A trashed scope frees its prefix in the
         # group, so a scope on the same CIDR of another IP space may have been
@@ -1352,13 +1362,17 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
                 .execution_options(include_deleted=True)
             )
         ).scalar_one_or_none()
-        if parent is not None:
+        # Only within the reservation's address family, as on the create path
+        # (#3900): a dual-stack host's v4 and v6 reservations share its MAC.
+        # A DUID-only DHCPv6 reservation has no MAC to clash on.
+        if parent is not None and obj.mac_address is not None:
             clash = (
                 await db.execute(
                     select(DHCPStaticAssignment)
                     .join(DHCPScope, DHCPStaticAssignment.scope_id == DHCPScope.id)
                     .where(
                         DHCPScope.group_id == parent.group_id,
+                        DHCPScope.address_family == parent.address_family,
                         DHCPStaticAssignment.mac_address == obj.mac_address,
                         DHCPStaticAssignment.id != obj.id,
                     )

@@ -116,6 +116,7 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
         tables=(
             "ip_address",
             "subnet_plan",
+            "subnet_hold",
             "subnet",
             "ip_block",
             "ip_space",
@@ -316,6 +317,7 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "fortinet_firewall",
             "meraki_org",
             "netbird_instance",
+            "vsphere_target",
             "opnsense_router",
             "panos_firewall",
             "ddi_mirror_target",
