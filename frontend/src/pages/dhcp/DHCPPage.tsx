@@ -224,7 +224,8 @@ function GroupSidebar({
               qc.refetchQueries({ queryKey: ["dhcp-servers"] });
               qc.refetchQueries({ queryKey: ["dhcp-scopes"] });
             }}
-            title="Refresh"
+            title="Reload server groups, servers and scopes from the control plane. Changes nothing."
+            aria-label="Refresh"
           >
             <RefreshCw className="h-3.5 w-3.5" />
           </button>
@@ -1353,7 +1354,7 @@ export function GroupServersList({
                         setPausePrompt(s);
                       }}
                       className="inline-flex items-center gap-1 rounded border border-amber-600/40 bg-amber-500/10 px-1.5 py-1 text-[11px] font-medium text-amber-700 hover:bg-amber-500/20 dark:text-amber-400 disabled:cursor-not-allowed disabled:opacity-50"
-                      title="Pause — enter maintenance mode"
+                      title="Asks for a reason, then stops config pushes to this server and mutes its stale-heartbeat alert. The service keeps running."
                       {...superadminGate}
                     >
                       <Pause className="h-3 w-3" />
@@ -1738,7 +1739,7 @@ export function ServerScopesTab({ groupId }: { groupId: string }) {
                               onClick={() => setDelScope(sc)}
                               className="rounded p-1 text-muted-foreground hover:text-destructive disabled:cursor-not-allowed disabled:opacity-40"
                               aria-label={`Delete scope ${sc.name}`}
-                              title="Delete scope"
+                              title="Delete this scope and its pools and reservations after you confirm; a superadmin can restore them from Trash. Its leases are released."
                               {...dhcpGate("delete", "dhcp_scope")}
                             >
                               <Trash2 className="h-3.5 w-3.5" />

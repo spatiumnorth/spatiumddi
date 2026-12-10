@@ -400,7 +400,7 @@ export function ImportedChip({
             setConfirming(true);
           }}
           aria-label={`Remove import metadata from this ${kind}`}
-          title="Remove import metadata"
+          title={`Clear this ${kind}'s import provenance fields after you confirm. The ${kind} itself is unchanged.`}
           {...permissionGate(
             writable,
             kind === "block" ? NEEDS_BLOCK_WRITE : NEEDS_SUBNET_WRITE,
@@ -2562,7 +2562,8 @@ function AdditionalZonesPicker({
           type="button"
           onClick={moveAllLeft}
           disabled={disabled || rightFiltered.length === 0}
-          title="Remove all (filtered)"
+          title="Remove every zone shown in the Selected list (respects its filter) from the additional zones."
+          aria-label="Remove all (filtered)"
           className="rounded border px-2 py-0.5 text-xs hover:bg-accent disabled:opacity-40"
         >
           ▲▲
@@ -2571,7 +2572,8 @@ function AdditionalZonesPicker({
           type="button"
           onClick={moveLeft}
           disabled={disabled || rightPick.size === 0}
-          title="Remove selected"
+          title="Remove the zones you picked in the Selected list from the additional zones."
+          aria-label="Remove selected"
           className="rounded border px-2 py-0.5 text-xs hover:bg-accent disabled:opacity-40"
         >
           ▲
@@ -2583,7 +2585,8 @@ function AdditionalZonesPicker({
           type="button"
           onClick={moveRight}
           disabled={disabled || leftPick.size === 0}
-          title="Add selected"
+          title="Add the zones you picked in the Available list as additional DDNS zones."
+          aria-label="Add selected"
           className="rounded border px-2 py-0.5 text-xs hover:bg-accent disabled:opacity-40"
         >
           ▼
@@ -2592,7 +2595,8 @@ function AdditionalZonesPicker({
           type="button"
           onClick={moveAllRight}
           disabled={disabled || leftFiltered.length === 0}
-          title="Add all (filtered)"
+          title="Add every zone shown in the Available list (respects its filter) as additional DDNS zones."
+          aria-label="Add all (filtered)"
           className="rounded border px-2 py-0.5 text-xs hover:bg-accent disabled:opacity-40"
         >
           ▼▼
@@ -3730,7 +3734,7 @@ function InlineStatusSelect({
     <span
       onClick={enterEdit}
       onDoubleClick={enterEdit}
-      title="Click to change status"
+      title="Click to pick a different status for this address; it is saved as soon as you choose."
       className="cursor-pointer"
     >
       <StatusBadge status={status} />
@@ -7805,7 +7809,8 @@ export function SubnetDetail({
                                           }
                                           disabled={restoreAddr.isPending}
                                           className="rounded p-1 text-xs text-muted-foreground hover:text-green-600"
-                                          title="Restore (mark as allocated)"
+                                          title="Mark this orphaned address as allocated again."
+                                          aria-label="Restore (mark as allocated)"
                                         >
                                           <RefreshCw className="h-3.5 w-3.5" />
                                         </button>
@@ -7814,7 +7819,7 @@ export function SubnetDetail({
                                             setConfirmPurgeAddr(addr)
                                           }
                                           className="rounded p-1 text-muted-foreground hover:text-destructive disabled:cursor-not-allowed disabled:opacity-50"
-                                          title="Permanently delete"
+                                          title="Permanently delete this orphaned address after you confirm. This cannot be undone."
                                           aria-label={`Permanently delete ${addr.address}`}
                                           // #3392 — the purge is a DELETE: as
                                           // the right-click Delete Forever….
@@ -19128,7 +19133,7 @@ export function IPAMPage() {
             <button
               onClick={() => setShowImport(true)}
               className="rounded p-1 text-muted-foreground hover:text-foreground disabled:opacity-40"
-              title="Import subnets"
+              title="Import subnets from a CSV, JSON or XLSX file. You see a preview before anything is created."
               aria-label="Import subnets"
               {...disabledBecause(
                 !spaces || spaces.length === 0,

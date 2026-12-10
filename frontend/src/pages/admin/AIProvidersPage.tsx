@@ -942,7 +942,8 @@ export function AIProvidersPage() {
                       onClick={() => testRowMut.mutate(p.id)}
                       disabled={rowTestId === p.id}
                       className="mr-1 inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs text-muted-foreground hover:bg-accent disabled:opacity-50"
-                      title="Test connection"
+                      title="Calls this provider's API with its saved key to check it answers. Sends no chat prompt."
+                      aria-label="Test connection"
                     >
                       {rowTestId === p.id ? (
                         <Loader2 className="h-3 w-3 animate-spin" />
@@ -953,7 +954,8 @@ export function AIProvidersPage() {
                     <button
                       onClick={() => setModelPickerFor(p)}
                       className="mr-1 inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs text-muted-foreground hover:bg-accent"
-                      title="List models"
+                      title="Fetches the provider's current model list and opens a picker. It does not change the provider."
+                      aria-label="List models"
                     >
                       <RefreshCw className="h-3 w-3" />
                     </button>

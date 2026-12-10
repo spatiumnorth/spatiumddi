@@ -109,7 +109,7 @@ async function openAndFill(p: BackupManifestPreviewResponse | unknown) {
     ) as ReactElement,
   );
   fireEvent.click(await screen.findByTitle("Expand archives"));
-  fireEvent.click(await screen.findByTitle("Restore from this archive"));
+  fireEvent.click(await screen.findByLabelText("Restore from this archive"));
   await vi.waitFor(() =>
     expect(previewArchiveManifest).toHaveBeenCalledWith("t-1", NAME),
   );

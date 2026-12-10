@@ -85,14 +85,14 @@ async function show(superadmin: boolean) {
 describe("API token Re-enable", () => {
   it("is not offered to a user who is not a superadmin", async () => {
     await show(false);
-    expect(screen.queryByTitle("Re-enable")).toBeNull();
+    expect(screen.queryByLabelText("Re-enable")).toBeNull();
     // Revoking their own token stays available.
-    expect(screen.getByTitle("Revoke")).toBeTruthy();
+    expect(screen.getByLabelText("Revoke")).toBeTruthy();
   });
 
   it("asks a superadmin for the step-up and sends it", async () => {
     await show(true);
-    fireEvent.click(screen.getByTitle("Re-enable"));
+    fireEvent.click(screen.getByLabelText("Re-enable"));
     expect(update).not.toHaveBeenCalled();
     const submit = screen.getByRole("button", { name: "Re-enable token" });
     expect((submit as HTMLButtonElement).disabled).toBe(true);
@@ -123,20 +123,20 @@ describe("API token Re-enable", () => {
     );
     await screen.findByText("expired-token");
     await act(async () => {});
-    expect(screen.queryByTitle("Re-enable")).toBeNull();
+    expect(screen.queryByLabelText("Re-enable")).toBeNull();
     const btn = screen.getByTitle(/Expired/) as HTMLButtonElement;
     expect(btn.disabled).toBe(true);
   });
 
   it("Revoke's confirm only promises re-enabling to a superadmin (#5098)", async () => {
     await show(false);
-    fireEvent.click(screen.getByTitle("Revoke"));
+    fireEvent.click(screen.getByLabelText("Revoke"));
     const dlg = await screen.findByRole("dialog");
     expect(dlg.textContent).toMatch(/only a superadmin can re-enable/);
     expect(dlg.textContent).not.toMatch(/you can re-enable it later/);
     cleanup();
     await show(true);
-    fireEvent.click(screen.getByTitle("Revoke"));
+    fireEvent.click(screen.getByLabelText("Revoke"));
     expect((await screen.findByRole("dialog")).textContent).toMatch(
       /you can re-enable it later/,
     );
@@ -157,7 +157,7 @@ describe("API token Re-enable", () => {
     );
     await screen.findByText("expired-token");
     await act(async () => {});
-    fireEvent.click(screen.getByTitle("Revoke"));
+    fireEvent.click(screen.getByLabelText("Revoke"));
     const text = (await screen.findByRole("dialog")).textContent;
     expect(text).toMatch(/cannot be re-enabled/);
     expect(text).not.toMatch(/you can re-enable it later/);
@@ -165,7 +165,7 @@ describe("API token Re-enable", () => {
 
   it("revokes without a step-up", async () => {
     await show(false);
-    fireEvent.click(screen.getByTitle("Revoke"));
+    fireEvent.click(screen.getByLabelText("Revoke"));
     // #4212 — Revoke asks first.
     fireEvent.click(
       within(await screen.findByRole("dialog")).getByRole("button", {
@@ -203,7 +203,7 @@ describe("API token of a disabled owner (#3431)", () => {
 
   it("Revoke's confirm makes re-enabling wait on the owner (#5098)", async () => {
     await showDisabledOwner(true);
-    fireEvent.click(screen.getByTitle("Revoke"));
+    fireEvent.click(screen.getByLabelText("Revoke"));
     const text = (await screen.findByRole("dialog")).textContent;
     expect(text).toMatch(/only after re-enabling the owner/);
     expect(text).not.toMatch(/you can re-enable it later/);
@@ -211,7 +211,7 @@ describe("API token of a disabled owner (#3431)", () => {
 
   it("disables Re-enable and says why", async () => {
     await showDisabledOwner(false);
-    expect(screen.queryByTitle("Re-enable")).toBeNull();
+    expect(screen.queryByLabelText("Re-enable")).toBeNull();
     const btn = screen.getByTitle(
       /owner account is disabled/,
     ) as HTMLButtonElement;
@@ -305,7 +305,7 @@ describe("API token whose owner must change password (#3784)", () => {
 
   it("Re-enable does not promise immediate authentication", async () => {
     await showBlocked(false);
-    fireEvent.click(screen.getByTitle("Re-enable"));
+    fireEvent.click(screen.getByLabelText("Re-enable"));
     expect(screen.queryByText(/starts authenticating again/)).toBeNull();
     expect(screen.getByText(/keep being refused/)).toBeTruthy();
   });

@@ -793,7 +793,7 @@ function AllowlistModal({ onClose }: { onClose: () => void }) {
                       <button
                         onClick={() => setDel(en)}
                         className="rounded p-1 text-muted-foreground hover:text-destructive disabled:cursor-not-allowed disabled:opacity-40"
-                        title="Remove"
+                        title="Remove this entry from the allowlist after you confirm. Matching devices are re-evaluated and may reappear in the new-device queue."
                         aria-label="Remove"
                         {...writeGate}
                       >

@@ -338,7 +338,7 @@ export function CloudPage() {
                               syncMut.isPending && syncMut.variables === ep.id
                             }
                             className="rounded p-1 text-muted-foreground hover:text-foreground disabled:opacity-50"
-                            title="Sync now"
+                            title="Queue a sync of this cloud account now instead of waiting for its interval. It only reads from it and updates the rows mirrored from it."
                             aria-label="Sync now"
                             {...superadminGate}
                           >

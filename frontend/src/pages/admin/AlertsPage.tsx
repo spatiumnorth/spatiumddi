@@ -836,7 +836,11 @@ export function AlertsPage() {
                         />
                         <button
                           onClick={() => toggle.mutate(r)}
-                          title={r.enabled ? "Disable" : "Enable"}
+                          title={
+                            r.enabled
+                              ? "Stop evaluating this rule, so it raises no new alerts until you enable it again."
+                              : "Start evaluating this rule again so it can raise alerts."
+                          }
                           aria-label={r.enabled ? "Disable" : "Enable"}
                           className="rounded p-1.5 hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
                           {...superadminGate}

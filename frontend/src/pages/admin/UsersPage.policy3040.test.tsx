@@ -117,7 +117,7 @@ describe("user dialogs, a refused password", () => {
 
   it("Reset password says the policy's errors in words", async () => {
     open();
-    fireEvent.click(await screen.findByTitle("Reset password"));
+    fireEvent.click(await screen.findByLabelText("Reset password"));
     const pw = document.querySelectorAll('input[type="password"]');
     fireEvent.change(pw[0], { target: { value: "short" } });
     fireEvent.change(pw[1], { target: { value: "short" } });

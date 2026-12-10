@@ -811,7 +811,7 @@ export function UsersPage() {
                         <button
                           onClick={() => setResetUser(user)}
                           className="rounded p-1 text-muted-foreground hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
-                          title="Reset password"
+                          title="Set a new password for this user, who must change it at next sign-in."
                           aria-label="Reset password"
                           {...superadminGate}
                         >
@@ -868,7 +868,8 @@ function UnlockButton({ userId }: { userId: string }) {
       onClick={() => m.mutate()}
       disabled={m.isPending}
       className="rounded p-1 text-amber-600 hover:text-amber-700 disabled:opacity-50 dark:text-amber-400"
-      title="Clear lockout"
+      title="Unlock this account now (no confirm): clears its failed-login count so the user can sign in again."
+      aria-label="Clear lockout"
     >
       <LockOpen className="h-3.5 w-3.5" />
     </button>

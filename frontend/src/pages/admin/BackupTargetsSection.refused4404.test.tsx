@@ -98,12 +98,12 @@ describe(
     it("announces a refused Test connection and clears it on retry", async () => {
       test.mockImplementationOnce(refusal);
       open();
-      fireEvent.click(await screen.findByTitle("Test connection"));
+      fireEvent.click(await screen.findByLabelText("Test connection"));
       const alert = await screen.findByRole("alert", {}, { timeout: 10000 });
       expect(alert.textContent).toContain("backup target not found");
 
       test.mockImplementationOnce(() => new Promise(() => {}));
-      fireEvent.click(screen.getByTitle("Test connection"));
+      fireEvent.click(screen.getByLabelText("Test connection"));
       await waitFor(() => expect(screen.queryByRole("alert")).toBeNull(), {
         timeout: 10000,
       });
@@ -113,7 +113,7 @@ describe(
       vi.spyOn(window, "confirm").mockReturnValue(true);
       remove.mockImplementationOnce(refusal);
       open();
-      fireEvent.click(await screen.findByTitle("Delete"));
+      fireEvent.click(await screen.findByLabelText("Delete"));
       const alert = await screen.findByRole("alert", {}, { timeout: 10000 });
       expect(alert.textContent).toContain("backup target not found");
     });

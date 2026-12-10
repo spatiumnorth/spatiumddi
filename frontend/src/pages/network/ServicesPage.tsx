@@ -567,7 +567,8 @@ export function ResourcesTab({
                   <td className="px-3 py-2 align-top text-right">
                     <button
                       type="button"
-                      title="Detach"
+                      title="Remove this resource from the service after you confirm. The resource itself is not deleted."
+                      aria-label="Detach"
                       onClick={() => {
                         setConfirm({
                           message: `Detach ${RESOURCE_KIND_LABELS[r.resource_kind]} from this service?`,

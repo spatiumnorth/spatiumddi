@@ -95,7 +95,7 @@ async function openModal(p: BackupManifestPreviewResponse | Error) {
     ) as ReactElement,
   );
   fireEvent.click(await screen.findByTitle("Expand archives"));
-  fireEvent.click(await screen.findByTitle("Restore from this archive"));
+  fireEvent.click(await screen.findByLabelText("Restore from this archive"));
 }
 
 function selectiveRadio(): HTMLInputElement {

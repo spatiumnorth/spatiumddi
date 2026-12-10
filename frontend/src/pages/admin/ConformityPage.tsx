@@ -278,7 +278,11 @@ export function ConformityPage() {
                       <div className="flex justify-end gap-1">
                         <button
                           type="button"
-                          title={p.enabled ? "Disable" : "Enable"}
+                          title={
+                            p.enabled
+                              ? "Stop evaluating this policy. Its open alerts are then closed."
+                              : "Start evaluating this policy on its schedule again."
+                          }
                           aria-label={p.enabled ? "Disable" : "Enable"}
                           onClick={() => togglePolicyMut.mutate(p)}
                           className="rounded p-1 hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
@@ -292,7 +296,7 @@ export function ConformityPage() {
                         </button>
                         <button
                           type="button"
-                          title="Re-evaluate now"
+                          title="Run this policy against current data now, outside its schedule, and update its results."
                           aria-label="Re-evaluate now"
                           onClick={() => evaluateMut.mutate(p.id)}
                           className="rounded p-1 hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"

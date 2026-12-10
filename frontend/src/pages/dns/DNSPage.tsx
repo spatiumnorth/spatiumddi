@@ -6157,6 +6157,11 @@ export function ZoneDetailView({
                                   onClick={() => setZoneView("pools")}
                                   title={
                                     isSuperadmin
+                                      ? "Open the Pools tab, where the health-check pool that renders this record is managed."
+                                      : "Open the Pools tab to see the pool that renders this record. A superadmin manages it."
+                                  }
+                                  aria-label={
+                                    isSuperadmin
                                       ? "Manage in Pools tab"
                                       : "View in Pools tab"
                                   }
@@ -6217,7 +6222,8 @@ export function ZoneDetailView({
                                 <button
                                   className="h-6 w-6 flex items-center justify-center rounded text-muted-foreground hover:text-foreground"
                                   onClick={() => setPropagationRecord(r)}
-                                  title="Check propagation across public resolvers"
+                                  title="Queries this record at four public resolvers (Cloudflare, Google, Quad9, OpenDNS) from the control plane. The name leaves your network."
+                                  aria-label="Check propagation across public resolvers"
                                 >
                                   <Radar className="h-3 w-3" />
                                 </button>
@@ -7265,7 +7271,7 @@ export function ServersTab({ group }: { group: DNSServerGroup }) {
                     setPausePrompt(s);
                   }}
                   className="inline-flex items-center gap-1 rounded border border-amber-600/40 bg-amber-500/10 px-1.5 py-1 text-[11px] font-medium text-amber-700 hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-400"
-                  title="Pause — enter maintenance mode"
+                  title="Asks for a reason, then stops config pushes to this server and mutes its stale-heartbeat alert. The service keeps running."
                   {...serverGate}
                 >
                   <Pause className="h-3 w-3" />
@@ -13089,7 +13095,7 @@ export function BlocklistsTab({ group }: { group: DNSServerGroup }) {
                           never in, doing nothing while looking broken. */}
                       {groupAssigned(l) ? (
                         <button
-                          title="Detach from this group"
+                          title="Stop applying this list to this group's clients. The list and its entries are kept."
                           className="rounded border border-amber-400 px-2 py-0.5 text-xs text-amber-600 disabled:cursor-not-allowed disabled:opacity-50"
                           onClick={() =>
                             toggleAssignment.mutate({ list: l, assign: false })
@@ -13115,7 +13121,7 @@ export function BlocklistsTab({ group }: { group: DNSServerGroup }) {
                           title={
                             refreshing.has(l.id)
                               ? "Refresh in progress…"
-                              : "Refresh from feed"
+                              : "Queues a download of this list's feed URL; the worker fetches it from the network and re-syncs the entries."
                           }
                           aria-label="Refresh from feed"
                           disabled={refreshing.has(l.id)}
@@ -15488,7 +15494,8 @@ export function DNSPage() {
                 qc.refetchQueries({ queryKey: ["dns-servers"] });
                 qc.refetchQueries({ queryKey: ["dns-zones"] });
               }}
-              title="Refresh"
+              title="Reload server groups, servers and zones from the control plane. Changes nothing."
+              aria-label="Refresh"
             >
               <RefreshCw className="h-3.5 w-3.5" />
             </button>

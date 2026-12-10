@@ -212,6 +212,10 @@ describe("IPAM delete confirmations", () => {
     const ALLOWED = new Map([
       ["Permanently delete", "address purge: icon title, message, bulk"],
       ["Permanently Delete", "the orphan purge's title"],
+      [
+        "Permanently delete this orphaned address after you confirm. This cannot be undone.",
+        "the orphan purge icon's hover text (#4211)",
+      ],
       ["? This cannot be undone.", "after an address purge's question"],
       [
         "Auto-generated records IPAM no longer wants (the reason is shown under each one). None are selected by default: selecting one will permanently delete it and push the delete to the DNS server.",

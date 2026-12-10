@@ -175,7 +175,12 @@ export function SavedViewsMenu<P extends Record<string, unknown>>({
                 <button
                   type="button"
                   onClick={() => setDefault.mutate(v)}
-                  title={v.is_default ? "Default view" : "Set as default"}
+                  title={
+                    v.is_default
+                      ? "This is your default view, applied when you open the page. Click to stop that."
+                      : "Apply this view automatically when you open the page. Replaces your current default."
+                  }
+                  aria-label={v.is_default ? "Default view" : "Set as default"}
                   className="rounded p-1 hover:bg-background"
                 >
                   <Star
