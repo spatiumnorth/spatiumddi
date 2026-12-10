@@ -23447,22 +23447,6 @@ export interface Tenant {
   space_count: number;
   group_count: number;
   token_count: number;
-// ── Subnet holds (#4492) ───────────────────────────────────────────────────
-
-export interface SubnetHold {
-  id: string;
-  space_id: string;
-  block_id: string | null;
-  network: string;
-  reason: string;
-  status: "active" | "converted" | "released";
-  expires_at: string | null;
-  /** Active and past ``expires_at``: still holding until released. */
-  expired: boolean;
-  owner_user_id: string | null;
-  owner_group_id: string | null;
-  customer_id: string | null;
-  converted_subnet_id: string | null;
   created_at: string;
   modified_at: string;
 }
@@ -23491,6 +23475,28 @@ export const tenantsApi = {
       .then((r) => r.data),
   unassignSpace: (id: string, spaceId: string) =>
     api.delete(`/tenants/${id}/spaces/${spaceId}`),
+};
+
+// ── Subnet holds (#4492) ───────────────────────────────────────────────────
+
+export interface SubnetHold {
+  id: string;
+  space_id: string;
+  block_id: string | null;
+  network: string;
+  reason: string;
+  status: "active" | "converted" | "released";
+  expires_at: string | null;
+  /** Active and past ``expires_at``: still holding until released. */
+  expired: boolean;
+  owner_user_id: string | null;
+  owner_group_id: string | null;
+  customer_id: string | null;
+  converted_subnet_id: string | null;
+  created_at: string;
+  modified_at: string;
+}
+
 export interface SubnetHoldCreate {
   space_id: string;
   network: string;
