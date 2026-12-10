@@ -5,11 +5,33 @@
  * must read "not reported" (BIND9 never says), never a guessed value.
  */
 import { afterEach, describe, expect, it } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render as rtlRender,
+  screen,
+} from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { ReactElement } from "react";
+import { MemoryRouter } from "react-router-dom";
 import type { DNSQueryLogRow } from "@/lib/api";
 import { DNSQueryRow } from "./LogsPage";
 
 afterEach(cleanup);
+
+// The details panel reads permissions through React Query and links into
+// IPAM since its actions were gated (#5524), so it needs a client and a router.
+function render(ui: ReactElement) {
+  return rtlRender(
+    <QueryClientProvider
+      client={
+        new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      }
+    >
+      <MemoryRouter>{ui}</MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
 
 const row = (over: Partial<DNSQueryLogRow> = {}): DNSQueryLogRow => ({
   id: 1,
