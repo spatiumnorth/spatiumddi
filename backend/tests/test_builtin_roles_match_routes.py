@@ -193,6 +193,10 @@ OPEN_DNS_DHCP_WRITES: frozenset[tuple[str, str]] = frozenset(
         ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/import/spreadsheet/preview"),
         ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/sync-with-server"),
         ("POST", f"{_DNS}/tools/propagation-check"),
+        # #4736: an on-demand delegation check of one zone, like
+        # sync-with-server; it reaches the public DNS only when the
+        # superadmin-only dns_delegation_public_lookup_enabled is on.
+        ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/delegation-health/check"),
     }
 )
 
