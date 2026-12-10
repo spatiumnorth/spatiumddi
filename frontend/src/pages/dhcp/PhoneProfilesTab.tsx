@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { ListEmpty } from "@/components/ui/list-read-error";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Pencil, Phone, Plus, Sparkles, Trash2 } from "lucide-react";
 
@@ -52,7 +53,11 @@ export function PhoneProfilesTab({ groupId }: { groupId: string }) {
   const [edit, setEdit] = useState<PhoneProfile | null>(null);
   const [del, setDel] = useState<PhoneProfile | null>(null);
 
-  const { data: profiles = [], isFetching } = useQuery({
+  const {
+    data: profiles = [],
+    isFetching,
+    error: profilesError,
+  } = useQuery({
     queryKey: [PROFILE_KEY_BASE, groupId],
     queryFn: () => dhcpApi.listPhoneProfiles(groupId),
     enabled: !!groupId,
@@ -117,9 +122,11 @@ export function PhoneProfilesTab({ groupId }: { groupId: string }) {
         {profiles.length === 0 ? (
           <div className="p-8 text-center text-sm text-muted-foreground">
             <Phone className="mx-auto mb-2 h-8 w-8 text-muted-foreground/30" />
-            No phone profiles defined. Use{" "}
-            <span className="font-medium">Seed starter pack</span> for the
-            curated 9 vendors, or roll your own.
+            <ListEmpty error={profilesError} what="the phone profiles">
+              No phone profiles defined. Use{" "}
+              <span className="font-medium">Seed starter pack</span> for the
+              curated 9 vendors, or roll your own.
+            </ListEmpty>
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -278,7 +285,7 @@ function PhoneProfileEditorForm({
     staleTime: 5 * 60 * 1000,
   });
   // Group's scopes — populates the M:N attachment picker.
-  const { data: groupScopes = [] } = useQuery({
+  const { data: groupScopes = [], error: groupScopesError } = useQuery({
     queryKey: ["dhcp-scopes-group", groupId],
     queryFn: () => dhcpApi.listScopesByGroup(groupId),
     enabled: !!groupId,
@@ -620,7 +627,9 @@ function PhoneProfileEditorForm({
         >
           {groupScopes.length === 0 ? (
             <p className="rounded-md border bg-muted/20 p-3 text-xs text-muted-foreground">
-              No scopes on this group yet — create a scope first, then attach.
+              <ListEmpty error={groupScopesError} what="the group's scopes">
+                No scopes on this group yet — create a scope first, then attach.
+              </ListEmpty>
             </p>
           ) : (
             <div className="max-h-40 overflow-auto rounded-md border">

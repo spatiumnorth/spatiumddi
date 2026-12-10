@@ -984,6 +984,12 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # block above).
     dot_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     dot_port: Mapped[int] = mapped_column(Integer, nullable=False, default=853)
+    # Offer zone transfers over TLS only (XoT, RFC 9103, #3568): the group's
+    # ``allow-transfer`` is rendered ``transport tls``, so it names the DoT
+    # listener above as the one way to pull a zone. Requires ``dot_enabled``.
+    allow_transfer_tls_only: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa_text("false")
+    )
     doh_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     # 443 is the RFC 8484 default. On a full-stack appliance the frontend
     # already owns 443, so the API refuses to co-locate them (see
@@ -1166,6 +1172,18 @@ class DNSView(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # View-level query control overrides — fall back to server options when null
     allow_query: Mapped[list | None] = mapped_column(JSONB, nullable=True)
     allow_query_cache: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+
+    # View-level default forwarders (#3523): rendered as ``forwarders`` /
+    # ``forward`` inside the view block. NULL or empty inherits the group's
+    # (``DNSServerOptions.forwarders``). Like a forward zone's (#2121), the view's
+    # transport is its OWN setting (do53 | tls) and does not inherit the
+    # group's; ``forward_policy`` NULL inherits the group's. BIND9 only.
+    forwarders: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
+    forward_policy: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    forward_transport: Mapped[str] = mapped_column(
+        String(10), nullable=False, default="do53", server_default="do53"
+    )
+    forward_tls_hostname: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     group: Mapped["DNSServerGroup"] = relationship("DNSServerGroup", back_populates="views")
     zones: Mapped[list["DNSZone"]] = relationship("DNSZone", back_populates="view")
@@ -1428,6 +1446,18 @@ class DNSZone(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     masters: Mapped[list[str]] = mapped_column(
         JSONB, nullable=False, default=list, server_default=sa_text("'[]'::jsonb")
     )
+    # Per-primary transfer options (#3568), keyed by the exact ``masters``
+    # entry (``ip`` or ``ip@port``): ``{"10.0.0.1@853": {"tsig_key": "xfr.",
+    # "tls_hostname": "ns1.example.com"}}``. ``tsig_key`` names a TSIG key of
+    # the zone's server group the transfer is signed with; ``tls_hostname``
+    # turns the transfer into XFR-over-TLS (RFC 9103), validated against that
+    # certificate name. A master with no entry transfers unsigned over TCP,
+    # as before. Kept beside ``masters`` rather than inside it so every
+    # consumer of the plain list (Technitium, importers, older agents) is
+    # unaffected.
+    master_options: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb")
+    )
 
     # Logical ownership (issue #91). DNS zones often map 1:1 to a
     # customer (managed-DNS engagements) or to a site (per-DC zones);
@@ -1521,6 +1551,11 @@ class DNSRecord(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
         ForeignKey("ip_address.id", ondelete="SET NULL"),
         nullable=True,
     )
+    # #2251 — registered dynamically (DDNS / DHCP) rather than written by a
+    # person. True / False when the pull saw the Windows aging timestamp
+    # (Path B); NULL = unknown (AXFR carries no timestamp, and rows pulled
+    # before the column existed).
+    dynamic: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     # #5022 — the operator's explicit icon (``mdi:<name>``). NULL = automatic:
     # the effective icon follows the linked IPAM address.
     icon: Mapped[str | None] = mapped_column(String(80), nullable=True)

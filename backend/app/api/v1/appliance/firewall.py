@@ -209,6 +209,22 @@ class RuleIn(BaseModel):
             raise ValueError("source_kind='alias' requires source_alias")
         return self
 
+    @model_validator(mode="after")
+    def _v_icmp(self) -> RuleIn:
+        # Write-side only (RuleResponse overrides this): a row stored before
+        # these checks existed must still be listed and rendered.
+        if self.protocol in ("icmp", "icmpv6"):
+            if self.ports:
+                raise ValueError(f"{self.protocol} has no ports; leave ports empty")
+            if (self.protocol == "icmp" and self.family == "v6") or (
+                self.protocol == "icmpv6" and self.family == "v4"
+            ):
+                raise ValueError(
+                    f"{self.protocol} can never match family {self.family!r}; "
+                    f"use {'v4' if self.protocol == 'icmp' else 'v6'} or both"
+                )
+        return self
+
 
 class RuleResponse(RuleIn):
     id: uuid.UUID
@@ -222,6 +238,11 @@ class RuleResponse(RuleIn):
         # Reading a rule back must not fail on a comment stored before the
         # write-side check existed; the renderer cleans those on output.
         return v
+
+    @model_validator(mode="after")
+    def _v_icmp(self) -> RuleResponse:
+        # Reading a stored icmp rule with ports or a dead family must not 500.
+        return self
 
 
 class PolicyCreate(BaseModel):
