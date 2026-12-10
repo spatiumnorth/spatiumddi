@@ -54,18 +54,14 @@ async def _server(db: AsyncSession, group: DNSServerGroup | None = None) -> DNSS
         group = DNSServerGroup(name=f"g-{_tag()}", description="")
         db.add(group)
         await db.flush()
-    s = DNSServer(
-        name=f"s-{_tag()}", host="127.0.0.1", port=53, driver="bind9", group_id=group.id
-    )
+    s = DNSServer(name=f"s-{_tag()}", host="127.0.0.1", port=53, driver="bind9", group_id=group.id)
     db.add(s)
     await db.flush()
     return s
 
 
 async def _ingest(db: AsyncSession, server: DNSServer, **body: Any) -> dict[str, Any]:
-    return dict(
-        await agent_query_log_entries(QueryLogBatch(**body), db, auth=(server, {}))
-    )
+    return dict(await agent_query_log_entries(QueryLogBatch(**body), db, auth=(server, {})))
 
 
 async def _token(db: AsyncSession, permissions: list[dict] | None) -> dict[str, str]:
@@ -111,8 +107,7 @@ async def test_sampled_rows_carry_their_weight_and_errors_stay_one(
     )
     assert res["inserted"] == 3
     rows = {
-        r.qname: r
-        for r in (await db_session.execute(select(DNSQueryLogEntry))).scalars().all()
+        r.qname: r for r in (await db_session.execute(select(DNSQueryLogEntry))).scalars().all()
     }
     assert rows["a.example.test"].sample_weight == 50
     assert rows["c.example.test"].sample_weight == 50
@@ -189,9 +184,7 @@ async def test_counters_accumulate_and_a_replayed_batch_is_counted_once(
     total = (
         (
             await db_session.execute(
-                select(DNSQueryLogCounter.count).where(
-                    DNSQueryLogCounter.dimension == "total"
-                )
+                select(DNSQueryLogCounter.count).where(DNSQueryLogCounter.dimension == "total")
             )
         )
         .scalars()
@@ -202,9 +195,7 @@ async def test_counters_accumulate_and_a_replayed_batch_is_counted_once(
         r.key: r.count
         for r in (
             await db_session.execute(
-                select(DNSQueryLogCounter).where(
-                    DNSQueryLogCounter.dimension == "qtype"
-                )
+                select(DNSQueryLogCounter).where(DNSQueryLogCounter.dimension == "qtype")
             )
         ).scalars()
     }
@@ -285,9 +276,7 @@ async def test_unsampled_analytics_are_unchanged(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
     server = await _server(db_session)
-    await _ingest(
-        db_session, server, lines=[_q(1, "a.example.test"), _q(2, "a.example.test")]
-    )
+    await _ingest(db_session, server, lines=[_q(1, "a.example.test"), _q(2, "a.example.test")])
     await db_session.commit()
     h = await _token(db_session, None)
     body = (
@@ -321,9 +310,7 @@ async def test_analytics_counters_respect_the_callers_scope(
         db_session,
         [{"action": "read", "resource_type": "server", "resource_id": str(mine.id)}],
     )
-    body = (
-        await client.post("/api/v1/logs/dns-queries/analytics", json={}, headers=scoped)
-    ).json()
+    body = (await client.post("/api/v1/logs/dns-queries/analytics", json={}, headers=scoped)).json()
     assert body["total_queries"] == 10
     nobody = await _token(db_session, [])
     r = await client.post("/api/v1/logs/dns-queries/analytics", json={}, headers=nobody)
@@ -339,17 +326,12 @@ async def test_option_roundtrips_validates_and_reaches_the_bundle(
     url = f"/api/v1/dns/groups/{server.group_id}/options"
     assert (await client.get(url, headers=h)).json()["query_log_sample_rate"] == 1
     # Sampling off ships no key at all, so an upgrade leaves the bundle bytes alone.
-    assert (
-        "query_log_sample_rate"
-        not in (await build_config_bundle(db_session, server))["options"]
-    )
+    assert "query_log_sample_rate" not in (await build_config_bundle(db_session, server))["options"]
     assert (
         "query_log_sample_rate"
         not in (await render_bundle_body(db_session, server)).body["options"]
     )
-    assert (
-        await client.put(url, json={"query_log_sample_rate": 0}, headers=h)
-    ).status_code == 422
+    assert (await client.put(url, json={"query_log_sample_rate": 0}, headers=h)).status_code == 422
     r = await client.put(
         url, json={"query_log_enabled": True, "query_log_sample_rate": 25}, headers=h
     )
@@ -358,9 +340,7 @@ async def test_option_roundtrips_validates_and_reaches_the_bundle(
     opts = (
         (
             await db_session.execute(
-                select(DNSServerOptions).where(
-                    DNSServerOptions.group_id == server.group_id
-                )
+                select(DNSServerOptions).where(DNSServerOptions.group_id == server.group_id)
             )
         )
         .scalars()
