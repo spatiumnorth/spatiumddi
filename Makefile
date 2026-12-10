@@ -1,4 +1,4 @@
-.PHONY: charts-lint perf-test versions-check versions-upstream docs-drift workflow-shell-check action-pins-check image-upgrade-check changelog changelog-check help up down dev build build-supervisor migrate lint test lint-backend lint-frontend test-backend test-cov test-durations \
+.PHONY: mibs-check charts-lint perf-test versions-check versions-upstream docs-drift workflow-shell-check action-pins-check image-upgrade-check changelog changelog-check help up down dev build build-supervisor migrate lint test lint-backend lint-frontend test-backend test-cov test-durations \
         openapi \
         lint-untyped-routes \
         lint-untyped-routes-baseline \
@@ -81,6 +81,7 @@ help:
 	@echo "  make docs        Serve the documentation site locally on :4000 (Jekyll)"
 	@echo "  make docs-down   Stop the local documentation site"
 	@echo "  make docs-verify Check every docs SVG diagram for overflow / clipping"
+	@echo "  make mibs-check         Validate mibs/*.mib: smilint -l 6, snmptranslate, pysmi (part of make ci)"
 	@echo "  make versions-check     Assert every pin matches versions.json (part of make ci)"
 	@echo "  make docs-drift         Weekly docs-vs-code drift check (not part of make ci)"
 	@echo "  make versions-upstream  Current-vs-latest table for every pinned component"
@@ -404,7 +405,7 @@ lint-untyped-routes-baseline: $(UNTYPED_LIST)
 
 FORCE:
 
-ci: ci-backend-lint ci-frontend-lint ci-frontend-build charts-lint perf-test versions-check workflow-shell-check action-pins-check image-upgrade-check changelog-check
+ci: ci-backend-lint ci-frontend-lint ci-frontend-build charts-lint perf-test mibs-check versions-check workflow-shell-check action-pins-check image-upgrade-check changelog-check
 	@echo ""
 	@echo "✓ All CI checks passed — safe to push."
 
@@ -443,6 +444,19 @@ charts-lint:
 	  $(HELM_IMAGE) -c 'apk add -q --no-cache bash curl python3 py3-yaml \
 	    && .github/scripts/install-kubeconform.sh \
 	    && .github/scripts/charts-render-check.sh'
+
+# MIB validation (#2149): the same script CI's "MIBs — Validate" job runs, in
+# an Alpine container because libsmi's package there carries the IETF / IANA
+# MIBs the modules import. smilint -l 6 with zero output, Net-SNMP
+# snmptranslate, and pysmi's mibdump must all accept mibs/*.mib. The image and
+# the pysmi pin live in versions.json.
+MIBS_IMAGE ?= python:3.12-alpine3.24
+mibs-check:
+	@echo "→ MIBs — Validate (matches .github/workflows/ci.yml)"
+	docker run --rm -v "$(PWD):/repo:ro" -w /repo $(MIBS_IMAGE) sh -c \
+	  'apk add -q --no-cache net-snmp net-snmp-tools libsmi \
+	    && pip install -q --root-user-action=ignore --disable-pip-version-check pysmi==2.0.1 \
+	    && sh scripts/mibs_check.sh /repo'
 
 # Version-pin manifest (#975). Asserts that every pin declared in the root
 # versions.json still appears, at that version, in each file that carries a

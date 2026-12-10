@@ -1051,6 +1051,22 @@ jobs:
       - name: Run tests
         run: python -m pytest perf -q
 
+  # ── MIB validation (#2149) ──────────────────────────────────────────────────
+  # ``mibs/`` holds the SNMP MIB modules SpatiumDDI publishes. Their OIDs are
+  # permanent once released, so three independent toolchains must accept them
+  # (smilint -l 6 with no output, Net-SNMP, pysmi) before a change merges.
+  # Unconditional like every other job here — see the header on why ``paths``
+  # filters are absent — and ~30 s. ``make mibs-check`` runs the identical
+  # script in the same container image.
+  mibs-check:
+    name: MIBs — Validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validate mibs/*.mib
+        run: make mibs-check
+
   # Required-status-check aggregator: branch protection can gate on the stable
   # name "Agent — Tests"; this job passes only if all three agent suites did.
   # Keep this name (and the matrix above) in sync with the required check.
