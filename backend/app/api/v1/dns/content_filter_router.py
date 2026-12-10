@@ -24,6 +24,7 @@ from app.core.agent_wake import collect_wake, dns_group_channel
 from app.core.permissions import require_resource_permission
 from app.models.audit import AuditLog
 from app.models.dns import DNSBlockList, DNSContentFilterSelection
+from app.services.api_token_scopes import token_write
 from app.services.dns.content_filter import (
     catalog_services,
     get_catalog_row,
@@ -146,6 +147,7 @@ async def set_feed(body: FeedUpdate, db: DB, current_user: SuperAdmin) -> FeedSt
 
 
 @router.post("/content-filter/refresh", response_model=FeedState)
+@token_write("Downloads the services feed from the vendor (outbound) and rewrites the catalog")
 async def refresh_feed(db: DB, current_user: SuperAdmin) -> FeedState:
     row = await get_catalog_row(db)
     if not row.enabled:
