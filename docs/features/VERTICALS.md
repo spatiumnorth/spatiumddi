@@ -335,15 +335,15 @@ surest way to end up storing PHI by accident.
 
 ### NetID Type decides the DevAddr range
 
-A NetID's top 3 bits are its Type (0 to 7). Per the LoRa Alliance Backend Interfaces specification (TS002, DevAddr format by NetID Type, with the published errata for Types 3 and 4), the Type fixes the DevAddr's leading prefix (Type *i* is *i* one-bits then a zero), how many low bits of the NetID become the NwkID, and how many bits remain for the NwkAddr:
+A NetID's top 3 bits are its Type (0 to 7). Per the LoRa Alliance Backend Interfaces specification (section 14, DevAddr Assignment, Table 2, with the LoRa Alliance correction of the Type 3 and Type 4 NwkID lengths), the Type fixes the DevAddr's leading prefix (Type *i* is *i* one-bits then a zero), how many low bits of the NetID become the NwkID, and how many bits remain for the NwkAddr:
 
 | Type | Prefix | NwkID bits | NwkAddr bits |
 |---|---|---|---|
 | 0 | `0` | 6 | 25 |
 | 1 | `10` | 6 | 24 |
 | 2 | `110` | 9 | 20 |
-| 3 | `1110` | 11 | 17 |
-| 4 | `11110` | 12 | 15 |
+| 3 | `1110` | 10 | 18 |
+| 4 | `11110` | 11 | 16 |
 | 5 | `111110` | 13 | 13 |
 | 6 | `1111110` | 15 | 10 |
 | 7 | `11111110` | 17 | 7 |

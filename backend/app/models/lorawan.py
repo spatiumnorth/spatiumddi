@@ -8,11 +8,11 @@ side is a 24-bit NetID handed out by the LoRa Alliance, split by the
 operator into DevAddr blocks per tenant or region.
 
 **NetID / DevAddr encoding**, per the LoRa Alliance LoRaWAN Backend
-Interfaces specification (TS002), the DevAddr-assignment table
-"DevAddr format based on the NetID Type", cross-checked
-against the errata correcting Types 3 and 4
-("NwkID length fix for Type 3 and Type 4 NetIDs", LoRa Alliance errata on the
-Backend Interfaces 1.0 specification):
+Interfaces specification, section 14 "DevAddr Assignment" (Table 1
+"NetID Types", Table 2 "DevAddr format based on the NetID Type"), with
+the Table 2 NwkID lengths for Types 3 and 4 as corrected by the
+LoRa Alliance change request "Fix the length of NwkId for Type 3 and
+Type 4 NetIDs" (Backend Interfaces 1.0 CR, 22 May 2017):
 
 A NetID is 24 bits. Its top 3 bits are a "Type" (0-7) that fixes three
 things: the DevAddr's leading prefix (``Type`` ones followed by a
@@ -26,17 +26,24 @@ Type  prefix (bin)   prefix len   NwkID len      NwkAddr len
 0     0              1            6              25
 1     10             2            6              24
 2     110            3            9              20
-3     1110           4            11             17
-4     11110          5            12             15
+3     1110           4            10             18
+4     11110          5            11             16
 5     111110         6            13             13
 6     1111110        7            15             10
 7     11111110       8            17             7
 ====  ============  ===========  ============  ============
 
+Table 1 of the same section fixes the NetID layout: Types 0 and 1 have
+a 6-bit ID field, Type 2 a 9-bit one and Types 3-7 a 21-bit one; any
+unused bits between the Type and the ID are RFU and set to zero.
+NetIDs 0x000000 and 0x000001 are reserved for experimental and
+non-roaming networks and need no Alliance allocation.
+
 The NwkID is the low ``N`` bits of the 24-bit NetID value (the spec's
 "LSB of ID field of the NetID"; the Type occupies the top 3 bits and
-any RFU bits sit above the ID field, so the NetID's own low bits ARE
-the ID field's low bits for every defined NwkID length). Combining the
+"NwkID is set to the predefined number of LSB of ID field of the
+NetID"; Types 3-7 have a longer ID than NwkID, so several NetIDs share
+one NwkID). Combining the
 Type's fixed prefix with that NwkID yields the DevAddr *range* every
 device registered against this NetID must fall inside — the "NetID
 prefix" a DevAddr block is checked against below.
@@ -103,8 +110,8 @@ LORAWAN_NETID_TYPE_BITS: dict[int, tuple[int, int, int]] = {
     0: (1, 6, 25),
     1: (2, 6, 24),
     2: (3, 9, 20),
-    3: (4, 11, 17),
-    4: (5, 12, 15),
+    3: (4, 10, 18),
+    4: (5, 11, 16),
     5: (6, 13, 13),
     6: (7, 15, 10),
     7: (8, 17, 7),

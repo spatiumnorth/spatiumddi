@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.ipam import IPAddress
@@ -48,6 +48,27 @@ class GatewayEUIConflict(Exception):
 def netid_type_from_value(netid_value: int) -> int:
     """The Type (0-7) encoded in a 24-bit NetID's top 3 bits."""
     return (netid_value >> 21) & 0x7
+
+
+# Bits of a 24-bit NetID between the Type and the ID field (TS002 section
+# 14, Table 1): 15 for Types 0 and 1 (6-bit ID), 12 for Type 2 (9-bit ID),
+# none for Types 3-7 (21-bit ID). They must be zero.
+_NETID_ID_BITS: dict[int, int] = {0: 6, 1: 6, 2: 9, 3: 21, 4: 21, 5: 21, 6: 21, 7: 21}
+
+# Serialises DevAddr block writes install-wide: the overlap check reads
+# every block, so two concurrent writers would otherwise both pass it.
+_BLOCK_WRITE_LOCK_KEY = 0x4C6F5261  # "LoRa"
+
+
+def netid_rfu_bits_set(netid_value: int) -> bool:
+    """True when the RFU bits between a NetID's Type and ID field are non-zero."""
+    id_bits = _NETID_ID_BITS[netid_type_from_value(netid_value)]
+    return (netid_value & ((1 << 21) - 1)) >> id_bits != 0
+
+
+async def lock_block_writes(db: AsyncSession) -> None:
+    """Take the transaction-scoped install-wide DevAddr block write lock."""
+    await db.execute(select(func.pg_advisory_xact_lock(_BLOCK_WRITE_LOCK_KEY)))
 
 
 def netid_prefix_range(netid_value: int) -> tuple[int, int]:
@@ -150,6 +171,8 @@ __all__ = [
     "assert_eui_available",
     "find_overlapping_block",
     "get_netid_or_none",
+    "lock_block_writes",
+    "netid_rfu_bits_set",
     "netid_prefix_range",
     "netid_type_from_value",
     "sync_subnet_id",

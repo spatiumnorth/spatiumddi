@@ -10,6 +10,7 @@ against a canned fixture. Also covers gateway EUI uniqueness, the
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 
 from httpx import AsyncClient
@@ -19,7 +20,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.security import create_access_token, hash_password
 from app.models.auth import Group, Role, User
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
-from app.services.lorawan.registry import netid_prefix_range, netid_type_from_value
+from app.services.lorawan.registry import (
+    _BLOCK_WRITE_LOCK_KEY,
+    netid_prefix_range,
+    netid_type_from_value,
+)
 
 
 async def _make_superadmin(db: AsyncSession) -> tuple[User, str]:
@@ -117,6 +122,69 @@ def test_netid_type_2_nwkid_shifts_the_range() -> None:
     expected_start = prefix | (5 << 20)
     assert start == expected_start
     assert end == expected_start + (1 << 20) - 1
+
+
+def test_netid_ranges_match_published_values() -> None:
+    """Literal values, not re-derived: TS002 section 14 Table 2 (Types 3 and
+    4 as corrected by the Type 3 / Type 4 NwkID-length change request) and
+    The Things Network's published NetID 0x000013 -> 26000000/7."""
+    cases = {
+        0x000013: (0x26000000, 0x27FFFFFF),  # Type 0, NwkID 19
+        0x200003: (0x83000000, 0x83FFFFFF),  # Type 1, NwkID 3
+        0x400005: (0xC0500000, 0xC05FFFFF),  # Type 2, NwkID 5 (110, 9 bits, 20)
+        0x6000FF: (0xE3FC0000, 0xE3FFFFFF),  # Type 3 spec example, NwkID 255 (10 bits, 18)
+        0x8007FF: (0xF7FF0000, 0xF7FFFFFF),  # Type 4, NwkID 2047 (11 bits, 16)
+        0xA00001: (0xF8002000, 0xF8003FFF),  # Type 5, NwkID 1 (13 bits, 13)
+        0xC00001: (0xFC000400, 0xFC0007FF),  # Type 6, NwkID 1 (15 bits, 10)
+        0xE00001: (0xFE000080, 0xFE0000FF),  # Type 7, NwkID 1 (17 bits, 7)
+    }
+    for netid, expected in cases.items():
+        assert netid_prefix_range(netid) == expected, hex(netid)
+
+
+async def test_netid_with_rfu_bits_set_is_refused(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Types 0-2 have RFU bits that must be zero (0x000100 is not a Type 0 ID)."""
+    _, token = await _make_superadmin(db_session)
+    headers = _auth(token)
+    for bad in (0x000040, 0x000100, 0x200040, 0x400200):
+        resp = await client.post(
+            "/api/v1/lorawan/netids", headers=headers, json={"netid_value": bad}
+        )
+        assert resp.status_code == 422, (hex(bad), resp.text)
+    ok = await client.post(
+        "/api/v1/lorawan/netids", headers=headers, json={"netid_value": 0x00003F}
+    )
+    assert ok.status_code == 201, ok.text
+
+
+async def test_block_write_waits_for_the_install_wide_lock(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A block create must serialise behind another writer's lock, else two
+    concurrent creates both pass the overlap check."""
+    _, token = await _make_superadmin(db_session)
+    headers = _auth(token)
+    netid = await client.post("/api/v1/lorawan/netids", headers=headers, json={"netid_value": 0})
+    nid = netid.json()["id"]
+    await db_session.commit()
+    async with db_session.bind.connect() as other:  # type: ignore[union-attr]
+        await other.execute(text(f"SELECT pg_advisory_lock({_BLOCK_WRITE_LOCK_KEY})"))
+        try:
+            task = asyncio.ensure_future(
+                client.post(
+                    f"/api/v1/lorawan/netids/{nid}/blocks",
+                    headers=headers,
+                    json={"start_devaddr": 0, "end_devaddr": 9},
+                )
+            )
+            done, _pending = await asyncio.wait({task}, timeout=1.5)
+            assert not done, "block create did not wait for the advisory lock"
+        finally:
+            await other.execute(text(f"SELECT pg_advisory_unlock({_BLOCK_WRITE_LOCK_KEY})"))
+        resp = await asyncio.wait_for(task, 10)
+    assert resp.status_code == 201, resp.text
 
 
 # ── NetID CRUD ──────────────────────────────────────────────────────

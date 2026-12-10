@@ -70,7 +70,9 @@ from app.services.lorawan.registry import (
     assert_eui_available,
     find_overlapping_block,
     get_netid_or_none,
+    lock_block_writes,
     netid_prefix_range,
+    netid_rfu_bits_set,
     netid_type_from_value,
     sync_subnet_id,
 )
@@ -450,6 +452,14 @@ async def list_netids(
 @token_write("Registers a NetID in the LoRaWAN registry")
 @router.post("/netids", response_model=LoRaWANNetIDRead, status_code=status.HTTP_201_CREATED)
 async def create_netid(body: LoRaWANNetIDCreate, db: DB, user: CurrentUser) -> LoRaWANNetIDRead:
+    if netid_rfu_bits_set(body.netid_value):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"NetID {body.netid_value:#08x} sets reserved (RFU) bits between its Type and "
+                "ID field; they must be zero (TS002 section 14, Table 1)"
+            ),
+        )
     existing = (
         await db.execute(
             select(LoRaWANNetID.id).where(LoRaWANNetID.netid_value == body.netid_value)
@@ -573,6 +583,7 @@ async def create_block(
 ) -> LoRaWANDevAddrBlockRead:
     netid = await _get_netid(db, netid_id)
     _assert_block_in_prefix(netid, body.start_devaddr, body.end_devaddr)
+    await lock_block_writes(db)
     await _assert_no_block_overlap(db, body.start_devaddr, body.end_devaddr)
 
     row = LoRaWANDevAddrBlock(
@@ -622,6 +633,7 @@ async def update_block(
     if "start_devaddr" in changes or "end_devaddr" in changes:
         netid = await _get_netid(db, row.netid_id)
         _assert_block_in_prefix(netid, new_start, new_end)
+        await lock_block_writes(db)
         await _assert_no_block_overlap(db, new_start, new_end, exclude_id=row.id)
 
     for key, value in changes.items():
