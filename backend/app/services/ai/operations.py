@@ -55,6 +55,7 @@ from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.static_conflicts import resolve_static_identity
 from app.services.dns.name_targets import absolute_target_error
 from app.services.dns.new_object_defaults import default_zone_ttl
+from app.services.dns.record_limits import record_limit_error
 from app.services.dns.server_move import powerdns_zone_type_refusal
 from app.services.dns.sync_check import ipam_authors_zone
 from app.services.dns.zone_synthesis import unauthored_zone_error
@@ -3090,7 +3091,11 @@ async def _preview_create_dns_record(
     # #1378 — never propose what the group's BIND would refuse; apply
     # refuses it too.
     owner = zone.name if name == "@" else f"{name}.{zone.name}"
-    names_err = bind_check_names_error(rtype, owner, args.value, origin=zone.name)
+    names_err = (
+        None
+        if zone.check_names in ("warn", "ignore")  # #3582: the zone loads it
+        else bind_check_names_error(rtype, owner, args.value, origin=zone.name)
+    )
     if names_err is not None:
         return PreviewResult(ok=False, detail=names_err)
     # #2502 — nor rdata dnspython cannot read, nor a value REST refuses.
@@ -3258,7 +3263,11 @@ async def _apply_create_dns_record(
     )
 
     # #1378 — the same check-names refusal as the REST create path.
-    names_err = bind_check_names_error(rtype, fqdn, args.value, origin=zone.name)
+    names_err = (
+        None
+        if zone.check_names in ("warn", "ignore")  # #3582: the zone loads it
+        else bind_check_names_error(rtype, fqdn, args.value, origin=zone.name)
+    )
     if names_err is not None:
         raise ValueError(names_err)
     # #2502 — the same record-value refusal as the REST create path.
@@ -3306,6 +3315,9 @@ async def _apply_create_dns_record(
             describe_cname_conflict(rtype, fqdn, clash),
             requester_text=describe_cname_conflict(rtype, fqdn, clash, requester_safe=True),
         )
+    # #3582 — a name past BIND's max-records-per-type stops the zone loading.
+    if limit_err := await record_limit_error(db, zone, rtype, name):
+        raise ValueError(limit_err)
 
     row = DNSRecord(
         zone_id=zone.id,

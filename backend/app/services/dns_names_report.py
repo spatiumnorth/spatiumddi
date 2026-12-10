@@ -101,8 +101,10 @@ async def _scan_category(
 
 def _check_record_row(row: Any) -> None:
     """A record row against the owner rule and BIND's check-names (#1378)."""
-    _row_id, name, _fqdn, record_type, value, zone_name = row
+    _row_id, name, _fqdn, record_type, value, zone_name, zone_check_names = row
     owner = validate_record_owner(name or "@")
+    if zone_check_names in ("warn", "ignore"):
+        return  # the zone's own check-names lets BIND load it (#3582)
     owner_fqdn = zone_name if owner == "@" else f"{owner}.{zone_name}"
     err = bind_check_names_error(record_type or "", owner_fqdn, value, origin=zone_name or "")
     if err is not None:
@@ -149,6 +151,7 @@ async def scan_name_conformance(db: AsyncSession) -> dict[str, Any]:
             DNSRecord.record_type,
             DNSRecord.value,
             DNSZone.name,
+            DNSZone.check_names,
         ).join(DNSZone, DNSZone.id == DNSRecord.zone_id),
         _check_record_row,
         has_context=True,

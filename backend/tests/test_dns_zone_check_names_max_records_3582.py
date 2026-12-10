@@ -24,8 +24,17 @@ from app.drivers.dns import get_driver
 from app.drivers.dns.base import UpdateAclEntry, ZoneData
 from app.drivers.dns.bind9 import _render_update_clause
 from app.models.auth import User
-from app.models.dns import DNSRecord, DNSServer, DNSServerGroup, DNSTSIGKey, DNSView, DNSZone
+from app.models.dns import (
+    DNSRecord,
+    DNSServer,
+    DNSServerGroup,
+    DNSTSIGKey,
+    DNSView,
+    DNSZone,
+    DNSZoneUpdateAcl,
+)
 from app.services.dns.agent_config import build_config_bundle
+from app.services.dns.named_conf_validation import ViewValidationError, validate_update_acl_entry
 
 # ── helpers ─────────────────────────────────────────────────────────────────
 
@@ -445,3 +454,151 @@ async def test_update_acl_api_accepts_selfsub_and_selfwild_but_not_the_rest(
     for scope in ("tcp-self", "6to4-self", "external"):
         r = await client.put(url, headers=headers, json=body(scope))
         assert r.status_code == 422, (scope, r.text)
+
+
+# ── the ``self`` family takes no name but "." (#3582) ───────────────────────
+
+
+@pytest.mark.parametrize("scope", ["self", "selfsub", "selfwild"])
+@pytest.mark.parametrize("pattern", ["*", "host.a.example.", "*.a.example", "x"])
+def test_self_family_refuses_every_name_but_a_dot(scope: str, pattern: str) -> None:
+    # named-checkconf 9.20: "identity and name fields are not the same".
+    with pytest.raises(ViewValidationError):
+        validate_update_acl_entry(scope, pattern, None)
+
+
+@pytest.mark.parametrize("scope", ["self", "selfsub", "selfwild"])
+def test_self_family_accepts_no_name_or_a_dot(scope: str) -> None:
+    assert validate_update_acl_entry(scope, None, None) == (None, None)
+    assert validate_update_acl_entry(scope, " ", None) == (None, None)
+    assert validate_update_acl_entry(scope, ".", None) == (".", None)
+
+
+def test_self_renders_a_dot_whatever_name_was_stored() -> None:
+    for pattern in (None, "*", "host.a.example."):
+        z = _zone_data(
+            dynamic_update_enabled=True,
+            update_acl=(_acl("self", pattern),),
+        )
+        assert _render_update_clause(z) == "update-policy { grant host1.a.example. self .; };"
+
+
+async def test_update_acl_api_refuses_a_name_on_the_self_family(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers = await _admin(db_session)
+    group = await _group(db_session)
+    zone = await _zone(db_session, group)
+    key = DNSTSIGKey(
+        group_id=group.id,
+        name="host1.example.",
+        algorithm="hmac-sha256",
+        secret_encrypted=encrypt_str("c2VjcmV0"),
+    )
+    db_session.add(key)
+    await db_session.commit()
+    url = f"{_zone_url(zone)}/update-acl"
+
+    def body(scope: str, pattern: str | None) -> dict[str, object]:
+        return {
+            "dynamic_update_enabled": True,
+            "entries": [
+                {
+                    "match_kind": "tsig_key",
+                    "tsig_key_id": str(key.id),
+                    "name_scope": scope,
+                    "name_pattern": pattern,
+                }
+            ],
+        }
+
+    for scope in ("self", "selfsub", "selfwild"):
+        r = await client.put(url, headers=headers, json=body(scope, "*"))
+        assert r.status_code == 422, (scope, r.text)
+        r = await client.put(url, headers=headers, json=body(scope, None))
+        assert r.status_code == 200, (scope, r.text)
+
+
+async def test_a_stored_self_star_rule_ships_as_a_dot(db_session: AsyncSession) -> None:
+    """Rows saved before the API refused ``self *`` must not reach named.conf."""
+    group = await _group(db_session)
+    zone = await _zone(db_session, group, dynamic_update_enabled=True)
+    key = DNSTSIGKey(
+        group_id=group.id,
+        name="host1.example.",
+        algorithm="hmac-sha256",
+        secret_encrypted=encrypt_str("c2VjcmV0"),
+    )
+    db_session.add(key)
+    await db_session.flush()
+    db_session.add(
+        DNSZoneUpdateAcl(
+            zone_id=zone.id,
+            seq=0,
+            action="grant",
+            match_kind="tsig_key",
+            tsig_key_id=key.id,
+            name_scope="self",
+            name_pattern="*",
+        )
+    )
+    await db_session.commit()
+    server = (
+        await db_session.execute(select(DNSServer).where(DNSServer.group_id == group.id))
+    ).scalar_one()
+    bundle = await build_config_bundle(db_session, server)
+    shipped = next(z for z in bundle["zones"] if z["name"] == zone.name)
+    assert [(e["name_scope"], e["name_pattern"]) for e in shipped["update_acl"]] == [("self", ".")]
+
+
+# ── a zone already over the limit (#3582) ───────────────────────────────────
+
+
+async def test_an_over_limit_zone_can_still_shrink_and_take_unrelated_records(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers = await _admin(db_session)
+    zone = await _zone(db_session, await _group(db_session))
+    rows = _fill(zone, 105)
+    db_session.add_all(rows)
+    await db_session.commit()
+    first = rows[0]
+
+    # An unrelated record, and an edit that does not grow the RRset, go through.
+    body = {"name": "other", "record_type": "A", "value": "192.0.2.9"}
+    assert (await client.post(_records_url(zone), headers=headers, json=body)).status_code == 201
+    r = await client.put(f"{_records_url(zone)}/{first.id}", headers=headers, json={"ttl": 60})
+    assert r.status_code == 200, r.text
+    # Growing the over-limit RRset is refused ...
+    r = await client.post(
+        _records_url(zone), headers=headers, json={**body, "name": "big", "value": "192.0.2.10"}
+    )
+    assert r.status_code == 422, r.text
+    # ... and deleting from it is always allowed.
+    r = await client.delete(f"{_records_url(zone)}/{first.id}", headers=headers)
+    assert r.status_code == 204, r.text
+
+
+async def test_mcp_create_record_applies_the_limit(db_session: AsyncSession) -> None:
+    from app.services.ai.operations import CreateDNSRecordArgs, _apply_create_dns_record
+
+    group = await _group(db_session)
+    zone = await _zone(db_session, group, max_records_per_type=2)
+    db_session.add_all(_fill(zone, 2))
+    user = User(
+        username=f"sa-{uuid.uuid4().hex[:6]}",
+        email=f"{uuid.uuid4().hex[:6]}@t.io",
+        display_name="sa",
+        hashed_password=hash_password("password123"),
+        is_superadmin=True,
+    )
+    db_session.add(user)
+    await db_session.commit()
+    with pytest.raises(ValueError, match="more than 2"):
+        await _apply_create_dns_record(
+            db_session,
+            user,
+            CreateDNSRecordArgs(
+                zone_id=str(zone.id), name="big", record_type="A", value="192.0.2.50"
+            ),
+        )

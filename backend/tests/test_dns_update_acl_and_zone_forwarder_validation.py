@@ -44,8 +44,6 @@ from app.services.dns.named_conf_validation import (
         ("name", "_acme-challenge.example.com", "_acme-challenge.example.com"),
         ("wildcard", "*.dyn.example.com.", "*.dyn.example.com."),
         ("self", ".", "."),
-        ("self", "*", "*"),
-        ("self", "*.example.com", "*.example.com"),
         (None, "  ", None),
         (None, None, None),
     ],

@@ -536,6 +536,33 @@ def _zone_limit_clauses(zone: dict[str, Any]) -> str:
     return clauses
 
 
+#: BIND 9.20's own ``max-records-per-type`` when the zone does not set one.
+_BIND_DEFAULT_MAX_RECORDS_PER_TYPE = 100
+
+
+def _rrset_over_limit(sizes: dict[str, int], zone_limit: Any) -> str | None:
+    """Why a render cannot load under ``max-records-per-type``, else None.
+
+    named refuses a zone with more records of one type at one name than the
+    limit (the zone's own, else 100; 0 = none), and ``named-checkzone`` does
+    not apply it (#3582), so the agent counts what it rendered.
+    """
+    if isinstance(zone_limit, int) and not isinstance(zone_limit, bool) and zone_limit >= 0:
+        limit = zone_limit
+    else:
+        limit = _BIND_DEFAULT_MAX_RECORDS_PER_TYPE
+    if limit == 0 or not sizes:
+        return None
+    key, size = max(sizes.items(), key=lambda kv: (kv[1], kv[0]))
+    if size <= limit:
+        return None
+    owner, _, rtype = key.rpartition(" ")
+    return (
+        f"{owner} holds {size} {rtype} records, more than max-records-per-type "
+        f"{limit}; named would refuse to load the zone"
+    )
+
+
 def _render_allow_transfer(
     acl: list[Any] | None,
     key_grants: list[str],
@@ -580,13 +607,13 @@ def _render_allow_transfer(
     return f'{clause} {{ {" ".join(items)} }}; '
 
 
-_UPDATE_POLICY_NAMED_SCOPES = frozenset({"subdomain", "name", "wildcard", "self"})
-#: ``selfsub`` / ``selfwild`` match on the signing identity alone. BIND ignores
+_UPDATE_POLICY_NAMED_SCOPES = frozenset({"subdomain", "name", "wildcard"})
+#: The ``self`` family (``self`` / ``selfsub`` / ``selfwild``) matches on the signing identity alone. BIND ignores
 #: the rule's name field and refuses one that is not the identity itself
 #: ("identity and name fields are not the same"), so ``.`` is rendered (#3582).
 #: ``tcp-self`` / ``6to4-self`` (they trust a TCP source address) and ``external``
 #: (needs a daemon) are deliberately not offered.
-_UPDATE_POLICY_IDENTITY_SCOPES = frozenset({"selfsub", "selfwild"})
+_UPDATE_POLICY_IDENTITY_SCOPES = frozenset({"self", "selfsub", "selfwild"})
 
 
 def _zone_needs_update_policy(zone: dict[str, Any]) -> bool:
@@ -3548,11 +3575,16 @@ class Bind9Driver(DriverBase):
     #: ``{zone file (relative): check-names mode}`` for the zones that set one,
     #: re-filled by every render; ``named-checkzone`` is run with it (#3582).
     _zone_check_names: dict[str, str] | None = None
+    #: ``{staged zone file: reason}`` for the zones whose render holds more
+    #: records of one type at one name than the zone's ``max-records-per-type``
+    #: allows; re-filled by every render and read by the zone check (#3582).
+    _over_limit_zones: dict[str, str] | None = None
 
     def render(self, bundle: dict[str, Any]) -> None:
         self._skipped_records = set()
         self._unwritable_zones = ()
         self._zone_check_names = {}
+        self._over_limit_zones = {}
         self._learned_rrsets = {}
         # The RPZ zones this render makes dynamic, by file (#4191).
         self._rpz_update_keys = {}
@@ -4370,6 +4402,7 @@ class Bind9Driver(DriverBase):
         origin = (zone.get("name") or "").rstrip(".").lower() + "."
         # #2850 — RRset key -> whether every row of it is an ingest mirror.
         learned: dict[str, bool] = {}
+        rrset_sizes: dict[str, int] = {}
         for rec in zone.get("records", []) or []:
             # A record's own TTL wins, 0 included (#1382): 0 is how an operator
             # says "do not cache this" through a cut-over, and ``or`` served it
@@ -4448,8 +4481,14 @@ class Bind9Driver(DriverBase):
                 continue
             lines.append(f"{name_field} {rec_ttl} IN {rtype} {value}")
             key = f"{_canon_owner(name_field, origin)} {rtype}"
+            rrset_sizes[key] = rrset_sizes.get(key, 0) + 1
             learned[key] = learned.get(key, True) and bool(rec.get("learned"))
         path.write_text("\n".join(lines) + "\n")
+        over = _rrset_over_limit(rrset_sizes, zone.get("max_records_per_type"))
+        if over is not None:
+            if self._over_limit_zones is None:
+                self._over_limit_zones = {}
+            self._over_limit_zones[str(path)] = over
         if zone.get("dynamic_update_enabled"):
             # What the control plane owns in this zone, for the next render to
             # tell its deletions from a third party's records (#2850).
@@ -4840,14 +4879,22 @@ class Bind9Driver(DriverBase):
         ]
         small = [zv for zv in rest if zv not in set(large)]
         refused: dict[tuple[str, str | None], str] = {}
+        # ``named-checkzone`` does not apply max-records-per-type (#3582), so
+        # a zone over it passes every check and then fails to load in named.
+        # Hold it like one the checker refused: the last good copy keeps
+        # serving, and the reason reaches the control plane.
+        for zv in targets:
+            over = (self._over_limit_zones or {}).get(str(new_dir / _zone_rel(*zv)))
+            if over is not None:
+                refused[zv] = over
         verdicts = _parallel_map(lambda zv: self._checkzone(new_dir, zv), small)
         for zv, reason in zip(small, verdicts):
             if reason is not None:
-                refused[zv] = reason
+                refused.setdefault(zv, reason)
         for zv in large:
             reason = self._checkzone(new_dir, zv)
             if reason is not None:
-                refused[zv] = reason
+                refused.setdefault(zv, reason)
         held: list[HeldZone] = []
         for zname, view in targets:
             detail = refused.get((zname, view))

@@ -679,7 +679,7 @@ class DNSDriver(ABC):
                         "cannot match on source IP."
                     )
                 for e in entries:
-                    if e.name_scope in ("subdomain", "name", "wildcard", "self") and not (
+                    if e.name_scope in ("subdomain", "name", "wildcard") and not (
                         e.name_pattern and e.name_pattern.strip()
                     ):
                         raise ValueError(

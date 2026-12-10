@@ -49,6 +49,7 @@ __all__ = [
     "ViewValidationError",
     "bind9_refused_prefix",
     "is_name_reference",
+    "UPDATE_POLICY_IDENTITY_SCOPES",
     "UPDATE_POLICY_NAMED_SCOPES",
     "UPDATE_POLICY_RR_TYPES",
     "key_reference",
@@ -931,7 +932,14 @@ _RR_TYPE_TOKEN_RE = re.compile(r"^([A-Z][A-Z0-9-]*)(\(\d{1,5}\))?$")
 _GENERIC_TYPE_RE = re.compile(r"^TYPE(\d{1,5})$")
 
 #: Ruletypes whose rule carries a name field (the agent renders it).
-UPDATE_POLICY_NAMED_SCOPES = frozenset({"self", "subdomain", "name", "wildcard"})
+UPDATE_POLICY_NAMED_SCOPES = frozenset({"subdomain", "name", "wildcard"})
+
+#: The ``self`` family matches on the signing identity alone. BIND refuses a
+#: rule whose name is neither ``.`` nor the identity ("identity and name fields
+#: are not the same"; checked with named-checkconf 9.20 for ``self *`` and
+#: ``self host.example.com.``), and one such rule fails the whole named.conf.
+#: The renderers therefore always write ``.`` and the API takes no other name.
+UPDATE_POLICY_IDENTITY_SCOPES = frozenset({"self", "selfsub", "selfwild"})
 
 
 def _validate_rr_type(token: str, *, field: str) -> str:
@@ -954,11 +962,20 @@ def _validate_rr_type(token: str, *, field: str) -> str:
 
 def _validate_update_policy_name(pattern: str, *, name_scope: str | None, field: str) -> str:
     raw = (pattern or "").strip()
-    # ``self`` ignores the name field; BIND documents "the identity" or "."
-    # there, and ``*`` is the long-standing idiom. A scope that does not
-    # render the name at all (``zonesub`` / unset) gets the same latitude,
-    # since a value left over from switching scope in the form is harmless.
-    lenient = name_scope in (None, "zonesub", "self", "selfsub", "selfwild")
+    if name_scope in UPDATE_POLICY_IDENTITY_SCOPES:
+        if raw == ".":
+            return raw
+        raise ViewValidationError(
+            f"'{pattern}' is not a name BIND accepts for a {name_scope} rule: it "
+            "matches on the signing key alone, and BIND refuses any name but '.' "
+            "(or the key's own name). Leave the name empty.",
+            field=field,
+            value=pattern,
+        )
+    # A scope that does not render the name at all (``zonesub`` / unset) gets
+    # latitude, since a value left over from switching scope in the form is
+    # harmless.
+    lenient = name_scope in (None, "zonesub")
     if lenient and raw in (".", "*"):
         return raw
     body = raw

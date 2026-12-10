@@ -164,9 +164,9 @@ def test_batch_screen_scratch_config_carries_the_mode(
 # ── selfsub / selfwild ──────────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("scope", ["selfsub", "selfwild"])
+@pytest.mark.parametrize("scope", ["self", "selfsub", "selfwild"])
 def test_identity_scopes_render_the_dot_name(scope: str) -> None:
-    for pattern in (None, "stale.a.example."):
+    for pattern in (None, "*", "stale.a.example."):
         zone = {
             "dynamic_update_enabled": True,
             "update_acl": [
@@ -200,3 +200,39 @@ def test_deny_and_the_loopback_grant_are_kept() -> None:
     assert out == (
         "update-policy { grant spatium-loop. zonesub ANY; deny k.a.example. selfsub .; }; "
     )
+
+
+# ── a render over max-records-per-type is held, not loaded ──────────────────
+
+
+def _crowded(name: str, n: int, **kw: Any) -> dict[str, Any]:
+    recs = [
+        {"name": "big", "type": "A", "value": f"10.0.{i // 250}.{i % 250 + 1}", "ttl": 300}
+        for i in range(n)
+    ]
+    return _zone(name, records=recs, **kw)
+
+
+def test_a_zone_over_the_limit_is_held_back_for_the_control_plane_to_see(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # named-checkzone passes all of them: it does not apply the limit.
+    monkeypatch.setattr(bind9.shutil, "which", lambda name: f"/usr/sbin/{name}")
+    monkeypatch.setattr(
+        subprocess, "run", lambda cmd, *a, **kw: subprocess.CompletedProcess(cmd, 0, "", "")
+    )
+    drv, _ = _render(
+        tmp_path,
+        [
+            _crowded("default.example.", 101),
+            _crowded("fits.example.", 100),
+            _crowded("raised.example.", 150, max_records_per_type=200),
+            _crowded("unlimited.example.", 150, max_records_per_type=0),
+            _crowded("tight.example.", 4, max_records_per_type=3),
+        ],
+    )
+    drv.validate()
+    held = {h.zone: h.reason for h in drv.held_back}
+    assert set(held) == {"default.example", "tight.example"}
+    assert "101 A records" in held["default.example"] and "100" in held["default.example"]
+    assert "4 A records" in held["tight.example"] and "max-records-per-type 3" in held["tight.example"]
