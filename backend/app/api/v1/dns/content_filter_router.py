@@ -1,8 +1,8 @@
 """Per-service content filtering (#3298).
 
-Mounted under ``/dns`` behind the ``dns.content_filtering`` module. Reads are
-open to any authenticated user (as the blocklist catalog is); every write is
-SuperAdmin, like the other blocklist catalog routes. The enforcement is the
+Mounted under ``/dns`` behind the ``dns.content_filtering`` module. Gated on
+the ``dns_blocklist`` permission like the blocklist routes (read for GETs);
+every write is additionally SuperAdmin. The enforcement is the
 existing RPZ blocklist machinery: a selected service becomes
 ``source = "service"`` entries on a manual blocklist, scoped by that list's
 own view / server-group assignments.
@@ -14,13 +14,14 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
 from app.core.agent_wake import collect_wake, dns_group_channel
+from app.core.permissions import require_resource_permission
 from app.models.audit import AuditLog
 from app.models.dns import DNSBlockList, DNSContentFilterSelection
 from app.services.dns.content_filter import (
@@ -30,7 +31,7 @@ from app.services.dns.content_filter import (
     sync_list_services,
 )
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(require_resource_permission("dns_blocklist"))])
 
 
 class FeedState(BaseModel):
@@ -137,7 +138,9 @@ async def set_feed(body: FeedUpdate, db: DB, current_user: SuperAdmin) -> FeedSt
     await db.commit()
     if body.enabled and changed and not row.services:
         # First enable: fetch now so the grid is not empty until tomorrow.
-        await refresh_catalog(db)
+        outcome = await refresh_catalog(db)
+        for gid in outcome.group_ids:
+            collect_wake(dns_group_channel(gid))
     await db.refresh(row)
     return _feed_state(row)
 

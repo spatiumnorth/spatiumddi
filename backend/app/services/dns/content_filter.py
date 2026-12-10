@@ -273,6 +273,8 @@ async def refresh_catalog(
             label="dns_content_filter_services",
             timeout=30,
             refuse_html=True,
+            max_bytes=MAX_FEED_BYTES,
+            same_host_redirects=True,
             transport=transport,
         )
         services = parse_services(body)

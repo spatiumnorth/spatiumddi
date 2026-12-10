@@ -179,8 +179,40 @@ async def test_writes_need_superadmin(
     )
     assert r.status_code == 403
     assert feed["calls"] == 0
-    # Reads stay open to any authenticated user.
+    # Reads follow the blocklist routes: dns_blocklist read, which a user with
+    # no role does not hold.
+    assert (await client.get("/api/v1/dns/content-filter/services", headers=h)).status_code == 403
+    assert (
+        await client.get(f"/api/v1/dns/content-filter/blocklists/{bl.id}", headers=h)
+    ).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_dns_blocklist_reader_can_read_but_not_write(
+    client: AsyncClient, db_session: AsyncSession, feed: dict[str, Any]
+) -> None:
+    from app.models.auth import Group, Role
+
+    await _enable_module(db_session)
+    h = await _user(db_session, "reader", superadmin=False)
+    from app.models.auth import User
+
+    u = (await db_session.execute(select(User).where(User.username == "reader"))).scalar_one()
+    role = Role(name="bl-read", permissions=[{"action": "read", "resource_type": "dns_blocklist"}])
+    grp = Group(name="bl-readers")
+    grp.roles = [role]
+    grp.users = [u]
+    db_session.add_all([role, grp])
+    await db_session.flush()
+    bl = await _manual_list(db_session)
     assert (await client.get("/api/v1/dns/content-filter/services", headers=h)).status_code == 200
+    assert (
+        await client.get(f"/api/v1/dns/content-filter/blocklists/{bl.id}", headers=h)
+    ).status_code == 200
+    r = await client.put(
+        f"/api/v1/dns/content-filter/blocklists/{bl.id}", json={"service_ids": []}, headers=h
+    )
+    assert r.status_code == 403
 
 
 @pytest.mark.asyncio
@@ -405,3 +437,107 @@ async def test_mcp_tool_lists_services_and_selection(
     assert out["feed_enabled"] is True
     assert [(s["id"], s["selected"]) for s in out["services"]] == [("gamez", True)]
     assert "domains" not in out["services"][0]
+
+
+# ── translation: shapes in the real feed that DNS cannot express ────────────
+
+
+def test_inexpressible_shapes_are_skipped_never_widened() -> None:
+    body = {
+        "blocked_services": [
+            {
+                "id": "shapes",
+                "name": "Shapes",
+                "group": "x",
+                "rules": [
+                    "||wide.example^$denyallow=a.wide.example|b.wide.example",
+                    "||typed.example^$dnstype=~CNAME",
+                    "||rw2.example^$dnsrewrite=NXDOMAIN;;",
+                    "||example^",
+                    "@@||allowed.example^",
+                    "@@||allowed2.example^$important",
+                    "||ok.example^$important",
+                    "||c.example^$client=192.0.2.1",
+                    "192.0.2.7",
+                    "|https://path.example/x",
+                ],
+            }
+        ]
+    }
+    (svc,) = parse_services(json.dumps(body))
+    # Only the plain (and $important) block survives; an @@ allow never becomes
+    # a block and a $denyallow / $dnstype rule is not widened to the whole name.
+    assert svc["domains"] == ["ok.example"]
+    assert svc["literals"] == []
+    assert svc["skipped"]["exceptions_ignored"] == 2
+
+
+# ── fetch safety ────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_fetch_refuses_an_oversized_body_and_a_cross_host_redirect() -> None:
+    from app.core.safe_fetch import (
+        CROSS_HOST_REDIRECT_MESSAGE,
+        RESPONSE_TOO_LARGE_MESSAGE,
+        FetchRefusedError,
+        safe_get_text,
+    )
+
+    big = httpx.MockTransport(lambda req: httpx.Response(200, content=b"x" * 5000))
+    with pytest.raises(FetchRefusedError, match=RESPONSE_TOO_LARGE_MESSAGE):
+        await safe_get_text("https://feed.example/a", label="t", transport=big, max_bytes=1000)
+
+    def hop(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "feed.example":
+            return httpx.Response(302, headers={"location": "https://other.example/b"})
+        return httpx.Response(200, text="{}")
+
+    with pytest.raises(FetchRefusedError, match=CROSS_HOST_REDIRECT_MESSAGE):
+        await safe_get_text(
+            "https://feed.example/a",
+            label="t",
+            transport=httpx.MockTransport(hop),
+            same_host_redirects=True,
+        )
+    # Within the cap, and a same-host redirect, still works.
+    ok = httpx.MockTransport(
+        lambda req: (
+            httpx.Response(302, headers={"location": "/b"})
+            if req.url.path == "/a"
+            else httpx.Response(200, text="hello")
+        )
+    )
+    assert (
+        await safe_get_text(
+            "https://feed.example/a",
+            label="t",
+            transport=ok,
+            max_bytes=1000,
+            same_host_redirects=True,
+        )
+        == "hello"
+    )
+
+
+@pytest.mark.asyncio
+async def test_catalog_fetch_passes_the_size_cap_and_same_host_policy(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: dict[str, Any] = {}
+
+    async def fake_get(url: str, **kw: Any) -> str:
+        seen.update(kw)
+        return "not json"
+
+    monkeypatch.setattr(content_filter, "safe_get_text", fake_get)
+    row = await content_filter.get_catalog_row(db_session)
+    row.enabled = True
+    row.services = [
+        {"id": "keep", "name": "Keep", "group": "g", "domains": [], "literals": [], "skipped": {}}
+    ]
+    out = await content_filter.refresh_catalog(db_session)
+    assert out.status == "error"
+    assert seen["max_bytes"] == content_filter.MAX_FEED_BYTES
+    assert seen["same_host_redirects"] is True
+    assert [s["id"] for s in row.services] == ["keep"]  # last good cache kept

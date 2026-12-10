@@ -154,8 +154,11 @@ export function ContentFilterModal({ onClose }: { onClose: () => void }) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <label className="text-xs">Blocklist</label>
+          <label htmlFor="cf-blocklist" className="text-xs">
+            Blocklist
+          </label>
           <select
+            id="cf-blocklist"
             className="rounded-md border bg-background px-2 py-1 text-xs"
             value={listId}
             onChange={(e) => setListId(e.target.value)}
