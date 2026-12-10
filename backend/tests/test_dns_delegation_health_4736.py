@@ -672,3 +672,143 @@ async def test_copilot_tool_reads_the_stored_result(db_session: AsyncSession) ->
         db_session, user, FindDnsDelegationHealthArgs(status="healthy")
     )
     assert none == []
+
+
+# ── validator additions ───────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_parent_nxdomain_is_no_delegation_not_an_error() -> None:
+    # An authoritative parent that says the name does not exist is the answer.
+    async def query(addr: str, qname: str, rdtype: str, rd: bool) -> Any:
+        r = dns.message.make_response(dns.message.make_query(qname, rdtype))
+        r.flags |= dns.flags.AA
+        r.set_rcode(dns.rcode.NXDOMAIN)
+        return r
+
+    resolver = _FakeResolver(
+        {("com.", "NS"): ["a.gtld.test."], ("a.gtld.test.", "A"): ["192.0.2.53"]}
+    )
+    view, why = await dh.fetch_public_parent("gone.com.", query, resolver)
+    assert why is None and view is not None and view.ns == set()
+    assert [f.code for f in dh.compare("gone.com.", view, dh.ChildView(ns={"ns1.gone.com"}))] == [
+        dh.NO_DELEGATION
+    ]
+
+    # A SERVFAIL / REFUSED server is still "did not answer".
+    async def refused(addr: str, qname: str, rdtype: str, rd: bool) -> Any:
+        r = dns.message.make_response(dns.message.make_query(qname, rdtype))
+        r.set_rcode(dns.rcode.REFUSED)
+        return r
+
+    view, why = await dh.fetch_public_parent("gone.com.", refused, resolver)
+    assert view is None and why
+
+
+@pytest.mark.asyncio
+async def test_ipv6_glue_is_compared_by_address_not_spelling(db_session: AsyncSession) -> None:
+    g = await _group(db_session)
+    parent = _zone(g, "example.test.")
+    child = _zone(g, "dev.example.test.")
+    db_session.add_all([parent, child])
+    await db_session.flush()
+    db_session.add(_rec(parent, "dev", "NS", "ns1.dev.example.test."))
+    db_session.add(_rec(parent, "ns1.dev", "AAAA", "2001:0DB8:0:0:0:0:0:1"))
+    db_session.add(_rec(child, "@", "NS", "NS1.dev.example.test."))
+    db_session.add(_rec(child, "ns1", "AAAA", "2001:db8::1"))
+    await db_session.flush()
+    res = await dh.check_zone(
+        db_session, child, public_lookup=False, query=FakeNet({"2001:db8::1": "ok"})
+    )
+    assert [f.code for f in res.findings if f.severity != "info"] == [dh.SINGLE_NS]
+
+
+@pytest.mark.asyncio
+async def test_blackholed_nameservers_are_probed_together(db_session: AsyncSession) -> None:
+    # Six nameservers that never answer must cost one timeout, not six, so
+    # the zone deadline is never what ends the check.
+    import asyncio
+    import time
+
+    ns = [f"ns{i}.dev.example.test." for i in range(6)]
+    _p, child = await _delegated(
+        db_session,
+        parent_ns=ns,
+        parent_glue={f"ns{i}.dev": f"10.9.9.{i + 1}" for i in range(6)},
+        child_ns=ns,
+        child_addrs={f"ns{i}": f"10.9.9.{i + 1}" for i in range(6)},
+    )
+
+    async def slow(addr: str, qname: str, rdtype: str, rd: bool) -> Any:
+        await asyncio.sleep(0.5)
+        raise TimeoutError
+
+    t = time.monotonic()
+    res = await dh.check_zone(db_session, child, public_lookup=False, query=slow)
+    assert time.monotonic() - t < 1.5
+    assert res.status == dh.UNHEALTHY
+    assert sum(1 for f in res.findings if f.code == dh.LAME) == 6
+
+
+@pytest.mark.asyncio
+async def test_zone_bound_token_sees_only_its_zone(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    from app.core.security import generate_api_token
+    from app.models.auth import APIToken
+    from app.services.ai.tools.dns import FindDnsDelegationHealthArgs, find_dns_delegation_health
+
+    g = await _group(db_session)
+    mine, other = _zone(g, "mine.corp."), _zone(g, "other.corp.")
+    db_session.add_all([mine, other])
+    await db_session.flush()
+    for z in (mine, other):
+        db_session.add(
+            DNSDelegationCheck(zone_id=z.id, status="unhealthy", summary="s", findings=[])
+        )
+    owner = User(
+        username=f"tok-{uuid.uuid4().hex[:8]}",
+        email=f"{uuid.uuid4().hex[:8]}@example.test",
+        display_name="t",
+        hashed_password=hash_password("x"),
+        is_superadmin=True,
+    )
+    db_session.add(owner)
+    await db_session.flush()
+    raw, _prefix, token_hash = generate_api_token()
+    db_session.add(
+        APIToken(
+            name="t4736",
+            token_hash=token_hash,
+            prefix=raw[:10],
+            scope="user",
+            scopes=[],
+            resource_grants=[
+                {"action": "read", "resource_type": "dns_zone", "resource_id": str(mine.id)}
+            ],
+            user_id=owner.id,
+            created_by_user_id=owner.id,
+            is_active=True,
+        )
+    )
+    await db_session.commit()
+    h = {"Authorization": f"Bearer {raw}"}
+
+    r = await client.get("/api/v1/dns/delegation-health", headers=h)
+    assert r.status_code == 200, r.text
+    assert [i["zone_name"] for i in r.json()["items"]] == ["mine.corp."]
+    assert r.json()["total"] == 1
+    base = f"/api/v1/dns/groups/{g.id}/zones"
+    assert (await client.get(f"{base}/{mine.id}/delegation-health", headers=h)).status_code == 200
+    assert (await client.get(f"{base}/{other.id}/delegation-health", headers=h)).status_code == 403
+    # a read-only token cannot trigger a check, on either zone
+    for z in (mine, other):
+        r = await client.post(f"{base}/{z.id}/delegation-health/check", headers=h)
+        assert r.status_code == 403, r.text
+
+    # the Copilot tool narrows the same way
+    owner._api_token_resource_grants = [
+        {"action": "read", "resource_type": "dns_zone", "resource_id": str(mine.id)}
+    ]
+    out = await find_dns_delegation_health(db_session, owner, FindDnsDelegationHealthArgs())
+    assert [r["zone_name"] for r in out] == ["mine.corp."]

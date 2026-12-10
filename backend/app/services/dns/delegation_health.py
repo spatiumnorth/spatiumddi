@@ -129,6 +129,18 @@ def norm_host(name: str) -> str:
     return name.strip().lower().rstrip(".")
 
 
+def norm_addr(value: str) -> str:
+    """Canonical text of an IP address, so ``2001:0db8::1`` equals ``2001:db8::1``.
+
+    Anything that is not an address is returned stripped, unchanged.
+    """
+    v = value.strip()
+    try:
+        return str(ipaddress.ip_address(v))
+    except ValueError:
+        return v
+
+
 def norm_ds(text: str) -> str | None:
     """``keytag algorithm digesttype digest`` lower-cased, or None.
 
@@ -296,7 +308,7 @@ def child_view_from_records(zone: DNSZone, records: list[DNSRecord]) -> ChildVie
             continue
         rel = _rel_to(zone.name, host)
         found = {
-            r.value.strip() for r in records if r.record_type in ("A", "AAAA") and r.name == rel
+            norm_addr(r.value) for r in records if r.record_type in ("A", "AAAA") and r.name == rel
         }
         if found:
             addrs[host] = found
@@ -315,7 +327,7 @@ def parent_view_from_records(
             continue
         rel = _rel_to(parent.name, host)
         found = {
-            r.value.strip() for r in records if r.record_type in ("A", "AAAA") and r.name == rel
+            norm_addr(r.value) for r in records if r.record_type in ("A", "AAAA") and r.name == rel
         }
         if found:
             glue[host] = found
@@ -406,6 +418,8 @@ async def fetch_public_parent(
     delegation itself is read from those servers, non-recursively, because a
     recursive answer would be the child's own data and prove nothing.
     """
+    import dns.flags  # noqa: PLC0415
+    import dns.rcode  # noqa: PLC0415
     import dns.rdatatype  # noqa: PLC0415
 
     labels = norm_host(zone_name).split(".")
@@ -435,9 +449,13 @@ async def fetch_public_parent(
             msg = await asyncio.wait_for(query(addr, zone_name, "NS", False), QUERY_TIMEOUT_S * 2)
         except Exception:  # noqa: BLE001, S112 - try the parent's next nameserver
             continue
+        view = ParentView(source="public", parent_name=parent_name)
+        if msg.rcode() == dns.rcode.NXDOMAIN and msg.flags & dns.flags.AA:
+            # The parent itself says the name does not exist: that is the
+            # answer ("no delegation"), not a failure to ask.
+            return view, None
         if msg.rcode() != 0:
             continue
-        view = ParentView(source="public", parent_name=parent_name)
         # A referral carries the NS RRset in the authority section; a parent
         # that also serves the zone answers it instead (not a delegation).
         if _rrset_values(msg, "answer", norm_host(zone_name), "NS"):
@@ -451,7 +469,7 @@ async def fetch_public_parent(
         for rrset in msg.additional:
             if rrset.rdtype in (dns.rdatatype.A, dns.rdatatype.AAAA):
                 view.glue.setdefault(norm_host(rrset.name.to_text()), set()).update(
-                    str(r) for r in rrset
+                    norm_addr(str(r)) for r in rrset
                 )
         try:
             ds_msg = await asyncio.wait_for(
@@ -488,6 +506,7 @@ async def _probe_all(
 
     probes: dict[str, str | None] = {}
     notes: list[Finding] = []
+    pending: list[tuple[str, list[str]]] = []
     for host in sorted(parent.ns)[:MAX_PROBED_NS]:
         addrs = set(parent.glue.get(host, set())) | set(child.addrs.get(host, set()))
         if not addrs and resolver is not None:
@@ -505,7 +524,7 @@ async def _probe_all(
                     )
                 )
             continue
-        results: list[str | None] = []
+        to_probe: list[str] = []
         for addr in sorted(addrs):
             try:
                 ipaddress.ip_address(addr)
@@ -517,10 +536,19 @@ async def _probe_all(
                     Finding(PROBE_SKIPPED, "info", host, verdict.message(action="Probing"))
                 )
                 continue
-            results.append(await probe_nameserver(query, addr, zone_name))
-        if results:
-            # Lame only when no address of the host answers.
-            probes[host] = None if None in results else results[0]
+            to_probe.append(addr)
+        if to_probe:
+            pending.append((host, to_probe))
+    # Ask every address at once: a blackholed nameserver costs one timeout for
+    # the whole zone, not one per address, so the zone deadline is not eaten.
+    answers = await asyncio.gather(
+        *(probe_nameserver(query, a, zone_name) for _h, addrs_ in pending for a in addrs_)
+    )
+    it = iter(answers)
+    for host, addrs_ in pending:
+        results = [next(it) for _ in addrs_]
+        # Lame only when no address of the host answers.
+        probes[host] = None if None in results else results[0]
     return probes, notes
 
 
