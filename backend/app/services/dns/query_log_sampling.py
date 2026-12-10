@@ -54,7 +54,7 @@ def counter_rows(
         for key, n in list(getattr(counters, dim).items())[:MAX_KEYS_PER_DIM]:
             if n <= 0:
                 continue
-            k = key[:512]
+            k = key.replace("\x00", "")[:512]
             if dim in ("qtype", "rcode"):
                 k = k.upper()
             rows[(dim, k)] = rows.get((dim, k), 0) + n
@@ -86,7 +86,9 @@ async def store_counters(
                 "key": key,
                 "count": n,
             }
-            for (dim, key), n in rows.items()
+            # Sorted: two concurrent inserts into the same buckets must take
+            # their row locks in the same order or they can deadlock.
+            for (dim, key), n in sorted(rows.items())
         ]
     )
     stmt = stmt.on_conflict_do_update(

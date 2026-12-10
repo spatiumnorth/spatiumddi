@@ -220,6 +220,10 @@ def dns_event(row: Any, group_id: Any) -> dict[str, Any]:
         "view": row.view,
         "rcode": row.rcode,
         "answer_count": row.answer_count,
+        # Query-log sampling (#4730): the agent may log one query in
+        # ``sample_rate``; ``sample_weight`` is how many this event stands for.
+        "sample_rate": getattr(row, "sample_rate", 1) or 1,
+        "sample_weight": getattr(row, "sample_weight", 1) or 1,
         "raw": row.raw,
     }
 

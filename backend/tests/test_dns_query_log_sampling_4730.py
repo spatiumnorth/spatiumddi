@@ -325,3 +325,36 @@ async def test_option_roundtrips_validates_and_reaches_the_bundle(
     assert opts.query_log_sample_rate == 25
     bundle = await build_config_bundle(db_session, server)
     assert bundle["options"]["query_log_sample_rate"] == 25
+
+
+async def test_top_dns_clients_report_sums_weights(db_session: AsyncSession) -> None:
+    """The report counts queries, not stored rows (a sampled row stands for N)."""
+    from app.api.v1.reports.router import compute_top_dns_clients  # noqa: PLC0415
+
+    server = await _server(db_session)
+    await _ingest(
+        db_session,
+        server,
+        lines=[_q(1, "a.example.test"), _q(2, "b.example.test")],
+        sample_rate=40,
+    )
+    rows = await compute_top_dns_clients(db_session)
+    assert [(r.client_ip, r.query_count) for r in rows] == [("10.1.2.3", 80)]
+
+
+async def test_stream_event_and_counter_keys_are_sane(db_session: AsyncSession) -> None:
+    from app.services.log_stream_forward import dns_event  # noqa: PLC0415
+
+    server = await _server(db_session)
+    await _ingest(
+        db_session,
+        server,
+        lines=[_q(1, "a.example.test")],
+        sample_rate=7,
+        counters={"total": 3, "name": {"bad\x00name.test": 3}},
+    )
+    row = (await db_session.execute(select(DNSQueryLogEntry))).scalars().one()
+    ev = dns_event(row, None)
+    assert ev["sample_rate"] == 7 and ev["sample_weight"] == 7
+    keys = (await db_session.execute(select(DNSQueryLogCounter.key))).scalars().all()
+    assert "badname.test" in keys

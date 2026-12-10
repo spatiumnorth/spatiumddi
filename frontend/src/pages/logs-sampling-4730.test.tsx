@@ -84,7 +84,7 @@ describe("sampled query log (#4730)", () => {
   it("says the log is sampled and shows each row's weight", async () => {
     setup(100);
     expect(await screen.findByText(/sampled 1 in 100/)).toBeTruthy();
-    expect(await screen.findByText(/this log keeps 1 in/)).toBeTruthy();
+    expect(await screen.findByText(/this log keeps one query in/)).toBeTruthy();
     expect(await screen.findByText("×100")).toBeTruthy();
     expect(screen.getByText("×1")).toBeTruthy();
     expect(screen.getByText(/12,345 queries in window/)).toBeTruthy();
@@ -94,7 +94,7 @@ describe("sampled query log (#4730)", () => {
     setup(1);
     await screen.findByText("h1.example.test");
     expect(screen.queryByText(/sampled 1 in/)).toBeNull();
-    expect(screen.queryByText(/this log keeps 1 in/)).toBeNull();
+    expect(screen.queryByText(/this log keeps one query in/)).toBeNull();
     expect(screen.queryByText("×1")).toBeNull();
   });
 });

@@ -11072,9 +11072,9 @@ export function OptionsTab({ groupId }: { groupId: string }) {
               />
               <span className="mt-0.5 block text-xs text-muted-foreground">
                 1 logs every query. At N above 1 the agent ships one query in N
-                (plus every SERVFAIL and REFUSED) and keeps exact counters for
-                the rest, so totals and top-N panels stay correct and the Logs
-                page marks the log as sampled.
+                (plus every SERVFAIL and REFUSED when response logging is on)
+                and keeps exact counters for the rest: totals, query types and
+                response codes stay exact, top names and clients approximate.
               </span>
             </Field>
             <Field label="Severity">

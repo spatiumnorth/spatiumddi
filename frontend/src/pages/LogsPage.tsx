@@ -1529,9 +1529,10 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
         <div className="flex-1 overflow-auto">
           {events.some((e) => (e.sample_rate ?? 1) > 1) && (
             <div className="border-b bg-amber-500/10 px-6 py-1 text-[11px] text-amber-600">
-              Sampled: this log keeps 1 in{" "}
-              {Math.max(...events.map((e) => e.sample_rate ?? 1))} queries. Rows
-              are a sample, not every query; the analytics counters are exact.
+              Sampled: this log keeps one query in{" "}
+              {Math.max(...events.map((e) => e.sample_rate ?? 1))}. Rows are a
+              sample, not every query. Total, query types and response codes are
+              exact counts; top names and clients are approximate.
             </div>
           )}
           <div
@@ -1625,9 +1626,10 @@ function DNSQueryAnalyticsStrip({
         {analytics?.sampled && (
           <span
             className="rounded bg-amber-500/15 px-1.5 py-0.5 normal-case tracking-normal text-amber-600"
-            title="The log keeps one query in N. Totals and the panels above are the agent's exact counters; individual rows are a sample."
+            title="The log keeps one query in N. Total, query-type and response-code panels are the agent's exact counters; top names and clients are approximate (each agent batch reports its heaviest keys); individual rows are a sample."
           >
-            sampled 1 in {analytics.sample_rate ?? 1} · exact counters
+            sampled 1 in {analytics.sample_rate ?? 1} · totals exact, top-N
+            approximate
           </span>
         )}
       </div>

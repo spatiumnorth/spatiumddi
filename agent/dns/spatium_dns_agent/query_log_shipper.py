@@ -134,6 +134,12 @@ class QueryLogShipper:
             return
         if rate != self.sampler.rate:
             log.info("dns_query_log_sample_rate", rate=rate)
+            # Lines already buffered were sampled at the OLD rate, but a batch
+            # carries one rate for all its lines: ship them (and the counters
+            # for them) before the new rate applies, or their weight is wrong.
+            while self._buffer or self.sampler.has_counters():
+                if self._flush() == RETRY and not self.shipper.spool.enabled:
+                    break
             self.sampler.set_rate(rate)
 
     def _cp_client(self) -> httpx.Client:

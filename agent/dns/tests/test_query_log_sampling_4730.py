@@ -164,3 +164,19 @@ def test_unsampled_shipper_payload_is_unchanged(agent_cfg: AgentConfig) -> None:
     qs._buffer.extend(["a", "b"])
     qs._flush()
     assert set(posts[0]) == {"lines", "batch_id"}
+
+
+def test_rate_change_ships_the_old_rate_batch_first(agent_cfg: AgentConfig) -> None:
+    """Buffered lines were sampled at the old rate; they must not be stamped with the new one."""
+    posts: list[dict[str, Any]] = []
+    qs = _shipper(agent_cfg, posts)
+    qs.sampler.set_rate(10)
+    for ln in [q(i) for i in range(25)]:
+        for text, exact in qs.sampler.process(ln):
+            qs._buffer.append(text)
+            qs._exact.append(exact)
+    save_config(agent_cfg.state_dir, {"options": {"query_log_sample_rate": 1}}, "e2")
+    qs._refresh_rate()
+    assert qs.sampler.rate == 1
+    assert [p["sample_rate"] for p in posts] == [10]
+    assert len(posts[0]["lines"]) == 3 and posts[0]["counters"]["total"] == 25
