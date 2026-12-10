@@ -3709,9 +3709,9 @@ function ZoneModalForm({
                 aria-invalid={maxRecordsErr ? true : undefined}
               />
               {maxRecordsErr && (
-                <p className="text-xs text-destructive mt-0.5">
+                <FormError className="text-xs mt-0.5">
                   {maxRecordsErr}
-                </p>
+                </FormError>
               )}
             </Field>
           </div>
