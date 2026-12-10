@@ -3480,6 +3480,22 @@ def read_firewall_base_marker() -> str | None:
     return _read_release_state_line(_FIREWALL_BASE_MARKER_SIDECAR)
 
 
+def _role_dropin_missing() -> bool:
+    """#5534 — True only when the host's /etc/nftables.d is visible and holds
+    no spatium-role.nft. An unmounted directory, or one this uid cannot search
+    (``Path.exists`` raises PermissionError there rather than answering), is
+    "cannot tell", never "missing"."""
+    try:
+        if not _HOST_NFTABLES_DROPIN_DIR.is_dir():
+            return False
+        os.stat(_HOST_NFTABLES_DROPIN_DIR / _ROLE_DROPIN_NAME)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def refire_firewall_if_status_stale(
     trigger_file: Path,
     body_hash: str,
@@ -3510,10 +3526,7 @@ def refire_firewall_if_status_stale(
     marker = trigger_file.with_name(trigger_file.name + ".repair-fired")
     status = read_firewall_applied_status()
     if not status or status == "ok":
-        if (
-            _HOST_NFTABLES_DROPIN_DIR.is_dir()
-            and not (_HOST_NFTABLES_DROPIN_DIR / _ROLE_DROPIN_NAME).exists()
-        ):
+        if _role_dropin_missing():
             status = "role-dropin-missing"
         else:
             try:
