@@ -54,6 +54,7 @@ from app.core.permissions import user_has_permission
 from app.models.dhcp import DHCPStaticAssignment
 from app.models.dns import DNSRecord
 from app.models.ipam import IPAddress
+from app.services.api_token_scopes import token_write
 from app.services.ipam.host_footprint import (
     KIND_ADDRESS,
     KIND_MAC_BLOCK,
@@ -481,6 +482,7 @@ async def _apply(
 
 
 @router.post("/host-footprint/decommission", response_model=DecommissionResponse)
+@token_write("deletes the selected host's IP, DNS record and DHCP rows")
 async def decommission_host_route(
     body: DecommissionRequest, current_user: CurrentUser, db: DB
 ) -> DecommissionResponse:
