@@ -86,6 +86,7 @@ import { AgentMemoryCell } from "@/components/AgentMemoryCell";
 import { SpoolChip } from "@/components/SpoolChip";
 import { TagFilterChips } from "@/components/TagFilterChips";
 import { PropagationCheckModal } from "./PropagationCheckModal";
+import { SimulateModal } from "./SimulateModal";
 import { BlocklistCatalogModal } from "./BlocklistCatalogModal";
 import { DnsMemoryBanner } from "./DnsMemoryBanner";
 import { DelegationModal } from "./DelegationModal";
@@ -14409,6 +14410,7 @@ function GroupDetailView({
   const qc = useQueryClient();
   const { isSuperadmin } = useDnsGrants();
   const [syncing, setSyncing] = useState(false);
+  const [simulating, setSimulating] = useState(false);
   // Shares the cache the Servers tab fills; only the enabled count is read,
   // for the in-flight line of the sync modal (#2426).
   const { data: groupServers = [] } = useQuery({
@@ -14527,6 +14529,14 @@ function GroupDetailView({
               Refresh
             </button>
             <button
+              className="flex items-center gap-1 rounded-md border px-2 py-1 text-xs hover:bg-accent"
+              onClick={() => setSimulating(true)}
+              title="Work out, from this group's configuration, which view a client lands in, which blocking rule acts first and what the answer is. Sends no query."
+            >
+              <Radar className="h-3 w-3" />
+              What does this client see?
+            </button>
+            <button
               className="flex items-center gap-1 rounded-md border px-2 py-1 text-xs hover:bg-accent disabled:opacity-50"
               onClick={runGroupSync}
               disabled={syncing || powerdnsOnlyGroup}
@@ -14616,6 +14626,10 @@ function GroupDetailView({
           </p>
         )}
       </div>
+
+      {simulating && (
+        <SimulateModal group={group} onClose={() => setSimulating(false)} />
+      )}
 
       {groupSyncResult && (
         <SyncWithServersResultModal

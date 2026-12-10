@@ -3853,3 +3853,35 @@ A zone in the Trash, a paused server, a server in maintenance or being removed,
 and a report older than 30 minutes are never evaluated (a silent agent is
 `server_unreachable`'s). Restoring the zone resumes evaluation; purging it
 deletes its rows and closes its alerts.
+
+## 25. "What does this client see?" simulator (issue #4726)
+
+`GET /api/v1/dns/tools/simulate?group_id=…&client_ip=…&name=…&record_type=A`
+(optionally `tsig_key` and `destination_ip`), the **What does this client
+see?** button on a server group's page, and the `simulate_dns_query` Copilot
+tool answer a split-horizon support question from the control plane's own
+state, **without sending a query**. It needs read on DNS groups, zones and
+records; a resource-bound API token is refused.
+
+The result names, in order, each with a one-line reason:
+
+* **view** — views are tried in `(order, name)` order and a view needs both
+  `match-clients` and `match-destinations` (pass `destination_ip` to evaluate
+  the latter) to match; the first match wins. Address-match lists follow BIND:
+  the first element that matches decides, `!` excludes, named ACLs are
+  followed (the trace names the ACL and entry), and `key <name>` matches the
+  `tsig_key`. A group with views where none matches answers `REFUSED`.
+* **zone** — the longest-suffix zone the view renders; "exists only in another
+  view" is called out. `allow-query` (zone, then view, then group) is checked.
+* **response policy** — the blocking-list rule that acts first, with the
+  agent's rendering semantics: an exact owner beats a wildcard and the closest
+  wildcard beats a farther one; an exception for `N` covers `N` and `*.N` and
+  overrides a block of the same owner (the overridden rules are listed); a
+  list assigned to a view applies only to that view's clients.
+* **answer** — the authoritative RRset (CNAMEs followed inside the zone),
+  NODATA, NXDOMAIN, a delegation referral, a forward, or recursion (the
+  forwarders are named; the upstream answer itself is not computed).
+
+Limits are listed in the response's `notes`: `localnets` cannot be evaluated
+and counts as not matching, and DNSSEC and negative caching are not modelled.
+An optional "verify live" query is not part of this change.

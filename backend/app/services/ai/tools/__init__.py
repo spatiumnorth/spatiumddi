@@ -31,6 +31,7 @@ from app.services.ai.tools import (  # noqa: F401, E402
     diagnostics,
     dicom,
     dns,
+    dns_simulate,
     dns_threat,
     dnsbl,
     e911,
