@@ -73,6 +73,7 @@ from app.models.settings import PlatformSettings
 from app.models.vlans import VLAN
 from app.services.ai.operations import get_operation
 from app.services.ai.operations_risky import (
+    BulkDeleteAddressesArgs,
     DeleteBlockArgs,
     DeleteSpaceArgs,
     DeleteSubnetArgs,
@@ -13688,23 +13689,50 @@ class IPAddressBulkDeleteResponse(BaseModel):
     skipped_reasons: dict[str, str] = {}
 
 
-@router.post("/addresses/bulk-delete", response_model=IPAddressBulkDeleteResponse)
+@router.post(
+    "/addresses/bulk-delete",
+    response_model=IPAddressBulkDeleteResponse,
+    responses={202: {"description": "Queued for two-person approval (#717)"}},
+)
 async def bulk_delete_addresses(
     body: IPAddressBulkDeleteRequest,
     current_user: CurrentUser,
     db: DB,
-) -> IPAddressBulkDeleteResponse:
+    request: Request,
+) -> Any:
     """Soft-delete (→ orphan) or permanently delete multiple IPs in one call.
 
     System rows (``network``/``broadcast``) are always skipped. When
     ``permanent=False``, rows already in ``orphan`` are skipped; when
     ``permanent=True``, any row is purged.
+
+    Two-person approval (#717): when the ``governance.approvals`` module is on
+    and a ``bulk_delete:ip_address`` policy matches (``min_count`` is compared
+    with the number of ids sent), returns ``202`` with a pending change request
+    and deletes nothing. Otherwise runs inline, exactly as before.
     """
     if not body.ip_ids:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="ip_ids must not be empty",
         )
+    op = get_operation("bulk_delete_addresses")
+    assert op is not None  # registered at import
+    args = BulkDeleteAddressesArgs(ip_ids=body.ip_ids, permanent=body.permanent)
+    pending = await gate_or_execute(
+        db, current_user, request, operation=op, args=args, count=len(set(body.ip_ids))
+    )
+    if pending is not None:
+        return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=pending.as_dict())
+    return await _bulk_delete_addresses_impl(db, current_user, body)
+
+
+async def _bulk_delete_addresses_impl(
+    db: AsyncSession,
+    current_user: User,
+    body: IPAddressBulkDeleteRequest,
+) -> IPAddressBulkDeleteResponse:
+    """The bulk delete itself — shared by the route and the approved replay."""
     batch_id = uuid.uuid4()
     rows = list(
         (
