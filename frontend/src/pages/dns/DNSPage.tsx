@@ -173,13 +173,14 @@ import {
   type ResolverPreset,
 } from "@/lib/api";
 import {
+  allowListCaption,
   blockedDomainsCaption,
   feedSkippedTitle,
   feedSkippedTotal,
 } from "@/lib/blocklistFeedSkipped";
 import { ResizablePane } from "@/components/ui/resizable-pane";
 import { isRefused } from "@/lib/refusal";
-import { copyToClipboard } from "@/lib/clipboard";
+import { copyOrAlert, copyToClipboard } from "@/lib/clipboard";
 import { useSecretCloseGuard } from "@/hooks/useSecretCloseGuard";
 import {
   DNS_TTL_MAX,
@@ -1517,6 +1518,11 @@ function GroupModalForm({
           {group?.catalog_unsupported_warning && (
             <p className="mt-2 rounded border border-amber-500/40 bg-amber-500/10 p-2 text-[11px] text-amber-700 dark:text-amber-400">
               {group.catalog_unsupported_warning}
+            </p>
+          )}
+          {group?.catalog_views_warning && (
+            <p className="mt-2 rounded border border-amber-500/40 bg-amber-500/10 p-2 text-[11px] text-amber-700 dark:text-amber-400">
+              {group.catalog_views_warning}
             </p>
           )}
           {catalogZonesEnabled && (
@@ -3231,6 +3237,22 @@ function ZoneModalForm({
   const [mastersText, setMastersText] = useState(
     (zone?.masters ?? []).join(", "),
   );
+  // #3568 — per-primary TSIG key + TLS hostname, keyed by the master entry.
+  const [masterOpts, setMasterOpts] = useState<
+    Record<string, { tsig_key: string; tls_hostname: string }>
+  >(() =>
+    Object.fromEntries(
+      Object.entries(zone?.master_options ?? {}).map(([m, o]) => [
+        m,
+        { tsig_key: o.tsig_key ?? "", tls_hostname: o.tls_hostname ?? "" },
+      ]),
+    ),
+  );
+  const { data: tsigKeys } = useQuery({
+    queryKey: ["dns-tsig-keys", groupId],
+    queryFn: () => dnsApi.listTSIGKeys(groupId),
+    enabled: zoneType === "secondary" || zoneType === "stub",
+  });
   const [domainId, setDomainId] = useState<string | null>(
     zone?.domain_id ?? null,
   );
@@ -3350,6 +3372,21 @@ function ZoneModalForm({
         return;
       }
       payload.masters = masters;
+      // Only the primaries still listed, and only the ones carrying a key or
+      // a hostname; always sent on edit so clearing a field clears it.
+      const opts: NonNullable<DNSZone["master_options"]> = {};
+      for (const m of masters) {
+        const o = masterOpts[m];
+        const key = o?.tsig_key.trim() ?? "";
+        const host = o?.tls_hostname.trim() ?? "";
+        if (key || host) {
+          opts[m] = {
+            ...(key ? { tsig_key: key } : {}),
+            ...(host ? { tls_hostname: host } : {}),
+          };
+        }
+      }
+      if (zone || Object.keys(opts).length > 0) payload.master_options = opts;
     }
     if (!zone) {
       mut.mutate(payload);
@@ -3374,6 +3411,7 @@ function ZoneModalForm({
       forward_transport: z.forward_transport ?? "do53",
       forward_tls_hostname: z.forward_tls_hostname ?? null,
       masters: z.masters ?? [],
+      master_options: z.master_options ?? {},
     });
     const was = zoneWas(zone);
     const diff = changedFields(was, fields);
@@ -3550,6 +3588,64 @@ function ZoneModalForm({
                 placeholder="192.0.2.10, 192.0.2.11@5353"
               />
             </Field>
+            {mastersText.trim() !== "" && (
+              <div className="space-y-2">
+                <p className="text-[11px] text-muted-foreground">
+                  Per primary (optional): sign the transfer with one of this
+                  group&apos;s TSIG keys, and/or transfer over TLS (XoT, port
+                  853 unless the master pins another) — the hostname is the name
+                  the primary&apos;s certificate must carry. BIND9 groups only.
+                </p>
+                {mastersText
+                  .split(/[,\s]+/)
+                  .map((s) => s.trim())
+                  .filter(Boolean)
+                  .map((m) => (
+                    <div
+                      key={m}
+                      className="grid grid-cols-[8rem_1fr_1fr] items-center gap-2"
+                    >
+                      <span className="truncate font-mono text-xs">{m}</span>
+                      <select
+                        aria-label={`TSIG key for ${m}`}
+                        className={inputCls}
+                        value={masterOpts[m]?.tsig_key ?? ""}
+                        onChange={(e) =>
+                          setMasterOpts((p) => ({
+                            ...p,
+                            [m]: {
+                              tls_hostname: p[m]?.tls_hostname ?? "",
+                              tsig_key: e.target.value,
+                            },
+                          }))
+                        }
+                      >
+                        <option value="">— no TSIG key —</option>
+                        {(tsigKeys ?? []).map((k) => (
+                          <option key={k.id} value={k.name}>
+                            {k.name}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        aria-label={`TLS hostname for ${m}`}
+                        className={inputCls}
+                        value={masterOpts[m]?.tls_hostname ?? ""}
+                        onChange={(e) =>
+                          setMasterOpts((p) => ({
+                            ...p,
+                            [m]: {
+                              tsig_key: p[m]?.tsig_key ?? "",
+                              tls_hostname: e.target.value,
+                            },
+                          }))
+                        }
+                        placeholder="TLS hostname (plain TCP if empty)"
+                      />
+                    </div>
+                  ))}
+              </div>
+            )}
           </div>
         )}
         {views.length > 0 && (
@@ -6251,12 +6347,12 @@ export function ZoneDetailView({
                         </ContextMenuLabel>
                         <ContextMenuSeparator />
                         <ContextMenuItem
-                          onSelect={() => copyToClipboard(r.name)}
+                          onSelect={() => void copyOrAlert(r.name)}
                         >
                           Copy Name
                         </ContextMenuItem>
                         <ContextMenuItem
-                          onSelect={() => copyToClipboard(r.value)}
+                          onSelect={() => void copyOrAlert(r.value)}
                         >
                           Copy Value
                         </ContextMenuItem>
@@ -7873,6 +7969,40 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
   );
   const [showSubnets, setShowSubnets] = useState(false);
   const [error, setError] = useState("");
+  // Default forwarders for this view (#3523); empty inherits the group's.
+  const [forwarders, setForwarders] = useState(
+    (view?.forwarders ?? []).join("\n"),
+  );
+  const [forwardPolicy, setForwardPolicy] = useState<"" | "first" | "only">(
+    view?.forward_policy ?? "",
+  );
+  const [forwardTransport, setForwardTransport] = useState<"do53" | "tls">(
+    view?.forward_transport ?? "do53",
+  );
+  const [forwardTlsHostname, setForwardTlsHostname] = useState(
+    view?.forward_tls_hostname ?? "",
+  );
+  // Open the section once, for a view that already forwards. Deriving ``open``
+  // from the textarea on every render would collapse it under the cursor the
+  // moment the operator clears the box.
+  const [forwardersOpenAtStart] = useState(
+    () => (view?.forwarders ?? []).length > 0,
+  );
+  const { data: presetCatalog } = useQuery({
+    queryKey: ["dns", "forwarder-presets"],
+    queryFn: () => dnsApi.forwarderPresets(),
+    staleTime: Infinity,
+  });
+
+  function applyPreset(id: string) {
+    const preset = (presetCatalog?.presets ?? []).find((p) => p.id === id);
+    if (!preset) return;
+    setForwarders(preset.ipv4.join("\n"));
+    setForwardTlsHostname(preset.tls_hostname);
+    // An upstream that refuses plain port 53 is switched to DoT rather than
+    // left in a state the API refuses.
+    if (preset.requires_encrypted) setForwardTransport("tls");
+  }
 
   const lines = (s: string) =>
     s
@@ -7924,6 +8054,16 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
       recursion,
       match_clients: clients,
       match_destinations: lines(matchDestinations),
+      forwarders: lines(forwarders).length ? lines(forwarders) : null,
+      forward_policy:
+        lines(forwarders).length && forwardPolicy ? forwardPolicy : null,
+      forward_transport: lines(forwarders).length ? forwardTransport : "do53",
+      forward_tls_hostname:
+        lines(forwarders).length &&
+        forwardTransport === "tls" &&
+        forwardTlsHostname.trim()
+          ? forwardTlsHostname.trim()
+          : null,
     };
     if (!view) {
       saveMut.mutate(body);
@@ -7937,6 +8077,12 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
       recursion: v.recursion ?? true,
       match_clients: v.match_clients ?? ["any"],
       match_destinations: v.match_destinations ?? [],
+      forwarders: v.forwarders?.length ? v.forwarders : null,
+      forward_policy: v.forwarders?.length ? v.forward_policy : null,
+      forward_transport: v.forward_transport ?? "do53",
+      forward_tls_hostname: v.forwarders?.length
+        ? v.forward_tls_hostname
+        : null,
     });
     const diff = changedFields(viewWas(view), body);
     if (Object.keys(diff).length === 0) {
@@ -8062,6 +8208,96 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
               Matches the address the query arrived <em>on</em>, not the client
               it came from. Only useful on a multi-homed server.
             </p>
+          </div>
+        </details>
+
+        <details
+          className="rounded border bg-muted/20 px-2 py-1.5"
+          open={forwardersOpenAtStart}
+        >
+          <summary className="cursor-pointer text-xs text-muted-foreground">
+            Forwarders (BIND9 only)
+          </summary>
+          <div className="mt-2 space-y-2">
+            <p className="text-[11px] text-muted-foreground">
+              Default upstream resolvers for clients this view matches, e.g. a
+              filtering resolver for a guest VLAN. Leave empty to inherit the
+              group&apos;s forwarders.
+            </p>
+            <Field label="Preset">
+              <select
+                className={inputCls}
+                value=""
+                onChange={(e) => applyPreset(e.target.value)}
+              >
+                <option value="">Fill from a public resolver…</option>
+                {[
+                  ...new Set(
+                    (presetCatalog?.presets ?? []).map((p) => p.provider),
+                  ),
+                ].map((provider) => (
+                  <optgroup key={provider} label={provider}>
+                    {(presetCatalog?.presets ?? [])
+                      .filter((p) => p.provider === provider)
+                      .map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ))}
+                  </optgroup>
+                ))}
+              </select>
+            </Field>
+            <textarea
+              aria-label="View forwarders"
+              value={forwarders}
+              onChange={(e) => setForwarders(e.target.value)}
+              className="w-full rounded border bg-background px-2 py-1 font-mono text-xs resize-none h-16 focus:outline-none focus:ring-1 focus:ring-ring"
+              placeholder={
+                "Inherits the group's forwarders\n10.0.0.5\n10.0.0.6@5353"
+              }
+            />
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <Field label="Fallback policy">
+                <select
+                  className={inputCls}
+                  value={forwardPolicy}
+                  onChange={(e) =>
+                    setForwardPolicy(e.target.value as "" | "first" | "only")
+                  }
+                >
+                  <option value="">Inherit the group&apos;s</option>
+                  <option value="first">
+                    forward first — fall back to recursion
+                  </option>
+                  <option value="only">
+                    forward only — never fall back to recursion
+                  </option>
+                </select>
+              </Field>
+              <Field label="Upstream transport">
+                <select
+                  className={inputCls}
+                  value={forwardTransport}
+                  onChange={(e) =>
+                    setForwardTransport(e.target.value as "do53" | "tls")
+                  }
+                >
+                  <option value="do53">Plain DNS (port 53)</option>
+                  <option value="tls">DNS over TLS (DoT)</option>
+                </select>
+              </Field>
+            </div>
+            {forwardTransport === "tls" && (
+              <Field label="Certificate name (DoT)">
+                <input
+                  className={inputCls}
+                  value={forwardTlsHostname}
+                  onChange={(e) => setForwardTlsHostname(e.target.value)}
+                  placeholder="family.cloudflare-dns.com"
+                />
+              </Field>
+            )}
           </div>
         </details>
 
@@ -9295,6 +9531,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   // Encrypted transports (issue #50).
   const [dotEnabled, setDotEnabled] = useState(false);
   const [dotPort, setDotPort] = useState(853);
+  const [allowTransferTlsOnly, setAllowTransferTlsOnly] = useState(false);
   const [dohEnabled, setDohEnabled] = useState(false);
   const [dohPort, setDohPort] = useState(443);
   const [dohPath, setDohPath] = useState("/dns-query");
@@ -9361,6 +9598,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     setDnsdistDynblockSeconds(o.dnsdist_dynblock_seconds);
     setDotEnabled(o.dot_enabled);
     setDotPort(o.dot_port);
+    setAllowTransferTlsOnly(o.allow_transfer_tls_only ?? false);
     setDohEnabled(o.doh_enabled);
     setDohPort(o.doh_port);
     setDoqEnabled(o.doq_enabled ?? false);
@@ -9571,6 +9809,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       dnsdist_dynblock_seconds: dnsdistDynblockSeconds,
       dot_enabled: dotEnabled,
       dot_port: dotPort,
+      allow_transfer_tls_only: dotEnabled && allowTransferTlsOnly,
       doh_enabled: dohEnabled,
       doh_port: dohPort,
       doh_path: dohPath.trim() || "/dns-query",
@@ -9626,6 +9865,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       dnsdist_dynblock_seconds: o.dnsdist_dynblock_seconds,
       dot_enabled: o.dot_enabled,
       dot_port: o.dot_port,
+      allow_transfer_tls_only: o.allow_transfer_tls_only ?? false,
       doh_enabled: o.doh_enabled,
       doh_port: o.doh_port,
       doh_path: o.doh_path.trim() || "/dns-query",
@@ -10382,6 +10622,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
               checked={dotEnabled}
               onChange={(e) => {
                 setDotEnabled(e.target.checked);
+                if (!e.target.checked) setAllowTransferTlsOnly(false);
                 setDirty(true);
               }}
               className="h-4 w-4"
@@ -10404,6 +10645,29 @@ export function OptionsTab({ groupId }: { groupId: string }) {
               }}
             />
           </Field>
+        )}
+        {dotEnabled && (
+          <label className="flex items-start gap-2 cursor-pointer text-sm">
+            <input
+              type="checkbox"
+              checked={allowTransferTlsOnly}
+              onChange={(e) => {
+                setAllowTransferTlsOnly(e.target.checked);
+                setDirty(true);
+              }}
+              className="mt-0.5 h-4 w-4"
+            />
+            <span>
+              Zone transfers over TLS only (XoT)
+              <span className="block text-[11px] text-muted-foreground">
+                Renders <code>allow-transfer transport tls</code>: secondaries
+                must pull zones through the DoT listener. BIND9 only. Transfers
+                over plain TCP (including the control plane&apos;s own drift and
+                ingest reads) stop matching, so enable it only when every
+                consumer speaks XoT.
+              </span>
+            </span>
+          </label>
         )}
 
         <div className="flex items-center justify-between border-t pt-3">
@@ -11850,7 +12114,7 @@ export function ZonesTab({
                 Open Zone
               </ContextMenuItem>
               <ContextMenuItem
-                onSelect={() => copyToClipboard(z.name.replace(/\.$/, ""))}
+                onSelect={() => void copyOrAlert(z.name.replace(/\.$/, ""))}
               >
                 Copy Name
               </ContextMenuItem>
@@ -14059,8 +14323,7 @@ export function BlocklistDetail({
             <Shield className="h-3.5 w-3.5" /> Allow-list (Exceptions)
           </div>
           <span className="text-xs text-muted-foreground">
-            Domains added here are never blocked, even if they match a blocked
-            entry.
+            {allowListCaption(list)}
           </span>
         </div>
         <div className="flex items-center gap-2 border-b p-2">

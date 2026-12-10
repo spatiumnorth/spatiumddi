@@ -367,11 +367,14 @@ tables nothing prunes are tracked in
 [#2274](https://github.com/spatiumnorth/spatiumddi/issues/2274).
 
 **Data retention** (Settings → Application → Data Retention, #2273).
-Each window below is read by a nightly prune task, which deletes
-anything older. All are superadmin-only to change, and every change is
+Each window below is read by a prune task, which deletes anything
+older. The query / activity log window and the deleted-appliances
+window are pruned hourly (log entries at five past the hour); every
+other window is pruned once a day, between 02:45 and 04:10 UTC. All are superadmin-only to change, and every change is
 written to the audit log (`resource_type=platform_settings`,
 `resource_id=retention`) with the old and new values. Shortening a
-window deletes the older data on the next nightly run.
+window deletes the older data on the next run of its prune task (within the hour for the log and
+deleted-appliance windows, within a day for the rest).
 
 | Setting | Data | Default | Range |
 |---|---|---|---|
@@ -383,7 +386,7 @@ window deletes the older data on the next nightly run.
 | `appliance_revoked_retention_days` | Deleted (revoked) Fleet appliance rows | 30 days | 0–365 days (0 = keep until permanently deleted) |
 | `e911_resolution_log_retention_days` | The E911 location-lookup trail (`e911_resolution_log`, #3514) | 90 days | 7–3650 days |
 
-`log_retention_hours` is capped at a week because the prune is a single
+`log_retention_hours` is capped at a week because the hourly prune is a single
 `DELETE`, and a longer window makes that one transaction larger;
 [#2185](https://github.com/spatiumnorth/spatiumddi/issues/2185) replaces
 it with partition drops and raises the cap. The agent ingest endpoints
