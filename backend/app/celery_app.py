@@ -234,6 +234,7 @@ celery_app = SpatiumCelery(
         "app.tasks.audit_chain_verify",
         "app.tasks.upgrade_orchestrator",
         "app.tasks.time_bound_grant_sweep",
+        "app.tasks.secret_rotation",
         "app.tasks.change_request_expiry",
         "app.tasks.acme",
         "app.tasks.tls_certs",
@@ -326,6 +327,7 @@ celery_app.conf.update(
         "app.tasks.ai_digest.*": {"queue": "default"},
         "app.tasks.audit_chain_verify.*": {"queue": "default"},
         "app.tasks.time_bound_grant_sweep.*": {"queue": "default"},
+        "app.tasks.secret_rotation.*": {"queue": "default"},
         "app.tasks.change_request_expiry.*": {"queue": "default"},
         "app.tasks.acme.*": {"queue": "default"},
         "app.tasks.tls_certs.*": {"queue": "default"},
@@ -938,6 +940,14 @@ celery_app.conf.update(
         "wol-calendar-sweep": {
             "task": "app.tasks.wol_calendar.sweep_wol_calendars",
             "schedule": schedule(run_every=60.0),
+        },
+        # Every 5 min, rotate API tokens / webhook signing secrets whose
+        # per-secret rotation policy (#4738) says they are due, and close
+        # finished overlap windows. Off for every secret until an operator
+        # sets a policy; skipped during maintenance mode.
+        "secret-rotation-sweep": {
+            "task": "app.tasks.secret_rotation.rotate_due_secrets",
+            "schedule": schedule(run_every=300.0),
         },
         # Every 60 s, soft-revoke time-bound RBAC grants whose
         # ``expires_at`` has passed (issue #65). Always-on — there is no

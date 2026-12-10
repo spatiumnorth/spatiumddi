@@ -11802,6 +11802,17 @@ export interface ApiToken {
   last_used_at: string | null;
   is_active: boolean;
   created_at: string;
+  /** Scheduled rotation (#4738); null = not rotated by schedule. Older
+   *  servers omit all of these. */
+  rotation_days?: number | null;
+  rotation_overlap_days?: number;
+  rotated_at?: string | null;
+  next_rotation_at?: string | null;
+  /** Set once rotated: the token that replaced this one. This token keeps
+   *  working until ``expires_at``. */
+  successor_token_id?: string | null;
+  /** A scheduled rotation issued a successor its owner has not collected. */
+  successor_pickup_pending?: boolean;
 }
 
 export interface ApiTokenCreate {
@@ -11845,8 +11856,31 @@ export interface EnrolmentContext {
   fingerprint_unavailable_reason: string | null;
 }
 
+/** Step-up fields for the calls that mint or hand over a credential. */
+export interface RotationStepUp {
+  stepup_password?: string | null;
+  stepup_totp_code?: string | null;
+}
+
 export const apiTokensApi = {
   list: () => api.get<ApiToken[]>("/api-tokens").then((r) => r.data),
+  setRotationPolicy: (
+    id: string,
+    body: { rotation_days: number | null; overlap_days: number },
+  ) =>
+    api
+      .put<ApiToken>(`/api-tokens/${id}/rotation-policy`, body)
+      .then((r) => r.data),
+  /** Issue a successor now; its raw value is in the response, once. */
+  rotate: (id: string, body: RotationStepUp & { overlap_days?: number }) =>
+    api
+      .post<ApiTokenCreated>(`/api-tokens/${id}/rotate`, body)
+      .then((r) => r.data),
+  /** Collect the successor a scheduled rotation issued, once. */
+  revealSuccessor: (id: string, body: RotationStepUp) =>
+    api
+      .post<ApiTokenCreated>(`/api-tokens/${id}/successor/reveal`, body)
+      .then((r) => r.data),
   enrolmentContext: () =>
     api
       .get<EnrolmentContext>("/api-tokens/enrolment-context")
@@ -12593,6 +12627,16 @@ export interface WebhookSubscription {
   max_attempts: number;
   created_at: string;
   modified_at: string;
+  // Secret rotation (#4738) — dates and flags only, never a value.
+  secret_rotation_days?: number | null;
+  secret_rotation_overlap_days?: number;
+  secret_rotated_at?: string | null;
+  next_rotation_at?: string | null;
+  // While open, deliveries carry X-SpatiumDDI-Signature (old secret) and
+  // X-SpatiumDDI-Signature-Next (new secret).
+  overlap_ends_at?: string | null;
+  // A scheduled rotation minted a secret nobody has read yet.
+  secret_reveal_pending?: boolean;
   // Populated only on the create response (and on update when the
   // operator supplied a new value). Surface to the operator once,
   // then drop.
@@ -12647,6 +12691,25 @@ export const webhooksApi = {
   update: (id: string, body: Partial<WebhookSubscriptionWrite>) =>
     api.put<WebhookSubscription>(`/webhooks/${id}`, body).then((r) => r.data),
   delete: (id: string) => api.delete(`/webhooks/${id}`),
+  setRotationPolicy: (
+    id: string,
+    body: { rotation_days: number | null; overlap_days: number },
+  ) =>
+    api
+      .put<WebhookSubscription>(`/webhooks/${id}/rotation-policy`, body)
+      .then((r) => r.data),
+  /** New secret in ``secret_plaintext``, once. */
+  rotateSecret: (id: string, overlap_days?: number) =>
+    api
+      .post<WebhookSubscription>(`/webhooks/${id}/rotate-secret`, {
+        overlap_days,
+      })
+      .then((r) => r.data),
+  /** The secret a scheduled rotation minted, once. */
+  revealSecret: (id: string) =>
+    api
+      .post<WebhookSubscription>(`/webhooks/${id}/secret/reveal`)
+      .then((r) => r.data),
   test: (id: string) =>
     api.post<WebhookTestResult>(`/webhooks/${id}/test`).then((r) => r.data),
   listDeliveries: (id: string, limit = 100) =>

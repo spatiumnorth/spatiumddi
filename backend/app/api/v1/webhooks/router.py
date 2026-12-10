@@ -22,6 +22,10 @@ Endpoints:
   one subscription, including dead-letter rows.
 * ``POST /webhooks/deliveries/{id}/retry`` — flip a dead/failed row
   back to ``pending`` so the next worker tick re-tries.
+* ``PUT /webhooks/{id}/rotation-policy`` / ``POST /webhooks/{id}/rotate-secret``
+  / ``POST /webhooks/{id}/secret/reveal`` — scheduled and on-demand signing
+  secret rotation with an overlap window in which deliveries carry both
+  signatures (#4738; see ``app.services.secret_rotation``).
 """
 
 from __future__ import annotations
@@ -42,7 +46,7 @@ from app.core.header_credentials import header_credential_problem, header_value_
 from app.core.stored_secret_guard import require_secret_with_destination_change
 from app.models.audit import AuditLog
 from app.models.event_subscription import EventOutbox, EventSubscription
-from app.services import event_delivery
+from app.services import event_delivery, secret_rotation
 from app.services.event_publisher import (
     _RESOURCE_NAMESPACE,
     _SPECIAL_EVENT_MAP,
@@ -154,6 +158,16 @@ class WebhookSubscriptionResponse(BaseModel):
     max_attempts: int
     created_at: datetime
     modified_at: datetime
+    # Secret rotation (#4738). Dates and flags only — never a secret value.
+    secret_rotation_days: int | None = None
+    secret_rotation_overlap_days: int = 7
+    secret_rotated_at: datetime | None = None
+    next_rotation_at: datetime | None = None
+    # While open, deliveries carry X-SpatiumDDI-Signature (old secret) AND
+    # X-SpatiumDDI-Signature-Next (new secret); None when no overlap is open.
+    overlap_ends_at: datetime | None = None
+    # A scheduled rotation minted a secret nobody has read yet.
+    secret_reveal_pending: bool = False
     # Plaintext secret — populated **only** in the create response.
     # Server never re-exposes it after that. The receiver should grab
     # it from this field and store it; lose it and the operator has to
@@ -209,6 +223,14 @@ def _to_response(
         max_attempts=sub.max_attempts,
         created_at=sub.created_at,
         modified_at=sub.modified_at,
+        secret_rotation_days=sub.secret_rotation_days,
+        secret_rotation_overlap_days=sub.secret_rotation_overlap_days or 7,
+        secret_rotated_at=sub.secret_rotated_at,
+        next_rotation_at=secret_rotation.webhook_next_rotation_at(sub),
+        overlap_ends_at=(
+            sub.previous_secret_expires_at if secret_rotation.webhook_overlap_open(sub) else None
+        ),
+        secret_reveal_pending=bool(sub.secret_reveal_pending),
         secret_plaintext=secret_plaintext,
     )
 
@@ -229,6 +251,8 @@ def _snapshot(sub: EventSubscription) -> dict[str, Any]:
         "event_types": list(sub.event_types) if sub.event_types else None,
         "timeout_seconds": sub.timeout_seconds,
         "max_attempts": sub.max_attempts,
+        "secret_rotation_days": sub.secret_rotation_days,
+        "secret_rotation_overlap_days": sub.secret_rotation_overlap_days,
     }
 
 
@@ -296,6 +320,12 @@ def _apply_body(
         return plaintext
     if body.secret is not None:
         sub.secret_encrypted = encrypt_str(body.secret) if body.secret else None
+        # An operator-set secret replaces the value outright: any rotation
+        # overlap or pending pickup referred to the old one.
+        sub.previous_secret_encrypted = None
+        sub.previous_secret_expires_at = None
+        sub.secret_reveal_pending = False
+        sub.secret_rotated_at = datetime.now(UTC)
         return body.secret if body.secret else None
     return None
 
@@ -453,6 +483,130 @@ async def delete_subscription(sub_id: uuid.UUID, user: SuperAdmin, db: DB) -> No
     subscriptions_cache.invalidate()
 
 
+# ── Secret rotation (#4738) ───────────────────────────────────────────────
+
+
+class RotationPolicyWrite(BaseModel):
+    # ``None`` turns scheduled rotation off (the default).
+    rotation_days: int | None = Field(
+        None, ge=secret_rotation.MIN_ROTATION_DAYS, le=secret_rotation.MAX_ROTATION_DAYS
+    )
+    overlap_days: int = Field(
+        7, ge=secret_rotation.MIN_OVERLAP_DAYS, le=secret_rotation.MAX_OVERLAP_DAYS
+    )
+
+
+class RotateSecretBody(BaseModel):
+    overlap_days: int | None = Field(
+        None, ge=secret_rotation.MIN_OVERLAP_DAYS, le=secret_rotation.MAX_OVERLAP_DAYS
+    )
+
+
+async def _get_sub(db: DB, sub_id: uuid.UUID) -> EventSubscription:
+    sub = await db.get(EventSubscription, sub_id)
+    if sub is None:
+        raise HTTPException(status_code=404, detail="Subscription not found")
+    return sub
+
+
+@router.put("/{sub_id}/rotation-policy", response_model=WebhookSubscriptionResponse)
+async def set_rotation_policy(
+    sub_id: uuid.UUID, body: RotationPolicyWrite, user: SuperAdmin, db: DB
+) -> WebhookSubscriptionResponse:
+    """Turn scheduled signing-secret rotation on / off for one subscription."""
+    forbid_in_demo_mode("Webhook subscription updates are disabled")
+    sub = await _get_sub(db, sub_id)
+    if body.rotation_days is not None and not sub.secret_encrypted:
+        raise HTTPException(
+            status_code=409, detail="This subscription has no signing secret to rotate."
+        )
+    old = {
+        "secret_rotation_days": sub.secret_rotation_days,
+        "secret_rotation_overlap_days": sub.secret_rotation_overlap_days,
+    }
+    sub.secret_rotation_days = body.rotation_days
+    sub.secret_rotation_overlap_days = body.overlap_days
+    _audit(
+        db,
+        user,
+        "update",
+        resource_type="event_subscription",
+        resource_id=str(sub.id),
+        display=sub.name,
+        old_value=old,
+        new_value={
+            "secret_rotation_days": body.rotation_days,
+            "secret_rotation_overlap_days": body.overlap_days,
+        },
+    )
+    await db.commit()
+    await db.refresh(sub)
+    return _to_response(sub)
+
+
+@router.post("/{sub_id}/rotate-secret", response_model=WebhookSubscriptionResponse)
+async def rotate_secret_now(
+    sub_id: uuid.UUID, body: RotateSecretBody, user: SuperAdmin, db: DB
+) -> WebhookSubscriptionResponse:
+    """Rotate the signing secret now. The new secret is returned ONCE in
+    ``secret_plaintext``; the old one keeps signing ``X-SpatiumDDI-Signature``
+    for the overlap window while ``X-SpatiumDDI-Signature-Next`` carries the
+    new one."""
+    forbid_in_demo_mode("Webhook subscription updates are disabled")
+    sub = await _get_sub(db, sub_id)
+    try:
+        plaintext = secret_rotation.rotate_webhook_secret(
+            sub, overlap_days=body.overlap_days, reveal_pending=False
+        )
+    except secret_rotation.RotationRefused as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    _audit(
+        db,
+        user,
+        "rotate",
+        resource_type="event_subscription",
+        resource_id=str(sub.id),
+        display=sub.name,
+        new_value={
+            "trigger": "manual",
+            "overlap_ends_at": (
+                sub.previous_secret_expires_at.isoformat()
+                if sub.previous_secret_expires_at
+                else None
+            ),
+        },
+    )
+    await db.commit()
+    subscriptions_cache.invalidate()
+    await db.refresh(sub)
+    return _to_response(sub, secret_plaintext=plaintext)
+
+
+@router.post("/{sub_id}/secret/reveal", response_model=WebhookSubscriptionResponse)
+async def reveal_rotated_secret(
+    sub_id: uuid.UUID, user: SuperAdmin, db: DB
+) -> WebhookSubscriptionResponse:
+    """Read the secret a scheduled rotation minted — once. A second call is a
+    409: the value is not shown again."""
+    sub = await _get_sub(db, sub_id)
+    try:
+        plaintext = secret_rotation.reveal_webhook_secret(sub)
+    except secret_rotation.RotationRefused as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    _audit(
+        db,
+        user,
+        "reveal",
+        resource_type="event_subscription",
+        resource_id=str(sub.id),
+        display=sub.name,
+        new_value={"rotated_secret_revealed": True},
+    )
+    await db.commit()
+    await db.refresh(sub)
+    return _to_response(sub, secret_plaintext=plaintext)
+
+
 # ── Test + delivery inspection ─────────────────────────────────────────────
 
 
@@ -520,7 +674,7 @@ async def test_subscription(
 
     async with _httpx.AsyncClient() as client:
         status_code, error = await event_delivery._deliver_one(  # noqa: SLF001
-            client, sub, fake_row, secret, "dev"
+            client, sub, fake_row, secret, "dev", event_delivery.overlap_secret(sub)
         )
     return TestResult(
         status="ok" if error is None else "error",

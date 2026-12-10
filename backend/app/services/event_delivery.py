@@ -17,6 +17,13 @@ Wire format (every delivery POST):
       where the digest is ``hmac(secret, ts + "." + body, sha256)``.
       Receivers verify by recomputing the HMAC and ensuring the
       timestamp is within their tolerance window (default 5 min).
+    * ``X-SpatiumDDI-Signature-Next: sha256=<hex>`` — present ONLY during a
+      secret-rotation overlap window (#4738). Then ``X-SpatiumDDI-Signature``
+      is still signed with the OLD secret (so a receiver that has not
+      switched keeps verifying) and ``-Next`` with the NEW one. A receiver
+      accepts a delivery when either header verifies against a secret it
+      holds. When the window closes, ``X-SpatiumDDI-Signature`` carries the
+      new secret's signature and ``-Next`` disappears.
 
 Backoff: 2^attempt seconds, capped at 600 (10 min) to keep the next-
 attempt timeline readable. Eight default attempts ≈
@@ -64,6 +71,27 @@ def _sign(secret: str, ts: str, body: bytes) -> str:
     return f"sha256={digest}"
 
 
+def overlap_secret(sub: EventSubscription) -> str:
+    """The previous signing secret while a rotation overlap is open, else ``""``.
+
+    An undecryptable previous secret just ends the dual-signing early: the
+    current secret still signs, and failing every delivery over it would turn
+    a rotation aid into an outage.
+    """
+    expires = sub.previous_secret_expires_at
+    if not sub.previous_secret_encrypted or expires is None:
+        return ""
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=UTC)
+    if expires <= datetime.now(UTC):
+        return ""
+    try:
+        return decrypt_str(sub.previous_secret_encrypted)
+    except Exception:  # noqa: BLE001
+        logger.warning("webhook_previous_secret_undecryptable", subscription_id=str(sub.id))
+        return ""
+
+
 def subscription_headers(sub: EventSubscription) -> dict[str, str]:
     """The subscription's custom headers, decrypted (#1579).
 
@@ -82,6 +110,7 @@ async def _deliver_one(
     row: EventOutbox,
     secret: str,
     sw_version: str,
+    previous_secret: str = "",
 ) -> tuple[int | None, str | None]:
     """POST one outbox row. Returns ``(status_code | None, error | None)``."""
     import json as _json
@@ -102,7 +131,11 @@ async def _deliver_one(
         "X-SpatiumDDI-Timestamp": ts,
     }
     sig = _sign(secret, ts, body_bytes)
-    if sig:
+    if previous_secret and sig:
+        # Rotation overlap (#4738): the primary header stays on the old secret.
+        headers["X-SpatiumDDI-Signature"] = _sign(previous_secret, ts, body_bytes)
+        headers["X-SpatiumDDI-Signature-Next"] = sig
+    elif sig:
         headers["X-SpatiumDDI-Signature"] = sig
     # Operator-supplied custom headers — applied last so the SpatiumDDI-
     # owned ones above can't be silently overridden. Decrypted here, at
@@ -222,7 +255,9 @@ async def process_due_outbox(db: AsyncSession) -> dict[str, int]:
                     dead += 1
                     continue
 
-            status_code, error = await _deliver_one(client, sub, row, secret, sw_version)
+            status_code, error = await _deliver_one(
+                client, sub, row, secret, sw_version, overlap_secret(sub)
+            )
             row.attempts = (row.attempts or 0) + 1
             row.last_status_code = status_code
             row.last_error = error
@@ -256,7 +291,13 @@ async def process_due_outbox(db: AsyncSession) -> dict[str, int]:
     return {"claimed": len(rows), "delivered": delivered, "failed": failed, "dead": dead}
 
 
-__all__ = ["process_due_outbox", "subscription_headers", "_sign", "_backoff_seconds"]
+__all__ = [
+    "process_due_outbox",
+    "subscription_headers",
+    "overlap_secret",
+    "_sign",
+    "_backoff_seconds",
+]
 
 
 # Manual retry helper used by the API "retry now" endpoint. Flips a
