@@ -3853,6 +3853,8 @@ export const bgpApi = {
 export interface InternalErrorListItem {
   id: string;
   timestamp: string;
+  /** First time this fingerprint was captured (alias of ``timestamp``). */
+  first_seen_at: string;
   service: string;
   kind: string;
   route_or_task: string | null;
@@ -3870,6 +3872,21 @@ export interface InternalErrorDetail extends InternalErrorListItem {
   request_id: string | null;
   traceback: string;
   context_json: Record<string, unknown>;
+}
+
+export interface InternalErrorOccurrence {
+  id: string;
+  occurred_at: string;
+  request_id: string | null;
+  route_or_task: string | null;
+}
+
+export interface InternalErrorOccurrencePage {
+  items: InternalErrorOccurrence[];
+  /** Rows kept; history is bounded, ``occurrence_count`` is the exact total. */
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 export interface InternalErrorStats {
@@ -3892,6 +3909,13 @@ export const diagnosticsApi = {
   get: (id: string) =>
     api
       .get<InternalErrorDetail>(`/diagnostics/errors/${id}`)
+      .then((r) => r.data),
+  occurrences: (id: string, params?: { limit?: number; offset?: number }) =>
+    api
+      .get<InternalErrorOccurrencePage>(
+        `/diagnostics/errors/${id}/occurrences`,
+        { params },
+      )
       .then((r) => r.data),
   stats: () =>
     api

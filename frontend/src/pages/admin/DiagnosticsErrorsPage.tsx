@@ -254,7 +254,8 @@ export function DiagnosticsErrorsPage() {
               <thead className="sticky top-0 z-10 bg-card text-left text-xs text-muted-foreground">
                 <tr className="border-b">
                   <th className="w-8 px-2 py-2"></th>
-                  <th className="px-3 py-2">When</th>
+                  <th className="px-3 py-2">First seen</th>
+                  <th className="px-3 py-2">Last seen</th>
                   <th className="px-3 py-2">Service</th>
                   <th className="px-3 py-2">Class</th>
                   <th className="px-3 py-2">Message</th>
@@ -357,6 +358,9 @@ function ErrorRow({
               <ChevronRight className="h-3.5 w-3.5" />
             )}
           </button>
+        </td>
+        <td className="whitespace-nowrap px-3 py-2 text-xs text-muted-foreground">
+          {new Date(row.first_seen_at).toLocaleString()}
         </td>
         <td className="whitespace-nowrap px-3 py-2 text-xs text-muted-foreground">
           {new Date(row.last_seen_at).toLocaleString()}
@@ -470,7 +474,7 @@ function ErrorDetailRow({ id }: { id: string }) {
 
   return (
     <tr className="border-b bg-muted/30">
-      <td colSpan={9} className="px-6 py-4">
+      <td colSpan={10} className="px-6 py-4">
         {detailQ.isLoading ? (
           <Loader2 className="h-4 w-4 animate-spin" />
         ) : detailQ.isError ? (
@@ -495,9 +499,9 @@ function ErrorDetailContent({ detail }: { detail: InternalErrorDetail }) {
 - Service: ${detail.service}
 - Route / task: ${detail.route_or_task ?? "n/a"}
 - Request ID: ${detail.request_id ?? "n/a"}
-- Occurred: ${detail.timestamp}
+- First seen: ${detail.first_seen_at}
 - Last seen: ${detail.last_seen_at}
-- Recurrence: ${detail.occurrence_count}×
+- Occurrences: ${detail.occurrence_count}
 
 ## What happened
 
@@ -576,6 +580,7 @@ ${JSON.stringify(detail.context_json, null, 2)}
           <code className="font-mono">{detail.fingerprint.slice(0, 12)}…</code>
         </span>
       </div>
+      <OccurrencesTable detail={detail} />
       <div>
         <div className="mb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
           Traceback
@@ -592,6 +597,88 @@ ${JSON.stringify(detail.context_json, null, 2)}
           {JSON.stringify(detail.context_json, null, 2)}
         </pre>
       </div>
+    </div>
+  );
+}
+
+const OCCURRENCE_PAGE = 10;
+
+function OccurrencesTable({ detail }: { detail: InternalErrorDetail }) {
+  const [offset, setOffset] = useState(0);
+  const occQ = useQuery({
+    queryKey: ["diagnostics-error-occurrences", detail.id, offset],
+    queryFn: () =>
+      diagnosticsApi.occurrences(detail.id, {
+        limit: OCCURRENCE_PAGE,
+        offset,
+      }),
+    placeholderData: (prev) => prev,
+  });
+  const page = occQ.data;
+  const older = page ? detail.occurrence_count - page.total : 0;
+  return (
+    <div>
+      <div className="mb-1 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+        Occurrences ({detail.occurrence_count})
+      </div>
+      {occQ.isLoading ? (
+        <Loader2 className="h-4 w-4 animate-spin" />
+      ) : occQ.isError ? (
+        <div role="alert" className="text-xs text-destructive">
+          Failed to load occurrences.
+        </div>
+      ) : page && page.items.length === 0 ? (
+        <div className="text-xs text-muted-foreground">
+          No individual occurrences were recorded for this error.
+        </div>
+      ) : page ? (
+        <>
+          <table className="w-full rounded-md border bg-background text-xs">
+            <thead className="text-left text-muted-foreground">
+              <tr className="border-b">
+                <th className="px-2 py-1">Time</th>
+                <th className="px-2 py-1">Request ID</th>
+                <th className="px-2 py-1">Route / Task</th>
+              </tr>
+            </thead>
+            <tbody>
+              {page.items.map((o) => (
+                <tr key={o.id} className="border-b last:border-0">
+                  <td className="whitespace-nowrap px-2 py-1">
+                    {new Date(o.occurred_at).toLocaleString()}
+                  </td>
+                  <td className="px-2 py-1 font-mono">{o.request_id ?? "—"}</td>
+                  <td className="px-2 py-1 font-mono">
+                    {o.route_or_task ?? "—"}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div className="mt-1 flex items-center gap-2 text-[11px] text-muted-foreground">
+            <span>
+              {offset + 1}–{offset + page.items.length} of {page.total} recorded
+              {older > 0 ? ` (${older} older not kept)` : ""}
+            </span>
+            <button
+              type="button"
+              disabled={offset === 0}
+              onClick={() => setOffset(Math.max(0, offset - OCCURRENCE_PAGE))}
+              className="rounded border px-2 py-0.5 hover:bg-accent disabled:opacity-50"
+            >
+              Newer
+            </button>
+            <button
+              type="button"
+              disabled={offset + OCCURRENCE_PAGE >= page.total}
+              onClick={() => setOffset(offset + OCCURRENCE_PAGE)}
+              className="rounded border px-2 py-0.5 hover:bg-accent disabled:opacity-50"
+            >
+              Older
+            </button>
+          </div>
+        </>
+      ) : null}
     </div>
   );
 }

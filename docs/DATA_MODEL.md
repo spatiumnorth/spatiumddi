@@ -542,6 +542,7 @@ Each row records *who* (`user_id`, `user_display_name`, `auth_source`,
 | `EventOutbox` | `event_outbox` | one delivery attempt: pending / in-flight / delivered / failed / dead; `subscription_id` (`CASCADE`) |
 | `AuditForwardTarget` | `audit_forward_target` | SIEM / syslog forward destination |
 | `InternalError` | `internal_error` | captured unhandled exceptions for the diagnostics surface |
+| `InternalErrorOccurrence` | `internal_error_occurrence` | one row per recorded occurrence of an `internal_error` (newest 50 per error; `occurrence_count` stays the exact total; FK cascade; #5067) |
 
 The log-entry and metric-sample tables are append-only operator-triage
 data (short retention) — longer history belongs in Loki / Prometheus per

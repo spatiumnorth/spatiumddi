@@ -176,6 +176,7 @@ backend/alembic/versions/a4f81c26b9e3_self_service_requests.py:drop_column:89
 backend/alembic/versions/a4f9c2e8b316_appliance_supervisor_identity.py:drop_column:153
 backend/alembic/versions/a4f9c2e8b316_appliance_supervisor_identity.py:drop_table:156
 backend/alembic/versions/a5b8e9c31f42_ipspace_color.py:drop_column:31
+backend/alembic/versions/a5c1e7d92b46_internal_error_occurrence.py:drop_table:56
 backend/alembic/versions/a71e5c30d9f4_wol_schedule_verify_alert_enabled.py:drop_column:49
 backend/alembic/versions/a72f4c89e15d_fleet_reboot_request.py:drop_column:55
 backend/alembic/versions/a7b3c8d92e14_account_lockout.py:drop_column:89
@@ -309,7 +310,7 @@ backend/alembic/versions/b7e2c40a9d18_dns_encrypted_transports.py:drop_column:11
 backend/alembic/versions/b7e2c40a9d18_dns_encrypted_transports.py:drop_column:119
 backend/alembic/versions/b7e2c40a9d18_dns_encrypted_transports.py:drop_column:120
 backend/alembic/versions/b7e2c40a9d18_dns_encrypted_transports.py:drop_constraint_fk:112
-backend/alembic/versions/b7e2d94f1a63_ddi_mirror.py:drop_table:100
+backend/alembic/versions/b7e2d94f1a63_ddi_mirror.py:drop_table:96
 backend/alembic/versions/b7e2d94f1a63_ddi_mirror.py:drop_table:98
 backend/alembic/versions/b7e2d9a5f314_dns_import_source.py:create_index_blocking:63
 backend/alembic/versions/b7e2d9a5f314_dns_import_source.py:drop_column:85

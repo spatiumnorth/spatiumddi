@@ -14,13 +14,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 from sqlalchemy import desc, func, select
 
 from app.api.deps import DB, SuperAdmin
 from app.models.audit import AuditLog
 from app.models.auth import User
-from app.models.diagnostics import InternalError
+from app.models.diagnostics import InternalError, InternalErrorOccurrence
 from app.services.dns_names_report import scan_name_conformance
 from app.services.encrypted_health import undecryptable_secrets
 
@@ -51,6 +51,12 @@ class InternalErrorResponse(BaseModel):
     class Config:
         from_attributes = True
 
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def first_seen_at(self) -> datetime:
+        """The first time this fingerprint was captured (``timestamp``)."""
+        return self.timestamp
+
 
 class InternalErrorListItem(BaseModel):
     """Lighter shape for the list view — leaves traceback +
@@ -74,6 +80,33 @@ class InternalErrorListItem(BaseModel):
 
     class Config:
         from_attributes = True
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def first_seen_at(self) -> datetime:
+        """The first time this fingerprint was captured (``timestamp``)."""
+        return self.timestamp
+
+
+class InternalErrorOccurrenceItem(BaseModel):
+    id: uuid.UUID
+    occurred_at: datetime
+    request_id: str | None
+    route_or_task: str | None
+
+    class Config:
+        from_attributes = True
+
+
+class InternalErrorOccurrencePage(BaseModel):
+    items: list[InternalErrorOccurrenceItem]
+    #: Occurrence rows kept for this error. History is bounded to the newest
+    #: ``MAX_OCCURRENCES_PER_ERROR``; ``occurrence_count`` on the error is the
+    #: exact total, which can be larger (and is, for errors captured before
+    #: occurrences were recorded).
+    total: int
+    limit: int
+    offset: int
 
 
 class InternalErrorStats(BaseModel):
@@ -162,6 +195,48 @@ async def get_error(
     if row is None:
         raise HTTPException(status_code=404, detail="error not found")
     return row
+
+
+@router.get("/errors/{error_id}/occurrences", response_model=InternalErrorOccurrencePage)
+async def list_error_occurrences(
+    error_id: uuid.UUID,
+    db: DB,
+    current_user: SuperAdmin,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+) -> InternalErrorOccurrencePage:
+    """Individual occurrences of one error, newest first (#5067)."""
+    if await db.get(InternalError, error_id) is None:
+        raise HTTPException(status_code=404, detail="error not found")
+    total = (
+        await db.execute(
+            select(func.count())
+            .select_from(InternalErrorOccurrence)
+            .where(InternalErrorOccurrence.error_id == error_id)
+        )
+    ).scalar_one()
+    rows = (
+        (
+            await db.execute(
+                select(InternalErrorOccurrence)
+                .where(InternalErrorOccurrence.error_id == error_id)
+                .order_by(
+                    InternalErrorOccurrence.occurred_at.desc(),
+                    InternalErrorOccurrence.id.desc(),
+                )
+                .limit(limit)
+                .offset(offset)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return InternalErrorOccurrencePage(
+        items=[InternalErrorOccurrenceItem.model_validate(r) for r in rows],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
 
 
 def _audit_error(

@@ -56,7 +56,7 @@ from app.models.dhcp import (
 )
 from app.models.dhcp_device_policy import DHCPDevicePolicy
 from app.models.dhcp_fingerprint import DHCPFingerprint
-from app.models.diagnostics import InternalError
+from app.models.diagnostics import InternalError, InternalErrorOccurrence
 from app.models.dicom import DICOMApplicationEntity, DICOMPeer
 from app.models.dns import (
     DNSAcl,
@@ -342,6 +342,7 @@ __all__ = [
     "FirewallRule",
     "InfluxDBTarget",
     "InternalError",
+    "InternalErrorOccurrence",
     "BackupTarget",
     "RestoreDrill",
     "TimeBoundGrant",
