@@ -2,7 +2,12 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { KeyRound, Pencil, Plus, Trash2 } from "lucide-react";
 
-import { dnsApi, formatApiError, type DNSSECPolicy } from "@/lib/api";
+import {
+  dnsApi,
+  formatApiError,
+  type DNSSECPolicy,
+  type DNSSECPolicyUpdate,
+} from "@/lib/api";
 import { HeaderButton } from "@/components/ui/header-button";
 import { Modal } from "@/components/ui/modal";
 import { FreshRowError } from "@/components/FreshRowError";
@@ -24,6 +29,24 @@ const ALGORITHMS = [
   "rsasha256",
   "rsasha512",
 ];
+
+/** Optional timing knobs (#3573): empty = unset = BIND's own default. */
+const TIMING_KNOBS = [
+  ["signatures_validity_days", "Signature validity (days)", "14"],
+  ["signatures_validity_dnskey_days", "DNSKEY signature validity (days)", "14"],
+  ["signatures_refresh_days", "Signature refresh (days)", "5"],
+  ["dnskey_ttl_seconds", "DNSKEY TTL (seconds)", "3600"],
+  ["max_zone_ttl_seconds", "Max zone TTL (seconds)", "86400"],
+  ["publish_safety_hours", "Publish safety (hours)", "1"],
+  ["retire_safety_hours", "Retire safety (hours)", "1"],
+  ["purge_keys_days", "Purge keys after (days)", "90"],
+] as const;
+type TimingKnob = (typeof TIMING_KNOBS)[number][0];
+const CDS_DIGESTS = ["sha-1", "sha-256", "sha-384"];
+
+function lifetimeLabel(days: number): string {
+  return days === 0 ? "unlimited" : `${days}d`;
+}
 
 const inputCls =
   "w-full rounded-md border bg-background px-2 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-ring";
@@ -132,14 +155,14 @@ export function DNSSECPoliciesPage() {
                     {p.nsec3 ? `iter ${p.nsec3_iterations}` : "—"}
                   </td>
                   <td className="px-3 py-2 tabular-nums">
-                    {p.ksk_lifetime_days === 0
-                      ? "unlimited"
-                      : `${p.ksk_lifetime_days}d`}
+                    {p.key_mode === "csk"
+                      ? `CSK ${lifetimeLabel(p.csk_lifetime_days)}`
+                      : lifetimeLabel(p.ksk_lifetime_days)}
                   </td>
                   <td className="px-3 py-2 tabular-nums">
-                    {p.zsk_lifetime_days === 0
-                      ? "unlimited"
-                      : `${p.zsk_lifetime_days}d`}
+                    {p.key_mode === "csk"
+                      ? "—"
+                      : lifetimeLabel(p.zsk_lifetime_days)}
                   </td>
                   <td className="px-3 py-2 text-right">
                     {!p.is_builtin && (
@@ -232,6 +255,25 @@ export function PolicyModal(props: PolicyModalProps) {
 
 function PolicyModalForm({ existing, onClose }: PolicyModalProps) {
   const qc = useQueryClient();
+  const [keyMode, setKeyMode] = useState<"split" | "csk">(
+    existing?.key_mode ?? "split",
+  );
+  const [cskLife, setCskLife] = useState(existing?.csk_lifetime_days ?? 0);
+  const [confirmRollover, setConfirmRollover] = useState(false);
+  const [timings, setTimings] = useState<Record<TimingKnob, string>>(
+    () =>
+      Object.fromEntries(
+        TIMING_KNOBS.map(([k]) => [k, existing?.[k]?.toString() ?? ""]),
+      ) as Record<TimingKnob, string>,
+  );
+  const [cdnskey, setCdnskey] = useState<"" | "yes" | "no">(
+    existing?.cdnskey == null ? "" : existing.cdnskey ? "yes" : "no",
+  );
+  const [cdsDigests, setCdsDigests] = useState<string[]>(
+    existing?.cds_digest_types ?? [],
+  );
+  const keyModeChanged =
+    !!existing && keyMode !== (existing.key_mode ?? "split");
   const [name, setName] = useState(existing?.name ?? "");
   const [description, setDescription] = useState(existing?.description ?? "");
   const [algorithm, setAlgorithm] = useState(
@@ -251,6 +293,16 @@ function PolicyModalForm({ existing, onClose }: PolicyModalProps) {
         algorithm,
         ksk_lifetime_days: kskLife,
         zsk_lifetime_days: zskLife,
+        key_mode: keyMode,
+        csk_lifetime_days: cskLife,
+        ...Object.fromEntries(
+          TIMING_KNOBS.map(([k]) => [
+            k,
+            timings[k].trim() === "" ? null : Number(timings[k]),
+          ]),
+        ),
+        cdnskey: cdnskey === "" ? null : cdnskey === "yes",
+        cds_digest_types: cdsDigests.length ? cdsDigests : null,
         nsec3,
         nsec3_iterations: 0,
         nsec3_salt_length: saltLen,
@@ -263,6 +315,13 @@ function PolicyModalForm({ existing, onClose }: PolicyModalProps) {
             algorithm: existing.algorithm,
             ksk_lifetime_days: existing.ksk_lifetime_days,
             zsk_lifetime_days: existing.zsk_lifetime_days,
+            key_mode: existing.key_mode ?? "split",
+            csk_lifetime_days: existing.csk_lifetime_days ?? 0,
+            ...Object.fromEntries(
+              TIMING_KNOBS.map(([k]) => [k, existing[k] ?? null]),
+            ),
+            cdnskey: existing.cdnskey ?? null,
+            cds_digest_types: existing.cds_digest_types ?? null,
             nsec3: existing.nsec3,
             nsec3_iterations: existing.nsec3_iterations ?? 0,
             nsec3_salt_length: existing.nsec3_salt_length,
@@ -271,7 +330,9 @@ function PolicyModalForm({ existing, onClose }: PolicyModalProps) {
           { ...body },
         );
         if (Object.keys(diff).length === 0) return Promise.resolve(existing);
-        return dnsApi.updateDnssecPolicy(existing.id, diff);
+        const update: DNSSECPolicyUpdate = { ...diff };
+        if (keyModeChanged) update.confirm_rollover = confirmRollover;
+        return dnsApi.updateDnssecPolicy(existing.id, update);
       }
       return dnsApi.createDnssecPolicy({ ...body, name });
     },
@@ -330,28 +391,138 @@ function PolicyModalForm({ existing, onClose }: PolicyModalProps) {
             ))}
           </select>
         </label>
-        <div className="grid grid-cols-2 gap-3">
+        <label className="block text-xs font-medium text-muted-foreground">
+          Keys
+          <select
+            className={cn(inputCls, "mt-1")}
+            value={keyMode}
+            onChange={(e) => setKeyMode(e.target.value as "split" | "csk")}
+          >
+            <option value="split">Split: a KSK and a ZSK</option>
+            <option value="csk">CSK: one combined key</option>
+          </select>
+        </label>
+        {keyModeChanged && (
+          <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-xs">
+            <p>
+              Switching between split keys and a CSK rolls the signing keys of
+              every signed zone that uses this policy. BIND publishes the new
+              key and retires the old ones, and the parent zone&rsquo;s DS
+              record has to follow the new key.
+            </p>
+            <label className="mt-2 flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={confirmRollover}
+                onChange={(e) => setConfirmRollover(e.target.checked)}
+              />
+              I understand; roll the keys of the zones using this policy
+            </label>
+          </div>
+        )}
+        {keyMode === "csk" ? (
           <label className="block text-xs font-medium text-muted-foreground">
-            KSK lifetime (days, 0 = unlimited)
+            CSK lifetime (days, 0 = unlimited)
             <input
               type="number"
               min={0}
               className={cn(inputCls, "mt-1")}
-              value={kskLife}
-              onChange={(e) => setKskLife(Number(e.target.value))}
+              value={cskLife}
+              onChange={(e) => setCskLife(Number(e.target.value))}
             />
           </label>
-          <label className="block text-xs font-medium text-muted-foreground">
-            ZSK lifetime (days, 0 = unlimited)
-            <input
-              type="number"
-              min={0}
-              className={cn(inputCls, "mt-1")}
-              value={zskLife}
-              onChange={(e) => setZskLife(Number(e.target.value))}
-            />
-          </label>
-        </div>
+        ) : (
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block text-xs font-medium text-muted-foreground">
+              KSK lifetime (days, 0 = unlimited)
+              <input
+                type="number"
+                min={0}
+                className={cn(inputCls, "mt-1")}
+                value={kskLife}
+                onChange={(e) => setKskLife(Number(e.target.value))}
+              />
+            </label>
+            <label className="block text-xs font-medium text-muted-foreground">
+              ZSK lifetime (days, 0 = unlimited)
+              <input
+                type="number"
+                min={0}
+                className={cn(inputCls, "mt-1")}
+                value={zskLife}
+                onChange={(e) => setZskLife(Number(e.target.value))}
+              />
+            </label>
+          </div>
+        )}
+        <details className="rounded-md border p-2">
+          <summary className="cursor-pointer text-xs font-medium text-muted-foreground">
+            Signature timing and CDS / CDNSKEY (optional)
+          </summary>
+          <p className="mt-2 text-[11px] text-muted-foreground">
+            Leave a field empty to keep BIND&rsquo;s default (shown as the
+            placeholder). BIND refuses a refresh that is not under 90% of the
+            signature validity, and a key that expires before a rollover of it
+            can finish; the server checks both and says which.
+          </p>
+          <div className="mt-2 grid grid-cols-2 gap-3">
+            {TIMING_KNOBS.map(([k, label, def]) => (
+              <label
+                key={k}
+                className="block text-xs font-medium text-muted-foreground"
+              >
+                {label}
+                <input
+                  type="number"
+                  min={0}
+                  className={cn(inputCls, "mt-1")}
+                  value={timings[k]}
+                  placeholder={def}
+                  onChange={(e) =>
+                    setTimings({ ...timings, [k]: e.target.value })
+                  }
+                />
+              </label>
+            ))}
+          </div>
+          <div className="mt-3 grid grid-cols-2 gap-3">
+            <label className="block text-xs font-medium text-muted-foreground">
+              Publish CDNSKEY (BIND 9.20+)
+              <select
+                className={cn(inputCls, "mt-1")}
+                value={cdnskey}
+                onChange={(e) =>
+                  setCdnskey(e.target.value as "" | "yes" | "no")
+                }
+              >
+                <option value="">BIND default</option>
+                <option value="yes">Yes</option>
+                <option value="no">No</option>
+              </select>
+            </label>
+            <fieldset className="text-xs font-medium text-muted-foreground">
+              <legend>CDS digest types (BIND 9.20+)</legend>
+              <div className="mt-1 flex gap-3 text-sm font-normal text-foreground">
+                {CDS_DIGESTS.map((d) => (
+                  <label key={d} className="flex items-center gap-1">
+                    <input
+                      type="checkbox"
+                      checked={cdsDigests.includes(d)}
+                      onChange={(e) =>
+                        setCdsDigests(
+                          e.target.checked
+                            ? [...cdsDigests, d]
+                            : cdsDigests.filter((x) => x !== d),
+                        )
+                      }
+                    />
+                    {d}
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+          </div>
+        </details>
         <label className="flex items-center gap-2 text-sm">
           <input
             type="checkbox"

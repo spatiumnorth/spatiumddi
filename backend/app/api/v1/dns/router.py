@@ -198,17 +198,21 @@ from app.services.dns.name_targets import (
 )
 from app.services.dns.named_conf_validation import (
     ADDRESS_MATCH_LIST_OPTIONS,
+    POLICY_KNOB_RANGES,
     AclCycleError,
     ViewValidationError,
     is_name_reference,
     key_reference,
     order_acls_for_render,
+    policy_problems,
     validate_acl_entries,
     validate_acl_name,
     validate_address_match_list,
+    validate_cds_digest_types,
     validate_key_lifetime_days,
     validate_nsec3_iterations,
     validate_nsec3_salt_length,
+    validate_policy_knob,
     validate_server_option,
     validate_update_acl_entry,
     validate_view_name,
@@ -8588,12 +8592,46 @@ async def replace_zone_update_acl(
 # ── DNSSEC policies (issue #49) ─────────────────────────────────────────────
 
 
-class DNSSECPolicyCreate(BaseModel):
+class _DNSSECPolicyKnobs(BaseModel):
+    """The optional ``dnssec-policy`` knobs (#3573). ``None`` = unset: not
+    rendered, so BIND keeps its own default. An update that sends one as an
+    explicit ``null`` clears it."""
+
+    signatures_validity_days: int | None = None
+    signatures_validity_dnskey_days: int | None = None
+    signatures_refresh_days: int | None = None
+    dnskey_ttl_seconds: int | None = None
+    max_zone_ttl_seconds: int | None = None
+    publish_safety_hours: int | None = None
+    retire_safety_hours: int | None = None
+    purge_keys_days: int | None = None
+    cdnskey: bool | None = None
+    cds_digest_types: list[str] | None = None
+
+    @field_validator(*POLICY_KNOB_RANGES)
+    @classmethod
+    def _knob(cls, v: int | None, info: ValidationInfo) -> int | None:
+        assert info.field_name is not None
+        return validate_policy_knob(info.field_name, v)
+
+    @field_validator("cds_digest_types")
+    @classmethod
+    def _digests(cls, v: list[str] | None) -> list[str] | None:
+        return validate_cds_digest_types(v)
+
+
+_POLICY_CLEARABLE = (*POLICY_KNOB_RANGES, "cdnskey", "cds_digest_types")
+
+
+class DNSSECPolicyCreate(_DNSSECPolicyKnobs):
     name: str
     description: str = ""
     algorithm: str = "ecdsap256sha256"
     ksk_lifetime_days: int = 0
     zsk_lifetime_days: int = 90
+    # ``csk`` = one combined key (``csk_lifetime_days``) instead of ksk + zsk.
+    key_mode: Literal["split", "csk"] = "split"
+    csk_lifetime_days: int = 0
     nsec3: bool = False
     nsec3_iterations: int = 0
     nsec3_salt_length: int = 0
@@ -8624,6 +8662,11 @@ class DNSSECPolicyCreate(BaseModel):
     def _zsk_lifetime(cls, v: int) -> int:
         return validate_key_lifetime_days(v, key="zsk")
 
+    @field_validator("csk_lifetime_days")
+    @classmethod
+    def _csk_lifetime(cls, v: int) -> int:
+        return validate_key_lifetime_days(v, key="csk")
+
     @field_validator("nsec3_iterations")
     @classmethod
     def _iterations(cls, v: int) -> int:
@@ -8635,15 +8678,20 @@ class DNSSECPolicyCreate(BaseModel):
         return validate_nsec3_salt_length(v)
 
 
-class DNSSECPolicyUpdate(BaseModel):
+class DNSSECPolicyUpdate(_DNSSECPolicyKnobs):
     description: str | None = None
     algorithm: str | None = None
     ksk_lifetime_days: int | None = None
     zsk_lifetime_days: int | None = None
+    key_mode: Literal["split", "csk"] | None = None
+    csk_lifetime_days: int | None = None
     nsec3: bool | None = None
     nsec3_iterations: int | None = None
     nsec3_salt_length: int | None = None
     nsec3_optout: bool | None = None
+    # Changing ``key_mode`` rolls the keys of every zone signed with the
+    # policy; refused (409) while any zone uses it unless this is true.
+    confirm_rollover: bool = False
 
     @field_validator("algorithm")
     @classmethod
@@ -8661,6 +8709,11 @@ class DNSSECPolicyUpdate(BaseModel):
     @classmethod
     def _zsk_lifetime(cls, v: int | None) -> int | None:
         return None if v is None else validate_key_lifetime_days(v, key="zsk")
+
+    @field_validator("csk_lifetime_days")
+    @classmethod
+    def _csk_lifetime(cls, v: int | None) -> int | None:
+        return None if v is None else validate_key_lifetime_days(v, key="csk")
 
     @field_validator("nsec3_iterations")
     @classmethod
@@ -8681,14 +8734,33 @@ class DNSSECPolicyResponse(BaseModel):
     algorithm: str
     ksk_lifetime_days: int
     zsk_lifetime_days: int
+    key_mode: str
+    csk_lifetime_days: int
     nsec3: bool
     nsec3_iterations: int
     nsec3_salt_length: int
     nsec3_optout: bool
+    signatures_validity_days: int | None
+    signatures_validity_dnskey_days: int | None
+    signatures_refresh_days: int | None
+    dnskey_ttl_seconds: int | None
+    max_zone_ttl_seconds: int | None
+    publish_safety_hours: int | None
+    retire_safety_hours: int | None
+    purge_keys_days: int | None
+    cdnskey: bool | None
+    cds_digest_types: list[str] | None
     created_at: datetime
     modified_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+def _refuse_policy_timings(values: Any) -> None:
+    """422 when BIND would refuse the policy's timings (#3573)."""
+    problems = policy_problems(values)
+    if problems:
+        raise HTTPException(status_code=422, detail="; ".join(problems))
 
 
 @router.get("/dnssec-policies", response_model=list[DNSSECPolicyResponse])
@@ -8706,6 +8778,7 @@ async def create_dnssec_policy(
     ).scalar_one_or_none()
     if existing is not None:
         raise HTTPException(status_code=409, detail=f"Policy '{body.name}' already exists")
+    _refuse_policy_timings(body)
     pol = DNSSECPolicy(**body.model_dump())
     db.add(pol)
     await db.flush()  # populate pol.id so the audit row can correlate
@@ -8736,8 +8809,40 @@ async def update_dnssec_policy(
         raise HTTPException(status_code=404, detail="Policy not found")
     if pol.is_builtin:
         raise HTTPException(status_code=422, detail="Built-in policies cannot be edited")
-    changes = body.model_dump(exclude_none=True)
-    for k, v in changes.items():
+    changes = body.model_dump(exclude_none=True, exclude={"confirm_rollover"})
+    # An explicit null on an optional knob clears it (exclude_none dropped it).
+    for k in _POLICY_CLEARABLE:
+        if k in body.model_fields_set and getattr(body, k) is None:
+            changes[k] = None
+    merged = {c.key: getattr(pol, c.key) for c in DNSSECPolicy.__table__.columns}
+    _refuse_policy_timings(SimpleNamespace(**{**merged, **changes}))
+    rolls_keys = "key_mode" in changes and changes["key_mode"] != pol.key_mode
+    if rolls_keys:
+        in_use = (
+            await db.execute(
+                select(func.count())
+                .select_from(DNSZone)
+                .where(
+                    DNSZone.dnssec_policy_id == pol.id,
+                    DNSZone.dnssec_enabled.is_(True),
+                    DNSZone.deleted_at.is_(None),
+                )
+            )
+        ).scalar_one()
+        if in_use and not body.confirm_rollover:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Switching key_mode to {changes['key_mode']!r} rolls the signing keys of "
+                    f"the {in_use} signed zone(s) using policy {pol.name!r}: BIND introduces "
+                    "the new key and retires the old ones, which the parent zone's DS record "
+                    "has to follow. Send confirm_rollover=true to proceed."
+                ),
+            )
+        if in_use:
+            changes["rollover_confirmed_zones"] = int(in_use)
+    changes_to_apply = {k: v for k, v in changes.items() if k != "rollover_confirmed_zones"}
+    for k, v in changes_to_apply.items():
         setattr(pol, k, v)
     db.add(
         AuditLog(

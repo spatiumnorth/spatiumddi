@@ -48,6 +48,7 @@ from app.services.dns.dnssec_trust import (
 from app.services.dns.named_conf_validation import (
     effective_key_lifetime_days,
     effective_nsec3_iterations,
+    effective_policy_knobs,
 )
 from app.services.dns.pool_geo import (
     build_geo_steering,
@@ -374,6 +375,7 @@ async def build_config_bundle(db: AsyncSession, server: DNSServer) -> ConfigBund
             nsec3_iterations=effective_nsec3_iterations(p.name, p.nsec3_iterations),
             nsec3_salt_length=p.nsec3_salt_length,
             nsec3_optout=p.nsec3_optout,
+            knobs=effective_policy_knobs(p.name, p),
         )
         for pid in referenced_policy_ids
         if (p := policies_by_id.get(pid)) is not None and p.name != "default"

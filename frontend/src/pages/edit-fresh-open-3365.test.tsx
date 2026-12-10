@@ -358,6 +358,30 @@ describe("Edit DNSSEC policy (#3365)", () => {
       description: "new",
     });
   });
+
+  it("warns that a CSK switch rolls keys and sends the confirmation (#3573)", async () => {
+    const updateDnssecPolicy = vi.fn(() => Promise.resolve(fresh));
+    answers.dnsApi = {
+      listDnssecPolicies: () => Promise.resolve([fresh]),
+      updateDnssecPolicy,
+    };
+    open(<PolicyModal existing={stale} onClose={() => {}} />);
+    const keys = await screen.findByLabelText(/^Keys/);
+    expect(screen.queryByText(/rolls the signing keys/)).toBeNull();
+    fireEvent.change(keys, { target: { value: "csk" } });
+    expect(screen.getByText(/rolls the signing keys/)).toBeTruthy();
+    fireEvent.click(screen.getByLabelText(/I understand/));
+    fireEvent.change(screen.getByLabelText(/Purge keys after/), {
+      target: { value: "30" },
+    });
+    save();
+    await waitFor(() => expect(updateDnssecPolicy).toHaveBeenCalled());
+    expect(updateDnssecPolicy).toHaveBeenCalledWith("dp-1", {
+      key_mode: "csk",
+      purge_keys_days: 30,
+      confirm_rollover: true,
+    });
+  });
 });
 
 describe("Edit NAT mapping (#3365)", () => {

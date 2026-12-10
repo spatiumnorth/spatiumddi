@@ -152,11 +152,34 @@ options {
 {%- for p in dnssec_policies %}
 dnssec-policy "{{ p.name }}" {
     keys {
+        {%- if p.knobs.get("key_mode") == "csk" %}
+        csk lifetime {{ "unlimited" if p.knobs.csk_lifetime_days == 0 else (p.knobs.csk_lifetime_days|string ~ "d") }} algorithm {{ p.algorithm }};
+        {%- else %}
         ksk lifetime {{ "unlimited" if p.ksk_lifetime_days == 0 else (p.ksk_lifetime_days|string ~ "d") }} algorithm {{ p.algorithm }};
         zsk lifetime {{ "unlimited" if p.zsk_lifetime_days == 0 else (p.zsk_lifetime_days|string ~ "d") }} algorithm {{ p.algorithm }};
+        {%- endif %}
     };
     {%- if p.nsec3 %}
     nsec3param iterations {{ p.nsec3_iterations }} optout {{ "yes" if p.nsec3_optout else "no" }} salt-length {{ p.nsec3_salt_length }};
+    {%- endif %}
+    {#- #3573: only the knobs the operator set; BIND keeps its default for the rest. #}
+    {%- for knob, unit, bind_name in (
+        ("signatures_validity_days", "d", "signatures-validity"),
+        ("signatures_validity_dnskey_days", "d", "signatures-validity-dnskey"),
+        ("signatures_refresh_days", "d", "signatures-refresh"),
+        ("dnskey_ttl_seconds", "", "dnskey-ttl"),
+        ("max_zone_ttl_seconds", "", "max-zone-ttl"),
+        ("publish_safety_hours", "h", "publish-safety"),
+        ("retire_safety_hours", "h", "retire-safety"),
+        ("purge_keys_days", "d", "purge-keys"),
+    ) if p.knobs.get(knob) is not none %}
+    {{ bind_name }} {{ p.knobs[knob] }}{{ unit }};
+    {%- endfor %}
+    {%- if p.knobs.get("cdnskey") is not none %}
+    cdnskey {{ "yes" if p.knobs.cdnskey else "no" }};
+    {%- endif %}
+    {%- if p.knobs.get("cds_digest_types") %}
+    cds-digest-types { {% for t in p.knobs.cds_digest_types %}{{ t }}; {% endfor %}};
     {%- endif %}
 };
 {% endfor %}

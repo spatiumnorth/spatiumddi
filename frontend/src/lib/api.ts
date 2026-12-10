@@ -6891,13 +6891,32 @@ export interface DNSSECPolicy {
   algorithm: string;
   ksk_lifetime_days: number;
   zsk_lifetime_days: number;
+  /** #3573 — "split" = ksk + zsk pair, "csk" = one combined key. */
+  key_mode: "split" | "csk";
+  csk_lifetime_days: number;
   nsec3: boolean;
   nsec3_iterations: number;
   nsec3_salt_length: number;
   nsec3_optout: boolean;
+  /** #3573 — null = unset, so BIND keeps its own default. */
+  signatures_validity_days: number | null;
+  signatures_validity_dnskey_days: number | null;
+  signatures_refresh_days: number | null;
+  dnskey_ttl_seconds: number | null;
+  max_zone_ttl_seconds: number | null;
+  publish_safety_hours: number | null;
+  retire_safety_hours: number | null;
+  purge_keys_days: number | null;
+  cdnskey: boolean | null;
+  cds_digest_types: string[] | null;
   created_at: string;
   modified_at: string;
 }
+
+/** Update-only flag: key_mode changes roll every zone's keys (#3573). */
+export type DNSSECPolicyUpdate = Partial<DNSSECPolicy> & {
+  confirm_rollover?: boolean;
+};
 
 export const dnsApi = {
   // Server groups
@@ -7320,7 +7339,7 @@ export const dnsApi = {
     api.get<DNSSECPolicy[]>("/dns/dnssec-policies").then((r) => r.data),
   createDnssecPolicy: (data: Partial<DNSSECPolicy>) =>
     api.post<DNSSECPolicy>("/dns/dnssec-policies", data).then((r) => r.data),
-  updateDnssecPolicy: (id: string, data: Partial<DNSSECPolicy>) =>
+  updateDnssecPolicy: (id: string, data: DNSSECPolicyUpdate) =>
     api
       .put<DNSSECPolicy>(`/dns/dnssec-policies/${id}`, data)
       .then((r) => r.data),

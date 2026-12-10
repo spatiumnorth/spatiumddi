@@ -1077,12 +1077,12 @@ def effective_nsec3_iterations(policy_name: str, value: int | None, log: Any = N
 #: iteration count, any of them rejects the WHOLE ``named.conf``, so once a
 #: zone is signed with the policy no later change on the group applies.
 BIND_KEY_LIFETIME_MAX_DAYS = 49710
-BIND_KEY_LIFETIME_MIN_DAYS = {"ksk": 2, "zsk": 11}
+BIND_KEY_LIFETIME_MIN_DAYS = {"ksk": 2, "zsk": 11, "csk": 11}
 
 
 def validate_key_lifetime_days(value: int, *, key: str) -> int:
     """Raise ``ValueError`` (a 422 inside a pydantic validator) unless BIND
-    takes ``value`` as the lifetime of ``key`` (``ksk`` or ``zsk``)."""
+    takes ``value`` as the lifetime of ``key`` (``ksk``, ``zsk`` or ``csk``)."""
     low = BIND_KEY_LIFETIME_MIN_DAYS[key]
     if value == 0 or low <= value <= BIND_KEY_LIFETIME_MAX_DAYS:
         return value
@@ -1126,3 +1126,162 @@ def effective_key_lifetime_days(
             rendered=rendered,
         )
     return rendered
+
+
+# ── dnssec-policy knobs beyond algorithm / lifetimes / NSEC3 (#3573) ────────
+
+#: Operator-settable ``dnssec-policy`` timings: stored field -> (low, high) in
+#: the field's own unit (the unit is in the name). NULL = unset, and an unset
+#: knob is not rendered, so BIND keeps its own default and a policy that never
+#: set one renders byte-identical to before. The bounds are sanity limits; what
+#: BIND itself refuses is the cross-field rules in :func:`policy_problems`.
+POLICY_KNOB_RANGES: dict[str, tuple[int, int]] = {
+    "signatures_validity_days": (2, 3650),
+    "signatures_validity_dnskey_days": (2, 3650),
+    "signatures_refresh_days": (1, 3650),
+    "dnskey_ttl_seconds": (1, 2147483647),
+    "max_zone_ttl_seconds": (1, 2147483647),
+    "publish_safety_hours": (0, 8760),
+    "retire_safety_hours": (0, 8760),
+    "purge_keys_days": (0, 3650),
+}
+#: ``cds-digest-types`` names BIND 9.20 takes (``sha-512`` and the like are
+#: "bad cds digest-type", which rejects the whole named.conf).
+CDS_DIGEST_TYPES = ("sha-1", "sha-256", "sha-384")
+KEY_MODES = ("split", "csk")
+
+#: BIND's defaults, which a cross-field rule has to count when only one side
+#: of it is set: ``signatures-validity`` / ``-dnskey`` 14d, ``-refresh`` 5d,
+#: ``max-zone-ttl`` 1d, ``dnskey-ttl`` / ``publish-safety`` / ``retire-safety``
+#: 1h, and the 1d ``parent-ds-ttl`` a KSK rollover waits out.
+_BIND_DEFAULT_VALIDITY_DAYS = 14
+_BIND_DEFAULT_REFRESH_DAYS = 5
+_BIND_DEFAULT_MAX_ZONE_TTL = 86400
+_BIND_DEFAULT_HOUR = 3600
+_BIND_PARENT_DS_TTL = 86400
+
+
+def validate_policy_knob(field: str, value: int | None) -> int | None:
+    """Raise ``ValueError`` unless *value* is None (unset) or inside the knob's range."""
+    if value is None:
+        return None
+    low, high = POLICY_KNOB_RANGES[field]
+    if not low <= value <= high:
+        raise ValueError(f"{field} must be between {low} and {high}")
+    return value
+
+
+def validate_cds_digest_types(value: list[str] | None) -> list[str] | None:
+    """Normalise ``cds_digest_types``: lower-cased, de-duplicated, in a fixed
+    order. An empty list means unset (BIND's default), not "publish none"."""
+    if not value:
+        return None
+    wanted = {str(v).strip().lower() for v in value}
+    bad = sorted(wanted - set(CDS_DIGEST_TYPES))
+    if bad:
+        raise ValueError(
+            f"cds_digest_types must be a subset of {list(CDS_DIGEST_TYPES)}: "
+            f"BIND 9.20 refuses {bad[0]!r}, and a policy it refuses stops the "
+            "whole server group's config from applying"
+        )
+    return [t for t in CDS_DIGEST_TYPES if t in wanted]
+
+
+def policy_problems(v: Any) -> list[str]:
+    """Why BIND would refuse the policy's timings, or ``[]``.
+
+    *v* is anything with the policy's attributes (the ORM row, or a namespace
+    holding the merged result of an update). Two rules, both measured against
+    ``named-checkconf`` 9.20.30: ``signatures-refresh`` must be under 90% of
+    both signature validities, and a key that does expire must outlive the
+    rollover the timings imply (a conservative sum: it may refuse a combination
+    BIND would take, never the reverse). Either refusal rejects the WHOLE
+    named.conf.
+    """
+    out: list[str] = []
+    validity = getattr(v, "signatures_validity_days", None)
+    validity_dnskey = getattr(v, "signatures_validity_dnskey_days", None)
+    refresh = getattr(v, "signatures_refresh_days", None)
+    if validity is not None or validity_dnskey is not None or refresh is not None:
+        eff_refresh = refresh if refresh is not None else _BIND_DEFAULT_REFRESH_DAYS
+        for name, val in (
+            ("signatures_validity_days", validity),
+            ("signatures_validity_dnskey_days", validity_dnskey),
+        ):
+            eff = val if val is not None else _BIND_DEFAULT_VALIDITY_DAYS
+            if eff_refresh * 10 >= eff * 9:
+                out.append(
+                    f"signatures_refresh_days ({eff_refresh}, BIND's default 5 when unset) "
+                    f"must be under 90% of {name} ({eff}, BIND's default 14 when unset)"
+                )
+    # BIND skips the "key outlives its rollover" check for a policy that sets
+    # none of these timings, and counts every default once one is set, so the
+    # defaults are part of the sum from then on.
+    if all(getattr(v, f, None) is None for f in POLICY_KNOB_RANGES):
+        return out
+    day = 86400
+
+    def eff(field: str, default: int, unit: int = 1) -> int:
+        val = getattr(v, field, None)
+        return default if val is None else val * unit
+
+    ttl = (
+        eff("dnskey_ttl_seconds", _BIND_DEFAULT_HOUR)
+        + eff("publish_safety_hours", _BIND_DEFAULT_HOUR, 3600)
+        + eff("retire_safety_hours", _BIND_DEFAULT_HOUR, 3600)
+    )
+    sig = (
+        eff("signatures_validity_days", _BIND_DEFAULT_VALIDITY_DAYS * day, day)
+        + eff("max_zone_ttl_seconds", _BIND_DEFAULT_MAX_ZONE_TTL)
+        + ttl
+    )
+    if getattr(v, "key_mode", "split") == "csk":
+        keys = [("csk", getattr(v, "csk_lifetime_days", 0), sig)]
+    else:
+        keys = [
+            ("ksk", getattr(v, "ksk_lifetime_days", 0), ttl + _BIND_PARENT_DS_TTL),
+            ("zsk", getattr(v, "zsk_lifetime_days", 0), sig),
+        ]
+    for key, lifetime, need in keys:
+        if lifetime and need > lifetime * day:
+            out.append(
+                f"{key}_lifetime_days ({lifetime}) is shorter than the {need / day:.1f} days a "
+                "rollover of it takes with the signature / TTL / safety timings in force "
+                "(BIND's defaults count for the ones left unset): BIND 9.20 refuses a key "
+                "that expires before a rollover of it can finish"
+            )
+    return out
+
+
+def effective_policy_knobs(policy_name: str, p: Any, log: Any = None) -> dict[str, Any]:
+    """The knobs a stored policy ships to the agents, only the ones in force.
+
+    Unset knobs are absent (the agent renders nothing for them), so a policy
+    that never used them ships exactly what it did before. ``key_mode`` and
+    ``csk_lifetime_days`` ship only for a CSK policy. A row whose timings BIND
+    would refuse (stored before the API checked, or restored from a backup)
+    ships WITHOUT its timing knobs and with a warning, as an out-of-range
+    lifetime is clamped (#3411): one bad row must not stop the group's config.
+    """
+    out: dict[str, Any] = {}
+    if getattr(p, "key_mode", "split") == "csk":
+        out["key_mode"] = "csk"
+        out["csk_lifetime_days"] = effective_key_lifetime_days(
+            policy_name, "csk", getattr(p, "csk_lifetime_days", 0), log
+        )
+    for field, (low, high) in POLICY_KNOB_RANGES.items():
+        val = getattr(p, field, None)
+        if val is not None:
+            out[field] = min(max(int(val), low), high)
+    if getattr(p, "cdnskey", None) is not None:
+        out["cdnskey"] = bool(p.cdnskey)
+    digests = getattr(p, "cds_digest_types", None)
+    if digests:
+        out["cds_digest_types"] = [t for t in CDS_DIGEST_TYPES if t in digests]
+    problems = policy_problems(p)
+    if problems:
+        if log is not None:
+            log.warning("dnssec_policy_timings_dropped", policy=policy_name, problems=problems)
+        for field in POLICY_KNOB_RANGES:
+            out.pop(field, None)
+    return out

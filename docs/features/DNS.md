@@ -720,6 +720,33 @@ so there is no private-key custody.
 - **Policies** are managed at **DNS → DNSSEC Policies** (`/dns/dnssec-policies`).
   A built-in `default` policy (ECDSAP256SHA256, NSEC, unlimited KSK +
   90-day auto-rolled ZSK) is seeded and read-only.
+- **More policy knobs (#3573).** Besides algorithm, KSK/ZSK lifetimes and
+  NSEC3, a policy can use **CSK mode** (`key_mode: "csk"`: one combined key
+  with `csk_lifetime_days` instead of the KSK + ZSK pair, the usual choice
+  for a small zone), and set `signatures_validity_days`,
+  `signatures_validity_dnskey_days`, `signatures_refresh_days`,
+  `dnskey_ttl_seconds`, `max_zone_ttl_seconds` (rendered inside the policy,
+  where BIND 9.20 wants it), `publish_safety_hours`, `retire_safety_hours`,
+  `purge_keys_days`, and for registrars that automate DS maintenance
+  `cdnskey` and `cds_digest_types` (`sha-1` / `sha-256` / `sha-384`; BIND
+  9.20+). Each is optional: left empty it is not rendered and BIND keeps its
+  own default, so an existing policy renders exactly as before. The API
+  refuses what BIND would (422), because a policy BIND refuses stops the
+  whole group's `named.conf` from applying: `signatures_refresh_days` must be
+  under 90% of both signature validities (BIND's defaults, 14 days and 5
+  days, count for the one left unset), and once any timing is set a key with
+  a finite lifetime must outlive a rollover of it, counted with BIND's
+  defaults for the timings left unset (the check is conservative: it can
+  refuse a combination BIND would take, never the reverse). Send an explicit
+  `null` on an update to clear a knob. A stored row BIND would refuse (a
+  restore, or saved before this check) ships without its timing knobs and
+  logs `dnssec_policy_timings_dropped`.
+  **Switching `key_mode` on a policy rolls the keys of every signed zone
+  using it** (BIND introduces the new key and retires the old ones, and the
+  parent's DS record has to follow). The update is refused with 409 while
+  any zone uses the policy unless the request carries
+  `confirm_rollover: true`; the UI shows the warning and a confirmation
+  checkbox. A policy on a PowerDNS group is refused as before.
 - **Sign a zone** from its DNSSEC card (`POST .../dnssec/sign` with an
   optional `policy_id` — null ⇒ `default`). Signing is **config-driven**:
   flipping `dnssec_enabled` (+ policy) reshapes the agent ConfigBundle, the

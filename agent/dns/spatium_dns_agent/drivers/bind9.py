@@ -1072,7 +1072,7 @@ def _format_forwarder(entry: str, opts: dict[str, Any]) -> str:
 #: rejects the whole named.conf. The control plane refuses such a value and
 #: holds a stored one to this range; an older control plane may still ship one.
 _LIFETIME_MAX_DAYS = 49710
-_LIFETIME_MIN_DAYS = {"ksk": 2, "zsk": 11}
+_LIFETIME_MIN_DAYS = {"ksk": 2, "zsk": 11, "csk": 11}
 
 
 def _lifetime(days: int, *, key: str, policy: str | None = None) -> str:
@@ -1777,7 +1777,9 @@ def _render_dnssec_policies(policies: list[dict[str, Any]]) -> str:
     BIND's built-in ``default`` policy is never shipped here (zones that use
     it reference it by name without a definition). Each entry is a dict from
     the ConfigBundle: name / algorithm / ksk_lifetime_days / zsk_lifetime_days
-    / nsec3 + nsec3_iterations / nsec3_salt_length / nsec3_optout.
+    / nsec3 + nsec3_iterations / nsec3_salt_length / nsec3_optout, plus (#3573)
+    ``key_mode`` ``csk`` with ``csk_lifetime_days`` for one combined key, and
+    each optional timing / CDS knob the operator set.
     """
     out = ""
     for p in policies:
@@ -1785,15 +1787,18 @@ def _render_dnssec_policies(policies: list[dict[str, Any]]) -> str:
         if not name or name == "default":
             continue
         algo = p.get("algorithm") or "ecdsap256sha256"
-        ksk = _lifetime(p.get("ksk_lifetime_days", 0), key="ksk", policy=name)
-        zsk = _lifetime(p.get("zsk_lifetime_days", 90), key="zsk", policy=name)
-        block = (
-            f'dnssec-policy "{name}" {{\n'
-            "    keys {\n"
-            f"        ksk lifetime {ksk} algorithm {algo};\n"
-            f"        zsk lifetime {zsk} algorithm {algo};\n"
-            "    };\n"
-        )
+        block = f'dnssec-policy "{name}" {{\n    keys {{\n'
+        if p.get("key_mode") == "csk":
+            csk = _lifetime(p.get("csk_lifetime_days", 0), key="csk", policy=name)
+            block += f"        csk lifetime {csk} algorithm {algo};\n"
+        else:
+            ksk = _lifetime(p.get("ksk_lifetime_days", 0), key="ksk", policy=name)
+            zsk = _lifetime(p.get("zsk_lifetime_days", 90), key="zsk", policy=name)
+            block += (
+                f"        ksk lifetime {ksk} algorithm {algo};\n"
+                f"        zsk lifetime {zsk} algorithm {algo};\n"
+            )
+        block += "    };\n"
         if p.get("nsec3"):
             optout = "yes" if p.get("nsec3_optout") else "no"
             # BIND 9.20 accepts only 0 (#3153); an older control plane may
@@ -1811,8 +1816,48 @@ def _render_dnssec_policies(policies: list[dict[str, Any]]) -> str:
                 f"    nsec3param iterations {iterations} "
                 f"optout {optout} salt-length {int(p.get('nsec3_salt_length', 0))};\n"
             )
+        block += _render_dnssec_policy_knobs(p)
         block += "};\n"
         out += block
+    return out
+
+
+#: Bundle key -> (``dnssec-policy`` statement, unit suffix) for the timings the
+#: operator set (#3573). An unset one is absent from the bundle and renders
+#: nothing, so BIND keeps its default and an untouched policy is byte-identical.
+_POLICY_KNOBS: tuple[tuple[str, str, str], ...] = (
+    ("signatures_validity_days", "signatures-validity", "d"),
+    ("signatures_validity_dnskey_days", "signatures-validity-dnskey", "d"),
+    ("signatures_refresh_days", "signatures-refresh", "d"),
+    ("dnskey_ttl_seconds", "dnskey-ttl", ""),
+    ("max_zone_ttl_seconds", "max-zone-ttl", ""),
+    ("publish_safety_hours", "publish-safety", "h"),
+    ("retire_safety_hours", "retire-safety", "h"),
+    ("purge_keys_days", "purge-keys", "d"),
+)
+#: ``cds-digest-types`` names BIND 9.20 takes; anything else is "bad cds
+#: digest-type" and rejects the whole named.conf, so it is not rendered.
+_CDS_DIGEST_TYPES = ("sha-1", "sha-256", "sha-384")
+
+
+def _render_dnssec_policy_knobs(p: dict[str, Any]) -> str:
+    """The optional timing / CDS statements of one ``dnssec-policy`` block.
+
+    ``max-zone-ttl`` is rendered here, inside the policy: as an ``options``
+    statement it is deprecated in BIND 9.20 in favour of this.
+    """
+    out = ""
+    for key, statement, unit in _POLICY_KNOBS:
+        val = p.get(key)
+        # bool is an int subclass; a stray True must not render as ``1d``.
+        if val is None or isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            continue
+        out += f"    {statement} {val}{unit};\n"
+    if isinstance(p.get("cdnskey"), bool):
+        out += f"    cdnskey {'yes' if p['cdnskey'] else 'no'};\n"
+    digests = [t for t in _CDS_DIGEST_TYPES if t in (p.get("cds_digest_types") or [])]
+    if digests:
+        out += "    cds-digest-types { " + " ".join(f"{t};" for t in digests) + " };\n"
     return out
 
 

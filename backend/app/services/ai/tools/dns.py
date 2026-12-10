@@ -1568,8 +1568,10 @@ class ListDNSSECPoliciesArgs(BaseModel):
     permission=("read", "dns_group"),
     description=(
         "List the DNSSEC signing policies operators can attach to BIND9 "
-        "zones (issue #49): name, algorithm, NSEC3 settings, and KSK/ZSK "
-        "lifetimes. The built-in 'default' policy always exists. Use this "
+        "zones (issue #49): name, algorithm, NSEC3 settings, KSK/ZSK "
+        "lifetimes, key_mode (split or csk), and the optional signature / "
+        "TTL / safety / purge timings and CDS/CDNSKEY settings (null = unset, "
+        "BIND's default). The built-in 'default' policy always exists. Use this "
         "to answer 'what DNSSEC policies are available?' or 'what algorithm "
         "does policy X use?'. Read-only."
     ),
@@ -1581,6 +1583,7 @@ async def list_dnssec_policies(
     db: AsyncSession, user: User, args: ListDNSSECPoliciesArgs
 ) -> dict[str, Any]:
     from app.models.dns import DNSSECPolicy  # noqa: PLC0415
+    from app.services.dns.named_conf_validation import POLICY_KNOB_RANGES  # noqa: PLC0415
 
     rows = (await db.execute(select(DNSSECPolicy).order_by(DNSSECPolicy.name))).scalars().all()
     return {
@@ -1592,6 +1595,9 @@ async def list_dnssec_policies(
                 "algorithm": p.algorithm,
                 "ksk_lifetime_days": p.ksk_lifetime_days,
                 "zsk_lifetime_days": p.zsk_lifetime_days,
+                "key_mode": p.key_mode,
+                "csk_lifetime_days": p.csk_lifetime_days,
+                **{k: getattr(p, k) for k in (*POLICY_KNOB_RANGES, "cdnskey", "cds_digest_types")},
                 "nsec3": p.nsec3,
                 "nsec3_iterations": p.nsec3_iterations,
                 "nsec3_salt_length": p.nsec3_salt_length,
