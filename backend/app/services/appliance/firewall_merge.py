@@ -631,12 +631,20 @@ def compile_firewall_from_policies(
     # is per-node (the seeded role rules carry NULL comments by design).
     role_tcp: set[int] = set()
     role_udp: set[int] = set()
+    # #5479 — role rules that are NOT an unscoped accept (a source-scoped
+    # accept, or any drop) used to be skipped here, so an edit to them was
+    # saved and never rendered. They are emitted below, drops first.
+    role_scoped: list[_Rule] = []
     for role in ctx.roles:
         pol = ps.roles.get(role)
         if pol is None or not pol.enabled:
             continue
         for r in pol.rules:
-            if not r.enabled or r.action != "accept" or r.source_kind != "any":
+            if not r.enabled:
+                continue
+            if r.action != "accept" or r.source_kind != "any":
+                if r.protocol in ("tcp", "udp") and r.ports and _guard_ok(r.render_guard, ctx):
+                    role_scoped.append(r)
                 continue
             if r.protocol == "udp":
                 role_udp.update(r.ports)
@@ -665,9 +673,19 @@ def compile_firewall_from_policies(
                 continue
             if 1 <= port <= 65535:
                 role_udp.add(port)
-    if role_udp or role_tcp:
+    if role_udp or role_tcp or role_scoped:
         lines.append("")
         lines.append("# ── Per-role service ports ─────────────────────────────")
+    # nft is first-match-wins: a role drop must precede the role accepts.
+    role_scoped.sort(key=lambda r: 0 if r.action == "drop" else 1)
+    for r in role_scoped:
+        portset = _portset(tuple(sorted(int(p) for p in r.ports)))
+        suffix = f"{r.protocol} dport {portset} {r.action}"
+        if r.source_kind == "any":
+            lines.append(f'{suffix} comment "role:{ctx.profile}"')
+            continue
+        v4, v6 = ctx.resolve_source(r)
+        _emit_family_rule(lines, v4, v6, suffix, f"role:{ctx.profile}")
     for port in sorted(role_udp):
         lines.append(f'udp dport {port} accept comment "role:{ctx.profile}"')
     for port in sorted(role_tcp):
@@ -676,7 +694,7 @@ def compile_firewall_from_policies(
     ha = _dhcp_ha_rule(ra, list(ctx.roles))
     if ha is not None:
         ha_port, ha_v4, ha_v6 = ha
-        if not (role_udp or role_tcp):
+        if not (role_udp or role_tcp or role_scoped):
             lines.append("")
             lines.append("# ── Per-role service ports ─────────────────────────────")
         _emit_family_rule(lines, ha_v4, ha_v6, f"tcp dport {ha_port} accept", "role:dhcp-ha")

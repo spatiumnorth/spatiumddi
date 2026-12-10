@@ -443,3 +443,41 @@ def test_an_unknown_source_kind_is_the_fail_open_shape_this_guards() -> None:
         enabled=True,
     )
     assert ctx.resolve_source(rule) == ([], [])
+
+
+# ── #5479: role rules that are not an unscoped accept must render ──
+
+
+def _role_body(rules) -> str:
+    ps = PolicySet(
+        fleet=_Policy("fleet", None, True, ()),
+        roles={"dns-bind9": _Policy("role", "dns-bind9", True, tuple(rules))},
+    )
+    return compile_firewall_from_policies({"roles": ["dns-bind9"]}, None, policy_set=ps)
+
+
+def test_role_rule_scoped_source_renders() -> None:
+    body = _role_body(
+        [
+            _rule(10, "accept", "udp", (53,), source_kind="cidr", source_cidrs=("10.0.0.0/8",)),
+            _rule(20, "accept", "tcp", (53,), source_kind="cidr", source_cidrs=("10.0.0.0/8",)),
+        ]
+    )
+    assert 'ip saddr { 10.0.0.0/8 } udp dport 53 accept comment "role:dns-only-v4"' in body
+    assert 'ip saddr { 10.0.0.0/8 } tcp dport 53 accept comment "role:dns-only-v4"' in body
+    # No unscoped accept slipped in alongside the scoped one.
+    assert "\nudp dport 53 accept" not in body
+    assert "\ntcp dport 53 accept" not in body
+
+
+def test_role_rule_drop_renders_before_accept() -> None:
+    body = _role_body(
+        [
+            _rule(10, "accept", "udp", (53,)),
+            _rule(5, "drop", "udp", (53,), source_kind="cidr", source_cidrs=("192.0.2.0/24",)),
+        ]
+    )
+    drop = 'ip saddr { 192.0.2.0/24 } udp dport 53 drop comment "role:dns-only-v4"'
+    accept = 'udp dport 53 accept comment "role:dns-only"'
+    assert drop in body and accept in body
+    assert body.index(drop) < body.index(accept)
