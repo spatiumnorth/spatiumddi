@@ -451,3 +451,39 @@ async def test_a_changed_list_can_still_be_rejected_or_resubmitted(
     ok = await client.post(f"/api/v1/change-requests/{cr2}/approve", headers=hdr, json={})
     assert ok.status_code == 200, ok.text
     assert [await _status(db_session, i) for i in ips[1:]] == ["orphan"] * 2
+
+
+async def test_scoped_token_cannot_submit_out_of_scope_ids_for_approval(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A subnet-bound token is held to its subnet before anything is gated: ids
+    in another subnet are refused, so no change request freezes them."""
+    from app.models.auth import User
+    from tests.test_token_path_scope_sweep import _token
+
+    await _enable_module(db_session)
+    await _policy(db_session)
+    sub_a = await _subnet(db_session, "10.0.5.0/24")
+    sub_b = await _subnet(db_session, "10.0.6.0/24")
+    ips_a = await _ips(db_session, sub_a, 2)
+    ips_b = [IPAddress(subnet_id=sub_b.id, address="10.0.6.10", status="allocated")]
+    db_session.add_all(ips_b)
+    await db_session.flush()
+    owner, _ = await _user(db_session, name="root", superadmin=True)
+    assert isinstance(owner, User)
+    tok = await _token(
+        db_session,
+        owner,
+        [{"action": "*", "resource_type": "subnet", "resource_id": str(sub_a.id)}],
+    )
+    await db_session.commit()
+
+    r = await _bulk(client, tok, [*ips_a, *ips_b])
+    assert r.status_code == 403, r.text
+    assert await _cr_count(db_session) == 0
+    assert await _status(db_session, ips_b[0]) == "allocated"
+    assert [await _status(db_session, i) for i in ips_a] == ["allocated", "allocated"]
+    # In scope, the token still reaches the gate.
+    r = await _bulk(client, tok, ips_a)
+    assert r.status_code == 202, r.text
+    assert await _cr_count(db_session) == 1
