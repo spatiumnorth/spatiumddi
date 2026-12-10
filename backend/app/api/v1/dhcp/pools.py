@@ -17,7 +17,7 @@ from app.api.v1.dhcp._audit import write_audit
 from app.api.v1.dhcp.scopes import validate_dhcp_options
 from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.permissions import require_resource_permission
-from app.core.update_nulls import changed_keys, resolve_update_changes, snapshot
+from app.core.update_nulls import audit_diff, resolve_update_changes, snapshot
 from app.models.dhcp import DHCPClientClass, DHCPLease, DHCPPool, DHCPScope, DHCPServerGroup
 from app.models.dhcp_device_policy import DHCPDevicePolicy
 from app.models.ipam import IPAddress, Subnet
@@ -554,8 +554,7 @@ async def update_pool(
         resource_type="dhcp_pool",
         resource_id=str(pool.id),
         resource_display=f"{pool.start_ip}-{pool.end_ip}",
-        changed_fields=changed_keys(before, changes),
-        new_value=body.model_dump(mode="json", exclude_unset=True),
+        **audit_diff(before, changes),
     )
     await db.commit()
     await db.refresh(pool)

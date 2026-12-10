@@ -30,7 +30,7 @@ from app.api.v1.dhcp._failover_schemas import (
 from app.api.v1.dhcp.servers import HA_STATE_DESCRIPTION
 from app.core.agent_wake import appliance_channel, collect_wake, dhcp_group_channel
 from app.core.permissions import require_resource_permission
-from app.core.update_nulls import changed_keys, snapshot
+from app.core.update_nulls import audit_diff, snapshot
 from app.models.appliance import Appliance
 from app.models.dhcp import HA_MODES, DHCPServerGroup
 from app.services.ai.operations import get_operation
@@ -562,8 +562,7 @@ async def update_group(
         resource_type="dhcp_server_group",
         resource_id=str(g.id),
         resource_display=g.name,
-        changed_fields=changed_keys(before, changes),
-        new_value=body.model_dump(mode="json", exclude_none=True),
+        **audit_diff(before, changes),
     )
     await db.commit()
     await db.refresh(g)

@@ -40,7 +40,10 @@ from decimal import Decimal
 from typing import Any
 
 from fastapi import HTTPException
+from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel
+
+from app.services.audit_redact import is_secret_field_name
 
 
 def resolve_update_changes(
@@ -175,4 +178,63 @@ def changed_keys(
     ]
 
 
-__all__ = ["apply_clear_list", "changed_keys", "resolve_update_changes", "snapshot"]
+# A single audited value longer than this is cut (a long TXT / DKIM record, a
+# big option blob) so one edit cannot bloat the append-only audit table.
+AUDIT_VALUE_MAX_CHARS = 2048
+
+
+def audit_value(value: Any) -> Any:
+    """``value`` as JSON-safe data, with every long string cut to the cap."""
+    value = jsonable_encoder(value)
+    if isinstance(value, str):
+        if len(value) > AUDIT_VALUE_MAX_CHARS:
+            return f"{value[:AUDIT_VALUE_MAX_CHARS]}...[truncated, {len(value)} chars]"
+        return value
+    if isinstance(value, dict):
+        return {k: audit_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [audit_value(v) for v in value]
+    return value
+
+
+def audit_diff(
+    before: Mapping[str, Any],
+    changes: Mapping[str, Any],
+    *,
+    unordered: Collection[str] = (),
+    secret: Collection[str] = (),
+) -> dict[str, Any]:
+    """``AuditLog`` kwargs for an update: the changed names plus old -> new (#883).
+
+    ``changed_fields`` is ``changed_keys``; ``old_value`` / ``new_value`` hold
+    the previous and the new value of exactly those fields (the IPAM update
+    shape), which is what a later revert or field-history view reads. A key
+    in ``secret``, or one whose NAME looks like a credential, is never
+    recorded by value: ``new_value`` gets ``<key>_set`` (whether it now holds
+    a value) and ``old_value`` gets nothing. A key absent from ``before``
+    (one the handler added) has a new value only. Spread into ``AuditLog(...)``.
+    """
+    keys = changed_keys(before, changes, unordered=unordered)
+    old: dict[str, Any] = {}
+    new: dict[str, Any] = {}
+    for k in keys:
+        if k in secret or is_secret_field_name(k):
+            new[f"{k}_set"] = changes[k] not in (None, "")
+            continue
+        if k in before:
+            old[k] = audit_value(before[k])
+        new[k] = audit_value(changes[k])
+    return {
+        "changed_fields": keys,
+        "old_value": old or None,
+        "new_value": new or None,
+    }
+
+
+__all__ = [
+    "apply_clear_list",
+    "audit_diff",
+    "changed_keys",
+    "resolve_update_changes",
+    "snapshot",
+]
