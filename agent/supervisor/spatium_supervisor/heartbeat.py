@@ -991,6 +991,16 @@ def _maybe_apply_firewall(
 
     if applied_hash == body_hash:
         appliance_state.clear_firewall_refusal()
+        # #5533 — already applied, but the runner's last verdict may be a stale
+        # error from a since-removed bad line; re-fire once to clear it.
+        if appliance_state.refire_firewall_if_status_stale(
+            _NFT_TRIGGER_PATH, body_hash, body
+        ):
+            log.info(
+                "supervisor.firewall.trigger_refired_stale_status",
+                profile=profile.name,
+                body_hash=body_hash[:12],
+            )
         return
 
     try:
