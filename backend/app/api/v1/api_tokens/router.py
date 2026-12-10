@@ -650,6 +650,19 @@ class RevealBody(BaseModel):
     stepup_totp_code: str | None = None
 
 
+async def _require_own(token_id: uuid.UUID, db: DB, current_user: CurrentUser) -> APIToken:
+    """The caller's OWN token, superadmin or not (#4738).
+
+    Rotate-now and pickup hand back a working raw token. Tokens are only ever
+    created for oneself, so letting a superadmin do this on someone else's
+    token would mint a credential that acts as that user.
+    """
+    token = await db.get(APIToken, token_id)
+    if token is None or token.user_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Token not found")
+    return token
+
+
 async def _created_response(db: DB, token: APIToken, raw: str) -> dict:
     row = await _with_owner(db, token)
     return {**row.model_dump(), "token": raw}
@@ -704,7 +717,7 @@ async def rotate_token_now(
     once. The old token keeps authenticating until the end of the overlap
     window (its ``expires_at`` moves to then), so a consumer can switch
     without an outage."""
-    token = await _require_owned(token_id, db, current_user)
+    token = await _require_own(token_id, db, current_user)
     method = await require_operator_stepup(
         db,
         current_user,
@@ -756,7 +769,7 @@ async def reveal_successor(
 ) -> dict:
     """Collect the successor a scheduled rotation issued — once. Needs the
     owner's step-up, so a stolen (old) token cannot mint its own replacement."""
-    token = await _require_owned(token_id, db, current_user)
+    token = await _require_own(token_id, db, current_user)
     method = await require_operator_stepup(
         db,
         current_user,

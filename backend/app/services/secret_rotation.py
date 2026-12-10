@@ -136,6 +136,11 @@ async def reveal_token_successor(db: AsyncSession, token: APIToken) -> tuple[API
     """Hand the owner the escrowed successor value, exactly once."""
     if not token.successor_secret_encrypted or token.successor_token_id is None:
         raise RotationRefused("There is no successor token waiting to be collected.")
+    # The old token's lifetime bounds the pickup window: a revoked or expired
+    # token's escrow is dead even if the sweep has not wiped it yet.
+    expires = _aware(token.expires_at)
+    if not token.is_active or (expires is not None and expires <= datetime.now(UTC)):
+        raise RotationRefused("The old token is no longer valid; its successor can't be collected.")
     successor = await db.get(APIToken, token.successor_token_id)
     try:
         raw = decrypt_str(token.successor_secret_encrypted)
@@ -300,7 +305,12 @@ async def run_rotation_sweep(db: AsyncSession, now: datetime | None = None) -> d
         owner = await db.get(User, tok.user_id)
         if owner is None or not owner.is_active:
             continue
-        successor, _raw = await rotate_api_token(db, tok, escrow=True, now=now)
+        # The overlap can't outlast the interval, or predecessors would stack
+        # up live (each with its own uncollected successor).
+        overlap = min(tok.rotation_overlap_days or 7, tok.rotation_days or 7)
+        successor, _raw = await rotate_api_token(
+            db, tok, overlap_days=overlap, escrow=True, now=now
+        )
         add_system_audit(
             db,
             action="rotate",

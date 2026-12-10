@@ -648,3 +648,66 @@ async def test_find_rotation_policies_has_no_secrets_and_scopes_by_caller(
         db_session, admin, ag.FindRotationPoliciesArgs(kind="nope")
     )
     assert "error" in bad[0]
+
+
+# ── Validator additions ──────────────────────────────────────────────────────
+
+
+async def test_superadmin_cannot_rotate_or_collect_another_users_token(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    owner, _ = await _user(db_session, superadmin=False)
+    _admin, admin_headers = await _user(db_session, superadmin=True)
+    tok, _raw = await _token(db_session, owner, rotation_days=1, age_days=5)
+    await run_rotation_sweep(db_session)
+    r = await client.post(
+        f"{_TOKENS}/{tok.id}/successor/reveal", headers=admin_headers, json={"stepup_password": _PW}
+    )
+    assert r.status_code == 404
+    assert (await _reload(db_session, APIToken, tok.id)).successor_pickup_pending is True
+    plain, _ = await _token(db_session, owner)
+    r = await client.post(
+        f"{_TOKENS}/{plain.id}/rotate", headers=admin_headers, json={"stepup_password": _PW}
+    )
+    assert r.status_code == 404
+    # The policy is still the admin's to set.
+    r = await client.put(
+        f"{_TOKENS}/{plain.id}/rotation-policy", headers=admin_headers, json={"rotation_days": 30}
+    )
+    assert r.status_code == 200
+
+
+async def test_pickup_refused_once_old_token_revoked_or_expired(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    owner, headers = await _user(db_session, superadmin=False)
+    tok, _ = await _token(db_session, owner, rotation_days=1, age_days=5)
+    await run_rotation_sweep(db_session)
+    tok = await _reload(db_session, APIToken, tok.id)
+    tok.expires_at = datetime.now(UTC) - timedelta(seconds=1)  # sweep has not run yet
+    await db_session.commit()
+    r = await client.post(
+        f"{_TOKENS}/{tok.id}/successor/reveal", headers=headers, json={"stepup_password": _PW}
+    )
+    assert r.status_code == 409
+
+
+async def test_sweep_overlap_never_outlasts_the_interval(db_session: AsyncSession) -> None:
+    owner, _ = await _user(db_session, superadmin=False)
+    tok, _ = await _token(db_session, owner, rotation_days=2, age_days=5)
+    tok.rotation_overlap_days = 30
+    await db_session.commit()
+    await run_rotation_sweep(db_session)
+    tok = await _reload(db_session, APIToken, tok.id)
+    assert tok.expires_at is not None
+    assert tok.expires_at - datetime.now(UTC) < timedelta(days=2, minutes=1)
+
+
+async def test_webhook_reveal_is_exactly_once(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    _admin, headers = await _user(db_session, superadmin=True)
+    sub, _ = await _sub(db_session, secret_rotation_days=1, secret_reveal_pending=True)
+    url = f"{_HOOKS}/{sub.id}/secret/reveal"
+    assert (await client.post(url, headers=headers)).status_code == 200
+    assert (await client.post(url, headers=headers)).status_code == 409

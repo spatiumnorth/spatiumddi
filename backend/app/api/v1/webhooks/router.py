@@ -502,8 +502,21 @@ class RotateSecretBody(BaseModel):
     )
 
 
-async def _get_sub(db: DB, sub_id: uuid.UUID) -> EventSubscription:
-    sub = await db.get(EventSubscription, sub_id)
+async def _get_sub(db: DB, sub_id: uuid.UUID, *, lock: bool = False) -> EventSubscription:
+    if lock:
+        # Rotate and reveal are read-then-write on the secret: lock the row so
+        # two concurrent calls cannot both rotate, or both read a reveal-once
+        # value (the loser re-reads the committed state and gets a 409).
+        sub = (
+            await db.execute(
+                select(EventSubscription)
+                .where(EventSubscription.id == sub_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+    else:
+        sub = await db.get(EventSubscription, sub_id)
     if sub is None:
         raise HTTPException(status_code=404, detail="Subscription not found")
     return sub
@@ -553,7 +566,7 @@ async def rotate_secret_now(
     for the overlap window while ``X-SpatiumDDI-Signature-Next`` carries the
     new one."""
     forbid_in_demo_mode("Webhook subscription updates are disabled")
-    sub = await _get_sub(db, sub_id)
+    sub = await _get_sub(db, sub_id, lock=True)
     try:
         plaintext = secret_rotation.rotate_webhook_secret(
             sub, overlap_days=body.overlap_days, reveal_pending=False
@@ -588,7 +601,7 @@ async def reveal_rotated_secret(
 ) -> WebhookSubscriptionResponse:
     """Read the secret a scheduled rotation minted — once. A second call is a
     409: the value is not shown again."""
-    sub = await _get_sub(db, sub_id)
+    sub = await _get_sub(db, sub_id, lock=True)
     try:
         plaintext = secret_rotation.reveal_webhook_secret(sub)
     except secret_rotation.RotationRefused as exc:
