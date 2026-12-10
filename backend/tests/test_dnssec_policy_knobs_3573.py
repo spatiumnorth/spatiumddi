@@ -357,3 +357,21 @@ def test_policy_without_timings_has_no_problems_even_with_short_keys() -> None:
 def test_knobs_ship_in_range_only_when_set() -> None:
     k = effective_policy_knobs("p", _ns(key_mode="csk", csk_lifetime_days=3, cdnskey=False))
     assert k == {"key_mode": "csk", "csk_lifetime_days": 11, "cdnskey": False}
+
+
+async def test_policy_read_surfaces_dropped_timings(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A stored row BIND would refuse ships without its timings; the read says so."""
+    h = await _h(db_session)
+    r = await client.post(URL, headers=h, json={"name": _name(), "signatures_validity_days": 20})
+    assert r.status_code == 201, r.text
+    assert r.json()["timing_warnings"] == []
+    pol = (
+        await db_session.execute(select(DNSSECPolicy).where(DNSSECPolicy.id == r.json()["id"]))
+    ).scalar_one()
+    pol.signatures_refresh_days = 19  # >= 90% of 20: stored past the API check
+    await db_session.commit()
+    rows = (await client.get(URL, headers=h)).json()
+    got = next(x for x in rows if x["id"] == str(pol.id))
+    assert got["timing_warnings"] and "90%" in got["timing_warnings"][0]

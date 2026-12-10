@@ -382,6 +382,17 @@ describe("Edit DNSSEC policy (#3365)", () => {
       confirm_rollover: true,
     });
   });
+
+  it("shows why a stored policy's timings are ignored (#3573)", async () => {
+    const bad = {
+      ...fresh,
+      timing_warnings: ["signatures_refresh_days (19) must be under 90%"],
+    } as DNSSECPolicy;
+    answers.dnsApi = { listDnssecPolicies: () => Promise.resolve([bad]) };
+    open(<PolicyModal existing={bad} onClose={() => {}} />);
+    expect(await screen.findByText(/must be under 90%/)).toBeTruthy();
+    expect(screen.getByText(/without them and BIND signs/)).toBeTruthy();
+  });
 });
 
 describe("Edit NAT mapping (#3365)", () => {

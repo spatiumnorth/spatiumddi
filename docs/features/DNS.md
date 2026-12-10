@@ -739,11 +739,14 @@ so there is no private-key custody.
   defaults for the timings left unset (the check is conservative: it can
   refuse a combination BIND would take, never the reverse). Send an explicit
   `null` on an update to clear a knob. A stored row BIND would refuse (a
-  restore, or saved before this check) ships without its timing knobs and
-  logs `dnssec_policy_timings_dropped`.
+  restore, or saved before this check) ships without its timing knobs, so
+  BIND signs with its own defaults (validity 14d, refresh 5d), and logs
+  `dnssec_policy_timings_dropped`. The policy read carries the reasons as
+  `timing_warnings`, and the editor shows them.
   **Switching `key_mode` on a policy rolls the keys of every signed zone
-  using it** (BIND introduces the new key and retires the old ones, and the
-  parent's DS record has to follow). The update is refused with 409 while
+  using it** (BIND introduces the new key and retires the old ones; measured on BIND
+  9.20.30, the zone stays validly signed throughout and both generations
+  are published until the parent's DS record has followed). The update is refused with 409 while
   any zone uses the policy unless the request carries
   `confirm_rollover: true`; the UI shows the warning and a confirmation
   checkbox. A policy on a PowerDNS group is refused as before.

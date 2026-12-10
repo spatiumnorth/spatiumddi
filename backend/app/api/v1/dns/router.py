@@ -34,6 +34,7 @@ from pydantic import (
     Field,
     ValidationError,
     ValidationInfo,
+    computed_field,
     field_validator,
     model_validator,
 )
@@ -8755,6 +8756,17 @@ class DNSSECPolicyResponse(BaseModel):
 
     model_config = {"from_attributes": True}
 
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def timing_warnings(self) -> list[str]:
+        """Why the agents ignore this policy's timing knobs, or ``[]`` (#3573).
+
+        A stored row BIND would refuse (restored from a backup, say) ships
+        without them so the group keeps converging; BIND then signs with its own
+        defaults (validity 14d, refresh 5d, ...), which this makes visible.
+        """
+        return policy_problems(self)
+
 
 def _refuse_policy_timings(values: Any) -> None:
     """422 when BIND would refuse the policy's timings (#3573)."""
@@ -8835,8 +8847,11 @@ async def update_dnssec_policy(
                 detail=(
                     f"Switching key_mode to {changes['key_mode']!r} rolls the signing keys of "
                     f"the {in_use} signed zone(s) using policy {pol.name!r}: BIND introduces "
-                    "the new key and retires the old ones, which the parent zone's DS record "
-                    "has to follow. Send confirm_rollover=true to proceed."
+                    "the new key and retires the old ones. The zone stays validly signed "
+                    "throughout, but the old key is withdrawn only once the parent zone's DS "
+                    "record has followed the new one (publish it and confirm with rndc dnssec "
+                    "-checkds, or let parental-agents do it), and until then BIND keeps both. "
+                    "Send confirm_rollover=true to proceed."
                 ),
             )
         if in_use:

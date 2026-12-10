@@ -6909,6 +6909,8 @@ export interface DNSSECPolicy {
   purge_keys_days: number | null;
   cdnskey: boolean | null;
   cds_digest_types: string[] | null;
+  /** Why the agents ignore this policy's timing knobs (#3573); [] when none. */
+  timing_warnings?: string[];
   created_at: string;
   modified_at: string;
 }

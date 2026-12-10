@@ -455,6 +455,20 @@ function PolicyModalForm({ existing, onClose }: PolicyModalProps) {
             </label>
           </div>
         )}
+        {(existing?.timing_warnings?.length ?? 0) > 0 && (
+          <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-xs">
+            <p>
+              BIND would refuse this policy&rsquo;s stored timings, so the
+              agents ship it without them and BIND signs with its own defaults.
+              Fix or clear them:
+            </p>
+            <ul className="mt-1 list-disc pl-4">
+              {existing?.timing_warnings?.map((w) => (
+                <li key={w}>{w}</li>
+              ))}
+            </ul>
+          </div>
+        )}
         <details className="rounded-md border p-2">
           <summary className="cursor-pointer text-xs font-medium text-muted-foreground">
             Signature timing and CDS / CDNSKEY (optional)
