@@ -394,3 +394,67 @@ def test_find_ip_timeline_is_registered_default_enabled() -> None:
     tool = REGISTRY.get("find_ip_timeline")
     assert tool is not None
     assert tool.default_enabled is True and tool.writes is False
+
+
+@pytest.mark.asyncio
+async def test_audit_values_are_redacted_like_the_audit_viewer(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    """A credential-shaped key in a stored payload is not echoed (#2009)."""
+    _x, _y, ip = await _seed(db_session)
+    db_session.add(
+        _audit(
+            "ip_address",
+            ip.id,
+            60,
+            new_value={"status": "allocated", "api_token": "s3cr3t-value", "tsig_key": "abc"},
+        )
+    )
+    await db_session.commit()
+    hdr = await _admin(db_session)
+    body = (
+        await client.get(
+            f"/api/v1/ipam/addresses/{ip.id}/timeline", params={"source": "ipam"}, headers=hdr
+        )
+    ).json()
+    newest = body["items"][0]["detail"]["new_value"]
+    assert newest["status"] == "allocated"
+    assert "s3cr3t-value" not in str(body) and "abc" != newest.get("tsig_key")
+
+
+@pytest.mark.asyncio
+async def test_equal_timestamps_across_sources_page_without_loss(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    """Page size 1 over events sharing one timestamp: each exactly once."""
+    x, _y, _o = await _two_subnets(db_session)
+    ip = await _addr(db_session, x, "10.0.5.77")
+    _z, rec = await _zone_and_record(db_session, ip)
+    db_session.add_all(
+        [
+            _audit("ip_address", ip.id, 5, "create"),
+            _audit("ip_address", ip.id, 5, "update"),
+            _audit("dns_record", rec.id, 5, "create"),
+            IpMacHistory(
+                ip_address_id=ip.id,
+                mac_address="aa:bb:cc:00:00:09",
+                first_seen=_at(5),
+                last_seen=_at(5),
+            ),
+        ]
+    )
+    await db_session.commit()
+    hdr = await _admin(db_session)
+    url = f"/api/v1/ipam/addresses/{ip.id}/timeline"
+    seen: list[str] = []
+    cursor = None
+    for _ in range(10):
+        params: dict[str, object] = {"limit": 1}
+        if cursor:
+            params["cursor"] = cursor
+        page = (await client.get(url, params=params, headers=hdr)).json()
+        seen += [i["id"] for i in page["items"]]
+        cursor = page["next_cursor"]
+        if not cursor:
+            break
+    assert len(seen) == 4 and len(set(seen)) == 4

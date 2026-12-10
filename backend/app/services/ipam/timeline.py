@@ -35,6 +35,7 @@ from app.models.auth import User
 from app.models.dhcp import DHCPLease, DHCPLeaseHistory, DHCPScope
 from app.models.dns import DNSRecord
 from app.models.ipam import IPAddress, IpMacHistory
+from app.services.audit_redact import redact_audit_value
 
 SOURCES: tuple[str, ...] = ("ipam", "dns", "dhcp", "discovery")
 DEFAULT_LIMIT = 50
@@ -171,6 +172,10 @@ def _audit_title(row: AuditLog, subject: str) -> str:
     return f"{subject} {row.action}"
 
 
+def _as_obj(value: Any) -> Any:
+    return value if value is None or isinstance(value, dict) else {"value": value}
+
+
 def _audit_detail(row: AuditLog, with_values: bool) -> dict[str, Any]:
     out: dict[str, Any] = {
         "action": row.action,
@@ -179,8 +184,10 @@ def _audit_detail(row: AuditLog, with_values: bool) -> dict[str, Any]:
         "resource": row.resource_display,
     }
     if with_values:
-        out["old_value"] = row.old_value
-        out["new_value"] = row.new_value
+        # Same read-side redaction as the audit viewer (#2009): a stored payload
+        # may carry a credential-shaped key or value.
+        out["old_value"] = redact_audit_value(_as_obj(row.old_value))
+        out["new_value"] = redact_audit_value(_as_obj(row.new_value))
     return out
 
 
@@ -258,7 +265,10 @@ async def _dhcp_events(
     cursor: tuple[datetime, str] | None,
     take: int,
 ) -> list[TimelineEvent]:
-    host = func.host(cast(literal(str(ip.address).split("/", 1)[0]), INET))
+    # Plain equality (a host address is stored without a prefix), so the
+    # ``ix_dhcp_lease_history_ip_address`` btree is usable; ``host(col)`` would
+    # force a scan of the whole, ever-growing history table.
+    host = cast(literal(str(ip.address).split("/", 1)[0]), INET)
     out: list[TimelineEvent] = []
 
     # A lease currently on the address: its grant time.
@@ -267,7 +277,7 @@ async def _dhcp_events(
     stmt = (
         select(DHCPLease)
         .where(
-            func.host(DHCPLease.ip_address) == host,
+            DHCPLease.ip_address == host,
             _lease_scope_clause(ip, DHCPLease.scope_id),
             *_bounds(grant_ts, key, since, until, cursor),
         )
@@ -296,7 +306,7 @@ async def _dhcp_events(
         stmt = (
             select(DHCPLeaseHistory)
             .where(
-                func.host(DHCPLeaseHistory.ip_address) == host,
+                DHCPLeaseHistory.ip_address == host,
                 _lease_scope_clause(ip, DHCPLeaseHistory.scope_id),
                 ts_col.is_not(None),
                 *_bounds(ts_col, key, since, until, cursor),
