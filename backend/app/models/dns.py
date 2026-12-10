@@ -1173,6 +1173,16 @@ class DNSView(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     forward_tls_hostname: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
+    # Rebinding protection (#4728): refuse recursive answers that map a name
+    # to a private address (BIND9 ``deny-answer-addresses``). Off by default.
+    # ``ranges`` NULL = the built-in private/special-use preset; ``except_from``
+    # lists the domains where a private answer is intended.
+    deny_answer_private: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
+    deny_answer_ranges: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
+    deny_answer_except_from: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
+
     group: Mapped["DNSServerGroup"] = relationship("DNSServerGroup", back_populates="views")
     zones: Mapped[list["DNSZone"]] = relationship("DNSZone", back_populates="view")
     blocklists: Mapped[list["DNSBlockList"]] = relationship(

@@ -1278,7 +1278,9 @@ class ListDNSViewsArgs(BaseModel):
         "any per-view allow_query / allow_query_cache overrides, and the "
         "view's own default forwarders (forwarders / forward_policy / "
         "forward_transport / forward_tls_hostname; null forwarders inherit "
-        "the group's). "
+        "the group's), and rebinding protection (deny_answer_private, "
+        "deny_answer_ranges, deny_answer_except_from; null ranges = the built-in "
+        "private-address preset). "
         "Use for 'which views does the corp group have?' or 'what "
         "clients does the internal view match?'."
     ),
@@ -1312,6 +1314,9 @@ async def list_dns_views(
             "forward_policy": v.forward_policy,
             "forward_transport": v.forward_transport,
             "forward_tls_hostname": v.forward_tls_hostname,
+            "deny_answer_private": v.deny_answer_private,
+            "deny_answer_ranges": v.deny_answer_ranges,
+            "deny_answer_except_from": v.deny_answer_except_from,
         }
         for v in rows
     ]

@@ -59,6 +59,7 @@ from app.models.dns import (
 from app.models.settings import PlatformSettings
 from app.services.appliance.ntp import ntp_bundle
 from app.services.appliance.snmp import snmp_bundle
+from app.services.dns import answer_filter
 from app.services.dns.agent_bundle_store import WIRE_JSON, BodyWriter
 from app.services.dns.blocklist_pack import EntryPacker, pack_entries
 from app.services.dns.dnssec_trust import (
@@ -1831,6 +1832,11 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             if vd.get("forward_transport", "do53") != "do53":
                 view_entry["forward_transport"] = vd["forward_transport"]
                 view_entry["forward_tls_hostname"] = vd.get("forward_tls_hostname")
+        # #4728 — rebinding protection, shipped only when on so every other
+        # view's entry (and the structural ETag) is unchanged. BIND9 only.
+        deny = answer_filter.bundle_entry(vd) if server.driver == "bind9" else None
+        if deny:
+            view_entry["deny_answers"] = deny
     # #920 — the key that lets the control plane's own transfers (drift,
     # sync-with-servers) select each view. The agent admits it into its view's
     # match-clients and refuses it in every other; without it a signed transfer

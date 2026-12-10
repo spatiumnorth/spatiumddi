@@ -156,6 +156,7 @@ from app.services.appliance.group_names import (
 from app.services.appliance.tls import certificate_store_location
 from app.services.approvals.gate import gate_or_execute
 from app.services.dns import (
+    answer_filter,
     dnssec_policy_support,
     dnssec_signers,
     option_support,
@@ -1642,6 +1643,11 @@ class ViewCreate(BaseModel):
     forward_policy: str | None = None
     forward_transport: str = "do53"
     forward_tls_hostname: str | None = Field(default=None, max_length=255)
+    # Rebinding protection (#4728), BIND9 only: refuse recursive answers that
+    # map a name to a private address. ``ranges`` None = the built-in preset.
+    deny_answer_private: bool = False
+    deny_answer_ranges: list[str] | None = None
+    deny_answer_except_from: list[str] | None = None
 
     @field_validator("forward_policy")
     @classmethod
@@ -1667,6 +1673,9 @@ class ViewUpdate(BaseModel):
     forward_policy: str | None = None
     forward_transport: str | None = None
     forward_tls_hostname: str | None = Field(default=None, max_length=255)
+    deny_answer_private: bool | None = None
+    deny_answer_ranges: list[str] | None = None
+    deny_answer_except_from: list[str] | None = None
 
     @field_validator("forward_policy")
     @classmethod
@@ -1694,6 +1703,9 @@ class ViewResponse(BaseModel):
     forward_policy: str | None = None
     forward_transport: str = "do53"
     forward_tls_hostname: str | None = None
+    deny_answer_private: bool = False
+    deny_answer_ranges: list[str] | None = None
+    deny_answer_except_from: list[str] | None = None
     # #3551 — set on ``GET /groups/{id}/views`` when the group's estimated
     # named memory is at 80 % or more of its agents' limit: each view that
     # applies a blocklist loads its own copy of it.
@@ -6269,13 +6281,61 @@ async def _validated_view_fields(
             # Same grammar as the group's forwarders (#1244), in the canonical
             # ``ip[@port]`` spelling the agent splits on.
             changes["forwarders"] = validate_zone_forwarders(body.forwarders)
+        # #4728 — both lists reach named.conf, so a closed grammar each.
+        if getattr(body, "deny_answer_ranges", None):
+            changes["deny_answer_ranges"] = answer_filter.validate_answer_ranges(
+                body.deny_answer_ranges or []
+            )
+        if getattr(body, "deny_answer_except_from", None):
+            changes["deny_answer_except_from"] = answer_filter.validate_except_from(
+                body.deny_answer_except_from or []
+            )
     except ViewValidationError as exc:
         raise HTTPException(
             status_code=422,
             detail={"field": exc.field, "value": exc.value, "message": str(exc)},
         ) from exc
     await _check_view_forwarders(group_id, body, changes, view, db)
+    await _check_view_answer_filter(group_id, body, changes, view, db)
     return changes
+
+
+async def _check_view_answer_filter(
+    group_id: uuid.UUID,
+    body: ViewCreate | ViewUpdate,
+    changes: dict[str, Any],
+    view: DNSView | None,
+    db: DB,
+) -> None:
+    """422 rebinding protection a group cannot render faithfully (#4728).
+
+    Only BIND9 has ``deny-answer-addresses``: PowerDNS authoritative does not
+    recurse, Technitium has no equivalent, and the agentless drivers write
+    zones only. Turning it on in a group holding any other driver would store
+    a setting that does nothing, so it is refused. Empty lists are stored as
+    NULL (the preset / no exceptions). Only a change to one of the three
+    fields is held to the gate, so a view stored before it stays editable.
+    """
+    fields = ("deny_answer_private", "deny_answer_ranges", "deny_answer_except_from")
+    touched = {f for f in fields if f in body.model_fields_set}
+    for f in ("deny_answer_ranges", "deny_answer_except_from"):
+        if f in touched and not changes.get(f):
+            changes[f] = None
+    if not touched:
+        return
+    on = body.deny_answer_private if "deny_answer_private" in touched else None
+    if on is None:
+        on = bool(getattr(view, "deny_answer_private", False)) if view is not None else False
+    if not on:
+        return
+    others = sorted(set(await _group_driver_names(db, group_id)) - {"bind9"})
+    if others:
+        raise HTTPException(
+            422,
+            "Rebinding protection is only supported by BIND9, but this group also runs "
+            f"{', '.join(others)}, which has no equivalent. Move those servers to their "
+            "own group, or leave it off.",
+        )
 
 
 async def _check_view_forwarders(
@@ -6412,6 +6472,8 @@ async def update_view(
             "forwarders",
             "forward_policy",
             "forward_tls_hostname",
+            "deny_answer_ranges",
+            "deny_answer_except_from",
         },
         non_nullable={
             "name",
@@ -6421,6 +6483,7 @@ async def update_view(
             "recursion",
             "order",
             "forward_transport",
+            "deny_answer_private",
         },
     )
     changes.update(await _validated_view_fields(group_id, body, db, view))

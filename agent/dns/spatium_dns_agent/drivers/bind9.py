@@ -987,6 +987,47 @@ def _view_forwarders(
     )
 
 
+_DENY_NAME_RE = re.compile(
+    r"^(?=.{1,253}$)[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?"
+    r"(?:\.[A-Za-z0-9_](?:[A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?)*$"
+)
+
+
+def _view_deny_answers(view: dict[str, Any]) -> str:
+    """``deny-answer-addresses`` line(s) for a view's rebinding protection (#4728).
+
+    ``""`` unless the bundle carries a ``deny_answers`` block, so a view that
+    does not opt in renders byte-identically. The control plane validates both
+    lists, but they are spliced into ``named.conf``, so each element is checked
+    again here: an address or CIDR that ``ipaddress`` parses (re-emitted in its
+    canonical form, never the original text) and a plain domain name. An
+    element that fails is logged and dropped; a view left with no usable
+    address renders no filter rather than a half-formed statement.
+    """
+    block = view.get("deny_answers")
+    if not isinstance(block, dict):
+        return ""
+    addrs: list[str] = []
+    for raw in block.get("addresses") or []:
+        try:
+            addrs.append(str(ipaddress.ip_network(str(raw).strip(), strict=False)))
+        except ValueError:
+            log.warning("bind9_deny_answer_address_skipped", view=view.get("name"), value=str(raw))
+    if not addrs:
+        return ""
+    names: list[str] = []
+    for raw in block.get("except_from") or []:
+        name = str(raw).strip().rstrip(".")
+        if _DENY_NAME_RE.match(name):
+            names.append(name.lower())
+        else:
+            log.warning("bind9_deny_answer_domain_skipped", view=view.get("name"), value=str(raw))
+    out = f"deny-answer-addresses {{ {'; '.join(addrs)}; }}"
+    if names:
+        out += f" except-from {{ {'; '.join(chr(34) + n + chr(34) for n in names)}; }}"
+    return out + ";\n"
+
+
 def _render_zone_tls_statements(
     zones: list[dict[str, Any]] | None,
     views: list[dict[str, Any]] | None = None,
@@ -4053,6 +4094,9 @@ class Bind9Driver(DriverBase):
                 # group's from ``options {}``.
                 fwd_text, _fwd_host = _view_forwarders(view, opts)
                 fwd_lines = _indent(fwd_text) if fwd_text else ""
+                # #4728 — rebinding protection for this view's recursive answers.
+                deny_text = _view_deny_answers(view)
+                deny_lines = _indent(deny_text) if deny_text else ""
                 conf += (
                     f'view "{vname}" {{\n'
                     f"    match-clients {{ {match_clients}; }};\n"
@@ -4061,6 +4105,7 @@ class Bind9Driver(DriverBase):
                     f"{aq_line}"
                     f"{aqc_line}"
                     f"{fwd_lines}"
+                    f"{deny_lines}"
                     f"{_indent(body)}"
                     f"}};\n"
                 )

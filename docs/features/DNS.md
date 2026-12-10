@@ -480,6 +480,9 @@ DNSView
   forward_policy: first | only | null   -- null = the group's
   forward_transport: do53 | tls  -- the view's OWN transport (not the group's)
   forward_tls_hostname: str | null      -- DoT certificate name, when forward_transport = tls
+  deny_answer_private: bool      -- rebinding protection, default off (#4728)
+  deny_answer_ranges: [CIDR] | null     -- null = the built-in private/special-use preset
+  deny_answer_except_from: [domain] | null  -- domains where a private answer is intended
   zones: [DNSZone]               -- zones present in this view (may differ per view)
   order: int                     -- views are evaluated in order (first match wins)
 ```
@@ -1377,6 +1380,23 @@ view "guest" {
   server refuses (422) a view with forwarders, since those drivers have no
   per-view forwarding. This is per-view *default* forwarding; per-domain
   forwarding per view is a `forward` zone pinned to the view.
+- **A view can refuse answers that map a name to a private address**
+  ([#4728](https://github.com/spatiumnorth/spatiumddi/issues/4728), DNS
+  rebinding protection): with `deny_answer_private` on, the agent renders
+  `deny-answer-addresses { … } except-from { "…"; };` inside the `view {}`
+  block, and the view answers SERVFAIL when a remote server returns an address in
+  the list. It applies to answers fetched by recursion, never to zones the view
+  serves itself. `deny_answer_ranges` empty (the default) means the built-in
+  preset: RFC 1918, RFC 6598 (CGNAT), loopback, link-local, `0.0.0.0/8`, IPv6
+  `::1`, ULA and `fe80::/10`; the NAT64 prefix is left out so DNS64 answers
+  survive. `deny_answer_except_from` lists domain names (plain names, no
+  wildcards) whose subtree may resolve to a private address, e.g. a partner
+  reached over a VPN. Both lists are validated to a closed grammar (CIDRs; domain
+  names) and the agent re-checks every element before it renders. Off by default,
+  so existing views render byte-identically. **BIND9 only**: a group that also
+  holds another driver refuses it (422). Not yet built: a log-only mode and a hit
+  log (BIND has no native dry-run), `deny-answer-aliases`, and a group-level
+  default.
 - **Deleting a view** leaves its zones in place (they fall back to being
   served from the remaining views) but any list scoped *only* to it stops
   applying anywhere.
