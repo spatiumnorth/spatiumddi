@@ -24,16 +24,16 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.api.v1.reports.router import (
+from app.core.permissions import user_has_permission
+from app.models.auth import Group, User
+from app.models.report_schedule import ReportSchedule
+from app.services import audit_forward
+from app.services.reports_topn import (
     compute_top_dns_clients,
     compute_top_modified_resources,
     compute_top_owners,
     compute_top_subnets,
 )
-from app.core.permissions import user_has_permission
-from app.models.auth import Group, User
-from app.models.report_schedule import ReportSchedule
-from app.services import audit_forward
 
 logger = structlog.get_logger(__name__)
 

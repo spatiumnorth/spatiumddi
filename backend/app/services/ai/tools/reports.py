@@ -21,17 +21,17 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.v1.reports.router import (
+from app.core.permissions import user_has_permission
+from app.models.auth import User
+from app.models.report_schedule import ReportSchedule
+from app.services.ai.tools.base import register_tool
+from app.services.reports_topn import (
     TOP_N,
     compute_top_dns_clients,
     compute_top_modified_resources,
     compute_top_owners,
     compute_top_subnets,
 )
-from app.core.permissions import user_has_permission
-from app.models.auth import User
-from app.models.report_schedule import ReportSchedule
-from app.services.ai.tools.base import register_tool
 
 _MODULE = "reports.top_n"
 _CATEGORY = "reports"
