@@ -9759,11 +9759,20 @@ async def update_appliance_kubeapi_cidrs(
     list on every heartbeat + emits ``ip saddr { ... } tcp dport
     6443 accept`` rules.
 
-    Empty list = proxy-only (the recommended default): kubeapi stays
-    on 127.0.0.1 and the only path into it is the supervisor's
-    outbound proxy channel (Phase 4). Non-empty list = direct
-    access for operators who want sub-millisecond local-network
-    ops; the supervisor's mTLS proxy still works alongside.
+    The list only narrows 6443 once the control plane has two or
+    more settled members. On a single control-plane node, and on an
+    agent appliance, the baked ``00-spatium-k3s-bootstrap.nft``
+    sentinel keeps tcp/6443 open from any source (the node's own
+    pods and a first join need it), so the list changes nothing
+    there; the sentinel retires when the second member settles.
+
+    Once the sentinel is retired: empty list = proxy-only (the
+    recommended default): 6443 is reachable only from cluster
+    peers, pod and service CIDRs, and the supervisor's outbound
+    proxy channel (Phase 4) is the operator path in. Non-empty
+    list = direct access for operators who want sub-millisecond
+    local-network ops; the supervisor's mTLS proxy still works
+    alongside.
     """
     row = await db.get(Appliance, appliance_id)
     if row is None:

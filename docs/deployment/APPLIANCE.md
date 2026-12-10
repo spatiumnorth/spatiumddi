@@ -1270,6 +1270,16 @@ service, alongside the peer one; note it does **not** inherit
 `kubeapi_expose_cidrs`, which widens the RBAC-guarded apiserver and has no
 business widening the kubelet.
 
+**Direct kubeapi access list (`kubeapi_expose_cidrs`) and a single node (#5482).**
+The list only takes effect once the control plane has two or more settled
+members. Until then the baked `00-spatium-k3s-bootstrap.nft` sentinel accepts
+6443 from any source (the node's own pods and a first join need it), so on a
+single control-plane node, and on an agent appliance, the list changes
+nothing and 6443 is LAN-reachable. When the second member settles, the
+supervisor's `# spatium-bootstrap: retire` directive removes the sentinel
+and 6443 narrows to peers ∪ pod ∪ service ∪ the list. "Empty means 6443
+stays on 127.0.0.1" is therefore not what a one-node install does.
+
 The direct probe's socket timeout is **1.5 s**, not the 6 s it shipped with:
 the snapshot probes each node before it can fall back, so on a 3-node
 cluster that first stall was ~18 s — past the browser's patience, which the
