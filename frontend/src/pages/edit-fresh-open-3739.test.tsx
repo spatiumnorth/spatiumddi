@@ -180,6 +180,33 @@ describe("DNS group Options tab (#3739)", () => {
     });
   });
 
+  it("sets and clears ixfr-from-differences, max-journal-size, notify-defer (#3576)", async () => {
+    const fresh = opts({ notify_defer: 30 });
+    const updateOptions = vi.fn(() => Promise.resolve(fresh));
+    answers.dnsApi = {
+      getOptions: () => Promise.resolve(fresh),
+      updateOptions,
+      listServers: () => Promise.resolve([]),
+    };
+    open(<OptionsTab groupId="g-1" />);
+    await waitFor(() => expect(screen.getByDisplayValue("30")).toBeTruthy());
+    fireEvent.change(screen.getByDisplayValue("30"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("ixfr-from-differences"), {
+      target: { value: "yes" },
+    });
+    fireEvent.change(
+      screen.getByLabelText("max-journal-size (bytes, 4096 to 1 TiB)"),
+      { target: { value: "10485760" } },
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Save Changes/ }));
+    await waitFor(() => expect(updateOptions).toHaveBeenCalled());
+    expect(updateOptions).toHaveBeenCalledWith("g-1", {
+      notify_defer: null,
+      ixfr_from_differences: "yes",
+      max_journal_size: 10485760,
+    });
+  });
+
   it("fills from a fresh read, not the cache, and sends only the changed option", async () => {
     const stale = opts();
     const fresh = opts({

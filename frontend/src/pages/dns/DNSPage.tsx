@@ -9431,6 +9431,9 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   const [serveStale, setServeStale] = useState(false);
   const [staleAnswerTtl, setStaleAnswerTtl] = useState("");
   const [maxStaleTtl, setMaxStaleTtl] = useState("");
+  const [ixfrFromDifferences, setIxfrFromDifferences] = useState("");
+  const [maxJournalSize, setMaxJournalSize] = useState("");
+  const [notifyDefer, setNotifyDefer] = useState("");
   // dnsdist front for PowerDNS (#146 Phase 2).
   const [dnsdistEnabled, setDnsdistEnabled] = useState(false);
   const [dnsdistMaxQps, setDnsdistMaxQps] = useState("");
@@ -9499,6 +9502,9 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     setServeStale(o.serve_stale_enabled);
     setStaleAnswerTtl(o.stale_answer_ttl?.toString() ?? "");
     setMaxStaleTtl(o.max_stale_ttl?.toString() ?? "");
+    setIxfrFromDifferences(o.ixfr_from_differences ?? "");
+    setMaxJournalSize(o.max_journal_size?.toString() ?? "");
+    setNotifyDefer(o.notify_defer?.toString() ?? "");
     setDnsdistEnabled(o.dnsdist_enabled);
     setDnsdistMaxQps(o.dnsdist_max_qps_per_client?.toString() ?? "");
     setDnsdistAction(o.dnsdist_action);
@@ -9709,6 +9715,9 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       serve_stale_enabled: serveStale,
       stale_answer_ttl: numOrNull(staleAnswerTtl),
       max_stale_ttl: numOrNull(maxStaleTtl),
+      ixfr_from_differences: ixfrFromDifferences || null,
+      max_journal_size: numOrNull(maxJournalSize),
+      notify_defer: numOrNull(notifyDefer),
       dnsdist_enabled: dnsdistEnabled,
       dnsdist_max_qps_per_client: numOrNull(dnsdistMaxQps),
       dnsdist_action: dnsdistAction,
@@ -9764,6 +9773,9 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       serve_stale_enabled: o.serve_stale_enabled,
       stale_answer_ttl: o.stale_answer_ttl ?? null,
       max_stale_ttl: o.max_stale_ttl ?? null,
+      ixfr_from_differences: o.ixfr_from_differences ?? null,
+      max_journal_size: o.max_journal_size ?? null,
+      notify_defer: o.notify_defer ?? null,
       dnsdist_enabled: o.dnsdist_enabled,
       dnsdist_max_qps_per_client: o.dnsdist_max_qps_per_client ?? null,
       dnsdist_action: o.dnsdist_action,
@@ -10915,6 +10927,67 @@ export function OptionsTab({ groupId }: { groupId: string }) {
           <p className="text-xs text-muted-foreground">
             Senders a secondary zone accepts NOTIFY from besides its configured
             primaries. Blank = primaries only.
+          </p>
+        </Field>
+        <Field label="notify-defer (seconds, BIND 9.20.10+)">
+          <input
+            type="number"
+            min={1}
+            className={inputCls}
+            value={notifyDefer}
+            disabled={lock("notify_defer")}
+            title={lockTitle("notify_defer")}
+            onChange={(e) => {
+              setNotifyDefer(e.target.value);
+              setDirty(true);
+            }}
+            placeholder="default (no delay)"
+          />
+          <p className="text-xs text-muted-foreground">
+            Hold NOTIFY back this long after a zone change so a bulk import
+            sends one. Blank = BIND default.
+          </p>
+        </Field>
+        <Field label="ixfr-from-differences">
+          <select
+            className={selCls}
+            value={ixfrFromDifferences}
+            disabled={lock("ixfr_from_differences")}
+            title={lockTitle("ixfr_from_differences")}
+            onChange={(e) => {
+              setIxfrFromDifferences(e.target.value);
+              setDirty(true);
+            }}
+          >
+            <option value="">default (BIND default)</option>
+            <option value="yes">
+              yes — build IXFR journals from reload diffs
+            </option>
+            <option value="primary">primary — primary zones only</option>
+            <option value="secondary">secondary — secondary zones only</option>
+            <option value="no">no — never</option>
+          </select>
+          <p className="text-xs text-muted-foreground">
+            Lets external secondaries receive IXFR instead of AXFR after a zone
+            file reload.
+          </p>
+        </Field>
+        <Field label="max-journal-size (bytes, 4096 to 1 TiB)">
+          <input
+            type="number"
+            min={4096}
+            className={inputCls}
+            value={maxJournalSize}
+            disabled={lock("max_journal_size")}
+            title={lockTitle("max_journal_size")}
+            onChange={(e) => {
+              setMaxJournalSize(e.target.value);
+              setDirty(true);
+            }}
+            placeholder="default (unlimited)"
+          />
+          <p className="text-xs text-muted-foreground">
+            Caps each zone&apos;s journal; useful for DDNS-heavy zones.
           </p>
         </Field>
       </div>
