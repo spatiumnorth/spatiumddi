@@ -736,7 +736,16 @@ How it works:
   client is your only CA. With an empty list every new certificate is unexpected.
 - The rule ships disabled; enable it under Alerts. Certificates are keyed on
   domain, issuer and serial, so a re-run never duplicates or re-alerts.
-- Only unexpired certificates are fetched, up to the newest 1000 per domain.
+- Issuer matching is a case-insensitive substring test against crt.sh's full
+  issuer distinguished name (for example `C=US, O=Let's Encrypt, CN=R11`), so
+  `Let's Encrypt`, `O=Let's Encrypt` or `CN=R11` all match.
+- Anything logged while the module, the domain or the alert rule was off is not
+  baselined: the next lookup records it, and with the rule on it alerts if its
+  issuer is unexpected. Certificates recorded while the rule was off never
+  alert retroactively.
+- Only unexpired certificates are fetched, up to the newest 1000 per domain. A
+  response over 8 MiB is treated as a failed lookup (backoff, last good state
+  kept, never baselined from partial data).
 - The task does nothing while maintenance mode is on.
 
 Permissions ride on the `tls_cert` resource type. Copilot gets two read-only

@@ -78,7 +78,7 @@ def names_cover(names: list[str], domain: str) -> bool:
 def parse_crt_sh(raw: Any, domain: str) -> list[CTEntry]:
     """Turn crt.sh's JSON rows into entries for ``domain``.
 
-    The query is a suffix match (``%domain``) so it also returns look-alikes
+    The query is a wildcard match (``%.domain``) so it also returns look-alikes
     such as ``notexample.com``; those are dropped here. Rows are de-duplicated
     on ``(issuer, serial)`` — crt.sh lists one row per log entry, so a
     certificate logged to several logs appears several times.
@@ -126,7 +126,12 @@ def parse_crt_sh(raw: Any, domain: str) -> list[CTEntry]:
                 logged_at=_parse_ts(row.get("entry_timestamp")),
             )
         )
-    entries.sort(key=lambda e: e.logged_at or datetime.min.replace(tzinfo=UTC), reverse=True)
+    # crt.sh's JSON usually carries no entry_timestamp; its row id grows with
+    # logging time, so it is the tiebreak that keeps "newest first" true.
+    entries.sort(
+        key=lambda e: (e.logged_at or datetime.min.replace(tzinfo=UTC), e.ct_entry_id or 0),
+        reverse=True,
+    )
     return entries[:MAX_ENTRIES]
 
 
@@ -137,7 +142,9 @@ class CrtShProvider:
         self._transport = transport
 
     async def fetch(self, domain: str) -> list[CTEntry]:
-        url = f"{CRT_SH_URL}?q=%25{quote(domain, safe='.-')}&output=json&exclude=expired"
+        # ``%.domain`` (crt.sh's wildcard form): a bare ``%domain`` is refused by
+        # crt.sh itself with "Unsupported use of '%'".
+        url = f"{CRT_SH_URL}?q=%25.{quote(domain, safe='.-')}&output=json&exclude=expired"
         try:
             text = await safe_get_text(
                 url,

@@ -265,7 +265,7 @@ async def test_crtsh_provider_sends_domain_through_safe_fetch(monkeypatch: pytes
     entries = await CrtShProvider(transport=httpx.MockTransport(handler)).fetch("example.com")
     assert len(seen) == 1
     assert seen[0].url.host == "crt.sh"
-    assert seen[0].url.params["q"] == "%example.com"
+    assert seen[0].url.params["q"] == "%.example.com"
     assert seen[0].url.params["output"] == "json"
     assert [e.serial_number for e in entries] == ["abcd01"]
 
@@ -548,3 +548,28 @@ async def test_mcp_tools_registered_enabled_and_module_tagged():
         assert tool.default_enabled is True
         assert tool.module == "security.ct_watch"
     assert REGISTRY.get("propose_add_ct_watch_domain") is None
+
+
+async def test_parse_crt_sh_real_response_shape_without_entry_timestamp():
+    """Rows as crt.sh really returns them: no ``entry_timestamp``, naive
+    ``not_before``, wildcard + apex SANs newline-joined, the same serial on a
+    precert and a leaf row. Newest-first ordering falls back to the row id."""
+    base = {
+        "issuer_ca_id": 413868,
+        "issuer_name": "C=US, O=SSL Corporation, CN=Cloudflare TLS Issuing ECC CA 3",
+        "common_name": "example.com",
+        "name_value": "*.example.com\nexample.com",
+        "not_before": "2026-09-26T22:49:11",
+        "not_after": "2026-12-25T22:56:35",
+        "serial_number": "01EEE6AABB521D5E14FC315FD9985690",
+    }
+    rows = [
+        {**base, "id": 29581274041},
+        {**base, "id": 29581277802},
+        {**base, "id": 30000000000, "serial_number": "02", "common_name": "a.example.com"},
+    ]
+    entries = parse_crt_sh(rows, "example.com")
+    assert [e.ct_entry_id for e in entries] == [30000000000, 29581274041]
+    assert entries[1].serial_number == "01eee6aabb521d5e14fc315fd9985690"
+    assert entries[1].sans == ("*.example.com", "example.com")
+    assert entries[1].not_before == datetime(2026, 9, 26, 22, 49, 11, tzinfo=UTC)
