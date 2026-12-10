@@ -5,7 +5,7 @@ subnet, placeholder addresses, reverse zone or DHCP scope is created; subnet
 creation refuses overlapping space while the hold is active.
 
 Revision ID: c4e8a1d7b392
-Revises: f3a7c1d94e52
+Revises: d3568a7f1c42
 Create Date: 2026-11-19
 """
 
@@ -17,7 +17,7 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 revision: str = "c4e8a1d7b392"
-down_revision: str | None = "f3a7c1d94e52"
+down_revision: str | None = "d3568a7f1c42"
 branch_labels: str | None = None
 depends_on: str | None = None
 

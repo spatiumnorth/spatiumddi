@@ -43,3 +43,18 @@ describe("feedChip", () => {
     expect(feedChip({}, NOW)).toBeNull();
   });
 });
+
+describe("feedChip stale wording (#5394)", () => {
+  const stale = (o: Record<string, unknown>) =>
+    feedChip({ feed_sync_state: "stale", applied_group_ids: ["g"], ...o }, NOW)
+      ?.title;
+  it("promises enforcement only for a list a server renders", () => {
+    expect(stale({})).toContain("Servers keep enforcing");
+    expect(stale({ applied_group_ids: [] })).toContain("blocks nothing");
+    expect(stale({ applied_group_ids: [] })).not.toContain("keep enforcing");
+    expect(stale({ enabled: false })).not.toContain("keep enforcing");
+    expect(stale({ unapplied_warning: "x" })).not.toContain(
+      "Servers keep enforcing",
+    );
+  });
+});
