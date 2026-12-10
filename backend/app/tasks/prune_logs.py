@@ -19,9 +19,8 @@ finish inside the budget simply continues on the next tick.
 
 Also ages out terminal queue rows that nothing else deletes (#1254):
 delivered / dead ``event_outbox``, applied / superseded / failed
-``dns_record_op``, and acked / failed ``dhcp_config_op``. ``audit_log`` is
-deliberately NOT pruned: it is append-only and hash-chained (#73,
-non-negotiable #4).
+``dns_record_op``, and acked / failed ``dhcp_config_op``. The hash-chained, append-only log of
+mutations (#73, non-negotiable #4) is deliberately NOT pruned.
 
 Also retires agent ingest receipts (#1077) older than
 ``RECEIPT_RETENTION_DAYS``. They are replay-dedupe state for the same
