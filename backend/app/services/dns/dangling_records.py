@@ -24,13 +24,13 @@ or health pass would re-create them, so deleting one is never the fix.
 
 from __future__ import annotations
 
-import ipaddress
 import uuid
 from collections.abc import Collection
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import and_, case, cast, exists, func, literal, or_, select
+from sqlalchemy.dialects.postgresql import INET
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dns import DNSRecord, DNSView, DNSZone
@@ -39,58 +39,9 @@ from app.services.ipam.stale_ips import STALE_CANDIDATE_STATUSES, STALE_IP_DEFAU
 
 REASONS: tuple[str, ...] = ("no_subnet", "unallocated", "decommissioned", "dead")
 
-# Worst first: when every row for an address is unhealthy, the most
-# decisive reason is the one reported.
-_REASON_RANK = {"decommissioned": 0, "unallocated": 1, "dead": 2}
-
-# Address lookups go in chunks so one huge estate does not build one huge
-# ``IN`` list.
-_LOOKUP_CHUNK = 5000
-
-
-def _row_reason(
-    status: str,
-    decom_date: date | None,
-    last_seen_at: datetime | None,
-    *,
-    today: date,
-    stale_cutoff: datetime,
-    include_never_seen: bool,
-    auto_from_lease: bool = False,
-    do_not_probe: bool = False,
-) -> str | None:
-    """The reason one IPAM row makes a record dangling, or ``None`` if healthy."""
-    if status == "deprecated" or (decom_date is not None and decom_date <= today):
-        return "decommissioned"
-    if status == "available":
-        return "unallocated"
-    # A DHCP-lease mirror comes and goes with the server (the stale-IP report
-    # leaves it out too), and discovery never probes a do_not_probe subnet
-    # (#722), so "never seen" there says nothing about the host.
-    if status in STALE_CANDIDATE_STATUSES and not auto_from_lease:
-        if last_seen_at is None:
-            return "dead" if include_never_seen and not do_not_probe else None
-        if last_seen_at < stale_cutoff:
-            return "dead"
-    return None
-
-
-def _addr_key(raw: Any) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    try:
-        return ipaddress.ip_interface(str(raw)).ip
-    except ValueError:
-        return None
-
-
-def _covered(addr: Any, networks: dict[tuple[int, int], set[int]]) -> bool:
-    bits = addr.max_prefixlen
-    for (version, plen), nets in networks.items():
-        if version != addr.version:
-            continue
-        mask = ((1 << plen) - 1) << (bits - plen)
-        if (int(addr) & mask) in nets:
-            return True
-    return False
+# Rank of an IPAM row's verdict; the lowest rank among an address's rows is
+# the reported one (the most decisive reason), and a row with no rank is healthy.
+_RANK_NAME = {0: "decommissioned", 1: "unallocated", 2: "dead"}
 
 
 async def build_dangling_record_report(
@@ -108,19 +59,43 @@ async def build_dangling_record_report(
 ) -> dict[str, Any]:
     """Paginated report of A / AAAA records whose IP is unallocated or dead.
 
+    Classified entirely in SQL: the records, the IPAM rows holding each
+    address and the subnet containment test run as one statement, the per-reason
+    ``counts`` are one ``GROUP BY`` over it and the page is ``LIMIT/OFFSET``, so
+    memory is bounded by ``page_size`` whatever the estate size.
+
     ``zone_ids`` limits the scan to those zones (a zone-bound token); ``None``
     applies no limit. ``include_ipam_detail=False`` blanks the IPAM evidence
     (row / subnet ids, subnet, status, dates) for a caller who may not read
     IPAM; the reason stays. ``counts`` tallies every flagged record per reason
-    before ``reason`` and paging narrow the list, so the filter chips can
-    show what each would hold.
+    before ``reason`` and paging narrow the list.
     """
     now = datetime.now(UTC)
     today = now.date()
     stale_cutoff = now - timedelta(days=stale_days)
 
-    stmt = (
-        select(DNSRecord, DNSZone)
+    # The record's value as an inet host address, or NULL when it is not one
+    # (``pg_input_is_valid`` keeps a malformed value from failing the cast).
+    value_ip = case(
+        (
+            func.pg_input_is_valid(DNSRecord.value, "inet"),
+            cast(func.host(cast(DNSRecord.value, INET)), INET),
+        ),
+        else_=None,
+    )
+    cand_stmt = (
+        select(
+            DNSRecord.id.label("record_id"),
+            DNSRecord.name.label("name"),
+            DNSRecord.fqdn.label("fqdn"),
+            DNSRecord.record_type.label("record_type"),
+            DNSRecord.value.label("value"),
+            DNSRecord.view_id.label("view_id"),
+            DNSZone.id.label("zone_id"),
+            DNSZone.name.label("zone_name"),
+            DNSZone.group_id.label("group_id"),
+            value_ip.label("ip"),
+        )
         .join(DNSZone, DNSZone.id == DNSRecord.zone_id)
         .where(
             DNSRecord.deleted_at.is_(None),
@@ -133,50 +108,141 @@ async def build_dangling_record_report(
         )
     )
     if group_id is not None:
-        stmt = stmt.where(DNSZone.group_id == group_id)
+        cand_stmt = cand_stmt.where(DNSZone.group_id == group_id)
     if zone_id is not None:
-        stmt = stmt.where(DNSRecord.zone_id == zone_id)
+        cand_stmt = cand_stmt.where(DNSRecord.zone_id == zone_id)
     if zone_ids is not None:
-        stmt = stmt.where(DNSRecord.zone_id.in_(list(zone_ids)))
-    stmt = stmt.order_by(DNSRecord.fqdn, DNSRecord.record_type, DNSRecord.id)
-    candidates = [
-        (rec, zone, key)
-        for rec, zone in (await db.execute(stmt)).all()
-        if (key := _addr_key(rec.value)) is not None
-    ]
+        cand_stmt = cand_stmt.where(DNSRecord.zone_id.in_(list(zone_ids)))
+    cand = cand_stmt.cte("cand")
+    cand_ip = cand.c.ip
 
-    # IPAM rows holding each distinct address (live subnets only).
-    addresses = sorted({key for _, _, key in candidates}, key=lambda a: (a.version, int(a)))
-    rows_by_addr: dict[Any, list[tuple[IPAddress, Subnet]]] = {}
-    for i in range(0, len(addresses), _LOOKUP_CHUNK):
-        chunk = [str(a) for a in addresses[i : i + _LOOKUP_CHUNK]]
-        found = await db.execute(
-            select(IPAddress, Subnet)
-            .join(Subnet, Subnet.id == IPAddress.subnet_id)
-            .where(Subnet.deleted_at.is_(None), IPAddress.address.in_(chunk))
+    # One verdict per IPAM row (live subnets only); NULL rank = healthy.
+    # A DHCP-lease mirror comes and goes with the server (the stale-IP report
+    # leaves it out too), and discovery never probes a do_not_probe subnet
+    # (#722), so "never seen" there says nothing about the host.
+    seen_evidence = or_(
+        and_(IPAddress.last_seen_at.is_not(None), IPAddress.last_seen_at < stale_cutoff),
+        and_(
+            IPAddress.last_seen_at.is_(None),
+            literal(include_never_seen),
+            Subnet.do_not_probe.is_(False),
+        ),
+    )
+    rank = case(
+        (
+            or_(
+                IPAddress.status == "deprecated",
+                and_(IPAddress.decom_date.is_not(None), IPAddress.decom_date <= today),
+            ),
+            0,
+        ),
+        (IPAddress.status == "available", 1),
+        (
+            and_(
+                IPAddress.status.in_(sorted(STALE_CANDIDATE_STATUSES)),
+                IPAddress.auto_from_lease.is_(False),
+                seen_evidence,
+            ),
+            2,
+        ),
+        else_=None,
+    )
+    rows = (
+        select(
+            IPAddress.address.label("address"),
+            IPAddress.id.label("ip_id"),
+            IPAddress.status.label("status"),
+            IPAddress.decom_date.label("decom_date"),
+            IPAddress.last_seen_at.label("last_seen_at"),
+            Subnet.id.label("subnet_id"),
+            Subnet.network.label("subnet"),
+            rank.label("rank"),
+            func.bool_or(rank.is_(None)).over(partition_by=IPAddress.address).label("healthy"),
         )
-        for ip_row, subnet in found.all():
-            addr = _addr_key(ip_row.address)
-            if addr is not None:
-                rows_by_addr.setdefault(addr, []).append((ip_row, subnet))
+        .join(Subnet, Subnet.id == IPAddress.subnet_id)
+        .where(Subnet.deleted_at.is_(None), IPAddress.address.in_(select(cand_ip)))
+        .cte("rows")
+    )
+    # The most decisive row per address (a healthy address is excluded below).
+    ev = (
+        select(rows)
+        .distinct(rows.c.address)
+        .order_by(rows.c.address, rows.c.rank.asc().nulls_last())
+        .cte("ev")
+    )
 
-    # Addresses with no row: is any live subnet around them? Loaded once, and
-    # only when at least one address needs it.
-    uncovered = [a for a in addresses if a not in rows_by_addr]
-    # Containment is a masked lookup per distinct prefix length, not a scan of
-    # every subnet per address.
-    networks: dict[tuple[int, int], set[int]] = {}
-    if uncovered:
-        for (cidr,) in (
-            await db.execute(select(Subnet.network).where(Subnet.deleted_at.is_(None)))
-        ).all():
-            try:
-                net = ipaddress.ip_network(str(cidr), strict=False)
-            except ValueError:
-                continue  # an unparseable stored CIDR contains nothing
-            networks.setdefault((net.version, net.prefixlen), set()).add(int(net.network_address))
+    # No IPAM row: is any live subnet around the address? One indexed equality
+    # per distinct prefix length, not a scan of every subnet per record.
+    prefixes = (
+        select(func.family(Subnet.network).label("fam"), func.masklen(Subnet.network).label("pl"))
+        .where(Subnet.deleted_at.is_(None))
+        .distinct()
+        .subquery("prefixes")
+    )
+    covered = exists(
+        select(1)
+        .select_from(prefixes)
+        .join(
+            Subnet,
+            and_(
+                Subnet.deleted_at.is_(None),
+                Subnet.network
+                == case(
+                    (
+                        prefixes.c.fam == func.family(cand_ip),
+                        func.network(func.set_masklen(cand_ip, prefixes.c.pl)),
+                    ),
+                    else_=None,
+                ),
+            ),
+        )
+    )
 
-    view_ids = {rec.view_id for rec, _, _ in candidates if rec.view_id is not None}
+    reason_expr = case(
+        (cand_ip.is_(None), None),
+        (ev.c.address.is_(None), case((covered, "unallocated"), else_="no_subnet")),
+        (ev.c.healthy.is_(True), None),
+        (ev.c.rank == 0, "decommissioned"),
+        (ev.c.rank == 1, "unallocated"),
+        else_="dead",
+    )
+    flagged = (
+        select(
+            cand,
+            ev.c.ip_id,
+            ev.c.status,
+            ev.c.decom_date,
+            ev.c.last_seen_at,
+            ev.c.subnet_id,
+            ev.c.subnet,
+            reason_expr.label("reason"),
+        )
+        .select_from(cand.outerjoin(ev, ev.c.address == cand_ip))
+        .cte("flagged")
+    )
+
+    counts = {r: 0 for r in REASONS}
+    for name, n in (
+        await db.execute(
+            select(flagged.c.reason, func.count())
+            .where(flagged.c.reason.is_not(None))
+            .group_by(flagged.c.reason)
+        )
+    ).all():
+        counts[name] = n
+
+    page_stmt = (
+        select(flagged)
+        .where(flagged.c.reason.is_not(None))
+        .order_by(flagged.c.fqdn, flagged.c.record_type, flagged.c.record_id)
+        .limit(page_size)
+        .offset((page - 1) * page_size)
+    )
+    if reason is not None:
+        page_stmt = page_stmt.where(flagged.c.reason == reason)
+    page_rows = (await db.execute(page_stmt)).mappings().all()
+
+    view_ids = {r["view_id"] for r in page_rows if r["view_id"] is not None}
     view_names: dict[uuid.UUID, str] = {}
     if view_ids:
         view_names = {
@@ -186,81 +252,40 @@ async def build_dangling_record_report(
             .all()
         }
 
-    flagged: list[dict[str, Any]] = []
-    for rec, zone, addr in candidates:
-        ip_rows = rows_by_addr.get(addr, [])
-        found_reason: str | None
-        picked: tuple[IPAddress, Subnet] | None = None
-        if ip_rows:
-            reasons = [
-                _row_reason(
-                    r.status,
-                    r.decom_date,
-                    r.last_seen_at,
-                    today=today,
-                    stale_cutoff=stale_cutoff,
-                    include_never_seen=include_never_seen,
-                    auto_from_lease=r.auto_from_lease,
-                    do_not_probe=sn.do_not_probe,
-                )
-                for r, sn in ip_rows
-            ]
-            bad = [(x, r) for x, r in zip(reasons, ip_rows, strict=True) if x is not None]
-            if len(bad) < len(ip_rows):
-                continue  # one healthy row is enough
-            bad.sort(key=lambda t: _REASON_RANK[t[0]])
-            found_reason, picked = bad[0]
-        elif _covered(addr, networks):
-            found_reason = "unallocated"
-        else:
-            found_reason = "no_subnet"
-        ip_row = picked[0] if picked else None
-        if not include_ipam_detail:
-            ip_row, picked = None, None
-        flagged.append(
+    items: list[dict[str, Any]] = []
+    for r in page_rows:
+        detail = include_ipam_detail and r["ip_id"] is not None
+        last_seen = r["last_seen_at"] if detail else None
+        decom = r["decom_date"] if detail else None
+        items.append(
             {
-                "record_id": str(rec.id),
-                "group_id": str(zone.group_id),
-                "zone_id": str(zone.id),
-                "zone_name": zone.name,
-                "view_id": str(rec.view_id) if rec.view_id else None,
-                "view_name": view_names.get(rec.view_id) if rec.view_id else None,
-                "name": rec.name,
-                "fqdn": rec.fqdn,
-                "record_type": rec.record_type,
-                "value": rec.value,
-                "reason": found_reason,
-                "ip_address_id": str(ip_row.id) if ip_row else None,
-                "subnet_id": str(picked[1].id) if picked else None,
-                "subnet": str(picked[1].network) if picked else None,
-                "ip_status": ip_row.status if ip_row else None,
-                "decom_date": (
-                    ip_row.decom_date.isoformat() if ip_row and ip_row.decom_date else None
-                ),
-                "last_seen_at": (
-                    ip_row.last_seen_at.isoformat() if ip_row and ip_row.last_seen_at else None
-                ),
-                "days_stale": (
-                    max(0, (now - ip_row.last_seen_at).days)
-                    if ip_row and ip_row.last_seen_at
-                    else None
-                ),
+                "record_id": str(r["record_id"]),
+                "group_id": str(r["group_id"]),
+                "zone_id": str(r["zone_id"]),
+                "zone_name": r["zone_name"],
+                "view_id": str(r["view_id"]) if r["view_id"] else None,
+                "view_name": view_names.get(r["view_id"]) if r["view_id"] else None,
+                "name": r["name"],
+                "fqdn": r["fqdn"],
+                "record_type": r["record_type"],
+                "value": r["value"],
+                "reason": r["reason"],
+                "ip_address_id": str(r["ip_id"]) if detail else None,
+                "subnet_id": str(r["subnet_id"]) if detail else None,
+                "subnet": str(r["subnet"]) if detail else None,
+                "ip_status": r["status"] if detail else None,
+                "decom_date": decom.isoformat() if decom else None,
+                "last_seen_at": last_seen.isoformat() if last_seen else None,
+                "days_stale": max(0, (now - last_seen).days) if last_seen else None,
             }
         )
-
-    counts = {r: 0 for r in REASONS}
-    for item in flagged:
-        counts[item["reason"]] += 1
-    if reason is not None:
-        flagged = [i for i in flagged if i["reason"] == reason]
-    start = (page - 1) * page_size
     return {
         "generated_at": now.isoformat(),
         "stale_days": stale_days,
         "include_never_seen": include_never_seen,
         "counts": counts,
-        "total": len(flagged),
+        "total": counts[reason] if reason is not None else sum(counts.values()),
         "page": page,
         "page_size": page_size,
-        "items": flagged[start : start + page_size],
+        "items": items,
     }

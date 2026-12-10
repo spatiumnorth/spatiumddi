@@ -411,3 +411,29 @@ async def test_ipam_evidence_needs_ipam_read(client: AsyncClient, db_session: As
     assert lean["reason"] == full["reason"] == "decommissioned"
     assert lean["subnet"] is None and lean["ip_status"] is None and lean["subnet_id"] is None
     assert full["subnet"] == "192.0.2.0/24" and full["ip_status"] == "deprecated"
+
+
+@pytest.mark.asyncio
+async def test_page_of_two_from_a_larger_set(client: AsyncClient, db_session: AsyncSession) -> None:
+    """Paging and counts are computed over the whole set, not the page."""
+    headers = await _admin(db_session)
+    _grp, zone = await _dns(db_session)
+    subnet = await _subnet(db_session, "192.0.2.0/24")
+    for i in range(5):
+        db_session.add(
+            IPAddress(subnet_id=subnet.id, address=f"192.0.2.{20 + i}", status="deprecated")
+        )
+        db_session.add(_rec(zone, f"dep{i}", f"192.0.2.{20 + i}"))
+    for i in range(3):
+        db_session.add(_rec(zone, f"nos{i}", f"203.0.113.{i + 1}"))
+    db_session.add(_rec(zone, "junk", "not-an-ip"))
+    await db_session.commit()
+    body = (await client.get(URL, params={"page": 2, "page_size": 2}, headers=headers)).json()
+    assert body["counts"] == {"no_subnet": 3, "unallocated": 0, "decommissioned": 5, "dead": 0}
+    assert body["total"] == 8
+    assert [i["name"] for i in body["items"]] == ["dep2", "dep3"]
+    only = (
+        await client.get(URL, params={"reason": "no_subnet", "page_size": 2}, headers=headers)
+    ).json()
+    assert only["total"] == 3 and len(only["items"]) == 2
+    assert only["counts"]["decommissioned"] == 5
