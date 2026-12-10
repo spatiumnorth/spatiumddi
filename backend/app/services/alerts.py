@@ -602,7 +602,7 @@ RULE_TYPE_DHCP_RELAY_VIP_DIRECT_SOCKET = "dhcp_relay_vip_direct_socket"
 
 # Issue #2313 — a blocklist feed whose refresh has not SUCCEEDED within three
 # of its own update intervals. A family filter that stopped refreshing keeps
-# enforcing the list it last had, and nothing else says so.
+# enforcing the list it last had (where a server renders it), and nothing else says so.
 RULE_TYPE_DNS_BLOCKLIST_FEED_STALE = "dns_blocklist_feed_stale"
 
 # Issue #2312 — a DNS pool whose members' health verdicts have not been
@@ -4835,6 +4835,11 @@ async def _matching_dns_blocklist_feed_stale_subjects(
         )
         # Fixed text only: the stored fetch error can quote the feed URL, which
         # may carry credentials, and alert events are widely readable/forwarded.
+        keep = (
+            " A server that renders this list keeps enforcing the entries it last had."
+            if bl.last_success_at
+            else ""
+        )
         err = " The last refresh attempt failed." if bl.last_sync_status == "error" else ""
         matches.append(
             (
@@ -4842,8 +4847,7 @@ async def _matching_dns_blocklist_feed_stale_subjects(
                 bl.name,
                 f"Blocklist feed '{bl.name}' {how}; it refreshes every "
                 f"{bl.update_interval_hours} h and is now past "
-                f"{STALE_AFTER_INTERVALS} intervals. Servers keep enforcing the entries "
-                f"it last had.{err}",
+                f"{STALE_AFTER_INTERVALS} intervals.{keep}{err}",
                 "warning",
             )
         )
@@ -7220,8 +7224,8 @@ async def seed_dns_blocklist_feed_stale_alert_rule() -> None:
                 description=(
                     "Fires for each enabled blocklist feed whose refresh has not "
                     "succeeded within three of its own update intervals (a feed that "
-                    "never succeeded is measured from its creation). The servers keep "
-                    "enforcing the entries the list last had. Lists set to manual "
+                    "never succeeded is measured from its creation). A server that renders "
+                    "the list keeps enforcing the entries it last had. Lists set to manual "
                     "refresh are ignored. Resolves on the next successful refresh."
                 ),
                 rule_type=RULE_TYPE_DNS_BLOCKLIST_FEED_STALE,
