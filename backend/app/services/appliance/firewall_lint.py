@@ -210,8 +210,6 @@ def _check_ports(i: int, toks: list[str], findings: list[LintFinding]) -> list[t
         if t not in ("dport", "sport"):
             continue
         for el in _values_after(toks, idx):
-            if el.startswith("@"):  # named set — defined elsewhere, unverifiable
-                continue
             if el.isascii() and el.isalpha():
                 # Service name: nft resolves it via /etc/services at load time.
                 if el == "ssh":
@@ -247,8 +245,6 @@ def _check_ports(i: int, toks: list[str], findings: list[LintFinding]) -> list[t
 def _address_problem(text: str, version: int) -> str | None:
     """None when ``text`` is an address / CIDR / ``a-b`` range of IP
     ``version`` (4 or 6); otherwise why nft refuses it."""
-    if text.startswith("@"):  # named set — defined elsewhere, unverifiable
-        return None
     parts = text.split("-")
     if len(parts) > 2:
         return "not an address"
@@ -343,6 +339,23 @@ def _lint_line(i: int, line: str, findings: list[LintFinding]) -> None:
             )
 
     toks = [t for t, _ in body]
+    # A named set (``@webports``) can never resolve here: every drop-in is
+    # included inside ``chain input`` of ``table inet filter``, nft cannot
+    # declare a set inside a chain, and nothing renders one. nft then refuses
+    # the whole drop-in, so refuse it on save and drop a stored one (#5488).
+    named = next((t for t, q in body if not q and t.startswith("@")), None)
+    if named is not None:
+        findings.append(
+            LintFinding(
+                i,
+                "error",
+                f"named set {named!r} cannot be used — these lines go inside the input "
+                "chain, where no set can be declared; list the values inline, "
+                "e.g. { 80, 443 }",
+                True,
+            )
+        )
+        return
     # A concatenation (``ip saddr . tcp dport { 10.0.0.1 . 80 }``) or a map
     # (``tcp dport vmap { 22 : accept }``) puts more than one value in an
     # element; this lint models only plain values, so it leaves those lines to
@@ -368,7 +381,10 @@ def _lint_line(i: int, line: str, findings: list[LintFinding]) -> None:
     if not any(a in toks for a in _ACTIONS):
         findings.append(
             LintFinding(
-                i, "warning", "no accept/drop/reject action — nft will reject this at apply"
+                i,
+                "warning",
+                "no accept/drop/reject action — the rule only logs or counts, and the "
+                "packet goes on to the next rule",
             )
         )
 

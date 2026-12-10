@@ -163,6 +163,11 @@ _S = "ip saddr { 10.0.0.0/8 } "
         _S + "tcp dport ssh drop",
         _S + "tcp dport 20 - 25 drop",
         _S + "tcp dport 22 reject with tcp reset",
+        # named sets: none can be declared where these lines go (#5488)
+        "ip saddr @trusted tcp dport 80 accept",
+        "tcp dport @webports accept",
+        "tcp dport . ip saddr @pairs accept",
+        _S + "tcp dport @ssh_ports drop",
     ],
 )
 def test_refused_lines_are_errors(line: str) -> None:
@@ -180,10 +185,7 @@ _VALID_LINES = [
     "ip saddr 10.0.0.0/8 tcp dport 2200-2300 drop",
     "ip saddr 10.0.0.0/8 tcp sport 22 drop",
     "ip saddr 10.0.0.0/8 icmp type echo-request accept",
-    "ip saddr @trusted tcp dport 80 accept",
     # shapes the lint does not model must not be refused (#5478 review)
-    "tcp dport @webports accept",
-    "tcp dport . ip saddr @pairs accept",
     "ip saddr . tcp dport { 10.0.0.1 . 80, 10.0.0.2 . 443 } accept",
     "tcp dport vmap { 80 : accept, 443 : accept }",
     "tcp dport 0x1f90 accept",
@@ -269,9 +271,7 @@ def _nft_check_usable() -> bool:
 def test_accepted_lines_pass_nft_check(line: str) -> None:
     # Every line the lint lets through as error-free must load in real nft.
     ruleset = (
-        "table inet t {\n set trusted { type ipv4_addr; }\n set webports { type inet_service; }\n"
-        " set pairs { type inet_service . ipv4_addr; }\n chain c {\n"
-        f" type filter hook input priority 0;\n {line}\n }}\n}}\n"
+        "table inet t {\n chain c {\n" f" type filter hook input priority 0;\n {line}\n }}\n}}\n"
     )
     r = subprocess.run(
         ["nft", "-c", "-f", "-"], input=ruleset, capture_output=True, text=True, check=False
@@ -393,3 +393,23 @@ async def test_skipped_line_warning_is_logged_once_per_value(db_session: AsyncSe
     with capture_logs() as logs:
         await _build_role_assignment(db_session, a)
     assert [e["event"] for e in logs].count("firewall_extra_lines_skipped") == 1
+
+
+def test_a_stored_named_set_line_is_dropped_from_the_node_body() -> None:
+    # #5488 walk: `tcp dport @webports accept` saved with 200, then nft refused
+    # the node's whole drop-in. A stored one now leaves the body; others stay.
+    text = "ip saddr 10.0.0.0/8 tcp dport 80 accept\ntcp dport @webports accept\n"
+    kept, dropped = sanitize_firewall_extra(text)
+    assert kept == "ip saddr 10.0.0.0/8 tcp dport 80 accept\n"
+    assert [f.line for f in dropped] == [2]
+    assert "named set" in dropped[0].message
+
+
+def test_a_log_only_line_is_a_warning_that_does_not_claim_nft_refuses_it() -> None:
+    # nft loads `log prefix "x" counter` (seen on the #5488 walk); the warning
+    # must not say it will be rejected at apply.
+    f = lint_firewall_extra('ip saddr 10.0.0.0/8 log prefix "fw x " counter')
+    assert errors(f) == []
+    msg = next(x.message for x in f if "no accept/drop/reject" in x.message)
+    assert "reject this at apply" not in msg
+    assert not any(x.nft_refuses for x in f)
