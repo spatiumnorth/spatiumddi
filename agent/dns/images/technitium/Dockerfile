@@ -162,11 +162,14 @@ name = "Microsoft.Bcl.Cryptography"
 old_key, new_key = f"{name}/{old}", f"{name}/{new}"
 
 if not os.path.isfile(dll):
-    sys.exit(f"{dll} is missing: Technitium moved the assembly; review #5568's override.")
+    sys.exit(f"{dll} is missing: Technitium moved the assembly. If TECHNITIUM_VERSION now ships "
+             f"{name} >= {new}, delete this whole #5568 block; otherwise re-point it.")
 deps = json.load(open(deps_path))
 if old_key not in deps["libraries"]:
     have = [k for k in deps["libraries"] if k.startswith(name + "/")]
-    sys.exit(f"Technitium bundles {have}, not {old_key}: drop or re-pin the #5568 override.")
+    sys.exit(f"Technitium bundles {have}, not {old_key}. If that is >= {new}, delete this whole "
+             f"#5568 block (and the BCL_CRYPTO_* ARGs, versions.json entry); if it is a "
+             f"different vulnerable version, re-pin BCL_CRYPTO_REPLACES / _SHA512 / _FILE_VERSION.")
 
 url = f"https://api.nuget.org/v3-flatcontainer/{name.lower()}/{new}/{name.lower()}.{new}.nupkg"
 blob = urllib.request.urlopen(url, timeout=60).read()
