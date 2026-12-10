@@ -502,6 +502,40 @@ def _zone_notify_clauses(zone: dict[str, Any]) -> str:
     return clauses
 
 
+#: ``check-names`` modes a zone may carry (#3582). BIND's own default for a
+#: primary zone is ``fail``, which is also what the agent validates with.
+_CHECK_NAMES_CHOICES = frozenset({"fail", "warn", "ignore"})
+#: Largest ``max-records-per-type`` rendered (BIND takes a uint32; 0 = no limit).
+_MAX_RECORDS_PER_TYPE_CEILING = 1_000_000
+
+
+def _zone_check_names_mode(zone: dict[str, Any]) -> str | None:
+    """The zone's own ``check-names`` mode, or None to leave BIND's default."""
+    mode = str(zone.get("check_names") or "").strip().lower()
+    return mode if mode in _CHECK_NAMES_CHOICES else None
+
+
+def _zone_limit_clauses(zone: dict[str, Any]) -> str:
+    """``check-names`` / ``max-records-per-type`` for a primary zone (#3582).
+
+    Each is emitted only when the zone carries its own value, so a zone that
+    sets neither renders exactly as before and keeps BIND's defaults (fail,
+    100 records per type).
+    """
+    clauses = ""
+    mode = _zone_check_names_mode(zone)
+    if mode is not None:
+        clauses += f"check-names {mode}; "
+    limit = zone.get("max_records_per_type")
+    if (
+        isinstance(limit, int)
+        and not isinstance(limit, bool)
+        and 0 <= limit <= _MAX_RECORDS_PER_TYPE_CEILING
+    ):
+        clauses += f"max-records-per-type {limit}; "
+    return clauses
+
+
 def _render_allow_transfer(
     acl: list[Any] | None,
     key_grants: list[str],
@@ -547,6 +581,12 @@ def _render_allow_transfer(
 
 
 _UPDATE_POLICY_NAMED_SCOPES = frozenset({"subdomain", "name", "wildcard", "self"})
+#: ``selfsub`` / ``selfwild`` match on the signing identity alone. BIND ignores
+#: the rule's name field and refuses one that is not the identity itself
+#: ("identity and name fields are not the same"), so ``.`` is rendered (#3582).
+#: ``tcp-self`` / ``6to4-self`` (they trust a TCP source address) and ``external``
+#: (needs a daemon) are deliberately not offered.
+_UPDATE_POLICY_IDENTITY_SCOPES = frozenset({"selfsub", "selfwild"})
 
 
 def _zone_needs_update_policy(zone: dict[str, Any]) -> bool:
@@ -602,6 +642,8 @@ def _render_update_policy(
             if not name:
                 continue  # required by validation; skip defensively
             lines.append(f"{action} {identity} {scope} {name}{type_suffix};")
+        elif scope in _UPDATE_POLICY_IDENTITY_SCOPES:
+            lines.append(f"{action} {identity} {scope} .{type_suffix};")
         else:  # zonesub (default) — whole zone, no name
             lines.append(f"{action} {identity} zonesub{type_suffix};")
     if not lines:
@@ -3503,10 +3545,14 @@ class Bind9Driver(DriverBase):
     #: the zone needs is longer than the file system allows (#3672). Held back
     #: like a zone named-checkzone refuses: not served, everything else applies.
     _unwritable_zones: tuple[HeldZone, ...] = ()
+    #: ``{zone file (relative): check-names mode}`` for the zones that set one,
+    #: re-filled by every render; ``named-checkzone`` is run with it (#3582).
+    _zone_check_names: dict[str, str] | None = None
 
     def render(self, bundle: dict[str, Any]) -> None:
         self._skipped_records = set()
         self._unwritable_zones = ()
+        self._zone_check_names = {}
         self._learned_rrsets = {}
         # The RPZ zones this render makes dynamic, by file (#4191).
         self._rpz_update_keys = {}
@@ -3819,13 +3865,19 @@ class Bind9Driver(DriverBase):
                 return (
                     f'zone "{zname}" {{ type {bind_type}; file "{abs_zfile}"; '
                     f"masters {{ {masters_clause}; }}; "
-                    f"{_zone_notify_clauses(zone)}}};\n"
+                    f"{_zone_notify_clauses(zone)}{_zone_limit_clauses(zone)}}};\n"
                 )
             # Relative path inside the rendered tree; absolute path written
             # into named.conf so BIND9 doesn't resolve against its
             # `directory` (/var/cache/bind, not our rendered tree).
             rel_zfile = f"zones/{file_prefix}{_zone_fname(zname.rstrip('.'))}.db"
             abs_zfile = self.state_dir / self.rendered_dir_name / rel_zfile
+            # The checker must judge the file as named will load it (#3582).
+            mode = _zone_check_names_mode(zone)
+            if mode is not None:
+                if self._zone_check_names is None:
+                    self._zone_check_names = {}
+                self._zone_check_names[rel_zfile] = mode
             # Coarse allow-update (IP + TSIG) unless the ACL needs the
             # fine-grained update-policy path (name-scope / per-type / deny).
             if _zone_needs_update_policy(zone):
@@ -3882,7 +3934,7 @@ class Bind9Driver(DriverBase):
             return (
                 f'zone "{zname}" {{ type master; file "{abs_zfile}"; '
                 f"{update_clause}{allow_transfer}{dnssec_clause}"
-                f"{_zone_notify_clauses(zone)}}};\n"
+                f"{_zone_notify_clauses(zone)}{_zone_limit_clauses(zone)}}};\n"
             )
 
         def _rpz_stanza(bl: dict[str, Any], file_prefix: str) -> str:
@@ -4872,7 +4924,7 @@ class Bind9Driver(DriverBase):
                 "-i",
                 "none",
                 "-k",
-                "fail",
+                (self._zone_check_names or {}).get(rel, "fail"),
                 zname,
                 str(new_dir / rel),
             ],
@@ -4984,7 +5036,9 @@ class Bind9Driver(DriverBase):
                 path = str(new_dir / _zone_rel(zname, view))
                 if not (_conf_safe(zname) and _conf_safe(path)):
                     return None
-                lines.append(f'zone "{zname}" {{ type master; file "{path}"; }};')
+                mode = (self._zone_check_names or {}).get(_zone_rel(zname, view))
+                names = f" check-names {mode};" if mode else ""
+                lines.append(f'zone "{zname}" {{ type master; file "{path}";{names} }};')
             lines.append("};")
         if not _conf_safe(str(self.state_dir)):
             return None

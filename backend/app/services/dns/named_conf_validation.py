@@ -958,7 +958,7 @@ def _validate_update_policy_name(pattern: str, *, name_scope: str | None, field:
     # there, and ``*`` is the long-standing idiom. A scope that does not
     # render the name at all (``zonesub`` / unset) gets the same latitude,
     # since a value left over from switching scope in the form is harmless.
-    lenient = name_scope in (None, "zonesub", "self")
+    lenient = name_scope in (None, "zonesub", "self", "selfsub", "selfwild")
     if lenient and raw in (".", "*"):
         return raw
     body = raw

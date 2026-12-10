@@ -1506,6 +1506,15 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         if getattr(z, "zone_type", None) == "forward" and zone_transport != "do53":
             base_zp["forward_transport"] = zone_transport
             base_zp["forward_tls_hostname"] = getattr(z, "forward_tls_hostname", None)
+        # Per-zone ``check-names`` / ``max-records-per-type`` (#3582), shipped
+        # only when set for the same reason as the transport above: an absent
+        # key is BIND's default, so a zone that sets neither ships the bundle
+        # it did before and no agent's etag moves at the upgrade. Inside
+        # zone_payload, so setting or clearing one re-renders the zone.
+        if server.driver == "bind9":
+            for key in ("check_names", "max_records_per_type"):
+                if getattr(z, key, None) is not None:
+                    base_zp[key] = getattr(z, key)
         return base_zp
 
     def _zone_copies(z: Any, base_zp: dict[str, Any], rec_rows: list[Any]) -> list[dict[str, Any]]:

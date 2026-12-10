@@ -1,0 +1,202 @@
+"""Per-zone ``check-names`` / ``max-records-per-type`` and the ``selfsub`` /
+``selfwild`` update-policy scopes on the BIND9 agent (#3582).
+
+Assertions are on the rendered ``named.conf`` and on the ``named-checkzone``
+command line. The facts they rest on were checked against BIND 9.20.30:
+``named-checkzone`` does not apply ``max-records-per-type`` (only a running
+named does), ``-k`` takes the zone's ``check-names`` mode, and a ``self``-family
+rule with a name other than ``.`` or the identity is refused by named-checkconf.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from spatium_dns_agent.drivers import bind9
+from spatium_dns_agent.drivers.bind9 import Bind9Driver, _render_update_policy
+
+
+def _zone(name: str = "a.example.", **kw: Any) -> dict[str, Any]:
+    return {
+        "name": name,
+        "type": "primary",
+        "ttl": 300,
+        "serial": 1,
+        "primary_ns": "ns1.a.example.",
+        "admin_email": "admin.a.example.",
+        "records": [{"name": "bad_name", "type": "A", "value": "192.0.2.1", "ttl": 300}],
+        **kw,
+    }
+
+
+def _render(tmp_path: Path, zones: list[dict[str, Any]]) -> tuple[Bind9Driver, str]:
+    drv = Bind9Driver(state_dir=tmp_path)
+    drv.render(
+        {
+            "server": {"name": "s1", "driver": "bind9"},
+            "options": {},
+            "acls": [],
+            "views": [],
+            "zones": zones,
+            "blocklists": [],
+            "tsig_keys": [],
+            "pending_ops": [],
+        }
+    )
+    return drv, (tmp_path / "rendered.new" / "named.conf").read_text()
+
+
+def _stanza(conf: str, name: str) -> str:
+    start = conf.index(f'zone "{name}"')
+    return conf[start : conf.index("};\n", start) + 3]
+
+
+# ── the stanza ──────────────────────────────────────────────────────────────
+
+
+def test_unset_zone_stanza_is_unchanged(tmp_path: Path) -> None:
+    _, conf = _render(tmp_path, [_zone()])
+    stanza = _stanza(conf, "a.example.")
+    assert "check-names" not in stanza and "max-records-per-type" not in stanza
+    assert stanza.rstrip().endswith("};")
+
+
+def test_set_values_render_inside_the_zone_statement(tmp_path: Path) -> None:
+    _, conf = _render(tmp_path, [_zone(check_names="ignore", max_records_per_type=250)])
+    stanza = _stanza(conf, "a.example.")
+    assert "check-names ignore; max-records-per-type 250;" in stanza
+
+
+def test_zero_renders_and_junk_does_not(tmp_path: Path) -> None:
+    _, conf = _render(tmp_path, [_zone(max_records_per_type=0, check_names="yes")])
+    stanza = _stanza(conf, "a.example.")
+    assert "max-records-per-type 0;" in stanza
+    assert "check-names" not in stanza
+    _, conf = _render(tmp_path, [_zone(max_records_per_type=-1)])
+    assert "max-records-per-type" not in _stanza(conf, "a.example.")
+
+
+def test_secondary_zones_carry_them_too(tmp_path: Path) -> None:
+    sec = {
+        "name": "s.example.",
+        "type": "secondary",
+        "masters": ["10.0.0.1"],
+        "check_names": "warn",
+        "max_records_per_type": 500,
+    }
+    _, conf = _render(tmp_path, [sec])
+    assert "check-names warn; max-records-per-type 500;" in _stanza(conf, "s.example.")
+
+
+# ── named-checkzone sees the zone's mode ────────────────────────────────────
+
+
+def _checker_calls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, zones: list[dict[str, Any]]
+) -> dict[str, list[str]]:
+    monkeypatch.setattr(bind9.shutil, "which", lambda name: f"/usr/sbin/{name}")
+    calls: dict[str, list[str]] = {}
+
+    def run(cmd: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess:
+        if Path(cmd[0]).name == "named-checkzone":
+            calls[cmd[-2]] = cmd
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    drv, _ = _render(tmp_path, zones)
+    drv.validate()
+    return calls
+
+
+def test_checkzone_runs_in_the_zones_check_names_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = _checker_calls(
+        tmp_path,
+        monkeypatch,
+        [
+            _zone("plain.example."),
+            _zone("loose.example.", check_names="ignore"),
+            _zone("warn.example.", check_names="warn"),
+        ],
+    )
+
+    def mode(zone: str) -> str:
+        cmd = calls[zone]
+        return cmd[cmd.index("-k") + 1]
+
+    # named-checkzone is given the zone as the file name carries it: no dot.
+    assert mode("plain.example") == "fail"
+    assert mode("loose.example") == "ignore"
+    assert mode("warn.example") == "warn"
+
+
+def test_batch_screen_scratch_config_carries_the_mode(
+    tmp_path: Path,
+) -> None:
+    drv, _ = _render(tmp_path, [_zone("loose.example.", check_names="ignore"), _zone("p.example.")])
+    new = tmp_path / "rendered.new"
+    seen: dict[str, str] = {}
+    real = subprocess.run
+
+    def run(cmd: list[str], *a: Any, **kw: Any) -> subprocess.CompletedProcess:
+        if Path(cmd[0]).name == "named-checkconf" and "-z" in cmd:
+            seen["conf"] = Path(cmd[-1]).read_text()
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return real(cmd, *a, **kw)
+
+    import unittest.mock as mock
+
+    with mock.patch.object(subprocess, "run", run), mock.patch.object(
+        bind9.shutil, "which", lambda n: f"/usr/sbin/{n}"
+    ):
+        drv._screen_chunk(new, [("loose.example", None), ("p.example", None)])
+    conf = seen["conf"]
+    loose = conf[conf.index('zone "loose.example"') :].splitlines()[0]
+    plain = conf[conf.index('zone "p.example"') :].splitlines()[0]
+    assert "check-names ignore;" in loose and "check-names" not in plain
+
+
+# ── selfsub / selfwild ──────────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("scope", ["selfsub", "selfwild"])
+def test_identity_scopes_render_the_dot_name(scope: str) -> None:
+    for pattern in (None, "stale.a.example."):
+        zone = {
+            "dynamic_update_enabled": True,
+            "update_acl": [
+                {
+                    "match_kind": "tsig_key",
+                    "tsig_key_name": "host1.a.example.",
+                    "name_scope": scope,
+                    "name_pattern": pattern,
+                    "record_types": ["A", "AAAA"],
+                }
+            ],
+        }
+        assert _render_update_policy(zone, None) == (
+            f"update-policy {{ grant host1.a.example. {scope} . A AAAA; }}; "
+        )
+
+
+def test_deny_and_the_loopback_grant_are_kept() -> None:
+    zone = {
+        "dynamic_update_enabled": True,
+        "update_acl": [
+            {
+                "action": "deny",
+                "match_kind": "tsig_key",
+                "tsig_key_name": "k.a.example.",
+                "name_scope": "selfsub",
+            }
+        ],
+    }
+    out = _render_update_policy(zone, "spatium-loop.", grant_soa=True)
+    assert out == (
+        "update-policy { grant spatium-loop. zonesub ANY; deny k.a.example. selfsub .; }; "
+    )

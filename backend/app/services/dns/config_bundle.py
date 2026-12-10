@@ -299,6 +299,8 @@ async def build_config_bundle(db: AsyncSession, server: DNSServer) -> ConfigBund
             allow_transfer=_tuple_or_none(z.allow_transfer),
             also_notify=_tuple_or_none(z.also_notify),
             notify_enabled=z.notify_enabled,
+            check_names=z.check_names,
+            max_records_per_type=z.max_records_per_type,
             view_name=view_name,
             forwarders=tuple(z.forwarders or ()),
             forward_only=bool(z.forward_only),

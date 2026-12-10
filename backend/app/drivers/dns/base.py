@@ -70,6 +70,10 @@ class ZoneData:
     allow_transfer: tuple[str, ...] | None = None
     also_notify: tuple[str, ...] | None = None
     notify_enabled: str | None = None
+    # BIND per-zone ``check-names`` / ``max-records-per-type`` (#3582);
+    # None leaves BIND's defaults, so an unset zone renders unchanged.
+    check_names: str | None = None
+    max_records_per_type: int | None = None
     view_name: str | None = None
     # Forward-zone fields. Only meaningful when ``zone_type == "forward"``;
     # ignored otherwise. ``forwarders`` is the upstream resolver list and

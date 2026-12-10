@@ -348,6 +348,12 @@ function DynamicUpdateAclForm({
                             <option value="name">exact name…</option>
                             <option value="wildcard">wildcard…</option>
                             <option value="self">self…</option>
+                            <option value="selfsub">
+                              self + below (own name and everything under it)
+                            </option>
+                            <option value="selfwild">
+                              below self (everything under own name)
+                            </option>
                           </select>
                           {needsName(r) && (
                             <input

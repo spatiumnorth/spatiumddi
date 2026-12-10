@@ -1192,7 +1192,7 @@ class SetZoneUpdateAclEntry(BaseModel):
         default=None,
         description=(
             "Fine-grained BIND update-policy ruletype (TSIG entries only): "
-            "'zonesub' (whole zone), 'subdomain', 'name', 'wildcard', 'self'. "
+            "'zonesub' (whole zone), 'subdomain', 'name', 'wildcard', 'self', 'selfsub' (the key's own name and everything under it), 'selfwild' (everything under the key's own name, not the name itself). "
             "Omit for a coarse grant. Any entry using this forces the zone onto "
             "update-policy, which can't be combined with an ip entry."
         ),

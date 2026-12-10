@@ -2551,6 +2551,25 @@ unrelated edit.
   segment, using only letters, digits, `.`, `_`, `-` and `/`: the path sits
   inside `"…"` in `named.conf`.
 
+A zone also takes two BIND-only options (#3582), both null by default, which
+leave the zone's `zone { … }` statement exactly as it was:
+
+- **`check_names`** (`fail` / `warn` / `ignore`) renders `check-names` and is the
+  mode the agent runs `named-checkzone -k` with, so validation matches what named
+  will do. `warn` and `ignore` also stop the record API refusing a host name
+  BIND's default `fail` would (an underscore in an A record). Use it for zones
+  imported with names that break RFC 952 / 1123.
+- **`max_records_per_type`** renders `max-records-per-type`. BIND 9.20 defaults it
+  to 100 and does not load a zone with more records of one type at one name; the
+  zone then answers SERVFAIL. `named-checkzone` does not apply the limit, so the
+  agent's pre-apply check cannot catch it. The record API therefore refuses (422)
+  a create, bulk create, or rename / view move that would pass the effective limit
+  (the zone's value, else 100; `0` means no limit), counting per view. Not yet
+  guarded: the spreadsheet import, zone-file import commit, the template wizards,
+  pool members and IPAM-created records, which can still push a name past the limit.
+
+Both are refused on a group that holds a non-BIND9 server.
+
 A zone's own `allow_query`, `allow_transfer`, `also_notify` and
 `notify_enabled` go through the same checks on zone create and update (#1316),
 with the same only-changed-values rule on update. They render into the zone's
@@ -2931,8 +2950,18 @@ The renderer picks **one** clause per zone by what the ACL needs:
   ```
 
   `name_scope` maps to the ruletype (`zonesub` / `subdomain` / `name` /
-  `wildcard` / `self`); a name is required for the last four. `record_types`
+  `wildcard` / `self` / `selfsub` / `selfwild`); a name is required for
+  `subdomain`, `name`, `wildcard` and `self`. `record_types`
   becomes the trailing type list (omitted ⇒ BIND's standard set).
+
+  `selfsub` and `selfwild` (#3582) match on the signing key's own name, which
+  must sit inside the zone: `selfsub` lets the key update that name and
+  everything under it, `selfwild` everything under it but not the name itself
+  (checked against a live BIND 9.20 with `nsupdate`). They take no name. BIND
+  ignores the rule's name field for the `self` family and refuses one that is
+  not the identity, so the renderer always writes `.`. `tcp-self`, `6to4-self`
+  and `external` are deliberately not offered: the first two trust a TCP source
+  address and `external` needs a separate authorisation daemon.
 
 Either way the internal loopback grant is always kept so control-plane
 record ops keep flowing, and every TSIG key in the bundle renders a

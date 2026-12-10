@@ -6362,6 +6362,11 @@ export interface DNSZone {
   allow_transfer: string[] | null;
   also_notify: string[] | null;
   notify_enabled: string | null;
+  // #3582 — BIND per-zone check-names (fail | warn | ignore) and
+  // max-records-per-type. Null = BIND's defaults. Optional so a response from
+  // an older control plane still type-checks.
+  check_names?: string | null;
+  max_records_per_type?: number | null;
   // Conditional-forwarder config. Meaningful only when zone_type==="forward".
   forwarders: string[];
   forward_only: boolean;

@@ -17,6 +17,12 @@ zone "{{ zone.name }}" {
     {%- if zone.allow_transfer %}
     allow-transfer { {% for a in zone.allow_transfer %}{{ a }}; {% endfor %}};
     {%- endif %}
+    {%- if zone.check_names %}
+    check-names {{ zone.check_names }};
+    {%- endif %}
+    {%- if zone.max_records_per_type is not none %}
+    max-records-per-type {{ zone.max_records_per_type }};
+    {%- endif %}
 };
 {%- else %}
 zone "{{ zone.name }}" {
@@ -44,6 +50,12 @@ zone "{{ zone.name }}" {
     {%- endif %}
     {%- if zone.notify_enabled %}
     notify {{ zone.notify_enabled }};
+    {%- endif %}
+    {%- if zone.check_names %}
+    check-names {{ zone.check_names }};
+    {%- endif %}
+    {%- if zone.max_records_per_type is not none %}
+    max-records-per-type {{ zone.max_records_per_type }};
     {%- endif %}
 };
 {%- endif %}
