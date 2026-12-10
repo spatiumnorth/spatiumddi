@@ -116,9 +116,7 @@ _MAX_ERROR = 2000
 # 19 (#3567): every bundle's options carry ``recursive_clients``,
 #   ``serve_stale_enabled``, ``stale_answer_ttl`` and ``max_stale_ttl``. The
 #   ETag moves once at the upgrade for every group.
-# 20 (#4730): every bundle's options carry ``query_log_sample_rate``. The
-#   ETag moves once at the upgrade for every group.
-RENDERER_REVISION = 20
+RENDERER_REVISION = 19
 
 
 def _serves(revision: int | None) -> bool:

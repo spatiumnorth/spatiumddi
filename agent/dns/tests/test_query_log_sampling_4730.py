@@ -12,7 +12,9 @@ from spatium_dns_agent.query_log_sampler import OTHER, QueryLogSampler
 from spatium_dns_agent.query_log_shipper import QueryLogShipper
 
 
-def q(i: int, qtype: str = "A", client: str = "192.0.2.5", name: str | None = None) -> str:
+def q(
+    i: int, qtype: str = "A", client: str = "192.0.2.5", name: str | None = None
+) -> str:
     name = name or f"host{i}.example.com"
     return (
         f"25-Apr-2026 16:30:01.123 queries: info: client @0x7f {client}#{40000 + i} "
@@ -20,7 +22,9 @@ def q(i: int, qtype: str = "A", client: str = "192.0.2.5", name: str | None = No
     )
 
 
-def r(i: int, rcode: str = "NOERROR", client: str = "192.0.2.5", name: str | None = None) -> str:
+def r(
+    i: int, rcode: str = "NOERROR", client: str = "192.0.2.5", name: str | None = None
+) -> str:
     name = name or f"host{i}.example.com"
     return (
         f"25-Apr-2026 16:30:01.124 responses: info: client @0x7f {client}#{40000 + i} "
@@ -44,7 +48,10 @@ def test_rate_one_passes_everything_and_counts_nothing() -> None:
 
 def test_one_in_n_is_deterministic_and_counters_are_exact() -> None:
     s = QueryLogSampler(10)
-    lines = [q(i, qtype="A" if i % 4 else "AAAA", client=f"192.0.2.{i % 3}") for i in range(1000)]
+    lines = [
+        q(i, qtype="A" if i % 4 else "AAAA", client=f"192.0.2.{i % 3}")
+        for i in range(1000)
+    ]
     shipped = run(s, lines)
     assert len(shipped) == 100
     assert shipped[0][0] == lines[0] and shipped[1][0] == lines[10]
@@ -102,7 +109,11 @@ def test_powerdns_lines_are_sampled_and_counted() -> None:
     ]
     assert len(run(s, lines)) == 10
     c = s.take_counters()
-    assert c is not None and c["total"] == 50 and c["client"] == {"192.0.2.0": 25, "192.0.2.1": 25}
+    assert (
+        c is not None
+        and c["total"] == 50
+        and c["client"] == {"192.0.2.0": 25, "192.0.2.1": 25}
+    )
 
 
 def test_counter_dimension_is_bounded() -> None:
@@ -133,7 +144,17 @@ def test_shipper_reads_rate_from_the_cached_bundle(agent_cfg: AgentConfig) -> No
     assert qs.sampler.rate == 4
 
 
-def test_shipper_batch_carries_rate_exact_indices_and_counters(agent_cfg: AgentConfig) -> None:
+def test_a_missing_rate_key_means_no_sampling(agent_cfg: AgentConfig) -> None:
+    save_config(agent_cfg.state_dir, {"options": {}}, "e0")
+    qs = _shipper(agent_cfg, [])
+    qs.sampler.set_rate(7)
+    qs._refresh_rate()
+    assert qs.sampler.rate == 1
+
+
+def test_shipper_batch_carries_rate_exact_indices_and_counters(
+    agent_cfg: AgentConfig,
+) -> None:
     posts: list[dict[str, Any]] = []
     qs = _shipper(agent_cfg, posts)
     qs.sampler.set_rate(100)

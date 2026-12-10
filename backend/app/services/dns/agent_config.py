@@ -217,9 +217,9 @@ def _rpz_hasher(rpz_zone_name: str, exceptions: list[str]) -> Any:
     """
     h = hashlib.sha256()
     h.update(
-        json.dumps({"exceptions": exceptions, "rpz_zone_name": rpz_zone_name}, **_ETAG_JSON).encode(
-            "utf-8"
-        )
+        json.dumps(
+            {"exceptions": exceptions, "rpz_zone_name": rpz_zone_name}, **_ETAG_JSON
+        ).encode("utf-8")
     )
     h.update(b"\n")
     return h
@@ -288,7 +288,9 @@ def _safe_acls_block(acls: Sequence[Any]) -> list[dict[str, Any]]:
         try:
             name = validate_acl_name(acl.name)
         except ViewValidationError as exc:
-            logger.warning("dns_acl_skipped_unrenderable_name", acl=str(acl.name), error=str(exc))
+            logger.warning(
+                "dns_acl_skipped_unrenderable_name", acl=str(acl.name), error=str(exc)
+            )
             continue
         entries: list[dict[str, Any]] = []
         for e in sorted(acl.entries, key=lambda e: (e.order, e.value)):
@@ -323,7 +325,9 @@ def _safe_acls_block(acls: Sequence[Any]) -> list[dict[str, Any]]:
             target = is_name_reference(str(e["value"]))
             if target is not None and target not in known:
                 logger.warning(
-                    "dns_acl_entry_dropped_dangling_reference", acl=a["name"], value=target
+                    "dns_acl_entry_dropped_dangling_reference",
+                    acl=a["name"],
+                    value=target,
                 )
                 continue
             kept.append(e)
@@ -417,11 +421,17 @@ def _drop_undefined_key_refs(
         text = str(el)
         name = key_reference(text)
         acl = is_name_reference(text) if known_acls is not None else None
-        network = bind9_refused_prefix(text) if bind9_refused_prefixes != "keep" else None
+        network = (
+            bind9_refused_prefix(text) if bind9_refused_prefixes != "keep" else None
+        )
         if name is not None and _key_name_norm(name) not in known_keys:
-            logger.warning("dns_bundle_entry_dropped_undefined_key", where=where, key=name)
+            logger.warning(
+                "dns_bundle_entry_dropped_undefined_key", where=where, key=name
+            )
         elif acl is not None and known_acls is not None and acl not in known_acls:
-            logger.warning("dns_bundle_entry_dropped_undefined_acl", where=where, acl=acl)
+            logger.warning(
+                "dns_bundle_entry_dropped_undefined_acl", where=where, acl=acl
+            )
         elif network is not None and bind9_refused_prefixes == "drop":
             logger.warning(
                 "dns_bundle_entry_dropped_bind9_refused_prefix",
@@ -471,7 +481,9 @@ async def _master_granted_keys(db: AsyncSession, group_id: Any) -> list[TsigKey]
     for k in (
         (
             await db.execute(
-                select(DNSTSIGKey).where(DNSTSIGKey.group_id == group_id).order_by(DNSTSIGKey.name)
+                select(DNSTSIGKey)
+                .where(DNSTSIGKey.group_id == group_id)
+                .order_by(DNSTSIGKey.name)
             )
         )
         .scalars()
@@ -479,7 +491,11 @@ async def _master_granted_keys(db: AsyncSession, group_id: Any) -> list[TsigKey]
     ):
         try:
             keys.append(
-                TsigKey(name=k.name, algorithm=k.algorithm, secret=decrypt_str(k.secret_encrypted))
+                TsigKey(
+                    name=k.name,
+                    algorithm=k.algorithm,
+                    secret=decrypt_str(k.secret_encrypted),
+                )
             )
         except ValueError:
             continue
@@ -519,7 +535,8 @@ async def _add_master_transfer_keys(
     secondaries = [
         zp
         for zp in zone_payload
-        if str(zp.get("type") or "").lower() in ("secondary", "slave") and zp.get("masters")
+        if str(zp.get("type") or "").lower() in ("secondary", "slave")
+        and zp.get("masters")
     ]
     if not secondaries:
         return
@@ -559,11 +576,15 @@ async def _add_master_transfer_keys(
         if name:
             zp["masters_tsig_key"] = name
         elif found:
-            logger.warning("dns_secondary_master_shares_no_tsig_key", zone=zp.get("name"))
+            logger.warning(
+                "dns_secondary_master_shares_no_tsig_key", zone=zp.get("name")
+            )
             zp["masters_tsig_unresolved"] = True
 
 
-def _safe_update_acl(zone_id: Any, entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _safe_update_acl(
+    zone_id: Any, entries: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
     """A zone's dynamic-update ACL with every unrenderable entry removed (#1357).
 
     ``name_pattern`` and ``record_types`` reach the agent's ``update-policy``
@@ -589,7 +610,9 @@ def _safe_update_acl(zone_id: Any, entries: list[dict[str, Any]]) -> list[dict[s
         # The agent renders the name only for a scope that carries one; a
         # value left over on a ``zonesub`` entry is never written.
         scope = entry.get("name_scope")
-        pattern = entry.get("name_pattern") if scope in UPDATE_POLICY_NAMED_SCOPES else None
+        pattern = (
+            entry.get("name_pattern") if scope in UPDATE_POLICY_NAMED_SCOPES else None
+        )
         try:
             # Validity only: a renderable row ships as stored, so a bundle
             # that was fine before #1357 keeps its ETag.
@@ -720,7 +743,9 @@ class _StreamedZones:
 
 def _zone_structural(zone: dict[str, Any], has_views: bool) -> dict[str, Any]:
     """A zone copy as the structural payload carries it."""
-    return {k: val for k, val in zone.items() if has_views or k not in _RECORD_DRIVEN_KEYS}
+    return {
+        k: val for k, val in zone.items() if has_views or k not in _RECORD_DRIVEN_KEYS
+    }
 
 
 @dataclass
@@ -767,7 +792,9 @@ def _finish_whole(assembled: _Assembled) -> RenderedBody:
     # present (and, with nothing pending, empty). Hashing that shape keeps a
     # stored bundle's ETag identical to the pre-#1111 ETag for the same
     # state whenever nothing is pending.
-    etag = _compute_etag({**bundle_body, "pending_record_ops": [], "pending_ops_remaining": 0})
+    etag = _compute_etag(
+        {**bundle_body, "pending_record_ops": [], "pending_ops_remaining": 0}
+    )
     return RenderedBody(
         body=bundle_body,
         etag=etag,
@@ -891,7 +918,9 @@ async def _zone_record_batches(
             await db.execute(
                 select(DNSRecord.zone_id, func.count())
                 .where(
-                    DNSRecord.zone_id.in_(select(DNSZone.id).where(DNSZone.group_id.in_(group_ids)))
+                    DNSRecord.zone_id.in_(
+                        select(DNSZone.id).where(DNSZone.group_id.in_(group_ids))
+                    )
                 )
                 .group_by(DNSRecord.zone_id)
             )
@@ -900,7 +929,9 @@ async def _zone_record_batches(
 
     async def _flush(batch: list[tuple[int, Any]]) -> list[tuple[int, Any, list[Any]]]:
         by_zone: dict[Any, list[Any]] = {}
-        result = await db.execute(_records_query(DNSRecord.zone_id.in_([z.id for _, z in batch])))
+        result = await db.execute(
+            _records_query(DNSRecord.zone_id.in_([z.id for _, z in batch]))
+        )
         for rec in result:
             by_zone.setdefault(rec.zone_id, []).append(rec)
         return [(i, z, by_zone.pop(z.id, [])) for i, z in batch]
@@ -928,7 +959,9 @@ async def _zone_record_batches(
             yield item
 
 
-async def _zone_record_chunks(db: AsyncSession, zone: Any) -> AsyncGenerator[list[Any], None]:
+async def _zone_record_chunks(
+    db: AsyncSession, zone: Any
+) -> AsyncGenerator[list[Any], None]:
     """One zone's records in ``_records_query`` order, ``RECORD_RENDER_BATCH``
     rows at a time, over a server-side cursor (#2227)."""
     result = await db.stream(
@@ -948,7 +981,9 @@ class _Spool:
     ``SPOOL_MEMORY_BYTES``, on disk past it (#2227)."""
 
     def __init__(self) -> None:
-        self._file = tempfile.SpooledTemporaryFile(max_size=SPOOL_MEMORY_BYTES)  # noqa: SIM115
+        self._file = tempfile.SpooledTemporaryFile(
+            max_size=SPOOL_MEMORY_BYTES
+        )  # noqa: SIM115
 
     def write(self, data: bytes) -> None:
         self._file.write(data)
@@ -1013,10 +1048,18 @@ async def _stream_flat_zone(
             # chunk serialised on its own, minus its brackets, joins the next
             # exactly where the whole list would have.
             write(
-                _join(chunk_first, wire_sep, json.dumps(items, **WIRE_JSON)[1:-1].encode("utf-8"))
+                _join(
+                    chunk_first,
+                    wire_sep,
+                    json.dumps(items, **WIRE_JSON)[1:-1].encode("utf-8"),
+                )
             )
             etag_spool.write(
-                _join(chunk_first, b", ", json.dumps(items, **_ETAG_JSON)[1:-1].encode("utf-8"))
+                _join(
+                    chunk_first,
+                    b", ",
+                    json.dumps(items, **_ETAG_JSON)[1:-1].encode("utf-8"),
+                )
             )
             chunk_first = False
             del items
@@ -1053,7 +1096,15 @@ async def _stream_zones(
             if rows is None:
                 if not plan.has_views:
                     records += await _stream_flat_zone(
-                        db, plan, zone, base, extra, first, write, etag_spool, structural_spool
+                        db,
+                        plan,
+                        zone,
+                        base,
+                        extra,
+                        first,
+                        write,
+                        etag_spool,
+                        structural_spool,
                     )
                     first = False
                     continue
@@ -1070,7 +1121,11 @@ async def _stream_zones(
                 if extra:
                     copy.update(extra)
                 records += len(copy["records"])
-                write(_join(first, wire_sep, json.dumps(copy, **WIRE_JSON).encode("utf-8")))
+                write(
+                    _join(
+                        first, wire_sep, json.dumps(copy, **WIRE_JSON).encode("utf-8")
+                    )
+                )
                 etag_spool.write(
                     _join(first, b", ", json.dumps(copy, **_ETAG_JSON).encode("utf-8"))
                 )
@@ -1078,9 +1133,9 @@ async def _stream_zones(
                     _join(
                         first,
                         b", ",
-                        json.dumps(_zone_structural(copy, plan.has_views), **_ETAG_JSON).encode(
-                            "utf-8"
-                        ),
+                        json.dumps(
+                            _zone_structural(copy, plan.has_views), **_ETAG_JSON
+                        ).encode("utf-8"),
                     )
                 )
                 first = False
@@ -1138,10 +1193,14 @@ async def encode_bundle_body(db: AsyncSession, server: DNSServer) -> EncodedBody
     body["structural_etag"] = structural_mark
     # The order each placeholder appears in each document (see above).
     wire_parts = _cut(
-        json.dumps(body, **WIRE_JSON), [plan.mark, *bl_marks, structural_mark], WIRE_JSON
+        json.dumps(body, **WIRE_JSON),
+        [plan.mark, *bl_marks, structural_mark],
+        WIRE_JSON,
     )
     etag_parts = _cut(
-        json.dumps({**body, "pending_record_ops": [], "pending_ops_remaining": 0}, **_ETAG_JSON),
+        json.dumps(
+            {**body, "pending_record_ops": [], "pending_ops_remaining": 0}, **_ETAG_JSON
+        ),
         [*bl_marks, structural_mark, plan.mark],
         _ETAG_JSON,
     )
@@ -1159,7 +1218,9 @@ async def encode_bundle_body(db: AsyncSession, server: DNSServer) -> EncodedBody
     etag_spool, structural_spool = _Spool(), _Spool()
     try:
         writer.write(wire_parts[0])
-        records = await _stream_zones(db, plan, writer.write, etag_spool, structural_spool)
+        records = await _stream_zones(
+            db, plan, writer.write, etag_spool, structural_spool
+        )
         for i, (_mark, zone, is_hash) in enumerate(seq):
             structural_hash.update(structural_parts[i])
             etag_hash.update(etag_parts[i])
@@ -1292,7 +1353,9 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
     opts = opts_res.scalar_one_or_none()
 
     # Views
-    views_res = await db.execute(select(DNSView).where(DNSView.group_id == server.group_id))
+    views_res = await db.execute(
+        select(DNSView).where(DNSView.group_id == server.group_id)
+    )
     views = views_res.scalars().all()
     # Split-horizon (issue #24). When the group defines views, every zone is
     # rendered INSIDE a ``view { match-clients … }`` block and records are
@@ -1417,7 +1480,9 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
     # literal every BIND9 agent of an older release writes (``soa_timers``).
     serves_soa_timers = bool(
         await db.scalar(
-            select(DNSServerGroup.serves_soa_timers).where(DNSServerGroup.id == server.group_id)
+            select(DNSServerGroup.serves_soa_timers).where(
+                DNSServerGroup.id == server.group_id
+            )
         )
     )
 
@@ -1440,7 +1505,8 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             # Forward-zone-only fields (ignored by the agent for other types).
             "forwarders": (
                 _safe_zone_forwarders(z)
-                if server.driver == "bind9" and getattr(z, "zone_type", None) == "forward"
+                if server.driver == "bind9"
+                and getattr(z, "zone_type", None) == "forward"
                 else list(getattr(z, "forwarders", []) or [])
             ),
             "forward_only": bool(getattr(z, "forward_only", True)),
@@ -1508,7 +1574,9 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             base_zp["forward_tls_hostname"] = getattr(z, "forward_tls_hostname", None)
         return base_zp
 
-    def _zone_copies(z: Any, base_zp: dict[str, Any], rec_rows: list[Any]) -> list[dict[str, Any]]:
+    def _zone_copies(
+        z: Any, base_zp: dict[str, Any], rec_rows: list[Any]
+    ) -> list[dict[str, Any]]:
         """The zone's copies as the bundle ships them: one, or one per view
         that renders it. ``rec_rows`` is every record of the zone."""
         # Ship records to every server in the group. The is_primary flag
@@ -1560,7 +1628,9 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
     zone_payload: list[dict[str, Any]] = []
     if not stream:
         for z in zones:
-            zone_payload.extend(_zone_copies(z, _base_zone(z), records_by_zone.get(z.id, [])))
+            zone_payload.extend(
+                _zone_copies(z, _base_zone(z), records_by_zone.get(z.id, []))
+            )
 
     # The ops page is not part of the body — see ``page_pending_ops`` /
     # ``retire_queued_ops`` below (#1111).
@@ -1616,7 +1686,9 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             # verbatim into the agent's key file, so a value that is not one
             # base64 string is left out rather than shipped; any reference
             # to the key is then dropped below like any other undefined key.
-            logger.warning("dns_tsig_key_secret_unrenderable", key=k.name, problem=problem)
+            logger.warning(
+                "dns_tsig_key_secret_unrenderable", key=k.name, problem=problem
+            )
             continue
         tsig_keys.append({"name": k.name, "secret": secret, "algorithm": k.algorithm})
     # A stored operator key that duplicates another name (the legacy group
@@ -1646,7 +1718,9 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             else "auto"
         ),
         "allow_query": getattr(opts, "allow_query", ["any"]) if opts else ["any"],
-        "allow_transfer": (getattr(opts, "allow_transfer", ["none"]) if opts else ["none"]),
+        "allow_transfer": (
+            getattr(opts, "allow_transfer", ["none"]) if opts else ["none"]
+        ),
         # NOTIFY behaviour (#1523). Settable in the UI / API, validated
         # (#1316) and persisted, but never shipped, so `notify no` (a
         # stealth primary) still sent NOTIFY from BIND9 (whose default is
@@ -1662,11 +1736,15 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         # ``_render_conf``. Keep ``query_log_enabled`` in the
         # structural fingerprint so toggling it in the UI reliably
         # triggers a daemon reload.
-        "query_log_enabled": (bool(getattr(opts, "query_log_enabled", False)) if opts else False),
+        "query_log_enabled": (
+            bool(getattr(opts, "query_log_enabled", False)) if opts else False
+        ),
         # #4594 — channel severity and print-* flags. The BIND9 agent reads
         # them (``_query_log_channel_settings``); absent, every group rendered
         # the historical defaults whatever the operator saved.
-        "query_log_severity": (getattr(opts, "query_log_severity", "info") if opts else "info"),
+        "query_log_severity": (
+            getattr(opts, "query_log_severity", "info") if opts else "info"
+        ),
         "query_log_print_category": (
             bool(getattr(opts, "query_log_print_category", True)) if opts else True
         ),
@@ -1679,11 +1757,6 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         "response_log_enabled": (
             bool(getattr(opts, "response_log_enabled", False)) if opts else False
         ),
-        # #4730 — the agent samples the query log at 1 in N; it reads the rate
-        # from the bundle, so it has to move the etag.
-        "query_log_sample_rate": (
-            int(getattr(opts, "query_log_sample_rate", 1) or 1) if opts else 1
-        ),
         # Response Rate Limiting + amplification defenses (issue #146). These
         # ride the same options dict → bundle etag, so a UI change wakes the
         # long-poll and reliably re-renders named.conf.
@@ -1694,12 +1767,18 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         "rrl_window": int(getattr(opts, "rrl_window", 15)) if opts else 15,
         "rrl_slip": int(getattr(opts, "rrl_slip", 2)) if opts else 2,
         "rrl_qps_scale": getattr(opts, "rrl_qps_scale", None) if opts else None,
-        "rrl_exempt_clients": (list(getattr(opts, "rrl_exempt_clients", []) or []) if opts else []),
+        "rrl_exempt_clients": (
+            list(getattr(opts, "rrl_exempt_clients", []) or []) if opts else []
+        ),
         "rrl_log_only": (bool(getattr(opts, "rrl_log_only", False)) if opts else False),
-        "minimal_responses": (bool(getattr(opts, "minimal_responses", False)) if opts else False),
+        "minimal_responses": (
+            bool(getattr(opts, "minimal_responses", False)) if opts else False
+        ),
         "tcp_clients": getattr(opts, "tcp_clients", None) if opts else None,
         "clients_per_query": getattr(opts, "clients_per_query", None) if opts else None,
-        "max_clients_per_query": (getattr(opts, "max_clients_per_query", None) if opts else None),
+        "max_clients_per_query": (
+            getattr(opts, "max_clients_per_query", None) if opts else None
+        ),
         "recursive_clients": getattr(opts, "recursive_clients", None) if opts else None,
         "serve_stale_enabled": (
             bool(getattr(opts, "serve_stale_enabled", False)) if opts else False
@@ -1708,12 +1787,18 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         "max_stale_ttl": getattr(opts, "max_stale_ttl", None) if opts else None,
         # dnsdist front for PowerDNS (issue #146 Phase 2). The PowerDNS agent
         # renders dnsdist.conf from these; the sidecar watches + reloads it.
-        "dnsdist_enabled": (bool(getattr(opts, "dnsdist_enabled", False)) if opts else False),
+        "dnsdist_enabled": (
+            bool(getattr(opts, "dnsdist_enabled", False)) if opts else False
+        ),
         "dnsdist_max_qps_per_client": (
             getattr(opts, "dnsdist_max_qps_per_client", None) if opts else None
         ),
-        "dnsdist_action": (getattr(opts, "dnsdist_action", "truncate") if opts else "truncate"),
-        "dnsdist_dynblock_qps": (getattr(opts, "dnsdist_dynblock_qps", None) if opts else None),
+        "dnsdist_action": (
+            getattr(opts, "dnsdist_action", "truncate") if opts else "truncate"
+        ),
+        "dnsdist_dynblock_qps": (
+            getattr(opts, "dnsdist_dynblock_qps", None) if opts else None
+        ),
         "dnsdist_dynblock_seconds": (
             int(getattr(opts, "dnsdist_dynblock_seconds", 60)) if opts else 60
         ),
@@ -1730,9 +1815,15 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         # DoQ (#741) — Technitium-only, and UDP where DoT/DoH are TCP.
         "doq_enabled": (bool(getattr(opts, "doq_enabled", False)) if opts else False),
         "doq_port": int(getattr(opts, "doq_port", 853)) if opts else 853,
-        "forward_transport": (getattr(opts, "forward_transport", "do53") if opts else "do53"),
-        "forward_tls_hostname": (getattr(opts, "forward_tls_hostname", None) if opts else None),
-        "forward_tls_verify": (bool(getattr(opts, "forward_tls_verify", True)) if opts else True),
+        "forward_transport": (
+            getattr(opts, "forward_transport", "do53") if opts else "do53"
+        ),
+        "forward_tls_hostname": (
+            getattr(opts, "forward_tls_hostname", None) if opts else None
+        ),
+        "forward_tls_verify": (
+            bool(getattr(opts, "forward_tls_verify", True)) if opts else True
+        ),
     }
     if (
         server.driver == "bind9"
@@ -1746,6 +1837,13 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         # an upgrade reloads nothing. BIND9-only: PowerDNS / Technitium have
         # no such setting and the API refuses a non-default value for them.
         options_block["allow_query_cache"] = list(opts.allow_query_cache or [])
+    # #4730 — the agent samples the query log at 1 in N and reads the rate from
+    # the bundle. Shipped only when sampling is on (N > 1), so a group that
+    # never enabled it keeps its bundle (and etag) byte-identical; the agent
+    # treats a missing key as 1.
+    sample_rate = int(getattr(opts, "query_log_sample_rate", 1) or 1) if opts else 1
+    if sample_rate > 1:
+        options_block["query_log_sample_rate"] = sample_rate
     # #4185 — the group's ``max-cache-size``. Shipped only when set, so a group
     # that has not chosen one keeps the bundle (and etag) it had before; the
     # BIND9 agent applies it to every recursive view's cache.
@@ -1785,11 +1883,18 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                     "key_tag": ta.key_tag,
                     "public_key": ta.public_key,
                     # A static root anchor is rendered as initial-key (#3609).
-                    "is_initial_key": render_as_initial_key(ta.zone_name, ta.is_initial_key),
+                    "is_initial_key": render_as_initial_key(
+                        ta.zone_name, ta.is_initial_key
+                    ),
                 }
                 for ta in opts.trust_anchors
             ),
-            key=lambda t: (t["zone_name"], t["algorithm"], t["key_tag"], t["public_key"]),
+            key=lambda t: (
+                t["zone_name"],
+                t["algorithm"],
+                t["key_tag"],
+                t["public_key"],
+            ),
         )
     if server.driver == "powerdns":
         # PowerDNS ALIAS expansion (#1353): the group's own plain-DNS
@@ -1884,7 +1989,12 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 entries.append({**e, "value": value[0]})
         a["entries"] = entries
     for ve in views_block:
-        for f in ("match_clients", "match_destinations", "allow_query", "allow_query_cache"):
+        for f in (
+            "match_clients",
+            "match_destinations",
+            "allow_query",
+            "allow_query_cache",
+        ):
             ve[f] = _drop_undefined_key_refs(
                 ve.get(f),
                 known_key_names,
@@ -1901,7 +2011,9 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 where=f"options.{f}",
                 known_acls=known_acl_names,
                 deny_if_emptied=f != "also_notify",
-                bind9_refused_prefixes=refused_notify if f == "also_notify" else refused,
+                bind9_refused_prefixes=(
+                    refused_notify if f == "also_notify" else refused
+                ),
             )
 
     def _drop_zone_refs(zp: dict[str, Any]) -> dict[str, Any]:
@@ -1912,7 +2024,9 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 where=f"zone:{zp['name']}.{f}",
                 known_acls=known_acl_names,
                 deny_if_emptied=f != "also_notify",
-                bind9_refused_prefixes=refused_notify if f == "also_notify" else refused,
+                bind9_refused_prefixes=(
+                    refused_notify if f == "also_notify" else refused
+                ),
             )
         return zp
 
@@ -1927,7 +2041,9 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
     # with exceptions already applied by `build_effective_for_{view,group}`.
     def _entries_payload(eff_entries: list[Any]) -> list[dict[str, Any]]:
         return [
-            _entry_dict(e.domain, e.action, e.block_mode, e.target, e.is_wildcard, e.sinkhole_ip)
+            _entry_dict(
+                e.domain, e.action, e.block_mode, e.target, e.is_wildcard, e.sinkhole_ip
+            )
             for e in eff_entries
         ]
 
@@ -1972,7 +2088,9 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             # Members are every primary zone in the group. Forward / stub
             # zones don't belong in a catalog (they're lookups, not
             # served data); secondaries are left to the external consumer.
-            member_names = sorted(z.name for z in zones if z.zone_type in ("primary", "master"))
+            member_names = sorted(
+                z.name for z in zones if z.zone_type in ("primary", "master")
+            )
             catalog_block = {
                 "mode": "producer",
                 "zone_name": grp.catalog_zone_name,
@@ -2034,7 +2152,9 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         render computes, over the same bytes."""
         if rpz_hashes:
             hasher = _rpz_hasher(zone_dict["rpz_zone_name"], zone_dict["exceptions"])
-            hasher.update(json.dumps(zone_dict["entries"], **_ETAG_JSON).encode("utf-8"))
+            hasher.update(
+                json.dumps(zone_dict["entries"], **_ETAG_JSON).encode("utf-8")
+            )
             zone_dict[RPZ_CONTENT_HASH_KEY] = _rpz_hash_value(hasher)
         if packs:
             # After the hash, which is over the per-entry form (see
@@ -2164,7 +2284,9 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 p.name, "zsk", p.zsk_lifetime_days, logger
             ),
             "nsec3": p.nsec3,
-            "nsec3_iterations": effective_nsec3_iterations(p.name, p.nsec3_iterations, logger),
+            "nsec3_iterations": effective_nsec3_iterations(
+                p.name, p.nsec3_iterations, logger
+            ),
             "nsec3_salt_length": p.nsec3_salt_length,
             "nsec3_optout": p.nsec3_optout,
         }
@@ -2243,7 +2365,11 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             ]
             await _add_master_transfer_keys(db, probes, tsig_keys)
             for i, probe in enumerate(probes):
-                added = {k: v for k, v in probe.items() if k not in ("name", "type", "masters")}
+                added = {
+                    k: v
+                    for k, v in probe.items()
+                    if k not in ("name", "type", "masters")
+                }
                 if added:
                     annotations[i] = added
         zones_streamed = _StreamedZones(
@@ -2482,7 +2608,9 @@ async def retire_queued_ops(
             (
                 await db.execute(
                     select(DNSRecordOp.id)
-                    .where(*conds, *([DNSRecordOp.id > after] if after is not None else []))
+                    .where(
+                        *conds, *([DNSRecordOp.id > after] if after is not None else [])
+                    )
                     .order_by(DNSRecordOp.id)
                     .limit(RETIRE_CHUNK)
                     .with_for_update()
@@ -2590,12 +2718,14 @@ async def page_pending_ops(
         return [], 0
     full = len(ops_to_dispatch) == batch
     if full:
-        ops_to_dispatch.extend(await _page_tail_of_change(db, conds, ops_to_dispatch, batch))
+        ops_to_dispatch.extend(
+            await _page_tail_of_change(db, conds, ops_to_dispatch, batch)
+        )
     remaining = 0
     if full:
-        remaining = int((await db.execute(select(func.count()).where(*conds))).scalar_one()) - len(
-            ops_to_dispatch
-        )
+        remaining = int(
+            (await db.execute(select(func.count()).where(*conds))).scalar_one()
+        ) - len(ops_to_dispatch)
     waiting = await _backed_off_candidates(db, server, ops_to_dispatch, now)
     # #1929 — lock every op this page writes, in one ascending statement
     # (``row_locks``), before writing any. Read unlocked, a row a server move
@@ -2616,7 +2746,9 @@ async def page_pending_ops(
         [
             op
             for op in waiting
-            if op.id in locked and op.next_attempt_at is not None and op.next_attempt_at > now
+            if op.id in locked
+            and op.next_attempt_at is not None
+            and op.next_attempt_at > now
         ],
         now,
     )
@@ -2710,7 +2842,9 @@ async def _backed_off_candidates(
             (
                 await db.execute(
                     select(DNSRecordOp).where(
-                        backed_off_match_where(server.id, now, keys[i : i + RRSET_KEY_CHUNK])
+                        backed_off_match_where(
+                            server.id, now, keys[i : i + RRSET_KEY_CHUNK]
+                        )
                     )
                 )
             )

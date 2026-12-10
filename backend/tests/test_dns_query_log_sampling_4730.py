@@ -22,7 +22,7 @@ from app.core.security import create_access_token, hash_password
 from app.models.auth import Group, Role, User
 from app.models.dns import DNSServer, DNSServerGroup, DNSServerOptions
 from app.models.logs import DNSQueryLogCounter, DNSQueryLogEntry
-from app.services.dns.agent_config import build_config_bundle
+from app.services.dns.agent_config import build_config_bundle, render_bundle_body
 
 pytestmark = pytest.mark.asyncio
 
@@ -54,14 +54,18 @@ async def _server(db: AsyncSession, group: DNSServerGroup | None = None) -> DNSS
         group = DNSServerGroup(name=f"g-{_tag()}", description="")
         db.add(group)
         await db.flush()
-    s = DNSServer(name=f"s-{_tag()}", host="127.0.0.1", port=53, driver="bind9", group_id=group.id)
+    s = DNSServer(
+        name=f"s-{_tag()}", host="127.0.0.1", port=53, driver="bind9", group_id=group.id
+    )
     db.add(s)
     await db.flush()
     return s
 
 
 async def _ingest(db: AsyncSession, server: DNSServer, **body: Any) -> dict[str, Any]:
-    return dict(await agent_query_log_entries(QueryLogBatch(**body), db, auth=(server, {})))
+    return dict(
+        await agent_query_log_entries(QueryLogBatch(**body), db, auth=(server, {}))
+    )
 
 
 async def _token(db: AsyncSession, permissions: list[dict] | None) -> dict[str, str]:
@@ -107,7 +111,8 @@ async def test_sampled_rows_carry_their_weight_and_errors_stay_one(
     )
     assert res["inserted"] == 3
     rows = {
-        r.qname: r for r in (await db_session.execute(select(DNSQueryLogEntry))).scalars().all()
+        r.qname: r
+        for r in (await db_session.execute(select(DNSQueryLogEntry))).scalars().all()
     }
     assert rows["a.example.test"].sample_weight == 50
     assert rows["c.example.test"].sample_weight == 50
@@ -115,7 +120,9 @@ async def test_sampled_rows_carry_their_weight_and_errors_stay_one(
     assert {r.sample_rate for r in rows.values()} == {50}
 
 
-async def test_error_on_a_sampled_in_query_is_weight_one(db_session: AsyncSession) -> None:
+async def test_error_on_a_sampled_in_query_is_weight_one(
+    db_session: AsyncSession,
+) -> None:
     server = await _server(db_session)
     await _ingest(
         db_session,
@@ -182,7 +189,9 @@ async def test_counters_accumulate_and_a_replayed_batch_is_counted_once(
     total = (
         (
             await db_session.execute(
-                select(DNSQueryLogCounter.count).where(DNSQueryLogCounter.dimension == "total")
+                select(DNSQueryLogCounter.count).where(
+                    DNSQueryLogCounter.dimension == "total"
+                )
             )
         )
         .scalars()
@@ -193,7 +202,9 @@ async def test_counters_accumulate_and_a_replayed_batch_is_counted_once(
         r.key: r.count
         for r in (
             await db_session.execute(
-                select(DNSQueryLogCounter).where(DNSQueryLogCounter.dimension == "qtype")
+                select(DNSQueryLogCounter).where(
+                    DNSQueryLogCounter.dimension == "qtype"
+                )
             )
         ).scalars()
     }
@@ -203,14 +214,19 @@ async def test_counters_accumulate_and_a_replayed_batch_is_counted_once(
     ).scalar_one() == 1
 
 
-async def test_counters_older_than_retention_are_skipped(db_session: AsyncSession) -> None:
+async def test_counters_older_than_retention_are_skipped(
+    db_session: AsyncSession,
+) -> None:
     server = await _server(db_session)
     res = await _ingest(
         db_session,
         server,
         lines=[],
         sample_rate=10,
-        counters={"total": 5, "at": (datetime.now(UTC) - timedelta(days=3)).isoformat()},
+        counters={
+            "total": 5,
+            "at": (datetime.now(UTC) - timedelta(days=3)).isoformat(),
+        },
     )
     assert res["counters_stored"] == 0
 
@@ -241,13 +257,18 @@ async def test_analytics_read_exact_counters_not_the_sample(
     await db_session.commit()
     h = await _token(db_session, None)
     r = await client.post(
-        "/api/v1/logs/dns-queries/analytics", json={"server_id": str(server.id)}, headers=h
+        "/api/v1/logs/dns-queries/analytics",
+        json={"server_id": str(server.id)},
+        headers=h,
     )
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["sampled"] is True and body["sample_rate"] == 100
     assert body["total_queries"] == 10_000
-    assert {x["key"]: x["count"] for x in body["qtype_distribution"]} == {"A": 9000, "AAAA": 1000}
+    assert {x["key"]: x["count"] for x in body["qtype_distribution"]} == {
+        "A": 9000,
+        "AAAA": 1000,
+    }
     assert body["top_qnames"][0] == {"key": "a.example.test", "count": 7000}
     assert body["top_clients"] == [{"key": "10.1.2.3", "count": 10_000}]
     rc = {x["key"]: x["count"] for x in body["rcode_distribution"]}
@@ -264,12 +285,16 @@ async def test_unsampled_analytics_are_unchanged(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
     server = await _server(db_session)
-    await _ingest(db_session, server, lines=[_q(1, "a.example.test"), _q(2, "a.example.test")])
+    await _ingest(
+        db_session, server, lines=[_q(1, "a.example.test"), _q(2, "a.example.test")]
+    )
     await db_session.commit()
     h = await _token(db_session, None)
     body = (
         await client.post(
-            "/api/v1/logs/dns-queries/analytics", json={"server_id": str(server.id)}, headers=h
+            "/api/v1/logs/dns-queries/analytics",
+            json={"server_id": str(server.id)},
+            headers=h,
         )
     ).json()
     assert body["sampled"] is False and body["total_queries"] == 2
@@ -286,13 +311,19 @@ async def test_analytics_counters_respect_the_callers_scope(
             s,
             lines=[_q(1, "a.example.test")],
             sample_rate=10,
-            counters={"total": n, "at": (datetime.now(UTC) - timedelta(minutes=1)).isoformat()},
+            counters={
+                "total": n,
+                "at": (datetime.now(UTC) - timedelta(minutes=1)).isoformat(),
+            },
         )
     await db_session.commit()
     scoped = await _token(
-        db_session, [{"action": "read", "resource_type": "server", "resource_id": str(mine.id)}]
+        db_session,
+        [{"action": "read", "resource_type": "server", "resource_id": str(mine.id)}],
     )
-    body = (await client.post("/api/v1/logs/dns-queries/analytics", json={}, headers=scoped)).json()
+    body = (
+        await client.post("/api/v1/logs/dns-queries/analytics", json={}, headers=scoped)
+    ).json()
     assert body["total_queries"] == 10
     nobody = await _token(db_session, [])
     r = await client.post("/api/v1/logs/dns-queries/analytics", json={}, headers=nobody)
@@ -307,7 +338,18 @@ async def test_option_roundtrips_validates_and_reaches_the_bundle(
     h = await _token(db_session, None)
     url = f"/api/v1/dns/groups/{server.group_id}/options"
     assert (await client.get(url, headers=h)).json()["query_log_sample_rate"] == 1
-    assert (await client.put(url, json={"query_log_sample_rate": 0}, headers=h)).status_code == 422
+    # Sampling off ships no key at all, so an upgrade leaves the bundle bytes alone.
+    assert (
+        "query_log_sample_rate"
+        not in (await build_config_bundle(db_session, server))["options"]
+    )
+    assert (
+        "query_log_sample_rate"
+        not in (await render_bundle_body(db_session, server)).body["options"]
+    )
+    assert (
+        await client.put(url, json={"query_log_sample_rate": 0}, headers=h)
+    ).status_code == 422
     r = await client.put(
         url, json={"query_log_enabled": True, "query_log_sample_rate": 25}, headers=h
     )
@@ -316,7 +358,9 @@ async def test_option_roundtrips_validates_and_reaches_the_bundle(
     opts = (
         (
             await db_session.execute(
-                select(DNSServerOptions).where(DNSServerOptions.group_id == server.group_id)
+                select(DNSServerOptions).where(
+                    DNSServerOptions.group_id == server.group_id
+                )
             )
         )
         .scalars()
@@ -325,6 +369,8 @@ async def test_option_roundtrips_validates_and_reaches_the_bundle(
     assert opts.query_log_sample_rate == 25
     bundle = await build_config_bundle(db_session, server)
     assert bundle["options"]["query_log_sample_rate"] == 25
+    rendered = await render_bundle_body(db_session, server)
+    assert rendered.body["options"]["query_log_sample_rate"] == 25
 
 
 async def test_top_dns_clients_report_sums_weights(db_session: AsyncSession) -> None:
