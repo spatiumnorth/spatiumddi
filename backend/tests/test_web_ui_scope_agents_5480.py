@@ -12,7 +12,11 @@ import uuid
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.appliance import APPLIANCE_STATE_APPROVED, Appliance
+from app.models.appliance import (
+    APPLIANCE_STATE_APPROVED,
+    APPLIANCE_STATE_PENDING_APPROVAL,
+    Appliance,
+)
 from app.models.dhcp import DHCPServer
 from app.models.dns import DNSServer, DNSServerGroup
 from app.services.appliance.web_ui_scope import effective_web_ui_cidrs
@@ -32,26 +36,38 @@ async def _seed(db: AsyncSession) -> None:
             last_seen_ip="198.51.100.7",
         )
     )
-    db.add(DHCPServer(name="k1", driver="kea", host="203.0.113.9", port=67))
+    db.add(
+        DHCPServer(
+            name="k1",
+            driver="kea",
+            host="k1",
+            port=67,
+            agent_approved=True,
+            last_seen_ip="203.0.113.9",
+        )
+    )
     for name, kw in (
         ("a1", {"node_ips": ["192.0.2.11", "2001:db8::11"]}),
         ("a2", {"last_seen_ip": "192.0.2.12"}),
         ("a3", {"node_ip": "192.0.2.13", "last_seen_ip": "10.42.0.5"}),
     ):
-        der = os.urandom(32)
-        db.add(
-            Appliance(
-                id=uuid.uuid4(),
-                hostname=name,
-                public_key_der=der,
-                public_key_fingerprint=hashlib.sha256(der).hexdigest(),
-                state=APPLIANCE_STATE_APPROVED,
-                deployment_kind="appliance",
-                appliance_variant="application",
-                **kw,
-            )
-        )
+        _appliance(db, name, state=APPLIANCE_STATE_APPROVED, **kw)
     await db.flush()
+
+
+def _appliance(db: AsyncSession, name: str, **kw: object) -> None:
+    der = os.urandom(32)
+    db.add(
+        Appliance(
+            id=uuid.uuid4(),
+            hostname=name,
+            public_key_der=der,
+            public_key_fingerprint=hashlib.sha256(der).hexdigest(),
+            deployment_kind="appliance",
+            appliance_variant="application",
+            **kw,
+        )
+    )
 
 
 async def test_agents_and_appliances_join_the_allowlist(db_session: AsyncSession) -> None:
@@ -103,3 +119,83 @@ async def test_render_inputs_carry_agents_only_when_scoped(db_session: AsyncSess
     await db_session.flush()
     inputs = await firewall_render_inputs(db_session, appliance)
     assert inputs["web_ui_allowed_cidrs"] == []
+
+
+async def test_unadmitted_rows_do_not_widen(db_session: AsyncSession) -> None:
+    """A pending or revoked registration, an unapproved agent, and an
+    agentless server's ``host`` (an address the control plane dials, never one
+    that calls in) must not open 80/443."""
+    from datetime import UTC, datetime
+
+    group = DNSServerGroup(name=f"g-{uuid.uuid4().hex[:6]}")
+    db_session.add(group)
+    await db_session.flush()
+    db_session.add(
+        DNSServer(
+            group_id=group.id,
+            name="pending-dns",
+            driver="bind9",
+            host="pending-dns",
+            port=53,
+            pending_approval=True,
+            last_seen_ip="198.51.100.21",
+        )
+    )
+    db_session.add(
+        DNSServer(
+            group_id=group.id,
+            name="win",
+            driver="windows_dns",
+            host="198.51.100.22",
+            port=53,
+        )
+    )
+    db_session.add(
+        DHCPServer(
+            name="unapproved",
+            driver="kea",
+            host="198.51.100.23",
+            port=67,
+            agent_approved=False,
+            last_seen_ip="198.51.100.24",
+        )
+    )
+    _appliance(
+        db_session,
+        "pending",
+        state=APPLIANCE_STATE_PENDING_APPROVAL,
+        last_seen_ip="198.51.100.25",
+    )
+    _appliance(
+        db_session,
+        "revoked",
+        state=APPLIANCE_STATE_APPROVED,
+        revoked_at=datetime.now(UTC),
+        node_ip="198.51.100.26",
+    )
+    await db_session.flush()
+    assert await effective_web_ui_cidrs(db_session, ["10.9.0.0/24"]) == ["10.9.0.0/24"]
+
+
+async def test_covered_and_pod_addresses_add_nothing(db_session: AsyncSession) -> None:
+    """An agent already inside the operator's ranges, or an in-cluster agent
+    reporting its pod address, must not grow (and churn) the rendered list."""
+    group = DNSServerGroup(name=f"g-{uuid.uuid4().hex[:6]}")
+    db_session.add(group)
+    await db_session.flush()
+    for name, ip in (("inside", "10.9.0.40"), ("pod", "10.42.3.7"), ("svc", "10.43.0.9")):
+        db_session.add(
+            DNSServer(
+                group_id=group.id, name=name, driver="bind9", host=name, port=53, last_seen_ip=ip
+            )
+        )
+    _appliance(
+        db_session,
+        "cp",
+        state=APPLIANCE_STATE_APPROVED,
+        node_ip="10.9.0.5",
+        pod_cidr="10.42.0.0/16,2001:db8:42::/56",
+        service_cidr="10.43.0.0/16",
+    )
+    await db_session.flush()
+    assert await effective_web_ui_cidrs(db_session, ["10.9.0.0/24"]) == ["10.9.0.0/24"]

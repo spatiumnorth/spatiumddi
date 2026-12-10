@@ -3824,6 +3824,15 @@ async def _supervisor_heartbeat(
             "unattended_upgrades_enabled": True,
         }
     )
+    # #5480 — resolved once: the server render below and the response's
+    # ``web_ui_allowed_cidrs`` (the in-pod fallback render + the VIP's
+    # loadBalancerSourceRanges) must carry the same list, and two reads could
+    # straddle another agent's heartbeat commit.
+    effective_web_ui = (
+        await effective_web_ui_cidrs(db, list(cfg_row.web_ui_allowed_cidrs or []))
+        if cfg_row
+        else []
+    )
     # #285 Phase 2a — server-side firewall render. Same inputs the in-pod
     # renderer consumes (byte-identical body). Gated on the firewall_enabled
     # master switch (default off → disabled-shape block → supervisor keeps
@@ -3840,11 +3849,7 @@ async def _supervisor_heartbeat(
         vip_configured=bool(metallb_vip),
         firewall_enabled=bool(cfg_row.firewall_enabled) if cfg_row else False,
         appliance_id=row.id,
-        web_ui_allowed_cidrs=(
-            await effective_web_ui_cidrs(db, list(cfg_row.web_ui_allowed_cidrs or []))
-            if cfg_row
-            else []
-        ),
+        web_ui_allowed_cidrs=effective_web_ui,
         # #1009 — the EFFECTIVE ssh scope, not the typed list: empty unless
         # the operator turned lockdown on. Non-empty is what retires the
         # baked port-22 floor, so it must be resolved in exactly one place
@@ -3971,11 +3976,7 @@ async def _supervisor_heartbeat(
         cluster_peer_cidrs=cluster_peer_cidrs,
         firewall_pod_cidrs=firewall_pod_cidrs,
         firewall_service_cidrs=firewall_service_cidrs,
-        web_ui_allowed_cidrs=(
-            await effective_web_ui_cidrs(db, list(cfg_row.web_ui_allowed_cidrs or []))
-            if cfg_row
-            else []
-        ),
+        web_ui_allowed_cidrs=effective_web_ui,
         # #1009 — the EFFECTIVE ssh scope, not the typed list: empty unless
         # the operator turned lockdown on. Non-empty is what retires the
         # baked port-22 floor, so it must be resolved in exactly one place
