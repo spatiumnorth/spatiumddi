@@ -421,6 +421,26 @@ def body_opens_cluster_ports(body: str) -> bool:
     return all(_accept_rules_for_port(body, p) for p in _CLUSTER_PORTS)
 
 
+def body_is_structurally_safe(body: str, row_peers: Iterable[Any] | None) -> bool:
+    """The no-network short-circuit both dispatch paths take before probing.
+
+    True when the body opens 2380, 6443 and 10250 AND admits every peer the
+    control plane shipped (``cluster_peer_cidrs``) on each. Both renderers
+    build the peer and kubeapi rules from that same set, so a healthy body
+    always passes and costs no apiserver read. #5481: checking the ports
+    alone let a fleet body with builtin rule 10 disabled and a
+    ``firewall_extra`` line opening 2380 to one address skip the guard
+    entirely, because 6443 (kubeapi) and 10250 (kubelet rule) were still
+    there. A False here only means "probe membership and decide with
+    would_self_partition", never a refusal by itself.
+    """
+    if not body_opens_cluster_ports(body):
+        return False
+    # Non-strings are dropped exactly as the renderer's _validated_cidrs drops
+    # them, so an entry it never rendered cannot read as an uncovered peer.
+    return body_covers_peers(body, [p for p in (row_peers or []) if isinstance(p, str)])
+
+
 def _peer_covered(body: str, port: int, peer: str) -> bool:
     """Is `peer` (a host CIDR) inside the source scope of some accept rule for
     `port`? A rule with no saddr clause is open to every source."""

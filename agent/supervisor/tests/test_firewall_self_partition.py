@@ -901,3 +901,115 @@ def test_the_real_renderer_body_covers_its_own_peers() -> None:
     ).body
     assert fpa.body_opens_cluster_ports(body) is True
     assert fpa.body_covers_peers(body, PEERS) is True
+
+
+# ── #5481 — the no-network short-circuit must check the peers too ────────────
+#
+# A fleet body with builtin rule 10 (k3s-peer) disabled and a firewall_extra line
+# opening 2380 to one peer still has 6443 (kubeapi rule, peers ∪ pod ∪ svc) and
+# 10250 (kubelet rule, pod ∪ svc). A ports-only short-circuit waved it through
+# without ever reading membership, so the other peer stayed shut out of raft.
+ROW_PEERS = ["192.168.0.199/32", "192.168.0.125/32"]
+NO_PEER_RULE_BODY = """\
+tcp dport 22 accept comment "mgmt-ssh"
+ip saddr { 10.42.0.0/16, 10.43.0.0/16, 192.168.0.125/32, 192.168.0.199/32 } \
+tcp dport 6443 accept comment "kubeapi-v4"
+ip saddr { 10.42.0.0/16, 10.43.0.0/16 } tcp dport 10250 accept comment "kubelet-v4"
+ip saddr { 192.168.0.199 } tcp dport 2380 accept
+"""
+
+
+def test_a_body_open_to_one_peer_is_not_waved_through_on_the_server_path(
+    monkeypatch, tmp_path
+) -> None:
+    import structlog
+
+    heartbeat, appliance_state, _t = _wire_bundle(
+        monkeypatch,
+        tmp_path,
+        is_member=True,
+        live_members=["192.168.0.199", "192.168.0.133", "192.168.0.125"],
+    )
+    assert fpa.body_opens_cluster_ports(NO_PEER_RULE_BODY) is True
+    assert (
+        heartbeat._server_firewall_body_is_usable(
+            _bundle(NO_PEER_RULE_BODY),
+            structlog.get_logger("t"),
+            cluster_peer_cidrs=ROW_PEERS,
+        )
+        is False
+    )
+    state = appliance_state.read_firewall_state()
+    assert state and state["source"] == "control-plane"
+
+
+def test_dispatch_falls_back_when_the_server_body_admits_one_peer(
+    monkeypatch, tmp_path
+) -> None:
+    heartbeat, _as, trigger = _wire_bundle(
+        monkeypatch,
+        tmp_path,
+        is_member=True,
+        live_members=["192.168.0.199", "192.168.0.133", "192.168.0.125"],
+    )
+    _dispatch(heartbeat, NO_PEER_RULE_BODY, ROW_PEERS)
+    text = trigger.read_text()
+    assert not text.startswith("fleet-hash-1\n"), "the one-peer server body was used"
+    assert fpa.body_covers_peers(text, ROW_PEERS)
+
+
+def test_the_real_fleet_render_with_row_peers_never_probes(monkeypatch, tmp_path) -> None:
+    """The renderer builds the peer and kubeapi rules from the row's peer set,
+    so the healthy body passes the short-circuit without an apiserver read."""
+    import structlog
+
+    from spatium_supervisor.firewall_renderer import render_drop_in
+
+    heartbeat, _as, _t = _wire(monkeypatch, tmp_path, is_member=True, live_members=None)
+    calls = {"n": 0}
+
+    def counted():
+        calls["n"] += 1
+        return True
+
+    monkeypatch.setattr(fpa, "_etcd_membership_uncached", counted)
+    for peers in (ROW_PEERS, ROW_PEERS + ["fd00::7/128"]):
+        body = render_drop_in(
+            {"roles": ["dns-bind9"]},
+            peers,
+            pod_cidrs=["10.42.0.0/16"],
+            service_cidrs=["10.43.0.0/16"],
+            cp_member_count=3,
+        ).body
+        assert (
+            heartbeat._server_firewall_body_is_usable(
+                _bundle(body), structlog.get_logger("t"), cluster_peer_cidrs=peers
+            )
+            is True
+        )
+    assert calls["n"] == 0
+
+
+def test_a_single_node_body_with_no_row_peers_never_probes(monkeypatch, tmp_path) -> None:
+    import structlog
+
+    from spatium_supervisor.firewall_renderer import render_drop_in
+
+    # The cluster is readable and lists only this node (read_node_ips above).
+    heartbeat, _as, _t = _wire(
+        monkeypatch, tmp_path, is_member=True, live_members=["192.168.0.133"]
+    )
+    body = render_drop_in(
+        {"roles": ["dns-bind9"]},
+        [],
+        pod_cidrs=["10.42.0.0/16"],
+        service_cidrs=["10.43.0.0/16"],
+    ).body
+    # No 2380 on a one-node body: the sole-member exemption, not the
+    # short-circuit, is what lets it through.
+    assert (
+        heartbeat._server_firewall_body_is_usable(
+            _bundle(body), structlog.get_logger("t"), cluster_peer_cidrs=[]
+        )
+        is True
+    )

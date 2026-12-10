@@ -6833,10 +6833,13 @@ function PortConflictBanner({
 
 /**
  * The supervisor refused to apply a firewall drop-in that would have closed
- * etcd's raft peer port on this node while k3s still labels it an etcd member.
+ * etcd (2380), the API server (6443) or the kubelet (10250) to a live peer on
+ * this node while k3s still labels it an etcd member (6443 / 10250 since #5481).
  *
- * This is a row-vs-reality divergence: the control plane believes the node is
+ * Usually a row-vs-reality divergence: the control plane believes the node is
  * not a cluster member and keeps re-rendering a peer-less body from that belief.
+ * Since #5481 it can also be an operator rule change (a disabled built-in
+ * control-plane rule, a narrow firewall_extra line).
  * The supervisor blocks it (a stale peer rule only over-permits to real cluster
  * members; applying the body would drop a voting member out of raft), but the
  * divergence itself only an operator can fix — hence a persistent banner rather
@@ -6855,14 +6858,18 @@ function FirewallRefusalBanner({ row }: { row: ApplianceRow }) {
         <AlertCircle className="mt-0.5 h-4 w-4 flex-shrink-0 text-amber-700 dark:text-amber-300" />
         <div>
           <p className="font-medium text-amber-700 dark:text-amber-300">
-            Firewall blocked — it would have partitioned this node from etcd
+            Firewall blocked — it would have cut this node off from its cluster
           </p>
           <p className="mt-1 text-muted-foreground">
-            The supervisor rejected {source} because it did not open etcd&apos;s
-            peer port, while k3s still reports this node as an etcd member. The
-            node is running its last-good ruleset. This means this
+            The supervisor rejected {source} because it did not open etcd
+            (2380), the API server (6443) and the kubelet (10250) to every live
+            control-plane peer, while k3s still reports this node as an etcd
+            member. The node is running its last-good ruleset. Either a fleet or
+            appliance firewall change (a disabled built-in control-plane rule, a
+            narrow firewall_extra line) closed one of those ports, or this
             appliance&apos;s stored cluster role disagrees with the live cluster
-            — re-check its role assignment, or clear a stuck cluster transition.
+            — re-check the firewall rules and its role assignment, or clear a
+            stuck cluster transition.
           </p>
           {state.reason ? (
             <p className="mt-2 font-mono text-[11px] text-muted-foreground">
