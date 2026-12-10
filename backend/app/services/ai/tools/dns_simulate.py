@@ -12,7 +12,7 @@ from app.models.auth import User
 from app.services.ai.tools.base import register_tool
 from app.services.dns.simulate import SimulationError, simulate_query
 
-_NEEDS = ("dns_group", "dns_zone", "dns_record")
+_NEEDS = ("dns_group", "dns_zone", "dns_record", "dns_blocklist")
 
 
 class SimulateDNSQueryArgs(BaseModel):

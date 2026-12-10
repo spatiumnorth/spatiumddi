@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import create_access_token, hash_password
@@ -300,7 +301,11 @@ async def test_authoritative_nodata_nxdomain_cname_and_soft_deleted_zone(
         db_session, group_id=g.id, client_ip="10.0.0.1", qname=n, qtype=t
     )
     cn = await sim("www.z.test")
-    assert cn.answers == ["www.z.test. 3600 IN CNAME web", "web.z.test. 3600 IN A 192.0.2.3"]
+    # a relative CNAME target is read relative to the apex, as the zone file does
+    assert cn.answers == [
+        "www.z.test. 3600 IN CNAME web.z.test.",
+        "web.z.test. 3600 IN A 192.0.2.3",
+    ]
     assert (await sim("web.z.test", "AAAA")).rcode == "NOERROR"
     assert (await sim("web.z.test", "AAAA")).answers == []
     assert (await sim("nope.z.test")).rcode == "NXDOMAIN"
@@ -309,6 +314,196 @@ async def test_authoritative_nodata_nxdomain_cname_and_soft_deleted_zone(
     await db_session.flush()
     gone = await sim("www.z.test")
     assert gone.zone is None and gone.disposition == "recursion"
+
+
+# ── semantics checked against a live named 9.20 (#4726 validation) ───────────
+
+
+@pytest.mark.asyncio
+async def test_rpz_is_not_applied_without_recursion(db_session: AsyncSession) -> None:
+    """BIND applies response policy only to queries it would recurse for, even
+    to a name a local zone holds: a ``recursion no`` view answers the zone."""
+    g = await _group(db_session)
+    await _view(db_session, g, "auth", ["10.9.0.0/16"], 0, recursion=False)
+    await _view(db_session, g, "rec", ["any"], 1, recursion=True)
+    for v in ("auth", "rec"):
+        view = (await db_session.execute(select(DNSView).where(DNSView.name == v))).scalar_one()
+        await _zone(db_session, g, "corp.test.", view, [("bad", "A", "192.0.2.9")])
+    await _blocklist(db_session, "ads", [("bad.corp.test", False)], groups=[g])
+
+    off = await simulate_query(
+        db_session, group_id=g.id, client_ip="10.9.0.1", qname="bad.corp.test"
+    )
+    assert off.view == "auth" and off.rcode == "NOERROR" and off.rpz is None
+    assert off.answers == ["bad.corp.test. 3600 IN A 192.0.2.9"]
+    assert [x.outcome for x in off.steps if x.stage == "rpz"] == ["not applied"]
+    on = await simulate_query(
+        db_session, group_id=g.id, client_ip="10.1.1.1", qname="bad.corp.test"
+    )
+    assert on.view == "rec" and on.rcode == "NXDOMAIN" and on.rpz is not None
+
+
+@pytest.mark.asyncio
+async def test_recursion_and_cache_acls_decide_rpz_and_unknown_names(
+    db_session: AsyncSession,
+) -> None:
+    g = await _group(db_session)
+    db_session.add(
+        DNSServerOptions(group_id=g.id, recursion_enabled=True, allow_recursion=["10.0.0.0/8"])
+    )
+    await _zone(db_session, g, "corp.test.", None, [("bad", "A", "192.0.2.9")])
+    await _blocklist(
+        db_session, "ads", [("bad.corp.test", False), ("evil.test", False)], groups=[g]
+    )
+    await db_session.flush()
+
+    outside = await simulate_query(
+        db_session, group_id=g.id, client_ip="198.51.100.7", qname="bad.corp.test"
+    )
+    # allow-recursion (and so the cache ACL it implies) excludes the client: the
+    # zone answers unrewritten, and a name no zone holds is REFUSED
+    assert outside.rcode == "NOERROR" and outside.rpz is None
+    refused = await simulate_query(
+        db_session, group_id=g.id, client_ip="198.51.100.7", qname="evil.test"
+    )
+    assert refused.rcode == "REFUSED" and refused.rpz is None
+    inside = await simulate_query(
+        db_session, group_id=g.id, client_ip="10.1.1.1", qname="evil.test"
+    )
+    assert inside.rcode == "NXDOMAIN" and inside.rpz is not None
+
+    # a cache ACL that admits the client but not allow-recursion: no recursion,
+    # but the server answers from its cache / hints with a referral
+    g2 = await _group(db_session)
+    db_session.add(
+        DNSServerOptions(
+            group_id=g2.id,
+            recursion_enabled=True,
+            allow_recursion=["10.0.0.0/8"],
+            allow_query_cache=["198.51.100.0/24"],
+        )
+    )
+    await db_session.flush()
+    ref = await simulate_query(
+        db_session, group_id=g2.id, client_ip="198.51.100.7", qname="example.org"
+    )
+    assert ref.rcode == "NOERROR" and ref.disposition == "delegation"
+    assert "referral to the root hints" in ref.steps[-1].reason
+
+
+@pytest.mark.asyncio
+async def test_allow_query_guards_zones_not_unknown_names(db_session: AsyncSession) -> None:
+    g = await _group(db_session)
+    await _view(db_session, g, "v", ["any"], 0, allow_query=["10.1.0.0/16"])
+    view = (await db_session.execute(select(DNSView).where(DNSView.group_id == g.id))).scalar_one()
+    await _zone(db_session, g, "corp.test.", view, [("www", "A", "192.0.2.9")])
+    await _blocklist(db_session, "ads", [("evil.test", False)], groups=[g])
+    await db_session.flush()
+
+    denied = await simulate_query(
+        db_session, group_id=g.id, client_ip="10.2.0.1", qname="www.corp.test"
+    )
+    assert denied.rcode == "REFUSED" and denied.steps[-1].stage == "allow_query"
+    # the same client is still rewritten for a name no zone holds
+    blocked = await simulate_query(
+        db_session, group_id=g.id, client_ip="10.2.0.1", qname="evil.test"
+    )
+    assert blocked.rcode == "NXDOMAIN" and blocked.rpz is not None
+
+
+@pytest.mark.asyncio
+async def test_cname_into_another_zone_of_the_view_is_chased_only_with_recursion(
+    db_session: AsyncSession,
+) -> None:
+    g = await _group(db_session)
+    await _view(db_session, g, "rec", ["10.1.0.0/16"], 0, recursion=True)
+    await _view(db_session, g, "auth", ["any"], 1, recursion=False)
+    for v in ("rec", "auth"):
+        view = (await db_session.execute(select(DNSView).where(DNSView.name == v))).scalar_one()
+        await _zone(db_session, g, "a.test.", view, [("x", "CNAME", "www.b.test.")])
+        await _zone(db_session, g, "b.test.", view, [("www", "A", "192.0.2.5")])
+    chased = await simulate_query(db_session, group_id=g.id, client_ip="10.1.0.1", qname="x.a.test")
+    assert chased.answers == [
+        "x.a.test. 3600 IN CNAME www.b.test.",
+        "www.b.test. 3600 IN A 192.0.2.5",
+    ]
+    alone = await simulate_query(
+        db_session, group_id=g.id, client_ip="203.0.113.1", qname="x.a.test"
+    )
+    assert alone.answers == ["x.a.test. 3600 IN CNAME www.b.test."]
+
+
+@pytest.mark.asyncio
+async def test_rpz_redirect_target_in_a_local_zone_is_chased(db_session: AsyncSession) -> None:
+    g = await _group(db_session)
+    await _zone(db_session, g, "safe.test.", None, [("www", "A", "192.0.2.77")])
+    bl = await _blocklist(db_session, "safe", [], groups=[g])
+    db_session.add(
+        DNSBlockListEntry(
+            list_id=bl.id,
+            domain="search.test",
+            is_wildcard=False,
+            entry_type="redirect",
+            target="www.safe.test",
+        )
+    )
+    await db_session.flush()
+    r = await simulate_query(db_session, group_id=g.id, client_ip="10.0.0.1", qname="search.test")
+    assert r.answers == [
+        "search.test. 60 IN CNAME www.safe.test.",
+        "www.safe.test. 3600 IN A 192.0.2.77",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_delegation_is_followed_with_recursion_and_referred_without(
+    db_session: AsyncSession,
+) -> None:
+    g = await _group(db_session)
+    await _view(db_session, g, "rec", ["10.1.0.0/16"], 0, recursion=True)
+    await _view(db_session, g, "auth", ["any"], 1, recursion=False)
+    for v in ("rec", "auth"):
+        view = (await db_session.execute(select(DNSView).where(DNSView.name == v))).scalar_one()
+        await _zone(
+            db_session,
+            g,
+            "corp.test.",
+            view,
+            [("sub", "NS", "ns.sub.corp.test."), ("ns.sub", "A", "10.9.9.9")],
+        )
+    rec = await simulate_query(
+        db_session, group_id=g.id, client_ip="10.1.0.1", qname="x.sub.corp.test"
+    )
+    assert rec.disposition == "recursion" and rec.answers == []
+    ref = await simulate_query(
+        db_session, group_id=g.id, client_ip="203.0.113.1", qname="x.sub.corp.test"
+    )
+    assert ref.disposition == "delegation"
+    assert ref.answers == ["sub.corp.test. 3600 IN NS ns.sub.corp.test."]
+
+
+@pytest.mark.asyncio
+async def test_owners_are_verbatim_and_the_apex_is_generated(db_session: AsyncSession) -> None:
+    g = await _group(db_session)
+    await _zone(db_session, g, "corp.test.", None, [("dup.corp.test", "A", "192.0.2.7")])
+    # the agent writes owners verbatim: no trailing dot means relative to the apex
+    dup = await simulate_query(
+        db_session, group_id=g.id, client_ip="10.0.0.1", qname="dup.corp.test"
+    )
+    assert dup.rcode == "NXDOMAIN"
+    dbl = await simulate_query(
+        db_session, group_id=g.id, client_ip="10.0.0.1", qname="dup.corp.test.corp.test"
+    )
+    assert dbl.answers == ["dup.corp.test.corp.test. 3600 IN A 192.0.2.7"]
+    # the SOA / apex NS and the ns1 placeholder glue are generated by the agent
+    ns1 = await simulate_query(
+        db_session, group_id=g.id, client_ip="10.0.0.1", qname="ns1.corp.test"
+    )
+    assert ns1.answers == ["ns1.corp.test. 3600 IN A 127.0.0.1"]
+    soa = await simulate_query(
+        db_session, group_id=g.id, client_ip="10.0.0.1", qname="corp.test", qtype="SOA"
+    )
+    assert soa.rcode == "NOERROR" and "generated by the agent" in soa.steps[-1].reason
 
 
 @pytest.mark.asyncio
@@ -353,8 +548,8 @@ async def test_rest_route_needs_every_dns_read_type(
 ) -> None:
     g = await _group(db_session)
     await _zone(db_session, g, "api.test.", None, [("www", "A", "192.0.2.50")])
-    full = await _holder(db_session, ["dns_group", "dns_zone", "dns_record"])
-    partial = await _holder(db_session, ["dns_group", "dns_zone"])
+    full = await _holder(db_session, ["dns_group", "dns_zone", "dns_record", "dns_blocklist"])
+    partial = await _holder(db_session, ["dns_group", "dns_zone", "dns_record"])
     await db_session.commit()
 
     url = "/api/v1/dns/tools/simulate"

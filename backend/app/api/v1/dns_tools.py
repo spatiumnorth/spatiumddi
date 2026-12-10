@@ -36,8 +36,10 @@ from app.services.nettools.schemas import assert_target_allowed
 _DNS_TOOLS_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "POST /tools/propagation-check": ("dns_record",),
     "GET /tools/default-resolvers": ("dns_record",),
-    # #4726: reads the group's views + ACLs, zones, records and blocklists.
-    "GET /tools/simulate": ("dns_group", "dns_zone", "dns_record"),
+    # #4726: reads the group's views + ACLs, zones, records and blocklists; the
+    # response names blocklist rules, which ``dns_blocklist`` read gates
+    # everywhere else.
+    "GET /tools/simulate": ("dns_group", "dns_zone", "dns_record", "dns_blocklist"),
 }
 _DNS_TOOLS_GATE = require_route_types(_DNS_TOOLS_ROUTE_TYPES, "/dns")
 
