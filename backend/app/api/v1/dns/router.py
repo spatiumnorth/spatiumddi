@@ -108,6 +108,7 @@ from app.models.appliance import ApplianceCertificate
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dns import (
+    DEFAULT_ALLOW_QUERY_CACHE,
     DEFAULT_ALLOW_RECURSION,
     DNS_TTL_MAX,
     DNSSEC_ALGORITHMS,
@@ -161,6 +162,7 @@ from app.services.dns import (
     dnssec_policy_support,
     dnssec_signers,
     option_support,
+    technitium_api_apex,
     technitium_api_scope,
 )
 from app.services.dns.agent_instance import duplicate_active as duplicate_agent_active
@@ -576,6 +578,12 @@ _DRIVER_GATED_RECORD_TYPES: dict[str, frozenset[str]] = {
     # agentless one translates all three in both directions via
     # ``app.services.technitium.rdata``.
     "SVCB": frozenset({"bind9", "powerdns", "technitium", "technitium_api"}),
+    # LOC is rendered only by the zone-file / pdns writers. Technitium has no
+    # structured LOC parameters (only raw ``rdata`` hex, which neither driver
+    # sends), the Windows driver formats no LOC for RFC 2136, and the hosted
+    # providers advertise none, so on any of them the create returned 201 and
+    # the op then failed for good (#1778).
+    "LOC": frozenset({"bind9", "powerdns"}),
     "HTTPS": frozenset({"bind9", "powerdns", "technitium", "technitium_api"}),
     "DNAME": frozenset({"bind9", "powerdns", "technitium", "technitium_api"}),
 }
@@ -825,6 +833,11 @@ class ServerGroupResponse(BaseModel):
     # which cannot do them (Technitium). Existing groups keep rendering as
     # before; this is the visible warning.
     catalog_unsupported_warning: str | None = None
+    # #3578 — set when catalog zones are on for a group that has views. A BIND9
+    # catalog zone is a top-level zone, which named refuses next to views, so
+    # the agent publishes no catalog for such a group; this is the visible
+    # warning rather than a silently absent catalog.
+    catalog_views_warning: str | None = None
     # #1784 — set when the group holds an experimental ``technitium_api``
     # server, and says where an already-existing group falls outside the
     # supported scope (second server, pools). #4565 — also set when the group
@@ -850,6 +863,7 @@ class ServerGroupResponse(BaseModel):
         g: DNSServerGroup,
         drivers: list[str] | None = None,
         warnings: list[str] | None = None,
+        has_views: bool = False,
     ) -> ServerGroupResponse:
         return cls(
             id=g.id,
@@ -869,6 +883,11 @@ class ServerGroupResponse(BaseModel):
                 if g.catalog_zones_enabled and set(drivers or []) & CATALOG_UNSUPPORTED_DRIVERS
                 else None
             ),
+            catalog_views_warning=(
+                CATALOG_VIEWS_WARNING
+                if g.catalog_zones_enabled and has_views and "bind9" in (drivers or [])
+                else None
+            ),
             scope_warnings=list(warnings or []),
             unapplied_fields={
                 field: OptionSupportEntry(**entry)
@@ -879,6 +898,23 @@ class ServerGroupResponse(BaseModel):
             created_at=g.created_at,
             modified_at=g.modified_at,
         )
+
+
+CATALOG_VIEWS_WARNING = (
+    "Catalog zones are on, but this group has DNS views. BIND9 does not allow "
+    "a catalog zone next to views, so no catalog is published for this group. "
+    "Remove the views or turn catalog zones off."
+)
+
+
+async def _groups_with_views(db: DB, group_ids: list[uuid.UUID]) -> set[uuid.UUID]:
+    """Which of these groups hold at least one DNS view, in ONE query (#3578)."""
+    if not group_ids:
+        return set()
+    rows = await db.execute(
+        select(DNSView.group_id).where(DNSView.group_id.in_(group_ids)).distinct()
+    )
+    return {gid for (gid,) in rows.all()}
 
 
 async def _drivers_by_group(db: DB, group_ids: list[uuid.UUID]) -> dict[uuid.UUID, list[str]]:
@@ -1372,6 +1408,8 @@ class ServerOptionsUpdate(BaseModel):
     # Encrypted transports (issue #50)
     dot_enabled: bool | None = None
     dot_port: int | None = Field(default=None, ge=1, le=65535)
+    # #3568 — serve zone transfers over the DoT listener only (XoT).
+    allow_transfer_tls_only: bool | None = None
     doh_enabled: bool | None = None
     doh_port: int | None = Field(default=None, ge=1, le=65535)
     # max_length mirrors the column widths (String(128) / String(255)) so an
@@ -1516,6 +1554,7 @@ class ServerOptionsResponse(BaseModel):
     dnsdist_dynblock_seconds: int
     dot_enabled: bool
     dot_port: int
+    allow_transfer_tls_only: bool = False
     doh_enabled: bool
     doh_port: int
     doh_path: str
@@ -1611,6 +1650,22 @@ class ViewCreate(BaseModel):
     # View-level query control overrides (fall back to server-group options if null)
     allow_query: list[str] | None = None
     allow_query_cache: list[str] | None = None
+    # The view's own default forwarders (#3523), BIND9 only. Unset inherits the
+    # group's ``forwarders`` / ``forward_policy``; the transport is the view's own.
+    forwarders: list[str] | None = None
+    forward_policy: str | None = None
+    forward_transport: str = "do53"
+    forward_tls_hostname: str | None = Field(default=None, max_length=255)
+
+    @field_validator("forward_policy")
+    @classmethod
+    def validate_forward_policy(cls, v: str | None) -> str | None:
+        return _validate_view_forward_policy(v)
+
+    @field_validator("forward_tls_hostname")
+    @classmethod
+    def validate_forward_tls_hostname(cls, v: str | None) -> str | None:
+        return _validate_zone_forward_tls_hostname(v)
 
 
 class ViewUpdate(BaseModel):
@@ -1622,6 +1677,20 @@ class ViewUpdate(BaseModel):
     order: int | None = None
     allow_query: list[str] | None = None
     allow_query_cache: list[str] | None = None
+    forwarders: list[str] | None = None
+    forward_policy: str | None = None
+    forward_transport: str | None = None
+    forward_tls_hostname: str | None = Field(default=None, max_length=255)
+
+    @field_validator("forward_policy")
+    @classmethod
+    def validate_forward_policy(cls, v: str | None) -> str | None:
+        return _validate_view_forward_policy(v)
+
+    @field_validator("forward_tls_hostname")
+    @classmethod
+    def validate_forward_tls_hostname(cls, v: str | None) -> str | None:
+        return _validate_zone_forward_tls_hostname(v)
 
 
 class ViewResponse(BaseModel):
@@ -1635,6 +1704,10 @@ class ViewResponse(BaseModel):
     order: int
     allow_query: list[str] | None = None
     allow_query_cache: list[str] | None = None
+    forwarders: list[str] | None = None
+    forward_policy: str | None = None
+    forward_transport: str = "do53"
+    forward_tls_hostname: str | None = None
     # #3551 — set on ``GET /groups/{id}/views`` when the group's estimated
     # named memory is at 80 % or more of its agents' limit: each view that
     # applies a blocklist loads its own copy of it.
@@ -1721,6 +1794,113 @@ def _validate_masters_format(v: list[str] | None) -> list[str]:
     return cleaned
 
 
+class ZoneMasterOptions(BaseModel):
+    """One primary's transfer options on a secondary / stub zone (#3568).
+
+    ``tsig_key`` is the name of a TSIG key of the zone's server group the
+    transfer from this primary is signed with (a Windows DC, an Infoblox grid
+    or an EfficientIP primary refuses an unsigned request). ``tls_hostname``
+    switches the transfer to XFR-over-TLS (RFC 9103) and is the certificate
+    name the primary must present. Both are optional.
+    """
+
+    model_config = {"extra": "forbid"}
+
+    tsig_key: str | None = Field(default=None, max_length=255)
+    tls_hostname: str | None = Field(default=None, max_length=255)
+
+    @field_validator("tsig_key")
+    @classmethod
+    def validate_tsig_key(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        name = v.strip()
+        if not _TSIG_NAME_RE.match(name.lower()):
+            raise ValueError("tsig_key must be a DNS-style TSIG key name (letters, digits, . -)")
+        return name
+
+    @field_validator("tls_hostname")
+    @classmethod
+    def validate_tls_hostname(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        return validate_hostname(v, field="tls_hostname")
+
+
+def _clean_master_options(v: dict[str, ZoneMasterOptions] | None) -> dict[str, ZoneMasterOptions]:
+    """Drop empty entries and normalise the keys the way ``masters`` is held."""
+    out: dict[str, ZoneMasterOptions] = {}
+    for raw, opts in (v or {}).items():
+        key = str(raw).strip()
+        if opts.tsig_key or opts.tls_hostname:
+            out[key] = opts
+    return out
+
+
+def _master_options_dump(v: dict[str, ZoneMasterOptions] | None) -> dict[str, dict[str, str]]:
+    return {
+        k: {f: val for f, val in o.model_dump().items() if val}
+        for k, o in _clean_master_options(v).items()
+    }
+
+
+async def _check_zone_master_options(
+    db: DB,
+    group_id: uuid.UUID,
+    zone_type: str,
+    masters: list[str],
+    options: dict[str, Any],
+) -> None:
+    """422 per-primary options the zone cannot honour (#3568).
+
+    Every key must be one of the zone's masters (an option for a primary the
+    zone does not transfer from would be dead data), the zone must be a
+    secondary / stub, the group must be BIND9 only (PowerDNS signs transfers
+    through zone metadata and has no XFR-over-TLS; the Technitium mapping is
+    unverified), and a named TSIG key must be an operator key of this group:
+    the generated key is the control plane's own write identity and is never
+    offered to a remote primary.
+    """
+    if not options:
+        return
+    if zone_type not in {"secondary", "stub"}:
+        raise HTTPException(
+            422,
+            "master_options apply to secondary and stub zones only (zone_type is "
+            f"{zone_type!r})",
+        )
+    held = set(masters)
+    stray = sorted(k for k in options if k not in held)
+    if stray:
+        raise HTTPException(
+            422, f"master_options names {stray[0]!r}, which is not one of the zone's masters"
+        )
+    drivers = await _group_driver_names(db, group_id)
+    if any(d != "bind9" for d in drivers):
+        raise HTTPException(
+            422,
+            "a per-primary TSIG key or TLS hostname is rendered by BIND9 only; this group has "
+            f"{', '.join(sorted(set(drivers) - {'bind9'}))} servers",
+        )
+    wanted = {o["tsig_key"] for o in options.values() if o.get("tsig_key")}
+    if wanted:
+        have = {
+            normalize_tsig_name(n)
+            for n in (
+                await db.execute(select(DNSTSIGKey.name).where(DNSTSIGKey.group_id == group_id))
+            )
+            .scalars()
+            .all()
+        }
+        for name in sorted(wanted):
+            if normalize_tsig_name(name) not in have:
+                raise HTTPException(
+                    422,
+                    f"TSIG key {name!r} is not a key of this server group; add it under "
+                    "the group's TSIG keys first",
+                )
+
+
 # The SOA timers the agent writes into a zone file (#1171), with the zone's
 # default TTL ($TTL): a change to any of them is a change to what the zone
 # serves, so it moves the serial (update_zone).
@@ -1734,6 +1914,13 @@ _SOA_TIMER_MAX = DNS_TTL_MAX
 def _validate_zone_forward_transport(v: str | None) -> str | None:
     if v is not None and v not in VALID_FORWARD_TRANSPORTS:
         raise ValueError(f"forward_transport must be one of {sorted(VALID_FORWARD_TRANSPORTS)}")
+    return v
+
+
+def _validate_view_forward_policy(v: str | None) -> str | None:
+    """A view's ``forward`` policy (#3523): first | only, or None to inherit the group's."""
+    if v is not None and v not in VALID_FORWARD_POLICIES:
+        raise ValueError(f"forward_policy must be one of {sorted(VALID_FORWARD_POLICIES)}")
     return v
 
 
@@ -1793,6 +1980,9 @@ class ZoneCreate(BaseModel):
     # ``zone_type`` in {secondary, stub}; ignored otherwise. Each entry is
     # an ``ip`` or ``ip@port`` string — the IP that this zone AXFRs from.
     masters: list[str] = []
+    # Per-primary TSIG key / TLS hostname (#3568), keyed by a ``masters``
+    # entry. Secondary / stub zones on a BIND9 group only.
+    master_options: dict[str, ZoneMasterOptions] = Field(default_factory=dict)
     # Logical ownership (issue #91). Optional FK to the Customer that
     # owns this zone (managed-DNS engagements typically have one
     # customer per zone).
@@ -1903,6 +2093,8 @@ class ZoneUpdate(BaseModel):
     # effective zone_type in the handler (the new value may come from this
     # same payload or stay as-is on the existing row).
     masters: list[str] | None = None
+    # #3568 — per-primary TSIG key / TLS hostname; see ZoneCreate.
+    master_options: dict[str, ZoneMasterOptions] | None = None
     customer_id: uuid.UUID | None = None
     tags: dict[str, Any] | None = None
 
@@ -2023,6 +2215,8 @@ class ZoneResponse(BaseModel):
     forward_transport: str = "do53"
     forward_tls_hostname: str | None = None
     masters: list[str]
+    # #3568 — per-primary TSIG key name / TLS hostname, keyed by master.
+    master_options: dict[str, ZoneMasterOptions] = Field(default_factory=dict)
     # Non-null when the zone was synthesised by the Tailscale Phase 2
     # reconciler. The UI uses this to render a read-only badge and
     # disable edit/delete controls; the API enforces it on the
@@ -2530,7 +2724,11 @@ async def list_groups(db: DB, current_user: CurrentUser) -> list[ServerGroupResp
     groups = list(result.scalars().all())
     drivers = await _drivers_by_group(db, [g.id for g in groups])
     warns = await _scope_warnings_by_group(db, [g.id for g in groups], drivers)
-    return [ServerGroupResponse.from_model(g, drivers.get(g.id), warns.get(g.id)) for g in groups]
+    with_views = await _groups_with_views(db, [g.id for g in groups])
+    return [
+        ServerGroupResponse.from_model(g, drivers.get(g.id), warns.get(g.id), g.id in with_views)
+        for g in groups
+    ]
 
 
 @router.post("/groups", response_model=ServerGroupResponse, status_code=status.HTTP_201_CREATED)
@@ -2579,7 +2777,12 @@ async def get_group(group_id: uuid.UUID, db: DB, _: CurrentUser) -> ServerGroupR
         raise HTTPException(status_code=404, detail="Server group not found")
     drivers = await _drivers_by_group(db, [group.id])
     warns = await _scope_warnings_by_group(db, [group.id], drivers)
-    out = ServerGroupResponse.from_model(group, drivers.get(group.id), warns.get(group.id))
+    out = ServerGroupResponse.from_model(
+        group,
+        drivers.get(group.id),
+        warns.get(group.id),
+        group.id in await _groups_with_views(db, [group.id]),
+    )
     est = await group_memory_estimate(db, group.id)
     if est is not None:
         out.memory_estimate = DNSMemoryEstimateResponse.from_estimate(est)
@@ -2686,7 +2889,12 @@ async def update_group(
     await db.refresh(group)
     drivers = await _drivers_by_group(db, [group.id])
     warns = await _scope_warnings_by_group(db, [group.id], drivers)
-    return ServerGroupResponse.from_model(group, drivers.get(group.id), warns.get(group.id))
+    return ServerGroupResponse.from_model(
+        group,
+        drivers.get(group.id),
+        warns.get(group.id),
+        group.id in await _groups_with_views(db, [group.id]),
+    )
 
 
 @router.post("/groups/{group_id}/group-tsig-key/rotate", response_model=ServerGroupResponse)
@@ -2723,7 +2931,12 @@ async def rotate_group_key(
     await db.refresh(group)
     drivers = await _drivers_by_group(db, [group.id])
     warns = await _scope_warnings_by_group(db, [group.id], drivers)
-    return ServerGroupResponse.from_model(group, drivers.get(group.id), warns.get(group.id))
+    return ServerGroupResponse.from_model(
+        group,
+        drivers.get(group.id),
+        warns.get(group.id),
+        group.id in await _groups_with_views(db, [group.id]),
+    )
 
 
 @router.delete("/groups/{group_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -4459,6 +4672,21 @@ async def _assert_encrypted_transport_sane(opts: DNSServerOptions, db: DB) -> No
                 "do53 or tls — move those servers to their own group, or pick a "
                 "transport every driver in this group can speak.",
             )
+    if opts.allow_transfer_tls_only:
+        # XoT (#3568): ``allow-transfer ... transport tls`` is served by the
+        # DoT listener, so it needs DoT on, and only BIND9 renders it.
+        if not opts.dot_enabled:
+            raise HTTPException(
+                422,
+                "allow_transfer_tls_only needs DoT enabled (dot_enabled): zone transfers "
+                "over TLS are served by the DoT listener",
+            )
+        if drivers - {"bind9"}:
+            raise HTTPException(
+                422,
+                "allow_transfer_tls_only is rendered by BIND9 only, but this group also runs "
+                f"{', '.join(sorted(drivers - {'bind9'}))}.",
+            )
     if opts.doq_enabled and drivers:
         incompatible = drivers - {"technitium"}
         if incompatible:
@@ -5029,6 +5257,13 @@ async def _stage_options_update(
     # everyone.
     if "allow_recursion" in changes and not any(str(e).strip() for e in changes["allow_recursion"]):
         changes["allow_recursion"] = list(DEFAULT_ALLOW_RECURSION)
+    # #3572: the same for allow_query_cache. An empty list renders
+    # ``allow-query-cache { none; }`` and refuses recursion to every client,
+    # while the Options box shows its empty state as the default.
+    if "allow_query_cache" in changes and not any(
+        str(e).strip() for e in changes["allow_query_cache"]
+    ):
+        changes["allow_query_cache"] = list(DEFAULT_ALLOW_QUERY_CACHE)
     # NULL is a meaningful "clear back to BIND default" for the optional RRL /
     # amplification knobs, but exclude_none drops it — so re-inject when the
     # operator explicitly sent null (mirrors the update_zone color /
@@ -6129,7 +6364,10 @@ async def list_views(group_id: uuid.UUID, db: DB, _: CurrentUser) -> list[ViewRe
 
 
 async def _validated_view_fields(
-    group_id: uuid.UUID, body: ViewCreate | ViewUpdate, db: DB
+    group_id: uuid.UUID,
+    body: ViewCreate | ViewUpdate,
+    db: DB,
+    view: DNSView | None = None,
 ) -> dict[str, Any]:
     """Validate the free-text halves of a view before they reach named.conf.
 
@@ -6170,12 +6408,82 @@ async def _validated_view_fields(
                 changes[attr] = validate_address_match_list(
                     value, field=attr, known_acls=acl_names, known_keys=known_keys
                 )
+        if getattr(body, "forwarders", None):
+            # Same grammar as the group's forwarders (#1244), in the canonical
+            # ``ip[@port]`` spelling the agent splits on.
+            changes["forwarders"] = validate_zone_forwarders(body.forwarders)
     except ViewValidationError as exc:
         raise HTTPException(
             status_code=422,
             detail={"field": exc.field, "value": exc.value, "message": str(exc)},
         ) from exc
+    await _check_view_forwarders(group_id, body, changes, view, db)
     return changes
+
+
+async def _check_view_forwarders(
+    group_id: uuid.UUID,
+    body: ViewCreate | ViewUpdate,
+    changes: dict[str, Any],
+    view: DNSView | None,
+    db: DB,
+) -> None:
+    """422 a view's default forwarders the group cannot render faithfully (#3523).
+
+    Per-view forwarders are a BIND9 feature: PowerDNS, Technitium and the
+    Windows / cloud drivers have no per-view forwarding, so a group holding any
+    of them refuses rather than quietly serving every view the group's.
+    An empty list is stored as NULL: both mean "inherit the group's".
+    The transport is the view's own (do53 | tls, as BIND can speak), checked with
+    the forward-zone rules: a certificate name for TLS, one name per forwarder
+    set (#877), no encrypted-only upstream over do53.
+
+    Only a change to one of the four fields is held to it, so a view stored
+    before this gate stays editable.
+    """
+    fields = ("forwarders", "forward_policy", "forward_transport", "forward_tls_hostname")
+    touched = {f for f in fields if f in body.model_fields_set}
+    if "forwarders" in touched and not changes.get("forwarders"):
+        changes["forwarders"] = None
+    transport = getattr(body, "forward_transport", None)
+    if transport is not None and transport not in ("do53", "tls"):
+        raise HTTPException(
+            422,
+            f"A view's forward_transport must be do53 or tls, not {transport!r}: BIND9 "
+            "has no client-side HTTP or QUIC transport.",
+        )
+    if not touched:
+        return
+
+    def effective(field: str, default: Any = None) -> Any:
+        if field in changes:
+            return changes[field]
+        if field in body.model_fields_set:
+            return getattr(body, field)
+        return getattr(view, field, default) if view is not None else default
+
+    forwarders = list(effective("forwarders") or [])
+    if not forwarders:
+        return
+    drivers = await _group_driver_names(db, group_id)
+    others = sorted(set(drivers) - {"bind9"})
+    if others:
+        raise HTTPException(
+            422,
+            f"Per-view forwarders are only supported by BIND9, but this group also runs "
+            f"{', '.join(others)}, which cannot forward per view. Leave the view's "
+            "forwarders empty to inherit the group's, or move those servers to their own group.",
+        )
+    name = effective("name") or ""
+    refusal = zone_forward_transport_refusal(
+        zone_name=name,
+        transport=effective("forward_transport") or "do53",
+        hostname=effective("forward_tls_hostname"),
+        forwarders=forwarders,
+        drivers=drivers,
+    )
+    if refusal:
+        raise HTTPException(422, f"View {name!r}: {refusal}")
 
 
 @router.post(
@@ -6241,7 +6549,13 @@ async def update_view(
     # = inherit server options, #430); null for a NOT NULL column is a 422.
     changes = resolve_update_changes(
         body,
-        clearable={"allow_query", "allow_query_cache"},
+        clearable={
+            "allow_query",
+            "allow_query_cache",
+            "forwarders",
+            "forward_policy",
+            "forward_tls_hostname",
+        },
         non_nullable={
             "name",
             "description",
@@ -6249,9 +6563,10 @@ async def update_view(
             "match_destinations",
             "recursion",
             "order",
+            "forward_transport",
         },
     )
-    changes.update(await _validated_view_fields(group_id, body, db))
+    changes.update(await _validated_view_fields(group_id, body, db, view))
     before = {k: getattr(view, k, None) for k in changes}
     for k, v in changes.items():
         setattr(view, k, v)
@@ -6578,6 +6893,10 @@ async def create_zone(
     # #3087 — an omitted TTL takes Settings → DNS "Default Zone TTL". Resolved
     # before the gates so they judge the value the zone will actually carry.
     zone_fields = body.model_dump()
+    zone_fields["master_options"] = _master_options_dump(body.master_options)
+    await _check_zone_master_options(
+        db, group_id, body.zone_type, list(body.masters), zone_fields["master_options"]
+    )
     if zone_fields["ttl"] is None:
         zone_fields["ttl"] = await default_zone_ttl(db, group_id)
     _refuse_superadmin_zone_fields(current_user, zone_fields, None)
@@ -7484,6 +7803,7 @@ async def update_zone(
             "dynamic_update_enabled",
             "forward_only",
             "forward_transport",
+            "master_options",
             "tags",
         },
     )
@@ -7516,6 +7836,22 @@ async def update_zone(
         )  # #3839
     if "masters" in changes:
         changes["masters"] = [m.strip() for m in changes["masters"] if m and m.strip()]
+    # #3568 — per-primary options. An explicit value is validated against the
+    # effective masters; a masters edit that leaves them out prunes the
+    # options of a primary the zone no longer has.
+    if "master_options" in changes:
+        changes["master_options"] = _master_options_dump(body.master_options)
+        await _check_zone_master_options(
+            db,
+            group_id,
+            changes.get("zone_type", zone.zone_type),
+            list(changes.get("masters", zone.masters) or []),
+            changes["master_options"],
+        )
+    elif "masters" in changes and zone.master_options:
+        kept = {k: v for k, v in zone.master_options.items() if k in set(changes["masters"])}
+        if kept != zone.master_options:
+            changes["master_options"] = kept
     await _enforce_technitium_api_zone_scope(db, zone.group_id, changes, zone)
     await _refuse_powerdns_unsupported_zone_type(
         db, zone.group_id, changes.get("zone_type", zone.zone_type), zone
@@ -7766,6 +8102,23 @@ async def update_zone(
     # Left for the commit, this UPDATE ran after the lock and deadlocked with
     # a record writer holding the row (see ``_replace_update_acl_rows``).
     await db.flush()
+    if soa_changed:
+        # #1774: a technitium_api server holds the zone in a daemon the bundle
+        # never reaches, so a changed SOA / NS / TTL is written to it now, before
+        # the commit, as the create is. A refusal is a 502 and the row rolls back.
+        for api_server in await technitium_api_apex.technitium_api_servers(db, zone.group_id):
+            try:
+                await technitium_api_apex.sync_zone_apex(
+                    db, zone, api_server, get_driver(api_server.driver)
+                )
+            except Exception as exc:  # noqa: BLE001 — surfaced verbatim
+                raise HTTPException(
+                    status_code=502,
+                    detail=(
+                        f"Failed to update zone {zone.name} on {api_server.name}: "
+                        f"{_exc_text(exc).rstrip('. ')}. The change was not saved in SpatiumDDI."
+                    ),
+                ) from exc
     db.add(
         AuditLog(
             user_id=current_user.id,
@@ -10280,6 +10633,27 @@ async def _push_zone_to_agentless_servers(
                     this_op == "create" and server.id in (adopt_existing_server_ids or set())
                 ),
             )
+            if this_op == "create" and server.driver == technitium_api_apex.DRIVER:
+                # #1774: the create gives Technitium's own SOA and NS; the
+                # zone's apex goes in before the zone counts as created.
+                try:
+                    await technitium_api_apex.sync_zone_apex(db, zone, server, driver)
+                except Exception:
+                    if result is not False:
+                        # This request made the zone: take it back out, or the
+                        # failure leaves it live on the server and absent here.
+                        try:
+                            await driver.apply_zone_change(
+                                server, zone, "delete", managed_records=[]
+                            )
+                        except Exception as undo_exc:  # noqa: BLE001 — reported by the raise below
+                            logger.warning(
+                                "dns.zone.apex_failure_rollback_failed",
+                                server=str(server.id),
+                                zone=zone.name,
+                                error=_exc_text(undo_exc),
+                            )
+                    raise
         else:
             result = await driver.apply_zone_change(server, zone, this_op)
         return result is not False
