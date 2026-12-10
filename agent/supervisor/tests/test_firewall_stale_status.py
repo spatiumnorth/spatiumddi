@@ -163,3 +163,61 @@ def test_on_unwritable_marker_still_reports_the_fire(fw, monkeypatch) -> None:
     marker.mkdir()  # write_text on a directory raises OSError
     assert appliance_state.maybe_fire_firewall_reload(b) is True
     assert trigger.exists()
+
+
+# ── #5534 — a hand-deleted spatium-role.nft ─────────────────────────────────
+
+
+@pytest.fixture
+def dropins(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    d = tmp_path / "nftables.d"
+    d.mkdir()
+    monkeypatch.setattr(appliance_state, "_HOST_NFTABLES_DROPIN_DIR", d)
+    return d
+
+
+def test_missing_role_dropin_refires_once_with_status_ok(fw, dropins) -> None:
+    trigger, applied, status = fw
+    b = _bundle()
+    applied.write_text(b["config_hash"] + "\n")
+    status.write_text("ok\n")
+    assert appliance_state.maybe_fire_firewall_reload(b) is True
+    assert trigger.read_text() == f"{b['config_hash']}\n{b['firewall_conf']}"
+    _runner_consumes(trigger)  # runner failed to bring the file back
+    for _ in range(5):
+        assert appliance_state.maybe_fire_firewall_reload(b) is False
+
+
+def test_present_role_dropin_does_not_fire(fw, dropins) -> None:
+    trigger, applied, status = fw
+    b = _bundle()
+    applied.write_text(b["config_hash"] + "\n")
+    status.write_text("ok\n")
+    (dropins / "spatium-role.nft").write_text("x\n")
+    assert appliance_state.maybe_fire_firewall_reload(b) is False
+    assert not trigger.exists()
+
+
+def test_unmounted_dropin_dir_is_not_read_as_missing(fw, monkeypatch, tmp_path) -> None:
+    trigger, applied, status = fw
+    monkeypatch.setattr(appliance_state, "_HOST_NFTABLES_DROPIN_DIR", tmp_path / "nope")
+    b = _bundle()
+    applied.write_text(b["config_hash"] + "\n")
+    status.write_text("ok\n")
+    assert appliance_state.maybe_fire_firewall_reload(b) is False
+
+
+def test_off_missing_role_dropin_refires_once(fw, dropins, monkeypatch) -> None:
+    trigger, applied, status = fw
+    h = _off_body(fw, monkeypatch)
+    applied.write_text(h + "\n")
+    status.write_text("ok\n")
+    heartbeat._maybe_apply_firewall(
+        {"roles": ["dns_bind9"]}, structlog.get_logger("t"), []
+    )
+    assert trigger.exists() and trigger.read_text().startswith(h + "\n")
+    _runner_consumes(trigger)
+    heartbeat._maybe_apply_firewall(
+        {"roles": ["dns_bind9"]}, structlog.get_logger("t"), []
+    )
+    assert not trigger.exists()

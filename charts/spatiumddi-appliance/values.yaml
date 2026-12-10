@@ -502,6 +502,8 @@ supervisor:
     # so the supervisor reports the base-conf marker (sha256 + whether the
     # legacy LAN-wide k3s-ha accept is still present) on the heartbeat.
     nftablesConf: /etc/nftables.conf
+    # #5534 — drop-in directory, mounted read-only to spot a deleted role drop-in.
+    nftablesDropIns: /etc/nftables.d
 
 # Always-on landing page served on :80 — "this is a SpatiumDDI
 # appliance" + hostname / control-plane URL / version. firstboot

@@ -845,6 +845,12 @@ _FIREWALL_BASE_MARKER_SIDECAR = Path(
 # in-pod fallback writes to; maybe_fire_firewall_reload writes the server-
 # rendered body here when the control plane has firewall authority.
 _FIREWALL_TRIGGER_FILE = Path("/var/lib/spatiumddi-host/release-state/firewall-pending")
+# #5534 — the host's /etc/nftables.d, mounted read-only (appliance chart
+# supervisor.hostMounts.nftablesDropIns) so a hand-deleted role drop-in is
+# visible. The directory is absent on a pod from an older chart, which reads as
+# "cannot tell", never as "missing".
+_HOST_NFTABLES_DROPIN_DIR = Path("/etc/nftables-host.d")
+_ROLE_DROPIN_NAME = "spatium-role.nft"
 # #593 — last self-partition refusal, surfaced to the operator on the heartbeat
 # (appliance.firewall_state → Fleet chip). Detecting a row/reality divergence
 # and only logging it would leave the node silently diverged forever: the
@@ -3496,18 +3502,26 @@ def refire_firewall_if_status_stale(
     fire). A different status, or a return to ``ok`` and a later failure,
     earns another single re-fire. Returns True iff a trigger was written.
 
-    Not covered: a hand-deleted ``spatium-role.nft``. /etc/nftables.d is not
-    mounted into the supervisor pod, so the missing file cannot be seen here.
+    #5534 — a hand-deleted ``spatium-role.nft`` is repaired the same way: the
+    hash and status are untouched by the deletion, so it counts as a stale
+    state of its own (``role-dropin-missing``) and shares the marker. Only
+    judged when the pod can see the host's /etc/nftables.d.
     """
     marker = trigger_file.with_name(trigger_file.name + ".repair-fired")
     status = read_firewall_applied_status()
     if not status or status == "ok":
-        try:
-            marker.unlink()
-        except OSError:
-            # No marker, or unremovable: either way nothing to repair now.
-            pass
-        return False
+        if (
+            _HOST_NFTABLES_DROPIN_DIR.is_dir()
+            and not (_HOST_NFTABLES_DROPIN_DIR / _ROLE_DROPIN_NAME).exists()
+        ):
+            status = "role-dropin-missing"
+        else:
+            try:
+                marker.unlink()
+            except OSError:
+                # No marker, or unremovable: nothing to repair now.
+                pass
+            return False
     if trigger_file.exists():
         return False  # runner hasn't consumed the last trigger yet
     stamp = f"{body_hash} {status}"
