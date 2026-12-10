@@ -190,3 +190,27 @@ async def test_retention_sweep_drops_old_occurrences(
     db_session.expire_all()
     occ = await _occurrences(db_session, error_id)
     assert [o.request_id for o in occ] == ["keep"]
+
+
+@pytest.mark.asyncio
+async def test_occurrence_failure_keeps_the_count_bump(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exc = _failure(f"safe {uuid.uuid4()}")
+    await _capture(db_session, exc, request_id="req-1")
+
+    async def _boom(*_a: object, **_k: object) -> None:
+        raise RuntimeError("occurrence table sick")
+
+    monkeypatch.setattr(capture, "_record_occurrence", _boom)
+    await _capture(db_session, exc, request_id="req-2")
+    row = await _only_error(db_session)
+    assert row.occurrence_count == 2
+    assert [o.request_id for o in await _occurrences(db_session, row.id)] == ["req-1"]
+    # A brand-new fingerprint is still stored when its history insert fails.
+    try:
+        raise ValueError("another fingerprint")
+    except ValueError as other:
+        await record_unhandled_exception_async(db_session, service="api", exc=other)
+    total = (await db_session.execute(select(func.count()).select_from(InternalError))).scalar_one()
+    assert total == 2

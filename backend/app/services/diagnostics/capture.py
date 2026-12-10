@@ -233,6 +233,27 @@ async def _record_occurrence(
         )
 
 
+async def _record_occurrence_safe(
+    db: AsyncSession,
+    error_id: Any,
+    occurred_at: datetime,
+    request_id: str | None,
+    route_or_task: str | None,
+) -> None:
+    """:func:`_record_occurrence` inside a savepoint. The history is a
+    nice-to-have: if the insert or the trim fails (a table not yet migrated,
+    a lock timeout) the count bump / new error row still commits."""
+    try:
+        async with db.begin_nested():
+            await _record_occurrence(db, error_id, occurred_at, request_id, route_or_task)
+    except Exception as occ_exc:
+        logger.warning(
+            "diagnostics_occurrence_failed",
+            error=str(occ_exc),
+            inner_class=type(occ_exc).__name__,
+        )
+
+
 async def record_unhandled_exception_async(
     db: AsyncSession,
     *,
@@ -273,7 +294,7 @@ async def record_unhandled_exception_async(
         )
         matched = result.first()
         if matched is not None:
-            await _record_occurrence(db, matched[0], now, request_id, route_or_task)
+            await _record_occurrence_safe(db, matched[0], now, request_id, route_or_task)
             await db.commit()
             return
         row = InternalError(
@@ -290,7 +311,7 @@ async def record_unhandled_exception_async(
         )
         db.add(row)
         await db.flush()
-        await _record_occurrence(db, row.id, now, request_id, route_or_task)
+        await _record_occurrence_safe(db, row.id, now, request_id, route_or_task)
         await db.commit()
     except Exception as inner_exc:
         # Never re-raise — the caller is already handling a real
