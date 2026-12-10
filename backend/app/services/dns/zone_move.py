@@ -76,6 +76,7 @@ from app.services.dns.technitium_options import allow_query_problem, allow_trans
 from app.services.dns.tsig import ensure_group_tsig_key, group_key_names
 from app.services.dns.tsig_algorithms import key_refusal
 from app.services.dns.view_collisions import ExtraZone, zone_render_collisions
+from app.services.dns.zone_citations import ZONE_CITING_FIELDS
 from app.services.dns.zone_forward_transport import zone_forward_transport_refusal
 
 logger = structlog.get_logger(__name__)
@@ -200,7 +201,8 @@ class ZoneMovePlan:
     #: More than one is refused: each would sign with its own keys.
     dnssec_target_signers: int = 0
     #: Named ACLs cited in the zone's own address-match lists
-    #: (``allow_query`` / ``allow_transfer`` / ``also_notify``). ``DNSAcl``
+    #: (``allow_query`` / ``allow_transfer`` / ``also_notify`` /
+    #: ``allow_update_forwarding``). ``DNSAcl``
     #: is group-scoped, so a name that exists in the source and not the
     #: target becomes an undefined symbol in the target's named.conf —
     #: which BIND rejects WHOLE, so the agent declines the entire bundle
@@ -748,7 +750,7 @@ async def assemble_move_plan(
     # #1858 — the keys the zone uses, as they resolve in the target.
     used_key_names = {
         name
-        for values in (zone.allow_query, zone.allow_transfer, zone.also_notify)
+        for values in (getattr(zone, f) for f in ZONE_CITING_FIELDS)
         for element in values or []
         if (name := key_reference(str(element)))
     }
@@ -922,7 +924,8 @@ async def _count(db: AsyncSession, model: type, *criteria: Any) -> int:
 def _acl_references(zone: DNSZone) -> set[str]:
     """Named ACLs the zone's own address-match lists refer to.
 
-    ``allow_query`` / ``allow_transfer`` / ``also_notify`` are interpolated
+    ``allow_query`` / ``allow_transfer`` / ``also_notify`` /
+    ``allow_update_forwarding`` are interpolated
     into the rendered zone statement, and a bare identifier in one of them
     is a reference to an ``acl "<name>" { … };`` block — which is defined
     PER GROUP (#899). ``is_name_reference`` is the same helper the bundle
@@ -930,7 +933,7 @@ def _acl_references(zone: DNSZone) -> set[str]:
     about what counts as a reference.
     """
     names: set[str] = set()
-    for values in (zone.allow_query, zone.allow_transfer, zone.also_notify):
+    for values in (getattr(zone, f) for f in ZONE_CITING_FIELDS):
         for element in values or []:
             name = is_name_reference(str(element))
             if name:
@@ -959,7 +962,7 @@ def _scan_key_references(
 ) -> None:
     cited = {
         name
-        for values in (zone.allow_query, zone.allow_transfer, zone.also_notify)
+        for values in (getattr(zone, f) for f in ZONE_CITING_FIELDS)
         for element in values or []
         if (name := key_reference(str(element)))
     }

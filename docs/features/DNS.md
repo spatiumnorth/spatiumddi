@@ -872,6 +872,11 @@ DNSServerOptions.recursive_clients: int | null      -- optional; "recursive-clie
 DNSServerOptions.serve_stale_enabled: bool          -- default false; "stale-answer-enable yes;" (answer from expired cache)
 DNSServerOptions.stale_answer_ttl: int | null       -- optional; "stale-answer-ttl", only rendered while serve-stale is on
 DNSServerOptions.max_stale_ttl: int | null          -- optional; "max-stale-ttl", only rendered while serve-stale is on
+DNSServerOptions.stale_refresh_time: int | null     -- optional; "stale-refresh-time", only rendered while serve-stale is on
+DNSServerOptions.max_recursion_queries: int | null  -- optional; "max-recursion-queries" (BIND default 50)
+DNSServerOptions.max_query_count: int | null        -- optional; "max-query-count" (BIND default 200)
+DNSServerOptions.allow_update_forwarding: list[str] -- default []; "allow-update-forwarding" (a grant: a secondary relays these clients' DDNS to the primary)
+DNSZone.allow_update_forwarding: list[str] | null   -- secondary zones only; null inherits the group's list
 ```
 
 - **BIND9:** renders into `options {}`:

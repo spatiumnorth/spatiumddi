@@ -81,7 +81,7 @@ NAMED_CONF_SKELETON = """\
 {encrypted_listeners}    recursion {recursion};
 {allow_recursion}    allow-query {{ {allow_query}; }};
 {allow_query_cache}    {allow_transfer}
-{blackhole}    dnssec-validation {dnssec};
+{blackhole}{update_forwarding}    dnssec-validation {dnssec};
     key-directory "/var/cache/bind/keys";
     check-integrity no;
     version "none";
@@ -456,6 +456,21 @@ def _render_blackhole(opts: dict[str, Any]) -> str:
     return f"    blackhole {{ {'; '.join(entries)}; }};\n"
 
 
+def _render_update_forwarding(opts: dict[str, Any]) -> str:
+    """The options-level ``allow-update-forwarding { … };`` statement (#3570).
+
+    Lets a secondary forward client RFC 2136 updates to the primary: a grant,
+    so it is absent unless the operator lists who may use it. Entries come from
+    the control plane's address-match validator; ones that could break out of
+    the statement are dropped by ``_safe_conf_entries``. Empty renders nothing
+    and BIND keeps its own ``{ none; }``.
+    """
+    entries = _safe_conf_entries(opts.get("allow_update_forwarding"))
+    if not entries:
+        return ""
+    return f"    allow-update-forwarding {{ {'; '.join(entries)}; }};\n"
+
+
 def _render_notify_block(opts: dict[str, Any]) -> str:
     """Server-level NOTIFY statements for the options block (#1523).
 
@@ -500,6 +515,20 @@ def _zone_notify_clauses(zone: dict[str, Any]) -> str:
         if also:
             clauses += f"also-notify {{ {'; '.join(also)}; }}; "
     return clauses
+
+
+def _zone_update_forwarding_clause(zone: dict[str, Any]) -> str:
+    """A secondary zone's own ``allow-update-forwarding`` clause (#3570).
+
+    ``None`` inherits the options-level list; an empty list is entries-less
+    and renders nothing too. Only secondary zones accept the statement.
+    """
+    if zone.get("allow_update_forwarding") is None:
+        return ""
+    entries = _safe_conf_entries(zone.get("allow_update_forwarding"))
+    if not entries:
+        return ""
+    return f"allow-update-forwarding {{ {'; '.join(entries)}; }}; "
 
 
 def _render_allow_transfer(
@@ -778,8 +807,10 @@ def _render_rate_limit_block(opts: dict[str, Any]) -> str:
 
     Emitted inside ``options {}``: ``minimal-responses``, ``tcp-clients``,
     ``clients-per-query``, ``max-clients-per-query``, ``recursive-clients``
-    (each only when set), ``stale-answer-enable`` with its TTLs (#3567, only
-    when ``serve_stale_enabled``), and the ``rate-limit { … }`` stanza (only when ``rrl_enabled``)."""
+    (each only when set), ``stale-answer-enable`` with its TTLs and
+    ``stale-refresh-time`` (#3567 / #3570, only when ``serve_stale_enabled``),
+    ``max-recursion-queries`` / ``max-query-count`` (#3570, each only when set),
+    and the ``rate-limit { … }`` stanza (only when ``rrl_enabled``)."""
     lines: list[str] = []
     if opts.get("minimal_responses"):
         lines.append("    minimal-responses yes;")
@@ -798,6 +829,14 @@ def _render_rate_limit_block(opts: dict[str, Any]) -> str:
             lines.append(f"    stale-answer-ttl {int(opts['stale_answer_ttl'])};")
         if opts.get("max_stale_ttl") is not None:
             lines.append(f"    max-stale-ttl {int(opts['max_stale_ttl'])};")
+        if opts.get("stale_refresh_time") is not None:
+            lines.append(f"    stale-refresh-time {int(opts['stale_refresh_time'])};")
+    for key, directive in (
+        ("max_recursion_queries", "max-recursion-queries"),
+        ("max_query_count", "max-query-count"),
+    ):
+        if opts.get(key) is not None:
+            lines.append(f"    {directive} {int(opts[key])};")
     if opts.get("rrl_enabled"):
         rrl = [
             "    rate-limit {",
@@ -3712,6 +3751,7 @@ class Bind9Driver(DriverBase):
             allow_query_cache=_render_allow_query_cache(opts, bundle.get("acls")),
             allow_transfer=allow_transfer_opt.rstrip(),
             blackhole=_render_blackhole(opts),
+            update_forwarding=_render_update_forwarding(opts),
             dnssec=dnssec,
             forwarders=fwd_block,
             notify_block=_render_notify_block(opts),
@@ -3819,7 +3859,9 @@ class Bind9Driver(DriverBase):
                 return (
                     f'zone "{zname}" {{ type {bind_type}; file "{abs_zfile}"; '
                     f"masters {{ {masters_clause}; }}; "
-                    f"{_zone_notify_clauses(zone)}}};\n"
+                    f"{_zone_notify_clauses(zone)}"
+                    f"{_zone_update_forwarding_clause(zone) if bind_type == 'slave' else ''}"
+                    "};\n"
                 )
             # Relative path inside the rendered tree; absolute path written
             # into named.conf so BIND9 doesn't resolve against its

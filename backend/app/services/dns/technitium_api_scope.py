@@ -47,6 +47,7 @@ ZONE_UNAPPLIED_DEFAULTS: dict[str, Any] = {
     "allow_transfer": None,
     "also_notify": None,
     "notify_enabled": None,
+    "allow_update_forwarding": None,
 }
 
 #: Group-level fields on ``DNSServerGroup`` the driver never applies.

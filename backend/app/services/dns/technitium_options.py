@@ -41,6 +41,10 @@ UNSUPPORTED_OPTIONS: dict[str, tuple[Any, str]] = {
     "serve_stale_enabled": (False, _NO_SERVE_STALE),
     "stale_answer_ttl": (None, _NO_SERVE_STALE),
     "max_stale_ttl": (None, _NO_SERVE_STALE),
+    "stale_refresh_time": (None, _NO_SERVE_STALE),
+    "max_recursion_queries": (None, "Technitium has no recursion query limit setting"),
+    "max_query_count": (None, "Technitium has no recursion query limit setting"),
+    "allow_update_forwarding": ([], "Technitium has no update forwarding setting"),
     "allow_query_cache": (
         ["localhost", "localnets"],
         "Technitium has no separate cache-access ACL (allow_recursion is the "

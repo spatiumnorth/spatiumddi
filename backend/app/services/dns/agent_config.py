@@ -110,6 +110,7 @@ from app.services.dns.tsig import (
     tsig_secret_shape_problem,
     view_transfer_key,
 )
+from app.services.dns.zone_citations import ZONE_CITING_FIELDS
 from app.services.dns_blocklist import (
     build_effective_for_group,
     build_effective_for_view,
@@ -1506,6 +1507,12 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         if getattr(z, "zone_type", None) == "forward" and zone_transport != "do53":
             base_zp["forward_transport"] = zone_transport
             base_zp["forward_tls_hostname"] = getattr(z, "forward_tls_hostname", None)
+        # #3570: a secondary zone's own ``allow-update-forwarding``. Shipped
+        # only when set, for the same reason as the transport above: an absent
+        # key reads as "inherit" on the agent, so zones that do not use it keep
+        # their bundle and etag.
+        if getattr(z, "allow_update_forwarding", None) is not None:
+            base_zp["allow_update_forwarding"] = list(z.allow_update_forwarding)
         return base_zp
 
     def _zone_copies(z: Any, base_zp: dict[str, Any], rec_rows: list[Any]) -> list[dict[str, Any]]:
@@ -1756,6 +1763,18 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
     blackhole = list(getattr(opts, "blackhole", []) or []) if opts else []
     if blackhole:
         options_block["blackhole"] = blackhole
+    # #3570 — ``allow-update-forwarding`` and the resolver query limits. Shipped
+    # only when set, like ``blackhole``: an absent key reads as unset on the
+    # agent, so a group that has not opted in keeps the bundle (and etag) it
+    # had and an upgrade reloads nobody. PowerDNS / Technitium groups refuse
+    # all of them at the API (``option_support``).
+    update_forwarding = list(getattr(opts, "allow_update_forwarding", []) or []) if opts else []
+    if update_forwarding:
+        options_block["allow_update_forwarding"] = update_forwarding
+    for limit in ("stale_refresh_time", "max_recursion_queries", "max_query_count"):
+        limit_value = getattr(opts, limit, None) if opts else None
+        if limit_value is not None:
+            options_block[limit] = limit_value
     if server.driver in ("technitium", "bind9"):
         # #1761 / #1786: Technitium and BIND9 read this (the BIND9 agent
         # renders ``allow-recursion`` from it, literally, #1817), so
@@ -1900,7 +1919,9 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             )
 
     def _drop_zone_refs(zp: dict[str, Any]) -> dict[str, Any]:
-        for f in ("allow_query", "allow_transfer", "also_notify"):
+        for f in ZONE_CITING_FIELDS:
+            if f == "allow_update_forwarding" and f not in zp:
+                continue  # shipped only when set (#3570); do not add a null key
             zp[f] = _drop_undefined_key_refs(
                 zp.get(f),
                 known_key_names,

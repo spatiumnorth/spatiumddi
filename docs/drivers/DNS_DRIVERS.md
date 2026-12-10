@@ -130,6 +130,7 @@ The Options tab and `PUT /dns/groups/{id}/options` are driver-agnostic, and ever
 | `allow_query_cache` | yes | no | no |
 | `allow_transfer` | yes | partial: PowerDNS applies addresses and keys; a negated element is dropped | partial: applied per zone, for the address-match grammar Technitium can express |
 | `blackhole` | yes | no | no |
+| `allow_update_forwarding` | yes | no | no |
 | `query_log_enabled` | yes | yes | no |
 | `query_log_channel` | no | no | no |
 | `query_log_file` | no | no | no |
@@ -153,6 +154,9 @@ The Options tab and `PUT /dns/groups/{id}/options` are driver-agnostic, and ever
 | `serve_stale_enabled` | yes | no | no |
 | `stale_answer_ttl` | yes | no | no |
 | `max_stale_ttl` | yes | no | no |
+| `stale_refresh_time` | yes | no | no |
+| `max_recursion_queries` | yes | no | no |
+| `max_query_count` | yes | no | no |
 | `dnsdist_enabled` | no | yes | no |
 | `dnsdist_max_qps_per_client` | no | yes | no |
 | `dnsdist_action` | no | yes | no |
@@ -468,7 +472,19 @@ the control-plane preview template `named.conf.j2`.
   `max_clients_per_query`, `recursive_clients` each render only when set.
 - `serve_stale_enabled` renders `stale-answer-enable yes;`; `stale_answer_ttl`
   and `max_stale_ttl` (`stale-answer-ttl`, `max-stale-ttl`) render only while
-  it is on (#3567).
+  it is on (#3567), as does `stale_refresh_time` (`stale-refresh-time`, #3570).
+  `max_recursion_queries` and `max_query_count` (`max-recursion-queries`,
+  `max-query-count`; BIND 9.20.5+, below the pinned floor) render when set.
+- `allow_update_forwarding` renders `allow-update-forwarding { … };` in
+  `options {}` (#3570): who a secondary may forward RFC 2136 updates for to
+  the primary. It is a grant, so it is empty (not rendered; BIND's own
+  `none`) until an operator lists someone, and it is an address-match list, so
+  the API refuses an undefined ACL or key and anything outside the grammar. A
+  secondary zone carries its own list (`DNSZone.allow_update_forwarding`,
+  `null` inherits); BIND refuses the clause in any other zone type, so the API
+  does too. The bundle carries both keys only when set, so a group that does
+  not use them keeps its etag. PowerDNS and Technitium groups, and a zone in
+  such a group, refuse them.
 - **Every field defaults to a no-op**, so adding the feature renders
   byte-identical config for groups that haven't opted in (the bundle etag
   shifts once on upgrade, causing a single graceful `rndc reconfig`).
@@ -1080,7 +1096,7 @@ The Options tab and `PUT /dns/groups/{id}/options` are driver-agnostic and the b
 | `dnssec_validation` | **applied**: `settings/set dnssecValidation` (boolean, default `true`). `no` sends `false`; `yes` and `auto` send `true`. A bundle without the key leaves the daemon alone. |
 | `allow_query` | **applied per zone**: `zones/options/set queryAccess` + `queryAccessNetworkACL` on Primary, Secondary, Stub and Forwarder zones (BIND's options-level `allow-query` covers a conditional-forward zone too). `any` (or empty) is `Allow`, `none` is `Deny`, a list of addresses / CIDRs (optionally `!`-negated, in order) is `UseSpecifiedNetworkACL`, with `any` inside a list becoming `0.0.0.0/0,::/0`. `Allow` and an empty ACL are sent too (Technitium reads an empty `queryAccessNetworkACL` as "clear"), so widening a list back to `any` un-restricts the zones. `localhost`, `localnets`, `key X` and ACL names have no equivalent: the API refuses them for a Technitium group, and a row stored earlier is reported once per apply as a partial apply and left as the daemon has it. It does not restrict recursion for names outside every zone; that is Technitium's own recursion setting. A Primary, Secondary or Stub zone's own `allow_query` replaces the group's for that zone, as a zone-level `allow-query` does in BIND (#2263); unset or empty inherits the group's, and a Forwarder zone always uses the group's. A zone list Technitium cannot express is refused by the API too (zone create, update and a move into the group), and one stored earlier leaves an existing zone as the daemon has it; a primary the agent has just created, which it holds at `Deny` until its records land, is released to the group's list in that case rather than to `Allow`. |
 | `blackhole` | **refused** (#2263): Technitium has no setting to drop a client's queries by address, so the API answers 422 for a non-empty list on a group with a Technitium server. |
-| `minimal_responses`, `tcp_clients`, `clients_per_query`, `max_clients_per_query`, `recursive_clients`, `serve_stale_enabled`, `stale_answer_ttl`, `max_stale_ttl` | **not supported**: Technitium has no setting for them. The API answers 422 to a change to a non-default value for a group holding a Technitium server (`services/dns/technitium_options.py`); re-posting the stored value, or the default, stays allowed because the form sends every field. The Options tab disables these controls with the reason, except one holding a stored value, which stays enabled so it can be cleared. |
+| `minimal_responses`, `tcp_clients`, `clients_per_query`, `max_clients_per_query`, `recursive_clients`, `serve_stale_enabled`, `stale_answer_ttl`, `max_stale_ttl`, `stale_refresh_time`, `max_recursion_queries`, `max_query_count`, `allow_update_forwarding` | **not supported**: Technitium has no setting for them. The API answers 422 to a change to a non-default value for a group holding a Technitium server (`services/dns/technitium_options.py`); re-posting the stored value, or the default, stays allowed because the form sends every field. The Options tab disables these controls with the reason, except one holding a stored value, which stays enabled so it can be cleared. |
 | `forward_policy` | **`only` is the one true value** (#1764). With forwarders set, Technitium resolves through them and never falls back to recursing from the root when they fail (BIND's `forward only`). `first` is the stored default for every group, so the API tolerates `first` over a stored `first`, accepts `only`, and answers 422 to a change *to* `first` once the group holds `only`. A group with forwarders and a stored `first` is listed in `technitium_warnings`. |
 | `forward_tls_verify` | **not supported** (#1764): Technitium always validates an encrypted upstream's certificate. The API refuses a change to `false` on a Technitium group; the default `true`, and a stored `false`, stay allowed. |
 

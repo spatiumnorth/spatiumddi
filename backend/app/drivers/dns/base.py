@@ -70,6 +70,7 @@ class ZoneData:
     allow_transfer: tuple[str, ...] | None = None
     also_notify: tuple[str, ...] | None = None
     notify_enabled: str | None = None
+    allow_update_forwarding: tuple[str, ...] | None = None
     view_name: str | None = None
     # Forward-zone fields. Only meaningful when ``zone_type == "forward"``;
     # ignored otherwise. ``forwarders`` is the upstream resolver list and
@@ -219,6 +220,7 @@ class ServerOptions:
     allow_query_cache: tuple[str, ...] = ("localhost", "localnets")
     allow_transfer: tuple[str, ...] = ("none",)
     blackhole: tuple[str, ...] = ()
+    allow_update_forwarding: tuple[str, ...] = ()
     trust_anchors: tuple[TrustAnchorData, ...] = ()
     query_log_enabled: bool = False
     # Per-query RCODE logging (#914). BIND9-only, and only meaningful
@@ -248,6 +250,9 @@ class ServerOptions:
     serve_stale_enabled: bool = False
     stale_answer_ttl: int | None = None
     max_stale_ttl: int | None = None
+    stale_refresh_time: int | None = None
+    max_recursion_queries: int | None = None
+    max_query_count: int | None = None
     # dnsdist front for PowerDNS (issue #146 Phase 2). Default-off no-op.
     dnsdist_enabled: bool = False
     dnsdist_max_qps_per_client: int | None = None
