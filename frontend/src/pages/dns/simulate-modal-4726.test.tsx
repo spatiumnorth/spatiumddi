@@ -30,8 +30,16 @@ describe("SimulateModal (#4726)", () => {
       zone: null,
       rpz: null,
       steps: [
-        { stage: "view", outcome: "kids", reason: "match-clients matched 10.9.0.0/16" },
-        { stage: "rpz", outcome: "block", reason: "list no-games, rule *.games.test" },
+        {
+          stage: "view",
+          outcome: "kids",
+          reason: "match-clients matched 10.9.0.0/16",
+        },
+        {
+          stage: "rpz",
+          outcome: "block",
+          reason: "list no-games, rule *.games.test",
+        },
       ],
       view_trace: [{ view: "kids", matched: true, reason: "matched" }],
       notes: [],
