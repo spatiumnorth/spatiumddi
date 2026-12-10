@@ -118,7 +118,7 @@ from app.models.ipam import (
     VLANMapping,
 )
 from app.models.kubernetes import KubernetesCluster
-from app.models.logs import DHCPLogEntry, DNSQueryLogEntry
+from app.models.logs import DHCPLogEntry, DNSQueryLogCounter, DNSQueryLogEntry
 from app.models.meraki import MerakiOrg
 from app.models.metrics import DHCPMetricSample, DNSMetricSample
 from app.models.multicast import (
@@ -286,6 +286,7 @@ __all__ = [
     "DNSClientWindow",
     "DNSThreatMute",
     "DNSQueryLogEntry",
+    "DNSQueryLogCounter",
     "DHCPLogEntry",
     "CloudEndpoint",
     "DockerHost",

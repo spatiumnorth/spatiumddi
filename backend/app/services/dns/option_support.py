@@ -233,6 +233,7 @@ _BIND9_APPLIED = frozenset(
         "query_log_print_category",
         "query_log_print_severity",
         "response_log_enabled",
+        "query_log_sample_rate",
         "rrl_enabled",
         "rrl_responses_per_second",
         "rrl_window",
@@ -251,7 +252,14 @@ _BIND9_APPLIED = frozenset(
     }
 )
 _POWERDNS_APPLIED = frozenset(
-    {*_LISTENER_FIELDS, *_DNSDIST_FIELDS, "notify_enabled", "also_notify", "query_log_enabled"}
+    {
+        *_LISTENER_FIELDS,
+        *_DNSDIST_FIELDS,
+        "notify_enabled",
+        "also_notify",
+        "query_log_enabled",
+        "query_log_sample_rate",
+    }
 )
 _TECHNITIUM_APPLIED = frozenset(
     {

@@ -6135,6 +6135,8 @@ export interface DNSServerOptions {
   query_log_enabled: boolean;
   /** Per-query RCODE logging (#914). BIND9 only; requires query_log_enabled. */
   response_log_enabled: boolean;
+  /** Keep one query in N at the agent (#4730); 1 keeps every query. */
+  query_log_sample_rate?: number;
   query_log_channel: string;
   query_log_file: string;
   query_log_severity: string;
@@ -11337,6 +11339,10 @@ export interface DNSQueryLogRow {
   rcode?: string | null;
   /** RRs in the answer section. NOERROR with 0 is a NODATA response. */
   answer_count?: number | null;
+  /** Sampling (#4730): the agent logs one query in `sample_rate`, and this
+   * row stands for `sample_weight` of them (1 for an always-kept error row). */
+  sample_rate?: number;
+  sample_weight?: number;
   raw: string;
 }
 
@@ -11431,6 +11437,10 @@ export interface DNSQueryAnalyticsResponse extends AgentLogScopeEcho {
    * as "no failures".
    */
   rcode_distribution?: DNSQueryAnalyticsRow[];
+  /** The log is a 1-in-`sample_rate` sample (#4730); totals and the qtype /
+   * rcode / names / clients panels are the agent's exact counters. */
+  sampled?: boolean;
+  sample_rate?: number;
 }
 
 /** One scored per-client DNS behaviour window (issue #699). */

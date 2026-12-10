@@ -1679,6 +1679,11 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         "response_log_enabled": (
             bool(getattr(opts, "response_log_enabled", False)) if opts else False
         ),
+        # #4730 — the agent samples the query log at 1 in N; it reads the rate
+        # from the bundle, so it has to move the etag.
+        "query_log_sample_rate": (
+            int(getattr(opts, "query_log_sample_rate", 1) or 1) if opts else 1
+        ),
         # Response Rate Limiting + amplification defenses (issue #146). These
         # ride the same options dict → bundle etag, so a UI change wakes the
         # long-poll and reliably re-renders named.conf.

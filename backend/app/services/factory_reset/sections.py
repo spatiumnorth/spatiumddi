@@ -185,6 +185,7 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "dns_tsig_key",
             "dns_trust_anchor",
             "dns_query_log_entry",
+            "dns_query_log_counter",
             "dns_client_window",
             "dns_rpz_hit",
             "dns_threat_mute",
@@ -454,6 +455,7 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
         tables=(
             "audit_log",
             "dns_query_log_entry",
+            "dns_query_log_counter",
             # Query-derived behavioural data about clients, plus the
             # operator triage decisions on it (client IPs, reasons,
             # operator names) — someone wiping an appliance before

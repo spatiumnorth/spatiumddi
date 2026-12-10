@@ -26,6 +26,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    text,
 )
 from sqlalchemy.dialects.postgresql import INET, MACADDR, UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -99,6 +100,45 @@ class DNSQueryLogEntry(Base):
     #: type — which is a different fault from NXDOMAIN and reads
     #: identically without this.
     answer_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    # ── Sampling (#4730) ──────────────────────────────────────────────
+    #
+    # The agent may ship one query in ``sample_rate`` (the group's
+    # ``query_log_sample_rate``). ``sample_weight`` is how many queries this
+    # row stands for: ``sample_rate`` for a row the sampler picked, 1 for a row
+    # that is always kept (SERVFAIL / REFUSED) and for every row of an
+    # unsampled group. Summing it, not counting rows, gives the estimate. The
+    # exact figures live in ``dns_query_log_counter``.
+    sample_rate: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+    sample_weight: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
+
+
+class DNSQueryLogCounter(Base):
+    """Exact per-minute query counters shipped beside a sampled query log (#4730).
+
+    One row per ``(server, minute, dimension, key)``. ``dimension`` is
+    ``total`` (key ``""``), ``qtype``, ``rcode``, ``client`` or ``name``; the
+    client and name dimensions carry the heaviest keys of each agent batch plus
+    an ``_other`` remainder. Counted by the agent over EVERY query line, sampled
+    out or not, so these are the figures that stay correct when the log is a
+    1-in-N sample. Rows accumulate (a replayed batch is deduplicated by its
+    ``batch_id`` before it gets here) and age out with the query log.
+    """
+
+    __tablename__ = "dns_query_log_counter"
+    __table_args__ = (Index("ix_dns_query_log_counter_bucket", "bucket_at"),)
+
+    server_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("dns_server.id", ondelete="CASCADE"), primary_key=True
+    )
+    bucket_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    dimension: Mapped[str] = mapped_column(String(16), primary_key=True)
+    key: Mapped[str] = mapped_column(String(512), primary_key=True)
+    count: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
 
 
 class DHCPLogEntry(Base):

@@ -9409,6 +9409,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   const [blackhole, setBlackhole] = useState("");
   const [queryLogEnabled, setQueryLogEnabled] = useState(false);
   const [responseLogEnabled, setResponseLogEnabled] = useState(false);
+  const [queryLogSampleRate, setQueryLogSampleRate] = useState("1");
   const [queryLogChannel, setQueryLogChannel] = useState("file");
   const [queryLogFile, setQueryLogFile] = useState(
     "/var/log/named/queries.log",
@@ -9481,6 +9482,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     setBlackhole((o.blackhole ?? []).join(", "));
     setQueryLogEnabled(o.query_log_enabled);
     setResponseLogEnabled(o.response_log_enabled);
+    setQueryLogSampleRate(String(o.query_log_sample_rate ?? 1));
     setQueryLogChannel(o.query_log_channel);
     setQueryLogFile(o.query_log_file);
     setQueryLogSeverity(o.query_log_severity);
@@ -9691,6 +9693,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       // Only meaningful with query logging on; the API 422s the other
       // combination, so never send it (#914).
       response_log_enabled: queryLogEnabled && responseLogEnabled,
+      query_log_sample_rate: Math.max(
+        1,
+        Math.floor(Number(queryLogSampleRate)) || 1,
+      ),
       query_log_channel: queryLogChannel,
       query_log_file: queryLogFile,
       query_log_severity: queryLogSeverity,
@@ -9746,6 +9752,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       blackhole: o.blackhole ?? [],
       query_log_enabled: o.query_log_enabled,
       response_log_enabled: o.query_log_enabled && o.response_log_enabled,
+      query_log_sample_rate: o.query_log_sample_rate ?? 1,
       query_log_channel: o.query_log_channel,
       query_log_file: o.query_log_file,
       query_log_severity: o.query_log_severity,
@@ -11047,6 +11054,29 @@ export function OptionsTab({ groupId }: { groupId: string }) {
                 </span>
               </span>
             </label>
+            {/* Sampling (#4730): the agent ships one query in N and keeps
+                exact counters for all of them. */}
+            <Field label="Sample 1 in N queries">
+              <input
+                type="number"
+                min={1}
+                step={1}
+                disabled={lock("query_log_sample_rate")}
+                className={selCls}
+                value={queryLogSampleRate}
+                aria-label="Query log sample rate"
+                onChange={(e) => {
+                  setQueryLogSampleRate(e.target.value);
+                  setDirty(true);
+                }}
+              />
+              <span className="mt-0.5 block text-xs text-muted-foreground">
+                1 logs every query. At N above 1 the agent ships one query in N
+                (plus every SERVFAIL and REFUSED) and keeps exact counters for
+                the rest, so totals and top-N panels stay correct and the Logs
+                page marks the log as sampled.
+              </span>
+            </Field>
             <Field label="Severity">
               <select
                 disabled={lock("query_log_severity")}

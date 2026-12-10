@@ -417,7 +417,7 @@ SECTIONS: tuple[Section, ...] = (
             "retention via prune sweep). Excluded from default "
             "backup; tick to include for a diagnostic snapshot."
         ),
-        tables=("dns_query_log_entry", "dhcp_log_entry"),
+        tables=("dns_query_log_entry", "dns_query_log_counter", "dhcp_log_entry"),
         volatile=True,
     ),
     Section(

@@ -225,6 +225,8 @@ class ServerOptions:
     # alongside ``query_log_enabled`` — the responses ride the same
     # channel the query-log shipper already tails.
     response_log_enabled: bool = False
+    # #4730 — keep one query in N at the agent (1 = every query).
+    query_log_sample_rate: int = 1
     query_log_channel: str = "file"
     query_log_file: str = "/var/log/named/queries.log"
     query_log_severity: str = "info"
