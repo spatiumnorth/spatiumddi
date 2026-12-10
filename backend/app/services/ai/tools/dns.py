@@ -514,6 +514,69 @@ async def find_dns_secondary_health(
     return out
 
 
+class FindDnsDelegationHealthArgs(BaseModel):
+    zone_id: str | None = Field(default=None, description="Only this zone (UUID).")
+    status: str | None = Field(
+        default=None,
+        description="Only results with this status: healthy, warning, unhealthy, skipped or error.",
+    )
+    limit: int = Field(default=200, ge=1, le=1000)
+
+
+@register_tool(
+    name="find_dns_delegation_health",
+    honours_token_binding=True,
+    permission=("read", "dns_zone"),
+    description=(
+        "Stored result of the scheduled delegation health check, per zone: "
+        "whether what the zone's parent publishes (NS set, glue, DS) matches "
+        "what the zone serves, with each finding (lame nameserver, NS mismatch, "
+        "missing or stale glue, DS mismatch, single-NS delegation). Answers "
+        "'is this zone reachable through its parent?'. Reads the last stored "
+        "result; it sends no query. Read-only."
+    ),
+    args_model=FindDnsDelegationHealthArgs,
+    category="dns",
+    module="core.dns",
+)
+async def find_dns_delegation_health(
+    db: AsyncSession, user: User, args: FindDnsDelegationHealthArgs
+) -> list[dict[str, Any]]:
+    from app.models.dns import DNSDelegationCheck, DNSZone  # noqa: PLC0415
+
+    stmt = select(DNSDelegationCheck, DNSZone).join(
+        DNSZone, DNSZone.id == DNSDelegationCheck.zone_id
+    )
+    if args.zone_id:
+        try:
+            stmt = stmt.where(DNSZone.id == uuid.UUID(args.zone_id))
+        except ValueError:
+            return []
+    if args.status:
+        stmt = stmt.where(DNSDelegationCheck.status == args.status)
+    out: list[dict[str, Any]] = []
+    for chk, zone in (await db.execute(stmt.order_by(DNSZone.name))).all():
+        if not token_allows_zone(user, zone.id):
+            continue
+        out.append(
+            {
+                "zone_id": str(zone.id),
+                "zone_name": zone.name,
+                "status": chk.status,
+                "summary": chk.summary,
+                "source": chk.source,
+                "parent_name": chk.parent_name,
+                "parent_ns": chk.parent_ns,
+                "zone_ns": chk.child_ns,
+                "findings": chk.findings,
+                "checked_at": chk.checked_at.isoformat(),
+            }
+        )
+        if len(out) >= args.limit:
+            break
+    return out
+
+
 class GetDnsGroupMemoryEstimateArgs(BaseModel):
     group_id: str = Field(..., description="UUID of the DNS server group.")
 

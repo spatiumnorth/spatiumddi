@@ -37,7 +37,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import update as sa_update
@@ -453,6 +453,9 @@ _DNS_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "GET /groups/{group_id}/zones/{zone_id}/export": ("dns_zone", "dns_record"),
     "GET /groups/{group_id}/zones/{zone_id}/drift": ("dns_zone", "dns_record", "dns_group"),
     "GET /groups/{group_id}/zones/{zone_id}/secondary-health": ("dns_zone", "dns_group"),
+    "GET /groups/{group_id}/zones/{zone_id}/delegation-health": _Z,
+    "POST /groups/{group_id}/zones/{zone_id}/delegation-health/check": _Z,
+    "GET /delegation-health": _Z,
     "GET /groups/{group_id}/zones/{zone_id}/delegation-preview": ("dns_zone", "dns_record"),
     "POST /groups/{group_id}/zones/{zone_id}/delegate-from-parent": ("dns_zone", "dns_record"),
     # records
@@ -7307,6 +7310,166 @@ async def get_server_secondary_health(
     if token_zone_ids is not None:
         rows = [r for r in rows if r.zone_id in set(token_zone_ids)]
     return _secondary_health_response(rows)
+
+
+class DelegationFindingOut(BaseModel):
+    code: str
+    severity: str
+    subject: str
+    message: str
+
+
+class DelegationHealthOut(BaseModel):
+    """The latest delegation check of one zone (#4736). ``status`` is
+    ``never_checked`` when no check has run; ``skipped`` carries why in
+    ``summary`` and is not healthy."""
+
+    zone_id: uuid.UUID
+    group_id: uuid.UUID
+    zone_name: str
+    # never_checked | healthy | warning | unhealthy | skipped | error
+    status: str
+    summary: str
+    source: str | None
+    parent_name: str | None
+    findings: list[DelegationFindingOut]
+    parent_ns: list[str] | None
+    child_ns: list[str] | None
+    checked_at: datetime | None
+
+
+def _delegation_out(zone: DNSZone, row: Any | None) -> DelegationHealthOut:
+    if row is None:
+        return DelegationHealthOut(
+            zone_id=zone.id,
+            group_id=zone.group_id,
+            zone_name=zone.name,
+            status="never_checked",
+            summary="Not checked yet.",
+            source=None,
+            parent_name=None,
+            findings=[],
+            parent_ns=None,
+            child_ns=None,
+            checked_at=None,
+        )
+    return DelegationHealthOut(
+        zone_id=zone.id,
+        group_id=zone.group_id,
+        zone_name=zone.name,
+        status=row.status,
+        summary=row.summary,
+        source=row.source,
+        parent_name=row.parent_name,
+        findings=[DelegationFindingOut(**f) for f in row.findings or []],
+        parent_ns=row.parent_ns,
+        child_ns=row.child_ns,
+        checked_at=row.checked_at,
+    )
+
+
+@router.get("/delegation-health", response_model=Page[DelegationHealthOut])
+async def list_delegation_health(
+    db: DB,
+    current_user: CurrentUser,
+    status: str | None = Query(None, description="healthy | warning | unhealthy | skipped | error"),
+    group_id: uuid.UUID | None = Query(None),
+    search: str | None = Query(None, description="substring of the zone name"),
+    page: int = Query(1, ge=1, le=MAX_PAGE),
+    page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
+) -> Page[DelegationHealthOut]:
+    """Delegation health of every checked zone, worst first (#4736)."""
+    from app.models.dns import DNSDelegationCheck  # noqa: PLC0415
+
+    stmt = select(DNSDelegationCheck, DNSZone).join(
+        DNSZone, DNSZone.id == DNSDelegationCheck.zone_id
+    )
+    if status:
+        stmt = stmt.where(DNSDelegationCheck.status == status)
+    if group_id:
+        stmt = stmt.where(DNSZone.group_id == group_id)
+    if search and search.strip():
+        stmt = stmt.where(DNSZone.name.ilike(f"%{search.strip()}%"))
+    token_zone_ids = _zone_token_id_filter(current_user)
+    if token_zone_ids is not None:
+        stmt = stmt.where(DNSZone.id.in_(token_zone_ids))
+    severity = case(
+        (DNSDelegationCheck.status == "unhealthy", 0),
+        (DNSDelegationCheck.status == "error", 1),
+        (DNSDelegationCheck.status == "warning", 2),
+        else_=3,
+    )
+    stmt = stmt.order_by(severity, DNSZone.name)
+    total = (
+        await db.execute(select(func.count()).select_from(stmt.order_by(None).subquery()))
+    ).scalar_one()
+    rows = (await db.execute(stmt.limit(page_size).offset((page - 1) * page_size))).all()
+    return Page(
+        items=[_delegation_out(z, chk) for chk, z in rows],
+        total=total,
+        page=page,
+        page_size=page_size,
+    )
+
+
+@router.get(
+    "/groups/{group_id}/zones/{zone_id}/delegation-health",
+    response_model=DelegationHealthOut,
+)
+async def get_zone_delegation_health(
+    group_id: uuid.UUID, zone_id: uuid.UUID, db: DB, current_user: CurrentUser
+) -> DelegationHealthOut:
+    """The zone's latest stored delegation check (#4736). Read-only, no traffic."""
+    from app.models.dns import DNSDelegationCheck  # noqa: PLC0415
+
+    zone = await _require_zone(group_id, zone_id, db, current_user)
+    row = await db.scalar(select(DNSDelegationCheck).where(DNSDelegationCheck.zone_id == zone.id))
+    return _delegation_out(zone, row)
+
+
+@router.post(
+    "/groups/{group_id}/zones/{zone_id}/delegation-health/check",
+    response_model=DelegationHealthOut,
+)
+@token_write(
+    "Runs a delegation check (probes nameservers, and the public DNS when enabled) and stores the result"
+)
+async def check_zone_delegation_health(
+    group_id: uuid.UUID, zone_id: uuid.UUID, db: DB, current_user: CurrentUser
+) -> DelegationHealthOut:
+    """Run the delegation check now and store the result (#4736).
+
+    A zone whose parent is in the same group is compared against that parent's
+    records and its nameservers probed. A public zone's parent is looked up in
+    the public DNS only when ``dns_delegation_public_lookup_enabled`` is on;
+    otherwise the result is ``skipped`` and says so.
+    """
+    from app.models.settings import PlatformSettings  # noqa: PLC0415
+    from app.services.dns import delegation_health  # noqa: PLC0415
+
+    zone = await _require_zone(group_id, zone_id, db, current_user)
+    ps = await db.get(PlatformSettings, 1)
+    public = bool(ps and ps.dns_delegation_public_lookup_enabled)
+    result = await delegation_health.run_check(db, zone, public_lookup=public)
+    row = await delegation_health.store_result(db, zone, result)
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            user_display_name=current_user.display_name,
+            auth_source=current_user.auth_source,
+            action="delegation_check",
+            resource_type="dns_zone",
+            resource_id=str(zone.id),
+            resource_display=zone.name,
+            result="success",
+            new_value={
+                "status": result.status,
+                "findings": [f.code for f in result.findings if f.severity != "info"],
+            },
+        )
+    )
+    await db.commit()
+    return _delegation_out(zone, row)
 
 
 class PendingOpEntry(BaseModel):

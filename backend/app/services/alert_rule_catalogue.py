@@ -473,6 +473,7 @@ _SPECS: list[tuple[str, str, str, list[ParamSpec]]] = [
             ),
         ],
     ),
+    (a.RULE_TYPE_DNS_DELEGATION_UNHEALTHY, "DNS delegation unhealthy", "DNS", []),
     (
         a.RULE_TYPE_LOG_FORWARD_DROPPING,
         "Log stream forwarding dropping entries",

@@ -145,6 +145,12 @@ export const coreIpamNav: NavEntry[] = [
 export const dnsSectionNav: NavEntry[] = [
   { label: "DNS Pools", icon: Workflow, to: "/dns/pools", module: "core.dns" },
   {
+    label: "Delegation health",
+    icon: Network,
+    to: "/dns/delegation-health",
+    module: "core.dns",
+  },
+  {
     label: "DNSSEC Policies",
     icon: KeyRound,
     to: "/dns/dnssec-policies",

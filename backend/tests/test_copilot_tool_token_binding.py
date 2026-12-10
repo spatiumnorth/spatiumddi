@@ -46,6 +46,7 @@ AUDITED_TOKEN_BINDING_TOOLS = frozenset(
         "find_zone_dnssec_info",
         "find_dns_zone_drift",
         "find_dns_secondary_health",
+        "find_dns_delegation_health",
         "find_zone_update_acls",
         "preview_zone_template",
         # IPAM — list filtered by the bound subnets, or by-id gated on them.

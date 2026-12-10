@@ -4098,6 +4098,9 @@ export interface PlatformSettings {
   dns_pull_from_server_enabled: boolean;
   dns_pull_from_server_interval_minutes: number;
   dns_pull_from_server_last_run_at: string | null;
+  // Delegation health (#4736).
+  dns_delegation_check_enabled: boolean;
+  dns_delegation_public_lookup_enabled: boolean;
   dhcp_pull_leases_enabled: boolean;
   dhcp_pull_leases_interval_seconds: number;
   dhcp_pull_leases_last_run_at: string | null;
@@ -6731,6 +6734,36 @@ export interface Page<T> {
   page_size: number;
 }
 
+export type DelegationStatus =
+  | "never_checked"
+  | "healthy"
+  | "warning"
+  | "unhealthy"
+  | "skipped"
+  | "error";
+
+export interface DelegationFinding {
+  code: string;
+  severity: "error" | "warning" | "info";
+  subject: string;
+  message: string;
+}
+
+// #4736 — the latest delegation health check of one zone.
+export interface DelegationHealth {
+  zone_id: string;
+  group_id: string;
+  zone_name: string;
+  status: DelegationStatus;
+  summary: string;
+  source: "group" | "public" | null;
+  parent_name: string | null;
+  findings: DelegationFinding[];
+  parent_ns: string[] | null;
+  child_ns: string[] | null;
+  checked_at: string | null;
+}
+
 export interface DNSRecord {
   id: string;
   zone_id: string;
@@ -7062,6 +7095,27 @@ export const dnsApi = {
   getServerZoneState: (serverId: string) =>
     api
       .get<DNSPerServerZoneStateResponse>(`/dns/servers/${serverId}/zone-state`)
+      .then((r) => r.data),
+  getZoneDelegationHealth: (groupId: string, zoneId: string) =>
+    api
+      .get<DelegationHealth>(
+        `/dns/groups/${groupId}/zones/${zoneId}/delegation-health`,
+      )
+      .then((r) => r.data),
+  checkZoneDelegationHealth: (groupId: string, zoneId: string) =>
+    api
+      .post<DelegationHealth>(
+        `/dns/groups/${groupId}/zones/${zoneId}/delegation-health/check`,
+      )
+      .then((r) => r.data),
+  listDelegationHealth: (params: {
+    status?: string;
+    search?: string;
+    page?: number;
+    page_size?: number;
+  }) =>
+    api
+      .get<Page<DelegationHealth>>("/dns/delegation-health", { params })
       .then((r) => r.data),
   getServerSecondaryHealth: (serverId: string) =>
     api

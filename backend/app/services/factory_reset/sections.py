@@ -195,6 +195,7 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
         cascade_dependents=(
             "acme_account",
             "dns_agent_bundle",
+            "dns_delegation_check",
             "dns_secondary_zone_state",
             "dns_zone_update_acl",
             "dnssec_key",
@@ -341,6 +342,7 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "dns_pool",
             "dns_pool_member",
             "dns_record",
+            "dns_delegation_check",
             "dns_secondary_zone_state",
             "dns_server_zone_state",
             "dns_zone",

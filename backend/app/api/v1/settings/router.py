@@ -165,6 +165,8 @@ class SettingsResponse(BaseModel):
     dns_pull_from_server_enabled: bool
     dns_pull_from_server_interval_minutes: int
     dns_pull_from_server_last_run_at: datetime | None
+    dns_delegation_check_enabled: bool
+    dns_delegation_public_lookup_enabled: bool
     dhcp_pull_leases_enabled: bool
     dhcp_pull_leases_interval_seconds: int
     dhcp_pull_leases_last_run_at: datetime | None
@@ -1136,6 +1138,8 @@ class SettingsUpdate(BaseModel):
     reverse_dns_resolvers: list[str] | None = None
     dns_pull_from_server_enabled: bool | None = None
     dns_pull_from_server_interval_minutes: int | None = None
+    dns_delegation_check_enabled: bool | None = None
+    dns_delegation_public_lookup_enabled: bool | None = None
     dhcp_pull_leases_enabled: bool | None = None
     dhcp_pull_leases_interval_seconds: int | None = None
     dhcp_health_interval_seconds: int | None = None

@@ -32,6 +32,7 @@
     "dns_agent_bundle": "the cached config bundle built for an agent, regenerated from the database",
     "dns_blocklist_group_assoc": "link row between a blocklist and a group; the blocklist keeps existing",
     "dns_blocklist_view_assoc": "link row between a blocklist and a view; the blocklist keeps existing",
+    "dns_delegation_check": "the zone's latest delegation health result, derived by the scheduled check; not operator-entered",
     "dns_ingest_snapshot": "transient ingest snapshots, not operator-entered",
     "dns_metric_sample": "derived metric samples, not operator-entered",
     "dns_pool_member": "the members of a pool; they are the pool, not a separate object",
