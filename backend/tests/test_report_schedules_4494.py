@@ -128,6 +128,15 @@ def test_csv_escapes_formula_cells():
     assert "'=HYPERLINK(1)" in out and "\r\nok\r\n" in out
 
 
+def test_emailed_csv_neutralises_every_formula_leader():
+    # render_csv is what the scheduled email attaches (_render_attachments).
+    leaders = ["=1+1", "+1", "-1+2", "@SUM(A1)", "\tx", "\rx"]
+    out = render_csv(("a",), [{"a": v} for v in leaders])
+    for v in leaders:
+        assert "'" + v in out
+    assert "\r\n=" not in out and "\r\n+" not in out and "\r\n@" not in out
+
+
 # ── API ─────────────────────────────────────────────────────────────────
 
 

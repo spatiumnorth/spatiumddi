@@ -122,7 +122,7 @@ def schedule_next_run(sched: ReportSchedule, after: datetime) -> datetime:
 # ── Rendering ───────────────────────────────────────────────────────────
 
 
-def _csv_cell(value: Any) -> str:
+def _csv_safe(value: Any) -> str:
     text = "" if value is None else str(value)
     # Spreadsheet formula injection: a resource name is operator-typed.
     if text[:1] in ("=", "+", "-", "@", "\t", "\r"):
@@ -135,14 +135,14 @@ def render_csv(columns: tuple[str, ...], rows: list[dict[str, Any]]) -> str:
     writer = csv.writer(out, lineterminator="\r\n")
     writer.writerow(columns)
     for row in rows:
-        writer.writerow([_csv_cell(row.get(c)) for c in columns])
+        writer.writerow([_csv_safe(row.get(c)) for c in columns])
     return out.getvalue()
 
 
 def render_text(
     title: str, columns: tuple[str, ...], rows: list[dict[str, Any]], generated_at: datetime
 ) -> str:
-    cells = [[_csv_cell(r.get(c)).replace("\n", " ") for c in columns] for r in rows]
+    cells = [[_csv_safe(r.get(c)).replace("\n", " ") for c in columns] for r in rows]
     widths = [max([len(c)] + [len(r[i]) for r in cells]) for i, c in enumerate(columns)]
     lines = [
         title,
