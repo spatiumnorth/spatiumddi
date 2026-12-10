@@ -39,7 +39,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select
 
 from app.api.deps import DB, CurrentUser
-from app.api.stepup import require_operator_stepup
+from app.api.stepup import refuse_api_token_auth, require_operator_stepup
 from app.config import settings
 from app.core.permissions import (
     is_effective_superadmin,
@@ -53,7 +53,11 @@ from app.models.auth import APIToken, User
 from app.models.dns import DNSZone
 from app.models.ipam import Subnet
 from app.services import secret_rotation
-from app.services.api_token_scopes import validate_resource_grant_shape, validate_scopes
+from app.services.api_token_scopes import (
+    token_write,
+    validate_resource_grant_shape,
+    validate_scopes,
+)
 
 router = APIRouter()
 
@@ -710,6 +714,7 @@ async def set_rotation_policy(
 
 
 @router.post("/{token_id}/rotate", response_model=ApiTokenCreateResponse, status_code=201)
+@token_write("Mints a successor token and schedules the old one's retirement.")
 async def rotate_token_now(
     token_id: uuid.UUID, body: RotateBody, db: DB, current_user: CurrentUser
 ) -> dict:
@@ -764,11 +769,13 @@ async def rotate_token_now(
 
 
 @router.post("/{token_id}/successor/reveal", response_model=ApiTokenCreateResponse)
+@token_write("Hands over a newly minted secret; API-token callers are refused (403).")
 async def reveal_successor(
-    token_id: uuid.UUID, body: RevealBody, db: DB, current_user: CurrentUser
+    request: Request, token_id: uuid.UUID, body: RevealBody, db: DB, current_user: CurrentUser
 ) -> dict:
     """Collect the successor a scheduled rotation issued — once. Needs the
     owner's step-up, so a stolen (old) token cannot mint its own replacement."""
+    refuse_api_token_auth(request)
     token = await _require_own(token_id, db, current_user)
     method = await require_operator_stepup(
         db,

@@ -35,11 +35,12 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import desc, select
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
+from app.api.stepup import refuse_api_token_auth
 from app.core.crypto import decrypt_str, encrypt_dict, encrypt_str
 from app.core.demo_mode import forbid_in_demo_mode
 from app.core.header_credentials import header_credential_problem, header_value_problem
@@ -47,6 +48,7 @@ from app.core.stored_secret_guard import require_secret_with_destination_change
 from app.models.audit import AuditLog
 from app.models.event_subscription import EventOutbox, EventSubscription
 from app.services import event_delivery, secret_rotation
+from app.services.api_token_scopes import token_write
 from app.services.event_publisher import (
     _RESOURCE_NAMESPACE,
     _SPECIAL_EVENT_MAP,
@@ -558,6 +560,7 @@ async def set_rotation_policy(
 
 
 @router.post("/{sub_id}/rotate-secret", response_model=WebhookSubscriptionResponse)
+@token_write("Replaces the webhook signing secret and returns the new one.")
 async def rotate_secret_now(
     sub_id: uuid.UUID, body: RotateSecretBody, user: SuperAdmin, db: DB
 ) -> WebhookSubscriptionResponse:
@@ -596,11 +599,13 @@ async def rotate_secret_now(
 
 
 @router.post("/{sub_id}/secret/reveal", response_model=WebhookSubscriptionResponse)
+@token_write("Hands over a newly minted secret; API-token callers are refused (403).")
 async def reveal_rotated_secret(
-    sub_id: uuid.UUID, user: SuperAdmin, db: DB
+    request: Request, sub_id: uuid.UUID, user: SuperAdmin, db: DB
 ) -> WebhookSubscriptionResponse:
     """Read the secret a scheduled rotation minted — once. A second call is a
     409: the value is not shown again."""
+    refuse_api_token_auth(request)
     sub = await _get_sub(db, sub_id, lock=True)
     try:
         plaintext = secret_rotation.reveal_webhook_secret(sub)

@@ -711,3 +711,30 @@ async def test_webhook_reveal_is_exactly_once(
     url = f"{_HOOKS}/{sub.id}/secret/reveal"
     assert (await client.post(url, headers=headers)).status_code == 200
     assert (await client.post(url, headers=headers)).status_code == 409
+
+
+async def test_api_token_auth_cannot_collect_a_rotated_secret(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A leaked token must not be able to renew itself: pickup needs a session."""
+    admin, headers = await _user(db_session, superadmin=True)
+    tok, raw = await _token(db_session, admin, rotation_days=1, age_days=5)
+    sub, _ = await _sub(db_session, secret_rotation_days=1)
+    sub.created_at = datetime.now(UTC) - timedelta(days=5)
+    await db_session.commit()
+    await run_rotation_sweep(db_session)
+    bearer = {"Authorization": f"Bearer {raw}"}
+
+    r = await client.post(
+        f"{_TOKENS}/{tok.id}/successor/reveal", headers=bearer, json={"stepup_password": _PW}
+    )
+    assert r.status_code == 403, r.text
+    r = await client.post(f"{_HOOKS}/{sub.id}/secret/reveal", headers=bearer)
+    assert r.status_code == 403, r.text
+    # Nothing was consumed: the interactive owner can still collect both.
+    assert (await _reload(db_session, APIToken, tok.id)).successor_pickup_pending is True
+    assert (await _reload(db_session, EventSubscription, sub.id)).secret_reveal_pending is True
+    r = await client.post(
+        f"{_TOKENS}/{tok.id}/successor/reveal", headers=headers, json={"stepup_password": _PW}
+    )
+    assert r.status_code == 200, r.text
