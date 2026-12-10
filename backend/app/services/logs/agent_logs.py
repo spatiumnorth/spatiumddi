@@ -242,6 +242,13 @@ def _rcode_clause(rcode: str) -> Any:
     return DNSQueryLogEntry.rcode == wanted
 
 
+def _answer_source_clause(answer_source: str) -> Any:
+    wanted = answer_source.strip().lower()
+    if wanted == "unknown":
+        return DNSQueryLogEntry.answer_source.is_(None)
+    return DNSQueryLogEntry.answer_source == wanted
+
+
 def _dns_query_filters(
     *,
     since: datetime | None,
@@ -252,6 +259,7 @@ def _dns_query_filters(
     client_ip: str | None = None,
     view: str | None = None,
     rcode: str | None = None,
+    answer_source: str | None = None,
 ) -> list[Any]:
     """WHERE clauses shared by the grid and the analytics rollups (#4072), so
     "analytics follow filters" can never disagree with the rows it summarises.
@@ -273,6 +281,8 @@ def _dns_query_filters(
         out.append(DNSQueryLogEntry.view == view)
     if rcode:
         out.append(_rcode_clause(rcode))
+    if answer_source:
+        out.append(_answer_source_clause(answer_source))
     if qname_contains:
         out.append(DNSQueryLogEntry.qname.ilike(like_pattern(qname_contains.strip()), escape="\\"))
     if q:
@@ -297,6 +307,7 @@ def _dns_queries_stmt(
     client_ip: str | None = None,
     view: str | None = None,
     rcode: str | None = None,
+    answer_source: str | None = None,
     include_orphans: bool = False,
 ) -> Select[tuple[DNSQueryLogEntry]]:
     """The filtered, newest-first query-log SELECT shared by the paged read
@@ -313,6 +324,7 @@ def _dns_queries_stmt(
             client_ip=client_ip,
             view=view,
             rcode=rcode,
+            answer_source=answer_source,
         ),
     )
     return stmt.order_by(DNSQueryLogEntry.ts.desc(), DNSQueryLogEntry.id.desc())
@@ -330,6 +342,7 @@ async def search_dns_queries(
     client_ip: str | None = None,
     view: str | None = None,
     rcode: str | None = None,
+    answer_source: str | None = None,
     limit: int = 200,
     include_orphans: bool = False,
 ) -> list[DNSQueryLogEntry]:
@@ -352,6 +365,7 @@ async def search_dns_queries(
         client_ip=client_ip,
         view=view,
         rcode=rcode,
+        answer_source=answer_source,
     ).limit(limit)
     return list((await db.execute(stmt)).scalars().all())
 
@@ -417,6 +431,7 @@ async def dns_query_analytics(
     client_ip: str | None = None,
     view: str | None = None,
     rcode: str | None = None,
+    answer_source: str | None = None,
     limit: int = 10,
     include_orphans: bool = False,
 ) -> DNSQueryAnalytics:
@@ -434,6 +449,7 @@ async def dns_query_analytics(
             client_ip=client_ip,
             view=view,
             rcode=rcode,
+            answer_source=answer_source,
         ),
     ]
 

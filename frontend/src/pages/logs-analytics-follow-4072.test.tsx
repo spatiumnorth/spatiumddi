@@ -16,7 +16,14 @@ import {
 
 afterEach(cleanup);
 
-const blank = { q: "", qtype: "", client_ip: "", view: "", rcode: "" };
+const blank = {
+  q: "",
+  qtype: "",
+  client_ip: "",
+  view: "",
+  rcode: "",
+  answer_source: "",
+};
 const data = {
   total_queries: 1240,
   top_qnames: [],

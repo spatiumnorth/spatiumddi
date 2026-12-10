@@ -208,6 +208,17 @@ def _in_cluster(host: str) -> bool:
     return host.endswith(".svc") or ".svc." in host or host.endswith(".cluster.local")
 
 
+def in_cluster_tls(url: str) -> bool:
+    """True for an ``https://`` URL that names an in-cluster Service (#4430).
+
+    Its certificate is the web-UI one the supervisor already pins, so it is
+    never pinned on first contact: an unpinned supervisor (the seed) lets the
+    handshake fail verification and :func:`try_repin` adopts the certificate
+    only if the appliance CA vouches for it."""
+    parts = urlsplit(url)
+    return parts.scheme.lower() == "https" and _in_cluster(parts.hostname or "")
+
+
 def tls_url(url: str) -> str | None:
     """The ``https://`` URL whose certificate governs requests to ``url``.
 
@@ -562,12 +573,22 @@ def try_repin(state_dir: Path, url: str) -> bool:
             return False
         ca_pem = _load_ca(state_dir)
         if ca_pem is None:
-            # Not approved yet, so there is no authority to ask, and nothing
-            # the control plane holds back from an unapproved node has flowed.
+            # No CA yet, so there is no authority to ask, and nothing the
+            # control plane holds back from an unapproved node has flowed. A
+            # fresh install's seed lands here once, by design: it holds no CA
+            # until a heartbeat succeeds, and that heartbeat needs this pin.
+            # check_pin_vouched_once checks the pin against the CA's signed
+            # list as soon as the CA arrives, and warns if it is not on it.
             _save_pins(state_dir, presented)
-            log.warning(
+            log.info(
                 "supervisor.tls.repinned_before_approval",
                 sha256=display_fingerprint(new_fp),
+                detail=(
+                    "No appliance CA held yet, so the presented certificate is "
+                    "pinned on trust. It is checked against the CA's signed pin "
+                    "set once the CA arrives (supervisor.tls.pin_vouched, or "
+                    "supervisor.tls.pin_not_vouched if it is not on it)."
+                ),
             )
             return True
         try:

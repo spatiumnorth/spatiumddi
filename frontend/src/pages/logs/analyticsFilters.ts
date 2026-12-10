@@ -4,6 +4,7 @@ export interface AnalyticsFilterValues {
   client_ip: string;
   view: string;
   rcode: string;
+  answer_source: string;
 }
 
 /** The filters the analytics request carries: none unless the toggle is on
@@ -15,7 +16,14 @@ export function analyticsFilterParams(
 ): Partial<Record<keyof AnalyticsFilterValues, string>> {
   if (!follow) return {};
   const out: Partial<Record<keyof AnalyticsFilterValues, string>> = {};
-  for (const k of ["q", "qtype", "client_ip", "view", "rcode"] as const) {
+  for (const k of [
+    "q",
+    "qtype",
+    "client_ip",
+    "view",
+    "rcode",
+    "answer_source",
+  ] as const) {
     const v = f[k].trim();
     if (v) out[k] = v;
   }
@@ -32,6 +40,7 @@ export function describeAnalyticsFilters(
     p.qtype,
     p.view && `view ${p.view}`,
     p.rcode,
+    p.answer_source && `source ${p.answer_source}`,
   ]
     .filter(Boolean)
     .join(" · ");

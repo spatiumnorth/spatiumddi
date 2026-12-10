@@ -85,3 +85,34 @@ async def test_bad_client_filter_is_422(client: AsyncClient, db_session: AsyncSe
         headers={"Authorization": f"Bearer {token}"},
     )
     assert r.status_code == 422
+
+
+async def test_answer_source_narrows_rollups(client: AsyncClient, db_session: AsyncSession) -> None:
+    server = await _make_bind9_server(db_session)
+    for i, (ip, src) in enumerate(
+        [
+            ("192.0.2.5", "cache"),
+            ("192.0.2.6", "cache"),
+            ("192.0.2.7", "forwarded"),
+            ("192.0.2.8", None),
+        ]
+    ):
+        db_session.add(
+            DNSQueryLogEntry(
+                server_id=server.id,
+                ts=datetime.now(UTC) - timedelta(minutes=i),
+                client_ip=ip,
+                qname=f"{i}.test",
+                qtype="A",
+                rcode="NOERROR",
+                answer_source=src,
+                raw="x",
+            )
+        )
+    _, token = await _make_user(db_session, username=f"u{uuid.uuid4().hex[:6]}")
+    await db_session.commit()
+    assert (await _analytics(client, token))["total_queries"] == 4
+    a = await _analytics(client, token, answer_source="cache")
+    assert a["total_queries"] == 2
+    assert {r["key"].split("/")[0] for r in a["top_clients"]} == {"192.0.2.5", "192.0.2.6"}
+    assert (await _analytics(client, token, answer_source="unknown"))["total_queries"] == 1
