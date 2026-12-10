@@ -125,15 +125,16 @@ def test_netid_type_2_nwkid_shifts_the_range() -> None:
 
 
 def test_netid_ranges_match_published_values() -> None:
-    """Literal values, not re-derived: TS002 section 14 Table 2 (Types 3 and
-    4 as corrected by the Type 3 / Type 4 NwkID-length change request) and
-    The Things Network's published NetID 0x000013 -> 26000000/7."""
+    """Literal values, not re-derived: widths cross-checked against The Things
+    Stack pkg/types/devaddr.go (NwkAddr bits 25, 24, 20, 17, 15, 13, 10, 7),
+    plus TTN's published NetID 0x000013 -> 26000000/7. Type 3 and 4 are worked
+    by hand: 1110|NwkID(11)|NwkAddr(17) and 11110|NwkID(12)|NwkAddr(15)."""
     cases = {
         0x000013: (0x26000000, 0x27FFFFFF),  # Type 0, NwkID 19
         0x200003: (0x83000000, 0x83FFFFFF),  # Type 1, NwkID 3
         0x400005: (0xC0500000, 0xC05FFFFF),  # Type 2, NwkID 5 (110, 9 bits, 20)
-        0x6000FF: (0xE3FC0000, 0xE3FFFFFF),  # Type 3 spec example, NwkID 255 (10 bits, 18)
-        0x8007FF: (0xF7FF0000, 0xF7FFFFFF),  # Type 4, NwkID 2047 (11 bits, 16)
+        0x6000FF: (0xE1FE0000, 0xE1FFFFFF),  # Type 3 spec example, NwkID 255 (11 bits, 17)
+        0x8007FF: (0xF3FF8000, 0xF3FFFFFF),  # Type 4, NwkID 2047 (12 bits, 15)
         0xA00001: (0xF8002000, 0xF8003FFF),  # Type 5, NwkID 1 (13 bits, 13)
         0xC00001: (0xFC000400, 0xFC0007FF),  # Type 6, NwkID 1 (15 bits, 10)
         0xE00001: (0xFE000080, 0xFE0000FF),  # Type 7, NwkID 1 (17 bits, 7)

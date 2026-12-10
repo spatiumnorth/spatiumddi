@@ -10,9 +10,12 @@ operator into DevAddr blocks per tenant or region.
 **NetID / DevAddr encoding**, per the LoRa Alliance LoRaWAN Backend
 Interfaces specification, section 14 "DevAddr Assignment" (Table 1
 "NetID Types", Table 2 "DevAddr format based on the NetID Type"), with
-the Table 2 NwkID lengths for Types 3 and 4 as corrected by the
+the Table 2 NwkID lengths for Types 3 and 4 as changed by the
 LoRa Alliance change request "Fix the length of NwkId for Type 3 and
-Type 4 NetIDs" (Backend Interfaces 1.0 CR, 22 May 2017):
+Type 4 NetIDs" (Backend Interfaces 1.0 CR, 22 May 2017), which
+aligned the spec with the deployed allocation spreadsheet; cross-checked
+against The Things Stack pkg/types/devaddr.go (NwkAddr bits 25, 24, 20,
+17, 15, 13, 10, 7):
 
 A NetID is 24 bits. Its top 3 bits are a "Type" (0-7) that fixes three
 things: the DevAddr's leading prefix (``Type`` ones followed by a
@@ -26,8 +29,8 @@ Type  prefix (bin)   prefix len   NwkID len      NwkAddr len
 0     0              1            6              25
 1     10             2            6              24
 2     110            3            9              20
-3     1110           4            10             18
-4     11110          5            11             16
+3     1110           4            11             17
+4     11110          5            12             15
 5     111110         6            13             13
 6     1111110        7            15             10
 7     11111110       8            17             7
@@ -110,8 +113,8 @@ LORAWAN_NETID_TYPE_BITS: dict[int, tuple[int, int, int]] = {
     0: (1, 6, 25),
     1: (2, 6, 24),
     2: (3, 9, 20),
-    3: (4, 10, 18),
-    4: (5, 11, 16),
+    3: (4, 11, 17),
+    4: (5, 12, 15),
     5: (6, 13, 13),
     6: (7, 15, 10),
     7: (8, 17, 7),
