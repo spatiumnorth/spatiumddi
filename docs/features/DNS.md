@@ -3853,3 +3853,31 @@ A zone in the Trash, a paused server, a server in maintenance or being removed,
 and a report older than 30 minutes are never evaluated (a silent agent is
 `server_unreachable`'s). Restoring the zone resumes evaluation; purging it
 deletes its rows and closes its alerts.
+
+## 25. Dangling records (issue #4723)
+
+IPAM and DNS drift apart: a host is decommissioned and its IPAM row freed or
+deprecated, but its A / AAAA record, which arrived through an import, DDNS or a
+direct zone edit, keeps resolving. `GET /api/v1/dns/dangling-records` lists the
+forward records whose address IPAM says nobody holds, computed live from the
+signals SpatiumDDI already keeps:
+
+| Reason | Meaning |
+|---|---|
+| `no_subnet` | the address is in no live subnet, so IPAM knows nothing of it |
+| `unallocated` | in a subnet, but with no IPAM row or one marked `available` |
+| `decommissioned` | the IPAM row is `deprecated`, or its `decom_date` (#46) has arrived |
+| `dead` | the row is `allocated` but discovery (#23, as in the stale-IP report #45) has not seen it for `stale_days` (default 90); never-seen rows only with `include_never_seen=true` |
+
+A record is flagged only when **no** IPAM row for that address is healthy (the
+same address can live in two spaces). Filters: `group_id`, `zone_id`, `reason`;
+paged with `page` / `page_size`; `counts` tallies every flagged record per
+reason. Records in a view carry `view_id` / `view_name`. Records mirrored from
+an integration (Kubernetes, Tailscale, NetBird) or managed by a DNS pool are
+left out, since the next sync would re-create them. A zone-bound API token sees
+only its own zones.
+
+The report is the cleanup **preview** and deletes nothing. To clean up, send a
+zone's flagged `record_id`s to that zone's `POST .../records/bulk-delete`: it
+soft-deletes to Trash (one batch restore), retracts the records from the
+servers and audits each one. Also the `find_dangling_dns_records` Copilot tool.
