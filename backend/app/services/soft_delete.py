@@ -434,8 +434,8 @@ def _record_label(fqdn: str, record_type: str) -> str:
     return f"{fqdn} {record_type}"
 
 
-def _live_duplicate_exists(batch_id: uuid.UUID) -> Any:
-    """``EXISTS`` a live record with the same identity as the ``DNSRecord`` row.
+def _live_duplicate_select(batch_id: uuid.UUID) -> Any:
+    """``SELECT`` the live records with the same identity as the ``DNSRecord`` row.
 
     The set-based form of the record conflict rule (#1389): a per-record
     ``SELECT`` made restoring a 250k-record zone 250k queries. Identity is the
@@ -453,39 +453,62 @@ def _live_duplicate_exists(batch_id: uuid.UUID) -> Any:
     live = aliased(DNSRecord)
     batch = aliased(DNSRecord)
     batch_zones = select(batch.zone_id).where(batch.deletion_batch_id == batch_id)
-    return (
-        select(live.id)
-        .where(
-            live.deleted_at.is_(None),
-            live.zone_id.in_(batch_zones),
-            live.zone_id == DNSRecord.zone_id,
-            func.lower(live.name) == func.lower(DNSRecord.name),
-            func.upper(live.record_type) == func.upper(DNSRecord.record_type),
-            func.btrim(live.value) == func.btrim(DNSRecord.value),
-            live.view_id.is_not_distinct_from(DNSRecord.view_id),
-            live.priority.is_not_distinct_from(DNSRecord.priority),
-            live.weight.is_not_distinct_from(DNSRecord.weight),
-            live.port.is_not_distinct_from(DNSRecord.port),
-            live.id != DNSRecord.id,
-        )
-        .exists()
+    return select(live.id).where(
+        live.deleted_at.is_(None),
+        live.zone_id.in_(batch_zones),
+        live.zone_id == DNSRecord.zone_id,
+        func.lower(live.name) == func.lower(DNSRecord.name),
+        func.upper(live.record_type) == func.upper(DNSRecord.record_type),
+        func.btrim(live.value) == func.btrim(DNSRecord.value),
+        live.view_id.is_not_distinct_from(DNSRecord.view_id),
+        live.priority.is_not_distinct_from(DNSRecord.priority),
+        live.weight.is_not_distinct_from(DNSRecord.weight),
+        live.port.is_not_distinct_from(DNSRecord.port),
+        live.id != DNSRecord.id,
     )
 
 
-async def _record_conflicts(db: AsyncSession, batch_id: uuid.UUID) -> dict[uuid.UUID, str]:
-    """The batch's records a live record already duplicates, in one query.
+def _live_duplicate_exists(batch_id: uuid.UUID) -> Any:
+    """``EXISTS`` a live record with the same identity as the ``DNSRecord`` row."""
+    return _live_duplicate_select(batch_id).exists()
 
-    Returns ``{record id: label}``.
+
+async def _record_conflicts(
+    db: AsyncSession, batch_id: uuid.UUID
+) -> dict[uuid.UUID, tuple[str, str]]:
+    """The batch's records a live record already duplicates.
+
+    Returns ``{record id: (label, reason)}``; the reason names the live twin
+    (type, name, value, id) the way the record API's refusal does (#5418).
+    One query finds the pairs, one more loads the twins.
     """
+    twin_id = _live_duplicate_select(batch_id).limit(1).scalar_subquery()
     stmt: Any = (
-        select(DNSRecord.id, DNSRecord.fqdn, DNSRecord.record_type)
+        select(DNSRecord.id, DNSRecord.fqdn, DNSRecord.record_type, twin_id)
         .where(DNSRecord.deletion_batch_id == batch_id, _live_duplicate_exists(batch_id))
         .execution_options(include_deleted=True)
     )
-    return {
-        row_id: _record_label(fqdn, record_type)
-        for row_id, fqdn, record_type in (await db.execute(stmt)).tuples()
-    }
+    pairs = list((await db.execute(stmt)).tuples())
+    twin_ids = {t for *_, t in pairs if t is not None}
+    twins: dict[uuid.UUID, DNSRecord] = {}
+    if twin_ids:
+        twins = {
+            r.id: r
+            for r in (await db.execute(select(DNSRecord).where(DNSRecord.id.in_(twin_ids))))
+            .scalars()
+            .all()
+        }
+    out: dict[uuid.UUID, tuple[str, str]] = {}
+    for row_id, fqdn, record_type, tid in pairs:
+        twin = twins.get(tid)
+        reason = "An identical record already exists in zone"
+        if twin is not None:
+            reason = (
+                f"An identical {twin.record_type} record {twin.fqdn} -> {twin.value} "
+                f"already exists (id {twin.id}); delete that record, then restore this one"
+            )
+        out[row_id] = (_record_label(fqdn, record_type), reason)
+    return out
 
 
 def _live_cname_clash_join() -> tuple[Any, Any, Any]:
@@ -843,7 +866,7 @@ async def restore_batch(
     """
 
     result = RestoreResult()
-    record_conflicts: dict[uuid.UUID, str] = {}
+    record_conflicts: dict[uuid.UUID, tuple[str, str]] = {}
     record_parent_conflicts: dict[uuid.UUID, str] = {}
     record_cname_conflicts: dict[uuid.UUID, str] = {}
     record_view_conflicts: dict[uuid.UUID, str] = {}
@@ -872,9 +895,9 @@ async def restore_batch(
                 "type": "dns_record",
                 "id": str(rid),
                 "display": label,
-                "reason": "An identical record already exists in zone",
+                "reason": reason,
             }
-            for rid, label in record_conflicts.items()
+            for rid, (label, reason) in record_conflicts.items()
         )
         for rid, (label, reason, pzone) in (await _record_parent_conflicts(db, batch_id)).items():
             record_parent_conflicts[rid] = reason
@@ -1372,8 +1395,11 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
                 )
             ).first()
             if clash is not None:
+                held = clash[0]
                 return (
-                    f"MAC {obj.mac_address} has since been reserved by a live scope in this group"
+                    f"MAC {obj.mac_address} has since been reserved by a live scope in this "
+                    f"group (scope {held.scope_id}, {held.ip_address}); remove that "
+                    "reservation, then restore this scope"
                 )
 
     return None
