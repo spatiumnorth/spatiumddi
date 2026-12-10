@@ -956,3 +956,4 @@ backend/alembic/versions/fe6715916c27_add_dhcp_default_options_to_platform_.py:d
 backend/alembic/versions/fe6715916c27_add_dhcp_default_options_to_platform_.py:drop_column:54
 backend/alembic/versions/ff32b91acad8_zone_soa_timers_served_defaults.py:drop_column:163
 backend/alembic/versions/ff32b91acad8_zone_soa_timers_served_defaults.py:drop_column:164
+backend/alembic/versions/a6d2e8f1b573_dns_zone_transfer_event.py:drop_table:62
