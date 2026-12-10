@@ -117,6 +117,7 @@ from app.services.dns_blocklist import (
     effective_lists_for_view,
     exception_domains,
     has_entries,
+    rpz_zone_options,
     stream_entries,
 )
 
@@ -2007,6 +2008,7 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             "exceptions": exceptions,
             "view_name": view_name,
         }
+        _with_rpz_options(zone_dict, lists)
         zone = (
             _StreamedEntries(
                 mark=mark,
@@ -2023,6 +2025,14 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         streamed.append(zone)
         blocklists_payload.append(zone_dict)
         return True
+
+    def _with_rpz_options(zone_dict: dict[str, Any], lists: list[Any] | None) -> dict[str, Any]:
+        # #3575 — only when a list sets one, so an unconfigured zone's bundle
+        # (and ETag) is unchanged.
+        options = rpz_zone_options(lists)
+        if options:
+            zone_dict["rpz_options"] = options
+        return zone_dict
 
     def _hashed(zone_dict: dict[str, Any]) -> dict[str, Any]:
         """The materialised render's half of #2157: the same hash the streamed
@@ -2057,15 +2067,18 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 views_with_own_zone += 1
                 blocklists_payload.append(
                     _hashed(
-                        {
-                            "rpz_zone_name": f"spatium-blocklist-{v.name}.rpz.",
-                            "entries": _entries_payload(eff_v.entries),
-                            "exceptions": sorted(eff_v.exceptions),
-                            # Issue #24 — when views exist, RPZ zones + the
-                            # response-policy directive must live INSIDE the
-                            # owning view block, not at global options scope.
-                            "view_name": v.name,
-                        }
+                        _with_rpz_options(
+                            {
+                                "rpz_zone_name": f"spatium-blocklist-{v.name}.rpz.",
+                                "entries": _entries_payload(eff_v.entries),
+                                "exceptions": sorted(eff_v.exceptions),
+                                # Issue #24 — when views exist, RPZ zones + the
+                                # response-policy directive must live INSIDE the
+                                # owning view block, not at global options scope.
+                                "view_name": v.name,
+                            },
+                            await effective_lists_for_view(db, v.id),
+                        )
                     )
                 )
     # With views, only a view that got no zone of its own needs the group's
@@ -2083,16 +2096,19 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             if eff_g.entries:
                 blocklists_payload.append(
                     _hashed(
-                        {
-                            "rpz_zone_name": "spatium-blocklist.rpz.",
-                            "entries": _entries_payload(eff_g.entries),
-                            "exceptions": sorted(eff_g.exceptions),
-                            # Group-level blocklist. ``view_name=None`` marks
-                            # it global: the single RPZ with no views, or
-                            # (#1706) the fallback for a view with no zone of
-                            # its own.
-                            "view_name": None,
-                        }
+                        _with_rpz_options(
+                            {
+                                "rpz_zone_name": "spatium-blocklist.rpz.",
+                                "entries": _entries_payload(eff_g.entries),
+                                "exceptions": sorted(eff_g.exceptions),
+                                # Group-level blocklist. ``view_name=None`` marks
+                                # it global: the single RPZ with no views, or
+                                # (#1706) the fallback for a view with no zone of
+                                # its own.
+                                "view_name": None,
+                            },
+                            await effective_lists_for_group(db, server.group_id),
+                        )
                     )
                 )
 

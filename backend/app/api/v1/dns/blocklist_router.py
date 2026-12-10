@@ -83,6 +83,31 @@ VALID_SOURCE_TYPES = {"manual", "url", "file_upload"}
 VALID_FEED_FORMATS = {"hosts", "domains", "adblock"}
 VALID_BLOCK_MODES = {"nxdomain", "sinkhole"}
 VALID_ENTRY_TYPES = {"block", "redirect", "nxdomain"}
+# Per-list RPZ options (#3575). The agent re-checks every one of these.
+VALID_RPZ_POLICIES = {"nxdomain", "nodata", "drop"}
+VALID_RPZ_EDES = {"none", "forged", "blocked", "censored", "filtered", "prohibited"}
+MAX_RPZ_POLICY_TTL = 2_147_483_647
+RPZ_OPTION_FIELDS = ("rpz_policy", "rpz_ede", "rpz_log", "rpz_max_policy_ttl", "rpz_recursive_only")
+
+
+def _check_rpz_policy(v: str | None) -> str | None:
+    if v is not None and v not in VALID_RPZ_POLICIES:
+        raise ValueError(f"rpz_policy must be one of {sorted(VALID_RPZ_POLICIES)}")
+    return v
+
+
+def _check_rpz_ede(v: str | None) -> str | None:
+    if v is not None and v not in VALID_RPZ_EDES:
+        raise ValueError(f"rpz_ede must be one of {sorted(VALID_RPZ_EDES)}")
+    return v
+
+
+def _check_rpz_ttl(v: int | None) -> int | None:
+    if v is not None and not 0 <= v <= MAX_RPZ_POLICY_TTL:
+        raise ValueError(f"rpz_max_policy_ttl must be 0 to {MAX_RPZ_POLICY_TTL} seconds")
+    return v
+
+
 # update_interval_hours: 0 = manual refresh only; otherwise the hourly sweep
 # refreshes the feed once the interval has passed (#1467). Capped at a year.
 MAX_UPDATE_INTERVAL_HOURS = 8760
@@ -198,6 +223,12 @@ class BlockListCreate(BaseModel):
     update_interval_hours: int = 24
     block_mode: str = "nxdomain"
     sinkhole_ip: str | None = None
+    # Per-list RPZ options (#3575), BIND9 only; null = not set. See the model.
+    rpz_policy: str | None = None
+    rpz_ede: str | None = None
+    rpz_log: bool | None = None
+    rpz_max_policy_ttl: int | None = None
+    rpz_recursive_only: bool | None = None
     # How feed entries treat subdomains — see the model. ``by_syntax`` by default.
     feed_wildcard_mode: str = "by_syntax"
     # Deprecated boolean spelling (#4190): True = "always", False = "never".
@@ -255,6 +286,21 @@ class BlockListCreate(BaseModel):
     def _v_sinkhole(cls, v: str | None) -> str | None:
         return _check_sinkhole_ip(v)
 
+    @field_validator("rpz_policy")
+    @classmethod
+    def _v_rpz_policy(cls, v: str | None) -> str | None:
+        return _check_rpz_policy(v)
+
+    @field_validator("rpz_ede")
+    @classmethod
+    def _v_rpz_ede(cls, v: str | None) -> str | None:
+        return _check_rpz_ede(v)
+
+    @field_validator("rpz_max_policy_ttl")
+    @classmethod
+    def _v_rpz_ttl(cls, v: int | None) -> int | None:
+        return _check_rpz_ttl(v)
+
 
 class BlockListUpdate(BaseModel):
     name: str | None = None
@@ -266,6 +312,12 @@ class BlockListUpdate(BaseModel):
     update_interval_hours: int | None = None
     block_mode: str | None = None
     sinkhole_ip: str | None = None
+    # Per-list RPZ options (#3575), BIND9 only; null = not set. See the model.
+    rpz_policy: str | None = None
+    rpz_ede: str | None = None
+    rpz_log: bool | None = None
+    rpz_max_policy_ttl: int | None = None
+    rpz_recursive_only: bool | None = None
     feed_wildcard_mode: str | None = None
     # Deprecated boolean spelling (#4190); ``feed_wildcard_mode`` wins. Kept
     # on the model, not folded here: whether it means a change depends on the
@@ -312,6 +364,21 @@ class BlockListUpdate(BaseModel):
     def _v_sinkhole(cls, v: str | None) -> str | None:
         return _check_sinkhole_ip(v)
 
+    @field_validator("rpz_policy")
+    @classmethod
+    def _v_rpz_policy(cls, v: str | None) -> str | None:
+        return _check_rpz_policy(v)
+
+    @field_validator("rpz_ede")
+    @classmethod
+    def _v_rpz_ede(cls, v: str | None) -> str | None:
+        return _check_rpz_ede(v)
+
+    @field_validator("rpz_max_policy_ttl")
+    @classmethod
+    def _v_rpz_ttl(cls, v: int | None) -> int | None:
+        return _check_rpz_ttl(v)
+
 
 class FeedParseSkipped(BaseModel):
     """Rules the last adblock-format refresh could not enforce (#2123)."""
@@ -343,6 +410,11 @@ class BlockListResponse(BaseModel):
     update_interval_hours: int
     block_mode: str
     sinkhole_ip: str | None
+    rpz_policy: str | None = None
+    rpz_ede: str | None = None
+    rpz_log: bool | None = None
+    rpz_max_policy_ttl: int | None = None
+    rpz_recursive_only: bool | None = None
     feed_wildcard_mode: str
     # Legacy view of ``feed_wildcard_mode``: False only for "never".
     feed_entries_are_wildcard: bool
@@ -559,6 +631,11 @@ def _to_response(bl: DNSBlockList) -> BlockListResponse:
         update_interval_hours=bl.update_interval_hours,
         block_mode=bl.block_mode,
         sinkhole_ip=bl.sinkhole_ip,
+        rpz_policy=bl.rpz_policy,
+        rpz_ede=bl.rpz_ede,
+        rpz_log=bl.rpz_log,
+        rpz_max_policy_ttl=bl.rpz_max_policy_ttl,
+        rpz_recursive_only=bl.rpz_recursive_only,
         feed_wildcard_mode=bl.feed_wildcard_mode,
         feed_entries_are_wildcard=bl.feed_entries_are_wildcard,
         enabled=bl.enabled,
@@ -594,6 +671,39 @@ async def _refuse_blocklist_inert_groups(db: DB, group_ids: set[uuid.UUID]) -> N
                 f"Group {name!r} has no server that can apply a blocklist: only BIND9 "
                 "and agent-managed Technitium do, and its servers use drivers with no "
                 "RPZ (PowerDNS, Windows DNS, cloud DNS). Assign the list to a BIND9 group."
+            ),
+        )
+
+
+def _sets_rpz_option(bl: DNSBlockList) -> bool:
+    return any(getattr(bl, f) is not None for f in RPZ_OPTION_FIELDS)
+
+
+async def _refuse_rpz_options_off_bind9(
+    db: DB, bl: DNSBlockList, group_ids: set[uuid.UUID], *, sets: bool | None = None
+) -> None:
+    """422 when ``bl`` sets a per-list RPZ option (#3575) and one of
+    ``group_ids`` has a server that is not BIND9: only named applies them, as
+    only it reads ``allow_query_cache`` (#2264). Transition-only, like
+    :func:`_refuse_blocklist_inert_groups`: callers pass the groups the list is
+    newly applied to, or all of them when an option is newly set."""
+    if not group_ids or not (_sets_rpz_option(bl) if sets is None else sets):
+        return
+    rows = (
+        await db.execute(
+            select(DNSServerGroup.name)
+            .join(DNSServer, DNSServer.group_id == DNSServerGroup.id)
+            .where(DNSServer.group_id.in_(group_ids), DNSServer.driver != "bind9")
+            .distinct()
+        )
+    ).scalars()
+    for name in sorted(rows):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Group {name!r} has a server that is not BIND9, and only BIND9 applies the "
+                "RPZ options rpz_policy, rpz_ede, rpz_log, rpz_max_policy_ttl and "
+                "rpz_recursive_only. Clear them, or apply the list to BIND9 groups only."
             ),
         )
 
@@ -1387,7 +1497,7 @@ async def update_blocklist(
     changes = resolve_update_changes(
         body,
         exclude={"feed_entries_are_wildcard"},
-        clearable={"feed_url", "sinkhole_ip"},
+        clearable={"feed_url", "sinkhole_ip", *RPZ_OPTION_FIELDS},
         non_nullable={
             "name",
             "description",
@@ -1428,6 +1538,15 @@ async def update_blocklist(
         "feed_wildcard_mode" in changes and changes["feed_wildcard_mode"] != bl.feed_wildcard_mode
     )
     before = snapshot(bl, changes)
+    # #3575 — an option newly set, before anything is assigned to ``bl``.
+    await _refuse_rpz_options_off_bind9(
+        db,
+        bl,
+        _blocklist_group_ids(bl),
+        sets=any(
+            changes.get(f) is not None and changes[f] != before.get(f) for f in RPZ_OPTION_FIELDS
+        ),
+    )
     for k, v in changes.items():
         setattr(bl, k, v)
 
@@ -1580,6 +1699,7 @@ async def update_assignments(
                     f"blocklists are not applied to the Technitium server " f"(group {g.name!r})."
                 )
         await _refuse_blocklist_inert_groups(db, {g.id for g in groups} - old_group_ids)
+        await _refuse_rpz_options_off_bind9(db, bl, {g.id for g in groups} - old_group_ids)
         if {g.id for g in groups} != old_direct_group_ids:
             changed.append("server_group_ids")
         bl.server_groups = groups
@@ -1604,6 +1724,7 @@ async def update_assignments(
                 )
             current[g.id] = g
         await _refuse_blocklist_inert_groups(db, {g.id for g in added} - old_group_ids)
+        await _refuse_rpz_options_off_bind9(db, bl, {g.id for g in added} - old_group_ids)
         new_groups = [g for gid, g in current.items() if gid not in remove]
         if {g.id for g in new_groups} != old_direct_group_ids:
             changed.append("server_group_ids")
@@ -1617,6 +1738,9 @@ async def update_assignments(
             raise HTTPException(status_code=404, detail="One or more views not found")
         await _refuse_blocklist_inert_groups(
             db, {v.group_id for v in views if v.id not in old_view_ids} - old_group_ids
+        )
+        await _refuse_rpz_options_off_bind9(
+            db, bl, {v.group_id for v in views if v.id not in old_view_ids} - old_group_ids
         )
         if {v.id for v in views} != old_view_ids:
             changed.append("view_ids")
@@ -1636,6 +1760,7 @@ async def update_assignments(
         for v in vadded:
             vcurrent[v.id] = v
         await _refuse_blocklist_inert_groups(db, {v.group_id for v in vadded} - old_group_ids)
+        await _refuse_rpz_options_off_bind9(db, bl, {v.group_id for v in vadded} - old_group_ids)
         new_views = [v for vid, v in vcurrent.items() if vid not in vremove]
         if {v.id for v in new_views} != old_view_ids:
             changed.append("view_ids")

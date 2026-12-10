@@ -433,6 +433,10 @@ class BIND9Driver(DNSDriver):
                 # otherwise fell through to NXDOMAIN, while the agent
                 # rendered ``rpz-drop`` — two renderers, two policies.
                 rdatas = _sinkhole_rdatas(e.sinkhole_ip)
+            elif e.block_mode == "nodata":  # a list's rpz_policy override (#3575)
+                rdatas = ("CNAME *.",)
+            elif e.block_mode == "drop":
+                rdatas = ("CNAME rpz-drop.",)
             else:  # nxdomain, and a legacy ``refused`` (#2124)
                 # BIND's RPZ has no REFUSED action. ``refused`` used to
                 # render ``rpz-drop`` here and NXDOMAIN on the agent; the
