@@ -878,6 +878,39 @@ async def _send_smtp(
     await asyncio.to_thread(_sync_send)
 
 
+async def deliver_report_mail(
+    target: dict[str, Any],
+    recipients: list[str],
+    subject: str,
+    body: str,
+    attachments: list[tuple[str, str, bytes]],
+) -> str | None:
+    """Mail a scheduled report (#4494) through an SMTP target dict. The one
+    sender outside ``_deliver_to_target``: report content is aggregate rows
+    from the Top-N helpers, not an audit payload, so it needs no payload
+    redaction, but the relay's own failure text is scrubbed of the target's
+    password exactly as ``_deliver_to_target`` does. Returns an error string,
+    or None when the relay accepted the message. Never raises."""
+    password = target.get("smtp_password") or ""
+    try:
+        await _send_smtp(
+            target["smtp_host"],
+            int(target.get("smtp_port", 587)),
+            target.get("smtp_security", "starttls"),
+            target.get("smtp_username", ""),
+            password,
+            target["smtp_from_address"],
+            recipients,
+            subject,
+            body,
+            reply_to=target.get("smtp_reply_to") or None,
+            attachments=attachments,
+        )
+    except Exception as exc:  # noqa: BLE001 — a relay refusal is a run outcome
+        return _failure_reason(exc, password)[:500]
+    return None
+
+
 def _smtp_subject_body(payload: dict[str, Any]) -> tuple[str, str]:
     """Render a plain-text subject + body for an audit or alert payload.
 

@@ -163,13 +163,20 @@ def render_text(
 async def _load_owner(db: AsyncSession, user_id: uuid.UUID | None) -> User | None:
     if user_id is None:
         return None
-    return (
+    owner = (
         await db.execute(
             select(User)
             .options(selectinload(User.groups).selectinload(Group.roles))
             .where(User.id == user_id)
         )
     ).scalar_one_or_none()
+    if owner is not None:
+        # Same grant set an interactive request sees (#65): an expired
+        # time-bound grant stops counting, a live one still does.
+        from app.api.deps import _load_time_bound_grants  # noqa: PLC0415
+
+        await _load_time_bound_grants(db, owner)
+    return owner
 
 
 async def execute_schedule(db: AsyncSession, sched: ReportSchedule) -> tuple[str, str | None]:
@@ -184,13 +191,22 @@ async def execute_schedule(db: AsyncSession, sched: ReportSchedule) -> tuple[str
         owner = await _load_owner(db, sched.owner_user_id)
         if kind is None:
             status, error = "failed", f"unknown report kind {sched.report_kind!r}"
-        elif owner is None or not user_has_permission(owner, *kind.permission):
+        elif owner is None or not owner.is_active:
+            # A deleted or deactivated owner stops the schedule for good:
+            # it is disabled, not retried at every occurrence.
+            status = "denied"
+            error = (
+                "the schedule owner is deactivated; schedule disabled"
+                if owner is not None
+                else "the schedule has no owner (the owning user was deleted); schedule disabled"
+            )
+            sched.enabled = False
+            sched.next_run_at = None
+        elif not user_has_permission(owner, *kind.permission):
             status = "denied"
             error = (
                 f"the schedule owner no longer has '{kind.permission[0]}' on "
                 f"'{kind.permission[1]}'"
-                if owner is not None
-                else "the schedule has no owner (the owning user was deleted)"
             )
         else:
             error = await _render_and_send(db, sched, kind, now)
@@ -234,21 +250,10 @@ async def _render_and_send(
         attachments.append(
             (f"{sched.report_kind}-{stamp}.csv", "csv", render_csv(kind.columns, rows).encode())
         )
-    password = target.get("smtp_password", "")
-    try:
-        await audit_forward._send_smtp(  # noqa: SLF001
-            target["smtp_host"],
-            int(target.get("smtp_port", 587)),
-            target.get("smtp_security", "starttls"),
-            target.get("smtp_username", ""),
-            password,
-            target["smtp_from_address"],
-            recipients,
-            f"SpatiumDDI report: {sched.name}",
-            text,
-            reply_to=target.get("smtp_reply_to") or None,
-            attachments=attachments,
-        )
-    except Exception as exc:  # noqa: BLE001 — a relay refusal is a run outcome
-        return audit_forward._failure_reason(exc, password)[:500]  # noqa: SLF001
-    return None
+    return await audit_forward.deliver_report_mail(
+        target,
+        recipients,
+        f"SpatiumDDI report: {sched.name}",
+        text,
+        attachments,
+    )

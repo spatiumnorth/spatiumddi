@@ -248,7 +248,7 @@ async def test_send_now_renders_with_owner_permissions(
                 {"action": "write", "resource_type": "report_schedule"},
                 {"action": "read", "resource_type": "report_schedule"},
             ]
-    await db_session.commit()
+    await _clear_cooldown(db_session, sid)
     r = await client.post(f"{BASE}/{sid}/send-now", headers=oh)
     assert r.json()["status"] == "denied"
     assert len(mails) == 1
@@ -280,12 +280,78 @@ async def _empty():
     return []
 
 
+async def _clear_cooldown(db: AsyncSession, sid: str) -> None:
+    await db.commit()
+    db.expire_all()
+    row = await db.get(ReportSchedule, uuid.UUID(sid))
+    row.last_run_at = None
+    await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_send_now_cooldown_and_subject_validation(client, db_session, monkeypatch, mails):
+    t = await _smtp_target(db_session, monkeypatch)
+    _, h = await _user(db_session, None, admin=True)
+    bad = await client.post(BASE, json=_body(t, name="x\r\nBcc: evil@example.org"), headers=h)
+    assert bad.status_code == 422
+    sid = (await client.post(BASE, json=_body(t), headers=h)).json()["id"]
+    assert (await client.post(f"{BASE}/{sid}/send-now", headers=h)).status_code == 200
+    again = await client.post(f"{BASE}/{sid}/send-now", headers=h)
+    assert again.status_code == 429 and "Retry-After" in again.headers
+    assert len(mails) == 1
+
+
+@pytest.mark.asyncio
+async def test_inactive_or_deleted_owner_disables_schedule(db_session, monkeypatch, mails):
+    t = await _smtp_target(db_session, monkeypatch)
+    admin, _ = await _user(db_session, None, admin=True)
+    admin_id = admin.id
+    await db_session.commit()
+    sid = await _due_schedule(db_session, t, admin)
+    admin.is_active = False
+    await db_session.commit()
+    assert (await task._sweep())["failed"] == 1
+    db_session.expire_all()
+    row = await db_session.get(ReportSchedule, sid)
+    assert row.last_status == "denied" and row.enabled is False and row.next_run_at is None
+    assert mails == []
+
+    # Owner row deleted (owner_user_id SET NULL): same outcome.
+    admin = await db_session.get(User, admin_id)
+    await db_session.refresh(admin)
+    await db_session.refresh(t)
+    sid2 = await _due_schedule(db_session, t, admin, "orphan")
+    row2 = await db_session.get(ReportSchedule, sid2)
+    row2.owner_user_id = None
+    await db_session.commit()
+    await task._sweep()
+    db_session.expire_all()
+    row2 = await db_session.get(ReportSchedule, sid2)
+    assert row2.enabled is False and mails == []
+
+
+@pytest.mark.asyncio
+async def test_sweep_skips_in_maintenance_mode(db_session, monkeypatch, mails):
+    t = await _smtp_target(db_session, monkeypatch)
+    admin, _ = await _user(db_session, None, admin=True)
+    await db_session.commit()
+    await _due_schedule(db_session, t, admin)
+
+    async def on(_db):
+        return True
+
+    monkeypatch.setattr(task, "is_maintenance_mode", on)
+    assert (await task._sweep())["due"] == 0 and mails == []
+
+
 # ── sweep: claim is atomic ──────────────────────────────────────────────
 
 
-async def _due_schedule(db: AsyncSession, t: AuditForwardTarget, admin: User) -> uuid.UUID:
+async def _due_schedule(
+    db: AsyncSession, t: AuditForwardTarget, admin: User, name: str = "due"
+) -> uuid.UUID:
     row = ReportSchedule(
-        name="due",
+        name=name,
         report_kind="top_dns_clients",
         format="csv",
         cadence="weekly",
@@ -299,8 +365,9 @@ async def _due_schedule(db: AsyncSession, t: AuditForwardTarget, admin: User) ->
     )
     db.add(row)
     await db.flush()
+    rid = row.id
     await db.commit()
-    return row.id
+    return rid
 
 
 @pytest.mark.asyncio

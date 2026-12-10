@@ -33,6 +33,8 @@ from app.services.report_schedules import (
 
 router = APIRouter()
 
+SEND_NOW_COOLDOWN_S = 60
+
 _READ = Depends(require_permission("read", "report_schedule"))
 Writer = Annotated[User, Depends(require_permission("write", "report_schedule"))]
 Deleter = Annotated[User, Depends(require_permission("delete", "report_schedule"))]
@@ -63,6 +65,9 @@ class ReportScheduleBody(BaseModel):
         v = v.strip()
         if not v:
             raise ValueError("name must not be blank")
+        # The name is the mail Subject: no control characters (header injection).
+        if any(ord(c) < 32 or ord(c) == 127 for c in v):
+            raise ValueError("name must not contain control characters")
         return v
 
     @field_validator("recipients")
@@ -337,6 +342,15 @@ async def send_report_schedule_now(schedule_id: uuid.UUID, db: DB, user: Writer)
     """Send the report now, to the schedule's recipients, rendered with the
     owner's permissions. Does not move the next scheduled run."""
     row = await _get(db, schedule_id)
+    # Cooldown: Send now mails real recipients, so it is not a spam relay.
+    if row.last_run_at is not None:
+        wait = SEND_NOW_COOLDOWN_S - (datetime.now(UTC) - row.last_run_at).total_seconds()
+        if wait > 0:
+            raise HTTPException(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                f"This schedule ran moments ago; try again in {int(wait) + 1} s",
+                headers={"Retry-After": str(int(wait) + 1)},
+            )
     result, error = await execute_schedule(db, row)
     _audit(
         db,

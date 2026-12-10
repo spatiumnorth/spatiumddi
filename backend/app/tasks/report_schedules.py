@@ -19,6 +19,7 @@ import structlog
 from sqlalchemy import select, update
 
 from app.celery_app import celery_app
+from app.core.maintenance_mode import is_maintenance_mode
 from app.db import task_session
 from app.models.audit import AuditLog
 from app.models.report_schedule import ReportSchedule
@@ -33,6 +34,9 @@ _BATCH = 50
 async def _sweep() -> dict[str, int]:
     sent = failed = 0
     async with task_session() as db:
+        if await is_maintenance_mode(db):
+            # Leave every schedule due; it sends once the window closes.
+            return {"due": 0, "sent": 0, "failed": 0}
         now = datetime.now(UTC)
         due = (
             await db.execute(
