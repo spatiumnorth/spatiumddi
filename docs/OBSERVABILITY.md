@@ -1314,6 +1314,28 @@ automatically. MCP: `find_bgp_hijacks` / `count_bgp_hijacks` /
 (write, default-off). Feature-module: folds into the existing
 `network.asn` module (no new module).
 
+### 9.1b TLS certificate monitoring (#118)
+
+Read-only watching of the certificates other hosts present, so an expiring
+or broken certificate on a name you manage shows up before a user does. It is
+distinct from the [ACME client](features/ACME.md) that issues SpatiumDDI's
+own certificate. Module `security.tls_certs`, **default-off**: a monitor that
+dials out is a deliberate choice, and nothing is probed until an operator
+opts a zone or record in (`auto_tls_probe`) or adds a target by hand.
+
+- **Discovery.** Targets are found from managed DNS A / AAAA records and
+  from IPAM addresses with a `web`, `api` or `lb` role, plus targets added by
+  hand.
+- **Probe.** A full-chain probe (leaf, intermediate certificates, then
+  root) using pyOpenSSL.
+- **Alerts.** The `tls_cert_*` rules fire on a certificate that is expiring,
+  has an invalid chain, has a SAN mismatch, is unreachable, or has changed.
+  They are listed in the in-app alerts framework (§9.1).
+- **Surfaces.** Network → Certificates page, Certs tabs on the Domain and DNS
+  zone detail pages, and a "Certs expiring within 30 days" dashboard KPI.
+- **Permissions.** The `tls_cert` permission resource type
+  ([PERMISSIONS.md](PERMISSIONS.md)); REST under `/api/v1/tls-certs/`.
+
 ### 9.2 Prometheus alerting rules (external)
 
 The control plane's `/metrics` registry declares eight `spatiumddi_*` series

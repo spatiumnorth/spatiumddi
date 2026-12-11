@@ -54,6 +54,10 @@ carries the fixes listed below, and has no database migration.
 - The TLS certificate store is now a top-level **Certificates** page in the left menu (Administration → Identity, next to Auth Providers), the same on Docker Compose, Kubernetes and the appliance. The DNS server group's certificate picker links to it, Appliance → Fleet keeps a Web UI certificate card, and the old Fleet link redirects.
 - Messages that pointed at the old place now name Administration → Certificates: the refusal when DoT / DoH / DoQ is enabled without a certificate, the Let's Encrypt expiry alert, the Certificates (ACME) feature description and the copilot's certificate tool. Opening the page without read access to the store says so instead of showing an empty list.
 
+- The air-gap guide no longer describes the no-default-route fix as coming in 1.0.2 (it shipped there) and drops a pull-request note that was published as page text (#5386).
+
+- **Docs: eight passages now match what 1.0.2 does.** The README, appliance install guide and Getting Started describe each sign-in path as it is (appliance: the installer's web UI password, no forced change; Compose and Helm: `admin` / `admin` with a forced change; Codespaces demo: `admin` / `admin`), the Compose quick start sets `DHCP_AGENT_KEY` with `DNS_AGENT_KEY`, the Network & Host list names what the tab shows and points to Fleet and Firewall, the tag filter and typeahead notes exclude customers, sites, providers and pools, the error viewer's Suppress is the 24-hour button, DNS.md names Features & Integrations, the supervisor watchdog section drops the host script and timer the appliance does not ship, and the ACME.md DNS-01 notes say an enabled server (not a primary flag) is needed and that a subdomain mismatch is a 400 (#5528).
+
 ### Fixed
 
 - Auto-created reverse zones now follow the views correctly in three cases #5316 left out: Edit Zone moving a forward zone to another view carries the reverse zones of a subnet wider than one reverse zone (a /23, a /22) with it; a subnet whose forward zone is served in every view gets its own reverse zone when the group's wider reverse zone is pinned to one view only, instead of leaving the other views with no PTR; and an address put in an additional zone of another view than its subnet's gets a reverse zone, and its PTR, in that view (#5468, #5469, #5470).
@@ -321,6 +325,8 @@ carries the fixes listed below, and has no database migration.
 - A subnet's address list, Clean Orphans, Allocate IP's Next available and New Subnet's Find by size now say so when their read fails, instead of drawing the subnet as having no addresses, no orphans, no free IP or no available subnets (#4985)
 
 - Error and refusal boxes on pages without a dialog (appliance settings sections, first-login Change Password and Setup wizard, Dashboard, Reports, Audit, Diagnostics, drift, ASN, multicast, Looking Glass, nmap) are now announced to screen readers, and the guard that watches for them has no exemptions left. (#4970)
+
+- **The nginx fixed-version check no longer refiles for an entry nothing fixes (#5119).** An old entry that upstream lists with no fixed release kept the check reporting every pin, because the live page omits the rating the check relied on to skip it. The check now skips any entry whose fixed list is "none" and prints each one it skipped.
 
 ### Security
 

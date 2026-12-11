@@ -628,6 +628,28 @@ subnet/space context) and `GET /api/v1/ipam/addresses/search/ids`
 (a capped id list for select-all-matches). Both are permission-scoped
 in SQL.
 
+### 6.3 Filtering by tag
+
+Most resources that carry `tags` (the `tags JSONB` column on IPAM, network
+modeling, DNS and DHCP rows; see
+[IPAM.md §15.3a](features/IPAM.md)) accept a `?tag=`
+filter on their list endpoint: IPAM, DNS zones and records, DHCP scopes and
+static assignments, and ASNs, VRFs, circuits, services and overlays among them.
+The customers, sites and providers lists take no `tag` parameter, so a `?tag=`
+there is ignored and every row you may read comes back; DHCP pools have no tags
+column at all.
+
+- `?tag=env` matches rows that have the key `env`; `?tag=env:prod` matches
+  rows where `env` is `prod`. The first `:` is the separator, so a value may
+  itself contain colons (`rfc1918:10.0.0.0/8`).
+- Repeat the parameter to require several tags at once (each `tag=` is
+  ANDed with the others).
+
+For typeahead, `GET /api/v1/tags/keys?prefix=` returns the distinct tag keys
+and `GET /api/v1/tags/values?key=env&prefix=` the distinct values of one
+key. Both only offer tags on rows the caller may read, and only from the tables the
+tag filter covers; tags on customers, sites and providers are never offered.
+
 ---
 
 ## 7. Request / Response Examples

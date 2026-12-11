@@ -1,5 +1,9 @@
 # OS Appliance Deployment Specification
 
+> **Installing on an isolated network?** See [`AIRGAP.md`](AIRGAP.md): the ISO
+> carries every image, and that page covers the gateway, time source, APT and
+> upgrade steps.
+
 ## Overview
 
 SpatiumDDI can be shipped as a **self-contained OS appliance image** — a bootable image where the OS, all services, and the SpatiumDDI application are pre-installed and pre-configured. This allows deployment without any prior OS or container runtime setup: download, boot, configure via web UI, done.
@@ -215,6 +219,83 @@ The `/appliance` section in the SpatiumDDI UI talks to k3s directly via the api 
 - **Fleet → Upgrade images**. Atomic A/B slot upgrades — same machinery as pre-#183 (Phase 8); the slot raw.xz carries a complete rootfs with k3s + baked images + chart tarballs. A slot upgrade is also an effective container upgrade because images are baked. For an upgrade scheduled from an imported/uploaded image (#199), the download is **verified by the stored sha256** (the integrity guarantee), which lets the host runner relax TLS cert-verify *only* for the appliance's own self-served URL behind the self-signed web cert — external public-CA URLs stay fully verified (#386). The Fleet drilldown shows a **live per-phase progress stepper** (download % → verify → write → bootloader → reboot-pending) with an expandable `slot-upgrade.log` tail and an honest failure card, and a stuck apply re-fires once per distinct desired-state rather than looping (#386). Uploaded/imported image bytes are persisted on a host-path mount so they survive an api restart (#386).
 
 The api pod's ServiceAccount keeps minimal RBAC: namespace-scoped pods + pods/log read, the specific `spatium-appliance-tls` Secret patch, and the frontend Deployment annotation patch. The only cluster-scoped grant is **read-only** `nodes` + `nodes/proxy [get]` (added in #402) so the Cluster Overview dashboard can read per-node kubelet stats. Nothing destructive.
+
+### The management hub, tab by tab, and the console keys
+
+The **Appliance** section in the sidebar opens a management hub with six
+tabs. The host-only ones hide on Docker and Kubernetes control planes;
+**Fleet** stays, so an operator can still drive remote appliance agents.
+
+- **Fleet.** The roster of every registered appliance (control-plane nodes
+  and service agents). Approve or reject pending pairings, assign DNS / DHCP
+  roles and server groups, watch per-service health, schedule per-box atomic
+  A/B OS slot upgrades and reboots, re-key, and delete. Promote and demote
+  control-plane cluster members and set the MetalLB control-plane VIP from the
+  roster drilldown (see [Control-plane high availability](#control-plane-high-availability-272)).
+  A left sidebar holds the fleet-wide configuration surfaces:
+  - **Pairing codes**: single-use onboarding codes.
+  - **Rolling Upgrade**: a coordinated, one-node-at-a-time OS and app upgrade
+    of the whole cluster (preflight, CNPG switchover, drain, slot apply,
+    reboot, health gate, uncordon, chart `image.tag` bump, migrate Job), from
+    an air-gap mirror PVC or a GitHub release source, with Halt / Resume /
+    Abort, plus the GitHub release catalog.
+  - **Upgrade images**: the air-gap slot-image mirror.
+  - **Web UI Certificate**: pasted PEM and key, an in-server CSR, or Let's
+    Encrypt. nginx reloads in about 15 s.
+  - **NTP** (chrony, propagated to every agent) and **SNMP** (v2c community
+    with a CIDR allowlist, or v3 USM).
+- **Cluster.** The k3s cluster underneath: a **Pods** view (running workloads
+  with per-pod restart and SSE live logs) and **etcd snapshots**
+  (disaster-recovery state and a guided single-node restore), both driven off
+  the in-cluster kube-API via the api pod's ServiceAccount. Appliance host only.
+- **Firewall.** Declarative per-role and per-appliance nftables policy compiled
+  into each node's drop-in, a staged-preview diff of any node's effective
+  merged ruleset, an enforcement master switch that closes LAN-wide etcd and
+  kubelet reachability, and a realtime firewall-log viewer. Module-gated on
+  `appliance.firewall`.
+- **Logs & Diagnostics.** The host-log viewer, the self-test runner (DNS
+  resolution, kube-API reachability, pod health, role presence), a one-click
+  diagnostic bundle with secrets redacted, and the **Web UI reachability
+  self-check**: would a *new, off-box* TCP connection to 443 (and 80) actually
+  be accepted? Curling your own LAN IP rides `iif lo accept` and succeeds even
+  when the port is firewalled. The check reads the live nftables ruleset at
+  first boot, every 5 minutes, and after every firewall apply. An accept scoped
+  by `web_ui_allowed_cidrs` reports *scoped*, never *blocked*; anything the
+  model cannot reason about reports *indeterminate*; and only a genuine block
+  renders, in bold red on the console next to the Web UI URL it invalidates.
+  Appliance host only.
+- **Maintenance.** The maintenance-mode toggle (drains DNS / DHCP traffic before
+  host work) plus reboot and shutdown with confirmation. Appliance host only.
+- **Network & Host.** The hostname, host addresses, uptime and appliance
+  version (read-only), the Control-plane VIP (MetalLB) card, the Boot console
+  selector and a reboot-pending banner. Appliance host only. The host's DNS
+  resolvers, apt sources and proxy, and SSH keys are sections of the Fleet tab,
+  and the nftables policy is the Firewall tab. Nothing on the tab
+  switches the host between DHCP and a static address.
+
+**Console cockpit.** The appliance's physical or serial console shows a
+six-box KPI ribbon (cluster, etcd, Postgres, API, platform, slot), live
+vitals, pod health and a journalctl tail. It is useful when the web UI is
+down. The F-keys:
+
+| Key | Action |
+|---|---|
+| F1 | Local login |
+| F2 | `htop` |
+| F3 | `kubectl get pods -A` (pod log viewer) |
+| F4 | `nmtui` for networking |
+| F5 / F6 | Confirmed reboot / shutdown |
+| F7 | Health drill-down with guarded recovery actions |
+| F9 | Cancel a pending reboot (shown only while one is queued) |
+
+The post-boot console (dashboard, verbose dashboard or plain login) is
+selectable from **Appliance → Network & Host**; see *Console mode* below.
+
+**Without a working web UI**, SSH in as the OS admin user you created during
+install. `kubectl` is on `PATH` (with bash completion and a `k` alias), and
+`kubectl get pods -A` is the fastest "what is broken" check.
+`journalctl -u spatiumddi-firstboot` shows the first-boot setup log, and
+`kubectl -n spatium logs <pod>` any pod's stdout and stderr.
 
 ### Reconfiguring the network after install
 
@@ -537,8 +618,8 @@ single-node appliance restarting cluster DNS is a footgun.
 
 **Joining a control plane that runs from the Helm chart** (plain Kubernetes or OpenShift) needs two control-plane settings first, supervisor registration and the agent keys; see [Join an appliance agent node to a Helm or OpenShift control plane](KUBERNETES.md#join-an-appliance-agent-node-to-a-helm-or-openshift-control-plane).
 
-For a step-by-step user-facing version, see the README's
-["Quick start with the OS appliance ISO" section](https://github.com/spatiumnorth/spatiumddi/blob/main/README.md#quick-start-with-the-os-appliance-iso-recommended).
+For a step-by-step user-facing version, see
+[Add DNS / DHCP nodes](APPLIANCE_INSTALL.md#5-add-dns--dhcp-nodes) in the install walkthrough.
 
 ---
 
@@ -1710,9 +1791,9 @@ The supervisor was firing 5 `docker` CLI subprocesses per heartbeat (3× `docker
 
 Steady-state: 5 docker calls/min → 0–1.
 
-### Wave E — supervisor watchdog (in-process + external)
+### Wave E — supervisor watchdog (in-process)
 
-Two layers, different blind spots they cover.
+The in-process watchdog is the one layer the appliance ships; the external host-side layer this section once described is not present (see below).
 
 **In-process watchdog** (`agent/supervisor/spatium_supervisor/watchdog.py`). Runs inside the supervisor's heartbeat loop every 5 min:
 
@@ -1725,18 +1806,10 @@ Two layers, different blind spots they cover.
 
 Cache invalidates on `apply_role_assignment` running (state just changed → re-probe next heartbeat rather than wait 5 min).
 
-**External watchdog** — host-side bash script + systemd timer. Catches the case the in-process watchdog can't: a Python deadlock where the supervisor process is alive (pgrep passes, `restart: unless-stopped` doesn't fire) but the heartbeat loop has wedged.
+**No external watchdog ships.** An earlier design had a host-side script and a systemd timer restart the supervisor container, but the appliance carries neither: its systemd timers are chrony-status, firewall-revert, helm-stuck-recover, image-prune and webui-selfcheck, and the image has no Docker for such a unit to require. The supervisor runs as a pod of a k3s DaemonSet, so a crashed process is restarted by the kubelet. What remains of the idea:
 
-| Piece | Path | Role |
-| --- | --- | --- |
-| Liveness marker | `/var/persist/spatium-supervisor/last-loop-at` | Supervisor `touch()`es at the top of every heartbeat-loop iteration |
-| Script | `/usr/local/bin/spatiumddi-supervisor-watchdog` | Stats the liveness file; restarts container if mtime > 5 min old; rate-limits to 3 restarts per 30 min |
-| Service unit | `/etc/systemd/system/spatiumddi-supervisor-watchdog.service` | Oneshot, runs the script, requires `docker.service` |
-| Timer unit | `/etc/systemd/system/spatiumddi-supervisor-watchdog.timer` | Fires 60 s after boot, then every 2 min |
-| Rate-limit state | `/var/lib/spatiumddi/release-state/supervisor-watchdog-attempts` | Append-only list of restart timestamps; the script drops entries older than 30 min |
-| Alert trigger | `/var/lib/spatiumddi/release-state/supervisor-watchdog-alert` | Written when the restart cap is hit; the in-process watchdog surfaces this as a `Watchdog: Restart cap hit` red chip on the console dashboard |
-
-The script is intentionally `bash` + stdlib (no Python, no docker SDK, no compose CLI) so it survives anything that breaks the supervisor's own runtime stack. Enabled at install time by `mkosi.postinst`.
+- The supervisor stamps `/var/persist/spatium-supervisor/last-loop-at` at the top of every heartbeat-loop iteration.
+- The physical console reads that file for its `Watchdog` line: green `Loop ticking`, yellow `Loop stale`. It also shows a red `Restart cap hit` when `/var/lib/spatiumddi/release-state/supervisor-watchdog-alert` exists, but nothing on the appliance writes that file, so you should not see it.
 
 ### Firewall drift detection
 
@@ -1775,7 +1848,7 @@ The Talos-style console got a wave of usability fixes:
 - Vitals + Disks merged into one row.
 - Services row gains a ports / network-mode column: `53/tcp 53/udp` for published-port containers, `host net` in bold cyan for DHCP-kea (positive signal — host mode is the expected shape for broadcast-relay reachability).
 - Disk dedupe — `/home` / `/root` bind mounts collapse to the underlying `/var` device; `/var/lib/spatiumddi/docker-overlay/lower` hidden as an implementation detail.
-- New `Watchdog` header line surfacing the external watchdog state — green `Loop ticking · Ns ago`, yellow `Loop stale · Ns ago`, red `Restart cap hit` when the rate-limit alert trigger is present.
+- New `Watchdog` header line surfacing the supervisor loop's state — green `Loop ticking · Ns ago`, yellow `Loop stale · Ns ago`, and a red `Restart cap hit` that only shows if its alert file exists (nothing on the appliance writes it).
 - Services panel unions whichever supervisor-managed service is either in `docker ps` or listed in `role-compose.env`'s `COMPOSE_PROFILES`, so a crashed / removed container surfaces as `(not running)` rather than disappearing entirely.
 
 ### Console mode (dashboard / verbose dashboard / text login)

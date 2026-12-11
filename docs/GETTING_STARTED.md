@@ -7,7 +7,7 @@ title: Getting Started
 
 SpatiumDDI has a few internal dependencies between modules (records need zones, scopes need subnets, etc.). This guide walks you through the **recommended order** to get from a fresh install to a useful working system — whether your DNS/DHCP servers are the built-in Kea + BIND9 containers, a Windows Server DC, or a mix.
 
-> If you haven't installed SpatiumDDI yet, start with the [Docker Compose quick start](deployment/DOCKER.md) or [README Quick start](https://github.com/spatiumnorth/spatiumddi/blob/main/README.md#quick-start-with-docker-compose), then come back here.
+> If you haven't installed SpatiumDDI yet, start with the [Docker Compose quick start](deployment/DOCKER.md) or [OS appliance install](deployment/APPLIANCE_INSTALL.md), then come back here.
 
 ---
 
@@ -15,7 +15,7 @@ SpatiumDDI has a few internal dependencies between modules (records need zones, 
 
 Three kinds of readers land on this page. Start where you actually are:
 
-- **"I'm evaluating whether this fits my org."** Read [Project status](#project-status) for what to expect from a beta and the lowest-risk way to trial it, then [Concepts in two minutes](#concepts-in-two-minutes) for what a [DDI](#ddi) platform does, then skim [Common setup shapes](#common-setup-shapes) to see which deployment matches your environment. You can stop there — everything in between is the how.
+- **"I'm evaluating whether this fits my org."** Read [Project status](#project-status) for what to expect from a stable 1.0 release and the lowest-risk way to trial it, then [Concepts in two minutes](#concepts-in-two-minutes) for what a [DDI](#ddi) platform does, then skim [Common setup shapes](#common-setup-shapes) to see which deployment matches your environment. You can stop there — everything in between is the how.
 - **"I know DDI. Get me running."** Go straight to the [TL;DR](#tldr--the-order) and work down the numbered steps. Plain-language framing sits in one lead sentence per step and in collapsible blocks — skip past both and the mechanics read as before.
 - **"I run networks, but DDI vocabulary is new to me."** Read [Concepts in two minutes](#concepts-in-two-minutes) first, then work through [Before you start](#before-you-start) and follow the numbered steps in order. Each step opens with what it does and why, a [worked example](#the-worked-example--ridgeline-college) runs through the whole sequence, and unfamiliar terms link to the [glossary](#glossary).
 
@@ -23,7 +23,7 @@ Three kinds of readers land on this page. Start where you actually are:
 
 ## Project status
 
-SpatiumDDI is **beta software** under active development. Core IPAM / DNS / DHCP / appliance surfaces have stabilised since the `2026.04.16-1` alpha cut, but expect occasional schema changes between releases and roadmap features still in flight. It is a good fit today for labs, homelabs, and pilots in front of non-critical client populations; production deploys in front of business-critical DHCP should pin to a tested release and snapshot Postgres before upgrading.
+SpatiumDDI 1.0.0 is a stable release and the first to use [SemVer](https://semver.org/) versioning. Fixes ship as patch releases (1.0.x), so pin to a tested release for anything business-critical and take a Postgres backup before every upgrade. Releases before 1.0.0 were CalVer; an install on CalVer upgrades to 1.0.0 through the `2026.10.02-1` bridge release, as described in [Upgrading to 1.0.0](deployment/APPLIANCE.md#upgrading-to-100). Commercial support, deployment and migration help are available from [SpatiumNorth](https://www.spatiumnorth.com/spatiumddi/pricing).
 
 **The lowest-risk way to try it: IPAM-only evaluation.** You do not have to hand SpatiumDDI control of anything on day one. Run it as the source of truth for your address plan — spaces, blocks, subnets, allocations — while your existing DNS and DHCP servers keep serving live traffic untouched. If you run Windows DHCP, register it read-only (Path A) so live [leases](#dhcp-lease) mirror into IPAM and you get real visibility with zero write path to production. That is the third of the [Common setup shapes](#common-setup-shapes) below. When you're ready, enable write paths one subnet or one zone at a time.
 
@@ -61,12 +61,24 @@ The analogy stops there; desks don't expire, but DHCP [leases](#dhcp-lease) do.
 
 ---
 
+## Try the demo (GitHub Codespaces)
+
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/spatiumnorth/spatiumddi)
+
+One click brings up a full SpatiumDDI stack in a fresh Codespace. It builds the images from `main`, runs the migrations, and seeds realistic IPAM, DNS, DHCP and network-modeling demo data (see [Seeding demo data](deployment/DOCKER.md#seeding-demo-data)) so every screen has something to look at. Sign in with **`admin` / `admin`**.
+
+- **Locked-down mode.** The demo Codespace runs with `DEMO_MODE` on, which locks the surfaces that could be misused, server-side. These return 403: nmap, packet capture, the AI Copilot, every read-only integration mirror (Kubernetes, Docker, Proxmox, Tailscale, NetBird, UniFi, Cloud, OPNsense, Palo Alto, Fortinet, Meraki), active block sync and firewall feeds, webhook subscriptions, backup target creation, factory reset, and password change. IPAM, DNS and DHCP create / edit / delete on the seeded data stays open so you can try it.
+- **Cold start** is about 5 to 8 minutes (the image build) on a 4-core machine.
+- **Cost and data.** The free-tier hours come from your own GitHub account, and wiping the data only affects your own copy. To start fresh, delete the Codespace and click the badge again.
+
+---
+
 ## Before you start
 
 Have these in hand before step 1:
 
 - **A running SpatiumDDI.** The quickest path is the [OS appliance ISO](deployment/APPLIANCE_INSTALL.md): boot it, answer the installer, and the full stack is on HTTPS a few minutes after the reboot with nothing to install by hand. Prefer containers you manage yourself? A Docker host with Docker Engine 25+ and Docker Compose v2.20+, 2 vCPU and 4 GiB RAM minimum (4 vCPU and 8 GiB recommended), ports 8077 (frontend) and optionally 8000 (API) free — see the [Docker prerequisites](deployment/DOCKER.md#prerequisites). Kubernetes is the third option; see the [deployment topologies](deployment/TOPOLOGIES.md).
-- **Admin access** to that host, and credentials to log in to SpatiumDDI (`admin` / `admin` on first boot; you will be forced to change it).
+- **Admin access** to that host, and credentials to log in to SpatiumDDI (an appliance starts on the web UI password you set in its installer, with no forced change; Docker Compose and Helm start on `admin` / `admin` and force a change at first login; the Codespaces demo uses `admin` / `admin` and never asks for a change).
 - **Your list of subnets and [VLANs](#vlan)**, even a rough one, in [CIDR](#cidr) notation (`10.20.21.0/24`). You will enter these in steps 6–8, and a written plan beats improvising in the create form.
 - **Whether you have existing Windows DNS or DHCP.** This decides your backend choice in steps 3 and 5. If yes, you will need [WinRM](#winrm) enabled and a service account on the Windows side — read [WINDOWS.md](deployment/WINDOWS.md) first, since those prerequisites need Windows-admin time. If no, the built-in [agent](#agent-and-agentless) containers cover everything.
 - **Whether you need SSO on day one.** If people other than you will log in from the start, decide the provider (LDAP / OIDC / SAML) now — OIDC and SAML need the External URL set correctly in step 1 before their redirect flows work. Local accounts work fine without any of this.
@@ -103,7 +115,7 @@ Steps 3–10 each carry a short worked example so you can watch one setup come t
 
 *What this does: sets the platform-wide defaults that every later form pre-fills — deciding them once here saves re-typing them on every zone and scope you create.*
 
-After logging in as `admin` / `admin` and changing your password:
+After signing in as `admin` (and changing the password, if you were asked to):
 
 1. Go to **Settings**.
 2. Set **Branding & URL** — especially **External URL** if you're going to use OIDC or SAML (those redirect flows need it).
