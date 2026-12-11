@@ -49,6 +49,26 @@ function mount(canWrite = true) {
 }
 
 describe("Populate from DNS dialog", () => {
+  it("labels the outside figure as records (#5521)", async () => {
+    preview.mockResolvedValue({
+      records_scanned: 11,
+      subnets_in_scope: 1,
+      counts: {},
+      reasons: {},
+      dynamic_unknown: 0,
+      outside: [{ network: "192.168.77.0/24", records: 11, sample: [] }],
+      outside_total: 11,
+      total_items: 0,
+      items: [],
+    });
+    mount();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: /Populate from DNS/ }));
+    await user.click(screen.getByRole("button", { name: "Preview" }));
+    await waitFor(() => screen.getByTestId("populate-preview"));
+    expect(screen.getByText("Records outside every subnet: 11")).toBeTruthy();
+  });
+
   it("previews, then commits the same choices, and says no DNS is written", async () => {
     preview.mockResolvedValue({
       records_scanned: 2,
