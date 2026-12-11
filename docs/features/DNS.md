@@ -1024,6 +1024,47 @@ that already exist — made before this check, or by an import or the IPAM sync,
 which do not refuse — keep serving whichever copy is deleted. The wire never
 carries the same RR twice.
 
+### Scheduled record changes (#4830)
+
+A record create, update or delete can be held until a set time, to activate a
+record at a cutover, deactivate it afterwards, or change a value at 02:00.
+There is no "disabled" record state: activating is a scheduled **create**,
+deactivating a scheduled **delete** (the record goes to the Trash, so a
+restore is one click), updating a scheduled **update** that names only the
+fields to change.
+
+- **API**: `POST/GET /dns/groups/{g}/zones/{z}/scheduled-changes`, `GET`/`PUT`
+  `…/{id}`, `POST …/{id}/cancel`. `scheduled_at` needs a UTC offset (`Z` is
+  fine) and is stored and returned in UTC; a time in the past, or more than 366
+  days ahead, is a 422. The list filters on `state`, `action` and `record_id`.
+  The record's content is validated when it is scheduled (type, value, driver
+  rules), so a bad payload fails now and not at 02:00.
+- **Execution**: a beat task (every 30 s, gated on `core.dns`) claims each due
+  change with one conditional `UPDATE`, so with several control-plane nodes
+  exactly one runs it, then replays it through the same handlers a live edit
+  uses, **as the user who scheduled it**. The record-op queue (RFC 2136 or the
+  driver's API) and the record's own audit row are therefore the ordinary ones;
+  the scheduler adds an audit row on `schedule`, `update`, `scheduled_cancel`
+  and `scheduled_execute`. The scheduling user's permission is checked again at
+  run time (deactivated or demoted: the change fails, it does not run).
+- **States**: `pending` (editable, cancellable), `running`, `executed`,
+  `failed` (the row says why: a twin appeared, the provider refused, the
+  permission is gone), `cancelled`. A worker that dies mid-change leaves it
+  `running`; after 15 minutes it is settled as `failed` rather than replayed,
+  because whether the write landed is unknown.
+- **Conflicts**: an update or delete remembers the record's fields when it was
+  scheduled; if the record was edited since, the change fails instead of
+  overwriting that edit. Re-saving the change's content re-bases it.
+- **Trash**: moving a zone, or a record, to the Trash cancels its pending changes
+  (the reason is on the row), and a restore does **not** re-arm them; schedule
+  again. A trashed zone's changes are hidden from the API and the Copilot with
+  the zone.
+- **Copilot**: `find_scheduled_dns_changes` (read, default-on). Scheduling and
+  cancelling stay REST-only for now; there is no `propose_*` twin.
+- **Not covered**: the zone and record views in the UI do not show scheduled
+  changes yet, and a scheduled change does not go through the approvals
+  workflow (#62).
+
 ### Record icons (#5022)
 
 A record can carry an optional built-in icon (`mdi:<name>`), drawn first in the record list; set
@@ -2419,6 +2460,24 @@ most of these feed the IPAM / DNS / DHCP UI error banners directly.
 - **`zone_type` enum.** One of `primary` / `secondary` / `stub` /
   `forward`. Pydantic validator in
   `backend/app/api/v1/dns/router.py`.
+- **`master_options` (#3568).** A secondary / stub zone's `masters` are
+  `ip` or `ip@port`; `master_options` keys each one to an optional
+  `{tsig_key, tls_hostname}`. `tsig_key` names an operator TSIG key of the
+  zone's own group (the group's generated key is never offered); the
+  transfer is signed with it, which is what a primary that requires TSIG (a
+  Windows DC, an Infoblox grid, EfficientIP) needs. `tls_hostname` makes the
+  transfer XFR-over-TLS (RFC 9103) and is the certificate name the primary
+  must present; the port defaults to 853 unless the entry pins another, and
+  an explicit `@53` stays plain DNS. The agent renders
+  `primaries { ip port 853 key "k" tls <statement>; }` and one `tls`
+  statement per distinct hostname (`ca-file` + `remote-hostname`, so the
+  primary's certificate is verified). A key the bundle does not hold is left
+  off with a warning rather than breaking the file. BIND9 groups only: the
+  API refuses it on a group with a PowerDNS or Technitium server (PowerDNS
+  signs transfers through zone metadata and has no XFR-over-TLS; the
+  Technitium mapping is not verified). Needs BIND 9.18+ for `tls`. An agent
+  older than this feature ignores the field and transfers as before.
+  Editing `masters` drops the options of a primary that is no longer listed.
 - **`color` enum.** Must be in `VALID_ZONE_COLORS` (`slate`, `red`,
   `amber`, `emerald`, `cyan`, `blue`, `violet`, `pink`). Free-form
   hex is deliberately not accepted so both themes stay legible.
@@ -3430,6 +3489,24 @@ on nothing worse than a half-written cert. The entrypoint therefore
 pre-flights every `*.crt` / `*.key` path referenced by the rendered rules
 and keeps the current instance serving if any is unreadable.
 
+### 20.4a Zone transfers over TLS (XoT, #3568)
+
+*Inbound, as a secondary:* a per-primary `tls_hostname` on the secondary zone
+(§ zone validation, `master_options`) pulls the zone over TLS from a primary
+that serves XoT.
+
+*Outbound, as a primary:* the group option `allow_transfer_tls_only` renders
+the group's `allow-transfer` (and every zone-level override, which shadows
+it) as `allow-transfer transport tls { … }`, so secondaries pull zones
+through the DoT listener of §20.2 with the same certificate. It needs DoT
+enabled and BIND9 only (422 otherwise), and the agent renders it only while
+the DoT listener itself is rendered: without a usable certificate the group
+falls back to plain transfers rather than to none. **Read before enabling:**
+BIND applies the list to the TLS transport only, so transfers over plain TCP
+stop matching it, including the control plane's own drift and ingest reads.
+Enable it when every consumer of the group's zones speaks XoT. Default off;
+Settings → DNS → group options → Encrypted transports.
+
 ### 20.5 Verifying
 
 ```bash
@@ -3551,6 +3628,25 @@ omitting them, and the copilot tool spells the reason out in the field
 itself. A server with the toggle off shows one honest bar instead of an
 empty panel that reads as "no failures".
 
+### 21.3a How the answer was produced (issue #4251)
+
+`dns_query_log_entry.answer_source` (`authoritative` / `cache` /
+`forwarded` / `recursion`) and `answer_upstream` say how the server
+produced the answer. The details modal shows them as "Answered by" and
+the filter bar filters on them (`answer_source` on
+`POST /api/v1/logs/dns-queries`; the value `unknown` selects rows with none).
+
+| Driver | `answer_source` |
+|---|---|
+| PowerDNS Authoritative | yes, from its own per-query verdict: `packetcache HIT` is `cache`; a non-empty `N RR(s)` answer is `authoritative`. `0 RR(s)` is left unknown, since it is NXDOMAIN, NODATA or REFUSED and the line does not say which |
+| BIND9 | no. The `queries` and `responses` categories carry nothing about cache, zone or upstream (the trailing address is the interface the query arrived on). Reporting it needs dnstap, which the BIND image is not built with; tracked in #3580 |
+| Technitium, Windows DNS, cloud drivers | no query log shipped |
+
+`NULL` means the server did not say, never "authoritative": nothing is
+inferred from zone membership or the rcode. `answer_upstream` is stored
+and returned but no driver fills it yet; it is the slot for dnstap's
+forwarder / resolver addresses.
+
 ### 21.4 Individual RPZ hits
 
 `GET /api/v1/dns-threat/rpz/hits` returns the per-hit rows behind the
@@ -3611,7 +3707,8 @@ GET /api/v1/logs/dns-queries/export.jsonl?group_id=…&since=2026-11-14T00:00:00
 ```
 
 Columns: `ts` (UTC, ISO 8601), `server`, `client_ip`, `client_port`, `qname`,
-`qclass`, `qtype`, `flags`, `view`, `rcode`, `answer_count`, `raw`. A blank
+`qclass`, `qtype`, `flags`, `view`, `rcode`, `answer_count`,
+`answer_source`, `answer_upstream`, `raw`. A blank
 `rcode` means the outcome was never recorded, as in the grid. The file is
 streamed, newest first, capped at 100,000 rows; the response headers
 `X-Export-Rows`, `X-Export-Row-Cap` and `X-Export-Truncated` say what it

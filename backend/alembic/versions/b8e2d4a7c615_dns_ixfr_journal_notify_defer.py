@@ -6,7 +6,7 @@ which renders nothing, so existing groups keep a byte-identical named.conf until
 an operator opts in.
 
 Revision ID: b8e2d4a7c615
-Revises: f3a7c1d94e52
+Revises: d5b2f8a1c3e7
 Create Date: 2026-12-10 12:00:00
 """
 
@@ -17,7 +17,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "b8e2d4a7c615"
-down_revision: str | None = "f3a7c1d94e52"
+down_revision: str | None = "d5b2f8a1c3e7"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
