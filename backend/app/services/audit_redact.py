@@ -29,11 +29,20 @@ as stored. So is ``secret_changes`` (``["password_set", "token_cleared"]``):
 its key name contains "secret", but it lists what changed, never a value,
 so it is exempt from the key-name rule (its strings still go through the
 value patterns) (#4904).
+
+A session id (``revoked_session_id`` on ``session.refresh_reuse_detected``) is
+a row identifier, not a credential: it cannot be presented to authenticate, and
+the operator needs it to tie the entry to the session it revoked. The
+support-bundle key rule matches it by name (``session_id``), so a key ending in
+``session_id`` whose value is a UUID is exempt from the key-name rule (#5522).
+Any other value under such a key (a non-UUID string, which could be a cookie
+or token) stays redacted, and so do ``session_token`` / ``session_cookie``.
 """
 
 from __future__ import annotations
 
 import re
+import uuid
 from typing import Any
 
 from app.services.support_bundle.scrub import looks_secret_key, redact_secrets
@@ -55,6 +64,7 @@ _EXTRA_SECRET_KEY_RE = re.compile(
 )
 # Keys whose LIST value is field names, not credentials (#4904). Exact match.
 _NAME_LIST_KEYS = frozenset({"secret_changes"})
+_SESSION_ID_KEY_RE = re.compile(r"session_id$", re.IGNORECASE)
 _PEM_PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----")
 
 
@@ -65,6 +75,17 @@ def _secret_key(name: str) -> bool:
 def is_secret_field_name(name: str) -> bool:
     """True when a field NAME marks a credential (the read-side redaction rule)."""
     return _secret_key(name)
+
+
+def _is_session_row_id(name: str, value: Any) -> bool:
+    """``<x>session_id`` holding a UUID: an identifier, not a credential (#5522)."""
+    if not isinstance(value, str) or not _SESSION_ID_KEY_RE.search(name):
+        return False
+    try:
+        uuid.UUID(value)
+    except ValueError:
+        return False
+    return True
 
 
 def _redact_string(value: str) -> str:
@@ -83,6 +104,7 @@ def redact_audit_value(value: Any, _depth: int = 0) -> Any:
             if (
                 _secret_key(str(k))
                 and not (k in _NAME_LIST_KEYS and isinstance(v, list))
+                and not _is_session_row_id(str(k), v)
                 and v not in (None, "", [], {})
                 and not isinstance(v, bool | int)
             ):
