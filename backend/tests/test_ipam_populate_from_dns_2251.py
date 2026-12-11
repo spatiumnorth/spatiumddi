@@ -172,6 +172,28 @@ async def test_preview_classifies_every_record(
 
 
 @pytest.mark.asyncio
+async def test_outside_total_counts_records_not_networks(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#5521: three records in two /24s outside every subnet read as 3."""
+    h = await _user(db_session)
+    r = await _rig(db_session)
+    db_session.add_all(
+        [
+            _rec(r.zone_id, r.zone_name, "o1", "192.168.77.5"),
+            _rec(r.zone_id, r.zone_name, "o2", "192.168.77.6"),
+            _rec(r.zone_id, r.zone_name, "o3", "192.168.78.5"),
+        ]
+    )
+    await db_session.commit()
+    resp = await client.post(PREVIEW, headers=h, json=_body(r))
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert len(body["outside"]) == 2
+    assert body["outside_total"] == 3
+
+
+@pytest.mark.asyncio
 async def test_commit_links_without_any_dns_write(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
