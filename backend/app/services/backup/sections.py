@@ -76,6 +76,7 @@ SECTIONS: tuple[Section, ...] = (
             "pointing at users that don't exist in the destination."
         ),
         tables=(
+            "tenant",
             "user",
             "group",
             "role",
@@ -191,6 +192,7 @@ SECTIONS: tuple[Section, ...] = (
             "nat_mapping",
             "ip_mac_history",
             "subnet_plan",
+            "subnet_hold",
         ),
     ),
     Section(
@@ -279,6 +281,8 @@ SECTIONS: tuple[Section, ...] = (
             "dns_tsig_key",
             "dns_trust_anchor",
             "dns_record_op",
+            # #4830 — record changes held until a set time.
+            "dns_scheduled_change",
         ),
     ),
     Section(

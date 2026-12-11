@@ -117,10 +117,10 @@ class PolicyCreate(BaseModel):
 
 
 class PolicyUpdate(BaseModel):
-    name: str | None = None
-    description: str | None = None
-    framework: str | None = None
-    reference: str | None = None
+    name: str | None = Field(default=None, max_length=255)
+    description: str | None = Field(default=None, max_length=2000)
+    framework: str | None = Field(default=None, max_length=40)
+    reference: str | None = Field(default=None, max_length=80)
     severity: str | None = None
     target_kind: str | None = None
     target_filter: dict[str, Any] | None = None

@@ -54,6 +54,12 @@ const EXEMPT: { file: string; word: string; line: string; why: string }[] = [
     why: "a kind label, not a count",
   },
   {
+    file: "pages/logs/dnsQueryTriage.ts",
+    word: "servers",
+    line: "${source.driver} servers",
+    why: "a driver label, not a count",
+  },
+  {
     file: "pages/appliance/UpgradeImagesTable.tsx",
     word: "images",
     line: "`Delete ${rows.length} images?`",

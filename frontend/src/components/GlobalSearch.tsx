@@ -46,6 +46,7 @@ import {
 import { askAI } from "@/components/copilot/askAI";
 import { useAiAvailable } from "@/components/copilot/useAiAvailable";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
+import { useTenantUser } from "@/hooks/useTenantUser";
 import { useSessionState } from "@/lib/useSessionState";
 import { usePermissions } from "@/hooks/usePermissions";
 import { useOverlayLayer } from "@/components/ui/use-draggable-modal";
@@ -301,6 +302,7 @@ export function GlobalSearch() {
   const uid = useId();
   const navigate = useNavigate();
   const { enabled: moduleEnabled } = useFeatureModules();
+  const tenantUser = useTenantUser();
   const { can } = usePermissions();
 
   const [recents, setRecents] = useSessionState<string[]>(RECENTS_KEY, []);
@@ -346,7 +348,7 @@ export function GlobalSearch() {
   const commands = useMemo(() => {
     if (!debouncedQuery || scope !== "all") return [];
     return ALL_NAV_DESTINATIONS.filter((d) =>
-      navEntryVisible(d, moduleEnabled, can),
+      navEntryVisible(d, moduleEnabled, can, tenantUser),
     )
       .map((d) => ({ dest: d, score: commandScore(debouncedQuery, d) }))
       .filter((c) => c.score > 0)
@@ -355,7 +357,7 @@ export function GlobalSearch() {
       )
       .slice(0, MAX_COMMANDS)
       .map((c) => c.dest);
-  }, [debouncedQuery, scope, moduleEnabled, can]);
+  }, [debouncedQuery, scope, moduleEnabled, can, tenantUser]);
 
   const aiAvailable = useAiAvailable();
   const askAIVisible = aiAvailable && debouncedQuery.length > 0;

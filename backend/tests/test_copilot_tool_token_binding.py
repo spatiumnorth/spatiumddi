@@ -47,12 +47,14 @@ AUDITED_TOKEN_BINDING_TOOLS = frozenset(
         "find_dns_zone_drift",
         "find_dns_secondary_health",
         "find_zone_update_acls",
+        "find_scheduled_dns_changes",
         "preview_zone_template",
         # IPAM — list filtered by the bound subnets, or by-id gated on them.
         "list_ip_spaces",
         "list_ip_blocks",
         "list_subnets",
         "find_subnets_decommissioning",
+        "find_subnet_forecasts",
         "get_subnet_summary",
         "find_subnet_reconciliation",
         "get_subnet_utilization_trend",
@@ -62,6 +64,8 @@ AUDITED_TOKEN_BINDING_TOOLS = frozenset(
         "find_by_tag",
         # Shared search engine, which narrows results to the bound instances.
         "global_search",
+        # Filters its subnets and zones to the token's grants (#2251).
+        "preview_populate_ipam_from_dns",
         # No resource data.
         "ask_yes_no",
         "help_write_permission",

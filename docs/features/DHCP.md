@@ -531,13 +531,14 @@ errors.
 
 ## 3. Static DHCP Assignments
 
-Static assignments bind a MAC address (or client identifier) to a specific IP, hostname, and optional per-host options.
+Static assignments bind a MAC address (or client identifier) to a specific IP, hostname, and optional per-host options. On a DHCPv6 scope the reservation can be keyed on the client's **DUID** instead, with no MAC at all (#3900).
 
 ```
 DHCPStaticAssignment
   id, scope_id                  -- NOT NULL / ON DELETE CASCADE; part of the reservation's identity
   ip_address: inet              -- must fall inside the scope's subnet (422 if not — issue #619)
-  mac_address: macaddr          -- primary identifier
+  mac_address: macaddr (nullable) -- primary identifier; required on a v4 scope, optional on a v6 one that has a duid (#3900)
+  duid: str (nullable)          -- DHCPv6 DUID, canonical colon-hex; v6 scopes only (#368, #3900)
   client_id: str (nullable)     -- DHCP client identifier (alternative to MAC)
   hostname: str
   description: str
@@ -552,6 +553,17 @@ scope's `subnet4` stanza and Windows binds it to the scope's network address, so
 there is no renderable form of a relocated reservation — a body `scope_id` on
 create/update is rejected with a `422` (issue #619). To move one, delete it and
 re-create it under the target scope.
+
+**Identifier rules (#3900).** A CHECK requires a MAC or a DUID, and the API refines that per address family:
+
+| Scope | Accepted identifiers | Kea renders |
+|---|---|---|
+| IPv4 | MAC (required). A `duid` is a 422: nothing would ever match it | `hw-address` (+ `client-id` when set) |
+| IPv6 | a `duid`, a MAC, or both | `duid` when set, otherwise `hw-address` (Kea matches it via `host-reservation-identifiers`) |
+
+A DUID is hex octets (`:`, `-` or `.` separators allowed), 3 to 130 octets per RFC 8415 §11.1 (DUID-LLT, -EN, -LL and -UUID all fit), and is stored lowercase with colons, the form Kea reports on a lease. It must be unique within a scope (409). A MAC must be unique within the group **per address family**, so one dual-stack host can hold a v4 reservation and a v6 one under the same MAC; they are two reservations in two scopes, linked by the shared hostname (so the A and AAAA records share one FQDN). Windows DHCP and FortiGate render MAC-keyed reservations only, so a DUID-only reservation is skipped there.
+
+On upgrade, migration `f3a7c1d94e52` rewrites a DUID stored before validation in the canonical form when it parses, clears a blank one, and, where two live reservations of one scope share a DUID, keeps it on the oldest and leaves the others keyed on their MAC. An IPAM address linked to a reservation that carries a DUID gets that DUID too.
 
 ### Static Assignment UI Workflow
 
@@ -684,6 +696,72 @@ An IP inside a `dynamic` pool is **not** a conflict: a reservation there is the
 normal way to pin a device, and every driver honours it (#631; see §16).
 
 ---
+
+### Re-provision a lease to a static address (issue #1287)
+
+The usual way to onboard a UPS card, BMC, printer or camera: it plugs in,
+takes a lease from a small dynamic pool under its factory hostname, and is
+then moved to a permanent address with a real name. One preview + commit does
+the whole move for a DHCPv4 lease on Kea:
+
+- `GET /api/v1/dhcp/leases/{lease_id}/reprovision/preview` (optional
+  `target_ip`, `hostname`) — read-only. Picks the **first free address in the
+  scope's `reserved` pools** (the static range: held for static assignments,
+  never rendered into Kea), or, for a scope without one, the first free address
+  outside every dynamic and excluded pool. Shows why it chose it, the
+  reservation, the A + PTR records created under the new name, the lease
+  mirror and DNS records removed, the servers whose lease is deleted, and when
+  the device is expected to move.
+- `POST /api/v1/dhcp/leases/{lease_id}/reprovision` with `{"target_ip", "hostname"}`
+  — superadmin, like the two steps it replaces. Re-runs every check and
+  creates the reservation through the IPAM-row path (`static_dhcp` row →
+  `sync_static_for_ipam_row`, #1628): reservation, driver push, A + PTR, audit.
+
+What happens to the old lease depends on whether the device still holds it
+(`old_lease` in the preview):
+
+- **`kept_until_moved`** (live lease): nothing is deleted. The device keeps
+  using its address until it moves, and the lease keeps Kea from handing that
+  address to anyone else. With a reservation for the MAC elsewhere, Kea NAKs
+  the next RENEW / REBIND; the device rediscovers and takes the reserved
+  address, Kea drops the old lease, and the lease-event path removes the IPAM
+  mirror and its DDNS records. (Deleting the lease up front does not work: Kea
+  answers a RENEW for an address it holds no lease for with silence, not a
+  NAK, so the device would keep the address until the lease ran out while Kea
+  could give it to another client.)
+- **`removed_now`** (the lease is expired or released): every copy of the
+  lease in the group, its IPAM mirror and DDNS records are removed before the
+  reservation is created, plus a `lease4_del` agent op per Kea server so a
+  later lease snapshot cannot bring the lease back. The two commits keep a
+  reused factory name's delete and create apart (#1489).
+
+Refused: a target inside a dynamic pool (the point is to leave it) or an
+excluded range, an address already in use, a MAC that already has a
+reservation in the group, a name another address holds in the zone, a subnet
+served by more than one scope, DHCPv6, and groups with a Windows DHCP or other
+agentless server (Windows wants its reservations inside the scope range,
+#631) — follow-ups.
+
+In the UI, a superadmin finds **Re-provision to static…** in the DHCP server's
+Leases tab (right-click an active lease) and in the right-click menu of a
+lease-mirror ("Managed by DHCP") row on the IPAM subnet view; both open the
+same preview-then-commit dialog.
+
+When the device moves: at its next renewal (T1, half the lease) when Kea
+NAKs it, or right away if it is rebooted. FORCERENEW (RFC 3203) is not used;
+embedded management cards rarely support it.
+
+The Kea agent also reads the memfile's deletion marker right: Kea records a
+deleted lease by appending it again with `valid_lifetime` 0 and state 0, which
+the agent used to report as an *active* lease (bringing the lease, its mirror
+and its DNS records straight back). It is now reported as expired.
+
+MCP: `preview_reprovision_lease` (read-only, on by default) and
+`propose_reprovision_lease` (copilot proposal; the picked address is pinned into
+the proposal so Apply moves the device where the preview said). The proposal
+tool is off by default, like `propose_create_dhcp_static`: it removes the lease
+from every Kea server in the group and drops DNS records, so an admin enables
+it per install.
 
 ## 3a. Scope deletion, cascade, and restore
 
