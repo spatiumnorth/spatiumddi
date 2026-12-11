@@ -7,7 +7,7 @@ log line the agent ships. ``zone_id`` and ``server_id`` are SET NULL so a
 deleted zone or server leaves the evidence behind, attributed by name.
 
 Revision ID: a6d2e8f1b573
-Revises: f3a7c1d94e52
+Revises: d5b2f8a1c3e7
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from alembic import op
 from sqlalchemy.dialects.postgresql import INET, UUID
 
 revision: str = "a6d2e8f1b573"
-down_revision: str | None = "f3a7c1d94e52"
+down_revision: str | None = "d5b2f8a1c3e7"
 branch_labels: str | None = None
 depends_on: str | None = None
 
@@ -44,12 +44,8 @@ def upgrade() -> None:
         sa.ForeignKeyConstraint(["zone_id"], ["dns_zone.id"], ondelete="SET NULL"),
         sa.PrimaryKeyConstraint("id"),
     )
-    op.create_index(
-        "ix_dns_zone_transfer_zone_ts", "dns_zone_transfer_event", ["zone_id", "ts"]
-    )
-    op.create_index(
-        "ix_dns_zone_transfer_result_ts", "dns_zone_transfer_event", ["result", "ts"]
-    )
+    op.create_index("ix_dns_zone_transfer_zone_ts", "dns_zone_transfer_event", ["zone_id", "ts"])
+    op.create_index("ix_dns_zone_transfer_result_ts", "dns_zone_transfer_event", ["result", "ts"])
     op.create_index("ix_dns_zone_transfer_ts", "dns_zone_transfer_event", ["ts"])
     op.create_index("ix_dns_zone_transfer_server_id", "dns_zone_transfer_event", ["server_id"])
 
