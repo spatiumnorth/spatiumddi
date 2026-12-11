@@ -4996,8 +4996,10 @@ function KubeapiCidrEditorModal({
           One CIDR or IP per line. Each entry opens this appliance's tcp/6443
           kubeapi port to that source range — bypassing the supervisor's mTLS
           proxy for sub-millisecond local-network <code>kubectl</code>. Leave
-          empty for proxy-only (the recommended posture; kubeapi stays on
-          127.0.0.1 and only the supervisor's outbound channel can drive it).
+          empty for proxy-only (the recommended posture once the control plane
+          has two or more members: 6443 is then reachable only from cluster
+          peers and pods). On a single-node install or an agent appliance 6443
+          stays open to the LAN regardless of this list.
         </label>
         <textarea
           id="fleet-kubeapi-source-ranges"
