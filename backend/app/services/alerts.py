@@ -516,6 +516,12 @@ _POSTGRES_INSTANCE_RULE_NAME = "PostgreSQL instance not Ready or not streaming"
 # segment for retirement and forgot" failure mode.
 RULE_TYPE_DECOM_EXPIRING = "decom_expiring"
 
+# Issue #43 — capacity forecasting. Subject = subnet. Fires when the
+# least-squares trend of a subnet's daily utilisation history projects it to
+# reach 100 % within ``threshold_days`` (default 90). Severity is the rule's
+# own, so the two-tier "180 d warning / 90 d critical" setup is two rules.
+RULE_TYPE_SUBNET_CAPACITY_FORECAST = "subnet_capacity_forecast"
+_CAPACITY_FORECAST_DEFAULT_DAYS = 90
 # Issue #4492 — a CIDR held for a future project. Subject = subnet_hold. Fires
 # when an *active* hold's ``expires_at`` falls within ``threshold_days``
 # (default 30), with the same escalation as the other ``*_expiring`` rules; a
@@ -860,6 +866,7 @@ RULE_TYPES = frozenset(
         RULE_TYPE_APPLIANCE_HEARTBEAT_STALE,
         RULE_TYPE_POSTGRES_INSTANCE_UNHEALTHY,
         RULE_TYPE_DECOM_EXPIRING,
+        RULE_TYPE_SUBNET_CAPACITY_FORECAST,
         RULE_TYPE_SUBNET_HOLD_EXPIRING,
         RULE_TYPE_DNS_NXDOMAIN_SPIKE,
         RULE_TYPE_DNS_QUERY_RATE_SPIKE,
@@ -2996,10 +3003,12 @@ _NUM_RE = re.compile(r"\d+(?:\.\d+)?%?")
 # instead. Severity escalation and delivery are unaffected. #4934 — the same
 # holds for every expiry countdown ("expires in N day(s)", a date): a closer
 # date has no peak worth keeping, and "[now: 3 / 11 / 29]" is unreadable.
+# #43's capacity forecast is a countdown too, re-projected every day.
 _MESSAGE_FOLLOWS_READING_RULES = frozenset(
     {
         RULE_TYPE_LOG_FORWARD_DROPPING,
         RULE_TYPE_DECOM_EXPIRING,
+        RULE_TYPE_SUBNET_CAPACITY_FORECAST,
         RULE_TYPE_DOMAIN_EXPIRING,
         RULE_TYPE_TLS_CERT_EXPIRING,
         RULE_TYPE_CIRCUIT_TERM_EXPIRING,
@@ -6083,6 +6092,34 @@ async def _matching_decom_expiring_subjects(
     return matches
 
 
+async def _matching_subnet_capacity_forecast_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+) -> list[tuple[str, str, str]]:
+    """``[(subject_id, display, message)]`` for ``subnet_capacity_forecast``
+    (issue #43): subnets whose utilisation trend reaches 100 % within
+    ``rule.threshold_days``. One batched regression for every subnet."""
+    from app.services.ipam.capacity_forecast import compute_capacity_forecasts
+
+    threshold_days = (
+        int(rule.threshold_days)
+        if rule.threshold_days is not None
+        else _CAPACITY_FORECAST_DEFAULT_DAYS
+    )
+    matches: list[tuple[str, str, str]] = []
+    for f in await compute_capacity_forecasts(db):
+        if f.days_to_full > threshold_days:
+            continue
+        display = f.network + (f" — {f.name}" if f.name else "")
+        message = (
+            f"Subnet {display} is projected to be full in {f.days_to_full} day(s) "
+            f"({f.forecast_full_date.isoformat()}; now {f.utilization_percent:.1f}%, "
+            f"+{f.slope_percent_per_day:.2f} points/day, threshold {_thr(threshold_days)} d)"
+        )
+        matches.append((str(f.subnet_id), display, message))
+    return matches
+
+
 async def _matching_subnet_hold_expiring_subjects(
     db: AsyncSession,
     rule: AlertRule,
@@ -9004,6 +9041,7 @@ _MODULE_EXEMPT_RULE_TYPES: frozenset[str] = frozenset(
         RULE_TYPE_CLUSTER_DNS_DEGRADED,
         # Core IPAM / platform rules: no togglable module owns them.
         RULE_TYPE_SUBNET_UTILIZATION,
+        RULE_TYPE_SUBNET_CAPACITY_FORECAST,
         RULE_TYPE_SUBNET_HOLD_EXPIRING,
         RULE_TYPE_STALE_IP_COUNT,
         RULE_TYPE_IP_FREE_BUT_RESPONDING,
@@ -9451,6 +9489,10 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
             elif rule.rule_type == RULE_TYPE_DECOM_EXPIRING:
                 expiring = await _matching_decom_expiring_subjects(db, rule, now)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in expiring]
+                subject_type = "subnet"
+            elif rule.rule_type == RULE_TYPE_SUBNET_CAPACITY_FORECAST:
+                base = await _matching_subnet_capacity_forecast_subjects(db, rule)
+                matches = [(sid, disp, msg, None) for sid, disp, msg in base]
                 subject_type = "subnet"
             elif rule.rule_type == RULE_TYPE_SUBNET_HOLD_EXPIRING:
                 expiring = await _matching_subnet_hold_expiring_subjects(db, rule, now)
