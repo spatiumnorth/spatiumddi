@@ -298,6 +298,38 @@ async def test_demote_below_sync_replicas_refused_1261(
     assert members[0].desired_cluster_role != "none"
 
 
+async def test_demote_preferred_sync_allowed_1261(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    """``preferred`` never waits on a standby and the supervisor lowers the
+    block with the shrink, so 3 -> 1 is allowed."""
+    await _set_sync(db_session, data_durability="preferred")
+    resp, _ = await _three_node_demote(db_session, client, 2)
+    assert resp.status_code == 200, resp.text
+
+
+async def test_demote_required_sync_five_to_three_allowed_1261(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    """5 -> 3 keeps number + 1 members for number 2, so it is not refused."""
+    await _set_sync(db_session, number=2)
+    token = await _admin(db_session)
+    seed = await _seed(db_session)
+    now = datetime.now(UTC)
+    seed.last_seen_at = now
+    ms = [
+        await _appliance(db_session, f"x{i}", cluster_role=CLUSTER_ROLE_MEMBER, last_seen_at=now)
+        for i in range(4)
+    ]
+    await db_session.commit()
+    resp = await client.post(
+        "/api/v1/appliance/fleet/control-plane/demote",
+        json={"appliance_ids": [str(m.id) for m in ms[:2]]},
+        headers=_hdr(token),
+    )
+    assert resp.status_code == 200, resp.text
+
+
 async def test_demote_above_sync_replicas_allowed_1261(
     db_session: AsyncSession, client: AsyncClient
 ) -> None:

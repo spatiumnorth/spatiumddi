@@ -6604,19 +6604,22 @@ async def demote_control_plane(
             f"{'one fewer' if len(targets) > 1 else 'one more'} so the remainder is odd.",
         )
 
-    # #1261 — synchronous replication needs ``number`` standbys beside the
-    # primary. CloudNativePG refuses to shrink a Cluster to ``number`` or
-    # fewer instances while the block is on, so the shrink would be stuck and,
-    # with ``required``, every commit would wait on a standby that is gone.
+    # #1261 — with ``required`` durability a commit waits for ``number``
+    # synchronous standbys beside the primary. Leaving fewer than that strands
+    # every commit (sign-in and the supervisor's own heartbeat answer 503)
+    # before the supervisor can lower the block, so it is refused up front.
+    # ``preferred`` never waits, and the supervisor lowers the block in the
+    # same Cluster patch as the shrink, so it is not refused.
     sync = _postgres_sync_of(await db.get(PlatformSettings, 1))
-    if sync.enabled and remaining < sync.number + 1:
+    if sync.enabled and sync.data_durability == "required" and remaining < sync.number + 1:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             f"Demoting {len(targets)} appliance(s) would leave {remaining} control-plane "
-            f"member(s), but synchronous Postgres replication is on with {sync.number} "
-            f"synchronous replica(s) and needs at least {sync.number + 1} members. Lower the "
-            "replica count or turn synchronous replication off (Appliance → Cluster → "
-            "Database) first.",
+            f"member(s), but synchronous Postgres replication is on with required durability "
+            f"and {sync.number} synchronous replica(s), which needs at least {sync.number + 1} "
+            "members: every write would wait on a replica that is gone. Turn synchronous "
+            "replication off, switch it to preferred durability, or lower the replica count "
+            "(Appliance → Cluster → Database) first.",
         )
 
     # #1541 (walk finding 2) — never start removing voters while a member is

@@ -579,11 +579,13 @@ the reference topologies are in
   supervisor renders it as `postgresql.cnpg.synchronous`; if the cluster
   later shrinks, `number` is lowered to fit and the block turns off below 2
   members, so a demote or dead-node replace never fails the chart render.
-  A demote that would leave fewer than `number + 1` members is refused (422):
-  CloudNativePG will not shrink a `Cluster` to `number` or fewer instances while
-  the block is on, and with *required* every commit would then wait on a
-  standby that is gone. Lower `number`, or turn synchronous replication off,
-  first. An install already stuck (sign-in answers 503, the heartbeat 503s)
+  With *required* durability, a demote that would leave fewer than `number + 1`
+  members is refused (422): every commit would wait on a standby that is gone,
+  sign-in and the supervisor's own heartbeat included, before the supervisor
+  could lower the block. Lower `number`, switch to *preferred*, or turn
+  synchronous replication off, first. *Preferred* is not refused: it never
+  waits, and the supervisor lowers or removes the block in the same `Cluster`
+  patch as the shrink, which CloudNativePG's webhook would otherwise refuse. An install already stuck (sign-in answers 503, the heartbeat 503s)
   recovers by removing the block from the `Cluster` on the seed:
   `k3s kubectl -n spatium patch clusters.postgresql.cnpg.io <cluster> --type=json
   -p '[{"op":"remove","path":"/spec/postgresql/synchronous"}]'`. The waiting
