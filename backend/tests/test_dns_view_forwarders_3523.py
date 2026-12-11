@@ -192,7 +192,28 @@ async def test_groups_with_other_drivers_refuse_view_forwarders(
     r = await _post(client, hdr, group.id, "guest", forwarders=["1.1.1.3"])
     assert r.status_code == 422
     assert "BIND9" in r.text
-    # A view without them is fine anywhere.
-    assert (await _post(client, hdr, group.id, "guest")).status_code == 201
+    # A view without them is refused here too, but for the group's own sake: a
+    # group holding a server that cannot serve views takes none (#4565).
+    assert (await _post(client, hdr, group.id, "guest")).status_code == 422
     pdns = await _group(db_session, "technitium")
     assert (await _post(client, hdr, pdns.id, "g", forwarders=["1.1.1.3"])).status_code == 422
+
+
+async def test_a_view_whose_group_gained_another_driver_refuses_forwarders_on_edit(
+    client: AsyncClient, db_session: AsyncSession
+):
+    # #4565 refuses a new view in a mixed group, so the per-view gate is what
+    # holds an existing view once a PowerDNS server joins its group.
+    hdr = await _admin(db_session)
+    group = await _group(db_session)
+    vid = (await _post(client, hdr, group.id, "guest")).json()["id"]
+    db_session.add(
+        DNSServer(group_id=group.id, name="pdns", driver="powerdns", host="127.0.0.2", port=53)
+    )
+    await db_session.flush()
+    url = f"/api/v1/dns/groups/{group.id}/views/{vid}"
+    r = await client.put(url, headers=hdr, json={"forwarders": ["1.1.1.3"]})
+    assert r.status_code == 422, r.text
+    assert "Per-view forwarders are only supported by BIND9" in r.text
+    # Unrelated edits to the same view still go through.
+    assert (await client.put(url, headers=hdr, json={"description": "x"})).status_code == 200

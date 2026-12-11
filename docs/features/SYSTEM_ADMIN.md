@@ -279,6 +279,20 @@ Default ruleset (enforced, cannot be deleted):
 - Allow: all established/related
 - Deny: all other inbound
 
+### 2.10 Certificates (`/admin/certificates`)
+
+The TLS certificate store has its own page in the left menu, under
+Administration → Identity next to Auth Providers (#5071). It lists, uploads,
+generates CSRs for, issues from Let's Encrypt (when the `security.certificates`
+module is on), activates and deletes certificates, and is the same on Docker
+Compose, Kubernetes and the appliance. Activating a certificate as the Web UI
+certificate is appliance-only. The entry shows to anyone who can read
+`certificate_store` (or `appliance`); the module gates only the Let's Encrypt
+client inside the page. DNS server groups pick their DoT / DoH / DoQ
+certificate from this store. Appliance → Fleet → Web UI Certificate keeps a
+card with the served certificate, its fingerprint and expiry, and a link here;
+the older `/appliance?tab=tls` link redirects to the page.
+
 ### 2.4 Users and Groups (Platform-Level)
 
 Separate from IP-range-scoped permissions — this section manages:
@@ -312,20 +326,29 @@ APIToken
 
 ### 2.6 Syslog / Log Forwarding
 
-```
-SyslogTarget
-  id, name
-  protocol: enum(udp, tcp, tcp_tls)
-  host, port
-  format: enum(rfc3164, rfc5424, json)
-  facility: enum(local0..local7, daemon, syslog)
-  severity_filter: enum(debug, info, warning, error, critical)
-  tls_ca_cert: text (nullable)
-  is_enabled: bool
-  applies_to: [enum(api, agent, dhcp, dns, audit)]
-```
+Forwarding is one mechanism, the **forward target** (`audit_forward_target`,
+Settings → Audit Event Forwarding; see [OBSERVABILITY.md §5.1](../OBSERVABILITY.md)).
+A target is a syslog collector (UDP / TCP / TLS, RFC 5424 JSON / CEF / LEEF,
+RFC 3164 or JSON lines), a webhook (generic, Slack, Teams, Discord) or an SMTP
+relay, and several can run at once (for example a local Loki and a remote
+SIEM). Every target carries the audit log and alert events, filtered by
+minimum severity and resource type. A syslog target can additionally opt into:
 
-Multiple syslog targets can be configured simultaneously (e.g., local Loki + remote SIEM).
+- the **DNS query log** (`stream_dns_query_log`), filtered by server group,
+  server, response code and query type, with optional sampling;
+- the **DHCP activity log** (`stream_dhcp_activity_log`), filtered by server
+  group, server and Kea message code.
+
+Both streams are off by default. They forward the entries the DNS and DHCP
+agents already ship to the control plane, so they work the same on every
+install shape, and they are delivered best-effort from a bounded queue that
+can never slow agent ingest (drops are counted and raise the
+`log_forward_dropping` alert). Details: OBSERVABILITY.md §5.1.
+
+Not part of this: the API, worker and agent processes' own diagnostic logs
+(use your platform's log collector, or on the appliance the host syslog
+forwarding of the systemd journal, #156), and the pod log files of the DNS
+and DHCP daemons on the appliance.
 
 ### 2.7 Audit Log and Data Retention
 
@@ -344,11 +367,14 @@ tables nothing prunes are tracked in
 [#2274](https://github.com/spatiumnorth/spatiumddi/issues/2274).
 
 **Data retention** (Settings → Application → Data Retention, #2273).
-Each window below is read by a nightly prune task, which deletes
-anything older. All are superadmin-only to change, and every change is
+Each window below is read by a prune task, which deletes anything
+older. The query / activity log window and the deleted-appliances
+window are pruned hourly (log entries at five past the hour); every
+other window is pruned once a day, between 02:45 and 04:10 UTC. All are superadmin-only to change, and every change is
 written to the audit log (`resource_type=platform_settings`,
 `resource_id=retention`) with the old and new values. Shortening a
-window deletes the older data on the next nightly run.
+window deletes the older data on the next run of its prune task (within the hour for the log and
+deleted-appliance windows, within a day for the rest).
 
 | Setting | Data | Default | Range |
 |---|---|---|---|
@@ -358,9 +384,11 @@ window deletes the older data on the next nightly run.
 | `soft_delete_purge_days` | Trash (soft-deleted IPAM / DNS / DHCP rows) | 30 days | 0–365 days (0 = never purge) |
 | `pcap_retention_days` | Finished packet captures and their `.pcap` files | 7 days | 1–90 days |
 | `appliance_revoked_retention_days` | Deleted (revoked) Fleet appliance rows | 30 days | 0–365 days (0 = keep until permanently deleted) |
+
+Terminal queue rows are aged out by the same hourly sweep on fixed windows (#1254): delivered / applied / acked `event_outbox`, `dns_record_op` and `dhcp_config_op` rows after 7 days; dead / failed ones after 30 days.
 | `e911_resolution_log_retention_days` | The E911 location-lookup trail (`e911_resolution_log`, #3514) | 90 days | 7–3650 days |
 
-`log_retention_hours` is capped at a week because the prune is a single
+`log_retention_hours` is capped at a week because the hourly prune is a single
 `DELETE`, and a longer window makes that one transaction larger;
 [#2185](https://github.com/spatiumnorth/spatiumddi/issues/2185) replaces
 it with partition drops and raises the cap. The agent ingest endpoints
@@ -378,17 +406,20 @@ Dashboard tiles showing platform-wide stats:
 - DHCP lease counts by server
 - DNS query rates by server
 - Recent audit log summary (top actors, most-changed resources)
-- Scheduled report configuration:
-  - Report type (utilization, expiring leases, unused IPs)
-  - Schedule (daily/weekly/monthly)
-  - Output format (PDF, CSV, JSON)
-  - Delivery method (email, webhook, S3)
+
+Reports are on demand today: the `/reports` page (top subnets by
+utilization, owners by IP count, most-modified resources; #47), the
+auditor-facing change report `GET /api/v1/audit/export.pdf` (#48), the
+IPAM PDF export `GET /api/v1/ipam/export.pdf` (#82) and the conformity
+PDF. **There is no scheduled report delivery yet**: nothing builds a
+report on a schedule or sends one by email, webhook or object storage.
+That is tracked as a planned feature ([#4494](https://github.com/spatiumnorth/spatiumddi/issues/4494)).
 
 ### 2.9 Backup and Restore
 
 The Backup admin page (`/admin/backup`) ships four tabs: **Manual** (build-and-download / restore-from-file), **Destinations** (configured remote targets, scheduling, restore-from-destination), **Restore Drills** (scheduled proof that an archive is actually restorable), and **Factory Reset** (per-section wipe back to defaults). Everything described here is reachable from the UI; the same surface is exposed via REST under `/api/v1/backup`, `/api/v1/backup/targets`, and `/api/v1/backup/drills` so operators can drive it from automation.
 
-On Edit, an empty secret field keeps the stored secret (it is what the console sends for a field left blank). A secret is taken away by sending `null` for that field through the API, or by moving the destination to its other auth mode: setting an Azure `account_key` drops a stored `connection_string` (and the reverse), an SCP `password` drops a stored key and its passphrase (and the reverse), and `https_put` auth `none` drops the stored credential. Setting both modes of Azure or SCP in one request is refused with a 422, on Add as well as Edit, and Add with `https_put` auth `none` stores no credential. A destination saved with two modes before this rule stays editable: an edit that sets no new secret keeps what is stored. The audit row names any secret field an edit cleared (`config_fields_cleared`), never its value. Name (1 to 120 characters), description (500) and the other text fields hold the same bounds as Add.
+On Edit, an empty secret field keeps the stored secret while the destination stays where it is (it is what the console sends for a field left blank). An edit that moves the destination (host, port, server, URL or endpoint) or makes it less protected (FTPS to FTP, TLS verification or host-key checking off, a changed SCP `known_hosts`) must send the secret again, or `null` to take it away, or it is refused with a 422 naming the field. A secret is taken away by sending `null` for that field through the API, or by moving the destination to its other auth mode: setting an Azure `account_key` drops a stored `connection_string` (and the reverse), an SCP `password` drops a stored key and its passphrase (and the reverse), and `https_put` auth `none` drops the stored credential. Setting both modes of Azure or SCP in one request is refused with a 422, on Add as well as Edit, and Add with `https_put` auth `none` stores no credential. A destination saved with two modes before this rule stays editable: an edit that sets no new secret keeps what is stored, unless it moves the destination or makes it less protected (then the same 422). The audit row names any secret field an edit cleared (`config_fields_cleared`), never its value. Name (1 to 120 characters), description (500) and the other text fields hold the same bounds as Add.
 
 **Factory Reset removes only what a section names.** A section never uses `TRUNCATE … CASCADE` (which would empty every table with a foreign key into the wiped one, whatever its `ON DELETE` rule — #1835). Tables nothing else references are truncated; the rest are deleted so `ON DELETE SET NULL` references are cleared and the referencing rows kept: a Tools reset leaves every IP address, DNS record and DHCP static in place. The one exception is a row that cannot exist without its parent (`ON DELETE CASCADE` — a DHCP scope without its subnet, a zone's DNSSEC keys): each section declares those, and the preview lists them as `<table> (cascade)` with the exact number of rows that go (an Integrations reset counts the records of integration-owned zones, not every record). The whole reset is one transaction, and a reset that a `RESTRICT` reference from a surviving row would break (IPAM while an integration, network device or multicast group still points at an IP space; Integrations while an operator's subnet sits under an integration-owned block) is refused with a 409 that names the referencing table and row count, and nothing is deleted.
 
@@ -432,7 +463,7 @@ The passphrase is **not** the destination's auth credential — every destinatio
 
 #### Destination kinds
 
-All ten destination kinds register in the same driver registry; the UI's destination picker reflects on `GET /backup/targets/kinds` so adding a new kind requires no frontend changes.
+All eleven destination kinds register in the same driver registry; the UI's destination picker reflects on `GET /backup/targets/kinds` so adding a new kind requires no frontend changes.
 
 | Kind | Tier | Notes |
 |---|---|---|
@@ -446,6 +477,37 @@ All ten destination kinds register in the same driver registry; the UI's destina
 | `webdav` | 3 | WebDAV servers (Nextcloud, ownCloud, Apache `mod_dav`, IIS WebDAV, any RFC 4918 server) over `httpx` PUT / GET / PROPFIND / DELETE — no SDK dependency |
 | `nfs` | 2 | NFSv4 (default) / NFSv3 exports — a NAS (Synology / TrueNAS / QNAP) or a Linux file server. Speaks NFS in **userspace** via `libnfs`, so no kernel mount and no `CAP_SYS_ADMIN`; works identically on compose, Kubernetes and the appliance |
 | `https_put` | 3 | Any receiver that takes a `PUT` or `POST` — Artifactory / Nexus generic repositories, a presigned S3 URL, an internal receiver. **Write-only by construction**: no listing, no delete, no restore-from-destination, no drill |
+| `git` | 3 | A git repository you already run (Gitea, GitLab, GitHub, any server) — each run commits the archive as `<subdirectory>/<filename>` and pushes it, so the commit log is the backup history. HTTPS token **or** SSH deploy key; for SSH the host key is pinned to a `known_hosts` you supply and an unknown key is always refused. Restore-from-destination, drills and retention work. **The history only grows** — see below |
+
+**Git repository destination (#3211).** Create the repository first (private),
+then add a destination of kind `git`. For an `https://` URL set `token` (a
+token with write access; sent as a request header handed to git through its
+environment, never on a command line or in the clone, and stored Fernet-encrypted
+like every other credential). For an `ssh://` or `user@host:path` URL set
+`ssh_private_key` (a deploy key with write access and no passphrase) and
+`known_hosts`; the connection is made with `StrictHostKeyChecking=yes` against
+only the lines you supplied, so there is no way to trust an unknown key. `http://`,
+`file://` and other transports are refused. **Test connection** does a real
+push to a scratch branch and deletes it, so a read-only token fails there and
+not on the first nightly run (on a brand-new empty repository the probe is an
+empty commit on the real branch instead, because a host makes the first pushed
+branch the default and a default branch cannot be deleted). A failed push (rejected, denied, host over its size
+limit) fails the run and the message reaches `last_run_error` with the token and
+URL credentials scrubbed.
+
+Three properties differ from every other destination, and the form says so:
+
+* **The history only grows.** Archives are compressed, so git cannot delta them
+  and every run adds its full size to the repository permanently. Retention
+  removes old archives in a *new commit*, which frees nothing; reclaiming space
+  needs a history rewrite on the server, which SpatiumDDI never does.
+* **Pushed history cannot be recalled.** The archive holds the whole database; only its
+  `secrets.enc` is wrapped by the backup passphrase (every target has one). Use a private
+  repository, and treat a leak of the repository as a leak of every archive pushed to it.
+* **Size limit, no LFS.** An archive over `max_archive_mb` (default 95) is refused before
+  anything is pushed. GitHub rejects a file over 100 MB; Git LFS is not supported. Raise the
+  setting for a self-hosted server whose limit you control. TLS is always verified, so a
+  server with a private CA certificate must be reachable with the image's trust store.
 
 **Two export options decide whether NFS works at all.** SpatiumDDI's control
 plane runs as a non-root user with no `CAP_NET_BIND_SERVICE`, so it connects
@@ -803,11 +865,13 @@ Same code path is hit whether the archive comes from an upload or a destination 
 
 The restore endpoint is superadmin-only. Operators must type the literal phrase `RESTORE-FROM-BACKUP` server-side to confirm, so accidental drag-and-drops don't nuke the install. Selective restore is opt-in via the section checklist on the restore modal.
 
+A restore replaces the auth tables, so it revokes every session: the browser that applied it is signed out and the `POST /backup/restore` response (duration, pre-restore safety dump path, warnings) usually never reaches it. The restore's audit row (`backup_restored`, written after the replay) stores the same outcome, and `GET /backup/restore/last` (superadmin) returns it, with `performed_at` / `performed_by`, or `null` (200) when none is recorded. The sign-in page says a restore was applied, and **Administration → Backup** shows it as a *Last restore* card after you sign in again. The audit row holds the names of the archive's secret keys, never their values.
+
 #### Confirmation phrase + selective restore
 
 Selecting "Selective restore" on the modal reveals a section checklist driven by `GET /backup/sections`. The checklist auto-ticks every non-volatile selectable section the first time the operator flips into selective mode; volatile sections (DHCP leases, DNS query log, DHCP activity log, nmap scan history, metric samples, Celery scratch) stay unticked by default but can be ticked individually. `platform_internal` is forced-on (alembic_version + oui_vendor are install-state, not user data, so they always ride along).
 
-The UI surfaces a TRUNCATE-CASCADE warning on the selective panel because the restore necessarily reaches past the ticked sections: rows in *non-selected* sections that reference wiped data via foreign key are cascade-truncated, and since #781 are **restored from the archive** rather than left empty. The restore response reports the widened set as `cascade_widened_tables`.
+The UI surfaces a TRUNCATE-CASCADE warning on the selective panel because the restore necessarily reaches past the ticked sections: rows in *non-selected* sections that reference wiped data via foreign key are cascade-truncated, and since #781 are **restored from the archive** rather than left empty. The restore response reports the widened set as `cascade_widened_tables`. The picker names that set **before** the restore runs: each entry of `GET /backup/sections` carries `also_restores` (other sections' tables the section's restore also replaces), computed from the same `cascade_closure` the restore uses, and the panel unions it over the ticked sections (#4333).
 
 #### Cross-install rewrap counters
 
@@ -1238,6 +1302,7 @@ dhcp_default_lease_time: int (default 86400)
 dns_auto_sync_enabled / dns_auto_sync_interval_minutes / dns_auto_sync_delete_stale
 reverse_dns_enabled / reverse_dns_interval_minutes        -- PTR auto-population (issue #41)
 dhcp_pull_leases_enabled / dhcp_pull_leases_interval_seconds
+dhcp_health_interval_seconds / dhcp_mac_blocks_sync_interval_seconds  -- agentless DHCP probe + MAC-deny sync cadence (issue #4759)
 oui_lookup_enabled / oui_update_interval_hours
 ```
 
@@ -1351,12 +1416,15 @@ InfluxDBTarget                    -- backend/app/models/influxdb.py
   database: str
   username: str
   password_encrypted: bytes       -- Fernet at rest; API returns password_set only;
-                                  -- blank on save keeps it, clear_password removes it (#1989)
+                                  -- blank on save keeps it while the URL is unchanged; a new url needs
+                                  -- the password again or clear_password, else 422 (#1989)
   -- v2 / v3 fields:
   org: str                        -- required on v2; optional on v3
   bucket: str                     -- on v3 this is the database name
   token_encrypted: bytes          -- Fernet at rest; API returns token_set only;
-                                  -- blank on save keeps it, clear_token removes it (#1989)
+                                  -- blank on save keeps it while the URL is unchanged; a new url needs
+                                  -- the token again or clear_token, else 422; every edit drops
+                                  -- the secret the version does not use (#4889)
   measurement_prefix: str (default "spatiumddi_")
   push_interval_seconds: int (default 60, min 30)
   push_dns_metrics / push_dhcp_metrics /
@@ -1636,7 +1704,7 @@ _Moved here from the README feature tour (#3410), so the detail stays in the doc
 per-section "wipe back to defaults" surface for superadmins.
 
 - 14 sections mapped from the operator's mental model: IPAM · DNS · DHCP · Migration · Network modeling · Integrations · AI/Copilot · Compliance · Verticals · Tools · Observability logs · Auth+RBAC · Settings+branding · Everything. Per-section confirm phrase (`DESTROY-IPAM` / `DESTROY-DNS` / … / `FACTORY-RESET-ALL`) typed exactly to commit
-- Three dispatch kinds: `truncate` (11 sections — `TRUNCATE TABLE … RESTART IDENTITY` on the tables the section names that nothing outside the wipe references, `DELETE` children-first for the rest, never `CASCADE`, #1835), `auth_rbac` (partial wipe preserving the calling user, every other superadmin, and built-in roles), `settings_reset` (DELETE platform_settings; recreated with model defaults). Tables intentionally untouchable: `alembic_version`, `oui_vendor`, `backup_target`, `feature_module`, `event_outbox`, `internal_error`, `audit_forward_target` — the schema head, OUI cache, recovery path, module toggles, and audit-forward shipping channels survive every reset
+- Three dispatch kinds: `truncate` (11 sections — `TRUNCATE TABLE … RESTART IDENTITY` on the tables the section names that nothing outside the wipe references, `DELETE` children-first for the rest, never `CASCADE`, #1835), `auth_rbac` (partial wipe preserving the calling user, every other superadmin, and built-in roles), `settings_reset` (DELETE platform_settings; recreated with model defaults). Tables intentionally untouchable: `alembic_version`, `oui_vendor`, `backup_target`, `feature_module`, `event_outbox`, `audit_forward_target` — the schema head, OUI cache, recovery path, module toggles, and audit-forward shipping channels survive every reset. Captured errors (`internal_error`) and DNS Threat mutes (`dns_threat_mute`) are not on that list: Observability logs wipes them (#4615). The Auth + RBAC reset also ends every login session, including the caller's.
 - Hard guardrails server-side: superadmin gate · fresh bcrypt password re-check (NOT bearer-token check) · exact-match per-section confirm phrase · refuses 409 when any backup target is mid-run · Redis lock against concurrent resets · 6-hour cooldown · audit anchor written via fresh AsyncSessionLocal post-truncate so the trail of evidence survives an `audit_log` wipe · `system.factory_reset` typed event fans through the existing webhook outbox
 - **Pre-flight backup as warn-only with override** — if no enabled backup target exists, `POST /system/factory-reset/execute` returns 412 unless the operator passes `acknowledge_no_backup=true`. The Backup admin tab surfaces the warning + checkbox up front
 - UI lives as the fourth tab on the Backup admin page (after Manual, Destinations and Restore Drills) — backup snapshots state, factory reset wipes it, two ends of the same lifecycle. Per-section cards in a 2-col grid + red-bordered "Reset everything" card. Modal gates the password field on a green-border phrase match
@@ -1702,7 +1770,7 @@ accidental deletes are recoverable; the `Delete` button moves rows to a holding 
 - **Global ORM filter** — a `do_orm_execute` event listener injects `Model.deleted_at IS NULL` into every SELECT touching one of these models, so the rest of the codebase doesn't need to remember. Callers that need to see the trash opt in via `execution_options(include_deleted=True)`
 - **Cascade-aware restore** — when you delete a subnet its DHCP scopes are stamped under the same `deletion_batch_id`; one click on Restore brings the whole batch back atomically, with a pre-flight conflict check (rejects 409 when a live row would clash on a uniqueness key)
 - Admin page at `/admin/trash` lists soft-deleted rows newest-first with type / since / substring filters and "Restore" / "Delete permanently" per row. Sidebar entry under Admin
-- **Nightly purge** — `trash_purge` Celery beat task hard-deletes rows older than `PlatformSettings.soft_delete_purge_days` (default 30; set 0 to disable forever). The retention window is operator-tunable in Settings → Security
+- **Nightly purge** — `trash_purge` Celery beat task hard-deletes rows older than `PlatformSettings.soft_delete_purge_days` (default 30; set 0 to disable forever). The retention window is operator-tunable in Settings → Application → Data Retention (the **Trash** row)
 - Endpoints: `GET /admin/trash` · `POST /admin/trash/{type}/{id}/restore` · `DELETE /admin/trash/{type}/{id}` (hard-delete a soft-deleted row before the purge sweep)
 
 ### Backup + restore
@@ -1710,7 +1778,7 @@ accidental deletes are recoverable; the `Delete` button moves rows to a holding 
 full-system snapshot with passphrase-wrapped secrets and 10 destination kinds.
 
 - **Format** — single `.zip` archive carrying `manifest.json` (app version, schema head, hostname, dump format), `database.dump` (custom-format `pg_dump`), `secrets.enc` (PBKDF2-HMAC-SHA256 + AES-256-GCM envelope wrapping the install's `SECRET_KEY`), and `README.txt`. The operator passphrase NEVER lands on disk or in the API logs
-- **Ten destination kinds** — `local_volume` (filesystem path mounted as a docker / k8s volume), `s3` (AWS + S3-compatible: MinIO, Wasabi, Backblaze B2, Cloudflare R2 — via `endpoint_url`), `scp` (SFTP with password OR PEM private key, three host-key check modes), `azure_blob` (shared-key OR connection-string), `smb` (NTLM with optional domain + SMB3 encryption), `ftp` (plain ftp / ftps_explicit / ftps_implicit + passive/active + verify_tls toggle), `gcs` (service-account JSON key), `webdav` (Nextcloud / ownCloud / mod_dav / IIS WebDAV via PUT/GET/PROPFIND/DELETE — no SDK dep), `nfs` (an NFSv4 or v3 export, spoken in userspace — no kernel mount, so it works on the appliance too), `https_put` (PUT or POST to an HTTPS receiver — Artifactory / Nexus generic repositories, a presigned URL — with none / bearer / basic / header auth; write-only, so no listing, restore-from-destination or drill). Same `BackupDestination` ABC + module registry; the kind picker reflects on `GET /backup/targets/kinds` so adding a new driver requires no frontend changes
+- **Eleven destination kinds** — `local_volume` (filesystem path mounted as a docker / k8s volume), `s3` (AWS + S3-compatible: MinIO, Wasabi, Backblaze B2, Cloudflare R2 — via `endpoint_url`), `scp` (SFTP with password OR PEM private key, three host-key check modes), `azure_blob` (shared-key OR connection-string), `smb` (NTLM with optional domain + SMB3 encryption), `ftp` (plain ftp / ftps_explicit / ftps_implicit + passive/active + verify_tls toggle), `gcs` (service-account JSON key), `webdav` (Nextcloud / ownCloud / mod_dav / IIS WebDAV via PUT/GET/PROPFIND/DELETE — no SDK dep), `nfs` (an NFSv4 or v3 export, spoken in userspace — no kernel mount, so it works on the appliance too), `https_put` (PUT or POST to an HTTPS receiver — Artifactory / Nexus generic repositories, a presigned URL — with none / bearer / basic / header auth; write-only, so no listing, restore-from-destination or drill), `git` (a commit + push per run to a repository over an HTTPS token or an SSH deploy key with a pinned host key; #3211). Same `BackupDestination` ABC + module registry; the kind picker reflects on `GET /backup/targets/kinds` so adding a new driver requires no frontend changes
 - **Scheduled cron + retention** — 5-field UTC cron with friendly presets (hourly / 6h / 12h / daily 02:00 / 04:00 / weekly Sun 03:00 / monthly 1st 03:00) + custom; retention as `keep_last_n` OR `keep_for_days`; per-target last-run state surfaced inline; 60s beat sweep with `last_run_status='in_progress'` per-target mutex
 - **Selective restore** — operators tick which sections to restore (IPAM only / DNS only / etc.) on both upload-restore and restore-from-destination flows. 21-section catalog mapping all 142 schema tables; volatile sections (DHCP leases, DNS query log, DHCP activity log, nmap scan history, metric samples) skipped by default. TRUNCATE … RESTART IDENTITY CASCADE + `pg_restore --data-only --table=…` in one transaction, with the closure's foreign keys set aside and checked on the way back, so it needs no superuser (#1693); `platform_internal` (alembic_version + oui_vendor) always rides along
 - **Cross-install secret rewrap** — restoring onto an install with a different `SECRET_KEY` rewraps every Fernet-encrypted column (22 columns across 16 tables + the `backup_target.config` JSONB blob). Same-install restores short-circuit. Closes the manual `SECRET_KEY` copy step that Phase 1 needed
@@ -1723,4 +1791,4 @@ full-system snapshot with passphrase-wrapped secrets and 10 destination kinds.
   - Bounded and self-cleaning: a size ceiling (`SPATIUM_DRILL_MAX_DB_BYTES`, 20 GiB default) so a verification job can never fill the production volume, a stale-mutex escape so a killed worker can't stop a target drilling forever, and a reaper that drops orphaned scratch databases with no backend attached
   - `restore_drill_failed` alert fires only on a verdict *about the archive* — never on "the drill couldn't run at all", which would train operators to ignore the rule. A target with drills switched off reports as **unverified**, not healthy
   - Restore Drills tab on the Backup admin page, `GET/POST /backup/drills` (list · get · run-now · readiness), 2 Copilot tools
-- Endpoints: `POST /backup/create-and-download` · `POST /backup/restore` · `POST /backup/targets` (CRUD + run-now + test) · `POST /backup/targets/{id}/archives/restore` · `GET /backup/targets/{id}/archives/{filename}/download` · `GET /backup/targets/{id}/archives/latest/download` · `GET /backup/drills`. UI lives at **Administration → Backup**
+- Endpoints: `POST /backup/create-and-download` · `POST /backup/restore` · `GET /backup/restore/last` · `POST /backup/targets` (CRUD + run-now + test) · `POST /backup/targets/{id}/archives/restore` · `GET /backup/targets/{id}/archives/{filename}/download` · `GET /backup/targets/{id}/archives/latest/download` · `GET /backup/drills`. UI lives at **Administration → Backup**

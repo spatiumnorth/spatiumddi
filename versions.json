@@ -114,6 +114,26 @@
       "note": "Lock-stepped to k3s's Kubernetes minor, not chosen independently -- the e2e exists to prove the chart on the Kubernetes the appliance actually runs. Digest-pinned because kindest/node tags are re-pushed. Bump with k3s, and take the digest kind publishes for the tag."
     },
 
+    "cosign": {
+      "version": "v3.1.6",
+      "pinned_in": [
+        { "path": ".github/actions/sign-image/action.yml", "match": "cosign-release: '{version}'", "count": 1 },
+        { "path": "docs/THIRD_PARTY.md", "match": "cosign {version}, installed in CI", "count": 1 }
+      ],
+      "upstream": { "kind": "github-release", "repo": "sigstore/cosign" },
+      "note": "Release signing (#1251): keyless signatures and attestations in .github/actions/sign-image. Build-time CI tool only; nothing ships it. The installer action's own SHA pin is Dependabot's."
+    },
+
+    "syft": {
+      "version": "v1.57.2",
+      "pinned_in": [
+        { "path": ".github/actions/sign-image/action.yml", "match": "syft-version: '{version}'", "count": 1 },
+        { "path": "docs/THIRD_PARTY.md", "match": "Syft {version}, installed in CI", "count": 1 }
+      ],
+      "upstream": { "kind": "github-release", "repo": "anchore/syft" },
+      "note": "Generates the SPDX SBOM attached to each release image (#1251). Build-time CI tool only; nothing ships it."
+    },
+
     "helm": {
       "version": "v4.3.1",
       "pinned_in": [
@@ -179,13 +199,23 @@
       ],
       "upstream": { "kind": "github-release", "repo": "metallb/metallb" },
       "hold": "v0.16.x regressed the speaker's ServiceL2Status reconciler into an apiserver-flooding create-fail/not-found loop -- metallb/metallb#3063, still OPEN as of 2026-09-08. An image-only pin on the 0.16 chart does not work either: its speaker probe hits /healthz:17472, which 0.15.3 does not serve, so the pod crashloops. The chart is therefore pinned end-to-end. Re-check #3063 before bumping.",
-      "note": "frr-k8s, frr and kube-rbac-proxy below are the images the vendored frr-k8s 0.0.21 subchart (inside this 0.15.3 chart) runs in BGP mode. Since #2239 frr and kube-rbac-proxy are pinned PAST that subchart's defaults as a security override, image-only, while this chart stays held; frr-k8s cannot follow them (see its hold). Whatever they are set to, the baked image refs must equal what the pod spec pulls or an air-gapped appliance gets ImagePullBackOff."
+      "note": "frr-k8s and frr below are the images BGP mode runs. Since #2245 frr-k8s is charts/spatiumddi-metallb's OWN dependency (chart 0.0.27, switched on by metallb.frrk8s.external) rather than the 0.0.21 subchart vendored inside this 0.15.3 chart, which is switched off (metallb.frrk8s.enabled stays false and the chart refuses it) -- so this hold no longer holds frr-k8s back. Whatever they are set to, the baked image refs must equal what the pod spec pulls or an air-gapped appliance gets ImagePullBackOff."
     },
 
     "frr-k8s": {
-      "version": "v0.0.21",
+      "version": "v0.0.27",
       "pinned_in": [
+        {
+          "path": "charts/spatiumddi-metallb/Chart.yaml",
+          "match": "version: {version_no_v}",
+          "count": 1
+        },
         { "path": "charts/spatiumddi-metallb/values.yaml", "match": "tag: {version}", "count": 1 },
+        {
+          "path": "charts/spatiumddi-metallb/vendor/frr-k8s/Chart.yaml",
+          "match": "appVersion: {version}",
+          "count": 1
+        },
         {
           "path": "appliance/scripts/bake-images.sh",
           "match": "quay.io/metallb/frr-k8s:{version}",
@@ -194,11 +224,11 @@
         { "path": "docs/THIRD_PARTY.md", "match": "| {version}, MetalLB's BGP backend |", "count": 1 }
       ],
       "upstream": { "kind": "github-release", "repo": "metallb/frr-k8s" },
-      "hold": "Held at the vendored metallb-0.15.3 chart's own subchart version, deliberately NOT image-bumped with frr and kube-rbac-proxy in #2239. v0.0.23 replaced the kube-rbac-proxy sidecars with native HTTPS metrics, and the 0.0.21 subchart's templates cannot run that binary: its liveness/readiness/startup probes are plain-HTTP GETs on what is now a TLS listener, the --metrics-bind-address it passes (127.0.0.1:7572) collides with the new --health-probe-bind-address default (also 127.0.0.1:7572), and v0.0.23+ watches an FRRK8sConfiguration CRD that neither frrk8s-crds.yaml nor the subchart's ClusterRole carries. v0.0.22 is the newest image the 0.0.21 templates can run and scans identically to v0.0.21 (same Go toolchain and base), so it buys nothing. Clearing this image's CVEs needs a CHART change -- frr-k8s >= 0.0.23 as its own dependency with frrk8s.external, regenerated CRDs, and no kube-rbac-proxy at all -- not an image bump. MetalLB 0.16.x vendors frr-k8s 0.0.25."
+      "note": "The Helm chart (carried in charts/spatiumddi-metallb/vendor/frr-k8s, a copy of the upstream chart at https://metallb.github.io/frr-k8s with a retire-first rollout (maxSurge 0) added to the status cleaner; re-pull and re-apply the patch on a bump, see vendor/README.md) and the image move together: the chart's templates and the binary are released as a pair (#2245). Before that this was the 0.0.21 subchart vendored in metallb 0.15.3, which could not run >= v0.0.23 (plain-HTTP probes against the new TLS listener, a --metrics-bind-address colliding with the health-probe default, no FRRK8sConfiguration CRD or RBAC). From v0.0.23 metrics are native TLS, so there is no kube-rbac-proxy. A bump regenerates appliance/mkosi.extra/usr/local/share/spatiumddi/frrk8s-crds.yaml from the new chart's charts/crds and re-checks that the values layout under frr-k8s.frrk8s.* still matches."
     },
 
     "frr": {
-      "version": "10.4.5",
+      "version": "10.6.2",
       "pinned_in": [
         { "path": "charts/spatiumddi-metallb/values.yaml", "match": "tag: {version}", "count": 1 },
         {
@@ -209,22 +239,7 @@
         { "path": "docs/THIRD_PARTY.md", "match": "| {version}, via MetalLB frr-k8s |", "count": 1 }
       ],
       "upstream": { "kind": "github-release", "repo": "FRRouting/frr" },
-      "hold": "Security override (#2239): pinned past the frr-k8s 0.0.21 subchart's default (10.4.1) to the newest patch on the SAME 10.4 line, which clears the OpenSSL CRITICAL. Not 10.5+/10.6: frr-k8s 0.0.21 is what renders this daemon's config and was built against 10.4 (frr-k8s 0.0.24-0.0.26 still default 10.4.3; only 0.0.27 moves to 10.6.2). Bump within 10.4.x freely; a minor bump waits for the frr-k8s chart change described under frr-k8s. GPL-2.0, and only pulled when BGP mode is enabled (default off); flagged distinctly in NOTICE."
-    },
-
-    "kube-rbac-proxy": {
-      "version": "v0.23.0",
-      "pinned_in": [
-        { "path": "charts/spatiumddi-metallb/values.yaml", "match": "tag: {version}", "count": 1 },
-        {
-          "path": "appliance/scripts/bake-images.sh",
-          "match": "quay.io/brancz/kube-rbac-proxy:{version}",
-          "count": 1
-        },
-        { "path": "docs/THIRD_PARTY.md", "match": "| {version}, frr-k8s metrics sidecar |", "count": 1 }
-      ],
-      "upstream": { "kind": "github-release", "repo": "brancz/kube-rbac-proxy" },
-      "note": "Security override (#2239): pinned independently of the frr-k8s 0.0.21 subchart's default (v0.12.0, a 2022 build with an auth-bypass CVE) because it is the one BGP-mode image running an authenticated listener. The subchart's args were checked against v0.23's flags: --logtostderr is accepted and ignored with a warning, and --secure-listen-address / --upstream / --tls-cipher-suites are unchanged. Free to follow upstream. Only reachable on the default-off BGP path, and goes away entirely once frr-k8s moves to >= 0.0.23 (native TLS metrics). #575 moved it off the sunset gcr.io/kubebuilder mirror; the chart override and the bake entry must stay byte-identical or the baked image is not the one the pod pulls."
+      "note": "Pinned explicitly to the FRR line the frr-k8s 0.0.27 chart defaults to (#2245), so a chart re-fetch cannot move it; the earlier 10.4-line restriction (#2239) went with the 0.0.21 templates. Follow frr-k8s: take the FRR tag its chart defaults to unless a patch release is needed sooner. GPL-2.0, and only pulled when BGP mode is enabled (default off); flagged distinctly in NOTICE."
     },
 
     "cloudnative-pg-chart": {
@@ -274,8 +289,28 @@
       "note": "The one bake-array/chart-values pair the first pass of this manifest missed, and the pair where a divergence is worst: the appliance imports baked images into containerd and never pulls, so a chart naming a tag the bake did not save is ImagePullBackOff on an AIR-GAPPED box -- no error until the cluster is already offline and no network to recover over. `cnpg.imageName` in the umbrella chart and the CNPG_IMAGES entry must stay byte-identical."
     },
 
+    "node": {
+      "version": "24.22.2",
+      "pinned_in": [
+        { "path": "frontend/Dockerfile", "match": "FROM --platform=$BUILDPLATFORM node:{version}-alpine AS builder", "count": 1 },
+        { "path": ".github/workflows/ci.yml", "match": "node-version: \"{version}\"", "count": 2 },
+        { "path": "docs/THIRD_PARTY.md", "match": "| {version}-alpine |", "count": 1 }
+      ],
+      "upstream": { "kind": "dockerhub", "repo": "library/node", "track": "^24\\.[0-9]+\\.[0-9]+-alpine$" },
+      "note": "Frontend build stage and CI's two `setup-node` steps; Node 24 is the Active LTS line (#2236). The `setup-node` inputs are the copies Dependabot cannot see. The image tag is not digest-pinned, matching nginx beside it. Choose a release at least two weeks old."
+    },
+
+    "npm-lockfile-guard": {
+      "version": "10.9.9",
+      "pinned_in": [
+        { "path": ".github/workflows/ci.yml", "match": "npx --yes npm@{version} ci --dry-run --ignore-scripts", "count": 1 }
+      ],
+      "upstream": { "kind": "none" },
+      "note": "The npm CI's \"Lockfile in sync\" step runs under (#5505). Deliberately npm 10, not the runner's npm 11: npm 11 tolerates a lock that npm 10's `npm ci` refuses, and npm 10 is what node 22 (frontend/Dockerfile.ubi, LTS installs) ships. Bump only when the oldest supported node's bundled npm moves."
+    },
+
     "nginx": {
-      "version": "1.31.8-alpine",
+      "version": "1.31.10-alpine",
       "pinned_in": [
         { "path": "frontend/Dockerfile", "match": "FROM nginx:{version}", "count": 1 },
         { "path": "charts/spatiumddi-appliance/values.yaml", "match": "tag: {version}", "count": 1 },
@@ -550,13 +585,13 @@
       "note": "Alpine-packaged daemon (#1240). The Dockerfile pins a FLOOR (`>=`), not an exact version: `apk add` takes whatever the Alpine index ships at or above it, and the nightly rebuilds the package layer daily (APK_SNAPSHOT). The floor is the version to raise when a CVE lands -- it is also what busts a cached `apk add` layer -- and the upstream check (kind alpine-package, on the branch of the `alpine` component) reports when Alpine ships a newer build, including an -rN rebuild."
     },
     "kea": {
-      "version": "3.0.3-r0",
+      "version": "3.2.1-r1",
       "pinned_in": [
-        { "path": "agent/dhcp/images/kea/Dockerfile", "match": "'kea>={version}'", "count": 1 },
-        { "path": "docs/THIRD_PARTY.md", "match": "[ISC Kea DHCP](https://www.isc.org/kea/) | `>= {version}` (Alpine), v4 + v6", "count": 1 }
+        { "path": "agent/dhcp/images/kea/Dockerfile", "match": "'kea={version}'", "count": 1 },
+        { "path": "docs/THIRD_PARTY.md", "match": "[ISC Kea DHCP](https://www.isc.org/kea/) | `{version}` (Alpine v3.25 branch, pinned), v4 + v6", "count": 1 }
       ],
       "upstream": { "kind": "alpine-package", "repo": "main/kea" },
-      "note": "Alpine-packaged daemon (#1240). The Dockerfile pins a FLOOR (`>=`), not an exact version: `apk add` takes whatever the Alpine index ships at or above it, and the nightly rebuilds the package layer daily (APK_SNAPSHOT). The floor is the version to raise when a CVE lands -- it is also what busts a cached `apk add` layer -- and the upstream check (kind alpine-package, on the branch of the `alpine` component) reports when Alpine ships a newer build, including an -rN rebuild."
+      "note": "Alpine-packaged daemon (#1240), installed at EXACTLY this version from the pinned v3.25/main repository (#5054): alpine 3.24 ships only Kea 3.0.3, whose raw (LPF) socket also answers 802.1Q-tagged requests meant for a NIC's VLANs; ISC fixed that in 3.2.0. The Kea packages (kea, kea-dhcp4, kea-dhcp6, kea-admin, kea-hook-lease-cmds, kea-hook-ha) are installed by their own `apk add` with `--repository .../v3.25/main` (a package branch, not edge: edge keeps only its newest build, so an exact pin on it would stop resolving), separate from every other package so python3, libpcap and openssl stay on the stable branch; v3.25 supplies nothing else in the built image (libgcc and libstdc++ stay at the 3.24 build). The upstream check reads the stable `alpine` branch, an `ahead` pin is not reported as behind; drop the v3.25 repository and the `=` pins from the Dockerfile when the base moves to alpine:3.25."
     },
     "swagger-ui": {
       "version": "5.34.0",
@@ -591,6 +626,237 @@
       ],
       "upstream": { "kind": "none" },
       "note": "Build-time only (#2895): the backend image's builder stage installs it into a throwaway venv to generate the About page's Python third-party list; it never reaches the runtime image. Not a shipped component, so no NOTICE / THIRD_PARTY.md entry. Upstream tags it `v-5.5.5`, which the github-release resolver cannot compare, so check https://pypi.org/project/pip-licenses/ by hand."
+    },
+
+    "ubi9": {
+      "version": "9.9",
+      "digest": "sha256:6636b79fba9e5044360366f189333c30b5ce528efd92c40c68b074592b971fcd",
+      "pinned_in": [
+        { "path": "backend/Dockerfile.ubi", "match": "FROM registry.access.redhat.com/ubi9/ubi:{version}@", "count": 1 },
+        { "path": "agent/dns/images/bind9/Dockerfile.ubi", "match": "FROM registry.access.redhat.com/ubi9/ubi:{version}@", "count": 2 },
+        { "path": "agent/dhcp/images/kea/Dockerfile.ubi", "match": "FROM registry.access.redhat.com/ubi9/ubi:{version}@", "count": 1 }
+      ],
+      "upstream": { "kind": "none" },
+      "note": "Builder base of the Red Hat UBI variants (#3913), pinned by tag AND index digest (amd64, arm64, s390x, ppc64le). Red Hat rebuilds the minor tag often; the digest keeps a build reproducible and the Dockerfiles `microdnf upgrade` on top (RPM_SNAPSHOT). registry.access.redhat.com is not Docker Hub, so no upstream resolver: read the digest with `docker buildx imagetools inspect registry.access.redhat.com/ubi9/ubi:<tag>` and bump it with the tag, in every file."
+    },
+
+    "ubi9-minimal": {
+      "version": "9.9",
+      "digest": "sha256:08d4c70f1baf6537a0728656cf7942d561e74a35916509d205b6519861266352",
+      "pinned_in": [
+        { "path": "backend/Dockerfile.ubi", "match": "FROM registry.access.redhat.com/ubi9/ubi-minimal:{version}@", "count": 1 },
+        { "path": "frontend/Dockerfile.ubi", "match": "FROM registry.access.redhat.com/ubi9/ubi-minimal:{version}@", "count": 1 },
+        { "path": "agent/dns/images/bind9/Dockerfile.ubi", "match": "FROM registry.access.redhat.com/ubi9/ubi-minimal:{version}@", "count": 1 },
+        { "path": "agent/dhcp/images/kea/Dockerfile.ubi", "match": "FROM registry.access.redhat.com/ubi9/ubi-minimal:{version}@", "count": 1 }
+      ],
+      "upstream": { "kind": "none" },
+      "note": "Runtime base of the Red Hat UBI variants (#3913); same pinning and bump procedure as ubi9."
+    },
+
+    "bind-ubi": {
+      "version": "9.20.30",
+      "pinned_in": [
+        { "path": "agent/dns/images/bind9/Dockerfile.ubi", "match": "ARG BIND_VERSION={version}", "count": 1 },
+        { "path": "docs/THIRD_PARTY.md", "match": "ISC BIND 9](https://www.isc.org/bind/) | {version} (built from source, UBI image)", "count": 1 }
+      ],
+      "upstream": {"kind": "none"},
+      "note": "BIND 9.20 built from the ISC source tarball in the UBI dns-bind9 image (#3913): Red Hat ships 9.16 and ISC's RPMs are x86_64-only. ARG BIND_SHA256 pins the tarball (ISC publishes only a detached .asc); bump both together, and keep it at or above the `bind` floor. https://downloads.isc.org/isc/bind9/"
+    },
+
+    "libuv": {
+      "version": "1.52.1",
+      "pinned_in": [
+        { "path": "agent/dns/images/bind9/Dockerfile.ubi", "match": "ARG LIBUV_VERSION={version}", "count": 1 },
+        { "path": "docs/THIRD_PARTY.md", "match": "libuv](https://libuv.org/) | {version} (built from source, UBI image)", "count": 1 }
+      ],
+      "upstream": {"kind": "github-release", "repo": "libuv/libuv"},
+      "note": "Built from source for BIND in the UBI dns-bind9 image (#3913): UBI carries libuv but not libuv-devel. ARG LIBUV_SHA256 pins the tarball."
+    },
+
+    "userspace-rcu": {
+      "version": "0.15.6",
+      "pinned_in": [
+        { "path": "agent/dns/images/bind9/Dockerfile.ubi", "match": "ARG URCU_VERSION={version}", "count": 1 },
+        { "path": "docs/THIRD_PARTY.md", "match": "Userspace RCU](https://liburcu.org/) | {version} (built from source, UBI image)", "count": 1 }
+      ],
+      "upstream": {"kind": "none"},
+      "note": "Built from source for BIND in the UBI dns-bind9 image (#3913): UBI carries liburcu but not its headers. LGPL-2.1, dynamically linked. ARG URCU_SHA256 pins the tarball; upstream is https://lttng.org/files/urcu/."
+    },
+
+    "tini-ubi": {
+      "version": "0.19.0",
+      "pinned_in": [
+        { "path": "agent/dns/images/bind9/Dockerfile.ubi", "match": "ARG TINI_VERSION={version}", "count": 1 },
+        { "path": "agent/dhcp/images/kea/Dockerfile.ubi", "match": "ARG TINI_VERSION={version}", "count": 1 }
+      ],
+      "upstream": {"kind": "github-release", "repo": "krallin/tini"},
+      "note": "tini built from source as PID 1 in the UBI dns-bind9 and dhcp-kea images (#3913); UBI has no tini or catatonit. ARG TINI_SHA256 pins the tarball. The release tag is v0.19.0."
+    },
+
+    "kea-ubi": {
+      "version": "3.2.1",
+      "pinned_in": [
+        { "path": "agent/dhcp/images/kea/Dockerfile.ubi", "match": "ARG KEA_VERSION={version}", "count": 1 },
+        { "path": "docs/THIRD_PARTY.md", "match": "ISC Kea DHCP](https://www.isc.org/kea/) | {version} (built from source, UBI image)", "count": 1 }
+      ],
+      "upstream": {"kind": "none"},
+      "note": "Kea built from the ISC source tarball in the UBI dhcp-kea image (#3913): RHEL 9 has no Kea, and ISC's RPMs need log4cplus from EPEL. Same release as the Alpine image's `kea` pin (#5054), kept in step by hand: both carry the 3.2 raw socket that ignores 802.1Q-tagged frames. ARG KEA_SHA256 pins the tarball; ARG KEA_PGP_FPR is the 3.2.1 signing key. https://downloads.isc.org/isc/kea/"
+    },
+
+    "boost-headers": {
+      "version": "1.89.0",
+      "pinned_in": [
+        { "path": "agent/dhcp/images/kea/Dockerfile.ubi", "match": "ARG BOOST_VERSION={version}", "count": 1 }
+      ],
+      "upstream": {"kind": "none"},
+      "note": "Header-only Boost for the Kea build in the UBI dhcp-kea image (#3913); boost-devel is not in UBI. Build-time only, nothing of it ships. ARG BOOST_SHA256 pins the tarball."
+    },
+
+    "log4cplus": {
+      "version": "2.2.1",
+      "pinned_in": [
+        { "path": "agent/dhcp/images/kea/Dockerfile.ubi", "match": "ARG LOG4CPLUS_VERSION={version}", "count": 1 },
+        { "path": "docs/THIRD_PARTY.md", "match": "log4cplus](https://github.com/log4cplus/log4cplus) | {version} (built from source, UBI image)", "count": 1 }
+      ],
+      "upstream": {"kind": "none"},
+      "note": "Built from source for Kea in the UBI dhcp-kea image (#3913): it is an EPEL package, not in UBI. ARG LOG4CPLUS_SHA256 pins the tarball; the upstream tags (REL_x_y_z) are not comparable by the github-release resolver."
+    },
+
+    "meson-ubi": {
+      "version": "1.9.1",
+      "pinned_in": [
+        { "path": "agent/dhcp/images/kea/Dockerfile.ubi", "match": "ARG MESON_VERSION={version}", "count": 1 }
+      ],
+      "upstream": {"kind": "none"},
+      "note": "Build-time only: the meson that builds Kea in the UBI dhcp-kea image (#3913). Nothing of it ships."
+    },
+
+    "preflight": {
+      "version": "1.22.0",
+      "pinned_in": [
+        { "path": ".github/actions/preflight-check/action.yml", "match": "default: '{version}'", "count": 1 }
+      ],
+      "upstream": {"kind": "github-release", "repo": "redhat-openshift-ecosystem/openshift-preflight"},
+      "note": "Red Hat's `preflight check container` (#3913), installed in CI by .github/actions/preflight-check from the GitHub release and verified against `sha256-amd64` in the same file -- a bump must move that digest with it (GitHub shows it on the release asset). The check-only mode never submits; the release's `submit-ubi-preflight` job runs the same action in `submit` mode against the published images."
+    },
+
+    "rhel9-postgresql-16": {
+      "version": "9.8-1793252703",
+      "pinned_in": [
+        { "path": "charts/spatiumddi/values-openshift-certified.yaml", "match": "tag: \"{version}\"", "count": 1 }
+      ],
+      "upstream": {"kind": "none"},
+      "note": "Red Hat's PostgreSQL 16 image for the certified profile (#3913), registry.redhat.io/rhel9/postgresql-16. An immutable <RHEL minor>-<build timestamp> tag at least two weeks old when pinned; the catalog lists them at https://catalog.redhat.com/software/containers/rhel9/postgresql-16. The chart's `rhel` flavor was written against the sclorg image contract (POSTGRESQL_* env, /var/lib/pgsql/data) and not run against a registry.redhat.io pull."
+    },
+
+    "rhel9-redis-7": {
+      "version": "9.8-1793253232",
+      "pinned_in": [
+        { "path": "charts/spatiumddi/values-openshift-certified.yaml", "match": "tag: \"{version}\"", "count": 1 }
+      ],
+      "upstream": {"kind": "none"},
+      "note": "Red Hat's Redis 7 image for the certified profile (#3913), registry.redhat.io/rhel9/redis-7; same tag scheme and caveats as rhel9-postgresql-16. Redis 7 is BSD-3-Clause, unlike the Redis 8 the default profile runs."
+    },
+
+    "jemalloc-ubi": {
+      "version": "5.3.0",
+      "pinned_in": [
+        { "path": "agent/dns/images/bind9/Dockerfile.ubi", "match": "ARG JEMALLOC_VERSION={version}", "count": 1 },
+        { "path": "docs/THIRD_PARTY.md", "match": "jemalloc](https://jemalloc.net/) | {version} (built from source, UBI image)", "count": 1 }
+      ],
+      "upstream": {"kind": "none"},
+      "note": "Built from source for BIND in the UBI dns-bind9 image (#3913, #4192): named is linked to it (--with-jemalloc) and /etc/malloc.conf carries the decay settings, as in the Alpine image, which ships 5.3.0. ARG JEMALLOC_SHA256 pins the tarball; jemalloc publishes no signature."
+    },
+
+    "radvd-ubi": {
+      "version": "2.21",
+      "pinned_in": [
+        { "path": "agent/dhcp/images/kea/Dockerfile.ubi", "match": "ARG RADVD_VERSION={version}", "count": 1 },
+        { "path": "docs/THIRD_PARTY.md", "match": "radvd](https://radvd.litech.org/) | {version} (built from source, UBI image)", "count": 1 }
+      ],
+      "upstream": {"kind": "none"},
+      "note": "radvd built from source in the UBI dhcp-kea image (#3913, #524); UBI has no radvd. The release tarball has no generated scanner or parser, so flex and bison are built in the builder stage (never shipped) and strlcpy comes from a shim header, not libbsd. ARG RADVD_SHA256 and RADVD_PGP_FPR pin the tarball and its signing key."
+    },
+
+    "flex-ubi": {
+      "version": "2.6.4",
+      "pinned_in": [
+        { "path": "agent/dhcp/images/kea/Dockerfile.ubi", "match": "ARG FLEX_VERSION={version}", "count": 1 }
+      ],
+      "upstream": {"kind": "none"},
+      "note": "Build-time only: generates radvd's scanner in the UBI dhcp-kea image (#3913). UBI has no flex. Nothing ships."
+    },
+
+    "bison-ubi": {
+      "version": "3.8.2",
+      "pinned_in": [
+        { "path": "agent/dhcp/images/kea/Dockerfile.ubi", "match": "ARG BISON_VERSION={version}", "count": 1 }
+      ],
+      "upstream": {"kind": "none"},
+      "note": "Build-time only: generates radvd's parser in the UBI dhcp-kea image (#3913). UBI has no bison. Nothing ships."
+    },
+
+    "isc-signing-key-bind": {
+      "version": "D99CCEAF879747014F038D63182E23579462EFAA",
+      "pinned_in": [
+        { "path": "agent/dns/images/bind9/Dockerfile.ubi", "match": "ARG BIND_SIGNING_FPR={version}", "count": 1 }
+      ],
+      "upstream": {"kind": "none"},
+      "note": "Fingerprint of the OpenPGP key that signs ISC's BIND tarballs, pinned in the UBI dns-bind9 build, which fails unless gpg reports a good signature from exactly this key. Key block: https://www.isc.org/docs/isc-keyblock.asc. Moves when ISC changes release manager."
+    },
+
+    "isc-signing-key-kea": {
+      "version": "090A2A07923F925B5767803A42E5DF78C83271DB",
+      "pinned_in": [
+        { "path": "agent/dhcp/images/kea/Dockerfile.ubi", "match": "ARG KEA_PGP_FPR={version}", "count": 1 }
+      ],
+      "upstream": {"kind": "none"},
+      "note": "Fingerprint of the OpenPGP key that signs ISC's Kea tarballs, pinned in the UBI dhcp-kea build (same check as BIND's). The 3.2.1 tarball is signed by this key (the Code-Signing key 090A...71DB); 3.0.5 was signed by DA6A3508E672A49DD382AFD95B8F4D91B88ED909, which is in the same block. Key block: https://www.isc.org/docs/isc-keyblock.asc."
+    },
+
+    "libuv-signing-key": {
+      "version": "612F0EAD9401622379DF4402F28C3C8DA33C03BE",
+      "pinned_in": [
+        { "path": "agent/dns/images/bind9/Dockerfile.ubi", "match": "ARG LIBUV_SIGNING_FPR={version}", "count": 1 }
+      ],
+      "upstream": {"kind": "none"},
+      "note": "Fingerprint of the libuv release signing key (listed in libuv's README), pinned in the UBI dns-bind9 build. gpg reports the key expired but the signature still validates; the pin is the fingerprint."
+    },
+
+    "urcu-signing-key": {
+      "version": "2A0B4ED915F2D3FA45F5B16217280A9781186ACF",
+      "pinned_in": [
+        { "path": "agent/dns/images/bind9/Dockerfile.ubi", "match": "ARG URCU_SIGNING_FPR={version}", "count": 1 }
+      ],
+      "upstream": {"kind": "none"},
+      "note": "Fingerprint of the key that signs userspace-rcu tarballs, read off the .asc (the project publishes none) and pinned in the UBI dns-bind9 build."
+    },
+
+    "radvd-signing-key": {
+      "version": "BDEBB6A52F156FDF3168D91119395F23C58826C4",
+      "pinned_in": [
+        { "path": "agent/dhcp/images/kea/Dockerfile.ubi", "match": "ARG RADVD_PGP_FPR={version}", "count": 1 }
+      ],
+      "upstream": {"kind": "none"},
+      "note": "Fingerprint of the key that signs radvd release tarballs, pinned in the UBI dhcp-kea build."
+    },
+
+    "flex-signing-key": {
+      "version": "56C67868E93390AA1039AD1CE4B29C8D64885307",
+      "pinned_in": [
+        { "path": "agent/dhcp/images/kea/Dockerfile.ubi", "match": "ARG FLEX_PGP_FPR={version}", "count": 1 }
+      ],
+      "upstream": {"kind": "none"},
+      "note": "Fingerprint of the flex release signing key, pinned in the UBI dhcp-kea build (build-time tool)."
+    },
+
+    "bison-signing-key": {
+      "version": "7DF84374B1EE1F9764BBE25D0DDCAA3278D5264E",
+      "pinned_in": [
+        { "path": "agent/dhcp/images/kea/Dockerfile.ubi", "match": "ARG BISON_PGP_FPR={version}", "count": 1 }
+      ],
+      "upstream": {"kind": "none"},
+      "note": "Fingerprint of the GNU bison release signing key, pinned in the UBI dhcp-kea build (build-time tool). Tarballs with no signature check: log4cplus (upstream signs it, but its key carries a Brainpool subkey UBI's GnuPG cannot import), tini (only its release binaries are signed), Boost and jemalloc (none published): those are sha256-only."
     }
   },
 

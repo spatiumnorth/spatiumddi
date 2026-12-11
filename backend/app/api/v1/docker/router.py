@@ -28,7 +28,10 @@ from app.core.demo_mode import forbid_in_demo_mode
 from app.core.exc_text import describe_exc
 from app.core.permissions import require_resource_permission
 from app.core.ssrf import assert_safe_target
-from app.core.stored_secret_guard import require_secret_with_destination_change
+from app.core.stored_secret_guard import (
+    require_secret_for_changed_connection,
+    require_secret_with_destination_change,
+)
 from app.models.audit import AuditLog
 from app.models.dns import DNSServerGroup
 from app.models.docker import DockerHost
@@ -112,6 +115,15 @@ class HostUpdate(BaseModel):
     include_default_networks: bool | None = None
     include_stopped_containers: bool | None = None
     sync_interval_seconds: int | None = None
+
+    @field_validator("sync_interval_seconds")
+    @classmethod
+    def _floor_interval(cls, v: int | None) -> int | None:
+        # Same floor as Create (#5384): an edit must not store an interval
+        # the create would refuse.
+        if v is not None and v < 30:
+            raise ValueError("sync_interval_seconds must be ≥ 30")
+        return v
 
 
 class HostResponse(BaseModel):
@@ -375,11 +387,16 @@ async def update_host(
         raise HTTPException(status_code=404, detail="Host not found")
 
     changes = body.model_dump(exclude_unset=True)
+    # A Unix socket uses no client key and the dialog draws none for it, so a
+    # switch to one drops the stored key instead of asking for it (#5136,
+    # #5137). ``or``: an explicit ``connection_type: null`` is no switch.
+    uses_key = (changes.get("connection_type") or h.connection_type) == "tcp"
     require_secret_with_destination_change(
         h,
         changes,
         destination=["connection_type", "endpoint"],
-        secrets={"client_key_pem": h.client_key_encrypted},
+        secrets={"client_key_pem": h.client_key_encrypted if uses_key else None},
+        blank_keeps=("client_key_pem",),
     )
     new_ipam = changes.get("ipam_space_id", h.ipam_space_id)
     new_dns = changes.get("dns_group_id", h.dns_group_id)
@@ -392,6 +409,9 @@ async def update_host(
                 h.client_key_encrypted = encrypt_str(v)
         else:
             setattr(h, k, v)
+    key_cleared = not uses_key and bool(h.client_key_encrypted)
+    if not uses_key:
+        h.client_key_encrypted = b""
 
     _audit(
         db,
@@ -399,7 +419,7 @@ async def update_host(
         action="update",
         host_id=h.id,
         host_name=h.name,
-        changed_fields=list(changes.keys()),
+        changed_fields=list(changes.keys()) + (["client_key_pem_cleared"] if key_cleared else []),
         new_value={k: v for k, v in changes.items() if k != "client_key_pem"},
     )
     await db.commit()
@@ -464,6 +484,16 @@ async def test_connection(
         stored = await db.get(DockerHost, body.host_id)
         if stored is None:
             raise HTTPException(status_code=404, detail="Host not found")
+        require_secret_for_changed_connection(
+            stored,
+            {
+                "connection_type": body.connection_type,
+                "endpoint": body.endpoint,
+                "client_key_pem": body.client_key_pem,
+            },
+            destination=("connection_type", "endpoint"),
+            secrets={"client_key_pem": stored.client_key_encrypted},
+        )
         connection_type = connection_type or stored.connection_type
         endpoint = endpoint or stored.endpoint
         ca_bundle_pem = ca_bundle_pem if ca_bundle_pem is not None else stored.ca_bundle_pem

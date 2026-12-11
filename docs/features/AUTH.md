@@ -60,6 +60,21 @@ unknown name, whose time also includes the round trips to the providers.
   else.
 - Access token expires in 15 min. Refresh token expires in 7 days
   (`refresh_token_expire_days` default) and rotates on every use.
+- **Absolute session lifetime (#1252).** Refresh slides a session's expiry,
+  so an active session would never end. `session_absolute_max_days` (env
+  `SESSION_ABSOLUTE_MAX_DAYS`, default 30, `0` = off) caps a session at that
+  many days from sign-in: `created_at` is carried across rotations, so
+  refreshing never extends it, and a refresh past it is a 401. It applies to
+  every sign-in path (local, LDAP, RADIUS, TACACS+, OIDC, SAML), which all
+  mint sessions the same way. API tokens are not sessions and are unaffected.
+- **Refresh-token reuse detection (#1252).** Presenting a rotated-away
+  refresh cookie AFTER the grace window below means a second holder of the
+  cookie (RFC 9700 §4.14). The live end of that rotation chain is revoked, so
+  neither holder keeps a session, a `session.refresh_reuse_detected` audit row
+  is written (result `denied`), and the request gets a 401. Inside the grace
+  window it is treated as two tabs racing, not theft. Trade-off: a client
+  that loses a refresh response and retries after more than 10 seconds is
+  signed out and must sign in again.
 - **Rotation grace window (#2941).** The tabs of one browser share the
   refresh cookie, so two tabs can refresh at the same moment with the same
   cookie. For 10 seconds after a rotation (`ROTATION_GRACE` in
@@ -538,7 +553,7 @@ the ACS reports `/login?error=saml_requires_https` instead of
 the signature of a cross-site IdP and the fix is TLS, not a retry.
 
 The URL whose scheme decides all this is the admin-set **External URL**
-(Settings → General, `platform_settings.app_base_url`) when configured,
+(Settings → Application → Branding & URL, `platform_settings.app_base_url`) when configured,
 otherwise the incoming request URL — the same value the SP metadata
 advertises as the ACS, i.e. the origin the IdP actually posts to.
 **Behind a TLS-terminating proxy, set the External URL to the public
@@ -966,6 +981,34 @@ operators have to opt into long-lived bearers. The backend accepts
 both `expires_in_days` (UX-friendly) and `expires_at` (ISO timestamp,
 for automation). Expired tokens 401 with a distinct detail message
 so clients can detect "refresh me" vs "reconfigure me".
+
+## Tenants and tenant users (#4263)
+
+A managed-service provider runs one console for several customers. A **tenant** is the
+boundary: it owns IP spaces, and each customer's users sign in to the same console and
+work only in their own.
+
+1. **Settings → Features → Tenants** turns on the management page (it is also on
+   wherever a tenant already exists). Administration → Tenants then creates tenants and
+   puts IP spaces into them. A space belongs to at most one tenant and takes its blocks,
+   subnets and addresses with it, so moving a block between spaces moves its tenant too.
+2. **Bind a group.** In Administration → Groups, pick the group's tenant (superadmin
+   only). Its members become tenant users, and the roles the group carries apply *inside*
+   the tenant: an `IPAM Editor` edits that tenant's IPAM and sees nothing else. A group
+   with a `*` / `*` role cannot be bound.
+3. **Pin a token** (optional): an API token created with a `tenant_id` sees that tenant
+   only; for a tenant user it can only narrow, never widen.
+
+Group names, like IP space names, are unique per tenant, so two customers can both have
+an `Admins` group and a `Corporate` space. Names outside any tenant stay unique install
+wide.
+
+A tenant user sees the IPAM surface (and the console hides navigation they have no use
+for); every route that has not been made tenant-aware answers `403`. See
+[PERMISSIONS.md](../PERMISSIONS.md#tenant-users-4263) for how tenant and role combine and
+what is deliberately out of scope in phase 1: DNS zones and records, DHCP scopes and leases,
+audit history, alerts, dashboards and reports per tenant, a Tenant Admin role, per-tenant
+quotas and webhooks, and rules for server groups shared between tenants.
 
 ## Open items
 

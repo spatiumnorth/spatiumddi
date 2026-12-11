@@ -1331,7 +1331,7 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
     zones_res = await db.execute(
         select(DNSZone)
         .where(DNSZone.group_id == server.group_id)
-        .order_by(DNSZone.name, DNSZone.id)
+        .order_by(DNSZone.name, DNSZone.view_id, DNSZone.id)
     )
     zones = zones_res.scalars().all()
 
@@ -1448,6 +1448,15 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             # as ``masters { <ip> [port <n>]; … };`` for slave/stub zones;
             # ignored for primary / forward.
             "masters": list(getattr(z, "masters", []) or []),
+            # #3568 — per-primary TSIG key / TLS hostname, keyed by a
+            # ``masters`` entry. Present only when set, so a zone without
+            # any keeps its bundle (and ETag) byte for byte, and an agent
+            # that predates the field renders the plain list it always did.
+            **(
+                {"master_options": dict(z.master_options)}
+                if getattr(z, "master_options", None)
+                else {}
+            ),
             # DNSSEC inline-signing (issue #49). policy_name None ⇒ BIND
             # built-in "default".
             "dnssec_enabled": bool(getattr(z, "dnssec_enabled", False)),
@@ -1632,7 +1641,7 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
     # group flag can only ever tighten, never loosen, recursion.
     group_is_recursive = bool(getattr(grp, "is_recursive", True)) if grp else True
     opts_recursion_enabled = getattr(opts, "recursion_enabled", True) if opts else True
-    options_block = {
+    options_block: dict[str, Any] = {
         "forwarders": getattr(opts, "forwarders", []) if opts else [],
         "forward_policy": getattr(opts, "forward_policy", "first") if opts else "first",
         "recursion_enabled": opts_recursion_enabled and group_is_recursive,
@@ -1647,6 +1656,13 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         ),
         "allow_query": getattr(opts, "allow_query", ["any"]) if opts else ["any"],
         "allow_transfer": (getattr(opts, "allow_transfer", ["none"]) if opts else ["none"]),
+        # #3568 — present only when on, so every other group's bundle is
+        # unchanged and an older agent simply ignores it.
+        **(
+            {"allow_transfer_tls_only": True}
+            if opts and getattr(opts, "allow_transfer_tls_only", False)
+            else {}
+        ),
         # NOTIFY behaviour (#1523). Settable in the UI / API, validated
         # (#1316) and persisted, but never shipped, so `notify no` (a
         # stealth primary) still sent NOTIFY from BIND9 (whose default is
@@ -1663,6 +1679,16 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         # structural fingerprint so toggling it in the UI reliably
         # triggers a daemon reload.
         "query_log_enabled": (bool(getattr(opts, "query_log_enabled", False)) if opts else False),
+        # #4594 — channel severity and print-* flags. The BIND9 agent reads
+        # them (``_query_log_channel_settings``); absent, every group rendered
+        # the historical defaults whatever the operator saved.
+        "query_log_severity": (getattr(opts, "query_log_severity", "info") if opts else "info"),
+        "query_log_print_category": (
+            bool(getattr(opts, "query_log_print_category", True)) if opts else True
+        ),
+        "query_log_print_severity": (
+            bool(getattr(opts, "query_log_print_severity", True)) if opts else True
+        ),
         # Response logging (#914) — same reasoning: it changes the rendered
         # named.conf, so it belongs in the fingerprint or a UI toggle would
         # not shift the etag and the agent would never re-render.
@@ -1685,6 +1711,12 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         "tcp_clients": getattr(opts, "tcp_clients", None) if opts else None,
         "clients_per_query": getattr(opts, "clients_per_query", None) if opts else None,
         "max_clients_per_query": (getattr(opts, "max_clients_per_query", None) if opts else None),
+        "recursive_clients": getattr(opts, "recursive_clients", None) if opts else None,
+        "serve_stale_enabled": (
+            bool(getattr(opts, "serve_stale_enabled", False)) if opts else False
+        ),
+        "stale_answer_ttl": getattr(opts, "stale_answer_ttl", None) if opts else None,
+        "max_stale_ttl": getattr(opts, "max_stale_ttl", None) if opts else None,
         # dnsdist front for PowerDNS (issue #146 Phase 2). The PowerDNS agent
         # renders dnsdist.conf from these; the sidecar watches + reloads it.
         "dnsdist_enabled": (bool(getattr(opts, "dnsdist_enabled", False)) if opts else False),
@@ -1725,6 +1757,11 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         # an upgrade reloads nothing. BIND9-only: PowerDNS / Technitium have
         # no such setting and the API refuses a non-default value for them.
         options_block["allow_query_cache"] = list(opts.allow_query_cache or [])
+    # #4185 — the group's ``max-cache-size``. Shipped only when set, so a group
+    # that has not chosen one keeps the bundle (and etag) it had before; the
+    # BIND9 agent applies it to every recursive view's cache.
+    if grp is not None and grp.max_cache_size and server.driver == "bind9":
+        options_block["max_cache_size"] = grp.max_cache_size
     # #2263 — the group ``blackhole`` list. Accepted and validated since
     # #1244 and never shipped, so no agent could render it. Shipped only when
     # set: an absent key reads as empty on the agent, so a group that does not
@@ -2583,8 +2620,11 @@ async def page_pending_ops(
     ops_to_dispatch = list(op_res.scalars().all())
     if not ops_to_dispatch:
         return [], 0
+    full = len(ops_to_dispatch) == batch
+    if full:
+        ops_to_dispatch.extend(await _page_tail_of_change(db, conds, ops_to_dispatch, batch))
     remaining = 0
-    if len(ops_to_dispatch) == batch:
+    if full:
         remaining = int((await db.execute(select(func.count()).where(*conds))).scalar_one()) - len(
             ops_to_dispatch
         )
@@ -2635,6 +2675,57 @@ async def page_pending_ops(
     if ops_to_dispatch:
         await db.flush()
     return page, remaining
+
+
+async def _page_tail_of_change(
+    db: AsyncSession, conds: list[Any], page: list[DNSRecordOp], limit: int
+) -> list[DNSRecordOp]:
+    """The rest of the changes the full page ends inside of (#5251).
+
+    The agent numbers a zone's update with the change's ``target_serial`` only
+    while that serial is later than the one named serves, so a change that
+    reaches named in two updates leaves the zone one serial past the one the
+    control plane assigned. A plain ``LIMIT`` can cut a change in two polls.
+
+    Only the transaction the page ends in can be cut (the page is ordered by
+    ``created_at``, the transaction's start, then ``seq``), and it can cut a
+    change of every zone it writes: a lease's DDNS chunk queues one A and one
+    PTR per lease, one serial per zone. So the ops of that transaction that
+    follow the page ride with it, for each zone whose last op in the page they
+    continue (same ``target_serial``), up to the first op of that zone that
+    does not; a zone's ops never reorder. At most ``limit`` more: a change
+    that large splits again, as it must."""
+    last = page[-1]
+    open_changes: dict[str, int] = {}
+    for op in page:
+        if op.created_at != last.created_at:
+            continue
+        if op.target_serial is None:
+            open_changes.pop(op.zone_name, None)
+        else:
+            open_changes[op.zone_name] = op.target_serial
+    if not open_changes:
+        return []
+    shipped = {op.id for op in page if op.created_at == last.created_at}
+    res = await db.execute(
+        select(DNSRecordOp)
+        .where(
+            *conds,
+            DNSRecordOp.created_at == last.created_at,
+            DNSRecordOp.zone_name.in_(list(open_changes)),
+            DNSRecordOp.id.not_in(shipped),
+        )
+        .order_by(DNSRecordOp.seq, DNSRecordOp.id)
+        .limit(limit)
+    )
+    tail: list[DNSRecordOp] = []
+    for op in res.scalars().all():
+        target = open_changes.get(op.zone_name)
+        if target is not None and op.target_serial == target:
+            tail.append(op)
+        else:
+            open_changes.pop(op.zone_name, None)
+    return tail
 
 
 async def _backed_off_candidates(

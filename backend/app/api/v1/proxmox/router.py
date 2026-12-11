@@ -25,7 +25,10 @@ from app.core.exc_text import describe_exc
 from app.core.header_credentials import header_secret
 from app.core.permissions import require_resource_permission
 from app.core.ssrf import assert_safe_target
-from app.core.stored_secret_guard import require_secret_with_destination_change
+from app.core.stored_secret_guard import (
+    require_secret_for_changed_connection,
+    require_secret_with_destination_change,
+)
 from app.models.audit import AuditLog
 from app.models.dns import DNSServerGroup
 from app.models.ipam import IPSpace
@@ -131,6 +134,15 @@ class NodeUpdate(BaseModel):
     include_stopped: bool | None = None
     infer_vnet_subnets: bool | None = None
     sync_interval_seconds: int | None = None
+
+    @field_validator("sync_interval_seconds")
+    @classmethod
+    def _floor_interval(cls, v: int | None) -> int | None:
+        # Same floor as Create (#5384): an edit must not store an interval
+        # the create would refuse.
+        if v is not None and v < 30:
+            raise ValueError("sync_interval_seconds must be ≥ 30")
+        return v
 
     _check_token_id = field_validator("token_id")(header_secret)
     _check_token_secret = field_validator("token_secret")(header_secret)
@@ -424,6 +436,7 @@ async def update_node(
         changes,
         destination=["host", "port"],
         secrets={"token_secret": n.token_secret_encrypted},
+        blank_keeps=("token_secret",),
     )
     new_ipam = changes.get("ipam_space_id", n.ipam_space_id)
     new_dns = changes.get("dns_group_id", n.dns_group_id)
@@ -509,6 +522,12 @@ async def test_connection(
         stored = await db.get(ProxmoxNode, body.node_id)
         if stored is None:
             raise HTTPException(status_code=404, detail="Proxmox endpoint not found")
+        require_secret_for_changed_connection(
+            stored,
+            {"host": body.host, "port": body.port, "token_secret": body.token_secret},
+            destination=("host", "port"),
+            secrets={"token_secret": stored.token_secret_encrypted},
+        )
         host = host or stored.host
         port = body.port or stored.port
         verify_tls = body.verify_tls if body.verify_tls is not None else stored.verify_tls

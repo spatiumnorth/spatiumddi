@@ -57,7 +57,6 @@ CHECKED_INLINE: dict[str, str] = {
     "conformity": "conformity router, per handler (read / admin)",
     "change_request": "requests router, approve endpoint",
     "provisioning_request": "requests router, submit endpoint",
-    "routing_policy": "overlays router, routing-policy mutations re-check it",
 }
 
 _DNS = "/api/v1/dns"
@@ -187,6 +186,15 @@ OPEN_DNS_DHCP_WRITES: frozenset[tuple[str, str]] = frozenset(
     }
     | {
         ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/records/bulk-delete"),
+        # #4830 — record changes held until a set time.
+        ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/scheduled-changes"),
+        ("PUT", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/scheduled-changes/{{change_id}}"),
+        (
+            "POST",
+            f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/scheduled-changes/{{change_id}}/cancel",
+        ),
+        ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/apply-template"),
+        ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/apply-template/preview"),
         ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/delegate-from-parent"),
         ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/import/preview"),
         ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/import/spreadsheet/preview"),

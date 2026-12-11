@@ -64,8 +64,18 @@ class EventStreamResponse(Response):
     media_type = "text/event-stream"
 
 
+class PemResponse(Response):
+    media_type = "application/x-pem-file"
+
+
 class CsvResponse(Response):
     media_type = "text/csv"
+
+
+class JsonLinesResponse(Response):
+    """One JSON object per line (``application/x-ndjson``), for streamed exports."""
+
+    media_type = "application/x-ndjson"
 
 
 class IosConfigResponse(Response):

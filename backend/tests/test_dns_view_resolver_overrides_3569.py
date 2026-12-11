@@ -215,8 +215,8 @@ async def test_groups_with_other_drivers_refuse_overrides(
         r = await _post(client, hdr, group.id, "v", **extra)
         assert r.status_code == 422, (extra, r.text)
         assert "BIND9" in r.text
-    # A view that overrides nothing is fine anywhere, and a pdns bundle never
-    # carries the keys even if a row holds them.
-    assert (await _post(client, hdr, group.id, "v")).status_code == 201
+    # A view that overrides nothing is refused here too, but for the group's own
+    # sake: a group holding a server that cannot serve views takes none (#4565).
+    assert (await _post(client, hdr, group.id, "v")).status_code == 422
     only_pdns = await _group(db_session, "powerdns")
     assert (await _post(client, hdr, only_pdns.id, "v", rrl_enabled=True)).status_code == 422

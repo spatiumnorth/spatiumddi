@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { useSearchParams } from "react-router-dom";
 import {
   Activity,
   Award,
@@ -208,7 +209,20 @@ function buildTarget(selection: string): NetToolTarget | undefined {
 // ── page ──────────────────────────────────────────────────────────────
 
 export function NetworkToolsPage() {
-  const [active, setActive] = useState<ToolId>("ping");
+  // Deep link from the DNS query details (#4250): ``?tool=dig&name=…&type=…
+  // &server=…`` or ``?tool=whois&query=…`` opens that tool with its form
+  // filled in. Read once, and never run: the operator presses Run.
+  const [params] = useSearchParams();
+  const [prefill, setPrefill] = useState<Prefill>(() => ({
+    name: params.get("name") ?? "",
+    type: params.get("type") ?? "",
+    server: params.get("server") ?? "",
+    query: params.get("query") ?? "",
+  }));
+  const [active, setActive] = useState<ToolId>(() => {
+    const wanted = params.get("tool");
+    return TOOLS.some((t) => t.id === wanted) ? (wanted as ToolId) : "ping";
+  });
   // ``"server"`` or an appliance id. Default = server (back-compat).
   const [runFrom, setRunFrom] = useState("server");
   const tool = TOOLS.find((t) => t.id === active)!;
@@ -281,7 +295,11 @@ export function NetworkToolsPage() {
               return (
                 <button
                   key={t.id}
-                  onClick={() => setActive(t.id)}
+                  onClick={() => {
+                    // The link's values belong to the tool it named.
+                    setPrefill({ name: "", type: "", server: "", query: "" });
+                    setActive(t.id);
+                  }}
                   className={cn(
                     "flex w-full items-start gap-2 rounded-md px-2 py-2 text-left text-sm",
                     active === t.id
@@ -323,7 +341,12 @@ export function NetworkToolsPage() {
               if (denied && e.key === "Enter") e.stopPropagation();
             }}
           >
-            <ToolPanel key={active} tool={tool} target={target} />
+            <ToolPanel
+              key={active}
+              tool={tool}
+              target={target}
+              prefill={prefill}
+            />
           </div>
         </div>
       </div>
@@ -349,8 +372,11 @@ function RunFromSelector({
 }) {
   return (
     <div className="rounded-md border border-border bg-muted/30 p-2">
-      <label className={labelCls}>Run from</label>
+      <label htmlFor="network-tools-run-from" className={labelCls}>
+        Run from
+      </label>
       <select
+        id="network-tools-run-from"
         className={inputCls}
         value={value}
         onChange={(e) => onChange(e.target.value)}
@@ -378,12 +404,16 @@ function RunFromSelector({
   );
 }
 
+type Prefill = { name: string; type: string; server: string; query: string };
+
 function ToolPanel({
   tool,
   target,
+  prefill,
 }: {
   tool: ToolDef;
   target?: NetToolTarget;
+  prefill: Prefill;
 }) {
   const Icon = tool.icon;
   return (
@@ -397,8 +427,8 @@ function ToolPanel({
         <CommandTool kind="traceroute" target={target} />
       )}
       {tool.id === "mtr" && <CommandTool kind="mtr" />}
-      {tool.id === "dig" && <DigTool target={target} />}
-      {tool.id === "whois" && <WhoisTool />}
+      {tool.id === "dig" && <DigTool target={target} prefill={prefill} />}
+      {tool.id === "whois" && <WhoisTool prefill={prefill.query} />}
       {tool.id === "port-test" && <PortTestTool target={target} />}
       {tool.id === "tls-cert" && <TlsCertTool target={target} />}
       {tool.id === "dns-propagation" && <PropagationTool />}
@@ -412,7 +442,10 @@ function ToolPanel({
 
 function ErrorBanner({ msg }: { msg: string }) {
   return (
-    <p className="rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs text-destructive">
+    <p
+      role="alert"
+      className="rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs text-destructive"
+    >
       {msg}
     </p>
   );
@@ -510,8 +543,11 @@ export function CommandTool({
   return (
     <div className="space-y-3">
       <div>
-        <label className={labelCls}>Host</label>
+        <label htmlFor="network-tools-host" className={labelCls}>
+          Host
+        </label>
         <input
+          id="network-tools-host"
           className={cn(inputCls, "font-mono")}
           value={host}
           onChange={(e) => setHost(e.target.value)}
@@ -534,10 +570,20 @@ export function CommandTool({
 
 // ── dig ───────────────────────────────────────────────────────────────
 
-function DigTool({ target }: { target?: NetToolTarget }) {
-  const [name, setName] = useState("");
-  const [recordType, setRecordType] = useState("A");
-  const [server, setServer] = useState("");
+function DigTool({
+  target,
+  prefill,
+}: {
+  target?: NetToolTarget;
+  prefill?: { name: string; type: string; server: string };
+}) {
+  const [name, setName] = useState(prefill?.name ?? "");
+  const [recordType, setRecordType] = useState(
+    prefill?.type && RECORD_TYPES.includes(prefill.type.toUpperCase())
+      ? prefill.type.toUpperCase()
+      : "A",
+  );
+  const [server, setServer] = useState(prefill?.server ?? "");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [res, setRes] = useState<NetToolCommandResult | null>(null);
@@ -574,8 +620,11 @@ function DigTool({ target }: { target?: NetToolTarget }) {
     <div className="space-y-3">
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
         <div className="sm:col-span-2">
-          <label className={labelCls}>Name</label>
+          <label htmlFor="network-tools-name" className={labelCls}>
+            Name
+          </label>
           <input
+            id="network-tools-name"
             className={cn(inputCls, "font-mono")}
             value={name}
             onChange={(e) => setName(e.target.value)}
@@ -585,8 +634,11 @@ function DigTool({ target }: { target?: NetToolTarget }) {
           />
         </div>
         <div>
-          <label className={labelCls}>Type</label>
+          <label htmlFor="network-tools-type" className={labelCls}>
+            Type
+          </label>
           <select
+            id="network-tools-type"
             className={inputCls}
             value={recordType}
             onChange={(e) => setRecordType(e.target.value)}
@@ -600,8 +652,11 @@ function DigTool({ target }: { target?: NetToolTarget }) {
         </div>
       </div>
       <div>
-        <label className={labelCls}>Resolver (optional)</label>
+        <label htmlFor="network-tools-resolver-optional" className={labelCls}>
+          Resolver (optional)
+        </label>
         <input
+          id="network-tools-resolver-optional"
           className={cn(inputCls, "font-mono")}
           value={server}
           onChange={(e) => setServer(e.target.value)}
@@ -622,8 +677,8 @@ function DigTool({ target }: { target?: NetToolTarget }) {
 
 // ── whois ─────────────────────────────────────────────────────────────
 
-function WhoisTool() {
-  const [query, setQuery] = useState("");
+function WhoisTool({ prefill }: { prefill?: string }) {
+  const [query, setQuery] = useState(prefill ?? "");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [res, setRes] = useState<NetToolCommandResult | null>(null);
@@ -647,8 +702,11 @@ function WhoisTool() {
   return (
     <div className="space-y-3">
       <div>
-        <label className={labelCls}>Query</label>
+        <label htmlFor="network-tools-query" className={labelCls}>
+          Query
+        </label>
         <input
+          id="network-tools-query"
           className={cn(inputCls, "font-mono")}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
@@ -721,8 +779,11 @@ function PortTestTool({ target }: { target?: NetToolTarget }) {
     <div className="space-y-3">
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
         <div className="sm:col-span-2">
-          <label className={labelCls}>Host</label>
+          <label htmlFor="network-tools-host-2" className={labelCls}>
+            Host
+          </label>
           <input
+            id="network-tools-host-2"
             className={cn(inputCls, "font-mono")}
             value={host}
             onChange={(e) => setHost(e.target.value)}
@@ -732,8 +793,11 @@ function PortTestTool({ target }: { target?: NetToolTarget }) {
           />
         </div>
         <div>
-          <label className={labelCls}>Port</label>
+          <label htmlFor="network-tools-port" className={labelCls}>
+            Port
+          </label>
           <input
+            id="network-tools-port"
             className={cn(inputCls, "font-mono")}
             value={port}
             onChange={(e) => setPort(e.target.value)}
@@ -743,8 +807,14 @@ function PortTestTool({ target }: { target?: NetToolTarget }) {
         </div>
       </div>
       <div>
-        <label className={labelCls}>Protocol</label>
-        <div className="flex gap-2">
+        <span id="network-tools-protocol-label" className={labelCls}>
+          Protocol
+        </span>
+        <div
+          role="radiogroup"
+          aria-labelledby="network-tools-protocol-label"
+          className="flex gap-2"
+        >
           {(["tcp", "udp"] as const).map((p) => (
             <label
               key={p}
@@ -849,8 +919,11 @@ function TlsCertTool({ target }: { target?: NetToolTarget }) {
     <div className="space-y-3">
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
         <div className="sm:col-span-2">
-          <label className={labelCls}>Host</label>
+          <label htmlFor="network-tools-host-3" className={labelCls}>
+            Host
+          </label>
           <input
+            id="network-tools-host-3"
             className={cn(inputCls, "font-mono")}
             value={host}
             onChange={(e) => setHost(e.target.value)}
@@ -860,8 +933,11 @@ function TlsCertTool({ target }: { target?: NetToolTarget }) {
           />
         </div>
         <div>
-          <label className={labelCls}>Port</label>
+          <label htmlFor="network-tools-port-2" className={labelCls}>
+            Port
+          </label>
           <input
+            id="network-tools-port-2"
             className={cn(inputCls, "font-mono")}
             value={port}
             onChange={(e) => setPort(e.target.value)}
@@ -869,8 +945,14 @@ function TlsCertTool({ target }: { target?: NetToolTarget }) {
         </div>
       </div>
       <div>
-        <label className={labelCls}>SNI override (optional)</label>
+        <label
+          htmlFor="network-tools-sni-override-optional"
+          className={labelCls}
+        >
+          SNI override (optional)
+        </label>
         <input
+          id="network-tools-sni-override-optional"
           className={cn(inputCls, "font-mono")}
           value={serverName}
           onChange={(e) => setServerName(e.target.value)}
@@ -1010,8 +1092,11 @@ function PropagationTool() {
     <div className="space-y-3">
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
         <div className="sm:col-span-2">
-          <label className={labelCls}>Name</label>
+          <label htmlFor="network-tools-name-2" className={labelCls}>
+            Name
+          </label>
           <input
+            id="network-tools-name-2"
             className={cn(inputCls, "font-mono")}
             value={name}
             onChange={(e) => setName(e.target.value)}
@@ -1021,8 +1106,11 @@ function PropagationTool() {
           />
         </div>
         <div>
-          <label className={labelCls}>Type</label>
+          <label htmlFor="network-tools-type-2" className={labelCls}>
+            Type
+          </label>
           <select
+            id="network-tools-type-2"
             className={inputCls}
             value={recordType}
             onChange={(e) => setRecordType(e.target.value)}
@@ -1084,6 +1172,7 @@ function PropagationTool() {
 // ── MAC vendor ────────────────────────────────────────────────────────
 
 function MacVendorTool() {
+  const isSuperadmin = usePermissions().isSuperadmin;
   const [raw, setRaw] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -1112,8 +1201,11 @@ function MacVendorTool() {
   return (
     <div className="space-y-3">
       <div>
-        <label className={labelCls}>MAC addresses</label>
+        <label htmlFor="network-tools-mac-addresses" className={labelCls}>
+          MAC addresses
+        </label>
         <textarea
+          id="network-tools-mac-addresses"
           className={cn(inputCls, "min-h-[5rem] font-mono")}
           value={raw}
           onChange={(e) => setRaw(e.target.value)}
@@ -1126,8 +1218,10 @@ function MacVendorTool() {
         <div className="space-y-2">
           {!res.oui_enabled && (
             <p className="rounded-md border border-amber-500/40 bg-amber-500/5 p-2 text-xs text-amber-700 dark:text-amber-400">
-              OUI lookup is disabled. Enable it under Settings → IPAM → OUI
-              vendor lookup to resolve vendor names.
+              OUI lookup is disabled.{" "}
+              {isSuperadmin
+                ? "Enable it under Settings → IPAM → OUI vendor lookup to resolve vendor names."
+                : "Ask an administrator to enable it to resolve vendor names."}
             </p>
           )}
           <table className="w-full text-xs">
@@ -1202,8 +1296,11 @@ function WolTool({ target }: { target?: NetToolTarget }) {
   return (
     <div className="space-y-3">
       <div>
-        <label className={labelCls}>MAC address</label>
+        <label htmlFor="network-tools-mac-address" className={labelCls}>
+          MAC address
+        </label>
         <input
+          id="network-tools-mac-address"
           className={cn(inputCls, "font-mono")}
           value={mac}
           onChange={(e) => setMac(e.target.value)}
@@ -1212,8 +1309,14 @@ function WolTool({ target }: { target?: NetToolTarget }) {
       </div>
       <div className="grid grid-cols-2 gap-3">
         <div>
-          <label className={labelCls}>Broadcast (optional)</label>
+          <label
+            htmlFor="network-tools-broadcast-optional"
+            className={labelCls}
+          >
+            Broadcast (optional)
+          </label>
           <input
+            id="network-tools-broadcast-optional"
             className={cn(inputCls, "font-mono")}
             value={broadcast}
             onChange={(e) => setBroadcast(e.target.value)}
@@ -1221,8 +1324,11 @@ function WolTool({ target }: { target?: NetToolTarget }) {
           />
         </div>
         <div>
-          <label className={labelCls}>Port</label>
+          <label htmlFor="network-tools-port-3" className={labelCls}>
+            Port
+          </label>
           <input
+            id="network-tools-port-3"
             className={cn(inputCls, "font-mono")}
             type="number"
             min={1}

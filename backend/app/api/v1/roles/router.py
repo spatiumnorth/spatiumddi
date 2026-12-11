@@ -20,7 +20,7 @@ from app.api.deps import DB, CurrentUser
 from app.api.stepup import require_stepup_if_granting_superadmin
 from app.core.permissions import caller_can_grant, refuse_and_audit, require_permission
 from app.models.audit import AuditLog
-from app.models.auth import Role, User
+from app.models.auth import Group, Role, User, group_role
 from app.services.superadmin_grant import (
     SuperadminModel,
     leaves_no_active_superadmin,
@@ -243,10 +243,14 @@ def _audit(
 # ── Routes ────────────────────────────────────────────────────────────────────
 
 
-@router.get("", response_model=list[RoleResponse])
+@router.get(
+    "",
+    response_model=list[RoleResponse],
+    dependencies=[Depends(require_permission("read", "role"))],
+)
 async def list_roles(db: DB, _: CurrentUser) -> list[RoleResponse]:
-    """Any authenticated user may list roles (the Groups admin page needs
-    this to populate the role picker). Mutations require admin on `role`."""
+    """List roles; needs `read` on `role` (the Groups admin page uses this
+    to populate the role picker). Mutations require admin on `role`."""
     res = await db.execute(select(Role).order_by(Role.is_builtin.desc(), Role.name))
     return [_to_response(r) for r in res.scalars().all()]
 
@@ -287,7 +291,11 @@ async def create_role(
     return _to_response(r)
 
 
-@router.get("/{role_id}", response_model=RoleResponse)
+@router.get(
+    "/{role_id}",
+    response_model=RoleResponse,
+    dependencies=[Depends(require_permission("read", "role"))],
+)
 async def get_role(role_id: uuid.UUID, db: DB, _: CurrentUser) -> RoleResponse:
     r = await db.get(Role, role_id)
     if r is None:
@@ -339,6 +347,22 @@ async def update_role(
         new_permissions = _perm_list_to_dicts(body.permissions)
         role_id = r.id
         wildcard = permissions_grant_superadmin(new_permissions)
+        # A group bound to a tenant never carries a * / * role (#4263): that
+        # makes every member an effective superadmin, whom no tenant confines.
+        # The group routes refuse attaching one; this refuses growing one.
+        any_wildcard = any(
+            p.get("action") == "*" and p.get("resource_type") == "*" for p in new_permissions
+        )
+        if any_wildcard and await db.scalar(
+            select(Group.id)
+            .join(group_role, group_role.c.group_id == Group.id)
+            .where(group_role.c.role_id == r.id, Group.tenant_id.is_not(None))
+            .limit(1)
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="A group bound to a tenant cannot carry a superadmin (* / *) role",
+            )
 
         def _change(model: SuperadminModel) -> None:
             model.role_wildcard[role_id] = wildcard
@@ -359,13 +383,21 @@ async def update_role(
             resource_id=str(r.id),
             resource_display=f"update role {r.name}",
         )
+    unchanged = (
+        (body.name is None or body.name == r.name)
+        and (body.description is None or body.description == r.description)
+        and (new_permissions is None or new_permissions == r.permissions)
+    )
     if body.name is not None:
         r.name = body.name
     if body.description is not None:
         r.description = body.description
     if new_permissions is not None:
         r.permissions = new_permissions
-    db.add(_audit(current_user, "update", r, f"Updated role {r.name}", method, granted))
+    # An edit that changes nothing writes no audit row (#4452); a step-up
+    # that was verified is still recorded.
+    if not unchanged or method is not None:
+        db.add(_audit(current_user, "update", r, f"Updated role {r.name}", method, granted))
     await db.commit()
     await db.refresh(r)
     return _to_response(r)

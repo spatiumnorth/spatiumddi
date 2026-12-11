@@ -37,7 +37,12 @@ vi.mock("@/lib/api", async () => {
               typeof method === "symbol"
                 ? undefined
                 : (...args: unknown[]) =>
-                    (answers[name]?.[method] ?? pending)(...args),
+                    (
+                      answers[name]?.[method] ??
+                      (method === "effectiveBlockFields"
+                        ? () => Promise.resolve({ custom_fields: {} })
+                        : pending)
+                    )(...args),
           },
         ),
       ]),
@@ -141,7 +146,13 @@ describe("IPAM dialogs carry a tag editor (#4107)", () => {
       const createAddress = vi.fn((..._a: unknown[]) =>
         Promise.resolve({ id: "x", address: "10.0.0.9" }),
       );
-      answers.ipamApi = { createAddress };
+      answers.ipamApi = {
+        createAddress,
+        getEffectiveSubnetDns: () =>
+          Promise.resolve({ dns_group_ids: [], dns_zone_id: null }),
+      };
+      // Allocate also waits for the custom-field definitions (#5082).
+      answers.customFieldsApi = { list: () => Promise.resolve([]) };
       open(
         <AddAddressModal
           subnetId="sn-1"
@@ -156,6 +167,16 @@ describe("IPAM dialogs carry a tag editor (#4107)", () => {
       fireEvent.change(screen.getByPlaceholderText("Required"), {
         target: { value: "h1" },
       });
+      // Allocate waits for the subnet's DNS (#4860) and custom fields (#5082).
+      await waitFor(() =>
+        expect(
+          (
+            screen.getByRole("button", {
+              name: /^Allocate/,
+            }) as HTMLButtonElement
+          ).disabled,
+        ).toBe(false),
+      );
       save(/^Allocate/);
       await waitFor(() => expect(createAddress).toHaveBeenCalled());
       expect(
@@ -306,11 +327,19 @@ describe("IPAM dialogs carry a tag editor (#4107)", () => {
         listBlocks: () => Promise.resolve([]),
         listTemplates: () => Promise.resolve([]),
       };
+      answers.customFieldsApi = { list: () => Promise.resolve([]) };
       open(<CreateBlockModal spaceId="sp-1" onClose={() => {}} />);
       await addTag(1, "env", "lab");
       fireEvent.change(screen.getByPlaceholderText(/10\.0\.0\.0\/8/), {
         target: { value: "10.0.0.0/8" },
       });
+      // Create is held until the custom-field reads answer (#5082).
+      await waitFor(() =>
+        expect(
+          (screen.getByRole("button", { name: /^Create/ }) as HTMLButtonElement)
+            .disabled,
+        ).toBe(false),
+      );
       save(/^Create/);
       await waitFor(() => expect(createBlock).toHaveBeenCalled());
       expect(

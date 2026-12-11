@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Field } from "@/components/ui/field";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
@@ -66,23 +67,6 @@ import { FormError } from "@/components/ui/form-error";
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
-
-function Field({
-  label,
-  children,
-}: {
-  label: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="space-y-1">
-      <label className="text-xs font-medium text-muted-foreground">
-        {label}
-      </label>
-      {children}
-    </div>
-  );
-}
 
 type Selection =
   | { kind: "router"; id: string }
@@ -242,7 +226,7 @@ function RouterSidebarItem({
   onToggle: () => void;
   onSelect: (s: Selection) => void;
 }) {
-  const { data: vlans = [] } = useQuery({
+  const { data: vlans = [], error: vlansError } = useQuery({
     queryKey: ["vlans", router.id],
     queryFn: () => vlansApi.listVlans(router.id),
     enabled: expanded,
@@ -283,7 +267,9 @@ function RouterSidebarItem({
         <div className="ml-5 border-l pl-2 mt-0.5 space-y-0.5">
           {vlans.length === 0 && (
             <p className="text-[11px] text-muted-foreground italic py-1">
-              No VLANs
+              <ListEmpty error={vlansError} what="the VLANs">
+                No VLANs
+              </ListEmpty>
             </p>
           )}
           {vlans.map((v) => {
@@ -343,7 +329,7 @@ function RouterDetail({
     queryKey: ["vlans", "router", routerId],
     queryFn: () => vlansApi.getRouter(routerId),
   });
-  const { data: vlans = [] } = useQuery({
+  const { data: vlans = [], error: vlansError } = useQuery({
     queryKey: ["vlans", routerId],
     queryFn: () => vlansApi.listVlans(routerId),
   });
@@ -473,7 +459,9 @@ function RouterDetail({
                     colSpan={4}
                     className="px-3 py-3 text-center text-muted-foreground italic"
                   >
-                    No VLANs yet.
+                    <ListEmpty error={vlansError} what="the VLANs">
+                      No VLANs yet.
+                    </ListEmpty>
                   </td>
                 </tr>
               )}
@@ -657,7 +645,7 @@ function VLANDetail({
     queryKey: ["vlans", "router", routerId],
     queryFn: () => vlansApi.getRouter(routerId),
   });
-  const { data: subnets = [] } = useQuery({
+  const { data: subnets = [], error: subnetsError } = useQuery({
     queryKey: ["subnets-by-vlan", vlanId],
     queryFn: () => ipamApi.listSubnets({ vlan_ref_id: vlanId }),
   });
@@ -738,7 +726,9 @@ function VLANDetail({
                     colSpan={4}
                     className="px-3 py-3 text-center text-muted-foreground italic"
                   >
-                    No subnets reference this VLAN.
+                    <ListEmpty error={subnetsError} what="the subnets">
+                      No subnets reference this VLAN.
+                    </ListEmpty>
                   </td>
                 </tr>
               )}

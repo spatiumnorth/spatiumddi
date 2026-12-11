@@ -4,7 +4,7 @@ Adds nullable ``dns_view`` columns; NULL inherits the group's setting, which is
 what every existing row does, so every rendered config is unchanged.
 
 Revision ID: d7b2e5a91c46
-Revises: c4d8a1f6b329
+Revises: d7a3b9c15e48
 Create Date: 2026-11-13
 """
 
@@ -16,7 +16,7 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 revision = "d7b2e5a91c46"
-down_revision = "c4d8a1f6b329"
+down_revision = "d7a3b9c15e48"
 branch_labels = None
 depends_on = None
 

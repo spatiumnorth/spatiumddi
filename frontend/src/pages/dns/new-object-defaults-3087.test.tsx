@@ -118,11 +118,10 @@ describe("Add Zone", () => {
     });
   });
 
-  it("offers Primary / 3600 on a technitium_api group whatever Settings holds", async () => {
+  it("offers Primary on a technitium_api group whatever Settings holds, at the stored TTL", async () => {
     stored = { dns_default_zone_type: "forward", dns_default_ttl: 5400 };
     groups = [{ id: "g1", name: "t", server_drivers: ["technitium_api"] }];
     wrap(<ZoneModal groupId="g1" views={[]} onClose={() => {}} />);
-    // The SOA / TTL inputs are hidden there; what matters is what is sent.
     await new Promise((r) => setTimeout(r, 0));
     await waitFor(() => expect(control("Type").value).toBe("primary"));
     fireEvent.change(control("Zone Name (FQDN)"), {
@@ -132,7 +131,7 @@ describe("Add Zone", () => {
     await waitFor(() => expect(createZone).toHaveBeenCalledTimes(1));
     expect(createZone.mock.calls[0][1]).toMatchObject({
       zone_type: "primary",
-      ttl: 3600,
+      ttl: 5400,
     });
   });
 
@@ -159,14 +158,25 @@ describe("New Server Group", () => {
   const recursion = () =>
     screen.getByLabelText("Allow recursion") as HTMLInputElement;
 
-  it("pre-fills Allow recursion from Settings and sends it", async () => {
+  it("pre-fills Allow recursion from Settings and leaves it to the server while untouched (#4309)", async () => {
     stored = { dns_recursive_by_default: false };
     wrap(<GroupModal onClose={() => {}} />);
     await waitFor(() => expect(recursion().checked).toBe(false));
     fireEvent.change(control("Name"), { target: { value: "g" } });
     fireEvent.submit(control("Name").form!);
     await waitFor(() => expect(createGroup).toHaveBeenCalledTimes(1));
-    expect(createGroup.mock.calls[0][0]).toMatchObject({ is_recursive: false });
+    expect(createGroup.mock.calls[0][0]).not.toHaveProperty("is_recursive");
+  });
+
+  it("sends Allow recursion once the operator changed it", async () => {
+    stored = { dns_recursive_by_default: false };
+    wrap(<GroupModal onClose={() => {}} />);
+    await waitFor(() => expect(recursion().checked).toBe(false));
+    fireEvent.click(recursion());
+    fireEvent.change(control("Name"), { target: { value: "g" } });
+    fireEvent.submit(control("Name").form!);
+    await waitFor(() => expect(createGroup).toHaveBeenCalledTimes(1));
+    expect(createGroup.mock.calls[0][0]).toMatchObject({ is_recursive: true });
   });
 
   it("keeps a tick the operator made", async () => {

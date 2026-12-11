@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
@@ -20,6 +21,7 @@ import {
   formatApiError,
 } from "@/lib/api";
 import { FormError } from "@/components/ui/form-error";
+import { countNoun } from "@/lib/count-noun";
 
 type Tab = "profiles" | "feeds" | "templates";
 
@@ -128,11 +130,15 @@ export function BlocklistCatalogModal({ onClose }: { onClose: () => void }) {
   return (
     <Modal title="Add a curated blocklist" onClose={onClose} wide>
       <div className="space-y-3 text-sm">
-        <div className="flex flex-wrap items-center gap-1 border-b">
+        <div
+          className="flex flex-wrap items-center gap-1 border-b"
+          {...tabListProps("Catalog sections")}
+        >
           {TABS.map((t) => (
             <button
               key={t.id}
               type="button"
+              {...tabButtonProps(tab === t.id)}
               onClick={() => setTab(t.id)}
               className={`-mb-px border-b-2 px-3 py-1.5 text-xs ${
                 tab === t.id
@@ -312,7 +318,7 @@ function ProfileRow({
             <ShieldCheck className="h-3.5 w-3.5 text-primary" />
             {profile.name}
             <span className="rounded bg-muted px-1 py-0.5 text-[10px] uppercase tracking-wide text-muted-foreground">
-              {total} lists
+              {countNoun(total, "list")}
             </span>
           </div>
           <p className="mt-0.5 text-xs text-muted-foreground">

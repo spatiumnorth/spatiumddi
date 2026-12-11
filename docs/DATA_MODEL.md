@@ -45,7 +45,7 @@ the database. A handful of tables deviate deliberately:
 - `dns_metric_sample` / `dhcp_metric_sample` use a composite PK
   `(server_id, bucket_at)` — they are time-series buckets, not entities.
 - `audit_log` keeps its UUID `id` but also carries a monotonic
-  `BigInteger seq` for chain ordering (see §11).
+  `BigInteger seq` for chain ordering (see §10).
 
 ### Timestamps
 
@@ -115,7 +115,7 @@ Rows that can be created by an importer or a read-only integration
 reconciler carry provenance columns so re-runs are idempotent and
 operators can tell hand-authored rows from mirrored ones. Common shapes:
 `import_source` + `imported_at` (NetBox / DNS / DHCP importers), and the
-integration FKs described in §5. `IPAddress.status` distinguishes
+integration FKs described in §7. `IPAddress.status` distinguishes
 operator-settable lifecycle values
 (`IP_STATUSES_OPERATOR_SETTABLE`) from integration-owned ones
 (`IP_STATUSES_INTEGRATION_OWNED`); an operator override stamps
@@ -139,7 +139,7 @@ The core hierarchy is a strict containment tree:
 
 | Model | Table | Key FKs |
 |---|---|---|
-| `IPSpace` | `ip_space` | optional `vrf_id`, `asn_id`, `customer_id`, `dhcp_server_group_id` (all `SET NULL`) |
+| `IPSpace` | `ip_space` | optional `vrf_id`, `asn_id`, `customer_id`, `dhcp_server_group_id` (all `SET NULL`); optional `tenant_id` → `tenant` (`RESTRICT`, #4263) |
 | `IPBlock` | `ip_block` | `space_id` (`CASCADE`), `parent_block_id` → self (`CASCADE`), optional `vrf_id` / `asn_id` / `customer_id` / `site_id` / `ipam_template_id` |
 | `Subnet` | `subnet` | `space_id` (`RESTRICT`), `block_id` (`RESTRICT`), `router_zone_id` / `vlan_ref_id` (`SET NULL`) |
 | `IPAddress` | `ip_address` | `subnet_id` (`CASCADE`); optional `dns_zone_id` / `dns_record_id` (`SET NULL`), `nmap_scan_id` |
@@ -147,6 +147,9 @@ The core hierarchy is a strict containment tree:
 Notes:
 
 - `IPSpace.is_default` flags a single "simplified deployment" space.
+- `IPSpace.tenant_id` is the multi-tenancy boundary (#4263): blocks, subnets and
+  addresses belong to the tenant of their space. Space names are unique per tenant
+  (two partial unique indexes), install-wide among spaces with no tenant.
 - Block ↔ subnet overlap is enforced at the application layer using the
   PostgreSQL `cidr &&` operator (see IPAM.md); `IPAddress` is unique per
   `(subnet_id, address)`.
@@ -170,6 +173,25 @@ Supporting IPAM tables:
 | `SubnetUtilizationHistory` | `subnet_utilization_history` | append-only per-subnet utilization samples |
 | `IpMacHistory` | `ip_mac_history` | observed IP ↔ MAC sightings (arpwatch-style) |
 | `MACAllowlist` | `mac_allowlist` | known-MAC allowlist for new-device detection |
+
+### Subnet holds (#4492)
+
+`subnet_hold` (`models/subnet_hold.py`) is a claim on address space, not a
+subnet: it carries no gateway row, placeholder addresses, reverse zone or DHCP
+scope.
+
+| Column | Notes |
+|---|---|
+| `space_id` | `ip_space` (`CASCADE`) |
+| `block_id` | the block the CIDR sat in at creation (`SET NULL`); informational |
+| `network` | `CIDR`; no two active holds, and no hold and subnet, overlap in a space |
+| `reason` | free text, required on create |
+| `status` | `active` (blocks allocation) / `converted` / `released` |
+| `expires_at` | optional; an expired active hold keeps holding and is flagged `expired` |
+| `owner_user_id`, `owner_group_id`, `customer_id` | optional owners (`SET NULL`) |
+| `converted_subnet_id` | the subnet a `convert` created; no FK, so deleting the subnet leaves the history row |
+
+Registered in the backup IPAM section and the factory-reset IPAM section.
 
 ### VLAN / VXLAN
 
@@ -257,7 +279,7 @@ memfile.
 | Model | Table | Key FKs / constraints |
 |---|---|---|
 | `DHCPServerGroup` | `dhcp_server_group` | unique `name` |
-| `DHCPServer` | `dhcp_server` | `group_id` (`SET NULL`), optional `appliance_id` (`CASCADE`); unique `name`; unique `agent_id` |
+| `DHCPServer` | `dhcp_server` | `server_group_id` (`SET NULL`), optional `appliance_id` (`CASCADE`); unique `name`; unique `agent_id` |
 | `DHCPScope` | `dhcp_scope` | `group_id` + `subnet_id` (`CASCADE`); unique `(group_id, subnet_id)`; optional `pxe_profile_id` (`SET NULL`) |
 | `DHCPPool` | `dhcp_pool` | `scope_id` (`CASCADE`) |
 | `DHCPStaticAssignment` | `dhcp_static_assignment` | `scope_id` (`CASCADE`); unique `(scope_id, mac_address)` and `(scope_id, ip_address)` |
@@ -275,6 +297,7 @@ Supporting tables:
 | `DHCPPXEProfile` / `DHCPPXEArchMatch` | `dhcp_pxe_profile` / `dhcp_pxe_arch_match` | PXE / iPXE per-arch provisioning |
 | `DHCPPhoneProfile` / `DHCPPhoneProfileScope` | `dhcp_phone_profile` / `dhcp_phone_profile_scope` | VoIP phone option profiles |
 | `DHCPObservedResponder` / `DHCPResponderAllowlist` | `dhcp_observed_responder` / `dhcp_responder_allowlist` | rogue-DHCP detection |
+| `DHCPDiscoverRate` | `dhcp_discover_rate` | latest per-MAC / per-relay DISCOVER-rate reading from the agent DISCOVER watch (#4737) |
 | `DHCPFingerprint` | `dhcp_fingerprint` | passive fingerprint records (`dhcp_fingerprint.py`) |
 
 ---
@@ -347,8 +370,9 @@ Permission grammar: [PERMISSIONS.md](PERMISSIONS.md).
 
 | Model | Table | Notes |
 |---|---|---|
+| `Tenant` | `tenant` | multi-tenancy boundary (#4263): unique case-insensitive `name`, optional `customer_id` (`SET NULL`); referenced `RESTRICT` by `ip_space.tenant_id`, `group.tenant_id` and `api_token.tenant_id` |
 | `User` | `user` | unique `username` / `email`; nullable `hashed_password` (external-auth users) |
-| `Group` | `group` | membership container |
+| `Group` | `group` | membership container; optional `tenant_id` binds its members to a tenant (#4263); name unique per tenant |
 | `Role` | `role` | `is_builtin` flag; `permissions` JSONB (`{action, resource_type, resource_id?}`) |
 | `APIToken` | `api_token` | hashed token; `scope`, `allowed_paths`, coarse `scopes`; `user_id` (`CASCADE`), `created_by_user_id` (`RESTRICT`) |
 | `UserSession` | `user_session` | active session rows |
@@ -381,6 +405,7 @@ an endpoint cleans up its mirrored rows).
 | `KubernetesCluster` | `kubernetes_cluster` | nodes / services / LB IPs |
 | `DockerHost` | `docker_host` | container network IPs |
 | `ProxmoxNode` | `proxmox_node` | bridges / SDN VNets / guest IPs |
+| `VSphereTarget` | `vsphere_target` | vCenter VM guest IPs + ESXi hosts named by IP (#4740) |
 | `TailscaleTenant` | `tailscale_tenant` | tailnet device IPs |
 | `UnifiController` | `unifi_controller` | UniFi networks + clients |
 | `CloudEndpoint` | `cloud_endpoint` | AWS / Azure / GCP instance / public / LB IPs |
@@ -388,9 +413,17 @@ an endpoint cleans up its mirrored rows).
 
 The reconciler FKs live on the IPAM rows: e.g.
 `IPAddress.kubernetes_cluster_id`, `docker_host_id`, `proxmox_node_id`,
-`tailscale_tenant_id`, `unifi_controller_id`, `cloud_endpoint_id`,
+`tailscale_tenant_id`, `vsphere_target_id`, `unifi_controller_id`, `cloud_endpoint_id`,
 `opnsense_router_id` (all `CASCADE`), with parallel columns on `IPBlock`
 and `Subnet` where the mirror creates structure.
+
+The commercial-DDI mirror (#4729) is the exception to that last paragraph: it
+mirrors into its own store, never into IPAM. `DDIMirrorTarget`
+(`ddi_mirror_target`: source URL, Fernet-encrypted password, interval, last sync
+state and per-run report) owns `DDIMirrorObject` rows (`ddi_mirror_object`: kind,
+the source's own object ref, name, view, value, comment, extra data) through a
+`CASCADE` FK, unique on `(target_id, kind, source_ref)`. No IPAM / DNS / DHCP
+table carries a column for it.
 
 The NetBox importer (`models` provenance columns, not a continuous
 mirror) and the cloud DNS drivers are documented in

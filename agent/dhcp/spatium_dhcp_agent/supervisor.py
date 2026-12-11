@@ -19,8 +19,10 @@ import structlog
 from .bootstrap import ensure_token
 from .config import AgentConfig
 from .dhcp_fingerprint import DhcpFingerprintShipper
+from .discover_watch import DiscoverWatchShipper
 from .rogue_probe import RogueProbeShipper
 from .ha_status import HAStatusPoller
+from .iface_watch import InterfaceAddressWatcher
 from .heartbeat import HeartbeatClient
 from .leases import LeaseWatcher
 from .log_shipper import LogShipper
@@ -52,7 +54,13 @@ SPOOL_SHARES: dict[str, float] = {
     "mac_sightings": 0.05,
     "fingerprints": 0.04,
     "ra_observations": 0.06,
+    "discover_rates": 0.02,
 }
+
+#: #4737 — a DISCOVER-rate window older than this is no longer evidence of a
+#: flood (the control plane reads only the last few minutes), so a spooled one
+#: is dropped rather than replayed.
+DISCOVER_RATES_MAX_AGE_SECONDS = 900.0
 
 
 def _log_max_age_seconds() -> float | None:
@@ -75,6 +83,8 @@ def build_spool_manager(cfg: AgentConfig) -> SpoolManager:
     manager = SpoolManager(cfg.state_dir)
     for stream, share in SPOOL_SHARES.items():
         age = _log_max_age_seconds() if stream == "dhcp_log" else None
+        if stream == "discover_rates":
+            age = DISCOVER_RATES_MAX_AGE_SECONDS
         manager.declare(stream, share, max_age_seconds=age)
     return manager
 
@@ -119,6 +129,9 @@ def run(cfg: AgentConfig) -> int:
             "ha_peer_ip_changed"
         )
     )
+    # #4428 — Kea binds a socket per interface address at load time and never
+    # again; re-open them when a served interface's address changes.
+    iface_watch = InterfaceAddressWatcher(cfg.kea_config_path, syncer.reopen_sockets)
     leases = LeaseWatcher(cfg, token_ref, heartbeat, spool=spools.get("lease_events"))
     heartbeat.pending_provider = leases.pending_status
     metrics = MetricsPoller(cfg, token_ref, spool=spools.get("metrics"))
@@ -174,12 +187,25 @@ def run(cfg: AgentConfig) -> int:
         )
         log.info("dhcp_ra_sniffer_enabled")
 
+    # Per-MAC / per-relay DISCOVER rate watch (issue #4737) — opt-in for the
+    # same CAP_NET_RAW + scapy reasons as fingerprinting. Counts DISCOVERs per
+    # window and ships the sources above a floor; the control plane's
+    # ``dhcp_discover_flood`` alert decides what is a flood.
+    discover_watch_enabled = os.environ.get("DHCP_DISCOVER_WATCH_ENABLED", "0") == "1"
+    discover_watch: DiscoverWatchShipper | None = None
+    if discover_watch_enabled:
+        discover_watch = DiscoverWatchShipper(
+            cfg, token_ref, spool=spools.get("discover_rates")
+        )
+        log.info("dhcp_discover_watch_enabled")
+
     threads = [
         threading.Thread(target=syncer.run, name="sync", daemon=True),
         threading.Thread(target=heartbeat.run, name="heartbeat", daemon=True),
         threading.Thread(target=leases.run, name="leases", daemon=True),
         threading.Thread(target=ha_poller.run, name="ha-status", daemon=True),
         threading.Thread(target=peer_watcher.run, name="peer-resolve", daemon=True),
+        threading.Thread(target=iface_watch.run, name="iface-watch", daemon=True),
         threading.Thread(target=metrics.run, name="metrics", daemon=True),
         threading.Thread(target=log_shipper.run, name="log-shipper", daemon=True),
     ]
@@ -211,6 +237,12 @@ def run(cfg: AgentConfig) -> int:
                 daemon=True,
             )
         )
+    if discover_watch is not None:
+        threads.append(
+            threading.Thread(
+                target=discover_watch.run, name="discover-watch", daemon=True
+            )
+        )
     for t in threads:
         t.start()
 
@@ -224,6 +256,7 @@ def run(cfg: AgentConfig) -> int:
         leases.stop()
         ha_poller.stop()
         peer_watcher.stop()
+        iface_watch.stop()
         metrics.stop()
         log_shipper.stop()
         if fingerprint_shipper is not None:
@@ -234,6 +267,8 @@ def run(cfg: AgentConfig) -> int:
             mac_sighting_shipper.stop()
         if ra_sniffer_shipper is not None:
             ra_sniffer_shipper.stop()
+        if discover_watch is not None:
+            discover_watch.stop()
 
     signal.signal(signal.SIGTERM, _sig)
     signal.signal(signal.SIGINT, _sig)

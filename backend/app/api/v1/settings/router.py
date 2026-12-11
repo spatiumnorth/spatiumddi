@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import hmac
 import json
 import re
 import uuid
@@ -28,6 +29,8 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
 from app.api.pre_body_auth import PreBodyAuthUploadRoute
+from app.api.tenant_binding import tenant_aware
+from app.config import settings as _app_settings
 from app.core.agent_wake import HOSTCONFIG_ALL, publish_wake
 from app.core.celery_dispatch import dispatch
 from app.core.config_text import has_control_chars, reject_control_chars
@@ -61,6 +64,7 @@ from app.models.settings import (
 )
 from app.services import audit_forward as audit_forward_svc
 from app.services import feature_modules as fm_svc
+from app.services import log_stream_forward
 from app.services.api_token_scopes import token_write
 from app.services.appliance.access import console_only_detail, covers, effective_doors
 from app.services.appliance.apt import (
@@ -165,6 +169,8 @@ class SettingsResponse(BaseModel):
     dhcp_pull_leases_enabled: bool
     dhcp_pull_leases_interval_seconds: int
     dhcp_pull_leases_last_run_at: datetime | None
+    dhcp_health_interval_seconds: int
+    dhcp_mac_blocks_sync_interval_seconds: int
     audit_forward_syslog_enabled: bool
     audit_forward_syslog_host: str
     audit_forward_syslog_port: int
@@ -199,6 +205,7 @@ class SettingsResponse(BaseModel):
     integration_panos_enabled: bool
     integration_fortinet_enabled: bool
     integration_meraki_enabled: bool
+    integration_vsphere_enabled: bool
     domain_whois_interval_hours: int
     # Device profiling — fingerbank API key. Boolean reflects whether
     # an encrypted key is stored; the plaintext is never returned.
@@ -217,7 +224,9 @@ class SettingsResponse(BaseModel):
     # Operator Copilot daily digest (issue #90 Phase 2). When True,
     # a Celery cron at 08:00 UTC rolls up the prior 24 h, sends to
     # the highest-priority enabled AIProvider for an executive
-    # summary, and pushes through audit-forward targets.
+    # summary, and sends it to the enabled audit-forward targets whose
+    # own min_severity / resource_types filters accept an info ai.digest
+    # payload (#5194).
     ai_daily_digest_enabled: bool = False
     # Password policy (issue #70). 0 disables history / max-age; the
     # complexity flags are independently toggleable.
@@ -263,7 +272,7 @@ class SettingsResponse(BaseModel):
     # supervisor cannot pair. OS-appliance control-plane installs self-
     # enable this on first boot; generic Kubernetes/Helm control planes
     # have no such auto-enable, so an operator must flip it on (here or
-    # via the Fleet → Pairing toggle) before an appliance can register.
+    # via the Appliance → Fleet → Pairing codes toggle) before an appliance can register.
     supervisor_registration_enabled: bool = False
     # ── Maintenance mode (issue #57) ──────────────────────────────
     # System-wide read-only switch. ``maintenance_started_at`` is
@@ -466,11 +475,18 @@ def _redact_syslog_target(t: Any) -> dict[str, Any]:
 
 
 def _digest(value: Any) -> str:
-    """Short, non-reversible digest of a stored secret-bearing value."""
+    """Short keyed digest (HMAC-SHA256) of a stored secret-bearing value.
+
+    Keyed from the install secret so equal values give equal digests on one
+    install (change detection) and the digest is not a bare hash of the value.
+    """
     if not value:
         return ""
     raw = value if isinstance(value, bytes) else str(value).encode()
-    return hashlib.sha256(raw).hexdigest()[:16]
+    key = hashlib.sha256(
+        b"spatiumddi:settings-audit-digest:" + _app_settings.secret_key.encode()
+    ).digest()
+    return hmac.new(key, raw, hashlib.sha256).hexdigest()[:16]
 
 
 def _ssh_key_fingerprint(public_key: str) -> str:
@@ -1060,6 +1076,8 @@ SETTINGS_DELEGATE_WRITABLE: frozenset[str] = frozenset(
         "dns_pull_from_server_interval_minutes",
         "dhcp_pull_leases_enabled",
         "dhcp_pull_leases_interval_seconds",
+        "dhcp_health_interval_seconds",
+        "dhcp_mac_blocks_sync_interval_seconds",
         "dhcp_default_lease_time",
         "dhcp_default_domain_name",
         "dhcp_default_domain_search",
@@ -1121,6 +1139,8 @@ class SettingsUpdate(BaseModel):
     dns_pull_from_server_interval_minutes: int | None = None
     dhcp_pull_leases_enabled: bool | None = None
     dhcp_pull_leases_interval_seconds: int | None = None
+    dhcp_health_interval_seconds: int | None = None
+    dhcp_mac_blocks_sync_interval_seconds: int | None = None
     audit_forward_syslog_enabled: bool | None = None
     audit_forward_syslog_host: str | None = None
     audit_forward_syslog_port: int | None = None
@@ -1151,6 +1171,7 @@ class SettingsUpdate(BaseModel):
     integration_panos_enabled: bool | None = None
     integration_fortinet_enabled: bool | None = None
     integration_meraki_enabled: bool | None = None
+    integration_vsphere_enabled: bool | None = None
     domain_whois_interval_hours: int | None = None
     # Device profiling — fingerbank API key. Plaintext on the wire
     # (TLS-protected); empty string clears the stored value. Omit the
@@ -1618,7 +1639,11 @@ class SettingsUpdate(BaseModel):
         """Validate IANA tz name on PUT. Empty string is allowed
         (clears the override). Non-empty must parse via
         ``zoneinfo.ZoneInfo`` — anything else 422s with a clean
-        message instead of waiting for the host runner to bounce."""
+        message instead of waiting for the host runner to bounce.
+
+        A legacy alias (``US/Pacific``) is stored as the canonical name the
+        appliance host applies (``America/Los_Angeles``): the host image has
+        no ``tzdata-legacy`` and would refuse the alias forever (#4416)."""
         if v is None or v == "":
             return v
         try:
@@ -1627,7 +1652,9 @@ class SettingsUpdate(BaseModel):
             ZoneInfo(v)
         except Exception as exc:  # noqa: BLE001 — surface the parse failure
             raise ValueError(f"timezone {v!r} is not a valid IANA tz name: {exc}") from exc
-        return v
+        from app.services.host_timezone import canonical_host_timezone  # noqa: PLC0415
+
+        return canonical_host_timezone(v)
 
     @field_validator("env_banner_bg", "env_banner_fg")
     @classmethod
@@ -1819,6 +1846,15 @@ class SettingsUpdate(BaseModel):
         # Beat ticks every 10 s — anything below that can't be honoured.
         if v is not None and v < 10:
             raise ValueError("Must be >= 10 (Celery beat ticks every 10 seconds)")
+        return v
+
+    @field_validator("dhcp_health_interval_seconds", "dhcp_mac_blocks_sync_interval_seconds")
+    @classmethod
+    def validate_dhcp_agentless_seconds(cls, v: int | None) -> int | None:
+        # Beat ticks every 60 s -- a shorter interval can't be honoured.
+        # Cap at 1 h: slower and a dead server would go unnoticed all day.
+        if v is not None and not (60 <= v <= 3600):
+            raise ValueError("Must be between 60 and 3600 seconds")
         return v
 
     @field_validator("domain_whois_interval_hours")
@@ -2138,6 +2174,42 @@ def _is_section_audited(field: str) -> bool:
     return field in _SECTION_AUDITED_FIELDS or field.startswith(_SECTION_AUDITED_PREFIXES)
 
 
+class SettingsPublicResponse(BaseModel):
+    """What ``GET /settings`` returns to a caller without ``read`` on
+    ``settings``: only the fields the console shell and the ordinary
+    (non-Settings) pages read. An explicit allow-list, so a field added to
+    ``SettingsResponse`` stays admin-only until it is listed here too."""
+
+    app_title: str
+    session_timeout_minutes: int
+    auto_logout_minutes: int
+    utilization_warn_threshold: int
+    utilization_critical_threshold: int
+    utilization_max_prefix_ipv4: int
+    utilization_max_prefix_ipv6: int
+    subnet_tree_default_expanded_depth: int
+    dns_default_ttl: int
+    dns_default_zone_type: str
+    dns_recursive_by_default: bool
+    dhcp_default_dns_servers: list[str]
+    dhcp_default_domain_name: str
+    dhcp_default_domain_search: list[str]
+    dhcp_default_ntp_servers: list[str]
+    dhcp_default_lease_time: int
+    integration_kubernetes_enabled: bool
+    integration_docker_enabled: bool
+    integration_proxmox_enabled: bool
+    integration_tailscale_enabled: bool
+    integration_unifi_enabled: bool
+    integration_cloud_enabled: bool
+    integration_opnsense_enabled: bool
+    integration_netbird_enabled: bool
+    integration_panos_enabled: bool
+    integration_fortinet_enabled: bool
+    integration_meraki_enabled: bool
+    integration_vsphere_enabled: bool
+
+
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
 
@@ -2195,9 +2267,32 @@ async def _settings_response(db: DB, settings: PlatformSettings) -> SettingsResp
     )
 
 
-@router.get("", response_model=SettingsResponse)
-async def get_settings(current_user: CurrentUser, db: DB) -> SettingsResponse:
-    return await _settings_response(db, await _get_or_create(db))
+def _may_read_settings(user: Any) -> bool:
+    # A tenant user never reads the install's settings, whatever role they
+    # hold: they get the reduced public view (#4263).
+    from app.services.tenancy import is_tenant_user
+
+    if is_tenant_user(user):
+        return False
+    return user_has_permission(user, "read", "settings") or user_has_permission(
+        user, "write", "settings"
+    )
+
+
+@router.get("", response_model=SettingsResponse | SettingsPublicResponse)
+@tenant_aware  # a tenant user gets only the reduced public view (_may_read_settings)
+async def get_settings(
+    current_user: CurrentUser, db: DB
+) -> SettingsResponse | SettingsPublicResponse:
+    """The full settings for a caller holding ``read`` (or ``write``, which
+    the Settings page needs to edit) on ``settings``; every other signed-in
+    caller gets the reduced ``SettingsPublicResponse``."""
+    full = await _settings_response(db, await _get_or_create(db))
+    if _may_read_settings(current_user):
+        return full
+    return SettingsPublicResponse.model_validate(
+        full.model_dump(include=set(SettingsPublicResponse.model_fields))
+    )
 
 
 @router.get("/defaults")
@@ -2258,7 +2353,7 @@ async def update_settings(
     # true, POST /appliance/supervisor/register accepts pairing codes; while
     # false it 404s. Opening it widens the appliance-pairing attack surface,
     # so it is superadmin-only — a delegated ``write:settings`` editor must
-    # not be able to flip it. Matches the superadmin-only Fleet → Pairing
+    # not be able to flip it. Matches the superadmin-only Appliance → Fleet → Pairing codes
     # toggle in the UI.
     if "supervisor_registration_enabled" in changes and not is_effective_superadmin(current_user):
         raise HTTPException(
@@ -3059,7 +3154,10 @@ async def update_settings(
 # ── Dedicated resolver endpoints (issue #158) ───────────────────────────────────
 
 
-@router.get("/resolver", response_model=ResolverSettingsResponse)
+@router.get(
+    "/resolver",
+    response_model=ResolverSettingsResponse,
+)
 async def get_resolver_settings(current_user: CurrentUser, db: DB) -> ResolverSettingsResponse:
     """Scoped read of just the appliance DNS-resolver config (issue #158).
 
@@ -3068,6 +3166,11 @@ async def get_resolver_settings(current_user: CurrentUser, db: DB) -> ResolverSe
     ``SettingsResponse`` too); this endpoint exists per the spec so the form
     can fetch just its own state.
     """
+    if not _may_read_settings(current_user):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Permission denied: need 'read' on 'settings'",
+        )
     settings = await _get_or_create(db)
     return ResolverSettingsResponse.model_validate(settings)
 
@@ -3216,6 +3319,9 @@ class OUIStatusResponse(BaseModel):
     interval_hours: int
     last_updated_at: datetime | None
     vendor_count: int
+    # #4800 — the newest failed refresh since the last success, else null.
+    last_error: str | None = None
+    last_error_at: datetime | None = None
 
 
 class OUIRefreshResponse(BaseModel):
@@ -3246,11 +3352,17 @@ class OUITaskStatusResponse(BaseModel):
 async def get_oui_status(current_user: CurrentUser, db: DB) -> OUIStatusResponse:
     ps = await _get_or_create(db)
     count = (await db.execute(select(func.count(OUIVendor.prefix)))).scalar_one()
+    from app.tasks.oui_update import last_failure  # noqa: PLC0415
+
+    failed = await last_failure(db, ps.oui_last_updated_at)
+    nv = (failed.new_value or {}) if failed is not None else {}
     return OUIStatusResponse(
         enabled=ps.oui_lookup_enabled,
         interval_hours=ps.oui_update_interval_hours,
         last_updated_at=ps.oui_last_updated_at,
         vendor_count=int(count),
+        last_error=(nv.get("detail") or nv.get("reason")) if failed is not None else None,
+        last_error_at=failed.timestamp if failed is not None else None,
     )
 
 
@@ -3589,6 +3701,18 @@ class AuditTargetBody(BaseModel):
     # filter
     min_severity: str | None = None
     resource_types: list[str] | None = None
+    # log streams (#4545). Syslog targets only; both off unless asked for.
+    stream_dns_query_log: bool = False
+    stream_dhcp_activity_log: bool = False
+    log_stream_filters: dict[str, list[str]] | None = None
+    dns_query_sample_percent: int = Field(default=100, ge=1, le=100)
+
+    @field_validator("log_stream_filters")
+    @classmethod
+    def _valid_log_stream_filters(
+        cls, v: dict[str, list[str]] | None
+    ) -> dict[str, list[str]] | None:
+        return log_stream_forward.normalize_filters(v)
 
     @field_validator("kind")
     @classmethod
@@ -3653,6 +3777,11 @@ class AuditTargetBody(BaseModel):
             smtp_from_address=self.smtp_from_address,
             smtp_to_addresses=self.smtp_to_addresses,
         )
+        _check_log_streams(
+            self.kind,
+            self.format,
+            self.stream_dns_query_log or self.stream_dhcp_activity_log,
+        )
         if self.kind == "webhook":
             # ``url`` is write-only (#1502): ``None`` keeps the stored URL,
             # so only an explicit blank is refused here. A webhook with no
@@ -3660,6 +3789,21 @@ class AuditTargetBody(BaseModel):
             if self.url is not None and not self.url.strip():
                 raise ValueError("url is required for a webhook target")
         return self
+
+
+def _check_log_streams(kind: str, fmt: str, any_stream: bool) -> None:
+    """A log stream needs a syslog target in a format that carries it (#4545)."""
+    if not any_stream:
+        return
+    if kind != "syslog":
+        raise ValueError(
+            "the DNS query log and DHCP activity log can only be forwarded to a syslog target"
+        )
+    if fmt not in log_stream_forward.STREAM_FORMATS:
+        raise ValueError(
+            f"log streams need one of {list(log_stream_forward.STREAM_FORMATS)} "
+            f"as the format, not {fmt!r}"
+        )
 
 
 def _check_kind_config(
@@ -3742,6 +3886,12 @@ class AuditTargetResponse(BaseModel):
     smtp_reply_to: str
     min_severity: str | None
     resource_types: list[str] | None
+    stream_dns_query_log: bool
+    stream_dhcp_activity_log: bool
+    log_stream_filters: dict[str, list[str]] | None
+    dns_query_sample_percent: int
+    log_stream_dropped_total: int
+    log_stream_last_drop_at: datetime | None
     created_at: datetime
     modified_at: datetime
 
@@ -3772,6 +3922,12 @@ def _target_to_response(t: AuditForwardTarget) -> AuditTargetResponse:
         smtp_reply_to=t.smtp_reply_to or "",
         min_severity=t.min_severity,
         resource_types=t.resource_types,
+        stream_dns_query_log=bool(t.stream_dns_query_log),
+        stream_dhcp_activity_log=bool(t.stream_dhcp_activity_log),
+        log_stream_filters=t.log_stream_filters,
+        dns_query_sample_percent=int(t.dns_query_sample_percent or 100),
+        log_stream_dropped_total=int(t.log_stream_dropped_total or 0),
+        log_stream_last_drop_at=t.log_stream_last_drop_at,
         created_at=t.created_at,
         modified_at=t.modified_at,
     )
@@ -3797,9 +3953,40 @@ _AUDIT_PLAIN_FIELDS = (
     "smtp_reply_to",
     "min_severity",
     "resource_types",
+    "stream_dns_query_log",
+    "stream_dhcp_activity_log",
+    "log_stream_filters",
+    "dns_query_sample_percent",
 )
 # Columns that are NULL-able; an explicit null on an update clears them.
-_AUDIT_NULLABLE_FIELDS = {"ca_cert_pem", "smtp_to_addresses", "min_severity", "resource_types"}
+_AUDIT_NULLABLE_FIELDS = {
+    "ca_cert_pem",
+    "smtp_to_addresses",
+    "min_severity",
+    "resource_types",
+    "log_stream_filters",
+}
+
+
+def _unused_audit_credentials(kind: str, flavor: str | None) -> tuple[str, ...]:
+    """The stored-credential columns a target's kind and flavor never use.
+
+    Syslog uses none. A webhook uses the URL, and the Authorization header
+    only under the generic flavor (Slack / Teams / Discord send none, see
+    ``audit_forward``). SMTP uses the password alone. The form draws a
+    credential only under the variant that uses it, so one left behind by a
+    switch could be neither seen, removed nor re-entered (#5137, #5136).
+    """
+    if kind == "webhook":
+        used = {"url_encrypted"}
+        if (flavor or "generic") == "generic":
+            used.add("auth_header_encrypted")
+    elif kind == "smtp":
+        used = {"smtp_password_encrypted"}
+    else:
+        used = set()
+    all_cols = ("url_encrypted", "auth_header_encrypted", "smtp_password_encrypted")
+    return tuple(c for c in all_cols if c not in used)
 
 
 def _apply_body(t: AuditForwardTarget, body: AuditTargetBody) -> None:
@@ -3824,6 +4011,34 @@ def _apply_body(t: AuditForwardTarget, body: AuditTargetBody) -> None:
     t.auth_header_encrypted = apply_write_only(t.auth_header_encrypted, body.auth_header)
     if body.smtp_password is not None:
         t.smtp_password_encrypted = encrypt_str(body.smtp_password) if body.smtp_password else None
+    # A target never keeps a credential its kind / flavor does not use
+    # (#5137): a switch drops it here, so the destination-move check below
+    # asks only for the credential the dialog still draws (#5136).
+    for col in _unused_audit_credentials(t.kind, t.webhook_flavor):
+        setattr(t, col, None)
+
+
+def _drop_streams_on_switch(t: AuditForwardTarget, body: AuditTargetUpdate) -> None:
+    """Turn the log streams off when a switch moves the target off them.
+
+    A kind other than syslog, or a format that cannot carry a stream, is
+    refused while a stream is on (#4545), and the dialog hides the stream
+    boxes for any other kind and disables them for such a format, so a
+    switch could only be saved by switching back first (#5136). A switch the
+    body makes now also turns off each stored stream the body does not name;
+    a stream the body itself turns on is still refused. Only the body is
+    changed here: the row is written by :func:`_apply_body`, after the check.
+    """
+    sent = body.model_fields_set
+    if not {"kind", "format"} & sent:
+        return
+    kind = body.kind if "kind" in sent else t.kind
+    fmt = body.format if "format" in sent else t.format
+    if kind == "syslog" and fmt in log_stream_forward.STREAM_FORMATS:
+        return
+    for field in ("stream_dns_query_log", "stream_dhcp_activity_log"):
+        if field not in sent and getattr(t, field):
+            setattr(body, field, False)
 
 
 def _check_merged_target(t: AuditForwardTarget, body: AuditTargetUpdate) -> None:
@@ -3844,6 +4059,7 @@ def _check_merged_target(t: AuditForwardTarget, body: AuditTargetUpdate) -> None
             raise HTTPException(status_code=422, detail=f"{field} may not be null")
     to_addrs = merged("smtp_to_addresses")
     kind = merged("kind")
+    flavor = merged("webhook_flavor")
     try:
         _check_kind_config(
             kind,
@@ -3854,6 +4070,14 @@ def _check_merged_target(t: AuditForwardTarget, body: AuditTargetUpdate) -> None
             smtp_port=int(merged("smtp_port") or 0),
             smtp_from_address=merged("smtp_from_address") or "",
             smtp_to_addresses=list(to_addrs) if to_addrs else None,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        _check_log_streams(
+            kind,
+            merged("format"),
+            bool(merged("stream_dns_query_log") or merged("stream_dhcp_activity_log")),
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -3871,14 +4095,28 @@ def _check_merged_target(t: AuditForwardTarget, body: AuditTargetUpdate) -> None
             carried,
             destination=(),
             replaced=("url",),
-            secrets={"auth_header": t.auth_header_encrypted},
+            secrets={
+                "auth_header": (
+                    t.auth_header_encrypted
+                    if "auth_header_encrypted" not in _unused_audit_credentials(kind, flavor)
+                    else None
+                )
+            },
         )
     elif kind == "smtp":
+        # Dropping to ``none`` sends the stored password unprotected, so it is
+        # treated as a move of the credential, like a new host.
+        weakened = (
+            ("smtp_security",)
+            if carried.get("smtp_security") == "none" and (t.smtp_security or "starttls") != "none"
+            else ()
+        )
         require_secret_with_destination_change(
             t,
             carried,
-            destination=("smtp_host", "smtp_port"),
+            destination=("smtp_host", "smtp_port", *weakened),
             secrets={"smtp_password": t.smtp_password_encrypted},
+            transport=weakened,
         )
 
 
@@ -3943,6 +4181,10 @@ def _forward_snapshot(t: AuditForwardTarget) -> dict:
         "smtp_reply_to": t.smtp_reply_to,
         "min_severity": t.min_severity,
         "resource_types": t.resource_types,
+        "stream_dns_query_log": t.stream_dns_query_log,
+        "stream_dhcp_activity_log": t.stream_dhcp_activity_log,
+        "log_stream_filters": t.log_stream_filters,
+        "dns_query_sample_percent": t.dns_query_sample_percent,
     }
 
 
@@ -3993,6 +4235,7 @@ async def create_audit_target(
     try:
         await db.commit()
         targets_cache.invalidate()
+        log_stream_forward.invalidate()
     except Exception as exc:  # noqa: BLE001 — name collisions land here
         await db.rollback()
         raise HTTPException(
@@ -4016,12 +4259,14 @@ async def update_audit_target(
     if row is None:
         raise HTTPException(status_code=404, detail="Target not found")
     old_value = _forward_snapshot(row)
+    _drop_streams_on_switch(row, body)
     _check_merged_target(row, body)
     _apply_body(row, body)
     _audit_forward_target(db, current_user, "update", row, old_value=old_value)
     try:
         await db.commit()
         targets_cache.invalidate()
+        log_stream_forward.invalidate()
     except Exception as exc:  # noqa: BLE001
         await db.rollback()
         raise HTTPException(
@@ -4040,6 +4285,7 @@ async def delete_audit_target(target_id: uuid.UUID, current_user: SuperAdmin, db
     await db.delete(row)
     await db.commit()
     targets_cache.invalidate()
+    log_stream_forward.invalidate()
 
 
 @router.post("/audit-forward-targets/{target_id}/test")
@@ -4062,7 +4308,7 @@ async def test_audit_target(
     now = datetime.now(UTC)
     payload: dict[str, Any] = {
         "id": "test-" + str(row.id),
-        "timestamp": now.isoformat() + "Z",
+        "timestamp": now.isoformat().replace("+00:00", "Z"),
         "action": "test_forward",
         "resource_type": "audit_forward_target",
         "resource_id": str(row.id),
@@ -4313,6 +4559,11 @@ _INFLUX_PLAIN_FIELDS = (
 )
 
 
+def _influx_secret_name(version: str) -> str:
+    """The credential a version authenticates with: v1 a password, v2/v3 a token."""
+    return "password" if version == "v1" else "token"
+
+
 def _apply_influx_body(t: InfluxDBTarget, body: InfluxDBTargetBody) -> list[str]:
     """Apply ``body`` to ``t``; return which secrets were set or cleared.
 
@@ -4326,6 +4577,10 @@ def _apply_influx_body(t: InfluxDBTarget, body: InfluxDBTargetBody) -> list[str]
     from app.core.crypto import encrypt_str
 
     sent = body.model_fields_set if isinstance(body, InfluxDBTargetUpdate) else None
+    stored_before = {
+        "password": t.password_encrypted is not None,
+        "token": t.token_encrypted is not None,
+    }
     for field in _INFLUX_PLAIN_FIELDS:
         if sent is not None and field not in sent:
             continue
@@ -4348,6 +4603,18 @@ def _apply_influx_body(t: InfluxDBTarget, body: InfluxDBTargetBody) -> list[str]
     elif body.clear_token and t.token_encrypted:
         t.token_encrypted = None
         secret_changes.append("token_cleared")
+    # A target never keeps the secret its version does not use (#4889): its
+    # form neither shows nor clears it, and the URL-change check only asks for
+    # the one in use. Dropped on every create and update, so a version switch,
+    # a create that carried both, and a row saved before this fix all end up
+    # holding one secret at most.
+    unused = "token" if _influx_secret_name(t.version) == "password" else "password"
+    if f"{unused}_set" in secret_changes:
+        secret_changes.remove(f"{unused}_set")
+    if getattr(t, f"{unused}_encrypted") is not None:
+        setattr(t, f"{unused}_encrypted", None)
+        if stored_before[unused] and f"{unused}_cleared" not in secret_changes:
+            secret_changes.append(f"{unused}_cleared")
     return secret_changes
 
 
@@ -4475,11 +4742,29 @@ async def update_influxdb_target(
         sent_fields["password"] = ""
     if body.clear_token:
         sent_fields["token"] = ""
+    # A switch between v1 and v2/v3 drops the other version's secret (#4889),
+    # so only the secret the target ends up using has to be re-entered.
+    new_version = sent_fields.get("version") or row.version
+    kept = _influx_secret_name(new_version)
     require_secret_with_destination_change(
         row,
         sent_fields,
         destination=("url",),
-        secrets={"password": row.password_encrypted, "token": row.token_encrypted},
+        secrets={
+            name: stored
+            for name, stored in (
+                ("password", row.password_encrypted),
+                ("token", row.token_encrypted),
+            )
+            if name == kept
+        },
+        # A blank never clears here (only the flag does), so it keeps the stored
+        # value and is not a re-entry.
+        blank_keeps=[
+            name
+            for name, cleared in (("password", body.clear_password), ("token", body.clear_token))
+            if not cleared
+        ],
     )
     secret_changes = _apply_influx_body(row, body)
     _assert_influx_writable(row)
@@ -4708,6 +4993,27 @@ async def upload_branding_logo(
         )
 
     digest = hashlib.sha256(content).hexdigest()
+
+    # #4272 — read what is stored first, so the audit row can name the logo
+    # being replaced, and so re-uploading the stored bytes is a no-op: no
+    # rewrite, no ``modified_at`` bump, no audit row for a change nobody made.
+    previous = (
+        await db.execute(
+            select(BrandingAsset).where(BrandingAsset.kind == BRANDING_ASSET_KIND_LOGO)
+        )
+    ).scalar_one_or_none()
+    if previous is not None and previous.sha256 == digest:
+        return BrandingLogoInfo(
+            sha256=digest,
+            byte_size=previous.byte_size,
+            media_type=previous.media_type,
+        )
+    old_logo = (
+        {"sha256": previous.sha256, "byte_size": previous.byte_size}
+        if previous is not None
+        else None
+    )
+
     # Upsert rather than read-then-insert: ``kind`` is UNIQUE, so two
     # concurrent uploads would both see no row, both INSERT, and the loser
     # would 500 on uq_branding_asset_kind. ON CONFLICT makes last-write-wins
@@ -4748,6 +5054,7 @@ async def upload_branding_logo(
             resource_id="branding_logo",
             resource_display="Branding logo",
             result="success",
+            old_value=old_logo,
             new_value={"sha256": digest, "byte_size": len(content)},
         )
     )
@@ -4772,6 +5079,7 @@ async def delete_branding_logo(current_user: SuperAdmin, db: DB) -> Response:
         )
     ).scalar_one_or_none()
     if row is not None:
+        removed = {"sha256": row.sha256, "byte_size": row.byte_size}
         await db.delete(row)
         db.add(
             AuditLog(
@@ -4783,6 +5091,7 @@ async def delete_branding_logo(current_user: SuperAdmin, db: DB) -> Response:
                 resource_id="branding_logo",
                 resource_display="Branding logo",
                 result="success",
+                old_value=removed,
             )
         )
         await db.commit()

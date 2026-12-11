@@ -423,6 +423,70 @@ def _user_rbac_allows(
     return False
 
 
+#: Resource types a wildcard grant does NOT reach. Reading one needs a superadmin
+#: or a grant that names the type itself, so the builtin Viewer (``read *``) and
+#: any other wildcard role is refused. The E911 resolution trail holds per-call
+#: location history about named people (#3598), which a blanket read must not
+#: open.
+EXPLICIT_GRANT_ONLY_TYPES: frozenset[str] = frozenset({"e911_resolution_log"})
+
+
+def explicit_grant_allows(user: User, action: str, resource_type: str) -> bool:
+    """``user_has_permission`` without wildcard ``resource_type`` matching.
+
+    A superadmin passes. Anyone else needs a role permission or live time-bound
+    grant whose ``resource_type`` is exactly ``resource_type`` (a ``"*"``
+    resource type never counts) and whose action covers ``action``. An API
+    token's narrowing is still applied on top, via :func:`user_has_permission`.
+    """
+    if not user.is_active:
+        return False
+    if not user.is_superadmin:
+        named = False
+        for group in user.groups:
+            for role in group.roles:
+                for perm in role.permissions or []:
+                    if (
+                        isinstance(perm, dict)
+                        and perm.get("resource_type") == resource_type
+                        and _action_matches(perm.get("action", ""), action)
+                        and _resource_id_matches(perm.get("resource_id"), None)
+                    ):
+                        named = True
+        for grant in getattr(user, "_active_time_bound_grants", None) or []:
+            if (
+                getattr(grant, "resource_type", "") == resource_type
+                and _action_matches(getattr(grant, "action", ""), action)
+                and _resource_id_matches(getattr(grant, "resource_id", None), None)
+            ):
+                named = True
+        if not named:
+            return False
+    return user_has_permission(user, action, resource_type)
+
+
+def require_explicit_resource_permission(resource_type: str) -> Callable[..., Awaitable[User]]:
+    """Like :func:`require_resource_permission` (method-derived action) but the
+    grant must name ``resource_type`` (see :func:`explicit_grant_allows`)."""
+
+    async def _dep(
+        request: Request,
+        current_user: CurrentUser,
+        db: Annotated[AsyncSession, Depends(get_db)],
+    ) -> User:
+        action = action_for_request(request)
+        if explicit_grant_allows(current_user, action, resource_type):
+            return current_user
+        await _record_denial(db, current_user, request, action, resource_type, None)
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Permission denied: need '{action}' on '{resource_type}'",
+        )
+
+    _dep.spatium_requires = ("method", [resource_type])  # type: ignore[attr-defined]
+    return _dep
+
+
 def effective_grants(user: User) -> list[dict]:
     """Assemble the deduped, effective permission triples ``user`` resolves to.
 
@@ -620,9 +684,18 @@ async def _record_denial(
     action: str,
     resource_type: str,
     resource_id: str | None,
+    audit_resource_type: str | None = None,
 ) -> None:
-    """Write a `denied` audit row. Best-effort — never raises."""
+    """Write a `denied` audit row. Best-effort — never raises.
+
+    ``audit_resource_type`` (#4718) is the type the refused route's own change
+    rows are written under, when it differs from the permission's
+    ``resource_type`` (``dns_group`` gates what is audited as
+    ``dns_server_group``): the row then lists with them under the Resource
+    filter. ``error_detail`` keeps the permission's own name.
+    """
     note_denial_audited()
+    row_type = audit_resource_type or resource_type
     try:
         db.add(
             AuditLog(
@@ -632,9 +705,9 @@ async def _record_denial(
                 source_ip=get_trusted_client_ip(request),
                 user_agent=clean_user_agent(request.headers.get("user-agent")),
                 action=action,
-                resource_type=resource_type,
+                resource_type=row_type,
                 resource_id=resource_id or "",
-                resource_display=f"{resource_type}:{resource_id or '*'}",
+                resource_display=f"{row_type}:{resource_id or '*'}",
                 result="denied",
                 error_detail=f"permission denied ({action} on {resource_type})",
             )
@@ -917,11 +990,18 @@ def gate_actions(request: Request) -> tuple[str, ...]:
     return (action,) if method_action == action else (action, method_action)
 
 
+# ``(resource_type, list_route(s), read_routes, write_routes)`` — see
+# :func:`_instance_scoped_admit`. The collection half is one route or a set of
+# them (#43: ``GET /subnets/capacity-forecast`` is a second subnet collection).
+InstanceRoutes = tuple[str, str | frozenset[str], frozenset[str], frozenset[str]]
+
+
 def require_resource_permission(
     resource_type: str,
-    instance_routes: tuple[str, str, frozenset[str], frozenset[str]] | None = None,
+    instance_routes: InstanceRoutes | None = None,
     instance_param: str | None = None,
     prefix: str | None = None,
+    audit_resource_type: str | None = None,
 ) -> Callable[..., Awaitable[User]]:
     """Router-level dependency that enforces permissions by HTTP method.
 
@@ -940,6 +1020,11 @@ def require_resource_permission(
     routes naming it in their path, and on the collection route, whose handler
     must narrow its rows (see :func:`_instance_scoped_admit`). ``prefix`` is the
     router's mount point (``/customers``) the route templates are relative to.
+
+    ``audit_resource_type`` (#4718) names the type the router's change rows are
+    audited under, for a router gated on a different permission type (the DHCP
+    server-group routes: gated on ``dhcp_server``, audited as
+    ``dhcp_server_group``), so a refusal lists with the changes.
     """
 
     async def _dep(
@@ -964,7 +1049,15 @@ def require_resource_permission(
             )
         ):
             return current_user
-        await _record_denial(db, current_user, request, action, resource_type, None)
+        await _record_denial(
+            db,
+            current_user,
+            request,
+            action,
+            resource_type,
+            None,
+            audit_resource_type=audit_resource_type,
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"Permission denied: need '{action}' on '{resource_type}'",
@@ -1104,7 +1197,7 @@ def _instance_scoped_admit(
     request: Request,
     user: User,
     action: str,
-    instance_routes: dict[str, tuple[str, str, frozenset[str], frozenset[str]]],
+    instance_routes: dict[str, InstanceRoutes],
     prefix: str = "/ipam",
 ) -> bool:
     """True when ``user`` holds ``action`` on the ONE resource the route's path
@@ -1119,15 +1212,16 @@ def _instance_scoped_admit(
 
     * ``read_routes`` / ``write_routes``: admitted when the caller holds the
       method's action on the resource the path names.
-    * ``list_route``: the type's collection, admitted for a ``read`` when the
-      caller holds any read grant on the type; its handler must narrow the
-      rows to the granted ones.
+    * ``list_route``: the type's collection (or a set of collection routes),
+      admitted for a ``read`` when the caller holds any read grant on the
+      type; each handler must narrow the rows to the granted ones.
     """
     key = request_route_key(request, prefix)
     for pname, (rtype, list_route, read_routes, write_routes) in instance_routes.items():
         raw = request.path_params.get(pname)
         if raw is None:
-            if action == "read" and key == list_route and _has_any_read_grant(user, rtype):
+            lists = {list_route} if isinstance(list_route, str) else list_route
+            if action == "read" and key in lists and _has_any_read_grant(user, rtype):
                 return True
             continue
         try:
@@ -1153,8 +1247,10 @@ def _has_any_read_grant(user: User, resource_type: str) -> bool:
 def require_any_resource_or_scoped(
     unscoped_types: tuple[str, ...],
     scoped_routes: dict[str, frozenset[str]],
-    instance_routes: dict[str, tuple[str, str, frozenset[str], frozenset[str]]] | None = None,
+    instance_routes: dict[str, InstanceRoutes] | None = None,
     route_types: dict[str, tuple[str, ...]] | None = None,
+    audit_types: dict[str, str] | None = None,
+    scoped_read_routes: dict[str, frozenset[str]] | None = None,
 ) -> Callable[..., Awaitable[User]]:
     """Router gate that also admits instance-scoped delegates.
 
@@ -1185,6 +1281,17 @@ def require_any_resource_or_scoped(
     resource on an allow-list of routes that name that resource in their path
     (see :func:`_instance_scoped_admit`), and on its collection route, whose
     handler narrows the rows.
+
+    ``audit_types`` (#4718) maps a route key to the type that route's change
+    rows are audited under, where that is not the permission's type (the plan
+    routes: gated on ``ip_block``, audited as ``subnet_plan``); a refusal on it
+    is written under that type. Used with ``route_types`` only.
+
+    ``scoped_read_routes`` (#5206) maps a type to the ``"GET /path"`` templates
+    that name a child of that type's resources by the child's own id (an
+    address, whose subnet is not in the path), admitted for a ``read`` when the
+    caller holds ANY read grant on the type. Like ``instance_routes``'
+    collection route, the handler must then check the grant against the row.
     """
 
     async def _dep(
@@ -1217,9 +1324,21 @@ def require_any_resource_or_scoped(
             request, current_user, method_action, instance_routes
         ):
             return current_user
+        if method_action == "read" and scoped_read_routes:
+            for rt, routes in scoped_read_routes.items():
+                if key in routes and _has_any_read_grant(current_user, rt):
+                    return current_user
         if route_types is not None:
             first = needed[0] if needed else "*"
-            await _record_denial(db, current_user, request, action, first, None)
+            await _record_denial(
+                db,
+                current_user,
+                request,
+                action,
+                first,
+                None,
+                audit_resource_type=(audit_types or {}).get(key),
+            )
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=(
@@ -1250,7 +1369,9 @@ def require_any_resource_or_scoped(
 
 
 def require_route_types(
-    route_types: dict[str, tuple[str, ...]], prefix: str
+    route_types: dict[str, tuple[str, ...]],
+    prefix: str,
+    audit_types: dict[str, str] | None = None,
 ) -> Callable[..., Awaitable[User]]:
     """Router gate that requires, per route, the method-derived action on
     EVERY type the route serves (#3073).
@@ -1263,6 +1384,11 @@ def require_route_types(
     test walks the route table). Each type is checked with
     :func:`type_level_allows`, so a resource-scoped API token gets
     through on the types its binding covers and the handler narrows it.
+
+    ``audit_types`` (#4718) maps a route key to the resource type that route's
+    change rows are audited under, where that is not the permission's type
+    (``POST /groups``: gated on ``dns_group``, audited as ``dns_server_group``);
+    a refusal on it is written under that type so it lists with the changes.
     """
 
     async def _dep(
@@ -1272,16 +1398,23 @@ def require_route_types(
     ) -> User:
         action = action_for_request(request)
         route = request.scope.get("route")
-        needed = route_types.get(
-            mount_route_key(request.method, getattr(route, "path", "") or "", prefix), ()
-        )
+        key = mount_route_key(request.method, getattr(route, "path", "") or "", prefix)
+        needed = route_types.get(key, ())
         actions = gate_actions(request)
         if needed and all(
             any(type_level_allows(current_user, a, rt) for a in actions) for rt in needed
         ):
             return current_user
         first = needed[0] if needed else "*"
-        await _record_denial(db, current_user, request, action, first, None)
+        await _record_denial(
+            db,
+            current_user,
+            request,
+            action,
+            first,
+            None,
+            audit_resource_type=(audit_types or {}).get(key),
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=(

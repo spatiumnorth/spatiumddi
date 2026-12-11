@@ -1,3 +1,5 @@
+import { countNoun } from "@/lib/count-noun";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router-dom";
@@ -278,7 +280,10 @@ export function DeviceDetailView() {
         )}
 
         {/* Tabs */}
-        <div className="mt-4 -mb-px flex gap-1 border-b">
+        <div
+          className="mt-4 -mb-px flex gap-1 border-b"
+          {...tabListProps("Device sections")}
+        >
           {(
             [
               ["overview", "Overview"],
@@ -291,6 +296,7 @@ export function DeviceDetailView() {
             <button
               key={key}
               type="button"
+              {...tabButtonProps(tab === key)}
               onClick={() => setTab(key)}
               className={`-mb-px border-b-2 px-3 py-1.5 text-sm ${
                 tab === key
@@ -395,13 +401,17 @@ function OverviewTab({
         />
         <Detail
           label="Counts (last poll)"
-          value={`${device.last_poll_arp_count ?? 0} ARP · ${
-            device.last_poll_interface_count ?? 0
-          } interfaces · ${device.last_poll_fdb_count ?? 0} FDB`}
+          value={`${device.last_poll_arp_count ?? 0} ARP · ${countNoun(
+            device.last_poll_interface_count ?? 0,
+            "interface",
+          )} · ${device.last_poll_fdb_count ?? 0} FDB`}
         />
       </Card>
       {device.last_poll_error && (
-        <div className="lg:col-span-2 rounded-md border border-destructive/40 bg-destructive/10 p-4 text-xs text-destructive">
+        <div
+          role="alert"
+          className="lg:col-span-2 rounded-md border border-destructive/40 bg-destructive/10 p-4 text-xs text-destructive"
+        >
           <div className="mb-1 inline-flex items-center gap-1.5 font-semibold">
             <AlertTriangle className="h-3.5 w-3.5" /> Last poll error
           </div>
@@ -1151,7 +1161,10 @@ function TestResultBanner({ result }: { result: NetworkTestConnectionResult }) {
     );
   }
   return (
-    <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+    <div
+      role="alert"
+      className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+    >
       <XCircle className="mt-0.5 h-4 w-4 flex-shrink-0" />
       <div className="space-y-0.5">
         <div className="font-medium">

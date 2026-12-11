@@ -18,6 +18,11 @@ import { Modal } from "@/components/ui/modal";
 import { cascadeList } from "@/lib/delete-cascade";
 import { invalidateAfterTrashChange } from "@/lib/trash-invalidate";
 import { ListReadError } from "@/components/ui/list-read-error";
+import {
+  APPROVAL_QUEUED_MESSAGE,
+  CHANGE_REQUEST_QUERY_KEY,
+  handleApprovalQueued,
+} from "@/lib/approvalQueue";
 
 const TYPE_LABELS: Record<TrashEntryType, string> = {
   ip_space: "IP Space",
@@ -97,6 +102,12 @@ function ConfirmRestoreModal({
   // update re-rendered; the dialog unmounts on close, which resets both.
   const [parentLeft, setParentLeft] = useState<string[]>([]);
   const parentLeftRef = useRef<string[]>([]);
+  // What a restore did differently from the delete it undoes, without leaving
+  // a row behind (a reservation published in the subnet's zone because its own
+  // zone is gone, #5215): the server answers it as `warnings`. Kept the same
+  // way as the parent's leftovers, and read from a parent's restore too.
+  const [notes, setNotes] = useState<string[]>([]);
+  const notesRef = useRef<string[]>([]);
 
   const invalidate = () => {
     invalidateAfterTrashChange(qc);
@@ -150,10 +161,17 @@ function ConfirmRestoreModal({
     onSuccess: (res) => {
       invalidate();
       const left = [...(res.skipped ?? []), ...(res.held_back ?? [])];
-      if (left.length === 0 && parentLeftRef.current.length === 0) {
+      if (
+        left.length === 0 &&
+        parentLeftRef.current.length === 0 &&
+        (res.warnings ?? []).length === 0 &&
+        notesRef.current.length === 0
+      ) {
         onClose();
         return;
       }
+      notesRef.current = [...notesRef.current, ...(res.warnings ?? [])];
+      setNotes(notesRef.current);
       setError(null);
       setBlocker(null);
       setCanSkipConflicts(false);
@@ -178,12 +196,17 @@ function ConfirmRestoreModal({
         parentLeftRef.current = [...parentLeftRef.current, ...left];
         setParentLeft(parentLeftRef.current);
       }
+      if ((res.warnings ?? []).length > 0) {
+        notesRef.current = [...notesRef.current, ...(res.warnings ?? [])];
+        setNotes(notesRef.current);
+      }
       mut.mutate(false);
     },
     onError: showError,
   });
   const pending = mut.isPending || parentMut.isPending;
-  const hasLeft = leftBehind !== null || parentLeft.length > 0;
+  const leftRows = [...parentLeft, ...(leftBehind ?? [])];
+  const hasLeft = leftRows.length > 0 || notes.length > 0;
 
   return (
     <Modal title="Restore from trash?" onClose={onClose}>
@@ -214,18 +237,34 @@ function ConfirmRestoreModal({
             gives up the space-y gap above it. */}
         <div role="status" style={hasLeft ? undefined : { marginTop: 0 }}>
           {hasLeft && (
-            <div className="rounded bg-amber-500/15 p-2 text-xs text-amber-800 dark:text-amber-300">
-              {/* No row count: one held-back entry stands for all of a
+            <div className="space-y-2 rounded bg-amber-500/15 p-2 text-xs text-amber-800 dark:text-amber-300">
+              {leftRows.length > 0 && (
+                <div>
+                  {/* No row count: one held-back entry stands for all of a
                 subnet's records ("2 IPAM records of …"), so counting entries
                 would understate what stayed behind (#3188). */}
-              <p className="font-medium">
-                Restored, but these were left in the Trash:
-              </p>
-              <ul className="mt-1 list-disc pl-4">
-                {[...parentLeft, ...(leftBehind ?? [])].map((l, i) => (
-                  <li key={`${i}-${l}`}>{l}</li>
-                ))}
-              </ul>
+                  <p className="font-medium">
+                    Restored, but these were left in the Trash:
+                  </p>
+                  <ul className="mt-1 list-disc pl-4">
+                    {leftRows.map((l, i) => (
+                      <li key={`${i}-${l}`}>{l}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+              {notes.length > 0 && (
+                <div>
+                  <p className="font-medium">
+                    Restored, but not exactly as it was:
+                  </p>
+                  <ul className="mt-1 list-disc pl-4">
+                    {notes.map((l, i) => (
+                      <li key={`${i}-${l}`}>{l}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -311,9 +350,17 @@ function ConfirmPermanentDeleteModal({
 }) {
   const qc = useQueryClient();
   const [error, setError] = useState<string | null>(null);
+  const [queued, setQueued] = useState(false);
   const mut = useMutation({
     mutationFn: () => trashApi.permanentDelete(entry.type, entry.id),
-    onSuccess: () => {
+    onSuccess: (resp) => {
+      // A matching delete approval policy queues the purge (202): say so and
+      // keep the dialog open, or the press looks as if it did nothing.
+      if (handleApprovalQueued(resp)) {
+        setQueued(true);
+        qc.invalidateQueries({ queryKey: CHANGE_REQUEST_QUERY_KEY });
+        return;
+      }
       invalidateAfterTrashChange(qc);
       onClose();
     },
@@ -346,23 +393,34 @@ function ConfirmPermanentDeleteModal({
             {error}
           </p>
         )}
+        {queued && (
+          <p
+            role="status"
+            className="rounded bg-amber-500/15 p-2 text-xs text-amber-800 dark:text-amber-200"
+          >
+            {APPROVAL_QUEUED_MESSAGE} It stays in the Trash until the request is
+            approved in Administration, Change Requests.
+          </p>
+        )}
         <div className="flex justify-end gap-2">
           <button
             onClick={onClose}
             className="rounded-md border px-3 py-1.5 text-sm"
           >
-            Cancel
+            {queued ? "Close" : "Cancel"}
           </button>
-          <button
-            onClick={() => {
-              setError(null);
-              mut.mutate();
-            }}
-            disabled={mut.isPending}
-            className="rounded-md bg-red-600 px-3 py-1.5 text-sm text-white hover:bg-red-700 disabled:opacity-50"
-          >
-            {mut.isPending ? "Deleting…" : "Delete permanently"}
-          </button>
+          {!queued && (
+            <button
+              onClick={() => {
+                setError(null);
+                mut.mutate();
+              }}
+              disabled={mut.isPending}
+              className="rounded-md bg-red-600 px-3 py-1.5 text-sm text-white hover:bg-red-700 disabled:opacity-50"
+            >
+              {mut.isPending ? "Deleting…" : "Delete permanently"}
+            </button>
+          )}
         </div>
       </div>
     </Modal>
@@ -401,6 +459,9 @@ export function TrashPage() {
   const { data, isLoading, isError, error } = useQuery({
     queryKey: ["trash", params],
     queryFn: () => trashApi.list(params),
+    // A delete on any other page adds a row here without touching this cache
+    // (#4872): read every time the page opens, not only once 30 s have passed.
+    refetchOnMount: "always",
   });
 
   const items = data?.items ?? [];
@@ -432,8 +493,14 @@ export function TrashPage() {
 
         <div className="flex flex-wrap items-center gap-3">
           <div className="flex items-center gap-2">
-            <label className="text-xs text-muted-foreground">Type</label>
+            <label
+              htmlFor="trash-type"
+              className="text-xs text-muted-foreground"
+            >
+              Type
+            </label>
             <select
+              id="trash-type"
               className="rounded-md border bg-background px-2 py-1 text-sm"
               value={filterType}
               onChange={(e) => {
@@ -450,8 +517,14 @@ export function TrashPage() {
             </select>
           </div>
           <div className="flex items-center gap-2">
-            <label className="text-xs text-muted-foreground">Since</label>
+            <label
+              htmlFor="trash-since"
+              className="text-xs text-muted-foreground"
+            >
+              Since
+            </label>
             <input
+              id="trash-since"
               type="datetime-local"
               value={filterSince}
               onChange={(e) => {

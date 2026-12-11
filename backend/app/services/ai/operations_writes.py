@@ -36,11 +36,17 @@ from datetime import UTC, datetime
 from ipaddress import ip_network
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.dhcp._audit import write_audit
+from app.api.v1.dns.router import (
+    ENCRYPTED_LISTENER_OPTION_FIELDS as _ENCRYPTED_LISTENER_OPTION_FIELDS,
+)
+from app.api.v1.dns.router import NULLABLE_OPTION_FIELDS as _NULLABLE_OPTION_FIELDS
+from app.api.v1.dns.router import ServerOptionsUpdate as _ServerOptionsUpdate
+from app.api.v1.dns.router import TrustAnchorCreate as _TrustAnchorCreate
 from app.core import maintenance_mode
 from app.core.config_text import has_control_chars, reject_control_chars
 from app.core.permissions import is_effective_superadmin
@@ -53,6 +59,7 @@ from app.services.ai.operations import (
     register,
 )
 from app.services.appliance.syslog import validate_syslog_filter, validate_syslog_host
+from app.services.dns import dnssec_policy_support
 
 # Re-declared here (tiny) rather than imported from the routers, so this
 # module doesn't drag the whole router import graph in at load time.
@@ -1048,6 +1055,12 @@ async def _preview_sign_zone_dnssec(
     pol = ""
     if args.policy_id is not None:
         pol = f" with policy {args.policy_id}"
+        # #4623 — the same refusal the REST sign endpoint makes.
+        msg = await dnssec_policy_support.set_policy_refusal(
+            db, args.group_id, zone, args.policy_id
+        )
+        if msg:
+            return PreviewResult(ok=False, detail=msg)
     return PreviewResult(
         ok=True,
         detail="ready",
@@ -1063,12 +1076,17 @@ async def _apply_sign_zone_dnssec(
     from app.services.dns.record_ops import enqueue_dnssec_op  # noqa: PLC0415
 
     zone = await _dnssec_lookup(db, user, args.group_id, args.zone_id, "dnssec_sign")
-    zone.dnssec_enabled = True
     if args.policy_id is not None:
         pol = await db.get(DNSSECPolicy, args.policy_id)
         if pol is None:
             raise ValueError("DNSSEC policy not found")
+        msg = await dnssec_policy_support.set_policy_refusal(
+            db, args.group_id, zone, args.policy_id
+        )
+        if msg:
+            raise ValueError(msg)
         zone.dnssec_policy_id = args.policy_id
+    zone.dnssec_enabled = True
     await enqueue_dnssec_op(db, zone, "dnssec_sign")
     write_audit(
         db,
@@ -1370,6 +1388,267 @@ register(
         args_model=SetZoneUpdateAclArgs,
         preview=_preview_set_zone_update_acl,
         apply=_apply_set_zone_update_acl,
+        category="dns",
+        requires_superadmin=True,
+    )
+)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# DNS server-group options + DNSSEC trust anchors (#4429)
+# ══════════════════════════════════════════════════════════════════════
+#
+# The REST twins are superadmin-only, and every refusal they make (per-driver
+# gates, transport sanity, the #3560 / #3609 anchor rules) lives in helpers the
+# route and these operations share, so a proposal is refused for what the PUT /
+# POST / DELETE refuses and never stores a value the route would not.
+
+
+def _http_detail(exc: Any) -> str:
+    detail = exc.detail
+    if isinstance(detail, dict):
+        return str(detail.get("message") or detail)
+    return str(detail)
+
+
+class UpdateDnsGroupOptionsArgs(_ServerOptionsUpdate):
+    """The REST ``PUT /dns/groups/{id}/options`` body plus the group.
+
+    Only the fields that are set change. A field whose "unset" is a real value
+    (the RRL / client limits, the TLS certificate, the upstream TLS hostname)
+    goes in ``clear`` to return to its default.
+    """
+
+    group_id: uuid.UUID
+    clear: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Nullable options to clear back to their default: "
+            + ", ".join(_NULLABLE_OPTION_FIELDS)
+            + "."
+        ),
+    )
+
+
+def _options_body(args: UpdateDnsGroupOptionsArgs) -> Any:
+    """The router's validated body. The persisted args hold every field with
+    None for unset, so null means "leave alone" here and ``clear`` is the only
+    way to ask for a clear, which survives the proposal's round-trip."""
+    bad = sorted(set(args.clear) - set(_NULLABLE_OPTION_FIELDS))
+    if bad:
+        raise ValueError(
+            f"cannot clear {', '.join(bad)}; clearable: {list(_NULLABLE_OPTION_FIELDS)}"
+        )
+    data = args.model_dump(exclude_none=True, exclude={"group_id", "clear"})
+    data.update(dict.fromkeys(args.clear))
+    return _ServerOptionsUpdate(**data)
+
+
+async def _preview_update_dns_group_options(
+    db: AsyncSession, user: User, args: UpdateDnsGroupOptionsArgs
+) -> PreviewResult:
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.api.v1.dns import router as dns_router  # noqa: PLC0415
+
+    if (blocked := _superadmin_preview_block(user)) is not None:
+        return blocked
+    try:
+        body = _options_body(args)
+    except ValueError as exc:
+        return PreviewResult(ok=False, detail=str(exc))
+    # Stage inside a savepoint and roll it back: the preview runs the PUT's own
+    # checks, including the ones that need the merged row, and keeps nothing.
+    nested = await db.begin_nested()
+    try:
+        _opts, changes, before = await dns_router._stage_options_update(  # noqa: SLF001
+            args.group_id, body, db
+        )
+        summary = ", ".join(f"{k}: {before.get(k)!r} -> {v!r}" for k, v in sorted(changes.items()))
+    except HTTPException as exc:
+        return PreviewResult(ok=False, detail=_http_detail(exc))
+    finally:
+        await nested.rollback()
+    if not changes:
+        return PreviewResult(ok=False, detail="No option is set; nothing to change.")
+    return PreviewResult(
+        ok=True,
+        detail="ready",
+        preview_text=f"Update DNS server-group options for group {args.group_id}: {summary}",
+    )
+
+
+async def _apply_update_dns_group_options(
+    db: AsyncSession, user: User, args: UpdateDnsGroupOptionsArgs
+) -> dict[str, Any]:
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.api.v1.dns import router as dns_router  # noqa: PLC0415
+    from app.core.agent_wake import collect_wake, dns_group_channel  # noqa: PLC0415
+
+    _require_superadmin(user)
+    body = _options_body(args)
+    try:
+        opts, changes, _before = await dns_router._stage_options_update(  # noqa: SLF001
+            args.group_id, body, db
+        )
+    except HTTPException as exc:
+        raise ValueError(_http_detail(exc)) from exc
+    write_audit(
+        db,
+        user=user,
+        action="update",
+        resource_type="dns_server_options",
+        resource_id=str(opts.id),
+        resource_display=f"options for group {args.group_id}",
+        new_value={"via": "ai_proposal", "changed_fields": sorted(changes)},
+    )
+    collect_wake(dns_group_channel(args.group_id))
+    if any(f in changes for f in _ENCRYPTED_LISTENER_OPTION_FIELDS):
+        await dns_router._collect_appliance_wakes_for_dns_group(db, args.group_id)  # noqa: SLF001
+    await db.commit()
+    return {"group_id": str(args.group_id), "changed_fields": sorted(changes)}
+
+
+register(
+    Operation(
+        name="update_dns_group_options",
+        description="Update a DNS server group's options (ACLs, forwarders, transports, RRL).",
+        args_model=UpdateDnsGroupOptionsArgs,
+        preview=_preview_update_dns_group_options,
+        apply=_apply_update_dns_group_options,
+        category="dns",
+        requires_superadmin=True,
+    )
+)
+
+
+class AddDnsTrustAnchorArgs(_TrustAnchorCreate):
+    """The REST ``POST /dns/groups/{id}/options/trust-anchors`` body plus the group."""
+
+    group_id: uuid.UUID
+
+
+async def _preview_add_dns_trust_anchor(
+    db: AsyncSession, user: User, args: AddDnsTrustAnchorArgs
+) -> PreviewResult:
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.api.v1.dns import router as dns_router  # noqa: PLC0415
+
+    if (blocked := _superadmin_preview_block(user)) is not None:
+        return blocked
+    try:
+        await dns_router._check_trust_anchor_add(  # noqa: SLF001
+            args.group_id, _TrustAnchorCreate(**args.model_dump(exclude={"group_id"})), db
+        )
+    except HTTPException as exc:
+        return PreviewResult(ok=False, detail=_http_detail(exc))
+    kind = "initial-key" if args.is_initial_key else "static-key"
+    return PreviewResult(
+        ok=True,
+        detail="ready",
+        preview_text=(
+            f"Add {kind} trust anchor {args.zone_name} (key tag {args.key_tag}, "
+            f"algorithm {args.algorithm}) to DNS group {args.group_id}"
+        ),
+    )
+
+
+async def _apply_add_dns_trust_anchor(
+    db: AsyncSession, user: User, args: AddDnsTrustAnchorArgs
+) -> dict[str, Any]:
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.api.v1.dns import router as dns_router  # noqa: PLC0415
+
+    _require_superadmin(user)
+    try:
+        anchor = await dns_router._stage_trust_anchor_add(  # noqa: SLF001
+            args.group_id,
+            _TrustAnchorCreate(**args.model_dump(exclude={"group_id"})),
+            db,
+            user,
+        )
+    except HTTPException as exc:
+        raise ValueError(_http_detail(exc)) from exc
+    await db.commit()
+    return {
+        "id": str(anchor.id),
+        "group_id": str(args.group_id),
+        "zone_name": anchor.zone_name,
+        "key_tag": anchor.key_tag,
+    }
+
+
+register(
+    Operation(
+        name="add_dns_trust_anchor",
+        description="Add a DNSSEC trust anchor to a DNS server group (BIND9).",
+        args_model=AddDnsTrustAnchorArgs,
+        preview=_preview_add_dns_trust_anchor,
+        apply=_apply_add_dns_trust_anchor,
+        category="dns",
+        requires_superadmin=True,
+    )
+)
+
+
+class DeleteDnsTrustAnchorArgs(BaseModel):
+    group_id: uuid.UUID
+    anchor_id: uuid.UUID
+
+
+async def _preview_delete_dns_trust_anchor(
+    db: AsyncSession, user: User, args: DeleteDnsTrustAnchorArgs
+) -> PreviewResult:
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.api.v1.dns import router as dns_router  # noqa: PLC0415
+
+    if (blocked := _superadmin_preview_block(user)) is not None:
+        return blocked
+    try:
+        anchor = await dns_router._load_deletable_trust_anchor(  # noqa: SLF001
+            args.group_id, args.anchor_id, db
+        )
+    except HTTPException as exc:
+        return PreviewResult(ok=False, detail=_http_detail(exc))
+    return PreviewResult(
+        ok=True,
+        detail="ready",
+        preview_text=(
+            f"Delete trust anchor {anchor.zone_name} (key tag {anchor.key_tag}) "
+            f"from DNS group {args.group_id}"
+        ),
+    )
+
+
+async def _apply_delete_dns_trust_anchor(
+    db: AsyncSession, user: User, args: DeleteDnsTrustAnchorArgs
+) -> dict[str, Any]:
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.api.v1.dns import router as dns_router  # noqa: PLC0415
+
+    _require_superadmin(user)
+    try:
+        anchor = await dns_router._stage_trust_anchor_delete(  # noqa: SLF001
+            args.group_id, args.anchor_id, db, user
+        )
+    except HTTPException as exc:
+        raise ValueError(_http_detail(exc)) from exc
+    await db.commit()
+    return {"id": str(args.anchor_id), "zone_name": anchor.zone_name, "deleted": True}
+
+
+register(
+    Operation(
+        name="delete_dns_trust_anchor",
+        description="Delete a DNSSEC trust anchor from a DNS server group.",
+        args_model=DeleteDnsTrustAnchorArgs,
+        preview=_preview_delete_dns_trust_anchor,
+        apply=_apply_delete_dns_trust_anchor,
         category="dns",
         requires_superadmin=True,
     )
@@ -2290,6 +2569,136 @@ register(
 
 
 # ══════════════════════════════════════════════════════════════════════
+# phpIPAM IPAM import (commit) — live-pull one-shot migration (#4734)
+# ══════════════════════════════════════════════════════════════════════
+#
+# Sister of the NetBox import above, the same pipeline behind it: the apply
+# pulls from the operator-typed phpIPAM URL and commits in one go; the preview
+# shows the would-import counts. Seeds IPAM rows only, so no agent wake.
+
+
+class CommitPhpipamImportArgs(BaseModel):
+    base_url: str = Field(description="phpIPAM base URL, e.g. https://ipam.example.com")
+    app_id: str = Field(description="The phpIPAM API application id.")
+    token: str | None = Field(default=None, description="App code (not persisted).")
+    username: str | None = Field(default=None, description="Alternative to token.")
+    password: str | None = Field(default=None, description="Alternative to token (not persisted).")
+    verify_tls: bool = True
+    space_strategy: Literal["per_section", "single"] = Field(
+        default="per_section",
+        description=(
+            "'per_section' makes one IPSpace per phpIPAM section; "
+            "'single' collapses everything into target_space_id."
+        ),
+    )
+    target_space_id: uuid.UUID | None = Field(
+        default=None, description="Target IP space when space_strategy='single'."
+    )
+    section_ids: list[int] | None = Field(
+        default=None, max_length=1000, description="Only these phpIPAM section ids."
+    )
+    family: Literal[4, 6] | None = Field(default=None, description="Address family filter.")
+    within_include: str | None = Field(
+        default=None, max_length=64, description="Only subnets within (and including) this CIDR."
+    )
+
+    @model_validator(mode="after")
+    def _one_credential(self) -> CommitPhpipamImportArgs:
+        if not self.token and not (self.username and self.password):
+            raise ValueError("provide an app-code token, or a username and password")
+        return self
+
+
+async def _phpipam_import_pull(db: AsyncSession, args: CommitPhpipamImportArgs) -> Any:
+    """Live-pull the phpIPAM install into an ImportPreview (conflicts attached
+    by the service's own preview). Raises ValueError with operator-facing text."""
+    from app.services.phpipam_import import (  # noqa: PLC0415
+        PhpipamClientError,
+        preview_phpipam_import,
+    )
+
+    try:
+        return await preview_phpipam_import(
+            db,
+            base_url=args.base_url,
+            app_id=args.app_id,
+            token=args.token,
+            username=args.username,
+            password=args.password,
+            verify_tls=args.verify_tls,
+            space_strategy=args.space_strategy,
+            target_space_id=args.target_space_id,
+            filters={
+                "section_ids": args.section_ids,
+                "family": args.family,
+                "within_include": args.within_include,
+            },
+        )
+    except PhpipamClientError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+async def _preview_commit_phpipam_import(
+    db: AsyncSession, user: User, args: CommitPhpipamImportArgs
+) -> PreviewResult:
+    if (block := _superadmin_preview_block(user)) is not None:
+        return block
+    if args.space_strategy == "single" and args.target_space_id is None:
+        return PreviewResult(ok=False, detail="space_strategy='single' requires target_space_id")
+    try:
+        preview = await _phpipam_import_pull(db, args)
+    except ValueError as exc:
+        return PreviewResult(ok=False, detail=str(exc))
+    if not (preview.subnets or preview.addresses or preview.blocks):
+        return PreviewResult(ok=False, detail="No IPAM rows found to import from phpIPAM")
+    return PreviewResult(ok=True, detail="ready", preview_text=_netbox_preview_text(preview))
+
+
+async def _apply_commit_phpipam_import(
+    db: AsyncSession, user: User, args: CommitPhpipamImportArgs
+) -> dict[str, Any]:
+    _require_superadmin(user)
+    from app.services.netbox_import import commit_import  # noqa: PLC0415
+
+    preview = await _phpipam_import_pull(db, args)
+    if not (preview.subnets or preview.addresses or preview.blocks):
+        raise ValueError("No IPAM rows found to import from phpIPAM")
+    result = await commit_import(
+        db,
+        preview=preview,
+        conflict_actions={},
+        space_strategy=args.space_strategy,
+        target_space_id=args.target_space_id,
+        default_router_name="Imported VLANs (phpIPAM)",
+        actor=user,
+    )
+    return {
+        "custom_fields_created": result.custom_fields_created,
+        "vrfs_created": result.vrfs_created,
+        "spaces_created": result.spaces_created,
+        "vlans_created": result.vlans_created,
+        "blocks_created": result.blocks_created,
+        "subnets_created": result.subnets_created,
+        "addresses_created": result.addresses_created,
+        "total_skipped": result.total_skipped,
+        "total_failed": result.total_failed,
+    }
+
+
+register(
+    Operation(
+        name="commit_phpipam_import",
+        description="Live-pull + one-shot import of phpIPAM IPAM into native rows.",
+        args_model=CommitPhpipamImportArgs,
+        preview=_preview_commit_phpipam_import,
+        apply=_apply_commit_phpipam_import,
+        category="ipam",
+        requires_superadmin=True,
+    )
+)
+
+
+# ══════════════════════════════════════════════════════════════════════
 # BGP prefix-hijack — allowlist an expected additional origin (#527)
 # ══════════════════════════════════════════════════════════════════════
 
@@ -2366,5 +2775,113 @@ register(
         apply=_apply_allowlist_bgp_origin,
         category="network",
         required_permission=("write", "manage_asns"),
+    )
+)
+
+
+# ══════════════════════════════════════════════════════════════════════
+# Populate IPAM from existing DNS records (#2251)
+# ══════════════════════════════════════════════════════════════════════
+# Creates / links IPAM rows only. No DNS record is written, queued or
+# re-published, so there is no agent config bundle to wake.
+
+
+class PopulateIpamFromDnsArgs(BaseModel):
+    space_id: uuid.UUID | None = Field(default=None, description="Scope: a whole IP space.")
+    block_id: uuid.UUID | None = Field(default=None, description="Scope: a block and its children.")
+    subnet_id: uuid.UUID | None = Field(default=None, description="Scope: one subnet.")
+    zone_ids: list[uuid.UUID] | None = Field(
+        default=None, description="Source DNS zones; omit for every forward zone you can read."
+    )
+    status: Literal["allocated", "reserved", "deprecated"] = "allocated"
+    dynamic_action: Literal["skip", "dhcp", "static"] = Field(
+        default="skip",
+        description=(
+            "Records a DHCP server / client registered dynamically (Windows aging "
+            "timestamp): skip them, import as 'dhcp' rows, or as the chosen static status."
+        ),
+    )
+    link_ptr: bool = True
+
+
+async def populate_ipam_from_dns_plan(db: AsyncSession, user: User, args: PopulateIpamFromDnsArgs):  # type: ignore[no-untyped-def]
+    from app.services.ipam.populate_from_dns import (  # noqa: PLC0415
+        PopulateOptions,
+        build_plan,
+        resolve_subnets,
+    )
+
+    opts = PopulateOptions(
+        zone_ids=args.zone_ids,
+        status=args.status,
+        dynamic_action=args.dynamic_action,
+        link_ptr=args.link_ptr,
+    )
+    subnets = await resolve_subnets(
+        db, space_id=args.space_id, block_id=args.block_id, subnet_id=args.subnet_id
+    )
+    return await build_plan(db, user, subnets, opts), opts
+
+
+async def _preview_populate_ipam_from_dns(
+    db: AsyncSession, user: User, args: PopulateIpamFromDnsArgs
+) -> PreviewResult:
+    from app.services.ipam.populate_from_dns import PopulateError  # noqa: PLC0415
+
+    try:
+        plan, _ = await populate_ipam_from_dns_plan(db, user, args)
+    except PopulateError as exc:
+        return PreviewResult(ok=False, detail=exc.detail)
+    c = plan.counts()
+    todo = c.get("new", 0) + c.get("link", 0)
+    if not todo:
+        return PreviewResult(ok=False, detail="Nothing to create or link from these zones")
+    return PreviewResult(
+        ok=True,
+        detail="ready",
+        preview_text=(
+            f"Create {c.get('new', 0)} and link {c.get('link', 0)} IPAM address(es) from "
+            f"existing DNS records as '{args.status}'; {c.get('conflict', 0)} conflict(s) and "
+            f"{c.get('dynamic', 0)} dynamic record(s) are left alone. No DNS record is written."
+        ),
+    )
+
+
+async def _apply_populate_ipam_from_dns(
+    db: AsyncSession, user: User, args: PopulateIpamFromDnsArgs
+) -> dict[str, Any]:
+    _enforce_declared_gate(user, "populate_ipam_from_dns")
+    from app.services.ipam.populate_from_dns import (  # noqa: PLC0415
+        PopulateError,
+        commit_plan,
+    )
+
+    try:
+        plan, opts = await populate_ipam_from_dns_plan(db, user, args)
+        scope_type, scope_id = (
+            ("subnet", args.subnet_id)
+            if args.subnet_id
+            else ("ip_block", args.block_id) if args.block_id else ("ip_space", args.space_id)
+        )
+        assert scope_id is not None
+        result = await commit_plan(db, user, plan, opts, scope_type=scope_type, scope_id=scope_id)
+    except PopulateError as exc:
+        raise ValueError(exc.detail) from exc
+    await db.commit()
+    return result.as_dict()
+
+
+register(
+    Operation(
+        name="populate_ipam_from_dns",
+        description=(
+            "Create IPAM addresses from A / AAAA records that already exist in DNS and "
+            "link them to those records, writing no DNS (#2251)."
+        ),
+        args_model=PopulateIpamFromDnsArgs,
+        preview=_preview_populate_ipam_from_dns,
+        apply=_apply_populate_ipam_from_dns,
+        category="ipam",
+        required_permission=("write", "subnet"),
     )
 )

@@ -18,15 +18,23 @@ import {
 import { TrendingUp } from "lucide-react";
 
 import { ipamApi } from "@/lib/api";
+import { ListReadError } from "@/components/ui/list-read-error";
 
 const WINDOWS = [30, 90] as const;
 
 export function SubnetUtilizationHistory({ subnetId }: { subnetId: string }) {
   const [days, setDays] = useState<(typeof WINDOWS)[number]>(90);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, error } = useQuery({
     queryKey: ["subnet-utilization-history", subnetId, days],
     queryFn: () => ipamApi.getUtilizationHistory(subnetId, days),
+  });
+
+  const { data: forecast } = useQuery({
+    queryKey: ["subnet-capacity-forecast"],
+    queryFn: () => ipamApi.getCapacityForecasts(),
+    staleTime: 60_000,
+    select: (rows) => rows.find((r) => r.subnet_id === subnetId) ?? null,
   });
 
   const points = (data ?? []).map((p) => ({
@@ -63,10 +71,24 @@ export function SubnetUtilizationHistory({ subnetId }: { subnetId: string }) {
           ))}
         </div>
       </div>
+      {forecast && (
+        <div className="border-b px-4 py-2 text-xs text-muted-foreground">
+          {forecast.days_to_full === 0
+            ? "Full now and still growing."
+            : `Trends to 100% on ${forecast.forecast_full_date} at the current rate (${forecast.days_to_full} days, +${forecast.slope_percent_per_day.toFixed(2)} points/day over the last 30 days).`}
+        </div>
+      )}
       <div className="h-44 px-2 py-3">
         {isLoading ? (
           <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
             Loading…
+          </div>
+        ) : error ? (
+          <div
+            role="alert"
+            className="flex h-full items-center justify-center text-center text-xs"
+          >
+            <ListReadError error={error} what="utilization history" />
           </div>
         ) : points.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-1 text-center text-xs text-muted-foreground">

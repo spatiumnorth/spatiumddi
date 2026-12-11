@@ -1,4 +1,5 @@
 import { poolDeleteSummary } from "@/lib/pool-delete-copy";
+import { Field } from "@/components/ui/field";
 import { useState } from "react";
 import { humanTime } from "../network/_shared";
 import { memberCheckCell } from "@/lib/pool-health";
@@ -18,16 +19,19 @@ import {
   sitesApi,
   type DNSPool,
   type DNSPoolMember,
+  type DNSPoolMemberWrite,
   type DNSPoolWrite,
   type DNSServerGroup,
   type DNSZone,
   type SiteRead,
   formatApiError,
 } from "@/lib/api";
+import { isAxiosError } from "axios";
 import { Modal } from "@/components/ui/modal";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, useFreshRow } from "@/hooks/useFreshRow";
+import { mergeMemberList } from "@/lib/keyedMerge";
 import {
   NEEDS_SUPERADMIN,
   permissionGate,
@@ -195,8 +199,12 @@ export function PoolsView({
           pool={confirmDelete}
           zone={zone}
           onConfirm={() => del.mutate(confirmDelete.id)}
-          onClose={() => setConfirmDelete(null)}
+          onClose={() => {
+            setConfirmDelete(null);
+            del.reset();
+          }}
           pending={del.isPending}
+          error={del.error ? formatApiError(del.error, "Delete failed") : null}
         />
       )}
     </div>
@@ -254,7 +262,7 @@ function PoolCard({
           <p className="mt-0.5 text-xs text-muted-foreground">
             {pool.hc_type === "none"
               ? "No health check — all enabled members rendered"
-              : `${pool.hc_type.toUpperCase()} check${pool.hc_target_port ? ` :${pool.hc_target_port}` : ""}${pool.hc_path && pool.hc_type !== "tcp" ? ` ${pool.hc_path}` : ""} · every ${pool.hc_interval_seconds}s`}
+              : `${pool.hc_type.toUpperCase()} check${pool.hc_target_port ? ` :${pool.hc_target_port}` : pool.hc_type === "https" ? " :443 (default)" : pool.hc_type === "http" ? " :80 (default)" : ""}${pool.hc_path && pool.hc_type !== "tcp" ? ` ${pool.hc_path}` : ""} · every ${pool.hc_interval_seconds}s`}
             {" · "}
             ttl {pool.ttl}s
           </p>
@@ -295,7 +303,9 @@ function PoolCard({
       <div className="px-4 py-2">
         {pool.members.length === 0 ? (
           <p className="text-xs italic text-muted-foreground">
-            No members — edit the pool to add some.
+            {!poolGate.disabled
+              ? "No members — edit the pool to add some."
+              : "No members."}
           </p>
         ) : (
           <table className="w-full text-xs">
@@ -452,8 +462,9 @@ type PoolModalProps = {
 };
 
 // Edit reads the pool (members included) fresh on open, Save sends only the
-// changed pool fields and reconciles members against that read (#3379), so a
-// member added elsewhere since the list loaded is kept.
+// changed pool fields and member changes against that read (#3379), so a
+// member added elsewhere since the list loaded is kept; the API applies them
+// as one all-or-nothing edit (#5262).
 export function PoolModal(props: PoolModalProps) {
   const fresh = useFreshRow(props.pool, () => dnsApi.getPool(props.pool!.id));
   if (fresh.error)
@@ -483,7 +494,12 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
   const [hcType, setHcType] = useState<DNSPoolWrite["hc_type"]>(
     pool?.hc_type ?? "tcp",
   );
-  const [hcPort, setHcPort] = useState(pool?.hc_target_port ?? 80);
+  // #4307 — empty means "the check type's default port" (what the API stores
+  // as null), so it is never shown as, or saved as, a number the operator did
+  // not type. TCP has no default: it needs a port.
+  const [hcPort, setHcPort] = useState<number | null>(
+    pool?.hc_target_port ?? null,
+  );
   const [hcPath, setHcPath] = useState(pool?.hc_path ?? "/");
   const [hcMethod, setHcMethod] = useState(pool?.hc_method ?? "GET");
   const [hcVerifyTls, setHcVerifyTls] = useState(pool?.hc_verify_tls ?? false);
@@ -568,64 +584,119 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
           },
           { ...body },
         );
-        const updated =
-          Object.keys(diff).length === 0
-            ? pool!
-            : await dnsApi.updatePool(pool!.id, diff);
-        // Reconcile members: add new, remove deleted, update existing.
+        // One request, applied all or nothing (#5262): a refused member
+        // leaves the pool exactly as it was, so a second Save is safe.
         const existing = new Map(pool!.members.map((m) => [m.id, m]));
         const desired = new Map(
           members.filter((m) => m.id).map((m) => [m.id!, m]),
         );
+        const removeIds: string[] = [];
+        const updates: Array<{ id: string } & Partial<DNSPoolMemberWrite>> = [];
         for (const [id, m] of existing) {
           if (!desired.has(id)) {
-            await dnsApi.deletePoolMember(id);
-          } else {
-            const d = desired.get(id)!;
-            const dCidrs = parseCidrs(d.servingCidrs);
-            const scopeChanged =
-              dCidrs.join(",") !== (m.serving_cidrs ?? []).join(",") ||
-              (d.siteId ?? null) !== (m.site_id ?? null);
-            if (
-              d.address !== m.address ||
-              d.enabled !== m.enabled ||
-              d.weight !== m.weight ||
-              scopeChanged
-            ) {
-              // Only the member fields the operator changed (#3379), so an
-              // edit to one field cannot undo another made elsewhere.
-              await dnsApi.updatePoolMember(
-                id,
-                changedFields(
-                  {
-                    address: m.address,
-                    enabled: m.enabled,
-                    weight: m.weight,
-                    serving_cidrs: m.serving_cidrs ?? [],
-                    site_id: m.site_id ?? null,
-                  },
-                  {
-                    address: d.address,
-                    enabled: d.enabled,
-                    weight: d.weight,
-                    serving_cidrs: dCidrs,
-                    site_id: d.siteId ?? null,
-                  },
-                ),
+            removeIds.push(id);
+            continue;
+          }
+          const d = desired.get(id)!;
+          // Only the member fields the operator changed (#3379), so an
+          // edit to one field cannot undo another made elsewhere.
+          const fields = changedFields(
+            {
+              address: m.address,
+              enabled: m.enabled,
+              weight: m.weight,
+              serving_cidrs: m.serving_cidrs ?? [],
+              site_id: m.site_id ?? null,
+            },
+            {
+              address: d.address,
+              enabled: d.enabled,
+              weight: d.weight,
+              serving_cidrs: parseCidrs(d.servingCidrs),
+              site_id: d.siteId ?? null,
+            },
+          );
+          if (Object.keys(fields).length > 0) updates.push({ id, ...fields });
+        }
+        const addMembers = members.filter((m) => !m.id);
+        // Both lists are sets and the API stores a list as sent, so apply the
+        // operator's added and removed entries onto a fresh read rather than
+        // sending the list as read at open (#5387).
+        if (
+          diff.hc_expected_status_codes ||
+          updates.some((u) => u.serving_cidrs)
+        ) {
+          let now: DNSPool | undefined;
+          try {
+            now = await dnsApi.getPool(pool!.id);
+          } catch (e) {
+            if (isAxiosError(e) && e.response?.status === 404)
+              throw new Error(
+                "The pool was not found, and may have been deleted. Nothing was saved.",
               );
-            }
+            throw new Error(
+              "Could not re-read the pool to check that nobody else changed its lists, so nothing was saved. Try again.",
+            );
+          }
+          if (!now)
+            throw new Error(
+              "The pool was not found, and may have been deleted.",
+            );
+          if (diff.hc_expected_status_codes) {
+            const merged = mergeMemberList(
+              pool!.hc_expected_status_codes,
+              diff.hc_expected_status_codes,
+              now.hc_expected_status_codes,
+            );
+            if (
+              JSON.stringify(merged) ===
+              JSON.stringify(now.hc_expected_status_codes)
+            )
+              delete diff.hc_expected_status_codes;
+            else diff.hc_expected_status_codes = merged;
+          }
+          for (const u of [...updates]) {
+            if (!u.serving_cidrs) continue;
+            const was = existing.get(u.id)!;
+            const cur = now.members.find((m) => m.id === u.id);
+            if (!cur)
+              throw new Error(
+                `Member ${was.address} was removed by someone else since this dialog opened. Nothing was saved. Close the dialog and open it again to see the current pool.`,
+              );
+            const merged = mergeMemberList(
+              was.serving_cidrs ?? [],
+              u.serving_cidrs,
+              cur.serving_cidrs ?? [],
+            );
+            if (
+              JSON.stringify(merged) === JSON.stringify(cur.serving_cidrs ?? [])
+            )
+              delete u.serving_cidrs;
+            else u.serving_cidrs = merged;
+            if (Object.keys(u).length === 1)
+              updates.splice(updates.indexOf(u), 1);
           }
         }
-        for (const m of members.filter((m) => !m.id)) {
-          await dnsApi.addPoolMember(updated.id, {
+        // Nothing changed: no request, as before.
+        if (
+          Object.keys(diff).length === 0 &&
+          removeIds.length === 0 &&
+          updates.length === 0 &&
+          addMembers.length === 0
+        )
+          return pool!;
+        return dnsApi.editPool(pool!.id, {
+          pool: diff,
+          remove_member_ids: removeIds,
+          update_members: updates,
+          add_members: addMembers.map((m) => ({
             address: m.address,
             weight: m.weight,
             enabled: m.enabled,
             serving_cidrs: parseCidrs(m.servingCidrs),
             site_id: m.siteId,
-          });
-        }
-        return updated;
+          })),
+        });
       }
       const created = await dnsApi.createPool(group.id, zone.id, {
         ...body,
@@ -688,6 +759,9 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
             return;
           }
           const hcError =
+            (hcType === "tcp" && !hcPort
+              ? "A TCP health check needs a target port."
+              : null) ??
             secondsFieldError(
               "Health-check interval",
               hcInterval,
@@ -795,8 +869,17 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
                   type="number"
                   min={1}
                   max={65535}
-                  value={hcPort}
-                  onChange={(e) => setHcPort(parseInt(e.target.value, 10) || 0)}
+                  value={hcPort ?? ""}
+                  placeholder={
+                    hcType === "https"
+                      ? "443 (HTTPS default)"
+                      : hcType === "http"
+                        ? "80 (HTTP default)"
+                        : "required"
+                  }
+                  onChange={(e) =>
+                    setHcPort(parseInt(e.target.value, 10) || null)
+                  }
                   className={inputCls}
                 />
               </Field>
@@ -974,10 +1057,14 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
                 </div>
                 <div className="mt-2 grid grid-cols-2 gap-2">
                   <div className="space-y-1">
-                    <label className="block text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                    <label
+                      htmlFor={`pool-member-cidrs-${idx}`}
+                      className="block text-[10px] font-medium uppercase tracking-wider text-muted-foreground"
+                    >
                       Serving scope — client CIDRs
                     </label>
                     <input
+                      id={`pool-member-cidrs-${idx}`}
                       value={m.servingCidrs}
                       onChange={(e) =>
                         updateMember(idx, { servingCidrs: e.target.value })
@@ -987,10 +1074,14 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
                     />
                   </div>
                   <div className="space-y-1">
-                    <label className="block text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                    <label
+                      htmlFor={`pool-member-site-${idx}`}
+                      className="block text-[10px] font-medium uppercase tracking-wider text-muted-foreground"
+                    >
                       Serving scope — Site
                     </label>
                     <select
+                      id={`pool-member-site-${idx}`}
                       value={m.siteId ?? ""}
                       onChange={(e) =>
                         updateMember(idx, {
@@ -1053,12 +1144,14 @@ export function ConfirmDelete({
   onConfirm,
   onClose,
   pending,
+  error,
 }: {
   pool: DNSPool;
   zone: DNSZone;
   onConfirm: () => void;
   onClose: () => void;
   pending: boolean;
+  error?: string | null;
 }) {
   const fqdn =
     pool.record_name === "@"
@@ -1080,6 +1173,7 @@ export function ConfirmDelete({
             : 0,
         })}
       </p>
+      <FormError className="mt-2 text-sm">{error}</FormError>
       <div className="mt-4 flex justify-end gap-2">
         <button
           type="button"
@@ -1105,23 +1199,3 @@ export function ConfirmDelete({
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
-
-function Field({
-  label,
-  hint,
-  children,
-}: {
-  label: string;
-  hint?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="space-y-1">
-      <label className="block text-xs font-medium text-muted-foreground">
-        {label}
-      </label>
-      {children}
-      {hint && <p className="text-[11px] text-muted-foreground/70">{hint}</p>}
-    </div>
-  );
-}

@@ -2,6 +2,7 @@ import base64
 import binascii
 import re
 import sys
+from typing import Literal
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -115,6 +116,15 @@ class Settings(BaseSettings):
     task_db_command_timeout: float = 120
     task_db_long_command_timeout: float = 900
 
+    # Celery worker child recycling (#4306). A prefork child that grows is
+    # replaced after this many tasks or once its RSS passes the memory cap,
+    # so a slow leak is bounded per child rather than per pod. 0 disables
+    # either one. Memory is in KiB (Celery's unit): 409600 = 400 MiB, well
+    # under the worker's 2Gi pod limit at concurrency 4 (children rest near
+    # 130 MB). Only the worker reads these; beat ignores them.
+    worker_max_tasks_per_child: int = 1000
+    worker_max_memory_per_child_kib: int = 409600
+
     # Redis
     redis_url: str = "redis://redis:6379/0"
     # Redis Sentinel (#272 Phase 3). When ``redis_url`` /
@@ -130,6 +140,12 @@ class Settings(BaseSettings):
     secret_key: str = _SECRET_KEY_DEV_SENTINEL
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 7
+    # Absolute session lifetime (#1252), in days from SIGN-IN. Refresh slides
+    # a session's ``expires_at`` by ``refresh_token_expire_days`` on every
+    # rotation, so without this cap a session that keeps refreshing never
+    # ends. ``0`` disables the cap. Compared against ``UserSession.created_at``,
+    # which rotation carries across (#1241).
+    session_absolute_max_days: int = 30
     credential_encryption_key: str = ""
     # #1358 — the release that FIRST carried ``credential_encryption_key`` on
     # this install, stamped by the Helm chart / appliance firstboot when they
@@ -224,6 +240,18 @@ class Settings(BaseSettings):
     prometheus_metrics_token: str = ""
     # False restores anonymous scraping. Not recommended: see above.
     prometheus_metrics_require_auth: bool = True
+    # #2146 — DNS / DHCP / IPAM business series on /metrics (see
+    # app.services.business_metrics). Served only on an authenticated
+    # scrape, and to an API token only the families its owner may read: the
+    # labels carry subnet CIDRs and space / group / scope / server names.
+    prometheus_business_metrics_enabled: bool = True
+
+    # #4548 — bcrypt hash the first ``admin`` user is created with, instead of
+    # admin / admin plus a forced password change. The appliance installer
+    # collects the web UI password and hands the hash over through the app
+    # Secret; Compose / Helm operators may set it themselves. Only read when
+    # the user table is empty; a value that is not a bcrypt hash is ignored.
+    initial_admin_password_hash: str = ""
 
     # DNS agent
     dns_agent_key: str = ""
@@ -240,6 +268,19 @@ class Settings(BaseSettings):
     # in ``dns_agent_bundle``; this many versions per server are kept (the
     # agent's own N-1 rule, #882), older ones are pruned on store.
     dns_agent_bundle_keep_versions: int = 2
+    # #1111 — DHCP agent bundles are rendered by the worker and stored in
+    # ``dhcp_agent_bundle``. After a commit that dirtied them the render
+    # request is published to the worker (the sweep is the backstop). Off only
+    # for test suites that have no broker.
+    dhcp_agent_bundle_enqueue_renders: bool = True
+    # The worker re-renders every agent server's bundle at least this often
+    # (a render that changes nothing stores nothing): E911 freshness,
+    # observed fingerprints and MAC-block expiry change the bundle without a
+    # write the dirty marking can attribute, so this bounds their latency.
+    dhcp_agent_bundle_refresh_seconds: int = 15
+    # A poll that finds no current stored bundle holds this long for the
+    # worker's render before building one inline, as it always did.
+    dhcp_agent_bundle_inline_grace_seconds: int = 5
     # After a commit that dirtied a bundle, publish the render request to the
     # worker (the 30 s render-missing sweep is the backstop either way). Off
     # only for test suites that have no broker.
@@ -274,6 +315,13 @@ class Settings(BaseSettings):
     # outlives the api's 30 s command_timeout) no replica tries that server
     # again for this long. One attempt per server at a time across replicas.
     dns_agent_bundle_inline_fallback_backoff_seconds: int = 600
+    # A config poll that has run longer than this (a slow inline render) pages
+    # no record ops: the agent's request timeout is 60 s, so past it nobody is
+    # listening and the ops would sit in_flight for the 5 min reset (#5351).
+    # Counted from the request's start, as the agent's timeout is, so it
+    # includes the idle hold: keep it above DNS_AGENT_LONGPOLL_TIMEOUT (30 s)
+    # and below the agent's request timeout; 0 disables.
+    dns_agent_dispatch_deadline_seconds: float = 45.0
 
     # DHCP agent
     dhcp_agent_key: str = ""
@@ -420,6 +468,19 @@ class Settings(BaseSettings):
     # form, whatever this says.
     appliance_legacy_signature_allowed: bool = True
 
+    # Re-registration of an appliance that is already paired returns a fresh
+    # session token, so a supervisor signs it with its own key. This is
+    # separate from the flag above, which covers heartbeat signatures only.
+    #   legacy - an unsigned re-registration is accepted when the appliance
+    #            has never reported that it signs AND its last reported
+    #            supervisor version is older than 1.0.1 (or unknown). Each one
+    #            is recorded in the audit log and counts against the
+    #            registration attempt budget.
+    #   never  - an unsigned re-registration is always refused (the default
+    #            since 1.1.0; 1.0.x defaulted to ``legacy``). Set ``legacy``
+    #            for the upgrade window of a fleet still on older supervisors.
+    appliance_unsigned_register_allowed: Literal["legacy", "never"] = "never"
+
     # #1003 item 2 — the OS installer's "Time source" answer, stamped into
     # the api's environment by spatiumddi-firstboot from the STATE config.
     #
@@ -432,6 +493,14 @@ class Settings(BaseSettings):
     # Space-separated, because that is the shape the installer prompt
     # collects and writes to STATE.
     initial_ntp_servers: str = ""
+    # #4659 — INITIAL ``platform_settings.supervisor_registration_enabled``
+    # on a fresh install (env ``INITIAL_SUPERVISOR_REGISTRATION``). Read only
+    # when the singleton row is first created, like ``initial_ntp_servers``,
+    # so an operator's later choice in Settings is never reverted. Default
+    # off (#1356, #2798): an install meant to take appliance agent nodes sets
+    # it on from the Compose ``.env`` or the Helm ``supervisorRegistration.
+    # initiallyEnabled`` value.
+    initial_supervisor_registration: bool = False
     appliance_version: str = ""
     appliance_hostname: str = ""
     # The k8s node this api pod runs on, from the downward API

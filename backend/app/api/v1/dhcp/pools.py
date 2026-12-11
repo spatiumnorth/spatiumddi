@@ -19,6 +19,7 @@ from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.permissions import require_resource_permission
 from app.core.update_nulls import changed_keys, resolve_update_changes, snapshot
 from app.models.dhcp import DHCPClientClass, DHCPLease, DHCPPool, DHCPScope, DHCPServerGroup
+from app.models.dhcp_device_policy import DHCPDevicePolicy
 from app.models.ipam import IPAddress, Subnet
 from app.services.dhcp.class_refs import (
     generated_class_problem,
@@ -27,6 +28,7 @@ from app.services.dhcp.class_refs import (
     known_class_names,
 )
 from app.services.dhcp.option_validation import normalize_options
+from app.services.dhcp.pool_expansion import suggest_pool_expansion
 from app.services.dhcp.pool_occupancy import (
     PoolOccupancy,
     compute_pool_occupancy_batch,
@@ -68,6 +70,18 @@ def _check_ip_literal(v: str | None) -> str | None:
     return v
 
 
+def _check_pool_type(v: str) -> str:
+    """One rule for create AND edit (#5526). Case and surrounding space are
+    normalised (the console labels the type "Dynamic"), anything else outside
+    ``VALID_POOL_TYPES`` is a 422 naming ``pool_type``. Without it an edit
+    stored "Dynamic" / "" / any word, and every renderer then dropped the
+    pool (Kea) or mis-pushed it (Windows exclusion, FortiGate)."""
+    norm = v.strip().lower()
+    if norm not in VALID_POOL_TYPES:
+        raise ValueError(f"pool_type must be one of {sorted(VALID_POOL_TYPES)}")
+    return norm
+
+
 def _refuse_lease_override(v: int | None) -> int | None:
     if v is not None:
         raise ValueError(LEASE_OVERRIDE_UNSUPPORTED)
@@ -96,9 +110,7 @@ class PoolCreate(BaseModel):
     @field_validator("pool_type")
     @classmethod
     def _p(cls, v: str) -> str:
-        if v not in VALID_POOL_TYPES:
-            raise ValueError(f"pool_type must be one of {sorted(VALID_POOL_TYPES)}")
-        return v
+        return _check_pool_type(v)
 
     @field_validator("lease_time_override")
     @classmethod
@@ -122,6 +134,12 @@ class PoolUpdate(BaseModel):
     @classmethod
     def _ip_literal(cls, v: str | None) -> str | None:
         return _check_ip_literal(v)
+
+    @field_validator("pool_type")
+    @classmethod
+    def _p(cls, v: str | None) -> str | None:
+        # null = leave unchanged; a sent value is held to the create's rule.
+        return None if v is None else _check_pool_type(v)
 
     @field_validator("lease_time_override")
     @classmethod
@@ -209,6 +227,37 @@ def _validate_pd(
     return net, str(net.network_address)
 
 
+async def scope_activation_class_problems(db: AsyncSession, scope: DHCPScope) -> list[str]:
+    """One message per class-restricted pool of ``scope`` whose class no longer
+    renders (#4367). Activation brings the pools back into the rendered config;
+    a class that stopped rendering while the scope was inactive (profile /
+    policy disabled) would leave a pool that matches no client. Shared by the
+    scope update and the Windows cutover, so every door that turns a scope on
+    applies the same rule as the pool API and Restore."""
+    problems: list[str] = []
+    pools = (
+        (
+            await db.execute(
+                select(DHCPPool)
+                .where(DHCPPool.scope_id == scope.id, DHCPPool.class_restriction.is_not(None))
+                .order_by(DHCPPool.start_ip)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for pool in pools:
+        try:
+            await _check_class_family(db, scope, pool.class_restriction)
+        except HTTPException as exc:
+            problems.append(
+                f"pool {pool.start_ip}-{pool.end_ip} is restricted to a client class that is "
+                f"no longer available: {exc.detail} Clear or change the pool's class "
+                "restriction, or re-enable the class's profile, first."
+            )
+    return problems
+
+
 async def _check_class_family(db: AsyncSession, scope: DHCPScope, name: str | None) -> None:
     """422 when a pool restricts to an operator client class its daemon does
     not define (#1229). Kea accepts the reference, so the pool would silently
@@ -233,6 +282,23 @@ async def _check_class_family(db: AsyncSession, scope: DHCPScope, name: str | No
                 status_code=422,
                 detail=f"Client class '{name}' cannot restrict this pool: {problem}, so the pool "
                 "would match no client.",
+            )
+    if cc is None and name.startswith("spatium-device-"):
+        # #4362: the bundle renders enabled device policies only.
+        off = (
+            await db.execute(
+                select(DHCPDevicePolicy.name).where(
+                    DHCPDevicePolicy.group_id == scope.group_id,
+                    DHCPDevicePolicy.class_name == name,
+                    DHCPDevicePolicy.enabled.is_(False),
+                )
+            )
+        ).scalar_one_or_none()
+        if off is not None:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Client class '{name}' cannot restrict this pool: device policy "
+                f"'{off}' is disabled, so the pool would match no client.",
             )
     if (
         cc is None
@@ -642,6 +708,71 @@ async def pool_occupancy(pool_id: uuid.UUID, db: DB, _: CurrentUser) -> PoolOccu
         raise HTTPException(status_code=422, detail=_not_applicable(pool.pool_type))
     occ = (await compute_pool_occupancy_batch(db, [pool]))[pool.id]
     return _occupancy_row(pool, occ, datetime.now(UTC))
+
+
+class PoolExpansionSuggestion(BaseModel):
+    start_ip: str
+    end_ip: str
+    size: int
+    #: ``extends_after`` / ``extends_before`` touch the pool; ``separate`` is a
+    #: free run elsewhere in the subnet (a new pool).
+    kind: str
+    resulting_start: str | None = None
+    resulting_end: str | None = None
+    seen_answering: list[str]
+    seen_answering_count: int
+
+
+class PoolExpansionResponse(BaseModel):
+    pool_id: uuid.UUID
+    scope_id: uuid.UUID
+    subnet: str
+    suggestions: list[PoolExpansionSuggestion]
+
+
+@router.get("/pools/{pool_id}/expansion-suggestions", response_model=PoolExpansionResponse)
+async def pool_expansion_suggestions(
+    pool_id: uuid.UUID,
+    db: DB,
+    _: CurrentUser,
+    limit: int = Query(5, ge=1, le=50),
+    min_size: int = Query(1, ge=1),
+) -> PoolExpansionResponse:
+    """Free ranges to extend or add to a nearly-full pool (#4489). Read-only:
+    ranges touching the pool first, then the largest other free runs, none of
+    which hold an IPAM address, reservation, lease, other pool, the gateway,
+    or the network / broadcast address. Applying one is the normal pool
+    create / update."""
+    pool = await db.get(DHCPPool, pool_id)
+    if pool is None:
+        raise HTTPException(status_code=404, detail="Pool not found")
+    if pool.pool_type != _OCCUPANCY_POOL_TYPE:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Expansion suggestions only apply to dynamic address pools; this one is "
+                f"{pool.pool_type!r}."
+            ),
+        )
+    scope = await db.get(DHCPScope, pool.scope_id)
+    subnet = await db.get(Subnet, scope.subnet_id) if scope is not None else None
+    if scope is None or subnet is None:
+        raise HTTPException(status_code=404, detail="Pool's scope or subnet not found")
+    if ipaddress.ip_network(str(subnet.network), strict=False).version != 4:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Expansion suggestions are IPv4 only: a DHCPv6 pool is a slice of a /64 whose "
+                "free space cannot be enumerated meaningfully (SLAAC hosts never register)."
+            ),
+        )
+    found = await suggest_pool_expansion(db, pool, scope, subnet, limit=limit, min_size=min_size)
+    return PoolExpansionResponse(
+        pool_id=pool.id,
+        scope_id=pool.scope_id,
+        subnet=str(subnet.network),
+        suggestions=[PoolExpansionSuggestion(**vars(x)) for x in found],
+    )
 
 
 # ── Fleet-wide occupancy (issue #942) ────────────────────────────────

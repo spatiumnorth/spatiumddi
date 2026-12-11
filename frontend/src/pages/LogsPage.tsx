@@ -1,9 +1,14 @@
-import { useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { ListEmpty } from "@/components/ui/list-read-error";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { isAxiosError } from "axios";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { useSearchParams } from "react-router-dom";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
+import { usePermissions } from "@/hooks/usePermissions";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
+import { useSessionState } from "@/lib/useSessionState";
 import {
   Activity,
   AlertTriangle,
@@ -22,6 +27,7 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  dnsApi,
   logsApi,
   type AgentLogSource,
   type DhcpAuditDay,
@@ -32,11 +38,14 @@ import {
   type LogSource,
   formatApiError,
 } from "@/lib/api";
+import { formatClientEndpoint } from "@/lib/clientEndpoint";
 import { Modal } from "@/components/ui/modal";
 import { AgentLogScopePicker } from "@/components/AgentLogScopePicker";
 import {
+  ALL_SERVERS,
   type AgentLogSelection,
   defaultSelection,
+  selectionGroupId,
   selectionHost,
   selectionIsValid,
   selectionToScope,
@@ -44,6 +53,19 @@ import {
 import { copyToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import { DNSThreatTab } from "./logs/DNSThreatTab";
+import {
+  ActionFooter,
+  BlockedByLine,
+  ClientPanel,
+  NotFromListNote,
+  UndoBanner,
+} from "./logs/DNSQueryActions";
+import { useDnsQueryTriage, type TriageDone } from "./logs/dnsQueryTriage";
+import {
+  ActiveViewChip,
+  ExportControl,
+  ViewFilter,
+} from "./logs/DNSQueryFilterControls";
 
 /**
  * Logs page — central log viewer.
@@ -156,6 +178,7 @@ export function LogsPage() {
     queryKey: ["logs-sources"],
     queryFn: logsApi.listSources,
     staleTime: 60_000,
+    refetchOnMount: "always",
   });
 
   const {
@@ -167,6 +190,9 @@ export function LogsPage() {
     queryKey: ["logs-agent-sources"],
     queryFn: logsApi.listAgentSources,
     staleTime: 60_000,
+    // A server deleted or lost since the last visit must not still be
+    // offered, or picked, from the cache (#4234).
+    refetchOnMount: "always",
   });
 
   // Filter by tab — audit tab is DHCP-only. The agent tabs filter
@@ -228,7 +254,10 @@ export function LogsPage() {
             Sources
           </button>
         </div>
-        <div className="mt-3 flex flex-wrap gap-1 border-b -mb-4">
+        <div
+          className="mt-3 flex flex-wrap gap-1 border-b -mb-4"
+          {...tabListProps("Log sources")}
+        >
           {dnsTabsShown && (
             <TabButton
               active={tab === "dns-queries"}
@@ -290,10 +319,10 @@ export function LogsPage() {
         <DHCPActivityTab sources={dhcpAgentSources} />
       )}
       {tab === "events" && !awaitingModules && (
-        <EventLogTab sources={tabSources} />
+        <EventLogTab sources={tabSources} error={sourcesError} />
       )}
       {tab === "audit" && dhcpOn && !awaitingModules && (
-        <DhcpAuditTab sources={tabSources} />
+        <DhcpAuditTab sources={tabSources} error={sourcesError} />
       )}
     </div>
   );
@@ -316,6 +345,7 @@ function TabButton({
 }) {
   return (
     <button
+      {...tabButtonProps(active)}
       onClick={onClick}
       title={hint}
       className={cn(
@@ -371,7 +401,14 @@ function EmptyLogsState({ error }: { error?: unknown }) {
 
 // ── Event Log tab ───────────────────────────────────────────────────────────
 
-function EventLogTab({ sources }: { sources: LogSource[] }) {
+function EventLogTab({
+  sources,
+  error,
+}: {
+  sources: LogSource[];
+  /** The Windows source read's error: a refused read is not "none configured" (#5113). */
+  error?: unknown;
+}) {
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [logName, setLogName] = useState<string | null>(null);
   const [maxEvents, setMaxEvents] = useState(100);
@@ -452,15 +489,26 @@ function EventLogTab({ sources }: { sources: LogSource[] }) {
       <div className="flex flex-1 items-center justify-center p-10">
         <div className="max-w-md rounded-lg border border-dashed p-10 text-center">
           <ScrollText className="mx-auto mb-3 h-10 w-10 text-muted-foreground/30" />
-          <p className="text-sm font-medium">No Windows servers configured</p>
-          <p className="mt-2 text-xs text-muted-foreground">
-            The Event Log tab is the Windows Event Viewer surface for the DNS
-            Server / DHCP Server roles — admin + operational events like zone
-            load, scope activation, and AD integration warnings. It requires a
-            Windows DNS or DHCP server registered with WinRM credentials. For
-            BIND9 / PowerDNS / Kea use the <strong>DNS Queries</strong> or{" "}
-            <strong>DHCP Activity</strong> tab instead.
-          </p>
+          {error ? (
+            <p className="text-sm font-medium">
+              <ListReadError error={error} what="Windows log sources" />
+            </p>
+          ) : (
+            <>
+              <p className="text-sm font-medium">
+                No Windows servers configured
+              </p>
+              <p className="mt-2 text-xs text-muted-foreground">
+                The Event Log tab is the Windows Event Viewer surface for the
+                DNS Server / DHCP Server roles — admin + operational events like
+                zone load, scope activation, and AD integration warnings. It
+                requires a Windows DNS or DHCP server registered with WinRM
+                credentials. For BIND9 / PowerDNS / Kea use the{" "}
+                <strong>DNS Queries</strong> or <strong>DHCP Activity</strong>{" "}
+                tab instead.
+              </p>
+            </>
+          )}
         </div>
       </div>
     );
@@ -530,7 +578,10 @@ function EventLogTab({ sources }: { sources: LogSource[] }) {
           {since && (
             <button
               type="button"
-              onClick={() => setSince("")}
+              onClick={(e) => {
+                handOffFocusOnRemove(e.currentTarget);
+                setSince("");
+              }}
               title="Clear since filter"
               className="rounded text-[11px] text-muted-foreground hover:text-foreground"
             >
@@ -584,7 +635,16 @@ const WEEKDAYS: DhcpAuditDay[] = [
   "Sun",
 ];
 
-function DhcpAuditTab({ sources }: { sources: LogSource[] }) {
+export function DhcpAuditTab({
+  sources,
+  error,
+}: {
+  sources: LogSource[];
+  /** The Windows source read's error: a refused read is not "none configured" (#5113). */
+  error?: unknown;
+}) {
+  // Add Server on a DHCP server group is a superadmin's (#4314).
+  const { isSuperadmin } = usePermissions();
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [day, setDay] = useState<DhcpAuditDay | "today">("today");
   const [maxEvents, setMaxEvents] = useState(500);
@@ -658,11 +718,24 @@ function DhcpAuditTab({ sources }: { sources: LogSource[] }) {
       <div className="flex flex-1 items-center justify-center p-10">
         <div className="max-w-md rounded-lg border border-dashed p-10 text-center">
           <FileClock className="mx-auto mb-3 h-10 w-10 text-muted-foreground/30" />
-          <p className="text-sm font-medium">No DHCP servers configured</p>
-          <p className="mt-2 text-xs text-muted-foreground">
-            DHCP audit logs require a Windows DHCP server with WinRM
-            credentials. Register one under DHCP → Server Groups first.
-          </p>
+          {error ? (
+            <p className="text-sm font-medium">
+              <ListReadError error={error} what="Windows DHCP servers" />
+            </p>
+          ) : (
+            <>
+              <p className="text-sm font-medium">
+                No Windows DHCP servers configured
+              </p>
+              <p className="mt-2 text-xs text-muted-foreground">
+                DHCP Audit reads the audit logs of Windows DHCP servers that
+                have WinRM credentials.
+                {isSuperadmin &&
+                  " Register one under DHCP → Server Groups first."}{" "}
+                Kea servers&apos; lease events are on the DHCP Activity tab.
+              </p>
+            </>
+          )}
         </div>
       </div>
     );
@@ -864,7 +937,10 @@ function RefreshButton({
 function QueryErrorBanner({ query }: { query: { error: unknown } }) {
   const detail = formatApiError(query.error, String(query.error));
   return (
-    <div className="m-6 rounded-lg border border-destructive/30 bg-destructive/10 p-4 text-sm text-destructive">
+    <div
+      role="alert"
+      className="m-6 rounded-lg border border-destructive/30 bg-destructive/10 p-4 text-sm text-destructive"
+    >
       <p className="font-medium">Query failed</p>
       <p className="mt-1 whitespace-pre-wrap break-words text-xs">{detail}</p>
     </div>
@@ -1084,13 +1160,31 @@ function formatTime(iso: string): string {
 
 // ── Agent server picker ───────────────────────────────────────────
 
-function EmptyAgentTab({
+export function EmptyAgentTab({
   kind,
   drivers,
 }: {
   kind: "DNS" | "DHCP";
   drivers: string;
 }) {
+  const { can, hasAnyGrantFor } = usePermissions();
+  // A grant scoped to some servers narrows /logs/agent-sources to those
+  // servers, so an empty list for this kind means "none you may read", not
+  // "none exist" (#5113).
+  const narrowed = !can("read", "server") && hasAnyGrantFor("read", "server");
+  if (narrowed) {
+    return (
+      <div className="m-6 rounded-lg border border-dashed p-8 text-center">
+        <p className="text-sm font-medium">
+          Your access does not cover any {kind} server with a SpatiumDDI agent.
+        </p>
+        <p className="mt-2 text-xs text-muted-foreground">
+          Your server permission is limited to specific servers, and none of
+          them is a {kind} server. Ask an administrator for read access to one.
+        </p>
+      </div>
+    );
+  }
   return (
     <div className="m-6 rounded-lg border border-dashed p-8 text-center">
       <p className="text-sm font-medium">
@@ -1116,6 +1210,68 @@ const DHCP_COLS = "grid-cols-[20px_160px_70px_180px_140px_120px_1fr]";
 const DHCP_COLS_SERVER =
   "grid-cols-[20px_160px_130px_70px_180px_140px_120px_1fr]";
 
+/**
+ * The server pick a tab acts on. The pick is kept in sessionStorage so it
+ * survives a switch to another Logs tab and back (only the active tab is
+ * mounted, #4234); a stored pick that no longer names a readable server falls
+ * back to the default, and nothing is read with no sources.
+ */
+function effectiveSelection(
+  picked: AgentLogSelection | null,
+  sources: AgentLogSource[],
+): AgentLogSelection | null {
+  if (sources.length === 0) return null;
+  return selectionIsValid(picked, sources) ? picked : defaultSelection(sources);
+}
+
+/**
+ * Refetch the agent sources each time an agent tab mounts, and report whether
+ * a fetch that STARTED after this mount has settled. The Logs page stays
+ * mounted across a tab switch, so its own read happened once; a server deleted
+ * since would still validate a stored pick from the cache and cost one query
+ * (#4234). The tab reads nothing until this is true.
+ */
+function useFreshAgentSources(): boolean {
+  const [mountedAt] = useState(() => Date.now());
+  const q = useQuery({
+    queryKey: ["logs-agent-sources"],
+    queryFn: logsApi.listAgentSources,
+    staleTime: 60_000,
+    refetchOnMount: "always",
+  });
+  return (
+    !q.isFetching &&
+    (q.dataUpdatedAt >= mountedAt || q.errorUpdatedAt >= mountedAt)
+  );
+}
+
+/** Whether a failed read answered 404: the picked server no longer exists. */
+function isNotFound(err: unknown): boolean {
+  return isAxiosError(err) && err.response?.status === 404;
+}
+
+/**
+ * A read that 404s for a picked server or group means the pick is gone (the
+ * server was deleted or lost its registration after the sources list was
+ * fetched). Clear the stored pick so the tab falls back to the default, and
+ * refresh the list, instead of showing a banner for it (#4234).
+ */
+function useDropGonePick(
+  error: unknown,
+  selection: AgentLogSelection | null,
+  clearPick: () => void,
+) {
+  const qc = useQueryClient();
+  const gone = isNotFound(error) && !!selection && selection !== ALL_SERVERS;
+  useEffect(() => {
+    if (!gone) return;
+    clearPick();
+    void qc.invalidateQueries({ queryKey: ["logs-agent-sources"] });
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- clearPick is a fresh closure each render; `gone` is the trigger
+  }, [gone, selection]);
+  return gone;
+}
+
 /** Whether a response merged more than one server. */
 function coversManyServers(data: { server_ids?: string[] } | undefined) {
   return (data?.server_ids?.length ?? 0) > 1;
@@ -1129,31 +1285,30 @@ function ServerCell({ name }: { name: string }) {
   );
 }
 
-function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
-  const [selection, setSelection] = useState<AgentLogSelection | null>(() =>
-    defaultSelection(sources),
-  );
+export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
+  const ready = useFreshAgentSources();
+  const [pickedSelection, setSelection] =
+    useSessionState<AgentLogSelection | null>("logs-dns-queries-server", null);
+  const selection = effectiveSelection(pickedSelection, sources);
   const [maxEvents, setMaxEvents] = useState(200);
   const [since, setSince] = useState<string>("");
-  const [q, setQ] = useState("");
+  // ``?client=`` / ``?q=`` seed the filters (the details modal's "Copy link
+  // to this filter", #4250). Read once: typing a filter does not rewrite the
+  // URL, so the link is what the operator copies, not a live mirror.
+  const [urlParams] = useSearchParams();
+  const [q, setQ] = useState(() => urlParams.get("q") ?? "");
   const [qtype, setQtype] = useState<string>("");
-  const [clientIp, setClientIp] = useState<string>("");
+  const [clientIp, setClientIp] = useState<string>(
+    () => urlParams.get("client") ?? "",
+  );
   const [view, setView] = useState<string>("");
   const [rcode, setRcode] = useState<string>("");
+  const [answerSource, setAnswerSource] = useState<string>("");
 
-  useEffect(() => {
-    if (sources.length === 0) {
-      setSelection(null);
-      return;
-    }
-    if (!selectionIsValid(selection, sources)) {
-      setSelection(defaultSelection(sources));
-    }
-  }, [sources, selection]);
   const scope = selection ? selectionToScope(selection) : {};
 
   const sinceIso = since ? new Date(since).toISOString() : null;
-  const enabled = !!selection;
+  const enabled = !!selection && ready;
   // A partial address filters as you type; wait for a pause so each
   // keystroke is not its own request (#3171).
   const debouncedClientIp = useDebouncedValue(clientIp);
@@ -1169,6 +1324,7 @@ function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
       debouncedClientIp,
       view,
       rcode,
+      answerSource,
     ],
     queryFn: () =>
       logsApi.dnsQueries({
@@ -1180,6 +1336,7 @@ function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
         client_ip: debouncedClientIp.trim() || null,
         view: view.trim() || null,
         rcode: rcode.trim() || null,
+        answer_source: answerSource || null,
       }),
     enabled,
     staleTime: 5_000,
@@ -1203,6 +1360,22 @@ function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
     retry: false,
   });
 
+  // The group's configured views (#4170) — the DNS page already loads this
+  // under the same key. Only a single group's views make sense to list, so
+  // "All servers" shows no select (an active view still shows as a chip).
+  const viewGroupId = selectionGroupId(selection, sources);
+  const viewsQuery = useQuery({
+    queryKey: ["dns-views", viewGroupId],
+    queryFn: () => dnsApi.listViews(viewGroupId as string),
+    enabled: !!viewGroupId,
+    staleTime: 60_000,
+    retry: false,
+  });
+  const viewNames = (viewsQuery.data ?? []).map((v) => v.name);
+
+  const pickGone = useDropGonePick(dnsQueriesQuery.error, selection, () =>
+    setSelection(null),
+  );
   const events = dnsQueriesQuery.data?.events ?? [];
   const showServer = coversManyServers(dnsQueriesQuery.data);
   const selectedHost = useMemo(
@@ -1226,12 +1399,16 @@ function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
         <label className="flex items-center gap-1.5 text-xs">
           <span className="text-muted-foreground">QType</span>
           <input
+            id="dns-queries-qtype"
             value={qtype}
             onChange={(e) => setQtype(e.target.value.toUpperCase())}
             placeholder="A / AAAA / MX…"
             className="w-24 rounded-md border bg-background px-2 py-1 text-sm"
           />
         </label>
+        {viewNames.length > 0 && (
+          <ViewFilter views={viewNames} value={view} onChange={setView} />
+        )}
         <label className="flex items-center gap-1.5 text-xs">
           <span className="text-muted-foreground">Client IP</span>
           <input
@@ -1260,6 +1437,24 @@ function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
             <option value="UNKNOWN">Unrecorded</option>
           </select>
         </label>
+        {/* Answer-source filter (#4251). Only servers whose log reports it
+            (PowerDNS Authoritative today) have values; BIND9 rows are all
+            "Not reported". */}
+        <label className="flex items-center gap-1.5 text-xs">
+          <span className="text-muted-foreground">Answered by</span>
+          <select
+            value={answerSource}
+            onChange={(e) => setAnswerSource(e.target.value)}
+            className="rounded-md border bg-background px-2 py-1 text-sm"
+          >
+            <option value="">Any</option>
+            <option value="authoritative">Authoritative</option>
+            <option value="cache">Cache</option>
+            <option value="forwarded">Forwarded</option>
+            <option value="recursion">Recursion</option>
+            <option value="unknown">Not reported</option>
+          </select>
+        </label>
         <label className="flex items-center gap-1.5 text-xs">
           <span className="inline-flex items-center gap-1 text-muted-foreground">
             <Calendar className="h-3 w-3" />
@@ -1274,7 +1469,10 @@ function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
           {since && (
             <button
               type="button"
-              onClick={() => setSince("")}
+              onClick={(e) => {
+                handOffFocusOnRemove(e.currentTarget);
+                setSince("");
+              }}
               title="Clear"
               className="rounded p-0.5 text-muted-foreground hover:text-foreground"
             >
@@ -1284,16 +1482,42 @@ function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
         </label>
         <MaxEventsPicker value={maxEvents} onChange={setMaxEvents} />
         <FilterSearch value={q} onChange={setQ} />
+        <ActiveViewChip view={view} onClear={() => setView("")} />
         <div className="ml-auto flex items-center gap-2">
-          {(q || qtype || clientIp || view || rcode || since) && (
+          <ExportControl
+            disabled={!enabled}
+            params={{
+              ...scope,
+              since: sinceIso,
+              q: q.trim() || null,
+              qtype: qtype.trim() || null,
+              client_ip: clientIp.trim() || null,
+              view: view.trim() || null,
+              rcode: rcode.trim() || null,
+              answer_source: answerSource.trim() || null,
+            }}
+          />
+          {(q ||
+            qtype ||
+            clientIp ||
+            view ||
+            rcode ||
+            answerSource ||
+            since) && (
             <button
               type="button"
-              onClick={() => {
+              onClick={(e) => {
+                // This tab draws no table, so hand focus to the first
+                // filter box rather than to the bar around Clear (#5121).
+                handOffFocusOnRemove(e.currentTarget, () =>
+                  document.getElementById("dns-queries-qtype"),
+                );
                 setQ("");
                 setQtype("");
                 setClientIp("");
                 setView("");
                 setRcode("");
+                setAnswerSource("");
                 setSince("");
               }}
               title="Clear all filters"
@@ -1320,7 +1544,9 @@ function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
         onPickRcode={(r) => setRcode(r)}
       />
 
-      {dnsQueriesQuery.isError && <QueryErrorBanner query={dnsQueriesQuery} />}
+      {dnsQueriesQuery.isError && !pickGone && (
+        <QueryErrorBanner query={dnsQueriesQuery} />
+      )}
       {dnsQueriesQuery.isFetching && events.length === 0 && (
         <QueryingIndicator host={selectedHost} />
       )}
@@ -1355,6 +1581,7 @@ function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
                 key={row.id}
                 row={row}
                 showServer={showServer}
+                sources={sources}
                 onFilterClient={(ip) => setClientIp(ip)}
                 onFilterQname={(name) => setQ(name)}
               />
@@ -1415,7 +1642,7 @@ function DNSQueryAnalyticsStrip({
         <span className="text-muted-foreground/70">
           {loading
             ? "computing…"
-            : `${total.toLocaleString()} queries in window`}
+            : `${total.toLocaleString()} ${total === 1 ? "query" : "queries"} in window`}
         </span>
       </div>
       <div className={cn("grid grid-cols-1 gap-3", cols)}>
@@ -1571,28 +1798,35 @@ export function DNSQueryRow({
   showServer = false,
   onFilterClient,
   onFilterQname,
+  sources,
 }: {
   row: DNSQueryLogRow;
   /** Render the Server column (#2120) — the read merged several servers. */
   showServer?: boolean;
+  /** Agent sources, so the details modal can tell which group and driver
+   *  answered the row (#4250). Without it the block actions stay disabled. */
+  sources?: AgentLogSource[];
   onFilterClient?: (ip: string) => void;
   onFilterQname?: (qname: string) => void;
 }) {
-  const [open, setOpen] = useState(false);
+  const { open, setOpen, closeDetails, rowProps } = useRowDetails(
+    `Details for ${row.qname ?? "query"} ${row.qtype ?? ""} from ${row.client_ip ?? "unknown client"}`,
+  );
   return (
     <div
-      className={cn(
-        "grid items-baseline gap-x-3 px-6 py-1 hover:bg-muted/40",
-        showServer ? DNS_COLS_SERVER : DNS_COLS,
-      )}
+      {...rowProps}
+      className={cn(ROW_CLICKABLE_CLS, showServer ? DNS_COLS_SERVER : DNS_COLS)}
     >
       <RowDetailsButton onClick={() => setOpen(true)} />
       {open && (
         <DNSQueryDetailModal
           row={row}
-          onClose={() => setOpen(false)}
+          onClose={closeDetails}
           onFilterClient={onFilterClient}
           onFilterQname={onFilterQname}
+          source={sources?.find(
+            (s) => s.server_id === row.server_id && s.server_kind === "dns",
+          )}
         />
       )}
       <span
@@ -1606,7 +1840,7 @@ export function DNSQueryRow({
         className="truncate font-mono text-[11px]"
         title={
           row.client_ip
-            ? `${row.client_ip}${row.client_port ? `#${row.client_port}` : ""}`
+            ? formatClientEndpoint(row.client_ip, row.client_port)
             : ""
         }
       >
@@ -1638,9 +1872,13 @@ export function DNSQueryRow({
 // ── DHCP Activity tab (Kea log) ───────────────────────────────────
 
 function DHCPActivityTab({ sources }: { sources: AgentLogSource[] }) {
-  const [selection, setSelection] = useState<AgentLogSelection | null>(() =>
-    defaultSelection(sources),
-  );
+  const ready = useFreshAgentSources();
+  const [pickedSelection, setSelection] =
+    useSessionState<AgentLogSelection | null>(
+      "logs-dhcp-activity-server",
+      null,
+    );
+  const selection = effectiveSelection(pickedSelection, sources);
   const [maxEvents, setMaxEvents] = useState(200);
   const [since, setSince] = useState<string>("");
   const [q, setQ] = useState("");
@@ -1649,19 +1887,10 @@ function DHCPActivityTab({ sources }: { sources: AgentLogSource[] }) {
   const [mac, setMac] = useState<string>("");
   const [ip, setIp] = useState<string>("");
 
-  useEffect(() => {
-    if (sources.length === 0) {
-      setSelection(null);
-      return;
-    }
-    if (!selectionIsValid(selection, sources)) {
-      setSelection(defaultSelection(sources));
-    }
-  }, [sources, selection]);
   const scope = selection ? selectionToScope(selection) : {};
 
   const sinceIso = since ? new Date(since).toISOString() : null;
-  const enabled = !!selection;
+  const enabled = !!selection && ready;
   const debouncedMac = useDebouncedValue(mac);
   const debouncedIp = useDebouncedValue(ip);
 
@@ -1694,6 +1923,9 @@ function DHCPActivityTab({ sources }: { sources: AgentLogSource[] }) {
     retry: false,
   });
 
+  const pickGone = useDropGonePick(activityQuery.error, selection, () =>
+    setSelection(null),
+  );
   const events = activityQuery.data?.events ?? [];
   const showServer = coversManyServers(activityQuery.data);
   const selectedHost = useMemo(
@@ -1769,7 +2001,10 @@ function DHCPActivityTab({ sources }: { sources: AgentLogSource[] }) {
           {since && (
             <button
               type="button"
-              onClick={() => setSince("")}
+              onClick={(e) => {
+                handOffFocusOnRemove(e.currentTarget);
+                setSince("");
+              }}
               title="Clear"
               className="rounded p-0.5 text-muted-foreground hover:text-foreground"
             >
@@ -1784,7 +2019,9 @@ function DHCPActivityTab({ sources }: { sources: AgentLogSource[] }) {
         </div>
       </div>
 
-      {activityQuery.isError && <QueryErrorBanner query={activityQuery} />}
+      {activityQuery.isError && !pickGone && (
+        <QueryErrorBanner query={activityQuery} />
+      )}
       {activityQuery.isFetching && events.length === 0 && (
         <QueryingIndicator host={selectedHost} />
       )}
@@ -1836,7 +2073,12 @@ export function DHCPActivityRow({
   /** Render the Server column (#2120) — the read merged several servers. */
   showServer?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const { open, setOpen, closeDetails, rowProps } = useRowDetails(
+    `Details for ${row.code ?? "activity"} ${row.mac_address ?? ""} ${row.ip_address ?? ""}`.replace(
+      /\s+/g,
+      " ",
+    ),
+  );
   const sevCls =
     row.severity === "ERROR" || row.severity === "FATAL"
       ? "text-destructive"
@@ -1847,15 +2089,14 @@ export function DHCPActivityRow({
           : "text-foreground";
   return (
     <div
+      {...rowProps}
       className={cn(
-        "grid items-baseline gap-x-3 px-6 py-1 hover:bg-muted/40",
+        ROW_CLICKABLE_CLS,
         showServer ? DHCP_COLS_SERVER : DHCP_COLS,
       )}
     >
       <RowDetailsButton onClick={() => setOpen(true)} />
-      {open && (
-        <DHCPActivityDetailModal row={row} onClose={() => setOpen(false)} />
-      )}
+      {open && <DHCPActivityDetailModal row={row} onClose={closeDetails} />}
       <span
         className="font-mono tabular-nums text-muted-foreground"
         title={row.ts}
@@ -1897,6 +2138,46 @@ export function DHCPActivityRow({
 // event, and a hover ``title`` is not selectable, not usable on touch
 // and clipped by the browser for long lines. The details button opens
 // every field of the row untruncated, with the raw line copyable.
+
+// Whole-row activation (#4248). A click anywhere on the row opens the
+// details modal, except on a control inside it (the arrow has its own
+// handler) and except when the click ended a text selection. The row is a
+// focusable group (no role=button: it holds the arrow button); Enter / Space open it, and focus returns to it
+// when the modal closes (the shared Modal does not restore focus itself).
+const ROW_CLICKABLE_CLS =
+  "grid cursor-pointer items-baseline gap-x-3 px-6 py-1 hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring";
+
+function useRowDetails(label: string) {
+  const [open, setOpen] = useState(false);
+  const rowRef = useRef<HTMLDivElement>(null);
+  const closeDetails = () => {
+    setOpen(false);
+    rowRef.current?.focus();
+  };
+  const rowProps = {
+    ref: rowRef,
+    role: "group" as const,
+    tabIndex: 0,
+    "aria-label": `${label} (press Enter to open details)`,
+    onClick: (e: React.MouseEvent<HTMLDivElement>) => {
+      if (
+        (e.target as HTMLElement).closest("button, a, input, select, textarea")
+      )
+        return;
+      if (window.getSelection()?.toString()) return;
+      setOpen(true);
+    },
+    onKeyDown: (e: React.KeyboardEvent<HTMLDivElement>) => {
+      // Only the row itself: Enter / Space on an inner control is its own.
+      if (e.target !== e.currentTarget) return;
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        setOpen(true);
+      }
+    },
+  };
+  return { open, setOpen, closeDetails, rowProps };
+}
 
 function RowDetailsButton({ onClick }: { onClick: () => void }) {
   return (
@@ -1998,25 +2279,44 @@ function describeRcode(
   return { label: rcode, note: "" };
 }
 
+const ANSWER_SOURCE_LABELS: Record<string, string> = {
+  authoritative: "Authoritative",
+  cache: "Cache",
+  forwarded: "Forwarded",
+  recursion: "Recursion",
+};
+
 function DNSQueryDetailModal({
   row,
   onClose,
   onFilterClient,
   onFilterQname,
+  source,
 }: {
   row: DNSQueryLogRow;
   onClose: () => void;
   onFilterClient?: (ip: string) => void;
   onFilterQname?: (qname: string) => void;
+  source?: AgentLogSource;
 }) {
+  const triage = useDnsQueryTriage(row, source);
+  const [done, setDone] = useState<TriageDone | null>(null);
   const rcode = row.rcode ?? null;
   const answers = row.answer_count ?? null;
   const result = describeRcode(rcode, answers);
   const client = row.client_ip
-    ? `${row.client_ip}${row.client_port ? `#${row.client_port}` : ""}`
+    ? formatClientEndpoint(row.client_ip, row.client_port)
     : null;
   return (
     <Modal title="DNS query details" onClose={onClose} wide>
+      {done && (
+        <UndoBanner
+          done={done}
+          canDelete={triage.perms.can("delete", "dns_blocklist")}
+          canWrite={triage.perms.can("write", "dns_blocklist")}
+          onChange={setDone}
+        />
+      )}
       <dl className="grid grid-cols-[110px_1fr] gap-x-4 gap-y-2">
         <DetailField label="Timestamp" mono>
           {formatFullTimestamp(row.ts)}
@@ -2053,45 +2353,49 @@ function DNSQueryDetailModal({
               {result.note}
             </span>
           )}
+          <BlockedByLine triage={triage} />
+          <NotFromListNote triage={triage} rcode={rcode} />
         </DetailField>
         <DetailField label="Answers" mono>
           {answers ?? <Missing />}
+        </DetailField>
+        <DetailField label="Answered by">
+          {row.answer_source ? (
+            <span data-testid="dns-answer-source" className="font-medium">
+              {ANSWER_SOURCE_LABELS[row.answer_source] ?? row.answer_source}
+              {row.answer_upstream && (
+                <span className="font-mono"> via {row.answer_upstream}</span>
+              )}
+            </span>
+          ) : (
+            <span
+              data-testid="dns-answer-source"
+              className="italic text-muted-foreground"
+            >
+              not reported
+            </span>
+          )}
+          {!row.answer_source && (
+            <span className="mt-0.5 block text-xs text-muted-foreground">
+              This server&apos;s log does not say whether the answer came from
+              cache, a zone it serves, or an upstream resolver.
+            </span>
+          )}
         </DetailField>
         <DetailField label="Flags" mono>
           {row.flags ?? <Missing />}
         </DetailField>
       </dl>
+      <ClientPanel ip={row.client_ip} />
       <RawLineBlock raw={row.raw} />
-      {((onFilterClient && row.client_ip) || (onFilterQname && row.qname)) && (
-        <div className="mt-4 flex flex-wrap justify-end gap-2">
-          {onFilterClient && row.client_ip && (
-            <button
-              type="button"
-              onClick={() => {
-                onFilterClient(row.client_ip!);
-                onClose();
-              }}
-              className="inline-flex items-center gap-1.5 rounded-md border bg-background px-3 py-1.5 text-xs hover:bg-accent/50"
-            >
-              <Search className="h-3.5 w-3.5" />
-              Filter by client
-            </button>
-          )}
-          {onFilterQname && row.qname && (
-            <button
-              type="button"
-              onClick={() => {
-                onFilterQname(row.qname!);
-                onClose();
-              }}
-              className="inline-flex items-center gap-1.5 rounded-md border bg-background px-3 py-1.5 text-xs hover:bg-accent/50"
-            >
-              <Search className="h-3.5 w-3.5" />
-              Filter by qname
-            </button>
-          )}
-        </div>
-      )}
+      <ActionFooter
+        row={row}
+        triage={triage}
+        onFilterClient={onFilterClient}
+        onFilterQname={onFilterQname}
+        onClose={onClose}
+        onDone={setDone}
+      />
     </Modal>
   );
 }

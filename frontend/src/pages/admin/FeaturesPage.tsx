@@ -1,4 +1,6 @@
-import { useMemo, useState } from "react";
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
+import { useId, useMemo, useState } from "react";
+import { tabListProps, tabProps } from "@/components/ui/tabs";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -28,6 +30,7 @@ import { cn } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { Toggle } from "@/components/ui/toggle";
+import { ListReadError } from "@/components/ui/list-read-error";
 import { BreakGlassModal } from "./BreakGlassModal";
 
 // The module whose disable is gated by the #62 self-governance lock. Enabling
@@ -86,7 +89,8 @@ export function FeaturesPage() {
     "features-page-tab",
     "features",
   );
-  const { data, isLoading, refetch, isFetching } = useQuery({
+  const tabsId = useId();
+  const { data, isLoading, error, refetch, isFetching } = useQuery({
     queryKey: ["feature-modules"],
     queryFn: featureModulesApi.list,
   });
@@ -125,6 +129,9 @@ export function FeaturesPage() {
       protectControls?: boolean;
     }) => featureModulesApi.toggle(id, enabled, protectControls),
     onSuccess: (resp) => {
+      // The Turn-off confirm stays open while a refusal is possible, so it
+      // closes here, queued (202) or not.
+      setDisableTarget(null);
       // #62: disabling governance.approvals while the lock is on returns 202
       // with a ChangeRequestQueued envelope instead of disabling inline.
       if (handleApprovalQueued(resp)) {
@@ -149,8 +156,11 @@ export function FeaturesPage() {
     // while the subsystem still owns servers, zones or scopes (#1068), and
     // that response body is the only place the counts are reported — the
     // toggle would otherwise just snap back with no explanation.
-    onError: (err) => {
-      setToggleError(formatApiError(err, "Could not change this feature."));
+    onError: (err, vars) => {
+      // A refused Turn-off is drawn inside its still-open confirm instead.
+      if (vars.enabled !== false) {
+        setToggleError(formatApiError(err, "Could not change this feature."));
+      }
       qc.invalidateQueries({ queryKey: ["feature-modules"] });
     },
   });
@@ -222,6 +232,13 @@ export function FeaturesPage() {
         ? m.group === INTEGRATIONS_GROUP
         : m.group !== INTEGRATIONS_GROUP,
     );
+    // Integrations are listed alphabetically, as the sidebar lists them
+    // (#5076); feature modules keep the catalog's order.
+    if (activeTab === "integrations") {
+      visible.sort((a, b) =>
+        a.label.localeCompare(b.label, undefined, { sensitivity: "base" }),
+      );
+    }
     // Group order follows the catalog's own order (the API returns
     // MODULES order), rather than alphabetical or a list kept here that
     // could disagree with it. Every group the catalog defines gets a
@@ -256,7 +273,7 @@ export function FeaturesPage() {
           </div>
         </div>
         <div className="shrink-0 text-xs text-muted-foreground">
-          {enabledCount} of {totalCount} enabled
+          {data ? `${enabledCount} of ${totalCount} enabled` : null}
         </div>
         <button
           type="button"
@@ -273,11 +290,15 @@ export function FeaturesPage() {
       </div>
 
       {/* Tabs — each tab shows a different slice of the catalog. */}
-      <div className="flex shrink-0 items-center gap-1 border-b px-4 pt-2">
+      <div
+        className="flex shrink-0 items-center gap-1 border-b px-4 pt-2"
+        {...tabListProps("Features & Integrations sections", { manual: true })}
+      >
         {TABS.map((t) => (
           <button
             key={t.id}
             type="button"
+            {...tabProps(tabsId, t.id, activeTab === t.id)}
             onClick={() => setActiveTab(t.id)}
             className={cn(
               "rounded-t-md border-b-2 px-3 py-2 text-sm font-medium transition-colors",
@@ -333,11 +354,17 @@ export function FeaturesPage() {
        *  the subsystem still owns servers, zones or scopes, and the response
        *  body names the counts; without this the toggle just snapped back. */}
       {toggleError && (
-        <div className="mx-4 mt-3 flex items-start gap-2 rounded-md border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-700 dark:text-red-300">
+        <div
+          role="alert"
+          className="mx-4 mt-3 flex items-start gap-2 rounded-md border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-700 dark:text-red-300"
+        >
           <span className="flex-1">{toggleError}</span>
           <button
             type="button"
-            onClick={() => setToggleError(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setToggleError(null);
+            }}
             className="shrink-0 rounded px-1 text-xs underline"
           >
             Dismiss
@@ -522,7 +549,15 @@ export function FeaturesPage() {
             );
           });
         })()}
-        {!isLoading && grouped.length === 0 && (
+        {!isLoading && !data && !!error && (
+          <div
+            role="alert"
+            className="rounded-md border bg-muted/20 p-6 text-center text-sm"
+          >
+            <ListReadError error={error} what="the feature modules" />
+          </div>
+        )}
+        {!isLoading && !!data && grouped.length === 0 && (
           <div className="rounded-md border bg-muted/20 p-6 text-center text-sm text-muted-foreground">
             No modules in this tab.
           </div>
@@ -554,9 +589,19 @@ export function FeaturesPage() {
         onConfirm={() => {
           if (!disableTarget) return;
           toggleMutation.mutate({ id: disableTarget.id, enabled: false });
-          setDisableTarget(null);
         }}
-        onClose={() => setDisableTarget(null)}
+        error={
+          toggleMutation.error && toggleMutation.variables?.enabled === false
+            ? formatApiError(
+                toggleMutation.error,
+                "Could not change this feature.",
+              )
+            : null
+        }
+        onClose={() => {
+          setDisableTarget(null);
+          toggleMutation.reset();
+        }}
       />
 
       {/* #62 enable-time opt-in: when turning ON Approval workflows, offer to

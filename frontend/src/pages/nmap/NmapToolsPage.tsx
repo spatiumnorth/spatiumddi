@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { pollUnlessRefused } from "@/lib/refusal";
@@ -71,7 +73,10 @@ export function NmapToolsPage() {
           </div>
 
           <div className="flex flex-col rounded-lg border bg-card">
-            <div className="flex items-center gap-1 border-b px-2">
+            <div
+              className="flex items-center gap-1 border-b px-2"
+              {...tabListProps("Nmap sections")}
+            >
               <TabButton
                 active={tab === "live"}
                 onClick={() => setTab("live")}
@@ -134,6 +139,7 @@ function TabButton({
   return (
     <button
       type="button"
+      {...tabButtonProps(active)}
       onClick={onClick}
       disabled={disabled}
       className={cn(
@@ -351,7 +357,10 @@ function HistoryTab({ onSelect }: { onSelect: (s: NmapScanRead) => void }) {
           <div className="flex gap-2">
             <button
               type="button"
-              onClick={() => setSelected(new Set())}
+              onClick={(e) => {
+                handOffFocusOnRemove(e.currentTarget);
+                setSelected(new Set());
+              }}
               className="rounded border px-2 py-0.5 text-[11px] hover:bg-accent"
             >
               Clear

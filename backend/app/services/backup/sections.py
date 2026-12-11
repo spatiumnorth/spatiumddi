@@ -76,6 +76,7 @@ SECTIONS: tuple[Section, ...] = (
             "pointing at users that don't exist in the destination."
         ),
         tables=(
+            "tenant",
             "user",
             "group",
             "role",
@@ -117,6 +118,8 @@ SECTIONS: tuple[Section, ...] = (
             "custom_field_definition",
             "feature_module",
             "ipam_template",
+            # #5022 — operator overrides of the shipped default icons.
+            "icon_default",
             "alert_rule",
             "alert_event",
             "conformity_policy",
@@ -189,6 +192,7 @@ SECTIONS: tuple[Section, ...] = (
             "nat_mapping",
             "ip_mac_history",
             "subnet_plan",
+            "subnet_hold",
         ),
     ),
     Section(
@@ -252,6 +256,9 @@ SECTIONS: tuple[Section, ...] = (
             "dns_server_options",
             "dns_server_runtime_state",
             "dns_server_zone_state",
+            # #4732 — a secondary's own refresh / expiry state per zone;
+            # FKs into dns_server + dns_zone, so it restores with them.
+            "dns_secondary_zone_state",
             # #2654 — each agent's last ingest report per dynamic zone; FKs
             # into dns_server + dns_zone, so it restores with them.
             "dns_ingest_snapshot",
@@ -274,6 +281,8 @@ SECTIONS: tuple[Section, ...] = (
             "dns_tsig_key",
             "dns_trust_anchor",
             "dns_record_op",
+            # #4830 — record changes held until a set time.
+            "dns_scheduled_change",
         ),
     ),
     Section(
@@ -288,6 +297,9 @@ SECTIONS: tuple[Section, ...] = (
         ),
         tables=(
             "dhcp_server_group",
+            # #1111 — the per-server stored config bundle; cascades from
+            # dhcp_server, so it restores and truncates with it.
+            "dhcp_agent_bundle",
             "dhcp_server",
             # #1110 — observed Windows failover relationships + per-server
             # scope presence. Re-read by the next topology poll, but they
@@ -351,6 +363,7 @@ SECTIONS: tuple[Section, ...] = (
             "proxmox_node",
             "tailscale_tenant",
             "unifi_controller",
+            "vsphere_target",
             "network_device",
             "network_interface",
             "network_arp_entry",
@@ -359,6 +372,8 @@ SECTIONS: tuple[Section, ...] = (
             "router",
             "router_zone",
             "acme_account",
+            "ddi_mirror_target",
+            "ddi_mirror_object",
         ),
     ),
     Section(
@@ -433,7 +448,7 @@ SECTIONS: tuple[Section, ...] = (
             "backup; restoring this only matters when you need "
             "historical chart data after a disaster recovery."
         ),
-        tables=("dns_metric_sample", "dhcp_metric_sample"),
+        tables=("dns_metric_sample", "dhcp_metric_sample", "dhcp_discover_rate"),
         volatile=True,
     ),
     Section(
@@ -579,6 +594,26 @@ def cascade_closure(tables: Iterable[str]) -> set[str]:
             if child not in out:
                 out.add(child)
                 stack.append(child)
+    return out
+
+
+def also_restored_by_section(key: str) -> dict[str, list[str]]:
+    """What a selective restore of ``key`` replaces OUTSIDE that section.
+
+    ``{other section key: [table, ...]}`` for every table in
+    :func:`cascade_closure` of the section's own tables that the section
+    does not own. Tables no section claims are grouped under ``""``. This is
+    the same closure the restore truncates and reloads, so the warning the
+    UI shows cannot drift from what the restore does (#4333).
+    """
+    section = SECTIONS_BY_KEY.get(key)
+    if section is None:
+        return {}
+    own = set(section.tables)
+    out: dict[str, list[str]] = {}
+    for table in sorted(cascade_closure(own) - own):
+        owner = section_for_table(table)
+        out.setdefault(owner.key if owner else "", []).append(table)
     return out
 
 

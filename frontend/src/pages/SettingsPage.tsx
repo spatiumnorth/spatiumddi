@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from "react";
+import { ListReadError } from "@/components/ui/list-read-error";
 import { UpdateCheckError } from "@/components/UpdateCheckError";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import {
@@ -27,6 +28,7 @@ import { Toggle } from "@/components/ui/toggle";
 import { AuditForwardTargets } from "@/components/AuditForwardTargets";
 import { InfluxDBTargets } from "@/components/InfluxDBTargets";
 import { TldRegistrySection } from "@/components/TldRegistrySection";
+import { IconDefaultsSection } from "@/components/icons/IconDefaultsSection";
 import { AgentBootstrapKeysSection } from "@/components/AgentBootstrapKeysSection";
 import { BrandLogo } from "@/components/BrandLogo";
 import { usePublicSettings } from "@/hooks/usePublicSettings";
@@ -132,6 +134,7 @@ type SectionId =
   | "reverse-dns"
   | "dns-pull-from-server"
   | "dns-tld-registry"
+  | "icons"
   | "dhcp"
   | "dhcp-lease-sync"
   | "audit-forward"
@@ -239,6 +242,9 @@ const SECTION_FIELDS: Record<SectionId, (keyof PlatformSettings)[]> = {
   // is its own singleton row with its own refresh endpoint, not a
   // PlatformSettings column, so the singleton Save button owns nothing here.
   "dns-tld-registry": [],
+  // Managed through the dedicated IconDefaultsSection (the mappings are rows
+  // of their own, #5022), so the singleton Save button owns nothing here.
+  icons: [],
   dhcp: [
     "dhcp_default_dns_servers",
     "dhcp_default_domain_name",
@@ -249,6 +255,8 @@ const SECTION_FIELDS: Record<SectionId, (keyof PlatformSettings)[]> = {
   "dhcp-lease-sync": [
     "dhcp_pull_leases_enabled",
     "dhcp_pull_leases_interval_seconds",
+    "dhcp_health_interval_seconds",
+    "dhcp_mac_blocks_sync_interval_seconds",
   ],
   // Managed through the dedicated AuditForwardTargets component, not
   // the flat settings form. Legacy flat columns stay on
@@ -337,7 +345,7 @@ function OUIRefreshModal({ onClose }: { onClose: () => void }) {
   // Poll the status endpoint until the task reaches a terminal state.
   // PENDING vs STARTED aren't distinguishable up-front so we keep
   // polling every 2s and stop as soon as ``ready`` flips true.
-  const { data: taskStatus } = useQuery<OUITaskStatus>({
+  const { data: taskStatus, error: pollError } = useQuery<OUITaskStatus>({
     queryKey: ["oui-refresh-task", taskId],
     queryFn: () => settingsApi.getOUIRefreshStatus(taskId!),
     enabled: !!taskId && !hardError,
@@ -402,6 +410,12 @@ function OUIRefreshModal({ onClose }: { onClose: () => void }) {
   if (hardError) {
     stageIcon = <AlertCircle className="h-5 w-5" />;
     stageText = hardError;
+    stageClass = "text-destructive";
+  } else if (!taskStatus && pollError) {
+    // The poll keeps trying every 2 s, but "Queued" over a read that failed
+    // says the worker has not picked the task up, which nothing knows.
+    stageIcon = <AlertCircle className="h-5 w-5" />;
+    stageText = `Couldn't read the refresh's progress: ${formatApiError(pollError, "the request failed")}`;
     stageClass = "text-destructive";
   } else if (!taskStatus || !taskStatus.ready) {
     stageIcon = <Loader2 className="h-5 w-5 animate-spin" />;
@@ -495,7 +509,7 @@ function OUIRefreshModal({ onClose }: { onClose: () => void }) {
   );
 }
 
-// #2273 — every window a nightly prune task reads. Ranges mirror the
+// #2273 — every window a prune task reads (hourly for log_retention_hours and appliance_revoked_retention_days, daily for the rest). Ranges mirror the
 // server-side limits in ``SettingsUpdate``; the API rejects anything outside
 // them with a 422. ``offAtZero`` rows treat 0 as "never delete".
 type RetentionKey =
@@ -521,7 +535,7 @@ const RETENTION_ROWS: {
     key: "log_retention_hours",
     label: "DNS query & DHCP activity logs",
     description:
-      "Agent-shipped query and activity log rows. 1–168 hours. Capped at a week: the nightly prune is one DELETE, and a longer window makes it larger. Ship to Loki or a SIEM for longer history.",
+      "Agent-shipped query and activity log rows. 1–168 hours. Capped at a week: the hourly prune is one DELETE, and a longer window makes it larger. Ship to Loki or a SIEM for longer history.",
     unit: "hours",
     min: 1,
     max: 168,
@@ -654,7 +668,11 @@ function OUILookupSection({
   inputCls: string;
 }) {
   const [showRefreshModal, setShowRefreshModal] = useState(false);
-  const { data: status } = useQuery({
+  const {
+    data: status,
+    error: statusError,
+    isLoading: statusLoading,
+  } = useQuery({
     queryKey: ["oui-status"],
     queryFn: settingsApi.getOUIStatus,
     refetchInterval: 30_000,
@@ -714,17 +732,34 @@ function OUILookupSection({
         description="Timestamp of the most recent successful fetch."
       >
         <span className="rounded bg-muted px-2 py-1 text-xs font-mono text-muted-foreground">
-          {status?.last_updated_at
-            ? new Date(status.last_updated_at).toLocaleString()
-            : "never"}
+          {!status
+            ? "—"
+            : status.last_updated_at
+              ? new Date(status.last_updated_at).toLocaleString()
+              : "never"}
         </span>
+        {!status && !statusLoading && !!statusError && (
+          <p role="alert" className="mt-1 text-xs">
+            <ListReadError error={statusError} what="the OUI status" />
+          </p>
+        )}
+        {status?.last_error_at && (
+          <p
+            role="alert"
+            className="mt-1 text-xs text-amber-700 dark:text-amber-400"
+          >
+            Last refresh failed at{" "}
+            {new Date(status.last_error_at).toLocaleString()}:{" "}
+            {status.last_error ?? "unknown error"}
+          </p>
+        )}
       </Field>
       <Field
         label="Vendor Count"
         description="Number of OUI prefixes currently loaded."
       >
         <span className="rounded bg-muted px-2 py-1 text-xs font-mono text-muted-foreground">
-          {(status?.vendor_count ?? 0).toLocaleString()}
+          {status ? (status.vendor_count ?? 0).toLocaleString() : "—"}
         </span>
       </Field>
       <Field
@@ -891,7 +926,7 @@ const SECTIONS: SectionDef[] = [
     title: "Data Retention",
     group: "Application",
     description:
-      "How long SpatiumDDI keeps what it collects: query and activity logs, metrics, lease history, trash, packet captures, deleted appliances, and the E911 location-lookup trail. A nightly sweep deletes anything older. Audit log entries are never pruned.",
+      "How long SpatiumDDI keeps what it collects: query and activity logs, metrics, lease history, trash, packet captures, deleted appliances, and the E911 location-lookup trail. Sweeps delete anything older: hourly for query and activity logs and deleted appliances, daily for the rest. Audit log entries are never pruned.",
     keywords: [
       "retention",
       "retain",
@@ -1050,6 +1085,25 @@ const SECTIONS: SectionDef[] = [
   },
 
   // ── IPAM ─────────────────────────────────────────────────────────────
+  {
+    id: "icons",
+    title: "Icons",
+    group: "IPAM",
+    description:
+      "Which built-in icon an IP address or DNS record shows when it has none of its own, by device class and IP role.",
+    keywords: [
+      "icon",
+      "icons",
+      "device",
+      "class",
+      "role",
+      "printer",
+      "camera",
+      "default",
+      "mapping",
+      "glyph",
+    ],
+  },
   {
     id: "ip-allocation",
     title: "IP Allocation",
@@ -1306,7 +1360,7 @@ const SECTIONS: SectionDef[] = [
     title: "Operator Daily Digest",
     group: "AI",
     description:
-      "Once-per-day rollup of audit events, alert activity, and DHCP lease churn — summarised by the highest-priority enabled AI provider and pushed through the existing audit-forward targets (Slack / Teams / Discord / SMTP). Default off; flip on once you have at least one target wired in Audit-forward and at least one AI provider enabled.",
+      "Once-per-day rollup of audit events, alert activity, and DHCP lease churn — summarised by the highest-priority enabled AI provider and pushed through the enabled audit-forward targets (syslog, webhook — generic, Slack, Teams or Discord — or SMTP) whose minimum severity and resource type filters accept an info event of type ai.digest. Default off; flip on once you have at least one such target wired in Audit-forward and at least one AI provider enabled.",
     keywords: [
       "ai",
       "copilot",
@@ -1341,7 +1395,11 @@ export function SettingsPage() {
   const { can, isError: permsFailed, unanswered } = usePermissions();
   const canWrite = isSuperadmin || can("write", "settings");
 
-  const { data, isLoading } = useQuery({
+  const {
+    data,
+    isLoading,
+    isError: settingsFailed,
+  } = useQuery({
     queryKey: ["settings"],
     queryFn: settingsApi.get,
   });
@@ -1503,6 +1561,46 @@ export function SettingsPage() {
   if (isLoading) {
     return (
       <div className="p-8 text-sm text-muted-foreground">Loading settings…</div>
+    );
+  }
+
+  // With no answer at all the page would draw every field off / empty, the
+  // same false face as the public subset below (#5209).
+  if (!data && settingsFailed) {
+    return (
+      <div className="p-8">
+        <div
+          role="alert"
+          className="mx-auto max-w-2xl rounded-lg border bg-card px-5 py-4 text-sm text-muted-foreground"
+        >
+          <h1 className="mb-1 text-sm font-semibold text-foreground">
+            Settings
+          </h1>
+          The platform settings could not be read. Reload to try again.
+        </div>
+      </div>
+    );
+  }
+
+  // A caller without `read`/`write` on `settings` is answered only the public
+  // subset (#4933), which never carries `delegate_writable_fields` while the
+  // full document always does. Drawing that subset would show every omitted
+  // field as off / empty / a hard-coded default as if it were the install's
+  // value (#5209), so say the settings may not be seen instead.
+  if (data && data.delegate_writable_fields === undefined) {
+    return (
+      <div className="p-8">
+        <div
+          role="alert"
+          className="mx-auto max-w-2xl rounded-lg border bg-card px-5 py-4 text-sm text-muted-foreground"
+        >
+          <h1 className="mb-1 text-sm font-semibold text-foreground">
+            Settings
+          </h1>
+          You don&apos;t have permission to see the platform settings (needs
+          read on settings).
+        </div>
+      </div>
     );
   }
 
@@ -2119,7 +2217,7 @@ export function SettingsPage() {
                       </span>
                     )}
                     {rdnsRun === "error" && (
-                      <span className="text-xs text-destructive">
+                      <span role="alert" className="text-xs text-destructive">
                         Could not queue — broker unreachable?
                       </span>
                     )}
@@ -2216,6 +2314,52 @@ export function SettingsPage() {
                   </div>
                 </Field>
                 <Field
+                  label="Health Check Interval"
+                  description="How often agentless DHCP servers (Windows DHCP, FortiGate) are probed for reachability, in seconds (60 to 3600, default 60). Each probe is one WinRM or REST session per server. Agent-based servers (Kea) are unaffected: their status follows the agent heartbeat and is evaluated every minute."
+                >
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min={60}
+                      max={3600}
+                      value={values.dhcp_health_interval_seconds ?? 60}
+                      onChange={(e) =>
+                        set(
+                          "dhcp_health_interval_seconds",
+                          Number(e.target.value),
+                        )
+                      }
+                      disabled={!canEdit("dhcp_health_interval_seconds")}
+                      className={cn(inputCls, "w-24")}
+                    />
+                    <span className="text-xs text-muted-foreground">sec</span>
+                  </div>
+                </Field>
+                <Field
+                  label="MAC Block Sync Interval"
+                  description="How often each agentless server's MAC deny list is reconciled against the active MAC blocks, in seconds (60 to 3600, default 60). Servers with no applicable blocks and nothing previously pushed are skipped without a connection. Changing a block in the UI still pushes immediately."
+                >
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="number"
+                      min={60}
+                      max={3600}
+                      value={values.dhcp_mac_blocks_sync_interval_seconds ?? 60}
+                      onChange={(e) =>
+                        set(
+                          "dhcp_mac_blocks_sync_interval_seconds",
+                          Number(e.target.value),
+                        )
+                      }
+                      disabled={
+                        !canEdit("dhcp_mac_blocks_sync_interval_seconds")
+                      }
+                      className={cn(inputCls, "w-24")}
+                    />
+                    <span className="text-xs text-muted-foreground">sec</span>
+                  </div>
+                </Field>
+                <Field
                   label="Last Run"
                   description="Timestamp of the most recent poll pass."
                 >
@@ -2233,6 +2377,8 @@ export function SettingsPage() {
             {activeId === "audit-forward" && (
               <AuditForwardTargets isSuperadmin={!!isSuperadmin} />
             )}
+
+            {activeId === "icons" && <IconDefaultsSection />}
 
             {activeId === "dns-tld-registry" && (
               <TldRegistrySection isSuperadmin={!!isSuperadmin} />
@@ -2418,13 +2564,13 @@ export function SettingsPage() {
                 </Field>
                 <Field
                   label="RPKI ROA refresh interval"
-                  description="How often the global ROA dump is re-pulled and per-ASN rows are reconciled (INSERT / UPDATE / DELETE + state transitions). The source service caches the dump in-memory for 5 min, so values below 1 h still hit cache where possible. 1–24 h range."
+                  description="How often the global ROA dump is re-pulled and per-ASN rows are reconciled (INSERT / UPDATE / DELETE + state transitions). 1–168 h range."
                 >
                   <div className="flex items-center gap-2">
                     <input
                       type="number"
                       min={1}
-                      max={24}
+                      max={168}
                       value={values.rpki_roa_refresh_interval_hours ?? 4}
                       onChange={(e) =>
                         set(
@@ -2484,7 +2630,7 @@ export function SettingsPage() {
             {activeId === "ai-digest" && (
               <Field
                 label="Daily Operator Digest"
-                description="Fires daily at 08:00 UTC. Picks the highest-priority enabled AI provider, summarises the last 24 h of activity, and dispatches the result through every audit-forward target as a `kind=digest` payload (filter on `resource_types: ['ai.digest']` on a target to route digests separately from alerts). Default OFF — turn ON once you have an AI provider and at least one audit-forward target wired up."
+                description="Fires daily at 08:00 UTC. Picks the highest-priority enabled AI provider, summarises the last 24 h of activity, and dispatches the result as an info-severity `kind=digest` payload of resource type `ai.digest` to the enabled audit-forward targets whose own minimum severity and resource type filters accept it. A target set to warn and above, or one whose resource types leave out `ai.digest`, never receives the digest (filter on `resource_types: ['ai.digest']` on a target to route digests separately from alerts). Default OFF — turn ON once you have an AI provider and at least one such audit-forward target wired up."
               >
                 <div className="flex items-center gap-3">
                   <Toggle

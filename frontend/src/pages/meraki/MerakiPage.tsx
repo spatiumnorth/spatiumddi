@@ -1,4 +1,7 @@
 import { useCredentialReask } from "@/hooks/useCredentialReask";
+import { Field } from "@/components/ui/field";
+import { FreshEdit } from "@/components/FreshEdit";
+import { changedFields } from "@/hooks/useFreshRow";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -285,6 +288,7 @@ export function MerakiPage() {
                           </button>
                           {tr && (
                             <div
+                              role={tr.ok ? "status" : "alert"}
                               className={`mt-1 max-w-xs truncate text-[11px] ${
                                 tr.ok
                                   ? "text-emerald-600 dark:text-emerald-400"
@@ -352,7 +356,16 @@ export function MerakiPage() {
       </div>
 
       {showCreate && <OrgModal onClose={() => setShowCreate(false)} />}
-      {edit && <OrgModal org={edit} onClose={() => setEdit(null)} />}
+      {edit && (
+        <FreshEdit
+          row={edit}
+          queryKeys={[["meraki-orgs"]]}
+          title="Edit Meraki Organization"
+          onClose={() => setEdit(null)}
+        >
+          {(fresh) => <OrgModal org={fresh} onClose={() => setEdit(null)} />}
+        </FreshEdit>
+      )}
       {objectsFor && (
         <ObjectsModal org={objectsFor} onClose={() => setObjectsFor(null)} />
       )}
@@ -420,7 +433,13 @@ function ObjectsModal({
   org: MerakiOrg;
   onClose: () => void;
 }) {
-  const { data: objects = [], isLoading } = useQuery<FirewallObject[]>({
+  // #5099 — Sync Now takes a superadmin (its route does too).
+  const { isSuperadmin } = usePermissions();
+  const {
+    data: objects = [],
+    isLoading,
+    error: objectsError,
+  } = useQuery<FirewallObject[]>({
     queryKey: ["meraki-objects", org.id],
     queryFn: () => merakiApi.listObjects(org.id),
   });
@@ -434,8 +453,11 @@ function ObjectsModal({
           </p>
         ) : objects.length === 0 ? (
           <p className="p-6 text-center text-sm text-muted-foreground">
-            No policy objects mirrored from this organization yet. Run a sync
-            first.
+            <ListEmpty error={objectsError} what="the mirrored objects">
+              {isSuperadmin
+                ? "No policy objects mirrored from this organization yet. Run a sync first."
+                : "No policy objects mirrored from this organization yet. A superadmin can run a sync."}
+            </ListEmpty>
           </p>
         ) : (
           <div className="max-h-[60vh] overflow-auto rounded-md border">
@@ -593,6 +615,7 @@ function OrgModal({ org, onClose }: { org?: MerakiOrg; onClose: () => void }) {
         org_id: orgId || undefined,
         api_key: apiKey || undefined,
       }),
+    onMutate: () => setTestResult(null),
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({
@@ -621,7 +644,12 @@ function OrgModal({ org, onClose }: { org?: MerakiOrg; onClose: () => void }) {
           sync_interval_seconds: Number(syncInterval.trim()),
         };
         if (apiKey) update.api_key = apiKey;
-        return merakiApi.update(org!.id, update);
+        // Send only what the operator changed against the row read when the
+        // dialog opened (#4370), so a field another client set since is not
+        // put back. A secret left blank is never in `update`, so it is kept.
+        const body = changedFields(org!, update);
+        if (Object.keys(body).length === 0) return Promise.resolve(org!);
+        return merakiApi.update(org!.id, body);
       }
       const create: MerakiOrgCreate = {
         name,
@@ -783,6 +811,7 @@ function OrgModal({ org, onClose }: { org?: MerakiOrg; onClose: () => void }) {
           </button>
           {testResult && (
             <span
+              role={testResult.ok ? "status" : "alert"}
               className={`text-xs ${
                 testResult.ok
                   ? "text-emerald-600 dark:text-emerald-400"
@@ -1001,26 +1030,6 @@ function DeleteOrgModal({
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
-
-function Field({
-  label,
-  hint,
-  children,
-}: {
-  label: string;
-  hint?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="space-y-1">
-      <label className="block text-xs font-medium text-muted-foreground">
-        {label}
-      </label>
-      {children}
-      {hint && <p className="text-[11px] text-muted-foreground/70">{hint}</p>}
-    </div>
-  );
-}
 
 function errMsg(e: unknown, fallback: string): string {
   const ae = e as {

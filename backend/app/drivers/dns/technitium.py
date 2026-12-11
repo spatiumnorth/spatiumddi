@@ -28,8 +28,8 @@ Scope (this driver):
   stub zones carry primaries to transfer from, no views).
 
 Landed after the v1 cut, so the sections below are no longer "deferred":
-online DNSSEC signing (#740; new signing withdrawn again by #1783, full
-support is #1767), native DNS-over-TLS/HTTPS/QUIC listeners plus
+online DNSSEC signing (#740; withdrawn by #1783, restored by #1767 with the
+agent reconciling signing state from every bundle), native DNS-over-TLS/HTTPS/QUIC listeners plus
 encrypted *upstream* forwarding over all three (#741 — a real differentiator
 over both PowerDNS, which needs a dnsdist sidecar and cannot forward at all,
 and BIND9, which forwards over DoT only), secondary / stub / catalog zones
@@ -107,6 +107,13 @@ _SUPPORTED_RECORD_TYPES = frozenset(
         "DNAME",
     }
 )
+
+# The subset SpatiumDDI models, and so what ``capabilities()`` advertises and
+# the drift pull returns. URI stays translatable above so a row an old import
+# stored can still be written, updated and deleted, but the record API refuses
+# it as a type (#1778). Mirrors ``rdata.MODELLED_RECORD_TYPES`` on the
+# technitium_api driver.
+_MODELLED_RECORD_TYPES = _SUPPORTED_RECORD_TYPES - {"URI"}
 
 
 def _record_payload(zone: ZoneData, rr: RecordData) -> dict[str, Any]:
@@ -310,7 +317,7 @@ class TechnitiumDriver(DNSDriver):
             raise RuntimeError("TechnitiumDriver.pull_zone_records: server.host is required")
         port = getattr(server, "port", None) or 53
         try:
-            return await axfr_zone_records(
+            records = await axfr_zone_records(
                 host=host,
                 port=port,
                 zone_name=zone_name,
@@ -352,6 +359,11 @@ class TechnitiumDriver(DNSDriver):
                     "transfer settings."
                 ) from exc
             raise
+        # #1778 — the transfer carries every type the daemon holds. Keep only
+        # the ones this driver models, as technitium_api's REST pull does: a
+        # hand-added URI is otherwise "extra on server" in drift for good,
+        # since nothing here can create, adopt or delete it.
+        return [r for r in records if r.record_type.upper() in _MODELLED_RECORD_TYPES]
 
     # ── Validation / capabilities ─────────────────────────────────────────
 
@@ -407,16 +419,19 @@ class TechnitiumDriver(DNSDriver):
             "name": "technitium",
             "views": False,
             "rpz": False,
-            "dnssec_inline_signing": False,  # #1783; full support is #1767
+            # Applies blocklists through Technitium's own block list, not RPZ.
+            "blocklist": True,
+            "dnssec_inline_signing": True,  # #1767: agent reconciles signing state
             "incremental_updates": "rest_api",
             "zone_types": sorted(_SUPPORTED_ZONE_TYPES),
-            "record_types": sorted(_SUPPORTED_RECORD_TYPES),
+            # URI is translated but not modelled by SpatiumDDI (#1778).
+            "record_types": sorted(_MODELLED_RECORD_TYPES),
             "alias_records": False,
             "lua_records": False,
-            # #1782 — broken in both roles (producer members inherit the
-            # catalog's transfer Deny / notify None; consumer has no TSIG).
-            # Not claimed until #1766 (1.1.0).
-            "catalog_zones": False,
+            # #1766 — producer only (#3764 removed the consumer role). The
+            # agent overrides the catalog's transfer / notify on every member
+            # and configures the catalog zone itself.
+            "catalog_zones": True,
         }
 
     @property

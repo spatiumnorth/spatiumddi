@@ -1,5 +1,8 @@
 import { useMemo, useState } from "react";
+import { Field } from "@/components/ui/field";
 import { FormError } from "@/components/ui/form-error";
+import { FreshRowError } from "@/components/FreshRowError";
+import { changedFields, refetchRow, useFreshRow } from "@/hooks/useFreshRow";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Pencil, Plus, Trash2 } from "lucide-react";
 import {
@@ -13,6 +16,7 @@ import {
   type InternalGroup,
   type InternalGroupCreate,
   type InternalGroupUpdate,
+  tenantsApi,
 } from "@/lib/api";
 import { apiErrorStatus } from "@/lib/refusal";
 import { cn, zebraBodyCls } from "@/lib/utils";
@@ -22,26 +26,10 @@ import { StepUpSection } from "@/components/StepUpSection";
 import { isStepUpRequired, stepUpBody } from "@/lib/stepup";
 import { TimeBoundGrantsPanel } from "./TimeBoundGrantsPanel";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
+import { useModuleOn } from "@/hooks/useModuleOn";
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
-
-function Field({
-  label,
-  children,
-}: {
-  label: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="space-y-1">
-      <label className="text-xs font-medium text-muted-foreground">
-        {label}
-      </label>
-      {children}
-    </div>
-  );
-}
 
 function MultiPicker<T extends { id: string }>({
   items,
@@ -128,7 +116,39 @@ function MultiPicker<T extends { id: string }>({
   );
 }
 
+// Edit reads the group when it opens: the row the list holds can be stale, and
+// the Save used to send the whole `role_ids` and `user_ids` back, re-adding a
+// member another administrator removed since. It now sends only what was
+// changed against the row read here.
 function GroupModal({
+  group: listed,
+  ...rest
+}: {
+  group: InternalGroup | null;
+  roles: AppRole[] | undefined;
+  users: AppUser[] | undefined;
+  rolesError?: unknown;
+  usersError?: unknown;
+  onClose: () => void;
+}) {
+  const qc = useQueryClient();
+  const fresh = useFreshRow<InternalGroup>(listed ?? undefined, () =>
+    refetchRow<InternalGroup>(qc, [["groups"]], (listed as InternalGroup).id),
+  );
+  if (fresh.error)
+    return (
+      <FreshRowError
+        title={`Edit group — ${listed?.name ?? ""}`}
+        error={fresh.error}
+        onRetry={fresh.retry}
+        onClose={rest.onClose}
+      />
+    );
+  if (!fresh.ready) return null;
+  return <GroupForm group={fresh.row ?? null} {...rest} />;
+}
+
+function GroupForm({
   group,
   roles,
   users,
@@ -148,6 +168,18 @@ function GroupModal({
   const [description, setDescription] = useState(group?.description ?? "");
   const [roleIds, setRoleIds] = useState<string[]>(group?.role_ids ?? []);
   const [userIds, setUserIds] = useState<string[]>(group?.user_ids ?? []);
+  // #4263 — binding a group to a tenant is a superadmin act, and the tenant
+  // list needs the Tenants module; anyone else is shown neither the field nor
+  // a way to unbind (the stored tenant rides along untouched).
+  const tenantsOn = useModuleOn("ipam.tenants");
+  const { isSuperadmin } = usePermissions();
+  const canBindTenant = tenantsOn && isSuperadmin;
+  const tenants = useQuery({
+    queryKey: ["tenants"],
+    queryFn: () => tenantsApi.list(),
+    enabled: canBindTenant,
+  });
+  const [tenantId, setTenantId] = useState<string>(group?.tenant_id ?? "");
   const [error, setError] = useState<string | null>(null);
   // #1412 — shown once the server says this change makes someone a
   // superadmin; the dialog cannot work that out itself.
@@ -156,17 +188,41 @@ function GroupModal({
   const [stepTotp, setStepTotp] = useState("");
 
   const mutation = useMutation({
-    mutationFn: () => {
-      const payload: InternalGroupCreate | InternalGroupUpdate = {
-        name,
-        description,
-        role_ids: roleIds,
-        user_ids: userIds,
+    mutationFn: async () => {
+      if (!group) {
+        return groupsApi.create({
+          name,
+          description,
+          role_ids: roleIds,
+          user_ids: userIds,
+          ...(canBindTenant && tenantId ? { tenant_id: tenantId } : {}),
+        } as InternalGroupCreate);
+      }
+      // Only what changed; an untouched Save sends nothing (#4452).
+      const diff = changedFields(
+        {
+          name: group.name,
+          description: group.description,
+          role_ids: group.role_ids,
+          user_ids: group.user_ids,
+          tenant_id: group.tenant_id ?? null,
+        },
+        {
+          name,
+          description,
+          role_ids: roleIds,
+          user_ids: userIds,
+          // Not bindable by this caller: send the stored value, so no diff.
+          tenant_id: canBindTenant
+            ? tenantId || null
+            : (group.tenant_id ?? null),
+        },
+      ) as InternalGroupUpdate;
+      if (Object.keys(diff).length === 0 && !needsStepUp) return null;
+      return groupsApi.update(group.id, {
+        ...diff,
         ...(needsStepUp ? stepUpBody(stepPassword, stepTotp) : {}),
-      };
-      return group
-        ? groupsApi.update(group.id, payload as InternalGroupUpdate)
-        : groupsApi.create(payload as InternalGroupCreate);
+      });
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["groups"] });
@@ -206,6 +262,26 @@ function GroupModal({
             />
           </Field>
         </div>
+
+        {canBindTenant && (
+          <Field
+            label="Tenant"
+            hint="Members of a group bound to a tenant work only inside that tenant's IP spaces."
+          >
+            <select
+              className={inputCls}
+              value={tenantId}
+              onChange={(e) => setTenantId(e.target.value)}
+            >
+              <option value="">— None (whole install) —</option>
+              {(tenants.data ?? []).map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+          </Field>
+        )}
 
         <div className="grid grid-cols-2 gap-4">
           <div>
@@ -353,7 +429,11 @@ export function GroupsPage() {
   const [editGroup, setEditGroup] = useState<InternalGroup | null>(null);
   const [deleteGroup, setDeleteGroup] = useState<InternalGroup | null>(null);
 
-  const { data: groups, isLoading } = useQuery({
+  const {
+    data: groups,
+    isLoading,
+    error: groupsError,
+  } = useQuery({
     queryKey: ["groups"],
     queryFn: groupsApi.list,
   });
@@ -416,6 +496,17 @@ export function GroupsPage() {
                     className="px-4 py-6 text-center text-muted-foreground"
                   >
                     Loading…
+                  </td>
+                </tr>
+              )}
+              {groupsError != null && !groups && (
+                <tr>
+                  <td
+                    colSpan={6}
+                    className="px-4 py-6 text-center"
+                    role="alert"
+                  >
+                    <ListReadError error={groupsError} what="groups" />
                   </td>
                 </tr>
               )}

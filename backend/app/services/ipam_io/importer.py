@@ -21,6 +21,7 @@ auto-created as a parent (because subnets require ``block_id``).
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 import uuid
 from collections.abc import Callable
@@ -34,8 +35,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dns_names import validate_hostname
 from app.models.audit import AuditLog
-from app.models.ipam import IP_STATUSES, IPAddress, IPBlock, IPSpace, Subnet
-from app.services.ipam.address_create_rules import boundary_address_refusal
+from app.models.ipam import (
+    IP_STATUSES,
+    CustomFieldDefinition,
+    IPAddress,
+    IPBlock,
+    IPSpace,
+    Subnet,
+)
+from app.services.dhcp.normalize import canonical_duid
+from app.services.icons import validate_icon
+from app.services.ipam.address_create_rules import (
+    assert_subnet_takes_addresses,
+    boundary_address_refusal,
+)
 from app.services.ipam.resize import _total_ips
 from app.services.ipam.subnet_placeholders import (
     add_gateway_row,
@@ -48,6 +61,7 @@ from app.services.ipam.subnet_placeholders import (
     subnet_kind_for,
 )
 from app.services.ipam_io.parser import ParsedPayload
+from app.services.tenancy import session_scope
 
 logger = structlog.get_logger(__name__)
 
@@ -75,10 +89,13 @@ class ImportPreview:
     updates: list[DiffRow] = field(default_factory=list)
     conflicts: list[DiffRow] = field(default_factory=list)
     errors: list[DiffRow] = field(default_factory=list)
+    # Exporter-computed columns present in the upload and ignored (#4289).
+    skipped_columns: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "space_id": self.space_id,
+            "skipped_columns": self.skipped_columns,
             "space_name": self.space_name,
             "summary": {
                 "creates": len(self.creates),
@@ -127,8 +144,12 @@ async def _resolve_space(
             )
         return space
     if space_name:
-        result = await db.execute(select(IPSpace).where(IPSpace.name == space_name))
-        space = result.scalar_one_or_none()
+        stmt = select(IPSpace).where(IPSpace.name == space_name)
+        # Names are unique per tenant (#4263). A tenant user's session already
+        # sees only their tenant's spaces; anyone else matches an untenanted one.
+        if session_scope(db) is None:
+            stmt = stmt.where(IPSpace.tenant_id.is_(None))
+        space = (await db.execute(stmt.limit(1))).scalar_one_or_none()
         if space is not None:
             return space
     raise HTTPException(
@@ -239,6 +260,48 @@ async def _overwrite_gateway_problem(
 # ── Preview ────────────────────────────────────────────────────────────────────
 
 
+async def _coerce_multi_select_cells(db: AsyncSession, payload: ParsedPayload) -> None:
+    """Read a ``multi_select`` custom field's cell back into a list (#4282).
+
+    The exporter writes a list custom field to CSV / XLSX as compact JSON text.
+    The importer does not otherwise validate custom fields against their
+    definitions (an undefined key is stored as given, text stays text), so only
+    a field whose definition is ``multi_select`` has a text cell starting with
+    ``[`` parsed back; a ``text`` field holding ``[1,2]`` stays that string.
+    JSON input rows already carry structured values and are untouched.
+    """
+    for resource_type, rows in (("subnet", payload.subnets), ("ip_address", payload.addresses)):
+        if not rows:
+            continue
+        names = set(
+            (
+                await db.execute(
+                    select(CustomFieldDefinition.name).where(
+                        CustomFieldDefinition.resource_type == resource_type,
+                        CustomFieldDefinition.field_type == "multi_select",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not names:
+            continue
+        for row in rows:
+            cf = row.get("custom_fields")
+            if not isinstance(cf, dict):
+                continue
+            for k in names & cf.keys():
+                v = cf[k]
+                if isinstance(v, str) and v.startswith("["):
+                    try:
+                        parsed = json.loads(v)
+                    except ValueError:
+                        continue
+                    if isinstance(parsed, list):
+                        cf[k] = parsed
+
+
 async def preview_import(
     db: AsyncSession,
     payload: ParsedPayload,
@@ -247,8 +310,10 @@ async def preview_import(
     space_name: str | None = None,
     strategy: Strategy = "fail",
 ) -> ImportPreview:
+    await _coerce_multi_select_cells(db, payload)
     space = await _resolve_space(db, space_id, space_name)
     preview = ImportPreview(space_id=str(space.id), space_name=space.name)
+    preview.skipped_columns = sorted(payload.skipped_columns)
 
     existing_subnets = await _load_existing_subnets(db, space.id)
     existing_blocks = await _load_existing_blocks(db, space.id)
@@ -450,6 +515,7 @@ async def commit_import(
     """Apply the import. All changes happen inside the caller's transaction —
     the caller (the route handler) owns the commit.
     """
+    await _coerce_multi_select_cells(db, payload)
     space = await _resolve_space(db, space_id, space_name)
     result_obj = ImportResult(space_id=str(space.id))
 
@@ -841,9 +907,27 @@ def _row_address_fields(
             if not _MAC_RE.match(m):
                 return None, {}, f"Invalid MAC address {m!r}"
             fields["mac_address"] = m
+    if (du := row.get("duid")) is not None:
+        du = str(du).strip() or None
+        if du:
+            # DHCPv6 DUID (#3900): identifies a static_dhcp IPv6 address.
+            if ipaddress.ip_address(canonical).version != 6:
+                return None, {}, f"DUID {du!r} is only valid on an IPv6 address"
+            try:
+                fields["duid"] = canonical_duid(du)
+            except ValueError as exc:
+                return None, {}, f"Invalid DUID {du!r}: {exc}"
     if (d := row.get("description")) is not None:
         d = str(d).strip()
         fields["description"] = d
+    if (ic := row.get("icon")) is not None:
+        # #5022 — blank leaves the row's icon alone; a name outside the
+        # built-in catalog skips the row with a reason, like a bad hostname.
+        if isinstance(ic, str) and ic.strip():
+            try:
+                fields["icon"] = validate_icon(ic)
+            except ValueError as exc:
+                return None, {}, str(exc)
     if (t := row.get("tags")) is not None:
         if isinstance(t, dict):
             fields["tags"] = t
@@ -867,8 +951,28 @@ async def preview_address_import(
     it refuses is reported as an error (the commit skips it as
     ``skipped_no_perm``) and the existing row at that address is not shown.
     """
+    await _coerce_multi_select_cells(db, payload)
     subnet = await _load_subnet(db, subnet_id)
     preview = ImportPreview(space_id=str(subnet.id), space_name=str(subnet.network))
+    preview.skipped_columns = sorted(payload.skipped_columns)
+
+    # #5376 — the REST address create refuses a multicast subnet; the import
+    # applies the same rule (reused, not copied) and reports every row as an
+    # error so the preview promises no write the commit will refuse.
+    try:
+        assert_subnet_takes_addresses(subnet)
+    except HTTPException as refusal:
+        for row in payload.addresses:
+            preview.errors.append(
+                DiffRow(
+                    kind="address",
+                    action="error",
+                    network=str(row.get("address") or row.get("ip") or ""),
+                    reason=str(refusal.detail),
+                    details=dict(row),
+                )
+            )
+        return preview
 
     subnet_net = ipaddress.ip_network(str(subnet.network), strict=False)
     existing = await _load_existing_addresses(db, subnet.id)
@@ -894,7 +998,8 @@ async def preview_address_import(
             if existing_ip is not None and existing_ip.mac_address
             else None
         )
-        if status != "static_dhcp" or not mac:
+        duid = fields.get("duid") or (existing_ip.duid if existing_ip is not None else None)
+        if status != "static_dhcp" or not (mac or duid):
             return {}
         # #1629 (GHSA-44ph) — the commit-side sync gates on the acting
         # user's ``dhcp_static`` grant; preview the same outcome when
@@ -1123,7 +1228,11 @@ async def commit_address_import(
     from app.services.dhcp.static_ipam import sync_static_for_ipam_row
     from app.services.dns.sync_check import address_own_forward_zone_id
 
+    await _coerce_multi_select_cells(db, payload)
     subnet = await _load_subnet(db, subnet_id)
+    # #5376 — same refusal as POST /ipam/addresses: a multicast subnet holds
+    # stream identities, so nothing is written (422, as the create path).
+    assert_subnet_takes_addresses(subnet)
     result_obj = AddressImportResult(subnet_id=str(subnet.id))
 
     async def _sync_dhcp(ip_row: IPAddress, canonical: str) -> None:
@@ -1213,7 +1322,9 @@ async def commit_address_import(
                     "mac_address": (
                         str(existing_ip.mac_address) if existing_ip.mac_address else None
                     ),
+                    "duid": existing_ip.duid,
                     "description": existing_ip.description,
+                    "icon": existing_ip.icon,
                 }
                 had_hostname = bool(existing_ip.hostname)
                 for k, v in fields.items():
@@ -1255,6 +1366,7 @@ async def commit_address_import(
                                 subnet,
                                 zone_id=await address_own_forward_zone_id(db, existing_ip),
                                 action="create",
+                                refusal_user=current_user,
                             ),
                         )
                     except Exception as exc:  # noqa: BLE001
@@ -1272,6 +1384,7 @@ async def commit_address_import(
                                 subnet,
                                 zone_id=await address_own_forward_zone_id(db, existing_ip),
                                 action="create",
+                                refusal_user=current_user,
                             ),
                         )
                     except Exception as exc:  # noqa: BLE001
@@ -1297,7 +1410,9 @@ async def commit_address_import(
             status=ip_status,
             hostname=fields.get("hostname"),
             mac_address=fields.get("mac_address"),
+            duid=fields.get("duid"),
             description=fields.get("description") or "",
+            icon=fields.get("icon"),
             tags=fields.get("tags") or {},
             custom_fields=fields.get("custom_fields") or {},
         )
@@ -1323,12 +1438,14 @@ async def commit_address_import(
                     result_obj,
                     canonical,
                     new_ip,
-                    await _sync_dns_record(db, new_ip, subnet, action="create"),
+                    await _sync_dns_record(
+                        db, new_ip, subnet, action="create", refusal_user=current_user
+                    ),
                 )
             except Exception as exc:  # noqa: BLE001
                 # Don't fail the whole import — user can re-run DNS Sync after.
                 result_obj.errors.append(f"{canonical}: DNS sync failed: {exc}")
-        if ip_status == "static_dhcp" and new_ip.mac_address:
+        if ip_status == "static_dhcp" and (new_ip.mac_address or new_ip.duid):
             await _sync_dhcp(new_ip, canonical)
         result_obj.created += 1
 

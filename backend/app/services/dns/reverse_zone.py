@@ -29,6 +29,7 @@ from app.models.ipam import IPAddress, Subnet
 from app.services.dns.new_object_defaults import default_zone_ttl
 from app.services.dns.sync_check import (  # noqa: F401 — cidrs_overlap, reverse_zone_network re-exported
     _effective_dns,
+    bound_dns_groups,
     cidrs_overlap,
     ipam_authors_zone,
     reverse_zone_network,
@@ -139,50 +140,17 @@ async def _inherited_dns_group(db: AsyncSession, subnet: Subnet) -> uuid.UUID | 
     return None
 
 
-async def ensure_reverse_zones_for_subnet(
+async def _resolve_reverse_group(
     db: AsyncSession,
     subnet: Subnet,
-    current_user: User | None,
     *,
     dns_group_id: uuid.UUID | None = None,
     dns_zone_id: uuid.UUID | None = None,
-    honour_opt_out: bool = True,
-) -> list[DNSZone]:
-    """Create the matching reverse zones for ``subnet`` where they do not exist:
-    one per /24 it spans (``compute_reverse_zone_names``, spatiumddi#1840).
-
-    A subnet created with ``skip_reverse_zone`` opted out and stays out
-    (spatiumddi#2735): every path here — the address-sync catch-up, a resize,
-    the bulk backfills — returns ``[]`` for it. Only an operator asking for
-    THIS subnet's zone by name (``honour_opt_out=False``, the per-subnet
-    backfill endpoint) overrides it.
-
-    Resolution of the server group:
-
-    1. Explicit ``dns_group_id`` argument wins.
-    2. Otherwise the subnet's own ``dns_zone_id`` (or the ``dns_zone_id``
-       argument) names it through the zone's group, then the subnet's own
-       ``dns_group_ids[0]``.
-    3. Otherwise the DNS the subnet inherits — the first block up its chain
-       with inheritance off, else its space — the same walk
-       ``GET /subnets/{id}/effective-dns`` answers with: the effective zone's
-       group, then the effective ``dns_group_ids[0]`` (spatiumddi#1149).
-    4. If no group can be resolved the call is a no-op and returns ``[]``.
-
-    The function is idempotent, per zone of the set: one that already exists
-    in the resolved group is returned unchanged (or, #844,
-    refused when an overlapping subnet in another IP space owns it — however
-    the group was resolved). A zone of that name SpatiumDDI does not author —
-    a forwarder, a secondary or a stub — is not adopted: another server owns
-    the subnet's reverse names, so that zone is left out of the result and
-    nothing is created beside it (spatiumddi#1419).
-
-    Writes an ``audit_log`` entry on newly-created zones.
-    """
-    if honour_opt_out and getattr(subnet, "skip_reverse_zone", False):
-        return []
-
-    # 1. Resolve the server group
+) -> DNSServerGroup | None:
+    """The server group ``subnet``'s reverse zones live in, or ``None`` when it
+    has none (explicit argument, the subnet's zone / ``dns_group_ids``, then the
+    inherited DNS, spatiumddi#1149). Shared by the create path and
+    :func:`plan_reverse_zones` so a preview cannot drift from the commit."""
     group_id = dns_group_id
     if group_id is None:
         # Direct subnet-level zone assignment
@@ -214,7 +182,7 @@ async def ensure_reverse_zones_for_subnet(
             subnet_id=str(subnet.id),
             network=str(subnet.network),
         )
-        return []
+        return None
 
     group = await db.get(DNSServerGroup, group_id)
     if group is None:
@@ -223,6 +191,207 @@ async def ensure_reverse_zones_for_subnet(
             subnet_id=str(subnet.id),
             group_id=str(group_id),
         )
+    return group
+
+
+async def _live_reverse_zones(
+    db: AsyncSession,
+    group: DNSServerGroup,
+    names: list[str],
+    view_id: uuid.UUID | None,
+) -> list[DNSZone]:
+    """Zones of ``names`` already live in ``group`` (one query; trashed rows are
+    filtered by the soft-delete layer, so a trashed zone is absent, not
+    restored). #4941 — a forward zone pinned to a view takes its PTRs only into
+    a reverse zone of that view or of none (#4797), so a zone of the name pinned
+    to ANOTHER view of the group is not the subnet's: it neither stands in for
+    it nor is it returned, and the one made later is pinned to the forward
+    zone's view (the (group, view, name) key lets both exist). A same-view zone
+    beats an unpinned one of the name; never row order."""
+    found = [
+        z
+        for z in (
+            (
+                await db.execute(
+                    select(DNSZone).where(DNSZone.group_id == group.id, DNSZone.name.in_(names))
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if view_id is None or z.view_id is None or z.view_id == view_id
+    ]
+    found.sort(key=lambda z: z.view_id != view_id)
+    by_name: dict[str, DNSZone] = {}
+    for z in found:
+        by_name.setdefault(z.name, z)
+    return list(by_name.values())
+
+
+def _serves_view(z: DNSZone, view_id: uuid.UUID | None) -> bool:
+    """Whether ``z`` answers for every view the forward zone is served in
+    (#5469): a zone of no view always does, one pinned to a view only when the
+    forward zone is pinned to that same view. A forward zone of NO view is
+    served in every view, so a covering zone pinned to just one of them leaves
+    the others without a reverse zone for the subnet."""
+    return z.view_id is None or z.view_id == view_id
+
+
+async def _covering_reverse_zones(
+    db: AsyncSession,
+    group: DNSServerGroup,
+    subnet: Subnet,
+    names: list[str],
+    view_id: uuid.UUID | None,
+) -> dict[str, DNSZone]:
+    """For each of ``names`` the zone of ``group`` (and view) that holds it under
+    a SHORTER name (#5146): ``5.10.in-addr.arpa.`` over ``16.5.10.in-addr.arpa.``.
+    A server answers a name from the deepest zone it holds, so a primary made
+    inside it would take every lookup of the range from the covering zone (a
+    forwarder's, a secondary's or a stub's server, or a wider primary's PTRs),
+    silently. The covering zone owns those names: none is made, and the PTR
+    pick already writes into it when it is a primary. The most specific
+    covering zone wins. A zone IPAM made for ANOTHER subnet is not an owner
+    (it is that subnet's, shared by the rules of #844 / #1066)."""
+    wanted: dict[str, list[str]] = {}
+    for name in names:
+        labels = name.rstrip(".").split(".")
+        # Every proper suffix that is still a reverse name: stop short of the
+        # bare ``in-addr.arpa`` / ``ip6.arpa`` root.
+        wanted[name] = [".".join(labels[i:]) + "." for i in range(1, len(labels) - 2)]
+    suffixes = {w for ws in wanted.values() for w in ws}
+    if not suffixes:
+        return {}
+    rows = (
+        (
+            await db.execute(
+                select(DNSZone).where(DNSZone.group_id == group.id, DNSZone.name.in_(suffixes))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    usable = [
+        z
+        for z in rows
+        if _serves_view(z, view_id)
+        and not (z.is_auto_generated and z.linked_subnet_id not in (None, subnet.id))
+    ]
+    out: dict[str, DNSZone] = {}
+    for name, candidates in wanted.items():
+        for cand in candidates:  # longest suffix (most specific) first
+            hits = [z for z in usable if z.name == cand]
+            if hits:
+                hits.sort(key=lambda z: z.view_id != view_id)
+                out[name] = hits[0]
+                break
+    return out
+
+
+async def plan_reverse_zones(
+    db: AsyncSession,
+    subnet: Subnet,
+    names: list[str],
+    *,
+    honour_opt_out: bool = True,
+) -> tuple[list[str], list[str]]:
+    """Read-only twin of :func:`ensure_reverse_zones_for_subnet` for the names
+    in ``names`` (the zone set of the CIDR the subnet will have): the
+    ``(existing, will_create)`` lists the commit will produce (#4987). Same
+    opt-out, group resolution, view pin, authored-zone and cloud opt-out rules;
+    a subnet with no DNS group, or opted out, gets ``([], [])``. Writes nothing.
+    """
+    if honour_opt_out and getattr(subnet, "skip_reverse_zone", False):
+        return [], []
+    group = await _resolve_reverse_group(db, subnet)
+    if group is None:
+        return [], []
+    view_id = await _forward_view_id(db, subnet, None, group.id)
+    by_name = {z.name: z for z in await _live_reverse_zones(db, group, names, view_id)}
+    covered = await _covering_reverse_zones(db, group, subnet, names, view_id)
+    existing = [n for n in names if n in by_name and ipam_authors_zone(by_name[n])]
+    missing = [n for n in names if n not in by_name and n not in covered]
+    if missing and await cloud_reverse_optout_driver(db, group) is not None:
+        missing = []
+    return existing, missing
+
+
+async def lock_reverse_zones_for_cidr(db: AsyncSession, subnet: Subnet, names: list[str]) -> None:
+    """Row-lock the live reverse zones of ``names`` that the subnet's DNS group
+    already holds, in id order, without writing anything (#4995).
+
+    A caller that is about to write ``audit_log`` rows and then run
+    :func:`ensure_reverse_zones_for_subnet` (a resize: the new CIDR may keep one
+    zone and create the next) calls this FIRST. Locking a zone after the audit
+    row's flush takes the audit-chain lock breaks the order ``lock_order``
+    documents (#3503), so a concurrent record create holding the zone could
+    deadlock with it. Same opt-out and group resolution as the ensure; no-op
+    when the subnet has no group or opted out.
+    """
+    if getattr(subnet, "skip_reverse_zone", False):
+        return
+    group = await _resolve_reverse_group(db, subnet)
+    if group is None:
+        return
+    view_id = await _forward_view_id(db, subnet, None, group.id)
+    found = await _live_reverse_zones(db, group, names, view_id)
+    await lock_zone_rows(db, [z.id for z in found])
+
+
+async def ensure_reverse_zones_for_subnet(
+    db: AsyncSession,
+    subnet: Subnet,
+    current_user: User | None,
+    *,
+    dns_group_id: uuid.UUID | None = None,
+    dns_zone_id: uuid.UUID | None = None,
+    honour_opt_out: bool = True,
+    view_zone_id: uuid.UUID | None = None,
+) -> list[DNSZone]:
+    """Create the matching reverse zones for ``subnet`` where they do not exist:
+    one per /24 it spans (``compute_reverse_zone_names``, spatiumddi#1840).
+
+    A subnet created with ``skip_reverse_zone`` opted out and stays out
+    (spatiumddi#2735): every path here — the address-sync catch-up, a resize,
+    the bulk backfills — returns ``[]`` for it. Only an operator asking for
+    THIS subnet's zone by name (``honour_opt_out=False``, the per-subnet
+    backfill endpoint) overrides it.
+
+    Resolution of the server group:
+
+    1. Explicit ``dns_group_id`` argument wins.
+    2. Otherwise the subnet's own ``dns_zone_id`` (or the ``dns_zone_id``
+       argument) names it through the zone's group, then the subnet's own
+       ``dns_group_ids[0]``.
+    3. Otherwise the DNS the subnet inherits — the first block up its chain
+       with inheritance off, else its space — the same walk
+       ``GET /subnets/{id}/effective-dns`` answers with: the effective zone's
+       group, then the effective ``dns_group_ids[0]`` (spatiumddi#1149).
+    4. If no group can be resolved the call is a no-op and returns ``[]``.
+
+    The function is idempotent, per zone of the set: one that already exists
+    in the resolved group is returned unchanged (or, #844,
+    refused when an overlapping subnet in another IP space owns it — however
+    the group was resolved). A zone of that name SpatiumDDI does not author —
+    a forwarder, a secondary or a stub — is not adopted: another server owns
+    the subnet's reverse names, so that zone is left out of the result and
+    nothing is created beside it (spatiumddi#1419).
+
+    ``view_zone_id`` names the forward zone an ADDRESS is written to (#5470): the
+    reverse zones are then pinned to that zone's view rather than the subnet's
+    own forward zone's, so an address put in an additional zone of another
+    view gets a reverse zone served where its PTR goes.
+
+    Writes an ``audit_log`` entry on newly-created zones.
+    """
+    if honour_opt_out and getattr(subnet, "skip_reverse_zone", False):
+        return []
+
+    # 1. Resolve the server group
+    group = await _resolve_reverse_group(
+        db, subnet, dns_group_id=dns_group_id, dns_zone_id=dns_zone_id
+    )
+    if group is None:
         return []
 
     # 2. Compute the reverse FQDNs — one per /24 (nibble piece) the subnet spans
@@ -236,17 +405,28 @@ async def ensure_reverse_zones_for_subnet(
         )
         return []
 
-    # 3. Zones of the set that already exist (one query, not one per name)
-    found = (
-        (
-            await db.execute(
-                select(DNSZone).where(DNSZone.group_id == group.id, DNSZone.name.in_(names))
-            )
-        )
-        .scalars()
-        .all()
-    )
+    # 3. Zones of the set that already exist (one query, not one per name).
+    # #4941 — a forward zone pinned to a view takes its PTRs only into a
+    # reverse zone of that view or of none (#4797), so a zone of the name
+    # pinned to ANOTHER view of the group is not the subnet's: it neither
+    # stands in for it nor is it returned, and the one made below is pinned
+    # to the forward zone's view (the (group, view, name) key lets both exist).
+    view_id = await _forward_view_id(db, subnet, dns_zone_id, group.id, view_zone_id)
+    found = await _live_reverse_zones(db, group, names, view_id)
     by_name = {z.name: z for z in found}
+    # #5146 — a name a wider zone of the group already holds is that zone's.
+    covered = await _covering_reverse_zones(db, group, subnet, names, view_id)
+    for name in covered:
+        if name not in by_name:
+            logger.debug(
+                "reverse_zone_covered",
+                subnet_id=str(subnet.id),
+                name=name,
+                covering_zone_id=str(covered[name].id),
+                covering_zone=covered[name].name,
+                zone_type=covered[name].zone_type,
+            )
+    names = [n for n in names if n in by_name or n not in covered]
     if found and any(n not in by_name for n in names):
         # #3503 — a zone created below is audited, and that audit row's flush
         # takes the audit-chain lock. The caller's PTR may then go into one of
@@ -283,7 +463,9 @@ async def ensure_reverse_zones_for_subnet(
     for name in names:
         if optout_driver is not None and name not in by_name:
             continue
-        zone = await _ensure_zone_named(db, subnet, group, name, by_name.get(name), current_user)
+        zone = await _ensure_zone_named(
+            db, subnet, group, name, by_name.get(name), current_user, view_id
+        )
         if zone is not None:
             out.append(zone)
     if any(z.name not in by_name for z in out):
@@ -294,6 +476,35 @@ async def ensure_reverse_zones_for_subnet(
         # bundle-dirty render, which wakes its own servers).
         collect_wake(dns_group_channel(group.id))
     return out
+
+
+async def _forward_view_id(
+    db: AsyncSession,
+    subnet: Subnet,
+    dns_zone_id: uuid.UUID | None,
+    group_id: uuid.UUID,
+    view_zone_id: uuid.UUID | None = None,
+) -> uuid.UUID | None:
+    """The view of the subnet's forward zone, when that zone is in ``group_id``
+    (#4941): the view its reverse zone must be pinned to. ``None`` when the
+    subnet has no forward zone (own or inherited), or it is pinned to no view.
+    ``view_zone_id`` (an address's own zone, #5470) takes precedence."""
+    if view_zone_id is not None:
+        own = await db.get(DNSZone, view_zone_id)
+        if own is not None and own.deleted_at is None and own.group_id == group_id:
+            return own.view_id
+    zone_id = getattr(subnet, "dns_zone_id", None) or dns_zone_id
+    if zone_id is None:
+        # #5145 — a subnet on "Inherit from parent" names no zone of its own:
+        # its records go to the effective one, the zone the PTR writer and the
+        # drift check read the view of.
+        _, zone_id = await _effective_dns(db, subnet)
+    if zone_id is None:
+        return None
+    zone = await db.get(DNSZone, zone_id)
+    if zone is None or zone.group_id != group_id:
+        return None
+    return zone.view_id
 
 
 async def ensure_reverse_zone_for_subnet(
@@ -325,6 +536,7 @@ async def _ensure_zone_named(
     reverse_name: str,
     existing: DNSZone | None,
     current_user: User | None,
+    view_id: uuid.UUID | None = None,
 ) -> DNSZone | None:
     """Idempotently ensure ONE reverse zone of ``subnet``'s set exists.
     ``existing`` is the zone of that name already in the group, if any."""
@@ -402,6 +614,7 @@ async def _ensure_zone_named(
     # 4. Create the reverse zone
     zone = DNSZone(
         group_id=group.id,
+        view_id=view_id,
         name=reverse_name,
         zone_type="primary",
         kind="reverse",
@@ -452,6 +665,117 @@ async def _ensure_zone_named(
     return zone
 
 
+async def auto_reverse_zones_in_view_of(
+    db: AsyncSession, zone: DNSZone, new_view_id: uuid.UUID | None
+) -> tuple[list[DNSZone], list[tuple[DNSZone, DNSZone]]]:
+    """The reverse zones IPAM made that sit in ``zone``'s view because ``zone`` is
+    the forward zone of a subnet writing its PTRs there (#5147): auto-made, in
+    ``zone``'s group and pinned to the same view (#4941 pins them there, so the
+    PTRs are served where the names are), and covering a live subnet bound to
+    the group whose effective forward zone is ``zone``. Whichever subnet the
+    zone is linked to: an aggregated /24 is shared by the subnets of its range.
+
+    Returns ``(zones, conflicts)``. A conflict is ``(reverse zone, other forward
+    zone)``: the reverse zone also takes the PTRs of a subnet whose forward zone
+    is another one pinned to the same view, so a move to ``new_view_id`` (a
+    view) would take that subnet's PTRs out of the view serving its names, and
+    leaving it would strand ``zone``'s. A move to no view conflicts with
+    nothing: an unpinned zone is served in every view. Read-only; empty for a
+    zone pinned to no view (its reverse zones follow no pin) and for IPAM's own
+    reverse zones."""
+    if zone.view_id is None or zone.is_auto_generated:
+        return [], []
+    candidates = (
+        (
+            await db.execute(
+                select(DNSZone)
+                .where(
+                    DNSZone.group_id == zone.group_id,
+                    DNSZone.view_id == zone.view_id,
+                    DNSZone.is_auto_generated.is_(True),
+                    DNSZone.kind == "reverse",
+                    DNSZone.id != zone.id,
+                )
+                .order_by(DNSZone.name)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    out: list[DNSZone] = []
+    conflicts: list[tuple[DNSZone, DNSZone]] = []
+    for rev in candidates:
+        covered = reverse_zone_network(rev.name)
+        if covered is None:
+            continue
+        writer_ids = (
+            await db.execute(
+                text(
+                    "SELECT id FROM subnet WHERE deleted_at IS NULL "
+                    "AND network && CAST(:covered AS cidr) ORDER BY network, id"
+                ),
+                {"covered": str(covered)},
+            )
+        ).scalars()
+        moves = False
+        other: DNSZone | None = None
+        for sid in list(writer_ids):
+            subnet = await db.get(Subnet, sid)
+            if subnet is None:
+                continue
+            groups, forward = await bound_dns_groups(db, subnet)
+            if rev.group_id not in groups or forward is None:
+                continue
+            if forward.id == zone.id:
+                moves = True
+            elif (
+                other is None
+                and new_view_id is not None
+                and forward.group_id == rev.group_id
+                and forward.view_id == rev.view_id
+            ):
+                other = forward
+        if moves:
+            out.append(rev)
+            if other is not None:
+                conflicts.append((rev, other))
+    return out, conflicts
+
+
+async def rehome_auto_reverse_zones(
+    db: AsyncSession,
+    reverse_zones: list[DNSZone],
+    new_view_id: uuid.UUID | None,
+    forward_zone: DNSZone,
+    current_user: User | None,
+) -> None:
+    """Re-pin ``reverse_zones`` (:func:`auto_reverse_zones_in_view_of`) to
+    ``new_view_id`` with their forward zone (#5147), one audit row each. The
+    caller holds the render guard that refuses a move landing on a zone of the
+    same name, and wakes the group."""
+    if not reverse_zones:
+        return
+    await lock_zone_rows(db, [z.id for z in reverse_zones])
+    for rev in reverse_zones:
+        before = rev.view_id
+        rev.view_id = new_view_id
+        db.add(
+            AuditLog(
+                user_id=current_user.id if current_user else None,
+                user_display_name=(current_user.display_name if current_user else "system"),
+                auth_source=current_user.auth_source if current_user else "system",
+                action="update",
+                resource_type="dns_zone",
+                resource_id=str(rev.id),
+                resource_display=f"{rev.name} (auto-reverse follows {forward_zone.name})",
+                changed_fields=["view_id"],
+                old_value={"view_id": str(before) if before else None},
+                new_value={"view_id": str(new_view_id) if new_view_id else None},
+                result="success",
+            )
+        )
+
+
 # ── Retirement (spatiumddi#1066) ──────────────────────────────────────────────
 #
 # A subnet's auto-created reverse zone used to outlive the subnet on the
@@ -471,7 +795,9 @@ async def surviving_sharer(
 ) -> uuid.UUID | None:
     """The id of another live subnet whose addresses fall inside the network
     ``zone`` covers — a /25 beside the one being deleted in an aggregated /24
-    zone — or ``None``. Such a zone must outlive the subnet: it is re-linked
+    zone and that the zone can be handed to (:func:`_would_resolve_to_zone`:
+    same DNS group and view, never an overlapping subnet of another IP space)
+    — or ``None``. Such a zone must outlive the subnet: it is re-linked
     to the survivor (the same-space one first) instead of retired, the way
     :func:`ensure_reverse_zone_for_subnet` already re-links a dangling zone
     to the next subnet that needs it.
@@ -481,13 +807,13 @@ async def surviving_sharer(
     covered = reverse_zone_network(zone.name)
     if covered is None:
         return None
-    row = (
+    rows = (
         await db.execute(
             text(
                 "SELECT id FROM subnet WHERE id != CAST(:sid AS uuid) "
                 "AND id != ALL(CAST(:excl AS uuid[])) "
                 "AND deleted_at IS NULL AND network <<= CAST(:covered AS cidr) "
-                "ORDER BY (space_id = CAST(:space AS uuid)) DESC, network LIMIT 1"
+                "ORDER BY (space_id = CAST(:space AS uuid)) DESC, network, id"
             ),
             {
                 "sid": str(subnet.id),
@@ -496,8 +822,38 @@ async def surviving_sharer(
                 "excl": [str(i) for i in exclude_ids],
             },
         )
-    ).first()
-    return row[0] if row else None
+    ).all()
+    for (cand_id,) in rows:
+        cand = await db.get(Subnet, cand_id)
+        if cand is not None and await _would_resolve_to_zone(db, cand, zone, subnet):
+            return cand.id
+    return None
+
+
+async def _would_resolve_to_zone(
+    db: AsyncSession, cand: Subnet, zone: DNSZone, going: Subnet
+) -> bool:
+    """True when ``cand`` is a subnet that ``zone`` can be handed to: one the
+    zone belongs to by the rules that place a subnet's PTRs. Its effective DNS
+    must be bound to the zone's group (``bound_dns_groups``: its effective
+    groups and forward zone, or its own stored groups and zone), a
+    view-pinned zone must match the view of its forward zone, and a subnet of
+    another IP space whose network overlaps the one going away is never an heir
+    (#844): the same reverse names there belong to another space's DNS."""
+    if cand.space_id != going.space_id and cidrs_overlap(cand.network, going.network):
+        return False
+    allowed, forward_zone = await bound_dns_groups(db, cand)
+    if zone.group_id not in allowed:
+        return False
+    if (
+        zone.view_id is not None
+        and forward_zone is not None
+        and forward_zone.group_id == zone.group_id
+        and forward_zone.view_id is not None
+        and forward_zone.view_id != zone.view_id
+    ):
+        return False
+    return True
 
 
 async def _retirement_plan(
@@ -541,8 +897,9 @@ async def retire_auto_reverse_zones(
 
     For every zone linked to the subnet and marked ``is_auto_generated``:
 
-    * a zone another live subnet still lives in is re-linked to that
-      survivor and stays (``reverse_zone_relinked``);
+    * a zone another live subnet still lives in, one the zone's DNS group and
+      view serve (:func:`surviving_sharer`), is re-linked to that survivor and
+      stays (``reverse_zone_relinked``);
     * otherwise it is retired — with ``batch`` (the soft path) it is appended
       to the subnet's own deletion batch with its records, so the trash shows
       one deletion and a restore brings subnet and zone back together; without
@@ -602,8 +959,13 @@ async def retire_auto_reverse_zones(
             await add_to_batch(db, batch, zone)
         else:
             from app.api.v1.dns.router import _push_zone_to_agentless_servers  # noqa: PLC0415
+            from app.services.dns.record_ops import servers_not_created_by_us  # noqa: PLC0415
 
-            await _push_zone_to_agentless_servers(db, zone, "delete")
+            # #1771: only where SpatiumDDI created the zone; a same-named zone
+            # the operator had there first is theirs.
+            await _push_zone_to_agentless_servers(
+                db, zone, "delete", skip_server_ids=await servers_not_created_by_us(db, zone)
+            )
             await db.execute(sa_delete(DNSRecord).where(DNSRecord.zone_id == zone.id))
             await db.delete(zone)
             await prune_zone_ids(db, [zone.id])

@@ -568,7 +568,9 @@ async def test_create_uses_the_api_date_over_the_operator_date(
     h = await _headers(db_session)
     space = await _space(db_session)
     await db_session.commit()
-    api_when = datetime(2026, 12, 1, 8, 0, tzinfo=UTC)
+    # Relative to now: a fixed date here turned the token "expired" once the
+    # calendar passed it, and the test failed on every branch (1 Dec 2026).
+    api_when = (datetime.now(UTC) + timedelta(days=45)).replace(minute=0, second=0, microsecond=0)
     seen = _patch_fetch(monkeypatch, TokenExpiryRead(api_when))
 
     r = await client.post(
@@ -585,7 +587,7 @@ async def test_create_uses_the_api_date_over_the_operator_date(
     body = r.json()
     assert seen == [TOKEN]
     assert body["api_key_expiry_source"] == "api"
-    assert body["api_key_expires_at"].startswith("2026-12-01T08:00:00")
+    assert body["api_key_expires_at"].startswith(api_when.strftime("%Y-%m-%dT%H:%M:%S"))
     assert body["credential_state"] in ("ok", "expiring")
     assert TOKEN not in r.text
 

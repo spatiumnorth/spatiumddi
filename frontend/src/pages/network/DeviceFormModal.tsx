@@ -1,4 +1,6 @@
 import { useState } from "react";
+import { FreshEdit } from "@/components/FreshEdit";
+import { changedFields } from "@/hooks/useFreshRow";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
 import {
@@ -31,6 +33,8 @@ import { FormError } from "@/components/ui/form-error";
 
 // ── Static option lists ──────────────────────────────────────────────
 
+const SNMP_VERSIONS: NetworkSnmpVersion[] = ["v1", "v2c", "v3"];
+
 const V3_AUTH_PROTOCOLS: NetworkV3AuthProtocol[] = [
   "MD5",
   "SHA",
@@ -58,6 +62,28 @@ const V3_PRIV_PROTOCOLS: NetworkV3PrivProtocol[] = [
 // the operator can either clear the value or paste a new one — leaving
 // it untouched keeps whatever the backend already has stored.
 export function DeviceFormModal({
+  device,
+  onClose,
+}: {
+  device?: NetworkDeviceRead;
+  onClose: () => void;
+}) {
+  // Edit reads the device when it opens (#4370); the form is seeded once, and
+  // the row the list or detail page holds may predate another client's change.
+  if (!device) return <DeviceForm onClose={onClose} />;
+  return (
+    <FreshEdit
+      row={device}
+      load={() => networkApi.getDevice(device.id)}
+      title="Edit device"
+      onClose={onClose}
+    >
+      {(fresh) => <DeviceForm device={fresh} onClose={onClose} />}
+    </FreshEdit>
+  );
+}
+
+function DeviceForm({
   device,
   onClose,
 }: {
@@ -137,6 +163,32 @@ export function DeviceFormModal({
     !v3PrivKey.trim();
   const mustEnterAny =
     mustEnterCommunity || mustEnterAuthKey || mustEnterPrivKey;
+  // #4451 — the server wants EVERY stored secret re-sent (or cleared) when the
+  // address or port moves, not only those of the selected SNMP version. The
+  // ones the chosen version no longer uses cannot be re-entered here, so the
+  // form says they are discarded and sends them as "" (clear), which the
+  // server accepts in place of a re-entry.
+  const staleSecrets: [string, string][] = reask.reask
+    ? (
+        [
+          ["community", "community string", !isV2, device?.has_community],
+          [
+            "v3_auth_key",
+            "SNMPv3 auth key",
+            !(snmpVersion === "v3" && needsAuth),
+            device?.has_auth_key,
+          ],
+          [
+            "v3_priv_key",
+            "SNMPv3 privacy key",
+            !(snmpVersion === "v3" && v3SecurityLevel === "authPriv"),
+            device?.has_priv_key,
+          ],
+        ] as [string, string, boolean, boolean | undefined][]
+      )
+        .filter(([, , unused, stored]) => unused && stored)
+        .map(([key, label]) => [key, label] as [string, string])
+    : [];
   const [v3ContextName, setV3ContextName] = useState(
     device?.v3_context_name ?? "",
   );
@@ -280,6 +332,9 @@ export function DeviceFormModal({
       }
       body.v3_context_name = v3ContextName;
     }
+    for (const [key] of staleSecrets) {
+      (body as Record<string, unknown>)[key] = "";
+    }
     return body;
   }
 
@@ -288,7 +343,19 @@ export function DeviceFormModal({
   const saveMut = useMutation({
     mutationFn: () => {
       if (editing) {
-        return networkApi.updateDevice(device!.id, buildUpdatePayload());
+        // Only what the operator changed against the row read when the dialog
+        // opened (#4370). The row has null where the form holds "".
+        const body = changedFields(
+          {
+            ...device!,
+            hostname: device!.hostname ?? "",
+            v3_security_name: device!.v3_security_name ?? "",
+            v3_context_name: device!.v3_context_name ?? "",
+          },
+          buildUpdatePayload(),
+        );
+        if (Object.keys(body).length === 0) return Promise.resolve(device!);
+        return networkApi.updateDevice(device!.id, body);
       }
       return networkApi.createDevice(buildCreatePayload());
     },
@@ -425,18 +492,50 @@ export function DeviceFormModal({
           <h3 className="text-sm font-semibold">SNMP transport</h3>
           <div className="grid grid-cols-3 gap-3">
             <Field label="Version">
-              <div className="flex gap-1">
-                {(["v1", "v2c", "v3"] as const).map((v) => (
+              <div
+                role="radiogroup"
+                aria-label="SNMP version"
+                className="flex gap-1"
+              >
+                {SNMP_VERSIONS.map((v, i) => (
                   <button
                     key={v}
                     type="button"
+                    role="radio"
+                    aria-checked={snmpVersion === v}
+                    tabIndex={snmpVersion === v ? 0 : -1}
                     onClick={() => setSnmpVersion(v)}
+                    onKeyDown={(e) => {
+                      const n = SNMP_VERSIONS.length;
+                      const to =
+                        e.key === "ArrowRight" || e.key === "ArrowDown"
+                          ? (i + 1) % n
+                          : e.key === "ArrowLeft" || e.key === "ArrowUp"
+                            ? (i - 1 + n) % n
+                            : e.key === "Home"
+                              ? 0
+                              : e.key === "End"
+                                ? n - 1
+                                : -1;
+                      if (to < 0) return;
+                      e.preventDefault();
+                      const next = SNMP_VERSIONS[to];
+                      setSnmpVersion(next);
+                      const sib = e.currentTarget.parentElement?.children[
+                        to
+                      ] as HTMLElement | undefined;
+                      sib?.focus();
+                    }}
                     className={`flex-1 rounded-md border px-2 py-1.5 text-sm uppercase ${
                       snmpVersion === v
-                        ? "bg-primary text-primary-foreground"
+                        ? "bg-primary text-primary-foreground font-semibold"
                         : "hover:bg-muted"
                     }`}
                   >
+                    {/* The check is drawn, not read: aria-checked already
+                        says which one is chosen, and the radio's name stays
+                        "v1" / "v2c" / "v3" whether it is chosen or not. */}
+                    {snmpVersion === v && <span aria-hidden="true">✓ </span>}
                     {v}
                   </button>
                 ))}
@@ -484,6 +583,15 @@ export function DeviceFormModal({
               more confusing than helpful. Render as plain text so the
               operator can see the value they're saving. (v3 auth/priv
               keys stay as ``type=password`` below — those ARE secrets.) */}
+          {staleSecrets.length > 0 && (
+            <p className="text-xs text-amber-600 dark:text-amber-400">
+              The address or port changed, so stored credentials are not
+              forwarded to it. The stored{" "}
+              {staleSecrets.map(([, label]) => label).join(", ")} no longer
+              applies to the selected SNMP settings and will be discarded on
+              Save.
+            </p>
+          )}
           {(snmpVersion === "v1" || snmpVersion === "v2c") && (
             <Field
               label="Community string"
@@ -817,7 +925,10 @@ function TestResultBanner({ result }: { result: NetworkTestConnectionResult }) {
     );
   }
   return (
-    <div className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+    <div
+      role="alert"
+      className="flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+    >
       <XCircle className="mt-0.5 h-4 w-4 flex-shrink-0" />
       <div className="space-y-0.5">
         <div className="font-medium">

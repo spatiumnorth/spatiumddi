@@ -124,11 +124,13 @@ async def create_change_request(
     ttl_hours: int,
     origin: str = "gate",
     justification: str | None = None,
+    audit_extra: dict[str, Any] | None = None,
 ) -> ChangeRequest:
     """Persist a new ``pending`` change request + its ``requested`` audit row.
 
     The caller (the gate) owns the commit. ``ttl_hours`` comes from the
-    matched policy; ``expires_at`` is stamped now + ttl.
+    matched policy; ``expires_at`` is stamped now + ttl. ``audit_extra`` adds
+    keys to that audit row only (see :func:`submitted_audit_value`).
 
     #8: refuses (429) when the requester already holds ``_MAX_PENDING_PER_USER``
     pending requests — a per-user cap that bounds table + sweep growth.
@@ -194,6 +196,7 @@ async def create_change_request(
             "risk_reason": risk_reason,
             "origin": origin,
             "state": "pending",
+            **(audit_extra or {}),
         },
     )
     logger.info(
@@ -204,6 +207,32 @@ async def create_change_request(
         requested_by=str(user.id),
     )
     return cr
+
+
+AUDIT_KEY_MISSING = object()
+
+
+async def submitted_audit_value(db: AsyncSession, cr: ChangeRequest, key: str) -> Any:
+    """``key`` from the request's ``requested`` audit row (``audit_extra``).
+
+    Answers ``AUDIT_KEY_MISSING`` when the row or the key is absent (a request
+    submitted before the key was recorded, or a pruned audit log).
+    """
+    new_value = (
+        await db.execute(
+            select(AuditLog.new_value)
+            .where(
+                AuditLog.resource_type == "change_request",
+                AuditLog.resource_id == str(cr.id),
+                AuditLog.action == _ACTION_REQUESTED,
+            )
+            .order_by(AuditLog.timestamp)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if not isinstance(new_value, dict) or key not in new_value:
+        return AUDIT_KEY_MISSING
+    return new_value[key]
 
 
 async def get_change_request(
@@ -229,7 +258,15 @@ def _filtered(
     if origin is not None:
         stmt = stmt.where(ChangeRequest.origin == origin)
     if state is not None:
-        stmt = stmt.where(ChangeRequest.state == state)
+        # Several states as a comma list ("executed,rejected"): the admin
+        # History reads the decided ones without the pending ones eating its
+        # window (#4383).
+        states = [x.strip() for x in state.split(",") if x.strip()]
+        stmt = stmt.where(
+            ChangeRequest.state == states[0]
+            if len(states) == 1
+            else ChangeRequest.state.in_(states)
+        )
     if resource_type is not None:
         stmt = stmt.where(ChangeRequest.resource_type == resource_type)
     if requested_by_user_id is not None:
@@ -679,7 +716,13 @@ def _refusal_text(detail: Any, *, requester_safe: bool = False) -> str:
                 parts.append(str(w))
                 continue
             kind = w.get("kind")
-            if requester_safe and kind in _SAFE_WARNING_TEXT:
+            if requester_safe and w.get("type") == "public_facing_private_ip":
+                # Its own message names the zone and its server group.
+                parts.append(
+                    "The private address would be published into a DNS zone in a"
+                    " public-facing DNS server group."
+                )
+            elif requester_safe and kind in _SAFE_WARNING_TEXT:
                 parts.append(_SAFE_WARNING_TEXT[kind].format(**{k: w.get(k) for k in _SAFE_KEYS}))
             elif requester_safe and not (isinstance(w.get("message"), str) and w["message"]):
                 parts.append(_SAFE_FALLBACK)
@@ -774,6 +817,58 @@ async def _relock_after_failed_apply(
     )
 
 
+async def requester_preview_text(
+    db: AsyncSession, cr: ChangeRequest, *, zone_free: bool = False
+) -> str | None:
+    """``cr``'s preview re-rendered now under its requester's own reads, as at
+    submit; ``None`` when that cannot be done (requester gone, operation
+    unregistered, args no longer valid, the preview refused or raised).
+    ``zone_free`` words it without any zone name, as a portal row's stored
+    text is (every approver reads it, whatever they can read)."""
+    from app.services.ai.operations import (  # noqa: PLC0415 — avoid cycle
+        get_operation,
+        previewing_for_requester,
+    )
+
+    if cr.requested_by_user_id is None:
+        return None
+    try:
+        requester = (
+            await db.execute(
+                select(User)
+                .where(User.id == cr.requested_by_user_id)
+                .options(selectinload(User.groups).selectinload(Group.roles))
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        op = get_operation(cr.operation)
+        if requester is None or op is None:
+            return None
+        args = op.args_model.model_validate(cr.args or {})
+        with previewing_for_requester(zone_free=zone_free):
+            again = await op.preview(db, requester, args)
+    except Exception as exc:  # noqa: BLE001 — the caller keeps what it has
+        logger.warning("change_request.requester_preview_failed", error=str(exc))
+        return None
+    return again.preview_text if again.ok and again.preview_text else None
+
+
+async def _recorded_preview_text(db: AsyncSession, cr: ChangeRequest, fresh: str) -> str:
+    """The text to store on ``cr`` once the approval's re-run preview is in.
+
+    ``fresh`` was rendered under the approver's reads, so it may name parents
+    (a scope's subnet network) that a portal requester cannot read, and the
+    requester reads the stored text back on every read of their own request.
+    A portal row is therefore re-rendered under the requester's own reads, as
+    at submit; if that cannot be done the text stored at submit stays, never
+    ``fresh``. A gate row's requester is an operator who is shown the
+    approver-side text."""
+    if cr.origin == "gate":
+        return fresh
+    again = await requester_preview_text(db, cr, zone_free=True)
+    return again if again is not None else cr.preview_text
+
+
 async def _requester_error(
     db: AsyncSession,
     cr: ChangeRequest,
@@ -819,7 +914,8 @@ async def _requester_error(
             # (:mod:`app.services.refusal`); ``error`` keeps the full one.
             return requester_text
         if rerun_preview:
-            with previewing_for_requester():
+            # Stored on the request, so read by every approver: no zone named.
+            with previewing_for_requester(zone_free=True):
                 again = await op.preview(db, requester, args)
             if not again.ok:
                 return again.detail or _SAFE_FALLBACK
@@ -896,6 +992,19 @@ async def _stamp_apply_failed(
     return cr
 
 
+REQUESTER_GONE_MESSAGE = (
+    "The requester's account no longer exists, so this request cannot be "
+    "provisioned. Reject it; the requester can submit it again from a current account."
+)
+
+
+SCOPE_CHANGED_MESSAGE = (
+    "The change's scope changed since it was requested, so it can no longer be "
+    "approved as reviewed. Reject it; the requester can cancel it and submit it "
+    "again to capture the new scope."
+)
+
+
 def approval_refusal(approver: User, cr: ChangeRequest) -> DecisionError | None:
     """Why ``approver`` may not approve ``cr``, or ``None`` when they may.
 
@@ -914,11 +1023,11 @@ def approval_refusal(approver: User, cr: ChangeRequest) -> DecisionError | None:
     # nulls ``requested_by_user_id`` if the requester is deleted; the
     # self-approval guard below would then fail OPEN (None != approver.id
     # is always true), letting anyone rubber-stamp an orphaned request and
-    # defeating two-person. Refuse instead — the requester must recreate.
+    # defeating two-person. Refuse instead. The words name what the APPROVER
+    # can do (#4242): they cannot cancel (requester / superadmin only), they
+    # can reject, and the requester can submit it again.
     if cr.requested_by_user_id is None:
-        return DecisionConflict(
-            "Requester no longer exists; cancel and recreate this change request"
-        )
+        return DecisionConflict(REQUESTER_GONE_MESSAGE)
     # Self-approval is forbidden — the whole point of two-person.
     if approver.id == cr.requested_by_user_id:
         return DecisionForbidden("You cannot approve your own change request")
@@ -937,6 +1046,19 @@ def approval_refusal(approver: User, cr: ChangeRequest) -> DecisionError | None:
     except OperationPermissionError as exc:
         return DecisionForbidden(str(exc))
 
+    # A superadmin step inside the operation (a permanent delete, #4790): the
+    # apply refuses a non-superadmin with the same error, which leaves the
+    # request pending for one who may.
+    if op.superadmin_when is not None:
+        try:
+            step_args = op.args_model.model_validate(cr.args or {})
+        except Exception:  # noqa: BLE001 — the approve answers a stale schema itself
+            step_args = None
+        if step_args is not None and op.superadmin_when(step_args):
+            step = operations.superadmin_step_refusal(approver, "This change")
+            if step is not None:
+                return DecisionForbidden(str(step))
+
     # Self-governance control ops (#62) are SUPERADMIN-ONLY to approve — IN
     # ADDITION to the checks above. A control op weakens the approval control
     # plane itself, so only a *different* superadmin may sign off. Without
@@ -947,6 +1069,62 @@ def approval_refusal(approver: User, cr: ChangeRequest) -> DecisionError | None:
             "Approving a control-plane change to the approval workflow requires superadmin"
         )
     return None
+
+
+async def approval_refusal_at_target(
+    db: AsyncSession, approver: User, cr: ChangeRequest
+) -> DecisionError | None:
+    """:func:`approval_refusal` plus the operation's per-object gate (#4382).
+
+    ``approval_refusal`` asks only the operation's type-wide permission, which
+    admits a grant scoped to one subnet for an address request in another. An
+    operation that declares ``target_refusal`` has the same function run by its
+    ``apply``, so a row's ``can_approve`` matches what the press does. One
+    ``db.get`` per row, served from the identity map for a repeated target.
+    """
+    from app.services.ai import operations  # noqa: PLC0415
+
+    refusal = approval_refusal(approver, cr)
+    if refusal is not None:
+        return refusal
+    op = operations.get_operation(cr.operation)
+    if op is None or op.target_refusal is None:
+        return None
+    try:
+        args = op.args_model.model_validate(cr.args or {})
+    except Exception:  # noqa: BLE001 — the approve answers a stale schema itself
+        return None
+    target = await op.target_refusal(db, approver, args)
+    return DecisionForbidden(str(target)) if target is not None else None
+
+
+async def scope_drift_refusal(
+    db: AsyncSession, approver: User, cr: ChangeRequest
+) -> DecisionError | None:
+    """The scope-drift refusal the approve press would answer, read without pressing (#5142).
+
+    The queue's per-row ``can_approve`` asks only who the approver is, so a row
+    whose preview no longer matches what was queued read as approvable on every
+    reload and for every other approver until a press was refused. This re-runs
+    the preview and applies step 5b's rule (gate rows only, an idempotent or
+    unsuccessful preview is not drift), so the list can say so. Read-only; any
+    failure of the preview answers ``None`` and leaves the press to decide.
+    """
+    from app.services.ai import operations  # noqa: PLC0415
+
+    if cr.origin != "gate" or cr.state != "pending":
+        return None
+    op = operations.get_operation(cr.operation)
+    if op is None:
+        return None
+    try:
+        args = op.args_model.model_validate(cr.args or {})
+        preview = await op.preview(db, approver, args)
+    except Exception:  # noqa: BLE001 — the press answers a failing preview itself
+        return None
+    if not preview.ok or preview.idempotent or preview.preview_text == cr.preview_text:
+        return None
+    return DecisionConflict(SCOPE_CHANGED_MESSAGE)
 
 
 async def approve_change_request(
@@ -1132,7 +1310,7 @@ async def approve_change_request(
     #     of band, instead of leaving it stuck pending / marking it failed.
     if preview.idempotent:
         requester_id = cr.requested_by_user_id
-        cr.preview_text = preview.preview_text
+        cr.preview_text = await _recorded_preview_text(db, cr, preview.preview_text)
         await mark_approved(db, cr, approver=approver, request=request, note=note)
         await mark_executed(
             db,
@@ -1164,7 +1342,8 @@ async def approve_change_request(
     #     request and approval (e.g. the requester added 50 IPs to a subnet
     #     queued for soft-delete) — refuse so the approver never rubber-stamps
     #     a scope larger than the one they reviewed. Treat any drift as stale;
-    #     the requester must cancel and re-submit to capture the new scope.
+    #     the approver can only reject it (#4381) and the requester cancel and
+    #     re-submit to capture the new scope.
     #     This closes the TOCTOU for both soft and permanent paths via one rule.
     #
     #     GATE ROWS ONLY (#696). The rule assumes the preview describes a
@@ -1194,10 +1373,7 @@ async def approve_change_request(
             frozen_preview=cr.preview_text,
             fresh_preview=preview.preview_text,
         )
-        raise DecisionConflict(
-            "The change's scope changed since it was requested — cancel and "
-            "re-submit to capture the new scope."
-        )
+        raise DecisionConflict(SCOPE_CHANGED_MESSAGE)
 
     requester_id = cr.requested_by_user_id
 
@@ -1207,8 +1383,9 @@ async def approve_change_request(
     # 409'd above). For a PORTAL row (#696) it may legitimately differ — the
     # drift guard is skipped there — and this write-back is what records the
     # answer the allocator actually chose rather than the one previewed at
-    # submit time.
-    cr.preview_text = preview.preview_text
+    # submit time. A portal row's text is re-rendered under the requester's
+    # reads, not the approver's, since the requester reads it back.
+    cr.preview_text = await _recorded_preview_text(db, cr, preview.preview_text)
 
     # Stamp the approval (pending → approved) but do NOT add its audit row
     # yet. apply() commits, so the stamp persists with the change and a retry
@@ -1340,7 +1517,9 @@ def _can_approve(user: User) -> bool:
 
 
 __all__ = [
+    "REQUESTER_GONE_MESSAGE",
     "approval_refusal",
+    "approval_refusal_at_target",
     "ChangeRequestStateError",
     "DecisionConflict",
     "DecisionError",
@@ -1358,4 +1537,5 @@ __all__ = [
     "mark_failed",
     "mark_rejected",
     "reject_change_request",
+    "requester_preview_text",
 ]
