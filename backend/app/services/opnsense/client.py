@@ -647,7 +647,10 @@ class OPNsenseClient:
         """VLAN definitions. Empty list on 404 / 403 / no VLANs.
 
         The ``vlan_settings/get`` shape is
-        ``{"vlan": {"vlan": {"<uuid>": {if, tag, descr, ...}}}}``.
+        ``{"vlan": {"vlan": {"<uuid>": {if, tag, descr, ...}}}}``. With no
+        VLANs defined, older releases send ``{}`` for the inner value and
+        26.7 sends ``[]``; both mean zero VLANs, and a list of row dicts is
+        read like the dict's values (#5575).
         """
         try:
             data = await self._get("/api/interfaces/vlan_settings/get")
@@ -655,19 +658,19 @@ class OPNsenseClient:
             logger.debug("opnsense_vlans_unavailable", error=str(exc))
             return []
         # #430 — distinguish a legitimately-empty VLAN set (envelope present,
-        # inner {}) from a degraded read (envelope absent). Returning [] on a
+        # inner {} or []) from a degraded read (envelope absent). Returning [] on a
         # degraded read would absence-delete VLAN-derived subnets. The 404 /
         # plugin-absent case is already handled by the except above.
         outer = data.get("vlan") if isinstance(data, dict) else None
         inner = outer.get("vlan") if isinstance(outer, dict) else None
-        if not isinstance(inner, dict):
+        if not isinstance(inner, (dict, list)):
             raise OPNsenseClientError(
                 "vlan_settings/get missing the vlan.vlan envelope — treating "
                 "as a degraded read, not zero VLANs"
             )
-        rows: dict[str, Any] = inner
+        rows = list(inner.values()) if isinstance(inner, dict) else inner
         out: list[_OPNVlan] = []
-        for _uuid, row in rows.items():
+        for row in rows:
             if not isinstance(row, dict):
                 continue
             device = str(row.get("vlanif") or row.get("device") or "")
