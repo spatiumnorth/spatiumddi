@@ -245,6 +245,13 @@ def _rcode_clause(rcode: str) -> Any:
     return DNSQueryLogEntry.rcode == wanted
 
 
+def _answer_source_clause(answer_source: str) -> Any:
+    wanted = answer_source.strip().lower()
+    if wanted == "unknown":
+        return DNSQueryLogEntry.answer_source.is_(None)
+    return DNSQueryLogEntry.answer_source == wanted
+
+
 def _dns_queries_stmt(
     server_ids: Sequence[uuid.UUID],
     *,
@@ -256,6 +263,7 @@ def _dns_queries_stmt(
     client_ip: str | None = None,
     view: str | None = None,
     rcode: str | None = None,
+    answer_source: str | None = None,
     include_orphans: bool = False,
 ) -> Select[tuple[DNSQueryLogEntry]]:
     """The filtered, newest-first query-log SELECT shared by the paged read
@@ -278,6 +286,8 @@ def _dns_queries_stmt(
         stmt = stmt.where(DNSQueryLogEntry.view == view)
     if rcode:
         stmt = stmt.where(_rcode_clause(rcode))
+    if answer_source:
+        stmt = stmt.where(_answer_source_clause(answer_source))
     if qname_contains:
         stmt = stmt.where(
             DNSQueryLogEntry.qname.ilike(like_pattern(qname_contains.strip()), escape="\\")
@@ -305,6 +315,7 @@ async def search_dns_queries(
     client_ip: str | None = None,
     view: str | None = None,
     rcode: str | None = None,
+    answer_source: str | None = None,
     limit: int = 200,
     include_orphans: bool = False,
 ) -> list[DNSQueryLogEntry]:
@@ -327,6 +338,7 @@ async def search_dns_queries(
         client_ip=client_ip,
         view=view,
         rcode=rcode,
+        answer_source=answer_source,
     ).limit(limit)
     return list((await db.execute(stmt)).scalars().all())
 

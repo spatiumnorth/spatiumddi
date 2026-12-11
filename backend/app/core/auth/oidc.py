@@ -38,6 +38,11 @@ class OIDCServiceError(Exception):
 #: AFTER the flow starts, so this only has to cover skew.
 AUTH_TIME_LEEWAY_SECONDS = 30
 
+#: Clock skew tolerated on the ID token's ``iat`` / ``nbf`` / ``exp`` (#5519).
+#: Without it a token minted a moment "in the future" of an appliance whose
+#: clock trails the IdP's is refused. Kept small: ``exp`` is still enforced.
+ID_TOKEN_CLOCK_SKEW_SECONDS = 60
+
 
 def _require_fresh_auth_time(raw: Any, fresh_since: int, *, now: float | None = None) -> None:
     # bool is an int subclass; ``true`` is not a time.
@@ -231,6 +236,7 @@ async def exchange_code(
     try:
         token = jwt.decode(id_token, key_set)
         registry = JWTClaimsRegistry(
+            leeway=ID_TOKEN_CLOCK_SKEW_SECONDS,
             iss={"essential": True, "value": issuer},
             aud={"essential": True, "value": cfg.client_id},
         )

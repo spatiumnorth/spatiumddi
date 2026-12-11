@@ -2632,6 +2632,8 @@ async def agent_query_log_entries(
             # query; a sampled-in line stands for ``sample_rate`` of them.
             sample_rate=body.sample_rate,
             sample_weight=1 if idx in exact_idx else body.sample_rate,
+            answer_source=getattr(parsed, "answer_source", None),
+            answer_upstream=getattr(parsed, "answer_upstream", None),
         )
         db.add(entry)
         new_entries.append(entry)
