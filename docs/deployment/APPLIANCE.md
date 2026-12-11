@@ -578,7 +578,16 @@ the reference topologies are in
   available; *preferred* falls back to asynchronous instead. The seed
   supervisor renders it as `postgresql.cnpg.synchronous`; if the cluster
   later shrinks, `number` is lowered to fit and the block turns off below 2
-  members, so a demote or dead-node replace never fails the chart render. The CNPG **operator** pod itself is
+  members, so a demote or dead-node replace never fails the chart render.
+  A demote that would leave fewer than `number + 1` members is refused (422):
+  CloudNativePG will not shrink a `Cluster` to `number` or fewer instances while
+  the block is on, and with *required* every commit would then wait on a
+  standby that is gone. Lower `number`, or turn synchronous replication off,
+  first. An install already stuck (sign-in answers 503, the heartbeat 503s)
+  recovers by removing the block from the `Cluster` on the seed:
+  `k3s kubectl -n spatium patch clusters.postgresql.cnpg.io <cluster> --type=json
+  -p '[{"op":"remove","path":"/spec/postgresql/synchronous"}]'`. The waiting
+  commits go through at once and the supervisor finishes the shrink. The CNPG **operator** pod itself is
   pinned to a small Burstable footprint (`cnpg.resources`: 50m/128Mi
   requests, 500m/512Mi limits) so it isn't the first thing kubelet OOM-
   kills when the all-in-one control node gets tight — an unbounded

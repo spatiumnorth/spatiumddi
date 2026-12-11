@@ -2789,7 +2789,14 @@ def postgres_synchronous_values(cfg: Any, instances: int) -> dict[str, Any]:
     dead-node replace). A failed render here would roll the release back, so the
     saved setting is CLAMPED to the live count instead: ``number`` is held to
     ``instances - 1``, and below two instances the block renders off. It
-    returns to the saved value by itself when the cluster grows back."""
+    returns to the saved value by itself when the cluster grows back.
+
+    ``instances`` is the size the cluster is moving to — the smaller of the
+    control-plane size and the Cluster's current count — never the count a
+    refused shrink left behind: CloudNativePG's webhook refuses
+    ``instances`` <= ``number``, so keying on the stale count kept the block
+    on forever and, with ``required``, every commit waited on a standby that
+    was gone."""
     cfg = cfg if isinstance(cfg, dict) else {}
     method = cfg.get("method") if cfg.get("method") in ("any", "first") else "any"
     durability = (
@@ -2961,7 +2968,11 @@ def apply_control_plane_overrides(
                     }
                     | _synchronous_override(
                         postgres_synchronous,
-                        cnpg_instances if cnpg_instances else cp_size,
+                        # The size the cluster is MOVING TO, not the count a
+                        # refused shrink left behind (#1261): the smaller of
+                        # the two, so the block is lowered or off in the
+                        # values whichever of patch and render runs first.
+                        min(cp_size, cnpg_instances) if cnpg_instances else cp_size,
                         current_doc,
                     )
                 },
@@ -3776,6 +3787,27 @@ def ensure_cnpg_operator_spread() -> tuple[bool, str | None]:
     return False, f"kubeapi status {status}: {resp[:200]!r}"
 
 
+_UNCHANGED: Any = object()
+
+
+def _shrunk_synchronous(current_sync: Any, instances: int) -> Any:
+    """PURE (#1261): the merge-patch value for ``spec.postgresql.synchronous``
+    when the Cluster shrinks to ``instances``. ``None`` removes the block
+    (below two instances), ``{"number": n}`` lowers it, ``_UNCHANGED`` leaves
+    it (no block, or one the webhook already accepts)."""
+    if not isinstance(current_sync, dict) or not current_sync:
+        return _UNCHANGED
+    if instances < 2:
+        return None
+    try:
+        number = int(current_sync.get("number") or 1)
+    except (TypeError, ValueError):
+        number = 1
+    if number >= instances:
+        return {"number": instances - 1}
+    return _UNCHANGED
+
+
 @dataclass
 class CnpgScale:
     """What one ``patch_cnpg_instances`` call did. ``changed`` is any PATCH
@@ -3925,13 +3957,14 @@ def patch_cnpg_instances(
         current_affinity = spec.get("affinity", {}) or {}
         current_aa = current_affinity.get("podAntiAffinityType")
         current_enabled = current_affinity.get("enablePodAntiAffinity")
+        current_sync = (spec.get("postgresql") or {}).get("synchronous")
         cr_status = doc.get("status") or {}
         ready_raw = cr_status.get("readyInstances")
         reported_raw = cr_status.get("instances")
         ready = int(ready_raw) if ready_raw is not None else None
         reported = int(reported_raw) if reported_raw is not None else None
     except (ValueError, TypeError, AttributeError):
-        current = current_aa = current_enabled = None
+        current = current_aa = current_enabled = current_sync = None
     size_change = current != instances
     affinity_change = not (current_aa == pod_anti_affinity_type and current_enabled is True)
     deferred = ""
@@ -3957,6 +3990,17 @@ def patch_cnpg_instances(
     }
     if not deferred:
         spec_patch["instances"] = instances
+        if size_change and isinstance(current, int) and instances < current:
+            # #1261 — CloudNativePG's webhook refuses a Cluster whose
+            # ``synchronous.number`` is not below ``instances``, so a shrink
+            # that leaves the block as it was is refused for good (and with
+            # ``required`` every commit then waits on a standby that is gone).
+            # Lower it in the SAME patch: removed at one instance, held to
+            # ``instances - 1`` otherwise. The chart renders the same
+            # clamp (``postgres_synchronous_values``) afterwards.
+            sync_patch = _shrunk_synchronous(current_sync, instances)
+            if sync_patch is not _UNCHANGED:
+                spec_patch["postgresql"] = {"synchronous": sync_patch}
     payload = json.dumps({"spec": spec_patch}).encode("utf-8")
     try:
         status, resp = _request(

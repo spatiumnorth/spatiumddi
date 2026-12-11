@@ -6604,6 +6604,21 @@ async def demote_control_plane(
             f"{'one fewer' if len(targets) > 1 else 'one more'} so the remainder is odd.",
         )
 
+    # #1261 — synchronous replication needs ``number`` standbys beside the
+    # primary. CloudNativePG refuses to shrink a Cluster to ``number`` or
+    # fewer instances while the block is on, so the shrink would be stuck and,
+    # with ``required``, every commit would wait on a standby that is gone.
+    sync = _postgres_sync_of(await db.get(PlatformSettings, 1))
+    if sync.enabled and remaining < sync.number + 1:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"Demoting {len(targets)} appliance(s) would leave {remaining} control-plane "
+            f"member(s), but synchronous Postgres replication is on with {sync.number} "
+            f"synchronous replica(s) and needs at least {sync.number + 1} members. Lower the "
+            "replica count or turn synchronous replication off (Appliance → Cluster → "
+            "Database) first.",
+        )
+
     # #1541 (walk finding 2) — never start removing voters while a member is
     # down: the leaver's own etcd may not know, and its removal then costs the
     # survivors their quorum.

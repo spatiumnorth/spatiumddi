@@ -248,6 +248,73 @@ async def test_demote_even_remaining_refused(db_session: AsyncSession, client: A
     assert "ODD" in resp.text
 
 
+async def _set_sync(db: AsyncSession, **kw: object) -> None:
+    from app.models.settings import PlatformSettings
+
+    row = await db.get(PlatformSettings, 1)
+    if row is None:
+        row = PlatformSettings(id=1)
+        db.add(row)
+    row.postgres_synchronous = {
+        "enabled": True,
+        "method": "any",
+        "number": 1,
+        "data_durability": "required",
+    } | kw
+    await db.flush()
+
+
+async def _three_node_demote(
+    db: AsyncSession, client: AsyncClient, n_demote: int
+) -> tuple[object, list[Appliance]]:
+    token = await _admin(db)
+    seed = await _seed(db)
+    now = datetime.now(UTC)
+    seed.last_seen_at = now
+    members = [
+        await _appliance(db, f"m{i}", cluster_role=CLUSTER_ROLE_MEMBER, last_seen_at=now)
+        for i in range(2)
+    ]
+    await db.commit()
+    resp = await client.post(
+        "/api/v1/appliance/fleet/control-plane/demote",
+        json={"appliance_ids": [str(m.id) for m in members[:n_demote]]},
+        headers=_hdr(token),
+    )
+    return resp, members
+
+
+async def test_demote_below_sync_replicas_refused_1261(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    """#1261 — 3 -> 1 with synchronous replication on (number 1) would leave
+    CloudNativePG unable to shrink (its webhook wants number < instances) and,
+    with ``required``, every commit waiting on a standby that is gone."""
+    await _set_sync(db_session)
+    resp, members = await _three_node_demote(db_session, client, 2)
+    assert resp.status_code == 422, resp.text
+    assert "synchronous" in resp.text and "at least 2 members" in resp.text
+    await db_session.refresh(members[0])
+    assert members[0].desired_cluster_role != "none"
+
+
+async def test_demote_above_sync_replicas_allowed_1261(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    await _set_sync(db_session, enabled=False)
+    resp, _ = await _three_node_demote(db_session, client, 2)
+    assert resp.status_code == 200, resp.text
+
+
+async def test_demote_even_rule_still_first_with_sync_1261(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    await _set_sync(db_session)
+    resp, _ = await _three_node_demote(db_session, client, 1)
+    assert resp.status_code == 422
+    assert "ODD" in resp.text
+
+
 async def test_demote_refuses_primary(db_session: AsyncSession, client: AsyncClient) -> None:
     token = await _admin(db_session)
     seed = await _seed(db_session)
