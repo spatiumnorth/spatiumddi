@@ -758,3 +758,23 @@ async def test_api_edit_puts_a_scope_held_nowhere_back_where_it_is_told(
     )
     assert resp.status_code == 200, resp.text
     assert [c for c in drv.calls if c[0] == "apply_scope"] == [("apply_scope", "dhcp2", True, True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_type", ["Dynamic", "", "xdj13-not-a-type"])
+async def test_a_legacy_unknown_pool_type_is_refused_not_pushed_as_an_exclusion(
+    db_session, fake, legacy_type: str
+) -> None:
+    """#5526: a row stored by the old edit with a type Windows has no meaning for
+    is refused before any member is written, instead of becoming an exclusion."""
+    _g, _s, scope = await _group(db_session)
+    drv = fake({"dhcp1": {"scopes": {SID: {"active": True}}}, "dhcp2": {}})
+    pool = DHCPPool(
+        scope_id=scope.id, start_ip="10.30.0.50", end_ip="10.30.0.60", pool_type=legacy_type
+    )
+    db_session.add(pool)
+    await db_session.flush()
+    with pytest.raises(wt.WindowsPushError, match="pool_type"):
+        await wt.push_pool_change(db_session, pool, action="update")
+    assert drv.written("apply_exclusion") == []
+    assert drv.written("apply_scope") == []
