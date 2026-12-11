@@ -69,6 +69,48 @@ async def test_enabling_with_one_member_is_refused(
     assert row is None or not row.postgres_synchronous
 
 
+async def test_enabling_is_judged_against_the_size_a_demote_is_heading_for(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    """3 committed, 2 leaving: saving the setting now would be undone at once
+    (the seed lowers the block for the demote's target), so it is refused; once
+    the demote is reversed the same save goes through."""
+    _, h = await _admin(db_session)
+    members = await _members(db_session, 3)
+    for m in members[1:]:
+        m.desired_cluster_role = "none"
+    await db_session.commit()
+    r = await client.put(URL, json=_ON, headers=h)
+    assert r.status_code == 422, r.text
+    assert "at least 2" in r.text
+
+    for m in members[1:]:
+        m.desired_cluster_role = "member"
+    await db_session.commit()
+    r = await client.put(URL, json=_ON, headers=h)
+    assert r.status_code == 200, r.text
+
+
+async def test_the_heartbeat_target_returns_to_the_size_when_a_demote_is_reversed(
+    db_session: AsyncSession,
+) -> None:
+    from app.api.v1.appliance.supervisor import _target_cp_count
+
+    members = await _members(db_session, 3)
+    assert await _target_cp_count(db_session) == 3
+    for m in members[1:]:
+        m.desired_cluster_role = "none"
+    await db_session.flush()
+    assert await _target_cp_count(db_session) == 1
+    members[0].desired_cluster_role = "none"  # never below one
+    await db_session.flush()
+    assert await _target_cp_count(db_session) == 1
+    for m in members:
+        m.desired_cluster_role = "member"
+    await db_session.flush()
+    assert await _target_cp_count(db_session) == 3
+
+
 @pytest.mark.parametrize("number", [0, 3, 4])
 async def test_number_must_be_between_one_and_instances_minus_one(
     db_session: AsyncSession, client: AsyncClient, number: int

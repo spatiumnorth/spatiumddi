@@ -267,9 +267,7 @@ def test_a_target_equal_to_the_size_changes_nothing(seed, monkeypatch) -> None:
 
 def test_lower_cnpg_synchronous_ignores_a_target_not_below_the_cluster(monkeypatch) -> None:
     log: list = []
-    monkeypatch.setattr(
-        k8s_api, "_request", _FakeCluster(3, {"number": 2}, log).request
-    )
+    monkeypatch.setattr(k8s_api, "_request", _FakeCluster(3, {"number": 2}, log).request)
     assert k8s_api.lower_cnpg_synchronous(3) == (False, None)
     assert log == []
 
@@ -298,3 +296,32 @@ def test_the_render_clamps_on_the_demote_target_while_leavers_are_counted(
     )
     syn = yaml.safe_load(written["doc"])["postgresql"]["cnpg"].get("synchronous")
     assert not syn or syn["enabled"] is False
+
+
+def test_a_reversed_demote_renders_the_block_again(monkeypatch) -> None:
+    """The target returns to the committed size when the demote is aborted:
+    the values carry the saved block again, so the live Cluster gets it back
+    through the render (the patch path only ever lowers)."""
+    docs: list[str] = []
+    stored = {"doc": "{}"}
+
+    def request(method, path, body=None, content_type=None):
+        if "/helmchartconfigs" in path:
+            if method == "GET":
+                return 200, json.dumps({"spec": {"valuesContent": stored["doc"]}}).encode()
+            stored["doc"] = json.loads(body)["spec"]["valuesContent"]
+            docs.append(stored["doc"])
+            return 200, b"{}"
+        if "/helmcharts/" in path:
+            return 200, json.dumps({"spec": {"valuesContent": "{}"}}).encode()
+        return 404, b""
+
+    monkeypatch.setattr(k8s_api, "_request", request)
+    cfg = {"enabled": True, "method": "any", "number": 1, "data_durability": "preferred"}
+    for target in (1, 3):
+        k8s_api.apply_control_plane_overrides(
+            3, "", cnpg_instances=3, postgres_synchronous=cfg, cp_target=target
+        )
+    off, back = (yaml.safe_load(d)["postgresql"]["cnpg"].get("synchronous") for d in docs[-2:])
+    assert not off or off["enabled"] is False
+    assert back["enabled"] and back["number"] == 1

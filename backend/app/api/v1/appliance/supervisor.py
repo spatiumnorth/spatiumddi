@@ -7734,7 +7734,11 @@ async def put_postgres_synchronous(
     clamps ``number`` (and renders nothing under two instances) rather than
     let the chart refuse to render. Idempotent.
     """
-    instances = await _committed_cp_count(db)
+    # The size the control plane is headed for, not the committed count: while
+    # an accepted demote's leavers are still counted, saving ``required`` /
+    # ``number`` against them would be undone at once, because the supervisor
+    # lowers the block for the demote's target (#1261).
+    instances = await _target_cp_count(db)
     if body.enabled:
         if instances < 2:
             raise HTTPException(
