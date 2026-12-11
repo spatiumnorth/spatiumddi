@@ -2844,6 +2844,7 @@ def apply_control_plane_overrides(
     cpu_count: int | None = None,
     cnpg_instances: int | None = None,
     postgres_synchronous: dict[str, Any] | None = None,
+    cp_target: int | None = None,
 ) -> tuple[bool, str | None]:
     """Durably set the spatium-control overrides: api / frontend / worker
     replicas + CNPG instances + redis sentinel replicas = ``cp_size``,
@@ -2878,6 +2879,11 @@ def apply_control_plane_overrides(
     re-applies the Cluster on every upgrade and may not force the field the
     supervisor's patch wrote, so rendering ``cp_size`` there failed the
     upgrade, and the helm-controller's recovery uninstalled the release.
+
+    #1261 — ``cp_target`` is the size an accepted demote is taking the
+    control plane to, while its leavers are still counted in ``cp_size``; the
+    synchronous block is rendered for it, matching what
+    ``lower_cnpg_synchronous`` already wrote to the Cluster.
 
     #1261 — ``postgres_synchronous`` (the operator's opt-in, see
     ``postgres_synchronous_values``) renders ``postgresql.cnpg.synchronous``,
@@ -2972,7 +2978,11 @@ def apply_control_plane_overrides(
                         # refused shrink left behind (#1261): the smaller of
                         # the two, so the block is lowered or off in the
                         # values whichever of patch and render runs first.
-                        min(cp_size, cnpg_instances) if cnpg_instances else cp_size,
+                        min(
+                            cp_size,
+                            cnpg_instances or cp_size,
+                            cp_target or cp_size,
+                        ),
                         current_doc,
                     )
                 },
@@ -3808,6 +3818,72 @@ def _shrunk_synchronous(current_sync: Any, instances: int) -> Any:
     return _UNCHANGED
 
 
+def lower_cnpg_synchronous(
+    target: int,
+    *,
+    cluster_name: str = _CNPG_DEFAULT_CLUSTER,
+    namespace: str = "spatium",
+) -> tuple[bool, str | None]:
+    """Lower the Cluster's synchronous block for a control plane that is
+    shrinking to ``target`` members, as its OWN merge-patch (#1261).
+
+    ``patch_cnpg_instances`` lowers the block only in the patch that writes
+    the smaller ``instances``, and that patch comes after the leaving members
+    have gone: a demote's count drops when the leaver reports ``left``. In the
+    minutes between, the leavers' standbys no longer stream but CloudNativePG
+    still counts their pods ready, so the primary keeps ``synchronous_standby_names``
+    naming them and every commit waits (sign-in hangs, the heartbeat 503s) —
+    with ``preferred`` as well, whose fallback to asynchronous only follows
+    CNPG's own view of the standbys. The heartbeat therefore calls this as
+    soon as the backend names the target, before anything is drained or scaled.
+
+    Only the block changes (``instances`` is left, so the webhook's
+    ``number < instances`` always holds); no-op when there is no Cluster, no
+    block, a target not below the Cluster's current count, or a block that
+    already fits — so a repeat call writes nothing. Returns
+    ``(changed, error)``."""
+    if target < 1:
+        return False, "target < 1"
+    path = (
+        f"/apis/postgresql.cnpg.io/v1/namespaces/{quote(namespace)}"
+        f"/clusters/{quote(cluster_name)}"
+    )
+    try:
+        status, resp = _request("GET", path)
+    except (RuntimeError, OSError) as exc:
+        return False, str(exc)
+    if status == 404:
+        return False, None
+    if status != 200:
+        return False, f"kubeapi GET status {status}: {resp[:200]!r}"
+    try:
+        spec = json.loads(resp).get("spec", {}) or {}
+        current = spec.get("instances")
+        current_sync = (spec.get("postgresql") or {}).get("synchronous")
+    except (ValueError, TypeError, AttributeError):
+        return False, None
+    if not isinstance(current, int) or target >= current:
+        return False, None
+    sync_patch = _shrunk_synchronous(current_sync, target)
+    if sync_patch is _UNCHANGED:
+        return False, None
+    payload = json.dumps({"spec": {"postgresql": {"synchronous": sync_patch}}}).encode("utf-8")
+    try:
+        status, resp = _request(
+            "PATCH", path, body=payload, content_type="application/merge-patch+json"
+        )
+    except (RuntimeError, OSError) as exc:
+        return False, str(exc)
+    if status in (200, 201):
+        log.info(
+            "supervisor.k8s_api.cnpg_synchronous_lowered",
+            target=target,
+            number=None if sync_patch is None else sync_patch["number"],
+        )
+        return True, None
+    return False, f"kubeapi PATCH status {status}: {resp[:200]!r}"
+
+
 @dataclass
 class CnpgScale:
     """What one ``patch_cnpg_instances`` call did. ``changed`` is any PATCH
@@ -4032,6 +4108,7 @@ __all__ = [
     "delete_helmchart",
     "delete_node",
     "get_config",
+    "lower_cnpg_synchronous",
     "patch_cnpg_instances",
     "patch_node_labels",
     "list_pods",

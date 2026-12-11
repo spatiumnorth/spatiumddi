@@ -2167,6 +2167,28 @@ def heartbeat_once(
         # never report ready again.
         hold = _replace_hold.reason(_replace_names(body_out), cp_size)
         shrink = _demote_shrink.allow(body_out.get("demote_evict_node_names") or [], cp_size)
+        # #1261 — an accepted demote names its target (``cp_target``) while the
+        # leavers still count in ``cp_size``. Lower the synchronous block for
+        # it NOW, as its own patch ahead of everything else: once the leavers'
+        # standbys stop streaming, CNPG still counts them ready and every
+        # commit waits on them until the scale-down below lands. Skipped
+        # under a dead-node Replace hold (the replacement restores the count).
+        cp_target = body_out.get("control_plane_size_target")
+        cp_target = cp_target if isinstance(cp_target, int) and 1 <= cp_target <= cp_size else None
+        if cp_target is not None and cp_target < cp_size and not hold:
+            sync_changed, sync_err = k8s_api.lower_cnpg_synchronous(cp_target)
+            if sync_changed:
+                log.info(
+                    "supervisor.heartbeat.cnpg_synchronous_lowered",
+                    target=cp_target,
+                    committed=cp_size,
+                )
+            elif sync_err:
+                log.warning(
+                    "supervisor.heartbeat.cnpg_synchronous_lower_failed",
+                    error=sync_err,
+                    target=cp_target,
+                )
         pg_scale = k8s_api.patch_cnpg_instances(
             cp_size, scale_down=not hold, hold_reason=hold, shrink_past_unready=shrink
         )
@@ -2231,6 +2253,7 @@ def heartbeat_once(
                 cpu_count=k8s_api.node_cpu_count(),
                 cnpg_instances=cnpg_instances,
                 postgres_synchronous=body_out.get("desired_postgres_synchronous") or {},
+                cp_target=None if hold else cp_target,
             )
             if cp_changed:
                 log.info(

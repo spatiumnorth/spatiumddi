@@ -2263,6 +2263,13 @@ class SupervisorHeartbeatResponse(BaseModel):
     # Deployments scale with the cluster (1 instance single-node →
     # 3/5/7 with streaming replicas + failover after promote).
     control_plane_size: int = 1
+    # #1261 — the size the control plane is on its way to: ``control_plane_size``
+    # less the members an accepted demote is removing (their ``left`` report is
+    # what drops the committed count, minutes later). The seed lowers the
+    # synchronous Postgres block for it before the leavers go, so no commit
+    # waits on a departing standby. Equal to ``control_plane_size`` in the
+    # steady state; a supervisor that predates the field never reads it.
+    control_plane_size_target: int = 1
     # #272 Phase 7c — cluster-wide MetalLB / control-plane-VIP desired
     # state (from platform_settings). Returned to every supervisor but
     # acted on only by the seed (control-plane variant): it patches
@@ -3999,6 +4006,7 @@ async def _supervisor_heartbeat(
         # the ssh plane could disagree about whether SSH is restricted.
         ssh_scope_cidrs=(effective_ssh_scope(cfg_row) if cfg_row else []),
         control_plane_size=control_plane_size,
+        control_plane_size_target=await _target_cp_count(db),
         desired_metallb_enabled=metallb_enabled,
         desired_metallb_pool_addresses=metallb_pool,
         desired_control_plane_vip=metallb_vip,
@@ -5845,6 +5853,24 @@ async def _committed_cp_count(db: DB) -> int:
     return max(1, int(n))
 
 
+async def _target_cp_count(db: DB) -> int:
+    """:func:`_committed_cp_count` less the settled members an accepted demote
+    is removing (``desired_cluster_role='none'``, still ``leaving``) — the size
+    the control plane is headed for (#1261). Floored at 1."""
+    n = (
+        await db.execute(
+            select(sa_func.count())
+            .select_from(Appliance)
+            .where(
+                Appliance.state == APPLIANCE_STATE_APPROVED,
+                Appliance.cluster_role.in_((CLUSTER_ROLE_PRIMARY, CLUSTER_ROLE_MEMBER)),
+                Appliance.desired_cluster_role.is_distinct_from(DESIRED_CLUSTER_ROLE_NONE),
+            )
+        )
+    ).scalar() or 0
+    return max(1, int(n))
+
+
 def _split_cidr_csv(value: str | None) -> list[str]:
     """Split a (possibly comma-joined dual-stack) CIDR field into entries.
 
@@ -6608,8 +6634,9 @@ async def demote_control_plane(
     # synchronous standbys beside the primary. Leaving fewer than that strands
     # every commit (sign-in and the supervisor's own heartbeat answer 503)
     # before the supervisor can lower the block, so it is refused up front.
-    # ``preferred`` never waits, and the supervisor lowers the block in the
-    # same Cluster patch as the shrink, so it is not refused.
+    # ``preferred`` is not refused: the supervisor lowers the block as soon as
+    # the heartbeat names the demote's target (``control_plane_size_target``),
+    # before the leavers go, so no commit waits on a departing standby.
     sync = _postgres_sync_of(await db.get(PlatformSettings, 1))
     if sync.enabled and sync.data_durability == "required" and remaining < sync.number + 1:
         raise HTTPException(

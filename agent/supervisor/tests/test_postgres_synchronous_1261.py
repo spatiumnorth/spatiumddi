@@ -168,3 +168,133 @@ def test_render_clamps_on_the_size_the_cluster_is_moving_to(monkeypatch) -> None
             assert syn["enabled"] and syn["number"] == 1
         else:
             assert not syn or syn["enabled"] is False
+
+
+# ── a demote lowers the block BEFORE the leavers go (#1261) ──────────────────
+
+from .test_heartbeat_node_loss_3020 import seed  # noqa: E402,F401  (the seed-tick fixture)
+
+
+class _FakeCluster:
+    """A CNPG Cluster behind ``_request``: GET serves it, a merge-patch is
+    applied and logged, in order, beside whatever else the test records."""
+
+    def __init__(self, instances: int, sync: dict | None, log: list) -> None:
+        self.spec: dict = {"instances": instances}
+        if sync is not None:
+            self.spec["postgresql"] = {"synchronous": dict(sync)}
+        self.log = log
+
+    def request(self, method, path, body=None, content_type=None):
+        if method == "GET":
+            return 200, json.dumps({"spec": self.spec, "status": {}})
+        patch = json.loads(body)["spec"]
+        self.log.append(("sync-patch", patch))
+        pg = self.spec.setdefault("postgresql", {})
+        sync = patch["postgresql"]["synchronous"]
+        if sync is None:
+            pg.pop("synchronous", None)
+        else:
+            pg["synchronous"] = {**pg.get("synchronous", {}), **sync}
+        return 200, "{}"
+
+
+def _demote_tick(seed, monkeypatch, *, instances, sync, target, cp_size=None):
+    log: list = []
+    cluster = _FakeCluster(instances, sync, log)
+    monkeypatch.setattr(k8s_api, "_request", cluster.request)
+    scale = k8s_api.CnpgScale(current=instances, ready=instances, reported=instances)
+
+    def patch_cnpg_instances(*a, **k):
+        log.append(("scale", a))
+        return scale
+
+    monkeypatch.setattr(k8s_api, "patch_cnpg_instances", patch_cnpg_instances)
+    seed.answer["control_plane_size"] = cp_size or instances
+    seed.answer["control_plane_size_target"] = target
+    assert seed.tick() is True
+    seed.keeper.drain(5.0)
+    return log, cluster
+
+
+def test_demote_three_to_one_drops_the_block_before_any_scale_down(seed, monkeypatch) -> None:
+    log, cluster = _demote_tick(
+        seed, monkeypatch, instances=3, sync={"number": 1, "method": "any"}, target=1
+    )
+    assert [e[0] for e in log] == ["sync-patch", "scale"]
+    assert log[0][1] == {"postgresql": {"synchronous": None}}
+    assert "synchronous" not in cluster.spec["postgresql"]
+    assert cluster.spec["instances"] == 3  # only the block moved
+
+
+def test_demote_five_to_three_lowers_number_first(seed, monkeypatch) -> None:
+    log, cluster = _demote_tick(
+        seed, monkeypatch, instances=5, sync={"number": 3, "method": "any"}, target=3
+    )
+    assert [e[0] for e in log] == ["sync-patch", "scale"]
+    assert log[0][1] == {"postgresql": {"synchronous": {"number": 2}}}
+
+
+def test_demote_with_the_block_off_issues_no_extra_patch(seed, monkeypatch) -> None:
+    log, _ = _demote_tick(seed, monkeypatch, instances=3, sync=None, target=1)
+    assert [e[0] for e in log] == ["scale"]
+
+
+def test_a_block_that_already_fits_is_left_alone(seed, monkeypatch) -> None:
+    log, _ = _demote_tick(
+        seed, monkeypatch, instances=5, sync={"number": 1, "method": "any"}, target=3
+    )
+    assert [e[0] for e in log] == ["scale"]
+
+
+def test_repeating_the_tick_after_the_lowering_is_a_no_op(seed, monkeypatch) -> None:
+    log, cluster = _demote_tick(
+        seed, monkeypatch, instances=3, sync={"number": 1, "method": "any"}, target=1
+    )
+    assert [e[0] for e in log] == ["sync-patch", "scale"]
+    log.clear()
+    assert seed.tick() is True
+    seed.keeper.drain(5.0)
+    assert [e[0] for e in log] == ["scale"]
+
+
+def test_a_target_equal_to_the_size_changes_nothing(seed, monkeypatch) -> None:
+    log, _ = _demote_tick(
+        seed, monkeypatch, instances=3, sync={"number": 1, "method": "any"}, target=3
+    )
+    assert [e[0] for e in log] == ["scale"]
+
+
+def test_lower_cnpg_synchronous_ignores_a_target_not_below_the_cluster(monkeypatch) -> None:
+    log: list = []
+    monkeypatch.setattr(
+        k8s_api, "_request", _FakeCluster(3, {"number": 2}, log).request
+    )
+    assert k8s_api.lower_cnpg_synchronous(3) == (False, None)
+    assert log == []
+
+
+def test_the_render_clamps_on_the_demote_target_while_leavers_are_counted(
+    monkeypatch,
+) -> None:
+    """cp_size 3 (leavers still counted), Cluster at 3, target 1: the values
+    already carry the block off, so a later helm render cannot re-add it."""
+    written: dict = {}
+
+    def request(method, path, body=None, content_type=None):
+        if "/helmchartconfigs" in path:
+            if method == "GET":
+                return 404, b""
+            written["doc"] = json.loads(body)["spec"]["valuesContent"]
+            return 201, b"{}"
+        if "/helmcharts/" in path:
+            return 200, json.dumps({"spec": {"valuesContent": "{}"}}).encode()
+        return 404, b""
+
+    monkeypatch.setattr(k8s_api, "_request", request)
+    cfg = {"enabled": True, "method": "any", "number": 1, "data_durability": "preferred"}
+    k8s_api.apply_control_plane_overrides(
+        3, "", cnpg_instances=3, postgres_synchronous=cfg, cp_target=1
+    )
+    syn = yaml.safe_load(written["doc"])["postgresql"]["cnpg"].get("synchronous")
+    assert not syn or syn["enabled"] is False

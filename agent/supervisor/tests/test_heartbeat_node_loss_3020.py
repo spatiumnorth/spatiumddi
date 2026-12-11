@@ -296,7 +296,7 @@ def seed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
                 cfg, uuid.uuid4(), "tok", None, client, structlog.get_logger()  # type: ignore[arg-type]
             )
 
-    state.tick, state.keeper = tick, keeper
+    state.tick, state.keeper, state.answer = tick, keeper, answer
     yield state
     state.release.set()
     keeper.drain(5.0)

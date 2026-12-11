@@ -301,8 +301,9 @@ async def test_demote_below_sync_replicas_refused_1261(
 async def test_demote_preferred_sync_allowed_1261(
     db_session: AsyncSession, client: AsyncClient
 ) -> None:
-    """``preferred`` never waits on a standby and the supervisor lowers the
-    block with the shrink, so 3 -> 1 is allowed."""
+    """``preferred`` is not refused: the supervisor lowers the block as soon
+    as the demote is accepted (``control_plane_size_target``), so 3 -> 1 is
+    allowed."""
     await _set_sync(db_session, data_durability="preferred")
     resp, _ = await _three_node_demote(db_session, client, 2)
     assert resp.status_code == 200, resp.text

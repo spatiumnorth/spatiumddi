@@ -583,9 +583,13 @@ the reference topologies are in
   members is refused (422): every commit would wait on a standby that is gone,
   sign-in and the supervisor's own heartbeat included, before the supervisor
   could lower the block. Lower `number`, switch to *preferred*, or turn
-  synchronous replication off, first. *Preferred* is not refused: it never
-  waits, and the supervisor lowers or removes the block in the same `Cluster`
-  patch as the shrink, which CloudNativePG's webhook would otherwise refuse. An install already stuck (sign-in answers 503, the heartbeat 503s)
+  synchronous replication off, first. *Preferred* is not refused: the
+  moment a demote is accepted, the seed supervisor lowers `number` (or removes
+  the block, when one member stays) on the `Cluster`, as its own patch, before
+  the leaving members go. Otherwise the primary would keep naming standbys that
+  no longer stream, and CloudNativePG keeps counting them ready, so commits
+  would wait on them until the scale-down. The later shrink patch repeats the
+  lowering, which CloudNativePG's webhook requires. An install already stuck (sign-in answers 503, the heartbeat 503s)
   recovers by removing the block from the `Cluster` on the seed:
   `k3s kubectl -n spatium patch clusters.postgresql.cnpg.io <cluster> --type=json
   -p '[{"op":"remove","path":"/spec/postgresql/synchronous"}]'`. The waiting
