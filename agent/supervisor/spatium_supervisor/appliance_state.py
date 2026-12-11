@@ -3986,6 +3986,12 @@ _K3S_APISERVER_PROBE_TIMEOUT_S = 3.0
 # seconds is plenty (the expiry moves once a year, or once per renewal, and a
 # renewal's confirmation only has to land within the grant's 30 minutes).
 _K3S_CERT_PROBE_TTL_S = 30.0
+# A probe that found nothing is remembered longer. Where the apiserver is
+# unreachable (a firewall that DROPs rather than REJECTs, a node whose k3s is
+# down) every probe costs the full connect timeout on the heartbeat thread:
+# 3 s per 30 s is a tenth of the loop; 3 s per 120 s is not. A renewal's
+# confirmation has 30 minutes, so the longer wait costs nothing.
+_K3S_CERT_PROBE_FAILURE_TTL_S = 120.0
 _k3s_cert_probe_cache: tuple[float, str | None] | None = None
 
 
@@ -4098,8 +4104,10 @@ def read_k3s_api_cert_expiry() -> str | None:
 
     now = time.monotonic()
     cached = _k3s_cert_probe_cache
-    if cached is not None and now - cached[0] < _K3S_CERT_PROBE_TTL_S:
-        return cached[1]
+    if cached is not None:
+        ttl = _K3S_CERT_PROBE_TTL_S if cached[1] is not None else _K3S_CERT_PROBE_FAILURE_TTL_S
+        if now - cached[0] < ttl:
+            return cached[1]
     value = _probe_k3s_apiserver_cert_expiry() or _read_k3s_api_cert_expiry_file()
     _k3s_cert_probe_cache = (now, value)
     return value
