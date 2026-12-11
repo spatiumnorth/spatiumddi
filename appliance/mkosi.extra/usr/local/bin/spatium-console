@@ -5697,7 +5697,10 @@ def do_containers(console: Console, tty: str) -> None:
 
                 console.print("")
                 try:
-                    answer = input("Pick (number=logs, Nd=restart, q=quit): ").strip().lower()
+                    # console.input, not input(): input() sends its prompt to stderr
+                    # when readline is not loaded, and both console units send
+                    # stderr to the journal (#5365).
+                    answer = console.input("Pick (number=logs, Nd=restart, q=quit): ").strip().lower()
                 except (EOFError, KeyboardInterrupt):
                     return
                 if not answer or answer == "q":

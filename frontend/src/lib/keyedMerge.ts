@@ -34,6 +34,19 @@ export class StaleKeysError extends Error {
   }
 }
 
+/** A list the operator edited was switched to "inherited" by another client. */
+export class StaleInheritError extends Error {
+  constructor(readonly field: string) {
+    super(
+      "The DNS settings were switched to inherit from the parent by someone " +
+        "else since this dialog opened, and you changed the list too. " +
+        "Nothing was saved. Close the dialog and open it again to see the " +
+        "stored values, then make your change.",
+    );
+    this.name = "StaleInheritError";
+  }
+}
+
 /**
  * `was` is what the dialog read when it opened, `mine` what the operator left
  * in the form, `fresh` what is stored now. Only keys the operator added,
@@ -79,18 +92,12 @@ export function mergeKeyedMap(
  */
 export async function mergeMapsIntoDiff(
   diff: Record<string, unknown>,
-  was: {
-    custom_fields?: Record<string, unknown> | null;
-    tags?: Record<string, unknown> | null;
-  },
-  mine: {
-    custom_fields?: Record<string, unknown> | null;
-    tags?: Record<string, unknown> | null;
-  },
-  load: () => Promise<{
-    custom_fields?: Record<string, unknown> | null;
-    tags?: Record<string, unknown> | null;
-  }>,
+  was: object,
+  mine: object,
+  load: () => Promise<object>,
+  // List fields that are sets (zone ids): the Save applies only the entries
+  // the operator added and removed onto the stored list (#5389).
+  setFields: readonly string[] = [],
 ): Promise<void> {
   const fields = (
     [
@@ -98,16 +105,39 @@ export async function mergeMapsIntoDiff(
       ["tags", "tag"],
     ] as const
   ).filter(([f]) => diff[f] !== undefined);
-  if (fields.length === 0) return;
-  const stored = await load();
+  // A list that is null on either side is the inherit toggle at work, which
+  // is the operator's own explicit state, so it is sent as the form holds it.
+  const wasRow = was as Record<string, unknown>;
+  const mineRow = mine as Record<string, unknown>;
+  const sets = setFields.filter(
+    (f) => Array.isArray(diff[f]) && Array.isArray(wasRow[f]),
+  );
+  if (fields.length === 0 && sets.length === 0) return;
+  const stored = (await load()) as Record<string, unknown>;
   for (const [f, what] of fields) {
-    const fresh = stored[f] ?? {};
+    const fresh = (stored[f] ?? {}) as Record<string, unknown>;
     const merged = mergeKeyedMap(
-      was[f] ?? {},
-      mine[f] ?? {},
+      (wasRow[f] ?? {}) as Record<string, unknown>,
+      (mineRow[f] ?? {}) as Record<string, unknown>,
       fresh,
       what === "tag" ? "The tag" : "The custom field",
       f === "custom_fields",
+    );
+    if (same(merged, fresh)) delete diff[f];
+    else diff[f] = merged;
+  }
+  for (const f of sets) {
+    const fresh = stored[f];
+    if (!Array.isArray(fresh)) {
+      // Another client switched the list back to inherited while this dialog
+      // was open: the zones picked here would land on a row that now takes
+      // them from its parent, so say so rather than write them.
+      throw new StaleInheritError(f);
+    }
+    const merged = mergeMemberList(
+      wasRow[f] as string[],
+      mineRow[f] as string[],
+      fresh as string[],
     );
     if (same(merged, fresh)) delete diff[f];
     else diff[f] = merged;
@@ -119,12 +149,14 @@ export async function mergeMapsIntoDiff(
  * the members the operator added are added to what is stored now, and the
  * ones the operator removed are removed from it, so a member another client
  * added or removed since the dialog opened stays as that client left it.
+ * Works for any list of strings or numbers (address sets, CIDRs, status
+ * codes; #5387).
  */
-export function mergeMemberList(
-  was: readonly string[],
-  mine: readonly string[],
-  fresh: readonly string[],
-): string[] {
+export function mergeMemberList<T extends string | number>(
+  was: readonly T[],
+  mine: readonly T[],
+  fresh: readonly T[],
+): T[] {
   const w = new Set(was);
   const m = new Set(mine);
   const removed = new Set(was.filter((x) => !m.has(x)));

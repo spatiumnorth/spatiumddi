@@ -1,7 +1,7 @@
 """acme_order.directory_url — pin an order to the CA it was placed under (#5361)
 
 Revision ID: c5a1e7d94b20
-Revises: a7d3f9c1e268
+Revises: d7a3b9c15e48
 Create Date: 2026-12-08
 """
 
@@ -9,7 +9,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "c5a1e7d94b20"
-down_revision = "a7d3f9c1e268"
+down_revision = "d7a3b9c15e48"
 branch_labels = None
 depends_on = None
 

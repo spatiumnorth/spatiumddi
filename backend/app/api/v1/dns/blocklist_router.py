@@ -72,6 +72,7 @@ from app.services.dns_blocklist import (
     build_effective_for_view,
     dedupe_domains,
 )
+from app.services.dns_blocklist_match import match_domain
 from app.services.dns_blocklist_parse import MAX_STORED_DOMAIN
 
 logger = structlog.get_logger(__name__)
@@ -597,7 +598,16 @@ async def _refuse_blocklist_inert_groups(db: DB, group_ids: set[uuid.UUID]) -> N
         )
 
 
-async def _inert_group_names(db: DB, group_ids: set[uuid.UUID]) -> dict[uuid.UUID, str]:
+async def _inert_group_names(
+    db: DB,
+    group_ids: set[uuid.UUID],
+    *,
+    include_empty: bool = False,
+    empty_out: set[uuid.UUID] | None = None,
+) -> dict[uuid.UUID, str]:
+    """Groups among ``group_ids`` that render no blocklist. A group with no
+    server renders nothing too, but assigning to one stays allowed (the server
+    may come later), so only the warning passes ``include_empty`` (#5394)."""
     if not group_ids:
         return {}
     rows = (
@@ -608,7 +618,11 @@ async def _inert_group_names(db: DB, group_ids: set[uuid.UUID]) -> dict[uuid.UUI
     capable: dict[uuid.UUID, bool] = {}
     for gid, driver in rows:
         capable[gid] = capable.get(gid, False) or blocklist_capable(driver)
-    inert = {gid for gid, ok in capable.items() if not ok}
+    inert = {
+        gid for gid in (group_ids if include_empty else capable) if not capable.get(gid, False)
+    }
+    if empty_out is not None:
+        empty_out.update(inert - capable.keys())
     if not inert:
         return {}
     rows = (
@@ -626,8 +640,12 @@ async def _with_memory_warnings(db: DB, lists: list[DNSBlockList]) -> list[Block
     warns = await memory_warnings_by_group(
         db, [gid for bl in lists for gid in sorted(_blocklist_group_ids(bl))]
     )
+    empty_ids: set[uuid.UUID] = set()
     inert_by_id = await _inert_group_names(
-        db, {gid for bl in lists for gid in _blocklist_group_ids(bl)}
+        db,
+        {gid for bl in lists for gid in _blocklist_group_ids(bl)},
+        include_empty=True,
+        empty_out=empty_ids,
     )
     for resp, bl in zip(out, lists, strict=True):
         hit = next((warns[g] for g in sorted(_blocklist_group_ids(bl)) if g in warns), None)
@@ -640,6 +658,10 @@ async def _with_memory_warnings(db: DB, lists: list[DNSBlockList]) -> list[Block
                 + ", ".join(sorted(inert))
                 + "."
             )
+            if any(g in empty_ids and g in _blocklist_group_ids(bl) for g in inert_by_id):
+                resp.unapplied_warning += (
+                    " A group with no server renders nothing until a server joins it."
+                )
     return out
 
 
@@ -1259,6 +1281,69 @@ async def apply_profile(
 
 
 # ── Blocklist CRUD ──────────────────────────────────────────────────────────
+
+
+class MatchedEntryResponse(BaseModel):
+    list_id: uuid.UUID
+    list_name: str
+    source_type: str
+    block_mode: str
+    sinkhole_ip: str | None
+    enabled: bool
+    entry_id: uuid.UUID
+    entry_domain: str
+    is_wildcard: bool
+    entry_source: str
+    entry_type: str
+    target: str | None
+    reason: str
+    # The list is enabled and assigned to the queried group or view.
+    applies_here: bool
+    # An exception takes this entry out for the queried name.
+    excepted: bool
+
+
+class MatchedExceptionResponse(BaseModel):
+    list_id: uuid.UUID
+    list_name: str
+    exception_id: uuid.UUID
+    domain: str
+    source: str
+    applies_here: bool
+
+
+class BlocklistMatchResponse(BaseModel):
+    domain: str
+    # blocked | allowed | none, over the lists that apply to the group / view.
+    effective: str
+    matches: list[MatchedEntryResponse]
+    exceptions: list[MatchedExceptionResponse]
+
+
+@router.get("/blocklists/match", response_model=BlocklistMatchResponse)
+async def match_blocklists(
+    db: DB,
+    _: CurrentUser,
+    domain: str,
+    group_id: uuid.UUID | None = None,
+    view_id: uuid.UUID | None = None,
+) -> BlocklistMatchResponse:
+    """Which blocking lists hold an entry or exception covering ``domain``,
+    and whether the name is blocked for ``group_id`` / ``view_id`` (#4250).
+
+    Looks up the name and its parent suffixes only; it never reads a whole
+    list. Declared before ``/blocklists/{list_id}`` so ``match`` is not
+    parsed as a list id."""
+    try:
+        res = await match_domain(db, domain, group_id=group_id, view_id=view_id)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid domain") from None
+    return BlocklistMatchResponse(
+        domain=res.domain,
+        effective=res.effective,
+        matches=[MatchedEntryResponse(**vars(m)) for m in res.matches],
+        exceptions=[MatchedExceptionResponse(**vars(e)) for e in res.exceptions],
+    )
 
 
 @router.get("/blocklists", response_model=list[BlockListResponse])

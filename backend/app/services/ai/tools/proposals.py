@@ -36,6 +36,8 @@ from app.services.ai.operations import (
     CreateDNSZoneArgs,
     CreateIPAddressArgs,
     CreateMulticastGroupArgs,
+    CreateSubnetHoldArgs,
+    ReprovisionLeaseArgs,
     RunNmapScanArgs,
     WakeHostArgs,
 )
@@ -339,6 +341,30 @@ async def propose_create_address_set(
     return await _propose_via(db=db, user=user, operation_name="create_address_set", args=args)
 
 
+# ── propose_subnet_hold (issue #4492) ─────────────────────────────────
+
+
+@register_tool(
+    name="propose_subnet_hold",
+    permission=("write", "subnet"),
+    description=(
+        "Prepare a proposal to hold a CIDR for a future project (reason + "
+        "optional expiry). Operator must click Approve in the chat drawer. "
+        "Creates no subnet, placeholder addresses, reverse zone or DHCP; "
+        "subnet creation refuses the space until the hold is released. "
+        "Returns a kind='proposal' card; never call twice for the same change."
+    ),
+    args_model=CreateSubnetHoldArgs,
+    writes=False,
+    category="ipam",
+    default_enabled=True,
+)
+async def propose_subnet_hold(
+    db: AsyncSession, user: User, args: CreateSubnetHoldArgs
+) -> dict[str, Any]:
+    return await _propose_via(db=db, user=user, operation_name="create_subnet_hold", args=args)
+
+
 # ── propose_create_dns_record ─────────────────────────────────────────
 
 
@@ -481,6 +507,54 @@ async def propose_create_dhcp_static(
     return await _propose_via(db=db, user=user, operation_name="create_dhcp_static", args=args)
 
 
+# ── propose_reprovision_lease (#1287) ─────────────────────────────────
+
+
+@register_tool(
+    name="propose_reprovision_lease",
+    # Superadmin, like the REST commit and the operation's apply step.
+    permission="superadmin",
+    description=(
+        "Prepare a proposal to move a device with a dynamic DHCPv4 lease (Kea) "
+        "to a static address: a reservation for its MAC, A + PTR under the new "
+        "name, and the old lease, its IPAM mirror and DNS removed. Pass lease_id; "
+        "target_ip and hostname are optional (default: first free address in the "
+        "scope's reserved pools, and the lease's hostname). Run "
+        "preview_reprovision_lease first if the operator wants to see the plan. "
+        "The operator must click Apply."
+    ),
+    args_model=ReprovisionLeaseArgs,
+    writes=False,
+    category="dhcp",
+    # Off by default (non-negotiable #13): it removes the lease from every
+    # Kea server in the group and drops DNS records, like its neighbour
+    # propose_create_dhcp_static. preview_reprovision_lease stays on.
+    default_enabled=False,
+    module="core.dhcp",
+)
+async def propose_reprovision_lease(
+    db: AsyncSession, user: User, args: ReprovisionLeaseArgs
+) -> dict[str, Any]:
+    # Pin the picked address into the proposal, so Apply moves the device to
+    # the address the operator approved — not whatever is first free later.
+    if not args.target_ip:
+        from uuid import UUID  # noqa: PLC0415
+
+        from app.services.dhcp.reprovision import (  # noqa: PLC0415
+            ReprovisionError,
+            preview_reprovision,
+        )
+
+        try:
+            plan = await preview_reprovision(db, UUID(args.lease_id), hostname=args.hostname)
+        except ValueError:
+            return {"error": f"Invalid lease id {args.lease_id!r}"}
+        except ReprovisionError as exc:
+            return {"error": exc.detail, "status": exc.status_code}
+        args = args.model_copy(update={"target_ip": plan.target_ip})
+    return await _propose_via(db=db, user=user, operation_name="reprovision_lease", args=args)
+
+
 # ── propose_create_alert_rule ─────────────────────────────────────────
 
 
@@ -552,6 +626,7 @@ from app.services.ai.operations_writes import (  # noqa: E402
     CreateWebhookArgs,
     DeleteMulticastDomainArgs,
     EvaluateConformityPolicyArgs,
+    PopulateIpamFromDnsArgs,
     SignZoneDNSSECArgs,
     TestWebhookArgs,
     UnsignZoneDNSSECArgs,
@@ -968,6 +1043,31 @@ async def propose_commit_phpipam_import(
     db: AsyncSession, user: User, args: CommitPhpipamImportArgs
 ) -> dict[str, Any]:
     return await _propose_via(db=db, user=user, operation_name="commit_phpipam_import", args=args)
+
+
+# ── Populate IPAM from existing DNS records (#2251) ──────────────────
+
+
+@register_tool(
+    name="propose_populate_ipam_from_dns",
+    permission=("write", "subnet"),
+    description=(
+        "Prepare a 'populate IPAM from DNS' proposal: create IPAM addresses from A / AAAA "
+        "records that already exist in DNS and link them to those records. Writes NO DNS. "
+        "Pass exactly one of space_id / block_id / subnet_id, optional zone_ids, status "
+        "(allocated / reserved / deprecated) and dynamic_action (skip / dhcp / static). "
+        "Run preview_populate_ipam_from_dns first; conflicts need the UI to resolve. "
+        "The operator clicks Approve to commit. A bulk write, so off by default."
+    ),
+    args_model=PopulateIpamFromDnsArgs,
+    writes=False,
+    category="ipam",
+    default_enabled=False,
+)
+async def propose_populate_ipam_from_dns(
+    db: AsyncSession, user: User, args: PopulateIpamFromDnsArgs
+) -> dict[str, Any]:
+    return await _propose_via(db=db, user=user, operation_name="populate_ipam_from_dns", args=args)
 
 
 # ── New-device watch proposals (issue #459) ──────────────────────────────────
