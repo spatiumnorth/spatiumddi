@@ -323,6 +323,90 @@ only: a Route carries HTTP and TLS, not DNS on 53 or DHCP on 67. Both need a
 `hostNetwork`. See [Exposing DNS to clients](#exposing-dns-to-clients) and
 [Exposing DHCP to clients](#exposing-dhcp-to-clients).
 
+### Join an appliance agent node to a Helm or OpenShift control plane
+
+An OS appliance installed in the **agent role** (the installer's *Additional
+node*) can serve DNS and DHCP for a control plane that runs from this chart,
+on plain Kubernetes or on OpenShift. This was tested on OpenShift 4.22 with a
+1.0.0 chart and a 1.0.0 appliance: the appliance registered, took the
+`dns-bind9` and `dhcp` roles, answered a zone made on the control plane and
+handed out a relayed DHCP lease. Step 2 below is off by default on a Helm
+install, and skipping it leaves the appliance idle with no error in the UI, so
+do the steps in this order.
+
+1. **Make the API reachable from the appliance.** Expose the frontend with
+   the chart's Ingress (see [Exposing the UI](#exposing-the-ui)) or, on
+   OpenShift, the Route (`openshift.route.host`). The hostname must resolve
+   **from the appliance**: the installer's answer file has no hosts-entry
+   option, so use a real DNS name. For a lab, a nip.io-style name works with
+   no DNS server (`ddi.192.0.2.51.nip.io` resolves to `192.0.2.51`). The
+   default `*.apps-crc.testing` style names of OpenShift Local do not resolve
+   from another machine. The appliance needs outbound access to the host on
+   443, and the DNS and DHCP agents it runs reach the API through the same URL.
+
+2. **Turn on supervisor registration.** `supervisor_registration_enabled` is
+   **off** on a Helm control plane. While it is off the supervisor logs
+   `supervisor_registration_enabled=false` and idles, and nothing appears in
+   Fleet. Turn it on under **Appliance → Fleet → Pairing codes → Enable registration**, or:
+
+   ```bash
+   curl -sk -X PUT https://<host>/api/v1/settings \
+     -H "Authorization: Bearer <superadmin token>" \
+     -H "Content-Type: application/json" \
+     -d '{"supervisor_registration_enabled": true}'
+   ```
+
+3. **Nothing to do for the DNS and DHCP agent keys.** The api and worker
+   carry `DNS_AGENT_KEY` and `DHCP_AGENT_KEY` whatever `dnsAgents.enabled` /
+   `dhcpAgents.enabled` say ([#4648](https://github.com/spatiumnorth/spatiumddi/issues/4648)),
+   so the roles you assign later get their keys with no `dnsAgents` /
+   `dhcpAgents` values set. The chart generates them on an install that can
+   see the cluster; a render that cannot (`helm template`, Argo CD / Flux)
+   must pin them. See [Managed DNS / DHCP agents](#3-managed-dns--dhcp-agents)
+   for both.
+
+4. **Mint a pairing code.** In **Appliance → Fleet → Pairing codes** create a
+   code. An ephemeral code (the default) expires within 60 minutes at most, so mint
+   it just before the install; a persistent code lasts 30 days by default (0
+   means no expiry).
+
+5. **Install the appliance in the agent role.** In the installer pick
+   *Additional node* and enter the control-plane URL (`https://<host>`, the
+   hostname from step 1) and the 8-digit code; see
+   [APPLIANCE_INSTALL.md](APPLIANCE_INSTALL.md#5-add-dns--dhcp-nodes). For an
+   unattended install, set `role: appliance`, `control_plane_url` and
+   `pairing_code` in the answer file
+   (`appliance/cloud-init/spatium-preseed-appliance.yaml.example`). The
+   supervisor is running about six minutes after boot.
+
+6. **Approve it and assign roles.** The node shows as *pending* in
+   **Appliance → Fleet**. Approve it, then assign `dns-bind9` and / or `dhcp`
+   with their server groups. Role pods start on the appliance within about a
+   minute, and each registers in its group.
+
+7. **Verify.**
+   - The Fleet row is approved and heartbeats about every 30 seconds.
+   - On the appliance, the role pods are running (`sudo k3s kubectl get pods -A`).
+   - Create a test zone with an A record in the DNS group and query the
+     appliance's own IP: `dig @<appliance-ip> www.test.example A`.
+   - Create a subnet, scope and pool in the DHCP group, send a relayed
+     request to the appliance (relay `giaddr` in that subnet) and check that
+     the lease appears in the control plane's lease list.
+
+**TLS.** The supervisor pins the certificate the control plane serves on first
+contact (`supervisor.tls.pinned_on_first_contact` in its log), and it does not
+match the hostname against it, so the router's default certificate works and
+no insecure flag is needed. Known caveat
+([#4647](https://github.com/spatiumnorth/spatiumddi/issues/4647)): the pin is
+not one the control plane's appliance CA vouches for, so the supervisor logs
+`supervisor.tls.pin_not_vouched` once after approval and everything still
+works, but Fleet cannot show that certificate's fingerprint for an
+out-of-band comparison, and after the router's certificate is replaced the
+supervisor keeps the old pin until you re-pin it: delete `tls/control-plane.pem`
+under `/var/persist/spatium-supervisor/` and restart `spatium-supervisor`
+(see [APPLIANCE.md](APPLIANCE.md), "Control plane behind an OpenShift Route").
+
+
 ---
 
 ## 2. Install
@@ -439,6 +523,25 @@ externalRedis:
 
 ---
 
+### Joining appliance agent nodes (#4659)
+
+Appliance registration (`supervisor_registration_enabled`) is **off** on a
+Helm install, on OpenShift too. An appliance that joins with a pairing code
+while it is off cannot register and idles, with nothing in Fleet. Turn it on
+before the first pairing, either from the UI (**Appliance → Fleet → Pairing codes →
+Enable registration**) or at install time:
+
+```yaml
+supervisorRegistration:
+  initiallyEnabled: true
+```
+
+The value is read only when the settings row is first created, so it sets a
+fresh install's starting state and never overrides a later choice. Minting a
+pairing code while registration is off shows a warning in the UI and returns
+`warning` in the API response. Docker Compose has the same switch as
+`INITIAL_SUPERVISOR_REGISTRATION=true` in `.env`.
+
 ## 3. Managed DNS / DHCP agents
 
 The chart can optionally stand up one StatefulSet (+ Service) per managed DNS
@@ -490,8 +593,19 @@ Getting client traffic to them is different for the two services, and each
 has its own section below: [Exposing DNS to clients](#exposing-dns-to-clients)
 and [Exposing DHCP to clients](#exposing-dhcp-to-clients).
 
-Pre-create the bootstrap PSK Secrets (or use `agentKey.value` inline for lab
-use only):
+The agent keys do not depend on `dnsAgents.enabled` / `dhcpAgents.enabled`
+(#4648): the api and worker always carry `DNS_AGENT_KEY` / `DHCP_AGENT_KEY`, so
+an appliance node can join a Helm control plane as a DNS or DHCP worker with no
+in-cluster agents. When you set neither `existingSecret` nor `value`, the chart
+generates a `<release>-agent-keys` Secret on first install, keeps it across
+upgrades and uninstalls (`helm.sh/resource-policy: keep`), and the in-cluster
+agents read the same Secret. Read the key to give an appliance with
+`kubectl get secret <release>-agent-keys -o jsonpath='{.data.DNS_AGENT_KEY}' | base64 -d`.
+A render with no cluster access (`helm template`, Argo CD / Flux) generates
+nothing, so pin the keys there with the settings below.
+
+To pin the keys, pre-create the bootstrap PSK Secrets (or use `agentKey.value`
+inline for lab use only):
 
 ```bash
 kubectl -n spatiumddi create secret generic spatium-dns-agent-key \
@@ -531,8 +645,8 @@ use the cluster's default StorageClass. Set it before the first install: claim
 templates are immutable, so Kubernetes refuses the change on a live
 StatefulSet, and a PVC that already exists keeps the class it was created with.
 On an existing install, `kubectl delete sts <name> -n <ns> --cascade=orphan`
-(pod and PVCs survive) and then upgrade or sync again; `helm upgrade` stops
-with that command when it detects the change. See the chart README,
+for each agent StatefulSet (pod and PVCs survive) and then upgrade or sync again; `helm upgrade` stops
+with one such command per StatefulSet when it detects the change. See the chart README,
 [Adopting `storageClass` on an existing install](https://github.com/spatiumnorth/spatiumddi/blob/main/charts/spatiumddi/README.md#adopting-storageclass-on-an-existing-install).
 
 Per-server entry fields (`name`, `role`, `group`, `storage.*`, `storageClass`,
@@ -839,6 +953,58 @@ lease on the group's Leases tab under DHCP. Packet logging is on by default
 
 ---
 
+### Several agents from one entry (`replicas`, #4175)
+
+A DNS entry can run N agents instead of listing N entries:
+
+```yaml
+dnsAgents:
+  servers:
+    - name: ns
+      group: internal-resolvers
+      replicas: 3
+      requiredAntiAffinity: true            # one per node, hard rule
+      podDisruptionBudget: { enabled: true } # maxUnavailable: 1
+      service: { type: LoadBalancer }
+```
+
+- **Identity.** Each replica is a pod of the entry's StatefulSet and registers as
+  its own server in the group, named after the pod (`ns-0`, `ns-1`, `ns-2`,
+  prefixed by flavor in the object names). Each has its own `agent-state` and
+  `dns-state` volumes, so it keeps serving from its cached config if the control
+  plane is unreachable. Scaling down leaves the removed pods' server rows and
+  PVCs behind; delete them yourself.
+- **Rolling.** The StatefulSet's `OrderedReady` RollingUpdate restarts one agent
+  at a time and waits for Ready, so a `helm upgrade` or Argo sync never takes
+  every agent down at once.
+- **Placement.** `requiredAntiAffinity: true` adds a required one-per-node rule
+  scoped to this entry (the chart's built-in rule is only preferred, and a
+  `podAntiAffinity` of your own replaces it). `topologySpreadConstraints` is
+  per entry; a constraint without a `labelSelector` is scoped to the entry.
+  Without a required rule or a constraint two replicas can share a node. The
+  shared `component=dns-agent` label spans **every** entry, so a constraint
+  you write with your own selector on that label counts agents across all
+  entries.
+- **PodDisruptionBudget.** `podDisruptionBudget.enabled` renders one per entry
+  when `replicas > 1` (`maxUnavailable`, default 1, or `minAvailable`). Its
+  selector is the entry's own pods, so budgets of different entries never
+  overlap.
+- **Group label.** `groupLabel: true` puts `spatiumddi.org/agent-group: <group>`
+  on the pods so a Service of your own can select one group's agents.
+- **Services.** The per-entry Service selects all replicas. With
+  `externalTrafficPolicy: Local` (the default for LoadBalancer) MetalLB BGP mode
+  announces the address from every node with a ready pod, L2 mode from one of
+  them; the "announced from the pod's node" assumption only holds at
+  `replicas: 1`.
+- **DHCP stays at 1.** `dhcpAgents.servers[].replicas` above 1 fails the render:
+  Kea HA needs exactly two peers that know each other's URLs. Declare two
+  entries and configure HA in the DHCP server group. The placement knobs
+  (`requiredAntiAffinity`, `topologySpreadConstraints`, `groupLabel`) apply to
+  DHCP too.
+- `replicas: 1` (the default) renders the same objects as before.
+- Storage must let a pod's volume follow it to another node (RWX or replicated
+  storage such as Longhorn) if you want pods to move after a node loss.
+
 ## 4. Migrations
 
 `migrate.enabled` (default `true`) renders a **regular Job** named per Helm
@@ -999,6 +1165,34 @@ Verified on k3s with the default (`false`): the worker's bounding set carries
 `NET_RAW`, and `nmap -sS` and `-O` both run. Where `NET_RAW` is absent, nmap can
 do only what an unprivileged process can, a TCP connect scan with no OS
 detection.
+
+### Container security contexts and disruption budgets
+
+Container-level hardening ([#1250](https://github.com/spatiumnorth/spatiumddi/issues/1250)),
+on top of the pod-level `seccompProfile: RuntimeDefault`:
+
+| Workload | Container context |
+|---|---|
+| beat, migrate Job | `runAsNonRoot`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]` |
+| api, worker | `runAsNonRoot`, uid/gid 1000, and the capability set narrowed to the runtime default's `NET_RAW` + `NET_BIND_SERVICE` by dropping the others by name |
+| frontend | unchanged: stock nginx starts as root and drops privileges itself |
+| Kea and BIND9 agents | unchanged: their entrypoints start as root, `chown`, then drop with `su-exec` / `setpriv` |
+
+The api and worker deliberately do **not** use `drop: ["ALL"]` or
+`allowPrivilegeEscalation: false`. The image's nmap and tcpdump carry file
+capabilities: `no_new_privs` makes the kernel ignore them, and a bounding set
+without `NET_RAW` + `NET_BIND_SERVICE` makes it refuse to exec nmap. The
+narrowed set adds nothing, so Pod Security `baseline` still admits the pods
+(the opt-in `worker.netRawCapability` is the one exception, see above). On
+OpenShift the uid is left to the restricted SCC (it refuses a pinned one) and
+the api and worker keep the SCC's own context.
+
+Each of the api, worker and frontend gets a PodDisruptionBudget with
+`maxUnavailable: 1` (`<workload>.podDisruptionBudget.enabled` /
+`.maxUnavailable`). It is rendered only while the workload can run more than
+one pod, and is never `minAvailable`: a `minAvailable: 1` budget on a single pod
+allows no disruptions and blocks every drain (the lesson of #3204). Beat is a
+singleton and has none. The plain `k8s/base/pdb.yaml` carries the same three.
 
 ### Pod Security levels
 
@@ -1204,10 +1398,12 @@ worker outage on each rollout, as its frontend already does with
 `Recreate`.
 
 > **The raw HA prototypes in `k8s/ha/`** (`postgres-cluster.yaml`,
-> `redis-sentinel.yaml`, `postgres-docker-compose.yaml`) are non-Helm
-> references — useful if you're assembling manifests by hand rather than using
-> the chart. The chart's `kind`-gated templates supersede them for Helm
-> installs.
+> `redis-sentinel.yaml`) are non-Helm references — useful if you're
+> assembling manifests by hand rather than using the chart. The chart's
+> `kind`-gated templates supersede them for Helm installs. The third file
+> there, `postgres-docker-compose.yaml`, is a Docker Compose overlay, not a
+> Kubernetes manifest, and does not work: Compose HA is unsupported in 1.0
+> (#1236).
 
 ---
 

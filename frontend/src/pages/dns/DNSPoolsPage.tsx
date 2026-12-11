@@ -19,6 +19,7 @@ import {
   type DNSServerGroup,
   type DNSZone,
 } from "@/lib/api";
+import { useZoneLabeler } from "@/hooks/useZoneLabeler";
 import { FormError } from "@/components/ui/form-error";
 import { Modal } from "@/components/ui/modal";
 import { ListReadError } from "@/components/ui/list-read-error";
@@ -328,7 +329,7 @@ function PoolRow({
 
 // ── Picker modal — pick group + zone before launching PoolModal ───────────
 
-function PickGroupZoneModal({
+export function PickGroupZoneModal({
   onPick,
   onClose,
 }: {
@@ -358,6 +359,9 @@ function PickGroupZoneModal({
       !z.tailscale_tenant_id,
   );
 
+  // #5428: two zones of one name in two views read the same by name alone.
+  const zoneLabel = useZoneLabeler(eligibleZones);
+
   const group = groups.find((g) => g.id === groupId);
   const zone = eligibleZones.find((z) => z.id === zoneId);
   const ready = !!group && !!zone;
@@ -369,10 +373,14 @@ function PickGroupZoneModal({
           Pools belong to a zone — that&apos;s where the rendered records land.
         </p>
         <div className="space-y-2">
-          <label className="block text-xs font-medium text-muted-foreground">
+          <label
+            htmlFor="dnspools-server-group"
+            className="block text-xs font-medium text-muted-foreground"
+          >
             Server group
           </label>
           <select
+            id="dnspools-server-group"
             value={groupId}
             onChange={(e) => {
               setGroupId(e.target.value);
@@ -389,10 +397,14 @@ function PickGroupZoneModal({
           </select>
         </div>
         <div className="space-y-2">
-          <label className="block text-xs font-medium text-muted-foreground">
+          <label
+            htmlFor="dnspools-zone"
+            className="block text-xs font-medium text-muted-foreground"
+          >
             Zone
           </label>
           <select
+            id="dnspools-zone"
             value={zoneId}
             onChange={(e) => setZoneId(e.target.value)}
             disabled={!groupId}
@@ -403,7 +415,7 @@ function PickGroupZoneModal({
             </option>
             {eligibleZones.map((z) => (
               <option key={z.id} value={z.id}>
-                {z.name.replace(/\.$/, "")} ({z.zone_type})
+                {zoneLabel(z).replace(/\.(?= \(|$)/, "")} ({z.zone_type})
               </option>
             ))}
           </select>

@@ -10,6 +10,7 @@ import contextlib
 import hmac
 import json
 import os
+import time
 import uuid
 import zlib
 from collections.abc import Iterator
@@ -50,6 +51,7 @@ from app.models.dns import (
     DNSAgentBundle,
     DNSKey,
     DNSRecordOp,
+    DNSSecondaryZoneState,
     DNSServer,
     DNSServerGroup,
     DNSServerRuntimeState,
@@ -59,6 +61,7 @@ from app.models.dns import (
 from app.models.dns_rpz_hit import DNSRPZHit
 from app.models.logs import DNSQueryLogEntry
 from app.models.metrics import DNSMetricSample
+from app.services import log_stream_forward
 from app.services.agents.config_apply import apply_reported_status
 from app.services.agents.container_oom import (
     container_oom_kill,
@@ -112,7 +115,12 @@ from app.services.dns.row_locks import (
     lock_server_key_share,
     lock_zone_state_rows,
 )
-from app.services.dns.server_move import CATALOG_UNSUPPORTED_DRIVERS
+from app.services.dns.secondary_health import SECONDARY_ZONE_TYPES
+from app.services.dns.server_move import (
+    CATALOG_UNSUPPORTED_DRIVERS,
+    group_view_names,
+    views_unsupported_drivers,
+)
 from app.services.dns.soa_timers import (
     AGENT_FEATURES_HEADER,
     reconcile_soa_timers,
@@ -505,6 +513,11 @@ async def agent_register(
     agent_instance: str | None = Header(default=None, alias=AGENT_INSTANCE_HEADER),
 ) -> AgentRegisterResponseV2 | JSONResponse:
     """Bootstrap registration: PSK-authenticated; returns a per-server JWT."""
+    # #4677 — not while a restore is replaying: the fingerprint compared below
+    # would be the archive's (see dhcp/agents.py).
+    from app.core.restore_gate import defer_if_restoring  # noqa: PLC0415
+
+    await defer_if_restoring(db, "registration")
     # #1068 — see the matching guard in dhcp/agents.py. Registration is
     # the one agent call that creates a server row, so without this an
     # agent re-registers moments after the operator empties DNS and
@@ -720,6 +733,20 @@ async def agent_register(
             issue="#1766",
         )
 
+    # #4565 — and for views: only BIND9 serves them. The group's
+    # ``scope_warnings`` shows it, and the agent refuses to merge the copies
+    # of a zone that differs between views.
+    if views_unsupported_drivers({body.driver}):
+        if stranded_views := await group_view_names(db, group.id):
+            logger.warning(
+                "dns_agent_views_unsupported_driver",
+                server_id=str(server.id),
+                group=group.name,
+                driver=body.driver,
+                views=stranded_views[:5],
+                issue="#4565",
+            )
+
     # #1858 — same posture for a key Technitium cannot use (hmac-sha224): the
     # agent skips installing it, the group's keys page shows why.
     if body.driver in UNSUPPORTED_TSIG_ALGORITHMS:
@@ -835,6 +862,28 @@ def _bundle_response(
 ) -> StreamingResponse:
     return StreamingResponse(
         _iter_bundle_bytes(_bundle_prefix(bundle.etag, ops, remaining), body_gz),
+        media_type="application/json",
+        headers={"ETag": format_etag(bundle.etag)},
+    )
+
+
+# #5025 — a poll header an agent sends only when it holds the body for the
+# ``If-None-Match`` it presents and can apply an ops page without a fresh copy
+# of it. Per request, not a feature flag: the agent withholds it whenever the
+# bundle it holds is not the live, cleanly applied one. An agent that never
+# sends it (every release before this one) is served exactly as before.
+OPS_ONLY_HEADER = "X-Spatium-Ops-Only"
+
+
+def _ops_only_response(
+    bundle: DNSAgentBundle, ops: list[dict[str, Any]], remaining: int
+) -> Response:
+    """The ops page alone (#5025): the head ``_bundle_prefix`` puts in front
+    of the stored body, closed, with no body behind it. Same keys and order,
+    so an agent that reads only the head of a reply treats it like a full one."""
+    head = _bundle_prefix(bundle.etag, ops, remaining)
+    return Response(
+        content=head + b'"ops_only":true}',
         media_type="application/json",
         headers={"ETag": format_etag(bundle.etag)},
     )
@@ -1022,6 +1071,7 @@ async def agent_config_longpoll(
     response: Response,
     if_none_match: str | None = Header(default=None, alias="If-None-Match"),
     agent_instance: str | None = Header(default=None, alias=AGENT_INSTANCE_HEADER),
+    ops_only: str | None = Header(default=None, alias=OPS_ONLY_HEADER),
     auth: tuple[DNSServer, dict[str, Any]] = Depends(_auth_agent),
 ) -> Any:
     """Long-poll for config changes.
@@ -1049,6 +1099,14 @@ async def agent_config_longpoll(
     whole body. The agent never short-circuits on an unchanged ETag (it
     saves, compares ``structural_etag``, drains the ops), so nothing on its
     side changes.
+
+    #5025 — except for an agent that sends ``X-Spatium-Ops-Only: 1``: it says
+    it holds the body for the ``If-None-Match`` it presents. When that ETag is
+    the stored bundle's and ops are pending, the answer is the ops page alone
+    (``_ops_only_response``) and the body is neither loaded nor streamed: a
+    250 MB body re-sent, re-parsed and re-saved for every 5,000-op page was
+    most of the time a bulk load took to drain. A mismatched ETag, or no
+    pending ops, answers as before, and so does any agent without the header.
 
     The ops page is gated to what the stored bundle's snapshot covers: an
     op whose transaction had not committed when its render read rides with
@@ -1129,6 +1187,9 @@ async def agent_config_longpoll(
         await db.commit()
 
     deadline = asyncio.get_running_loop().time() + LONGPOLL_TIMEOUT_SECONDS
+    # #5351 — when this request started; see ``dispatch_budget`` below.
+    request_started = time.monotonic()
+    dispatch_budget = settings.dns_agent_dispatch_deadline_seconds
     enqueued = False
     inline_tried = False
     pruned_retries = 0
@@ -1185,6 +1246,22 @@ async def agent_config_longpoll(
                     await db.commit()
                 ops: list[dict[str, Any]] = []
                 remaining_ops = 0
+                if dispatch_budget > 0 and time.monotonic() - request_started > dispatch_budget:
+                    # #5351 — the inline render (or a slow wait) outlived the
+                    # agent's request timeout: it has given up and a page
+                    # marked in_flight now would be dispatched to nobody and
+                    # wait out the unacknowledged-op reset. Ship the bundle
+                    # alone; the agent's next poll pages the ops.
+                    if etag_matches(if_none_match, bundle.etag):
+                        AGENT_BUNDLE_SERVED.labels(family="dns", outcome="not_modified").inc()
+                        return Response(status_code=304, headers={"ETag": format_etag(bundle.etag)})
+                    body_gz = await bundle_store.load_body(db, bundle)
+                    if body_gz is not None:
+                        server.last_config_etag = bundle.etag
+                        await db.commit()
+                        AGENT_BUNDLE_SERVED.labels(family="dns", outcome="full").inc()
+                        return _bundle_response(bundle, body_gz, [], 0)
+                    return Response(status_code=304)
                 # Under views the body carries record changes (their ops were
                 # retired by the render) but never a DNSSEC op: page those
                 # regardless (#1946).
@@ -1204,6 +1281,11 @@ async def agent_config_longpoll(
                     AGENT_BUNDLE_SERVED.labels(family="dns", outcome="client_gone").inc()
                     return Response(status_code=304)
                 # Early return if there are pending ops (fast-path per §3)
+                if ops and ops_only == "1" and etag_matches(if_none_match, bundle.etag):
+                    server.last_config_etag = bundle.etag
+                    await db.commit()
+                    AGENT_BUNDLE_SERVED.labels(family="dns", outcome="ops_only").inc()
+                    return _ops_only_response(bundle, ops, remaining_ops)
                 if not etag_matches(if_none_match, bundle.etag) or ops:
                     # The body before the commit, and never assumed: the
                     # worker keeps dns_agent_bundle_keep_versions rows per
@@ -1727,6 +1809,127 @@ async def agent_zone_state(
     return {"updated": len(serial_by_zone), "skipped": len(unknown) + len(ambiguous)}
 
 
+class SecondaryStateEntry(BaseModel):
+    """One secondary / stub zone's receiving-side state (#4732). Every field
+    but the name is optional: a zone that has not transferred has no serial
+    and no expiry, and that is reported as ``null``, not as a made-up value."""
+
+    zone_name: str = Field(min_length=1, max_length=512)
+    # False: named has dropped its copy (expired, or never transferred) and
+    # answers SERVFAIL; nothing else is then reported.
+    loaded: bool = True
+    serial: int | None = Field(default=None, ge=0, le=2**32 - 1)
+    expires_at: datetime | None = None
+    next_refresh_at: datetime | None = None
+    last_loaded_at: datetime | None = None
+    soa_refresh: int | None = Field(default=None, ge=0, le=2**31 - 1)
+    soa_retry: int | None = Field(default=None, ge=0, le=2**31 - 1)
+    soa_expire: int | None = Field(default=None, ge=0, le=2**31 - 1)
+
+
+class SecondaryStateReport(BaseModel):
+    zones: list[SecondaryStateEntry] = Field(max_length=20000)
+
+
+class SecondaryStateAck(BaseModel):
+    """How many of a secondary-state report's zones were stored (#4732)."""
+
+    updated: int
+    skipped: int
+
+
+@router.post("/secondary-state", response_model=SecondaryStateAck)
+async def agent_secondary_state(
+    body: SecondaryStateReport,
+    db: DB,
+    auth: tuple[DNSServer, dict[str, Any]] = Depends(_auth_agent),
+) -> dict[str, int]:
+    """Agents POST, per secondary / stub zone they hold, when the copy
+    expires and is next due a refresh and the SOA timers it runs on (#4732).
+
+    A full snapshot each time; upserted by ``(server_id, zone_id)`` into
+    ``dns_secondary_zone_state``. Names are matched among the live zones of
+    the reporting server's group, as zone-state does; a name the group does
+    not hold, holds more than once (one zone per view), or holds as a zone
+    the server does not receive by transfer is skipped and counted.
+    """
+    server, _ = auth
+    now = datetime.now(UTC)
+    if not body.zones:
+        return {"updated": 0, "skipped": 0}
+
+    def _key(name: str) -> str:
+        return name.rstrip(".").lower()
+
+    # Waits only for a group move in progress, and returns the group as it is
+    # now (row_locks, step 3): a report must not land for the group the
+    # server has just left.
+    group_id = await lock_server_key_share(db, server.id)
+    if group_id is None:
+        raise HTTPException(status_code=404, detail="Server not found")
+
+    res = await db.execute(
+        select(DNSZone).where(
+            DNSZone.group_id == group_id,
+            DNSZone.deleted_at.is_(None),
+            func.lower(func.rtrim(DNSZone.name, ".")).in_({_key(e.zone_name) for e in body.zones}),
+        )
+    )
+    zones_by_key: dict[str, list[DNSZone]] = {}
+    for z in res.scalars().all():
+        zones_by_key.setdefault(_key(z.name), []).append(z)
+
+    entries: dict[uuid.UUID, SecondaryStateEntry] = {}
+    skipped = 0
+    for entry in body.zones:
+        matches = zones_by_key.get(_key(entry.zone_name), [])
+        if len(matches) != 1 or (matches[0].zone_type or "primary") not in SECONDARY_ZONE_TYPES:
+            skipped += 1
+            continue
+        entries[matches[0].id] = entry
+
+    existing = {
+        r.zone_id: r
+        for r in (
+            await db.execute(
+                select(DNSSecondaryZoneState)
+                .where(
+                    DNSSecondaryZoneState.server_id == server.id,
+                    DNSSecondaryZoneState.zone_id.in_(list(entries)),
+                )
+                .order_by(DNSSecondaryZoneState.id)
+                .with_for_update()
+            )
+        )
+        .scalars()
+        .all()
+    }
+    for zone_id, e in entries.items():
+        row = existing.get(zone_id)
+        if row is None:
+            row = DNSSecondaryZoneState(server_id=server.id, zone_id=zone_id)
+            db.add(row)
+        if not e.loaded:
+            # Keep what the last good report said (serial, timers) and close
+            # the clock: a dropped copy is expired as of now, whatever its
+            # expiry said. A zone that never had one stays "never transferred".
+            if row.expires_at is not None:
+                row.expires_at = min(row.expires_at, now)
+            row.next_refresh_at = None
+            row.reported_at = now
+            continue
+        row.serial = e.serial
+        row.expires_at = e.expires_at
+        row.next_refresh_at = e.next_refresh_at
+        row.last_loaded_at = e.last_loaded_at
+        row.soa_refresh = e.soa_refresh
+        row.soa_retry = e.soa_retry
+        row.soa_expire = e.soa_expire
+        row.reported_at = now
+    await db.commit()
+    return {"updated": len(entries), "skipped": skipped}
+
+
 class DNSKeyReport(BaseModel):
     """One DNSSEC key's public state (issue #49 — BIND9 ``rndc dnssec
     -status``). No private material; BIND owns + rotates the keys."""
@@ -1745,7 +1948,8 @@ class DNSSECStateReport(BaseModel):
     ``ds_records`` is the zone-level DS rrset the operator copies into the
     parent registrar verbatim (empty = unsigned). ``keys`` is the optional
     per-key breakdown BIND9 agents report from ``rndc dnssec -status``
-    (issue #49); PowerDNS agents omit it.
+    (issue #49) and PowerDNS agents from ``GET .../cryptokeys`` (#4604).
+    An agent that does not report keys omits the field.
     """
 
     zone_name: str
@@ -2076,6 +2280,37 @@ async def agent_dnssec_state(
         zone = zones_by_name.get(entry.zone_name.rstrip("."))
         if zone is None:
             continue
+        # #4566 — a signed zone whose DS set moved: the server generated new
+        # keys (a zone re-created after a lost volume or on a replaced node
+        # is signed afresh; a KSK rollover). The parent still holds the old
+        # DS, so the change is recorded for the DNSSEC card and the audit
+        # log. The first DS after signing, and an unsign, are not a change.
+        old_ds = [str(d) for d in zone.dnssec_ds_records or []]
+        if old_ds and entry.ds_records and set(old_ds) != set(entry.ds_records):
+            logger.warning(
+                "dns_zone_dnssec_ds_changed",
+                zone=zone.name,
+                server_id=str(reporter.id),
+                replaced=not set(old_ds) & set(entry.ds_records),
+            )
+            db.add(
+                AuditLog(
+                    user_display_name="system:dns-agent",
+                    auth_source="system",
+                    action=dnssec_signers.DS_CHANGED_AUDIT_ACTION,
+                    resource_type="dns_zone",
+                    resource_id=str(zone.id),
+                    resource_display=zone.name,
+                    old_value={"ds_records": old_ds},
+                    new_value={
+                        "ds_records": list(entry.ds_records),
+                        "server_id": str(reporter.id),
+                        "server": reporter.name,
+                        "warning": dnssec_signers.DS_CHANGED_WARNING,
+                    },
+                    result="success",
+                )
+            )
         zone.dnssec_ds_records = entry.ds_records or None
         zone.dnssec_synced_at = now
         # Per-key state (issue #49) — replace the zone's DNSKey rows wholesale
@@ -2302,6 +2537,9 @@ async def agent_query_log_entries(
     # the overwhelming majority of responses are matched here without
     # touching the database at all.
     pending: dict[tuple[str | None, int | None, str | None, str | None], DNSQueryLogEntry] = {}
+    # Every query row this batch adds, in order: the log stream (#4545)
+    # forwards them once the batch is committed.
+    new_entries: list[DNSQueryLogEntry] = []
     # Responses whose question landed in an EARLIER batch — only possible
     # when the 1000-line cap or the shipper's own batch boundary fell
     # between the two lines. Resolved against the DB after the loop.
@@ -2374,8 +2612,11 @@ async def agent_query_log_entries(
             flags=parsed.flags,
             view=parsed.view,
             raw=parsed.raw,
+            answer_source=getattr(parsed, "answer_source", None),
+            answer_upstream=getattr(parsed, "answer_upstream", None),
         )
         db.add(entry)
+        new_entries.append(entry)
         if response_capable:
             # Last writer wins: an ephemeral source port is effectively
             # unique per query, but a client that retries the identical
@@ -2385,7 +2626,17 @@ async def agent_query_log_entries(
         inserted += 1
 
     deferred_matched = await _stamp_deferred_responses(db, server.id, deferred)
+    # Built before the commit (which expires the rows), after the in-batch
+    # response correlation, so ``rcode`` is set where this batch knew it. A
+    # response that arrives in a LATER batch stamps the stored row only: the
+    # query was forwarded already, with ``rcode`` null.
+    stream_events = (
+        [log_stream_forward.dns_event(e, server.group_id) for e in new_entries]
+        if new_entries and log_stream_forward.wants(log_stream_forward.DNS_QUERY_LOG)
+        else []
+    )
     await db.commit()
+    log_stream_forward.submit(stream_events)
     return {
         "status": "ok",
         "inserted": inserted,

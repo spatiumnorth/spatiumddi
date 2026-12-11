@@ -25,7 +25,22 @@ spec:
         - name: migrate
           image: ghcr.io/spatiumnorth/spatiumddi-api:latest
           imagePullPolicy: Always
-          command: ["alembic", "upgrade", "head"]
+          # #1250 — full hardening: nothing here uses a file capability.
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          # #5101 — snapshots the database first when migrations are pending
+          # (only if /var/lib/spatiumddi/backups is a persistent mount, which
+          # this base does not provide: add the same volume the api and
+          # worker use, see k8s/README.md), then execs `alembic upgrade head`.
+          command:
+            - sh
+            - -c
+            - python -m app.services.backup.pre_upgrade || true; exec alembic upgrade head
           env:
             - name: POSTGRES_PASSWORD
               valueFrom:

@@ -44,12 +44,14 @@ from app.core.safe_fetch import (
     mask_url_credentials,
 )
 from app.core.update_nulls import changed_keys, resolve_update_changes, snapshot
+from app.drivers.dns import blocklist_capable
 from app.models.audit import AuditLog
 from app.models.dns import (
     FEED_WILDCARD_MODES,
     DNSBlockList,
     DNSBlockListEntry,
     DNSBlockListException,
+    DNSServer,
     DNSServerGroup,
     DNSView,
 )
@@ -70,6 +72,8 @@ from app.services.dns_blocklist import (
     build_effective_for_view,
     dedupe_domains,
 )
+from app.services.dns_blocklist_match import match_domain
+from app.services.dns_blocklist_parse import MAX_STORED_DOMAIN
 
 logger = structlog.get_logger(__name__)
 router = APIRouter(dependencies=[Depends(require_resource_permission("dns_blocklist"))])
@@ -362,8 +366,27 @@ class BlockListResponse(BaseModel):
     # through a view) is estimated at 80 % or more of its agents' memory
     # limit. Each view that applies a list loads its own copy of it.
     memory_warning: str | None = None
+    # #4573 / #4608 — set when a group this list is applied to (directly or
+    # through a view) has no server that renders a blocklist (PowerDNS, Windows
+    # DNS, a cloud driver): the list blocks nothing there.
+    unapplied_warning: str | None = None
 
     model_config = {"from_attributes": True}
+
+
+def _check_domain(domain: str) -> None:
+    """422 a blocklist name that is empty, undotted or too long to store.
+
+    The length is checked here so the answer names the limit (#5211); left to
+    the column it surfaced as the generic "cannot be stored as sent".
+    """
+    if not domain or "." not in domain:
+        raise HTTPException(status_code=422, detail="Invalid domain")
+    if len(domain) > MAX_STORED_DOMAIN:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Domain is too long ({len(domain)} characters; the maximum is {MAX_STORED_DOMAIN})",
+        )
 
 
 class EntryCreate(BaseModel):
@@ -555,6 +578,61 @@ def _to_response(bl: DNSBlockList) -> BlockListResponse:
     )
 
 
+# Which drivers render a blocklist is the driver's ``blocklist`` capability
+# (``app.drivers.dns.blocklist_capable``). A group whose servers all lack it
+# applies nothing (#4573, #4608).
+async def _refuse_blocklist_inert_groups(db: DB, group_ids: set[uuid.UUID]) -> None:
+    """422 when a newly assigned group has servers and none renders a
+    blocklist. Transition-only, like the Technitium refusal: the caller passes
+    the NEWLY assigned groups, so a stored assignment stays editable and
+    removable (its response carries ``unapplied_warning``).
+    """
+    for name in sorted((await _inert_group_names(db, group_ids)).values()):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Group {name!r} has no server that can apply a blocklist: only BIND9 "
+                "and agent-managed Technitium do, and its servers use drivers with no "
+                "RPZ (PowerDNS, Windows DNS, cloud DNS). Assign the list to a BIND9 group."
+            ),
+        )
+
+
+async def _inert_group_names(
+    db: DB,
+    group_ids: set[uuid.UUID],
+    *,
+    include_empty: bool = False,
+    empty_out: set[uuid.UUID] | None = None,
+) -> dict[uuid.UUID, str]:
+    """Groups among ``group_ids`` that render no blocklist. A group with no
+    server renders nothing too, but assigning to one stays allowed (the server
+    may come later), so only the warning passes ``include_empty`` (#5394)."""
+    if not group_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(DNSServer.group_id, DNSServer.driver).where(DNSServer.group_id.in_(group_ids))
+        )
+    ).all()
+    capable: dict[uuid.UUID, bool] = {}
+    for gid, driver in rows:
+        capable[gid] = capable.get(gid, False) or blocklist_capable(driver)
+    inert = {
+        gid for gid in (group_ids if include_empty else capable) if not capable.get(gid, False)
+    }
+    if empty_out is not None:
+        empty_out.update(inert - capable.keys())
+    if not inert:
+        return {}
+    rows = (
+        await db.execute(
+            select(DNSServerGroup.id, DNSServerGroup.name).where(DNSServerGroup.id.in_(inert))
+        )
+    ).all()
+    return {gid: name for gid, name in rows}
+
+
 async def _with_memory_warnings(db: DB, lists: list[DNSBlockList]) -> list[BlockListResponse]:
     """Responses for ``lists``, each carrying its groups' memory warning
     (#3551). One estimate per affected group, however many lists share it."""
@@ -562,10 +640,28 @@ async def _with_memory_warnings(db: DB, lists: list[DNSBlockList]) -> list[Block
     warns = await memory_warnings_by_group(
         db, [gid for bl in lists for gid in sorted(_blocklist_group_ids(bl))]
     )
+    empty_ids: set[uuid.UUID] = set()
+    inert_by_id = await _inert_group_names(
+        db,
+        {gid for bl in lists for gid in _blocklist_group_ids(bl)},
+        include_empty=True,
+        empty_out=empty_ids,
+    )
     for resp, bl in zip(out, lists, strict=True):
         hit = next((warns[g] for g in sorted(_blocklist_group_ids(bl)) if g in warns), None)
         if hit is not None:
             resp.memory_warning = hit.message
+        inert = {n for g, n in inert_by_id.items() if g in _blocklist_group_ids(bl)}
+        if inert:
+            resp.unapplied_warning = (
+                "No server in these groups renders a blocklist, so this list blocks nothing on: "
+                + ", ".join(sorted(inert))
+                + "."
+            )
+            if any(g in empty_ids and g in _blocklist_group_ids(bl) for g in inert_by_id):
+                resp.unapplied_warning += (
+                    " A group with no server renders nothing until a server joins it."
+                )
     return out
 
 
@@ -1187,6 +1283,69 @@ async def apply_profile(
 # ── Blocklist CRUD ──────────────────────────────────────────────────────────
 
 
+class MatchedEntryResponse(BaseModel):
+    list_id: uuid.UUID
+    list_name: str
+    source_type: str
+    block_mode: str
+    sinkhole_ip: str | None
+    enabled: bool
+    entry_id: uuid.UUID
+    entry_domain: str
+    is_wildcard: bool
+    entry_source: str
+    entry_type: str
+    target: str | None
+    reason: str
+    # The list is enabled and assigned to the queried group or view.
+    applies_here: bool
+    # An exception takes this entry out for the queried name.
+    excepted: bool
+
+
+class MatchedExceptionResponse(BaseModel):
+    list_id: uuid.UUID
+    list_name: str
+    exception_id: uuid.UUID
+    domain: str
+    source: str
+    applies_here: bool
+
+
+class BlocklistMatchResponse(BaseModel):
+    domain: str
+    # blocked | allowed | none, over the lists that apply to the group / view.
+    effective: str
+    matches: list[MatchedEntryResponse]
+    exceptions: list[MatchedExceptionResponse]
+
+
+@router.get("/blocklists/match", response_model=BlocklistMatchResponse)
+async def match_blocklists(
+    db: DB,
+    _: CurrentUser,
+    domain: str,
+    group_id: uuid.UUID | None = None,
+    view_id: uuid.UUID | None = None,
+) -> BlocklistMatchResponse:
+    """Which blocking lists hold an entry or exception covering ``domain``,
+    and whether the name is blocked for ``group_id`` / ``view_id`` (#4250).
+
+    Looks up the name and its parent suffixes only; it never reads a whole
+    list. Declared before ``/blocklists/{list_id}`` so ``match`` is not
+    parsed as a list id."""
+    try:
+        res = await match_domain(db, domain, group_id=group_id, view_id=view_id)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid domain") from None
+    return BlocklistMatchResponse(
+        domain=res.domain,
+        effective=res.effective,
+        matches=[MatchedEntryResponse(**vars(m)) for m in res.matches],
+        exceptions=[MatchedExceptionResponse(**vars(e)) for e in res.exceptions],
+    )
+
+
 @router.get("/blocklists", response_model=list[BlockListResponse])
 async def list_blocklists(db: DB, _: CurrentUser) -> list[BlockListResponse]:
     result = await db.execute(
@@ -1441,6 +1600,7 @@ async def update_assignments(
                 raise technitium_api_scope.refusal(
                     f"blocklists are not applied to the Technitium server " f"(group {g.name!r})."
                 )
+        await _refuse_blocklist_inert_groups(db, {g.id for g in groups} - old_group_ids)
         if {g.id for g in groups} != old_direct_group_ids:
             changed.append("server_group_ids")
         bl.server_groups = groups
@@ -1464,6 +1624,7 @@ async def update_assignments(
                     f"blocklists are not applied to the Technitium server (group {g.name!r})."
                 )
             current[g.id] = g
+        await _refuse_blocklist_inert_groups(db, {g.id for g in added} - old_group_ids)
         new_groups = [g for gid, g in current.items() if gid not in remove]
         if {g.id for g in new_groups} != old_direct_group_ids:
             changed.append("server_group_ids")
@@ -1475,6 +1636,9 @@ async def update_assignments(
         )
         if len(views) != len(set(body.view_ids)):
             raise HTTPException(status_code=404, detail="One or more views not found")
+        await _refuse_blocklist_inert_groups(
+            db, {v.group_id for v in views if v.id not in old_view_ids} - old_group_ids
+        )
         if {v.id for v in views} != old_view_ids:
             changed.append("view_ids")
         bl.views = views
@@ -1492,6 +1656,7 @@ async def update_assignments(
             raise HTTPException(status_code=404, detail="One or more views not found")
         for v in vadded:
             vcurrent[v.id] = v
+        await _refuse_blocklist_inert_groups(db, {v.group_id for v in vadded} - old_group_ids)
         new_views = [v for vid, v in vcurrent.items() if vid not in vremove]
         if {v.id for v in new_views} != old_view_ids:
             changed.append("view_ids")
@@ -1558,8 +1723,7 @@ async def add_entry(
 ) -> EntryResponse:
     bl = await _require_list(list_id, db)
     domain = body.domain.strip().lower().strip(".")
-    if not domain or "." not in domain:
-        raise HTTPException(status_code=422, detail="Invalid domain")
+    _check_domain(domain)
 
     existing = await db.execute(
         select(DNSBlockListEntry).where(
@@ -1701,8 +1865,7 @@ async def update_entry(
     )
     if "domain" in changes:
         domain = changes["domain"].strip().lower().strip(".")
-        if not domain or "." not in domain:
-            raise HTTPException(status_code=422, detail="Invalid domain")
+        _check_domain(domain)
         if domain != entry.domain:
             dup = await db.execute(
                 select(DNSBlockListEntry).where(
@@ -1792,8 +1955,7 @@ async def add_exception(
 ) -> DNSBlockListException:
     bl = await _require_list(list_id, db)
     domain = body.domain.strip().lower().strip(".")
-    if not domain or "." not in domain:
-        raise HTTPException(status_code=422, detail="Invalid domain")
+    _check_domain(domain)
 
     existing = await db.execute(
         select(DNSBlockListException).where(
@@ -1861,8 +2023,7 @@ async def update_exception(
     changes = body.model_dump(exclude_none=True)
     if "domain" in changes:
         domain = changes["domain"].strip().lower().strip(".")
-        if not domain or "." not in domain:
-            raise HTTPException(status_code=422, detail="Invalid domain")
+        _check_domain(domain)
         if domain != ex.domain:
             dup = await db.execute(
                 select(DNSBlockListException).where(

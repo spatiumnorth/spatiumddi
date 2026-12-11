@@ -1,7 +1,9 @@
+import { armRemovalFocus } from "@/components/ui/focus-return";
+import { countNoun } from "@/lib/count-noun";
 import { useMemo, useState } from "react";
 import { Field } from "@/components/ui/field";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ListEmpty } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import {
   AlertTriangle,
   Check,
@@ -175,6 +177,7 @@ export function ConformityPage() {
         <SummaryRibbon
           summary={summary}
           loading={summaryQ.isLoading}
+          error={summaryQ.error}
           onExport={(fw) => exportPdfMut.mutate(fw)}
         />
 
@@ -320,6 +323,7 @@ export function ConformityPage() {
                                   `Delete policy "${p.name}"? This removes the policy and every evaluation result it produced.`,
                                 )
                               ) {
+                                armRemovalFocus();
                                 deletePolicyMut.mutate(p.id);
                               }
                             }}
@@ -373,6 +377,7 @@ export function ConformityPage() {
           <ResultsList
             results={resultsQ.data ?? []}
             loading={resultsQ.isLoading}
+            error={resultsQ.error}
             policies={policies}
           />
         </section>
@@ -382,6 +387,7 @@ export function ConformityPage() {
         <PolicyEditorModal
           existing={null}
           checks={checksQ.data ?? []}
+          checksError={checksQ.error}
           onClose={() => setCreating(false)}
         />
       )}
@@ -396,6 +402,7 @@ export function ConformityPage() {
             <PolicyEditorModal
               existing={fresh}
               checks={checksQ.data ?? []}
+              checksError={checksQ.error}
               onClose={() => setEditing(null)}
             />
           )}
@@ -410,12 +417,25 @@ export function ConformityPage() {
 function SummaryRibbon({
   summary,
   loading,
+  error,
   onExport,
 }: {
   summary: import("@/lib/api").ConformitySummary | undefined;
   loading: boolean;
+  /** The summary query's error: a failed read is not a spinner that never ends. */
+  error?: unknown;
   onExport: (framework: string) => void;
 }) {
+  if (!summary && !loading && error) {
+    return (
+      <div
+        role="alert"
+        className="rounded-lg border bg-card p-6 text-center text-xs"
+      >
+        <ListReadError error={error} what="the conformity summary" />
+      </div>
+    );
+  }
   if (loading || !summary) {
     return (
       <div className="rounded-lg border bg-card p-6 text-center">
@@ -522,8 +542,8 @@ function FrameworkCard({
         <div>
           <p className="text-sm font-semibold">{framework.framework}</p>
           <p className="text-[11px] text-muted-foreground">
-            {framework.policies_enabled}/{framework.policies_total} policies
-            enabled
+            {framework.policies_enabled}/
+            {countNoun(framework.policies_total, "policy", "policies")} enabled
           </p>
         </div>
         <button
@@ -557,10 +577,13 @@ function FrameworkCard({
 function ResultsList({
   results,
   loading,
+  error,
   policies,
 }: {
   results: ConformityResult[];
   loading: boolean;
+  /** The results query's error: a failed read is not "No results match". */
+  error?: unknown;
   policies: ConformityPolicy[];
 }) {
   const policyById = useMemo(
@@ -581,10 +604,12 @@ function ResultsList({
   if (results.length === 0) {
     return (
       <div className="rounded-lg border bg-card p-6 text-center text-xs text-muted-foreground">
-        No results match the current filter.{" "}
-        {canAdmin
-          ? "Re-evaluate a policy or relax the filter."
-          : "Relax the filter."}
+        <ListEmpty error={error} what="the conformity results">
+          No results match the current filter.{" "}
+          {canAdmin
+            ? "Re-evaluate a policy or relax the filter."
+            : "Relax the filter."}
+        </ListEmpty>
       </div>
     );
   }
@@ -719,10 +744,13 @@ const CLASSIFIABLE_TARGET_KINDS = [
 function PolicyEditorModal({
   existing,
   checks,
+  checksError,
   onClose,
 }: {
   existing: ConformityPolicy | null;
   checks: ConformityCheckCatalogEntry[];
+  /** The check catalog query's error: a failed read is not an empty list. */
+  checksError?: unknown;
   onClose: () => void;
 }) {
   const qc = useQueryClient();
@@ -738,7 +766,11 @@ function PolicyEditorModal({
     existing?.target_kind ?? "subnet",
   );
   const [classification, setClassification] = useState<string>(
-    String(existing?.target_filter?.classification ?? "pci_scope"),
+    // A stored filter with no classification is "Any" (""), not PCI scope
+    // (#5221); only a new policy starts on PCI scope.
+    existing
+      ? String(existing.target_filter?.classification ?? "")
+      : "pci_scope",
   );
   const [checkKind, setCheckKind] = useState<string>(
     existing?.check_kind ?? "has_field",
@@ -762,11 +794,15 @@ function PolicyEditorModal({
       } catch {
         throw new Error("check_args must be valid JSON");
       }
-      const targetFilter: Record<string, unknown> = {};
-      if (CLASSIFIABLE_TARGET_KINDS.includes(targetKind)) {
-        if (classification) {
-          targetFilter.classification = classification;
-        }
+      // Start from the stored filter so a key this dialog cannot draw (e.g.
+      // `subnet_role`) survives a Save; only the classification is replaced.
+      const targetFilter: Record<string, unknown> = {
+        ...(existing?.target_filter ?? {}),
+      };
+      if (CLASSIFIABLE_TARGET_KINDS.includes(targetKind) && classification) {
+        targetFilter.classification = classification; // keeps its key order
+      } else {
+        delete targetFilter.classification;
       }
       if (existing) {
         const update: ConformityPolicyUpdate = {};
@@ -938,6 +974,11 @@ function PolicyEditorModal({
               </option>
             ))}
           </select>
+          {checks.length === 0 && !!checksError && (
+            <p role="alert" className="text-[11px]">
+              <ListReadError error={checksError} what="the check kinds" />
+            </p>
+          )}
           {checkInfo && (
             <p className="text-[11px] text-muted-foreground/80">
               Supports: {checkInfo.supports.join(", ")}

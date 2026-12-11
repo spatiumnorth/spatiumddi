@@ -180,7 +180,7 @@ describe("Kea tab (#3038)", () => {
 
   it("uploads an ISC dhcpd.conf as multipart form fields", async () => {
     const { container } = await show(<DHCPImportPage />);
-    fireEvent.click(screen.getByRole("button", { name: /^ISC DHCP$/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /^ISC DHCP$/ }));
     await act(async () => {});
     const file = await fillAndPreview(container, "dhcpd.conf");
     const req = previewRequest();

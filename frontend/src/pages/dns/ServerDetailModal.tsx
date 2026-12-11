@@ -1,3 +1,6 @@
+import { copyOrAlert } from "@/lib/clipboard";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
+import { pluralize } from "@/lib/count-noun";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -69,7 +72,8 @@ import {
  * - **Zones** — per-zone serial drift (target vs. what this server reports)
  * - **Sync** — pending / in-flight / failed `DNSRecordOp` rows
  * - **Events** — recent audit-log rows scoped to this server
- * - **Logs** — last N parsed BIND9 query log lines (24 h retention)
+ * - **Logs** — last N parsed BIND9 query log lines (kept for the
+ *   configurable ``log_retention_hours``, 24 h by default)
  * - **Stats** — query rate timeseries + top qnames + qtype distribution
  * - **Config** — the rendered `named.conf` + zone files actually on disk
  */
@@ -126,7 +130,7 @@ export function ServerDetailModal({
           {server.driver === "technitium_api" && (
             <span
               className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400"
-              title="technitium_api is experimental in 1.0: one server per group, zones SpatiumDDI creates, no DNS pools, no group or zone options."
+              title="technitium_api is experimental in 1.0: one server per group, zones SpatiumDDI creates, no DNS pools, no group options, no zone transfer / notify / query ACLs."
             >
               Experimental
             </span>
@@ -189,7 +193,10 @@ export function ServerDetailModal({
             }}
           />
         )}
-        <div className="flex flex-wrap gap-1 border-b">
+        <div
+          className="flex flex-wrap gap-1 border-b"
+          {...tabListProps("Server sections")}
+        >
           <TabButton
             active={tab === "overview"}
             onClick={() => setTab("overview")}
@@ -274,6 +281,7 @@ function TabButton({
   return (
     <button
       type="button"
+      {...tabButtonProps(active)}
       onClick={onClick}
       className={
         "flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors " +
@@ -557,6 +565,57 @@ function ZonesTab({ serverId }: { serverId: string }) {
           </table>
         </div>
       )}
+      <SecondaryHealth serverId={serverId} />
+    </div>
+  );
+}
+
+// #4732 — what this server's own daemon says about the zones it receives by
+// transfer. Renders nothing until the agent has reported a secondary zone.
+function SecondaryHealth({ serverId }: { serverId: string }) {
+  const { data } = useQuery({
+    queryKey: ["dns-server-secondary-health", serverId],
+    queryFn: () => dnsApi.getServerSecondaryHealth(serverId),
+    refetchInterval: 60_000,
+  });
+  if (!data || data.items.length === 0) return null;
+  const bad = (s: string) => s !== "in_sync" && s !== "lagging";
+  return (
+    <div className="space-y-1">
+      <h3 className="text-xs font-medium text-muted-foreground">
+        Secondary health
+      </h3>
+      <div className="overflow-hidden rounded-md border">
+        <table className="w-full text-sm">
+          <thead className="border-b bg-muted/30 text-xs">
+            <tr>
+              <th className="px-3 py-2 text-left font-medium">Zone</th>
+              <th className="px-3 py-2 text-left font-medium">State</th>
+              <th className="px-3 py-2 text-right font-medium">Serial</th>
+              <th className="px-3 py-2 text-right font-medium">Expires</th>
+            </tr>
+          </thead>
+          <tbody>
+            {data.items.map((h) => (
+              <tr key={h.zone_id} className="border-b last:border-0">
+                <td className="px-3 py-1.5 font-medium">{h.zone_name}</td>
+                <td
+                  className={`px-3 py-1.5 text-xs ${bad(h.state) ? "text-red-500" : "text-muted-foreground"}`}
+                  title={h.detail}
+                >
+                  {h.state.replace("_", " ")}
+                </td>
+                <td className="px-3 py-1.5 text-right font-mono text-xs">
+                  {h.serial ?? "—"}
+                </td>
+                <td className="px-3 py-1.5 text-right text-xs text-muted-foreground">
+                  {h.expires_at ? new Date(h.expires_at).toLocaleString() : "—"}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }
@@ -845,7 +904,7 @@ function LogsTab({ serverId }: { serverId: string }) {
         <p className="rounded-md border bg-card p-4 text-center text-sm text-muted-foreground">
           No query log entries match — agents tail{" "}
           <code className="font-mono">/var/log/named/queries.log</code> and ship
-          parsed lines on a 24&nbsp;h retention window.
+          parsed lines, kept for the period set in Settings → Data Retention.
         </p>
       ) : (
         <div className="overflow-hidden rounded-md border">
@@ -1082,9 +1141,11 @@ function StatsTab({ serverId }: { serverId: string }) {
       )}
       {analytics.data && (
         <p className="text-[11px] text-muted-foreground">
-          Top-N rollups computed against the parsed BIND9 query log (24&nbsp;h
-          retention) — {analytics.data.total_queries.toLocaleString()} queries
-          in window.
+          Top-N rollups computed against the parsed BIND9 query log (kept for
+          the period set in Settings → Data Retention) —{" "}
+          {analytics.data.total_queries.toLocaleString()}{" "}
+          {pluralize(analytics.data.total_queries, "query", "queries")} in
+          window.
         </p>
       )}
     </div>
@@ -1230,7 +1291,7 @@ function ConfigTab({ serverId }: { serverId: string }) {
   );
 }
 
-function FileViewer({ file }: { file: DNSRenderedConfigFile }) {
+export function FileViewer({ file }: { file: DNSRenderedConfigFile }) {
   const [copied, setCopied] = useState(false);
   return (
     <div className="rounded-md border bg-card">
@@ -1239,7 +1300,8 @@ function FileViewer({ file }: { file: DNSRenderedConfigFile }) {
         <button
           type="button"
           onClick={() => {
-            navigator.clipboard.writeText(file.content).then(() => {
+            void copyOrAlert(file.content).then((ok) => {
+              if (!ok) return;
               setCopied(true);
               setTimeout(() => setCopied(false), 1500);
             });
@@ -1320,7 +1382,10 @@ function ErrorBlock({ error, what }: { error?: unknown; what?: string }) {
     );
   }
   return (
-    <div className="flex items-center justify-center gap-2 rounded-md border border-destructive/40 bg-destructive/5 py-8 text-sm text-destructive">
+    <div
+      role="alert"
+      className="flex items-center justify-center gap-2 rounded-md border border-destructive/40 bg-destructive/5 py-8 text-sm text-destructive"
+    >
       <Activity className="h-4 w-4" />
       Failed to load — try again
     </div>

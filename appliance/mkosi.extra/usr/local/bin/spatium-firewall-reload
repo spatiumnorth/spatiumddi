@@ -17,11 +17,16 @@
 # Apply flow:
 #   1. Read trigger, split hash + body
 #   2. Stage body to a tmp file under /etc/nftables.d/
-#   3. ``nft -c -f /etc/nftables.conf`` after the tmp → live swap
-#      target is in place — dry-run validates the WHOLE merged
-#      config including any other operator drop-ins. Abort on fail
-#      so a malformed body can't break the firewall.
-#   4. Atomic rename to /etc/nftables.d/spatium-role.nft
+#   3. ``nft -c -f /etc/nftables.conf`` — dry-run validates the WHOLE
+#      merged config including any other operator drop-ins. Abort on
+#      fail so a malformed body can't break the firewall. The staged
+#      body is not part of the config yet, so it is validated again in
+#      step 4 once it is in place.
+#   4. Keep the previous drop-in aside, then atomic rename to
+#      /etc/nftables.d/spatium-role.nft. A body that fails the dry-run
+#      puts the previous drop-in back (or leaves none if there was none):
+#      the next nftables load, a reboot or any SNMP / SSH / NTP reload,
+#      must never come up without the role rules that were working.
 #   5. Honour the drop-in's ``# spatium-bootstrap: retire|keep`` directive
 #      (#285 Phase 1b): retire moves the baked 6443 bootstrap sentinel
 #      (00-spatium-k3s-bootstrap.nft) aside once the cluster is multi-node
@@ -75,6 +80,9 @@ BASE_MARKER=/var/lib/spatiumddi/release-state/firewall-applied-base-marker
 DROP_IN=/etc/nftables.d/spatium-role.nft
 NFT_MAIN=/etc/nftables.conf
 STAGING=/etc/nftables.d/.spatium-role.nft.new
+# The drop-in that was live before this apply, kept until the new body has
+# passed its dry-run. Neither name matches the ``*.nft`` include glob.
+PREVIOUS=/etc/nftables.d/.spatium-role.nft.prev
 # #285 Phase 1b — the baked 6443 bootstrap sentinel the retire/keep block
 # below manages (hoisted here so the Phase-2c test-apply snapshot can read
 # its state too).
@@ -211,15 +219,38 @@ if [ "$TEST_MODE" = 1 ]; then
     fi
 fi
 
+# Keep the working drop-in (if any) so a body that fails the dry-run below
+# can be rolled back to it. cp -p keeps mode and mtime; the copy is made
+# before the swap so a failure here leaves the live file untouched.
+rm -f "$PREVIOUS"
+HAD_PREVIOUS=0
+if [ -f "$DROP_IN" ]; then
+    if ! cp -p -- "$DROP_IN" "$PREVIOUS"; then
+        log "could not keep the previous drop-in — refusing to replace it"
+        rm -f "$STAGING" "$PREVIOUS"
+        fail_release "error:keep-previous"
+    fi
+    HAD_PREVIOUS=1
+fi
+
 mv "$STAGING" "$DROP_IN"
 
 if ! nft -c -f "$NFT_MAIN" 2>/tmp/nft-check.err; then
     log "dry-run via $NFT_MAIN failed AFTER swap — drop-in body is invalid:"
     cat /tmp/nft-check.err | sed 's/^/[spatium-firewall-reload]  /'
-    # Remove the bad drop-in so the master config still loads.
-    rm -f "$DROP_IN"
+    if [ "$HAD_PREVIOUS" = 1 ]; then
+        # Put the working drop-in back; the new body is dropped.
+        mv -f -- "$PREVIOUS" "$DROP_IN"
+        log "restored the previous drop-in; the new body was not applied"
+    else
+        # First install: nothing to restore. Remove the bad body so the
+        # base config still loads on its own.
+        rm -f "$DROP_IN"
+        log "no previous drop-in to restore; the base chain is unchanged"
+    fi
     fail_release "error:dry-run-post"
 fi
+rm -f "$PREVIOUS"
 
 # #285 Phase 1b — bootstrap-sentinel retire/keep. The renderer stamps a
 # directive in the drop-in header: ``# spatium-bootstrap: retire`` once

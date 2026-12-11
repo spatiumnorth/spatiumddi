@@ -34,6 +34,7 @@ the supervisor.
 from __future__ import annotations
 
 import hashlib
+import json
 import threading
 import time
 import uuid
@@ -155,6 +156,75 @@ _IN_CLUSTER_NODE_LOCAL_URL = (
     "http://spatium-control-spatiumddi-api-local.spatium.svc.cluster.local.:8000"
 )
 
+# #4430 — the same two Services over TLS. The api pod carries a TLS sidecar
+# (``api.tlsListener``) that serves the web-UI certificate on 8443; the
+# supervisor verifies it against the pin ``cp_tls`` already keeps. Plain http
+# above stays only as the upgrade-window fallback and for older supervisors.
+_IN_CLUSTER_NODE_LOCAL_TLS_URL = (
+    "https://spatium-control-spatiumddi-api-local.spatium.svc.cluster.local.:8443"
+)
+_IN_CLUSTER_CONTROL_PLANE_TLS_URL = (
+    "https://spatium-control-spatiumddi-api.spatium.svc.cluster.local.:8443"
+)
+_LOCAL_URLS = (_IN_CLUSTER_NODE_LOCAL_URL, _IN_CLUSTER_NODE_LOCAL_TLS_URL)
+_CLUSTER_TLS_URLS = (_IN_CLUSTER_NODE_LOCAL_TLS_URL, _IN_CLUSTER_CONTROL_PLANE_TLS_URL)
+
+#: Marker (under the state dir's ``tls/``) written by the first heartbeat that
+#: succeeded over the api's TLS listener. It ends the upgrade window for this
+#: node: from then on a failing TLS attempt never falls back to plain http.
+_API_TLS_SEEN = "api-tls-seen"
+#: How long after a TLS attempt found no listener (an api that predates
+#: ``api.tlsListener``) the supervisor stays on plain http before asking again.
+_API_TLS_RETRY_S = 300.0
+
+_api_tls: dict[str, Any] = {"seen": False, "http_until": 0.0}
+
+
+def _api_tls_seen(cfg: SupervisorConfig) -> bool:
+    if _api_tls["seen"]:
+        return True
+    if (Path(getattr(cfg, "state_dir", "/nonexistent")) / "tls" / _API_TLS_SEEN).exists():
+        _api_tls["seen"] = True
+    return bool(_api_tls["seen"])
+
+
+def _api_tls_active(cfg: SupervisorConfig) -> bool:
+    """Whether the in-cluster api is addressed over TLS right now: always once
+    a TLS heartbeat has succeeded, and otherwise unless the last attempt found
+    no listener (the rolling-upgrade window, see ``_API_TLS_RETRY_S``)."""
+    return _api_tls_seen(cfg) or time.monotonic() >= _api_tls["http_until"]
+
+
+def _note_api_tls_ok(cfg: SupervisorConfig) -> None:
+    if _api_tls["seen"]:
+        return
+    _api_tls["seen"] = True
+    try:
+        marker = Path(cfg.state_dir) / "tls" / _API_TLS_SEEN
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("1\n", encoding="ascii")
+    except OSError as exc:
+        log.warning("supervisor.control_plane.api_tls_marker_unwritten", error=str(exc))
+    log.info("supervisor.control_plane.api_tls_active")
+
+
+def _note_api_tls_missing(cfg: SupervisorConfig) -> bool:
+    """A TLS attempt to the in-cluster api could not connect. Inside the upgrade
+    window (no TLS heartbeat has ever succeeded here) the api is taken to predate
+    the listener: stay on plain http for ``_API_TLS_RETRY_S``. Returns whether
+    that applied; after the window it never does."""
+    if _api_tls_seen(cfg):
+        return False
+    _api_tls["http_until"] = time.monotonic() + _API_TLS_RETRY_S
+    log.warning(
+        "supervisor.control_plane.api_tls_unavailable",
+        detail=(
+            "no TLS listener on the api yet (an api from before api.tlsListener, "
+            "i.e. mid rolling upgrade): using plain http node-locally for now"
+        ),
+    )
+    return True
+
 # Connection failures to the node-local Service before the supervisor stops
 # using it, and how long it then waits before trying it again. One is enough:
 # the Service has no endpoint only while this node has no ready api pod.
@@ -173,7 +243,7 @@ def note_local_api_result(url: str, ok: bool) -> None:
     ``ok`` is True for any HTTP answer (even a 5xx: the pod is there) and
     False for a connection-level failure. Calls to any other URL are ignored.
     """
-    if not url.startswith(_IN_CLUSTER_NODE_LOCAL_URL):
+    if not url.startswith(_LOCAL_URLS):
         return
     if ok:
         if _local_api["failures"] >= _LOCAL_API_FAIL_THRESHOLD:
@@ -217,7 +287,8 @@ def _effective_control_plane_url(cfg: SupervisorConfig) -> str:
     """Resolve the heartbeat target.
 
     Cluster members talk to the api pod on their own node through the
-    node-local Service (#3645), so the plain-http hop never leaves the node.
+    node-local Service (#3645), over TLS against the pinned certificate (#4430;
+    plain http only inside the rolling-upgrade window, see ``_api_tls_active``).
     While that node has no ready api pod, they use the configured
     ``CONTROL_PLANE_URL``, which goes over https against the pinned
     certificate (``cp_tls``), never plain http across the node LAN. A
@@ -229,9 +300,12 @@ def _effective_control_plane_url(cfg: SupervisorConfig) -> str:
     """
     if not _is_control_plane_member():
         return cfg.control_plane_url
+    tls = _api_tls_active(cfg)
     if _local_api_usable():
-        return _IN_CLUSTER_NODE_LOCAL_URL
-    fallback = cfg.control_plane_url or _IN_CLUSTER_CONTROL_PLANE_URL
+        return _IN_CLUSTER_NODE_LOCAL_TLS_URL if tls else _IN_CLUSTER_NODE_LOCAL_URL
+    fallback = cfg.control_plane_url or (
+        _IN_CLUSTER_CONTROL_PLANE_TLS_URL if tls else _IN_CLUSTER_CONTROL_PLANE_URL
+    )
     if not _local_api["fallback_logged"]:
         _local_api["fallback_logged"] = True
         log.warning("supervisor.control_plane.node_local_unavailable", fallback=fallback)
@@ -990,6 +1064,16 @@ def _maybe_apply_firewall(
 
     if applied_hash == body_hash:
         appliance_state.clear_firewall_refusal()
+        # #5533 — already applied, but the runner's last verdict may be a stale
+        # error from a since-removed bad line; re-fire once to clear it.
+        if appliance_state.refire_firewall_if_status_stale(
+            _NFT_TRIGGER_PATH, body_hash, body
+        ):
+            log.info(
+                "supervisor.firewall.trigger_refired_stale_status",
+                profile=profile.name,
+                body_hash=body_hash[:12],
+            )
         return
 
     try:
@@ -1316,6 +1400,12 @@ def drain_housekeeping(timeout_s: float) -> bool:
 # ``unknown`` when no row accepts the credential). Mirrors
 # ``REVOCATION_HEADER`` in ``backend/app/api/v1/appliance/supervisor.py``.
 REVOCATION_HEADER = "X-Spatium-Revocation"
+# #5175 — a 403 whose certificate has expired and whose session token did not
+# verify either (with a valid token the control plane renews the cert on the
+# heartbeat instead). Not a revocation (no strike): the node keeps serving, and
+# the operator is told in the log what to do.
+CERT_ERROR_HEADER = "X-Spatium-Cert-Error"
+CERT_EXPIRED_CODE = "supervisor_cert_expired"
 # The 403 details a control plane from before the header answered for the
 # same two refusals. Recognised so a supervisor upgraded ahead of its
 # control plane still stops when it is revoked or deleted.
@@ -1331,6 +1421,14 @@ def _refusal_detail(resp: httpx.Response) -> str | None:
     except (ValueError, AttributeError):
         return None
     return detail if isinstance(detail, str) else None
+
+
+def _cert_expired(resp: httpx.Response) -> bool:
+    """True when the control plane refused with the expired-certificate code
+    (#5175): the header, or the code leading the detail."""
+    if resp.headers.get(CERT_ERROR_HEADER, "").strip().lower() == CERT_EXPIRED_CODE:
+        return True
+    return (_refusal_detail(resp) or "").startswith(CERT_EXPIRED_CODE)
 
 
 def revocation_reason(resp: httpx.Response) -> str | None:
@@ -1441,6 +1539,11 @@ def heartbeat_once(
         body["role_switch_state"] = last_lifecycle_state
         if last_lifecycle_reason is not None:
             body["role_switch_reason"] = last_lifecycle_reason
+    # #4646 — roles held back for a missing agent key. Only sent once an apply
+    # has recorded the state, so a fresh node leaves the stored value alone.
+    awaiting_key = _read_awaiting_key(cfg.state_dir)
+    if awaiting_key is not None:
+        body["roles_awaiting_key"] = awaiting_key
 
     # #170 Wave E — service-container watchdog. Every
     # ``_WATCHDOG_INTERVAL_S`` we snapshot the running containers and
@@ -1554,22 +1657,49 @@ def heartbeat_once(
 
     read_timeout = float(hold_s) + 10.0
     resp = None
-    # Two attempts at most: the node-local Service, then (when that had no
-    # answer) the fallback target, in the same call so a node whose api pod is
-    # away loses one connect timeout, not a whole heartbeat interval.
+    # #4428 — when this request leaves; a netif confirm must postdate the apply.
+    request_sent_at = time.time()
+    # Three attempts at most: the node-local Service over TLS, then (on a node
+    # whose api predates the TLS listener, #4430) the same Service over http,
+    # then (when that had no answer) the fallback target, in the same call so a
+    # node whose api pod is away loses one connect timeout, not a whole
+    # heartbeat interval.
     send = client
     retry_client: httpx.Client | None = None
-    for _attempt in range(2):
+    for _attempt in range(3):
         timeout = httpx.Timeout(read_timeout)
-        if url.startswith(_IN_CLUSTER_NODE_LOCAL_URL):
+        if url.startswith(_LOCAL_URLS):
             timeout = httpx.Timeout(read_timeout, connect=_LOCAL_API_CONNECT_TIMEOUT_S)
         try:
             resp = send.post(url, content=body_bytes, headers=headers, timeout=timeout)
         except httpx.HTTPError as exc:
+            # #4430 — a TLS attempt that could not CONNECT, before any TLS
+            # heartbeat has ever worked here, is an api without the listener
+            # (mid rolling upgrade), not a node without an api pod: retry the
+            # same Service over http and do not count it against the Service.
+            # A verification failure is never that (handled just below).
+            if (
+                url.startswith(_CLUSTER_TLS_URLS)
+                and not cp_tls.is_verification_failure(exc)
+                and not isinstance(exc, httpx.ReadTimeout)
+                and _note_api_tls_missing(cfg)
+            ):
+                log.warning("supervisor.heartbeat.failed", error=str(exc))
+                url = _effective_control_plane_url(cfg).rstrip("/") + url_path
+                if retry_client is not None:
+                    retry_client.close()
+                retry_client = _fallback_client(cfg, url)
+                if retry_client is None:
+                    return None
+                send = retry_client
+                continue
             # A read timeout means an api pod took the request; anything else
             # (refused, connect timeout, no endpoint, DNS) means the node-local
             # Service has none.
-            note_local_api_result(url, isinstance(exc, httpx.ReadTimeout))
+            # (A certificate failure did reach one, #4430: not "down".)
+            note_local_api_result(
+                url, isinstance(exc, httpx.ReadTimeout) or cp_tls.is_verification_failure(exc)
+            )
             # Transient network / DNS / timeout — don't count toward
             # revocation strikes. The control plane is unreachable, not
             # rejecting us; once it comes back the 200 path resumes.
@@ -1578,7 +1708,7 @@ def heartbeat_once(
             # pinned one. Re-pin if its CA vouches for the new one (a rotation),
             # refuse if not (an interception). The next heartbeat uses the result.
             if cp_tls.is_verification_failure(exc):
-                cp_tls.try_repin(cfg.state_dir, _effective_control_plane_url(cfg))
+                cp_tls.try_repin(cfg.state_dir, url)
                 if retry_client is not None:
                     retry_client.close()
                 return None
@@ -1599,12 +1729,27 @@ def heartbeat_once(
             send = retry_client
             continue
         note_local_api_result(url, True)
+        if url.startswith(_CLUSTER_TLS_URLS):
+            _note_api_tls_ok(cfg)
         break
     if retry_client is not None:
         retry_client.close()
     if resp is None:
         return None
     revocation = revocation_reason(resp)
+    if revocation is None and resp.status_code == 403 and _cert_expired(resp):
+        log.error(
+            "supervisor.heartbeat.cert_expired",
+            code=CERT_EXPIRED_CODE,
+            detail=_refusal_detail(resp),
+            appliance_id=str(appliance_id),
+            action=(
+                "the session token was not accepted either, so the control plane "
+                "cannot renew the certificate; revoke this appliance on the Fleet "
+                "page so it registers again. Role services keep serving"
+            ),
+        )
+        return False
     if revocation is None and resp.status_code in (403, 404):
         # #2798 — a refusal that is NOT the control plane's revocation
         # answer: a 404 (a proxy, an api whose router is not mounted, an
@@ -1895,6 +2040,15 @@ def heartbeat_once(
     # appliance row rather than from platform settings.
     if appliance_state.maybe_fire_removable_reload(body_out.get("removable_settings")):
         log.info("supervisor.heartbeat.removable_trigger_fired")
+    # #4428 — additional network interfaces (per-appliance). Applied with
+    # a rollback: the heartbeat response we are handling right now is the
+    # proof the node still reaches the control plane, so it also confirms.
+    if appliance_state.maybe_fire_netif_reload(body_out.get("netif_settings")):
+        log.info("supervisor.heartbeat.netif_trigger_fired")
+    if appliance_state.maybe_confirm_netif(
+        body_out.get("netif_settings"), request_sent_at
+    ):
+        log.info("supervisor.heartbeat.netif_confirmed")
 
     # #272 Phase 7b — control-plane promote/demote. The host-side runner
     # (spatium-cluster-join) reconfigures k3s + reports back via the
@@ -2535,6 +2689,8 @@ def _run_role_lifecycle(
         # this one — we've already POSTed). Cache them on disk so a
         # supervisor restart doesn't lose them.
         _persist_lifecycle_state(state_dir, lifecycle.state, lifecycle.reason)
+        if lifecycle.state == "ready":
+            _persist_awaiting_key(state_dir, list(lifecycle.awaiting_key))
         # The runtime set just changed (or attempted to) — invalidate
         # the watchdog cache so the next heartbeat re-probes
         # immediately rather than rendering 5-min-stale health.
@@ -2576,6 +2732,7 @@ def _run_role_lifecycle(
 
 
 _LIFECYCLE_STATE_FILE = "role-switch-state"
+_AWAITING_KEY_FILE = "roles-awaiting-key.json"
 _LAST_APPLY_HASH_FILE = "role-compose.env.hash"
 
 
@@ -2662,6 +2819,32 @@ def _persist_lifecycle_state(state_dir: Path, state: str, reason: str | None) ->
         tmp.replace(path)
     except OSError:
         pass
+
+
+def _persist_awaiting_key(state_dir: Path, roles: list[str]) -> None:
+    """Record the roles the last successful apply held back for a missing
+    agent key (#4646), so every later heartbeat reports them — the apply
+    itself only runs when the role env changes."""
+    path = state_dir / _AWAITING_KEY_FILE
+    try:
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(sorted(roles)), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def _read_awaiting_key(state_dir: Path) -> list[str] | None:
+    """The persisted held-back roles; ``None`` when no apply has recorded
+    them yet (or the file is unreadable), which the control plane reads as
+    "not reported"."""
+    try:
+        data = json.loads((state_dir / _AWAITING_KEY_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, list):
+        return None
+    return [r for r in data if isinstance(r, str)]
 
 
 def _read_lifecycle_state(state_dir: Path) -> tuple[str | None, str | None]:

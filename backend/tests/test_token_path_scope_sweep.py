@@ -840,6 +840,9 @@ _SERVES_A_BOUND_TOKEN = {
     "/api/v1/search",
     "/api/v1/search/types",
     "/api/v1/ai/mcp",
+    # @honours_token_binding: withholds every section the token cannot read
+    # with a type-wide grant (reason ``token_scoped``), never instance data.
+    "/api/v1/summary",
 }
 
 #: Responses that stream until the client goes away.
@@ -1321,6 +1324,16 @@ def _ipam_endpoints() -> dict[str, object]:
         for name, obj in vars(mod).items():
             if callable(obj) and getattr(obj, "__module__", None) == mod.__name__:
                 found.setdefault(name, obj)
+    # Subnet holds (#4492) are mounted under /ipam/holds from their own package.
+    import inspect
+
+    # The package re-exports ``router`` (the APIRouter), which shadows the
+    # submodule as an attribute, so import it by name.
+    holds = importlib.import_module("app.api.v1.subnet_holds.router")
+
+    for name, obj in vars(holds).items():
+        if inspect.isfunction(obj) and obj.__module__ == holds.__name__:
+            found.setdefault(name, obj)
     return found
 
 

@@ -85,6 +85,48 @@ class DNSServerZoneState(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
 
 
+class DNSSecondaryZoneState(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """What one secondary's own daemon says about one secondary zone (#4732).
+
+    ``DNSServerZoneState`` holds the serial a server serves; this holds the
+    rest of what the receiving side knows: when the zone expires and is next
+    due a refresh, and the SOA timers the secondary is running on. Every
+    time column is NULL until the agent reports it, and NULL means unknown,
+    never "fine" (a zone that has not transferred yet has no ``expires_at``).
+
+    One row per ``(server_id, zone_id)``, replaced by each report. The rows
+    cascade with the server and the zone, so purging either clears them.
+    """
+
+    __tablename__ = "dns_secondary_zone_state"
+    __table_args__ = (
+        UniqueConstraint("server_id", "zone_id", name="uq_dns_secondary_zone_state"),
+        Index("ix_dns_secondary_zone_state_zone", "zone_id"),
+    )
+
+    server_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("dns_server.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    zone_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("dns_zone.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    serial: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    next_refresh_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_loaded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    soa_refresh: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    soa_retry: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    soa_expire: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    reported_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
 class DNSIngestSnapshot(Base):
     """What one agent last reported for one dynamic zone's external records (#2654).
 
@@ -630,6 +672,70 @@ class DNSServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 DNS_RECORD_OP_SEQ = Sequence("dns_record_op_seq_seq", metadata=Base.metadata)
 
 
+# Lifecycle of a ``DNSScheduledChange`` (#4830). ``pending`` is the only state a
+# change can be edited or cancelled from; ``running`` is the claim a worker
+# holds while it applies the change; the other three are terminal.
+SCHEDULED_CHANGE_STATES = ("pending", "running", "executed", "failed", "cancelled")
+SCHEDULED_CHANGE_ACTIONS = ("create", "update", "delete")
+
+
+class DNSScheduledChange(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """A record create / update / delete held until ``scheduled_at`` (#4830).
+
+    Activating a record at a set time is a scheduled ``create``, deactivating
+    one a scheduled ``delete``; an ``update`` changes the fields named in
+    ``payload``. Nothing is written to ``dns_record`` until the change runs:
+    the executor (``app.services.dns.scheduled_changes``) replays it through
+    the same record handlers an operator's request goes through, so every
+    driver rule, the record-op queue and the audit row apply unchanged.
+    """
+
+    __tablename__ = "dns_scheduled_change"
+    __table_args__ = (
+        # The due sweep reads pending rows by time.
+        Index("ix_dns_scheduled_change_state_due", "state", "scheduled_at"),
+    )
+
+    # Gone with the zone; a trashed zone cancels its pending changes instead
+    # (``cancel_for_trashed``), so a restore never re-arms one.
+    zone_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("dns_zone.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    # The record an update / delete targets; set on a create once it has run.
+    # NULL after the record is purged (an update / delete then fails).
+    record_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("dns_record.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    action: Mapped[str] = mapped_column(String(10), nullable=False)
+    # create: the full record fields; update: only the fields to change;
+    # delete: empty.
+    payload: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+    # "name type" of the target, frozen when scheduled so the row still reads
+    # after the record is renamed or purged.
+    record_label: Mapped[str] = mapped_column(String(600), nullable=False, default="")
+    # Hash of the target's fields when an update / delete was scheduled; the
+    # change refuses to run over a record that has changed since.
+    base_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    state: Mapped[str] = mapped_column(
+        String(10), nullable=False, default="pending", server_default="pending"
+    )
+    # Why it failed or was cancelled; the outcome note of an executed change.
+    result_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("user.id", ondelete="SET NULL"), nullable=True
+    )
+    created_by_display: Mapped[str] = mapped_column(String(255), nullable=False, default="")
+
+
 class DNSRecordOp(UUIDPrimaryKeyMixin, Base):
     """Per-record mutation queued for an agent to apply via RFC 2136."""
 
@@ -644,6 +750,12 @@ class DNSRecordOp(UUIDPrimaryKeyMixin, Base):
     # Partial: only the ops actually waiting out a backoff.
     __table_args__ = (
         Index("ix_dns_record_op_server_created", "server_id", "created_at"),
+        # #1254 — terminal-row age prune.
+        Index(
+            "ix_dns_record_op_terminal_updated",
+            "updated_at",
+            postgresql_where=sa_text("state IN ('applied', 'superseded', 'failed')"),
+        ),
         Index(
             "ix_dns_record_op_server_backoff",
             "server_id",
@@ -845,12 +957,8 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # DNSSEC — auto | yes | no
     dnssec_validation: Mapped[str] = mapped_column(String(10), nullable=False, default="auto")
 
-    # The four ``gss_tsig_*`` columns (#3561) are no longer mapped: they were
-    # stored and never rendered. They stay in the database for one release so
-    # a rolling upgrade's old api pods, which still map them, keep serving
-    # (expand/contract, docs/DEVELOPMENT.md); ``gss_tsig_enabled`` carries a
-    # ``false`` server default, so inserts from this model still satisfy its
-    # NOT NULL. The contract migration that drops them comes in the next release.
+    # No ``gss_tsig_*`` columns: they were stored and never rendered, unmapped
+    # in #3561 and dropped in #3592 (migration ``d4a7c18e6b92``).
 
     # Notify — yes | no | explicit | master-only | primary-only
     notify_enabled: Mapped[str] = mapped_column(String(20), nullable=False, default="yes")
@@ -905,6 +1013,15 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     tcp_clients: Mapped[int | None] = mapped_column(Integer, nullable=True)
     clients_per_query: Mapped[int | None] = mapped_column(Integer, nullable=True)
     max_clients_per_query: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Resolver limits (#3567). ``recursive-clients`` caps simultaneous recursive
+    # lookups (BIND's own default is 1000, low for a busy campus resolver); null
+    # renders nothing. Serve-stale answers from an expired cache entry when the
+    # upstream is unreachable: ``stale-answer-enable`` is gated by
+    # ``serve_stale_enabled`` and the two TTLs render only while it is on.
+    recursive_clients: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    serve_stale_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    stale_answer_ttl: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_stale_ttl: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     # ── dnsdist front for PowerDNS (#146 Phase 2) ──────────────────────────
     # PowerDNS Authoritative has no RRL equivalent, so the project's answer is
@@ -931,6 +1048,12 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # block above).
     dot_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     dot_port: Mapped[int] = mapped_column(Integer, nullable=False, default=853)
+    # Offer zone transfers over TLS only (XoT, RFC 9103, #3568): the group's
+    # ``allow-transfer`` is rendered ``transport tls``, so it names the DoT
+    # listener above as the one way to pull a zone. Requires ``dot_enabled``.
+    allow_transfer_tls_only: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa_text("false")
+    )
     doh_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     # 443 is the RFC 8484 default. On a full-stack appliance the frontend
     # already owns 443, so the API refuses to co-locate them (see
@@ -1113,6 +1236,18 @@ class DNSView(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # View-level query control overrides — fall back to server options when null
     allow_query: Mapped[list | None] = mapped_column(JSONB, nullable=True)
     allow_query_cache: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+
+    # View-level default forwarders (#3523): rendered as ``forwarders`` /
+    # ``forward`` inside the view block. NULL or empty inherits the group's
+    # (``DNSServerOptions.forwarders``). Like a forward zone's (#2121), the view's
+    # transport is its OWN setting (do53 | tls) and does not inherit the
+    # group's; ``forward_policy`` NULL inherits the group's. BIND9 only.
+    forwarders: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
+    forward_policy: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    forward_transport: Mapped[str] = mapped_column(
+        String(10), nullable=False, default="do53", server_default="do53"
+    )
+    forward_tls_hostname: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     group: Mapped["DNSServerGroup"] = relationship("DNSServerGroup", back_populates="views")
     zones: Mapped[list["DNSZone"]] = relationship("DNSZone", back_populates="view")
@@ -1375,6 +1510,18 @@ class DNSZone(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
     masters: Mapped[list[str]] = mapped_column(
         JSONB, nullable=False, default=list, server_default=sa_text("'[]'::jsonb")
     )
+    # Per-primary transfer options (#3568), keyed by the exact ``masters``
+    # entry (``ip`` or ``ip@port``): ``{"10.0.0.1@853": {"tsig_key": "xfr.",
+    # "tls_hostname": "ns1.example.com"}}``. ``tsig_key`` names a TSIG key of
+    # the zone's server group the transfer is signed with; ``tls_hostname``
+    # turns the transfer into XFR-over-TLS (RFC 9103), validated against that
+    # certificate name. A master with no entry transfers unsigned over TCP,
+    # as before. Kept beside ``masters`` rather than inside it so every
+    # consumer of the plain list (Technitium, importers, older agents) is
+    # unaffected.
+    master_options: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb")
+    )
 
     # Logical ownership (issue #91). DNS zones often map 1:1 to a
     # customer (managed-DNS engagements) or to a site (per-DC zones);
@@ -1468,6 +1615,14 @@ class DNSRecord(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin, Base):
         ForeignKey("ip_address.id", ondelete="SET NULL"),
         nullable=True,
     )
+    # #2251 — registered dynamically (DDNS / DHCP) rather than written by a
+    # person. True / False when the pull saw the Windows aging timestamp
+    # (Path B); NULL = unknown (AXFR carries no timestamp, and rows pulled
+    # before the column existed).
+    dynamic: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # #5022 — the operator's explicit icon (``mdi:<name>``). NULL = automatic:
+    # the effective icon follows the linked IPAM address.
+    icon: Mapped[str | None] = mapped_column(String(80), nullable=True)
     created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("user.id", ondelete="SET NULL"), nullable=True
     )

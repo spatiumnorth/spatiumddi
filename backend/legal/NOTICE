@@ -27,6 +27,7 @@ Where the two disagree about a license, THIS file is authoritative.
 - newt / whiptail (install wizard dialogs) — LGPL v2 — https://pagure.io/newt
 - gdisk / parted / dosfstools / e2fsprogs — GPL v2 / GPL v3 — (Debian)
 - mdadm / multipath-tools / kpartx / lvm2 — GPL v2 (mdadm, kpartx) / LGPL v2.1 + GPL v2 (multipath-tools, lvm2) — (Debian)
+- smartmontools (smartctl; per-disk SMART / wear, #4731) — GPL v2 or later — https://www.smartmontools.org
 - exfatprogs — GPL v2 — https://github.com/exfatprogs/exfatprogs
 - rsync — GPL v3 — https://rsync.samba.org
 - qemu-guest-agent — GPL v2 — https://www.qemu.org
@@ -54,8 +55,6 @@ Where the two disagree about a license, THIS file is authoritative.
 - FRRouting (BGP daemon, via MetalLB's frr-k8s backend) — GPL v2 — https://frrouting.org
 - frr-k8s (MetalLB's BGP backend; only with BGP mode enabled) — Apache 2.0 —
   https://github.com/metallb/frr-k8s
-- kube-rbac-proxy (frr-k8s metrics sidecar; only with BGP mode enabled) —
-  Apache 2.0 — https://github.com/brancz/kube-rbac-proxy
 - CloudNativePG (PostgreSQL operator) — Apache 2.0 — https://cloudnative-pg.io
 - Patroni (bare-metal HA Postgres overlay) — MIT — https://github.com/patroni/patroni
 - HAProxy (Patroni HA overlay) — GPL v2 (+ LGPL exception for libs) —
@@ -110,6 +109,9 @@ Where the two disagree about a license, THIS file is authoritative.
   Dynamically linked at runtime through ctypes; not modified, not statically
   linked, and not redistributed in source form. The Debian package 'libnfs14'
   is installed unmodified into the API image.
+- Git + OpenSSH client (git backup destination, #3211) — GPL v2 / BSD-style —
+  https://git-scm.com — Debian packages 'git' and 'openssh-client', installed
+  unmodified and run as separate subprocesses, never linked.
 
 ── Backend (Python) ───────────────────────────────────────────────────────
 - Python — PSF License — https://python.org
@@ -177,6 +179,7 @@ Where the two disagree about a license, THIS file is authoritative.
 - Radix UI primitives — MIT — https://www.radix-ui.com
 - Recharts — MIT — https://recharts.org
 - lucide-react (icons) — ISC — https://lucide.dev
+- Material Design Icons (@mdi/js, the Pictogrammers community set; device icons) — Pictogrammers Free License: icons Apache-2.0, code MIT — https://pictogrammers.com/library/mdi/
 - react-markdown / remark-gfm — MIT — https://github.com/remarkjs/react-markdown
 - dnd-kit — MIT — https://dndkit.com
 - clsx / tailwind-merge — MIT — https://github.com/lukeed/clsx

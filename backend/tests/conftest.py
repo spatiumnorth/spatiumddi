@@ -185,6 +185,10 @@ async def _reset_global_caches() -> AsyncGenerator[None, None]:
 
     maintenance_mode.invalidate_cache()
     feature_modules.invalidate_cache()
+    # #2143 — the /summary snapshot is cached for a few seconds per access shape.
+    from app.services import platform_summary
+
+    platform_summary.invalidate_cache()
     # #986 — the effective TLD registry is cached the same way, so a test
     # that stores a snapshot would keep classifying later tests' zones
     # against it after the per-test TRUNCATE removed the row.
@@ -206,10 +210,18 @@ async def _reset_global_caches() -> AsyncGenerator[None, None]:
     # #2782 — "nothing to deliver to" is cached per process on a monotonic
     # clock, so a test that ran with no subscription / target would keep the
     # next test's after-commit publish and forward from running.
-    from app.services import audit_forward, event_publisher
+    from app.services import audit_forward, event_publisher, log_stream_forward
 
+    # #5022 — the operator icon overrides are held in process memory; the
+    # per-test TRUNCATE would leave a test's mapping behind for the next one.
+    from app.services import icons as icon_svc
+
+    icon_svc.reset_overrides()
     event_publisher.subscriptions_cache.invalidate()
     audit_forward.targets_cache.invalidate()
+    # #4545 — the log-stream forwarder keeps its target list, queues and
+    # background tasks per process.
+    log_stream_forward.reset()
     # #3015 — the api-shutdown flag is process-global: a test that sets it
     # (or runs a lifespan to its end) would make every later long-poll on
     # the same worker answer at once.
@@ -218,8 +230,10 @@ async def _reset_global_caches() -> AsyncGenerator[None, None]:
     shutdown.reset()
     yield
     shutdown.reset()
+    icon_svc.reset_overrides()
     event_publisher.subscriptions_cache.invalidate()
     audit_forward.targets_cache.invalidate()
+    log_stream_forward.reset()
     maintenance_mode.invalidate_cache()
     session_idle.invalidate_cache()
     feature_modules.invalidate_cache()
@@ -278,11 +292,18 @@ def _no_bundle_render_enqueue() -> Iterator[None]:
     from app.config import settings as _settings
 
     before = _settings.dns_agent_bundle_enqueue_renders
+    before_dhcp = _settings.dhcp_agent_bundle_enqueue_renders
+    before_grace = _settings.dhcp_agent_bundle_inline_grace_seconds
     _settings.dns_agent_bundle_enqueue_renders = False
+    _settings.dhcp_agent_bundle_enqueue_renders = False
+    # No worker in the suite: a DHCP poll builds inline at once, as before.
+    _settings.dhcp_agent_bundle_inline_grace_seconds = 0
     try:
         yield
     finally:
+        _settings.dhcp_agent_bundle_inline_grace_seconds = before_grace
         _settings.dns_agent_bundle_enqueue_renders = before
+        _settings.dhcp_agent_bundle_enqueue_renders = before_dhcp
 
 
 @pytest.fixture(autouse=True)

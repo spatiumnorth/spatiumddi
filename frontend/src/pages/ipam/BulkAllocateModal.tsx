@@ -14,6 +14,7 @@
  * operator types so they see the rendered hostnames before posting.
  */
 
+import { countNoun, pluralize } from "@/lib/count-noun";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { useEffect, useMemo, useState } from "react";
 import {
@@ -47,6 +48,7 @@ import {
   type Subnet,
 } from "@/lib/api";
 import { zoneKindForName } from "@/lib/dnsNames";
+import { useZoneLabeler } from "@/hooks/useZoneLabeler";
 import {
   expandTemplate,
   hostLabelError,
@@ -244,7 +246,7 @@ export function BulkAllocateModal({
   const zoneQueries = useQueries({
     queries: zoneGroupIds.map((gId) => ({
       queryKey: ["dns-zones", gId],
-      queryFn: () => dnsApi.listZones(gId),
+      queryFn: () => dnsApi.listZones(gId, undefined, subnet.id),
       // Re-read on open too: the primary may be a zone created since the
       // cached list was taken (#4028, as #3078).
       staleTime: 0,
@@ -263,6 +265,7 @@ export function BulkAllocateModal({
     explicitZoneIds.length > 0
       ? allGroupZones.filter((z) => explicitZoneIds.includes(z.id))
       : allGroupZones;
+  const zoneLabel = useZoneLabeler(availableZones);
 
   // Pre-select the primary zone, as Allocate IP does (#2469 / #3079): the
   // subnet's zones can come from several DNS groups, each its own request, so
@@ -273,9 +276,9 @@ export function BulkAllocateModal({
   const zonesSettled = zoneQueries.every((q) => !q.isLoading && !q.isFetching);
   // Zones still on their way, or the subnet's DNS being re-read over a cached
   // copy: the pick is not final yet, so Preview waits (#3080).
-  const zonesPending =
-    dnsOn &&
-    ((effectiveFetching && effectiveDns !== undefined) || !zonesSettled);
+  // The first read counts too: until it lands there are no zones to pick and
+  // no primary, and "needs a DNS zone" would be a guess (#4860).
+  const zonesPending = dnsOn && (effectiveFetching || !zonesSettled);
   useEffect(() => {
     if (dnsZoneTouched || availableZones.length === 0) return;
     const target =
@@ -461,7 +464,9 @@ export function BulkAllocateModal({
           ) : (
             <CheckCircle2 className="h-4 w-4" />
           )}
-          {previewData ? `Allocate ${previewData.will_create} IPs` : "Allocate"}
+          {previewData
+            ? `Allocate ${countNoun(previewData.will_create, "IP")}`
+            : "Allocate"}
         </button>
       </>
     ) : (
@@ -484,10 +489,14 @@ export function BulkAllocateModal({
         <>
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="bulk-allocate-range-start"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
                 Range start
               </label>
               <input
+                id="bulk-allocate-range-start"
                 className={cn(inputCls, "font-mono")}
                 value={rangeStart}
                 onChange={(e) => setRangeStart(e.target.value)}
@@ -496,10 +505,14 @@ export function BulkAllocateModal({
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="bulk-allocate-range-end"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
                 Range end
               </label>
               <input
+                id="bulk-allocate-range-end"
                 className={cn(inputCls, "font-mono")}
                 value={rangeEnd}
                 onChange={(e) => setRangeEnd(e.target.value)}
@@ -509,10 +522,14 @@ export function BulkAllocateModal({
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-medium text-muted-foreground">
+            <label
+              htmlFor="bulk-allocate-hostname-template"
+              className="mb-1 block text-xs font-medium text-muted-foreground"
+            >
               Hostname template
             </label>
             <input
+              id="bulk-allocate-hostname-template"
               className={cn(inputCls, "font-mono")}
               value={hostnameTemplate}
               onChange={(e) => setHostnameTemplate(e.target.value)}
@@ -532,10 +549,14 @@ export function BulkAllocateModal({
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
             <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="bulk-allocate-iterator-start"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
                 Iterator start
               </label>
               <input
+                id="bulk-allocate-iterator-start"
                 type="number"
                 className={cn(inputCls, "font-mono")}
                 value={templateStart}
@@ -543,10 +564,14 @@ export function BulkAllocateModal({
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="bulk-allocate-status"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
                 Status
               </label>
               <select
+                id="bulk-allocate-status"
                 className={inputCls}
                 value={statusValue}
                 onChange={(e) => setStatusValue(e.target.value)}
@@ -557,10 +582,14 @@ export function BulkAllocateModal({
               </select>
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="bulk-allocate-on-collision"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
                 On collision
               </label>
               <select
+                id="bulk-allocate-on-collision"
                 className={inputCls}
                 value={onCollision}
                 onChange={(e) =>
@@ -574,10 +603,14 @@ export function BulkAllocateModal({
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-medium text-muted-foreground">
+            <label
+              htmlFor="bulk-allocate-description-optional"
+              className="mb-1 block text-xs font-medium text-muted-foreground"
+            >
               Description (optional)
             </label>
             <input
+              id="bulk-allocate-description-optional"
               className={inputCls}
               value={description}
               onChange={(e) => setDescription(e.target.value)}
@@ -597,10 +630,14 @@ export function BulkAllocateModal({
               </label>
               {createDnsRecords && availableZones.length > 0 && (
                 <div className="mt-2">
-                  <label className="mb-1 block text-xs font-medium text-muted-foreground">
+                  <label
+                    htmlFor="bulk-allocate-forward-zone"
+                    className="mb-1 block text-xs font-medium text-muted-foreground"
+                  >
                     Forward zone
                   </label>
                   <select
+                    id="bulk-allocate-forward-zone"
                     className={inputCls}
                     value={dnsZoneId}
                     onChange={(e) => {
@@ -610,7 +647,7 @@ export function BulkAllocateModal({
                   >
                     {availableZones.map((z) => (
                       <option key={z.id} value={z.id}>
-                        {z.name}
+                        {zoneLabel(z)}
                       </option>
                     ))}
                   </select>
@@ -638,7 +675,8 @@ export function BulkAllocateModal({
           {livePreview && (
             <div className="rounded-md border bg-muted/20 p-3">
               <div className="mb-1 text-xs font-medium text-muted-foreground">
-                Preview ({livePreview.total} IPs total)
+                Preview ({livePreview.total}{" "}
+                {pluralize(livePreview.total, "IP")} total)
               </div>
               <table className="w-full text-xs font-mono">
                 <tbody>
@@ -665,7 +703,16 @@ export function BulkAllocateModal({
       )}
 
       {phase === "previewed" && previewData && (
-        <PreviewResults data={previewData} onCollision={onCollision} />
+        <>
+          <PreviewResults data={previewData} onCollision={onCollision} />
+          {/* The commit's refusal is said where the press was made (#5165). */}
+          {serverError && (
+            <FormError className="flex items-start gap-2 rounded border border-red-300 bg-red-50 p-3 dark:border-red-900 dark:bg-red-900/20 dark:text-red-200">
+              <AlertCircle className="mt-0.5 h-4 w-4 flex-shrink-0" />
+              <span>{serverError}</span>
+            </FormError>
+          )}
+        </>
       )}
 
       {phase === "committed" && commitData && (
@@ -711,7 +758,10 @@ function PreviewResults({
       </div>
 
       {totalConflicts > 0 && (
-        <div className="rounded border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-900/20 dark:text-amber-200">
+        <div
+          role={blockedByAbort ? "alert" : undefined}
+          className="rounded border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-900/20 dark:text-amber-200"
+        >
           <div className="mb-1 flex items-center gap-2 font-medium">
             <AlertTriangle className="h-4 w-4" />
             {totalConflicts} conflict{totalConflicts === 1 ? "" : "s"}
@@ -823,10 +873,13 @@ function PreviewResults({
 function CommitResults({ data }: { data: BulkAllocateCommitResponse }) {
   return (
     <>
-      <div className="flex items-center gap-2 rounded border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-900 dark:border-emerald-900 dark:bg-emerald-900/20 dark:text-emerald-200">
+      <div
+        role="status"
+        className="flex items-center gap-2 rounded border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-900 dark:border-emerald-900 dark:bg-emerald-900/20 dark:text-emerald-200"
+      >
         <CheckCircle2 className="h-5 w-5" />
         <span className="font-medium">
-          Created {data.created} IP{data.created === 1 ? "" : "s"}.
+          Created {countNoun(data.created, "IP")}.
         </span>
       </div>
       {data.summary.length > 0 && (

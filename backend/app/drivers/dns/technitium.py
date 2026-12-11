@@ -108,6 +108,13 @@ _SUPPORTED_RECORD_TYPES = frozenset(
     }
 )
 
+# The subset SpatiumDDI models, and so what ``capabilities()`` advertises and
+# the drift pull returns. URI stays translatable above so a row an old import
+# stored can still be written, updated and deleted, but the record API refuses
+# it as a type (#1778). Mirrors ``rdata.MODELLED_RECORD_TYPES`` on the
+# technitium_api driver.
+_MODELLED_RECORD_TYPES = _SUPPORTED_RECORD_TYPES - {"URI"}
+
 
 def _record_payload(zone: ZoneData, rr: RecordData) -> dict[str, Any]:
     """Compose the neutral JSON projection of one record for the preview /
@@ -310,7 +317,7 @@ class TechnitiumDriver(DNSDriver):
             raise RuntimeError("TechnitiumDriver.pull_zone_records: server.host is required")
         port = getattr(server, "port", None) or 53
         try:
-            return await axfr_zone_records(
+            records = await axfr_zone_records(
                 host=host,
                 port=port,
                 zone_name=zone_name,
@@ -352,6 +359,11 @@ class TechnitiumDriver(DNSDriver):
                     "transfer settings."
                 ) from exc
             raise
+        # #1778 — the transfer carries every type the daemon holds. Keep only
+        # the ones this driver models, as technitium_api's REST pull does: a
+        # hand-added URI is otherwise "extra on server" in drift for good,
+        # since nothing here can create, adopt or delete it.
+        return [r for r in records if r.record_type.upper() in _MODELLED_RECORD_TYPES]
 
     # ── Validation / capabilities ─────────────────────────────────────────
 
@@ -407,10 +419,13 @@ class TechnitiumDriver(DNSDriver):
             "name": "technitium",
             "views": False,
             "rpz": False,
+            # Applies blocklists through Technitium's own block list, not RPZ.
+            "blocklist": True,
             "dnssec_inline_signing": True,  # #1767: agent reconciles signing state
             "incremental_updates": "rest_api",
             "zone_types": sorted(_SUPPORTED_ZONE_TYPES),
-            "record_types": sorted(_SUPPORTED_RECORD_TYPES),
+            # URI is translated but not modelled by SpatiumDDI (#1778).
+            "record_types": sorted(_MODELLED_RECORD_TYPES),
             "alias_records": False,
             "lua_records": False,
             # #1766 — producer only (#3764 removed the consumer role). The

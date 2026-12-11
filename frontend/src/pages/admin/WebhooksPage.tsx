@@ -3,7 +3,8 @@ import { useCredentialReask } from "@/hooks/useCredentialReask";
  * WebhooksPage — admin surface for typed-event subscriptions.
  *
  * Distinct from Settings → Audit Event Forwarding (which fires on
- * every audit row in the operator's chosen wire format). This page
+ * each audit row that passes the target's own minimum severity and
+ * resource type filters, in the operator's chosen wire format). This page
  * subscribes to **typed events** (``subnet.created``,
  * ``ip.allocated``, ``zone.modified``, …) shaped for downstream
  * automation, with HMAC signing and an outbox-backed delivery queue
@@ -37,7 +38,7 @@ import {
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
-import { ListReadError } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { copyToClipboard } from "@/lib/clipboard";
 import { useSecretCloseGuard } from "@/hooks/useSecretCloseGuard";
 import {
@@ -48,6 +49,7 @@ import {
 import { FormError } from "@/components/ui/form-error";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, refetchRow, useFreshRow } from "@/hooks/useFreshRow";
+import { countNoun } from "@/lib/count-noun";
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
@@ -531,7 +533,11 @@ function EditSubscription({
 
 function DeliveriesPanel({ subId }: { subId: string }) {
   const qc = useQueryClient();
-  const { data: rows = [], isFetching } = useQuery({
+  const {
+    data: rows = [],
+    isFetching,
+    error: rowsError,
+  } = useQuery({
     queryKey: ["webhook-deliveries", subId],
     queryFn: () => webhooksApi.listDeliveries(subId, 100),
     refetchInterval: 8_000,
@@ -549,13 +555,15 @@ function DeliveriesPanel({ subId }: { subId: string }) {
           Recent deliveries
         </span>
         <span className="text-[11px] text-muted-foreground">
-          {isFetching ? "refreshing…" : `${rows.length} rows`}
+          {isFetching ? "refreshing…" : countNoun(rows.length, "row")}
         </span>
       </div>
       {rows.length === 0 ? (
         <p className="px-3 py-3 text-xs text-muted-foreground">
-          No deliveries yet. Trigger an audit-emitting action (allocate an IP,
-          create a zone, …) and watch the rows land within ~10 s.
+          <ListEmpty error={rowsError} what="the deliveries">
+            No deliveries yet. Trigger an audit-emitting action (allocate an IP,
+            create a zone, …) and watch the rows land within ~10 s.
+          </ListEmpty>
         </p>
       ) : (
         <table className="w-full text-xs">
@@ -700,10 +708,23 @@ export function WebhooksPage() {
 
   const test = useMutation({
     mutationFn: (id: string) => webhooksApi.test(id),
+    // Each answer is a freshly inserted live region (#5123): a failure after
+    // a delivery, or the same failure twice, is read out again.
+    onMutate: (id) => {
+      setTestFlash((prev) => {
+        const { [id]: _drop, ...rest } = prev;
+        return rest;
+      });
+    },
     onSuccess: (result, id) => {
       setTestFlash((prev) => ({ ...prev, [id]: result }));
+      // A delivery clears itself; a failure stays until the next Test, as
+      // the Settings Test chips do (#4966). The timer only removes the answer
+      // it was set for, never a later Test's.
+      if (result.status !== "ok") return;
       window.setTimeout(() => {
         setTestFlash((prev) => {
+          if (prev[id] !== result) return prev;
           const { [id]: _drop, ...rest } = prev;
           return rest;
         });
@@ -723,8 +744,9 @@ export function WebhooksPage() {
               event, HMAC-signed when the subscription has a secret (unsigned
               when it has none), with exponential-backoff retry and a
               dead-letter state. Distinct from the generic audit-forward webhook
-              under Settings — that ships every audit row in your chosen wire
-              format; this fires typed events shaped for code.
+              under Settings — that ships the audit rows that pass the target's
+              own minimum severity and resource type filters, in your chosen
+              wire format; this fires typed events shaped for code.
             </p>
           </div>
           <button
@@ -827,6 +849,7 @@ export function WebhooksPage() {
 
                 {testFlash[s.id] && (
                   <div
+                    role={testFlash[s.id]!.status === "ok" ? "status" : "alert"}
                     className={cn(
                       "border-b px-3 py-2 text-xs",
                       testFlash[s.id]!.status === "ok"
@@ -845,7 +868,7 @@ export function WebhooksPage() {
                   <span className="mr-3">
                     <strong>Events:</strong>{" "}
                     {s.event_types && s.event_types.length > 0
-                      ? `${s.event_types.length} types`
+                      ? countNoun(s.event_types.length, "type")
                       : "all"}
                   </span>
                   <span className="mr-3">

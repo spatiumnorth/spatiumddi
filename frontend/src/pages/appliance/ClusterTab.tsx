@@ -120,6 +120,7 @@ export function ClusterTab({
             <button
               key={s.key}
               type="button"
+              aria-current={active ? "page" : undefined}
               onClick={() => setSection(s.key)}
               className={`flex w-full flex-col items-start gap-0.5 rounded-md px-2 py-1.5 text-left ${
                 active

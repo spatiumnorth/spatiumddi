@@ -2,8 +2,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Field } from "@/pages/dhcp/_shared";
 import { useNavigate, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { dndAccessibility } from "@/lib/dndAccessibility";
 import {
   DndContext,
+  KeyboardSensor,
   type DragEndEvent,
   PointerSensor,
   closestCenter,
@@ -35,9 +37,12 @@ import {
 } from "@/lib/api";
 import { newNodeId } from "@/lib/uuid";
 import { suggestChildCidr } from "@/lib/plan-suggest";
+import { hydrationAction } from "@/lib/plan-hydration";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { Modal } from "@/components/ui/modal";
+import { ListReadError } from "@/components/ui/list-read-error";
+import { apiErrorStatus } from "@/lib/refusal";
 
 /**
  * Subnet planner editor — left = tree, right = node properties + actions.
@@ -45,6 +50,18 @@ import { Modal } from "@/components/ui/modal";
  * After every drop or edit, validation runs server-side and conflicts
  * surface as red badges next to offending nodes + a banner above the tree.
  */
+export function PlanChangedBanner({ onReload }: { onReload: () => void }) {
+  return (
+    <p role="alert" className="mt-3 text-xs text-amber-600">
+      This plan was saved elsewhere. Your unsaved edits are kept here; saving
+      will overwrite that save.{" "}
+      <button type="button" className="underline" onClick={onReload}>
+        Discard my edits and reload the stored plan
+      </button>
+    </p>
+  );
+}
+
 export function SubnetPlannerEditorPage() {
   const { id = "" } = useParams<{ id: string }>();
   const navigate = useNavigate();
@@ -61,7 +78,12 @@ export function SubnetPlannerEditorPage() {
     "Requires write permission on IP blocks and subnets",
   );
 
-  const { data: plan, isLoading } = useQuery({
+  const {
+    data: plan,
+    isLoading,
+    error: planError,
+    refetch: refetchPlan,
+  } = useQuery({
     queryKey: ["subnet-plan", id],
     queryFn: () => ipamApi.getSubnetPlan(id),
   });
@@ -78,15 +100,42 @@ export function SubnetPlannerEditorPage() {
   const [dirty, setDirty] = useState(false);
   const lastSyncedTreeRef = useRef<string>("");
 
-  // Hydrate local state once the plan loads.
+  // A newer stored tree that arrived while the operator has unsaved edits:
+  // kept aside (#5139) so the edits stay on screen and the page can say so.
+  const [remoteTree, setRemoteTree] = useState<PlanNode | null>(null);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
+  const treeRef = useRef<PlanNode | null>(null);
+  treeRef.current = tree;
+
+  // Hydrate local state once the plan loads. A re-read that carries a
+  // different tree replaces the page's tree only when nothing is unsaved.
   useEffect(() => {
-    if (plan?.tree && lastSyncedTreeRef.current !== JSON.stringify(plan.tree)) {
+    if (!plan?.tree) return;
+    const action = hydrationAction(
+      dirtyRef.current,
+      lastSyncedTreeRef.current,
+      plan.tree,
+    );
+    if (action === "replace") {
       setTree(plan.tree);
       lastSyncedTreeRef.current = JSON.stringify(plan.tree);
       setSelectedId(plan.tree.id);
       setDirty(false);
+      setRemoteTree(null);
+    } else if (action === "defer") {
+      setRemoteTree(plan.tree);
     }
   }, [plan]);
+
+  function reloadStoredPlan() {
+    if (!remoteTree) return;
+    setTree(remoteTree);
+    lastSyncedTreeRef.current = JSON.stringify(remoteTree);
+    setSelectedId(remoteTree.id);
+    setDirty(false);
+    setRemoteTree(null);
+  }
 
   const validateMut = useMutation({
     mutationFn: (t: PlanNode) =>
@@ -110,13 +159,18 @@ export function SubnetPlannerEditorPage() {
   }, [tree, plan?.space_id]);
 
   const saveMut = useMutation({
-    mutationFn: () => {
-      if (!tree) throw new Error("No tree");
-      return ipamApi.updateSubnetPlan(id, { tree });
-    },
-    onSuccess: () => {
+    mutationFn: (t: PlanNode) => ipamApi.updateSubnetPlan(id, { tree: t }),
+    onSuccess: (saved, sent) => {
+      // Our save is now the stored plan: record it as the tree last copied,
+      // so the re-read it triggers is not taken for another session's save
+      // (#5139), and drop the pending newer copy it superseded. An edit made
+      // while the save was in flight stays unsaved.
+      if (saved.tree) lastSyncedTreeRef.current = JSON.stringify(saved.tree);
+      setRemoteTree(null);
+      if (JSON.stringify(treeRef.current) === JSON.stringify(sent)) {
+        setDirty(false);
+      }
       qc.invalidateQueries({ queryKey: ["subnet-plan", id] });
-      setDirty(false);
     },
   });
 
@@ -139,7 +193,13 @@ export function SubnetPlannerEditorPage() {
 
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 4 } }),
+    useSensor(KeyboardSensor),
   );
+
+  const plannerAccessibility = dndAccessibility((item) => {
+    const n = tree ? findNode(tree, String(item.id)) : null;
+    return n ? `${n.kind} ${n.network}` : undefined;
+  }, "the node");
 
   function handleDragEnd(e: DragEndEvent) {
     if (!tree) return;
@@ -167,6 +227,40 @@ export function SubnetPlannerEditorPage() {
     return m;
   }, [conflicts]);
 
+  // #5377 — a failed read says so, with a retry and a way back, instead of
+  // the spinner below (which is for a read still in flight).
+  if (!plan && planError) {
+    const notFound = apiErrorStatus(planError) === 404;
+    return (
+      <div role="alert" className="space-y-3 p-6 text-sm">
+        {notFound ? (
+          <p className="text-destructive">
+            This plan was not found. It may have been deleted.
+          </p>
+        ) : (
+          <ListReadError error={planError} what="this plan" />
+        )}
+        <div className="flex gap-2">
+          {!notFound && (
+            <button
+              type="button"
+              className="rounded-md border px-3 py-1.5 text-xs hover:bg-accent"
+              onClick={() => void refetchPlan()}
+            >
+              Try again
+            </button>
+          )}
+          <button
+            type="button"
+            className="rounded-md border px-3 py-1.5 text-xs hover:bg-accent"
+            onClick={() => navigate("/ipam/plans")}
+          >
+            Back to plans
+          </button>
+        </div>
+      </div>
+    );
+  }
   if (isLoading || !plan) {
     return (
       <div className="flex h-full items-center justify-center">
@@ -237,7 +331,7 @@ export function SubnetPlannerEditorPage() {
               disabled={
                 !dirty || saveMut.isPending || applied || validateMut.isError
               }
-              onClick={() => saveMut.mutate()}
+              onClick={() => tree && saveMut.mutate(tree)}
               className="inline-flex items-center gap-1 rounded border px-3 py-1.5 text-sm hover:bg-muted/50 disabled:opacity-50"
               {...writeGate}
             >
@@ -275,6 +369,9 @@ export function SubnetPlannerEditorPage() {
             </button>
           </div>
         </div>
+        {remoteTree && dirty && (
+          <PlanChangedBanner onReload={reloadStoredPlan} />
+        )}
         {validateMut.isError && (
           <p role="alert" className="mt-3 text-xs text-destructive">
             This plan can't be validated: {formatDialogError(validateMut.error)}
@@ -292,7 +389,10 @@ export function SubnetPlannerEditorPage() {
           <ApplyErrorBanner error={reopenMut.error as unknown} />
         )}
         {conflicts.length > 0 && (
-          <div className="mt-3 flex items-start gap-2 rounded border border-destructive/40 bg-destructive/5 px-3 py-2">
+          <div
+            role="alert"
+            className="mt-3 flex items-start gap-2 rounded border border-destructive/40 bg-destructive/5 px-3 py-2"
+          >
             <AlertTriangle className="mt-0.5 h-3.5 w-3.5 flex-shrink-0 text-destructive" />
             <div className="text-xs">
               <div className="font-medium text-destructive">
@@ -314,6 +414,7 @@ export function SubnetPlannerEditorPage() {
       <div className="flex flex-1 overflow-hidden">
         <DndContext
           sensors={sensors}
+          accessibility={plannerAccessibility}
           collisionDetection={closestCenter}
           onDragEnd={handleDragEnd}
         >
@@ -327,8 +428,9 @@ export function SubnetPlannerEditorPage() {
                 nest a child of that kind. Click a node to edit it on the right
                 (CIDR, name, kind, optional DNS / DHCP / gateway). Drag the grip
                 handle to reparent (drops onto subnets are refused — subnets
-                can't have children). Save, then Apply to materialise everything
-                in IPAM in one transaction.
+                can't have children).
+                {!applyGate.disabled &&
+                  " Save, then Apply to materialise everything in IPAM in one transaction."}
               </div>
             )}
             <TreeNodeRow
@@ -688,6 +790,7 @@ export function PropertiesPanel({
           <button
             type="button"
             disabled={readOnly || cannotChangeKind}
+            aria-pressed={node.kind === "block"}
             onClick={() => onChange({ kind: "block" })}
             className={
               node.kind === "block"
@@ -700,6 +803,7 @@ export function PropertiesPanel({
           <button
             type="button"
             disabled={readOnly || cannotChangeKind}
+            aria-pressed={node.kind === "subnet"}
             onClick={() => onChange({ kind: "subnet" })}
             className={
               node.kind === "subnet"
@@ -821,7 +925,7 @@ export function PropertiesPanel({
 
 // ── Apply error banner ──────────────────────────────────────────────────
 
-function ApplyErrorBanner({ error }: { error: unknown }) {
+export function ApplyErrorBanner({ error }: { error: unknown }) {
   const detail = (error as { response?: { data?: { detail?: unknown } } })
     ?.response?.data?.detail;
   let conflicts: PlanValidationConflict[] = [];
@@ -840,7 +944,10 @@ function ApplyErrorBanner({ error }: { error: unknown }) {
     if (Array.isArray(d.survivors)) survivors = d.survivors;
   }
   return (
-    <div className="mt-3 flex items-start gap-2 rounded border border-destructive/40 bg-destructive/5 px-3 py-2">
+    <div
+      role="alert"
+      className="mt-3 flex items-start gap-2 rounded border border-destructive/40 bg-destructive/5 px-3 py-2"
+    >
       <AlertTriangle className="mt-0.5 h-3.5 w-3.5 flex-shrink-0 text-destructive" />
       <div className="text-xs">
         <div className="font-medium text-destructive">{message}</div>

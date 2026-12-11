@@ -22,7 +22,7 @@ import {
 } from "@/lib/api";
 import { Modal } from "@/components/ui/modal";
 import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
-import { isRefused } from "@/lib/refusal";
+import { isRefused, listReadErrorMessage } from "@/lib/refusal";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, refetchRow, useFreshRow } from "@/hooks/useFreshRow";
 
@@ -231,6 +231,14 @@ export function RestoreDrillsSection() {
           </button>
         </div>
 
+        {readinessQ.isError && (
+          <p role="alert" className="px-4 pt-3 text-xs">
+            <ListReadError
+              error={readinessQ.error}
+              what="the restore-drill readiness"
+            />
+          </p>
+        )}
         {targetsQ.isLoading ? (
           <div className="px-4 py-6 text-sm text-muted-foreground">
             Loading targets&hellip;
@@ -300,6 +308,18 @@ export function RestoreDrillsSection() {
                           <span className="text-muted-foreground">
                             &hellip;
                           </span>
+                        ) : readinessQ.isError && !readiness ? (
+                          // A failed read says nothing about the target:
+                          // "never" would claim it was never proven.
+                          <span
+                            className="text-destructive"
+                            title={listReadErrorMessage(
+                              readinessQ.error,
+                              "the drill readiness",
+                            )}
+                          >
+                            unknown
+                          </span>
                         ) : readiness?.undrillable_reason ? (
                           // Say WHY, and never show a bare timestamp: a
                           // target hardened to write-only after months of
@@ -363,7 +383,10 @@ export function RestoreDrillsSection() {
         )}
 
         {runDrill.isError && (
-          <div className="border-t px-4 py-2 text-xs text-rose-600 dark:text-rose-400">
+          <div
+            role="alert"
+            className="border-t px-4 py-2 text-xs text-rose-600 dark:text-rose-400"
+          >
             {formatApiError(runDrill.error, "drill failed")}
           </div>
         )}
@@ -567,10 +590,14 @@ function ScheduleDrillForm({
         </label>
 
         <div>
-          <label className="mb-1 block text-xs font-medium">
+          <label
+            htmlFor="restore-drills-section-drill-schedule"
+            className="mb-1 block text-xs font-medium"
+          >
             Drill schedule
           </label>
           <select
+            id="restore-drills-section-drill-schedule"
             value={
               DRILL_CRON_PRESETS.find((p) => p.value === cron)?.value ??
               "__custom__"
@@ -608,7 +635,7 @@ function ScheduleDrillForm({
         </div>
 
         {save.isError && (
-          <p className="text-xs text-rose-600 dark:text-rose-400">
+          <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">
             {formatApiError(save.error)}
           </p>
         )}

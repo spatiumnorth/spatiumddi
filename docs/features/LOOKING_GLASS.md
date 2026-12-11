@@ -11,10 +11,10 @@ accepts their routing table, and turns the live Adj-RIB-In into an operator surf
 where every prefix, origin ASN, and BGP community is a clickable link back into
 IPAM / the ASN catalog / the community catalog.
 
-> **Documentation is in progress.** The receive-only invariant, the collector
-> architecture, and the router/firewall peering examples below are current for the
-> Phase 1+2 cut; the full data-model / API / UI reference lands as later phases
-> ship (see `CLAUDE.md`'s roadmap and issue #566 for status).
+> **Documentation is incomplete.** The receive-only invariant, the collector
+> architecture, and the router/firewall peering examples below are current. This
+> page does not yet carry a full data-model / API / UI reference, nor a section
+> for the Query tab, the IPAM chips or the `bgp_lg_*` alert rules.
 
 ---
 
@@ -289,7 +289,7 @@ advertised — each origin ASN and community clickable back into SpatiumDDI.
   actually contains. They share no code — the hijack monitor never opens a BGP
   session; the Looking Glass never talks to RIPEstat.
 - **The MetalLB VIP advertiser (BGP mode)** is a *separate* piece of work
-  (issue #566 decision D1): lighting up `frrk8s.enabled=true` on
+  (issue #566 decision D1): lighting up `metallb.frrk8s.external=true` on
   `charts/spatiumddi-metallb/` so MetalLB can *advertise* the control-plane VIP
   (and optionally data-plane VIPs) to upstream routers via FRRouting (GPL v2).
   That is an **export** path (SpatiumDDI → router); the Looking Glass is an
@@ -297,12 +297,15 @@ advertised — each origin ASN and community clickable back into SpatiumDDI.
   surface. The two features share only the UI concept of "a peer address + ASN"
   — zero code (the Sessions tab's Add-peer modal offers a one-directional,
   UI-only prefill button sourced from a configured MetalLB BGP peer, nothing
-  more). Configured from Fleet → Network & Host (`MetalLBConfigCard`'s
+  more). Configured from Appliance → Network & Host (`MetalLBConfigCard`'s
   "BGP mode" disclosure) — see `backend/app/models/settings.py`'s
   `metallb_bgp_enabled` / `metallb_bgp_peers` / `metallb_bgp_advertisements`
-  columns and `charts/spatiumddi-metallb/values.yaml`'s `bgp:` + `frr-k8s:`
-  blocks for the chart-level wiring. Stays opt-in — both `frrk8s.enabled` and
-  `bgp.enabled` default `false` until an operator configures a peer.
+  columns and `charts/spatiumddi-metallb/values.yaml`'s `bgp:` block and its top-level
+  `frr-k8s:` block for the chart-level wiring. frr-k8s (v0.0.27) is that chart's
+  own dependency rather than the 0.0.21 subchart inside MetalLB 0.15.3
+  (#2245); it serves its metrics over native TLS, with no kube-rbac-proxy
+  sidecar. Stays opt-in — both `frrk8s.external` and `bgp.enabled` default
+  `false` until an operator configures a peer.
 
 ## Scope (Phase 1 + 2, this cut)
 
@@ -314,8 +317,12 @@ advertised — each origin ASN and community clickable back into SpatiumDDI.
 - Routes grid: searchable/filterable RIB browser with origin-ASN links, AS-path,
   community-catalog rendering, and RPKI status computed at ingest.
 
-Deferred to later phases: IPAM prefix-match linkage (subnet/block/space chips,
-IP reverse-lookup), the Query tab (`show route` / AS-path regex / community
-filter), ping/traceroute from the collector's vantage point, `bgp_lg_*` alert
-rules + a Dashboard health card, and VPNv4/VPNv6 + multicast address-family
-support. See the issue and its linked implementation plan for the full phasing.
+Also shipped, and not yet described in detail here: IPAM prefix-match linkage
+(a chip on subnet and block rows, subnet / block panels and an IP lookup in the
+address dialog; there is no space-level chip), the Query tab (`show route`,
+`show route regexp`, `show route community`) with ping / traceroute from a
+collector's vantage point, six `bgp_lg_*` alert rules (seeded disabled) and a
+Dashboard health card.
+
+Deferred: VPNv4/VPNv6 and multicast address-family support (the collector
+accepts `ipv4-unicast` and `ipv6-unicast` only).
