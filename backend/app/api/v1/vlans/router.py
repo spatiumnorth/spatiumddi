@@ -399,9 +399,13 @@ async def update_vlan(
         )
     )
 
-    # If the tag changed, propagate to any subnet referencing this VLAN
+    # If the tag changed, propagate to any subnet referencing this VLAN,
+    # Trash included: a restore keeps the link and would otherwise bring the
+    # subnet back with the old tag (#5416).
     if "vlan_id" in changes and changes["vlan_id"] != old_tag:
-        subs = await db.execute(select(Subnet).where(Subnet.vlan_ref_id == v.id))
+        subs = await db.execute(
+            select(Subnet).where(Subnet.vlan_ref_id == v.id).execution_options(include_deleted=True)
+        )
         for s in subs.scalars().all():
             s.vlan_id = v.vlan_id
 
