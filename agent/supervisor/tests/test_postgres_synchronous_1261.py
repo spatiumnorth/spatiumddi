@@ -298,8 +298,8 @@ def test_the_render_clamps_on_the_demote_target_while_leavers_are_counted(
     assert not syn or syn["enabled"] is False
 
 
-def test_a_reversed_demote_renders_the_block_again(monkeypatch) -> None:
-    """The target returns to the committed size when the demote is aborted:
+def test_a_target_back_at_the_committed_size_renders_the_block_again(monkeypatch) -> None:
+    """The target returns to the committed size (the demoted rows' desired role restored):
     the values carry the saved block again, so the live Cluster gets it back
     through the render (the patch path only ever lowers)."""
     docs: list[str] = []
@@ -325,3 +325,170 @@ def test_a_reversed_demote_renders_the_block_again(monkeypatch) -> None:
     off, back = (yaml.safe_load(d)["postgresql"]["cnpg"].get("synchronous") for d in docs[-2:])
     assert not off or off["enabled"] is False
     assert back["enabled"] and back["number"] == 1
+
+
+# ── the lowering goes to this node's apiserver and is retried (#1261) ────────
+
+import http.client  # noqa: E402
+import ssl  # noqa: E402
+
+
+def _use_config(monkeypatch, *, host_ip: str | None, in_cluster: bool = True) -> None:
+    cfg = k8s_api.KubeConfig(
+        host="10.43.0.1",
+        port=443,
+        token="tok",
+        ca_path="/ca.crt",
+        namespace="spatium",
+        in_cluster=in_cluster,
+    )
+    monkeypatch.setattr(k8s_api, "get_config", lambda: cfg)
+    monkeypatch.setattr(k8s_api, "_ssl_context", lambda ca: ssl.create_default_context())
+    if host_ip is None:
+        monkeypatch.delenv("HOST_IP", raising=False)
+    else:
+        monkeypatch.setenv("HOST_IP", host_ip)
+
+
+def _fake_http(monkeypatch, behaviour: dict[str, object]) -> list[tuple[str, int, dict]]:
+    """Replace ``HTTPSConnection``: ``behaviour[host]`` is an exception to
+    raise on connect, or a status. Records (host, port, headers)."""
+    seen: list[tuple[str, int, dict]] = []
+
+    class Conn:
+        def __init__(self, host, port, timeout=None, context=None):
+            self.host, self.port = host, port
+
+        def request(self, method, path, body=None, headers=None):
+            seen.append((self.host, self.port, headers or {}))
+            what = behaviour[self.host]
+            if isinstance(what, BaseException):
+                raise what
+
+        def getresponse(self):
+            class R:
+                status = 200
+
+                def read(self_inner):
+                    return b"ok"
+
+            return R()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", Conn)
+    return seen
+
+
+def test_the_request_goes_to_this_nodes_apiserver_first(monkeypatch) -> None:
+    _use_config(monkeypatch, host_ip="192.0.2.7")
+    seen = _fake_http(monkeypatch, {"192.0.2.7": 200, "10.43.0.1": 200})
+    assert k8s_api._request("GET", "/x") == (200, b"ok")
+    assert [(h, p) for h, p, _ in seen] == [("192.0.2.7", 6443)]
+    assert seen[0][2]["Authorization"] == "Bearer tok"
+
+
+def test_an_ipv6_host_ip_is_bracketed_in_the_host_header(monkeypatch) -> None:
+    _use_config(monkeypatch, host_ip="2001:db8::7")
+    seen = _fake_http(monkeypatch, {"2001:db8::7": 200})
+    k8s_api._request("GET", "/x")
+    assert seen[0][0] == "2001:db8::7"
+    assert seen[0][2]["Host"] == "[2001:db8::7]"
+
+
+def test_a_failed_local_call_falls_back_to_the_service(monkeypatch) -> None:
+    _use_config(monkeypatch, host_ip="192.0.2.7")
+    seen = _fake_http(
+        monkeypatch, {"192.0.2.7": ConnectionRefusedError(111, "refused"), "10.43.0.1": 200}
+    )
+    assert k8s_api._request("GET", "/x") == (200, b"ok")
+    assert [(h, p) for h, p, _ in seen] == [("192.0.2.7", 6443), ("10.43.0.1", 443)]
+
+
+def test_without_host_ip_the_service_is_used(monkeypatch) -> None:
+    _use_config(monkeypatch, host_ip=None)
+    seen = _fake_http(monkeypatch, {"10.43.0.1": 200})
+    k8s_api._request("GET", "/x")
+    assert [(h, p) for h, p, _ in seen] == [("10.43.0.1", 443)]
+
+
+def test_the_appliance_chart_sets_host_ip_from_the_node() -> None:
+    from pathlib import Path
+
+    text = (
+        Path(__file__).resolve().parents[3]
+        / "charts/spatiumddi-appliance/templates/supervisor.yaml"
+    ).read_text()
+    assert "name: HOST_IP" in text and "fieldPath: status.hostIP" in text
+
+
+class _Flaky:
+    """``lower_cnpg_synchronous``'s ``_request``: the first ``fail`` calls
+    fail with ``errors`` in turn, then it behaves as a healthy Cluster."""
+
+    def __init__(self, errors: list) -> None:
+        self.errors = list(errors)
+        self.calls = 0
+        self.cluster = _FakeCluster(3, {"number": 1, "method": "any"}, [])
+
+    def request(self, method, path, body=None, content_type=None):
+        self.calls += 1
+        if self.errors:
+            err = self.errors.pop(0)
+            if isinstance(err, BaseException):
+                raise err
+            return err, b'{"message":"failed calling webhook"}'
+        return self.cluster.request(method, path, body, content_type)
+
+
+def test_the_lowering_retries_refused_tls_and_webhook_errors(monkeypatch) -> None:
+    flaky = _Flaky(
+        [
+            RuntimeError("kubeapi GET /x: [Errno 111] Connection refused"),
+            RuntimeError("kubeapi GET /x: [SSL: CERTIFICATE_VERIFY_FAILED]"),
+            500,
+        ]
+    )
+    monkeypatch.setattr(k8s_api, "_request", flaky.request)
+    slept: list[float] = []
+    changed, err = k8s_api.lower_cnpg_synchronous_with_retry(1, sleep=slept.append)
+    assert (changed, err) == (True, None)
+    assert slept == [2.0, 4.0, 8.0]
+    assert "synchronous" not in flaky.cluster.spec["postgresql"]
+
+
+def test_the_lowering_gives_up_after_its_bound(monkeypatch) -> None:
+    flaky = _Flaky([RuntimeError("refused")] * 20)
+    monkeypatch.setattr(k8s_api, "_request", flaky.request)
+    slept: list[float] = []
+    changed, err = k8s_api.lower_cnpg_synchronous_with_retry(1, sleep=slept.append)
+    assert changed is False and err and "refused" in err
+    assert flaky.calls == 4 and len(slept) == 3
+    assert sum(slept) <= 20
+
+
+def test_a_healthy_lowering_is_not_retried(monkeypatch) -> None:
+    flaky = _Flaky([])
+    monkeypatch.setattr(k8s_api, "_request", flaky.request)
+    slept: list[float] = []
+    assert k8s_api.lower_cnpg_synchronous_with_retry(1, sleep=slept.append) == (True, None)
+    assert slept == []
+
+
+def test_the_heartbeat_retries_the_lowering_and_a_failed_cluster_read_does_not_skip_it(
+    seed, monkeypatch
+) -> None:
+    """The tick's own Cluster read for the values fails (``spec_after`` None),
+    and the lowering's first tries fail: it still lands, within the tick."""
+    flaky = _Flaky([RuntimeError("kubeapi GET: refused"), 503])
+    monkeypatch.setattr(k8s_api, "_request", flaky.request)
+    monkeypatch.setattr(k8s_api.time, "sleep", lambda s: None)
+    scale = k8s_api.CnpgScale(error="the Cluster could not be read")
+    monkeypatch.setattr(k8s_api, "patch_cnpg_instances", lambda *a, **k: scale)
+    seed.answer["control_plane_size"] = 3
+    seed.answer["control_plane_size_target"] = 1
+    assert seed.tick() is True
+    seed.keeper.drain(5.0)
+    assert "synchronous" not in flaky.cluster.spec["postgresql"]
+    assert flaky.calls >= 3

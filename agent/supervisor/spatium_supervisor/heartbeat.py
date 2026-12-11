@@ -2173,10 +2173,13 @@ def heartbeat_once(
         # standbys stop streaming, CNPG still counts them ready and every
         # commit waits on them until the scale-down below lands. Skipped
         # under a dead-node Replace hold (the replacement restores the count).
+        # It goes to this node's own apiserver and is retried here on a
+        # transient error (the leavers are tearing their k3s down just then),
+        # on the housekeeping worker, so the wait holds up nothing else.
         cp_target = body_out.get("control_plane_size_target")
         cp_target = cp_target if isinstance(cp_target, int) and 1 <= cp_target <= cp_size else None
         if cp_target is not None and cp_target < cp_size and not hold:
-            sync_changed, sync_err = k8s_api.lower_cnpg_synchronous(cp_target)
+            sync_changed, sync_err = k8s_api.lower_cnpg_synchronous_with_retry(cp_target)
             if sync_changed:
                 log.info(
                     "supervisor.heartbeat.cnpg_synchronous_lowered",

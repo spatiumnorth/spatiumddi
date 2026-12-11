@@ -7740,17 +7740,30 @@ async def put_postgres_synchronous(
     # lowers the block for the demote's target (#1261).
     instances = await _target_cp_count(db)
     if body.enabled:
+        # The messages name the target as "heading for" while a demote is in
+        # progress, so they do not contradict the committed count a GET shows.
+        committed = await _committed_cp_count(db)
+        has = (
+            f"this cluster is heading for {instances} member(s) because of a demote in progress"
+            if instances < committed
+            else f"this cluster has {instances}"
+        )
         if instances < 2:
             raise HTTPException(
                 status.HTTP_422_UNPROCESSABLE_ENTITY,
                 "Synchronous replication needs at least 2 control-plane members: "
-                f"this cluster has {instances}, so there is no replica to confirm a commit.",
+                f"{has}, so there is no replica to confirm a commit.",
             )
         if body.number >= instances:
+            members = (
+                f"the cluster is heading for {instances} members because of a demote in progress"
+                if instances < committed
+                else f"the cluster has {instances} members"
+            )
             raise HTTPException(
                 status.HTTP_422_UNPROCESSABLE_ENTITY,
                 f"Synchronous replicas must be between 1 and {instances - 1} "
-                f"(the cluster has {instances} members), got {body.number}.",
+                f"({members}), got {body.number}.",
             )
     row = await _get_or_create_settings(db)
     old = _postgres_sync_of(row).model_dump()

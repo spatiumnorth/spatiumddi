@@ -74,7 +74,8 @@ async def test_enabling_is_judged_against_the_size_a_demote_is_heading_for(
 ) -> None:
     """3 committed, 2 leaving: saving the setting now would be undone at once
     (the seed lowers the block for the demote's target), so it is refused; once
-    the demote is reversed the same save goes through."""
+    the target is back at the committed count the same save goes through. The
+    422 says the cluster is heading for 1 member, not "has 1" (a GET shows 3)."""
     _, h = await _admin(db_session)
     members = await _members(db_session, 3)
     for m in members[1:]:
@@ -83,6 +84,8 @@ async def test_enabling_is_judged_against_the_size_a_demote_is_heading_for(
     r = await client.put(URL, json=_ON, headers=h)
     assert r.status_code == 422, r.text
     assert "at least 2" in r.text
+    assert "heading for 1 member(s) because of a demote in progress" in r.text
+    assert "has 1" not in r.text
 
     for m in members[1:]:
         m.desired_cluster_role = "member"
@@ -91,7 +94,7 @@ async def test_enabling_is_judged_against_the_size_a_demote_is_heading_for(
     assert r.status_code == 200, r.text
 
 
-async def test_the_heartbeat_target_returns_to_the_size_when_a_demote_is_reversed(
+async def test_the_heartbeat_target_returns_to_the_size_when_the_roles_are_restored(
     db_session: AsyncSession,
 ) -> None:
     from app.api.v1.appliance.supervisor import _target_cp_count

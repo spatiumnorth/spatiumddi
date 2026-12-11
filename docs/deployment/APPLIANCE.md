@@ -589,7 +589,13 @@ the reference topologies are in
   the leaving members go. Otherwise the primary would keep naming standbys that
   no longer stream, and CloudNativePG keeps counting them ready, so commits
   would wait on them until the scale-down. The later shrink patch repeats the
-  lowering, which CloudNativePG's webhook requires. An install already stuck (sign-in answers 503, the heartbeat 503s)
+  lowering, which CloudNativePG's webhook requires. The patch goes to
+  *this node's own* apiserver (`HOST_IP:6443`, the supervisor pod's
+  `status.hostIP`; the `kubernetes` Service is only the fallback, as it also
+  balances onto the leaving members, whose k3s is going down just then) and is
+  retried within the same heartbeat (4 tries over about 15 s) on a refused
+  connection, a TLS failure or a 5xx, so it does not wait for a heartbeat that
+  the blocked commits would 503. An install already stuck (sign-in answers 503, the heartbeat 503s)
   recovers by removing the block from the `Cluster` on the seed:
   `k3s kubectl -n spatium patch clusters.postgresql.cnpg.io <cluster> --type=json
   -p '[{"op":"remove","path":"/spec/postgresql/synchronous"}]'`. The waiting

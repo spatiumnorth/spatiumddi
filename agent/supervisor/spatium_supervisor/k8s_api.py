@@ -27,6 +27,7 @@ import os
 import re
 import socket
 import ssl
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -271,25 +272,48 @@ def _ssl_context(ca_path: str | None) -> ssl.SSLContext:
     )
 
 
-def _request(
+_HOST_IP_ENV = "HOST_IP"
+# A local-apiserver attempt that finds nothing listening fails in milliseconds;
+# the cap only bounds one that hangs, so the fallback still has its turn.
+_LOCAL_APISERVER_TIMEOUT_S = 3.0
+# k3s's apiserver port: the ``kubernetes`` Service exposes it as 443.
+_LOCAL_APISERVER_PORT = 6443
+
+
+def _local_apiserver_host(cfg: KubeConfig) -> str | None:
+    """This node's own apiserver address (#1261): ``HOST_IP`` (the downward
+    API's ``status.hostIP``), when the supervisor is a pod. k3s serves it on
+    the same port as the ``kubernetes`` Service and its certificate carries
+    the node's IPs as SANs, signed by the cluster CA the pod already trusts.
+
+    The Service spreads requests over EVERY apiserver, a leaving member's
+    included, and a member that is tearing k3s down refuses the connection or
+    presents a certificate from a new CA. Node-local, the supervisor reaches
+    the one apiserver that is staying. ``None`` off-cluster or with no
+    ``HOST_IP``: the Service path, as before."""
+    if not cfg.in_cluster:
+        return None
+    ip = os.environ.get(_HOST_IP_ENV, "").strip()
+    return ip or None
+
+
+def _http_request(
+    host: str,
+    port: int,
+    cfg: KubeConfig,
     method: str,
     path: str,
     *,
-    body: bytes | None = None,
-    content_type: str | None = None,
-    timeout: float = 10.0,
+    body: bytes | None,
+    content_type: str | None,
+    timeout: float,
 ) -> tuple[int, bytes]:
-    """Issue a request to the kubeapi server. Returns
-    ``(status_code, response_body)``. Raises ``RuntimeError`` on
-    transport-level failures (DNS, connect timeout, TLS handshake)."""
-    cfg = get_config()
-    if cfg is None:
-        raise RuntimeError("k3s kubeapi not reachable (no config resolved)")
     conn = http.client.HTTPSConnection(
-        cfg.host, cfg.port, timeout=timeout, context=_ssl_context(cfg.ca_path)
+        host, port, timeout=timeout, context=_ssl_context(cfg.ca_path)
     )
     try:
-        headers = {"Host": cfg.host, "Accept": "application/json"}
+        host_header = f"[{host}]" if ":" in host else host
+        headers = {"Host": host_header, "Accept": "application/json"}
         if cfg.token:
             headers["Authorization"] = f"Bearer {cfg.token}"
         if content_type:
@@ -301,6 +325,46 @@ def _request(
         raise RuntimeError(f"kubeapi {method} {path}: {exc}") from exc
     finally:
         conn.close()
+
+
+def _request(
+    method: str,
+    path: str,
+    *,
+    body: bytes | None = None,
+    content_type: str | None = None,
+    timeout: float = 10.0,
+) -> tuple[int, bytes]:
+    """Issue a request to the kubeapi server. Returns
+    ``(status_code, response_body)``. Raises ``RuntimeError`` on
+    transport-level failures (DNS, connect timeout, TLS handshake).
+
+    In a pod with ``HOST_IP`` set the request goes to THIS node's apiserver
+    first (#1261, ``_local_apiserver_host``), and falls back to the
+    ``kubernetes`` Service only when that attempt fails at connection level
+    (refused, timed out, TLS). An HTTP answer, error status included, is
+    returned as it came: a request the apiserver took is not sent twice."""
+    cfg = get_config()
+    if cfg is None:
+        raise RuntimeError("k3s kubeapi not reachable (no config resolved)")
+    local = _local_apiserver_host(cfg)
+    if local and local != cfg.host:
+        try:
+            return _http_request(
+                local,
+                _LOCAL_APISERVER_PORT,
+                cfg,
+                method,
+                path,
+                body=body,
+                content_type=content_type,
+                timeout=min(timeout, _LOCAL_APISERVER_TIMEOUT_S),
+            )
+        except RuntimeError as exc:
+            log.info("supervisor.k8s_api.local_apiserver_failed", error=str(exc))
+    return _http_request(
+        cfg.host, cfg.port, cfg, method, path, body=body, content_type=content_type, timeout=timeout
+    )
 
 
 def check_kubeapi_ready(timeout: float = 2.0) -> bool:
@@ -3884,6 +3948,40 @@ def lower_cnpg_synchronous(
     return False, f"kubeapi PATCH status {status}: {resp[:200]!r}"
 
 
+# #1261 — the lowering's retry within one heartbeat: the heartbeat that names
+# the target is the one that has to land it (once commits block, the next ones
+# 503 and the target never arrives again), so a transient failure (refused,
+# TLS, 5xx, the CNPG webhook not answering) is tried again after a backoff.
+_SYNC_LOWER_BACKOFF_S: tuple[float, ...] = (2.0, 4.0, 8.0)
+
+
+def lower_cnpg_synchronous_with_retry(
+    target: int,
+    *,
+    sleep: Callable[[float], None] | None = None,
+    **kwargs: Any,
+) -> tuple[bool, str | None]:
+    """``lower_cnpg_synchronous``, retried on an error: up to
+    ``len(_SYNC_LOWER_BACKOFF_S) + 1`` tries over about 14 s plus the calls'
+    own time, then it gives up until the next heartbeat. Each failure is
+    logged once with its reason. ``(changed, error)`` of the last try."""
+    sleep = sleep or time.sleep
+    changed, err = lower_cnpg_synchronous(target, **kwargs)
+    for attempt, delay in enumerate(_SYNC_LOWER_BACKOFF_S, start=1):
+        if not err:
+            break
+        log.warning(
+            "supervisor.k8s_api.cnpg_synchronous_lower_retry",
+            target=target,
+            attempt=attempt,
+            error=err,
+            retry_in_s=delay,
+        )
+        sleep(delay)
+        changed, err = lower_cnpg_synchronous(target, **kwargs)
+    return changed, err
+
+
 @dataclass
 class CnpgScale:
     """What one ``patch_cnpg_instances`` call did. ``changed`` is any PATCH
@@ -4109,6 +4207,7 @@ __all__ = [
     "delete_node",
     "get_config",
     "lower_cnpg_synchronous",
+    "lower_cnpg_synchronous_with_retry",
     "patch_cnpg_instances",
     "patch_node_labels",
     "list_pods",
