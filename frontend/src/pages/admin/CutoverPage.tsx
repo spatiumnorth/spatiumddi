@@ -1,3 +1,5 @@
+import { copyOrAlert } from "@/lib/clipboard";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { Fragment, useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -359,12 +361,7 @@ function CopyBlock({
           icon={copied ? CheckCircle2 : Copy}
           className="px-2 py-1 text-xs"
           onClick={() => {
-            navigator.clipboard
-              ?.writeText(text)
-              .then(() => setCopied(true))
-              // Clipboard access can be denied (insecure origin, permission
-              // policy); the text stays selectable, so there is nothing to fix.
-              .catch(() => setCopied(false));
+            void copyOrAlert(text).then((ok) => setCopied(ok));
           }}
         >
           {copied ? "Copied" : "Copy"}
@@ -988,11 +985,15 @@ function PlanDetailView({
       </div>
 
       {/* Phase tabs. */}
-      <div className="flex flex-wrap gap-1 border-b px-4">
+      <div
+        className="flex flex-wrap gap-1 border-b px-4"
+        {...tabListProps("Cutover phases")}
+      >
         {DETAIL_TABS.map((t) => (
           <button
             key={t.key}
             type="button"
+            {...tabButtonProps(tab === t.key)}
             onClick={() => setTab(t.key)}
             title={t.hint}
             className={cn(

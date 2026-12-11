@@ -38,6 +38,7 @@ from app.celery_app import celery_app
 from app.config import settings
 from app.db import task_session
 from app.models.dns import DNSServer
+from app.services.log_stream_forward import prune_filter_ids
 
 logger = structlog.get_logger(__name__)
 
@@ -119,6 +120,7 @@ async def remove_server_with_session(
         counts[table] = await _delete_operational(db, table, server_id, batch_size)
     # The history tables have no foreign key (#2185), so the detach above is the
     # whole job; this delete only cascades the operational rows that arrived since.
+    await prune_filter_ids(db, "dns_server_ids", [server_id], deleted=name)  # #5219
     await db.execute(delete(DNSServer).where(DNSServer.id == server_id))
     await db.commit()
     return {"status": "removed", "rows": counts}

@@ -51,6 +51,21 @@ surfaced in the create/edit modal as **Client reachability**:
 | `direct` *(default)* | `dhcp-socket-type: raw` | The server is on the same L2 as its clients. Raw (AF_PACKET) sockets receive broadcast `DHCPDISCOVER`s from clients that have no IP yet **and** relayed traffic — the superset, and Kea's own default. Needs `CAP_NET_RAW` (granted on the appliance DaemonSet + the shipped compose Kea services). |
 | `relay` | `dhcp-socket-type: udp` | Kea sits exclusively behind a DHCP relay (`ip helper-address` / `dhcrelay`), or the runtime can't grant raw-socket capability. UDP datagram sockets cannot receive direct L2 broadcasts. |
 
+**VLAN-tagged requests on a `direct` NIC (#5054).** A raw socket reads every
+frame that reaches its NIC, including DHCP requests that arrive 802.1Q-tagged
+for a VLAN carried on that NIC. Kea 3.0.x, which the `dhcp-kea` images
+shipped before this release, handles such a frame as if it came from the
+NIC's own segment: it offers from the NIC's subnet and replies untagged, so a
+client on a VLAN the NIC also serves through a sub-interface gets two offers,
+and a client on a VLAN it does not serve gets an offer from the wrong subnet.
+The image now ships Kea 3.2.1 (pinned from the Alpine v3.25 package branch until the base image
+moves to alpine:3.25), whose raw socket ignores frames that arrive tagged;
+a request for a VLAN is answered only on that VLAN's own sub-interface, and a
+VLAN with no sub-interface gets no answer. Measured with a tagged `DISCOVER`
+on a veth pair whose server side held the NIC and a `.53` sub-interface, each
+with its own scope. Releases before this one need the DHCP NIC on an **access port** rather than
+a trunk when serving direct clients in `direct` mode.
+
 The value flows to every deploy path (k8s / compose / appliance) through
 the ConfigBundle long-poll and is folded into the bundle ETag, so a
 change re-renders the running Kea within a heartbeat. It is distinct from
@@ -440,6 +455,40 @@ fine" gets produced:
 lease rows, so its freshness follows the last lease pull rather than
 being instantaneous.
 
+### Suggest a range for a nearly-full pool (issue #4489)
+
+```
+GET /api/v1/dhcp/pools/{pool_id}/expansion-suggestions?limit=5&min_size=1
+```
+
+When `dhcp_pool_exhaustion` fires, this answers "which addresses can I
+add?". It is **read-only** and needs only the permission to view the pool
+(`read` on `dhcp_pool`); nothing is changed. Candidates come back in this
+order: the free range directly above the pool (`extends_after`), the one
+directly below it (`extends_before`), then the other free runs of the
+subnet, largest first (`separate`). The extend kinds carry
+`resulting_start` / `resulting_end`, the pool's range if merged.
+
+A run is free only if none of its addresses is held by an IPAM row whose
+status is anything but `available`, a static reservation, an active lease,
+another pool of a scope on the subnet (any type), the gateway, or the
+network / broadcast address (a /31 and /32 hold none back). Each candidate
+lists the addresses in it that discovery has last seen answering
+(`seen_answering`, first ten, plus `seen_answering_count`) — an `available`
+address that answers is probably in use outside IPAM, so check it first.
+
+* **IPv4 dynamic pools only.** Other pool types and DHCPv6 pools return 422
+  with the reason: a v6 pool is a slice of a /64 whose free space cannot be
+  enumerated meaningfully (SLAAC hosts never register).
+* **Applying stays the ordinary pool create / update.** The pool list's
+  lightbulb button opens the suggestions; picking one opens the existing
+  pool dialog pre-filled (an extension edits the pool's range, a separate
+  run is a new pool). Overlap checks, audit, the Windows write-through and
+  the agent wake are exactly those of a manual edit, so a write the server
+  refuses (for example a Windows DHCP scope that cannot take the change)
+  fails there with its reason.
+* Copilot: `find_dhcp_pool_expansion` (read, enabled by default).
+
 ### Fleet-wide lease lookup (issue #917)
 
 ```
@@ -482,13 +531,14 @@ errors.
 
 ## 3. Static DHCP Assignments
 
-Static assignments bind a MAC address (or client identifier) to a specific IP, hostname, and optional per-host options.
+Static assignments bind a MAC address (or client identifier) to a specific IP, hostname, and optional per-host options. On a DHCPv6 scope the reservation can be keyed on the client's **DUID** instead, with no MAC at all (#3900).
 
 ```
 DHCPStaticAssignment
   id, scope_id                  -- NOT NULL / ON DELETE CASCADE; part of the reservation's identity
   ip_address: inet              -- must fall inside the scope's subnet (422 if not — issue #619)
-  mac_address: macaddr          -- primary identifier
+  mac_address: macaddr (nullable) -- primary identifier; required on a v4 scope, optional on a v6 one that has a duid (#3900)
+  duid: str (nullable)          -- DHCPv6 DUID, canonical colon-hex; v6 scopes only (#368, #3900)
   client_id: str (nullable)     -- DHCP client identifier (alternative to MAC)
   hostname: str
   description: str
@@ -503,6 +553,17 @@ scope's `subnet4` stanza and Windows binds it to the scope's network address, so
 there is no renderable form of a relocated reservation — a body `scope_id` on
 create/update is rejected with a `422` (issue #619). To move one, delete it and
 re-create it under the target scope.
+
+**Identifier rules (#3900).** A CHECK requires a MAC or a DUID, and the API refines that per address family:
+
+| Scope | Accepted identifiers | Kea renders |
+|---|---|---|
+| IPv4 | MAC (required). A `duid` is a 422: nothing would ever match it | `hw-address` (+ `client-id` when set) |
+| IPv6 | a `duid`, a MAC, or both | `duid` when set, otherwise `hw-address` (Kea matches it via `host-reservation-identifiers`) |
+
+A DUID is hex octets (`:`, `-` or `.` separators allowed), 3 to 130 octets per RFC 8415 §11.1 (DUID-LLT, -EN, -LL and -UUID all fit), and is stored lowercase with colons, the form Kea reports on a lease. It must be unique within a scope (409). A MAC must be unique within the group **per address family**, so one dual-stack host can hold a v4 reservation and a v6 one under the same MAC; they are two reservations in two scopes, linked by the shared hostname (so the A and AAAA records share one FQDN). Windows DHCP and FortiGate render MAC-keyed reservations only, so a DUID-only reservation is skipped there.
+
+On upgrade, migration `f3a7c1d94e52` rewrites a DUID stored before validation in the canonical form when it parses, clears a blank one, and, where two live reservations of one scope share a DUID, keeps it on the oldest and leaves the others keyed on their MAC. An IPAM address linked to a reservation that carries a DUID gets that DUID too.
 
 ### Static Assignment UI Workflow
 
@@ -635,6 +696,72 @@ An IP inside a `dynamic` pool is **not** a conflict: a reservation there is the
 normal way to pin a device, and every driver honours it (#631; see §16).
 
 ---
+
+### Re-provision a lease to a static address (issue #1287)
+
+The usual way to onboard a UPS card, BMC, printer or camera: it plugs in,
+takes a lease from a small dynamic pool under its factory hostname, and is
+then moved to a permanent address with a real name. One preview + commit does
+the whole move for a DHCPv4 lease on Kea:
+
+- `GET /api/v1/dhcp/leases/{lease_id}/reprovision/preview` (optional
+  `target_ip`, `hostname`) — read-only. Picks the **first free address in the
+  scope's `reserved` pools** (the static range: held for static assignments,
+  never rendered into Kea), or, for a scope without one, the first free address
+  outside every dynamic and excluded pool. Shows why it chose it, the
+  reservation, the A + PTR records created under the new name, the lease
+  mirror and DNS records removed, the servers whose lease is deleted, and when
+  the device is expected to move.
+- `POST /api/v1/dhcp/leases/{lease_id}/reprovision` with `{"target_ip", "hostname"}`
+  — superadmin, like the two steps it replaces. Re-runs every check and
+  creates the reservation through the IPAM-row path (`static_dhcp` row →
+  `sync_static_for_ipam_row`, #1628): reservation, driver push, A + PTR, audit.
+
+What happens to the old lease depends on whether the device still holds it
+(`old_lease` in the preview):
+
+- **`kept_until_moved`** (live lease): nothing is deleted. The device keeps
+  using its address until it moves, and the lease keeps Kea from handing that
+  address to anyone else. With a reservation for the MAC elsewhere, Kea NAKs
+  the next RENEW / REBIND; the device rediscovers and takes the reserved
+  address, Kea drops the old lease, and the lease-event path removes the IPAM
+  mirror and its DDNS records. (Deleting the lease up front does not work: Kea
+  answers a RENEW for an address it holds no lease for with silence, not a
+  NAK, so the device would keep the address until the lease ran out while Kea
+  could give it to another client.)
+- **`removed_now`** (the lease is expired or released): every copy of the
+  lease in the group, its IPAM mirror and DDNS records are removed before the
+  reservation is created, plus a `lease4_del` agent op per Kea server so a
+  later lease snapshot cannot bring the lease back. The two commits keep a
+  reused factory name's delete and create apart (#1489).
+
+Refused: a target inside a dynamic pool (the point is to leave it) or an
+excluded range, an address already in use, a MAC that already has a
+reservation in the group, a name another address holds in the zone, a subnet
+served by more than one scope, DHCPv6, and groups with a Windows DHCP or other
+agentless server (Windows wants its reservations inside the scope range,
+#631) — follow-ups.
+
+In the UI, a superadmin finds **Re-provision to static…** in the DHCP server's
+Leases tab (right-click an active lease) and in the right-click menu of a
+lease-mirror ("Managed by DHCP") row on the IPAM subnet view; both open the
+same preview-then-commit dialog.
+
+When the device moves: at its next renewal (T1, half the lease) when Kea
+NAKs it, or right away if it is rebooted. FORCERENEW (RFC 3203) is not used;
+embedded management cards rarely support it.
+
+The Kea agent also reads the memfile's deletion marker right: Kea records a
+deleted lease by appending it again with `valid_lifetime` 0 and state 0, which
+the agent used to report as an *active* lease (bringing the lease, its mirror
+and its DNS records straight back). It is now reported as expired.
+
+MCP: `preview_reprovision_lease` (read-only, on by default) and
+`propose_reprovision_lease` (copilot proposal; the picked address is pinned into
+the proposal so Apply moves the device where the preview said). The proposal
+tool is off by default, like `propose_create_dhcp_static`: it removes the lease
+from every Kea server in the group and drops DNS records, so an admin enables
+it per install.
 
 ## 3a. Scope deletion, cascade, and restore
 
@@ -859,6 +986,33 @@ from fingerbank device classes, so "printers get a short lease and a
 restricted resolver" does not have to start from Kea syntax.
 
 ---
+
+### Option 43 vendor presets (#4490)
+
+Wireless controllers find their controller through DHCP option 43, and each
+vendor frames the payload differently. In a phone profile's editor, **Add
+vendor preset...** takes a vendor and the controller address(es), shows the
+encoded bytes, and on **Use this value** writes a `43` row into the option set
+(replacing any earlier `43` row) and, where the vendor documents one, fills the
+option 60 match so the option is offered to that vendor's devices only. The
+value is stored as the plain hex the option library already uses for a binary
+option, so Kea renders it as class-scoped `option-data` with the `binary`
+definition for code 43; Windows DHCP follows the same rules as any other phone
+profile option.
+
+| Preset | Bytes | Option 60 | Source |
+|---|---|---|---|
+| Ubiquiti UniFi | `01 04` + 4 address bytes | `ubnt` | Ubiquiti, "UniFi - Layer 3 methods for adoption" (`172.16.30.3` is `01:04:AC:10:1E:03`) |
+| Cisco lightweight APs (WLC) | `f1` + 4 x count + each address | none required | Cisco document 97066 (`f108c0a80a05c0a80a14` for two WLCs) |
+| Ruckus SmartZone / ZoneDirector | sub-option `06` / `03`, string length, the address as ASCII | none documented | Ruckus support article 000008703 (`060d3139322e3136382e312e313230`) |
+
+Only layouts confirmed against the vendor's own documentation are bundled. Aruba
+and other vendors are left out until their format can be confirmed, because a
+wrong option 43 fails silently. The catalogue ships in the repository and makes
+no outbound call. REST: `GET /api/v1/dhcp/vendor-presets` and
+`GET /api/v1/dhcp/vendor-presets/{id}/encode?controller=<ip>` (repeat
+`controller` for several); the Copilot tool `find_dhcp_vendor_presets` reads the
+same data.
 
 ## 4a. DHCP MAC Blocklist
 
@@ -1365,6 +1519,51 @@ How the kill is seen depends on the deployment:
 > two halves read as one time-ordered stream. See
 > [`OBSERVABILITY.md` §4½](../OBSERVABILITY.md).
 
+## 4e. DISCOVER-flood detection (#4737)
+
+One misbehaving device, or a client rotating its MAC, can drain a pool in
+minutes. The pool-utilisation alerts fire only once the pool is nearly full, and
+rogue-DHCP detection (#370) looks for unexpected *servers*, not chatty clients.
+The **`dhcp_discover_flood`** alert rule names the source while there is still
+free space to act in.
+
+**Data source.** Kea keeps no per-client DISCOVER count (its `pkt4-discover-received`
+statistic is one number per server), so the agent counts them itself: an opt-in
+scapy sniffer, `DHCP_DISCOVER_WATCH_ENABLED=1` (same `CAP_NET_RAW` and scapy
+posture as the fingerprint sniffer; optional `DHCP_DISCOVER_WATCH_IFACE`,
+`DHCP_DISCOVER_WATCH_CLIENT_FLOOR` default 5, `DHCP_DISCOVER_WATCH_RELAY_FLOOR`
+default 10). Each 60 s window it counts DISCOVERs per client MAC and distinct
+MACs per relay (`giaddr`), and posts only the sources above a floor to
+`POST /api/v1/dhcp/agents/discover-rates`. The stream is new and optional:
+an older agent never sends it, the table stays empty and the rule has nothing to
+fire on; an older control plane answers 404 and the batch waits in the
+`discover_rates` spool (entries older than 15 minutes are dropped, a window that
+old is no longer evidence). Memory is bounded (50,000 MACs per window) so a
+MAC-rotating flood cannot grow the agent without limit.
+
+**The rule** (seeded **disabled** -- the right threshold is a fact about the
+site):
+
+* **Per MAC** -- fires when one MAC sends at least `threshold_percent` (reused
+  as a count; default 30) DISCOVERs per minute.
+* **Per relay** -- when `min_free_addresses` (reused as a count; empty = off) is
+  set, fires when one relay forwarded DISCOVERs for at least that many
+  *distinct* MACs in a window, the shape of a MAC-rotating flood.
+
+The alert names the MAC or relay, the rate, and the subnet / scope the relay
+address falls in (a direct broadcast, or a relay outside every scope, is
+reported against the server). It auto-resolves when the source stops or falls
+under the threshold. A reading that resolves to a scope in the **Trash**, or to
+one with no live dynamic pool, is ignored: there is nothing there to exhaust.
+Restoring the scope brings the alert back on the next window; deleting a server
+removes its readings. Attributing the source to a switch port through the SNMP
+MAC-to-port mapping is a later step.
+
+`GET /api/v1/dhcp/servers/{id}/discover-sources` and the
+`find_dhcp_discover_sources` copilot tool list the readings the rule evaluates
+(empty for a server whose agent does not run the watch, which is not the same
+as "no flood").
+
 ## 5. DHCP Lease Tracking
 
 Leases are **read-only** in SpatiumDDI — they are pulled from the DHCP server, not managed directly.
@@ -1569,7 +1768,7 @@ Two mechanisms close that, push-plus-pull like the Windows path:
   under `<state dir>/spool/<stream>/` (`/var/lib/spatium-dhcp-agent/spool/`)
   and replayed in order on reconnect, surviving agent restarts. Streams:
   `lease_events`, `dhcp_log`, `metrics`, `mac_sightings`, `fingerprints`,
-  `ra_observations`. The rogue-DHCP probe and HA status are deliberately
+  `ra_observations`, `discover_rates`. The rogue-DHCP probe and HA status are deliberately
   **not** spooled — they are current-state readings with no observation
   time, and replaying a stale one would be wrong rather than late. Same
   settings as the DNS agent: `AGENT_SPOOL_ENABLED` (default `true`),
@@ -2472,7 +2671,8 @@ The control plane classifies each source against the group's
 **expected-router allowlist** (`ra_router_allowlist`, matched on source
 IP or MAC): on the list → `expected`, otherwise → `rogue`, upserting a
 `ra_observed_router` row per (group, source IP). The **`rogue_ra` alert
-rule** (seeded disabled, enable once the sniffer is on) fires on rows
+rule** (seeded disabled; classification alone raises nothing until an
+operator enables it under Alerts → Rules, once the sniffer is on) fires on rows
 classified `rogue` within its recency window and rides the standard
 AlertEvent fan-out (syslog / webhook / SMTP / chat). Acknowledging a
 router from the Router Adverts tab allowlists it and reclassifies it so

@@ -472,7 +472,7 @@ async def list_dhcp_statics(
             "id": str(s.id),
             "scope_id": str(s.scope_id),
             "ip_address": str(s.ip_address),
-            "mac_address": str(s.mac_address),
+            "mac_address": str(s.mac_address) if s.mac_address else None,
             "client_id": s.client_id,
             "duid": getattr(s, "duid", None),
             "hostname": s.hostname,
@@ -859,6 +859,54 @@ async def find_dhcp_pool_occupancy(
     return out[: args.limit]
 
 
+class FindDHCPPoolExpansionArgs(BaseModel):
+    pool_id: uuid.UUID = Field(description="UUID of the dynamic IPv4 DHCP pool to extend.")
+    limit: int = Field(default=5, ge=1, le=50)
+
+
+@register_tool(
+    name="find_dhcp_pool_expansion",
+    permission=("read", "dhcp_pool"),
+    description=(
+        "Suggest free address ranges to extend or add to a nearly-full dynamic "
+        "IPv4 DHCP pool: first ranges touching the pool, then the largest other "
+        "free runs in the subnet. Excludes IPAM-allocated addresses, reservations, "
+        "leases, other pools, the gateway and network/broadcast. Each candidate "
+        "carries its size and any address discovery has seen answering. Read-only; "
+        "use the pool-update proposal tool to apply one. Use after "
+        "find_dhcp_pool_occupancy shows a pool near capacity."
+    ),
+    args_model=FindDHCPPoolExpansionArgs,
+    category="dhcp",
+    module="core.dhcp",
+)
+async def find_dhcp_pool_expansion(
+    db: AsyncSession, user: User, args: FindDHCPPoolExpansionArgs
+) -> dict[str, Any]:
+    import ipaddress
+
+    from app.services.dhcp.pool_expansion import suggest_pool_expansion
+
+    pool = await db.get(DHCPPool, args.pool_id)
+    if pool is None:
+        return {"error": "Pool not found"}
+    if pool.pool_type != "dynamic":
+        return {"error": f"Only dynamic pools have expansion suggestions; this is {pool.pool_type}"}
+    scope = await db.get(DHCPScope, pool.scope_id)
+    subnet = await db.get(Subnet, scope.subnet_id) if scope is not None else None
+    if scope is None or subnet is None:
+        return {"error": "Pool's scope or subnet not found"}
+    if ipaddress.ip_network(str(subnet.network), strict=False).version != 4:
+        return {"error": "Expansion suggestions are IPv4 only"}
+    found = await suggest_pool_expansion(db, pool, scope, subnet, limit=args.limit)
+    return {
+        "pool_id": str(pool.id),
+        "pool_range": f"{pool.start_ip}-{pool.end_ip}",
+        "subnet": str(subnet.network),
+        "suggestions": [vars(x) for x in found],
+    }
+
+
 # ── find_dhcp_failover_relationships (issue #1110) ────────────────────
 #
 # Deliberately no ``propose_*`` counterpart for the Phase 2 management routes
@@ -999,6 +1047,66 @@ async def find_dhcp_responders(
         }
         for r in rows
     ]
+
+
+class FindDHCPDiscoverSourcesArgs(BaseModel):
+    server_id: str | None = Field(default=None, description="Filter to one DHCP server UUID.")
+    kind: str | None = Field(
+        default=None, description="mac (one client) or relay (many MACs via one relay)."
+    )
+    min_per_minute: float = Field(
+        default=0, ge=0, le=1_000_000, description="Only MACs at or above this DISCOVERs/min."
+    )
+
+
+@register_tool(
+    name="find_dhcp_discover_sources",
+    permission=("read", "dhcp_server"),
+    description=(
+        "List the client MACs and relays whose DHCPDISCOVER rate the agent's "
+        "DISCOVER watch reported in the last few minutes (issue #4737) -- the "
+        "readings behind the dhcp_discover_flood alert. Each row names the "
+        "MAC or relay, DISCOVERs per minute, the subnet / scope it lands in, "
+        "and (relays) how many distinct MACs it forwarded. Use for 'which "
+        "device is flooding my DHCP server?'. Read-only; empty for servers "
+        "whose agent does not run the watch, which is NOT the same as 'no "
+        "flood'."
+    ),
+    args_model=FindDHCPDiscoverSourcesArgs,
+    category="dhcp",
+    # Read-only agent telemetry; no secrets, no off-prem calls, no writes.
+    default_enabled=True,
+    module="core.dhcp",
+)
+async def find_dhcp_discover_sources(
+    db: AsyncSession, user: User, args: FindDHCPDiscoverSourcesArgs
+) -> dict[str, Any]:
+    from app.services.dhcp import discover_rates  # noqa: PLC0415
+
+    sid: uuid.UUID | None = None
+    if args.server_id:
+        try:
+            sid = uuid.UUID(args.server_id)
+        except ValueError:
+            return {"error": f"invalid server_id: {args.server_id!r}"}
+        if await db.get(DHCPServer, sid) is None:
+            return {"error": f"DHCP server {args.server_id} not found"}
+    if args.kind is not None and args.kind not in (
+        discover_rates.KIND_MAC,
+        discover_rates.KIND_RELAY,
+    ):
+        return {"error": "kind must be 'mac' or 'relay'"}
+    readings = await discover_rates.list_readings(
+        db, kind=args.kind, server_id=sid, min_per_minute=args.min_per_minute
+    )
+    out = []
+    for r in readings:
+        d = discover_rates.source_dict(r)
+        d["server_id"] = str(r.server.id)
+        d["server_name"] = r.server.name
+        d["window_end"] = d["window_end"].isoformat()
+        out.append(d)
+    return {"sources": out, "count": len(out)}
 
 
 class FindDHCPServerStatsArgs(BaseModel):
@@ -1309,3 +1417,121 @@ async def preview_dhcp_device_policy(
             "next renewal, not instantly."
         ),
     }
+
+
+class FindDHCPVendorPresetsArgs(BaseModel):
+    preset_id: str | None = Field(
+        default=None,
+        description="Limit to one preset id (for example 'unifi' or 'cisco-wlc').",
+    )
+    controllers: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Controller IPv4 addresses. With a preset_id, the option 43 value "
+            "for them is encoded and returned as plain hex."
+        ),
+    )
+
+
+@register_tool(
+    name="find_dhcp_vendor_presets",
+    permission=("read", "dhcp_scope"),
+    description=(
+        "List the bundled DHCP option 43 vendor presets (Cisco WLC, UniFi, "
+        "Ruckus) with the source each byte layout was confirmed against and the "
+        "option 60 match, if any. With preset_id and controllers, also encode "
+        "the option 43 hex an operator would otherwise build by hand. Read-only "
+        "— it changes no configuration."
+    ),
+    args_model=FindDHCPVendorPresetsArgs,
+    category="dhcp",
+    default_enabled=True,
+    module="core.dhcp",
+)
+async def find_dhcp_vendor_presets(
+    db: AsyncSession, user: User, args: FindDHCPVendorPresetsArgs
+) -> dict[str, Any]:
+    from app.services.dhcp.vendor_presets import encode_preset, get_preset, list_presets
+
+    presets = list_presets()
+    if args.preset_id:
+        preset = get_preset(args.preset_id)
+        if preset is None:
+            return {"error": "Unknown vendor preset", "preset_id": args.preset_id}
+        presets = [preset]
+    out: dict[str, Any] = {
+        "presets": [
+            {
+                "id": p.id,
+                "vendor": p.vendor,
+                "product": p.product,
+                "description": p.description,
+                "option_code": p.option_code,
+                "controllers": f"{p.min_controllers}-{p.max_controllers}",
+                "vendor_class_match": p.vendor_class_match,
+                "vendor_class_note": p.vendor_class_note,
+                "source": p.source,
+            }
+            for p in presets
+        ]
+    }
+    if args.preset_id and args.controllers:
+        try:
+            enc = encode_preset(presets[0], args.controllers)
+        except ValueError as exc:
+            out["error"] = str(exc)
+        else:
+            out["encoded"] = {"value": enc.value_hex, "byte_length": enc.byte_length}
+    return out
+
+
+# ── preview_reprovision_lease (#1287) ───────────────────────────────────────
+
+
+class PreviewReprovisionLeaseArgs(BaseModel):
+    lease_id: str = Field(description="UUID of the DHCPv4 lease to move to a static address.")
+    target_ip: str | None = Field(
+        default=None, description="Static address to check instead of the automatic pick."
+    )
+    hostname: str | None = Field(
+        default=None, description="New host name (single label); default: the lease's."
+    )
+
+
+@register_tool(
+    name="preview_reprovision_lease",
+    # Same gate as GET /dhcp/leases/{id}/reprovision/preview.
+    permission=("read", "dhcp_server"),
+    description=(
+        "Show what moving a device with a dynamic DHCPv4 lease (Kea) to a static "
+        "address would do, WITHOUT doing it: the address picked (first free in "
+        "the scope's reserved pools, else outside every dynamic pool) and why, "
+        "the reservation, the DNS records created and removed, the servers whose "
+        "lease is deleted, and when the device is expected to move. Answers "
+        "'make this device permanent' / 'move the UPS card out of the DHCP pool'. "
+        "Read-only; propose_reprovision_lease prepares the change."
+    ),
+    args_model=PreviewReprovisionLeaseArgs,
+    category="dhcp",
+    default_enabled=True,
+    module="core.dhcp",
+)
+async def preview_reprovision_lease(
+    db: AsyncSession, user: User, args: PreviewReprovisionLeaseArgs
+) -> dict[str, Any]:
+    from app.services.dhcp.reprovision import (  # noqa: PLC0415
+        ReprovisionError,
+        preview_reprovision,
+    )
+
+    try:
+        lease_uuid = uuid.UUID(args.lease_id)
+    except ValueError:
+        return {"error": f"Invalid lease id {args.lease_id!r}"}
+    try:
+        plan = await preview_reprovision(
+            db, lease_uuid, target_ip=args.target_ip, hostname=args.hostname
+        )
+    except ReprovisionError as exc:
+        return {"error": exc.detail, "status": exc.status_code}
+    return plan.as_dict()

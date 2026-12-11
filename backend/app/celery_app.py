@@ -150,7 +150,8 @@ class SpatiumCelery(Celery):
     own dispatch rate. Workers were never affected (``task_join_will_block``
     already skips the subscribe inside a worker).
 
-    Results are still stored by the worker and read the same way. A ``.get()``
+    Results a task stores (only those that opt in since #5068) are still
+    stored by the worker and read the same way. A ``.get()``
     still works: it subscribes on demand (``add_pending_result``) and checks
     the stored meta first, so a result published before it subscribed is not
     missed. Only the Redis backend (and its Sentinel subclass) is changed; other
@@ -174,6 +175,7 @@ celery_app = SpatiumCelery(
         "app.tasks.dns",
         "app.tasks.blocklist_refresh_sweep",
         "app.tasks.dns_pull",
+        "app.tasks.dns_scheduled_changes",
         "app.tasks.looking_glass",
         "app.tasks.dhcp_health",
         "app.tasks.dhcp_lease_cleanup",
@@ -211,10 +213,12 @@ celery_app = SpatiumCelery(
         "app.tasks.proxmox_sync",
         "app.tasks.opnsense_sync",
         "app.tasks.panos_sync",
+        "app.tasks.ddi_mirror_sync",
         "app.tasks.fortinet_sync",
         "app.tasks.meraki_sync",
         "app.tasks.tailscale_sync",
         "app.tasks.netbird_sync",
+        "app.tasks.vsphere_sync",
         "app.tasks.unifi_sync",
         "app.tasks.block_sync",
         "app.tasks.cloud_sync",
@@ -240,6 +244,7 @@ celery_app = SpatiumCelery(
         "app.tasks.wol_scheduler",
         "app.tasks.wol_calendar",
         "app.tasks.agent_bundles",
+        "app.tasks.dhcp_agent_bundles",
     ],
 )
 
@@ -249,6 +254,12 @@ celery_app.conf.update(
     result_serializer="json",
     timezone="UTC",
     enable_utc=True,
+    # #5068 — store no task result by default. Nothing reads a beat sweep's
+    # return value, and a result-backend outage (Redis Sentinel with no master)
+    # otherwise fails every no-op run with BackendStoreError. A task whose
+    # result IS polled opts back in with ``ignore_result=False``
+    # (``update_oui_database_now``, read by ``GET /settings/oui/refresh/{id}``).
+    task_ignore_result=True,
     task_acks_late=True,  # Required for idempotency — task not acked until complete
     task_reject_on_worker_lost=True,
     worker_prefetch_multiplier=1,
@@ -263,6 +274,7 @@ celery_app.conf.update(
         "app.tasks.dns.*": {"queue": "dns"},
         "app.tasks.blocklist_refresh_sweep.*": {"queue": "dns"},
         "app.tasks.dns_pull.*": {"queue": "dns"},
+        "app.tasks.dns_scheduled_changes.*": {"queue": "dns"},
         "app.tasks.dhcp_health.*": {"queue": "dhcp"},
         "app.tasks.dhcp_lease_cleanup.*": {"queue": "dhcp"},
         "app.tasks.dhcp_mac_blocks.*": {"queue": "dhcp"},
@@ -296,11 +308,13 @@ celery_app.conf.update(
         "app.tasks.proxmox_sync.*": {"queue": "default"},
         "app.tasks.opnsense_sync.*": {"queue": "default"},
         "app.tasks.panos_sync.*": {"queue": "default"},
+        "app.tasks.ddi_mirror_sync.*": {"queue": "default"},
         "app.tasks.fortinet_sync.*": {"queue": "default"},
         "app.tasks.meraki_sync.*": {"queue": "default"},
         "app.tasks.block_sync.*": {"queue": "default"},
         "app.tasks.tailscale_sync.*": {"queue": "default"},
         "app.tasks.netbird_sync.*": {"queue": "default"},
+        "app.tasks.vsphere_sync.*": {"queue": "default"},
         "app.tasks.unifi_sync.*": {"queue": "default"},
         "app.tasks.cloud_sync.*": {"queue": "default"},
         "app.tasks.snmp_poll.*": {"queue": "default"},
@@ -339,6 +353,8 @@ celery_app.conf.update(
         # latency-bound ipam/dns/dhcp work, and so an operator can give
         # them a dedicated worker (concurrency 1, its own memory cap).
         "app.tasks.agent_bundles.*": {"queue": "bundles"},
+        # #1111 — DHCP agent bundle renders share the bundles queue.
+        "app.tasks.dhcp_agent_bundles.*": {"queue": "bundles"},
     },
     beat_schedule={
         # #1111 — every 30 s, enqueue a render for any enabled agent-based
@@ -347,6 +363,13 @@ celery_app.conf.update(
         # one after commit; this is the belt and braces for a lost broker
         # message or a worker restart mid-render, bounding staleness to
         # one tick — the class of the long-poll's own 12 s wake tick.
+        # #1111 — DHCP: every 15 s, render any agent server whose stored
+        # bundle is missing, behind its dirty sequence or older than
+        # ``dhcp_agent_bundle_refresh_seconds``.
+        "dhcp-agent-bundle-sweep": {
+            "task": "app.tasks.dhcp_agent_bundles.render_stale_sweep",
+            "schedule": schedule(run_every=15.0),
+        },
         "dns-agent-bundle-sweep": {
             "task": "app.tasks.agent_bundles.render_missing_sweep",
             "schedule": schedule(run_every=30.0),
@@ -361,6 +384,12 @@ celery_app.conf.update(
         "dns-agent-stale-sweep": {
             "task": "app.tasks.dns.agent_stale_sweep",
             "schedule": schedule(run_every=60.0),
+        },
+        # Every 30 s, run the DNS record changes an operator scheduled for a
+        # set time (#4830).
+        "dns-scheduled-changes": {
+            "task": "app.tasks.dns_scheduled_changes.run_due",
+            "schedule": schedule(run_every=30.0),
         },
         # Every 60 s, replay agentless DNS record ops a transient provider
         # error rescheduled (#1538) — agentless servers have no agent
@@ -567,10 +596,12 @@ celery_app.conf.update(
             "task": "app.tasks.log_partitions.maintain_log_partitions",
             "schedule": schedule(run_every=15 * 60.0),
         },
-        # Hourly (:05 UTC) prune of the agent ingest receipts (#1077), the
-        # replay-dedupe state for those same pushes. A crontab, not a 24 h
-        # interval: beat keeps no state, so every restart reset that timer
-        # and the prune went days unrun (#4174). The DELETE is idempotent.
+        # Hourly (:05 UTC) prune of the agent ingest receipts (#1077) plus
+        # terminal outbox / record-op / config-op rows (#1254). The log
+        # tables themselves are retired by the partition task above. A
+        # crontab, not a 24 h interval: beat keeps no state, so every
+        # restart reset that timer and the prune went days unrun (#4174).
+        # The DELETE is idempotent.
         "log-entries-prune": {
             "task": "app.tasks.prune_logs.prune_log_entries",
             "schedule": crontab(minute=5),
@@ -681,6 +712,13 @@ celery_app.conf.update(
             "task": "app.tasks.panos_sync.sweep_panos_firewalls",
             "schedule": schedule(run_every=30.0),
         },
+        # Commercial-DDI live mirror (#4729) — same 30 s beat, per-target
+        # interval gate (default 15 min: it is bulk data). Gated overall by the
+        # ``migration.ddi_mirror`` module.
+        "ddi-mirror-sync-sweep": {
+            "task": "app.tasks.ddi_mirror_sync.sweep_ddi_mirror_targets",
+            "schedule": schedule(run_every=30.0),
+        },
         # Fortinet FortiGate (#606) — same 30 s beat, per-firewall interval
         # gate. Gated overall by the ``integrations.fortinet`` module.
         "fortinet-sync-sweep": {
@@ -719,6 +757,12 @@ celery_app.conf.update(
         # Gated overall by the ``integrations.netbird`` module.
         "netbird-sync-sweep": {
             "task": "app.tasks.netbird_sync.sweep_netbird_instances",
+            "schedule": schedule(run_every=30.0),
+        },
+        # VMware vSphere (#4740) — same 30 s beat, per-vCenter interval gate.
+        # Gated overall by the ``integrations.vsphere`` module.
+        "vsphere-sync-sweep": {
+            "task": "app.tasks.vsphere_sync.sweep_vsphere_targets",
             "schedule": schedule(run_every=30.0),
         },
         # UniFi — same 30 s beat, per-controller interval gate.

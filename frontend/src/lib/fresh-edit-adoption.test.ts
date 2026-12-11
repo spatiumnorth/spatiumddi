@@ -26,6 +26,8 @@ const ALLOWED: Record<string, string> = {
   "pages/dhcp/DHCPPage.tsx":
     "scope / static / client-class dialogs: not in #4379's list; follow-up",
   "pages/appliance/FirewallTab.tsx": "not in #4379's list; follow-up",
+  "pages/appliance/NetworkInterfacesSection.tsx":
+    "the API replaces the whole set by name (no row id), so save re-reads the current set, merges only the edited entry, and refuses when that entry changed or a new name was taken since the dialog opened (#4428)",
 };
 
 // Every Edit dialog #4379 moved onto FreshEdit: each must keep using it even

@@ -1,7 +1,7 @@
 """Backup + factory-reset read tools for the Operator Copilot
 (issues #117 + #116 + #702).
 
-Six read-only tools, all superadmin-only because the surface
+Seven read-only tools, all superadmin-only because the surface
 exposes destination configs (even with secrets redacted, the
 target name + kind + path/bucket/host is sensitive metadata):
 
@@ -24,6 +24,8 @@ target name + kind + path/bucket/host is sensitive metadata):
 * ``get_restore_drill_readiness`` — the rollup that answers "can
   I restore this install right now, and how do I know?" per
   target, without reading the whole history.
+* ``get_pre_upgrade_snapshot`` — the snapshot the migrate step took
+  before the last schema-changing upgrade, and the step's last outcome (#5101).
 * ``get_backup_health`` — per target: is the schedule actually
   producing backups? Failed / stale / stuck, decided by the same
   function as the ``backup_failed`` / ``backup_stale`` alerts (#1262).
@@ -248,6 +250,17 @@ async def list_backup_archives_at_target(
 
     try:
         driver = get_destination(target.kind)
+        # #5435 — a kind with no listing verb returns [] on purpose; that is
+        # not "no archives", so say it cannot list.
+        if driver.inherently_write_only:
+            return {
+                "error": (
+                    f"SpatiumDDI cannot list the archives at target {target.name!r} "
+                    f"({target.kind}): the receiver has no listing verb, so an empty "
+                    "list would not mean it holds none."
+                ),
+                "last_run_filename": target.last_run_filename,
+            }
         plain_config = decrypt_config_secrets(driver, target.config)
         archives = await driver.list_archives(config=plain_config)
     except SecretFieldError as exc:
@@ -553,3 +566,39 @@ async def get_backup_health(db: AsyncSession, user: User, args: BackupHealthArgs
         "failed": sum(1 for h in rows if h.failed),
         "stale": sum(1 for h in rows if h.stale),
     }
+
+
+# ── get_pre_upgrade_snapshot ──────────────────────────────────────────
+
+
+class PreUpgradeSnapshotArgs(BaseModel):
+    pass
+
+
+@register_tool(
+    name="get_pre_upgrade_snapshot",
+    permission="superadmin",
+    description=(
+        "The database snapshot the migrate step took before the last upgrade "
+        "that changed the schema (#5101), and what that step did (superadmin "
+        "only). 'status' is the last run: state (ok / failed / skipped) with "
+        "the reason or error, and the schema heads it saw. 'snapshots' lists "
+        "the archive on disk with its filename, size, the schema head it "
+        "holds (from_head), the head it was taken for (to_head) and the "
+        "releases. Use for 'is there a snapshot to go back to?' or 'did the "
+        "pre-upgrade snapshot work?'. Read-only; returns no file contents."
+    ),
+    args_model=PreUpgradeSnapshotArgs,
+    category="admin",
+)
+async def get_pre_upgrade_snapshot(
+    db: AsyncSession, user: User, args: PreUpgradeSnapshotArgs
+) -> dict[str, Any]:
+    gate = _superadmin_gate(user)
+    if gate:
+        return gate
+    import asyncio  # noqa: PLC0415
+
+    from app.services.backup.pre_upgrade import read_status  # noqa: PLC0415
+
+    return await asyncio.to_thread(read_status)

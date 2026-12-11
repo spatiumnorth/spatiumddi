@@ -1,3 +1,4 @@
+import { armRemovalFocus } from "@/components/ui/focus-return";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -71,6 +72,7 @@ const BACKUP_DESTINATION_KEYS = [
   "server",
   "url",
   "endpoint_url",
+  "account_name",
 ];
 
 const TRANSPORT_REASK_HINT =
@@ -115,7 +117,7 @@ function transportReask(
 ): string {
   const weaker = transportLevel(kind, edited) < transportLevel(kind, stored);
   const keys =
-    kind === "scp" &&
+    (kind === "scp" || kind === "git") &&
     String(edited.known_hosts ?? "") !== String(stored?.known_hosts ?? "");
   return weaker || keys ? "changed" : "";
 }
@@ -130,6 +132,7 @@ const NUMERIC_CONFIG_FIELDS = new Set([
   "uid",
   "gid",
   "timeout_s",
+  "max_archive_mb",
 ]);
 
 function typedConfig(config: Record<string, string>): Record<string, unknown> {
@@ -370,6 +373,7 @@ function TargetRow({
                   `Delete target "${target.name}"? Archives stored at the destination are NOT deleted.`,
                 )
               ) {
+                armRemovalFocus();
                 deleteMut.mutate();
               }
             }}
@@ -403,6 +407,7 @@ function TargetRow({
       )}
       {testMut.data?.ok && (
         <div
+          role="status"
           className={`border-t px-3 py-1.5 text-xs ${
             testMut.data.warning
               ? "bg-amber-500/5 text-amber-700 dark:text-amber-300"
@@ -420,6 +425,7 @@ function TargetRow({
       )}
       {runMut.data && (
         <div
+          role={runMut.data.success ? "status" : "alert"}
           className={`border-t px-3 py-1.5 text-xs ${
             runMut.data.success
               ? "bg-emerald-500/5 text-emerald-700 dark:text-emerald-300"
@@ -457,7 +463,11 @@ function TargetRow({
         </div>
       )}
       {expanded && (
-        <ArchiveList targetId={target.id} onAfterChange={onAfterChange} />
+        <ArchiveList
+          targetId={target.id}
+          lastRunFilename={target.last_run_filename}
+          onAfterChange={onAfterChange}
+        />
       )}
     </div>
   );
@@ -465,16 +475,23 @@ function TargetRow({
 
 function ArchiveList({
   targetId,
+  lastRunFilename,
   onAfterChange,
 }: {
   targetId: string;
+  lastRunFilename?: string | null;
   onAfterChange: () => void;
 }) {
   const qc = useQueryClient();
   const q = useQuery({
     queryKey: ["backup-target-archives", targetId],
     queryFn: () => backupTargetsApi.listArchives(targetId),
+    // 409 = this kind cannot list (#5435); asking again changes nothing.
+    retry: false,
   });
+  const cannotList =
+    (q.error as { response?: { status?: number } } | null)?.response?.status ===
+    409;
   const deleteMut = useMutation({
     mutationFn: (filename: string) =>
       backupTargetsApi.deleteArchive(targetId, filename),
@@ -518,6 +535,19 @@ function ArchiveList({
         <div className="text-muted-foreground">
           <Loader2 className="mr-1 inline h-3 w-3 animate-spin" />
           Loading…
+        </div>
+      ) : cannotList ? (
+        // #5435 — a destination kind with no listing verb: not an empty
+        // destination, so do not draw the empty sentence.
+        <div role="note" className="break-words text-muted-foreground">
+          {formatApiError(q.error, "this destination cannot be listed")}
+          {lastRunFilename && (
+            <>
+              {" "}
+              Last archive written:{" "}
+              <code className="font-mono">{lastRunFilename}</code>
+            </>
+          )}
         </div>
       ) : q.isError ? (
         <FormError className="break-words text-destructive">
@@ -593,6 +623,7 @@ function ArchiveList({
                     type="button"
                     onClick={() => {
                       if (confirm(`Delete archive ${a.filename}?`)) {
+                        armRemovalFocus();
                         deleteMut.mutate(a.filename);
                       }
                     }}
@@ -1035,9 +1066,32 @@ function TargetFormModal({
   const askPlaceholder = transportOnly
     ? TRANSPORT_REASK_PLACEHOLDER
     : reask.placeholder;
+  // A stored secret of another auth mode than the one being entered is taken
+  // away on save (#5151: an Azure connection string left for an account key),
+  // so it is not asked for; the API drops it the same way.
+  const authModes = kindMeta?.secret_alternatives ?? [];
+  const enteredModes = authModes.filter((alt) =>
+    alt.some((n) => (config[n] ?? "").trim()),
+  );
+  // Likewise a secret the kind's current field value leaves unused (HTTPS
+  // PUT's credential under auth "none", #5434).
+  const unusedByField = (name: string) =>
+    (kindMeta?.unused_secrets_when ?? []).some(
+      (r) =>
+        r.secrets.includes(name) &&
+        (String(config[r.field] ?? "")
+          .trim()
+          .toLowerCase() || r.default) === r.value,
+    );
+  const droppedByMode = (name: string) =>
+    unusedByField(name) ||
+    (enteredModes.length === 1 &&
+      !enteredModes[0].includes(name) &&
+      authModes.some((alt) => alt.includes(name)));
   const mustEnter = (name: string) =>
     mode === "edit" &&
     reask.asks(Boolean(existing?.config?.[name])) &&
+    !droppedByMode(name) &&
     !(config[name] ?? "").trim();
   const missingSecret = secretFieldNames.some(mustEnter);
   // A kind with no listing and no delete is write-only whatever the

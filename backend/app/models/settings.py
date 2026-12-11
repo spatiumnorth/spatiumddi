@@ -457,6 +457,9 @@ class PlatformSettings(Base):
         Boolean, nullable=False, default=False
     )
     integration_meraki_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    integration_vsphere_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
 
     # Trash retention — high-blast-radius IPAM/DNS/DHCP rows are soft-
     # deleted (``deleted_at`` set) and the nightly purge sweep hard-
@@ -630,10 +633,12 @@ class PlatformSettings(Base):
     # ── Daily digest (issue #90 Phase 2) ────────────────────────────
     # When True, a Celery beat job once per day rolls up the previous
     # 24 h of audit / alert / lease activity, sends it to the highest-
-    # priority enabled AIProvider for an executive summary, and pushes
-    # the result through the existing audit-forward targets (filter on
+    # priority enabled AIProvider for an executive summary, and sends
+    # the result as an ``info`` payload of resource type ``ai.digest`` to
+    # the enabled audit-forward targets whose own ``min_severity`` and
+    # ``resource_types`` filters accept it (#5194); filter on
     # ``resource_types: ["ai.digest"]`` to route it separately from
-    # alerts). Default off — operators turn it on once they've put an
+    # alerts. Default off — operators turn it on once they've put an
     # SMTP / webhook target in place.
     ai_daily_digest_enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default=sa_text("false")

@@ -1,3 +1,5 @@
+import { armRemovalFocus } from "@/components/ui/focus-return";
+import { ListEmpty } from "@/components/ui/list-read-error";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight, Pencil, Plus, Trash2 } from "lucide-react";
@@ -322,7 +324,7 @@ export function CommunitiesTab({ asnId }: { asnId: string }) {
     perms.can("delete", "manage_asns"),
     "Requires delete permission on ASNs",
   );
-  const { data: communities = [] } = useQuery({
+  const { data: communities = [], error: communitiesError } = useQuery({
     queryKey: ["asn-communities", asnId],
     queryFn: () => asnsApi.listCommunities(asnId),
   });
@@ -449,7 +451,9 @@ export function CommunitiesTab({ asnId }: { asnId: string }) {
       {/* Per-ASN communities. */}
       {communities.length === 0 ? (
         <p className="rounded-lg border p-8 text-center text-sm text-muted-foreground">
-          No communities defined for this ASN yet.
+          <ListEmpty error={communitiesError} what="the communities">
+            No communities defined for this ASN yet.
+          </ListEmpty>
         </p>
       ) : (
         <div className="rounded-lg border">
@@ -517,6 +521,7 @@ export function CommunitiesTab({ asnId }: { asnId: string }) {
                                   `Delete community "${c.value}"? This cannot be undone.`,
                                 )
                               ) {
+                                armRemovalFocus();
                                 deleteMut.mutate(c.id);
                               }
                             }}

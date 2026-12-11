@@ -1,3 +1,5 @@
+import { mergeMapsIntoDiff, StaleKeysError } from "@/lib/keyedMerge";
+import { armRemovalFocus } from "@/components/ui/focus-return";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -24,6 +26,7 @@ import { useModuleOn } from "@/hooks/useModuleOn";
 import { useFreshRow, changedFields } from "@/hooks/useFreshRow";
 import { FreshRowError } from "@/components/FreshRowError";
 import { FormError } from "@/components/ui/form-error";
+import { tabListProps, tabProps } from "@/components/ui/tabs";
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
@@ -274,7 +277,10 @@ function TemplateEditor({
           </FormError>
         )}
 
-        <div className="flex flex-wrap gap-1 border-b">
+        <div
+          className="flex flex-wrap gap-1 border-b"
+          {...tabListProps("Template sections")}
+        >
           {(
             [
               ["general", "General"],
@@ -292,6 +298,7 @@ function TemplateEditor({
                 <button
                   key={k}
                   type="button"
+                  {...tabProps("ipamtemplate", k, tab === k)}
                   onClick={() => !disabled && setTab(k)}
                   disabled={disabled}
                   className={`-mb-px border-b-2 px-3 py-1.5 text-sm transition-colors ${
@@ -660,8 +667,10 @@ export function ReapplyConfirmModal({
           </p>
           {result.cap_reached && (
             <p className="text-amber-600">
-              More instances exist than the 200 handled per call; run Reapply
-              again for the rest.
+              {result.instances_remaining} instance
+              {result.instances_remaining === 1 ? " was" : "s were"} not
+              reached: each run changes at most 200. Run Reapply again to
+              continue; it passes over the instances already stamped.
             </p>
           )}
           {result.skipped.length > 0 && (
@@ -694,8 +703,9 @@ export function ReapplyConfirmModal({
           <code className="mx-1">force=True</code>, overwriting any operator
           overrides of the template&apos;s fields. Tags and custom fields are
           merged: the template&apos;s keys are set, and keys the template does
-          not hold are kept. Capped at 200 instances per call. An instance whose
-          child layout cannot be carved is skipped and left as it was.
+          not hold are kept. One run changes at most 200 instances; run it again
+          for the rest. An instance whose child layout cannot be carved is
+          skipped and left as it was.
         </p>
         <p>
           Type the template name to confirm:{" "}
@@ -791,15 +801,40 @@ export function IPAMTemplatesPage() {
   });
 
   const updateMut = useMutation({
-    mutationFn: ({ id, body }: { id: string; body: IPAMTemplateUpdate }) =>
-      ipamApi.updateTemplate(id, body),
+    mutationFn: async ({
+      id,
+      body,
+      base,
+    }: {
+      id: string;
+      body: IPAMTemplateUpdate;
+      base: IPAMTemplate;
+    }) => {
+      // The API replaces the whole tags / custom_fields map it is sent:
+      // apply only the keys this dialog changed onto what is stored now
+      // (#5375, the #5084 merge).
+      const diff = body as Record<string, unknown>;
+      const mine = {
+        tags: body.tags as Record<string, unknown> | undefined,
+        custom_fields: body.custom_fields as
+          | Record<string, unknown>
+          | undefined,
+      };
+      await mergeMapsIntoDiff(diff, base, mine, () => ipamApi.getTemplate(id));
+      if (Object.keys(diff).length === 0) return null;
+      return ipamApi.updateTemplate(id, body);
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["ipam-templates"] });
       setEditor(null);
       setEditorErr("");
     },
     onError: (err: unknown) => {
-      setEditorErr(formatApiError(err, String(err)));
+      setEditorErr(
+        err instanceof StaleKeysError
+          ? err.message
+          : formatApiError(err, String(err)),
+      );
     },
   });
 
@@ -863,7 +898,7 @@ export function IPAMTemplatesPage() {
         setEditor(null);
         return;
       }
-      updateMut.mutate({ id: base.id, body: diff });
+      updateMut.mutate({ id: base.id, body: diff, base });
       return;
     }
     createMut.mutate(payload);
@@ -1025,8 +1060,10 @@ export function IPAMTemplatesPage() {
                           confirm(
                             `Delete template "${t.name}"? Applied instances are not removed; their applied_template_id is cleared.`,
                           )
-                        )
+                        ) {
+                          armRemovalFocus();
                           deleteMut.mutate(t.id);
+                        }
                       }}
                       className="rounded-md border px-2 py-1 text-xs text-muted-foreground hover:text-destructive hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
                       aria-label={`Delete template ${t.name}`}

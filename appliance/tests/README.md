@@ -28,6 +28,7 @@ helm or a cluster.
 | `test_k3s_kubelet_eviction.py` | `config.yaml`'s kubelet args give the kubelet a `memory.available` eviction threshold beside k3s's restated disk floors, a short pressure-transition period and node reserves (#1124) |
 | `test_install_ntp_decline.py` | Blanking the installer's **Time source** really disabling NTP — the rendered on-target `chrony.conf` plus firstboot's explicit-decline sentinel (#1002) |
 | `test_snmp_agentx_probe.py` | `spatiumddi-snmp-reload`'s config probe running on a throwaway AgentX socket, so it never takes the live snmpd's `/run/agentx/master` (and lldpd's LLDP-MIB registration) — against a stub and, when installed, the real `snmpd` (#2154) |
+| `test_live_banner_root_lock.py` | The live installer's login banner and root hash staying off installed systems: the copy excluding `/etc/motd`, the scrub before the `/etc` snapshot, and host patch 004 cleaning existing installs |
 | `test_live_session_sudoers.py` | The live ISO's session sudoers rule staying off installed systems: live-config's account components removed from the image, the installer's excludes, `spatium-etc-reconcile`'s exact-content cleanup, and `user` / `debian` reserved as admin usernames |
 | `test_preseed_lint.py` | `spatium-install --check-preseed` linter |
 | `test_preseed_security.py` | The #549 preseed installer's security guards (#581) |

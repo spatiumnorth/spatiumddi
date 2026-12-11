@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { Link, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -364,12 +365,12 @@ export function AsnDetailPage() {
         </div>
 
         {refreshMut.isError && (
-          <div className="mt-2 text-xs text-destructive">
+          <div role="alert" className="mt-2 text-xs text-destructive">
             {errMsg(refreshMut.error, "WHOIS refresh failed")}
           </div>
         )}
         {refreshRpkiMut.isError && (
-          <div className="mt-2 text-xs text-destructive">
+          <div role="alert" className="mt-2 text-xs text-destructive">
             {errMsg(refreshRpkiMut.error, "RPKI refresh failed")}
           </div>
         )}
@@ -381,11 +382,15 @@ export function AsnDetailPage() {
           </div>
         )}
 
-        <div className="mt-4 -mb-px flex gap-1 border-b">
+        <div
+          className="mt-4 -mb-px flex gap-1 border-b"
+          {...tabListProps("ASN sections")}
+        >
           {TABS.map(([key, label]) => (
             <button
               key={key}
               type="button"
+              {...tabButtonProps(tab === key)}
               onClick={() => setTab(key)}
               className={`-mb-px border-b-2 px-3 py-1.5 text-sm ${
                 tab === key

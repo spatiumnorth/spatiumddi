@@ -13,6 +13,7 @@
 <p align="center">
   <a href="https://github.com/spatiumnorth/spatiumddi/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/spatiumnorth/spatiumddi/ci.yml?branch=main&label=CI" alt="CI"/></a>
   <a href="https://github.com/spatiumnorth/spatiumddi/security/code-scanning"><img src="https://img.shields.io/badge/security-CodeQL-1f6feb" alt="CodeQL"/></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/spatiumnorth/spatiumddi"><img src="https://api.scorecard.dev/projects/github.com/spatiumnorth/spatiumddi/badge" alt="OpenSSF Scorecard"/></a>
   <a href="https://github.com/spatiumnorth/spatiumddi/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-blue.svg" alt="License"/></a>
   <a href="https://www.spatiumddi.com"><img src="https://img.shields.io/badge/docs-spatiumddi.com-informational" alt="Docs"/></a>
   <img src="https://img.shields.io/badge/status-release%20candidate-blue" alt="Status"/>
@@ -253,8 +254,8 @@ doesn't own.
 | ⌨️ | **Keyboard shortcuts** | `?` opens a help overlay listing every binding, rendered from one shared map rather than a hand-written copy that goes stale — the global-search handler and its trigger keycap both read the same definition, so retuning a combo moves the handler, the keycap and the help together · stands down inside text inputs and won't stack over an open dialog |
 | 🔖 | **Saved views** | per-user named filter / sort / column presets — *"every circuit with this provider whose term expires inside 90 days"* becomes one click · set a default per page · personal-only, never shared across users · wired into the Services / Circuits / Sites / Certificates list pages today; other pages opt in with two props |
 | 🪝 | **Typed-event webhooks** | 144 typed events (39 resource namespaces × 3 verbs + 27 special-cased names) · HMAC-SHA256 signed · outbox-backed retry with backoff + dead-letter |
-| 🐛 | **Diagnostics — captured uncaught exceptions** | every uncaught Python exception across API + Celery lands in a queryable `internal_error` table with **fingerprint dedup** (sha256 of class + top-2 frames), occurrence counter, last-seen-at bumping, redaction of headers + secret-shaped payload fields, `context_json` blob capped at 16 KB · admin viewer at `/admin/diagnostics/errors` with Acknowledge / Suppress (1 h / 1 d / 1 w) / Delete / **Submit-bug** (pre-filled GitHub-issue template URL) actions · daily prune sweep against the configured retention window |
-| 🏷 | **Platform-wide tags + filter** | `tags JSONB` columns across IPAM (spaces / blocks / subnets / IPs) · Network modeling (ASNs / VRFs / circuits / services / overlays / customers / sites / providers) · DNS (zones / records) · DHCP (scopes / pools / statics) · `?tag=` filter on every REST list endpoint with multi-tag AND/OR semantics · `/api/v1/tags/autocomplete` ranked by occurrence · tag chips on every list view + clickable pills on the IP detail modal that navigate to a filtered IPAM view |
+| 🐛 | **Diagnostics — captured uncaught exceptions** | every uncaught Python exception across API + Celery lands in a queryable `internal_error` table with **fingerprint dedup** (sha256 of class + top-2 frames), occurrence counter, last-seen-at bumping, redaction of headers + secret-shaped payload fields, `context_json` blob capped at 16 KB · admin viewer at `/admin/diagnostics/errors` with Acknowledge / Suppress (24 h from the viewer, 1–720 h through the API) / Delete / **Submit-bug** (pre-filled GitHub-issue template URL) actions · daily prune sweep against the configured retention window |
+| 🏷 | **Platform-wide tags + filter** | `tags JSONB` columns across IPAM (spaces / blocks / subnets / IPs) · Network modeling (ASNs / VRFs / circuits / services / overlays / customers / sites / providers) · DNS (zones / records) · DHCP (scopes / statics; pools carry no tags) · `?tag=` filter on the REST list endpoints that take it (not customers, sites or providers, which ignore it) with multi-tag AND/OR semantics · `/api/v1/tags/keys` and `/tags/values` for the typeahead, covering the filtered tables · tag chips on every list view + clickable pills on the IP detail modal that navigate to a filtered IPAM view |
 | 🔏 | **TLS certificate monitoring** | auto-discover certs serving from managed DNS A/AAAA records + IPAM `web` / `api` / `lb` roles · full-chain probe (leaf → intermediate(s) → root) via pyOpenSSL · expiring / chain-invalid / SAN-mismatch / unreachable / changed alerts · Network → Certificates page + Domain / DNS-zone Certs tabs · "Certs expiring ≤30d" dashboard KPI |
 | 🔐 | **ACME DNS-01 provider** | `acme-dns`-compatible — certbot / lego / acme.sh issue public certs (wildcards included) |
 | 🔐 | **ACME embedded client** | hand-rolled RFC 8555 — auto-issue a CA-trusted Let's Encrypt cert for SpatiumDDI's own Web UI · DNS-01 over managed + cloud zones · HTTP-01 · manual-TXT fallback · 12 h auto-renewal |
@@ -452,9 +453,10 @@ Operators get a real Kubernetes node without managing one.
 
 Browse to `https://<appliance-ip>/`. Accept the self-signed
 cert warning (you'll replace it through **Appliance → Fleet →
-Web UI Certificate** as soon as you're logged in). Sign in with
-`admin / admin` — you'll be forced to set a real password on
-first login.
+Web UI Certificate** as soon as you're logged in). Sign in as
+`admin` with the web UI password you set in the installer; there is
+no forced change. (Only if the installer could not hash that password
+does the node start on `admin / admin` and ask for a new one.)
 
 The default port is `:443` (HTTPS); `:80` redirects to it. If
 you replace the cert with Let's Encrypt or a corp-CA cert, the
@@ -482,9 +484,11 @@ register with the control plane. Two ways to provide it:
 IPMI / serial console.
 
 1. On the control plane, open **Appliance → Fleet → Pairing codes** and
-   click **New pairing code**. Pick the agent kind (DNS /
-   DHCP / DNS + DHCP for combined boxes), an optional server
-   group, and an expiry (15 min default).
+   click **New pairing code**. Pick a flavour (Ephemeral or
+   Persistent), an expiry (15 min default for ephemeral), and for
+   persistent codes a max-claims limit, plus an optional note.
+   Codes carry no agent kind or server group; assign roles from
+   the Fleet tab after the node is approved.
 2. The UI shows an 8-digit code with a live countdown.
 3. On the agent appliance's installer, pick "Pairing code"
    at the **Bootstrap method** prompt and type the 8 digits.
@@ -605,10 +609,11 @@ agents.
 - **Maintenance** — maintenance-mode toggle (drains DNS / DHCP traffic
   before host work) plus reboot / shutdown with confirmation.
   *(Appliance host only.)*
-- **Network & Host** — hostname, DNS resolvers, IPv4 / IPv6 mode (DHCP
-  or static), the nftables drop-in editor, SSH-key upload, proxy
-  config, console-mode selector, and a reboot-pending banner.
-  *(Appliance host only.)*
+- **Network & Host** — hostname, host addresses, uptime and version
+  (read-only), the Control-plane VIP (MetalLB) card, the Boot console
+  selector, and a reboot-pending banner. The host's DNS resolvers, apt
+  proxy and SSH keys are sections of **Fleet**, and the nftables policy
+  is the **Firewall** tab. *(Appliance host only.)*
 
 The **console cockpit** on the appliance's physical or serial console
 shows a 6-box KPI ribbon (cluster / etcd / Postgres / API / platform /
@@ -649,6 +654,7 @@ cp .env.example .env
 #   POSTGRES_PASSWORD=<set this>
 #   SECRET_KEY=$(openssl rand -hex 32)
 #   DNS_AGENT_KEY=$(openssl rand -hex 32)   # needed if running the DNS container
+#   DHCP_AGENT_KEY=$(openssl rand -hex 32)  # needed if running the DHCP container
 docker compose pull
 docker compose run --rm migrate
 docker compose up -d
@@ -730,7 +736,7 @@ docker compose --profile dns-bind9 --profile dhcp up -d  # BIND9 + DHCP
 
 Or set `COMPOSE_PROFILES=dns-bind9,dhcp` in your `.env` so plain `docker compose up -d` enables both automatically.
 
-That starts `dns-bind9` bound to host port `1053` (udp + tcp), `dns-powerdns` on `5453`, or `dns-technitium` on `6053`. The agent registers with the control plane automatically using `DNS_AGENT_KEY` from your `.env` and appears in the UI under **DNS → Server Groups**.
+That starts `dns-bind9` bound to host port `1053` (udp + tcp), `dns-powerdns` on `5453`, or `dns-technitium` on `6053`. The agent registers with the control plane automatically using `DNS_AGENT_KEY` from your `.env` (the DHCP server needs `DHCP_AGENT_KEY` set the same way, or the control plane answers its registration with 503) and appears in the UI under **DNS → Server Groups**.
 
 > **Upgrading from a release that used port 5353?** The DNS host port default changed from `5353` to `1053` in release `2026.05.11-1` because 5353 is the well-known mDNS port and collides with avahi (default-on in Ubuntu desktop / Fedora / most lab distros). Either point your clients at the new port (`dig -p 1053 …`), or pin the old behaviour with `DNS_HOST_PORT=5353` in your `.env` and recreate the container.
 
@@ -939,6 +945,7 @@ Full docs at **[www.spatiumddi.com](https://www.spatiumddi.com)** — republishe
 | [BGP Looking Glass](docs/features/LOOKING_GLASS.md) | Receive-only GoBGP collector, Sessions + Routes grids, IPAM / ASN / VRF linkage, `bgp_lg_*` alerts |
 | [E911 dispatchable location](docs/features/E911.md) | SpatiumDDI as a Location Information Server — ERLs, bindings, HELD / PIDF-LO, DHCP options 99 / 123 |
 | [Operator Copilot](docs/features/COPILOT.md) | Provider failover, per-provider prompts and tool allowlists, the tool registry, MCP endpoint, chat surface, reliability guards, token caps |
+| [Verifying a release](docs/deployment/RELEASE_VERIFICATION.md) | `cosign verify` for images and the Helm chart, signed SBOMs, build provenance — keyless, with the exact certificate identity |
 | [Privacy](docs/PRIVACY.md) | The privacy statement, and the normative table of every outbound connection the software can make — its default and what it sends |
 
 ---

@@ -1,11 +1,16 @@
-import { armRemovalFocus } from "@/components/ui/focus-return";
+import {
+  armRemovalFocus,
+  handOffFocusOnRemove,
+} from "@/components/ui/focus-return";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { countNoun } from "@/lib/count-noun";
-import { ListReadError } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { ServerDeleteAgentNote } from "@/pages/serverDeleteAgentNote";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { humanTime } from "../network/_shared";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useStickyLocation } from "@/lib/stickyLocation";
+import { useAutoSelectOnly } from "@/lib/useAutoSelectOnly";
 import {
   useMutation,
   useQueries,
@@ -62,6 +67,7 @@ import { ServicesUsingButton } from "@/components/ServicesUsingButton";
 import { CreateServerGroupModal } from "./CreateServerGroupModal";
 import { CreateServerModal } from "./CreateServerModal";
 import { ServerDetailModal } from "./ServerDetailModal";
+import { ReprovisionLeaseModal } from "./ReprovisionLeaseModal";
 import { PauseServerModal } from "@/components/ui/pause-server-modal";
 import { ConfigApplyChip } from "@/components/ConfigApplyChip";
 import { DaemonStateChip } from "@/components/DaemonStateChip";
@@ -103,6 +109,7 @@ import {
   CHANGE_REQUEST_QUERY_KEY,
   handleApprovalQueued,
 } from "@/lib/approvalQueue";
+import { UngroupedServerNote } from "./UngroupedServerNote";
 
 // #1861 — the DHCP data surfaces (scopes, statics, client classes, option
 // templates) gate each control on the route's own resource permission; the
@@ -147,10 +154,13 @@ function GroupSidebar({
   selection,
   onSelect,
   onCreateGroup,
+  autoExpandGroupId,
 }: {
   selection: Selection;
   onSelect: (s: Selection) => void;
   onCreateGroup: () => void;
+  // #5069 — a group the page just auto-selected; open it like a click would.
+  autoExpandGroupId?: string | null;
 }) {
   // #1339 — every DHCP server group, server and Kea-tab write takes a
   // superadmin (the DHCP routers' handlers take SuperAdmin).
@@ -176,6 +186,12 @@ function GroupSidebar({
     queryFn: () => dhcpApi.listServers(),
   });
   const ungrouped = serversData ?? [];
+
+  useEffect(() => {
+    if (autoExpandGroupId)
+      setExpanded((prev) => new Set([...prev, autoExpandGroupId]));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoExpandGroupId]);
 
   function toggle(id: string) {
     setExpanded((prev) => {
@@ -438,6 +454,7 @@ function TabButton({
 }) {
   return (
     <button
+      {...tabButtonProps(active)}
       onClick={onClick}
       className={cn(
         "px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors",
@@ -495,7 +512,11 @@ function GroupDetailView({
   const [tab, setTab] = useSessionStateGroupTab(group.id);
   const { enabled: moduleEnabled } = useFeatureModules();
   const raEnabled = moduleEnabled("ipv6.router_advertisements");
-  const { data: servers = [], isFetching } = useQuery({
+  const {
+    data: servers = [],
+    isFetching,
+    error: groupServersError,
+  } = useQuery({
     queryKey: ["dhcp-servers", group.id],
     queryFn: () => dhcpApi.listServers(group.id),
     refetchInterval: 30_000,
@@ -619,7 +640,7 @@ function GroupDetailView({
 
       {isKea && (
         <div className="border-b px-6 bg-card">
-          <div className="flex gap-1">
+          <div className="flex gap-1" {...tabListProps("Server sections")}>
             <TabButton
               active={tab === "servers"}
               onClick={() => setTab("servers")}
@@ -693,6 +714,7 @@ function GroupDetailView({
         {(!isKea || tab === "servers") && (
           <>
             <GroupServersList
+              serversError={groupServersError}
               servers={servers}
               onAddServer={onAddServer}
               onSelectServer={onSelectServer}
@@ -741,7 +763,11 @@ export function RespondersTab({ groupId }: { groupId: string }) {
     usePermissions().can("write", "dhcp_server"),
     "Requires write permission on DHCP servers",
   );
-  const { data: responders = [], isFetching } = useQuery({
+  const {
+    data: responders = [],
+    isFetching,
+    error: respondersError,
+  } = useQuery({
     queryKey: ["dhcp-responders", groupId],
     queryFn: () => dhcpApi.listResponders(groupId),
   });
@@ -788,7 +814,13 @@ export function RespondersTab({ groupId }: { groupId: string }) {
                   colSpan={7}
                   className="p-6 text-center text-sm text-muted-foreground"
                 >
-                  {isFetching ? "Loading…" : "No responders observed."}
+                  {isFetching ? (
+                    "Loading…"
+                  ) : (
+                    <ListEmpty error={respondersError} what="the responders">
+                      No responders observed.
+                    </ListEmpty>
+                  )}
                 </td>
               </tr>
             )}
@@ -845,7 +877,7 @@ export function RespondersTab({ groupId }: { groupId: string }) {
 // RA-enabled scopes render to (M/O flags, lifetimes, RDNSS/DNSSL) plus the
 // routers the passive RA sniffer has observed, with an acknowledge action
 // that allowlists an expected router so the rogue_ra alert auto-resolves.
-function RouterAdvertisementsTab({ groupId }: { groupId: string }) {
+export function RouterAdvertisementsTab({ groupId }: { groupId: string }) {
   const qc = useQueryClient();
   // Acknowledging allowlists the source: a POST the router gates as
   // write on dhcp_server (no SuperAdmin on the handler).
@@ -857,7 +889,11 @@ function RouterAdvertisementsTab({ groupId }: { groupId: string }) {
     queryKey: ["ra-config", groupId],
     queryFn: () => dhcpApi.raConfigPreview(groupId),
   });
-  const { data: routers = [], isFetching } = useQuery({
+  const {
+    data: routers = [],
+    isFetching,
+    error: routersError,
+  } = useQuery({
     queryKey: ["ra-routers", groupId],
     queryFn: () => dhcpApi.listObservedRARouters(groupId),
   });
@@ -945,8 +981,9 @@ function RouterAdvertisementsTab({ groupId }: { groupId: string }) {
           IPv6 routers seen advertising on this group's segments by the passive
           RA sniffer (enable <code>DHCP_RA_SNIFFER_ENABLED=1</code> on the
           agent). Unknown routers classify{" "}
-          <span className="text-rose-600">rogue</span> and fire the Rogue IPv6
-          router alert
+          <span className="text-rose-600">rogue</span>, and fire the Rogue IPv6
+          router alert once that rule is enabled (Alerts → Rules; it ships
+          disabled)
           {!ackGate.disabled &&
             " — acknowledge an expected one to allowlist it"}
           .
@@ -971,7 +1008,13 @@ function RouterAdvertisementsTab({ groupId }: { groupId: string }) {
                     colSpan={7}
                     className="p-6 text-center text-sm text-muted-foreground"
                   >
-                    {isFetching ? "Loading…" : "No routers observed."}
+                    {isFetching ? (
+                      "Loading…"
+                    ) : (
+                      <ListEmpty error={routersError} what="the routers">
+                        No routers observed.
+                      </ListEmpty>
+                    )}
                   </td>
                 </tr>
               )}
@@ -1044,6 +1087,7 @@ const SERVER_STATUS_PILL_CLS: Record<string, string> = {
   active: "bg-emerald-500/15 text-emerald-600",
   unreachable: "bg-red-500/15 text-red-600",
   syncing: "bg-blue-500/15 text-blue-600",
+  pending: "bg-amber-500/15 text-amber-600",
   error: "bg-red-500/15 text-red-600",
   disabled: "bg-muted text-muted-foreground",
 };
@@ -1052,18 +1096,22 @@ const SERVER_STATUS_DOT_CLS: Record<string, string> = {
   active: "bg-emerald-500",
   unreachable: "bg-red-500",
   syncing: "bg-blue-500",
+  pending: "bg-amber-500",
   error: "bg-red-500",
   disabled: "bg-muted-foreground/40",
 };
 
-function GroupServersList({
+export function GroupServersList({
   servers,
+  serversError,
   onAddServer,
   onSelectServer,
   onEditServer,
   onDeleteServer,
 }: {
   servers: DHCPServer[];
+  /** The server list query's error: a failed read is not "No servers." */
+  serversError?: unknown;
   onAddServer: () => void;
   onSelectServer: (s: DHCPServer) => void;
   onEditServer: (s: DHCPServer) => void;
@@ -1114,16 +1162,17 @@ function GroupServersList({
             <span className="font-medium text-muted-foreground uppercase tracking-wider">
               Health
             </span>
-            {(["active", "unreachable", "syncing", "error"] as const).map(
-              (s) =>
-                healthCounts[s] ? (
-                  <span key={s} className="flex items-center gap-1.5">
-                    <span
-                      className={`inline-block h-2 w-2 rounded-full ${SERVER_STATUS_DOT_CLS[s]}`}
-                    />
-                    {healthCounts[s]} {s}
-                  </span>
-                ) : null,
+            {(
+              ["active", "pending", "unreachable", "syncing", "error"] as const
+            ).map((s) =>
+              healthCounts[s] ? (
+                <span key={s} className="flex items-center gap-1.5">
+                  <span
+                    className={`inline-block h-2 w-2 rounded-full ${SERVER_STATUS_DOT_CLS[s]}`}
+                  />
+                  {healthCounts[s]} {s}
+                </span>
+              ) : null,
             )}
           </div>
         </div>
@@ -1139,7 +1188,10 @@ function GroupServersList({
           </span>
           <button
             type="button"
-            onClick={() => resumeMut.reset()}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              resumeMut.reset();
+            }}
             className="rounded border px-2 py-0.5 hover:bg-muted"
           >
             Dismiss
@@ -1167,9 +1219,11 @@ function GroupServersList({
 
       {servers.length === 0 ? (
         <p className="text-sm text-muted-foreground italic">
-          No servers.
-          {!superadminGate.disabled &&
-            " Add one manually or start a Kea agent container."}
+          <ListEmpty error={serversError} what="the servers">
+            No servers.
+            {!superadminGate.disabled &&
+              " Add one manually or start a Kea agent container."}
+          </ListEmpty>
         </p>
       ) : (
         <div className="space-y-2">
@@ -1927,7 +1981,7 @@ export function ServerPoolsOrStaticsTab({
     { key: "ip", dir: "asc" },
     (row, key) => {
       if (key === "scope") return row.scope?.name ?? "";
-      if (key === "mac") return row.item?.mac_address ?? "";
+      if (key === "mac") return row.item?.mac_address ?? row.item?.duid ?? "";
       if (key === "ip") return ipToInt(row.item?.ip_address);
       if (key === "hostname") return row.item?.hostname ?? "";
       return "";
@@ -2004,7 +2058,15 @@ export function ServerPoolsOrStaticsTab({
             ) : kind === "pools" ? (
               "No pools yet."
             ) : allScopes.length === 0 ? (
-              "No DHCP scopes in this group yet — create a scope first, then add reservations here."
+              // #5099 — the steps are a scope (write on dhcp_scope) then a
+              // reservation (write on dhcp_static); only a user who may take
+              // both is told to.
+              perms.can("write", "dhcp_scope") &&
+              perms.can("write", "dhcp_static") ? (
+                "No DHCP scopes in this group yet — create a scope first, then add reservations here."
+              ) : (
+                "No DHCP scopes in this group yet. Reservations are added to a scope."
+              )
             ) : (
               "No static assignments yet."
             )}
@@ -2138,7 +2200,15 @@ export function ServerPoolsOrStaticsTab({
                         <tr className="border-b last:border-0">
                           <td className="px-3 py-2 text-xs">{scope.name}</td>
                           <td className="px-3 py-2 font-mono text-xs">
-                            {s.mac_address}
+                            {s.mac_address ?? (s.duid ? "" : "—")}
+                            {s.duid && (
+                              <div
+                                className="text-[11px] text-muted-foreground"
+                                title={`DHCPv6 DUID ${s.duid}`}
+                              >
+                                DUID {s.duid}
+                              </div>
+                            )}
                           </td>
                           <td className="px-3 py-2 font-mono text-xs">
                             {s.ip_address}
@@ -2175,9 +2245,11 @@ export function ServerPoolsOrStaticsTab({
                           Copy IP
                         </ContextMenuItem>
                         <ContextMenuItem
-                          onSelect={() => copyToClipboard(s.mac_address)}
+                          onSelect={() =>
+                            copyToClipboard(s.mac_address ?? s.duid ?? "")
+                          }
                         >
-                          Copy MAC
+                          {s.mac_address ? "Copy MAC" : "Copy DUID"}
                         </ContextMenuItem>
                         {s.hostname && (
                           <ContextMenuItem
@@ -2228,7 +2300,7 @@ export function ServerPoolsOrStaticsTab({
       {delStatic && (
         <DeleteConfirmModal
           title="Delete Static Assignment"
-          description={`Delete reservation ${delStatic.item.ip_address} (${delStatic.item.mac_address})?`}
+          description={`Delete reservation ${delStatic.item.ip_address} (${delStatic.item.mac_address ?? delStatic.item.duid})?`}
           onConfirm={() => delMut.mutate(delStatic)}
           onClose={() => {
             setDelStatic(null);
@@ -2252,7 +2324,7 @@ export function ClientClassesTab({ groupId }: { groupId: string }) {
   // the HTTP method's action (``delete`` for a delete).
   const dhcpGate = useDhcpGate();
   const qc = useQueryClient();
-  const { data: classes = [] } = useQuery({
+  const { data: classes = [], error: classesError } = useQuery({
     queryKey: ["dhcp-client-classes", groupId],
     queryFn: () =>
       groupId ? dhcpApi.listClientClasses(groupId) : Promise.resolve([]),
@@ -2272,12 +2344,7 @@ export function ClientClassesTab({ groupId }: { groupId: string }) {
   });
 
   if (!groupId) {
-    return (
-      <p className="p-6 text-center text-sm text-muted-foreground">
-        Client classes are configured on the server group — attach this server
-        to a group first.
-      </p>
-    );
+    return <UngroupedServerNote what="Client classes" />;
   }
 
   return (
@@ -2294,7 +2361,9 @@ export function ClientClassesTab({ groupId }: { groupId: string }) {
       <div className="rounded-lg border">
         {classes.length === 0 ? (
           <p className="p-6 text-center text-sm text-muted-foreground">
-            No client classes defined.
+            <ListEmpty error={classesError} what="the client classes">
+              No client classes defined.
+            </ListEmpty>
           </p>
         ) : (
           <div className="overflow-x-auto">
@@ -2394,7 +2463,7 @@ export function OptionTemplatesTab({ groupId }: { groupId: string }) {
   // the HTTP method's action (``delete`` for a delete).
   const dhcpGate = useDhcpGate();
   const qc = useQueryClient();
-  const { data: templates = [] } = useQuery({
+  const { data: templates = [], error: templatesError } = useQuery({
     queryKey: ["dhcp-option-templates", groupId],
     queryFn: () =>
       groupId ? dhcpApi.listOptionTemplates(groupId) : Promise.resolve([]),
@@ -2414,12 +2483,7 @@ export function OptionTemplatesTab({ groupId }: { groupId: string }) {
   });
 
   if (!groupId) {
-    return (
-      <p className="p-6 text-center text-sm text-muted-foreground">
-        Option templates are configured on the server group — attach this server
-        to a group first.
-      </p>
-    );
+    return <UngroupedServerNote what="Option templates" />;
   }
 
   return (
@@ -2441,7 +2505,9 @@ export function OptionTemplatesTab({ groupId }: { groupId: string }) {
       <div className="rounded-lg border">
         {templates.length === 0 ? (
           <p className="p-6 text-center text-sm text-muted-foreground">
-            No option templates defined.
+            <ListEmpty error={templatesError} what="the option templates">
+              No option templates defined.
+            </ListEmpty>
           </p>
         ) : (
           <div className="overflow-x-auto">
@@ -2550,6 +2616,7 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
   // offer it to superadmins. A still-live lease may be re-learned on the next
   // poll — this is for expired/stray leases; scope deletion handles the rest.
   const [del, setDel] = useState<DHCPLease | null>(null);
+  const [reprov, setReprov] = useState<DHCPLease | null>(null);
   const delMut = useMutation({
     mutationFn: (leaseId: string) => dhcpApi.deleteLease(server.id, leaseId),
     onSuccess: () => {
@@ -2828,6 +2895,14 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
                       Copy Hostname
                     </ContextMenuItem>
                   )}
+                  {isSuperadmin && l.mac_address && l.state === "active" && (
+                    <>
+                      <ContextMenuSeparator />
+                      <ContextMenuItem onSelect={() => setReprov(l)}>
+                        Re-provision to static…
+                      </ContextMenuItem>
+                    </>
+                  )}
                   {isSuperadmin && (
                     <>
                       <ContextMenuSeparator />
@@ -2858,6 +2933,9 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
           onChange={setPage}
         />
       </div>
+      {reprov && (
+        <ReprovisionLeaseModal lease={reprov} onClose={() => setReprov(null)} />
+      )}
       {del && (
         <DeleteConfirmModal
           title="Delete Lease"
@@ -3351,7 +3429,10 @@ function ServerDetailView({
               </button>
               <button
                 type="button"
-                onClick={() => setAdoptConflict(null)}
+                onClick={(e) => {
+                  handOffFocusOnRemove(e.currentTarget);
+                  setAdoptConflict(null);
+                }}
                 className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-accent"
               >
                 dismiss
@@ -3364,7 +3445,10 @@ function ServerDetailView({
             <span className="truncate">{syncBanner}</span>
             <button
               type="button"
-              onClick={() => setSyncBanner(null)}
+              onClick={(e) => {
+                handOffFocusOnRemove(e.currentTarget);
+                setSyncBanner(null);
+              }}
               className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-accent"
             >
               dismiss
@@ -3374,7 +3458,7 @@ function ServerDetailView({
       </div>
 
       <div className="border-b px-6 bg-card">
-        <div className="flex gap-1">
+        <div className="flex gap-1" {...tabListProps("Group sections")}>
           {!groupOwnsConfig && (
             <>
               <TabButton
@@ -3674,6 +3758,9 @@ export function DHCPPage() {
   // standalone ServerDetailView is still reachable via the sidebar tree
   // and from the modal's "Open full view" button.
   const [modalServer, setModalServer] = useState<DHCPServer | null>(null);
+  const [autoExpandGroupId, setAutoExpandGroupId] = useState<string | null>(
+    null,
+  );
   const urlRestored = useRef(false);
 
   // Pull cached group + server lists (populated by the sidebar query) so we
@@ -3743,6 +3830,19 @@ export function DHCPPage() {
       if (group) setSelectionState({ type: "group", group });
     }
   }, [allGroups, allServers, searchParams]);
+
+  // #5069 — a lone server group opens selected and expanded, as if clicked.
+  useAutoSelectOnly({
+    ready: allGroups !== undefined,
+    entries: allGroups ?? [],
+    hasSelection: selection != null,
+    urlParams: ["group", "server"],
+    stickyKey: "spatium.lastUrl.dhcp",
+    onSelect: (g: DHCPServerGroup) => {
+      setSelection({ type: "group", group: g });
+      setAutoExpandGroupId(g.id);
+    },
+  });
 
   const deleteGroupMut = useMutation({
     mutationFn: (id: string) => dhcpApi.deleteGroup(id),
@@ -3823,6 +3923,7 @@ export function DHCPPage() {
         selection={selection}
         onSelect={setSelection}
         onCreateGroup={() => setShowCreateGroup(true)}
+        autoExpandGroupId={autoExpandGroupId}
       />
 
       <div className="flex-1 overflow-hidden">

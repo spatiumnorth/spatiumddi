@@ -11,6 +11,7 @@
  * client-classes.
  */
 
+import { ListEmpty } from "@/components/ui/list-read-error";
 import {
   Children,
   cloneElement,
@@ -35,6 +36,7 @@ import {
 import { Modal } from "@/components/ui/modal";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, useFreshRow } from "@/hooks/useFreshRow";
+import { mergeList } from "./dhcpOptionKeys";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
 
@@ -54,7 +56,11 @@ export function PXEProfilesPage() {
   const [creating, setCreating] = useState(false);
   const [deleting, setDeleting] = useState<PXEProfile | null>(null);
 
-  const { data: profiles = [], isLoading } = useQuery({
+  const {
+    data: profiles = [],
+    isLoading,
+    error: profilesError,
+  } = useQuery({
     queryKey: ["dhcp-pxe-profiles", groupId],
     queryFn: () => dhcpApi.listPxeProfiles(groupId),
     enabled: !!groupId,
@@ -123,7 +129,9 @@ export function PXEProfilesPage() {
         ) : profiles.length === 0 ? (
           <div className="rounded-lg border bg-card p-8 text-center">
             <p className="text-sm text-muted-foreground">
-              No PXE profiles yet for this group.
+              <ListEmpty error={profilesError} what="the PXE profiles">
+                No PXE profiles yet for this group.
+              </ListEmpty>
             </p>
           </div>
         ) : (
@@ -398,7 +406,7 @@ function ProfileEditorForm({
   }, [mode]);
 
   const mut = useMutation({
-    mutationFn: () => {
+    mutationFn: async () => {
       const sanitized = sanitizeMatches(matches);
       if (mode === "create") {
         const body: PXEProfileCreate = {
@@ -427,7 +435,27 @@ function ProfileEditorForm({
           matches: sanitized,
         },
       );
-      if (Object.keys(body).length === 0) return Promise.resolve(was);
+      if (body.matches) {
+        // The API replaces every rule with the list sent, so re-read the
+        // profile and apply only the rules the operator added, edited or
+        // removed onto what is stored now (#5178): a rule another client
+        // changed stays, and one both changed refuses the Save.
+        const stored = sanitizeMatches(
+          (await dhcpApi.getPxeProfile(was.id)).matches,
+        );
+        const merged = mergeList(
+          sanitizeMatches(was.matches),
+          sanitized,
+          stored,
+          (m) => m.id ?? null,
+          (m) => `boot rule "${m.boot_filename || m.id}"`,
+          "the boot rules",
+        );
+        if (JSON.stringify(merged) === JSON.stringify(stored))
+          delete body.matches;
+        else body.matches = merged;
+      }
+      if (Object.keys(body).length === 0) return was;
       return dhcpApi.updatePxeProfile(was.id, body);
     },
     onSuccess: () => onSaved(),

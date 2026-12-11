@@ -146,7 +146,7 @@ describe("IPAM DNS and DHCP sections with a failed permissions read (#3546)", ()
         onDeleted={() => {}}
       />,
     );
-    fireEvent.click(await screen.findByRole("button", { name: "DHCP" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "DHCP" }));
     const sel = (await screen.findByTitle(
       /permissions could not be read/,
     )) as HTMLSelectElement;

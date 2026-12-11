@@ -50,7 +50,7 @@ async function open() {
       </MemoryRouter>
     </QueryClientProvider>,
   );
-  fireEvent.click(await screen.findByRole("button", { name: /Containers/ }));
+  fireEvent.click(await screen.findByRole("tab", { name: /Containers/ }));
 }
 
 beforeEach(() => {

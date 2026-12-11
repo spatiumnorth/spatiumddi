@@ -58,7 +58,7 @@ options {
         inline, so it stays byte-identical to the agent's union of the group
         TSIG key grants with the operator ACL. Rendering it here by hand is
         how the two renderers drift. #}
-    allow-transfer { {% for a in allow_transfer_items %}{{ a }} {% endfor %}};
+    allow-transfer {{ allow_transfer_transport }}{ {% for a in allow_transfer_items %}{{ a }} {% endfor %}};
     {%- if options.blackhole %}
     blackhole { {% for a in options.blackhole %}{{ a }}; {% endfor %}};
     {%- endif %}
@@ -115,6 +115,18 @@ options {
     {%- endif %}
     {%- if options.max_clients_per_query is not none %}
     max-clients-per-query {{ options.max_clients_per_query }};
+    {%- endif %}
+    {%- if options.recursive_clients is not none %}
+    recursive-clients {{ options.recursive_clients }};
+    {%- endif %}
+    {%- if options.serve_stale_enabled %}
+    stale-answer-enable yes;
+    {%- if options.stale_answer_ttl is not none %}
+    stale-answer-ttl {{ options.stale_answer_ttl }};
+    {%- endif %}
+    {%- if options.max_stale_ttl is not none %}
+    max-stale-ttl {{ options.max_stale_ttl }};
+    {%- endif %}
     {%- endif %}
     {%- if options.rrl_enabled %}
     rate-limit {

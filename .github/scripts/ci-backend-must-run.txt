@@ -78,6 +78,11 @@ scripts/lint_versions.py
 # real diagrams, which are known to carry drift while #3413 fixes them.
 scripts/lint_docs_drift.py
 
+# test_migration_safety_1253.py (#1253) loads the migration-shape linter and
+# pins its safe-DDL rule (blocking CREATE INDEX / validating ADD CONSTRAINT on
+# the large-table list) over synthetic migration text.
+scripts/lint_migrations.py
+
 # test_check_blocklist_catalog.py (#3522) loads the monthly blocklist-catalog
 # feed check (and, through it, backend/app/services/dns_blocklist_parse.py)
 # and pins one finding per failure shape -- dead URL, HTML page, shrunken,
@@ -241,3 +246,7 @@ docker-compose.dev.yml
 # test_host_timezone_4416.py (#4416) checks the frontend's host time zone alias
 # table mirrors the backend's, so editing that table must run it.
 frontend/src/lib/hostTimezones.ts
+
+# test_grafana_dashboards.py (#4739) validates the shipped Grafana dashboard
+# JSON against the metric names backend/app registers, so editing one must run it.
+charts/spatiumddi/dashboards/

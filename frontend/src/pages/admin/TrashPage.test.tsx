@@ -175,6 +175,38 @@ describe("a zone restore that holds records back (#3188)", () => {
   });
 });
 
+describe("a restore that warns without leaving a row behind (#5215)", () => {
+  it("keeps the dialog open and lists the warning", async () => {
+    list.mockResolvedValue({ items: [entry(2)], total: 1 });
+    restore.mockResolvedValue({
+      batch_id: "b-1",
+      restored: 2,
+      skipped: [],
+      held_back: [],
+      warnings: [
+        "10.108.0.20: its DNS zone zb.example. is in the Trash, so the address is published in the subnet's zone instead",
+      ],
+    });
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <TrashPage />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByText("Restore"));
+    const buttons = await screen.findAllByRole("button", { name: "Restore" });
+    fireEvent.click(buttons[buttons.length - 1]);
+    await screen.findByText(
+      /10\.108\.0\.20: its DNS zone zb\.example\. is in the Trash/,
+    );
+    expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
+    expect(screen.queryByText(/left in the Trash/)).toBeNull();
+  });
+});
+
 describe("a restore that leaves nothing behind", () => {
   it("still closes the dialog", async () => {
     list.mockResolvedValue({ items: [entry(2)], total: 1 });
@@ -370,6 +402,22 @@ describe("a parent still in the Trash (#1957)", () => {
       screen.getByText(/2 IPAM records of 10\.198\.136\.0\/24 \(name\) — /),
     ).toBeTruthy();
     expect(restore).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps the dialog open and lists the parent restore's warnings (#5215)", async () => {
+    await openParentFirst("dhcp_scope", "sc-1", "scope-a");
+    restore.mockResolvedValueOnce({
+      batch_id: "b",
+      restored: 2,
+      skipped: [],
+      held_back: [],
+      warnings: ["10.108.0.20: its DNS zone zb.example. is in the Trash, so"],
+    });
+    restore.mockResolvedValueOnce({ batch_id: "b", restored: 1, skipped: [] });
+    fireEvent.click(screen.getByText("Restore scope-a first"));
+    await screen.findByText(/10\.108\.0\.20: its DNS zone zb\.example\./);
+    expect(restore).toHaveBeenCalledTimes(3);
+    expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
   });
 
   it("still lists the parent's leftovers when the row's retry then fails (#3505)", async () => {
@@ -652,7 +700,9 @@ describe("Delete permanently names what goes with the row (#2602)", () => {
 
   it("names a space's plans, VLAN mappings and AV ranges, a block's not (#3894)", async () => {
     const space = await openDelete("ip_space", 1);
-    expect(space).toMatch(/subnet plans, VLAN mappings and AV reserved ranges/);
+    expect(space).toMatch(
+      /subnet plans, VLAN mappings, AV reserved ranges and subnet holds/,
+    );
     cleanup();
     const block = await openDelete("ip_block", 1);
     expect(block).not.toMatch(/subnet plans/);
