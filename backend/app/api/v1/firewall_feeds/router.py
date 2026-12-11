@@ -277,7 +277,7 @@ async def poll_blocklist(
     if not verify_feed_token(f, presented):
         raise HTTPException(status_code=401, detail="invalid or missing token")
 
-    if category is not None and not F5_CATEGORY_RE.match(category):
+    if category is not None and not F5_CATEGORY_RE.fullmatch(category):
         raise HTTPException(status_code=422, detail="category must be 1-64 of A-Z a-z 0-9 _ -")
     body = await render_blocklist(db, f, format, category)
     # Provenance IP the operator sees for "who polled this feed" — use the

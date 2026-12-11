@@ -41,7 +41,9 @@ import { FormError } from "@/components/ui/form-error";
 // FortiGate External Threat Feed / Cisco SI feed.
 function fullPollUrl(pollPath: string, format = "txt"): string {
   const url = `${window.location.origin}${pollPath}`;
-  return format === "txt" ? url : `${url}&format=${format}`;
+  return format === "txt"
+    ? url
+    : `${url}${url.includes("?") ? "&" : "?"}format=${format}`;
 }
 
 // File shapes the poll endpoint serves (#5154), each with where to paste

@@ -35,8 +35,9 @@ FEED_CONTENT_TYPES: dict[str, str] = {
     "f5-datagroup": "text/plain",
 }
 # An AFM IP-intelligence category is a BIG-IP object name; keep to the safe
-# subset so the value can never inject a CSV field or a line.
-F5_CATEGORY_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+# subset so the value can never inject a CSV field or a line. Used with
+# ``fullmatch``: ``$`` would accept a trailing newline.
+F5_CATEGORY_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
 def generate_feed_token() -> str:

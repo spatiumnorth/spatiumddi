@@ -158,6 +158,9 @@ async def test_poll_formats_auth_and_validation(
     assert (await client.get(url, params={"token": "tok", "format": "nope"})).status_code == 422
     bad = await client.get(url, params={"token": "tok", "format": "f5-afm", "category": "a,b\nc"})
     assert bad.status_code == 422
+    # A trailing newline must not slip past the pattern's `$` (line injection).
+    nl = await client.get(url, params={"token": "tok", "format": "f5-afm", "category": "abc\n"})
+    assert nl.status_code == 422
 
 
 @pytest.mark.asyncio
