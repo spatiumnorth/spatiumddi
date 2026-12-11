@@ -175,13 +175,24 @@ def _loc_content(value: str) -> str:
     its own printed form (``10000.00m 10.00m``) and a refused rrset refuses
     the whole PATCH carrying it. A wire round trip gives that form, and
     rounds size / precision to the one-digit-times-power-of-ten the wire
-    holds, as every server does. An unparseable value is sent as typed."""
+    holds, as every server does. dnspython omits size and both precisions
+    from ``to_text()`` when all three are the defaults, and PowerDNS refuses
+    that short form too (#5432), so all three are always printed. An
+    unparseable value is sent as typed."""
     text = value.strip()
     text = _LOC_DIRECTION.sub(lambda m: m.group(1).upper(), text)
     try:
         rdtype = dns.rdatatype.LOC
         wire = dns.rdata.from_text(dns.rdataclass.IN, rdtype, text).to_wire()
-        return dns.rdata.from_wire(dns.rdataclass.IN, rdtype, wire, 0, len(wire)).to_text()
+        rdata = dns.rdata.from_wire(dns.rdataclass.IN, rdtype, wire, 0, len(wire))
+        # Latitude, longitude and altitude are always printed (9 tokens); the
+        # size / precisions that may follow are rebuilt from the rdata
+        # (dnspython holds them in centimetres).
+        head = " ".join(rdata.to_text().split()[:9])
+        size, hprec, vprec = (
+            v / 100 for v in (rdata.size, rdata.horizontal_precision, rdata.vertical_precision)
+        )
+        return f"{head} {size:.2f}m {hprec:.2f}m {vprec:.2f}m"
     except Exception:  # noqa: BLE001 - dnspython raises several types; send as typed
         return value
 

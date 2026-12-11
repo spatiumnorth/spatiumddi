@@ -46,8 +46,11 @@ except ImportError:  # pragma: no cover - runtime-optional
 from ..blocklist_entries import entry_count, iter_entries
 from ..ingest import read_seen_keys as _read_seen_keys
 from ..oom_watch import cgroup_memory_limit_bytes as _cgroup_memory_limit_bytes
+from ._forwarders import bind_zone_forwarder as _bind_zone_forwarder
 from ._forwarders import bind_zone_forwarders as _bind_zone_forwarders
 from ._forwarders import bind_zone_tls_statement as _bind_zone_tls_statement
+from ._forwarders import safe_tls_hostname as _safe_tls_hostname
+from ._forwarders import zone_tls_statement_name as _zone_tls_statement_name
 from ._process import (
     find_running_daemon,
     is_zombie,
@@ -505,8 +508,13 @@ def _zone_notify_clauses(zone: dict[str, Any]) -> str:
 def _render_allow_transfer(
     acl: list[Any] | None,
     key_grants: list[str],
+    tls_only: bool = False,
+    clause: str = "allow-transfer",
 ) -> str:
     """Build an ``allow-transfer { ... };`` clause (issue #734).
+
+    ``clause`` renames the statement: the catalog zone's ``allow-query`` is
+    the same address-match list as its transfer grant (#3578).
 
     ``acl`` is the operator's own list in BIND's vocabulary (``["any"]``,
     ``["10.0.0.0/8", "192.0.2.1"]``, ``["none"]``, …) from
@@ -532,14 +540,21 @@ def _render_allow_transfer(
 
     Entries that could break out of the statement (``;``, braces, newlines)
     are dropped, as for the other address-match lists.
+
+    ``tls_only`` (#3568, XFR-over-TLS) renders ``allow-transfer transport tls
+    { … };``: BIND then applies the list to transfers over TLS, served by the
+    DoT listener, and no longer to the plain TCP ones. The caller passes it
+    only while that listener is rendered. It applies to ``allow-transfer``
+    only: BIND's ``allow-query`` takes no ``transport`` keyword.
     """
+    transport = "transport tls " if tls_only and clause == "allow-transfer" else ""
     items = list(key_grants)
     tokens = _safe_conf_entries(acl)
     if any(t.lower() != "none" for t in tokens):
         items += [f"{t};" for t in tokens]
     if not items:
-        return "allow-transfer { none; }; "
-    return f'allow-transfer {{ {" ".join(items)} }}; '
+        return f"{clause} {transport}{{ none; }}; "
+    return f'{clause} {transport}{{ {" ".join(items)} }}; '
 
 
 _UPDATE_POLICY_NAMED_SCOPES = frozenset({"subdomain", "name", "wildcard", "self"})
@@ -773,8 +788,9 @@ def _render_rate_limit_block(opts: dict[str, Any]) -> str:
     options{} block is byte-identical for groups that haven't opted in.
 
     Emitted inside ``options {}``: ``minimal-responses``, ``tcp-clients``,
-    ``clients-per-query``, ``max-clients-per-query`` (each only when set), and
-    the ``rate-limit { … }`` stanza (only when ``rrl_enabled``)."""
+    ``clients-per-query``, ``max-clients-per-query``, ``recursive-clients``
+    (each only when set), ``stale-answer-enable`` with its TTLs (#3567, only
+    when ``serve_stale_enabled``), and the ``rate-limit { … }`` stanza (only when ``rrl_enabled``)."""
     lines: list[str] = []
     if opts.get("minimal_responses"):
         lines.append("    minimal-responses yes;")
@@ -782,10 +798,17 @@ def _render_rate_limit_block(opts: dict[str, Any]) -> str:
         ("tcp_clients", "tcp-clients"),
         ("clients_per_query", "clients-per-query"),
         ("max_clients_per_query", "max-clients-per-query"),
+        ("recursive_clients", "recursive-clients"),
     ):
         val = opts.get(key)
         if val is not None:
             lines.append(f"    {directive} {int(val)};")
+    if opts.get("serve_stale_enabled"):
+        lines.append("    stale-answer-enable yes;")
+        if opts.get("stale_answer_ttl") is not None:
+            lines.append(f"    stale-answer-ttl {int(opts['stale_answer_ttl'])};")
+        if opts.get("max_stale_ttl") is not None:
+            lines.append(f"    max-stale-ttl {int(opts['max_stale_ttl'])};")
     if opts.get("rrl_enabled"):
         rrl = [
             "    rate-limit {",
@@ -937,9 +960,52 @@ def _render_tls_statements(
     return ("\n".join(blocks) + "\n") if blocks else ""
 
 
-def _render_zone_tls_statements(zones: list[dict[str, Any]] | None) -> str:
+def _view_forwarders(
+    view: dict[str, Any], opts: dict[str, Any]
+) -> tuple[str, str | None]:
+    """``(text, tls_hostname)`` for a view's own default forwarders (#3523).
+
+    ``text`` is the ``forwarders { … }; forward …;`` lines for inside the view
+    block, ``""`` when the view sets none, so it inherits the group's from
+    ``options {}`` exactly as before. ``tls_hostname`` is the upstream
+    certificate name whose top-level ``tls`` statement the lines name.
+
+    A view's transport is its own, like a forward zone's (#2121): it does not
+    inherit the group's ``forward_transport``. The policy falls back to the
+    group's, and is always written out for a view that forwards: a group set
+    to ``forward only`` would otherwise leave a view that asked for ``first``
+    forwarding ``only``, because the view block inherits ``options``.
+
+    One BIND refuses to render faithfully (TLS without a usable name, an
+    unknown transport) is logged and dropped, leaving the view on the
+    group's forwarders, never silently on plain DNS.
+    """
+    if not view.get("forwarders"):
+        return "", None
+    tokens, hostname, refusal = _bind_zone_forwarders(view)
+    if refusal or not tokens:
+        log.warning(
+            "bind9_view_forwarders_skipped",
+            view=view.get("name"),
+            reason=refusal or "no usable forwarder",
+        )
+        return "", None
+    policy = str(view.get("forward_policy") or opts.get("forward_policy") or "first").lower()
+    policy = "only" if policy == "only" else "first"
+    return (
+        f"forwarders {{ {'; '.join(tokens)}; }};\nforward {policy};\n",
+        hostname,
+    )
+
+
+def _render_zone_tls_statements(
+    zones: list[dict[str, Any]] | None,
+    views: list[dict[str, Any]] | None = None,
+    opts: dict[str, Any] | None = None,
+) -> str:
     """One ``tls`` statement per distinct upstream hostname that a TLS forward
-    zone forwards to (#2121), sorted so the file is stable.
+    zone forwards to (#2121) or a secondary zone transfers from over TLS
+    (#3568), sorted so the file is stable.
 
     Rendered with the other top-level tls statements, above ``options`` and
     so above every zone that names one: BIND resolves a tls name where it is
@@ -948,9 +1014,22 @@ def _render_zone_tls_statements(zones: list[dict[str, Any]] | None) -> str:
     """
     hostnames: set[str] = set()
     for zone in zones or []:
+        if zone.get("type") in {"secondary", "slave", "stub"}:
+            # Transfer-over-TLS primaries (#3568) name the same kind of
+            # statement; one per hostname whichever zone asks for it.
+            for opts in (zone.get("master_options") or {}).values():
+                host = _safe_tls_hostname((opts or {}).get("tls_hostname"))
+                if host:
+                    hostnames.add(host)
+            continue
         if zone.get("type") != "forward":
             continue
         _tokens, hostname, _refusal = _bind_zone_forwarders(zone)
+        if hostname:
+            hostnames.add(hostname)
+    # A view's own TLS forwarders (#3523) name the same kind of statement.
+    for view in views or []:
+        hostname = _view_forwarders(view, opts or {})[1]
         if hostname:
             hostnames.add(hostname)
     return "".join(_bind_zone_tls_statement(h) for h in sorted(hostnames))
@@ -1037,23 +1116,51 @@ def _lifetime(days: int, *, key: str, policy: str | None = None) -> str:
     return "unlimited" if not held else f"{held}d"
 
 
-def _format_master(entry: str) -> str:
-    """Render one secondary/stub master entry as a BIND9 ``masters`` token.
+def _format_master(
+    entry: str,
+    options: dict[str, Any] | None = None,
+    key_names: dict[str, str] | None = None,
+) -> str:
+    """Render one secondary/stub master entry as a BIND9 ``primaries`` token.
 
     Accepts ``ip`` or ``ip@port`` (the control-plane wire shape, matching
     the forwarders convention) and emits ``<ip>`` or ``<ip> port <n>``.
     A non-numeric / malformed port suffix is dropped — better to AXFR
     from the default port 53 than to render an un-loadable stanza.
+
+    ``options`` is the master's ``master_options`` entry (#3568): a
+    ``tsig_key`` adds ``key "<name>"`` and a ``tls_hostname`` adds
+    ``tls <statement>`` (port 853 unless the entry pins one; an explicit
+    ``@53`` stays plain DNS). ``key_names`` maps a normalised key name to
+    the name the bundle's key file defines: a key it does not hold is left
+    off, because ``key`` naming an undefined key makes named refuse the
+    whole file.
     """
     entry = entry.strip()
-    if "@" in entry:
-        ip, _, port = entry.partition("@")
-        ip = ip.strip()
-        port = port.strip()
-        if port.isdigit():
-            return f"{ip} port {port}"
-        return ip
-    return entry
+    ip, _, port = entry.partition("@")
+    ip = ip.strip()
+    port = port.strip()
+    options = options or {}
+    host = _safe_tls_hostname(options.get("tls_hostname"))
+    if not host and not options.get("tsig_key"):
+        return f"{ip} port {port}" if port.isdigit() else ip
+    out = _bind_zone_forwarder(
+        f"{ip}@{port}" if port.isdigit() else ip,
+        _zone_tls_statement_name(host) if host else None,
+    )
+    # BIND's order is ``ip [port n] [key k] [tls t]``.
+    out, _sep, tls_part = out.partition(" tls ")
+    wanted = str(options.get("tsig_key") or "").strip()
+    if wanted:
+        name = (key_names or {}).get(wanted.rstrip(".").lower())
+        if name and _KEY_NAME_SAFE.match(name):
+            out += f' key "{name}"'
+        else:
+            log.warning("bind9_master_tsig_key_unknown_skipped", master=ip, key=wanted)
+    return f"{out} tls {tls_part}" if tls_part else out
+
+
+_KEY_NAME_SAFE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def _parses_as_rdata(rtype: str, wire: str, origin: str | None = None) -> bool:
@@ -3196,6 +3303,31 @@ def _zonestatus_signed_serial(out: str) -> int | None:
     return None
 
 
+def _zonestatus_time(out: str, key: str) -> str | None:
+    """A timestamp line from ``rndc zonestatus`` as ISO-8601 UTC, or None.
+
+    named prints ``next refresh:`` / ``expires:`` / ``last loaded:`` as an
+    RFC 1123 date (``Thu, 12 Oct 2023 11:46:35 GMT``); a zone that has not
+    transferred yet has no ``expires:`` line at all, which stays None rather
+    than a made-up time (#4732).
+    """
+    from datetime import UTC  # noqa: PLC0415
+    from email.utils import parsedate_to_datetime  # noqa: PLC0415
+
+    for line in out.splitlines():
+        k, _, value = line.strip().partition(":")
+        if k != key or not value.strip():
+            continue
+        try:
+            parsed = parsedate_to_datetime(value.strip())
+        except (TypeError, ValueError):
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC).isoformat()
+    return None
+
+
 def _first_line(*texts: str | None, skip_warnings: bool = False) -> str:
     """The first non-blank line across ``texts``.
 
@@ -3521,6 +3653,11 @@ class Bind9Driver(DriverBase):
 
         tsig_keys = _dedupe_key_names(_renderable_tsig_keys(bundle.get("tsig_keys") or []))
         tsig_key_name = tsig_keys[0]["name"] if tsig_keys else None
+        # #3568 — a secondary's ``primaries`` entry may sign with any key of
+        # the bundle; look it up the way BIND compares names.
+        tsig_key_names = {
+            str(k["name"]).rstrip(".").lower(): str(k["name"]) for k in tsig_keys
+        }
         # #2835 — the control plane marks its own group key; only that one
         # may write the SOA under ``update-policy``.
         loopback_owned = bool(tsig_keys and tsig_keys[0].get("loopback"))
@@ -3571,8 +3708,14 @@ class Bind9Driver(DriverBase):
         # BIND lets shadow this one entirely. The view keys are granted with
         # the rest: selecting a view is only half a transfer.
         key_grants = _transfer_key_grants([*tsig_keys, *view_keys.values()])
+        # #3568 — XFR-over-TLS only while the DoT listener it rides on is
+        # rendered; without a certificate the group falls back to plain
+        # transfers rather than to none.
+        xfer_tls_only = bool(opts.get("allow_transfer_tls_only")) and _dot_listener_active(
+            opts, has_cert
+        )
         allow_transfer_opt = _render_allow_transfer(
-            opts.get("allow_transfer"), key_grants
+            opts.get("allow_transfer"), key_grants, xfer_tls_only
         )
 
         def _rpz_key(view: str | None) -> dict[str, Any] | None:
@@ -3644,7 +3787,7 @@ class Bind9Driver(DriverBase):
             acl_statements=_render_acl_statements(bundle.get("acls")),
             tls_statements=(
                 _render_tls_statements(opts, self.state_dir, has_cert)
-                + _render_zone_tls_statements(bundle.get("zones"))
+                + _render_zone_tls_statements(bundle.get("zones"), bundle.get("views"), opts)
             ),
             encrypted_listeners=_render_encrypted_listeners(opts, has_cert),
         )
@@ -3720,7 +3863,7 @@ class Bind9Driver(DriverBase):
             # Secondary / stub zones (issue #336): the daemon AXFRs the zone
             # from the configured masters, so we emit no zone file (BIND
             # writes it on first transfer) and a ``masters { <ip> [port
-            # <n>]; … };`` clause. Without masters, ``named-checkconf``
+            # <n>] [key <k>] [tls <t>]; … };`` clause. Without masters, ``named-checkconf``
             # rejects the stanza, so a misconfigured zone (no masters) is
             # simply skipped rather than poisoning the whole config.
             if zone_type in {"secondary", "slave", "stub"}:
@@ -3731,7 +3874,10 @@ class Bind9Driver(DriverBase):
                 rel_zfile = f"zones/{file_prefix}{_zone_fname(zname.rstrip('.'))}.db"
                 abs_zfile = self.state_dir / self.rendered_dir_name / rel_zfile
                 bind_type = "stub" if zone_type == "stub" else "slave"
-                masters_clause = "; ".join(_format_master(m) for m in masters)
+                master_opts = zone.get("master_options") or {}
+                masters_clause = "; ".join(
+                    _format_master(m, master_opts.get(m), tsig_key_names) for m in masters
+                )
                 return (
                     f'zone "{zname}" {{ type {bind_type}; file "{abs_zfile}"; '
                     f"masters {{ {masters_clause}; }}; "
@@ -3765,7 +3911,7 @@ class Bind9Driver(DriverBase):
             # the bug this replaced.
             zone_xfer_acl = zone.get("allow_transfer")
             allow_transfer = (
-                _render_allow_transfer(zone_xfer_acl, key_grants)
+                _render_allow_transfer(zone_xfer_acl, key_grants, xfer_tls_only)
                 if zone_xfer_acl is not None
                 else ""
             )
@@ -3965,6 +4111,10 @@ class Bind9Driver(DriverBase):
                     if aqc
                     else ""
                 )
+                # #3523 — the view's own default forwarders; none inherits the
+                # group's from ``options {}``.
+                fwd_text, _fwd_host = _view_forwarders(view, opts)
+                fwd_lines = _indent(fwd_text) if fwd_text else ""
                 conf += (
                     f'view "{vname}" {{\n'
                     f"    match-clients {{ {match_clients}; }};\n"
@@ -3972,6 +4122,7 @@ class Bind9Driver(DriverBase):
                     f"    recursion {recursion_v};\n"
                     f"{aq_line}"
                     f"{aqc_line}"
+                    f"{fwd_lines}"
                     f"{_indent(body)}"
                     f"}};\n"
                 )
@@ -3980,14 +4131,17 @@ class Bind9Driver(DriverBase):
                 conf += _zone_stanza(zone, "")
 
             # BIND9 catalog zone (RFC 9432) — flat path only, producer only.
-            # Catalog + views is an unsupported combo in this cut (views
-            # render their own per-view zones); the producer assumes
-            # top-level zones, which BIND9 forbids alongside views. The
-            # catalog is published for secondaries outside the group: it is
-            # transferable by any client (``allow-transfer { any; }``, signed
-            # or not), while its member zones keep the options-level grant,
-            # so an external secondary signs member transfers with a key the
-            # group grants (#734).
+            # Catalog + views is an unsupported combo (views render their own
+            # per-view zones; BIND9 forbids top-level zones alongside views),
+            # so a group with views gets no catalog; the control plane warns
+            # on the group (#3578). The catalog is the group's whole zone
+            # inventory, so it is NOT world-readable: it carries the same
+            # grant as the member zones, the group's TSIG keys plus the
+            # operator's ``allow_transfer``, for transfers and for queries
+            # (a secondary's SOA refresh check is a query, so
+            # ``allow-query { none; }`` would stall it). Its own clause
+            # overrides the options one, so it takes the TLS-only flag too,
+            # or a key holder could fetch the inventory over plain TCP (#3568).
             catalog = bundle.get("catalog") or None
             if catalog and catalog.get("mode") == "producer":
                 cname = catalog["zone_name"]
@@ -3995,7 +4149,9 @@ class Bind9Driver(DriverBase):
                 abs_zfile = self.state_dir / self.rendered_dir_name / rel
                 conf += (
                     f'zone "{cname}" {{ type master; file "{abs_zfile}"; '
-                    f"allow-transfer {{ any; }}; notify yes; }};\n"
+                    f"{_render_allow_transfer(opts.get('allow_transfer'), key_grants, xfer_tls_only)}"
+                    f"{_render_allow_transfer(opts.get('allow_transfer'), key_grants, clause='allow-query')}"
+                    "notify yes; };\n"
                 )
                 self._write_catalog_zone_file(new_dir / rel, catalog)
             elif catalog and catalog.get("mode") == "consumer":
@@ -6532,43 +6688,96 @@ class Bind9Driver(DriverBase):
 
     # #5025 — a run of ops for one zone shares one RFC 2136 message (one
     # connection, one pair of SOA reads, one zone transaction in named) up to
-    # these bounds; the message stays well under the 64 KiB TCP limit.
+    # these bounds. #5251 — named numbers each message that does not carry a
+    # later SOA itself, so a change (the ops of one zone with one
+    # ``target_serial``) that reaches it in two messages is served one serial
+    # past its target. The bounds therefore only ever close a message BETWEEN
+    # two changes; a change larger than them goes in a message of its own, cut
+    # only at ``_MESSAGE_MAX_BYTES``, which keeps the message under the 65,535
+    # bytes a DNS message over TCP can carry (``_op_size`` is an upper bound of
+    # each op's wire size, and the header, SOA and TSIG fit in the rest).
     _BATCH_MAX_OPS = 200
     _BATCH_MAX_BYTES = 40_000
+    _MESSAGE_MAX_BYTES = 60_000
 
     def plan_op_batches(self, ops: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
-        """Group consecutive RRset ops of one zone (#5025); order is untouched.
+        """Group the RRset ops of one zone into messages (#5025, #5251).
 
         Only an op whose whole effect is its own RRset batches. Anything else
         is a run of one, applied exactly as before: DNSSEC ops, the older
         per-value payloads, and an op that can change the zone's apex (the apex
         NS set, or an address the apex glue depends on), whose bookkeeping
-        reads what named serves between ops."""
-        batches: list[list[dict[str, Any]]] = []
-        run: list[dict[str, Any]] = []
-        run_zone: str | None = None
-        run_bytes = 0
+        reads what named serves between ops. Such an op is a barrier for its
+        zone: no run of that zone reaches across it.
+
+        A zone's ops keep their order. Ops of DIFFERENT zones do not: an op is
+        added to the open run of its zone even when ops of other zones came in
+        between, and the run is applied where its first op stood. Zones are
+        independent in named, and a lease's forward and reverse ops arrive
+        interleaved (one A, one PTR, …) under one serial per zone; kept in
+        page order each forward op would be a message of its own, and the zone
+        would be served one serial past its target per op after the first."""
+        entries: list[tuple[str | None, list[dict[str, Any]]]] = []
+        open_runs: dict[str, list[dict[str, Any]]] = {}
         apex_cache: dict[str, tuple[str, set[str]] | None] = {}
         for op in ops:
             zone = self._batchable_zone(op, apex_cache)
-            size = _op_size(op) if zone is not None else 0
-            if run and (
-                zone is None
-                or zone != run_zone
-                or len(run) >= self._BATCH_MAX_OPS
-                or run_bytes + size > self._BATCH_MAX_BYTES
-            ):
-                batches.append(run)
-                run, run_zone, run_bytes = [], None, 0
             if zone is None:
-                batches.append([op])
+                barrier = op.get("zone_name")
+                if barrier:
+                    open_runs.pop(str(barrier).rstrip(".").lower(), None)
+                else:
+                    open_runs.clear()
+                entries.append((None, [op]))
                 continue
+            run = open_runs.get(zone)
+            if run is None:
+                run = open_runs[zone] = []
+                entries.append((zone, run))
             run.append(op)
-            run_zone = zone
-            run_bytes += size
-        if run:
-            batches.append(run)
+        batches: list[list[dict[str, Any]]] = []
+        for zone, run in entries:
+            batches.extend([run] if zone is None else self._pack_run(run))
         return batches
+
+    def _pack_run(self, run: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+        """Cut one zone's run into messages, never inside a change (#5251)
+        unless the change alone exceeds ``_MESSAGE_MAX_BYTES``."""
+        changes: list[list[dict[str, Any]]] = []
+        for op in run:
+            if changes and changes[-1][-1].get("target_serial") == op.get("target_serial"):
+                changes[-1].append(op)
+            else:
+                changes.append([op])
+        messages: list[list[dict[str, Any]]] = []
+        cur: list[dict[str, Any]] = []
+        cur_bytes = 0
+        for change in changes:
+            size = sum(_op_size(op) for op in change)
+            if cur and (
+                len(cur) + len(change) > self._BATCH_MAX_OPS
+                or cur_bytes + size > self._BATCH_MAX_BYTES
+            ):
+                messages.append(cur)
+                cur, cur_bytes = [], 0
+            if len(change) <= self._BATCH_MAX_OPS and size <= self._BATCH_MAX_BYTES:
+                cur.extend(change)
+                cur_bytes += size
+                continue
+            # A change over the bounds: a message (or more) of its own.
+            part: list[dict[str, Any]] = []
+            part_bytes = 0
+            for op in change:
+                op_bytes = _op_size(op)
+                if part and part_bytes + op_bytes > self._MESSAGE_MAX_BYTES:
+                    messages.append(part)
+                    part, part_bytes = [], 0
+                part.append(op)
+                part_bytes += op_bytes
+            messages.append(part)
+        if cur:
+            messages.append(cur)
+        return messages
 
     def _batchable_zone(
         self, op: dict[str, Any], apex_cache: dict[str, tuple[str, set[str]] | None]
@@ -6779,6 +6988,51 @@ class Bind9Driver(DriverBase):
             keys = [k for k in keys if k not in skip]
         served = _parallel_map(lambda k: self._served_soa(k + ".")[2], keys)
         return {k: v for k, v in zip(keys, served) if v is not None}
+
+    def periodic_secondary_state(self) -> list[dict[str, Any]]:
+        """One entry per secondary / stub zone named holds a copy of (#4732):
+        the serial it serves, when its next refresh and its expiry are due
+        (``rndc zonestatus``), and the SOA timers it is running on (read off
+        the SOA it serves, since a secondary runs on the primary's, not the
+        control plane's).
+
+        ``expires`` is the last successful refresh plus the SOA expire, so the
+        control plane derives the time of the last transfer that worked from
+        it; a zone that never transferred has no ``expires`` and reports
+        ``null`` for it, never a guess. rndc names no failure reason, so
+        none is reported. A zone named has dropped (``zone not loaded``:
+        expired, or never transferred) is reported ``loaded: false``; one
+        ``rndc`` cannot answer for any other way is left out. The reads run
+        on the bounded apply pool.
+        """
+        if not shutil.which("rndc"):
+            return []
+        keys = list(getattr(self, "_rendered_secondaries", []))
+
+        def read(key: str) -> dict[str, Any] | None:
+            scopes = self._zone_rndc_scopes(key + ".")
+            rc, out, err = _rndc_run(self._rndc_base(), "zonestatus", *scopes[0])
+            if rc != 0:
+                # named drops a secondary copy that expired (and one that has
+                # not transferred yet) and then answers ``zone not loaded``:
+                # that is the state to report, not silence, or the control
+                # plane keeps judging the last snapshot taken before it expired.
+                if "not loaded" in f"{out}\n{err}":
+                    return {"zone_name": key, "loaded": False}
+                return None
+            soa = self._served_soa(key + ".")[0]
+            return {
+                "zone_name": key,
+                "serial": _zonestatus_serial(out),
+                "expires_at": _zonestatus_time(out, "expires"),
+                "next_refresh_at": _zonestatus_time(out, "next refresh"),
+                "last_loaded_at": _zonestatus_time(out, "last loaded"),
+                "soa_refresh": int(soa.refresh) if soa is not None else None,
+                "soa_retry": int(soa.retry) if soa is not None else None,
+                "soa_expire": int(soa.expire) if soa is not None else None,
+            }
+
+        return [r for r in _parallel_map(read, keys) if r is not None]
 
     def _apex_state(self, key: str) -> dict[str, Any] | None:
         """The apex inputs noted for zone ``key``: as the last op left them,

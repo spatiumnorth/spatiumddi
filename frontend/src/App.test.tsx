@@ -25,6 +25,9 @@ vi.mock("@/hooks/usePublicSettings", async () => ({
 vi.mock("@/hooks/useFeatureModules", () => ({
   useFeatureModules: () => ({ enabled: () => true }),
 }));
+vi.mock("@/hooks/usePermissions", () => ({
+  usePermissions: () => ({ can: () => true }),
+}));
 
 // Stand-ins for the chrome and the pages a redirect lands on: the test is
 // about which element the route table picks, not what those pages render.

@@ -68,6 +68,7 @@ from app.models.dhcp import (
 )
 from app.models.ipam import IPAddress, Subnet, SubnetDomain
 from app.services.dhcp.config_bundle import build_config_bundle
+from app.services.ipam.holds import hold_conflicts
 from app.services.ipam.subnet_boundary import (
     boundary_addresses,
     boundary_host_conflicts,
@@ -262,6 +263,14 @@ async def preview_subnet_split(
 
     children_nets = _children_of(parent, new_prefix_length)
 
+    # The children are carved out of the parent's CIDR, so a hold there means
+    # the parent was allocated over a held CIDR (#4492): refuse to mint more
+    # subnets on it.
+    conflicts.extend(
+        SplitConflict(type="subnet_hold", detail=d.replace("New CIDR", "Parent CIDR"))
+        for d in await hold_conflicts(db, subnet.space_id, str(parent))
+    )
+
     # Load all the rows on the parent we need to bucket.
     addr_rows = (
         (await db.execute(select(IPAddress).where(IPAddress.subnet_id == subnet.id)))
@@ -390,6 +399,34 @@ async def preview_subnet_split(
                 dhcp_pool_count=bound_pool_count,
                 dhcp_static_count=bound_static_count,
                 dns_record_count=dns_record_count,
+            )
+        )
+
+    # A scope in the Trash on the parent is not re-bound (the soft-delete
+    # filter hides it above), so the parent's delete would take it by the
+    # FK cascade with its pools and reservations, past any Restore (#5131).
+    # Refuse and name it rather than lose it.
+    trashed = (
+        (
+            await db.execute(
+                select(DHCPScope.id, DHCPScope.name)
+                .where(DHCPScope.subnet_id == subnet.id, DHCPScope.deleted_at.is_not(None))
+                .execution_options(include_deleted=True)
+            )
+        )
+        .tuples()
+        .all()
+    )
+    for trashed_id, trashed_name in trashed:
+        conflicts.append(
+            SplitConflict(
+                type="dhcp_scope_in_trash",
+                detail=(
+                    f"DHCP scope {trashed_name!r} ({trashed_id}) is in the Trash on "
+                    "this subnet and would be permanently deleted with it. "
+                    "Restore it (Administration, Trash) or delete it "
+                    "permanently there first."
+                ),
             )
         )
 
@@ -811,7 +848,7 @@ async def commit_subnet_split(
     # Address sets, the OT zone and the SET NULL links follow the children
     # (#3957): their FKs are CASCADE / SET NULL, so the delete below would
     # otherwise take or cut them without a word.
-    await carry_for_split(db, subnet.id, list(children_nets), new_children)
+    services_carried = await carry_for_split(db, subnet.id, list(children_nets), new_children)
 
     # Finally, delete the parent. Nothing keyed to it is RESTRICT, so every
     # row that should survive has to be carried above.
@@ -830,6 +867,8 @@ async def commit_subnet_split(
         )
     if dhcp_servers_notified:
         summary.append(f"Notified {dhcp_servers_notified} DHCP server(s) to re-render config")
+    if services_carried:
+        summary.append(f"Carried {services_carried} network service attachment(s) onto every child")
 
     logger.info(
         "subnet_split",
