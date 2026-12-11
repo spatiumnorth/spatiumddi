@@ -102,7 +102,8 @@ RUN set -eu; \
     ldconfig; \
     LD_LIBRARY_PATH=/stage/usr/lib:/stage/usr/lib64 /stage/usr/sbin/kea-dhcp4 -W > /tmp/kea-W; \
     grep -E 'Hooks directory:? */usr/lib/kea/hooks' /tmp/kea-W || { cat /tmp/kea-W; exit 1; }; \
-    ls /stage/usr/lib/kea/hooks/libdhcp_lease_cmds.so /stage/usr/lib/kea/hooks/libdhcp_ha.so
+    ls /stage/usr/lib/kea/hooks/libdhcp_lease_cmds.so /stage/usr/lib/kea/hooks/libdhcp_ha.so \
+       /stage/usr/lib/kea/hooks/libdhcp_subnet_cmds.so /stage/usr/lib/kea/hooks/libdhcp_host_cmds.so
 
 ARG TINI_VERSION=0.19.0
 ARG TINI_SHA256=0fd35a7030052acd9f58948d1d900fe1e432ee37103c5561554408bdac6bbf0d
