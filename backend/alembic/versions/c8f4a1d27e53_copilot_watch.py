@@ -22,7 +22,7 @@ No feature-module row is seeded (#1069): ``ai.watch`` ships off through
 its catalog default.
 
 Revision ID: c8f4a1d27e53
-Revises: b6d2e9f41a07
+Revises: d5b2f8a1c3e7
 Create Date: 2026-11-18 12:00:00.000000
 """
 
@@ -32,7 +32,7 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 revision = "c8f4a1d27e53"
-down_revision = "b6d2e9f41a07"
+down_revision = "d5b2f8a1c3e7"
 branch_labels = None
 depends_on = None
 

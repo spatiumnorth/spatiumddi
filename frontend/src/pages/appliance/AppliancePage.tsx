@@ -1,5 +1,9 @@
 import { useEffect, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
+import {
+  useNavigate as useRouterNavigate,
+  useSearchParams,
+} from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import {
   Activity,
@@ -28,8 +32,11 @@ import { NetworkTab } from "./NetworkTab";
 // also hosts the Releases catalog). The legacy ?tab= deep-links + the Fleet
 // drilldown's onNavigateTab calls for those keys are remapped to the Fleet tab
 // + the matching sidebar section via LEGACY_TAB_TO_FLEET_SECTION below.
+//
+// #5071 — the certificate store moved again, to the top-level Certificates page
+// (CERTIFICATES_PAGE below). ``tls`` is no longer a Fleet section.
+const CERTIFICATES_PAGE = "/admin/certificates";
 const LEGACY_TAB_TO_FLEET_SECTION: Record<string, string> = {
-  tls: "web-ui-certificate",
   releases: "cluster-upgrade",
   "cluster-upgrade": "cluster-upgrade",
 };
@@ -124,7 +131,7 @@ const TABS: TabSpec[] = [
     icon: ScrollText,
     selfOnly: true,
     summary:
-      'Host-log viewer (when bind-mounted), the "Run self-test" health-check button (DNS resolution + kubeapi reachability + pod health + role presence), and the "Download diagnostic bundle" one-click zip with secrets redacted.',
+      'Host-log viewer (when bind-mounted), the "Run self-test" health-check button (resolver answers + kubeapi reachability + pod health + role presence), and the "Download diagnostic bundle" one-click zip with secrets redacted.',
   },
   {
     key: "maintenance",
@@ -221,7 +228,12 @@ export function AppliancePage() {
   // Deep-linked sub-section for the Cluster tab (e.g. Platform Insights →
   // Containers links to ?tab=cluster&section=pods, #404 follow-up).
   const [clusterSection, setClusterSection] = useState<string | null>(null);
+  const routerNavigate = useRouterNavigate();
   const navigate = (t: string) => {
+    if (t === "tls") {
+      routerNavigate(CERTIFICATES_PAGE);
+      return;
+    }
     const target = LEGACY_TAB_TO_FLEET_SECTION[t];
     if (target) {
       setTab("fleet");
@@ -245,6 +257,11 @@ export function AppliancePage() {
   const requestedSection = searchParams.get("section");
   useEffect(() => {
     if (!requestedTab) return;
+    // #5071 — the old Fleet → TLS certificates deep-link (bookmarks, docs).
+    if (requestedTab === "tls") {
+      routerNavigate(CERTIFICATES_PAGE, { replace: true });
+      return;
+    }
     const target = LEGACY_TAB_TO_FLEET_SECTION[requestedTab];
     if (target) {
       // Legacy ?tab=tls / ?tab=releases / ?tab=cluster-upgrade now resolve to
@@ -263,7 +280,14 @@ export function AppliancePage() {
     next.delete("tab");
     next.delete("section");
     setSearchParams(next, { replace: true });
-  }, [requestedTab, requestedSection, searchParams, setSearchParams, setTab]);
+  }, [
+    requestedTab,
+    requestedSection,
+    searchParams,
+    setSearchParams,
+    setTab,
+    routerNavigate,
+  ]);
 
   const effectiveTab: Tab = visibleTabs.some((t) => t.key === tab)
     ? tab
@@ -291,7 +315,7 @@ export function AppliancePage() {
           {deploymentIsAppliance === false && (
             <span
               className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground"
-              title="This control plane is running on Docker or Kubernetes. Host-level tabs (Cluster, Logs, Network, Maintenance) are hidden — the OS Versions tab still drives slot upgrades on any registered appliance agents."
+              title="This control plane is running on Docker or Kubernetes. Host-level tabs (Cluster, Logs, Network, Maintenance) are hidden — the Fleet tab still drives slot upgrades on any registered appliance agents."
             >
               docker/k8s
             </span>
@@ -309,19 +333,22 @@ export function AppliancePage() {
             <>
               This control plane is running on Docker / Kubernetes. Host-level
               tabs (Cluster, Logs, Network, Maintenance) only apply to an
-              appliance-hosted control plane and are hidden here. The OS
-              Versions tab still drives slot upgrades on any registered
-              appliance agents.
+              appliance-hosted control plane and are hidden here. The Fleet tab
+              still drives slot upgrades on any registered appliance agents.
             </>
           )}
         </p>
-        <div className="-mb-px mt-3 flex flex-wrap gap-1 border-b">
+        <div
+          className="-mb-px mt-3 flex flex-wrap gap-1 border-b"
+          {...tabListProps("Appliance sections")}
+        >
           {visibleTabs.map((t) => {
             const Icon = t.icon;
             return (
               <button
                 key={t.key}
                 type="button"
+                {...tabButtonProps(effectiveTab === t.key)}
                 onClick={() => setTab(t.key)}
                 className={`-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 py-1.5 text-sm ${
                   effectiveTab === t.key

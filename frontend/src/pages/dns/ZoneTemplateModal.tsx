@@ -5,6 +5,7 @@ import { Modal } from "@/components/ui/modal";
 import {
   dnsApi,
   formatApiError,
+  type DNSView,
   type DNSZone,
   type ZoneTemplate,
 } from "@/lib/api";
@@ -21,10 +22,12 @@ import { FormError } from "@/components/ui/form-error";
  */
 export function ZoneTemplateModal({
   groupId,
+  views = [],
   onClose,
   onCreated,
 }: {
   groupId: string;
+  views?: DNSView[];
   onClose: () => void;
   onCreated: (zone: DNSZone) => void;
 }) {
@@ -38,6 +41,7 @@ export function ZoneTemplateModal({
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [zoneName, setZoneName] = useState("");
+  const [viewId, setViewId] = useState("");
   const [params, setParams] = useState<Record<string, string>>({});
 
   const selected: ZoneTemplate | null = useMemo(() => {
@@ -63,6 +67,7 @@ export function ZoneTemplateModal({
         template_id: selected.id,
         zone_name: zoneName.trim(),
         params,
+        view_id: viewId || null,
       });
     },
     onSuccess: (zone) => {
@@ -130,10 +135,14 @@ export function ZoneTemplateModal({
               </p>
 
               <div>
-                <label className="mb-0.5 block text-xs font-medium">
+                <label
+                  htmlFor="zone-template-zone-name"
+                  className="mb-0.5 block text-xs font-medium"
+                >
                   Zone name
                 </label>
                 <input
+                  id="zone-template-zone-name"
                   type="text"
                   value={zoneName}
                   onChange={(e) => setZoneName(e.target.value)}
@@ -146,6 +155,36 @@ export function ZoneTemplateModal({
                 </p>
               </div>
 
+              {views.length > 0 && (
+                <div>
+                  <label
+                    htmlFor="zone-template-view"
+                    className="mb-0.5 block text-xs font-medium"
+                  >
+                    View (optional)
+                  </label>
+                  <select
+                    id="zone-template-view"
+                    value={viewId}
+                    onChange={(e) => setViewId(e.target.value)}
+                    className="w-full rounded border bg-background px-2 py-1 text-xs"
+                  >
+                    <option value="">— No view (served in every view) —</option>
+                    {views.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.name}
+                      </option>
+                    ))}
+                  </select>
+                  {!viewId && (
+                    <p className="mt-0.5 text-[11px] text-muted-foreground">
+                      No view: the zone is shared and served to the clients of
+                      every view.
+                    </p>
+                  )}
+                </div>
+              )}
+
               {selected.parameters.length === 0 && (
                 <p className="rounded border bg-muted/20 px-2 py-2 text-[11px] text-muted-foreground">
                   This template has no parameters; submitting will create the
@@ -155,13 +194,17 @@ export function ZoneTemplateModal({
 
               {selected.parameters.map((p) => (
                 <div key={p.key}>
-                  <label className="mb-0.5 block text-xs font-medium">
+                  <label
+                    htmlFor={`zone-template-param-${p.key}`}
+                    className="mb-0.5 block text-xs font-medium"
+                  >
                     {p.label}
                     {p.required && (
                       <span className="ml-1 text-destructive">*</span>
                     )}
                   </label>
                   <input
+                    id={`zone-template-param-${p.key}`}
                     type="text"
                     value={params[p.key] ?? ""}
                     onChange={(e) =>

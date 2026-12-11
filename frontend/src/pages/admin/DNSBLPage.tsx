@@ -35,11 +35,11 @@ export function DNSBLPage() {
   const perms = usePermissions();
   const writeGate = permissionGate(
     perms.can("write", "dnsbl"),
-    "Requires write on DNS blocklists",
+    "Requires write on DNSBL lists",
   );
   const deleteGate = permissionGate(
     perms.can("delete", "dnsbl"),
-    "Requires delete on DNS blocklists",
+    "Requires delete on DNSBL lists",
   );
   const canWrite = !writeGate.disabled;
 
@@ -71,7 +71,10 @@ export function DNSBLPage() {
   });
   const deleteList = useMutation({
     mutationFn: (id: string) => dnsblApi.deleteList(id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["dnsbl-lists"] }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["dnsbl-lists"] });
+      setConfirmDelete(null);
+    },
   });
   const saveSettings = useMutation({
     mutationFn: (data: Partial<DNSBLSettings>) => dnsblApi.updateSettings(data),
@@ -94,7 +97,10 @@ export function DNSBLPage() {
   });
   const deletePinned = useMutation({
     mutationFn: (id: string) => dnsblApi.deletePinned(id),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["dnsbl-pinned"] }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["dnsbl-pinned"] });
+      setConfirmUnpin(null);
+    },
   });
 
   const [newIp, setNewIp] = useState("");
@@ -125,15 +131,18 @@ export function DNSBLPage() {
       <section className="rounded-lg border p-4">
         <h2 className="mb-3 text-sm font-semibold">Sweep settings</h2>
         <div className="space-y-3">
-          <label className="flex items-center justify-between gap-4">
+          <div className="flex items-center justify-between gap-4">
             <div>
-              <div className="text-sm font-medium">Enable daily sweep</div>
+              <label htmlFor="dnsbl-enabled" className="text-sm font-medium">
+                Enable daily sweep
+              </label>
               <div className="text-xs text-muted-foreground">
                 Master switch. No external DNS queries run until this is on and
                 at least one list is enabled below.
               </div>
             </div>
             <Toggle
+              id="dnsbl-enabled"
               label="Enable daily DNSBL sweep"
               checked={!!settings?.dnsbl_monitoring_enabled}
               disabled={!canWrite || saveSettings.isPending}
@@ -142,15 +151,21 @@ export function DNSBLPage() {
                 saveSettings.mutate({ dnsbl_monitoring_enabled: v })
               }
             />
-          </label>
-          <label className="flex items-center justify-between gap-4">
+          </div>
+          <div className="flex items-center justify-between gap-4">
             <div>
-              <div className="text-sm font-medium">Sweep interval (hours)</div>
+              <label
+                htmlFor="dnsbl-interval-hours"
+                className="text-sm font-medium"
+              >
+                Sweep interval (hours)
+              </label>
               <div className="text-xs text-muted-foreground">
                 Beat fires daily; this bounds re-check cadence (6–168).
               </div>
             </div>
             <input
+              id="dnsbl-interval-hours"
               type="number"
               min={6}
               max={168}
@@ -163,7 +178,7 @@ export function DNSBLPage() {
                 })
               }
             />
-          </label>
+          </div>
           <div className="flex items-center justify-between gap-4">
             <div className="text-sm font-medium">Last sweep</div>
             <span className="rounded bg-muted px-2 py-1 text-xs font-mono text-muted-foreground">
@@ -276,7 +291,9 @@ export function DNSBLPage() {
           </button>
         </div>
         {pinError && (
-          <div className="mb-2 text-xs text-rose-600">{pinError}</div>
+          <div role="alert" className="mb-2 text-xs text-rose-600">
+            {pinError}
+          </div>
         )}
         <ul className="divide-y rounded border text-sm">
           {pinned.length === 0 && (
@@ -419,11 +436,17 @@ export function DNSBLPage() {
           message={`Delete the custom list "${confirmDelete.name}"? This removes its listing history.`}
           confirmLabel="Delete"
           tone="destructive"
-          onClose={() => setConfirmDelete(null)}
-          onConfirm={() => {
-            deleteList.mutate(confirmDelete.id);
+          loading={deleteList.isPending}
+          error={
+            deleteList.error
+              ? formatApiError(deleteList.error, "Delete failed")
+              : null
+          }
+          onClose={() => {
             setConfirmDelete(null);
+            deleteList.reset();
           }}
+          onConfirm={() => deleteList.mutate(confirmDelete.id)}
         />
       )}
       {confirmUnpin && (
@@ -433,11 +456,17 @@ export function DNSBLPage() {
           message={`Stop monitoring ${confirmUnpin.ip}?`}
           confirmLabel="Unpin"
           tone="destructive"
-          onClose={() => setConfirmUnpin(null)}
-          onConfirm={() => {
-            deletePinned.mutate(confirmUnpin.id);
+          loading={deletePinned.isPending}
+          error={
+            deletePinned.error
+              ? formatApiError(deletePinned.error, "Unpin failed")
+              : null
+          }
+          onClose={() => {
             setConfirmUnpin(null);
+            deletePinned.reset();
           }}
+          onConfirm={() => deletePinned.mutate(confirmUnpin.id)}
         />
       )}
     </div>

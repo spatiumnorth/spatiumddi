@@ -224,34 +224,37 @@ async def _fixture(db: AsyncSession, *, driver: str, views: bool) -> DNSServer:
 # the ETag and the structural ETag. The streamed render must store exactly
 # these. Pinned at 945f539d; the two BIND9 shapes re-pinned at 2935d758,
 # whose bundles carry #2157's ``rpz_sha256`` on their blocklist zone (the
-# fixture assigns one), so main's own render of the fixture moved.
+# fixture assigns one), so main's own render of the fixture moved. All four
+# re-pinned at RENDERER_REVISION 18 (#4594): every bundle's options gain
+# ``query_log_severity`` and the two ``query_log_print_*`` flags, and again at
+# 19 (#3567) for ``recursive_clients`` and the serve-stale keys.
 PINNED_ON_MAIN: dict[str, dict[str, str]] = {
     "bind9-plain": {
-        "body_sha256": "d428928f453052f2be079128ffdd34af6d7a97b1a3630172279938aa5bdd59b0",
-        "etag": "sha256:af2ea15b4a15bd9f049f5576818273dded46a68e03741058314c34bbcfcaf624",
+        "body_sha256": "dd13bf54c3e98ce9397e70761a780c2e6cc2b0151e26f40d556f5b6e2a379ec2",
+        "etag": "sha256:bf583c1297883bae1464c14f99e320b70fbcd50cd1b3d43eb19448bd88ef79e9",
         "structural_etag": (
-            "sha256:43cd44203ba0f64c673533c43858c29b96f139e208b3474f326d893700f90d96"
+            "sha256:2e45fcc187f178ad0510d3f1deffc5a2658c0762fcc874f22c98c5283b1e5437"
         ),
     },
     "bind9-views": {
-        "body_sha256": "6773b252daeacad6a00dc6accddad346a3eca682c32e14f8aae0d1159171f591",
-        "etag": "sha256:5a77b7f714146b61fba00804b43b5efc9c61ba5fd3837a7c6feb41e6d6e5ecbd",
+        "body_sha256": "f8eebd75f2e1ad95312f627b63fb8aee8d9dfcb8de9e7b7ca599b265b74c8bc2",
+        "etag": "sha256:9f20424c7d0b9c9437ff28c07cb8e585b107a98c40c6828394b72cf23804158c",
         "structural_etag": (
-            "sha256:b7a807264097c2f09589d7ebb21a55fb68d478ddaabc9ce2b73c49fc5e27c6d4"
+            "sha256:b9390b568c7b6a736421c36dd1b4bff4de8fb3270ff2d4ffbbbc8b5d61bac62e"
         ),
     },
     "technitium-plain": {
-        "body_sha256": "78787cb705bb73eda98541c8860a0bebc15a9b9534252981c3c542840f2e3a14",
-        "etag": "sha256:354015931e4c37fdf06577b5d7cbe3162eedea59f3cad685d046815576be0f27",
+        "body_sha256": "bc66b25eed233bbdb2f888d23d8866a2a21f710b0298d14d1bb7fcc8a3290f41",
+        "etag": "sha256:edb298b37dc3c6957a2be9a0817b151a9877182edf5a549bdec259876440cbb6",
         "structural_etag": (
-            "sha256:91b2a4b14fd3eeff89c7ff6cfb63e3bf005f9aac6e50a435b2f275db51173c71"
+            "sha256:e765a789cfe37c560cd9f535b786d7406e5294dcea4735459cdf01907824548e"
         ),
     },
     "technitium-views": {
-        "body_sha256": "34c958e8ea8d669e61f2f17a39d5c24a187494820545f312667db28c714cbb76",
-        "etag": "sha256:a14d69ad8bf3b58b59eda2cd7908dc2f65db8e231bdb72e1dc532f64b3dcba09",
+        "body_sha256": "78f6bb8187b9a9fd7baf89ade473759d2c53adad3d759d655711a4f57b624106",
+        "etag": "sha256:cfa5edc078c0bb1097d1030f040b820b4f495d70a485da263fe9a6eef7bae07a",
         "structural_etag": (
-            "sha256:83074d0d30c5e0b462c41519524998524d30c9c284aef11ba197b9360b64c33a"
+            "sha256:c4aa7c5cf9cc29570ad3de52eb95d66feb159e8914d30e2941dbbbf60888dd4e"
         ),
     },
 }

@@ -6,6 +6,7 @@
 // tab itself is gated in AppliancePage on the appliance.firewall feature
 // module — #14's NavItem clause is satisfied by tab-level gating because the
 // firewall family lives under the always-visible /appliance parent.
+import { armRemovalFocus } from "@/components/ui/focus-return";
 import {
   useEffect,
   useMemo,
@@ -55,6 +56,7 @@ import { useApplianceAdminGate } from "@/hooks/useApplianceAdmin";
 import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { isRefused, pollUnlessRefused } from "@/lib/refusal";
 import { FormError } from "@/components/ui/form-error";
+import { countNoun } from "@/lib/count-noun";
 
 const ROLE_OPTIONS = [
   "dns-bind9",
@@ -189,6 +191,7 @@ export function FirewallTab() {
               <button
                 key={s.key}
                 type="button"
+                aria-current={active ? "page" : undefined}
                 onClick={() => setSection(s.key)}
                 className={cn(
                   "flex w-full flex-col items-start gap-0.5 rounded-md px-2 py-1.5 text-left",
@@ -362,14 +365,22 @@ export function FirewallLogsSection() {
         <div className="flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-700 dark:text-amber-400">
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           Logging is on, but firewall enforcement is off — no packets are being
-          dropped, so there's nothing to log yet. Turn on enforcement from the
-          Policies section.
+          dropped, so there's nothing to log yet.{" "}
+          {applianceGate.disabled
+            ? "A user with admin permission on the appliance can turn on enforcement from the Policies section."
+            : "Turn on enforcement from the Policies section."}
         </div>
       )}
 
       <div className="flex flex-wrap items-center gap-2">
-        <label className="text-xs text-muted-foreground">Appliance</label>
+        <label
+          htmlFor="firewall-tab-appliance"
+          className="text-xs text-muted-foreground"
+        >
+          Appliance
+        </label>
         <select
+          id="firewall-tab-appliance"
           value={selected}
           onChange={(e) => setSelected(e.target.value)}
           className="rounded-md border bg-background px-2 py-1 text-sm"
@@ -551,7 +562,8 @@ function EnforcementCard() {
         </div>
       )}
 
-      {set.isError && (
+      {/* While a confirm is open it draws the refusal itself. */}
+      {set.isError && confirm === null && (
         <FormError className="mt-2 text-xs text-destructive">
           {formatApiError(set.error)}
         </FormError>
@@ -569,8 +581,12 @@ function EnforcementCard() {
           </>
         }
         confirmLabel="Enable"
+        error={set.error ? formatApiError(set.error) : null}
         onConfirm={() => set.mutate({ enabled: true })}
-        onClose={() => setConfirm(null)}
+        onClose={() => {
+          setConfirm(null);
+          set.reset();
+        }}
       />
       <ConfirmModal
         open={confirm === "enable-override"}
@@ -588,10 +604,14 @@ function EnforcementCard() {
           </>
         }
         confirmLabel="Enable anyway"
+        error={set.error ? formatApiError(set.error) : null}
         onConfirm={() =>
           set.mutate({ enabled: true, override_unhardened: true })
         }
-        onClose={() => setConfirm(null)}
+        onClose={() => {
+          setConfirm(null);
+          set.reset();
+        }}
       />
       <ConfirmModal
         open={confirm === "disable"}
@@ -599,8 +619,12 @@ function EnforcementCard() {
         loading={set.isPending}
         message="The fleet falls back to the in-pod (dark) render. Always safe — nothing tightens on disable."
         confirmLabel="Disable"
+        error={set.error ? formatApiError(set.error) : null}
         onConfirm={() => set.mutate({ enabled: false })}
-        onClose={() => setConfirm(null)}
+        onClose={() => {
+          setConfirm(null);
+          set.reset();
+        }}
       />
     </div>
   );
@@ -682,7 +706,7 @@ function PoliciesSection() {
         ))}
       </div>
 
-      {posture.isError && (
+      {posture.isError && confirmPreset === null && (
         <FormError className="text-xs text-destructive">
           {formatApiError(posture.error)}
         </FormError>
@@ -690,7 +714,7 @@ function PoliciesSection() {
 
       <div className="flex items-center justify-between">
         <span className="text-xs text-muted-foreground">
-          {policies?.length ?? 0} policies
+          {countNoun(policies?.length ?? 0, "policy", "policies")}
         </span>
         <div className="flex gap-1.5">
           <button
@@ -845,8 +869,12 @@ function PoliciesSection() {
           </>
         }
         confirmLabel="Delete"
+        error={del.error ? formatApiError(del.error) : null}
         onConfirm={() => confirmDelete && del.mutate(confirmDelete.id)}
-        onClose={() => setConfirmDelete(null)}
+        onClose={() => {
+          setConfirmDelete(null);
+          del.reset();
+        }}
       />
       <ConfirmModal
         open={confirmPreset !== null}
@@ -862,8 +890,12 @@ function PoliciesSection() {
           </>
         }
         confirmLabel="Apply preset"
+        error={posture.error ? formatApiError(posture.error) : null}
         onConfirm={() => confirmPreset && posture.mutate(confirmPreset)}
-        onClose={() => setConfirmPreset(null)}
+        onClose={() => {
+          setConfirmPreset(null);
+          posture.reset();
+        }}
       />
     </div>
   );
@@ -1041,9 +1073,13 @@ function rowsToRules(rows: EditRow[]): FirewallRuleInput[] {
     seq: Number(r.seq) || 0,
     action: r.action,
     protocol: r.protocol,
-    ports: parseList(r.ports)
-      .map((p) => Number(p))
-      .filter((n) => !Number.isNaN(n)),
+    // A stored icmp row may still carry ports; the API refuses them.
+    ports:
+      r.protocol === "icmp" || r.protocol === "icmpv6"
+        ? []
+        : parseList(r.ports)
+            .map((p) => Number(p))
+            .filter((n) => !Number.isNaN(n)),
     source_kind: r.source_kind,
     source_cidrs: r.source_kind === "cidr" ? parseList(r.source) : [],
     source_alias: r.source_kind === "alias" ? r.source.trim() || null : null,
@@ -1106,11 +1142,22 @@ function RuleRowsEditor({
                 <td className="px-1 py-1">
                   <select
                     value={r.protocol}
-                    onChange={(e) =>
-                      update(i, {
-                        protocol: e.target.value as FirewallProtocol,
-                      })
-                    }
+                    onChange={(e) => {
+                      const protocol = e.target.value as FirewallProtocol;
+                      const patch: Partial<EditRow> = { protocol };
+                      // icmp / icmpv6 carry no ports and only match their own
+                      // address family; the API refuses anything else.
+                      if (protocol === "icmp" || protocol === "icmpv6") {
+                        patch.ports = "";
+                        if (
+                          (protocol === "icmp" && r.family === "v6") ||
+                          (protocol === "icmpv6" && r.family === "v4")
+                        ) {
+                          patch.family = "both";
+                        }
+                      }
+                      update(i, patch);
+                    }}
                     className="rounded border bg-background px-1 py-0.5"
                   >
                     {PROTOCOLS.map((p) => (
@@ -1124,7 +1171,13 @@ function RuleRowsEditor({
                   <input
                     value={r.ports}
                     onChange={(e) => update(i, { ports: e.target.value })}
-                    placeholder="53, 80"
+                    disabled={r.protocol === "icmp" || r.protocol === "icmpv6"}
+                    placeholder={
+                      r.protocol === "icmp" || r.protocol === "icmpv6"
+                        ? "n/a"
+                        : "all ports"
+                    }
+                    title="Leave empty to match every port of this protocol"
                     className="w-20 rounded border bg-background px-1 py-0.5"
                   />
                 </td>
@@ -1171,7 +1224,14 @@ function RuleRowsEditor({
                     className="rounded border bg-background px-1 py-0.5"
                   >
                     {FAMILIES.map((f) => (
-                      <option key={f} value={f}>
+                      <option
+                        key={f}
+                        value={f}
+                        disabled={
+                          (r.protocol === "icmp" && f === "v6") ||
+                          (r.protocol === "icmpv6" && f === "v4")
+                        }
+                      >
                         {f}
                       </option>
                     ))}
@@ -1290,8 +1350,9 @@ function AliasesSection() {
     <div className="space-y-3">
       <div className="flex items-center justify-between">
         <span className="inline-flex items-center gap-1.5 text-xs text-muted-foreground">
-          <Tags className="h-3.5 w-3.5" /> {aliases?.length ?? 0} aliases —
-          named CIDR / port sets reusable across rules
+          <Tags className="h-3.5 w-3.5" />{" "}
+          {countNoun(aliases?.length ?? 0, "alias", "aliases")} — named CIDR /
+          port sets reusable across rules
         </span>
         <button
           type="button"
@@ -1329,7 +1390,10 @@ function AliasesSection() {
                     <button
                       type="button"
                       disabled={a.is_builtin}
-                      onClick={() => del.mutate(a.id)}
+                      onClick={() => {
+                        armRemovalFocus();
+                        del.mutate(a.id);
+                      }}
                       aria-label={`Delete alias ${a.name}`}
                       title="Delete alias"
                       className="rounded-md border px-2 py-1 text-xs text-destructive hover:bg-destructive/10 disabled:opacity-40"
@@ -1555,7 +1619,9 @@ function EffectiveSection() {
             <span className="rounded bg-muted px-1.5 py-0.5 font-mono">
               {eff.hostname}
             </span>
-            <span className="text-muted-foreground">{totalRules} rules</span>
+            <span className="text-muted-foreground">
+              {countNoun(totalRules, "rule")}
+            </span>
             {eff.drift ? (
               <span className="inline-flex items-center gap-1 rounded bg-amber-500/15 px-1.5 py-0.5 text-amber-600 dark:text-amber-400">
                 <AlertTriangle className="h-3 w-3" /> drift: rendered ≠ applied

@@ -2,26 +2,14 @@
 {{- $root := . -}}
 {{- /* #3209 — fail on two servers rendering one object name. */ -}}
 {{- include "spatiumddi.agentNamesUnique" . -}}
-{{- $tag := .Values.dhcpAgents.image.tag | default .Chart.AppVersion -}}
-{{- $secretName := .Values.dhcpAgents.agentKey.existingSecret | default (printf "%s-dhcp-agent-key" (include "spatiumddi.fullname" .)) -}}
-{{- if and (not .Values.dhcpAgents.agentKey.existingSecret) .Values.dhcpAgents.agentKey.value }}
-apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ $secretName }}
-  namespace: {{ .Release.Namespace }}
-  labels:
-    {{- include "spatiumddi.componentLabels" (merge (dict "component" "dhcp-agent") .) | nindent 4 }}
-type: Opaque
-stringData:
-  SPATIUM_AGENT_KEY: {{ .Values.dhcpAgents.agentKey.value | quote }}
----
-{{- end }}
+{{- /* #3913 — image.tagSuffix ("-ubi") picks the UBI build of the Kea image. */ -}}
+{{- $tag := printf "%s%s" (.Values.dhcpAgents.image.tag | default .Chart.AppVersion) (.Values.image.tagSuffix | default "") -}}
+{{- $secretName := include "spatiumddi.dhcpAgentKeySecret" . -}}
 {{- range $server := .Values.dhcpAgents.servers }}
 {{- $flavor := $server.flavor | default "kea" -}}
 {{- $instance := include "spatiumddi.agentObjectName" (dict "root" $root "instance" (printf "dhcp-%s-%s" $flavor $server.name) "prefix" $root.Values.dhcpAgents.prefixWithFullname) -}}
+{{- $replicas := include "spatiumddi.agentReplicas" (dict "kind" "dhcp" "server" $server) | int -}}
 {{- $storageClass := $server.storageClass | default $root.Values.dhcpAgents.storageClass -}}
-{{- include "spatiumddi.checkAgentClaimClass" (dict "root" $root "name" $instance "class" $storageClass) -}}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -34,7 +22,7 @@ metadata:
     spatiumddi.org/dhcp-role: {{ $server.role | default "primary" }}
 spec:
   serviceName: {{ $instance }}-headless
-  replicas: 1
+  replicas: {{ $replicas }}
   selector:
     matchLabels:
       {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" "dhcp-agent") $root) | nindent 6 }}
@@ -45,6 +33,9 @@ spec:
         {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" "dhcp-agent") $root) | nindent 8 }}
         app.kubernetes.io/instance-name: {{ $server.name | quote }}
         spatiumddi.org/dhcp-flavor: {{ $flavor }}
+        {{- with (include "spatiumddi.agentGroupLabel" (dict "server" $server)) }}
+        {{ . }}
+        {{- end }}
     spec:
       {{- with (include "spatiumddi.priorityClassName" (dict "component" $root.Values.dhcpAgents.priorityClassName "fallback" ($root.Values.global).servicePriorityClassName)) }}
       priorityClassName: {{ . | quote }}
@@ -61,7 +52,10 @@ spec:
       {{- if include "spatiumddi.isOpenShift" $root }}
       serviceAccountName: {{ include "spatiumddi.fullname" $root }}-dhcp-agent
       {{- end }}
-      {{- include "spatiumddi.agentAffinity" (dict "root" $root "component" "dhcp-agent" "override" $server.affinity) | nindent 6 }}
+      {{- include "spatiumddi.agentAffinity" (dict "root" $root "component" "dhcp-agent" "override" $server.affinity "required" $server.requiredAntiAffinity "entry" $server.name) | nindent 6 }}
+      {{- with (include "spatiumddi.agentSpread" (dict "root" $root "component" "dhcp-agent" "entry" $server.name "constraints" $server.topologySpreadConstraints)) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       {{- with $server.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -160,7 +154,7 @@ spec:
         resources:
           requests:
             storage: {{ (get ($server.storage | default dict) "keaState") | default "2Gi" }}
----
+{{- "\n---\n" }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -194,7 +188,7 @@ spec:
       {{- with (get ($server.service | default dict) "nodePort") }}
       nodePort: {{ . }}
       {{- end }}
----
+{{- "\n---\n" }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -211,6 +205,30 @@ spec:
   ports:
     - { name: dhcp-udp,  port: 67,   protocol: UDP }
     - { name: ctrl-http, port: 8000, protocol: TCP }
----
+{{- "\n---\n" }}
+{{- if and (gt $replicas 1) (($server.podDisruptionBudget | default dict).enabled) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $instance }}
+  namespace: {{ $root.Release.Namespace }}
+  labels:
+    {{- include "spatiumddi.componentLabels" (merge (dict "component" "dhcp-agent") $root) | nindent 4 }}
+    app.kubernetes.io/instance-name: {{ $server.name | quote }}
+spec:
+  {{- /* #4175 — scoped to this entry's pods only (component + instance-name),
+         so entries' budgets never overlap and a drain is never blocked by a
+         budget that counts another entry's pods. */}}
+  {{- with ($server.podDisruptionBudget).minAvailable }}
+  minAvailable: {{ . }}
+  {{- else }}
+  maxUnavailable: {{ ($server.podDisruptionBudget).maxUnavailable | default 1 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" "dhcp-agent") $root) | nindent 6 }}
+      app.kubernetes.io/instance-name: {{ $server.name | quote }}
+{{- "\n---\n" }}
+{{- end }}
 {{- end }}
 {{- end }}

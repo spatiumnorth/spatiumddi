@@ -47,7 +47,12 @@ from app.models.network_service import NetworkService
 from app.models.overlay import OverlayNetwork
 from app.models.ownership import Customer
 from app.services.dns.cname_conflict import describe_cname_conflict
-from app.services.ipam.orphan_aliases import orphan_record_owners, orphan_record_reason
+from app.services.ipam.orphan_aliases import (
+    orphan_record_owners,
+    orphan_record_reason,
+    superseded_record_owners,
+    superseded_record_reason,
+)
 
 # Types the trash UI browses, and that ``restore_row`` /
 # ``permanent_delete_from_trash`` accept as an addressable target. Cascade-only
@@ -178,7 +183,8 @@ def _row_display(obj: Any) -> str:
     if isinstance(obj, DHCPPool):
         return f"{obj.pool_type} pool {obj.start_ip}-{obj.end_ip}"
     if isinstance(obj, DHCPStaticAssignment):
-        return f"{obj.mac_address} → {obj.ip_address}"
+        # A DUID-only DHCPv6 reservation (#3900) has no MAC to name it by.
+        return f"{obj.mac_address or obj.duid} → {obj.ip_address}"
     return str(getattr(obj, "id", obj))
 
 
@@ -363,6 +369,14 @@ async def apply_soft_delete(
         # on the parent's audit row.
         if result.rowcount is not None and result.rowcount >= 0:
             child.count = int(result.rowcount)
+    # #4830 — a record change scheduled against a zone or record that is now in
+    # the Trash must not run, and a restore must not re-arm it.
+    zone_ids = [r.obj.id for r in batch.rows if r.resource_type == "dns_zone"]
+    record_ids = [r.obj.id for r in batch.rows if r.resource_type == "dns_record"]
+    if zone_ids or record_ids:
+        from app.services.dns.scheduled_changes import cancel_for_trash  # noqa: PLC0415
+
+        await cancel_for_trash(db, zone_ids=zone_ids, record_ids=record_ids, user_id=user_id)
     return now
 
 
@@ -428,8 +442,8 @@ def _record_label(fqdn: str, record_type: str) -> str:
     return f"{fqdn} {record_type}"
 
 
-def _live_duplicate_exists(batch_id: uuid.UUID) -> Any:
-    """``EXISTS`` a live record with the same identity as the ``DNSRecord`` row.
+def _live_duplicate_select(batch_id: uuid.UUID) -> Any:
+    """``SELECT`` the live records with the same identity as the ``DNSRecord`` row.
 
     The set-based form of the record conflict rule (#1389): a per-record
     ``SELECT`` made restoring a 250k-record zone 250k queries. Identity is the
@@ -447,39 +461,62 @@ def _live_duplicate_exists(batch_id: uuid.UUID) -> Any:
     live = aliased(DNSRecord)
     batch = aliased(DNSRecord)
     batch_zones = select(batch.zone_id).where(batch.deletion_batch_id == batch_id)
-    return (
-        select(live.id)
-        .where(
-            live.deleted_at.is_(None),
-            live.zone_id.in_(batch_zones),
-            live.zone_id == DNSRecord.zone_id,
-            func.lower(live.name) == func.lower(DNSRecord.name),
-            func.upper(live.record_type) == func.upper(DNSRecord.record_type),
-            func.btrim(live.value) == func.btrim(DNSRecord.value),
-            live.view_id.is_not_distinct_from(DNSRecord.view_id),
-            live.priority.is_not_distinct_from(DNSRecord.priority),
-            live.weight.is_not_distinct_from(DNSRecord.weight),
-            live.port.is_not_distinct_from(DNSRecord.port),
-            live.id != DNSRecord.id,
-        )
-        .exists()
+    return select(live.id).where(
+        live.deleted_at.is_(None),
+        live.zone_id.in_(batch_zones),
+        live.zone_id == DNSRecord.zone_id,
+        func.lower(live.name) == func.lower(DNSRecord.name),
+        func.upper(live.record_type) == func.upper(DNSRecord.record_type),
+        func.btrim(live.value) == func.btrim(DNSRecord.value),
+        live.view_id.is_not_distinct_from(DNSRecord.view_id),
+        live.priority.is_not_distinct_from(DNSRecord.priority),
+        live.weight.is_not_distinct_from(DNSRecord.weight),
+        live.port.is_not_distinct_from(DNSRecord.port),
+        live.id != DNSRecord.id,
     )
 
 
-async def _record_conflicts(db: AsyncSession, batch_id: uuid.UUID) -> dict[uuid.UUID, str]:
-    """The batch's records a live record already duplicates, in one query.
+def _live_duplicate_exists(batch_id: uuid.UUID) -> Any:
+    """``EXISTS`` a live record with the same identity as the ``DNSRecord`` row."""
+    return _live_duplicate_select(batch_id).exists()
 
-    Returns ``{record id: label}``.
+
+async def _record_conflicts(
+    db: AsyncSession, batch_id: uuid.UUID
+) -> dict[uuid.UUID, tuple[str, str]]:
+    """The batch's records a live record already duplicates.
+
+    Returns ``{record id: (label, reason)}``; the reason names the live twin
+    (type, name, value, id) the way the record API's refusal does (#5418).
+    One query finds the pairs, one more loads the twins.
     """
+    twin_id = _live_duplicate_select(batch_id).limit(1).scalar_subquery()
     stmt: Any = (
-        select(DNSRecord.id, DNSRecord.fqdn, DNSRecord.record_type)
+        select(DNSRecord.id, DNSRecord.fqdn, DNSRecord.record_type, twin_id)
         .where(DNSRecord.deletion_batch_id == batch_id, _live_duplicate_exists(batch_id))
         .execution_options(include_deleted=True)
     )
-    return {
-        row_id: _record_label(fqdn, record_type)
-        for row_id, fqdn, record_type in (await db.execute(stmt)).tuples()
-    }
+    pairs = list((await db.execute(stmt)).tuples())
+    twin_ids = {t for *_, t in pairs if t is not None}
+    twins: dict[uuid.UUID, DNSRecord] = {}
+    if twin_ids:
+        twins = {
+            r.id: r
+            for r in (await db.execute(select(DNSRecord).where(DNSRecord.id.in_(twin_ids))))
+            .scalars()
+            .all()
+        }
+    out: dict[uuid.UUID, tuple[str, str]] = {}
+    for row_id, fqdn, record_type, tid in pairs:
+        twin = twins.get(tid)
+        reason = "An identical record already exists in zone"
+        if twin is not None:
+            reason = (
+                f"An identical {twin.record_type} record {twin.fqdn} -> {twin.value} "
+                f"already exists (id {twin.id}); delete that record, then restore this one"
+            )
+        out[row_id] = (_record_label(fqdn, record_type), reason)
+    return out
 
 
 def _live_cname_clash_join() -> tuple[Any, Any, Any]:
@@ -558,6 +595,77 @@ async def _record_cname_conflicts(
     return found
 
 
+def _live_alias_name_clash_exists() -> Any:
+    """``EXISTS`` a live record at the name and type of an IP alias row (#5417).
+
+    The set-based form of the alias doors' rule (``_alias_record_at`` in the
+    IPAM router): zone, owner name (case-insensitively) and type, the value
+    ignored and every view counted, since an alias renders into all of them.
+    """
+    live = aliased(DNSRecord)
+    return (
+        select(live.id)
+        .where(
+            live.deleted_at.is_(None),
+            live.zone_id == DNSRecord.zone_id,
+            func.lower(live.name) == func.lower(DNSRecord.name),
+            func.upper(live.record_type) == func.upper(DNSRecord.record_type),
+            live.id != DNSRecord.id,
+            DNSRecord.ip_alias.is_(True),
+        )
+        .exists()
+    )
+
+
+async def _record_alias_name_conflicts(
+    db: AsyncSession, batch_id: uuid.UUID
+) -> dict[uuid.UUID, tuple[str, str]]:
+    """The batch's IP aliases whose name a live record took meanwhile (#5417).
+
+    Add alias, Allocate IP and Next available refuse an alias whose zone, name
+    and type another record holds (#2122); while an alias sat in the Trash its
+    name was free, and Restore ran only the record API's rules (an identical
+    twin, a CNAME beside data), so a second A alias at the name came back
+    beside the first, unsaid. Returns ``{record id: (label, reason)}`` with the
+    alias doors' own message.
+    """
+    live = aliased(DNSRecord)
+    stmt: Any = (
+        select(DNSRecord, live)
+        .join(
+            live,
+            and_(
+                live.deleted_at.is_(None),
+                live.zone_id == DNSRecord.zone_id,
+                func.lower(live.name) == func.lower(DNSRecord.name),
+                func.upper(live.record_type) == func.upper(DNSRecord.record_type),
+                live.id != DNSRecord.id,
+            ),
+        )
+        .where(DNSRecord.deletion_batch_id == batch_id, DNSRecord.ip_alias.is_(True))
+        .order_by(live.created_at)
+        .execution_options(include_deleted=True)
+    )
+    found: dict[uuid.UUID, tuple[str, str]] = {}
+    for rec, other in (await db.execute(stmt)).tuples():
+        if rec.id in found:
+            continue
+        rtype = rec.record_type.upper()
+        article = "an" if rtype.startswith("A") else "a"
+        holder = f"{article} {rtype} record"
+        if other.ip_address_id is not None:
+            held_ip = await db.get(IPAddress, other.ip_address_id)
+            if held_ip is not None:
+                role = "an alias of" if other.ip_alias else "the host record of"
+                holder = f"{article} {rtype} record, {role} address {held_ip.address}"
+        found[rec.id] = (
+            _record_label(rec.fqdn, rec.record_type),
+            f"{rec.fqdn} already holds {holder}, so this {rtype} alias would not be "
+            "restored beside it. Remove that record or pick another alias name first.",
+        )
+    return found
+
+
 async def _record_view_conflicts(
     db: AsyncSession, batch_id: uuid.UUID
 ) -> dict[uuid.UUID, tuple[str, str]]:
@@ -594,6 +702,42 @@ async def _record_view_conflicts(
             "back, or restore it after changing the zone's view",
         )
         for row_id, fqdn, rtype, own_name, pin_name in (await db.execute(stmt)).tuples()
+    }
+
+
+async def _record_alias_conflicts(
+    db: AsyncSession, batch_id: uuid.UUID
+) -> dict[uuid.UUID, tuple[str, str]]:
+    """The batch's ALIAS records whose PowerDNS group has no Do53 forwarder (#4756).
+
+    The record API refuses an ALIAS in such a group, and the group-options guard
+    that keeps forwarders from being cleared under live ALIASes does not count a
+    record waiting in the Trash, so Restore was a door to a live ALIAS that
+    answers nothing. A record whose zone is in another batch is
+    ``_record_parent_conflicts``'s case. Returns ``{record id: (label, reason)}``.
+    """
+    from app.services.dns.powerdns_alias import (  # noqa: PLC0415
+        ALIAS_NO_FORWARDER_MESSAGE,
+        groups_without_alias_resolver,
+    )
+
+    zone = aliased(DNSZone)
+    stmt: Any = (
+        select(DNSRecord.id, DNSRecord.fqdn, DNSRecord.record_type, zone.group_id)
+        .join(zone, zone.id == DNSRecord.zone_id)
+        .where(
+            DNSRecord.deletion_batch_id == batch_id,
+            DNSRecord.record_type == "ALIAS",
+            or_(zone.deleted_at.is_(None), zone.deletion_batch_id == batch_id),
+        )
+        .execution_options(include_deleted=True)
+    )
+    rows = (await db.execute(stmt)).tuples().all()
+    bad = await groups_without_alias_resolver(db, {r[3] for r in rows})
+    return {
+        rid: (_record_label(fqdn, rtype), ALIAS_NO_FORWARDER_MESSAGE)
+        for rid, fqdn, rtype, gid in rows
+        if gid in bad
     }
 
 
@@ -801,17 +945,31 @@ async def restore_batch(
     """
 
     result = RestoreResult()
-    record_conflicts: dict[uuid.UUID, str] = {}
+    record_conflicts: dict[uuid.UUID, tuple[str, str]] = {}
     record_parent_conflicts: dict[uuid.UUID, str] = {}
     record_cname_conflicts: dict[uuid.UUID, str] = {}
     record_view_conflicts: dict[uuid.UUID, str] = {}
+    record_alias_conflicts: dict[uuid.UUID, str] = {}
+    record_alias_name_conflicts: dict[uuid.UUID, str] = {}
     if conflict_check is not None:
         for rid, (label, reason) in (await _record_view_conflicts(db, batch_id)).items():
             record_view_conflicts[rid] = reason
             result.conflicts.append(
                 {"type": "dns_record", "id": str(rid), "display": label, "reason": reason}
             )
+        for rid, (label, reason) in (await _record_alias_conflicts(db, batch_id)).items():
+            record_alias_conflicts[rid] = reason
+            result.conflicts.append(
+                {"type": "dns_record", "id": str(rid), "display": label, "reason": reason}
+            )
         record_conflicts = await _record_conflicts(db, batch_id)
+        for rid, (label, reason) in (await _record_alias_name_conflicts(db, batch_id)).items():
+            if rid in record_conflicts:
+                continue  # already refused as a twin
+            record_alias_name_conflicts[rid] = reason
+            result.conflicts.append(
+                {"type": "dns_record", "id": str(rid), "display": label, "reason": reason}
+            )
         for rid, (label, reason) in (await _record_cname_conflicts(db, batch_id)).items():
             if rid in record_conflicts:
                 continue  # already refused as a twin
@@ -824,9 +982,9 @@ async def restore_batch(
                 "type": "dns_record",
                 "id": str(rid),
                 "display": label,
-                "reason": "An identical record already exists in zone",
+                "reason": reason,
             }
-            for rid, label in record_conflicts.items()
+            for rid, (label, reason) in record_conflicts.items()
         )
         for rid, (label, reason, pzone) in (await _record_parent_conflicts(db, batch_id)).items():
             record_parent_conflicts[rid] = reason
@@ -852,6 +1010,21 @@ async def restore_batch(
                     "id": str(rid),
                     "display": _record_label(fqdn, rtype),
                     "reason": orphan_record_reason(address),
+                }
+            )
+        # #4361 — and one whose address was renamed (or blanked) meanwhile.
+        for rid, (fqdn, rtype, address) in (
+            await superseded_record_owners(db, batch_id=batch_id)
+        ).items():
+            if rid in record_conflicts or rid in record_parent_conflicts:
+                continue
+            record_parent_conflicts[rid] = superseded_record_reason(address)
+            result.conflicts.append(
+                {
+                    "type": "dns_record",
+                    "id": str(rid),
+                    "display": _record_label(fqdn, rtype),
+                    "reason": superseded_record_reason(address),
                 }
             )
 
@@ -902,6 +1075,8 @@ async def restore_batch(
         and r.id not in record_parent_conflicts
         and r.id not in record_cname_conflicts
         and r.id not in record_view_conflicts
+        and r.id not in record_alias_conflicts
+        and r.id not in record_alias_name_conflicts
     )
 
     if result.conflicts and not skip_conflicts:
@@ -974,6 +1149,9 @@ async def restore_batch(
         sync = "evaluate"
         if record_cname_conflicts:
             where.append(~_live_cname_clash_exists())
+            sync = "fetch"
+        if record_alias_name_conflicts:
+            where.append(~_live_alias_name_clash_exists())
             sync = "fetch"
         if record_conflicts:
             # Only with skip_conflicts. The duplicates are excluded by the same
@@ -1164,6 +1342,25 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
                 "longer defines. Create it again on the group's ACLs / TSIG keys tab, or "
                 "edit the zone's citation, then restore the zone."
             )
+        # #4708 — PowerDNS has no forward zone and runs a stub as a full
+        # secondary (#4570). A server may join the group while the zone is in
+        # the Trash (the join guard counts live zones only, deliberately: a
+        # trashed zone is not served), so the restore is where it is refused.
+        # Every restore path (single, bulk, view / zone cascade) runs here.
+        from app.models.dns import DNSServer  # noqa: PLC0415
+        from app.services.dns.server_move import powerdns_zone_type_refusal  # noqa: PLC0415
+
+        drivers = set(
+            (await db.execute(select(DNSServer.driver).where(DNSServer.group_id == obj.group_id)))
+            .scalars()
+            .all()
+        )
+        pdns_refusal = powerdns_zone_type_refusal(drivers, obj.zone_type)
+        if pdns_refusal:
+            return (
+                f"Zone {obj.name!r} cannot be restored: {pdns_refusal} "
+                "Move the PowerDNS server out of the group, then restore the zone."
+            )
         # #3855 — the single-signer rule (#1762). A signed zone in the Trash is
         # not counted when a second server joins its group, so the restore must
         # hold it to the same rule the direct sign does, or the group ends up
@@ -1194,7 +1391,16 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
             )
         ).scalar_one_or_none()
         if existing is not None:
-            return "An active DHCP scope already exists for this group + subnet"
+            # Name the holder (#5504) so the operator can open it, remove it
+            # and retry; an unnamed scope is told by its id. Deactivating it
+            # would not help: this check counts inactive scopes too.
+            label = f"{existing.name!r}" if existing.name else str(existing.id)
+            subnet = await db.get(Subnet, existing.subnet_id)
+            where = f" on {subnet.network}" if subnet is not None else ""
+            return (
+                f"An active DHCP scope already exists for this group + subnet: "
+                f"scope {label}{where}. Remove it first, then restore this scope."
+            )
         # #844's group-wide prefix guard, the one create and the inactive →
         # active flip run (#2733). A trashed scope frees its prefix in the
         # group, so a scope on the same CIDR of another IP space may have been
@@ -1216,10 +1422,39 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
 
                 try:
                     await _assert_no_overlapping_group_cidr(
-                        db, obj.group_id, subnet, exclude_scope_id=obj.id
+                        db,
+                        obj.group_id,
+                        subnet,
+                        exclude_scope_id=obj.id,
+                        restoring=True,
                     )
                 except HTTPException as exc:
                     return str(exc.detail)
+
+    elif isinstance(obj, DHCPPool):
+        # #4362: a restore brings the pool back with its class restriction, and
+        # the class may have stopped being rendered meanwhile (a PXE / phone
+        # profile disabled, a class removed). Kea accepts the dangling reference
+        # and never matches it, so apply the rule the pool API applies to a new
+        # pool rather than restore a pool that serves no client.
+        if obj.class_restriction:
+            from app.api.v1.dhcp.pools import _check_class_family  # noqa: PLC0415
+
+            pool_scope_stmt: Any = (
+                select(DHCPScope)
+                .where(DHCPScope.id == obj.scope_id)
+                .execution_options(include_deleted=True)
+            )
+            pool_scope = (await db.execute(pool_scope_stmt)).scalar_one_or_none()
+            if pool_scope is not None:
+                try:
+                    await _check_class_family(db, pool_scope, obj.class_restriction)
+                except HTTPException as exc:
+                    return (
+                        f"Pool {obj.start_ip}-{obj.end_ip} is restricted to a client class "
+                        f"that is no longer available: {exc.detail} Clear or change the "
+                        "pool's class restriction, or re-enable the class's profile, first."
+                    )
 
     elif isinstance(obj, DHCPStaticAssignment):
         # A reservation's MAC is unique across the whole group, not just the
@@ -1234,21 +1469,28 @@ async def default_conflict_check(db: AsyncSession, obj: Any) -> str | None:
                 .execution_options(include_deleted=True)
             )
         ).scalar_one_or_none()
-        if parent is not None:
+        # Only within the reservation's address family, as on the create path
+        # (#3900): a dual-stack host's v4 and v6 reservations share its MAC.
+        # A DUID-only DHCPv6 reservation has no MAC to clash on.
+        if parent is not None and obj.mac_address is not None:
             clash = (
                 await db.execute(
                     select(DHCPStaticAssignment)
                     .join(DHCPScope, DHCPStaticAssignment.scope_id == DHCPScope.id)
                     .where(
                         DHCPScope.group_id == parent.group_id,
+                        DHCPScope.address_family == parent.address_family,
                         DHCPStaticAssignment.mac_address == obj.mac_address,
                         DHCPStaticAssignment.id != obj.id,
                     )
                 )
             ).first()
             if clash is not None:
+                held = clash[0]
                 return (
-                    f"MAC {obj.mac_address} has since been reserved by a live scope in this group"
+                    f"MAC {obj.mac_address} has since been reserved by a live scope in this "
+                    f"group (scope {held.scope_id}, {held.ip_address}); remove that "
+                    "reservation, then restore this scope"
                 )
 
     return None

@@ -497,11 +497,37 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         description="Guided migration from Windows DNS / DHCP onto managed BIND9 / PowerDNS / Kea — parity verification, parallel-run shadow queries, per-zone and per-scope cutover with rollback, and the decommission checklist. Configuration → Import → Windows cutover; superadmin-only.",
         default_enabled=False,
     ),
+    # Commercial-DDI live mirror (#4729): a read-only, continuously refreshed
+    # copy of an Infoblox (BlueCat / EfficientIP later) estate to rehearse a
+    # cutover against while the old system still serves. One-shot migration
+    # tooling that calls out to the operator's own infrastructure with a stored
+    # credential, so default-OFF (#1069). Deliberately NOT an ``integrations.*``
+    # module: it mirrors into its own store, never into live IPAM, and so has
+    # no IP-space binding or Settings → Integrations flag.
+    ModuleSpec(
+        id="migration.ddi_mirror",
+        label="Commercial DDI mirror",
+        group="Tools",
+        description="Read-only live mirror of an Infoblox estate (networks, ranges, fixed addresses, host / A / PTR records, zones, views) into a separate store, with a cutover-rehearsal view showing what an import would create and what differs. Nothing is written to the source or to live IPAM / DNS / DHCP. Configuration → Import → DDI mirror; superadmin writes.",
+        default_enabled=False,
+    ),
     ModuleSpec(
         id="ipam.import.netbox",
         label="NetBox import",
         group="IPAM",
         description="One-shot migration import of prefixes / IP addresses / VLANs / VRFs / tenants / sites from a NetBox instance into native IPAM rows. Run it from Administration → Import → NetBox; the connection and token are supplied per import and never stored.",
+    ),
+    # IPAM — phpIPAM read-only one-shot migration importer (issue #4734).
+    # Sister to ``ipam.import.netbox``: same preview -> commit pipeline, same
+    # day-one-importer rationale for shipping default-ON (#1069) — a fresh
+    # install is exactly when a phpIPAM estate gets loaded, and the toggle has
+    # no blast radius (superadmin-only, nothing is stored or called until an
+    # operator runs a preview against a URL they type).
+    ModuleSpec(
+        id="ipam.import.phpipam",
+        label="phpIPAM import",
+        group="IPAM",
+        description="One-shot migration import of sections / subnets / addresses / VLANs / VRFs / custom fields from a phpIPAM instance into native IPAM rows, through its REST API. Run it through the API (POST /ipam/import/phpipam/preview, then /commit); the URL and credentials are supplied per import and never stored.",
     ),
     # IPAM — NAT mappings (#2100). Operator-curated 1:1 / PAT / hide-NAT
     # cross-reference data: the NAT Mappings page, the /ipam/nat-mappings
@@ -626,6 +652,13 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         description="Read-only mirror of a Meraki organization's appliance VLANs → subnets, DHCP fixed-IP reservations → IPAM, org policy objects/groups → firewall objects, and 1:1 NAT / port-forward → NAT mappings (+ optional network clients). Optional per-client Blocked enforcement (move a client to a restrictive device policy via the Dashboard API — no on-prem deploy) is a separate, default-off master switch gated by the Active block sync module. Connect an org from the Meraki page once enabled.",
         default_enabled=False,
     ),
+    ModuleSpec(
+        id="integrations.vsphere",
+        label="VMware vSphere",
+        group="Integrations",
+        description="Read-only mirror of VMware vCenter VM guest addresses (through VMware Tools) and ESXi hosts into IPAM, over the vSphere Automation REST API (vCenter 7.0 U2 or later). Mirrors into subnets you already have; creates none. Connect a vCenter from the vSphere page once enabled.",
+        default_enabled=False,
+    ),
     # Appliance — the declarative fleet-firewall policy surface (#285
     # Phase 3). One of the few kept ON by #1069, and deliberately: on an
     # appliance a per-role nftables policy is ALREADY filtering traffic
@@ -655,7 +688,7 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         id="security.certificates",
         label="Certificates (ACME / Let's Encrypt)",
         group="Security",
-        description="Embedded RFC 8555 ACME client that issues CA-trusted TLS certs from Let's Encrypt — the Web UI cert on an appliance, and DoT / DoH certs on every install — solving the DNS-01 challenge through SpatiumDDI's own managed DNS zones. Discovery toggle only — issuance is RBAC-gated and requires an explicit operator opt-in: registering an ACME account, under Appliance → Fleet → TLS certificates (Web UI Certificate on an appliance host) → Issue via Let's Encrypt.",
+        description="Embedded RFC 8555 ACME client that issues CA-trusted TLS certs from Let's Encrypt — the Web UI cert on an appliance, and DoT / DoH certs on every install — solving the DNS-01 challenge through SpatiumDDI's own managed DNS zones. Discovery toggle only — issuance is RBAC-gated and requires an explicit operator opt-in: registering an ACME account, under Administration → Certificates → Issue via Let's Encrypt.",
     ),
     # Default-OFF (#1069): armed, this reaches out and opens TLS connections
     # to endpoints on a schedule, and its discovery half can mint its own
@@ -813,6 +846,7 @@ INTEGRATION_SETTINGS_MIRROR: Final[dict[str, str]] = {
     "integrations.paloalto": "integration_panos_enabled",
     "integrations.fortinet": "integration_fortinet_enabled",
     "integrations.meraki": "integration_meraki_enabled",
+    "integrations.vsphere": "integration_vsphere_enabled",
 }
 
 # The reverse view: settings-API field name -> module id.

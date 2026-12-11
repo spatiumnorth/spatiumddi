@@ -10,12 +10,26 @@ import {
 import { Plus, Pencil, Trash2, X, Check } from "lucide-react";
 import { usePermissions } from "@/hooks/usePermissions";
 import { useFreshRow, changedFields } from "@/hooks/useFreshRow";
+import { mergeMemberList } from "@/lib/keyedMerge";
 import { FreshRowError } from "@/components/FreshRowError";
 import { useModalDialog } from "@/components/ui/use-draggable-modal";
 import { FormError } from "@/components/ui/form-error";
+import { hasOptions } from "@/lib/customFieldValues";
 
-const RESOURCE_TYPES = ["ip_space", "ip_block", "subnet", "ip_address"];
-const FIELD_TYPES = ["text", "number", "boolean", "select", "url", "email"];
+// An IP space keeps no custom fields (#5180): a new definition is not offered
+// for it, but one that already exists stays listed so it can be deleted.
+const CREATABLE_TYPES = ["ip_block", "subnet", "ip_address"];
+const RESOURCE_TYPES = ["ip_space", ...CREATABLE_TYPES];
+const FIELD_TYPES = [
+  "text",
+  "number",
+  "boolean",
+  "date",
+  "select",
+  "multi_select",
+  "url",
+  "email",
+];
 
 const RESOURCE_LABELS: Record<string, string> = {
   ip_space: "IP Space",
@@ -28,7 +42,9 @@ const FIELD_TYPE_LABELS: Record<string, string> = {
   text: "Text",
   number: "Number",
   boolean: "Boolean",
+  date: "Date",
   select: "Select (dropdown)",
+  multi_select: "Multi-select (several options)",
   url: "URL",
   email: "Email",
 };
@@ -49,6 +65,32 @@ const EMPTY_FORM: FieldForm = {
   display_order: 0,
   description: "",
 };
+
+/**
+ * An edited choice list applied onto the stored one (#5390): the operator's
+ * added and removed choices (`mergeMemberList`, the stored order kept). A
+ * reorder-only edit has no delta, so it is sent as arranged when the stored
+ * list is still the one the dialog read, and refused when it is not.
+ */
+function mergeChoices(
+  was: readonly string[],
+  mine: readonly string[],
+  fresh: readonly string[],
+): string[] {
+  const w = new Set(was);
+  const m = new Set(mine);
+  if (mine.every((x) => w.has(x)) && was.every((x) => m.has(x))) {
+    if (JSON.stringify(fresh) !== JSON.stringify(was))
+      throw new Error(
+        "The choices were changed by someone else since this dialog opened, " +
+          "and you reordered them. Nothing was saved. Close the dialog and " +
+          "open it again to see the stored choices, then make your change.",
+      );
+    // A choice typed twice is one choice.
+    return mine.filter((x, i) => mine.indexOf(x) === i);
+  }
+  return mergeMemberList(was, mine, fresh);
+}
 
 // Edit reads the field when it opens (#3863), not from the list's copy.
 function EditFieldModal({
@@ -140,27 +182,39 @@ function FieldModal({
           )}
           <div className="grid grid-cols-2 gap-4">
             <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="custom-fields-resource-type"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
                 Resource Type
               </label>
               <select
+                id="custom-fields-resource-type"
                 value={form.resource_type}
                 onChange={(e) => set("resource_type", e.target.value)}
                 disabled={mode === "edit"}
                 className="w-full rounded-md border bg-background px-3 py-1.5 text-sm disabled:opacity-60"
               >
-                {RESOURCE_TYPES.map((t) => (
-                  <option key={t} value={t}>
-                    {RESOURCE_LABELS[t]}
-                  </option>
-                ))}
+                {/* Edit keeps the field's own type, IP Space included, so the
+                    locked select shows what the field is (#5180). */}
+                {(mode === "edit" ? RESOURCE_TYPES : CREATABLE_TYPES).map(
+                  (t) => (
+                    <option key={t} value={t}>
+                      {RESOURCE_LABELS[t]}
+                    </option>
+                  ),
+                )}
               </select>
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="custom-fields-field-type"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
                 Field Type
               </label>
               <select
+                id="custom-fields-field-type"
                 value={form.field_type}
                 onChange={(e) => set("field_type", e.target.value)}
                 disabled={mode === "edit"}
@@ -177,13 +231,17 @@ function FieldModal({
 
           {mode === "create" && (
             <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="custom-fields-name"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
                 Name{" "}
                 <span className="text-muted-foreground/60">
                   (lowercase, underscores)
                 </span>
               </label>
               <input
+                id="custom-fields-name"
                 value={form.name}
                 onChange={(e) =>
                   set(
@@ -198,10 +256,14 @@ function FieldModal({
           )}
 
           <div>
-            <label className="mb-1 block text-xs font-medium text-muted-foreground">
+            <label
+              htmlFor="custom-fields-label"
+              className="mb-1 block text-xs font-medium text-muted-foreground"
+            >
               Label
             </label>
             <input
+              id="custom-fields-label"
               value={form.label}
               onChange={(e) => set("label", e.target.value)}
               placeholder="e.g. Location Code"
@@ -210,10 +272,14 @@ function FieldModal({
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-medium text-muted-foreground">
+            <label
+              htmlFor="custom-fields-description"
+              className="mb-1 block text-xs font-medium text-muted-foreground"
+            >
               Description
             </label>
             <input
+              id="custom-fields-description"
               value={form.description}
               onChange={(e) => set("description", e.target.value)}
               placeholder="Optional description"
@@ -221,15 +287,19 @@ function FieldModal({
             />
           </div>
 
-          {form.field_type === "select" && (
+          {hasOptions(form.field_type) && (
             <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="custom-fields-options"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
                 Options{" "}
                 <span className="text-muted-foreground/60">
                   (comma-separated)
                 </span>
               </label>
               <input
+                id="custom-fields-options"
                 value={form.options}
                 onChange={(e) => set("options", e.target.value)}
                 placeholder="Option A, Option B, Option C"
@@ -240,10 +310,14 @@ function FieldModal({
 
           <div className="grid grid-cols-2 gap-4">
             <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="custom-fields-default-value"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
                 Default Value
               </label>
               <input
+                id="custom-fields-default-value"
                 value={form.default_value}
                 onChange={(e) => set("default_value", e.target.value)}
                 placeholder="Optional"
@@ -251,10 +325,14 @@ function FieldModal({
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium text-muted-foreground">
+              <label
+                htmlFor="custom-fields-display-order"
+                className="mb-1 block text-xs font-medium text-muted-foreground"
+              >
                 Display Order
               </label>
               <input
+                id="custom-fields-display-order"
                 type="number"
                 value={form.display_order}
                 onChange={(e) => set("display_order", Number(e.target.value))}
@@ -325,11 +403,13 @@ function fieldToForm(field: CustomField): FieldForm {
 function DeleteFieldDialog({
   field,
   pending,
+  error,
   onConfirm,
   onClose,
 }: {
   field: CustomField;
   pending: boolean;
+  error?: string | null;
   onConfirm: () => void;
   onClose: () => void;
 }) {
@@ -349,6 +429,7 @@ function DeleteFieldDialog({
           from {RESOURCE_LABELS[field.resource_type]}? Existing data stored in
           this field will be lost.
         </p>
+        <FormError className="mt-2 text-sm">{error}</FormError>
         <div className="mt-4 flex justify-end gap-2">
           <button
             onClick={onClose}
@@ -436,7 +517,7 @@ export function CustomFieldsPage() {
 
   // `base` is the field as read when Edit opened (#3863): the Save sends only
   // what the operator changed against it.
-  function handleSave(form: FieldForm, base?: CustomField) {
+  async function handleSave(form: FieldForm, base?: CustomField) {
     setModalError("");
     if (modal?.mode === "create") {
       createMutation.mutate(customFieldCreatePayload(form));
@@ -448,6 +529,36 @@ export function CustomFieldsPage() {
       if (Object.keys(data).length === 0) {
         setModal(null);
         return;
+      }
+      // The choices go out as one whole list the API stores as sent (#5390):
+      // re-read the field and apply only the choices the operator added or
+      // removed onto what is stored now.
+      if (data.options !== undefined) {
+        try {
+          const stored = await customFieldsApi.get(base.id);
+          const merged = mergeChoices(
+            base.options ?? [],
+            data.options ?? [],
+            stored.options ?? [],
+          );
+          if (JSON.stringify(merged) === JSON.stringify(stored.options ?? []))
+            delete data.options;
+          else data.options = merged;
+        } catch (e) {
+          setModalError(
+            e instanceof Error && e.message.startsWith("The choices")
+              ? e.message
+              : (e as { response?: { status?: number } })?.response?.status ===
+                  404
+                ? "This custom field no longer exists; it may have been deleted since the dialog opened. Nothing was saved. Close the dialog and refresh the list."
+                : "Could not re-read the field to check that nobody else changed its choices, so nothing was saved. Try again.",
+          );
+          return;
+        }
+        if (Object.keys(data).length === 0) {
+          setModal(null);
+          return;
+        }
       }
       updateMutation.mutate({ id: base.id, data });
     }
@@ -496,14 +607,19 @@ export function CustomFieldsPage() {
       {/* Filter */}
       <div className="flex gap-2">
         <button
+          aria-pressed={filterType === "all"}
           onClick={() => setFilterType("all")}
           className={`rounded-md px-3 py-1 text-sm ${filterType === "all" ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-accent"}`}
         >
           All
         </button>
-        {RESOURCE_TYPES.map((rt) => (
+        {RESOURCE_TYPES.filter(
+          (rt) =>
+            rt !== "ip_space" || fields.some((f) => f.resource_type === rt),
+        ).map((rt) => (
           <button
             key={rt}
+            aria-pressed={filterType === rt}
             onClick={() => setFilterType(rt)}
             className={`rounded-md px-3 py-1 text-sm ${filterType === rt ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-accent"}`}
           >
@@ -633,8 +749,16 @@ export function CustomFieldsPage() {
         <DeleteFieldDialog
           field={deleteConfirm}
           pending={deleteMutation.isPending}
+          error={
+            deleteMutation.error
+              ? formatApiError(deleteMutation.error, "Delete failed")
+              : null
+          }
           onConfirm={() => deleteMutation.mutate(deleteConfirm.id)}
-          onClose={() => setDeleteConfirm(null)}
+          onClose={() => {
+            setDeleteConfirm(null);
+            deleteMutation.reset();
+          }}
         />
       )}
     </div>

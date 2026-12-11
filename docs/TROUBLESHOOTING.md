@@ -35,20 +35,51 @@ that no longer exists it responds with **404**; the agent treats 401 *or*
 (`DNS_AGENT_KEY` / `DHCP_AGENT_KEY`). A fresh server row appears in the
 GUI within a heartbeat cycle (~30 s by default).
 
-**When the auto-recovery is enough** — just wait. No manual steps.
+**When the auto-recovery is enough** — just wait. No manual steps. This
+holds only while agent approval is off (the default); see the approval
+bullet below.
 
 **When you need to intervene**
 
-- *The pre-shared key was rotated on the server.* The agent's bootstrap
-  request will be rejected. Update the `DNS_AGENT_KEY` or
-  `DHCP_AGENT_KEY` env var on the agent container (matching the value in
-  SpatiumDDI settings) and restart:
+- *Agent approval is on* (`DNS_REQUIRE_AGENT_APPROVAL=true` /
+  `DHCP_REQUIRE_AGENT_APPROVAL=true` on the control plane). The agent
+  re-registers, but the new row comes back **pending approval** and
+  the agent gets no config (its config poll answers
+  `pending_approval`) until an operator approves it. For DHCP use
+  **Approve** on the server in the DHCP page (or
+  `POST /api/v1/dhcp/servers/{id}/approve`). The DNS console has no Approve
+  button, so approve a DNS server through the API:
+  `POST /api/v1/dns/groups/{group_id}/servers/{server_id}/approve`.
 
-  ```bash
-  docker compose restart dns-bind9
-  # or
-  docker compose restart dhcp-kea
-  ```
+- *The pre-shared key was rotated on the server.* The agent's bootstrap
+  request will be rejected. The agent needs the new key in its
+  environment, and how that gets there depends on the deployment:
+
+  - **Docker Compose.** Set the new value in `.env` (`DNS_AGENT_KEY` /
+    `DHCP_AGENT_KEY`, the same values the api container has) and
+    **recreate** the agent. `docker compose restart` reuses the
+    environment the container was created with, so it would keep the old
+    key:
+
+    ```bash
+    docker compose up -d dns-bind9
+    # or
+    docker compose up -d dhcp-kea
+    ```
+
+    On the DHCP container the variable is `SPATIUM_AGENT_KEY`; the
+    compose file fills it from the host's `DHCP_AGENT_KEY`.
+  - **Standalone agent files** (`docker-compose.agent-dhcp.yml`): the host
+    variable is `SPATIUM_AGENT_KEY` itself; set it and run
+    `docker compose -f docker-compose.agent-dhcp.yml up -d`.
+  - **Appliance.** The supervisor delivers the agent keys with the role
+    assignment; there is no key to edit on the host. The control plane's
+    keys are the source; after changing them, the supervisor hands the
+    new values to the service containers on its next role assignment.
+  - **Kubernetes (Helm).** Update `dnsAgents.agentKey` /
+    `dhcpAgents.agentKey` (the `value`, or the Secret named by
+    `existingSecret`, keys `DNS_AGENT_KEY` / `SPATIUM_AGENT_KEY`), then
+    `helm upgrade` the release and restart the agent pods so they read it.
 
 - *Auto-recovery appears stuck.* Force a clean re-bootstrap by wiping
   the cached credentials and restarting the container. The config cache
@@ -79,7 +110,8 @@ GUI within a heartbeat cycle (~30 s by default).
 **What doesn't come back automatically**
 
 The re-bootstrapped server row inherits the agent's environment
-variables (`SERVER_NAME`, `AGENT_GROUP`, `AGENT_ROLES`), **not** any
+variables (`SERVER_NAME`, `AGENT_GROUP`, `AGENT_ROLES` for the DNS
+agent; `SPATIUM_SERVER_NAME` and its siblings for the DHCP agent), **not** any
 settings that had been edited in the GUI. Notes, credentials for Path B
 drivers, per-server overrides, or TSIG keys that were rotated via the
 UI all need to be re-applied on the new row.
@@ -87,7 +119,8 @@ UI all need to be re-applied on the new row.
 Zones and records attached to a DNS server group, and DHCP scopes /
 pools attached via `subnet_id`, are *not* lost — they live on the group
 and subnet rows, not on the individual server. Deleting + recreating the
-server just re-attaches the running agent to the same group config.
+server just re-attaches the running agent to the same group config
+(once approved, if agent approval is on).
 
 ---
 
@@ -301,6 +334,15 @@ permanent (hard) delete path, which refuses unless you either:
   same pre-delete cleanup still runs — agentless Windows DHCP gets a
   WinRM remove-scope, agent-based Kea gets its bundle ETag bumped — so
   no lease is orphaned on a running server.
+
+Two refusals are not cleared by either of those:
+
+- **Only a superadmin can delete permanently.** Anyone else gets `403`,
+  whatever the subnet holds.
+- **An E911 location binding blocks the delete, `force` or not.** If a
+  binding points at the subnet, or at any address in it, the delete is
+  refused with its own `409` that `?force=true` never skips. Remove the
+  binding first (Network, E911, Bindings), then retry.
 
 System placeholder rows (the `.0` network and `.255` broadcast, and the reserved
 "Gateway" row while it is still untouched) and
@@ -559,17 +601,35 @@ health).
 
 Split them in about a minute:
 
+Deployment and namespace names depend on how the chart was installed. The
+Helm chart names them `FULLNAME-beat` / `FULLNAME-worker`, where `FULLNAME` is
+the release name if it contains `spatiumddi`, else `RELEASE-spatiumddi`.
+
+| Deployment | Beat | Worker | Namespace |
+|---|---|---|---|
+| Appliance (release `spatium-control`) | `spatium-control-spatiumddi-beat` | `spatium-control-spatiumddi-worker` | `spatium` |
+| Helm, as in `docs/deployment/KUBERNETES.md` (release `ddi`) | `ddi-spatiumddi-beat` | `ddi-spatiumddi-worker` | `spatiumddi` |
+| Helm, any other release `R` in namespace `N` | `R-spatiumddi-beat` | `R-spatiumddi-worker` | `N` |
+| Raw manifests (`k8s/base/`) | `beat` | `worker` | `spatiumddi` |
+| Docker Compose | service `beat` | service `worker` | n/a |
+
+The commands below use the appliance's names; substitute yours. On the
+appliance host run them as `sudo k3s kubectl ...`.
+
 ```bash
 # 1. Is beat scheduling? Look for the send line, once per 30 s.
-kubectl -n spatiumddi logs deploy/spatiumddi-beat --tail=20 | grep 'Sending due task'
+kubectl -n spatium logs deploy/spatium-control-spatiumddi-beat --tail=20 | grep 'Sending due task'
 docker compose logs --tail=20 beat | grep 'Sending due task'      # compose
 
 # 2. Is a worker executing it? Look for the matching succeeded line.
-kubectl -n spatiumddi logs deploy/spatiumddi-worker --tail=50 | grep beat_tick
+kubectl -n spatium logs deploy/spatium-control-spatiumddi-worker --tail=50 | grep beat_tick
+docker compose logs --tail=50 worker | grep beat_tick             # compose
 
 # 3. Can the pool run anything at all? active == concurrency means it can't.
-kubectl -n spatiumddi exec deploy/spatiumddi-worker -- \
+kubectl -n spatium exec deploy/spatium-control-spatiumddi-worker -- \
   celery -A app.celery_app inspect active --timeout 5
+docker compose exec worker \
+  celery -A app.celery_app inspect active --timeout 5             # compose
 ```
 
 | What you see | Where the fault is |
@@ -603,7 +663,7 @@ time — check NTP on both rather than looking at Celery.
 
 Appliance only. Tracked in [#3169](https://github.com/spatiumnorth/spatiumddi/issues/3169).
 
-**Symptom.** After rolling an appliance back to its previous slot (`spatium-upgrade-slot rollback` / `set-default`, or Fleet → OS Versions), the `spatium-supervisor` and the DNS / DHCP agent pods on that node (and the control plane, on a control-plane node) sit in `ErrImageNeverPull` at the old tag. `kubectl get pods -A` shows them; `kubectl describe pod` names an image that `k3s crictl images` does not list.
+**Symptom.** After rolling an appliance back to its previous slot (`spatium-upgrade-slot rollback` / `set-default`, or Appliance → Fleet → Appliances), the `spatium-supervisor` and the DNS / DHCP agent pods on that node (and the control plane, on a control-plane node) sit in `ErrImageNeverPull` at the old tag. `kubectl get pods -A` shows them; `kubectl describe pod` names an image that `k3s crictl images` does not list.
 
 **Cause.** k3s imports image tarballs from one directory on the shared `/var` (`/var/lib/rancher/k3s/agent/images`), not from the running slot. A slot upgrade copies the *new* slot's tarballs into it, and k3s's import cache (`.cache.json`, keyed on path, size and mtime) records them as imported. After a rollback the old slot's k3s therefore imports nothing, and every SpatiumDDI pod is `imagePullPolicy: Never`, so it only starts if containerd still holds the old images. A cluster join, promote or demote made on the newer slot, or kubelet image GC, removes them. The old slot's own tarballs are still on its root filesystem, but at the same path, so the `/var` mount hides them.
 
@@ -638,3 +698,44 @@ kubectl get pods -A                     # pods leave ErrImageNeverPull
 ```
 
 **When this does not apply.** Step 1's `ls` must list tarballs. A slot written by a slot upgrade carries its images in its own filesystem. A slot laid down by an installer from before [#3169](https://github.com/spatiumnorth/spatiumddi/issues/3169)'s fix does not: it mounted `/var` before it copied the live root, so the tarballs landed on `/var` and the slot's own `/var` directory is empty. Newer installers also place them on the slot's own filesystem. If the `ls` is empty, do not copy anything from the *other* slot's partition: those are the wrong version's images. Instead, get that release's slot image, boot the other slot, and apply the image to the inactive slot with `spatium-upgrade-slot`, which writes a root filesystem that does carry them, then switch back. The same recipe does not help a node whose pods are already pulling at the *current* slot's tag; this is only for images that belong to the slot that is running.
+
+## Appliance CA key unreadable {#appliance-ca-key-unreadable}
+
+**Symptom.** Fleet → Approve or Re-key answers *"The appliance CA private key cannot be decrypted with this install's keys"* (HTTP 409, `code: appliance_ca_key_unreadable`), and `GET /api/v1/appliance/supervisor/tls-pins` answers 503 with the same code. Approved appliances keep heartbeating, but their 90-day certificates cannot be renewed.
+
+**Cause.** The CA private key is stored encrypted. It was written under a credential key (or `SECRET_KEY`) that this install no longer holds, typically because the pods read a different key Secret than the one the CA was written with, or a restore changed the keys.
+
+**1. Find out which columns are affected** (counts only, no values; at most 2,000 rows are checked per column, and `truncated` says when a column had more). As a superadmin, `GET /api/v1/diagnostics/undecryptable-secrets`, or on the seed node:
+
+```sh
+sudo k3s kubectl -n spatium exec deploy/spatium-control-spatiumddi-api -c api -- python -c "
+import asyncio; from app.db import AsyncSessionLocal as S
+from app.services.encrypted_health import undecryptable_secrets
+async def m():
+    async with S() as d: print(await undecryptable_secrets(d))
+asyncio.run(m())"
+```
+
+**2. Try to restore the original key first (no data loss).** Print which Secret the api reads and a short hash of each key:
+
+```sh
+sudo k3s kubectl -n spatium get deploy spatium-control-spatiumddi-api -o jsonpath='{range .spec.template.spec.containers[0].env[?(@.name=="SECRET_KEY")]}{.valueFrom.secretKeyRef.name}{"\n"}{end}'
+for s in spatium-control-app-keys spatium-control-spatiumddi-app; do for k in secret-key credential-key; do
+  v=$(sudo k3s kubectl -n spatium get secret $s -o jsonpath="{.data.$k}" 2>/dev/null)
+  printf '%s %s ' $s $k; if [ -n "$v" ]; then printf '%s' "$v" | base64 -d | sha256sum | cut -c1-12; else echo absent; fi; done; done
+```
+
+If the api reads `spatium-control-spatiumddi-app` and its `secret-key` hash differs from `spatium-control-app-keys`, the original key still exists. Point the api, worker and beat Deployments' `SECRET_KEY`, `CREDENTIAL_ENCRYPTION_KEY` and `CREDENTIAL_KEY_SINCE` env refs back at `spatium-control-app-keys`, wait for the pods to roll, and re-run step 1 (every column should be gone from the list). A later `helm upgrade` can revert this until the root cause is fixed, so re-check after upgrades.
+
+**3. Only if no key opens the CA: regenerate the appliance CA.** Take a backup with secrets first. Then Fleet → *Regenerate appliance CA…* (superadmin; confirm), or:
+
+```sh
+curl -sk -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"confirm":"REGENERATE CA"}' https://<control-plane>/api/v1/appliance/ca/regenerate
+```
+
+This creates a new CA and re-signs every approved appliance's certificate in one commit (audit action `appliance.ca_regenerated`, with the old and new CA fingerprints and the counts, never key material). Tested on a three-node rig: every supervisor held the new certificate and CA chain within one heartbeat (under 40 s), nodes stayed Ready, and nothing needed re-pairing. Expect a few seconds of refused Kubernetes-proxy-channel calls. The response's `offline` list names the approved appliances that had not heartbeated recently: they get the new certificate only when they next reconnect, and any that cannot must be re-paired (`skipped_hostnames` lists rows with no stored public key, which also need re-pairing).
+
+The request is refused (409, `appliance_ca_key_readable`) while the current CA key still decrypts, because replacing a working CA gains nothing and risks re-pairing every appliance that misses the swap. Add `"force": true` only if you mean to replace a working CA.
+
+**What stays broken.** Regenerating fixes the CA only. Other unreadable values listed in step 1 (the Web UI certificate key, pairing codes, password history) stay unreadable until re-entered: re-upload the Web UI certificate and mint new pairing codes.

@@ -67,6 +67,8 @@ export const GRANT_RESOURCE_TYPES = [
   "dicom_ae",
   "dnsbl",
   "e911_location",
+  "e911_resolution_log",
+  "icon",
   "looking_glass_collector",
   "manage_asns",
   "manage_domains",
@@ -95,5 +97,7 @@ export const GRANT_RESOURCE_TYPES = [
   "opnsense_router",
   "fortinet_firewall",
   "netbird_instance",
+  "vsphere_target",
   "firewall_feed",
+  "ddi_mirror_target",
 ] as const;

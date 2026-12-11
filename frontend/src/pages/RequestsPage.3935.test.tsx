@@ -64,6 +64,8 @@ function req(over: Partial<ProvisioningRequest>): ProvisioningRequest {
     executed_at: null,
     created_at: "2026-10-01T00:00:00Z",
     modified_at: "2026-10-01T00:00:00Z",
+    can_approve: true,
+    approve_blocked_reason: null,
     ...over,
   };
 }
@@ -101,7 +103,11 @@ describe("a decision refused with a 409 refreshes the list (#3935)", () => {
     });
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
-    await screen.findByRole("button", { name: "Approve and provision" });
+    const go = await screen.findByRole("button", {
+      name: "Approve and provision",
+    });
+    // The button waits for the re-check (#5141).
+    await waitFor(() => expect((go as HTMLButtonElement).disabled).toBe(false));
     const before = listPage.mock.calls.length;
     fireEvent.click(
       screen.getByRole("button", { name: "Approve and provision" }),

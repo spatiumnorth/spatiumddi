@@ -19,6 +19,7 @@ import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, useFreshRow } from "@/hooks/useFreshRow";
 import { deletePolicyDescription } from "./devicePolicyCopy";
+import { mergeKeyed, mergeStringList } from "./dhcpOptionKeys";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { FormError } from "@/components/ui/form-error";
 
@@ -331,10 +332,49 @@ function DevicePolicyForm({
   }, [obs, selected]);
 
   const mut = useMutation({
-    mutationFn: (body: Partial<DHCPDevicePolicy>) =>
-      isEdit
-        ? dhcpApi.updateDevicePolicy(policy!.id, body)
-        : dhcpApi.createDevicePolicy(groupId, body),
+    mutationFn: async (body: Partial<DHCPDevicePolicy>) => {
+      if (!isEdit) return dhcpApi.createDevicePolicy(groupId, body);
+      const diff = { ...body };
+      if (diff.options || diff.device_classes) {
+        // The API stores the options map and the class list as sent, so
+        // re-read the policy and apply only what the operator changed onto
+        // what is stored now (#5388, after #5178): an option or class
+        // another client changed while the dialog was open stays, and an
+        // option both changed refuses the Save (StaleEntriesError).
+        const stored = (await dhcpApi.listDevicePolicies(groupId)).find(
+          (p) => p.id === policy!.id,
+        );
+        // A policy deleted meanwhile is not found: send as is, and the API's
+        // own 404 is what the dialog shows.
+        if (!stored) return dhcpApi.updateDevicePolicy(policy!.id, diff);
+        const isMap = (v: unknown): v is Record<string, unknown> =>
+          typeof v === "object" && v !== null && !Array.isArray(v);
+        if (diff.options && isMap(diff.options)) {
+          const storedOpts = stored.options ?? {};
+          const merged = mergeKeyed<unknown>(
+            policy!.options ?? {},
+            diff.options,
+            storedOpts,
+          );
+          if (JSON.stringify(merged) === JSON.stringify(storedOpts))
+            delete diff.options;
+          else diff.options = merged;
+        }
+        if (diff.device_classes) {
+          const storedCls = stored.device_classes ?? [];
+          const merged = mergeStringList(
+            policy!.device_classes ?? [],
+            diff.device_classes,
+            storedCls,
+          );
+          if (JSON.stringify(merged) === JSON.stringify(storedCls))
+            delete diff.device_classes;
+          else diff.device_classes = merged;
+        }
+      }
+      if (Object.keys(diff).length === 0) return policy!;
+      return dhcpApi.updateDevicePolicy(policy!.id, diff);
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: [KEY_BASE, groupId] });
       onClose();
@@ -605,7 +645,9 @@ function PreviewModal({
       {isFetching ? (
         <div className="text-sm text-muted-foreground">Compiling&hellip;</div>
       ) : isError ? (
-        <div className="text-sm text-destructive">{errMsg(error)}</div>
+        <div role="alert" className="text-sm text-destructive">
+          {errMsg(error)}
+        </div>
       ) : data ? (
         <PreviewBody data={data} />
       ) : null}

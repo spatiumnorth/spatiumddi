@@ -10,6 +10,7 @@ import {
 } from "@/lib/api";
 import { Modal } from "@/components/ui/modal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { FormError } from "@/components/ui/form-error";
 import { HeaderButton } from "@/components/ui/header-button";
 import { cn } from "@/lib/utils";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
@@ -106,7 +107,6 @@ export function BgpMonitorTab({
       setErr(null);
       invalidate();
     },
-    onError: (e) => setErr(errMsg(e, "Could not add prefix")),
   });
 
   const delM = useMutation({
@@ -114,10 +114,6 @@ export function BgpMonitorTab({
     onSuccess: () => {
       setStopTarget(null);
       invalidate();
-    },
-    onError: (e) => {
-      setStopTarget(null);
-      setErr(errMsg(e, "Delete failed"));
     },
   });
 
@@ -127,7 +123,6 @@ export function BgpMonitorTab({
       setAckTarget(null);
       invalidate();
     },
-    onError: (e) => setErr(errMsg(e, "Acknowledge failed")),
   });
 
   const allowM = useMutation({
@@ -136,17 +131,27 @@ export function BgpMonitorTab({
       setAllowTarget(null);
       invalidate();
     },
-    onError: (e) => setErr(errMsg(e, "Allowlist failed")),
   });
 
   const prefixes = prefixesQ.data ?? [];
   const hijacks = hijacksQ.data ?? [];
+  // A refused Add is said inside Track a prefix while it is open (#5124);
+  // once it is closed (Cancel, or Esc while the Add was in flight) the tab
+  // says it, so the reason is never dropped.
+  const tabErr =
+    err ??
+    (!addOpen && addM.isError
+      ? errMsg(addM.error, "Could not add prefix")
+      : null);
 
   return (
     <div className="space-y-6">
-      {err && (
-        <div className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-400">
-          {err}
+      {tabErr && (
+        <div
+          role="alert"
+          className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-400"
+        >
+          {tabErr}
         </div>
       )}
 
@@ -288,6 +293,7 @@ export function BgpMonitorTab({
             variant="primary"
             onClick={() => {
               setErr(null);
+              addM.reset();
               setAddOpen(true);
             }}
             {...writeGate}
@@ -303,7 +309,8 @@ export function BgpMonitorTab({
           ) : prefixes.length === 0 ? (
             <div className="p-8 text-center text-sm text-muted-foreground">
               No tracked prefixes. The poll auto-populates these from RPKI ROAs
-              and RIPEstat announced-prefixes; you can also add one manually.
+              and RIPEstat announced-prefixes
+              {!writeGate.disabled && "; you can also add one manually"}.
             </div>
           ) : (
             <table className="w-full text-xs">
@@ -377,6 +384,11 @@ export function BgpMonitorTab({
               Manually tracked prefixes are never auto-removed by the reconcile
               sweep. The expected origin is this ASN's number.
             </p>
+            {addM.isError && (
+              <FormError>
+                {errMsg(addM.error, "Could not add prefix")}
+              </FormError>
+            )}
             <div className="flex justify-end gap-2">
               <HeaderButton
                 variant="secondary"
@@ -409,7 +421,11 @@ export function BgpMonitorTab({
         tone="destructive"
         autoFocusCancel
         loading={delM.isPending}
-        onClose={() => setStopTarget(null)}
+        error={delM.error ? errMsg(delM.error, "Delete failed") : null}
+        onClose={() => {
+          setStopTarget(null);
+          delM.reset();
+        }}
         onConfirm={() => stopTarget && delM.mutate(stopTarget.id)}
       />
       {ackTarget && (
@@ -418,7 +434,11 @@ export function BgpMonitorTab({
           title="Acknowledge detection"
           message={`Suppress the alert for AS${ackTarget.observed_origin_asn} announcing ${ackTarget.observed_prefix}? This mutes the alert without waiting for the announcement to delist.`}
           confirmLabel="Acknowledge"
-          onClose={() => setAckTarget(null)}
+          error={ackM.error ? errMsg(ackM.error, "Acknowledge failed") : null}
+          onClose={() => {
+            setAckTarget(null);
+            ackM.reset();
+          }}
           onConfirm={() => ackM.mutate(ackTarget.id)}
         />
       )}
@@ -429,7 +449,11 @@ export function BgpMonitorTab({
           title="Allowlist expected origin"
           message={`Mark AS${allowTarget.observed_origin_asn} as an EXPECTED additional origin for ${allowTarget.tracked_prefix}? Future announcements from this origin will no longer fire, and this detection is acknowledged.`}
           confirmLabel="Allowlist origin"
-          onClose={() => setAllowTarget(null)}
+          error={allowM.error ? errMsg(allowM.error, "Allowlist failed") : null}
+          onClose={() => {
+            setAllowTarget(null);
+            allowM.reset();
+          }}
           onConfirm={() => allowM.mutate(allowTarget.id)}
         />
       )}

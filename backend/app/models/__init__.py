@@ -44,7 +44,9 @@ from app.models.cutover import (
     CutoverItem,
     CutoverPlan,
 )
+from app.models.ddi_mirror import DDIMirrorObject, DDIMirrorTarget
 from app.models.dhcp import (
+    DHCPAgentBundle,
     DHCPClientClass,
     DHCPConfigOp,
     DHCPFailoverRelationship,
@@ -72,6 +74,7 @@ from app.models.dns import (
     DNSBlockListException,
     DNSIngestSnapshot,
     DNSRecord,
+    DNSSecondaryZoneState,
     DNSServer,
     DNSServerGroup,
     DNSServerOptions,
@@ -107,6 +110,7 @@ from app.models.firewall import (
 )
 from app.models.firewall_feed import FirewallFeed
 from app.models.fortinet import FortinetFirewall
+from app.models.icon import IconDefault
 from app.models.influxdb import InfluxDBTarget
 from app.models.ipam import (
     CustomFieldDefinition,
@@ -156,6 +160,7 @@ from app.models.proxmox import ProxmoxNode
 from app.models.release_schema import ReleaseSchemaHead
 from app.models.saved_view import SavedView
 from app.models.settings import BrandingAsset, PlatformSettings
+from app.models.subnet_hold import SubnetHold  # noqa: F401
 from app.models.system_upgrade import SystemUpgradeRun
 from app.models.tailscale import TailscaleTenant
 from app.models.time_bound_grant import TimeBoundGrant
@@ -163,6 +168,7 @@ from app.models.tls_cert import TLSCertProbe, TLSCertTarget
 from app.models.unifi import UnifiController
 from app.models.vlans import VLAN, Router
 from app.models.vrf import VRF
+from app.models.vsphere import VSphereTarget
 from app.models.wol_schedule import (
     WolCalendar,
     WolCalendarEvent,
@@ -250,6 +256,7 @@ __all__ = [
     "BrandingAsset",
     "DNSServerGroup",
     "DNSServer",
+    "DNSSecondaryZoneState",
     "DNSServerZoneState",
     "DNSIngestSnapshot",
     "DNSServerOptions",
@@ -269,6 +276,7 @@ __all__ = [
     "Router",
     "VLAN",
     "VRF",
+    "DHCPAgentBundle",
     "DHCPServerGroup",
     "DHCPServer",
     "DHCPFailoverRelationship",
@@ -303,7 +311,10 @@ __all__ = [
     "NetbirdInstance",
     "OPNsenseRouter",
     "PANOSFirewall",
+    "DDIMirrorObject",
+    "DDIMirrorTarget",
     "ProxmoxNode",
+    "VSphereTarget",
     "ReleaseSchemaHead",
     "SystemUpgradeRun",
     "TailscaleTenant",
@@ -319,6 +330,7 @@ __all__ = [
     "MulticastMembership",
     "NmapScan",
     "PacketCapture",
+    "IconDefault",
     "SavedView",
     "TLSCertTarget",
     "TLSCertProbe",

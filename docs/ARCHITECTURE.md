@@ -47,9 +47,10 @@ Three properties define the design and are enforced everywhere
 
 ## 2. Control Plane
 
-The control plane is five long-lived processes plus two datastores. In
-Docker Compose they are the `frontend`, `api`, `worker`, `beat`,
-`migrate`, `postgres`, and `redis` services
+The control plane is four long-lived processes, a one-shot migration
+job, and two datastores. In Docker Compose they are the `frontend`,
+`api`, `worker` and `beat` services, the `migrate` job (`restart: "no"`),
+and the `postgres` and `redis` services
 (`docker-compose.yml`); in Kubernetes they map to the corresponding
 manifests under [`../k8s/base/`](https://github.com/spatiumnorth/spatiumddi/tree/main/k8s/base) and the umbrella chart
 [`../charts/spatiumddi/`](https://github.com/spatiumnorth/spatiumddi/tree/main/charts/spatiumddi).
@@ -157,8 +158,8 @@ network.
 
 ## 3. Data Plane — Managed Service Containers
 
-The data plane is the DNS and DHCP daemons SpatiumDDI deploys and runs.
-Each daemon ships with a thin **agent** sidecar that registers with the
+The data plane is the DNS and DHCP daemons SpatiumDDI deploys and runs,
+plus the optional receive-only BGP Looking Glass collector. Each daemon ships with a thin **agent** sidecar that registers with the
 control plane, pulls config, and applies it. Available service images
 (see `docker-compose.yml` profiles and `ghcr.io/spatiumnorth/*`):
 
@@ -168,10 +169,12 @@ control plane, pulls config, and applies it. Available service images
 | `dns-powerdns` | PowerDNS (+ optional `dns-dnsdist`) | `powerdns` |
 | `dns-technitium` | Technitium DNS Server | `technitium` |
 | `dhcp-kea` | Kea DHCPv4/DHCPv6 | `kea` |
+| `looking-glass` | GoBGP, receive-only (profile `looking-glass`; see [LOOKING_GLASS.md](features/LOOKING_GLASS.md)) | none — the agent is `spatium_lg_agent` |
 
 The DNS agent lives in [`../agent/dns/spatium_dns_agent/`](https://github.com/spatiumnorth/spatiumddi/tree/main/agent/dns/spatium_dns_agent),
-the DHCP agent in [`../agent/dhcp/spatium_dhcp_agent/`](https://github.com/spatiumnorth/spatiumddi/tree/main/agent/dhcp/spatium_dhcp_agent).
-Both are multi-arch (`linux/amd64` + `linux/arm64`).
+the DHCP agent in [`../agent/dhcp/spatium_dhcp_agent/`](https://github.com/spatiumnorth/spatiumddi/tree/main/agent/dhcp/spatium_dhcp_agent),
+the Looking Glass agent in [`../agent/looking-glass/spatium_lg_agent/`](https://github.com/spatiumnorth/spatiumddi/tree/main/agent/looking-glass/spatium_lg_agent).
+All are multi-arch (`linux/amd64` + `linux/arm64`).
 
 ### Driver abstraction
 
@@ -182,9 +185,12 @@ shapes, etc.). Concrete drivers (`bind9.py`, `powerdns.py`,
 `technitium.py`, `kea.py`)
 render backend-specific config from those dataclasses; the services
 layer only ever speaks to the ABC. There are also **agentless**
-drivers — Windows DNS/DHCP over WinRM, cloud DNS (Cloudflare / Route 53
-/ Azure DNS / Google Cloud DNS) over the provider SDK — which the api
-drives directly with no agent on the far side. See
+drivers, which the api drives directly with no agent on the far side:
+Windows DNS over WinRM (or RFC 2136 when the server has no WinRM
+credentials), Windows DHCP over WinRM, an operator's own Technitium
+over its HTTP API, eight cloud DNS providers (Cloudflare, Route 53,
+Azure DNS, Google Cloud DNS, DigitalOcean, Hetzner, Linode, Vultr)
+over their own APIs, and FortiGate DHCP over the FortiOS REST API. See
 [`drivers/DNS_DRIVERS.md`](drivers/DNS_DRIVERS.md) and
 [`drivers/DHCP_DRIVERS.md`](drivers/DHCP_DRIVERS.md).
 
@@ -299,7 +305,7 @@ broker escalation beyond Redis is deferred — see
 ### Bootstrap
 
 A standalone agent joins with a pre-shared key (`DNS_AGENT_KEY` /
-`SPATIUM_AGENT_KEY`), exchanges it for a rotating JWT, and caches the
+`SPATIUM_AGENT_KEY` / `LG_AGENT_KEY`), exchanges it for a rotating JWT, and caches the
 JWT on disk (`bootstrap.py` / `cache.py` in each agent). The agent ID
 and token live under the agent state dir alongside the config cache.
 
@@ -353,7 +359,10 @@ DNS and DHCP are made HA by running **multiple agents per group**.
 Every DNS agent renders its group's zones as an independent
 authoritative copy, so adding a second BIND9 / PowerDNS / Technitium
 agent to a group gives you a redundant authoritative server with no
-extra coordination.
+extra coordination. The exception is DNSSEC: a group that holds a
+signed zone takes one agent server only, since each server would sign
+with its own keys (see [`drivers/DNS_DRIVERS.md`](drivers/DNS_DRIVERS.md)
+§2.5).
 For DHCP, two or more Kea members in a server group form a Kea HA pair
 (scopes/pools/statics live on the group;
 `agent/dhcp/spatium_dhcp_agent/peer_resolve.py` self-heals peer IP
@@ -394,7 +403,7 @@ Fleet tab in `/appliance`:
 - **MetalLB L2 control-plane VIP** — one stable UI/API address that
   floats across replicas, shipped in its own `metallb-system` namespace
   ([`../charts/spatiumddi-metallb/`](https://github.com/spatiumnorth/spatiumddi/tree/main/charts/spatiumddi-metallb)).
-  The operator sets the pool + VIP from Fleet → Network & Host.
+  The operator sets the pool + VIP from Appliance → Network & Host.
 
 Beat/migrate/audit-chain are singleton-tolerant, and one shared Web UI
 TLS cert is served across replicas. Per-role node-label gating

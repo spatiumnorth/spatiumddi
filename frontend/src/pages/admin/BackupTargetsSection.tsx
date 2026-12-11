@@ -1,3 +1,4 @@
+import { armRemovalFocus } from "@/components/ui/focus-return";
 import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -26,6 +27,10 @@ import {
   type BackupTargetUpdate,
 } from "@/lib/api";
 import { useCredentialReask } from "@/hooks/useCredentialReask";
+import {
+  clearRestoreInFlight,
+  markRestoreInFlight,
+} from "@/lib/restoreInFlight";
 import { useModalDialog } from "@/components/ui/use-draggable-modal";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { BackupSectionsPicker } from "./BackupSectionsPicker";
@@ -67,7 +72,55 @@ const BACKUP_DESTINATION_KEYS = [
   "server",
   "url",
   "endpoint_url",
+  "account_name",
 ];
+
+const TRANSPORT_REASK_HINT =
+  "Re-enter the credential: the connection settings changed to a less protected transport.";
+const TRANSPORT_REASK_PLACEHOLDER = "re-enter for the changed transport";
+
+const cfgText = (
+  c: Record<string, unknown> | undefined,
+  key: string,
+  dflt: string,
+) => {
+  const v = c?.[key];
+  return (typeof v === "string" && v.trim() ? v : dflt).trim().toLowerCase();
+};
+
+// How well a destination protects a credential in transit (higher is better);
+// the same ranking the API applies, defaults included.
+function transportLevel(
+  kind: string,
+  c: Record<string, unknown> | undefined,
+): number {
+  if (kind === "ftp") {
+    if (!["ftps_explicit", "ftps_implicit"].includes(cfgText(c, "mode", "ftp")))
+      return 0;
+    return cfgText(c, "verify_tls", "true") !== "false" ? 2 : 1;
+  }
+  if (kind === "https_put" || kind === "webdav")
+    return cfgText(c, "verify_tls", "true") !== "false" ? 1 : 0;
+  if (kind === "scp")
+    return cfgText(c, "host_key_check", "known_hosts") === "insecure_skip"
+      ? 0
+      : 1;
+  return 1;
+}
+
+// A weaker transport, or other trusted host keys, ask for the stored
+// credential again exactly as a new host does (the API refuses otherwise).
+function transportReask(
+  kind: string,
+  edited: Record<string, unknown>,
+  stored: Record<string, unknown> | undefined,
+): string {
+  const weaker = transportLevel(kind, edited) < transportLevel(kind, stored);
+  const keys =
+    (kind === "scp" || kind === "git") &&
+    String(edited.known_hosts ?? "") !== String(stored?.known_hosts ?? "");
+  return weaker || keys ? "changed" : "";
+}
 
 // Settings the API reads as numbers (#3946). The form holds every value as
 // text; a whole number in one of these goes out as a number, anything else
@@ -79,6 +132,7 @@ const NUMERIC_CONFIG_FIELDS = new Set([
   "uid",
   "gid",
   "timeout_s",
+  "max_archive_mb",
 ]);
 
 function typedConfig(config: Record<string, string>): Record<string, unknown> {
@@ -319,6 +373,7 @@ function TargetRow({
                   `Delete target "${target.name}"? Archives stored at the destination are NOT deleted.`,
                 )
               ) {
+                armRemovalFocus();
                 deleteMut.mutate();
               }
             }}
@@ -326,7 +381,7 @@ function TargetRow({
         </div>
       </div>
       {/* A refused request (403, 404, 409 …) never reaches the ``data``
-          panels below; show the API's reason (#2203). */}
+          panels below; show the API's reason (#2203), announced (#4404). */}
       {(
         [
           [runMut, "run failed"],
@@ -335,45 +390,42 @@ function TargetRow({
         ] as const
       ).map(([m, fallback]) =>
         m.isError ? (
-          <div
+          <FormError
             key={fallback}
-            className="border-t bg-destructive/5 px-3 py-1.5 text-xs text-destructive"
+            className="border-t bg-destructive/5 px-3 py-1.5"
           >
             <ServerCrash className="mr-1 inline h-3.5 w-3.5" />
             {formatApiError(m.error, fallback)}
-          </div>
+          </FormError>
         ) : null,
       )}
-      {testMut.data && (
+      {testMut.data && !testMut.data.ok && (
+        <FormError className="border-t bg-destructive/5 px-3 py-1.5">
+          <ServerCrash className="mr-1 inline h-3.5 w-3.5" />
+          {testMut.data.error || "failed"}
+        </FormError>
+      )}
+      {testMut.data?.ok && (
         <div
+          role="status"
           className={`border-t px-3 py-1.5 text-xs ${
-            !testMut.data.ok
-              ? "bg-destructive/5 text-destructive"
-              : testMut.data.warning
-                ? "bg-amber-500/5 text-amber-700 dark:text-amber-300"
-                : "bg-emerald-500/5 text-emerald-700 dark:text-emerald-300"
+            testMut.data.warning
+              ? "bg-amber-500/5 text-amber-700 dark:text-amber-300"
+              : "bg-emerald-500/5 text-emerald-700 dark:text-emerald-300"
           }`}
         >
-          {testMut.data.ok ? (
-            <>
-              <CheckCircle2 className="mr-1 inline h-3.5 w-3.5" />
-              {testMut.data.detail || "ok"}
-              {testMut.data.warning && (
-                <p className="mt-1">
-                  <strong>Warning:</strong> {testMut.data.warning}
-                </p>
-              )}
-            </>
-          ) : (
-            <>
-              <ServerCrash className="mr-1 inline h-3.5 w-3.5" />
-              {testMut.data.error || "failed"}
-            </>
+          <CheckCircle2 className="mr-1 inline h-3.5 w-3.5" />
+          {testMut.data.detail || "ok"}
+          {testMut.data.warning && (
+            <p className="mt-1">
+              <strong>Warning:</strong> {testMut.data.warning}
+            </p>
           )}
         </div>
       )}
       {runMut.data && (
         <div
+          role={runMut.data.success ? "status" : "alert"}
           className={`border-t px-3 py-1.5 text-xs ${
             runMut.data.success
               ? "bg-emerald-500/5 text-emerald-700 dark:text-emerald-300"
@@ -411,7 +463,11 @@ function TargetRow({
         </div>
       )}
       {expanded && (
-        <ArchiveList targetId={target.id} onAfterChange={onAfterChange} />
+        <ArchiveList
+          targetId={target.id}
+          lastRunFilename={target.last_run_filename}
+          onAfterChange={onAfterChange}
+        />
       )}
     </div>
   );
@@ -419,16 +475,23 @@ function TargetRow({
 
 function ArchiveList({
   targetId,
+  lastRunFilename,
   onAfterChange,
 }: {
   targetId: string;
+  lastRunFilename?: string | null;
   onAfterChange: () => void;
 }) {
   const qc = useQueryClient();
   const q = useQuery({
     queryKey: ["backup-target-archives", targetId],
     queryFn: () => backupTargetsApi.listArchives(targetId),
+    // 409 = this kind cannot list (#5435); asking again changes nothing.
+    retry: false,
   });
+  const cannotList =
+    (q.error as { response?: { status?: number } } | null)?.response?.status ===
+    409;
   const deleteMut = useMutation({
     mutationFn: (filename: string) =>
       backupTargetsApi.deleteArchive(targetId, filename),
@@ -473,10 +536,23 @@ function ArchiveList({
           <Loader2 className="mr-1 inline h-3 w-3 animate-spin" />
           Loading…
         </div>
-      ) : q.isError ? (
-        <div className="break-words text-destructive">
-          {formatApiError(q.error, "failed to list")}
+      ) : cannotList ? (
+        // #5435 — a destination kind with no listing verb: not an empty
+        // destination, so do not draw the empty sentence.
+        <div role="note" className="break-words text-muted-foreground">
+          {formatApiError(q.error, "this destination cannot be listed")}
+          {lastRunFilename && (
+            <>
+              {" "}
+              Last archive written:{" "}
+              <code className="font-mono">{lastRunFilename}</code>
+            </>
+          )}
         </div>
+      ) : q.isError ? (
+        <FormError className="break-words text-destructive">
+          {formatApiError(q.error, "failed to list")}
+        </FormError>
       ) : (
         <>
           {q.data?.note && (
@@ -547,6 +623,7 @@ function ArchiveList({
                     type="button"
                     onClick={() => {
                       if (confirm(`Delete archive ${a.filename}?`)) {
+                        armRemovalFocus();
                         deleteMut.mutate(a.filename);
                       }
                     }}
@@ -576,9 +653,11 @@ function ArchiveList({
           targetId={targetId}
           filename={restoring}
           onClose={() => setRestoring(null)}
-          onSuccess={() => {
-            setRestoring(null);
+          onSuccess={(warnings) => {
             onAfterChange();
+            // A restore that carries advisories stays open so the operator
+            // reads them (#4333); a clean one closes as before.
+            if (warnings.length === 0) setRestoring(null);
           }}
         />
       )}
@@ -595,7 +674,7 @@ function RestoreFromArchiveModal({
   targetId: string;
   filename: string;
   onClose: () => void;
-  onSuccess: () => void;
+  onSuccess: (warnings: string[]) => void;
 }) {
   const [passphrase, setPassphrase] = useState("");
   const [confirm, setConfirm] = useState("");
@@ -622,15 +701,25 @@ function RestoreFromArchiveModal({
             : "not in a recognised format") +
           " — use Full restore.";
   const restoreMut = useMutation({
-    mutationFn: () =>
-      backupTargetsApi.restoreFromArchive(targetId, {
+    mutationFn: () => {
+      // A restore ends every session: leave the sign-in notice (#4676).
+      markRestoreInFlight();
+      return backupTargetsApi.restoreFromArchive(targetId, {
         filename,
         passphrase,
         confirmation_phrase: confirm,
         sections: mode === "selective" ? sections : null,
-      }),
-    onSuccess,
+      });
+    },
+    onSuccess: (data) => onSuccess(data.warnings ?? []),
+    onError: (err: unknown) => {
+      // As BackupPage: only a cut connection (no response) keeps the note.
+      const status = (err as { response?: { status?: number } })?.response
+        ?.status;
+      if (status) clearRestoreInFlight();
+    },
   });
+  const restoreWarnings = restoreMut.data?.warnings ?? [];
 
   // The restore's own refusals (missing member, unsupported format_version,
   // a schema this install cannot place), read from the preview (#3287).
@@ -643,6 +732,7 @@ function RestoreFromArchiveModal({
     passphrase.length >= 8 &&
     confirm === "RESTORE-FROM-BACKUP" &&
     !restoreMut.isPending &&
+    !restoreMut.isSuccess &&
     !restoreRefused &&
     (mode !== "selective" || (!selectiveDisabledReason && sections.length > 0));
 
@@ -681,9 +771,9 @@ function RestoreFromArchiveModal({
             <>
               <strong>Selective restore.</strong> The selected sections will be
               wiped + re-loaded from{" "}
-              <code className="font-mono">{filename}</code>. The rest of the
-              install is left untouched (with the FK-cascade caveat in the
-              section picker below).
+              <code className="font-mono">{filename}</code>. Tables in other
+              sections that reference them are replaced from the archive too
+              (listed in the section picker below); nothing else is touched.
             </>
           )}
         </div>
@@ -764,13 +854,30 @@ function RestoreFromArchiveModal({
               {restoreMut.data.duration_ms} ms.
             </div>
           )}
+          {restoreWarnings.length > 0 && (
+            <div
+              role="alert"
+              className="rounded-md border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+            >
+              <div className="mb-1 font-medium">
+                Post-restore action required
+              </div>
+              <ul className="ml-4 list-disc space-y-1.5">
+                {restoreWarnings.map((w, i) => (
+                  <li key={i} className="whitespace-pre-wrap">
+                    {w}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           <div className="flex items-center justify-end gap-2">
             <button
               type="button"
               onClick={onClose}
               className="rounded-md border px-3 py-1.5 text-xs hover:bg-accent"
             >
-              Cancel
+              {restoreMut.isSuccess ? "Close" : "Cancel"}
             </button>
             <button
               type="submit"
@@ -919,8 +1026,8 @@ function TargetFormModal({
     () => kindsQ.data?.find((k) => k.kind === kind),
     [kindsQ.data, kind],
   );
-  // #4135 — a moved host / port / server / URL needs every stored secret of
-  // this destination entered again (the same keys the API compares).
+  // #4135 — a moved host / port / server / URL, or a weaker transport, needs
+  // every stored secret of this destination entered again (what the API compares).
   const secretFieldNames = (kindMeta?.config_fields ?? [])
     .filter((f) => f.secret)
     .map((f) => f.name);
@@ -928,9 +1035,17 @@ function TargetFormModal({
     BACKUP_DESTINATION_KEYS.includes(k),
   );
   const reask = useCredentialReask(
-    Object.fromEntries(destKeys.map((k) => [k, config[k]])),
+    {
+      ...Object.fromEntries(destKeys.map((k) => [k, config[k]])),
+      transport: transportReask(kind, config, existing?.config),
+    },
     mode === "edit" && existing
-      ? Object.fromEntries(destKeys.map((k) => [k, existing.config?.[k] ?? ""]))
+      ? {
+          ...Object.fromEntries(
+            destKeys.map((k) => [k, existing.config?.[k] ?? ""]),
+          ),
+          transport: "",
+        }
       : null,
     () =>
       setConfig((prev) => {
@@ -939,9 +1054,44 @@ function TargetFormModal({
         return next;
       }),
   );
+  // Say why the credential is asked for: a transport-only change is not a
+  // new address. Both changed: the shared address text is still true.
+  const transportOnly =
+    mode === "edit" &&
+    transportReask(kind, config, existing?.config) !== "" &&
+    !destKeys.some(
+      (k) => String(config[k] ?? "") !== String(existing?.config?.[k] ?? ""),
+    );
+  const askHint = transportOnly ? TRANSPORT_REASK_HINT : reask.hint;
+  const askPlaceholder = transportOnly
+    ? TRANSPORT_REASK_PLACEHOLDER
+    : reask.placeholder;
+  // A stored secret of another auth mode than the one being entered is taken
+  // away on save (#5151: an Azure connection string left for an account key),
+  // so it is not asked for; the API drops it the same way.
+  const authModes = kindMeta?.secret_alternatives ?? [];
+  const enteredModes = authModes.filter((alt) =>
+    alt.some((n) => (config[n] ?? "").trim()),
+  );
+  // Likewise a secret the kind's current field value leaves unused (HTTPS
+  // PUT's credential under auth "none", #5434).
+  const unusedByField = (name: string) =>
+    (kindMeta?.unused_secrets_when ?? []).some(
+      (r) =>
+        r.secrets.includes(name) &&
+        (String(config[r.field] ?? "")
+          .trim()
+          .toLowerCase() || r.default) === r.value,
+    );
+  const droppedByMode = (name: string) =>
+    unusedByField(name) ||
+    (enteredModes.length === 1 &&
+      !enteredModes[0].includes(name) &&
+      authModes.some((alt) => alt.includes(name)));
   const mustEnter = (name: string) =>
     mode === "edit" &&
     reask.asks(Boolean(existing?.config?.[name])) &&
+    !droppedByMode(name) &&
     !(config[name] ?? "").trim();
   const missingSecret = secretFieldNames.some(mustEnter);
   // A kind with no listing and no delete is write-only whatever the
@@ -1132,7 +1282,7 @@ function TargetFormModal({
                 key={f.name}
                 label={f.label}
                 required={(f.required && !isSecretInEdit) || askAgain}
-                help={askAgain ? reask.hint : f.description}
+                help={askAgain ? askHint : f.description}
               >
                 {f.multiline ? (
                   // A PEM key, a known_hosts file or one header per line:
@@ -1157,7 +1307,7 @@ function TargetFormModal({
                     required={askAgain}
                     placeholder={
                       askAgain
-                        ? reask.placeholder
+                        ? askPlaceholder
                         : isSecretStored
                           ? "(set — leave empty to keep, type to replace)"
                           : undefined

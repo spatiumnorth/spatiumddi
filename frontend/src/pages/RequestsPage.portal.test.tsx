@@ -41,6 +41,12 @@ vi.mock("@/lib/api", async () => {
       },
       catalog: () => catalog(),
       approve: (...a: unknown[]) => approve(...a),
+      currentPreview: async () => ({
+        preview_text: "x",
+        ok: true,
+        detail: null,
+        changed: false,
+      }),
       submit: (...a: unknown[]) => submit(...a),
     },
   };
@@ -74,6 +80,8 @@ function req(over: Partial<ProvisioningRequest>): ProvisioningRequest {
     executed_at: null,
     created_at: "2026-10-01T00:00:00Z",
     modified_at: "2026-10-01T00:00:00Z",
+    can_approve: true,
+    approve_blocked_reason: null,
     ...over,
   };
 }
@@ -184,6 +192,15 @@ afterEach(() => {
   for (const m of [rows, approve, submit, getTemplate, catalog]) m.mockReset();
 });
 
+// The confirm button waits for the re-check to answer (#5141).
+async function pressConfirm() {
+  const go = await screen.findByRole("button", {
+    name: "Approve and provision",
+  });
+  await waitFor(() => expect((go as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(go);
+}
+
 describe("a failed approval is said at the moment of approving (#3246)", () => {
   it("keeps the dialog open and shows the reason", async () => {
     rows.mockResolvedValue([req({})]);
@@ -195,9 +212,7 @@ describe("a failed approval is said at the moment of approving (#3246)", () => {
     );
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Approve and provision" }),
-    );
+    await pressConfirm();
     expect(await screen.findByText(/could not be provisioned/i)).toBeTruthy();
     expect(screen.getByText(/already allocated in subnet/)).toBeTruthy();
     // still open: the dialog title is on screen
@@ -211,9 +226,7 @@ describe("a failed approval is said at the moment of approving (#3246)", () => {
     approve.mockResolvedValue(req({ state: "executed" }));
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Approve and provision" }),
-    );
+    await pressConfirm();
     await waitFor(() =>
       expect(screen.queryByText("Note (optional)")).toBeNull(),
     );
@@ -226,9 +239,12 @@ describe("a failed approval never reads as a success (#3246)", () => {
     approve.mockImplementation(result);
     renderPage();
     fireEvent.click(await screen.findByRole("button", { name: "Approve" }));
-    fireEvent.click(
-      await screen.findByRole("button", { name: "Approve and provision" }),
-    );
+    const go = await screen.findByRole("button", {
+      name: "Approve and provision",
+    });
+    // The button waits for the re-check (#5141).
+    await waitFor(() => expect((go as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(go);
   }
 
   it("says so when a failed request carries no reason", async () => {

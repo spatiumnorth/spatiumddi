@@ -1,7 +1,10 @@
+import { armRemovalFocus } from "@/components/ui/focus-return";
+import { countNoun } from "@/lib/count-noun";
 import { useOwnershipModules } from "@/hooks/useOwnershipModules";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
 import {
@@ -14,6 +17,8 @@ import {
 } from "@/lib/api";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
+import { FreshEdit } from "@/components/FreshEdit";
+import { changedFields } from "@/hooks/useFreshRow";
 import { TagFilterChips } from "@/components/TagFilterChips";
 import { CustomerPicker, ProviderPicker } from "@/components/ownership/pickers";
 import { ZoneScopePill } from "@/components/ZoneScopePill";
@@ -82,7 +87,11 @@ function ExpiryBadge({ expiresAt }: { expiresAt: string | null }) {
           "rounded px-2 py-0.5 text-[11px] font-medium tabular-nums",
           cls,
         )}
-        title={`Expires in ${days} days`}
+        title={
+          days < 0
+            ? `Expired ${countNoun(Math.abs(days), "day")} ago`
+            : `Expires in ${countNoun(days, "day")}`
+        }
       >
         {label}
       </span>
@@ -170,7 +179,11 @@ function DomainEditorModal({
           customer_id: customerId,
           registrar_provider_id: registrarProviderId,
         };
-        return domainsApi.update(existing.id, body);
+        // Only what the operator changed against the row read when the dialog
+        // opened (#4379), so a field another client set since is kept.
+        const changed = changedFields(existing, body);
+        if (Object.keys(changed).length === 0) return existing;
+        return domainsApi.update(existing.id, changed);
       }
       const body: DomainCreate = {
         name,
@@ -199,10 +212,14 @@ function DomainEditorModal({
     >
       <div className="space-y-4">
         <div className="space-y-1">
-          <label className="text-xs font-medium text-muted-foreground">
+          <label
+            htmlFor="domains-apex-domain"
+            className="text-xs font-medium text-muted-foreground"
+          >
             Apex domain
           </label>
           <input
+            id="domains-apex-domain"
             className={inputCls}
             value={name}
             onChange={(e) => setName(e.target.value)}
@@ -214,10 +231,14 @@ function DomainEditorModal({
           </p>
         </div>
         <div className="space-y-1">
-          <label className="text-xs font-medium text-muted-foreground">
+          <label
+            htmlFor="domains-expected-nameservers"
+            className="text-xs font-medium text-muted-foreground"
+          >
             Expected nameservers
           </label>
           <textarea
+            id="domains-expected-nameservers"
             className={cn(inputCls, "min-h-[90px] font-mono text-xs")}
             value={expectedNs}
             onChange={(e) => setExpectedNs(e.target.value)}
@@ -260,20 +281,28 @@ function DomainEditorModal({
           )}
         </div>
         <div className="space-y-1">
-          <label className="text-xs font-medium text-muted-foreground">
+          <label
+            htmlFor="domains-tags-json-object"
+            className="text-xs font-medium text-muted-foreground"
+          >
             Tags (JSON object)
           </label>
           <textarea
+            id="domains-tags-json-object"
             className={cn(inputCls, "min-h-[60px] font-mono text-xs")}
             value={tagsRaw}
             onChange={(e) => setTagsRaw(e.target.value)}
           />
         </div>
         <div className="space-y-1">
-          <label className="text-xs font-medium text-muted-foreground">
+          <label
+            htmlFor="domains-custom-fields-json-object"
+            className="text-xs font-medium text-muted-foreground"
+          >
             Custom fields (JSON object)
           </label>
           <textarea
+            id="domains-custom-fields-json-object"
             className={cn(inputCls, "min-h-[60px] font-mono text-xs")}
             value={cfRaw}
             onChange={(e) => setCfRaw(e.target.value)}
@@ -393,19 +422,40 @@ export function DomainsPage() {
   // task will own real rate-limiting.
   const bulkRefresh = useMutation({
     mutationFn: async (ids: string[]) => {
+      // One refused row does not abort the batch, but the batch then says
+      // how many were refused and why (#5274). An unreachable RDAP server is
+      // not a refusal: the endpoint answers 200 with the row marked
+      // unreachable, so what lands here is the request itself refused.
+      let failed = 0;
+      let first: unknown = null;
       for (const id of ids) {
         try {
           await domainsApi.refreshWhois(id);
-        } catch {
-          // Swallow per-row errors so one slow / dead RDAP server
-          // doesn't abort the whole batch.
+        } catch (e) {
+          failed += 1;
+          if (first === null) first = e;
         }
       }
+      if (failed > 0) {
+        throw new Error(
+          `${failed} of ${countNoun(ids.length, "domain")} not refreshed: ${formatApiError(first, "request failed")}`,
+        );
+      }
     },
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["domains"] }),
+    // The rows that did refresh are read again either way.
+    onSettled: () => qc.invalidateQueries({ queryKey: ["domains"] }),
   });
 
+  // A bulk action's message is about the selection it ran on; changing the
+  // selection clears it (#5274). Only a settled error is cleared, so an
+  // in-flight request keeps its pending state.
+  function clearBulkErrors() {
+    if (bulkDel.isError) bulkDel.reset();
+    if (bulkRefresh.isError) bulkRefresh.reset();
+  }
+
   function toggleSelect(id: string) {
+    clearBulkErrors();
     setSelected((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -415,6 +465,7 @@ export function DomainsPage() {
   }
 
   function toggleSelectAll() {
+    clearBulkErrors();
     if (selected.size === items.length) {
       setSelected(new Set());
     } else {
@@ -502,9 +553,14 @@ export function DomainsPage() {
             <span className="text-sm">{selected.size} selected</span>
             <div className="flex gap-2">
               <button
-                onClick={() => bulkRefresh.mutate(Array.from(selected))}
-                disabled={bulkRefresh.isPending}
-                className="inline-flex items-center gap-1.5 rounded-md border bg-background px-3 py-1.5 text-sm hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+                onClick={() => {
+                  // aria-disabled, not disabled: a disabled button drops
+                  // keyboard focus to the page body (#5208).
+                  if (bulkRefresh.isPending) return;
+                  bulkRefresh.mutate(Array.from(selected));
+                }}
+                aria-disabled={bulkRefresh.isPending}
+                className="inline-flex items-center gap-1.5 rounded-md border bg-background px-3 py-1.5 text-sm hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
                 {...writeGate}
               >
                 <RefreshCw
@@ -516,17 +572,25 @@ export function DomainsPage() {
                 {bulkRefresh.isPending ? "Refreshing…" : "Bulk refresh WHOIS"}
               </button>
               <button
-                onClick={() => {
+                onClick={(e) => {
+                  // aria-disabled, not disabled: the button keeps focus
+                  // until the bar goes and the hand-off moves it (#5208).
+                  if (bulkDel.isPending) return;
                   if (
                     confirm(
                       `Delete ${selected.size} selected domain(s)? This cannot be undone.`,
                     )
                   ) {
-                    bulkDel.mutate(Array.from(selected));
+                    // The bar goes when the selection clears (#5121), once
+                    // the request answers, however long that takes (#5208).
+                    const settled = bulkDel
+                      .mutateAsync(Array.from(selected))
+                      .catch(() => {});
+                    handOffFocusOnRemove(e.currentTarget, undefined, settled);
                   }
                 }}
-                disabled={bulkDel.isPending}
-                className="inline-flex items-center gap-1.5 rounded-md border bg-background px-3 py-1.5 text-sm text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-red-950/30"
+                aria-disabled={bulkDel.isPending}
+                className="inline-flex items-center gap-1.5 rounded-md border bg-background px-3 py-1.5 text-sm text-red-600 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50 dark:hover:bg-red-950/30"
                 {...deleteGate}
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -535,6 +599,19 @@ export function DomainsPage() {
             </div>
           </div>
         )}
+        {/* A refused or failed bulk action says why (#5274). Each message
+            clears when its button is pressed again, on success, or when the
+            selection changes. */}
+        <FormError>
+          {bulkDel.error != null
+            ? formatApiError(bulkDel.error, "Bulk delete failed")
+            : null}
+        </FormError>
+        <FormError>
+          {bulkRefresh.error != null
+            ? formatApiError(bulkRefresh.error, "Bulk refresh WHOIS failed")
+            : null}
+        </FormError>
 
         {/* Table */}
         <div className="rounded-lg border bg-card">
@@ -610,6 +687,7 @@ export function DomainsPage() {
                         `Delete domain "${d.name}"? This cannot be undone.`,
                       )
                     ) {
+                      armRemovalFocus();
                       del.mutate(d.id);
                     }
                   }}
@@ -629,10 +707,19 @@ export function DomainsPage() {
         />
       )}
       {editing && (
-        <DomainEditorModal
-          existing={editing}
+        <FreshEdit
+          row={editing}
+          load={() => domainsApi.get(editing.id)}
+          title="Edit Domain"
           onClose={() => setEditing(null)}
-        />
+        >
+          {(fresh) => (
+            <DomainEditorModal
+              existing={fresh}
+              onClose={() => setEditing(null)}
+            />
+          )}
+        </FreshEdit>
       )}
     </div>
   );

@@ -1,3 +1,5 @@
+import { countNoun } from "@/lib/count-noun";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -36,6 +38,7 @@ import { ListReadError } from "@/components/ui/list-read-error";
 import { isRefused, pollUnlessRefused } from "@/lib/refusal";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Link } from "react-router-dom";
+import { usePermissions } from "@/hooks/usePermissions";
 import { ShieldCheck } from "lucide-react";
 
 type TabKey =
@@ -567,8 +570,14 @@ function ContainersPanel() {
       )}
       <div className="flex flex-wrap items-center gap-3">
         <div className="flex items-center gap-2">
-          <label className="text-xs text-muted-foreground">Name filter</label>
+          <label
+            htmlFor="platform-insights-name-filter"
+            className="text-xs text-muted-foreground"
+          >
+            Name filter
+          </label>
           <input
+            id="platform-insights-name-filter"
             value={prefix}
             onChange={(e) => setPrefix(e.target.value)}
             placeholder="(empty for all)"
@@ -720,8 +729,9 @@ export function PlatformInsightsPage() {
         </div>
 
         <div className="border-b">
-          <div className="flex gap-1">
+          <div className="flex gap-1" {...tabListProps("Insights sections")}>
             <button
+              {...tabButtonProps(tab === "postgres")}
               onClick={() => setTab("postgres")}
               className={cn(
                 "border-b-2 px-3 py-2 text-sm font-medium -mb-px transition-colors",
@@ -734,6 +744,7 @@ export function PlatformInsightsPage() {
               Postgres
             </button>
             <button
+              {...tabButtonProps(tab === "redis")}
               onClick={() => setTab("redis")}
               className={cn(
                 "border-b-2 px-3 py-2 text-sm font-medium -mb-px transition-colors",
@@ -746,6 +757,7 @@ export function PlatformInsightsPage() {
               Redis
             </button>
             <button
+              {...tabButtonProps(tab === "containers")}
               onClick={() => setTab("containers")}
               className={cn(
                 "border-b-2 px-3 py-2 text-sm font-medium -mb-px transition-colors",
@@ -758,6 +770,7 @@ export function PlatformInsightsPage() {
               Containers
             </button>
             <button
+              {...tabButtonProps(tab === "services")}
               onClick={() => setTab("services")}
               className={cn(
                 "border-b-2 px-3 py-2 text-sm font-medium -mb-px transition-colors",
@@ -770,6 +783,7 @@ export function PlatformInsightsPage() {
               Services
             </button>
             <button
+              {...tabButtonProps(tab === "conformity")}
               onClick={() => setTab("conformity")}
               className={cn(
                 "border-b-2 px-3 py-2 text-sm font-medium -mb-px transition-colors",
@@ -782,6 +796,7 @@ export function PlatformInsightsPage() {
               Conformity
             </button>
             <button
+              {...tabButtonProps(tab === "copilot")}
               onClick={() => setTab("copilot")}
               className={cn(
                 "border-b-2 px-3 py-2 text-sm font-medium -mb-px transition-colors",
@@ -1009,6 +1024,9 @@ function RedisPanel() {
 }
 
 function ConformityPanel() {
+  // The policy toggle lives on /admin/conformity behind admin on conformity
+  // (#4588): only a user who holds it is told to use it.
+  const canToggle = usePermissions().can("admin", "conformity");
   const summaryQ = useQuery({
     queryKey: ["conformity-summary"],
     queryFn: () => conformityApi.summary(),
@@ -1085,7 +1103,8 @@ function ConformityPanel() {
               >
                 <p className="text-xs font-semibold">{fw.framework}</p>
                 <p className="text-[11px] text-muted-foreground">
-                  {fw.policies_enabled}/{fw.policies_total} policies enabled
+                  {fw.policies_enabled}/
+                  {countNoun(fw.policies_total, "policy", "policies")} enabled
                 </p>
                 <p className="mt-1 text-lg font-bold tabular-nums">
                   {passPct}%
@@ -1110,11 +1129,20 @@ function ConformityPanel() {
       )}
       {total === 0 && (
         <p className="mt-3 rounded-md border bg-muted/20 p-2 text-[11px] text-muted-foreground">
-          Built-in policies ship disabled. Toggle a policy on in{" "}
-          <Link to="/admin/conformity" className="text-primary hover:underline">
-            /admin/conformity
-          </Link>{" "}
-          to start collecting results.
+          Built-in policies ship disabled.
+          {canToggle && (
+            <>
+              {" "}
+              Toggle a policy on in{" "}
+              <Link
+                to="/admin/conformity"
+                className="text-primary hover:underline"
+              >
+                /admin/conformity
+              </Link>{" "}
+              to start collecting results.
+            </>
+          )}
         </p>
       )}
     </section>

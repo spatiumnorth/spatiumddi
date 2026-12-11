@@ -1,6 +1,9 @@
+import { armRemovalFocus } from "@/components/ui/focus-return";
+import { countNoun } from "@/lib/count-noun";
 import { useMemo, useState } from "react";
+import { Field } from "@/components/ui/field";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ListEmpty } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import {
   AlertTriangle,
   Check,
@@ -28,6 +31,8 @@ import {
 } from "@/lib/api";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
+import { FreshEdit } from "@/components/FreshEdit";
+import { changedFields } from "@/hooks/useFreshRow";
 import { HeaderButton } from "@/components/ui/header-button";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { exportErrorMessage, isRefused } from "@/lib/refusal";
@@ -134,9 +139,10 @@ export function ConformityPage() {
             </div>
             <p className="mt-1 text-xs text-muted-foreground">
               Periodic policy checks against PCI / HIPAA / internet-facing
-              classifications. Built-in policies are seeded disabled — toggle
-              them on to start collecting evidence. Companion to the reactive
-              compliance-change alerts in #105.
+              classifications. Built-in policies are seeded disabled.
+              {!adminGate.disabled &&
+                " Toggle them on to start collecting evidence."}{" "}
+              Companion to the reactive compliance-change alerts in #105.
             </p>
           </div>
           <div className="flex shrink-0 flex-wrap items-center gap-1.5">
@@ -171,12 +177,18 @@ export function ConformityPage() {
         <SummaryRibbon
           summary={summary}
           loading={summaryQ.isLoading}
+          error={summaryQ.error}
           onExport={(fw) => exportPdfMut.mutate(fw)}
         />
 
         {/* Policies */}
         <section className="space-y-2">
           <h2 className="text-sm font-semibold">Policies</h2>
+          <FormError className="text-sm">
+            {deletePolicyMut.error
+              ? formatApiError(deletePolicyMut.error, "Delete failed")
+              : null}
+          </FormError>
           <div className="overflow-hidden rounded-lg border bg-card">
             <table className="w-full text-sm">
               <thead className="bg-muted/30 text-[11px] uppercase tracking-wider text-muted-foreground">
@@ -305,11 +317,13 @@ export function ConformityPage() {
                             title="Delete"
                             aria-label="Delete"
                             onClick={() => {
+                              deletePolicyMut.reset();
                               if (
                                 confirm(
                                   `Delete policy "${p.name}"? This removes the policy and every evaluation result it produced.`,
                                 )
                               ) {
+                                armRemovalFocus();
                                 deletePolicyMut.mutate(p.id);
                               }
                             }}
@@ -363,6 +377,7 @@ export function ConformityPage() {
           <ResultsList
             results={resultsQ.data ?? []}
             loading={resultsQ.isLoading}
+            error={resultsQ.error}
             policies={policies}
           />
         </section>
@@ -372,15 +387,26 @@ export function ConformityPage() {
         <PolicyEditorModal
           existing={null}
           checks={checksQ.data ?? []}
+          checksError={checksQ.error}
           onClose={() => setCreating(false)}
         />
       )}
       {editing && (
-        <PolicyEditorModal
-          existing={editing}
-          checks={checksQ.data ?? []}
+        <FreshEdit
+          row={editing}
+          queryKeys={[["conformity-policies"]]}
+          title="Edit conformity policy"
           onClose={() => setEditing(null)}
-        />
+        >
+          {(fresh) => (
+            <PolicyEditorModal
+              existing={fresh}
+              checks={checksQ.data ?? []}
+              checksError={checksQ.error}
+              onClose={() => setEditing(null)}
+            />
+          )}
+        </FreshEdit>
       )}
     </div>
   );
@@ -391,12 +417,25 @@ export function ConformityPage() {
 function SummaryRibbon({
   summary,
   loading,
+  error,
   onExport,
 }: {
   summary: import("@/lib/api").ConformitySummary | undefined;
   loading: boolean;
+  /** The summary query's error: a failed read is not a spinner that never ends. */
+  error?: unknown;
   onExport: (framework: string) => void;
 }) {
+  if (!summary && !loading && error) {
+    return (
+      <div
+        role="alert"
+        className="rounded-lg border bg-card p-6 text-center text-xs"
+      >
+        <ListReadError error={error} what="the conformity summary" />
+      </div>
+    );
+  }
   if (loading || !summary) {
     return (
       <div className="rounded-lg border bg-card p-6 text-center">
@@ -503,8 +542,8 @@ function FrameworkCard({
         <div>
           <p className="text-sm font-semibold">{framework.framework}</p>
           <p className="text-[11px] text-muted-foreground">
-            {framework.policies_enabled}/{framework.policies_total} policies
-            enabled
+            {framework.policies_enabled}/
+            {countNoun(framework.policies_total, "policy", "policies")} enabled
           </p>
         </div>
         <button
@@ -538,10 +577,13 @@ function FrameworkCard({
 function ResultsList({
   results,
   loading,
+  error,
   policies,
 }: {
   results: ConformityResult[];
   loading: boolean;
+  /** The results query's error: a failed read is not "No results match". */
+  error?: unknown;
   policies: ConformityPolicy[];
 }) {
   const policyById = useMemo(
@@ -549,6 +591,8 @@ function ResultsList({
     [policies],
   );
   const [expanded, setExpanded] = useState<string | null>(null);
+  // Re-evaluate now is an admin's on conformity (#4314).
+  const canAdmin = usePermissions().can("admin", "conformity");
 
   if (loading) {
     return (
@@ -560,8 +604,12 @@ function ResultsList({
   if (results.length === 0) {
     return (
       <div className="rounded-lg border bg-card p-6 text-center text-xs text-muted-foreground">
-        No results match the current filter. Re-evaluate a policy or relax the
-        filter.
+        <ListEmpty error={error} what="the conformity results">
+          No results match the current filter.{" "}
+          {canAdmin
+            ? "Re-evaluate a policy or relax the filter."
+            : "Relax the filter."}
+        </ListEmpty>
       </div>
     );
   }
@@ -693,33 +741,16 @@ const CLASSIFIABLE_TARGET_KINDS = [
   "dhcp_scope",
 ];
 
-function Field({
-  label,
-  hint,
-  children,
-}: {
-  label: string;
-  hint?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="space-y-1">
-      <label className="text-xs font-medium text-muted-foreground">
-        {label}
-      </label>
-      {children}
-      {hint && <p className="text-[11px] text-muted-foreground/80">{hint}</p>}
-    </div>
-  );
-}
-
 function PolicyEditorModal({
   existing,
   checks,
+  checksError,
   onClose,
 }: {
   existing: ConformityPolicy | null;
   checks: ConformityCheckCatalogEntry[];
+  /** The check catalog query's error: a failed read is not an empty list. */
+  checksError?: unknown;
   onClose: () => void;
 }) {
   const qc = useQueryClient();
@@ -735,7 +766,11 @@ function PolicyEditorModal({
     existing?.target_kind ?? "subnet",
   );
   const [classification, setClassification] = useState<string>(
-    String(existing?.target_filter?.classification ?? "pci_scope"),
+    // A stored filter with no classification is "Any" (""), not PCI scope
+    // (#5221); only a new policy starts on PCI scope.
+    existing
+      ? String(existing.target_filter?.classification ?? "")
+      : "pci_scope",
   );
   const [checkKind, setCheckKind] = useState<string>(
     existing?.check_kind ?? "has_field",
@@ -759,11 +794,15 @@ function PolicyEditorModal({
       } catch {
         throw new Error("check_args must be valid JSON");
       }
-      const targetFilter: Record<string, unknown> = {};
-      if (CLASSIFIABLE_TARGET_KINDS.includes(targetKind)) {
-        if (classification) {
-          targetFilter.classification = classification;
-        }
+      // Start from the stored filter so a key this dialog cannot draw (e.g.
+      // `subnet_role`) survives a Save; only the classification is replaced.
+      const targetFilter: Record<string, unknown> = {
+        ...(existing?.target_filter ?? {}),
+      };
+      if (CLASSIFIABLE_TARGET_KINDS.includes(targetKind) && classification) {
+        targetFilter.classification = classification; // keeps its key order
+      } else {
+        delete targetFilter.classification;
       }
       if (existing) {
         const update: ConformityPolicyUpdate = {};
@@ -780,7 +819,14 @@ function PolicyEditorModal({
         update.severity = severity;
         update.enabled = enabled;
         update.eval_interval_hours = intervalHours;
-        return conformityApi.updatePolicy(existing.id, update);
+        // Only what the operator changed against the row read when the dialog
+        // opened (#4379); a null description is shown as "".
+        const changed = changedFields(
+          { ...existing, description: existing.description ?? "" },
+          update,
+        );
+        if (Object.keys(changed).length === 0) return existing;
+        return conformityApi.updatePolicy(existing.id, changed);
       }
       const body: ConformityPolicyCreate = {
         name,
@@ -928,6 +974,11 @@ function PolicyEditorModal({
               </option>
             ))}
           </select>
+          {checks.length === 0 && !!checksError && (
+            <p role="alert" className="text-[11px]">
+              <ListReadError error={checksError} what="the check kinds" />
+            </p>
+          )}
           {checkInfo && (
             <p className="text-[11px] text-muted-foreground/80">
               Supports: {checkInfo.supports.join(", ")}

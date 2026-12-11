@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import uuid
+from dataclasses import asdict
 from typing import Any
 
 import dns.exception
@@ -29,7 +30,13 @@ from app.models.dns import (
     DNSZone,
     DNSZoneUpdateAcl,
 )
-from app.services.ai.operations_writes import SetZoneUpdateAclArgs
+from app.services.agents.memory_status import fresh_memory_status
+from app.services.ai.operations_writes import (
+    AddDnsTrustAnchorArgs,
+    DeleteDnsTrustAnchorArgs,
+    SetZoneUpdateAclArgs,
+    UpdateDnsGroupOptionsArgs,
+)
 from app.services.ai.tools.base import register_tool
 from app.services.ai.tools.scope import token_allows_zone, token_zone_ids
 from app.services.dns.agent_instance import duplicate_active as duplicate_agent_active
@@ -37,6 +44,8 @@ from app.services.dns.blocklist_feed_health import feed_sync_state
 from app.services.dns.name_scope import classify_zone_name
 from app.services.dns.tld_registry import effective_registry
 from app.services.dns.zone_apex import served_apex_for_zones
+from app.services.dns_blocklist_match import match_domain
+from app.services.icons import attach_record_icons, refresh_overrides
 
 _ZONE_NAME_SCOPES = frozenset({"public", "reserved", "undelegated", "reverse"})
 
@@ -120,7 +129,9 @@ def _missing_read(user: User, *types: str) -> dict[str, Any] | None:
         "namespace, an undelegated TLD, or is a reverse zone. A forward "
         "zone also carries its forwarders and its OWN upstream transport "
         "(forward_transport do53 / tls / https / quic + "
-        "forward_tls_hostname), which does not inherit the group's."
+        "forward_tls_hostname), which does not inherit the group's. A "
+        "secondary / stub zone carries its masters and master_options "
+        "(per primary: the TSIG key name and TLS hostname it is reached with)."
     ),
     args_model=ListZonesArgs,
     category="dns",
@@ -139,7 +150,7 @@ async def list_dns_zones(db: AsyncSession, user: User, args: ListZonesArgs) -> l
     zone_ids = token_zone_ids(user)
     if zone_ids is not None:
         stmt = stmt.where(DNSZone.id.in_(zone_ids))
-    stmt = stmt.order_by(DNSZone.name.asc())
+    stmt = stmt.order_by(DNSZone.name.asc(), DNSZone.view_id.asc(), DNSZone.id.asc())
 
     wanted = args.name_scope  # already normalised + validated
     stmt = stmt.limit(_ZONE_SCOPE_SCAN_CAP if wanted else args.limit)
@@ -198,6 +209,12 @@ async def list_dns_zones(db: AsyncSession, user: User, args: ListZonesArgs) -> l
             row["forward_only"] = bool(z.forward_only)
             row["forward_transport"] = z.forward_transport or "do53"
             row["forward_tls_hostname"] = z.forward_tls_hostname
+        if z.zone_type in ("secondary", "slave", "stub"):
+            # #3568 — the primaries a secondary pulls from, and the TSIG key
+            # name / TLS hostname each is reached with (names only: the key's
+            # secret is never part of a zone row).
+            row["masters"] = list(z.masters or [])
+            row["master_options"] = dict(z.master_options or {})
         out.append(row)
         if len(out) >= args.limit:
             break
@@ -269,6 +286,8 @@ async def query_dns_records(
         )
     stmt = stmt.order_by(DNSRecord.fqdn.asc()).limit(args.limit)
     rows = (await db.execute(stmt)).scalars().all()
+    await refresh_overrides(db)
+    await attach_record_icons(db, rows)
     return [
         {
             "id": str(r.id),
@@ -281,6 +300,9 @@ async def query_dns_records(
             "priority": r.priority,
             "weight": r.weight,
             "port": r.port,
+            # #5022 — what the UI draws, and the explicit choice behind it.
+            "icon": r.icon,
+            "effective_icon": r.effective_icon,
         }
         for r in rows
     ]
@@ -297,7 +319,9 @@ class ListServerGroupsArgs(BaseModel):
         "List DNS server groups (logical groupings of authoritative "
         "DNS servers). Each summary includes name, group type, "
         "default view, recursive flag, and whether subnet reverse zones "
-        "are auto-created in it when it runs a cloud DNS driver."
+        "are auto-created in it when it runs a cloud DNS driver. "
+        "max_cache_size is the BIND9 resolver cache ceiling per recursive view "
+        "(null = the agent's default)."
     ),
     args_model=ListServerGroupsArgs,
     category="dns",
@@ -319,6 +343,7 @@ async def list_dns_server_groups(
             "default_view": g.default_view,
             "is_recursive": g.is_recursive,
             "auto_reverse_zones_at_provider": g.auto_reverse_zones_at_provider,
+            "max_cache_size": g.max_cache_size,
         }
         for g in rows
     ]
@@ -357,7 +382,9 @@ class FindDnsServersArgs(BaseModel):
         "primary for that group?' and "
         "'which groups have no primary?' (one is re-elected automatically "
         "within a minute; until then writes go to the server it will "
-        "pick). Read-only: "
+        "pick). Each row's ``memory`` is the agent's reported container used / "
+        "peak / limit and daemon / agent RSS in bytes (null = not reported). "
+        "Read-only: "
         "moving a server between groups is done over the REST API or the "
         "DNS → Server Groups UI, not from here."
     ),
@@ -415,9 +442,84 @@ async def find_dns_servers(
             # #3551 — the agent container's memory limit; NULL = never
             # reported (an older agent, an agentless driver) or no limit.
             "memory_limit_bytes": s.memory_limit_bytes,
+            # #4193 — what the agent actually reports using (container used /
+            # peak / limit, daemon and agent RSS, reported_at); NULL = never
+            # reported, which is unknown, not zero.
+            "memory": fresh_memory_status(s.memory_status),
         }
         for s, group_name in rows
     ]
+
+
+class FindDnsSecondaryHealthArgs(BaseModel):
+    zone_id: str | None = Field(default=None, description="Only this zone (UUID).")
+    server_id: str | None = Field(default=None, description="Only this DNS server (UUID).")
+    state: str | None = Field(
+        default=None,
+        description=(
+            "Only copies in this state: in_sync, lagging, stale, failing, "
+            "expiring, expired or never_transferred."
+        ),
+    )
+    limit: int = Field(default=200, ge=1, le=1000)
+
+
+@register_tool(
+    name="find_dns_secondary_health",
+    honours_token_binding=True,
+    permission=("read", "dns_zone"),
+    description=(
+        "Per-secondary health of zones a DNS server receives by transfer: for "
+        "each secondary server and zone, the serial it holds, when it last "
+        "refreshed, when it is next due and when its copy expires, and a state "
+        "(in_sync / lagging / stale / failing / expiring / expired / "
+        "never_transferred). Answers 'is my secondary receiving this zone?' "
+        "and 'which secondary is about to stop answering?'. From what each "
+        "secondary's agent reports (BIND9 only); no row means the server has "
+        "not reported that zone. Read-only."
+    ),
+    args_model=FindDnsSecondaryHealthArgs,
+    category="dns",
+    module="core.dns",
+)
+async def find_dns_secondary_health(
+    db: AsyncSession, user: User, args: FindDnsSecondaryHealthArgs
+) -> list[dict[str, Any]]:
+    from app.services.dns.secondary_health import load_health  # noqa: PLC0415
+
+    try:
+        zone_id = uuid.UUID(args.zone_id) if args.zone_id else None
+        server_id = uuid.UUID(args.server_id) if args.server_id else None
+    except ValueError:
+        return []
+    rows = await load_health(db, zone_id=zone_id, server_id=server_id)
+    out: list[dict[str, Any]] = []
+    for h in rows:
+        if args.state and h.state != args.state:
+            continue
+        if not token_allows_zone(user, h.zone_id):
+            continue
+        out.append(
+            {
+                "server_id": str(h.server_id),
+                "server_name": h.server_name,
+                "zone_id": str(h.zone_id),
+                "zone_name": h.zone_name,
+                "state": h.state,
+                "detail": h.detail,
+                "serial": h.serial,
+                "lag_serials": h.lag_serials,
+                "last_refresh_at": h.last_refresh_at.isoformat() if h.last_refresh_at else None,
+                "next_refresh_at": h.next_refresh_at.isoformat() if h.next_refresh_at else None,
+                "expires_at": h.expires_at.isoformat() if h.expires_at else None,
+                "expires_in_seconds": h.expires_in_seconds,
+                "failed_attempts": h.failed_attempts,
+                "reported_at": h.reported_at.isoformat(),
+            }
+        )
+        if len(out) >= args.limit:
+            break
+    return out
 
 
 class GetDnsGroupMemoryEstimateArgs(BaseModel):
@@ -434,8 +536,9 @@ class GetDnsGroupMemoryEstimateArgs(BaseModel):
         "share a response-policy zone between views); identical zones load "
         "once. Returns the estimate, the limit and where it came from "
         "(``agent`` or the 2 GiB ``default``), the percentage, whether it "
-        "warns (80 % and over), and each blocklist zone with the views that "
-        "load it and its entry count. Answers 'will adding a view OOM this "
+        "warns (80 % and over), each blocklist zone with the views that "
+        "load it and its entry count, and each server's ACTUAL reported "
+        "memory (named's RSS, container used / peak / limit). Answers 'will adding a view OOM this "
         "group?' and 'why are the DNS agents being OOM-killed?'. Null for a "
         "group with no BIND9 server. Read-only."
     ),
@@ -471,6 +574,9 @@ async def get_dns_group_memory_estimate(
             {"zone": r.zone, "views": list(r.views), "entries": r.entries, "bytes": r.bytes}
             for r in est.rpz
         ],
+        # #4193 — what each BIND9 server actually reports using, to set beside
+        # the estimate. Null figures are unreported, not zero.
+        "servers": [asdict(s) for s in est.servers],
     }
 
 
@@ -554,6 +660,10 @@ async def preview_dns_zone_move(
         "tsig_algorithm_refusal": plan.tsig_algorithm_refusal,
         "forward_transport_refusal": plan.forward_transport_refusal,
         "technitium_acl_refusal": plan.technitium_acl_refusal,
+        "classless_refusal": plan.classless_refusal,
+        "dnssec_policy_refusal": plan.dnssec_policy_refusal,
+        "powerdns_refusal": plan.powerdns_refusal,
+        "views_refusal": plan.views_refusal,
         "warnings": plan.warnings,
         "required_acknowledgements": plan.required_acknowledgements,
     }
@@ -993,6 +1103,71 @@ async def list_dns_blocklists(
     ]
 
 
+# ── find_blocklist_matches ────────────────────────────────────────────
+
+
+class FindBlocklistMatchesArgs(BaseModel):
+    domain: str = Field(description="The name to look up, e.g. ads.tracker.example.com.")
+    group_id: str | None = Field(
+        default=None,
+        description="DNS server group UUID the query was served by. Lists assigned to it apply.",
+    )
+    view_id: str | None = Field(
+        default=None,
+        description="DNS view UUID, when the query was served from a view. Lists assigned to it apply.",
+    )
+
+    @field_validator("group_id", "view_id")
+    @classmethod
+    def _uuid(cls, v: str | None) -> str | None:
+        if v is not None:
+            uuid.UUID(v)
+        return v
+
+
+@register_tool(
+    name="find_blocklist_matches",
+    permission=("read", "dns_blocklist"),
+    description=(
+        "Which DNS blocking lists cover one domain name, and is it blocked? "
+        "Looks at the name and each parent suffix: an exact entry covers only "
+        "itself, a wildcard entry covers its subdomains too, and an exception "
+        "carves a name out when it is at least as specific as the entry. "
+        "Returns effective (blocked / allowed / none, over the lists applied to "
+        "group_id / view_id), the matching entries (list, entry domain, wildcard, "
+        "feed or manual, applies_here, excepted) and the matching exceptions. "
+        "Use for 'why is this site blocked?', 'which list blocks "
+        "ads.example.com?' or 'would this name be blocked for the guest view?'."
+    ),
+    args_model=FindBlocklistMatchesArgs,
+    category="dns",
+    module="core.dns",
+)
+async def find_blocklist_matches(
+    db: AsyncSession, user: User, args: FindBlocklistMatchesArgs
+) -> dict[str, Any]:
+    try:
+        res = await match_domain(
+            db,
+            args.domain,
+            group_id=uuid.UUID(args.group_id) if args.group_id else None,
+            view_id=uuid.UUID(args.view_id) if args.view_id else None,
+        )
+    except ValueError:
+        return {"error": "not a blocklist-able name (needs at least two labels)"}
+    return {
+        "domain": res.domain,
+        "effective": res.effective,
+        "matches": [
+            {**vars(m), "list_id": str(m.list_id), "entry_id": str(m.entry_id)} for m in res.matches
+        ],
+        "exceptions": [
+            {**vars(e), "list_id": str(e.list_id), "exception_id": str(e.exception_id)}
+            for e in res.exceptions
+        ],
+    }
+
+
 # ── list_dns_pools ────────────────────────────────────────────────────
 
 
@@ -1108,7 +1283,10 @@ class ListDNSViewsArgs(BaseModel):
         "different zone data. Each row carries id, name, "
         "description, group_id, match_clients (CIDR/ACL list), "
         "match_destinations, recursion flag, evaluation order, and "
-        "any per-view allow_query / allow_query_cache overrides. "
+        "any per-view allow_query / allow_query_cache overrides, and the "
+        "view's own default forwarders (forwarders / forward_policy / "
+        "forward_transport / forward_tls_hostname; null forwarders inherit "
+        "the group's). "
         "Use for 'which views does the corp group have?' or 'what "
         "clients does the internal view match?'."
     ),
@@ -1138,6 +1316,10 @@ async def list_dns_views(
             "order": v.order,
             "allow_query": v.allow_query,
             "allow_query_cache": v.allow_query_cache,
+            "forwarders": v.forwarders,
+            "forward_policy": v.forward_policy,
+            "forward_transport": v.forward_transport,
+            "forward_tls_hostname": v.forward_tls_hostname,
         }
         for v in rows
     ]
@@ -1192,8 +1374,8 @@ async def find_zone_dnssec_info(
         # keys: the DS shown is one server's, and the others' do not match it.
         "dnssec_multi_signer": bool(zone.dnssec_enabled) and signers > 1,
         "signing_servers": signers,
-        # #1783 — the group runs Technitium: SpatiumDDI will not sign or
-        # re-sign here (#1767), so do not propose it. With dnssec_enabled,
+        # The group runs the agentless Technitium API driver: SpatiumDDI will
+        # not sign or re-sign here, so do not propose it. With dnssec_enabled,
         # the zone was signed before that and is not kept signed.
         "signing_unmanaged": unmanaged,
         "dnssec_unmanaged_warning": bool(zone.dnssec_enabled) and unmanaged,
@@ -1270,6 +1452,10 @@ async def find_dns_rate_limit_settings(
                 "tcp_clients": None,
                 "clients_per_query": None,
                 "max_clients_per_query": None,
+                "recursive_clients": None,
+                "serve_stale_enabled": False,
+                "stale_answer_ttl": None,
+                "max_stale_ttl": None,
                 "dnsdist_enabled": False,
                 "dnsdist_max_qps_per_client": None,
                 "dnsdist_action": "truncate",
@@ -1291,6 +1477,10 @@ async def find_dns_rate_limit_settings(
             "tcp_clients": o.tcp_clients,
             "clients_per_query": o.clients_per_query,
             "max_clients_per_query": o.max_clients_per_query,
+            "recursive_clients": o.recursive_clients,
+            "serve_stale_enabled": o.serve_stale_enabled,
+            "stale_answer_ttl": o.stale_answer_ttl,
+            "max_stale_ttl": o.max_stale_ttl,
             "dnsdist_enabled": o.dnsdist_enabled,
             "dnsdist_max_qps_per_client": o.dnsdist_max_qps_per_client,
             "dnsdist_action": o.dnsdist_action,
@@ -1524,6 +1714,11 @@ class FindDNSQueriesArgs(BaseModel):
             "UNKNOWN for queries whose outcome was never recorded."
         ),
     )
+    view: str | None = Field(
+        default=None,
+        max_length=255,
+        description="Exact DNS view name (split-horizon), as listed on the server group.",
+    )
     server_id: str | None = Field(default=None, description="Filter to one DNS server UUID.")
     group_id: str | None = Field(
         default=None,
@@ -1568,6 +1763,8 @@ async def find_dns_queries(
     from app.services.logs.agent_logs import (  # noqa: PLC0415
         InvalidLogFilter,
         LogScopeError,
+        include_orphaned_logs,
+        log_row_server_name,
         resolve_dns_log_servers,
         search_dns_queries,
     )
@@ -1601,15 +1798,17 @@ async def find_dns_queries(
             qname_contains=args.qname_contains,
             qtype=args.qtype,
             rcode=args.rcode,
+            view=args.view,
             limit=args.limit,
+            include_orphans=include_orphaned_logs(user, **scope),
         )
     except InvalidLogFilter as exc:
         return [{"result": exc.detail}]
     return [
         {
             "ts": r.ts.isoformat(),
-            "server_id": str(r.server_id),
-            "server_name": names.get(r.server_id),
+            "server_id": str(r.server_id) if r.server_id else None,
+            "server_name": log_row_server_name(r.server_id, r.server_name, names),
             "client_ip": str(r.client_ip) if r.client_ip is not None else None,
             "qname": r.qname,
             "qtype": r.qtype,
@@ -1729,6 +1928,169 @@ async def propose_set_zone_update_acl(
     return await _propose_via(db=db, user=user, operation_name="set_zone_update_acl", args=args)
 
 
+class FindDnsGroupOptionsArgs(BaseModel):
+    group_id: uuid.UUID = Field(description="UUID of the DNS server group.")
+
+
+@register_tool(
+    name="find_dns_group_options",
+    permission=("read", "dns_group"),
+    description=(
+        "Return a DNS server group's options (#4429), the same answer as the "
+        "REST ``GET /dns/groups/{id}/options``: forwarders and forward policy, "
+        "recursion, DNSSEC validation mode, the query / transfer / notify ACLs "
+        "(allow-query, allow-query-cache, allow-transfer, allow-notify, "
+        "also-notify, blackhole), query logging, RRL, encrypted transports, "
+        "and its trust anchors, plus warnings for stored values a server in "
+        "the group will not apply. A group with no stored options row answers "
+        "with the defaults. Read-only — ``propose_update_dns_group_options`` "
+        "is the matching write."
+    ),
+    args_model=FindDnsGroupOptionsArgs,
+    category="dns",
+    module="core.dns",
+)
+async def find_dns_group_options(
+    db: AsyncSession, user: User, args: FindDnsGroupOptionsArgs
+) -> dict[str, Any]:
+    from app.api.v1.dns import router as dns_router  # noqa: PLC0415
+
+    if await db.get(DNSServerGroup, args.group_id) is None:
+        return {"error": "DNS server group not found", "group_id": str(args.group_id)}
+    opts = await dns_router._load_options(args.group_id, db)  # noqa: SLF001
+    stored = opts is not None
+    if opts is None:
+        opts = dns_router._default_options(args.group_id)  # noqa: SLF001
+    out = await dns_router._options_response(db, args.group_id, opts)  # noqa: SLF001
+    if not stored:
+        out.id = None
+    return out.model_dump(mode="json")
+
+
+class FindDnsTrustAnchorsArgs(BaseModel):
+    group_id: uuid.UUID | None = Field(
+        default=None, description="Filter to one DNS server group UUID. Omit for every group."
+    )
+
+
+@register_tool(
+    name="find_dns_trust_anchors",
+    permission=("read", "dns_group"),
+    description=(
+        "List DNSSEC trust anchors (#4429) per DNS server group: zone, "
+        "algorithm, key tag, public key, whether it is an initial-key (RFC "
+        "5011) or static anchor, and when it was added. Only BIND9 groups "
+        "apply them. Use this to answer 'does the corp group trust the "
+        "internal zone's key?'. Read-only — ``propose_add_dns_trust_anchor`` "
+        "and ``propose_delete_dns_trust_anchor`` are the matching writes."
+    ),
+    args_model=FindDnsTrustAnchorsArgs,
+    category="dns",
+    module="core.dns",
+)
+async def find_dns_trust_anchors(
+    db: AsyncSession, user: User, args: FindDnsTrustAnchorsArgs
+) -> list[dict[str, Any]]:
+    from app.models.dns import DNSTrustAnchor  # noqa: PLC0415
+
+    stmt = (
+        select(DNSTrustAnchor, DNSServerOptions.group_id)
+        .join(DNSServerOptions, DNSTrustAnchor.server_options_id == DNSServerOptions.id)
+        .order_by(DNSServerOptions.group_id, DNSTrustAnchor.zone_name, DNSTrustAnchor.key_tag)
+    )
+    if args.group_id is not None:
+        stmt = stmt.where(DNSServerOptions.group_id == args.group_id)
+    return [
+        {
+            "id": str(a.id),
+            "group_id": str(group_id),
+            "zone_name": a.zone_name,
+            "algorithm": a.algorithm,
+            "key_tag": a.key_tag,
+            "public_key": a.public_key,
+            "is_initial_key": a.is_initial_key,
+            "added_at": a.added_at.isoformat() if a.added_at else None,
+        }
+        for a, group_id in (await db.execute(stmt)).all()
+    ]
+
+
+@register_tool(
+    name="propose_update_dns_group_options",
+    permission=("write", "dns_group"),
+    description=(
+        "Propose changing a DNS server group's options (#4429): ACLs, "
+        "forwarders, recursion, DNSSEC validation, logging, RRL, encrypted "
+        "transports. Only the fields you set change; list a nullable field in "
+        "``clear`` to return it to its default. It goes through the same "
+        "per-driver refusals as the REST PUT. Preview/apply: the model "
+        "proposes, the operator clicks Apply. Group-wide and superadmin-only, "
+        "so this is disabled by default."
+    ),
+    args_model=UpdateDnsGroupOptionsArgs,
+    category="dns",
+    writes=False,  # The propose tool itself is read-only; apply is the write.
+    default_enabled=False,
+    module="core.dns",
+)
+async def propose_update_dns_group_options(
+    db: AsyncSession, user: User, args: UpdateDnsGroupOptionsArgs
+) -> dict[str, Any]:
+    from app.services.ai.tools.proposals import _propose_via  # noqa: PLC0415
+
+    return await _propose_via(
+        db=db, user=user, operation_name="update_dns_group_options", args=args
+    )
+
+
+@register_tool(
+    name="propose_add_dns_trust_anchor",
+    permission=("write", "dns_group"),
+    description=(
+        "Propose adding a DNSSEC trust anchor to a BIND9 DNS server group "
+        "(#4429). The root zone must be an initial-key anchor. Preview/apply: "
+        "the model proposes, the operator clicks Apply. A trust anchor decides "
+        "what the group's resolvers validate against and is superadmin-only, "
+        "so this is disabled by default."
+    ),
+    args_model=AddDnsTrustAnchorArgs,
+    category="dns",
+    writes=False,  # The propose tool itself is read-only; apply is the write.
+    default_enabled=False,
+    module="core.dns",
+)
+async def propose_add_dns_trust_anchor(
+    db: AsyncSession, user: User, args: AddDnsTrustAnchorArgs
+) -> dict[str, Any]:
+    from app.services.ai.tools.proposals import _propose_via  # noqa: PLC0415
+
+    return await _propose_via(db=db, user=user, operation_name="add_dns_trust_anchor", args=args)
+
+
+@register_tool(
+    name="propose_delete_dns_trust_anchor",
+    permission=("write", "dns_group"),
+    description=(
+        "Propose deleting a DNSSEC trust anchor from a DNS server group "
+        "(#4429), by the anchor id ``find_dns_trust_anchors`` returns. Refused "
+        "for the last anchor of a group validating with ``yes``. Preview/apply: "
+        "the model proposes, the operator clicks Apply. Superadmin-only, so "
+        "this is disabled by default."
+    ),
+    args_model=DeleteDnsTrustAnchorArgs,
+    category="dns",
+    writes=False,  # The propose tool itself is read-only; apply is the write.
+    default_enabled=False,
+    module="core.dns",
+)
+async def propose_delete_dns_trust_anchor(
+    db: AsyncSession, user: User, args: DeleteDnsTrustAnchorArgs
+) -> dict[str, Any]:
+    from app.services.ai.tools.proposals import _propose_via  # noqa: PLC0415
+
+    return await _propose_via(db=db, user=user, operation_name="delete_dns_trust_anchor", args=args)
+
+
 class FindDNSEncryptedTransportsArgs(BaseModel):
     group_id: str | None = Field(
         default=None,
@@ -1816,6 +2178,8 @@ async def find_dns_encrypted_transports(
                 "group_name": group.name,
                 "dot_enabled": opts.dot_enabled,
                 "dot_port": opts.dot_port,
+                # #3568 — zone transfers offered over the DoT listener only.
+                "allow_transfer_tls_only": bool(opts.allow_transfer_tls_only),
                 "doh_enabled": opts.doh_enabled,
                 "doh_port": opts.doh_port,
                 "doh_path": opts.doh_path,
@@ -1992,3 +2356,195 @@ async def list_blocklist_templates(
             "not enforce them."
         ),
     }
+
+
+# ── find_scheduled_dns_changes (#4830) ────────────────────────────────
+
+
+class FindScheduledDnsChangesArgs(BaseModel):
+    zone_id: str | None = Field(default=None, description="Restrict to one zone (UUID).")
+    group_id: str | None = Field(default=None, description="Restrict to one server group (UUID).")
+    record_id: str | None = Field(
+        default=None, description="Only changes aimed at this record (UUID)."
+    )
+    state: str | None = Field(
+        default=None,
+        description="pending, running, executed, failed or cancelled. Omit for every state.",
+    )
+    limit: int = Field(default=100, ge=1, le=500)
+
+    @field_validator("state")
+    @classmethod
+    def _v_state(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        from app.models.dns import SCHEDULED_CHANGE_STATES  # noqa: PLC0415
+
+        norm = v.strip().lower()
+        if norm not in SCHEDULED_CHANGE_STATES:
+            raise ValueError(f"state must be one of {list(SCHEDULED_CHANGE_STATES)}")
+        return norm
+
+
+@register_tool(
+    name="find_scheduled_dns_changes",
+    honours_token_binding=True,
+    permission=("read", "dns_record"),
+    description=(
+        "DNS record changes held until a set time: a record to be created "
+        "(activated), updated, or deleted (deactivated) at scheduled_at (UTC). "
+        "Each row carries the zone, the action, the record it targets, the "
+        "fields it will set, its state (pending / running / executed / failed / "
+        "cancelled), the outcome message, and who scheduled it. Use for 'what "
+        "DNS changes are queued for tonight?', 'did the scheduled cutover run?', "
+        "or 'why did that scheduled change fail?'. Changes whose zone or record "
+        "is in the Trash are cancelled and listed as such. Read-only; scheduling "
+        "and cancelling are done in the DNS zone view or the REST API."
+    ),
+    args_model=FindScheduledDnsChangesArgs,
+    category="dns",
+    module="core.dns",
+)
+async def find_scheduled_dns_changes(
+    db: AsyncSession, user: User, args: FindScheduledDnsChangesArgs
+) -> list[dict[str, Any]]:
+    from app.models.dns import DNSScheduledChange  # noqa: PLC0415
+
+    # Joined to the zone, which the soft-delete filter hides while it is in the
+    # Trash, so a trashed zone's changes never list.
+    stmt = select(DNSScheduledChange, DNSZone.name.label("zone_name")).join(
+        DNSZone, DNSZone.id == DNSScheduledChange.zone_id
+    )
+    if args.zone_id:
+        stmt = stmt.where(DNSScheduledChange.zone_id == args.zone_id)
+    if args.group_id:
+        stmt = stmt.where(DNSZone.group_id == args.group_id)
+    if args.record_id:
+        stmt = stmt.where(DNSScheduledChange.record_id == args.record_id)
+    if args.state:
+        stmt = stmt.where(DNSScheduledChange.state == args.state)
+    zone_ids = token_zone_ids(user)
+    if zone_ids is not None:
+        stmt = stmt.where(DNSScheduledChange.zone_id.in_(zone_ids))
+    stmt = stmt.order_by(DNSScheduledChange.scheduled_at.asc()).limit(args.limit)
+    rows = (await db.execute(stmt)).all()
+    return [
+        {
+            "id": str(r.DNSScheduledChange.id),
+            "zone_id": str(r.DNSScheduledChange.zone_id),
+            "zone_name": r.zone_name,
+            "record_id": (
+                str(r.DNSScheduledChange.record_id) if r.DNSScheduledChange.record_id else None
+            ),
+            "action": r.DNSScheduledChange.action,
+            "record": r.DNSScheduledChange.record_label,
+            "fields": r.DNSScheduledChange.payload,
+            "scheduled_at": r.DNSScheduledChange.scheduled_at.isoformat(),
+            "state": r.DNSScheduledChange.state,
+            "result_message": r.DNSScheduledChange.result_message,
+            "created_by": r.DNSScheduledChange.created_by_display,
+            "finished_at": (
+                r.DNSScheduledChange.finished_at.isoformat()
+                if r.DNSScheduledChange.finished_at
+                else None
+            ),
+        }
+        for r in rows
+    ]
+
+
+# ── find_zone_templates / preview_zone_template (#2183) ───────────────
+
+
+class FindZoneTemplatesArgs(BaseModel):
+    search: str | None = Field(
+        default=None, description="Substring match on the template id, name or category."
+    )
+
+
+@register_tool(
+    name="find_zone_templates",
+    permission=("read", "dns_zone"),
+    description=(
+        "List the DNS record templates an operator can apply to a zone (mail "
+        "hardening, Active Directory, CAA, web ...): id, name, category, "
+        "description, the parameters each takes, how many records it writes, "
+        "and its version and source (the RFC the records come from). Use to "
+        "answer 'which templates exist?' before preview_zone_template."
+    ),
+    args_model=FindZoneTemplatesArgs,
+    category="dns",
+    module="core.dns",
+)
+async def find_zone_templates(
+    db: AsyncSession, user: User, args: FindZoneTemplatesArgs
+) -> list[dict[str, Any]]:
+    from app.services.dns.zone_templates import list_templates  # noqa: PLC0415
+
+    needle = (args.search or "").strip().lower()
+    return [
+        {
+            "id": t.id,
+            "name": t.name,
+            "category": t.category,
+            "description": t.description,
+            "record_count": t.max_record_count,
+            "version": t.version,
+            "source": t.source,
+            "parameters": [
+                {"key": p.key, "label": p.label, "required": p.required, "default": p.default}
+                for p in t.parameters
+            ],
+        }
+        for t in list_templates()
+        if not needle or needle in f"{t.id} {t.name} {t.category}".lower()
+    ]
+
+
+class PreviewZoneTemplateArgs(BaseModel):
+    zone_id: uuid.UUID = Field(description="UUID of the existing zone.")
+    template_id: str = Field(description="A template id from find_zone_templates.")
+    params: dict[str, str] = Field(default_factory=dict, description="Template parameters, by key.")
+
+
+@register_tool(
+    name="preview_zone_template",
+    honours_token_binding=True,
+    permission=("read", "dns_record"),
+    description=(
+        "Preview applying a record template to an existing zone. Read-only: "
+        "nothing is written. Each record the template would write is "
+        "classified add / present (an identical record exists) / conflict "
+        "(a CNAME clash, or a second SPF / DMARC / MTA-STS / TLS-RPT record "
+        "at a name that has one) / unsupported (a DNS server in the zone's "
+        "group cannot carry it). Applying it is an operator action in the "
+        "zone's Apply template dialog; this tool cannot apply."
+    ),
+    args_model=PreviewZoneTemplateArgs,
+    category="dns",
+    module="core.dns",
+)
+async def preview_zone_template(
+    db: AsyncSession, user: User, args: PreviewZoneTemplateArgs
+) -> dict[str, Any]:
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.api.v1.dns.router import (  # noqa: PLC0415
+        ApplyTemplateRequest,
+        _classify_template_for_zone,
+        _template_preview,
+    )
+
+    zone = await db.get(DNSZone, args.zone_id)
+    if zone is None or not token_allows_zone(user, args.zone_id):
+        return {"error": "zone not found"}
+    try:
+        template, classified = await _classify_template_for_zone(
+            db,
+            zone,
+            ApplyTemplateRequest(template_id=args.template_id, params=args.params),
+            user,
+        )
+    except HTTPException as exc:
+        return {"error": str(exc.detail)}
+    return _template_preview(zone, template, classified).model_dump(mode="json")

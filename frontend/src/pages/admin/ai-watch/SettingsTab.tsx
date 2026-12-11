@@ -9,6 +9,7 @@ import {
   type AIWatchConfigUpdate,
 } from "@/lib/api";
 import { ListReadError } from "@/components/ui/list-read-error";
+import { pluralize } from "@/lib/count-noun";
 import { fmtWhen, skipReason } from "./shared";
 
 const inputCls =
@@ -305,7 +306,8 @@ export function SettingsTab() {
         <h2 className={h2Cls}>Budget and limits</h2>
         <p className="text-xs text-muted-foreground">
           Used today: {usage.tokens.toLocaleString()} of{" "}
-          {usage.token_budget.toLocaleString()} tokens, $
+          {usage.token_budget.toLocaleString()}{" "}
+          {pluralize(usage.token_budget, "token")}, $
           {Number(usage.cost_usd).toFixed(4)} of $
           {Number(usage.cost_budget_usd).toFixed(2)}, in {usage.runs} run
           {usage.runs === 1 ? "" : "s"}. Both budgets are required. When either

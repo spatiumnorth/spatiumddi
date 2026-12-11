@@ -24,6 +24,7 @@ const state: { superadmin: boolean; refused: boolean; hasKey: boolean | null } =
     hasKey: null,
   };
 const updateProvider = vi.fn().mockResolvedValue({});
+const deleteProvider = vi.fn();
 const provider = (hasKey: boolean) => ({
   id: "p1",
   name: "local",
@@ -68,6 +69,7 @@ vi.mock("@/lib/api", async () => {
             ? []
             : [provider(state.hasKey)],
       updateProvider: (id: string, body: unknown) => updateProvider(id, body),
+      deleteProvider: (id: string) => deleteProvider(id),
       getDefaultSystemPrompt: async () => "",
     },
   };
@@ -189,5 +191,51 @@ describe("Edit AI provider's API key (#2622)", () => {
     await openEdit(false);
     expect(document.body.textContent).toMatch(/no key stored/);
     expect(screen.queryByLabelText("Remove the stored key")).toBeNull();
+  });
+});
+
+describe("A refused Delete provider says why (#5407)", () => {
+  it("says a 404 was not found, and the list read again drops the row", async () => {
+    state.superadmin = true;
+    state.refused = false;
+    state.hasKey = false;
+    deleteProvider.mockReset();
+    deleteProvider.mockImplementation(async () => {
+      // Another administrator deleted it first: the list no longer has it.
+      state.hasKey = null;
+      throw { response: { status: 404, data: { detail: "not found" } } };
+    });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    renderPage();
+    fireEvent.click(await screen.findByLabelText("Delete provider"));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe(
+      "Couldn't delete local: it was not found, and may have been deleted",
+    );
+    expect(deleteProvider).toHaveBeenCalledWith("p1");
+    await waitFor(() =>
+      expect(screen.queryByLabelText("Delete provider")).toBeNull(),
+    );
+  });
+
+  it("gives the server's reason for any other refusal, and a retry that works clears it", async () => {
+    state.superadmin = true;
+    state.refused = false;
+    state.hasKey = false;
+    deleteProvider.mockReset();
+    deleteProvider.mockRejectedValueOnce({
+      response: { status: 403, data: { detail: "Superadmin required" } },
+    });
+    deleteProvider.mockResolvedValueOnce(undefined);
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    renderPage();
+    fireEvent.click(await screen.findByLabelText("Delete provider"));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toBe(
+      "Couldn't delete local: Superadmin required",
+    );
+    fireEvent.click(screen.getByLabelText("Delete provider"));
+    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    expect(deleteProvider).toHaveBeenCalledTimes(2);
   });
 });

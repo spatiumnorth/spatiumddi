@@ -112,6 +112,17 @@ async def _assert_demo_mode_not_on_prod_data() -> None:
         )
 
 
+_BCRYPT_HASH_RE = re.compile(r"\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}")
+
+
+def _initial_admin_hash(value: str) -> str:
+    """The configured initial admin hash when it is a well-formed bcrypt hash,
+    else ``""`` (the default account). A malformed value must not become an
+    account nobody can log into."""
+    value = (value or "").strip()
+    return value if _BCRYPT_HASH_RE.fullmatch(value) else ""
+
+
 async def _seed_default_admin() -> None:
     """Create the default admin user if no users exist yet."""
     from sqlalchemy import func, select
@@ -133,23 +144,41 @@ async def _seed_default_admin() -> None:
                 # sticks for the next visitor); skip the
                 # force-password-change flag so the demo lands on the
                 # dashboard instead of a redirect to a 403'd form.
+                # #4548 — an install that was handed a password hash (the
+                # appliance installer) starts on it, with no forced change.
+                # The hash is never logged.
+                preset = _initial_admin_hash(settings.initial_admin_password_hash)
+                if settings.initial_admin_password_hash.strip() and not preset:
+                    # Never the value itself.
+                    logger.warning(
+                        "initial_admin_password_hash_ignored",
+                        message="INITIAL_ADMIN_PASSWORD_HASH is not a bcrypt hash; "
+                        "using the default admin account",
+                    )
                 admin = User(
                     username="admin",
                     email="admin@localhost",
                     display_name="Administrator",
-                    hashed_password=hash_password("admin"),
+                    hashed_password=preset or hash_password("admin"),
                     is_superadmin=True,
                     is_active=True,
                     auth_source="local",
-                    force_password_change=not settings.demo_mode,
+                    force_password_change=False if preset else not settings.demo_mode,
                 )
                 session.add(admin)
                 await session.commit()
-                logger.warning(
-                    "default_admin_created",
-                    username="admin",
-                    message="Default admin created with password 'admin' — change it immediately",
-                )
+                if preset:
+                    logger.info(
+                        "default_admin_created",
+                        username="admin",
+                        message="Admin created with the password set at install",
+                    )
+                else:
+                    logger.warning(
+                        "default_admin_created",
+                        username="admin",
+                        message="Default admin created with password 'admin' — change it immediately",
+                    )
         except Exception as exc:
             # Table may not exist yet (pre-migration). Skip silently.
             logger.debug("default_admin_seed_skipped", reason=str(exc))
@@ -208,7 +237,9 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
         "second-person decision capability — to approve a specific request the "
         "operator must ALSO hold the underlying operation's permission (e.g. "
         "``delete,subnet`` to approve a subnet delete), enforced server-side at "
-        "the approve endpoint, and may never approve their own request.",
+        "the approve endpoint, and may never approve their own request. A permanent "
+        "delete, a DHCP server group delete, a Trash purge or a change to the "
+        "approval workflow itself needs an approver who is a superadmin.",
         [
             {"action": "approve", "resource_type": "change_request"},
             {"action": "read", "resource_type": "change_request"},
@@ -300,7 +331,8 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
         "(AV-over-IP flows, BACnet/IP devices, industrial-OT devices, "
         "DICOM application entities), and "
         "the logical ownership tags (customer / site / provider) those "
-        "entities reference.",
+        "entities reference; read IP spaces, subnets and addresses, which "
+        "those registries anchor to.",
         [
             {"action": "admin", "resource_type": "manage_network_devices"},
             {"action": "admin", "resource_type": "manage_nmap_scans"},
@@ -325,6 +357,13 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
             {"action": "admin", "resource_type": "provider"},
             {"action": "admin", "resource_type": "tls_cert"},
             {"action": "admin", "resource_type": "dnsbl"},
+            # The IP space, subnet and address its multicast, AV range, OT and
+            # BACnet creates anchor to are chosen from the IPAM lists; without
+            # these reads every one of those dialogs offers an empty choice
+            # (#4635). Read only: no IPAM write comes with it.
+            {"action": "read", "resource_type": "ip_space"},
+            {"action": "read", "resource_type": "subnet"},
+            {"action": "read", "resource_type": "ip_address"},
             {"action": "read", "resource_type": "alert"},
         ],
     ),
@@ -348,6 +387,9 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
             {"action": "read", "resource_type": "dns_zone"},
             {"action": "read", "resource_type": "dns_record"},
             {"action": "read", "resource_type": "dhcp_scope"},
+            # The pools a scope holds (#4637): the subnet's DHCP card read them
+            # as "0 pools" without it.
+            {"action": "read", "resource_type": "dhcp_pool"},
             {"action": "read", "resource_type": "tls_cert"},
             {"action": "read", "resource_type": "alert"},
         ],
@@ -355,7 +397,7 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
     "Compliance Editor": (
         "Full CRUD on conformity policies (issue #106) plus read on the "
         "underlying resources (spaces / blocks / subnets / IPs / zones / "
-        "scopes) so the "
+        "scopes / pools) so the "
         "compliance team can author + tune policies without touching "
         "operational config.",
         [
@@ -373,6 +415,9 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
             {"action": "read", "resource_type": "dns_zone"},
             {"action": "read", "resource_type": "dns_record"},
             {"action": "read", "resource_type": "dhcp_scope"},
+            # The pools a scope holds (#4637): the subnet's DHCP card read them
+            # as "0 pools" without it.
+            {"action": "read", "resource_type": "dhcp_pool"},
             {"action": "read", "resource_type": "alert"},
         ],
     ),
@@ -490,6 +535,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     await _seed_default_admin()
     await _seed_builtin_roles()
     _log_backup_section_catalog_gap()
+    # #5111 — an assigned DNS / DHCP role with an empty agent key stays off.
+    from app.services.appliance.agent_key_gap import log_agent_key_gaps  # noqa: PLC0415
+
+    await log_agent_key_gaps()
     # Standard / well-known BGP communities (RFC 1997 / 7611 / 7999).
     # Idempotent; failure-tolerant.
     try:
@@ -679,6 +728,18 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await seed_dns_pool_health_stale_alert_rule()
     except Exception as exc:  # noqa: BLE001
         logger.debug("dns_pool_health_stale_alert_rule_seed_skipped", reason=str(exc))
+    # Secondary zone transfer alert rules — DISABLED by default (issue #4732).
+    # The operator opts in and sets the thresholds. Idempotent.
+    try:
+        from app.services.alerts import (  # noqa: PLC0415
+            seed_dns_secondary_alert_rules,
+        )
+
+        await seed_dns_secondary_alert_rules()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("dns_secondary_alert_rules_seed_skipped", reason=str(exc))
+    # The ``log_forward_dropping`` rule (#4545) is NOT seeded here either: it is
+    # inserted once by migration e5a2c8d4f7b1, so deleting it is final.
     # The ``secret_expiring`` rule (#2138) is NOT seeded here: it is inserted
     # once by migration c8e2a5f71d39, so an operator who deletes it keeps it
     # deleted. A startup seed would re-create it on every restart.
@@ -723,6 +784,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # no PSI at all, so enabling it everywhere is silent until it is real.
     try:
         from app.services.alerts import (  # noqa: PLC0415
+            seed_appliance_disk_health_alert_rules,
             seed_appliance_disk_usage_alert_rule,
             seed_appliance_heartbeat_alert_rule,
             seed_appliance_storage_alert_rule,
@@ -739,6 +801,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         # /var filling (#2240): silent below 80%, and on a supervisor that
         # does not report /var.
         await seed_appliance_disk_usage_alert_rule()
+        # Disk SMART / wear (#4731) — seeded DISABLED.
+        await seed_appliance_disk_health_alert_rules()
         # Silent supervisor (#2259) — cannot fire with no appliances.
         await seed_appliance_heartbeat_alert_rule()
         # PostgreSQL instance not Ready / not streaming (#2856) — inert off
@@ -758,6 +822,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await seed_dhcp_packets_dropped_alert_rule()
     except Exception as exc:  # noqa: BLE001
         logger.debug("dhcp_packets_dropped_alert_rule_seed_skipped", reason=str(exc))
+    # DHCP DISCOVER-flood alert rule — singleton, DISABLED by default (issue
+    # #4737). Reads the per-source counts of the agent's opt-in DISCOVER
+    # watch; discoverable in the Alerts UI. Idempotent.
+    try:
+        from app.services.alerts import (  # noqa: PLC0415
+            seed_dhcp_discover_flood_alert_rule,
+        )
+
+        await seed_dhcp_discover_flood_alert_rule()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("dhcp_discover_flood_alert_rule_seed_skipped", reason=str(exc))
     # DNS query-anomaly alert rules — NXDOMAIN-spike + query-rate-spike,
     # singletons, DISABLED by default (issue #371). Discoverable in the
     # Alerts UI; fire only on agent-based BIND9 installs with metric data.
@@ -1001,6 +1076,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 wake_subscription,
             )
             from app.services.appliance.bootstrap import (  # noqa: PLC0415
+                retry_bootstrap_if_no_active_cert,
                 sync_active_cert_to_secret,
             )
 
@@ -1011,7 +1087,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                     if result is WakeResult.UNAVAILABLE:
                         await asyncio.sleep(30)  # Redis down: tick-only
                     out = await sync_active_cert_to_secret()
-                    if out.get("status") not in ("in-sync", "locked", "no-active-cert"):
+                    if out.get("status") == "no-active-cert":
+                        # The startup bootstrap lost the reconcile lock to a
+                        # sibling and nothing else issues the first cert (#4442).
+                        await retry_bootstrap_if_no_active_cert()
+                    elif out.get("status") not in ("in-sync", "locked", "no-active-cert"):
                         logger.info("appliance_cert_deploy_sync", **out)
                 except asyncio.CancelledError:
                     raise
@@ -1063,8 +1143,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     pcap_orphan_task.cancel()
     with suppress(asyncio.CancelledError):
         await pcap_orphan_task
-    from app.services import after_commit_dispatch  # noqa: PLC0415
+    from app.services import after_commit_dispatch, log_stream_forward  # noqa: PLC0415
 
+    await log_stream_forward.shutdown()
     await after_commit_dispatch.shutdown()
     from app.db import dispose_probe_engine  # noqa: PLC0415
 
@@ -1200,7 +1281,12 @@ def create_app() -> FastAPI:
         # frontend the feature would silently degrade to the dead end it
         # fixes. ``X-Stepup-Required`` marks a 403 that wants the operator
         # step-up, so a dialog can prompt and resubmit (#1412).
-        expose_headers=["X-Total-Count", "X-Adoption-Required", "X-Stepup-Required"],
+        expose_headers=[
+            "X-Total-Count",
+            "X-Result-Truncated",
+            "X-Adoption-Required",
+            "X-Stepup-Required",
+        ],
     )
 
     # SECURITY (#400 / L3): Host-header allow-list. Added LAST so — given
@@ -1275,6 +1361,8 @@ def create_app() -> FastAPI:
         OperationalError as SAOperationalError,
     )
 
+    from app.services.appliance.ca import ApplianceCAKeyUnreadable  # noqa: PLC0415
+
     @app.exception_handler(StarletteHTTPException)
     async def _http_exception_audited(request: Request, exc: StarletteHTTPException) -> Response:
         """The stock HTTPException response, plus (#3644) a ``denied`` audit row
@@ -1283,6 +1371,16 @@ def create_app() -> FastAPI:
         if exc.status_code == 403:
             await audit_unrecorded_denial(request, exc.detail)
         return await http_exception_handler(request, exc)
+
+    @app.exception_handler(ApplianceCAKeyUnreadable)
+    async def _appliance_ca_key_unreadable(
+        request: Request, exc: ApplianceCAKeyUnreadable
+    ) -> Response:
+        """#5169: a stored CA key that no longer decrypts is an operator
+        problem with a documented recovery, not a 500."""
+        from fastapi.responses import JSONResponse  # noqa: PLC0415
+
+        return JSONResponse(status_code=409, content={"detail": exc.detail()})
 
     @app.exception_handler(SAInterfaceError)
     @app.exception_handler(SAOperationalError)

@@ -22,6 +22,7 @@ from celery.signals import (
     worker_shutdown,
 )
 from celery.worker.consumer import Consumer
+from celery.worker.consumer.connection import Connection as ConnectionStep
 from redis.backoff import NoBackoff
 from redis.retry import Retry
 
@@ -149,7 +150,8 @@ class SpatiumCelery(Celery):
     own dispatch rate. Workers were never affected (``task_join_will_block``
     already skips the subscribe inside a worker).
 
-    Results are still stored by the worker and read the same way. A ``.get()``
+    Results a task stores (only those that opt in since #5068) are still
+    stored by the worker and read the same way. A ``.get()``
     still works: it subscribes on demand (``add_pending_result``) and checks
     the stored meta first, so a result published before it subscribed is not
     missed. Only the Redis backend (and its Sentinel subclass) is changed; other
@@ -173,6 +175,7 @@ celery_app = SpatiumCelery(
         "app.tasks.dns",
         "app.tasks.blocklist_refresh_sweep",
         "app.tasks.dns_pull",
+        "app.tasks.dns_scheduled_changes",
         "app.tasks.looking_glass",
         "app.tasks.dhcp_health",
         "app.tasks.dhcp_lease_cleanup",
@@ -186,6 +189,7 @@ celery_app = SpatiumCelery(
         "app.tasks.backup_sweep",
         "app.tasks.backup_drill",
         "app.tasks.dns_threat",
+        "app.tasks.dns_server_removal",
         "app.tasks.prune_internal_errors",
         "app.tasks.prune_logs",
         "app.tasks.prune_metrics",
@@ -208,10 +212,12 @@ celery_app = SpatiumCelery(
         "app.tasks.proxmox_sync",
         "app.tasks.opnsense_sync",
         "app.tasks.panos_sync",
+        "app.tasks.ddi_mirror_sync",
         "app.tasks.fortinet_sync",
         "app.tasks.meraki_sync",
         "app.tasks.tailscale_sync",
         "app.tasks.netbird_sync",
+        "app.tasks.vsphere_sync",
         "app.tasks.unifi_sync",
         "app.tasks.block_sync",
         "app.tasks.cloud_sync",
@@ -238,6 +244,7 @@ celery_app = SpatiumCelery(
         "app.tasks.wol_scheduler",
         "app.tasks.wol_calendar",
         "app.tasks.agent_bundles",
+        "app.tasks.dhcp_agent_bundles",
     ],
 )
 
@@ -247,9 +254,19 @@ celery_app.conf.update(
     result_serializer="json",
     timezone="UTC",
     enable_utc=True,
+    # #5068 — store no task result by default. Nothing reads a beat sweep's
+    # return value, and a result-backend outage (Redis Sentinel with no master)
+    # otherwise fails every no-op run with BackendStoreError. A task whose
+    # result IS polled opts back in with ``ignore_result=False``
+    # (``update_oui_database_now``, read by ``GET /settings/oui/refresh/{id}``).
+    task_ignore_result=True,
     task_acks_late=True,  # Required for idempotency — task not acked until complete
     task_reject_on_worker_lost=True,
     worker_prefetch_multiplier=1,
+    # #4306 — replace a prefork child after N tasks / once it passes the
+    # memory cap (KiB). 0 means off, which Celery spells None.
+    worker_max_tasks_per_child=settings.worker_max_tasks_per_child or None,
+    worker_max_memory_per_child=settings.worker_max_memory_per_child_kib or None,
     broker_pool_limit=BROKER_POOL_LIMIT,
     task_routes={
         "app.tasks.ipam_dns_sync.*": {"queue": "ipam"},
@@ -257,6 +274,7 @@ celery_app.conf.update(
         "app.tasks.dns.*": {"queue": "dns"},
         "app.tasks.blocklist_refresh_sweep.*": {"queue": "dns"},
         "app.tasks.dns_pull.*": {"queue": "dns"},
+        "app.tasks.dns_scheduled_changes.*": {"queue": "dns"},
         "app.tasks.dhcp_health.*": {"queue": "dhcp"},
         "app.tasks.dhcp_lease_cleanup.*": {"queue": "dhcp"},
         "app.tasks.dhcp_mac_blocks.*": {"queue": "dhcp"},
@@ -268,6 +286,7 @@ celery_app.conf.update(
         "app.tasks.backup_sweep.*": {"queue": "default"},
         "app.tasks.backup_drill.*": {"queue": "default"},
         "app.tasks.dns_threat.*": {"queue": "default"},
+        "app.tasks.dns_server_removal.*": {"queue": "default"},
         "app.tasks.prune_internal_errors.*": {"queue": "default"},
         "app.tasks.prune_logs.*": {"queue": "default"},
         "app.tasks.prune_metrics.*": {"queue": "default"},
@@ -288,11 +307,13 @@ celery_app.conf.update(
         "app.tasks.proxmox_sync.*": {"queue": "default"},
         "app.tasks.opnsense_sync.*": {"queue": "default"},
         "app.tasks.panos_sync.*": {"queue": "default"},
+        "app.tasks.ddi_mirror_sync.*": {"queue": "default"},
         "app.tasks.fortinet_sync.*": {"queue": "default"},
         "app.tasks.meraki_sync.*": {"queue": "default"},
         "app.tasks.block_sync.*": {"queue": "default"},
         "app.tasks.tailscale_sync.*": {"queue": "default"},
         "app.tasks.netbird_sync.*": {"queue": "default"},
+        "app.tasks.vsphere_sync.*": {"queue": "default"},
         "app.tasks.unifi_sync.*": {"queue": "default"},
         "app.tasks.cloud_sync.*": {"queue": "default"},
         "app.tasks.snmp_poll.*": {"queue": "default"},
@@ -332,6 +353,8 @@ celery_app.conf.update(
         # latency-bound ipam/dns/dhcp work, and so an operator can give
         # them a dedicated worker (concurrency 1, its own memory cap).
         "app.tasks.agent_bundles.*": {"queue": "bundles"},
+        # #1111 — DHCP agent bundle renders share the bundles queue.
+        "app.tasks.dhcp_agent_bundles.*": {"queue": "bundles"},
     },
     beat_schedule={
         # #1111 — every 30 s, enqueue a render for any enabled agent-based
@@ -340,6 +363,13 @@ celery_app.conf.update(
         # one after commit; this is the belt and braces for a lost broker
         # message or a worker restart mid-render, bounding staleness to
         # one tick — the class of the long-poll's own 12 s wake tick.
+        # #1111 — DHCP: every 15 s, render any agent server whose stored
+        # bundle is missing, behind its dirty sequence or older than
+        # ``dhcp_agent_bundle_refresh_seconds``.
+        "dhcp-agent-bundle-sweep": {
+            "task": "app.tasks.dhcp_agent_bundles.render_stale_sweep",
+            "schedule": schedule(run_every=15.0),
+        },
         "dns-agent-bundle-sweep": {
             "task": "app.tasks.agent_bundles.render_missing_sweep",
             "schedule": schedule(run_every=30.0),
@@ -354,6 +384,12 @@ celery_app.conf.update(
         "dns-agent-stale-sweep": {
             "task": "app.tasks.dns.agent_stale_sweep",
             "schedule": schedule(run_every=60.0),
+        },
+        # Every 30 s, run the DNS record changes an operator scheduled for a
+        # set time (#4830).
+        "dns-scheduled-changes": {
+            "task": "app.tasks.dns_scheduled_changes.run_due",
+            "schedule": schedule(run_every=30.0),
         },
         # Every 60 s, replay agentless DNS record ops a transient provider
         # error rescheduled (#1538) — agentless servers have no agent
@@ -402,7 +438,9 @@ celery_app.conf.update(
             "task": "app.tasks.dns.check_all_dns_servers_health",
             "schedule": schedule(run_every=60.0),
         },
-        # Every 60s, fan-out health checks to every registered DHCP server.
+        # Every 60s tick, fan-out health checks to the DHCP servers. Agent-based
+        # servers every tick; agentless ones (one WinRM / REST session each)
+        # gate on ``PlatformSettings.dhcp_health_interval_seconds`` (#4759).
         "dhcp-health-sweep": {
             "task": "app.tasks.dhcp_health.check_all_dhcp_servers_health",
             "schedule": schedule(run_every=60.0),
@@ -479,7 +517,8 @@ celery_app.conf.update(
             "task": "app.tasks.dhcp_pull_leases.auto_pull_dhcp_leases",
             "schedule": schedule(run_every=10.0),
         },
-        # Every 60 s, reconcile the Windows DHCP server-level deny
+        # Every 60 s tick (task gates on ``dhcp_mac_blocks_sync_interval_seconds``,
+        # #4759), reconcile the Windows DHCP server-level deny
         # filter list against each group's active MAC blocks. Kea is
         # driven by the ConfigBundle DROP class render and needs no
         # periodic push. Windows has no built-in expiry so this tick
@@ -549,7 +588,8 @@ celery_app.conf.update(
             "schedule": crontab(hour=2, minute=15),
         },
         # Hourly (:05 UTC) prune of agent-shipped query / activity log
-        # entries older than the retention window (default 24 h). Query
+        # entries older than the retention window (default 24 h), plus
+        # terminal outbox / record-op / config-op rows (#1254). Query
         # logs are a firehose, so the table must hold ~retention rows,
         # not retention + a day. A crontab, not a 24 h interval: beat
         # keeps no state, so every restart reset that timer and the
@@ -664,6 +704,13 @@ celery_app.conf.update(
             "task": "app.tasks.panos_sync.sweep_panos_firewalls",
             "schedule": schedule(run_every=30.0),
         },
+        # Commercial-DDI live mirror (#4729) — same 30 s beat, per-target
+        # interval gate (default 15 min: it is bulk data). Gated overall by the
+        # ``migration.ddi_mirror`` module.
+        "ddi-mirror-sync-sweep": {
+            "task": "app.tasks.ddi_mirror_sync.sweep_ddi_mirror_targets",
+            "schedule": schedule(run_every=30.0),
+        },
         # Fortinet FortiGate (#606) — same 30 s beat, per-firewall interval
         # gate. Gated overall by the ``integrations.fortinet`` module.
         "fortinet-sync-sweep": {
@@ -702,6 +749,12 @@ celery_app.conf.update(
         # Gated overall by the ``integrations.netbird`` module.
         "netbird-sync-sweep": {
             "task": "app.tasks.netbird_sync.sweep_netbird_instances",
+            "schedule": schedule(run_every=30.0),
+        },
+        # VMware vSphere (#4740) — same 30 s beat, per-vCenter interval gate.
+        # Gated overall by the ``integrations.vsphere`` module.
+        "vsphere-sync-sweep": {
+            "task": "app.tasks.vsphere_sync.sweep_vsphere_targets",
             "schedule": schedule(run_every=30.0),
         },
         # UniFi — same 30 s beat, per-controller interval gate.
@@ -1116,6 +1169,35 @@ def build_redis_transport_options(
     return opts
 
 
+class SpatiumConnectionStep(ConnectionStep):
+    """Consumer connection step whose ``inspect stats`` broker info is JSON-safe (#4330).
+
+    ``stats`` replies carry ``connection.info()``, which includes
+    ``transport_options``; on Sentinel that holds ``sentinel_kwargs`` with a
+    ``redis.retry.Retry`` object (see ``build_redis_transport_options``) that
+    kombu cannot JSON-encode, so the reply died with ``EncodeError`` and no
+    node answered. ``sentinel_kwargs`` is connection configuration, not a
+    statistic, and it can carry the Sentinel password, so it is left out of
+    the report; the live connection keeps it.
+
+    ``name`` is the stock step's, and ``SpatiumConsumer.Blueprint`` points the
+    steps that require the stock ``Connection`` at this one, so it REPLACES the
+    stock step: ``Events.requires`` names the stock class, and a blueprint that
+    kept it ran both, two broker connections per consumer start (#4436).
+    """
+
+    name = "celery.worker.consumer.connection.Connection"
+
+    def info(self, c: Any) -> dict[str, Any]:
+        out = super().info(c)
+        broker = out.get("broker")
+        if isinstance(broker, dict) and isinstance(broker.get("transport_options"), dict):
+            broker["transport_options"] = {
+                k: v for k, v in broker["transport_options"].items() if k != "sentinel_kwargs"
+            }
+        return out
+
+
 class SpatiumConsumer(Consumer):
     """Worker consumer whose broker reconnect retries every <= 2 s (#1669).
 
@@ -1136,6 +1218,24 @@ class SpatiumConsumer(Consumer):
     worker exits and its restart policy brings it back; the k8s liveness
     probe (5 x 30 s) restarts it sooner than either.
     """
+
+    class Blueprint(Consumer.Blueprint):
+        default_steps = [
+            "app.celery_app:SpatiumConnectionStep" if step.endswith(":Connection") else step
+            for step in Consumer.Blueprint.default_steps
+        ]
+
+        def claim_steps(self) -> dict[str, Any]:
+            # Dependents (``Events``) name the stock class in ``requires``;
+            # the dependency graph keys on the class, so left alone it holds
+            # the stock step next to ours (#4436).
+            steps = super().claim_steps()
+            for step in steps.values():
+                step.requires = tuple(
+                    SpatiumConnectionStep if req is ConnectionStep else req
+                    for req in step.requires or ()
+                )
+            return steps
 
     def ensure_connected(self, conn: Any) -> Any:
         conn.ensure_connection = functools.partial(

@@ -1,4 +1,7 @@
 import { useCredentialReask } from "@/hooks/useCredentialReask";
+import { Field } from "@/components/ui/field";
+import { FreshEdit } from "@/components/FreshEdit";
+import { changedFields } from "@/hooks/useFreshRow";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -289,6 +292,7 @@ export function ProxmoxPage() {
                           </button>
                           {tr && (
                             <div
+                              role={tr.ok ? "status" : "alert"}
                               className={`mt-1 max-w-xs truncate text-[11px] ${
                                 tr.ok
                                   ? "text-emerald-600 dark:text-emerald-400"
@@ -362,16 +366,29 @@ export function ProxmoxPage() {
       </div>
 
       {showCreate && <NodeModal onClose={() => setShowCreate(false)} />}
-      {edit && <NodeModal node={edit} onClose={() => setEdit(null)} />}
+      {edit && (
+        <FreshEdit
+          row={edit}
+          queryKeys={[["proxmox-nodes"]]}
+          title="Edit Proxmox Endpoint"
+          onClose={() => setEdit(null)}
+        >
+          {(fresh) => <NodeModal node={fresh} onClose={() => setEdit(null)} />}
+        </FreshEdit>
+      )}
       {discover && (
         <DiscoveryModal node={discover} onClose={() => setDiscover(null)} />
       )}
       {del && (
         <DeleteNodeModal
           node={del}
-          onClose={() => setDel(null)}
+          onClose={() => {
+            delMut.reset();
+            setDel(null);
+          }}
           onConfirm={() => delMut.mutate(del.id)}
           isPending={delMut.isPending}
+          error={delMut.isError ? errMsg(delMut.error, "Delete failed") : null}
         />
       )}
     </div>
@@ -787,6 +804,7 @@ function NodeModal({
         token_id: tokenId || undefined,
         token_secret: tokenSecret || undefined,
       }),
+    onMutate: () => setTestResult(null),
     onSuccess: (result) => setTestResult(result),
     onError: (e) =>
       setTestResult({
@@ -819,7 +837,12 @@ function NodeModal({
         };
         if (caBundlePem) update.ca_bundle_pem = caBundlePem;
         if (tokenSecret) update.token_secret = tokenSecret;
-        return proxmoxApi.updateNode(node!.id, update);
+        // Send only what the operator changed against the row read when the
+        // dialog opened (#4370), so a field another client set since is not
+        // put back. A secret left blank is never in `update`, so it is kept.
+        const body = changedFields(node!, update);
+        if (Object.keys(body).length === 0) return Promise.resolve(node!);
+        return proxmoxApi.updateNode(node!.id, body);
       }
       const create: ProxmoxNodeCreate = {
         name,
@@ -1025,6 +1048,7 @@ function NodeModal({
           </button>
           {testResult && (
             <span
+              role={testResult.ok ? "status" : "alert"}
               className={`text-xs ${
                 testResult.ok
                   ? "text-emerald-600 dark:text-emerald-400"
@@ -1172,11 +1196,13 @@ function DeleteNodeModal({
   onConfirm,
   onClose,
   isPending,
+  error,
 }: {
   node: ProxmoxNode;
   onConfirm: () => void;
   onClose: () => void;
   isPending: boolean;
+  error?: string | null;
 }) {
   const [checked, setChecked] = useState(false);
   return (
@@ -1199,6 +1225,11 @@ function DeleteNodeModal({
           />
           <span>I understand.</span>
         </label>
+        {error && (
+          <FormError className="break-words rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+            {error}
+          </FormError>
+        )}
         <div className="flex justify-end gap-2">
           <button
             onClick={onClose}
@@ -1260,26 +1291,6 @@ function CopyablePre({ text, label }: { text: string; label: string }) {
 
 const inputCls =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring";
-
-function Field({
-  label,
-  hint,
-  children,
-}: {
-  label: string;
-  hint?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <div className="space-y-1">
-      <label className="block text-xs font-medium text-muted-foreground">
-        {label}
-      </label>
-      {children}
-      {hint && <p className="text-[11px] text-muted-foreground/70">{hint}</p>}
-    </div>
-  );
-}
 
 function errMsg(e: unknown, fallback: string): string {
   const ae = e as {
