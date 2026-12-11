@@ -158,6 +158,8 @@ function createClient(): AxiosInstance {
               ).data,
             staleToken,
           );
+          // 200 with no token = the cookie is gone (#5204): signed out.
+          if (!access_token) throw new Error("no session to refresh");
           setAccessToken(access_token);
           setMustChangePassword(!!force_password_change);
           refreshQueue.forEach(({ resolve }) => resolve(access_token));
@@ -331,6 +333,8 @@ export type DdnsHostnamePolicy =
 export interface IPSpace {
   id: string;
   name: string;
+  /** Owning tenant (#4263); null for an install-wide space. */
+  tenant_id?: string | null;
   description: string;
   is_default: boolean;
   tags: Record<string, unknown>;
@@ -673,6 +677,18 @@ export const SUBNET_ROLE_LABELS: Record<SubnetRole, string> = {
   guest: "Guest",
 };
 
+// Capacity forecast (#43): only subnets with a projectable trend are returned.
+export interface SubnetCapacityForecast {
+  subnet_id: string;
+  network: string;
+  name: string;
+  utilization_percent: number;
+  slope_percent_per_day: number;
+  sample_count: number;
+  days_to_full: number;
+  forecast_full_date: string;
+}
+
 export interface SubnetUtilizationPoint {
   sampled_at: string;
   allocated_ips: number;
@@ -871,7 +887,12 @@ export interface StaleIPDeprecateRequest {
 export interface StaleIPDeprecateResponse {
   batch_id: string;
   deprecated_count: number;
+  /** Skipped rows the caller may read, by id (bounded). */
   skipped: string[];
+  /** Every skipped row, named or not (#5160). */
+  skipped_count?: number;
+  /** Of those, the rows the caller's write grants do not cover. */
+  skipped_not_permitted?: number;
   capped: boolean;
 }
 
@@ -938,6 +959,8 @@ export interface IPAddress {
   fqdn: string | null;
   description: string;
   mac_address: string | null;
+  /** DHCPv6 DUID (#3900) — identifies a static_dhcp IPv6 address with no MAC. */
+  duid?: string | null;
   owner_user_id?: string | null;
   last_seen_at?: string | null;
   last_seen_method?: string | null;
@@ -990,6 +1013,21 @@ export interface IPAddress {
   device_type?: string | null;
   device_class?: string | null;
   device_manufacturer?: string | null;
+  // #5022 - optional built-in icon. ``icon`` is the explicit ``mdi:<name>``
+  // override (null = automatic); ``effective_icon`` is what to draw after the
+  // server's resolution (explicit, device class, IP role) and ``icon_source``
+  // says which rule won.
+  icon?: string | null;
+  effective_icon?: string | null;
+  icon_source?: "explicit" | "device_class" | "ip_role" | "linked_ip" | "none";
+  // What the row would draw with no explicit icon (for the edit form).
+  automatic_icon?: string | null;
+  automatic_icon_source?:
+    | "explicit"
+    | "device_class"
+    | "ip_role"
+    | "linked_ip"
+    | "none";
   created_at?: string;
   modified_at?: string;
 }
@@ -1021,6 +1059,9 @@ export interface AddressSearchIdsResponse {
   total: number;
   capped: boolean;
 }
+
+/** Page size ``ipamApi.listAddresses`` reads a whole subnet in (#1256). */
+export const ADDRESS_PAGE_SIZE = 1000;
 
 /** Optional query params for the per-subnet address list + the
  *  cross-subnet search (issue #517 / #519 / #520). All fields are
@@ -1270,7 +1311,8 @@ export interface BlockMoveIntegrationBlocker {
     | "netbird"
     | "paloalto"
     | "fortinet"
-    | "meraki";
+    | "meraki"
+    | "vsphere";
 }
 
 export interface BlockMovePreviewResponse {
@@ -1550,6 +1592,8 @@ export interface TemplateReapplyAllResponse {
   instances_total: number;
   instances_processed: number;
   instances_skipped: number;
+  // #5106: instances this run did not reach; the next run starts on them.
+  instances_remaining: number;
   cap_reached: boolean;
   skipped: { target_id: string; network: string; reason: string }[];
 }
@@ -1740,6 +1784,11 @@ export const ipamApi = {
       .get<
         SubnetUtilizationPoint[]
       >(`/ipam/subnets/${id}/utilization-history`, { params: { days } })
+      .then((r) => r.data),
+  // Projected full date per subnet, soonest first (#43).
+  getCapacityForecasts: () =>
+    api
+      .get<SubnetCapacityForecast[]>("/ipam/subnets/capacity-forecast")
       .then((r) => r.data),
   // IP discovery reconciliation report (issue #23).
   getReconciliation: (id: string, staleMinutes?: number) =>
@@ -1957,12 +2006,33 @@ export const ipamApi = {
       )
       .then((r) => r.data),
 
-  listAddresses: (subnetId: string, params?: AddressQueryParams) =>
-    api
-      .get<IPAddress[]>(`/ipam/subnets/${subnetId}/addresses`, {
-        params,
-      })
-      .then((r) => r.data),
+  /** A subnet's addresses. With an explicit ``limit`` this is ONE request
+   *  (the caller is windowing). Without one it reads the whole match set in
+   *  ``ADDRESS_PAGE_SIZE`` pages, because the server caps an unwindowed call
+   *  (#1256) — a dialog that needs only a few rows should say so with
+   *  ``status_filter`` / ``limit`` rather than load them all. */
+  listAddresses: async (
+    subnetId: string,
+    params?: AddressQueryParams,
+  ): Promise<IPAddress[]> => {
+    const url = `/ipam/subnets/${subnetId}/addresses`;
+    if (params?.limit !== undefined) {
+      return (await api.get<IPAddress[]>(url, { params })).data;
+    }
+    const rows: IPAddress[] = [];
+    for (;;) {
+      const r = await api.get<IPAddress[]>(url, {
+        params: { ...params, limit: ADDRESS_PAGE_SIZE, offset: rows.length },
+      });
+      rows.push(...r.data);
+      const total = Number(r.headers?.["x-total-count"] ?? NaN);
+      if (
+        r.data.length < ADDRESS_PAGE_SIZE ||
+        (Number.isFinite(total) && rows.length >= total)
+      )
+        return rows;
+    }
+  },
   /** Cross-subnet IP search (issue #520). Results are permission-scoped
    *  server-side — only IPs in subnets the caller can read come back. */
   searchAddresses: (params: AddressSearchParams) =>
@@ -2120,6 +2190,8 @@ export const ipamApi = {
       role?: IPRole | "" | null;
       /** TTL on reservations. ``null`` clears, ISO 8601 string sets. */
       reserved_until?: string | null;
+      /** Built-in icon (``mdi:<name>``). Empty string clears (#5022). */
+      icon?: string;
     };
   }) =>
     api
@@ -2167,6 +2239,8 @@ export const ipamApi = {
       hostname: string;
       status?: string;
       mac_address?: string;
+      /** DHCPv6 DUID (#3900) for a static_dhcp IPv6 address. */
+      duid?: string;
       description?: string;
       custom_fields?: Record<string, unknown>;
       tags?: Record<string, unknown>;
@@ -2176,6 +2250,8 @@ export const ipamApi = {
       aliases?: { name: string; record_type: "CNAME" | "A" }[];
       role?: IPRole;
       reserved_until?: string;
+      /** Built-in icon, ``mdi:<name>`` (#5022). */
+      icon?: string;
       /** Re-submit flag after the user confirms a 409 collision warning. */
       force?: boolean;
     },
@@ -2387,7 +2463,72 @@ function _buildImportForm(
   return form;
 }
 
+// #2251 — Populate IPAM from existing DNS records.
+export interface PopulateFromDnsBody {
+  space_id?: string;
+  block_id?: string;
+  subnet_id?: string;
+  zone_ids?: string[];
+  status?: "allocated" | "reserved" | "deprecated";
+  dynamic_action?: "skip" | "dhcp" | "static";
+  link_ptr?: boolean;
+  resolutions?: Record<string, string>;
+  exclude?: string[];
+  category?: string;
+  offset?: number;
+  limit?: number;
+}
+export interface PopulateRecord {
+  id: string;
+  zone_id: string;
+  zone_name: string;
+  name: string;
+  fqdn: string;
+  record_type: string;
+  dynamic: boolean | null;
+}
+export interface PopulateItem {
+  address: string;
+  subnet_id: string;
+  subnet: string;
+  category: "new" | "link" | "linked" | "conflict" | "dynamic" | "skipped";
+  reason: string;
+  hostname: string;
+  existing_ip_id: string | null;
+  existing_hostname: string | null;
+  ptr: "none" | "match" | "mismatch";
+  records: PopulateRecord[];
+}
+export interface PopulateFromDnsPreview {
+  records_scanned: number;
+  subnets_in_scope: number;
+  zones: { id: string; name: string }[];
+  counts: Record<string, number>;
+  reasons: Record<string, number>;
+  dynamic_unknown: number;
+  outside: { network: string; records: number; sample: string[] }[];
+  outside_total: number;
+  total_items: number;
+  items: PopulateItem[];
+}
+export interface PopulateFromDnsCommit {
+  created: number;
+  linked: number;
+  updated: number;
+  skipped: number;
+  errors: string[];
+}
+
 export const ipamIoApi = {
+  previewPopulateFromDns: (body: PopulateFromDnsBody) =>
+    api
+      .post<PopulateFromDnsPreview>("/ipam/import/dns/preview", body)
+      .then((r) => r.data),
+  commitPopulateFromDns: (body: PopulateFromDnsBody) =>
+    api
+      .post<PopulateFromDnsCommit>("/ipam/import/dns/commit", body)
+      .then((r) => r.data),
+
   preview: (
     file: File,
     opts: { space_id?: string; space_name?: string; strategy: ImportStrategy },
@@ -2589,7 +2730,8 @@ export interface LoginResponse {
 // fields. Typed separately so a refresh caller can't accidentally depend on
 // `mfa_required` / `mfa_token`.
 export interface RefreshResponse {
-  access_token: string;
+  /** null when the request carried no refresh cookie: no session (#5204). */
+  access_token: string | null;
   token_type: string;
   force_password_change: boolean;
 }
@@ -3259,6 +3401,23 @@ export interface BackupTargetKind {
    * server will override.
    */
   inherently_write_only: boolean;
+  /**
+   * The kind's auth modes, each the secret fields that belong to it (Azure:
+   * account key, or connection string). An edit that enters one mode's
+   * secret takes the other modes' stored secrets away (#5151). Optional so
+   * an older API's listing still reads.
+   */
+  secret_alternatives?: string[][];
+  /**
+   * Secrets the save drops while a config field has a value (HTTPS PUT: the
+   * credential under auth "none"), so the form does not ask for them (#5434).
+   */
+  unused_secrets_when?: {
+    field: string;
+    default: string;
+    value: string;
+    secrets: string[];
+  }[];
 }
 
 export interface BackupTarget {
@@ -3922,6 +4081,7 @@ export type PlatformSettingsPublic = Pick<
   | "integration_cloud_enabled"
   | "integration_opnsense_enabled"
   | "integration_netbird_enabled"
+  | "integration_vsphere_enabled"
   | "integration_panos_enabled"
   | "integration_fortinet_enabled"
   | "integration_meraki_enabled"
@@ -4005,6 +4165,7 @@ export interface PlatformSettings {
   integration_fortinet_enabled: boolean;
   integration_meraki_enabled: boolean;
   integration_netbird_enabled: boolean;
+  integration_vsphere_enabled: boolean;
   /** Domain WHOIS refresh cadence (hours). Beat ticks hourly; the
    *  task itself reads this on every fire so cadence changes take
    *  effect on the next tick without restarting beat. 1–168 h range
@@ -4081,7 +4242,7 @@ export interface PlatformSettings {
    *  When false, a remote supervisor cannot pair (register 404s).
    *  OS-appliance control-plane installs self-enable this on first boot;
    *  generic Kubernetes/Helm control planes must flip it on (here or via
-   *  the Fleet → Pairing toggle) before an appliance can register. */
+   *  the Appliance → Fleet → Pairing codes toggle) before an appliance can register. */
   supervisor_registration_enabled: boolean;
   /** Maintenance mode (issue #57). System-wide read-only switch.
    *  ``maintenance_started_at`` is server-managed (stamped on enable /
@@ -4725,6 +4886,8 @@ export interface AuthProviderTestResult {
 export interface InternalGroup {
   id: string;
   name: string;
+  /** Tenant the group is bound to (#4263); its members are tenant users. */
+  tenant_id?: string | null;
   description: string;
   auth_source: string;
   external_dn?: string | null;
@@ -4734,6 +4897,7 @@ export interface InternalGroup {
 
 export interface InternalGroupCreate extends StepUp {
   name: string;
+  tenant_id?: string | null;
   description?: string;
   auth_source?: string;
   external_dn?: string | null;
@@ -4743,6 +4907,7 @@ export interface InternalGroupCreate extends StepUp {
 
 export interface InternalGroupUpdate extends StepUp {
   name?: string;
+  tenant_id?: string | null;
   description?: string;
   external_dn?: string | null;
   role_ids?: string[];
@@ -5436,6 +5601,7 @@ export interface DNSServerGroup {
   /** #1782 — set when catalog zones are on for a group with a driver that
    *  cannot do them (Technitium). */
   catalog_unsupported_warning?: string | null;
+  catalog_views_warning?: string | null;
   /** #1784 — set for a group holding the experimental `technitium_api`
    *  driver; says where an existing group falls outside its supported scope
    *  (second server, pools). #4565 — also set for a group holding views its
@@ -6029,6 +6195,8 @@ export interface DNSServerOptions {
   // DoQ) to Technitium-only groups and 422s otherwise.
   dot_enabled: boolean;
   dot_port: number;
+  // #3568 — offer zone transfers over the DoT listener only (XoT).
+  allow_transfer_tls_only?: boolean;
   doh_enabled: boolean;
   doh_port: number;
   // Technitium serves DoH on a fixed /dns-query and ignores this.
@@ -6135,6 +6303,12 @@ export interface DNSView {
   order: number;
   allow_query: string[] | null;
   allow_query_cache: string[] | null;
+  /** #3523 — the view's own default forwarders (BIND9 only). `null` inherits
+   *  the group's; the policy likewise, and the transport is the view's own. */
+  forwarders: string[] | null;
+  forward_policy: "first" | "only" | null;
+  forward_transport: "do53" | "tls";
+  forward_tls_hostname: string | null;
   /** #3551 — set on the list when the group's estimated named memory is at
    *  80 % or more of its agents' limit. */
   memory_warning?: string | null;
@@ -6225,6 +6399,13 @@ export interface DNSZone {
   // zone transfers FROM (ip or ip@port). Required when
   // zone_type==="secondary" | "stub"; empty otherwise.
   masters: string[];
+  // #3568 — per-primary TSIG key name / TLS hostname, keyed by a masters
+  // entry. Optional so a response from an older control plane still
+  // type-checks; absent = none.
+  master_options?: Record<
+    string,
+    { tsig_key?: string | null; tls_hostname?: string | null }
+  >;
   // Non-null when the zone was synthesised by the Tailscale Phase 2
   // reconciler. The UI shows a read-only badge and disables edit /
   // delete controls on the zone + its records.
@@ -6238,6 +6419,40 @@ export interface DNSZone {
   name_scope_detail?: ZoneNameScopeDetail | null;
   created_at: string;
   modified_at: string;
+}
+
+// ── Secondary zone health (#4732) ────────────────────────────────────────────
+
+export type DNSSecondaryHealthState =
+  | "in_sync"
+  | "lagging"
+  | "stale"
+  | "failing"
+  | "expiring"
+  | "expired"
+  | "never_transferred";
+
+export interface DNSSecondaryHealthEntry {
+  server_id: string;
+  server_name: string;
+  zone_id: string;
+  zone_name: string;
+  state: DNSSecondaryHealthState;
+  detail: string;
+  serial: number | null;
+  lag_serials: number | null;
+  last_refresh_at: string | null;
+  next_refresh_at: string | null;
+  expires_at: string | null;
+  expires_in_seconds: number | null;
+  failed_attempts: number;
+  soa_refresh: number | null;
+  reported_at: string;
+}
+
+export interface DNSSecondaryHealthResponse {
+  items: DNSSecondaryHealthEntry[];
+  summary: Record<string, number>;
 }
 
 // ── Zone server-state (per-server serial reporting) ──────────────────────────
@@ -6548,6 +6763,52 @@ export interface Page<T> {
   page_size: number;
 }
 
+// #4830 — a record create / update / delete held until ``scheduled_at`` (UTC).
+export type DNSScheduledChangeState =
+  | "pending"
+  | "running"
+  | "executed"
+  | "failed"
+  | "cancelled";
+
+export interface DNSScheduledChange {
+  id: string;
+  zone_id: string;
+  record_id: string | null;
+  action: "create" | "update" | "delete";
+  payload: Record<string, unknown>;
+  record_label: string;
+  scheduled_at: string;
+  state: DNSScheduledChangeState;
+  result_message: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  created_by_user_id: string | null;
+  created_by_display: string;
+  created_at: string;
+  modified_at: string;
+}
+
+export interface DNSScheduledChangePage {
+  items: DNSScheduledChange[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface DNSScheduledChangeCreate {
+  action: "create" | "update" | "delete";
+  scheduled_at: string;
+  record_id?: string;
+  record?: {
+    name: string;
+    record_type: string;
+    value: string;
+    ttl?: number | null;
+  };
+  changes?: { value?: string; ttl?: number | null };
+}
+
 export interface DNSRecord {
   id: string;
   zone_id: string;
@@ -6566,6 +6827,18 @@ export interface DNSRecord {
   // Non-null when the record is rendered by the DNS pool health-check
   // pipeline. Operator edits / deletes are blocked while non-null.
   pool_member_id: string | null;
+  // #5022 - as on IPAddress; a record inherits its linked IP's icon.
+  icon?: string | null;
+  effective_icon?: string | null;
+  icon_source?: "explicit" | "device_class" | "ip_role" | "linked_ip" | "none";
+  // What the row would draw with no explicit icon (for the edit form).
+  automatic_icon?: string | null;
+  automatic_icon_source?:
+    | "explicit"
+    | "device_class"
+    | "ip_role"
+    | "linked_ip"
+    | "none";
   created_at: string;
   modified_at: string;
 }
@@ -6868,6 +7141,12 @@ export const dnsApi = {
     api
       .get<DNSPerServerZoneStateResponse>(`/dns/servers/${serverId}/zone-state`)
       .then((r) => r.data),
+  getServerSecondaryHealth: (serverId: string) =>
+    api
+      .get<DNSSecondaryHealthResponse>(
+        `/dns/servers/${serverId}/secondary-health`,
+      )
+      .then((r) => r.data),
   getServerPendingOps: (serverId: string, limit = 50) =>
     api
       .get<DNSPendingOpsResponse>(
@@ -6910,6 +7189,17 @@ export const dnsApi = {
     api.get<DNSPool>(`/dns/pools/${poolId}`).then((r) => r.data),
   updatePool: (poolId: string, data: Partial<DNSPoolWrite>) =>
     api.put<DNSPool>(`/dns/pools/${poolId}`, data).then((r) => r.data),
+  // #5262 — the pool's changed fields and its member changes in one request
+  // the API applies all or nothing.
+  editPool: (
+    poolId: string,
+    data: {
+      pool: Partial<DNSPoolWrite>;
+      remove_member_ids: string[];
+      update_members: Array<{ id: string } & Partial<DNSPoolMemberWrite>>;
+      add_members: DNSPoolMemberWrite[];
+    },
+  ) => api.put<DNSPool>(`/dns/pools/${poolId}/edit`, data).then((r) => r.data),
   deletePool: (poolId: string) => api.delete(`/dns/pools/${poolId}`),
   checkPoolNow: (poolId: string) =>
     api.post<DNSPool>(`/dns/pools/${poolId}/check-now`).then((r) => r.data),
@@ -7252,6 +7542,35 @@ export const dnsApi = {
       .put<DNSRecord>(
         `/dns/groups/${groupId}/zones/${zoneId}/records/${recordId}`,
         data,
+      )
+      .then((r) => r.data),
+  // #4830 — record changes held until a set time. ``scheduled_at`` is UTC.
+  listScheduledChanges: (
+    groupId: string,
+    zoneId: string,
+    params?: { state?: string; page?: number; page_size?: number },
+  ) =>
+    api
+      .get<DNSScheduledChangePage>(
+        `/dns/groups/${groupId}/zones/${zoneId}/scheduled-changes`,
+        { params },
+      )
+      .then((r) => r.data),
+  createScheduledChange: (
+    groupId: string,
+    zoneId: string,
+    data: DNSScheduledChangeCreate,
+  ) =>
+    api
+      .post<DNSScheduledChange>(
+        `/dns/groups/${groupId}/zones/${zoneId}/scheduled-changes`,
+        data,
+      )
+      .then((r) => r.data),
+  cancelScheduledChange: (groupId: string, zoneId: string, id: string) =>
+    api
+      .post<DNSScheduledChange>(
+        `/dns/groups/${groupId}/zones/${zoneId}/scheduled-changes/${id}/cancel`,
       )
       .then((r) => r.data),
   // ``permanent`` is superadmin-only server-side (#4078).
@@ -7637,6 +7956,43 @@ export interface DNSBlockListException {
   /** manual | feed — a feed row is the feed's own `@@` rule (#2123). */
   source: string;
   created_at: string;
+}
+
+/** One entry of a blocking list that covers the queried name (#4250). */
+export interface BlocklistMatchEntry {
+  list_id: string;
+  list_name: string;
+  source_type: string;
+  block_mode: string;
+  sinkhole_ip: string | null;
+  enabled: boolean;
+  entry_id: string;
+  entry_domain: string;
+  is_wildcard: boolean;
+  entry_source: string;
+  entry_type: string;
+  target: string | null;
+  reason: string;
+  /** The list is enabled and assigned to the queried group / view. */
+  applies_here: boolean;
+  /** An exception takes this entry out for the queried name. */
+  excepted: boolean;
+}
+
+export interface BlocklistMatchException {
+  list_id: string;
+  list_name: string;
+  exception_id: string;
+  domain: string;
+  source: string;
+  applies_here: boolean;
+}
+
+export interface BlocklistMatch {
+  domain: string;
+  effective: "blocked" | "allowed" | "none";
+  matches: BlocklistMatchEntry[];
+  exceptions: BlocklistMatchException[];
 }
 
 export interface BlocklistCatalogSource {
@@ -8910,6 +9266,12 @@ export const dnsBlocklistApi = {
   deleteEntry: (id: string, entryId: string) =>
     api.delete(`/dns/blocklists/${id}/entries/${entryId}`),
 
+  /** Which lists cover one name, and is it blocked for a group / view (#4250). */
+  match: (params: { domain: string; group_id?: string; view_id?: string }) =>
+    api
+      .get<BlocklistMatch>("/dns/blocklists/match", { params })
+      .then((r) => r.data),
+
   listExceptions: (id: string) =>
     api
       .get<DNSBlockListException[]>(`/dns/blocklists/${id}/exceptions`)
@@ -9910,6 +10272,9 @@ export const dhcpApi = {
       .then((r) => r.data),
   resumeServer: (id: string) =>
     api.post<DHCPServer>(`/dhcp/servers/${id}/resume`).then((r) => r.data),
+  /** Leases across every server, exact IP match (#4250 client panel). */
+  findLeases: (params: { ip: string; state?: string; page_size?: number }) =>
+    api.get<Page<DHCPLease>>("/dhcp/leases", { params }).then((r) => r.data),
   getLeases: (
     id: string,
     params?: {
@@ -9928,6 +10293,29 @@ export const dhcpApi = {
   // its scope/device is gone (the scope-delete path handles that automatically).
   deleteLease: (serverId: string, leaseId: string) =>
     api.delete(`/dhcp/servers/${serverId}/leases/${leaseId}`),
+  // Fleet-wide exact-IP lease lookup (the IPAM row → lease hop, #1287).
+  findLeasesByIp: (ip: string) =>
+    api
+      .get<Page<DHCPLease>>("/dhcp/leases", { params: { ip, page_size: 20 } })
+      .then((r) => r.data),
+  // Re-provision a dynamic lease onto a static address (#1287). Preview is
+  // read-only; commit re-validates everything and is SuperAdmin-only.
+  previewReprovision: (
+    leaseId: string,
+    params?: { target_ip?: string; hostname?: string },
+  ) =>
+    api
+      .get<ReprovisionPlan>(`/dhcp/leases/${leaseId}/reprovision/preview`, {
+        params,
+      })
+      .then((r) => r.data),
+  commitReprovision: (
+    leaseId: string,
+    body: { target_ip: string; hostname?: string | null },
+  ) =>
+    api
+      .post<ReprovisionPlan>(`/dhcp/leases/${leaseId}/reprovision`, body)
+      .then((r) => r.data),
 
   // Per-server detail (powers the DHCP ServerDetailModal — issue #181)
   getServerPendingOps: (serverId: string, limit = 50) =>
@@ -10521,7 +10909,8 @@ export interface DHCPStaticAssignment {
   id: string;
   scope_id: string;
   ip_address: string;
-  mac_address: string;
+  // null on a DHCPv6 reservation keyed on its DUID alone (#3900).
+  mac_address: string | null;
   hostname: string;
   description: string;
   client_id: string | null;
@@ -10750,6 +11139,33 @@ export interface DHCPMACBlockWrite {
   expires_at?: string | null;
 }
 
+export interface ReprovisionPlan {
+  lease_id: string;
+  scope_id: string;
+  subnet: string;
+  mac_address: string;
+  old_ip: string;
+  old_hostname: string;
+  target_ip: string;
+  /** requested | reserved_pool | outside_dynamic_pools */
+  target_source: string;
+  target_reason: string;
+  hostname: string;
+  fqdn: string | null;
+  dns_create: string[];
+  dns_remove: string[];
+  ipam_remove: string[];
+  ipam_create: string;
+  /** kept_until_moved | removed_now */
+  old_lease: string;
+  servers: string[];
+  expected_move: string;
+  t1_at: string | null;
+  warnings: string[];
+  static_assignment_id?: string | null;
+  ip_address_id?: string | null;
+}
+
 export interface DHCPLease {
   id: string;
   server_id: string;
@@ -10862,6 +11278,8 @@ export const authApi = {
         is_superadmin: boolean;
         force_password_change: boolean;
         auth_source: string;
+        /** True for a tenant user (#4263): the console shows the IPAM surface only. */
+        is_tenant_user?: boolean;
       }>("/auth/me")
       .then((r) => r.data),
 
@@ -11028,6 +11446,14 @@ export interface DNSQueryLogRow {
   rcode?: string | null;
   /** RRs in the answer section. NOERROR with 0 is a NODATA response. */
   answer_count?: number | null;
+  /**
+   * How the server produced the answer (#4251): authoritative / cache /
+   * forwarded / recursion. `null` means the server's log does not say
+   * (every BIND9 row) — unknown, not a source.
+   */
+  answer_source?: string | null;
+  /** Upstream resolver for forwarded / recursion, when reported. */
+  answer_upstream?: string | null;
   raw: string;
 }
 
@@ -11041,6 +11467,8 @@ export interface DNSQueryLogRequest extends AgentLogScope {
   view?: string | null;
   /** Exact outcome (#914). `UNKNOWN` selects rows with no recorded rcode. */
   rcode?: string | null;
+  /** Exact answer source (#4251). `unknown` selects rows with none reported. */
+  answer_source?: string | null;
   max_events?: number;
 }
 
@@ -11093,7 +11521,8 @@ export interface DHCPActivityLogResponse extends AgentLogScopeEcho {
 }
 
 // On-demand top-N rollups computed against `dns_query_log_entry`
-// (24 h retention). One round trip returns three dimensions.
+// (kept for `log_retention_hours`, 24 h by default). One round trip
+// returns three dimensions.
 export interface DNSQueryAnalyticsRow {
   key: string;
   count: number;
@@ -11980,7 +12409,9 @@ export type IntegrationDashboardKind =
   | "paloalto"
   | "fortinet"
   | "meraki"
-  | "netbird";
+  | "netbird"
+  | "vsphere"
+  | "ddi_mirror";
 export interface IntegrationsDashboardTargetRow {
   id: string;
   display: string;
@@ -14301,6 +14732,18 @@ export const applianceApprovalApi = {
       .then((r) => r.data),
   reject: (id: string) =>
     api.post<void>(`/appliance/appliances/${id}/reject`).then((r) => r.data),
+  // #5169 — replace the appliance CA and re-sign every approved appliance.
+  regenerateCa: () =>
+    api
+      .post<{
+        old_fingerprint: string | null;
+        new_fingerprint: string;
+        resigned: number;
+        skipped: number;
+        offline: string[];
+        skipped_hostnames: string[];
+      }>("/appliance/ca/regenerate", { confirm: "REGENERATE CA" })
+      .then((r) => r.data),
   // Issue #170 Wave E follow-up — soft-delete. Row flips to
   // ``state=revoked`` + ``revoked_at`` stamped; heartbeats return 403,
   // supervisor tears down its service containers, but the row stays
@@ -16050,6 +16493,200 @@ export const opnsenseApi = {
       .then((r) => r.data),
 };
 
+// ── Commercial-DDI live mirror (issue #4729) ───────────────────────
+
+export type DDIMirrorKind =
+  | "view"
+  | "container"
+  | "network"
+  | "range"
+  | "reservation"
+  | "zone"
+  | "host"
+  | "a"
+  | "ptr";
+
+export type DDIMirrorAction = "create" | "exists" | "differs";
+
+export interface DDIMirrorKindReport {
+  fetched: number;
+  created: number;
+  updated: number;
+  unchanged: number;
+  deleted: number;
+  unmapped: number;
+  complete: boolean;
+  error: string | null;
+}
+
+export interface DDIMirrorReport {
+  kinds: Record<string, DDIMirrorKindReport>;
+  unmapped_examples: string[];
+  unmapped_total: number;
+}
+
+export interface DDIMirrorTarget {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  vendor: string;
+  base_url: string;
+  api_version: string;
+  verify_tls: boolean;
+  ca_bundle_present: boolean;
+  username: string;
+  password_present: boolean;
+  network_view: string;
+  dns_view: string;
+  sync_interval_seconds: number;
+  page_size: number;
+  last_synced_at: string | null;
+  last_sync_error: string | null;
+  last_sync_warning: string | null;
+  source_version: string | null;
+  object_count: number | null;
+  last_report: DDIMirrorReport | null;
+  created_at: string;
+  modified_at: string;
+}
+
+export interface DDIMirrorTargetCreate {
+  name: string;
+  description?: string;
+  enabled?: boolean;
+  vendor?: string;
+  base_url: string;
+  api_version?: string;
+  verify_tls?: boolean;
+  ca_bundle_pem?: string;
+  username: string;
+  password: string;
+  network_view?: string;
+  dns_view?: string;
+  sync_interval_seconds?: number;
+  page_size?: number;
+}
+
+export type DDIMirrorTargetUpdate = Partial<
+  Omit<DDIMirrorTargetCreate, "password">
+> & { password?: string };
+
+export interface DDIMirrorVendor {
+  vendor: string;
+  label: string;
+  supported: boolean;
+  kinds: string[];
+}
+
+export interface DDIMirrorTestResult {
+  ok: boolean;
+  message: string;
+  version: string | null;
+}
+
+export interface DDIMirrorObject {
+  id: string;
+  kind: DDIMirrorKind;
+  name: string;
+  view: string;
+  value: string;
+  comment: string;
+  source_ref: string;
+  data: Record<string, unknown>;
+  modified_at: string;
+}
+
+export interface DDIMirrorCounts {
+  total: number;
+  create: number;
+  exists: number;
+  differs: number;
+}
+
+export interface DDIMirrorRehearsalItem {
+  kind: DDIMirrorKind;
+  name: string;
+  value: string;
+  view: string;
+  action: DDIMirrorAction;
+  differences: string[];
+}
+
+export interface DDIMirrorRehearsal {
+  target_id: string;
+  synced_at: string | null;
+  totals: DDIMirrorCounts;
+  kinds: Record<string, DDIMirrorCounts>;
+  total_items: number;
+  items: DDIMirrorRehearsalItem[];
+}
+
+export const ddiMirrorApi = {
+  vendors: () =>
+    api
+      .get<DDIMirrorVendor[]>("/migration/ddi-mirror/vendors")
+      .then((r) => r.data),
+  list: () =>
+    api
+      .get<DDIMirrorTarget[]>("/migration/ddi-mirror/targets")
+      .then((r) => r.data),
+  create: (data: DDIMirrorTargetCreate) =>
+    api
+      .post<DDIMirrorTarget>("/migration/ddi-mirror/targets", data)
+      .then((r) => r.data),
+  update: (id: string, data: DDIMirrorTargetUpdate) =>
+    api
+      .put<DDIMirrorTarget>(`/migration/ddi-mirror/targets/${id}`, data)
+      .then((r) => r.data),
+  remove: (id: string) => api.delete(`/migration/ddi-mirror/targets/${id}`),
+  testConnection: (body: {
+    target_id?: string;
+    vendor?: string;
+    base_url?: string;
+    api_version?: string;
+    verify_tls?: boolean;
+    ca_bundle_pem?: string;
+    username?: string;
+    password?: string;
+  }) =>
+    api
+      .post<DDIMirrorTestResult>("/migration/ddi-mirror/targets/test", body)
+      .then((r) => r.data),
+  syncNow: (id: string) =>
+    api
+      .post<{
+        status: string;
+        task_id: string;
+      }>(`/migration/ddi-mirror/targets/${id}/sync`)
+      .then((r) => r.data),
+  objects: (
+    id: string,
+    params: { kind?: string; q?: string; limit?: number; offset?: number },
+  ) =>
+    api
+      .get<{
+        total: number;
+        items: DDIMirrorObject[];
+      }>(`/migration/ddi-mirror/targets/${id}/objects`, { params })
+      .then((r) => r.data),
+  rehearsal: (
+    id: string,
+    params: {
+      kind?: string;
+      action?: string;
+      limit?: number;
+      offset?: number;
+    },
+  ) =>
+    api
+      .get<DDIMirrorRehearsal>(
+        `/migration/ddi-mirror/targets/${id}/rehearsal`,
+        { params },
+      )
+      .then((r) => r.data),
+};
+
 // ── Palo Alto PAN-OS / Panorama integration (issue #605) ───────────
 
 export interface PANOSFirewall {
@@ -16978,6 +17615,127 @@ export const netbirdApi = {
       .then((r) => r.data),
 };
 
+export interface VSphereDiscoveryVM {
+  vm: string;
+  name: string;
+  power_state: string;
+  guest_state: string;
+  nic_count: number;
+  ips: string[];
+  issue: string | null;
+  hint: string | null;
+}
+
+export interface VSphereDiscovery {
+  summary: {
+    vm_total: number;
+    vm_reporting: number;
+    vm_tools_not_running: number;
+    vm_powered_off: number;
+    vm_unreadable: number;
+    vm_no_ip: number;
+    host_total: number;
+    host_with_ip_name: number;
+    addresses_skipped_no_subnet: number;
+  };
+  vms: VSphereDiscoveryVM[];
+  generated_at: string;
+}
+
+export interface VSphereTarget {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  host: string;
+  port: number;
+  verify_tls: boolean;
+  ca_bundle_present: boolean;
+  username: string;
+  password_present: boolean;
+  ipam_space_id: string;
+  mirror_vms: boolean;
+  mirror_hosts: boolean;
+  sync_interval_seconds: number;
+  last_synced_at: string | null;
+  last_sync_error: string | null;
+  vcenter_version: string | null;
+  host_count: number | null;
+  vm_count: number | null;
+  last_discovery: VSphereDiscovery | null;
+  created_at: string;
+  modified_at: string;
+}
+
+export interface VSphereTargetCreate {
+  name: string;
+  description?: string;
+  enabled?: boolean;
+  host: string;
+  port?: number;
+  verify_tls?: boolean;
+  ca_bundle_pem?: string;
+  username: string;
+  password: string;
+  ipam_space_id: string;
+  mirror_vms?: boolean;
+  mirror_hosts?: boolean;
+  sync_interval_seconds?: number;
+}
+
+export interface VSphereTargetUpdate {
+  name?: string;
+  description?: string;
+  enabled?: boolean;
+  host?: string;
+  port?: number;
+  verify_tls?: boolean;
+  ca_bundle_pem?: string;
+  username?: string;
+  password?: string;
+  ipam_space_id?: string;
+  mirror_vms?: boolean;
+  mirror_hosts?: boolean;
+  sync_interval_seconds?: number;
+}
+
+export interface VSphereTestResult {
+  ok: boolean;
+  message: string;
+  vcenter_version: string | null;
+  host_count: number | null;
+  vm_count: number | null;
+}
+
+export const vsphereApi = {
+  listTargets: () =>
+    api.get<VSphereTarget[]>("/vsphere/targets").then((r) => r.data),
+  createTarget: (data: VSphereTargetCreate) =>
+    api.post<VSphereTarget>("/vsphere/targets", data).then((r) => r.data),
+  updateTarget: (id: string, data: VSphereTargetUpdate) =>
+    api.put<VSphereTarget>(`/vsphere/targets/${id}`, data).then((r) => r.data),
+  deleteTarget: (id: string) => api.delete(`/vsphere/targets/${id}`),
+  testConnection: (body: {
+    target_id?: string;
+    host?: string;
+    port?: number;
+    verify_tls?: boolean;
+    ca_bundle_pem?: string;
+    username?: string;
+    password?: string;
+  }) =>
+    api
+      .post<VSphereTestResult>("/vsphere/targets/test", body)
+      .then((r) => r.data),
+  syncNow: (id: string) =>
+    api
+      .post<{
+        status: string;
+        task_id: string;
+      }>(`/vsphere/targets/${id}/sync`)
+      .then((r) => r.data),
+};
+
 // ── Trash (soft-delete recovery) ────────────────────────────────────────────
 
 export type TrashEntryType =
@@ -17015,6 +17773,9 @@ export interface TrashRestoreResponse {
   skipped: { type: string; id: string; display: string; reason: string }[];
   // Rows that stayed in the Trash on purpose (a subnet's records, #2732).
   held_back?: { type: string; id: string; display: string; reason: string }[];
+  // What the restore did differently from the delete it undoes (a reservation
+  // published in the subnet's zone because its own zone is gone, #4754/#5215).
+  warnings?: string[];
 }
 
 export const trashApi = {
@@ -22776,4 +23537,132 @@ export const otApi = {
     api
       .post<OTDeviceImportCommitResponse>("/ot/devices/import/commit", data)
       .then((r) => r.data),
+};
+
+// ── Tenants (#4263) ─────────────────────────────────────────────────────────
+
+export interface Tenant {
+  id: string;
+  name: string;
+  description: string;
+  customer_id: string | null;
+  space_count: number;
+  group_count: number;
+  token_count: number;
+  created_at: string;
+  modified_at: string;
+}
+
+export interface TenantWrite {
+  name?: string;
+  description?: string;
+  customer_id?: string | null;
+}
+
+export const tenantsApi = {
+  list: () => api.get<Tenant[]>("/tenants").then((r) => r.data),
+  get: (id: string) => api.get<Tenant>(`/tenants/${id}`).then((r) => r.data),
+  create: (body: TenantWrite & { name: string }) =>
+    api.post<Tenant>("/tenants", body).then((r) => r.data),
+  update: (id: string, body: TenantWrite) =>
+    api.put<Tenant>(`/tenants/${id}`, body).then((r) => r.data),
+  remove: (id: string) => api.delete(`/tenants/${id}`),
+  spaces: (id: string) =>
+    api
+      .get<{ id: string; name: string }[]>(`/tenants/${id}/spaces`)
+      .then((r) => r.data),
+  assignSpaces: (id: string, spaceIds: string[]) =>
+    api
+      .post<Tenant>(`/tenants/${id}/spaces`, { space_ids: spaceIds })
+      .then((r) => r.data),
+  unassignSpace: (id: string, spaceId: string) =>
+    api.delete(`/tenants/${id}/spaces/${spaceId}`),
+};
+
+// ── Subnet holds (#4492) ───────────────────────────────────────────────────
+
+export interface SubnetHold {
+  id: string;
+  space_id: string;
+  block_id: string | null;
+  network: string;
+  reason: string;
+  status: "active" | "converted" | "released";
+  expires_at: string | null;
+  /** Active and past ``expires_at``: still holding until released. */
+  expired: boolean;
+  owner_user_id: string | null;
+  owner_group_id: string | null;
+  customer_id: string | null;
+  converted_subnet_id: string | null;
+  created_at: string;
+  modified_at: string;
+}
+
+export interface SubnetHoldCreate {
+  space_id: string;
+  network: string;
+  reason: string;
+  expires_at?: string | null;
+  customer_id?: string | null;
+}
+
+export interface SubnetHoldUpdate {
+  reason?: string;
+  expires_at?: string | null;
+  clear_expiry?: boolean;
+}
+
+export const subnetHoldsApi = {
+  list: (params?: {
+    space_id?: string;
+    status?: string;
+    expired?: boolean;
+    expiring_within_days?: number;
+  }) => api.get<SubnetHold[]>("/ipam/holds", { params }).then((r) => r.data),
+  create: (data: SubnetHoldCreate) =>
+    api.post<SubnetHold>("/ipam/holds", data).then((r) => r.data),
+  update: (id: string, data: SubnetHoldUpdate) =>
+    api.put<SubnetHold>(`/ipam/holds/${id}`, data).then((r) => r.data),
+  release: (id: string) =>
+    api.post<SubnetHold>(`/ipam/holds/${id}/release`).then((r) => r.data),
+  convert: (id: string, data: { name?: string; description?: string }) =>
+    api.post<SubnetHold>(`/ipam/holds/${id}/convert`, data).then((r) => r.data),
+};
+
+// ── Built-in icons (#5022) ────────────────────────────────────────────────
+
+export type IconDefaultKind = "device_class" | "ip_role";
+
+export interface IconCatalogItem {
+  /** ``mdi:<name>`` */
+  name: string;
+  label: string;
+}
+
+export interface IconDefault {
+  kind: IconDefaultKind;
+  match_value: string;
+  icon: string;
+  /** The shipped mapping; null for a mapping an operator added. */
+  default_icon: string | null;
+  overridden: boolean;
+}
+
+export const iconsApi = {
+  catalog: (params?: { q?: string; page?: number; page_size?: number }) =>
+    api
+      .get<Page<IconCatalogItem>>("/icons/catalog", { params })
+      .then((r) => r.data),
+  listDefaults: () =>
+    api
+      .get<{ items: IconDefault[] }>("/icons/defaults")
+      .then((r) => r.data.items),
+  setDefault: (data: {
+    kind: IconDefaultKind;
+    match_value: string;
+    icon: string;
+  }) => api.put<IconDefault>("/icons/defaults", data).then((r) => r.data),
+  resetDefault: (kind: IconDefaultKind, match_value: string) =>
+    api.delete("/icons/defaults", { params: { kind, match_value } }),
 };

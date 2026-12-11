@@ -68,6 +68,7 @@ import shlex
 import shutil
 import subprocess
 import time
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -81,7 +82,7 @@ from ._caa import parse_caa
 from ._forwarders import zone_forward_transport as _zone_forward_transport
 from ._process import find_running_daemon, is_zombie
 from ._txt import txt_strings
-from .base import RRSET_OP_KINDS, DriverBase
+from .base import RRSET_OP_KINDS, SERIAL_UNREAD, DriverBase
 
 log = structlog.get_logger(__name__)
 
@@ -639,6 +640,12 @@ class _ZoneNotOwned(Exception):
 def _is_zone_exists(message: Any) -> bool:
     """True for ``Zone already exists: <zone>`` (zone create on an existing zone)."""
     return _norm_error(message).startswith("zone already exists:")
+
+
+def _is_no_such_zone(message: Any) -> bool:
+    """True for the daemon's answer to a zone it does not hold."""
+    text = _norm_error(message)
+    return "no such zone" in text or "does not exist" in text
 
 
 def _qualified_name(zone_name: str, name: str) -> str:
@@ -1383,11 +1390,11 @@ def _zone_apex(zone_name: str, zone: dict[str, Any]) -> dict[str, Any] | None:
     Same precedence as the BIND9 renderer (#1153): the zone's own apex NS
     records are the NS set, else its ``primary_ns``. MNAME is ``primary_ns``,
     else the first declared NS. A field the zone does not set is left out,
-    so the daemon's value stands; a zone that sets neither apex NS, Primary
-    NS nor Admin Email returns None and its apex is not touched at all. The
-    bundle ships every zone's SOA timers since #1171, defaults included, so
-    they cannot mean the zone set anything: they ride along only with an
-    apex the zone does set.
+    so the daemon's value stands. A zone that sets no apex NS, Primary NS or
+    Admin Email (an auto-created reverse zone) still returns its SOA timers
+    and TTL, with an empty NS set and no MNAME / RNAME, so Technitium keeps
+    its own names but serves the zone's refresh / retry / expire / minimum
+    (#1774). None only when the zone carries nothing to write.
     """
     zname = zone_name.rstrip(".").lower()
     declared: list[str] = []
@@ -1424,13 +1431,13 @@ def _zone_apex(zone_name: str, zone: dict[str, Any]) -> dict[str, Any] | None:
     rname = _responsible_person(zone.get("admin_email"))
     if rname:
         soa["responsiblePerson"] = rname
-    if not ns and not soa:
-        return None
     for field in _SOA_TIMERS:
         timer = zone.get(field)
         if isinstance(timer, int) and not isinstance(timer, bool) and timer >= 0:
             soa[field] = timer
     ttl = zone.get("ttl")
+    if not ns and not soa and not (isinstance(ttl, int) and not isinstance(ttl, bool) and ttl > 0):
+        return None
     apex: dict[str, Any] = {"ns": ns, "soa": soa}
     if declared and declared_ttls:
         # One TTL for the whole set (Technitium keeps one per RRset), the
@@ -2482,6 +2489,9 @@ class TechnitiumDriver(DriverBase):
     # The ledger file did not exist this pass (lost / replaced state dir, or
     # a first run), so an absent name is "not recorded", not "not ours" (#4441).
     _ledger_lost: bool = False
+    # Zones this agent refused because the operator made them on the daemon
+    # (#1775). Rebuilt each pass; their serial is not ours to report (#1779).
+    _disowned_zones: frozenset[str] = frozenset()
 
     def _note_apply_failure(self, what: str) -> None:
         if self._apply_failures is not None:
@@ -2700,6 +2710,13 @@ class TechnitiumDriver(DriverBase):
                 apex = _zone_apex(zname, zone)
                 if apex is not None:
                     entry["apex"] = apex
+                # The control plane's serial for the zone (#1779). Technitium
+                # numbers the zone itself and starts at 1, so a server created
+                # later, or a zone re-created, serves a lower one; the apex
+                # reconcile raises it to this when it is behind.
+                serial = zone.get("serial")
+                if isinstance(serial, int) and not isinstance(serial, bool) and serial > 0:
+                    entry["serial"] = serial
             if ztype == "Primary" and zone.get("dnssec_enabled"):
                 # #1767 — signing state is structural: the zone is signed (with
                 # the policy's parameters) on every apply that finds it unsigned.
@@ -2754,6 +2771,150 @@ class TechnitiumDriver(DriverBase):
             json.loads(zones_path.read_text())
         except ValueError as exc:
             raise RuntimeError(f"zones.json is not valid JSON: {exc}") from exc
+
+    def served_zone_serials(self, bundle: dict[str, Any]) -> dict[str, int]:
+        """Zone name (lowercase, no trailing dot) -> the serial the daemon serves (#1779).
+
+        The sync loop reported the BUNDLE's serial for every zone, so a zone the
+        driver skipped, or whose create the daemon refused, read as converged at
+        a serial nothing on the wire carried, and so did two servers whose own
+        counters had long diverged. A zone the daemon does not hold, or whose
+        SOA cannot be read, is left out and so is not reported; an unreadable
+        API returns an empty map: nothing is better than something unverified.
+        A zone the agent refused because the operator made it on the daemon
+        is left out too: its serial is theirs, not SpatiumDDI's.
+        """
+        return self._read_served_serials(
+            [str(z["name"]) for z in bundle.get("zones") or [] if z.get("name")]
+        )
+
+    def periodic_served_serials(self, exclude: Collection[str] = ()) -> dict[str, int]:
+        """The same read over the zones of the last applied render, for the
+        sync loop's between-changes report: Technitium moves a zone's serial
+        itself on every record write. ``exclude`` names zones a record op
+        already read back since the last sweep (#5025); the sync loop passes
+        it whenever one did, so the signature has to take it."""
+        try:
+            payload = json.loads((self.state_dir / "rendered" / "zones.json").read_text())
+        except (OSError, ValueError):
+            return {}
+        skip = {str(z).rstrip(".").lower() for z in exclude}
+        return self._read_served_serials(
+            [
+                str(z["zone"])
+                for z in payload
+                if isinstance(z, dict)
+                and z.get("zone")
+                and str(z["zone"]).rstrip(".").lower() not in skip
+            ]
+        )
+
+    def reached_serial(self, zone_name: str) -> object:
+        """The serial the daemon serves ``zone_name`` at after the last record
+        op (#1779), which the sync loop reports instead of the op's
+        ``target_serial``: Technitium numbers each write itself, so the op's
+        serial is not what it serves. ``SERIAL_UNREAD`` when it could not be
+        read back, so nothing is reported."""
+        return self._op_reached.get(zone_name.rstrip(".").lower(), SERIAL_UNREAD)
+
+    @property
+    def _op_reached(self) -> dict[str, int]:
+        reached = getattr(self, "_op_reached_map", None)
+        if reached is None:
+            reached = self._op_reached_map = {}
+        return reached
+
+    def _raise_and_read_serial(self, token: str, zone: str, target: Any) -> int | None:
+        """Raise ``zone``'s serial to ``target`` when the daemon is behind it,
+        and return the serial it serves afterwards (None when unreadable).
+
+        A record-only change does not re-render (#1373), so the structural
+        apply's raise never runs for it: without this, a zone whose serial
+        ours moved past (a new day's ``YYYYMMDD00``) stays below ours.
+        """
+        bare = zone.rstrip(".").lower()
+        served = self._read_served_serials([bare]).get(bare)
+        if (
+            served is not None
+            and isinstance(target, int)
+            and not isinstance(target, bool)
+            and target > served
+        ):
+            self._reconcile_zone_apex(token, bare, None, target)
+            served = self._read_served_serials([bare]).get(bare)
+        return served
+
+    def released_foreign_zones(self) -> list[str]:
+        """Refused zones (#1775) whose hand-made copy is gone from the daemon (#5460).
+
+        The refusal tells the operator to delete the zone in the Technitium
+        console, and that changes nothing in the bundle, so no re-apply would
+        follow. The sync loop asks here between polls and re-applies when this
+        is non-empty. An unreadable daemon returns an empty list: nothing is
+        retried on a guess.
+        """
+        if not self._disowned_zones:
+            return []
+        token = self._get_api_token()
+        if token is None:
+            return []
+        gone: list[str] = []
+        for bare in sorted(self._disowned_zones):
+            try:
+                body = self._call(
+                    token, "GET", "zones/records/get", {"domain": bare, "zone": bare}
+                ).json()
+            except (httpx.HTTPError, ValueError, RuntimeError) as exc:
+                log.warning("technitium_foreign_zone_unreadable", zone=bare, error=str(exc))
+                continue
+            if body.get("status") == "ok":
+                # ``zone=`` resolves to the nearest enclosing zone when the
+                # one asked for is gone (see ``_read_served_serials``).
+                response = body.get("response") or {}
+                resolved = str((response.get("zone") or {}).get("name") or bare)
+                if resolved.strip(".").lower() == bare:
+                    continue
+            elif not _is_no_such_zone(body.get("errorMessage")):
+                continue
+            gone.append(bare)
+        return gone
+
+    def _read_served_serials(self, names: list[str]) -> dict[str, int]:
+        token = self._get_api_token()
+        if token is None:
+            return {}
+        out: dict[str, int] = {}
+        for name in names:
+            bare = name.rstrip(".").lower()
+            if not bare or bare in out:
+                continue
+            if bare in self._disowned_zones:
+                # Refused (#1775): the daemon's zone of that name is the
+                # operator's, so its serial is not SpatiumDDI's to report.
+                continue
+            try:
+                body = self._call(
+                    token, "GET", "zones/records/get", {"domain": bare, "zone": bare}
+                ).json()
+            except (httpx.HTTPError, ValueError, RuntimeError) as exc:
+                log.warning("technitium_served_serial_unreadable", zone=bare, error=str(exc))
+                continue
+            if body.get("status") != "ok":
+                continue
+            response = body.get("response") or {}
+            # ``zone=`` resolves to the nearest ENCLOSING zone when the one
+            # asked for does not exist, so a zone the daemon lacks would read
+            # as its parent's serial. Only the zone itself counts.
+            resolved = str((response.get("zone") or {}).get("name") or bare).strip(".").lower()
+            if resolved != bare:
+                continue
+            for rec in response.get("records") or []:
+                if rec.get("type") == "SOA" and (rec.get("name") or "").lower() == bare:
+                    serial = (rec.get("rData") or {}).get("serial")
+                    if isinstance(serial, int) and not isinstance(serial, bool):
+                        out[bare] = serial
+                    break
+        return out
 
     def swap_and_reload(self) -> None:
         """Promote the new render into place and reconcile via REST.
@@ -2940,6 +3101,7 @@ class TechnitiumDriver(DriverBase):
         # file can no longer say whether we put it there. ``None`` = unknown.
         self._owned_before = None
         self._ledger_lost = False
+        self._disowned_zones = frozenset()
         try:
             managed = {str(n).lower() for n in json.loads(path.read_text())}
             self._owned_before = frozenset(managed)
@@ -3043,8 +3205,32 @@ class TechnitiumDriver(DriverBase):
         operator added directly in the Technitium console is dropped on the
         next sync. That is the same "control plane is the source of truth"
         stance the rest of the driver takes, but it is worth knowing.
+
+        One exception (#1781): a daemon with Technitium clustering
+        initialised owns ``cluster-catalog.<domain>`` keys, and it refuses a
+        ``tsigKeys`` write that omits them, so every apply would record a
+        refusal. Those keys are read back and re-sent untouched. Clustering
+        agent-managed nodes is still unsupported: cluster parameters
+        replicate between peers, so two groups would overwrite each other.
         """
         tokens: list[str] = []
+        desired_names = {(k.get("name") or "").rstrip(".").lower() for k in keys}
+        try:
+            got = self._call(token, "GET", "settings/get", {}).json()
+            for existing in (got.get("response") or {}).get("tsigKeys") or []:
+                ename = str(existing.get("keyName") or "")
+                if ename.lower().startswith("cluster-catalog.") and (
+                    ename.lower() not in desired_names
+                ):
+                    tokens.extend(
+                        [
+                            ename,
+                            str(existing.get("sharedSecret") or ""),
+                            str(existing.get("algorithmName") or "hmac-sha256").lower(),
+                        ]
+                    )
+        except (httpx.HTTPError, ValueError, RuntimeError, AttributeError) as exc:
+            log.warning("technitium_cluster_keys_read_failed", error=str(exc))
         for k in keys:
             name = (k.get("name") or "").rstrip(".")
             secret = k.get("secret") or ""
@@ -3281,6 +3467,31 @@ class TechnitiumDriver(DriverBase):
     # ── Record ops (REST calls against loopback API) ────────────────────────
 
     def apply_record_op(self, op: dict[str, Any]) -> dict[str, Any] | None:
+        """Apply one record op (:meth:`_apply_record_op`), then note the
+        serial the daemon serves the zone at for :meth:`reached_serial`,
+        raised to the op's ``target_serial`` first when it is behind (#1779).
+        """
+        zone_key = str(op.get("zone_name") or "").rstrip(".").lower()
+        self._op_reached.pop(zone_key, None)
+        result = self._apply_record_op(op)
+        target = op.get("target_serial")
+        if op.get("op") in ("dnssec_sign", "dnssec_unsign", "dnssec_rollover") or not (
+            isinstance(target, int) and not isinstance(target, bool)
+        ):
+            # No serial to raise to, and none the sync loop would report.
+            return result
+        token = self._get_api_token()
+        served: int | None = None
+        if token is not None:
+            try:
+                served = self._raise_and_read_serial(token, zone_key, target)
+            except (httpx.HTTPError, ValueError, RuntimeError) as exc:
+                log.warning("technitium_op_serial_unread", zone=zone_key, error=str(exc))
+        if served is not None:
+            self._op_reached[zone_key] = served
+        return result
+
+    def _apply_record_op(self, op: dict[str, Any]) -> dict[str, Any] | None:
         """Apply a single record op via the Technitium REST API.
 
         ``create``/``update`` map to ``/api/zones/records/add`` with
@@ -4643,8 +4854,17 @@ class TechnitiumDriver(DriverBase):
                 deleted=deleted,
                 updated=updated,
             )
-        self._reconcile_zone_apex(token, zone, zone_payload.get("apex"))
-    def _reconcile_zone_apex(self, token: str, zone: str, apex: dict[str, Any] | None) -> None:
+        self._reconcile_zone_apex(
+            token, zone, zone_payload.get("apex"), zone_payload.get("serial")
+        )
+
+    def _reconcile_zone_apex(
+        self,
+        token: str,
+        zone: str,
+        apex: dict[str, Any] | None,
+        serial: int | None = None,
+    ) -> None:
         """Bring a primary zone's SOA and apex NS set in line with ``apex``.
 
         Both are written only when they differ from what the daemon serves.
@@ -4652,11 +4872,19 @@ class TechnitiumDriver(DriverBase):
         15.4: it requires the current serial and stores current + 1), so an
         unconditional write would change every zone's serial on every pass.
 
+        ``serial`` is the control plane's serial for the zone (#1779). A SOA
+        update carrying a serial HIGHER than the stored one is adopted as
+        given (``ApexZone.GetNewSerial``), so a zone behind it (a new server,
+        or a zone re-created at 1) is raised to it by one SOA write, and one
+        already at or past it is left alone: the serial is never lowered, and
+        each record write has already moved the daemon's own on.
+
         NS targets are added before the old ones are removed, so the zone is
         never left without a name server, even if a call fails halfway.
         """
-        if not apex:
+        if not apex and serial is None:
             return
+        apex = apex or {}
         resp = self._call(token, "GET", "zones/records/get", {"domain": zone, "zone": zone})
         try:
             body = resp.json()
@@ -4682,42 +4910,12 @@ class TechnitiumDriver(DriverBase):
             if r.get("type") == "NS"
         }
 
+        # The NS changes go BEFORE the SOA write: each one moves the daemon's
+        # serial on by one, so a SOA written first (carrying ours) would be
+        # overtaken and a new zone would end above the control plane's (#1774).
         soa_changed = False
         desired_soa = apex.get("soa") or {}
         ttl = apex.get("ttl")
-        if soa is not None and (desired_soa or ttl is not None):
-            current = soa.get("rData") or {}
-            current_fields: dict[str, Any] = {
-                key: str(current.get(key) or "").rstrip(".").lower()
-                for key in ("primaryNameServer", "responsiblePerson")
-            }
-            current_fields.update({f: current.get(f) for f in _SOA_TIMERS})
-            differs = any(current_fields.get(k) != v for k, v in desired_soa.items())
-            if ttl is not None and soa.get("ttl") != ttl:
-                differs = True
-            if differs:
-                params: dict[str, Any] = {
-                    "zone": zone,
-                    "domain": zone,
-                    "type": "SOA",
-                    "serial": current.get("serial"),
-                    "ttl": ttl if ttl is not None else soa.get("ttl"),
-                    **{k: current_fields[k] for k in ("primaryNameServer", "responsiblePerson")},
-                    **{f: current.get(f) for f in _SOA_TIMERS},
-                    # An update without it clears the owner marker (#1775).
-                    "comments": _OWNER_MARKER,
-                }
-                params.update(desired_soa)
-                body = self._call(token, "POST", "zones/records/update", params).json()
-                if body.get("status") == "ok":
-                    soa_changed = True
-                else:
-                    log.warning(
-                        "technitium_zone_soa_update_failed",
-                        zone=zone,
-                        error=body.get("errorMessage"),
-                    )
-
         added: list[str] = []
         removed: list[str] = []
         retimed: list[str] = []
@@ -4795,6 +4993,46 @@ class TechnitiumDriver(DriverBase):
                             name_server=target,
                             error=body.get("errorMessage"),
                         )
+        if soa is not None and (desired_soa or ttl is not None or serial is not None):
+            current = soa.get("rData") or {}
+            current_serial = current.get("serial")
+            serial_behind = (
+                serial is not None
+                and isinstance(current_serial, int)
+                and not isinstance(current_serial, bool)
+                and serial > current_serial
+            )
+            current_fields: dict[str, Any] = {
+                key: str(current.get(key) or "").rstrip(".").lower()
+                for key in ("primaryNameServer", "responsiblePerson")
+            }
+            current_fields.update({f: current.get(f) for f in _SOA_TIMERS})
+            differs = any(current_fields.get(k) != v for k, v in desired_soa.items())
+            if ttl is not None and soa.get("ttl") != ttl:
+                differs = True
+            if differs or serial_behind:
+                params: dict[str, Any] = {
+                    "zone": zone,
+                    "domain": zone,
+                    "type": "SOA",
+                    "serial": serial if serial_behind else current_serial,
+                    "ttl": ttl if ttl is not None else soa.get("ttl"),
+                    **{k: current_fields[k] for k in ("primaryNameServer", "responsiblePerson")},
+                    **{f: current.get(f) for f in _SOA_TIMERS},
+                    # An update without it clears the owner marker (#1775).
+                    "comments": _OWNER_MARKER,
+                }
+                params.update(desired_soa)
+                body = self._call(token, "POST", "zones/records/update", params).json()
+                if body.get("status") == "ok":
+                    soa_changed = True
+                else:
+                    log.warning(
+                        "technitium_zone_soa_update_failed",
+                        zone=zone,
+                        error=body.get("errorMessage"),
+                    )
+
         if soa_changed or added or removed or retimed:
             log.info(
                 "technitium_zone_apex_reconciled",
@@ -4912,6 +5150,7 @@ class TechnitiumDriver(DriverBase):
         Left in (an adopted zone from an older agent, say), the next pass
         would read it as ours and wipe its records.
         """
+        self._disowned_zones |= {zone.rstrip(".").lower()}
         path = self._managed_zones_path()
         try:
             names = {str(n).lower() for n in json.loads(path.read_text())}

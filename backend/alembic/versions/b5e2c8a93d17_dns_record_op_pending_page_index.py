@@ -30,7 +30,7 @@ keep an index no query can use, so an invalid leftover is dropped first and
 the retry builds it afresh.
 
 Revision ID: b5e2c8a93d17
-Revises: d7a3c5e91f20
+Revises: d7a3b9c15e48
 Create Date: 2026-12-04 09:00:00.000000
 """
 
@@ -39,7 +39,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "b5e2c8a93d17"
-down_revision = "d7a3c5e91f20"
+down_revision = "d7a3b9c15e48"
 branch_labels = None
 depends_on = None
 

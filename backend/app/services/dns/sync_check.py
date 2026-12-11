@@ -456,7 +456,20 @@ def pick_reverse_zone(
     candidates: Sequence[ReverseCandidate],
     view_id: uuid.UUID | None = None,
 ) -> DNSZone | None:
-    """The reverse zone IPAM writes ``ip_addr``'s PTR into, or ``None``.
+    """The reverse zone IPAM writes ``ip_addr``'s PTR into, or ``None``: the
+    :func:`reverse_owner_zone`, when it is a zone IPAM authors (#1419)."""
+    best = reverse_owner_zone(subnet, ip_addr, candidates, view_id)
+    return best if best is not None and ipam_authors_zone(best) else None
+
+
+def reverse_owner_zone(
+    subnet: Subnet,
+    ip_addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    candidates: Sequence[ReverseCandidate],
+    view_id: uuid.UUID | None = None,
+) -> DNSZone | None:
+    """The zone that owns ``ip_addr``'s reverse name, whatever its type, or
+    ``None``; :func:`pick_reverse_zone` writes into it only when IPAM authors it.
 
     The ONE address → reverse-zone mapping: the IPAM router (PTR writes and
     the collision check) and the drift check both go through it.
@@ -518,7 +531,7 @@ def pick_reverse_zone(
             best.view_id == view_id,
         ):
             best = z
-    return best if best is not None and ipam_authors_zone(best) else None
+    return best
 
 
 def _subnet_reverse_zones(
@@ -857,6 +870,32 @@ async def compute_subnet_dns_drift(
         report.reverse_zone_skipped_reason = await _cloud_reverse_optout_reason(
             db, forward_zone, rev_group_ids
         )
+        owner = (
+            reverse_owner_zone(
+                subnet,
+                subnet_net.network_address,
+                rev_cands,
+                forward_zone.view_id if forward_zone else None,
+            )
+            if subnet_net is not None
+            else None
+        )
+        if (
+            report.reverse_zone_skipped_reason is None
+            and owner is not None
+            and not ipam_authors_zone(owner)
+        ):
+            # #5146 — a forwarder, secondary or stub of the group owns the
+            # subnet's reverse names (at its name or a shorter one): another
+            # server answers them, so IPAM makes no zone inside it and writes
+            # no PTR. Say so, rather than that nothing covers the subnet.
+            report.reverse_zone_skipped_reason = (
+                f"Reverse zone {owner.name} "
+                f"({'a conditional forwarder' if owner.zone_type == 'forward' else 'a ' + owner.zone_type}) "
+                "covers this subnet and "
+                "another server answers for its names, so SpatiumDDI writes no PTR "
+                "records for it."
+            )
         if report.reverse_zone_skipped_reason is None and bound_groups:
             report.reverse_zone_skipped_reason = (
                 "No reverse zone covers this subnet in the DNS groups it is bound to, "
@@ -1047,6 +1086,23 @@ async def compute_subnet_dns_drift(
         z = zones_by_id.get(zone_id)
         return z.name if z is not None else ""
 
+    # #5260 — a PTR names the zone it is in, which need not be the one
+    # ``pick_reverse_zone`` picks (a wider /16 holding it, the same name in
+    # another view, or a zone of a group the subnet is no longer bound to).
+    # Zones beyond the candidates are loaded here, in one query.
+    ptr_zone_names = {zid: z.name for zid, z in rev_zones_by_id.items()}
+    ptr_zone_ids = {
+        r.zone_id
+        for rs in recs_by_ip.values()
+        for r in rs
+        if r.record_type == "PTR" and r.zone_id not in ptr_zone_names
+    }
+    if ptr_zone_ids:
+        for zid, zname in (
+            await db.execute(select(DNSZone.id, DNSZone.name).where(DNSZone.id.in_(ptr_zone_ids)))
+        ).all():
+            ptr_zone_names[zid] = zname
+
     # Walk each live IP and classify.
     for ip in ips:
         # #2104 — the address's own zone, else the subnet's (see above). A
@@ -1075,9 +1131,7 @@ async def compute_subnet_dns_drift(
             )
             # If there are leftover auto-records pointing here, they're stale.
             for r in recs_by_ip.get(ip.id, []):
-                zone_name = _fwd_zone_name(r.zone_id)
-                if not zone_name and r.zone_id in rev_zones_by_id:
-                    zone_name = rev_zones_by_id[r.zone_id].name
+                zone_name = _fwd_zone_name(r.zone_id) or ptr_zone_names.get(r.zone_id, "")
                 report.stale.append(
                     StaleItem(
                         record_id=r.id,
@@ -1320,7 +1374,7 @@ async def compute_subnet_dns_drift(
                             record_id=r.id,
                             record_type="PTR",
                             zone_id=r.zone_id,
-                            zone_name=rz.name if r.zone_id == rz.id else "",
+                            zone_name=ptr_zone_names.get(r.zone_id, ""),
                             name=r.name,
                             value=r.value,
                             reason="cname-at-label",
@@ -1350,7 +1404,7 @@ async def compute_subnet_dns_drift(
                                 ip_address=str(ip.address),
                                 record_type="PTR",
                                 zone_id=r.zone_id,
-                                zone_name=rz.name if r.zone_id == rz.id else "",
+                                zone_name=ptr_zone_names.get(r.zone_id, ""),
                                 current_name=r.name,
                                 current_value=r.value,
                                 expected_name=exp_label,
@@ -1367,7 +1421,7 @@ async def compute_subnet_dns_drift(
                         record_id=r.id,
                         record_type="PTR",
                         zone_id=r.zone_id,
-                        zone_name=rz.name if r.zone_id == rz.id else "",
+                        zone_name=ptr_zone_names.get(r.zone_id, ""),
                         name=r.name,
                         value=r.value,
                         reason="no-forward-zone",

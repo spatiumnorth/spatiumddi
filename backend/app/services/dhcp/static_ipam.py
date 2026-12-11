@@ -43,11 +43,14 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 import structlog
+from fastapi import HTTPException
 from sqlalchemy import or_, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.dns_names import host_in_zone_error_for_user
 from app.core.mac import canonicalize_mac
+from app.core.permissions import user_has_permission
 from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.dhcp import DHCPLease, DHCPScope, DHCPStaticAssignment
@@ -58,6 +61,8 @@ from app.services.dhcp.ipam_mirror import (
     lease_hostname_suppressed_subnets,
 )
 from app.services.dhcp.lease_cleanup import _load_subnet_cache, _resolve_lease_subnet_id
+from app.services.dhcp.normalize import canonical_duid
+from app.services.dhcp.static_conflicts import resolve_static_identity
 from app.services.dns.record_ops import purge_trashed_address_records
 from app.services.e911.address_bindings import bound_ip_ids, carry_ip_bindings, keep_row_if_bound
 from app.services.ipam.mac_history import record_mac_history
@@ -261,14 +266,32 @@ async def _restore_zone_binding(
         if raw in ok:
             continue
         try:
-            zone = await db.get(DNSZone, uuid.UUID(raw))
+            zone_id = uuid.UUID(raw)
         except (ValueError, TypeError):
-            zone = None
+            zone_id = None
+        # A trashed zone is read too, so the warning can name it (#5215): the
+        # Restore dialog shows it to an operator who knows the zone by name.
+        zone = (
+            (
+                await db.execute(
+                    select(DNSZone)
+                    .where(DNSZone.id == zone_id)
+                    .execution_options(include_deleted=True)
+                )
+            ).scalar_one_or_none()
+            if zone_id is not None
+            else None
+        )
         ok[raw] = zone is not None and zone.deleted_at is None and str(zone.group_id) in group_ids
         if not ok[raw] and warnings is not None:
+            if zone is None:
+                why = f"its DNS zone {raw} no longer exists"
+            elif zone.deleted_at is not None:
+                why = f"its DNS zone {zone.name} is in the Trash"
+            else:
+                why = f"its DNS zone {zone.name} is no longer in the subnet's DNS group"
             warnings.append(
-                f"{row.address}: its DNS zone {raw} is gone or no longer in the subnet's "
-                "DNS group, so the address is published in the subnet's zone instead"
+                f"{row.address}: {why}, so the address is published in the subnet's zone instead"
             )
     if fwd and ok[str(fwd)]:
         row.forward_zone_id = uuid.UUID(str(fwd))
@@ -324,6 +347,51 @@ def _audit_mirror(
         old_value=old,
         new_value=new,
         result="success",
+    )
+
+
+async def static_hostname_zone_error(
+    db: AsyncSession, scope: DHCPScope, hostname: str | None, ip_address: str, *, user: User
+) -> str | None:
+    """Why a reservation's hostname cannot be published in its zone, or None (#5258).
+
+    The rule Allocate IP applies (``host_in_zone_error``): ``<hostname>.<zone>``
+    past 253 characters, or a zone label BIND's check-names refuses. The
+    mirror's DNS publish is best-effort and skips such a name with no word, so
+    every door that creates or renames a reservation (REST, the Copilot and the
+    request portal) refuses it up front. The zone is the one the publish will
+    use: that of the IPAM row at ``ip_address`` in the scope's subnet (the row
+    ``upsert_ipam_for_static`` takes over, which keeps its zone, #2104), else
+    the subnet's. No zone, no name: nothing to check.
+
+    The refusal names the zone only to a *user* who can read it; anyone else
+    gets the same reason worded for "its DNS zone".
+    """
+    if not (hostname or "").strip():
+        return None
+    from app.api.v1.ipam.router import _resolve_effective_zone  # noqa: PLC0415
+    from app.services.dns.sync_check import address_own_forward_zone_id  # noqa: PLC0415
+
+    zone_id = None
+    row = await db.scalar(
+        select(IPAddress).where(
+            IPAddress.subnet_id == scope.subnet_id, IPAddress.address == str(ip_address)
+        )
+    )
+    if row is not None:
+        zone_id = await address_own_forward_zone_id(db, row)
+    subnet = await db.get(Subnet, scope.subnet_id)
+    if zone_id is None and subnet is not None:
+        zone_id = await _resolve_effective_zone(db, subnet)
+    if zone_id is None:
+        return None
+    zone = await db.get(DNSZone, zone_id)
+    if zone is None or zone.deleted_at is not None:
+        return None
+    return host_in_zone_error_for_user(
+        (hostname or "").strip(),
+        zone.name.rstrip("."),
+        name_zone=user_has_permission(user, "read", "dns_zone", str(zone.id)),
     )
 
 
@@ -406,7 +474,11 @@ async def upsert_ipam_for_static(
     # validator folded it to "", or one written by an importer) is no name,
     # and the DNS sync below retracts what an earlier name published.
     row.hostname = (st.hostname or "").strip()
-    row.mac_address = str(st.mac_address)
+    row.mac_address = str(st.mac_address) if st.mac_address else None
+    # A DUID-keyed DHCPv6 reservation (#3900) mirrors its DUID, so the IPAM
+    # row stays a complete description of the reservation (and a later IPAM
+    # save re-syncs the same identifier instead of clearing it).
+    row.duid = st.duid
     # The MAC history dialog promises every MAC the address was given, and a
     # reservation gives one (#4848).
     await record_mac_history(db, row.id, row.mac_address)
@@ -864,8 +936,8 @@ async def remove_ipam_for_static(
     ``recount_subnets_and_blocks`` (#3354). Returns the number of rows removed.
 
     ``keep_bound`` leaves a row that something hangs off exactly as it is (see
-    ``_row_kept_through_trash``): an E911 ``ip`` binding (#4286), a DNS alias or an OT
-    descriptor (#4870). A scope going to the Trash is not an end for the address, and
+    ``_row_kept_through_trash``): an E911 ``ip`` binding (#4286), a DNS alias, an OT
+    descriptor (#4870), a BACnet/IP device, multicast membership or DICOM AE (#5129). A scope going to the Trash is not an end for the address, and
     the restore finds the row where it was. Without it an E911-bound row is kept as a
     free address with the binding deactivated (#3964).
     """
@@ -887,8 +959,13 @@ async def _row_kept_through_trash(db: AsyncSession, ip_id: uuid.UUID) -> bool:
     """Does anything hang off this address that a delete-and-recreate would lose?
 
     An E911 ``ip`` binding (#4286), a DNS alias (``ip_alias`` records are deleted
-    outright with the row) or an OT descriptor (``ON DELETE CASCADE``) (#4870).
+    outright with the row) or an OT descriptor (``ON DELETE CASCADE``) (#4870), a
+    BACnet/IP device or multicast membership (``CASCADE``) or a DICOM AE (``SET NULL``,
+    which unlinks it) (#5129).
     """
+    from app.models.bacnet import BACnetDevice  # noqa: PLC0415
+    from app.models.dicom import DICOMApplicationEntity  # noqa: PLC0415
+    from app.models.multicast import MulticastMembership  # noqa: PLC0415
     from app.models.ot import OTDevice  # noqa: PLC0415
 
     if await bound_ip_ids(db, [ip_id]):
@@ -900,8 +977,11 @@ async def _row_kept_through_trash(db: AsyncSession, ip_id: uuid.UUID) -> bool:
     )
     if alias.first() is not None:
         return True
-    ot = await db.execute(select(OTDevice.id).where(OTDevice.ip_address_id == ip_id).limit(1))
-    return ot.first() is not None
+    for child in (OTDevice, BACnetDevice, MulticastMembership, DICOMApplicationEntity):
+        hit = await db.execute(select(child.id).where(child.ip_address_id == ip_id).limit(1))
+        if hit.first() is not None:
+            return True
+    return False
 
 
 async def _delete_mirror_row(
@@ -1225,6 +1305,39 @@ async def _linked_static_for_row(db: AsyncSession, row: IPAddress) -> DHCPStatic
     return res.scalars().first()
 
 
+def _identity_label(st: DHCPStaticAssignment) -> str:
+    """The identifier an audit row / message names a reservation by: its MAC,
+    or the DUID of a DUID-only DHCPv6 reservation (#3900)."""
+    return str(st.mac_address) if st.mac_address else (st.duid or "")
+
+
+def _row_identity(row: IPAddress) -> tuple[str | None, str | None]:
+    """A ``static_dhcp`` row's canonical ``(mac, duid)``. Raises ``ValueError``
+    naming the malformed one (a stored value that predates validation)."""
+    mac = canonicalize_mac(str(row.mac_address)) if row.mac_address else None
+    duid = canonical_duid(row.duid) if row.duid else None
+    return mac, duid
+
+
+def _identity_match(mac: str | None, duid: str | None) -> list[Any]:
+    """Conditions matching a reservation by the same MAC or the same DUID."""
+    conds: list[Any] = []
+    if mac:
+        conds.append(DHCPStaticAssignment.mac_address == mac)
+    if duid:
+        conds.append(DHCPStaticAssignment.duid == duid)
+    return conds
+
+
+def _same_identity(st: DHCPStaticAssignment, mac: str | None, duid: str | None) -> bool:
+    """True when ``st`` carries exactly this MAC and DUID."""
+    return (str(st.mac_address) if st.mac_address else None) == mac and (st.duid or None) == duid
+
+
+def _identity_name(mac: str | None, duid: str | None) -> str:
+    return f"MAC {mac}" if mac else f"DUID {duid}"
+
+
 def _audit_static_change(
     db: AsyncSession,
     user: User | None,
@@ -1268,7 +1381,8 @@ def _static_audit_value(
     return {
         "scope_id": str(scope_id),
         "ip_address": str(st.ip_address),
-        "mac_address": str(st.mac_address),
+        "mac_address": str(st.mac_address) if st.mac_address else None,
+        "duid": st.duid,
         "hostname": st.hostname or "",
         "description": st.description or "",
         "ip_address_id": str(row.id),
@@ -1284,12 +1398,13 @@ def audit_static_removed(db: AsyncSession, user: User | None, st: DHCPStaticAssi
         user,
         "delete",
         static_id=st.id,
-        mac=str(st.mac_address),
+        mac=_identity_label(st),
         ip=str(st.ip_address),
         old_value={
             "scope_id": str(st.scope_id),
             "ip_address": str(st.ip_address),
-            "mac_address": str(st.mac_address),
+            "mac_address": str(st.mac_address) if st.mac_address else None,
+            "duid": st.duid,
             "hostname": st.hostname or "",
         },
     )
@@ -1339,12 +1454,12 @@ async def new_reservation_refusal(
     not the one who provisions). The words name no other address or scope:
     the requester may not be able to read them.
     """
-    if row.status != "static_dhcp" or not row.mac_address:
+    if row.status != "static_dhcp" or not (row.mac_address or row.duid):
         return None
     try:
-        mac = canonicalize_mac(str(row.mac_address))
+        mac, duid = _row_identity(row)
     except ValueError:
-        return f"Invalid MAC address {row.mac_address!r}"
+        return f"Invalid MAC address {row.mac_address!r} or DUID {row.duid!r}"
     if _dhcp_permission_warning(user, "write", row, verb="created") is not None:
         return (
             "The approver has no 'write' permission on DHCP reservations (dhcp_static), "
@@ -1364,6 +1479,10 @@ async def new_reservation_refusal(
             "make this allocation by hand."
         )
     scope = scopes[0]
+    try:
+        mac, duid = resolve_static_identity(scope, mac, duid)
+    except HTTPException as exc:
+        return str(exc.detail)
     existing = (
         (
             await db.execute(
@@ -1371,7 +1490,7 @@ async def new_reservation_refusal(
                     DHCPStaticAssignment.scope_id == scope.id,
                     or_(
                         DHCPStaticAssignment.ip_address == str(row.address),
-                        DHCPStaticAssignment.mac_address == mac,
+                        *_identity_match(mac, duid),
                     ),
                 )
             )
@@ -1380,13 +1499,13 @@ async def new_reservation_refusal(
         .first()
     )
     if existing is not None:
-        if str(existing.ip_address) == str(row.address) and str(existing.mac_address) == mac:
+        if str(existing.ip_address) == str(row.address) and _same_identity(existing, mac, duid):
             return None  # adopted by the sync, not a conflict
         return (
-            f"A DHCP reservation for {row.address} or MAC {mac} already exists on the "
-            "scope that serves this subnet, so no reservation can be made."
+            f"A DHCP reservation for {row.address} or {_identity_name(mac, duid)} already "
+            "exists on the scope that serves this subnet, so no reservation can be made."
         )
-    if await _static_mac_clash(db, scope, mac, exclude_id=None) is not None:
+    if mac and await _static_mac_clash(db, scope, mac, exclude_id=None) is not None:
         return (
             f"MAC {mac} is already reserved in the DHCP server group that serves this "
             "subnet, so no reservation can be made."
@@ -1438,7 +1557,7 @@ async def sync_static_for_ipam_row(
         created_by_user_id = acting_user.id
 
     linked = await _linked_static_for_row(db, row)
-    is_reservation = row.status == "static_dhcp" and bool(row.mac_address)
+    is_reservation = row.status == "static_dhcp" and bool(row.mac_address or row.duid)
 
     if not is_reservation:
         if linked is None:
@@ -1455,7 +1574,7 @@ async def sync_static_for_ipam_row(
         row.static_assignment_id = None
         deleted_id, deleted_mac, deleted_ip = (
             linked.id,
-            str(linked.mac_address),
+            _identity_label(linked),
             str(linked.ip_address),
         )
         await db.delete(linked)
@@ -1471,24 +1590,31 @@ async def sync_static_for_ipam_row(
         return IPAMStaticSync(static=None, scope=scope, action="delete")
 
     try:
-        mac = canonicalize_mac(str(row.mac_address))
+        mac, duid = _row_identity(row)
     except ValueError:
-        return IPAMStaticSync(warning=f"Invalid MAC address {row.mac_address!r}")
+        return IPAMStaticSync(
+            warning=f"Invalid MAC address {row.mac_address!r} or DUID {row.duid!r}"
+        )
 
     if linked is not None:
         scope = await db.get(DHCPScope, linked.scope_id)
         if scope is None:
             return IPAMStaticSync(warning="Linked DHCP reservation's scope no longer exists")
+        try:
+            mac, duid = resolve_static_identity(scope, mac, duid)
+        except HTTPException as exc:
+            return IPAMStaticSync(static=linked, scope=scope, warning=str(exc.detail))
         # A MAC the group already reserves under another row would collide
         # in the rendered bundle; leave the reservation untouched and warn.
-        clash = await _static_mac_clash(db, scope, mac, exclude_id=linked.id)
+        clash = await _static_mac_clash(db, scope, mac, exclude_id=linked.id) if mac else None
         if clash is not None:
             return IPAMStaticSync(
                 static=linked,
                 scope=scope,
                 warning=f"MAC {mac} is already reserved in this DHCP group (scope {clash.scope_id})",
             )
-        prev_mac, prev_ip = str(linked.mac_address), str(linked.ip_address)
+        prev_mac = str(linked.mac_address) if linked.mac_address else None
+        prev_duid, prev_ip = linked.duid, str(linked.ip_address)
         prev_hostname, prev_description = linked.hostname or "", linked.description or ""
         # #1629 walk — copy only a description the row actually carries.
         # A reservation made on the DHCP side carries a description its
@@ -1497,6 +1623,7 @@ async def sync_static_for_ipam_row(
         effective_description = row.description or prev_description
         changed = (
             prev_mac != mac
+            or prev_duid != duid
             or prev_ip != str(row.address)
             or prev_hostname != (row.hostname or "").strip()
             or prev_description != effective_description
@@ -1511,6 +1638,8 @@ async def sync_static_for_ipam_row(
             changed_fields.append("ip_address")
         if prev_mac != mac:
             changed_fields.append("mac_address")
+        if prev_duid != duid:
+            changed_fields.append("duid")
         if prev_hostname != (row.hostname or "").strip():
             changed_fields.append("hostname")
         if prev_description != effective_description:
@@ -1522,12 +1651,14 @@ async def sync_static_for_ipam_row(
             "scope_id": str(scope.id),
             "ip_address": prev_ip,
             "mac_address": prev_mac,
+            "duid": prev_duid,
             "hostname": prev_hostname,
             "description": prev_description,
             "ip_address_id": str(row.id),
         }
         linked.ip_address = str(row.address)
         linked.mac_address = mac
+        linked.duid = duid
         linked.hostname = (row.hostname or "").strip()
         linked.description = effective_description
         await db.flush()
@@ -1542,7 +1673,7 @@ async def sync_static_for_ipam_row(
             acting_user,
             "update",
             static_id=linked.id,
-            mac=str(linked.mac_address),
+            mac=_identity_label(linked),
             ip=str(linked.ip_address),
             changed_fields=changed_fields,
             old_value=old_value,
@@ -1572,6 +1703,10 @@ async def sync_static_for_ipam_row(
             )
         )
     scope = scopes[0]
+    try:
+        mac, duid = resolve_static_identity(scope, mac, duid)
+    except HTTPException as exc:
+        return IPAMStaticSync(scope=scope, warning=str(exc.detail))
 
     # An identical reservation already on the scope (created from the DHCP
     # side but never back-linked, e.g. a pre-#1628 row) is adopted, not
@@ -1584,7 +1719,7 @@ async def sync_static_for_ipam_row(
                     DHCPStaticAssignment.scope_id == scope.id,
                     or_(
                         DHCPStaticAssignment.ip_address == str(row.address),
-                        DHCPStaticAssignment.mac_address == mac,
+                        *_identity_match(mac, duid),
                     ),
                 )
             )
@@ -1593,14 +1728,14 @@ async def sync_static_for_ipam_row(
         .first()
     )
     if existing is not None:
-        if str(existing.ip_address) == str(row.address) and str(existing.mac_address) == mac:
+        if str(existing.ip_address) == str(row.address) and _same_identity(existing, mac, duid):
             await upsert_ipam_for_static(db, scope, existing, action="update")
             _audit_static_change(
                 db,
                 acting_user,
                 "update",
                 static_id=existing.id,
-                mac=str(existing.mac_address),
+                mac=_identity_label(existing),
                 ip=str(existing.ip_address),
                 changed_fields=["ip_address_id"],
                 new_value=_static_audit_value(existing, scope.id, row),
@@ -1610,10 +1745,10 @@ async def sync_static_for_ipam_row(
             scope=scope,
             warning=(
                 f"A conflicting DHCP reservation already exists on this scope for "
-                f"{row.address} / {mac}; no reservation was created."
+                f"{row.address} / {mac or duid}; no reservation was created."
             ),
         )
-    clash = await _static_mac_clash(db, scope, mac, exclude_id=None)
+    clash = await _static_mac_clash(db, scope, mac, exclude_id=None) if mac else None
     if clash is not None:
         return IPAMStaticSync(
             scope=scope,
@@ -1624,6 +1759,7 @@ async def sync_static_for_ipam_row(
         scope_id=scope.id,
         ip_address=str(row.address),
         mac_address=mac,
+        duid=duid,
         hostname=(row.hostname or "").strip(),
         description=row.description or "",
         ip_address_id=row.id,
@@ -1639,7 +1775,7 @@ async def sync_static_for_ipam_row(
         acting_user,
         "create",
         static_id=st.id,
-        mac=str(st.mac_address),
+        mac=_identity_label(st),
         ip=str(st.ip_address),
         new_value=_static_audit_value(st, scope.id, row),
     )
@@ -1657,7 +1793,13 @@ async def _static_mac_clash(
     res = await db.execute(
         select(DHCPStaticAssignment)
         .join(DHCPScope, DHCPStaticAssignment.scope_id == DHCPScope.id)
-        .where(DHCPScope.group_id == scope.group_id, DHCPStaticAssignment.mac_address == mac)
+        .where(
+            DHCPScope.group_id == scope.group_id,
+            # Same address family only: a dual-stack host keeps one MAC on its
+            # v4 and its v6 reservation (#3900).
+            DHCPScope.address_family == scope.address_family,
+            DHCPStaticAssignment.mac_address == mac,
+        )
     )
     for other in res.scalars().all():
         if exclude_id is not None and other.id == exclude_id:

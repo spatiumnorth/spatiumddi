@@ -73,10 +73,12 @@ zone's FQDN is your choice; a common pattern is
 **this subzone** to SpatiumDDI from your upstream registrar — the
 rest of your zone can stay wherever it already lives.
 
-The zone must have at least one **primary** DNS server attached
-(server's `is_primary=True` flag). Record ops fan out from the
-primary; without one, the server responds with 503 because it has
-nowhere to write.
+The zone's server group must have at least one **enabled** DNS server; no
+primary flag is needed. In an agent-based group every enabled server gets the
+record; in an agentless group one server writes it (the flagged primary, or the
+one the election picks). If the group has no enabled server, `/update` still
+stores the TXT record and answers 200, the same answer as an idempotent retry,
+but nothing serves it and the CA's validation fails.
 
 ### 2. Delegation from your upstream registrar
 
@@ -361,10 +363,13 @@ next attempt.
 - **504 on `/update`.** Primary DNS server is unreachable from the
   control plane or the agent isn't heartbeating. Check
   *DNS → Servers → Status*.
-- **401 on `/update` with known-good credentials.** Either the
-  subdomain in the request body doesn't match the authenticated
-  account (common copy-paste error), the source IP isn't in
-  `allowed_source_cidrs`, or the account was revoked.
+- **401 on `/update` with known-good credentials.** Either the source
+  IP isn't in `allowed_source_cidrs`, or the account was revoked.
+  Missing `X-Api-User` / `X-Api-Key` headers and unknown credentials
+  also answer 401.
+- **400 "subdomain does not match authenticated account".** The
+  `subdomain` in the request body is not the one the account owns
+  (common copy-paste error).
 - **CA validation still fails after `/update` returns 200.** The TXT
   is live on SpatiumDDI's primary — check the CNAME chain from
   `_acme-challenge.<your-fqdn>` outward with `dig +trace` and verify
@@ -487,7 +492,7 @@ cloud-hosted DNS-01 layer on top of it (Phases 3–4 below).
    advisory lock so one replica patches). The active row is the source
    of truth, as it has always been at api start: a certificate written
    into the Secret by hand is replaced within a minute, so set one
-   under Appliance → Fleet → Web UI Certificate instead. The api publishes what
+   on the **Certificates** page (`/admin/certificates`) instead. The api publishes what
    the Secret holds to Redis on each tick, and the `secret_expiring`
    alert (evaluated in the worker, which cannot read the Secret) judges
    that served certificate, saying so when the stored one is not
@@ -525,7 +530,7 @@ DoT / DoH / DoQ certificate sends `activate: false`. Secret material — the acc
 | Method | Path | Auth | Notes |
 |---|---|---|---|
 | `GET` | `/account` | read | Account metadata, or `null` if none configured (not 404). |
-| `PUT` | `/account` | write | Upsert the install's ACME account. `directory_url` https-validated; `eab_hmac_b64` write-only (omit to leave unchanged). On an appliance whose active Web UI certificate came from Let's Encrypt, changing the directory URL or EAB binding also needs `admin` on `appliance` (the account renews that certificate). |
+| `PUT` | `/account` | write | Upsert the install's ACME account. `directory_url` https-validated; `eab_hmac_b64` write-only (omit to leave unchanged). On an appliance whose active Web UI certificate came from Let's Encrypt, changing the directory URL or EAB binding also needs `admin` on `appliance` (the account renews that certificate). Changing the directory URL also drops the stored EAB HMAC and the old key ID (both belong to the old CA) unless a new HMAC is sent, and the audit row carries `eab_hmac_cleared` / `eab_kid_cleared`. Host case, an explicit `:443` and a trailing slash do not count as a change. |
 | `DELETE` | `/account` | delete | 204. Orders cascade (`ON DELETE CASCADE`). Also needs `admin` on `appliance` while the account renews an active Let's Encrypt Web UI certificate. |
 | `POST` | `/preview` | read | Body `domains[]`. Returns one `ACMEDomainResolution` per domain — whether the name is auto-solvable, and how (`managed` boolean + `zone_name` / `record_name` / `driver`). No mutation; safe to call before `/issue`. |
 | `POST` | `/issue` | write | Body `domains[]` + `challenge_type` (`dns-01` default, or `http-01`; `tls-alpn-01` → 422) + optional `dns_provider` + `allow_manual` + `activate` (default `true`: make the issued cert the Web UI certificate, which also needs `admin` on `appliance`). Creates a `pending` order + enqueues the task. 201. Requires an account to exist first. |

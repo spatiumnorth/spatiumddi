@@ -273,6 +273,7 @@ UMBRELLA_ALL_ON=(
     --set api.serviceControlRBAC.enabled=true
     --set api.upgradeOrchestratorRBAC.enabled=true
     --set api.applianceHostMounts.enabled=true
+    --set api.tlsListener.enabled=true
     --set frontend.tls.enabled=true
     --set redis.auth.enabled=true
 )
@@ -543,6 +544,7 @@ APPLIANCE_CP_HARD=(
     --set frontend.hostNetwork=true
     --set api.service.trafficDistribution=PreferSameNode
     --set api.service.nodeLocal=true
+    --set api.tlsListener.enabled=true
     --set api.autoscaling.enabled=false
 )
 for n in 1 3; do
@@ -1300,6 +1302,91 @@ python3 "$ROOT/.github/scripts/chart-dns-agent-service.py" --require \
     --expect-annotation metallb.universe.tf/loadBalancerIPs=10.0.0.53 \
     --expect-annotation metallb.universe.tf/address-pool=default \
     "$OUT/umbrella-dns-agent-lb.yaml" || failures=$((failures + 1))
+# #4175 — a DNS entry with replicas > 1 plus every per-entry placement knob.
+# One render so kubeconform checks the shapes; the grep below asserts them,
+# and that an entry left at the default still renders replicas: 1 with no
+# required anti-affinity, spread or PDB.
+render umbrella-agent-replicas "$UMBRELLA" \
+    --set dnsAgents.enabled=true --set dnsAgents.agentKey.value=x \
+    --set dhcpAgents.enabled=true --set dhcpAgents.agentKey.value=x \
+    --set-json 'dnsAgents.servers=[{"name":"ns","group":"Edge Group","replicas":3,"requiredAntiAffinity":true,"groupLabel":true,"podDisruptionBudget":{"enabled":true},"topologySpreadConstraints":[{"maxSkew":1,"topologyKey":"topology.kubernetes.io/zone","whenUnsatisfiable":"ScheduleAnyway"}],"service":{"type":"LoadBalancer"}},{"name":"solo","podDisruptionBudget":{"enabled":true}}]' \
+    --set-json 'dhcpAgents.servers=[{"name":"d1","requiredAntiAffinity":true,"groupLabel":true}]'
+echo "── agent replicas (umbrella, #4175)"
+python3 - "$OUT/umbrella-agent-replicas.yaml" <<'PY' || failures=$((failures + 1))
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+bad = []
+sts = {d["metadata"]["labels"]["app.kubernetes.io/instance-name"]: d for d in docs
+       if d["kind"] == "StatefulSet" and d["metadata"]["labels"].get("app.kubernetes.io/component") in ("dns-agent", "dhcp-agent")}
+ns, solo, d1 = sts["ns"], sts["solo"], sts["d1"]
+if ns["spec"]["replicas"] != 3:
+    bad.append(f"ns replicas {ns['spec']['replicas']} != 3")
+if solo["spec"]["replicas"] != 1:
+    bad.append("an entry with no replicas must render replicas: 1")
+pa = ns["spec"]["template"]["spec"]["affinity"]["podAntiAffinity"]
+req = pa.get("requiredDuringSchedulingIgnoredDuringExecution") or []
+if len(req) != 1 or req[0]["labelSelector"]["matchLabels"].get("app.kubernetes.io/instance-name") != "ns":
+    bad.append(f"ns required anti-affinity not scoped to the entry: {req}")
+if "preferredDuringSchedulingIgnoredDuringExecution" not in pa:
+    bad.append("ns lost the chart's preferred anti-affinity")
+if "requiredDuringSchedulingIgnoredDuringExecution" in solo["spec"]["template"]["spec"]["affinity"]["podAntiAffinity"]:
+    bad.append("solo got a required anti-affinity it did not ask for")
+tsc = ns["spec"]["template"]["spec"].get("topologySpreadConstraints") or []
+if len(tsc) != 1 or tsc[0]["labelSelector"]["matchLabels"].get("app.kubernetes.io/instance-name") != "ns":
+    bad.append(f"ns topologySpreadConstraints not scoped to the entry: {tsc}")
+if "topologySpreadConstraints" in solo["spec"]["template"]["spec"]:
+    bad.append("solo rendered topologySpreadConstraints")
+if ns["spec"]["template"]["metadata"]["labels"].get("spatiumddi.org/agent-group") != "Edge-Group":
+    bad.append("ns pods lack the sanitised group label")
+if "spatiumddi.org/agent-group" in solo["spec"]["template"]["metadata"]["labels"]:
+    bad.append("solo got a group label it did not ask for")
+if "spatiumddi.org/agent-group" not in d1["spec"]["template"]["metadata"]["labels"]:
+    bad.append("dhcp d1 lacks the group label")
+envs = {e["name"]: e for e in ns["spec"]["template"]["spec"]["containers"][0]["env"]}
+if envs["SERVER_NAME"]["valueFrom"]["fieldRef"]["fieldPath"] != "metadata.name":
+    bad.append("SERVER_NAME is no longer the pod name, so replicas would collide")
+if len(ns["spec"]["volumeClaimTemplates"]) != 2:
+    bad.append("ns replicas must each get their own claims via volumeClaimTemplates")
+# Agent PDBs only: #1250 gives the multi-replica control-plane workloads
+# (api / worker / frontend) their own budgets in the same render.
+pdbs = [d for d in docs if d["kind"] == "PodDisruptionBudget"
+        and d["metadata"].get("labels", {}).get("app.kubernetes.io/component") in ("dns-agent", "dhcp-agent")]
+if len(pdbs) != 1:
+    bad.append(f"expected exactly 1 agent PDB (ns only; solo is single-replica), got {[p['metadata']['name'] for p in pdbs]}")
+else:
+    p = pdbs[0]
+    if p["spec"].get("maxUnavailable") != 1:
+        bad.append("PDB maxUnavailable != 1")
+    if p["spec"]["selector"]["matchLabels"].get("app.kubernetes.io/instance-name") != "ns":
+        bad.append("PDB selector is not scoped to the entry")
+for b in bad:
+    print("   FAIL:", b, file=sys.stderr)
+if not bad:
+    print("   ok: #4175 replicas / placement / PDB / group label shapes")
+sys.exit(1 if bad else 0)
+PY
+echo "── negative controls: agent replicas (#4175)"
+neg4175() { # label expected-message [helm args...]
+    local label="$1" msg="$2"; shift 2
+    local out
+    if out="$(helm template neg "$UMBRELLA" --kube-version "$K8S_VERSION" "$@" 2>&1)"; then
+        echo "   FAIL: #4175 $label rendered" >&2; failures=$((failures + 1))
+    elif printf '%s' "$out" | grep -q "$msg"; then
+        echo "   ok: #4175 $label refused"
+    else
+        echo "   FAIL: #4175 $label failed for another reason:" >&2
+        printf '%s\n' "$out" | tail -3 >&2; failures=$((failures + 1))
+    fi
+}
+neg4175 "dhcp replicas 2" "Kea HA needs exactly two peers" \
+    --set dhcpAgents.enabled=true --set-json 'dhcpAgents.servers=[{"name":"d1","replicas":2}]'
+neg4175 "dns replicas 0" "replicas must be an integer >= 1" \
+    --set dnsAgents.enabled=true --set-json 'dnsAgents.servers=[{"name":"ns","replicas":0}]'
+neg4175 "dns replicas 1.5" "replicas must be an integer >= 1" \
+    --set dnsAgents.enabled=true --set-json 'dnsAgents.servers=[{"name":"ns","replicas":1.5}]'
+neg4175 "dns replicas string" "replicas must be an integer >= 1" \
+    --set dnsAgents.enabled=true --set-json 'dnsAgents.servers=[{"name":"ns","replicas":"3"}]'
+
 # #3229 — a DNS agent server with no service.type must render ClusterIP, and
 # a DHCP agent likewise: a LoadBalancer default is a hostPort-53 svclb pod on
 # k3s that captures the node's own 127.0.0.53 resolver. Explicit
@@ -1674,26 +1761,57 @@ render metallb-all-on "$METALLB" "${METALLB_ALL_ON[@]}"
 # purpose (see the script's docstring).
 python3 "$ROOT/.github/scripts/chart-webhooks-fail-open.py" "$OUT/metallb-all-on.yaml" --require \
     || failures=$((failures + 1))
-# BGP mode (#566 D1) — the supervisor flips ``frrk8s.enabled`` on together
+# BGP mode (#566 D1) — the supervisor flips ``frrk8s.external`` on together
 # with ``bgp.enabled`` the moment a peer is configured, so this shape reaches
 # real appliances and has to be rendered. The two frr-k8s workloads are
-# exempted from the seccomp check ONLY: the frr-k8s 0.0.21 subchart exposes no
-# pod-securityContext knob, so no values override can supply a profile.
+# exempted from the seccomp check ONLY: the frr-k8s chart (its own dependency
+# since #2245) exposes no pod-securityContext knob, so no values override can
+# supply a profile.
 # Exempting them by name is strictly better than not rendering the chart,
 # which is how their missing priority class and BestEffort QoS survived #965.
-# The same subchart gives its four ``cp-*`` init containers no resources knob
-# either (#3208), so the init-resources check exempts frr-k8s by name too.
-POSTURE_ARGS="--require-priority --allow-no-seccomp frr-k8s,frr-k8s-statuscleaner --allow-no-init-resources frr-k8s"
+# frr-k8s >= 0.0.23 does carry a resources knob for its four ``cp-*`` init
+# containers (#3208 exempted the 0.0.21 chart, which had none), so no
+# init-resources exemption is needed here any more.
+POSTURE_ARGS="--require-priority --allow-no-seccomp frr-k8s,frr-k8s-statuscleaner"
 # One peer, because the API refuses BGP mode without one: without it this
 # render held no BGPPeer at all, so the CR every BGP appliance carries was
 # never schema-checked.
 METALLB_BGP=(
-    --set metallb.frrk8s.enabled=true
+    --set metallb.frrk8s.external=true
     --set metallb.bgp.peers[0].myASN=64512
     --set metallb.bgp.peers[0].peerASN=64513
     --set metallb.bgp.peers[0].peerAddress=10.0.0.1
 )
 render metallb-bgp "$METALLB" "${METALLB_ALL_ON[@]}" "${METALLB_BGP[@]}"
+# #2245 — the frr-k8s status cleaner is a hostNetwork single-replica Deployment
+# that binds the webhook port, so a surge rollout never schedules on one node
+# and ``helm upgrade --wait`` times out. --retire-first fails closed if the
+# render has no status cleaner. The negative control turns exactly the
+# status cleaner's ``maxSurge: 0`` into a surge (a ``/a/,/b/d`` range would
+# re-open at the next Deployment's ``strategy:`` and eat the rest of the
+# render), and runs WITHOUT --retire-first, so the refusal has to come from
+# the hostNetwork rule itself rather than from the component allowlist.
+echo "── frr-k8s status cleaner retires first (metallb, #2245)"
+python3 "$ROOT/.github/scripts/chart-rollout-strategy.py" --retire-first statuscleaner \
+    "$OUT/metallb-bgp.yaml" || failures=$((failures + 1))
+sed 's/^      maxSurge: 0$/      maxSurge: 1/' "$OUT/metallb-bgp.yaml" \
+    > "$OUT/neg-statuscleaner-strategy.yaml"
+if [ "$(grep -c '^kind: ' "$OUT/neg-statuscleaner-strategy.yaml")" != \
+    "$(grep -c '^kind: ' "$OUT/metallb-bgp.yaml")" ] \
+    || cmp -s "$OUT/metallb-bgp.yaml" "$OUT/neg-statuscleaner-strategy.yaml"; then
+    echo "   FAIL: the negative control did not change only the status cleaner's strategy" >&2
+    failures=$((failures + 1))
+elif neg_out="$(python3 "$ROOT/.github/scripts/chart-rollout-strategy.py" \
+    "$OUT/neg-statuscleaner-strategy.yaml" 2>&1)"; then
+    echo "   FAIL: chart-rollout-strategy.py accepted a hostNetwork status cleaner that surges" >&2
+    failures=$((failures + 1))
+elif grep -q 'statuscleaner: a hostNetwork Deployment' <<<"$neg_out"; then
+    echo "   ok: refused a hostNetwork status cleaner that surges"
+else
+    echo "   FAIL: the status cleaner was refused, but not by the hostNetwork rule:" >&2
+    echo "$neg_out" >&2
+    failures=$((failures + 1))
+fi
 POSTURE_ARGS=""
 coverage "$METALLB" "${METALLB_ALL_ON[@]}" "${METALLB_BGP[@]}"
 
@@ -1851,6 +1969,79 @@ for case in "1:false:unset" "1:true:true" "1:false:false" "3:true:unset" "3:true
         echo "   FAIL: #3204 instances=$inst enablePDB=$set rendered '$got', want $want" >&2
         failures=$((failures + 1))
     fi
+done
+# #1250 — PodDisruptionBudgets + backend container securityContexts.
+# PDBs must be maxUnavailable (a minAvailable one blocks drains on a one-pod
+# workload, #3204) and absent while a workload cannot have two pods.
+echo "── PDBs and container securityContexts (#1250)"
+pdb_check() { # label expected-"kind:name,..." [helm args...]
+    local label="$1" want="$2"; shift 2
+    local out got
+    out="$(helm template pdb "$UMBRELLA" --kube-version "$K8S_VERSION" "$@")" || {
+        echo "   FAIL: #1250 $label did not render" >&2; failures=$((failures + 1)); return; }
+    got="$(printf '%s' "$out" | python3 -c '
+import sys, yaml
+names = []
+for d in yaml.safe_load_all(sys.stdin):
+    if d and d.get("kind") == "PodDisruptionBudget":
+        sp = d["spec"]
+        if "minAvailable" in sp or "maxUnavailable" not in sp:
+            print("BAD:" + d["metadata"]["name"]); sys.exit(0)
+        names.append(d["metadata"]["name"].rsplit("-", 1)[-1])
+print(",".join(sorted(names)))')"
+    if [ "$got" = "$want" ]; then
+        echo "   ok: #1250 $label PDBs [$got]"
+    else
+        echo "   FAIL: #1250 $label rendered PDBs '$got', want '$want'" >&2; failures=$((failures + 1))
+    fi
+}
+pdb_check "defaults (2 replicas each)" "api,frontend,worker"
+pdb_check "one replica everywhere" "" --set api.autoscaling.enabled=false --set api.replicas=1 \
+    --set worker.replicas=1 --set frontend.replicas=1
+pdb_check "worker opted out" "api,frontend" --set worker.podDisruptionBudget.enabled=false
+pdb_check "api scales from 1 under the HPA" "frontend,worker" --set api.autoscaling.minReplicas=1
+for plat in kubernetes openshift; do
+    helm template sc "$UMBRELLA" --kube-version "$K8S_VERSION" --set global.platform=$plat \
+        --set worker.netRawCapability=true > "$OUT/umbrella-sc-$plat.yaml" || failures=$((failures + 1))
+    python3 - "$OUT/umbrella-sc-$plat.yaml" $plat <<'PY' || failures=$((failures + 1))
+import sys, yaml
+plat = sys.argv[2]
+bad = []
+for d in yaml.safe_load_all(open(sys.argv[1])):
+    if not d or d.get("kind") not in ("Deployment", "Job"):
+        continue
+    name = d["metadata"]["name"]
+    for c in d["spec"]["template"]["spec"]["containers"]:
+        sc = c.get("securityContext") or {}
+        caps = sc.get("capabilities") or {}
+        if name.endswith(("-beat", "-migrate")) or "migrate" in name:
+            if not (sc.get("runAsNonRoot") and sc.get("allowPrivilegeEscalation") is False
+                    and caps.get("drop") == ["ALL"]):
+                bad.append(f"{plat}: {name} is not fully hardened: {sc}")
+        elif name.endswith(("-api", "-worker")):
+            if plat == "kubernetes":
+                if not sc.get("runAsNonRoot") or sc.get("runAsUser") != 1000:
+                    bad.append(f"{plat}: {name} lacks runAsNonRoot/runAsUser 1000: {sc}")
+                # no_new_privs would disable the nmap/tcpdump file capabilities
+                if sc.get("allowPrivilegeEscalation") is False or "ALL" in (caps.get("drop") or []):
+                    bad.append(f"{plat}: {name} breaks the file capabilities: {sc}")
+                if "NET_RAW" in (caps.get("drop") or []) or "NET_BIND_SERVICE" in (caps.get("drop") or []):
+                    bad.append(f"{plat}: {name} drops a capability nmap/tcpdump need")
+                if name.endswith("-api") and caps.get("add"):
+                    bad.append(f"{plat}: api adds capabilities {caps}")
+                if name.endswith("-worker") and caps.get("add") != ["NET_RAW"]:
+                    bad.append(f"{plat}: worker lost its opt-in NET_RAW (#3952): {caps}")
+            else:
+                if "runAsUser" in sc or "runAsGroup" in sc:
+                    bad.append(f"{plat}: {name} pins a uid the restricted SCC refuses")
+        if plat == "openshift" and ("runAsUser" in sc or "runAsGroup" in sc):
+            bad.append(f"{plat}: {name} pins a uid the restricted SCC refuses")
+for b in bad:
+    print("   FAIL: #1250", b, file=sys.stderr)
+if not bad:
+    print(f"   ok: #1250 container securityContexts ({plat})")
+sys.exit(1 if bad else 0)
+PY
 done
 neg3209() { # label expected-message [helm args...]
     local label="$1" msg="$2"; shift 2

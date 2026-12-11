@@ -21,6 +21,7 @@
  * + backend ``require_module`` both gate it).
  */
 
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { useState } from "react";
 import {
   useInfiniteQuery,
@@ -57,6 +58,7 @@ import {
   handleApprovalQueued,
 } from "@/lib/approvalQueue";
 import { featureModulesApi } from "@/lib/api";
+import { plainText } from "@/lib/requestWords";
 import { usePermissions } from "@/hooks/usePermissions";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
@@ -66,7 +68,7 @@ import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { ShieldAlert, AlertTriangle } from "lucide-react";
 import { BreakGlassModal } from "./BreakGlassModal";
-import { ListEmpty } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { FormError } from "@/components/ui/form-error";
 
 const inputCls =
@@ -198,14 +200,30 @@ function DecisionModal({
   const [note, setNote] = useState("");
   const [confirmed, setConfirmed] = useState(mode === "reject");
   const [error, setError] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
 
   const mutation = useMutation({
     mutationFn: () =>
       mode === "approve"
         ? changeRequestsApi.approve(cr.id, note || undefined)
         : changeRequestsApi.reject(cr.id, note || undefined),
-    onSuccess: () => {
+    onSuccess: (done) => {
       qc.invalidateQueries({ queryKey: ["change-requests"] });
+      // An approval that could not run answers 200 with the request in state
+      // "failed" (#2911). Say so, with the reason, instead of closing as if it
+      // had executed (#5140; the Requests page does the same, #3246).
+      if (mode === "approve" && done.state === "failed") {
+        const reason = done.error?.trim()
+          ? plainText(done.error.trim())
+          : "no reason was recorded";
+        setError(
+          `Approved, but it could not be executed: ${reason}${
+            /[.!?]$/.test(reason) ? "" : "."
+          } The request is now marked failed.`,
+        );
+        setFailed(true);
+        return;
+      }
       onClose();
     },
     onError: (err) => {
@@ -285,12 +303,12 @@ function DecisionModal({
 
         <div className="flex justify-end gap-2">
           <HeaderButton variant="secondary" onClick={onClose}>
-            Cancel
+            {failed ? "Close" : "Cancel"}
           </HeaderButton>
           <HeaderButton
             variant={mode === "approve" ? "primary" : "destructive"}
             icon={mode === "approve" ? Check : ThumbsDown}
-            disabled={!confirmed || mutation.isPending}
+            disabled={!confirmed || mutation.isPending || failed}
             onClick={() => {
               setError(null);
               mutation.mutate();
@@ -314,7 +332,7 @@ function RequestRow({
   cr,
   canApprove,
   canCancel,
-  scopeChanged,
+  scopeChanged: scopeChangedHere,
   onDecide,
   onCancel,
 }: {
@@ -326,6 +344,24 @@ function RequestRow({
   onCancel: (cr: ChangeRequest) => void;
 }) {
   const isPending = cr.state === "pending";
+  // The list is cheap and does not preview (#5142); the single GET reports
+  // scope drift, so each approvable pending row asks it once the list is drawn
+  // and Approve waits ("Checking…") for the answer. A reload or another
+  // approver sees the drift too; the page's own memory covers the press itself.
+  const needsDriftCheck = isPending && canApprove && cr.can_approve;
+  const drift = useQuery({
+    queryKey: ["change-request-drift", cr.id],
+    queryFn: () => changeRequestsApi.get(cr.id),
+    enabled: needsDriftCheck,
+    staleTime: 0,
+    gcTime: 0,
+  });
+  const checking = needsDriftCheck && drift.isPending;
+  const driftReason = drift.data?.approve_blocked_reason ?? "";
+  const scopeChanged =
+    scopeChangedHere ||
+    (cr.approve_blocked_reason ?? "").startsWith(SCOPE_CHANGED_PREFIX) ||
+    driftReason.startsWith(SCOPE_CHANGED_PREFIX);
   return (
     <tr className="border-b align-top">
       <td className="px-3 py-2">
@@ -378,18 +414,20 @@ function RequestRow({
                 <HeaderButton
                   variant="primary"
                   icon={Check}
-                  disabled={!cr.can_approve || scopeChanged}
+                  disabled={!cr.can_approve || scopeChanged || checking}
                   title={
                     scopeChanged
                       ? SCOPE_CHANGED_NOTE
-                      : cr.can_approve
-                        ? undefined
-                        : (cr.approve_blocked_reason ??
-                          "You cannot approve this")
+                      : checking
+                        ? "Checking whether the change's scope still matches…"
+                        : cr.can_approve
+                          ? undefined
+                          : (cr.approve_blocked_reason ??
+                            "You cannot approve this")
                   }
                   onClick={() => onDecide(cr, "approve")}
                 >
-                  Approve
+                  {checking ? "Checking…" : "Approve"}
                 </HeaderButton>
                 <HeaderButton
                   variant="destructive"
@@ -523,6 +561,10 @@ function PolicyEditor({
     queryKey: ["change-requests", "policies", "gateable"],
     queryFn: () => changeRequestsApi.gateablePairs(),
   });
+  // A failed read with no earlier answer leaves the list unknown (#5228): say
+  // so, and hold Save for a new policy. A failed refetch over an answer
+  // already held keeps that answer, so it neither warns nor holds Save.
+  const gateableUnread = gateable.data === undefined;
   const actionOptions = [
     ...new Set([
       ...(gateable.data ?? []).map((p) => p.action),
@@ -665,9 +707,10 @@ function PolicyEditor({
               onChange={(e) => setMinCount(e.target.value)}
             />
             <p className="text-[11px] text-muted-foreground/80">
-              Blank = require approval regardless of count. A single delete
-              counts as 1 row, so a threshold above 1 only applies to bulk
-              operations.
+              Blank = require approval regardless of count. Every operation is
+              gated one row at a time, so a threshold of 1 holds every operation
+              and a threshold above 1 holds nothing yet; bulk operations do not
+              pass a row count.
             </p>
           </div>
           <div className="space-y-1">
@@ -711,6 +754,15 @@ function PolicyEditor({
           </span>
         </label>
 
+        {gateable.isError && gateableUnread && (
+          <FormError>
+            <ListReadError
+              error={gateable.error}
+              what="the actions a policy can gate"
+              className="text-inherit"
+            />
+          </FormError>
+        )}
         {error && <FormError>{error}</FormError>}
 
         <div className="flex justify-end gap-2">
@@ -719,7 +771,7 @@ function PolicyEditor({
           </HeaderButton>
           <HeaderButton
             variant="primary"
-            disabled={mutation.isPending}
+            disabled={mutation.isPending || (!existing && gateableUnread)}
             onClick={() => {
               setError(null);
               // Never swap a TTL the server would refuse for a default (#4911).
@@ -850,7 +902,17 @@ function PoliciesTab() {
                     {p.resource_type}
                   </td>
                   <td className="px-3 py-2 font-mono text-xs">{p.action}</td>
-                  <td className="px-3 py-2">{p.min_count ?? "always"}</td>
+                  <td className="px-3 py-2">
+                    {p.min_count ?? "always"}
+                    {p.min_count != null && p.min_count > 1 && (
+                      <span
+                        className="ml-1.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-400"
+                        title="Operations are gated one row at a time, so a threshold above 1 matches nothing."
+                      >
+                        matches nothing
+                      </span>
+                    )}
+                  </td>
                   <td className="px-3 py-2">{p.ttl_hours}h</td>
                   <td className="px-3 py-2">
                     {p.enabled ? (
@@ -1083,18 +1145,26 @@ export function ChangeRequestsPage() {
               request — a different operator holding{" "}
               <span className="font-mono">approve,change_request</span> plus the
               operation's own permission approves, and it executes under the
-              approver's identity after a stale-state re-check.
+              approver's identity after a stale-state re-check. A permanent
+              delete (subnet, block, space, DNS zone, DHCP scope), a DHCP server
+              group delete or a Trash purge needs an approver who is a
+              superadmin, as does a change to the approval workflow itself; the
+              row's Approve says so when it is disabled.
             </p>
           </div>
         </div>
 
-        <div className="flex gap-1 border-b">
+        <div
+          className="flex gap-1 border-b"
+          {...tabListProps("Change request sections")}
+        >
           {(["queue", "history", isSuperadmin ? "policies" : null] as const)
             .filter((t): t is "queue" | "history" | "policies" => t !== null)
             .map((t) => (
               <button
                 key={t}
                 type="button"
+                {...tabButtonProps(tab === t)}
                 onClick={() => setTab(t)}
                 className={cn(
                   "border-b-2 px-3 py-1.5 text-sm capitalize",

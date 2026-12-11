@@ -407,6 +407,7 @@ function PlanFormPanel() {
             <div className="flex items-center gap-1 text-xs">
               <button
                 type="button"
+                aria-pressed={effectiveSource === "uploaded"}
                 onClick={() => setSourceMode("uploaded")}
                 className={cn(
                   "rounded-l-md border px-2 py-0.5",
@@ -419,6 +420,7 @@ function PlanFormPanel() {
               </button>
               <button
                 type="button"
+                aria-pressed={effectiveSource === "url"}
                 onClick={() => setSourceMode("url")}
                 className={cn(
                   "rounded-r-md border border-l-0 px-2 py-0.5",
