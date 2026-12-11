@@ -19,7 +19,7 @@ reason ``c8e2a5f71d39`` gives for ``secret_expiring``: deleting the rule is
 final. The downgrade leaves the rule alone.
 
 Revision ID: e6b1d8a47c25
-Revises: a7d3f9c1e268
+Revises: d7a3b9c15e48
 Create Date: 2026-12-07 12:00:00.000000
 """
 
@@ -30,7 +30,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "e6b1d8a47c25"
-down_revision = "a7d3f9c1e268"
+down_revision = "d7a3b9c15e48"
 branch_labels = None
 depends_on = None
 

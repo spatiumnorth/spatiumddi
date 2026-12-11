@@ -150,6 +150,7 @@ from app.services.appliance.cluster_dns_group import (
     promote_dns_group_refusal,
 )
 from app.services.appliance.firewall import firewall_bundle
+from app.services.appliance.firewall_lint import sanitize_firewall_extra
 from app.services.appliance.group_names import group_name_problem
 from app.services.appliance.k3s_cert_rotation import (
     settle_and_grant as settle_and_grant_k3s_cert_rotation,
@@ -408,8 +409,27 @@ def _hash_code(code: str) -> str:
     return hashlib.sha256(code.encode("ascii")).hexdigest()
 
 
+_LOOPBACK_PEERS = frozenset({"127.0.0.1", "::1"})
+
+
 def _client_ip(request: Request) -> str | None:
-    return request.client.host if request.client else None
+    """The supervisor's address.
+
+    The api pod's TLS sidecar (#4430, ``api.tlsListener``) reaches the app over
+    the pod's loopback, so the TCP peer is 127.0.0.1 for a supervisor that came
+    in over TLS. Only a process in the pod's own network namespace can be that
+    peer, and the sidecar OVERWRITES ``X-Forwarded-For`` with the address it
+    accepted the connection from, so that header is believed from a loopback
+    peer and from nobody else (uvicorn runs with ``--no-proxy-headers``).
+    """
+    if request.client is None:
+        return None
+    host = request.client.host
+    if host in _LOOPBACK_PEERS:
+        forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        if forwarded:
+            return forwarded
+    return host
 
 
 # #272 Phase 1 — self-bootstrap path for the control-plane appliance.
@@ -4088,6 +4108,10 @@ async def firewall_render_inputs(db: DB, row: Appliance) -> dict[str, Any]:
     }
 
 
+# appliance id -> sha256 of the firewall_extra a skipped-lines warning was logged for.
+_FIREWALL_EXTRA_WARNED: dict[str, str] = {}
+
+
 async def _build_role_assignment(db: DB, row: Appliance) -> SupervisorRoleAssignment:
     """Resolve the assigned roles + group identities for a supervisor
     heartbeat response. Best-effort — a missing group falls through
@@ -4172,6 +4196,22 @@ async def _build_role_assignment(db: DB, row: Appliance) -> SupervisorRoleAssign
     if lg_role_assigned:
         lg_agent_key = app_settings.lg_agent_key or None
 
+    # #5478 — a stored line nft refuses would fail the host's ``nft -c`` and be
+    # re-sent on every heartbeat; leave it out of what the node renders (the
+    # admin read model keeps showing the stored text) and say why.
+    firewall_extra, refused = sanitize_firewall_extra(row.firewall_extra)
+    if refused:
+        # Once per stored value, not once per heartbeat (a node beats every
+        # few seconds and the value stays the same until an admin edits it).
+        stamp = hashlib.sha256((row.firewall_extra or "").encode()).hexdigest()
+        if _FIREWALL_EXTRA_WARNED.get(str(row.id)) != stamp:
+            _FIREWALL_EXTRA_WARNED[str(row.id)] = stamp
+            logger.warning(
+                "firewall_extra_lines_skipped",
+                appliance_id=str(row.id),
+                findings=[f"line {f.line}: {f.message}" for f in refused],
+            )
+
     return SupervisorRoleAssignment(
         roles=assigned_roles,
         dns_group_id=row.assigned_dns_group_id,
@@ -4183,7 +4223,7 @@ async def _build_role_assignment(db: DB, row: Appliance) -> SupervisorRoleAssign
         dhcp_network_mode=dhcp_network_mode,
         dhcp_agent_key=dhcp_agent_key,
         lg_agent_key=lg_agent_key,
-        firewall_extra=row.firewall_extra,
+        firewall_extra=firewall_extra,
         kubeapi_expose_cidrs=list(row.kubeapi_expose_cidrs or []),
         dns_encrypted_tcp_ports=dns_encrypted_tcp_ports,
         dns_encrypted_udp_ports=dns_encrypted_udp_ports,
@@ -5709,10 +5749,11 @@ async def update_appliance_roles(
     if body.firewall_extra is not None:
         # #285 Phase 3d — lint ONLY the delta (this PATCH carries a new
         # firewall_extra), so a pre-3d value that predates the grammar is
-        # never retro-rejected. Hard-422 only on genuinely dangerous patterns
-        # (nft-injection chars / unbalanced braces / drop-22); grammar nits
-        # are advisory warnings surfaced in the preview, and `nft -c -f` on
-        # the host is the final syntax authority.
+        # never retro-rejected. Hard-422 on genuinely dangerous patterns
+        # (nft-injection chars / drop-or-reject of 22) and on lines nft itself
+        # refuses (bad port / address / braces / quotes, text after a
+        # comment); grammar nits are advisory warnings surfaced in the
+        # preview, and `nft -c -f` on the host is the final syntax authority.
         from app.services.appliance.firewall_lint import errors, lint_firewall_extra
 
         fw_errors = errors(lint_firewall_extra(body.firewall_extra))

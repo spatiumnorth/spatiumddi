@@ -288,6 +288,8 @@ class HttpsPutDestination(BackupDestination):
         ),
     )
 
+    unused_secrets_when = (("auth", "none", "none", ("credential",)),)
+
     def unused_secret_fields(self, config: dict[str, Any]) -> frozenset[str]:
         # Auth ``none`` sends no credential; one left stored would be
         # carried silently and come back into use if auth is switched
@@ -448,7 +450,8 @@ class HttpsPutDestination(BackupDestination):
         scheduled run's retention step into a failed run. The places
         where "no listing" genuinely changes the answer — the restore
         drill and pull-mode download — check ``write_only`` and say so
-        explicitly instead of inferring it from emptiness.
+        explicitly instead of inferring it from emptiness. So does the
+        ``GET /backup/targets/{id}/archives`` route (409, #5435).
         """
         return []
 

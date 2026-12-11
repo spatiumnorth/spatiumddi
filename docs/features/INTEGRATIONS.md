@@ -64,7 +64,7 @@ Admin page at `/kubernetes` ships a complete setup guide (expand the **Setup Gui
 
 - Namespace
 - ServiceAccount
-- ClusterRole (read-only — `nodes`, `services`, `ingresses`, `pods`, `endpoints`, `namespaces`)
+- ClusterRole (read-only — `nodes`, `services`, `namespaces`, `pods` in the core group; `ingresses`, `servicecidrs` in `networking.k8s.io`)
 - ClusterRoleBinding
 - Secret (token-typed ServiceAccount token)
 
