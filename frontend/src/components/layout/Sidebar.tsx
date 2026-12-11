@@ -428,23 +428,32 @@ export function Sidebar({
         {/* Nav */}
         <nav className="flex-1 overflow-y-auto p-2 space-y-4">
           {tenantUser ? (
-            <NavSection
-              label="IPAM"
-              storageKey="sidebar-section-core-open"
-              collapsed={effectiveCollapsed}
-            >
-              {[
+            (() => {
+              // A tenant user whose roles can read none of the IPAM pages
+              // (a DNS-only editor) gets no IPAM heading at all, the way the
+              // Network / Tools / Reports sections hide when empty (#4263).
+              const tenantIpam = [
                 ...filterByModule(baseMainNav),
                 ...filterByModule(coreIpamNav),
-              ].map((item) => (
-                <NavItem
-                  key={item.to}
-                  {...item}
+              ];
+              if (tenantIpam.length === 0) return null;
+              return (
+                <NavSection
+                  label="IPAM"
+                  storageKey="sidebar-section-core-open"
                   collapsed={effectiveCollapsed}
-                  onNavigate={mobileOpen ? onMobileClose : undefined}
-                />
-              ))}
-            </NavSection>
+                >
+                  {tenantIpam.map((item) => (
+                    <NavItem
+                      key={item.to}
+                      {...item}
+                      collapsed={effectiveCollapsed}
+                      onNavigate={mobileOpen ? onMobileClose : undefined}
+                    />
+                  ))}
+                </NavSection>
+              );
+            })()
           ) : (
             <>
               <NavSection
