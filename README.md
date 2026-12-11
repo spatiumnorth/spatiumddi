@@ -269,7 +269,7 @@ Coming from a CalVer release (`2026.x`)? Read [Upgrading to 1.0.0](docs/deployme
 ## Project status
 
 - **1.0.0** shipped on 20 November 2026 as a stable release. Releases use SemVer from 1.0.0 on.
-- **1.0.1** shipped on 27 November 2026 and **1.0.2**, the current release, on 3 December 2026. `1.0.3-rc.1` is out. Fixes ship as 1.0.x patch releases.
+- **1.0.1** shipped on 27 November 2026, **1.0.2** on 3 December 2026 and **1.0.3**, the current release, on 11 December 2026. Fixes ship as 1.0.x patch releases.
 - **Next, 1.1.0**: BIND9 feature parity, DNS query-log filtering and export, DHCPv6 high availability, and appliance installer polish.
 - **After that, 1.2.0**: multi-tenancy (phase 1), remote sites with on-prem workers, staged changes with an explicit commit, and approval workflows for bulk operations.
 - **Planned, no milestone yet**: an official Terraform provider and Ansible collection.
