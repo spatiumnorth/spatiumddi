@@ -642,6 +642,12 @@ def _is_zone_exists(message: Any) -> bool:
     return _norm_error(message).startswith("zone already exists:")
 
 
+def _is_no_such_zone(message: Any) -> bool:
+    """True for the daemon's answer to a zone it does not hold."""
+    text = _norm_error(message)
+    return "no such zone" in text or "does not exist" in text
+
+
 def _qualified_name(zone_name: str, name: str) -> str:
     """Compose the bare (no trailing dot) FQDN Technitium expects for a
     record's ``domain`` param."""
@@ -2837,6 +2843,41 @@ class TechnitiumDriver(DriverBase):
             self._reconcile_zone_apex(token, bare, None, target)
             served = self._read_served_serials([bare]).get(bare)
         return served
+
+    def released_foreign_zones(self) -> list[str]:
+        """Refused zones (#1775) whose hand-made copy is gone from the daemon (#5460).
+
+        The refusal tells the operator to delete the zone in the Technitium
+        console, and that changes nothing in the bundle, so no re-apply would
+        follow. The sync loop asks here between polls and re-applies when this
+        is non-empty. An unreadable daemon returns an empty list: nothing is
+        retried on a guess.
+        """
+        if not self._disowned_zones:
+            return []
+        token = self._get_api_token()
+        if token is None:
+            return []
+        gone: list[str] = []
+        for bare in sorted(self._disowned_zones):
+            try:
+                body = self._call(
+                    token, "GET", "zones/records/get", {"domain": bare, "zone": bare}
+                ).json()
+            except (httpx.HTTPError, ValueError, RuntimeError) as exc:
+                log.warning("technitium_foreign_zone_unreadable", zone=bare, error=str(exc))
+                continue
+            if body.get("status") == "ok":
+                # ``zone=`` resolves to the nearest enclosing zone when the
+                # one asked for is gone (see ``_read_served_serials``).
+                response = body.get("response") or {}
+                resolved = str((response.get("zone") or {}).get("name") or bare)
+                if resolved.strip(".").lower() == bare:
+                    continue
+            elif not _is_no_such_zone(body.get("errorMessage")):
+                continue
+            gone.append(bare)
+        return gone
 
     def _read_served_serials(self, names: list[str]) -> dict[str, int]:
         token = self._get_api_token()

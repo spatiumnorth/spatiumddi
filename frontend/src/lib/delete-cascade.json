@@ -11,6 +11,7 @@
     "dns_acl": "ACLs",
     "dns_pool": "DNS pools",
     "dns_record": "DNS records",
+    "dns_scheduled_change": "scheduled record changes",
     "dns_server_options": "server options",
     "dns_tsig_key": "TSIG keys",
     "dns_view": "views",
@@ -23,6 +24,7 @@
     "multicast_membership": "multicast memberships",
     "ot_device": "OT devices",
     "ot_zone": "OT zones",
+    "subnet_hold": "subnet holds",
     "subnet_plan": "subnet plans",
     "vlan_mapping": "VLAN mappings"
   },
@@ -83,7 +85,12 @@
     "ip_space": {
       "root": "ip_space",
       "includes": ["ip_block"],
-      "tables": ["subnet_plan", "vlan_mapping", "av_reserved_range"],
+      "tables": [
+        "subnet_plan",
+        "vlan_mapping",
+        "av_reserved_range",
+        "subnet_hold"
+      ],
       "extra": []
     },
     "multicast_group": {
@@ -104,7 +111,8 @@
         "dns_pool",
         "dns_zone_update_acl",
         "dnssec_key",
-        "acme_account"
+        "acme_account",
+        "dns_scheduled_change"
       ],
       "extra": []
     },
