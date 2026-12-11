@@ -436,6 +436,20 @@ def test_before_approval_a_new_certificate_is_pinned_again(server, tmp_path: Pat
     assert cp_tls.cert_sha256(cp_tls.load_pins(state)) == new.sha256
 
 
+def test_a_repin_before_the_ca_arrives_is_info_and_names_the_check_that_follows(
+    server, tmp_path: Path
+) -> None:
+    """A fresh install's seed takes this path once, by design (#4479 walk):
+    it is not a warning, and the line says what verifies the pin later."""
+    state = _pinned(server, tmp_path)
+    server.use(_leaf("control-plane.example"))
+    with _capture() as logs:
+        assert cp_tls.try_repin(state, server.url) is True
+    assert [e["event"] for e in logs] == ["supervisor.tls.repinned_before_approval"]
+    assert logs[0]["log_level"] == "info"
+    assert "supervisor.tls.pin_vouched" in logs[0]["detail"]
+
+
 def test_the_same_certificate_is_not_a_rotation(server, tmp_path: Path) -> None:
     state = _pinned(server, tmp_path)
     _approve(state, _ca())

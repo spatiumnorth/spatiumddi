@@ -20,7 +20,10 @@ const MALFORMED_REASONS: [keyof DNSBlockListFeedSkipped, string][] = [
   ["other", "of some other shape (a path, or a character a name cannot carry)"],
 ];
 
-function appliedNowhere(l: DNSBlockList): boolean {
+export function appliedNowhere(l: {
+  applied_group_ids?: string[] | null;
+  applied_view_ids?: string[] | null;
+}): boolean {
   return (
     (l.applied_group_ids?.length ?? 0) + (l.applied_view_ids?.length ?? 0) === 0
   );
@@ -51,6 +54,19 @@ export function blockedDomainsCaption(l: DNSBlockList): string {
   if (l.unapplied_warning)
     return "Domains added here are blocked by the servers of this list's groups that render a blocklist.";
   return "Domains added here are blocked by the DNS server.";
+}
+
+/** Caption of a list's Allow-list table (#5394): exceptions are applied only
+ *  while the list is enabled, and only on the servers of the groups and views
+ *  it is applied to, so only then do they promise "never blocked". */
+export function allowListCaption(l: DNSBlockList): string {
+  if (!l.enabled)
+    return "This list is disabled: domains added here are kept but are not allowed through until it is enabled, so an enabled list can still block them.";
+  if (appliedNowhere(l))
+    return "This list is applied to no group or view: domains added here are never blocked once it is, even if they match a blocked entry.";
+  if (l.unapplied_warning)
+    return "Domains added here are never blocked by the servers of this list's groups that render a blocklist, even if they match a blocked entry.";
+  return "Domains added here are never blocked on the servers of the groups and views this list is applied to, even if they match a blocked entry.";
 }
 
 /** What the refresh enforced and what it set aside, in plain words (#4037).
