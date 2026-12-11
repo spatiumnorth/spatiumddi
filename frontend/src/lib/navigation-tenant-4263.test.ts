@@ -29,4 +29,30 @@ describe("tenant users' navigation (#4263)", () => {
     expect(navEntryVisible(tenants!, () => false, canAll)).toBe(false);
     expect(navEntryVisible(tenants!, allOn, canAll)).toBe(true);
   });
+
+  it("hides a tenant entry the user's roles cannot read", () => {
+    // A DNS Editor in a tenant has no read on IP spaces, addresses or
+    // blocks, so none of the three IPAM pages may be offered (they would
+    // open to a 403).
+    const dnsOnly = (action: string, resource: string) =>
+      action === "read" && resource.startsWith("dns_");
+    const shown = ALL_NAV_DESTINATIONS.filter((d) =>
+      navEntryVisible(d, allOn, dnsOnly, true),
+    );
+    expect(shown).toEqual([]);
+
+    const spacesOnly = (action: string, resource: string) =>
+      action === "read" && resource === "ip_space";
+    expect(
+      ALL_NAV_DESTINATIONS.filter((d) =>
+        navEntryVisible(d, allOn, spacesOnly, true),
+      ).map((d) => d.to),
+    ).toEqual(["/ipam"]);
+  });
+
+  it("does not apply the tenant grant to users outside a tenant", () => {
+    const nothing = () => false;
+    const ipam = ALL_NAV_DESTINATIONS.find((d) => d.to === "/ipam");
+    expect(navEntryVisible(ipam!, allOn, nothing)).toBe(true);
+  });
 });

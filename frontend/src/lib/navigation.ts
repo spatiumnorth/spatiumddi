@@ -98,6 +98,10 @@ export interface NavEntry {
   /** Offered to a tenant user (#4263). Every other page reads install-wide
    *  data the API refuses them, so a tenant user's navigation is only these. */
   tenant?: boolean;
+  /** The grant a tenant user needs before ``tenant`` offers the entry
+   *  (#4263). Checked only for tenant users, so an install without tenants
+   *  draws exactly what it did before. */
+  tenantPermission?: [string, string];
 }
 
 export interface NavExternalEntry {
@@ -111,7 +115,14 @@ export interface NavExternalEntry {
 // sub-headings by family below.
 export const baseMainNav: NavEntry[] = [
   { label: "Dashboard", icon: LayoutDashboard, to: "/dashboard" },
-  { label: "IPAM", icon: Network, to: "/ipam", end: true, tenant: true },
+  {
+    label: "IPAM",
+    icon: Network,
+    to: "/ipam",
+    end: true,
+    tenant: true,
+    tenantPermission: ["read", "ip_space"],
+  },
   // #1068 — the two subsystems an install may legitimately not run. Both
   // ship enabled; an IPAM-only or single-subsystem install turns the
   // unused one off under Settings → Features and the anchor goes with it.
@@ -137,8 +148,20 @@ export const coreIpamNav: NavEntry[] = [
     to: "/ipam/nat",
     module: "ipam.nat",
   },
-  { label: "Stale IPs", icon: History, to: "/ipam/stale", tenant: true },
-  { label: "Subnet Planner", icon: Workflow, to: "/ipam/plans", tenant: true },
+  {
+    label: "Stale IPs",
+    icon: History,
+    to: "/ipam/stale",
+    tenant: true,
+    tenantPermission: ["read", "ip_address"],
+  },
+  {
+    label: "Subnet Planner",
+    icon: Workflow,
+    to: "/ipam/plans",
+    tenant: true,
+    tenantPermission: ["read", "ip_block"],
+  },
 ];
 
 // DNS-family children. "Domains" keeps its /admin/domains route — it's the
@@ -574,12 +597,21 @@ export const ALL_NAV_DESTINATIONS: NavDestination[] = NAV_SECTIONS.flatMap(
  *  is required so no caller (sidebar, command palette, the 404 page's quick
  *  links) can list an ``anyPermission`` entry without checking it. */
 export function navEntryVisible(
-  entry: Pick<NavEntry, "module" | "anyModule" | "anyPermission" | "tenant">,
+  entry: Pick<
+    NavEntry,
+    "module" | "anyModule" | "anyPermission" | "tenant" | "tenantPermission"
+  >,
   moduleEnabled: (id: string) => boolean,
   can: (action: string, resource: string) => boolean,
   tenantUser = false,
 ): boolean {
   if (tenantUser && !entry.tenant) return false;
+  if (
+    tenantUser &&
+    entry.tenantPermission &&
+    !can(entry.tenantPermission[0], entry.tenantPermission[1])
+  )
+    return false;
   if (entry.anyPermission && !entry.anyPermission.some(([a, r]) => can(a, r)))
     return false;
   if (entry.module && !moduleEnabled(entry.module)) return false;
@@ -590,7 +622,10 @@ export function navEntryVisible(
 
 /** Filter a nav list by the enabled feature modules. */
 export function filterNav<
-  T extends Pick<NavEntry, "module" | "anyModule" | "anyPermission" | "tenant">,
+  T extends Pick<
+    NavEntry,
+    "module" | "anyModule" | "anyPermission" | "tenant" | "tenantPermission"
+  >,
 >(
   items: T[],
   moduleEnabled: (id: string) => boolean,
