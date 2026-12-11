@@ -8964,14 +8964,12 @@ async def seed_dns_dga_alert_rule() -> None:
 # silence. Revisit if the responders surface is ever lifted out of the
 # gated router.
 #
-# Deliberately NOT listed: ``cluster_dns_degraded`` (CoreDNS inside k3s,
-# nothing to do with the DNS subsystem SpatiumDDI serves),
-# ``server_unreachable`` (one rule spanning dns_server, dhcp_server AND
-# looking_glass_collector, so no single module owns it), and the
-# ``domain_*`` registrar rules (a Domain is a registrar/RDAP record that
-# outlives any zone we serve). The three ``dns_*_suspected`` rules and
-# ``rogue_ra`` are keyed to their own modules, which in turn require the
-# core module — so they resolve off either way.
+# Rule types that are deliberately NOT keyed to a feature module are listed in
+# ``_MODULE_EXEMPT_RULE_TYPES`` below, each group with its reason, and
+# ``test_alert_rule_type_modules_5360`` fails when a rule type is in neither
+# place (#5360). The three ``dns_*_suspected`` rules and ``rogue_ra`` are keyed
+# to their own modules, which in turn require the core module — so they
+# resolve off either way.
 _RULE_TYPE_MODULE: dict[str, str] = {
     RULE_TYPE_DHCP_POOL_EXHAUSTION: "core.dhcp",
     RULE_TYPE_DHCP_PACKETS_DROPPED: "core.dhcp",
@@ -8993,7 +8991,90 @@ _RULE_TYPE_MODULE: dict[str, str] = {
     RULE_TYPE_DNS_TUNNELING: "security.dns_threat",
     RULE_TYPE_DNS_BEACONING: "security.dns_threat",
     RULE_TYPE_DNS_DGA: "security.dns_threat",
+    # #5360 — the rest of the feature-owned rule types. Each is the rule type
+    # of a module whose scheduled jobs the same toggle already stops, so its
+    # stored rows would otherwise keep ageing into the rule's threshold.
+    RULE_TYPE_TLS_CERT_EXPIRING: "security.tls_certs",
+    RULE_TYPE_TLS_CERT_CHAIN_INVALID: "security.tls_certs",
+    RULE_TYPE_TLS_CERT_UNREACHABLE: "security.tls_certs",
+    RULE_TYPE_TLS_CERT_CHANGED: "security.tls_certs",
+    RULE_TYPE_TLS_CERT_ISSUER_CHANGED: "security.tls_certs",
+    RULE_TYPE_CIRCUIT_TERM_EXPIRING: "network.circuit",
+    RULE_TYPE_CIRCUIT_STATUS_CHANGED: "network.circuit",
+    RULE_TYPE_SERVICE_TERM_EXPIRING: "network.service",
+    RULE_TYPE_SERVICE_RESOURCE_ORPHANED: "network.service",
+    RULE_TYPE_ASN_HOLDER_DRIFT: "network.asn",
+    RULE_TYPE_ASN_WHOIS_UNREACHABLE: "network.asn",
+    RULE_TYPE_RPKI_ROA_EXPIRING: "network.asn",
+    RULE_TYPE_RPKI_ROA_EXPIRED: "network.asn",
+    RULE_TYPE_BGP_PREFIX_HIJACK: "network.asn",
+    RULE_TYPE_BGP_MORE_SPECIFIC: "network.asn",
+    RULE_TYPE_BGP_LG_SESSION_DOWN: "network.looking_glass",
+    RULE_TYPE_BGP_LG_RPKI_INVALID_ROUTE: "network.looking_glass",
+    RULE_TYPE_BGP_LG_UNEXPECTED_ORIGIN: "network.looking_glass",
+    RULE_TYPE_BGP_LG_MORE_SPECIFIC: "network.looking_glass",
+    RULE_TYPE_BGP_LG_ROUTE_FLAP: "network.looking_glass",
+    RULE_TYPE_BGP_LG_MISSING_ADVERTISEMENT: "network.looking_glass",
+    RULE_TYPE_DOMAIN_EXPIRING: "network.domains",
+    RULE_TYPE_DOMAIN_NS_DRIFT: "network.domains",
+    RULE_TYPE_DOMAIN_REGISTRAR_CHANGED: "network.domains",
+    RULE_TYPE_DOMAIN_DNSSEC_CHANGED: "network.domains",
+    RULE_TYPE_WOL_WAKE_FAILED: "tools.wake_scheduler",
+    RULE_TYPE_NEW_MAC_SEEN: "security.new_device_watch",
+    RULE_TYPE_IP_BLOCKLISTED: "security.dnsbl",
 }
+
+# Rule types with no feature module of their own, so a module toggle never
+# stops them. Every ``RULE_TYPES`` member is in ``_RULE_TYPE_MODULE`` or here
+# (guard test, #5360); a new rule type has to make that choice.
+_MODULE_EXEMPT_RULE_TYPES: frozenset[str] = frozenset(
+    {
+        # ``rogue_dhcp`` matters MOST to an install that does not run DHCP:
+        # its rows arrive on the ungated agent router, and any server
+        # answering DHCP there is unauthorised. Alerting beats silence even
+        # though the drill-down page 404s with the module off.
+        RULE_TYPE_ROGUE_DHCP,
+        # One rule spanning dns_server, dhcp_server AND looking_glass_collector,
+        # so no single module owns it.
+        RULE_TYPE_SERVER_UNREACHABLE,
+        # CoreDNS inside k3s, nothing to do with the DNS subsystem we serve.
+        RULE_TYPE_CLUSTER_DNS_DEGRADED,
+        # Core IPAM / platform rules: no togglable module owns them.
+        RULE_TYPE_SUBNET_UTILIZATION,
+        RULE_TYPE_SUBNET_HOLD_EXPIRING,
+        RULE_TYPE_STALE_IP_COUNT,
+        RULE_TYPE_IP_FREE_BUT_RESPONDING,
+        RULE_TYPE_DECOM_EXPIRING,
+        RULE_TYPE_COMPLIANCE_CHANGE,
+        # Platform health: control plane, appliance, backups, agents, secrets.
+        RULE_TYPE_AUDIT_CHAIN_BROKEN,
+        RULE_TYPE_SCHEMA_BEHIND_HEAD,
+        RULE_TYPE_ACME_MANUAL_RENEWAL,
+        RULE_TYPE_K3S_API_CERT_EXPIRING,
+        RULE_TYPE_SECRET_EXPIRING,  # filters Tailscale tokens itself
+        # Reads the separate enforcement switch, not the module.
+        RULE_TYPE_FIREWALL_APPLY_STALLED,
+        RULE_TYPE_AGENT_CONFIG_REJECTED,
+        RULE_TYPE_AGENT_SPOOL_TRIMMED,
+        RULE_TYPE_DNS_MEMORY_PRESSURE,
+        RULE_TYPE_AGENT_DAEMON_DEGRADED,
+        RULE_TYPE_AGENT_BUNDLE_RENDER_FAILED,
+        RULE_TYPE_DNS_RECORD_OP_FAILED,
+        RULE_TYPE_DNS_AGENT_DUPLICATE_INSTANCE,
+        RULE_TYPE_DHCP_AGENT_DUPLICATE_INSTANCE,
+        RULE_TYPE_LOG_FORWARD_DROPPING,
+        RULE_TYPE_NODE_PRESSURE,
+        RULE_TYPE_APPLIANCE_STORAGE_DEGRADED,
+        RULE_TYPE_APPLIANCE_DISK_USAGE,
+        RULE_TYPE_APPLIANCE_DISK_SMART_FAILING,
+        RULE_TYPE_APPLIANCE_DISK_WEAR_HIGH,
+        RULE_TYPE_APPLIANCE_HEARTBEAT_STALE,
+        RULE_TYPE_POSTGRES_INSTANCE_UNHEALTHY,
+        RULE_TYPE_RESTORE_DRILL_FAILED,
+        RULE_TYPE_BACKUP_FAILED,
+        RULE_TYPE_BACKUP_STALE,
+    }
+)
 
 
 # #2261 — ``pg_try_advisory_xact_lock`` key serialising evaluator passes
