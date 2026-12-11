@@ -9041,6 +9041,7 @@ _MODULE_EXEMPT_RULE_TYPES: frozenset[str] = frozenset(
         RULE_TYPE_CLUSTER_DNS_DEGRADED,
         # Core IPAM / platform rules: no togglable module owns them.
         RULE_TYPE_SUBNET_UTILIZATION,
+        RULE_TYPE_SUBNET_CAPACITY_FORECAST,
         RULE_TYPE_SUBNET_HOLD_EXPIRING,
         RULE_TYPE_STALE_IP_COUNT,
         RULE_TYPE_IP_FREE_BUT_RESPONDING,
