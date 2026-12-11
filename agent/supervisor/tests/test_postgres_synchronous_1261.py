@@ -343,6 +343,7 @@ def _use_config(monkeypatch, *, host_ip: str | None, in_cluster: bool = True) ->
         in_cluster=in_cluster,
     )
     monkeypatch.setattr(k8s_api, "get_config", lambda: cfg)
+    monkeypatch.setattr(k8s_api, "_local_failed_at", None)
     monkeypatch.setattr(k8s_api, "_ssl_context", lambda ca: ssl.create_default_context())
     if host_ip is None:
         monkeypatch.delenv("HOST_IP", raising=False)
@@ -406,6 +407,19 @@ def test_a_failed_local_call_falls_back_to_the_service(monkeypatch) -> None:
     assert [(h, p) for h, p, _ in seen] == [("192.0.2.7", 6443), ("10.43.0.1", 443)]
 
 
+def test_a_dead_local_apiserver_is_skipped_for_a_minute(monkeypatch) -> None:
+    _use_config(monkeypatch, host_ip="192.0.2.7")
+    seen = _fake_http(monkeypatch, {"192.0.2.7": TimeoutError("timed out"), "10.43.0.1": 200})
+    clock = [1000.0]
+    monkeypatch.setattr(k8s_api.time, "monotonic", lambda: clock[0])
+    k8s_api._request("GET", "/x")
+    k8s_api._request("GET", "/x")
+    assert [h for h, _, _ in seen] == ["192.0.2.7", "10.43.0.1", "10.43.0.1"]
+    clock[0] += 61
+    k8s_api._request("GET", "/x")
+    assert [h for h, _, _ in seen][3:] == ["192.0.2.7", "10.43.0.1"]
+
+
 def test_without_host_ip_the_service_is_used(monkeypatch) -> None:
     _use_config(monkeypatch, host_ip=None)
     seen = _fake_http(monkeypatch, {"10.43.0.1": 200})
@@ -466,6 +480,19 @@ def test_the_lowering_gives_up_after_its_bound(monkeypatch) -> None:
     assert changed is False and err and "refused" in err
     assert flaky.calls == 4 and len(slept) == 3
     assert sum(slept) <= 20
+
+
+def test_a_webhook_refusal_is_not_retried(monkeypatch) -> None:
+    for code in (403, 422):
+        flaky = _Flaky([code] * 20)
+        monkeypatch.setattr(k8s_api, "_request", flaky.request)
+        slept: list[float] = []
+        changed, err = k8s_api.lower_cnpg_synchronous_with_retry(1, sleep=slept.append)
+        assert changed is False and err and str(code) in err
+        assert slept == [] and flaky.calls == 1
+    flaky = _Flaky([429, 408, 503])
+    monkeypatch.setattr(k8s_api, "_request", flaky.request)
+    assert k8s_api.lower_cnpg_synchronous_with_retry(1, sleep=lambda s: None) == (True, None)
 
 
 def test_a_healthy_lowering_is_not_retried(monkeypatch) -> None:

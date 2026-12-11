@@ -278,6 +278,11 @@ _HOST_IP_ENV = "HOST_IP"
 _LOCAL_APISERVER_TIMEOUT_S = 3.0
 # k3s's apiserver port: the ``kubernetes`` Service exposes it as 443.
 _LOCAL_APISERVER_PORT = 6443
+# After a connection-level failure the local apiserver is not tried again for
+# this long: a port that DROPs costs the whole timeout on every call, a refused
+# one is instant but pointless to repeat. The fallback serves meanwhile.
+_LOCAL_APISERVER_RETRY_AFTER_S = 60.0
+_local_failed_at: float | None = None
 
 
 def _local_apiserver_host(cfg: KubeConfig) -> str | None:
@@ -347,10 +352,18 @@ def _request(
     cfg = get_config()
     if cfg is None:
         raise RuntimeError("k3s kubeapi not reachable (no config resolved)")
+    global _local_failed_at
     local = _local_apiserver_host(cfg)
-    if local and local != cfg.host:
+    if (
+        local
+        and local != cfg.host
+        and (
+            _local_failed_at is None
+            or time.monotonic() - _local_failed_at >= _LOCAL_APISERVER_RETRY_AFTER_S
+        )
+    ):
         try:
-            return _http_request(
+            resp = _http_request(
                 local,
                 _LOCAL_APISERVER_PORT,
                 cfg,
@@ -360,8 +373,15 @@ def _request(
                 content_type=content_type,
                 timeout=min(timeout, _LOCAL_APISERVER_TIMEOUT_S),
             )
+            _local_failed_at = None
+            return resp
         except RuntimeError as exc:
-            log.info("supervisor.k8s_api.local_apiserver_failed", error=str(exc))
+            _local_failed_at = time.monotonic()
+            log.info(
+                "supervisor.k8s_api.local_apiserver_failed",
+                error=str(exc),
+                skipped_for_s=_LOCAL_APISERVER_RETRY_AFTER_S,
+            )
     return _http_request(
         cfg.host, cfg.port, cfg, method, path, body=body, content_type=content_type, timeout=timeout
     )
@@ -3955,6 +3975,16 @@ def lower_cnpg_synchronous(
 _SYNC_LOWER_BACKOFF_S: tuple[float, ...] = (2.0, 4.0, 8.0)
 
 
+def _is_permanent_error(err: str) -> bool:
+    """A 4xx answer (a webhook refusal, RBAC, a bad request) is the same on
+    every try; only connection-level errors, 5xx, 408 and 429 are worth one."""
+    m = re.search(r"status (\d{3})", err)
+    if not m:
+        return False
+    code = int(m.group(1))
+    return 400 <= code < 500 and code not in (408, 429)
+
+
 def lower_cnpg_synchronous_with_retry(
     target: int,
     *,
@@ -3963,12 +3993,12 @@ def lower_cnpg_synchronous_with_retry(
 ) -> tuple[bool, str | None]:
     """``lower_cnpg_synchronous``, retried on an error: up to
     ``len(_SYNC_LOWER_BACKOFF_S) + 1`` tries over about 14 s plus the calls'
-    own time, then it gives up until the next heartbeat. Each failure is
+    own time, then it gives up until the next heartbeat. A 4xx answer is not retried. Each failure is
     logged once with its reason. ``(changed, error)`` of the last try."""
     sleep = sleep or time.sleep
     changed, err = lower_cnpg_synchronous(target, **kwargs)
     for attempt, delay in enumerate(_SYNC_LOWER_BACKOFF_S, start=1):
-        if not err:
+        if not err or _is_permanent_error(err):
             break
         log.warning(
             "supervisor.k8s_api.cnpg_synchronous_lower_retry",

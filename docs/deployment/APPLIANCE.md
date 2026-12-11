@@ -594,8 +594,10 @@ the reference topologies are in
   `status.hostIP`; the `kubernetes` Service is only the fallback, as it also
   balances onto the leaving members, whose k3s is going down just then) and is
   retried within the same heartbeat (4 tries over about 15 s) on a refused
-  connection, a TLS failure or a 5xx, so it does not wait for a heartbeat that
-  the blocked commits would 503. An install already stuck (sign-in answers 503, the heartbeat 503s)
+  connection, a TLS failure or a 5xx (a 4xx answer, such as a webhook refusal,
+  is not retried), so it does not wait for a heartbeat that the blocked commits
+  would 503. A local apiserver that fails at connection level is skipped for
+  60 s, so a dead port costs one timeout, not one per call. An install already stuck (sign-in answers 503, the heartbeat 503s)
   recovers by removing the block from the `Cluster` on the seed:
   `k3s kubectl -n spatium patch clusters.postgresql.cnpg.io <cluster> --type=json
   -p '[{"op":"remove","path":"/spec/postgresql/synchronous"}]'`. The waiting
