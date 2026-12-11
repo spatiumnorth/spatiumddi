@@ -165,6 +165,20 @@ applianceVersion: ""
 
 api:
   replicas: 2
+  # #4430 — a TLS listener in front of the api (a sidecar: the frontend's nginx
+  # image on :8443 serving ``secretName``, proxying to the api over the pod's
+  # loopback), added to both api Services as the ``https`` port. For the
+  # appliance supervisors' heartbeats, which verify it against the web-UI
+  # certificate they pin; off elsewhere, where no supervisor calls the api.
+  # The http port stays: the frontend, workers, role agents and older
+  # supervisors use it.
+  tlsListener:
+    enabled: false
+    port: 8443
+    secretName: spatium-appliance-tls
+    resources:
+      requests: { cpu: 20m, memory: 32Mi }
+      limits: { cpu: 500m, memory: 128Mi }
   # #1250 — PodDisruptionBudget so a node drain cannot evict every api pod at
   # once. ``maxUnavailable`` (never ``minAvailable``: that blocks drains on a
   # one-pod workload, #3204); rendered only while more than one pod can run.

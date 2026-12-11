@@ -7,7 +7,7 @@ switch for the scheduled sweep and the separate opt-in for asking the public
 DNS about a public zone.
 
 Revision ID: a4c8e17b92d6
-Revises: f3a7c1d94e52
+Revises: d5b2f8a1c3e7
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "a4c8e17b92d6"
-down_revision: str | None = "f3a7c1d94e52"
+down_revision: str | None = "d5b2f8a1c3e7"
 branch_labels: str | None = None
 depends_on: str | None = None
 
