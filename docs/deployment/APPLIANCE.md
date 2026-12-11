@@ -628,7 +628,7 @@ the reference topologies are in
   sidecar; app / worker / beat resolve the master via a `sentinel://`
   URL. `sentinel.replicas` scales with the member count.
 - **MetalLB, v0.15.3, L2 mode by default** (air-gap baked: controller +
-  speaker, `frrk8s.enabled=false` until BGP is configured; pinned to the full v0.15.3 release —
+  speaker, `frrk8s.external=false` until BGP is configured; pinned to the full v0.15.3 release —
   chart + images + CRDs — because v0.16.0 regressed the speaker's
   ServiceL2Status reconciler into an apiserver-flooding loop, metallb#3063).
   Provides the control-plane VIP, the DNS VIP and the DHCP relay VIP.
@@ -728,7 +728,7 @@ state on its heartbeat:
   | HelmChartConfig | Supervisor-owned keys (source) |
   |---|---|
   | `spatium-control` | `api` / `frontend` / `worker`: `replicas`, `podAntiAffinity`, `tolerations` (committed control-plane size); `api.service.trafficDistribution` (`PreferSameNode` at every size, #1805); `api.service.nodeLocal` (`true` at every size, #3645); `api.resources.limits.memory`, `worker.resources.limits.memory`, `worker.concurrency` (node RAM); `api.resources.limits.cpu`, `postgresql.resources.limits.cpu` (node CPU count, #2240); `frontend.controlPlaneVIP`, `frontend.loadBalancerSourceRanges` (MetalLB settings, Web UI source CIDRs); `slotImageMirror.enabled`; `postgresql.cnpg.instances`, `postgresql.cnpg.parameters.shared_buffers`, `postgresql.cnpg.parameters.max_connections` (connection budget, #2156), `postgresql.resources.requests.memory` + `.limits.memory` (size, node RAM, and the connection budget of the control-plane size, #2156); `api.databasePool.size` / `.maxOverflow` (control-plane size, #2156); `redis.kind`, `redis.sentinel.replicas` |
-  | `spatium-metallb` | `metallb.enabled`, `metallb.ipPool.addresses`, `metallb.frrk8s.enabled`, `metallb.bgp.enabled` / `.peers` / `.advertisements` (Network & Host → MetalLB) |
+  | `spatium-metallb` | `metallb.enabled`, `metallb.ipPool.addresses`, `metallb.frrk8s.external`, `metallb.bgp.enabled` / `.peers` / `.advertisements` (Network & Host → MetalLB) |
   | `spatiumddi-appliance` | `dns.useMetalLBVIP`, `dns.vip`, `dhcpKea.relayVIP` (MetalLB → Advanced) |
 
   `image.tag` on `spatium-control` is written by the backend's chart bump,
@@ -847,14 +847,16 @@ client-side.
 
 **Heartbeat targets.** A supervisor that is itself a control-plane
 cluster member heartbeats the **node-local api Service**
-(`spatium-control-spatiumddi-api-local.spatium.svc.cluster.local:8000`, #3645:
-only ever the api pod on its own node) rather than the seed node's IP it was
+(`spatium-control-spatiumddi-api-local.spatium.svc.cluster.local`, port 8443 over
+TLS since #4430, 8000 over http before; #3645: only ever the api pod on its own
+node) rather than the seed node's IP it was
 installed/promoted against. With no ready api pod on its node it falls back to
 its configured `CONTROL_PLANE_URL` over https (pinned certificate), so losing
 a node's api pod never strands a member's control plane and no plain http
 crosses the node LAN. The seed has no `CONTROL_PLANE_URL` (firstboot writes it
 empty on a control-plane install), so it falls back to the cluster-wide api
-Service, as before #3645: a path through another node's api pod beats none.
+Service (also on 8443, over TLS), as before #3645: a path through another
+node's api pod beats none.
 Off-cluster DNS/DHCP
 agents have no in-cluster DNS to resolve that name, so they keep using
 their configured `CONTROL_PLANE_URL` — which should be the **VIP** on an
@@ -881,8 +883,8 @@ a 4 s connect timeout, and after the first failed attempt the same heartbeat is
 re-sent to its `CONTROL_PLANE_URL` over https against the pinned certificate
 (`cp_tls`; the seed uses the cluster Service). It tries the local Service again
 once 60 s have passed, on its next heartbeat, and goes back to it when that
-lands. Plain http is therefore only ever node-local, except for the seed's
-fallback. The frontend's `/api` proxy is deliberately not on the
+lands. Plain http is therefore only ever node-local (and, since #4430, only
+inside the rolling-upgrade window below). The frontend's `/api` proxy is deliberately not on the
 node-local Service: the node-local path has no fallback there, so it would turn
 an api pod rolling on a node into a UI outage on that node. It keeps the
 cluster Service (`PreferSameNode`, #1805, so it uses the local pod while one is
@@ -891,6 +893,40 @@ the role agents, the worker and beat still reach the api over the
 cluster-wide Service, and the Postgres and Redis traffic is unencrypted too.
 On a network where the node LAN is not trusted, put a WireGuard-capable CNI
 under the cluster instead of relying on this alone.
+
+**TLS on the supervisor-to-api hop (#4430).** The api pod carries a second
+container, `tls-proxy` (the frontend's nginx image, so nothing new is
+shipped), that serves **the web UI certificate** on port 8443 and proxies to
+the api over the pod's own loopback (`api.tlsListener`, on for every
+appliance; both api Services gain an `https` port). It is the same
+`spatium-appliance-tls` Secret every node's frontend serves, so there is no
+second CA and no second rotation: a self-signed re-mint, an upload or an ACME
+renewal reaches the sidecar through the Secret (it reloads on the change, as
+the frontend does, #1173) and reaches supervisors through the signed pin set
+they already follow (`cp_tls`). A control-plane member's supervisor sends its
+heartbeat to `https://...-api-local...:8443`, verified against the pinned
+certificate, never with verification off. A member already holds that pin
+from registering over https; the seed has none, so its first TLS handshake
+fails verification and it adopts the certificate only if the appliance CA
+vouches for it. The api records the supervisor's own address (the sidecar
+passes it in `X-Forwarded-For`, which the api believes from a loopback peer
+only). The http port 8000 stays for the frontend, the worker, the role agents
+and older supervisors.
+
+**Upgrade window.** There is no flag day. An old supervisor keeps using http
+8000, which the new api still serves. A new supervisor whose node-local api
+pod has no TLS listener yet (a pod from before this change, mid rolling
+upgrade) has its TLS attempt fail to connect; it re-sends the same heartbeat
+over node-local http in that call, and stays on http for 5 minutes before
+asking again (log `supervisor.control_plane.api_tls_unavailable`). The first
+heartbeat that succeeds over TLS writes `tls/api-tls-seen` under the
+supervisor's state directory and ends the window for that node for good: after
+that a failing TLS attempt falls back to the pinned https `CONTROL_PLANE_URL`
+(or, on the seed, the cluster Service on 8443), never to plain http, and a
+certificate that does not verify is never retried over http. The cluster is
+done when every node's supervisor logs `supervisor.control_plane.api_tls_active`.
+Still plain http, and tracked in #4019: the frontend's `/api` proxy, the
+worker, beat and the role agents.
 
 ### Guided etcd restore (Phase 9b)
 
@@ -1117,8 +1153,8 @@ Kubernetes 1.36 adds an alpha `SeccompDefault` kubelet gate that would do
 this cluster-wide; it is alpha, so the charts do it instead.
 
 One workload cannot have it at all: **frr-k8s**, the BGP-mode routing
-daemon, comes from a vendored subchart (`frr-k8s` 0.0.21) that exposes no
-pod-`securityContext` knob, so no values override can supply a profile. It is
+daemon, comes from the chart's own `frr-k8s` dependency (0.0.27), whose chart
+exposes no pod-`securityContext` knob, so no values override can supply a profile. It is
 exempted by name in the render check rather than the chart being skipped —
 which is how its missing PriorityClass and BestEffort QoS survived #965
 unnoticed. Revisit on a chart bump.
@@ -1269,6 +1305,16 @@ path, before it could. There is now a second rule scoping 10250 to pod ∪
 service, alongside the peer one; note it does **not** inherit
 `kubeapi_expose_cidrs`, which widens the RBAC-guarded apiserver and has no
 business widening the kubelet.
+
+**Direct kubeapi access list (`kubeapi_expose_cidrs`) and a single node (#5482).**
+The list only takes effect once the control plane has two or more settled
+members. Until then the baked `00-spatium-k3s-bootstrap.nft` sentinel accepts
+6443 from any source (the node's own pods and a first join need it), so on a
+single control-plane node, and on an agent appliance, the list changes
+nothing and 6443 is LAN-reachable. When the second member settles, the
+supervisor's `# spatium-bootstrap: retire` directive removes the sentinel
+and 6443 narrows to peers ∪ pod ∪ service ∪ the list. "Empty means 6443
+stays on 127.0.0.1" is therefore not what a one-node install does.
 
 The direct probe's socket timeout is **1.5 s**, not the 6 s it shipped with:
 the snapshot probes each node before it can fall back, so on a 3-node
@@ -1647,7 +1693,7 @@ The fix:
   - **Frontend / core** (was `control-only`): control plane only.
   - **Application**: supervisor only; pairs against a remote control plane.
 - **Pairing codes** are kind-agnostic (no more `deployment_kind` field) with two flavours: ephemeral (single-use, short expiry) and persistent (multi-claim, optional max_claims, disable/enable, password-gated reveal).
-- **Ed25519 identity + mTLS**. The supervisor generates an Ed25519 keypair on first boot, submits the pubkey when claiming a pairing code, and gets an X.509 cert signed by the control plane's internal CA on admin approval. Cert lifetime is 90 days; the supervisor auto-renews. Every request the supervisor makes with the cert carries an Ed25519 signature over the method, the path and query string, a SHA-256 of the body, a nonce and a timestamp (±300 s), and the control plane accepts each signature once (recorded in Redis; if Redis is unreachable the check is skipped with a warning rather than stopping the fleet's heartbeats). Supervisors older than #3631 sign only the method, path and timestamp; that form is accepted while `APPLIANCE_LEGACY_SIGNATURE_ALLOWED` is true (the default) and logged per appliance as `appliance_cert_auth_legacy_signature`, so set it to `false` once those lines stop. Every heartbeat answer carries `X-Appliance-Signature-Versions: 2`; a supervisor that gets an answer without it (an older control plane, e.g. between a node's slot upgrade and the application roll) signs the older form until one carries it, and never falls back again in that process once it has. The heartbeat still accepts the session token as a fallback when the cert does not validate. Registration is signed too: the request carries the registering key's Ed25519 signature over a fresh timestamp and nonce, and re-registering an existing appliance (which returns a new session token) needs it. A supervisor that has reported it signs registrations is refused when it sends one unsigned. `APPLIANCE_UNSIGNED_REGISTER_ALLOWED` (separate from `APPLIANCE_LEGACY_SIGNATURE_ALLOWED`, which covers heartbeats only) decides the rest: with `legacy` (the default in 1.0.x) an unsigned re-registration is accepted only for an appliance whose last reported supervisor version is older than 1.0.1 (or was never reported), is recorded in the audit log as `appliance.supervisor_register_unsigned` and counts against the registration attempt budget; with `never` (the default from 1.1.0) it is always refused. Before moving the control plane to 1.1.0, upgrade every appliance still on a supervisor older than 1.0.1, or set `legacy` for the upgrade window. A refused supervisor is told to upgrade, or to have its Fleet row deleted and be paired again. On a multi-node control plane the supervisor-to-api hop inside the cluster is plain HTTP (it is not given TLS in this release); the join token is the only secret answered on it, and is sealed to a one-off key, but the request bodies a supervisor sends (heartbeat state, kubeconfig, join token it reports) are not encrypted on that hop.
+- **Ed25519 identity + mTLS**. The supervisor generates an Ed25519 keypair on first boot, submits the pubkey when claiming a pairing code, and gets an X.509 cert signed by the control plane's internal CA on admin approval. Cert lifetime is 90 days; the supervisor auto-renews. Every request the supervisor makes with the cert carries an Ed25519 signature over the method, the path and query string, a SHA-256 of the body, a nonce and a timestamp (±300 s), and the control plane accepts each signature once (recorded in Redis; if Redis is unreachable the check is skipped with a warning rather than stopping the fleet's heartbeats). Supervisors older than #3631 sign only the method, path and timestamp; that form is accepted while `APPLIANCE_LEGACY_SIGNATURE_ALLOWED` is true (the default) and logged per appliance as `appliance_cert_auth_legacy_signature`, so set it to `false` once those lines stop. Every heartbeat answer carries `X-Appliance-Signature-Versions: 2`; a supervisor that gets an answer without it (an older control plane, e.g. between a node's slot upgrade and the application roll) signs the older form until one carries it, and never falls back again in that process once it has. The heartbeat still accepts the session token as a fallback when the cert does not validate. Registration is signed too: the request carries the registering key's Ed25519 signature over a fresh timestamp and nonce, and re-registering an existing appliance (which returns a new session token) needs it. A supervisor that has reported it signs registrations is refused when it sends one unsigned. `APPLIANCE_UNSIGNED_REGISTER_ALLOWED` (separate from `APPLIANCE_LEGACY_SIGNATURE_ALLOWED`, which covers heartbeats only) decides the rest: with `legacy` (the default in 1.0.x) an unsigned re-registration is accepted only for an appliance whose last reported supervisor version is older than 1.0.1 (or was never reported), is recorded in the audit log as `appliance.supervisor_register_unsigned` and counts against the registration attempt budget; with `never` (the default from 1.1.0) it is always refused. Before moving the control plane to 1.1.0, upgrade every appliance still on a supervisor older than 1.0.1, or set `legacy` for the upgrade window. A refused supervisor is told to upgrade, or to have its Fleet row deleted and be paired again. The supervisor-to-api hop inside the cluster is TLS too (#4430, see **Node-local api traffic**): the api pod serves the web UI certificate on 8443 and the supervisor verifies it against the certificate it pins. The one remaining plain-http case is the rolling-upgrade window described there.
 - **Per-role nftables firewall**. The supervisor renders `/etc/nftables.d/spatium-role.nft` every heartbeat with always-open management rules (tcp/22, icmp echo, loopback) + per-role service ports (udp+tcp/53 for DNS; udp/67-68, plus udp/547 for DHCPv6, for DHCP; the Kea HA listener, scoped to the other HA members, when the DHCP group is an HA pair; tcp/179 for Looking Glass) + an operator-pasted override fragment. `nft -c -f` dry-run before live-swap rejects syntax errors without putting the firewall in a half-rendered state.
 - **Baked-in container images**. Every container image needed for any install role is baked in at release time as `/var/lib/rancher/k3s/agent/images/*.tar.zst`, which k3s imports into its containerd store at start; no boot ever reaches out to ghcr.io. Air-gapped installs are first-class.
 - **A/B slot upgrades and container upgrades are one unit**. A slot upgrade is also a container upgrade — operators can't get out of sync between OS and container versions.

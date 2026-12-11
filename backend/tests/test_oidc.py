@@ -241,6 +241,44 @@ class TestExchangeCodeTokenValidation:
                 await exchange_code(cfg, "val-provider", "code", "https://app/cb", NONCE)
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("claim", ["iat", "nbf"])
+    async def test_small_clock_skew_accepted(self, cfg, claim):
+        # #5519: IdP clock a few seconds ahead of ours.
+        from app.core.auth.oidc import exchange_code
+
+        token = _mint(**{claim: int(time.time()) + 10})
+        with patch("app.core.auth.oidc.httpx.AsyncClient", _patched_client(_make_transport(token))):
+            result = await exchange_code(cfg, "val-provider", "code", "https://app/cb", NONCE)
+        assert result.username == "tuser"
+
+    @pytest.mark.asyncio
+    async def test_recently_expired_within_skew_accepted(self, cfg):
+        from app.core.auth.oidc import exchange_code
+
+        token = _mint(exp_offset=-10)
+        with patch("app.core.auth.oidc.httpx.AsyncClient", _patched_client(_make_transport(token))):
+            await exchange_code(cfg, "val-provider", "code", "https://app/cb", NONCE)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("claim", ["iat", "nbf"])
+    async def test_future_beyond_skew_rejected(self, cfg, claim):
+        from app.core.auth.oidc import OIDCServiceError, exchange_code
+
+        token = _mint(**{claim: int(time.time()) + 300})
+        with patch("app.core.auth.oidc.httpx.AsyncClient", _patched_client(_make_transport(token))):
+            with pytest.raises(OIDCServiceError, match="ID token invalid"):
+                await exchange_code(cfg, "val-provider", "code", "https://app/cb", NONCE)
+
+    @pytest.mark.asyncio
+    async def test_expired_beyond_skew_rejected(self, cfg):
+        from app.core.auth.oidc import OIDCServiceError, exchange_code
+
+        token = _mint(exp_offset=-300)
+        with patch("app.core.auth.oidc.httpx.AsyncClient", _patched_client(_make_transport(token))):
+            with pytest.raises(OIDCServiceError, match="ID token invalid"):
+                await exchange_code(cfg, "val-provider", "code", "https://app/cb", NONCE)
+
+    @pytest.mark.asyncio
     async def test_nonce_mismatch_rejected(self, cfg):
         from app.core.auth.oidc import OIDCServiceError, exchange_code
 

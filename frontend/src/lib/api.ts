@@ -6178,6 +6178,8 @@ export interface DNSServerOptions {
   // DoQ) to Technitium-only groups and 422s otherwise.
   dot_enabled: boolean;
   dot_port: number;
+  // #3568 — offer zone transfers over the DoT listener only (XoT).
+  allow_transfer_tls_only?: boolean;
   doh_enabled: boolean;
   doh_port: number;
   // Technitium serves DoH on a fixed /dns-query and ignores this.
@@ -6380,6 +6382,13 @@ export interface DNSZone {
   // zone transfers FROM (ip or ip@port). Required when
   // zone_type==="secondary" | "stub"; empty otherwise.
   masters: string[];
+  // #3568 — per-primary TSIG key name / TLS hostname, keyed by a masters
+  // entry. Optional so a response from an older control plane still
+  // type-checks; absent = none.
+  master_options?: Record<
+    string,
+    { tsig_key?: string | null; tls_hostname?: string | null }
+  >;
   // Non-null when the zone was synthesised by the Tailscale Phase 2
   // reconciler. The UI shows a read-only badge and disables edit /
   // delete controls on the zone + its records.
@@ -6735,6 +6744,52 @@ export interface Page<T> {
   total: number;
   page: number;
   page_size: number;
+}
+
+// #4830 — a record create / update / delete held until ``scheduled_at`` (UTC).
+export type DNSScheduledChangeState =
+  | "pending"
+  | "running"
+  | "executed"
+  | "failed"
+  | "cancelled";
+
+export interface DNSScheduledChange {
+  id: string;
+  zone_id: string;
+  record_id: string | null;
+  action: "create" | "update" | "delete";
+  payload: Record<string, unknown>;
+  record_label: string;
+  scheduled_at: string;
+  state: DNSScheduledChangeState;
+  result_message: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  created_by_user_id: string | null;
+  created_by_display: string;
+  created_at: string;
+  modified_at: string;
+}
+
+export interface DNSScheduledChangePage {
+  items: DNSScheduledChange[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
+export interface DNSScheduledChangeCreate {
+  action: "create" | "update" | "delete";
+  scheduled_at: string;
+  record_id?: string;
+  record?: {
+    name: string;
+    record_type: string;
+    value: string;
+    ttl?: number | null;
+  };
+  changes?: { value?: string; ttl?: number | null };
 }
 
 export interface DNSRecord {
@@ -7470,6 +7525,35 @@ export const dnsApi = {
       .put<DNSRecord>(
         `/dns/groups/${groupId}/zones/${zoneId}/records/${recordId}`,
         data,
+      )
+      .then((r) => r.data),
+  // #4830 — record changes held until a set time. ``scheduled_at`` is UTC.
+  listScheduledChanges: (
+    groupId: string,
+    zoneId: string,
+    params?: { state?: string; page?: number; page_size?: number },
+  ) =>
+    api
+      .get<DNSScheduledChangePage>(
+        `/dns/groups/${groupId}/zones/${zoneId}/scheduled-changes`,
+        { params },
+      )
+      .then((r) => r.data),
+  createScheduledChange: (
+    groupId: string,
+    zoneId: string,
+    data: DNSScheduledChangeCreate,
+  ) =>
+    api
+      .post<DNSScheduledChange>(
+        `/dns/groups/${groupId}/zones/${zoneId}/scheduled-changes`,
+        data,
+      )
+      .then((r) => r.data),
+  cancelScheduledChange: (groupId: string, zoneId: string, id: string) =>
+    api
+      .post<DNSScheduledChange>(
+        `/dns/groups/${groupId}/zones/${zoneId}/scheduled-changes/${id}/cancel`,
       )
       .then((r) => r.data),
   // ``permanent`` is superadmin-only server-side (#4078).
@@ -11343,6 +11427,14 @@ export interface DNSQueryLogRow {
   rcode?: string | null;
   /** RRs in the answer section. NOERROR with 0 is a NODATA response. */
   answer_count?: number | null;
+  /**
+   * How the server produced the answer (#4251): authoritative / cache /
+   * forwarded / recursion. `null` means the server's log does not say
+   * (every BIND9 row) — unknown, not a source.
+   */
+  answer_source?: string | null;
+  /** Upstream resolver for forwarded / recursion, when reported. */
+  answer_upstream?: string | null;
   raw: string;
 }
 
@@ -11356,6 +11448,8 @@ export interface DNSQueryLogRequest extends AgentLogScope {
   view?: string | null;
   /** Exact outcome (#914). `UNKNOWN` selects rows with no recorded rcode. */
   rcode?: string | null;
+  /** Exact answer source (#4251). `unknown` selects rows with none reported. */
+  answer_source?: string | null;
   max_events?: number;
 }
 
@@ -23424,6 +23518,57 @@ export const otApi = {
     api
       .post<OTDeviceImportCommitResponse>("/ot/devices/import/commit", data)
       .then((r) => r.data),
+};
+
+// ── Subnet holds (#4492) ───────────────────────────────────────────────────
+
+export interface SubnetHold {
+  id: string;
+  space_id: string;
+  block_id: string | null;
+  network: string;
+  reason: string;
+  status: "active" | "converted" | "released";
+  expires_at: string | null;
+  /** Active and past ``expires_at``: still holding until released. */
+  expired: boolean;
+  owner_user_id: string | null;
+  owner_group_id: string | null;
+  customer_id: string | null;
+  converted_subnet_id: string | null;
+  created_at: string;
+  modified_at: string;
+}
+
+export interface SubnetHoldCreate {
+  space_id: string;
+  network: string;
+  reason: string;
+  expires_at?: string | null;
+  customer_id?: string | null;
+}
+
+export interface SubnetHoldUpdate {
+  reason?: string;
+  expires_at?: string | null;
+  clear_expiry?: boolean;
+}
+
+export const subnetHoldsApi = {
+  list: (params?: {
+    space_id?: string;
+    status?: string;
+    expired?: boolean;
+    expiring_within_days?: number;
+  }) => api.get<SubnetHold[]>("/ipam/holds", { params }).then((r) => r.data),
+  create: (data: SubnetHoldCreate) =>
+    api.post<SubnetHold>("/ipam/holds", data).then((r) => r.data),
+  update: (id: string, data: SubnetHoldUpdate) =>
+    api.put<SubnetHold>(`/ipam/holds/${id}`, data).then((r) => r.data),
+  release: (id: string) =>
+    api.post<SubnetHold>(`/ipam/holds/${id}/release`).then((r) => r.data),
+  convert: (id: string, data: { name?: string; description?: string }) =>
+    api.post<SubnetHold>(`/ipam/holds/${id}/convert`, data).then((r) => r.data),
 };
 
 // ── Built-in icons (#5022) ────────────────────────────────────────────────
