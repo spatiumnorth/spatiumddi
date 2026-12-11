@@ -9006,6 +9006,8 @@ _RULE_TYPE_MODULE: dict[str, str] = {
     RULE_TYPE_TLS_CERT_UNREACHABLE: "security.tls_certs",
     RULE_TYPE_TLS_CERT_CHANGED: "security.tls_certs",
     RULE_TYPE_TLS_CERT_ISSUER_CHANGED: "security.tls_certs",
+    # #4735 — opened by the CT watch engine, whose beat task the module gates.
+    RULE_TYPE_CT_UNEXPECTED_CERT: "security.ct_watch",
     RULE_TYPE_CIRCUIT_TERM_EXPIRING: "network.circuit",
     RULE_TYPE_CIRCUIT_STATUS_CHANGED: "network.circuit",
     RULE_TYPE_SERVICE_TERM_EXPIRING: "network.service",
