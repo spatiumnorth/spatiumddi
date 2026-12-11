@@ -5,7 +5,7 @@ Adds ``dns_view.deny_answer_private`` / ``deny_answer_ranges`` /
 exactly as before.
 
 Revision ID: d5b9c2e7a416
-Revises: f3a7c1d94e52
+Revises: d5b2f8a1c3e7
 Create Date: 2026-12-10
 """
 
@@ -17,7 +17,7 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 revision = "d5b9c2e7a416"
-down_revision = "f3a7c1d94e52"
+down_revision = "d5b2f8a1c3e7"
 branch_labels = None
 depends_on = None
 
