@@ -553,12 +553,14 @@ def test_the_idle_hold_ends_inside_the_dispatch_deadline_5351() -> None:
 async def test_a_poll_woken_late_in_its_idle_hold_still_dispatches_5351(
     client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The shipped 30 s hold and 45 s deadline, scaled to 2 s and 3 s: a poll
-    that idles three quarters of its hold before a render lands pages the ops
-    that render covers, like any other pass."""
-    monkeypatch.setattr(agents_api, "LONGPOLL_TIMEOUT_SECONDS", 2)
+    """The shipped 30 s hold and 45 s deadline, scaled to 8 s and 12 s: a poll
+    that idles three quarters of its hold (6 s) before a render lands pages the
+    ops that render covers, like any other pass. The scale leaves the render
+    2 s inside the hold: at 2 s / 3 s it had 0.5 s, and a loaded CI runner's
+    engine setup, two commits and render overran it (#5591)."""
+    monkeypatch.setattr(agents_api, "LONGPOLL_TIMEOUT_SECONDS", 8)
     monkeypatch.setattr(agents_api, "WAKE_TICK_SECONDS", 0.2)
-    monkeypatch.setattr(settings, "dns_agent_dispatch_deadline_seconds", 3.0, raising=False)
+    monkeypatch.setattr(settings, "dns_agent_dispatch_deadline_seconds", 12.0, raising=False)
     server, zone, headers = await _agent(db_session)
     await db_session.commit()
     await render_and_store(db_session, server, rendered_by=store.RENDERED_BY_WORKER)
@@ -569,7 +571,7 @@ async def test_a_poll_woken_late_in_its_idle_hold_still_dispatches_5351(
     server_id = server.id
 
     async def _change_then_render() -> None:
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(6)
         engine = create_async_engine(settings.database_url, poolclass=NullPool)
         factory = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
         try:
