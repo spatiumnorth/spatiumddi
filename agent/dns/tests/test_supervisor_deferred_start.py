@@ -238,6 +238,12 @@ class _ScriptedDriver(DriverBase):
             self.hook_running()
         return self.running
 
+    def stop_daemon(self, timeout_s: float = 30.0) -> bool:
+        # #5596 — never the base class's os.kill on the fake pid.
+        self.stops = getattr(self, "stops", 0) + 1
+        self.running = False
+        return True
+
     def launch(self) -> None:
         self.daemon_pid = 4242
         self.running = True
@@ -469,7 +475,11 @@ def test_a_stop_that_lands_inside_the_thread_check_is_still_a_stop(supervised) -
     assert rc == 0
     assert sv.ticks[-1] == 3
     assert "dns_agent_thread_died" not in sv.spy.events
-    assert sv.spy.events[-2:] == ["dns_agent_signal_received", "dns_agent_exiting"]
+    assert sv.spy.events[-3:] == [
+        "dns_agent_signal_received",
+        "dns_daemon_stopped",  # #5596: a daemon still up is drained on the way out
+        "dns_agent_exiting",
+    ]
 
 
 def test_a_daemon_that_was_running_at_boot_still_exits_on_death(supervised) -> None:

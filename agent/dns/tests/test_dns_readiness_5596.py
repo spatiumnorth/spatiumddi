@@ -1,0 +1,351 @@
+"""Readiness of a DNS pod is this boot's claim, not the previous run's (#5596).
+
+Covers the ready marker (cleared at start, stamped only after apply + the
+daemon serving), the BIND9 health zone render, the query-log shipper's probe
+filter, the SIGTERM drain, and the ``spatium-dns-ready`` probe script.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import stat
+import subprocess
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from spatium_dns_agent import supervisor, sync
+from spatium_dns_agent.config import AgentConfig
+from spatium_dns_agent.drivers import bind9
+from spatium_dns_agent.drivers.bind9 import HEALTH_ZONE, Bind9Driver
+from spatium_dns_agent.query_log_shipper import QueryLogShipper, is_health_probe_line
+
+SCRIPT = Path(__file__).resolve().parents[1] / "images" / "spatium-dns-ready.sh"
+
+
+# ── ready marker ──────────────────────────────────────────────────────────
+
+
+class _Driver:
+    def __init__(self, serving: bool) -> None:
+        self.serving = serving
+        self.waits: list[float] = []
+
+    def wait_until_serving(self, timeout_s: float) -> bool:
+        self.waits.append(timeout_s)
+        return self.serving
+
+
+def test_clear_ready_marker_removes_a_stale_marker(tmp_path: Path) -> None:
+    (tmp_path / ".ready").touch()
+    sync.clear_ready_marker(tmp_path)
+    assert not (tmp_path / ".ready").exists()
+    sync.clear_ready_marker(tmp_path)  # absent: nothing to take back, no raise
+
+
+def test_marker_is_withheld_until_the_daemon_serves(tmp_path: Path) -> None:
+    drv = _Driver(serving=False)
+    sync._touch_ready_marker(tmp_path, drv)  # type: ignore[arg-type]
+    assert not (tmp_path / ".ready").exists()
+
+    drv.serving = True
+    sync._touch_ready_marker(tmp_path, drv)  # type: ignore[arg-type]
+    assert (tmp_path / ".ready").exists()
+
+
+def test_a_stamped_marker_does_not_wait_again(tmp_path: Path) -> None:
+    (tmp_path / ".ready").touch()
+    drv = _Driver(serving=False)
+    sync._touch_ready_marker(tmp_path, drv)  # type: ignore[arg-type]
+    assert drv.waits == []
+
+
+def test_supervisor_clears_the_marker_before_anything_starts(
+    agent_cfg: AgentConfig, monkeypatch
+) -> None:
+    (agent_cfg.state_dir / ".ready").touch()
+    seen: list[bool] = []
+
+    def boom(cfg: AgentConfig) -> Any:
+        seen.append((cfg.state_dir / ".ready").exists())
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(supervisor, "ensure_token", boom)
+    with pytest.raises(RuntimeError):
+        supervisor.run(agent_cfg)
+    assert seen == [False]
+
+
+def test_bind9_serving_means_the_health_zone_answers_noerror(
+    tmp_path: Path, monkeypatch
+) -> None:
+    asked: list[str] = []
+
+    class _Resp:
+        def __init__(self, rc: int) -> None:
+            self._rc = rc
+
+        def rcode(self) -> int:
+            return self._rc
+
+    answers = iter([2, 2, 0])  # SERVFAIL while the RPZ loads, then NOERROR
+
+    def udp(msg: Any, where: str, timeout: float = 0, **kw: Any) -> _Resp:
+        asked.append(str(msg.question[0].name))
+        return _Resp(next(answers))
+
+    monkeypatch.setattr(bind9.dns.query, "udp", udp)
+    monkeypatch.setattr(bind9.time, "sleep", lambda s: None)
+
+    monkeypatch.setattr(Bind9Driver, "daemon_running", lambda self: True)
+    assert Bind9Driver(tmp_path).wait_until_serving(30.0) is True
+    assert asked == [HEALTH_ZONE] * 3
+
+
+def test_bind9_not_serving_in_time_is_false(tmp_path: Path, monkeypatch) -> None:
+    def udp(*a: Any, **kw: Any) -> Any:
+        raise OSError("refused")
+
+    monkeypatch.setattr(bind9.dns.query, "udp", udp)
+    monkeypatch.setattr(bind9.time, "sleep", lambda s: None)
+    clock = iter(range(0, 1000, 5))
+    monkeypatch.setattr(bind9.time, "monotonic", lambda: float(next(clock)))
+
+    monkeypatch.setattr(Bind9Driver, "daemon_running", lambda self: True)
+    assert Bind9Driver(tmp_path).wait_until_serving(12.0) is False
+
+
+# ── BIND9 health zone ─────────────────────────────────────────────────────
+
+
+def _zone(name: str, view: str | None = None) -> dict:
+    return {
+        "id": name,
+        "name": name,
+        "type": "primary",
+        "ttl": 3600,
+        "forwarders": [],
+        "forward_only": True,
+        "view_name": view,
+        "records": [],
+    }
+
+
+def _conf(tmp_path: Path, bundle: dict) -> str:
+    Bind9Driver(state_dir=tmp_path).render(bundle)
+    return (tmp_path / "rendered.new" / "named.conf").read_text()
+
+
+def test_flat_render_has_the_health_zone(tmp_path: Path) -> None:
+    conf = _conf(tmp_path, {"options": {}, "zones": [], "blocklists": []})
+    m = re.search(r'zone "health\.spatium\.invalid\." \{([^\n]*)\};', conf)
+    assert m, conf
+    body = m.group(1)
+    assert "allow-query { localhost; }" in body
+    assert "allow-transfer { none; }" in body
+    assert "notify no" in body
+    text = (tmp_path / "rendered.new" / "health" / "health.db").read_text()
+    assert '@ IN TXT "ok"' in text
+    assert "@ IN SOA" in text and "@ IN NS" in text
+    # Not in the zone tree the walkers (reload / serials / ingest) read.
+    assert not (tmp_path / "rendered.new" / "zones" / "health.spatium.invalid.db").exists()
+
+
+def test_every_view_has_the_health_zone_and_it_is_not_in_the_rpz(tmp_path: Path) -> None:
+    bundle = {
+        "options": {},
+        "views": [
+            {"id": "v1", "name": "a", "match_clients": ["10.0.0.0/8"], "order": 0},
+            {"id": "v2", "name": "b", "match_clients": ["any"], "order": 1},
+        ],
+        "zones": [_zone("example.com.", "a"), _zone("example.com.", "b")],
+        "blocklists": [
+            {
+                "id": "bl",
+                "view_name": None,
+                "rpz_zone_name": "rpz.spatium.",
+                "entries": [{"domain": "bad.example.", "action": "nxdomain"}],
+            }
+        ],
+    }
+    conf = _conf(tmp_path, bundle)
+    a = conf.split('view "a" {', 1)[1].split('view "b" {', 1)[0]
+    b = conf.split('view "b" {', 1)[1]
+    assert a.count(f'zone "{HEALTH_ZONE}"') == 1
+    assert b.count(f'zone "{HEALTH_ZONE}"') == 1
+    rpz_files = list((tmp_path / "rendered.new" / "zones").rglob("rpz*.db"))
+    assert rpz_files
+    assert all("health.spatium.invalid" not in f.read_text() for f in rpz_files)
+
+
+def test_an_operator_zone_of_that_name_keeps_the_name(tmp_path: Path) -> None:
+    conf = _conf(
+        tmp_path,
+        {"options": {}, "zones": [_zone("health.spatium.invalid.")], "blocklists": []},
+    )
+    assert conf.count('zone "health.spatium.invalid."') == 1
+    assert "health/health.db" not in conf
+
+
+# ── query-log shipper ─────────────────────────────────────────────────────
+
+_BIND = "client @0x7f1 {ip}#43210 ({name}): query: {name} IN TXT +E(0) (127.0.0.1)"
+_PDNS = "Remote {ip}:43210 wants '{name}|TXT', do: 0, bufsize 1232"
+
+
+@pytest.mark.parametrize("fmt", [_BIND, _PDNS])
+def test_probe_line_is_dropped_only_for_loopback_and_the_health_name(fmt: str) -> None:
+    probe = "health.spatium.invalid"
+    assert is_health_probe_line(fmt.format(ip="127.0.0.1", name=probe))
+    assert is_health_probe_line(fmt.format(ip="::1", name=probe))
+    # Another client asking for that name, or loopback asking for anything
+    # else, is ordinary traffic and is shipped.
+    assert not is_health_probe_line(fmt.format(ip="10.1.2.3", name=probe))
+    assert not is_health_probe_line(fmt.format(ip="127.0.0.1", name="example.com"))
+
+
+def test_shipper_does_not_buffer_the_probe(agent_cfg: AgentConfig, tmp_path: Path) -> None:
+    log = tmp_path / "q.log"
+    lines = [
+        _BIND.format(ip="127.0.0.1", name="health.spatium.invalid"),
+        _BIND.format(ip="127.0.0.1", name="example.com"),
+        _BIND.format(ip="10.1.2.3", name="health.spatium.invalid"),
+    ]
+    log.write_text("\n".join(lines) + "\n")
+    sh = QueryLogShipper(agent_cfg, ["t"], path=str(log))
+    sh._fh = log.open("r")
+    sh._read_available()
+    assert sh._buffer == lines[1:]
+
+
+# ── SIGTERM drain ─────────────────────────────────────────────────────────
+
+
+def test_bind9_stop_is_rndc_stop_then_wait(tmp_path: Path, monkeypatch) -> None:
+    drv = Bind9Driver(tmp_path)
+    drv.daemon_pid = 4242
+    alive = [True, True, False]
+    monkeypatch.setattr(Bind9Driver, "daemon_running", lambda self: alive.pop(0) if alive else False)
+    calls: list[tuple[str, ...]] = []
+
+    def rndc(base: list[str], *args: str) -> tuple[int, str, str]:
+        calls.append(args)
+        return 0, "", ""
+
+    monkeypatch.setattr(bind9, "_rndc_run", rndc)
+    monkeypatch.setattr(bind9.time, "sleep", lambda s: None)
+    kills: list[Any] = []
+    monkeypatch.setattr(os, "kill", lambda *a: kills.append(a))
+
+    assert drv.stop_daemon(5.0) is True
+    assert calls == [("stop",)]
+    assert kills == []  # rndc stop sufficed; no SIGKILL-style fallback
+
+
+def test_stop_falls_back_to_sigterm_when_rndc_fails(tmp_path: Path, monkeypatch) -> None:
+    drv = Bind9Driver(tmp_path)
+    drv.daemon_pid = 4242
+    state = {"alive": True}
+    monkeypatch.setattr(Bind9Driver, "daemon_running", lambda self: state["alive"])
+    monkeypatch.setattr(bind9, "_rndc_run", lambda base, *a: (1, "", "connection refused"))
+    sent: list[tuple[int, int]] = []
+
+    def kill(pid: int, sig: int) -> None:
+        sent.append((pid, sig))
+        state["alive"] = False
+
+    monkeypatch.setattr(os, "kill", kill)
+    assert drv.stop_daemon(5.0) is True
+    assert sent and sent[0][0] == 4242
+
+
+def test_supervisor_drains_the_daemon_on_sigterm(agent_cfg: AgentConfig, monkeypatch) -> None:
+    from tests.test_supervisor_deferred_start import _ScriptedDriver  # type: ignore[import-not-found]
+
+    drv = _ScriptedDriver(agent_cfg.state_dir)
+    drv.launch()
+    stops: list[float] = []
+
+    def stop_daemon(timeout_s: float = 30.0) -> bool:
+        stops.append(timeout_s)
+        drv.die()
+        return True
+
+    drv.stop_daemon = stop_daemon  # type: ignore[method-assign]
+    monkeypatch.setenv("DNS_STOP_TIMEOUT_SECONDS", "20")
+
+    class _Idle:
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            self._stop = threading.Event()
+            self.config_apply = None
+            self.daemon_status: dict[str, Any] = {}
+
+        def run(self) -> None:
+            self._stop.wait()
+
+        def stop(self) -> None:
+            self._stop.set()
+
+        def announce(self) -> None: ...
+        def note_orderly_exit(self) -> None: ...
+
+    monkeypatch.setattr(supervisor, "ensure_token", lambda cfg: ("id", "tok"))
+    monkeypatch.setattr(supervisor, "_select_driver", lambda cfg: drv)
+    for n in ("HeartbeatClient", "SyncLoop", "MetricsPoller", "QueryLogShipper",
+              "RndcStatusPoller", "IngestWorker"):
+        monkeypatch.setattr(supervisor, n, _Idle)
+    monkeypatch.setattr(supervisor.time, "sleep", lambda s: os.kill(os.getpid(), 15))
+    import signal as _signal
+    saved = _signal.getsignal(_signal.SIGTERM)
+    try:
+        assert supervisor.run(agent_cfg) == 0
+    finally:
+        _signal.signal(_signal.SIGTERM, saved)
+    assert stops == [20.0]
+
+
+# ── spatium-dns-ready ─────────────────────────────────────────────────────
+
+
+def _probe(tmp_path: Path, driver: str, dig_status: str | None, ready: bool = True) -> int:
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    dig = bindir / "dig"
+    if dig_status is None:
+        dig.write_text("#!/bin/sh\nexit 9\n")
+    else:
+        # dig exits 0 whatever the status: the script must read the line.
+        dig.write_text(f"#!/bin/sh\necho ';; ->>HEADER<<- opcode: QUERY, status: {dig_status}, id: 1'\nexit 0\n")
+    dig.chmod(dig.stat().st_mode | stat.S_IXUSR)
+    state = tmp_path / "state"
+    state.mkdir(exist_ok=True)
+    if ready:
+        (state / ".ready").touch()
+    env = {"PATH": f"{bindir}:/usr/bin:/bin", "AGENT_DRIVER": driver, "AGENT_STATE_DIR": str(state)}
+    return subprocess.run(["/bin/sh", str(SCRIPT)], env=env, capture_output=True).returncode
+
+
+def test_probe_needs_the_marker(tmp_path: Path) -> None:
+    for d in ("bind9", "powerdns", "technitium"):
+        assert _probe(tmp_path, d, "NOERROR", ready=False) != 0
+
+
+def test_bind9_probe_wants_noerror_not_dig_exit_code(tmp_path: Path) -> None:
+    assert _probe(tmp_path, "bind9", "NOERROR") == 0
+    assert _probe(tmp_path, "bind9", "SERVFAIL") != 0
+    assert _probe(tmp_path, "bind9", "REFUSED") != 0
+    assert _probe(tmp_path, "bind9", None) != 0
+
+
+def test_powerdns_probe_rejects_servfail_only(tmp_path: Path) -> None:
+    assert _probe(tmp_path, "powerdns", "NOERROR") == 0
+    assert _probe(tmp_path, "powerdns", "REFUSED") == 0
+    assert _probe(tmp_path, "powerdns", "SERVFAIL") != 0
+
+
+def test_technitium_probe_wants_any_reply(tmp_path: Path) -> None:
+    assert _probe(tmp_path, "technitium", "NXDOMAIN") == 0
+    assert _probe(tmp_path, "technitium", None) != 0

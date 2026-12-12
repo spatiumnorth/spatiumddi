@@ -1264,6 +1264,24 @@ _PLACEHOLDER_NS_LABEL = "ns1"
 _PLACEHOLDER_NS_ADDRESS = "127.0.0.1"
 # Sidecar in the rendered tree naming the zones given the placeholder glue.
 PLACEHOLDER_GLUE_FILE = "placeholder-glue.json"
+
+#: #5596 — the zone the readiness probe asks. ``.invalid`` is reserved
+#: (RFC 6761), so it can never be a real name. Rendered into every view (or the
+#: flat config) so that an RD=1 query from loopback is answered only once named
+#: serves, which with ``response-policy { ... } servfail-until-ready`` is after
+#: every policy zone has loaded. Its file lives under ``health/``, outside
+#: ``zones/``, so nothing that walks the zone tree (freeze / reload / serial
+#: reads / ingest) ever sees it; it is not in the bundle, never transferred,
+#: never notified, and is in no RPZ list.
+HEALTH_ZONE = "health.spatium.invalid."
+HEALTH_DIR_NAME = "health"
+HEALTH_FILE_NAME = "health.db"
+_HEALTH_ZONE_TEXT = (
+    "$TTL 60\n"
+    "@ IN SOA localhost. hostmaster.invalid. 1 3600 600 86400 60\n"
+    "@ IN NS localhost.\n"
+    '@ IN TXT "ok"\n'
+)
 _PLACEHOLDER_RNAME_LABEL = "admin"
 # The placeholder of a zone whose own name holds a label that is not a host name,
 # such as Active Directory's ``_msdcs.<forest root>`` (#3003). Every name inside
@@ -3983,6 +4001,26 @@ class Bind9Driver(DriverBase):
                 f"{update_clause}allow-query {{ localhost; }}; }};\n"
             )
 
+        def _health_stanza(view_zone_names: Collection[str]) -> str:
+            """The #5596 readiness zone, or nothing where an operator zone of
+            the same name already sits in this scope (it is then theirs)."""
+            if HEALTH_ZONE.rstrip(".") in {
+                str(n).rstrip(".").lower() for n in view_zone_names
+            }:
+                log.warning("bind9_health_zone_name_taken", zone=HEALTH_ZONE)
+                return ""
+            hdir = new_dir / HEALTH_DIR_NAME
+            hdir.mkdir(exist_ok=True)
+            (hdir / HEALTH_FILE_NAME).write_text(_HEALTH_ZONE_TEXT)
+            hfile = (
+                self.state_dir / self.rendered_dir_name / HEALTH_DIR_NAME / HEALTH_FILE_NAME
+            )
+            return (
+                f'zone "{HEALTH_ZONE}" {{ type master; file "{hfile}"; '
+                "allow-query { localhost; }; allow-transfer { none; }; "
+                "notify no; };\n"
+            )
+
         def _indent(text: str, spaces: int = 4) -> str:
             pad = " " * spaces
             return "".join(
@@ -4083,6 +4121,9 @@ class Bind9Driver(DriverBase):
                         ):
                             _unrendered_marker(new_dir / rel).touch()
                     body += stanza
+                body += _health_stanza(
+                    [z.get("name") or "" for z in bundle.get("zones", []) if z.get("view_name") == vname]
+                )
                 for bl in view_bls:
                     body += _rpz_stanza(bl, f"{vname}/")
                 md = [str(m) for m in (view.get("match_destinations") or [])]
@@ -4129,6 +4170,7 @@ class Bind9Driver(DriverBase):
         else:
             for zone in bundle.get("zones", []):
                 conf += _zone_stanza(zone, "")
+            conf += _health_stanza([z.get("name") or "" for z in bundle.get("zones", [])])
 
             # BIND9 catalog zone (RFC 9432) — flat path only, producer only.
             # Catalog + views is an unsupported combo (views render their own
@@ -7588,6 +7630,59 @@ class Bind9Driver(DriverBase):
             log.error("named_exited_during_startup", pid=self.daemon_pid)
             return
         log.info("named_started", pid=self.daemon_pid)
+
+    def wait_until_serving(self, timeout_s: float) -> bool:
+        """Wait until ``named`` answers the health zone to an RD=1 query (#5596).
+
+        Ready means the answer a client would get: with ``servfail-until-ready``
+        an RD=1 query SERVFAILs until every response-policy zone has loaded, and
+        the health zone is the one name that never depends on operator data.
+        Bounded; logs how long it took, or that it gave up."""
+        if dns is None:  # pragma: no cover - runtime-optional
+            return True
+        if not self.daemon_running():
+            # Nothing launched (or it just died): nothing to wait for. The
+            # next successful sync asks again.
+            log.warning("named_not_serving_not_running")
+            return False
+        started = time.monotonic()
+        deadline = started + timeout_s
+        q = dns.message.make_query(HEALTH_ZONE, "TXT")
+        while True:
+            try:
+                r = dns.query.udp(q, "127.0.0.1", timeout=1.0)
+                if r.rcode() == 0:
+                    log.info(
+                        "named_serving",
+                        waited_s=round(time.monotonic() - started, 1),
+                    )
+                    return True
+            except Exception:  # noqa: BLE001 - not up yet / timeout: keep polling
+                pass
+            if time.monotonic() >= deadline:
+                log.warning("named_not_serving_in_time", waited_s=round(timeout_s, 1))
+                return False
+            time.sleep(0.5)
+
+    def stop_daemon(self, timeout_s: float = 30.0) -> bool:
+        """``rndc stop`` (flushes journals, closes zones), SIGTERM if rndc fails."""
+        if not self.daemon_running():
+            return True
+        base = self._rndc_base()
+        key = self.state_dir / "rndc.key"
+        if len(base) == 1 and key.exists():
+            # No rndc.conf: name the key and control channel explicitly.
+            base = [*base, "-k", str(key), "-s", "127.0.0.1", "-p", "953"]
+        rc, _out, err = _rndc_run(base, "stop")
+        if rc != 0:
+            log.warning("rndc_stop_failed", stderr=err.strip())
+            return super().stop_daemon(timeout_s)
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if not self.daemon_running():
+                return True
+            time.sleep(0.2)
+        return super().stop_daemon(1.0)
 
     def daemon_running(self) -> bool:
         # Falls back to a system-wide look-up when this object has no

@@ -27,7 +27,7 @@ from .metrics import MetricsPoller
 from .oom_watch import STABLE_SECONDS, OomWatch, cgroup_memory_limit_bytes, is_oom_status
 from .query_log_shipper import QueryLogShipper
 from .spool import SpoolManager
-from .sync import SyncLoop
+from .sync import SyncLoop, clear_ready_marker
 
 log = structlog.get_logger(__name__)
 
@@ -101,11 +101,25 @@ def _select_driver(cfg: AgentConfig) -> DriverBase:
     raise RuntimeError(f"Unknown driver: {cfg.driver}")
 
 
+def stop_timeout_seconds() -> float:
+    """How long a SIGTERM drain may wait for the daemon (``DNS_STOP_TIMEOUT_SECONDS``,
+    default 25 s: the charts' 45 s grace period minus the 15 s preStop sleep,
+    with a margin)."""
+    try:
+        return max(1.0, float(os.environ.get("DNS_STOP_TIMEOUT_SECONDS", "25")))
+    except ValueError:
+        return 25.0
+
+
 def run(cfg: AgentConfig) -> int:
     # Every start, so it cannot scroll out of view (#1220).
     tls_warning = cfg.tls_warning()
     if tls_warning:
         log.warning("control_plane_tls", detail=tls_warning)
+
+    # #5596 — readiness is this boot's claim: drop the previous run's marker
+    # before anything can start the daemon (a hostPath state dir keeps it).
+    clear_ready_marker(cfg.state_dir)
 
     # Bootstrap / token
     _agent_id, token = ensure_token(cfg)
@@ -359,6 +373,14 @@ def run(cfg: AgentConfig) -> int:
             return 2
 
     syncer.note_orderly_exit()
+    # #5596 — a requested stop drains the daemon instead of leaving it to be
+    # SIGKILLed with the container. Bounded to fit inside the pod's grace
+    # period (the chart's preStop sleep comes out of the same budget).
+    if driver.daemon_running():
+        if driver.stop_daemon(stop_timeout_seconds()):
+            log.info("dns_daemon_stopped", driver=cfg.driver)
+        else:
+            log.warning("dns_daemon_stop_timed_out", driver=cfg.driver)
     log.info("dns_agent_exiting")
     return 0
 

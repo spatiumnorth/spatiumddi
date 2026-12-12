@@ -36,6 +36,7 @@ Resilience:
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -66,6 +67,31 @@ FILE_WAIT_INTERVAL = 5.0
 # Upper bound on batches flushed in one loop tick, so a large burst can't
 # starve rotation checks / stop() for long.
 MAX_FLUSHES_PER_TICK = MAX_BUFFER_LINES // MAX_BATCH
+
+
+# #5596 — the readiness probe asks this name from loopback every few seconds.
+# BIND cannot filter its query log by name or client, so the shipper drops the
+# probe's own lines: the health name AND a loopback client, never either alone.
+# ``drivers.bind9.HEALTH_ZONE`` is the zone it is rendered as.
+HEALTH_QNAME = "health.spatium.invalid"
+_LOOPBACK_CLIENTS = {"127.0.0.1", "::1"}
+# BIND: ``client @0x7f.. 127.0.0.1#43210 (health.spatium.invalid): ...``
+_BIND_CLIENT = re.compile(r"\bclient\s+(?:@\S+\s+)?(\S+?)#\d+\s+\(([^)]*)\)")
+# PowerDNS: ``Remote 127.0.0.1:43210 wants 'health.spatium.invalid|TXT', ...``
+_PDNS_CLIENT = re.compile(r"Remote\s+(\S+?)(?::\d+)?\s+(?:\S+\s+)*?wants\s+'([^|']*)\|")
+
+
+def is_health_probe_line(line: str) -> bool:
+    """True for a query-log line that is the readiness probe's own query."""
+    if HEALTH_QNAME not in line.lower():
+        return False
+    for rx in (_BIND_CLIENT, _PDNS_CLIENT):
+        m = rx.search(line)
+        if m:
+            client = m.group(1).strip("[]").lower()
+            qname = m.group(2).rstrip(".").lower()
+            return client in _LOOPBACK_CLIENTS and qname == HEALTH_QNAME
+    return False
 
 
 class QueryLogShipper:
@@ -169,6 +195,8 @@ class QueryLogShipper:
                 drop = MAX_BUFFER_LINES // 2
                 self._buffer = self._buffer[drop:]
                 log.warning("dns_query_log_buffer_trimmed", dropped=drop)
+            if is_health_probe_line(line):
+                continue
             self._buffer.append(line.rstrip("\n"))
 
     def _should_flush(self) -> bool:

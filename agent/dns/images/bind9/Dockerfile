@@ -95,7 +95,8 @@ RUN echo "apk snapshot ${APK_SNAPSHOT}" >/dev/null \
 COPY --from=agent-build /install /usr/local
 COPY agent/dns/images/bind9/entrypoint.sh /usr/local/bin/spatium-dns-entrypoint
 COPY agent/dns/images/bind9/malloc-conf.sh /usr/local/bin/spatium-malloc-conf
-RUN chmod +x /usr/local/bin/spatium-dns-entrypoint /usr/local/bin/spatium-malloc-conf
+COPY agent/dns/images/spatium-dns-ready.sh /usr/local/bin/spatium-dns-ready
+RUN chmod +x /usr/local/bin/spatium-dns-entrypoint /usr/local/bin/spatium-malloc-conf /usr/local/bin/spatium-dns-ready
 
 ARG PYTHON_VERSION
 ENV AGENT_DRIVER=bind9 \
@@ -118,7 +119,7 @@ VOLUME ["/var/lib/spatium-dns-agent", "/var/cache/bind"]
 EXPOSE 53/udp 53/tcp
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s \
-  CMD dig @127.0.0.1 -p 53 . NS +short +timeout=2 || exit 1
+  CMD /usr/local/bin/spatium-dns-ready
 
 ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/spatium-dns-entrypoint"]
 

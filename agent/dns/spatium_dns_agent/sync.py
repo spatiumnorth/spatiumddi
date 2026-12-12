@@ -8,6 +8,7 @@ pending_record_ops through the active driver. On 304 it just loops back.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import threading
 import time
@@ -70,24 +71,50 @@ log = structlog.get_logger(__name__)
 # (imported from ``instance``, shared with registration since #2219).
 
 
-def _touch_ready_marker(state_dir: Path) -> None:
-    """Stamp ``<state_dir>/.ready`` after the first successful sync (#296 A2).
+#: #5596 — how long the first stamp of a boot waits for the daemon to serve
+#: (BIND loading a large RPZ set). Past it the marker stays unstamped and the
+#: next successful sync tries again; the pod simply stays not-Ready meanwhile.
+READY_WAIT_SECONDS = float(os.environ.get("DNS_READY_WAIT_SECONDS", "300"))
 
-    The K8s DaemonSet readinessProbe execs a marker-file check + a light
-    daemon ping; the marker representing "I have synced at least once" plus
-    the hostPath bundle cache lets a pod that restarts into warm state be
-    Ready immediately. Idempotent — ``touch`` on an existing file is fine
-    and a no-op once stamped. Caller MUST only invoke after a successful
-    fetch + persist + driver-apply; a failed sync must not flip readiness
-    true. Best-effort: a marker write that races a filesystem error never
-    blocks the daemon — we just log and move on, and the next successful
-    apply retries.
-    """
+
+def clear_ready_marker(state_dir: Path) -> None:
+    """Remove ``<state_dir>/.ready`` at agent start (#5596).
+
+    The marker is this boot's claim, not the previous run's: on a hostPath
+    state dir a restarted pod used to inherit it and be Ready on any reply at
+    all, before this boot had applied anything. Mirrors the DHCP agent's."""
+    marker = state_dir / ".ready"
     try:
-        marker = state_dir / ".ready"
+        marker.unlink()
+    except FileNotFoundError:
+        pass  # never stamped, or already gone: nothing to take back
+    except OSError:
+        log.exception("ready_marker_clear_failed", path=str(marker))
+
+
+def _touch_ready_marker(state_dir: Path, driver: DriverBase | None = None) -> None:
+    """Stamp ``<state_dir>/.ready`` after this boot's first successful apply.
+
+    The K8s readiness / startup probes exec ``spatium-dns-ready``, which needs
+    the marker AND a correct answer from the daemon. Caller MUST only invoke
+    after a successful fetch + persist + driver-apply; a failed sync must not
+    flip readiness true. With a ``driver`` the stamp also waits (bounded, see
+    ``READY_WAIT_SECONDS``) for ``driver.wait_until_serving`` — for BIND that
+    is named having loaded its zones, RPZ policy zones included (#5596).
+    Once stamped this is a no-op. Best-effort: a marker write that races a
+    filesystem error never blocks the daemon — we just log and move on, and
+    the next successful apply retries.
+    """
+    marker = state_dir / ".ready"
+    if marker.exists():
+        return
+    if driver is not None and not driver.wait_until_serving(READY_WAIT_SECONDS):
+        log.warning("ready_marker_withheld_daemon_not_serving")
+        return
+    try:
         marker.touch(exist_ok=True)
     except OSError:
-        log.exception("ready_marker_touch_failed", path=str(state_dir / ".ready"))
+        log.exception("ready_marker_touch_failed", path=str(marker))
 
 
 # #1854 — how often the DNSSEC state of signed zones is re-read between
@@ -441,7 +468,7 @@ class SyncLoop:
             # the bundle we just successfully re-applied; the marker tells
             # the K8s readinessProbe this pod is ready to serve without
             # waiting for the next control-plane long-poll round-trip.
-            _touch_ready_marker(self.cfg.state_dir)
+            _touch_ready_marker(self.cfg.state_dir, self.driver)
             self._dnssec_bundle = bundle
             self._arm_boot_report(bundle)
             log.info("dns_agent_bootstrap_from_cache", etag=etag)
@@ -915,7 +942,7 @@ class SyncLoop:
             error=truncate_error(str(exc)),
         )
         self.heartbeat.config_apply = self.apply_status
-        _touch_ready_marker(self.cfg.state_dir)
+        _touch_ready_marker(self.cfg.state_dir, self.driver)
         log.warning(
             "bootstrap_from_last_known_good",
             failed_etag=failed_etag,
@@ -1486,7 +1513,7 @@ class SyncLoop:
         # both — or neither if the bundle had no work, which is still a
         # confirmed-in-sync state). A failed apply returns early above
         # so we never reach this point on error.
-        _touch_ready_marker(self.cfg.state_dir)
+        _touch_ready_marker(self.cfg.state_dir, self.driver)
 
     def _holds_live_body(self) -> bool:
         """True when ``current.json`` is the bundle this agent is serving, whole

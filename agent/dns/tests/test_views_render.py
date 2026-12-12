@@ -174,7 +174,8 @@ def test_per_view_allow_query_acl_is_enforced(tmp_path: Path) -> None:
     assert "allow-query { 10.0.0.0/8; localhost; };" in internal_block
     assert "allow-query-cache { 10.0.0.0/8; };" in internal_block
     # The unset view emits neither line (inherits server options).
-    assert "allow-query {" not in external_block
+    # (the #5596 health zone carries its own ``allow-query { localhost; }``)
+    assert "    allow-query {" not in external_block
     assert "allow-query-cache {" not in external_block
 
 

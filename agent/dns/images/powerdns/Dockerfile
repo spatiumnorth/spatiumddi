@@ -120,7 +120,8 @@ COPY agent/dns/images/powerdns/entrypoint.sh /usr/local/bin/spatium-dns-entrypoi
 # entrypoint-internal helper) because the operator needs to run ``list`` /
 # ``restore`` by hand from a shell in a node whose DNS is currently down.
 COPY agent/dns/images/powerdns/lmdb-guard.sh /usr/local/bin/spatium-pdns-lmdb-guard
-RUN chmod +x /usr/local/bin/spatium-dns-entrypoint /usr/local/bin/spatium-pdns-lmdb-guard
+COPY agent/dns/images/spatium-dns-ready.sh /usr/local/bin/spatium-dns-ready
+RUN chmod +x /usr/local/bin/spatium-dns-entrypoint /usr/local/bin/spatium-pdns-lmdb-guard /usr/local/bin/spatium-dns-ready
 
 ARG PYTHON_VERSION
 ENV AGENT_DRIVER=powerdns \
@@ -142,11 +143,10 @@ RUN python3 -c "import spatium_dns_agent"
 VOLUME ["/var/lib/spatium-dns-agent", "/var/lib/powerdns"]
 EXPOSE 53/udp 53/tcp
 
-# Authoritative servers respond to a CHAOS-class query for "id.server"
-# (the analogue of BIND's "version.bind"). Use that as the liveness
-# probe so the check is independent of any zone state.
+# #5596 -- spatium-dns-ready: the agent's .ready marker (this boot's first
+# apply) AND a non-SERVFAIL reply to the CHAOS-class "id.server" query.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s \
-  CMD dig @127.0.0.1 -p 53 id.server CH TXT +short +timeout=2 || exit 1
+  CMD /usr/local/bin/spatium-dns-ready
 
 ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/spatium-dns-entrypoint"]
 

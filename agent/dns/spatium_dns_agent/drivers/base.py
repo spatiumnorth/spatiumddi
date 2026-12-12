@@ -7,6 +7,9 @@ RFC 2136 record ops over loopback.
 
 from __future__ import annotations
 
+import os
+import signal
+import time
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -123,6 +126,37 @@ class DriverBase(ABC):
     @abstractmethod
     def daemon_running(self) -> bool:
         ...
+
+    def wait_until_serving(self, timeout_s: float) -> bool:
+        """Wait, bounded, until the daemon answers as a client would see it (#5596).
+
+        The ready marker is stamped only once this is True. The default is
+        True: PowerDNS and Technitium finish loading inside the apply itself,
+        so the marker's own precondition (this boot's first successful apply)
+        is the whole signal. BIND9 overrides it, since ``named`` keeps loading
+        zones, RPZ policy zones included, after the apply has returned."""
+        return True
+
+    def stop_daemon(self, timeout_s: float = 30.0) -> bool:
+        """Stop the daemon cleanly on SIGTERM instead of leaving it to be
+        SIGKILLed (#5596). Returns True once it is gone, within ``timeout_s``.
+
+        The default sends SIGTERM to ``daemon_pid`` and waits for it to exit
+        (``pdns_server`` and ``dotnet`` both drain on it). BIND9 asks
+        ``rndc stop`` first."""
+        pid = self.daemon_pid
+        if pid is None or not self.daemon_running():
+            return True
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return not self.daemon_running()
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if not self.daemon_running():
+                return True
+            time.sleep(0.2)
+        return not self.daemon_running()
 
     def daemon_launched(self) -> bool:
         """True once this driver has spawned or adopted its daemon.
