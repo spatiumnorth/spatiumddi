@@ -110,10 +110,10 @@ describe("History focus hand-offs (#4746)", () => {
 
   it("a row's Archive hands focus to Select all while chats remain", async () => {
     const user = await openHistory();
-    screen.getAllByTitle("Archive")[0].focus();
+    screen.getAllByLabelText("Archive")[0].focus();
     await user.keyboard("{Enter}");
     await tick();
-    expect(screen.getAllByTitle("Archive")).toHaveLength(1);
+    expect(screen.getAllByLabelText("Archive")).toHaveLength(1);
     expect(document.activeElement).toBe(
       screen.getByRole("button", { name: "Select all" }),
     );

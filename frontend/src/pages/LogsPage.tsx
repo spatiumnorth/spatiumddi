@@ -1473,7 +1473,8 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
                 handOffFocusOnRemove(e.currentTarget);
                 setSince("");
               }}
-              title="Clear"
+              title="Clear the Since time so the log is no longer cut off at that point."
+              aria-label="Clear"
               className="rounded p-0.5 text-muted-foreground hover:text-foreground"
             >
               <XCircle className="h-3.5 w-3.5" />
@@ -2005,7 +2006,8 @@ function DHCPActivityTab({ sources }: { sources: AgentLogSource[] }) {
                 handOffFocusOnRemove(e.currentTarget);
                 setSince("");
               }}
-              title="Clear"
+              title="Clear the Since time so the log is no longer cut off at that point."
+              aria-label="Clear"
               className="rounded p-0.5 text-muted-foreground hover:text-foreground"
             >
               <XCircle className="h-3.5 w-3.5" />

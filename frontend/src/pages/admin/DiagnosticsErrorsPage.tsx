@@ -410,7 +410,8 @@ function ErrorRow({
                 type="button"
                 onClick={onAck}
                 disabled={pendingAck}
-                title="Acknowledge"
+                title="Mark this error as seen by you. It stays listed and is counted as acknowledged."
+                aria-label="Acknowledge"
                 className="rounded p-1 hover:bg-accent disabled:opacity-50"
               >
                 {pendingAck ? (
@@ -424,7 +425,8 @@ function ErrorRow({
               type="button"
               onClick={onSuppress}
               disabled={pendingSuppress}
-              title="Suppress 24h"
+              title="Silence this error for 24 hours: repeats still bump its count but add no new rows."
+              aria-label="Suppress 24h"
               className="rounded p-1 hover:bg-accent disabled:opacity-50"
             >
               {pendingSuppress ? (

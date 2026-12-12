@@ -342,7 +342,7 @@ export function PanosPage() {
                               syncMut.isPending && syncMut.variables === f.id
                             }
                             className="rounded p-1 text-muted-foreground hover:text-foreground disabled:opacity-50"
-                            title="Sync Now"
+                            title="Queue a sync of this PAN-OS firewall or Panorama now instead of waiting for its interval. It only reads from it and updates the rows mirrored from it."
                             aria-label="Sync Now"
                             {...superadminGate}
                           >

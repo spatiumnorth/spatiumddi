@@ -114,7 +114,7 @@ describe("failed backup actions are announced (#4819)", () => {
       error: "SSH connect failed: timed out",
     });
     render(wrap(<BackupTargetsSection />));
-    fireEvent.click(await screen.findByTitle("Test connection"));
+    fireEvent.click(await screen.findByLabelText("Test connection"));
     await waitFor(
       () =>
         expect(screen.getByRole("alert").textContent).toContain(

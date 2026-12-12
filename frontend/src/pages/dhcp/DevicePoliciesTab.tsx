@@ -189,7 +189,8 @@ export function DevicePoliciesTab({ groupId }: { groupId: string }) {
                     <div className="flex justify-end gap-1">
                       <button
                         type="button"
-                        title="Preview compiled match"
+                        title="Show the Kea match expression this policy compiles to, the signatures behind it and the devices it catches now. Changes nothing."
+                        aria-label="Preview compiled match"
                         onClick={() => setPreview(p)}
                         className="rounded p-1 hover:bg-muted"
                       >

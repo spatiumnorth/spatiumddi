@@ -215,7 +215,7 @@ export function FirewallFeedsPage() {
                         <button
                           onClick={() => setReveal(f)}
                           className="rounded p-1 text-muted-foreground hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
-                          title="Reveal poll URL"
+                          title="Show this feed's poll URL, which carries its secret token, after you confirm your identity."
                           aria-label="Reveal poll URL"
                           {...superadminGate}
                         >
@@ -224,7 +224,7 @@ export function FirewallFeedsPage() {
                         <button
                           onClick={() => setRotate(f)}
                           className="rounded p-1 text-muted-foreground hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
-                          title="Rotate token"
+                          title="Issue a new poll URL after you confirm. The current one stops working at once; update every firewall that polls it."
                           aria-label="Rotate token"
                           {...superadminGate}
                         >

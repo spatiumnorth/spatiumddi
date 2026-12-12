@@ -319,7 +319,7 @@ export function DNSBLPage() {
               <button
                 type="button"
                 className="rounded p-1.5 hover:bg-accent"
-                title="Unpin"
+                title="Stop monitoring this IP in the DNSBL sweep after you confirm."
                 aria-label="Unpin"
                 {...deleteGate}
                 onClick={() => setConfirmUnpin(p)}
@@ -394,7 +394,11 @@ export function DNSBLPage() {
                         <button
                           type="button"
                           className="rounded p-1.5 hover:bg-accent"
-                          title={l.enabled ? "Disable" : "Enable"}
+                          title={
+                            l.enabled
+                              ? "Stop querying this list in the DNSBL sweep."
+                              : "Include this list in the DNSBL sweep, which queries it over DNS for each monitored IP."
+                          }
                           aria-label={l.enabled ? "Disable" : "Enable"}
                           disabled={!canWrite || toggleList.isPending}
                           {...(canWrite ? {} : { title: writeGate.title })}

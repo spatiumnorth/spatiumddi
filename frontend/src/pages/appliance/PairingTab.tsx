@@ -380,7 +380,8 @@ function CodesTable({
                     <button
                       type="button"
                       onClick={() => onReveal(row)}
-                      title="Reveal code"
+                      title="Show this code in plain text after you confirm your identity. Reveals are audited."
+                      aria-label="Reveal code"
                       className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
                     >
                       <Eye className="h-3.5 w-3.5" />
@@ -391,7 +392,14 @@ function CodesTable({
                       type="button"
                       onClick={() => onToggleEnabled(row)}
                       disabled={toggleInFlight}
-                      title={row.enabled ? "Pause new claims" : "Resume claims"}
+                      title={
+                        row.enabled
+                          ? "Reject new claims with this code until you resume it. Already-paired appliances keep working."
+                          : "Accept new claims with this code again."
+                      }
+                      aria-label={
+                        row.enabled ? "Pause new claims" : "Resume claims"
+                      }
                       className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50"
                     >
                       {row.enabled ? (
@@ -405,7 +413,8 @@ function CodesTable({
                     <button
                       type="button"
                       onClick={() => onRevoke(row)}
-                      title="Revoke"
+                      title="Permanently revoke this code after you confirm. New claims are blocked; appliances already paired keep working."
+                      aria-label="Revoke"
                       className="rounded p-1 text-destructive hover:bg-destructive/10"
                     >
                       <Trash2 className="h-3.5 w-3.5" />

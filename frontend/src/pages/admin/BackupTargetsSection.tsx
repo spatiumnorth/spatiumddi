@@ -332,6 +332,7 @@ function TargetRow({
         <div className="flex items-center gap-1">
           <IconButton
             title="Run now"
+            description="Starts a backup of this target now, outside its schedule."
             icon={
               runMut.isPending ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -349,6 +350,7 @@ function TargetRow({
           />
           <IconButton
             title="Test connection"
+            description="Writes and removes a tiny test file at the destination to check it is reachable. No backup is made."
             icon={
               testMut.isPending ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -366,6 +368,7 @@ function TargetRow({
           />
           <IconButton
             title="Delete"
+            description="Removes this target after you confirm. Archives already stored at the destination are kept."
             icon={<Trash2 className="h-3.5 w-3.5 text-destructive" />}
             onClick={() => {
               if (
@@ -614,7 +617,8 @@ function ArchiveList({
                   <button
                     type="button"
                     onClick={() => setRestoring(a.filename)}
-                    title="Restore from this archive"
+                    title="Restore from this archive. A full restore replaces the data on this install with its contents; you confirm first."
+                    aria-label="Restore from this archive"
                     className="rounded p-1 hover:bg-primary/10"
                   >
                     <RefreshCw className="h-3 w-3 text-primary" />
@@ -627,7 +631,8 @@ function ArchiveList({
                         deleteMut.mutate(a.filename);
                       }
                     }}
-                    title="Delete"
+                    title="Delete this archive from the destination after you confirm. It cannot be undone."
+                    aria-label="Delete archive"
                     className="rounded p-1 hover:bg-destructive/10"
                   >
                     <Trash2 className="h-3 w-3 text-destructive" />
@@ -1560,12 +1565,16 @@ function StatusBadge({ status }: { status: string }) {
 
 function IconButton({
   title,
+  description,
   icon,
   onClick,
   disabled,
   disabledReason,
 }: {
+  /** The control's name (also its accessible name). */
   title: string;
+  /** Longer hover text (#4211); the name stays the accessible name. */
+  description?: string;
   icon: React.ReactNode;
   onClick: () => void;
   disabled?: boolean;
@@ -1577,7 +1586,8 @@ function IconButton({
       type="button"
       onClick={onClick}
       disabled={disabled}
-      title={title}
+      title={description ?? title}
+      aria-label={title}
       className="rounded p-1 hover:bg-accent disabled:opacity-50"
       {...disabledBecause(!!disabledReason, disabledReason ?? "")}
     >

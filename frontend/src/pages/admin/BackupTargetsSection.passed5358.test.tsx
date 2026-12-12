@@ -86,7 +86,7 @@ describe("a passing destination Test is announced (#5358)", () => {
       warning: "bucket has no lifecycle rule",
     });
     open();
-    fireEvent.click(await screen.findByTitle("Test connection"));
+    fireEvent.click(await screen.findByLabelText("Test connection"));
     const status = await screen.findByRole("status", {}, { timeout: 10000 });
     expect(status.textContent).toContain("reachable");
     expect(status.textContent).toContain("Warning:");

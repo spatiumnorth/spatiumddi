@@ -259,7 +259,7 @@ export function BgpMonitorTab({
                         <div className="flex justify-end gap-1">
                           <button
                             className="rounded p-1 hover:bg-muted"
-                            title="Acknowledge"
+                            title="Mute the alert for this detection after you confirm, without waiting for the announcement to delist."
                             aria-label="Acknowledge"
                             onClick={() => setAckTarget(h)}
                             {...writeGate}
@@ -350,7 +350,7 @@ export function BgpMonitorTab({
                     <td className="px-3 py-2 text-right">
                       <button
                         className="rounded p-1 hover:bg-muted"
-                        title="Stop tracking"
+                        title="Delete this prefix watch after you confirm. No further hijack alerts fire for it."
                         aria-label="Stop tracking"
                         onClick={() =>
                           setStopTarget({ id: p.id, prefix: p.prefix })

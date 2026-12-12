@@ -634,7 +634,7 @@ function SiteTable({
                 </button>
                 <button
                   type="button"
-                  title="Detach"
+                  title="Remove this site from the overlay after you confirm. The site itself is not deleted."
                   aria-label="Detach"
                   onClick={() => onDelete(r)}
                   className="ml-1 rounded p-1 text-destructive hover:bg-destructive/10 disabled:opacity-30"
@@ -903,7 +903,8 @@ function SiteEditorModal({
                       </span>
                       <button
                         type="button"
-                        title="Move up"
+                        title="Try this circuit earlier in the failover order. Applied when you save the site."
+                        aria-label="Move up"
                         disabled={idx === 0}
                         onClick={() => moveCircuit(idx, -1)}
                         className="rounded p-1 hover:bg-muted disabled:opacity-30"
@@ -912,7 +913,8 @@ function SiteEditorModal({
                       </button>
                       <button
                         type="button"
-                        title="Move down"
+                        title="Try this circuit later in the failover order. Applied when you save the site."
+                        aria-label="Move down"
                         disabled={idx === preferredCircuits.length - 1}
                         onClick={() => moveCircuit(idx, 1)}
                         className="rounded p-1 hover:bg-muted disabled:opacity-30"
@@ -1130,7 +1132,7 @@ function PoliciesTab({ overlayId }: { overlayId: string }) {
                 <td className="px-3 py-2 align-top text-right">
                   <button
                     type="button"
-                    title="Move up"
+                    title="Place this policy above the previous one by lowering its priority number (the list is ordered lowest first). Saved at once."
                     aria-label="Move up"
                     disabled={idx === 0 || updatePriority.isPending}
                     onClick={() => move(idx, -1)}
@@ -1141,7 +1143,7 @@ function PoliciesTab({ overlayId }: { overlayId: string }) {
                   </button>
                   <button
                     type="button"
-                    title="Move down"
+                    title="Place this policy below the next one by raising its priority number (the list is ordered lowest first). Saved at once."
                     aria-label="Move down"
                     disabled={
                       idx === (policiesQ.data?.length ?? 0) - 1 ||

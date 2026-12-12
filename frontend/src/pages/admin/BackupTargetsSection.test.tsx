@@ -165,7 +165,7 @@ describe("BackupTargetsSection on a multi-node appliance (#1838)", () => {
     );
     withClient(<BackupTargetsSection />);
     await expand();
-    fireEvent.click(await screen.findByTitle("Restore from this archive"));
+    fireEvent.click(await screen.findByLabelText("Restore from this archive"));
     fireEvent.change(screen.getByPlaceholderText("RESTORE-FROM-BACKUP"), {
       target: { value: "RESTORE-FROM-BACKUP" },
     });
