@@ -7335,6 +7335,7 @@ async def get_server_zone_state(
     entries: list[PerServerZoneStateEntry] = []
     in_sync_count = 0
     drift_count = 0
+    ahead_count = 0
     not_reported_count = 0
     for z in zones:
         st = state_by_zone.get(z.id)
@@ -7355,6 +7356,17 @@ async def get_server_zone_state(
             in_sync_count += 1
         else:
             drift_count += 1
+            # #5297 — out of step the other way: the server serves a primary
+            # zone at a LATER serial than ours with nothing queued (a signed
+            # zone, a third-party update, a server past the group's floor).
+            # Counted inside ``drift`` too, so a reader that knows only
+            # ``drift`` reads what it always did.
+            if (
+                not pending
+                and (z.zone_type or "primary") == "primary"
+                and 0 < (current - target) % 2**32 < 2**31
+            ):
+                ahead_count += 1
         entries.append(
             PerServerZoneStateEntry(
                 zone_id=z.id,
@@ -7376,6 +7388,7 @@ async def get_server_zone_state(
             "total": len(entries),
             "in_sync": in_sync_count,
             "drift": drift_count,
+            "ahead": ahead_count,
             "not_reported": not_reported_count,
         },
     )

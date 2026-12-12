@@ -5790,6 +5790,9 @@ export interface DNSPerServerZoneStateResponse {
     total: number;
     in_sync: number;
     drift: number;
+    /** Of ``drift``: zones served at a later serial than ours, nothing queued
+     * (#5297). Absent from an older control plane. */
+    ahead?: number;
     not_reported: number;
   };
 }
