@@ -50,6 +50,7 @@ _KNOWN_SUBNET_COLUMNS = {
     "vxlan_id",
     "description",
     "status",
+    "tags",
     "domain_name",
     "space",
     "space_name",
@@ -110,6 +111,8 @@ def _row_to_subnet(
         if _norm_header(key) in SUBNET_COMPUTED_COLUMNS:
             if skipped is not None:
                 skipped.add(_norm_header(key))
+        elif norm == "tags":
+            out["tags"] = _coerce_tags(value)
         elif norm in _KNOWN_SUBNET_COLUMNS:
             out[norm] = value
         elif norm in ("custom_fields", "customfields") and isinstance(value, dict):
@@ -130,6 +133,19 @@ def _row_to_subnet(
     if "vxlan_id" in out:
         out["vxlan_id"] = _coerce_int(out["vxlan_id"])
     return out
+
+
+def _coerce_tags(value: Any) -> Any:
+    """A ``tags`` cell as a dict. CSV / XLSX carry the object as JSON text
+    (what the exporter writes, #5381); JSON files already hold a dict. Anything
+    else is returned as is, for the importer to reject with a row error."""
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except ValueError:
+            return value
+        return parsed
+    return value
 
 
 _ADDRESS_COLUMN_KEYS = ("address", "ip", "ip_address")
@@ -160,10 +176,11 @@ def _row_to_address(
     """Coerce a generic row dict into an IPAddress dict with custom_fields.
 
     Recognises ``address`` / ``ip`` / ``ip_address`` as the canonical
-    address column so exports from other DDI tools map cleanly. Tags
-    and custom_fields are passed through unchanged when already dicts
-    and preserved verbatim on pass-through exports from our own
-    exporter. Unrecognised columns become ``custom_fields`` entries —
+    address column so exports from other DDI tools map cleanly. A
+    ``tags`` cell is decoded from JSON text (CSV / XLSX, #5381) or taken
+    as is when already a dict; custom_fields are passed through
+    unchanged when already dicts and preserved verbatim on pass-through
+    exports from our own exporter. Unrecognised columns become ``custom_fields`` entries —
     same pattern as the subnet coercer — so a CSV like
     ``address,hostname,department,cost_center`` Just Works. Columns in
     ``ADDRESS_COMPUTED_COLUMNS`` are dropped, not stored (#4289).
@@ -191,6 +208,8 @@ def _row_to_address(
             out["address"] = value
         elif norm == "mac":
             out["mac_address"] = value
+        elif norm == "tags":
+            out["tags"] = _coerce_tags(value)
         elif norm in _KNOWN_ADDRESS_COLUMNS:
             out[norm] = value
         elif norm in ("custom_fields", "customfields"):

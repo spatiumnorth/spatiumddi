@@ -599,7 +599,11 @@ async def _seed_structured_cf(db_session: AsyncSession, name: str) -> IPSpace:
         network="10.40.1.0/24",
         name="s",
         total_ips=254,
-        custom_fields={"tags": ["a", "b"], "owner": {"team": "net", "oncall": True}, "env": "prod"},
+        custom_fields={
+            "labels": ["a", "b"],
+            "owner": {"team": "net", "oncall": True},
+            "env": "prod",
+        },
     )
     db_session.add(subnet)
     await db_session.flush()
@@ -628,7 +632,7 @@ async def test_export_xlsx_writes_structured_custom_fields_as_json(
     wb = load_workbook(io.BytesIO(data))
     hdr = [c.value for c in wb["subnets"][1]]
     row = [c.value for c in wb["subnets"][2]]
-    assert row[hdr.index("tags")] == '["a","b"]'
+    assert row[hdr.index("labels")] == '["a","b"]'
     assert row[hdr.index("owner")] == '{"team":"net","oncall":true}'
     assert row[hdr.index("env")] == "prod"
     ahdr = [c.value for c in wb["addresses"][1]]
@@ -651,7 +655,7 @@ async def test_export_csv_writes_structured_custom_fields_as_json(
         assert rows[0]["ports"] == "[80,443]"
         assert rows[0]["meta"] == '{"k":"v"}'
     else:
-        assert rows[0]["tags"] == '["a","b"]'
+        assert rows[0]["labels"] == '["a","b"]'
         assert rows[0]["owner"] == '{"team":"net","oncall":true}'
 
 
@@ -661,7 +665,7 @@ async def test_import_reads_json_text_back_only_for_multi_select(
 ) -> None:
     from app.models.ipam import CustomFieldDefinition
 
-    for name, ftype in (("tags", "multi_select"), ("note", "text")):
+    for name, ftype in (("labels", "multi_select"), ("note", "text")):
         db_session.add(
             CustomFieldDefinition(
                 resource_type="subnet", name=name, label=name, field_type=ftype, options=["a", "b"]
@@ -669,10 +673,10 @@ async def test_import_reads_json_text_back_only_for_multi_select(
         )
     space = await _seed_space(db_session, "CfImport")
     await db_session.flush()
-    csv_text = "network,name,tags,note,free\n" '10.41.1.0/24,s,"[""a"",""b""]","[1,2]","[3]"\n'
+    csv_text = "network,name,labels,note,free\n" '10.41.1.0/24,s,"[""a"",""b""]","[1,2]","[3]"\n'
     payload = parse_payload(csv_text.encode(), "x.csv", "text/csv")
     await preview_import(db_session, payload, space_id=space.id, strategy="skip")
     cf = payload.subnets[0]["custom_fields"]
-    assert cf["tags"] == ["a", "b"]  # multi_select: back to a list
+    assert cf["labels"] == ["a", "b"]  # multi_select: back to a list
     assert cf["note"] == "[1,2]"  # text-typed: stays the string
     assert cf["free"] == "[3]"  # no definition: stays text
