@@ -2090,21 +2090,51 @@ def _blocking_responder(live: dict[str, str] | None = None):
     return responder
 
 
-def test_apply_blocking_flushes_before_rewriting(tmp_path: Path) -> None:
-    """A set that differs is flushed, then imported."""
+def test_apply_blocking_never_flushes_a_changed_set(tmp_path: Path) -> None:
+    """A changed set is never emptied (#5597): no flush at all, and the
+    final live set equals the desired one."""
     d = TechnitiumDriver(state_dir=tmp_path)
-    calls = _install_fake_request(d, _blocking_responder())
+    live = {"blocked": {"old.test", "keep.test"}, "allowed": set()}
+
+    def responder(path, params, n):
+        kind, _, op = path.partition("/")
+        if op == "export":
+            return "".join(f"{x}\n" for x in sorted(live[kind]))
+        if op == "import":
+            live[kind] |= set(params[f"{kind}Zones"].split(","))
+        if op == "delete":
+            live[kind].discard(params["domain"])
+        if op == "flush":
+            live[kind].clear()
+        return {"status": "ok"}
+
+    calls = _install_fake_request(d, responder)
     d._apply_blocking(
         "t",
-        {"enabled": True, "blocked": ["a.test"], "allowed": ["b.test"],
+        {"enabled": True, "blocked": ["keep.test", "new.test"], "allowed": ["b.test"],
          "blocking_type": "NxDomain", "custom_addresses": []},
     )
     paths = [c[2] for c in calls]
-    assert paths[0] == "settings/set"
-    assert paths.index("blocked/flush") < paths.index("blocked/import")
-    assert paths.index("allowed/flush") < paths.index("allowed/import")
-    # #1425: never one call per domain.
-    assert "blocked/add" not in paths and "allowed/add" not in paths
+    assert not any(p.endswith("/flush") for p in paths)
+    assert live == {"blocked": {"keep.test", "new.test"}, "allowed": {"b.test"}}
+
+
+def test_apply_blocking_imports_additions_then_deletes_removals(tmp_path: Path) -> None:
+    d = TechnitiumDriver(state_dir=tmp_path)
+    calls = _install_fake_request(
+        d, _blocking_responder({"blocked": "keep.test\ngone.test\n"})
+    )
+    d._apply_blocking(
+        "t",
+        {"enabled": True, "blocked": ["keep.test", "new.test"],
+         "blocking_type": "NxDomain"},
+    )
+    imports = [c for c in calls if c[2] == "blocked/import"]
+    deletes = [c for c in calls if c[2] == "blocked/delete"]
+    assert [c[3]["blockedZones"] for c in imports] == ["new.test"]
+    assert [c[3]["domain"] for c in deletes] == ["gone.test"]
+    paths = [c[2] for c in calls]
+    assert paths.index("blocked/import") < paths.index("blocked/delete")
 
 
 def test_apply_blocking_imports_in_chunks_not_one_call_per_domain(tmp_path: Path) -> None:
@@ -2153,8 +2183,8 @@ def test_apply_blocking_rewrites_only_the_set_that_changed(tmp_path: Path) -> No
          "blocking_type": "NxDomain"},
     )
     paths = [c[2] for c in calls]
-    assert "blocked/flush" not in paths
-    assert paths.index("allowed/flush") < paths.index("allowed/import")
+    assert "blocked/import" not in paths and "blocked/delete" not in paths
+    assert paths.index("allowed/import") < paths.index("allowed/delete")
 
 
 def test_apply_blocking_rewrites_when_the_live_set_is_unreadable(tmp_path: Path) -> None:
@@ -2184,19 +2214,22 @@ def test_a_refused_blocklist_import_is_recorded_not_a_name_error(tmp_path: Path)
             return "stale.test\n"
         return {"status": "ok"}
 
-    _install_fake_request(d, responder)
+    calls = _install_fake_request(d, responder)
     d._apply_failures = []
     d._apply_blocking("t", {"enabled": True, "blocked": ["a.test"], "blocking_type": "NxDomain"})
     assert d._apply_failures == ["blocking blocked import (1 from a.test): Access was denied."]
+    # The previous names are still there: nothing flushed or deleted.
+    assert not any(c[2] in ("blocked/flush", "blocked/delete") for c in calls)
 
 
 def test_apply_blocking_empty_list_still_clears_the_daemon(tmp_path: Path) -> None:
-    """An emptied list has to actually clear on the daemon."""
+    """An emptied list has to actually clear on the daemon, name by name."""
     d = TechnitiumDriver(state_dir=tmp_path)
     calls = _install_fake_request(d, _blocking_responder({"blocked": "stale.test\n"}))
     d._apply_blocking("t", {"enabled": True, "blocked": [], "blocking_type": "NxDomain"})
     paths = [c[2] for c in calls]
-    assert "blocked/flush" in paths
+    assert "blocked/flush" not in paths
+    assert [c[3]["domain"] for c in calls if c[2] == "blocked/delete"] == ["stale.test"]
     assert "blocked/import" not in paths
 
 

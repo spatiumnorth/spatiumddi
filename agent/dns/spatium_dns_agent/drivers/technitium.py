@@ -3736,8 +3736,8 @@ class TechnitiumDriver(DriverBase):
     def _apply_blocking(self, token: str, blocking: dict[str, Any]) -> None:
         """Converge Technitium's blocked / allowed domain sets.
 
-        Read with ``{kind}/export``, written with ``{kind}/flush`` +
-        ``{kind}/import`` (#1425).
+        Read with ``{kind}/export``, written with ``{kind}/import`` and
+        ``{kind}/delete`` (#1425, #5597).
 
         ``export`` returns the set as a flat list, one name per line. That
         is the read model ``blocked/list`` cannot be: ``list`` is a
@@ -3747,13 +3747,17 @@ class TechnitiumDriver(DriverBase):
         is left alone — no rewrite, no window without blocking — which is
         every structural apply that did not touch a blocklist.
 
-        A set that differs is flushed and re-imported rather than diffed
-        entry by entry: ``delete`` also rewrites the zone file per call,
-        so a large diff would cost what the old per-domain ``add`` did.
-        ``import`` takes a comma-separated list and saves once per call;
-        a 16k-entry list that took ~30 minutes through ``add`` now takes
-        a handful of calls. An unreadable live set (an error answer) is
-        treated as different, so it is rewritten rather than trusted.
+        A set that differs is diffed against the live one: the new names
+        go in first (``import`` takes a comma-separated list and saves once
+        per call, so a 16k-entry list is a handful of calls, not ~30
+        minutes of ``add``), then the stale ones are removed with
+        ``delete``. The set is never flushed: that emptied it for the whole
+        import, so blocked names resolved until the last chunk landed
+        (#5597). A removal costs one zone-file rewrite per name, which is
+        the price of never opening a window; additions dominate in practice.
+        A failed import skips the removals, so a partial apply never leaves
+        the set smaller than before. An unreadable live set (an error
+        answer) is imported over, not trusted, and nothing is deleted.
         """
         if not blocking:
             return
@@ -3799,22 +3803,21 @@ class TechnitiumDriver(DriverBase):
             if live is not None and live == set(desired):
                 unchanged.append(kind)
                 continue
-            flushed = self._call(token, "POST", f"{kind}/flush", {}).json()
-            if flushed.get("status") != "ok":
-                log.error(
-                    f"technitium_{kind}_flush_failed",
-                    error=flushed.get("errorMessage"),
-                )
-                self._note_apply_failure(
-                    f"blocking {kind} flush: {flushed.get('errorMessage')}"
-                )
-                continue
-            for start in range(0, len(desired), _BLOCKING_IMPORT_CHUNK):
-                chunk = desired[start : start + _BLOCKING_IMPORT_CHUNK]
+            # Additions first, then removals: the live set is never emptied,
+            # so a name that stays blocked is blocked throughout (#5597).
+            # An unreadable live set (None) is treated as empty for the
+            # diff: import is idempotent, and nothing is deleted blind.
+            live_set = live or set()
+            to_add = [d for d in desired if d not in live_set]
+            to_remove = sorted(live_set - set(desired))
+            import_failed = False
+            for start in range(0, len(to_add), _BLOCKING_IMPORT_CHUNK):
+                chunk = to_add[start : start + _BLOCKING_IMPORT_CHUNK]
                 imported = self._call(
                     token, "POST", f"{kind}/import", {f"{kind}Zones": ",".join(chunk)}
                 ).json()
                 if imported.get("status") != "ok":
+                    import_failed = True
                     log.error(
                         f"technitium_{kind}_import_failed",
                         first=chunk[0],
@@ -3824,6 +3827,22 @@ class TechnitiumDriver(DriverBase):
                     self._note_apply_failure(
                         f"blocking {kind} import ({len(chunk)} from {chunk[0]}): "
                         f"{imported.get('errorMessage')}"
+                    )
+            if import_failed:
+                # Leave the stale names in place; the next apply re-diffs.
+                continue
+            for name in to_remove:
+                deleted = self._call(
+                    token, "POST", f"{kind}/delete", {"domain": name}
+                ).json()
+                if deleted.get("status") != "ok":
+                    log.error(
+                        f"technitium_{kind}_delete_failed",
+                        domain=name,
+                        error=deleted.get("errorMessage"),
+                    )
+                    self._note_apply_failure(
+                        f"blocking {kind} delete ({name}): {deleted.get('errorMessage')}"
                     )
         log.info(
             "technitium_blocking_applied",
