@@ -238,6 +238,7 @@ celery_app = SpatiumCelery(
         "app.tasks.change_request_expiry",
         "app.tasks.acme",
         "app.tasks.tls_certs",
+        "app.tasks.ct_watch",
         "app.tasks.dnsbl_sweep",
         "app.tasks.schema_check",
         "app.tasks.wol_scheduler",
@@ -331,6 +332,7 @@ celery_app.conf.update(
         "app.tasks.change_request_expiry.*": {"queue": "default"},
         "app.tasks.acme.*": {"queue": "default"},
         "app.tasks.tls_certs.*": {"queue": "default"},
+        "app.tasks.ct_watch.*": {"queue": "default"},
         "app.tasks.schema_check.*": {"queue": "default"},
         "app.tasks.wol_scheduler.*": {"queue": "default"},
         "app.tasks.wol_calendar.*": {"queue": "default"},
@@ -976,6 +978,13 @@ celery_app.conf.update(
         "tls-cert-probe-dispatch": {
             "task": "app.tasks.tls_certs.probe_due_certs",
             "schedule": schedule(run_every=60.0),
+        },
+        # Every 5 min, look up at most 3 due Certificate Transparency watch
+        # domains (#4735). Off-prem (crt.sh); skipped unless the
+        # ``security.ct_watch`` module is on, and idle when nothing is due.
+        "ct-watch-check": {
+            "task": "app.tasks.ct_watch.check_due_domains",
+            "schedule": schedule(run_every=300.0),
         },
         # Every 5 min, project TLS cert probe targets from opted-in DNS
         # A/AAAA records + relink targets to zones/domains by SAN.

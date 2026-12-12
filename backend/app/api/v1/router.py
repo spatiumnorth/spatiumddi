@@ -31,6 +31,7 @@ from app.api.v1.change_requests import router as change_requests_router
 from app.api.v1.circuits import router as circuits_router
 from app.api.v1.cloud import router as cloud_router
 from app.api.v1.conformity import router as conformity_router
+from app.api.v1.ct_watch import router as ct_watch_router
 from app.api.v1.custom_fields.router import router as custom_fields_router
 from app.api.v1.cutover import router as cutover_router
 from app.api.v1.dashboards import router as dashboards_router
@@ -634,6 +635,12 @@ api_v1_router.include_router(
     prefix="/tls-certs",
     tags=["tls-certs"],
     dependencies=[Depends(require_module("security.tls_certs"))],
+)
+api_v1_router.include_router(
+    ct_watch_router,
+    prefix="/ct-watch",
+    tags=["ct-watch"],
+    dependencies=[Depends(require_module("security.ct_watch"))],
 )
 api_v1_router.include_router(
     tools_router,

@@ -20539,6 +20539,126 @@ export const tlsCertsApi = {
     api.post<TLSCertTarget>(`/tls-certs/${id}/probe`).then((r) => r.data),
 };
 
+// ── Certificate Transparency watch (issue #4735) ──────────────────
+//
+// Scheduled, OFF-PREM lookup of the operator's chosen domains in CT logs
+// (crt.sh). Gated on the `security.ct_watch` module; permissions ride on the
+// `tls_cert` resource type.
+
+export interface CTWatchDomain {
+  id: string;
+  domain: string;
+  enabled: boolean;
+  interval_hours: number;
+  dns_zone_id: string | null;
+  next_check_at: string | null;
+  last_checked_at: string | null;
+  last_success_at: string | null;
+  baselined_at: string | null;
+  last_error: string | null;
+  consecutive_failures: number;
+  created_at: string;
+  modified_at: string;
+}
+
+export interface CTWatchDomainList {
+  items: CTWatchDomain[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface CTWatchAllowedIssuer {
+  id: string;
+  pattern: string;
+  note: string | null;
+  created_at: string;
+}
+
+export interface CTWatchCertificate {
+  id: string;
+  watch_domain_id: string;
+  domain: string;
+  ct_entry_id: number | null;
+  serial_number: string;
+  issuer_name: string;
+  common_name: string | null;
+  sans: string[];
+  not_before: string | null;
+  not_after: string | null;
+  logged_at: string | null;
+  first_seen_at: string;
+  baseline: boolean;
+  alerted_at: string | null;
+  issuer_allowed: boolean;
+}
+
+export interface CTWatchCertificateList {
+  items: CTWatchCertificate[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface CTWatchSummary {
+  domains: number;
+  allowed_issuers: number;
+  certificates: number;
+  unexpected_certificates: number;
+  alert_rule_enabled: boolean | null;
+}
+
+export const ctWatchApi = {
+  summary: () =>
+    api.get<CTWatchSummary>("/ct-watch/summary").then((r) => r.data),
+  listDomains: (params?: {
+    limit?: number;
+    offset?: number;
+    search?: string;
+  }) =>
+    api
+      .get<CTWatchDomainList>("/ct-watch/domains", { params })
+      .then((r) => r.data),
+  createDomain: (data: { domain: string; interval_hours?: number }) =>
+    api.post<CTWatchDomain>("/ct-watch/domains", data).then((r) => r.data),
+  createFromZones: (data: { zone_ids: string[]; interval_hours?: number }) =>
+    api
+      .post<CTWatchDomainList>("/ct-watch/domains/from-zones", data)
+      .then((r) => r.data),
+  updateDomain: (
+    id: string,
+    data: { enabled?: boolean; interval_hours?: number },
+  ) =>
+    api.put<CTWatchDomain>(`/ct-watch/domains/${id}`, data).then((r) => r.data),
+  checkNow: (id: string) =>
+    api
+      .post<CTWatchDomain>(`/ct-watch/domains/${id}/check-now`)
+      .then((r) => r.data),
+  removeDomain: (id: string) => api.delete(`/ct-watch/domains/${id}`),
+  listAllowedIssuers: () =>
+    api
+      .get<{
+        items: CTWatchAllowedIssuer[];
+        total: number;
+      }>("/ct-watch/allowed-issuers")
+      .then((r) => r.data),
+  createAllowedIssuer: (data: { pattern: string; note?: string | null }) =>
+    api
+      .post<CTWatchAllowedIssuer>("/ct-watch/allowed-issuers", data)
+      .then((r) => r.data),
+  removeAllowedIssuer: (id: string) =>
+    api.delete(`/ct-watch/allowed-issuers/${id}`),
+  listCertificates: (params?: {
+    limit?: number;
+    offset?: number;
+    watch_domain_id?: string;
+    alerted?: boolean;
+  }) =>
+    api
+      .get<CTWatchCertificateList>("/ct-watch/certificates", { params })
+      .then((r) => r.data),
+};
+
 // ── DNSBL / RBL reputation monitoring (issue #528) ────────────────
 //
 // Curated blocklist catalog (per-list enable + custom lists), pinned IPs,
