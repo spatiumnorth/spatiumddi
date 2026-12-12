@@ -140,6 +140,7 @@ def test_core_write_ops_declare_a_gate() -> None:
         "toggle_firewall_policy": ("admin", "appliance"),
         "create_conformity_policy": ("admin", "conformity"),
         "update_conformity_policy": ("admin", "conformity"),
+        "clone_conformity_policy": ("admin", "conformity"),
         "evaluate_conformity_policy": ("admin", "conformity"),
         "create_multicast_domain": ("write", "multicast"),
         "update_multicast_domain": ("write", "multicast"),
