@@ -309,6 +309,8 @@ class SyncLoop:
         self.token_ref = token_ref
         self.driver = driver
         self._ready_pending = False
+        self._fetch_lock = threading.Lock()
+        self._fetching = False
         self.heartbeat = heartbeat
         self._stop = threading.Event()
         self._current_etag: str | None = None
@@ -1046,6 +1048,37 @@ class SyncLoop:
     def stop(self) -> None:
         self._stop.set()
 
+    def _begin_fetch(self) -> bool:
+        """Mark the control-plane long-poll as started. False once a stop was
+        requested: no new fetch begins, so nothing new starts after the stop."""
+        with self._fetch_lock:
+            if self._stop.is_set():
+                return False
+            self._fetching = True
+            return True
+
+    def _end_fetch(self) -> None:
+        with self._fetch_lock:
+            self._fetching = False
+
+    def wait_quiescent(self, thread: threading.Thread, timeout_s: float) -> bool:
+        """Wait for the sync thread to be idle: parked in the long-poll (it holds
+        nothing), or gone. True when it is; False if ``timeout_s`` ran out while
+        it was still working (an apply that overran). Used by the supervisor's
+        exit so a SIGTERM never cuts a render, the directory swap or a cache
+        write in half (#5596)."""
+        deadline = time.monotonic() + timeout_s
+        while True:
+            with self._fetch_lock:
+                if self._fetching:
+                    return True
+            if not thread.is_alive():
+                return True
+            if time.monotonic() >= deadline:
+                log.warning("sync_still_applying_at_exit", waited_s=timeout_s)
+                return False
+            time.sleep(0.05)
+
     def _arm_boot_report(self, bundle: dict[str, Any]) -> None:
         """Queue the served-serial report for a bundle applied at startup.
 
@@ -1196,25 +1229,44 @@ class SyncLoop:
         if hold_etag:
             headers[OPS_ONLY_HEADER] = "1"
             fetch_kw["hold_etag"] = hold_etag
+        if not self._begin_fetch():
+            return  # a stop was requested: start nothing new
         try:
-            if self._boot_hold is not None and not self._current_etag:
-                # #2019 — nothing is serving while the cache is held, and with
-                # no If-None-Match the control plane answers at once rather
-                # than holding the long-poll, so a short timeout decides
-                # "unreachable" quickly and the fallback below can serve.
-                with self._client(timeout=BOOT_FETCH_TIMEOUT) as c:
-                    resp = get_config(c, headers, self.cfg.state_dir, **fetch_kw)
-            else:
-                with self._client() as c:
-                    resp = get_config(c, headers, self.cfg.state_dir, **fetch_kw)
-        # #2029 — OSError: the body is spooled to the state dir, and a full
-        # disk there fails this fetch exactly as an unreachable control plane
-        # does (the partial spool is already removed, the cache untouched)
-        # rather than ending the sync thread.
-        except (httpx.HTTPError, OSError) as e:
-            log.warning("sync_http_error", error=str(e))
-            self._boot_hold_fallback()
-            time.sleep(5.0)
+            try:
+                if self._boot_hold is not None and not self._current_etag:
+                    # #2019 — nothing is serving while the cache is held, and with
+                    # no If-None-Match the control plane answers at once rather
+                    # than holding the long-poll, so a short timeout decides
+                    # "unreachable" quickly and the fallback below can serve.
+                    with self._client(timeout=BOOT_FETCH_TIMEOUT) as c:
+                        resp = get_config(c, headers, self.cfg.state_dir, **fetch_kw)
+                else:
+                    with self._client() as c:
+                        resp = get_config(c, headers, self.cfg.state_dir, **fetch_kw)
+            # #2029 — OSError: the body is spooled to the state dir, and a full
+            # disk there fails this fetch exactly as an unreachable control plane
+            # does (the partial spool is already removed, the cache untouched)
+            # rather than ending the sync thread.
+            except (httpx.HTTPError, OSError) as e:
+                log.warning("sync_http_error", error=str(e))
+                # No longer in the long-poll: the fallback below applies a
+                # cached bundle, which the exit must wait for.
+                self._end_fetch()
+                self._boot_hold_fallback()
+                # Backing off holds nothing, like the long-poll: the exit need
+                # not wait for it.
+                with self._fetch_lock:
+                    self._fetching = True
+                time.sleep(5.0)
+                return
+        finally:
+            self._end_fetch()
+        if self._stop.is_set():
+            # Stopped while the long-poll was out: apply nothing new on the way
+            # out (the exit does not wait for it); drop a spooled body.
+            spool = getattr(resp, "_spool", None)
+            if spool is not None:
+                spool.unlink(missing_ok=True)
             return
 
         if resp.status_code == 304:

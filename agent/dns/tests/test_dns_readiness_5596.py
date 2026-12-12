@@ -325,17 +325,21 @@ def test_stop_falls_back_to_sigterm_when_rndc_fails(tmp_path: Path, monkeypatch)
     assert sent and sent[0][0] == 4242
 
 
-def test_supervisor_leaves_the_daemon_running_on_sigterm_and_exits_at_once(
+def test_sigterm_during_the_idle_wait_exits_at_once_and_leaves_the_daemon(
     agent_cfg: AgentConfig, monkeypatch
 ) -> None:
-    """#5596: the daemon keeps answering until the container is torn down (it
-    stops answering ~0.3 s after a stop request, but the pod stays the endpoint
-    until the container exits). The agent exits straight out of its tick."""
+    """#5596: the daemon keeps answering until the container is torn down. The
+    handler only sets an event (it never raises into whatever the main thread
+    is doing); the idle wait is ``Event.wait``, so a SIGTERM mid-wait ends the
+    tick immediately instead of up to a second later."""
+    import signal as _signal
+    import time as _time
+
     from tests.test_supervisor_deferred_start import _ScriptedDriver  # type: ignore[import-not-found]
 
     drv = _ScriptedDriver(agent_cfg.state_dir)  # its stop_daemon raises if called
     drv.launch()
-    retries: list[int] = []
+    quiesce: list[tuple[Any, float]] = []
 
     class _Idle:
         def __init__(self, *a: Any, **kw: Any) -> None:
@@ -351,34 +355,81 @@ def test_supervisor_leaves_the_daemon_running_on_sigterm_and_exits_at_once(
 
         def announce(self) -> None: ...
         def note_orderly_exit(self) -> None: ...
-        def retry_ready_marker(self) -> None:
-            retries.append(1)
+        def retry_ready_marker(self) -> None: ...
+        def wait_quiescent(self, thread: Any, timeout_s: float) -> bool:
+            quiesce.append((thread, timeout_s))
+            return True
 
     monkeypatch.setattr(supervisor, "ensure_token", lambda cfg: ("id", "tok"))
     monkeypatch.setattr(supervisor, "_select_driver", lambda cfg: drv)
     for n in ("HeartbeatClient", "SyncLoop", "MetricsPoller", "QueryLogShipper",
               "RndcStatusPoller", "IngestWorker"):
         monkeypatch.setattr(supervisor, n, _Idle)
-    ticks: list[int] = []
-    after_signal: list[str] = []
-
-    def tick(_s: float) -> None:
-        ticks.append(1)
-        if len(ticks) == 2:  # one full tick first, then the stop, mid-sleep
-            os.kill(os.getpid(), 15)
-            after_signal.append("sleep returned")  # must not be reached
-
-    monkeypatch.setattr(supervisor.time, "sleep", tick)
-    import signal as _signal
+    # The REAL idle wait, widened so only the event can end it early.
+    real_wait = supervisor._idle_wait
+    monkeypatch.setattr(supervisor, "_idle_wait", lambda ev, s: real_wait(ev, 30.0))
     saved = _signal.getsignal(_signal.SIGTERM)
+    t0 = _time.monotonic()
+    threading.Timer(0.3, lambda: os.kill(os.getpid(), 15)).start()
     try:
         assert supervisor.run(agent_cfg) == 0
     finally:
         _signal.signal(_signal.SIGTERM, saved)
-    assert len(ticks) == 2  # no third tick: the signal broke the tick
-    assert after_signal == []
-    assert retries  # an earlier tick retried a withheld stamp
-    assert drv.running  # the daemon was left alone
+    assert _time.monotonic() - t0 < 2.0  # not the 30 s wait, not even a 1 s tick
+    assert drv.running  # the daemon was left alone (stop_daemon would have raised)
+    assert len(quiesce) == 1  # the exit waited for the sync thread to be idle
+
+
+def test_the_exit_waits_for_an_apply_in_progress_and_not_for_a_long_poll(
+    agent_cfg: AgentConfig,
+) -> None:
+    import time as _time
+
+    loop = object.__new__(sync.SyncLoop)
+    loop._stop = threading.Event()
+    loop._fetch_lock = threading.Lock()
+    loop._fetching = False
+
+    # An apply writing the fallback cache: the exit waits for it to finish, and
+    # the cache is whole when it does.
+    cache = agent_cfg.state_dir / "current.json"
+    done = threading.Event()
+
+    def applying() -> None:
+        part = cache.with_suffix(".tmp")
+        part.write_text("{")
+        _time.sleep(0.4)  # the apply, mid-write
+        part.write_text('{"etag": "x"}')
+        part.replace(cache)
+        done.set()
+
+    t = threading.Thread(target=applying, daemon=True)
+    t.start()
+    loop._stop.set()
+    t0 = _time.monotonic()
+    assert loop.wait_quiescent(t, 5.0) is True
+    assert _time.monotonic() - t0 >= 0.3
+    assert done.is_set() and cache.read_text() == '{"etag": "x"}'
+
+    # An apply that overruns the bound: reported, not waited for ever.
+    release = threading.Event()
+    stuck = threading.Thread(target=release.wait, daemon=True)
+    stuck.start()
+    assert loop.wait_quiescent(stuck, 0.2) is False
+    release.set()
+
+    # A pending control-plane long-poll never holds the exit.
+    loop._stop = threading.Event()
+    assert loop._begin_fetch() is True  # the long-poll starts
+    never_answers = threading.Thread(target=threading.Event().wait, daemon=True)
+    never_answers.start()
+    loop._stop.set()
+    t0 = _time.monotonic()
+    assert loop.wait_quiescent(never_answers, 20.0) is True
+    assert _time.monotonic() - t0 < 1.0
+    # And once stopped, no new long-poll (so no new apply) begins.
+    loop._end_fetch()
+    assert loop._begin_fetch() is False
 
 
 # ── spatium-dns-ready ─────────────────────────────────────────────────────
