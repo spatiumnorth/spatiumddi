@@ -907,6 +907,18 @@ Import behavior:
 - **Export**: Export zone as RFC 1035 zone file or JSON
 - Bulk import of multiple zones via ZIP of zone files
 
+### Decommission host (#4493)
+
+Deleting an address already removes its own DNS records and DHCP reservation, but a host usually has more: a second or IPv6 address, CNAME / SRV / MX records that point at its name, a reservation or MAC block keyed on its MAC. **Decommission host…** (the address row's context menu) lists all of it and removes what stays ticked.
+
+- **Preview** — `GET /api/v1/ipam/host-footprint?address_id=` (or `ip=`, `mac=`, `hostname=`). Read-only. The anchor's addresses are expanded one hop to every other live address sharing a MAC or FQDN; the footprint is those addresses, the DNS records they own, A / AAAA / PTR / CNAME / SRV / MX records that name them, DHCP reservations linked to them or keyed on their MAC / IP, and MAC blocks on the MAC. Only rows the caller can read are shown. Only the selected host's own rows start ticked: an address found through a shared MAC or name, the records and reservations that belong to it, and CNAME / SRV / MX records pointing at the host start unticked with a warning (they may belong to another host or another service). Placeholder and virtual MACs (all-zero, broadcast, VRRP, HSRP, GLBP) never expand the footprint and cannot be an anchor. The Copilot proposal carries only the ticked-by-default rows. Like `DELETE /addresses/{id}`, the commit route is gated on a type-level `delete` grant on subnets, so a grant scoped to one subnet or address set does not reach it. Rows removed together with an address (its own records and reservation) are shown under it and are not separate actions. Rows owned by an integration, a DNS pool or ACME, and dynamic-lease mirrors, are listed but locked.
+- **Commit** — `POST /api/v1/ipam/host-footprint/decommission` with the anchor and the rows to remove, each with the `version` the preview returned. Every row goes through its existing delete route handler (address delete, DNS record delete, reservation delete, MAC block delete), so DDNS / agent ops, the reservation push on every DHCP driver, `collect_wake`, per-route audit rows and the Trash all behave as for a single delete. Addresses become orphans and DNS records go to the Trash (both restorable); reservations and MAC blocks are removed outright, as their own delete routes do.
+- **Refuse first, then per row.** Before anything runs, the request is refused whole if a ticked row changed or left the footprint since the preview (409), if the caller lacks delete on any ticked row (403), or if a ticked row is locked (422). After that each row is applied on its own: the existing handlers commit individually, so there is no single transaction. A row that fails is rolled back alone and reported; the response lists every row's outcome.
+- **Audit.** Every audit row of the request carries the request's `request_id`, returned as `correlation_id`; a `decommission_host` summary row lists the outcomes.
+- **Approvals.** None of the delete routes used here is an approval-gated operation (#62), so a decommission is not gated either. It never deletes a subnet.
+- **Not in the first version.** It does not run unattended on a `decom_date`, and network device rows are not part of the footprint.
+- **Copilot** — `find_host_footprint` (read, default-on) and `propose_decommission_host` (write, default-**disabled**: broad blast radius). The proposal pins each row's version; Apply refuses if any moved meanwhile.
+
 ### Populate IPAM from existing DNS records (#2251)
 
 For an estate that already lives in DNS (zones pulled in from a Windows DNS

@@ -395,6 +395,10 @@ _IPAM_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "DELETE /addresses/{address_id}/aliases/{record_id}": _SUBNET,
     "POST /addresses/{address_id}/profile": _SUBNET,
     "POST /addresses/{address_id}/wake": _SUBNET,
+    # #4493 — the preview reads the host's addresses; the commit deletes them
+    # (its path ends in a MULTI_ROW_DELETE_SUFFIXES entry, so it needs ``delete``).
+    "GET /host-footprint": _SUBNET,
+    "POST /host-footprint/decommission": _SUBNET,
     "POST /addresses/bulk-edit": _SUBNET,
     "POST /addresses/bulk-delete": _SUBNET,
     # ── reports (address rows; the subnet CIDR on a row is the address's own
@@ -589,6 +593,12 @@ router.include_router(plans_router)
 from app.api.v1.ipam.wake import router as wake_router  # noqa: E402
 
 router.include_router(wake_router)
+
+# Decommission host (#4493) — preview a host's footprint across IPAM / DNS /
+# DHCP, then remove the ticked rows through the normal delete paths.
+from app.api.v1.ipam.host_footprint import router as host_footprint_router  # noqa: E402
+
+router.include_router(host_footprint_router)
 
 # ── Internal helpers ───────────────────────────────────────────────────────────
 
