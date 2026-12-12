@@ -12281,6 +12281,10 @@ export const conformityApi = {
     api
       .patch<ConformityPolicy>(`/conformity/policies/${id}`, body)
       .then((r) => r.data),
+  clonePolicy: (id: string, name?: string) =>
+    api
+      .post<ConformityPolicy>(`/conformity/policies/${id}/clone`, { name })
+      .then((r) => r.data),
   deletePolicy: (id: string) => api.delete(`/conformity/policies/${id}`),
   evaluatePolicyNow: (id: string) =>
     api
