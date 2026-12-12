@@ -1397,7 +1397,10 @@ dnsAgents:
   # every agent image): the agent's ``.ready`` marker, which it stamps only
   # after THIS boot's first successful apply (for BIND9, once named also
   # serves its RPZ policy zones), plus a correct answer from the daemon. The
-  # liveness probe stays tcp :53. All three take periodSeconds /
+  # liveness probe stays tcp :53. The two exec probes run the same script in
+  # two modes: ``startup`` is strict (the first time the pod becomes Ready),
+  # ``readiness`` is lenient (any reply that is not SERVFAIL / REFUSED) so a
+  # runtime RPZ reload does not flip a Ready pod. All three take periodSeconds /
   # failureThreshold / timeoutSeconds here, and per server under
   # servers[].<probe> (deep-merged over these).
   startupProbe:
@@ -1419,8 +1422,11 @@ dnsAgents:
   # ``terminationGracePeriodSeconds``; ``minReadySeconds`` holds a rolling
   # update on each new pod that long before it replaces the next. Each is
   # overridable per server under servers[].
-  preStopSleepSeconds: 15
-  terminationGracePeriodSeconds: 45
+  # Sized for MetalLB BGP: route withdrawal converged in about 20 s when measured,
+  # so 25 s covers it. A setup with slower BGP convergence (timers, many peers)
+  # needs more; L2 mode needs far less (a few seconds).
+  preStopSleepSeconds: 25
+  terminationGracePeriodSeconds: 60
   minReadySeconds: 15
   # Agent Services default to ClusterIP (#3229): set servers[].service.type
   # to LoadBalancer (MetalLB / cloud LB) or NodePort to reach DNS from

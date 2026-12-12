@@ -97,6 +97,7 @@ COPY agent/dns/images/bind9/entrypoint.sh /usr/local/bin/spatium-dns-entrypoint
 COPY agent/dns/images/bind9/malloc-conf.sh /usr/local/bin/spatium-malloc-conf
 COPY agent/dns/images/spatium-dns-ready.sh /usr/local/bin/spatium-dns-ready
 RUN chmod +x /usr/local/bin/spatium-dns-entrypoint /usr/local/bin/spatium-malloc-conf /usr/local/bin/spatium-dns-ready
+RUN test -x "$(command -v dig)" && dig -v >/dev/null  # #5596: spatium-dns-ready needs dig; a missing one fails the build
 
 ARG PYTHON_VERSION
 ENV AGENT_DRIVER=bind9 \
@@ -119,7 +120,7 @@ VOLUME ["/var/lib/spatium-dns-agent", "/var/cache/bind"]
 EXPOSE 53/udp 53/tcp
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s \
-  CMD /usr/local/bin/spatium-dns-ready
+  CMD /usr/local/bin/spatium-dns-ready ready
 
 ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/spatium-dns-entrypoint"]
 

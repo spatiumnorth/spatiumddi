@@ -103,7 +103,7 @@ def _select_driver(cfg: AgentConfig) -> DriverBase:
 
 def stop_timeout_seconds() -> float:
     """How long a SIGTERM drain may wait for the daemon (``DNS_STOP_TIMEOUT_SECONDS``,
-    default 25 s: the charts' 45 s grace period minus the 15 s preStop sleep,
+    default 25 s: the charts' 60 s grace period minus the 25 s preStop sleep,
     with a margin)."""
     try:
         return max(1.0, float(os.environ.get("DNS_STOP_TIMEOUT_SECONDS", "25")))
@@ -277,6 +277,10 @@ def run(cfg: AgentConfig) -> int:
         # with exit 2 and a dns_agent_thread_died in its log).
         if stopping.is_set():
             break
+        # #5596 — an applied boot whose serving check timed out keeps trying
+        # here, so a control plane that is down (no further apply to retry on)
+        # does not leave a pod that serves from its cache NotReady for ever.
+        syncer.retry_ready_marker()
         # #1402 — no verdict while the driver restarts its own daemon (PowerDNS
         # re-reading a changed pdns.conf): mid-restart the old daemon is gone
         # while ``daemon_pid`` still names it, then ``daemon_pid`` is cleared

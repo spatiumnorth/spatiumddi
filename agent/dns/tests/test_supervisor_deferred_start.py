@@ -271,6 +271,10 @@ class _Idle:
         # HeartbeatClient's (#4139): the pre-boot-apply announce heartbeat.
         pass
 
+    def retry_ready_marker(self) -> None:
+        # SyncLoop's (#5596): the per-tick stamp retry.
+        pass
+
     def note_orderly_exit(self) -> None:
         # SyncLoop's (#2019): the exit was the agent's choice, not a death.
         self.orderly_exits += 1

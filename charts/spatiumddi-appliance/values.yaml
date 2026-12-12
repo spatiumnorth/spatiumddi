@@ -407,8 +407,10 @@ dns:
   # propagates, then SIGTERM stops the daemon cleanly within the rest of
   # ``terminationGracePeriodSeconds``; ``minReadySeconds`` holds a rolling
   # update on each new pod that long before the next node's pod is replaced.
-  preStopSleepSeconds: 15
-  terminationGracePeriodSeconds: 45
+  # Sized for MetalLB BGP: route withdrawal converged in about 20 s when measured,
+  # so 25 s covers it. Slower BGP convergence needs more; L2 mode needs far less.
+  preStopSleepSeconds: 25
+  terminationGracePeriodSeconds: 60
   minReadySeconds: 15
 
 # Observer — placeholder for future metrics / log shipper role. No

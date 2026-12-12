@@ -57,7 +57,7 @@
 {{- /* #5596 — shutdown / rollout pacing: the chart default, then
        dnsAgents.<key>, then servers[].<key>. hasKey, not ``default``, so an
        explicit 0 (no preStop sleep) is honoured. */ -}}
-{{- $pacing := dict "preStopSleepSeconds" 15 "terminationGracePeriodSeconds" 45 "minReadySeconds" 15 -}}
+{{- $pacing := dict "preStopSleepSeconds" 25 "terminationGracePeriodSeconds" 60 "minReadySeconds" 15 -}}
 {{- range $k, $_ := $pacing -}}
   {{- if hasKey $root.Values.dnsAgents $k -}}{{- $_ := set $pacing $k (get $root.Values.dnsAgents $k) -}}{{- end -}}
   {{- if hasKey $server $k -}}{{- $_ := set $pacing $k (get $server $k) -}}{{- end -}}
@@ -206,7 +206,12 @@ spec:
             {{- with $server.doqPort }}
             - { name: dns-doq, containerPort: {{ . }}, protocol: UDP }
             {{- end }}
-          {{- /* #5596 — readiness is the agent's .ready marker (stamped once
+          {{- /* #5596 — two modes of the same script. ``startup`` is strict
+                 (the first time the pod becomes Ready); ``ready`` is lenient
+                 (any non-SERVFAIL / non-REFUSED reply, +time=2 +tries=2) so a
+                 runtime RPZ reload does not flip a Ready pod, while a named
+                 restarted inside the container still does.
+                 Readiness is the agent's .ready marker (stamped once
                  this boot's zones + blocklists have applied and, for BIND9,
                  named serves its RPZ policy zones) plus a correct answer
                  from the daemon; a bare tcp :53 check passed while named was
@@ -215,7 +220,7 @@ spec:
           {{- $ready := mergeOverwrite (dict "periodSeconds" 10 "failureThreshold" 3 "timeoutSeconds" 5) (deepCopy ($root.Values.dnsAgents.readinessProbe | default dict)) (deepCopy ($server.readinessProbe | default dict)) }}
           readinessProbe:
             exec:
-              command: ["/usr/local/bin/spatium-dns-ready"]
+              command: ["/usr/local/bin/spatium-dns-ready", "ready"]
             periodSeconds: {{ $ready.periodSeconds }}
             failureThreshold: {{ $ready.failureThreshold }}
             timeoutSeconds: {{ $ready.timeoutSeconds }}
@@ -243,7 +248,7 @@ spec:
           {{- $startup := mergeOverwrite (dict "periodSeconds" 10 "failureThreshold" 360 "timeoutSeconds" 5) (deepCopy ($root.Values.dnsAgents.startupProbe | default dict)) (deepCopy ($server.startupProbe | default dict)) }}
           startupProbe:
             exec:
-              command: ["/usr/local/bin/spatium-dns-ready"]
+              command: ["/usr/local/bin/spatium-dns-ready", "startup"]
             periodSeconds: {{ $startup.periodSeconds }}
             failureThreshold: {{ $startup.failureThreshold }}
             timeoutSeconds: {{ $startup.timeoutSeconds }}

@@ -91,7 +91,7 @@ def test_bind9_serving_means_the_health_zone_answers_noerror(
         def rcode(self) -> int:
             return self._rc
 
-    answers = iter([2, 2, 0])  # SERVFAIL while the RPZ loads, then NOERROR
+    answers = iter([2, 5, 0])  # SERVFAIL while the RPZ loads, REFUSED, then NOERROR
 
     def udp(msg: Any, where: str, timeout: float = 0, **kw: Any) -> _Resp:
         asked.append(str(msg.question[0].name))
@@ -103,6 +103,42 @@ def test_bind9_serving_means_the_health_zone_answers_noerror(
     monkeypatch.setattr(Bind9Driver, "daemon_running", lambda self: True)
     assert Bind9Driver(tmp_path).wait_until_serving(30.0) is True
     assert asked == [HEALTH_ZONE] * 3
+
+
+def test_bind9_nxdomain_from_an_operator_rpz_entry_counts_as_serving(
+    tmp_path: Path, monkeypatch
+) -> None:
+    class _Resp:
+        def rcode(self) -> int:
+            return 3  # a ``*.invalid`` RPZ entry rewrote the probe
+
+    monkeypatch.setattr(bind9.dns.query, "udp", lambda *a, **kw: _Resp())
+    monkeypatch.setattr(Bind9Driver, "daemon_running", lambda self: True)
+    assert Bind9Driver(tmp_path).wait_until_serving(5.0) is True
+
+
+def test_stamp_is_retried_by_the_tick_while_the_control_plane_is_down(
+    agent_cfg: AgentConfig,
+) -> None:
+    """Applied from cache, API unreachable: the first serving check times out,
+    a later supervisor tick stamps (no further apply is coming to retry on)."""
+    drv = _Driver(serving=False)
+    loop = object.__new__(sync.SyncLoop)
+    loop.cfg = agent_cfg
+    loop.driver = drv  # type: ignore[assignment]
+    loop._ready_pending = False
+
+    loop._stamp_ready()  # the cache apply; wait_until_serving timed out
+    assert not (agent_cfg.state_dir / ".ready").exists()
+    loop.retry_ready_marker()  # still not serving
+    assert not (agent_cfg.state_dir / ".ready").exists()
+
+    drv.serving = True
+    loop.retry_ready_marker()  # a later tick
+    assert (agent_cfg.state_dir / ".ready").exists()
+    n = len(drv.waits)
+    loop.retry_ready_marker()  # stamped: nothing left to do
+    assert len(drv.waits) == n
 
 
 def test_bind9_not_serving_in_time_is_false(tmp_path: Path, monkeypatch) -> None:
@@ -268,6 +304,7 @@ def test_supervisor_drains_the_daemon_on_sigterm(agent_cfg: AgentConfig, monkeyp
     drv = _ScriptedDriver(agent_cfg.state_dir)
     drv.launch()
     stops: list[float] = []
+    retries: list[int] = []
 
     def stop_daemon(timeout_s: float = 30.0) -> bool:
         stops.append(timeout_s)
@@ -291,13 +328,22 @@ def test_supervisor_drains_the_daemon_on_sigterm(agent_cfg: AgentConfig, monkeyp
 
         def announce(self) -> None: ...
         def note_orderly_exit(self) -> None: ...
+        def retry_ready_marker(self) -> None:
+            retries.append(1)
 
     monkeypatch.setattr(supervisor, "ensure_token", lambda cfg: ("id", "tok"))
     monkeypatch.setattr(supervisor, "_select_driver", lambda cfg: drv)
     for n in ("HeartbeatClient", "SyncLoop", "MetricsPoller", "QueryLogShipper",
               "RndcStatusPoller", "IngestWorker"):
         monkeypatch.setattr(supervisor, n, _Idle)
-    monkeypatch.setattr(supervisor.time, "sleep", lambda s: os.kill(os.getpid(), 15))
+    ticks: list[int] = []
+
+    def tick(_s: float) -> None:
+        ticks.append(1)
+        if len(ticks) == 2:  # one full tick first, then the stop
+            os.kill(os.getpid(), 15)
+
+    monkeypatch.setattr(supervisor.time, "sleep", tick)
     import signal as _signal
     saved = _signal.getsignal(_signal.SIGTERM)
     try:
@@ -305,12 +351,20 @@ def test_supervisor_drains_the_daemon_on_sigterm(agent_cfg: AgentConfig, monkeyp
     finally:
         _signal.signal(_signal.SIGTERM, saved)
     assert stops == [20.0]
+    assert retries  # the tick retries a withheld stamp
 
 
 # ── spatium-dns-ready ─────────────────────────────────────────────────────
 
 
-def _probe(tmp_path: Path, driver: str, dig_status: str | None, ready: bool = True) -> int:
+def _probe(
+    tmp_path: Path,
+    driver: str,
+    dig_status: str | None,
+    ready: bool = True,
+    mode: str = "startup",
+) -> int:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     bindir = tmp_path / "bin"
     bindir.mkdir(exist_ok=True)
     dig = bindir / "dig"
@@ -325,7 +379,7 @@ def _probe(tmp_path: Path, driver: str, dig_status: str | None, ready: bool = Tr
     if ready:
         (state / ".ready").touch()
     env = {"PATH": f"{bindir}:/usr/bin:/bin", "AGENT_DRIVER": driver, "AGENT_STATE_DIR": str(state)}
-    return subprocess.run(["/bin/sh", str(SCRIPT)], env=env, capture_output=True).returncode
+    return subprocess.run(["/bin/sh", str(SCRIPT), mode], env=env, capture_output=True).returncode
 
 
 def test_probe_needs_the_marker(tmp_path: Path) -> None:
@@ -335,6 +389,8 @@ def test_probe_needs_the_marker(tmp_path: Path) -> None:
 
 def test_bind9_probe_wants_noerror_not_dig_exit_code(tmp_path: Path) -> None:
     assert _probe(tmp_path, "bind9", "NOERROR") == 0
+    # An operator RPZ entry rewriting the probe still proves the RPZ loaded.
+    assert _probe(tmp_path, "bind9", "NXDOMAIN") == 0
     assert _probe(tmp_path, "bind9", "SERVFAIL") != 0
     assert _probe(tmp_path, "bind9", "REFUSED") != 0
     assert _probe(tmp_path, "bind9", None) != 0
@@ -349,3 +405,22 @@ def test_powerdns_probe_rejects_servfail_only(tmp_path: Path) -> None:
 def test_technitium_probe_wants_any_reply(tmp_path: Path) -> None:
     assert _probe(tmp_path, "technitium", "NXDOMAIN") == 0
     assert _probe(tmp_path, "technitium", None) != 0
+
+
+def test_ready_mode_is_lenient_startup_mode_is_strict(tmp_path: Path) -> None:
+    """The readiness probe tolerates anything but SERVFAIL / REFUSED / silence;
+    the startup probe holds BIND9 to NOERROR / NXDOMAIN."""
+    for status in ("NOERROR", "NXDOMAIN"):
+        assert _probe(tmp_path, "bind9", status, mode="ready") == 0
+    for status in ("SERVFAIL", "REFUSED"):
+        assert _probe(tmp_path, "bind9", status, mode="ready") != 0
+        assert _probe(tmp_path, "technitium", status, mode="ready") != 0
+    assert _probe(tmp_path, "bind9", None, mode="ready") != 0
+    assert _probe(tmp_path / "unstamped", "bind9", "NOERROR", ready=False, mode="ready") != 0
+    # Strict mode: BIND9 does not accept what ready mode shrugs at.
+    assert _probe(tmp_path, "bind9", "FORMERR", mode="ready") == 0
+    assert _probe(tmp_path, "bind9", "FORMERR", mode="startup") != 0
+
+
+def test_unknown_probe_mode_is_refused(tmp_path: Path) -> None:
+    assert _probe(tmp_path, "bind9", "NOERROR", mode="bogus") == 2

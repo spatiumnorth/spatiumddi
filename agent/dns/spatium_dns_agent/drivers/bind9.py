@@ -7651,7 +7651,10 @@ class Bind9Driver(DriverBase):
         while True:
             try:
                 r = dns.query.udp(q, "127.0.0.1", timeout=1.0)
-                if r.rcode() == 0:
+                # NOERROR, or NXDOMAIN when an operator RPZ entry (``*.invalid``)
+                # rewrites the probe: either proves the policy zones loaded.
+                # SERVFAIL (servfail-until-ready) and REFUSED are not serving.
+                if r.rcode() in (0, 3):
                     log.info(
                         "named_serving",
                         waited_s=round(time.monotonic() - started, 1),

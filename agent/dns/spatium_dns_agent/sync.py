@@ -92,29 +92,40 @@ def clear_ready_marker(state_dir: Path) -> None:
         log.exception("ready_marker_clear_failed", path=str(marker))
 
 
-def _touch_ready_marker(state_dir: Path, driver: DriverBase | None = None) -> None:
+def _touch_ready_marker(
+    state_dir: Path,
+    driver: DriverBase | None = None,
+    wait_s: float | None = None,
+) -> bool:
     """Stamp ``<state_dir>/.ready`` after this boot's first successful apply.
 
-    The K8s readiness / startup probes exec ``spatium-dns-ready``, which needs
-    the marker AND a correct answer from the daemon. Caller MUST only invoke
-    after a successful fetch + persist + driver-apply; a failed sync must not
-    flip readiness true. With a ``driver`` the stamp also waits (bounded, see
+    Returns True once the marker exists. The K8s readiness / startup probes
+    exec ``spatium-dns-ready``, which needs the marker AND a correct answer
+    from the daemon. Caller MUST only invoke after a successful
+    fetch + persist + driver-apply; a failed sync must not flip readiness
+    true. With a ``driver`` the stamp also waits (bounded, ``wait_s`` or
     ``READY_WAIT_SECONDS``) for ``driver.wait_until_serving`` — for BIND that
-    is named having loaded its zones, RPZ policy zones included (#5596).
-    Once stamped this is a no-op. Best-effort: a marker write that races a
-    filesystem error never blocks the daemon — we just log and move on, and
-    the next successful apply retries.
+    is named having loaded its zones, RPZ policy zones included (#5596). When
+    that times out the marker is withheld and False is returned; the caller
+    keeps retrying (``SyncLoop.retry_ready_marker``), because a control plane
+    that is down sends no further apply to retry on. Once stamped this is a
+    no-op. A marker write that races a filesystem error is logged and reads
+    as not stamped.
     """
     marker = state_dir / ".ready"
     if marker.exists():
-        return
-    if driver is not None and not driver.wait_until_serving(READY_WAIT_SECONDS):
+        return True
+    if driver is not None and not driver.wait_until_serving(
+        READY_WAIT_SECONDS if wait_s is None else wait_s
+    ):
         log.warning("ready_marker_withheld_daemon_not_serving")
-        return
+        return False
     try:
         marker.touch(exist_ok=True)
     except OSError:
         log.exception("ready_marker_touch_failed", path=str(marker))
+        return False
+    return True
 
 
 # #1854 — how often the DNSSEC state of signed zones is re-read between
@@ -297,6 +308,7 @@ class SyncLoop:
         self.cfg = cfg
         self.token_ref = token_ref
         self.driver = driver
+        self._ready_pending = False
         self.heartbeat = heartbeat
         self._stop = threading.Event()
         self._current_etag: str | None = None
@@ -468,7 +480,7 @@ class SyncLoop:
             # the bundle we just successfully re-applied; the marker tells
             # the K8s readinessProbe this pod is ready to serve without
             # waiting for the next control-plane long-poll round-trip.
-            _touch_ready_marker(self.cfg.state_dir, self.driver)
+            self._stamp_ready()
             self._dnssec_bundle = bundle
             self._arm_boot_report(bundle)
             log.info("dns_agent_bootstrap_from_cache", etag=etag)
@@ -942,7 +954,7 @@ class SyncLoop:
             error=truncate_error(str(exc)),
         )
         self.heartbeat.config_apply = self.apply_status
-        _touch_ready_marker(self.cfg.state_dir, self.driver)
+        self._stamp_ready()
         log.warning(
             "bootstrap_from_last_known_good",
             failed_etag=failed_etag,
@@ -1513,7 +1525,23 @@ class SyncLoop:
         # both — or neither if the bundle had no work, which is still a
         # confirmed-in-sync state). A failed apply returns early above
         # so we never reach this point on error.
-        _touch_ready_marker(self.cfg.state_dir, self.driver)
+        self._stamp_ready()
+
+    def _stamp_ready(self) -> None:
+        """Called after a successful apply: stamp, or remember to keep trying."""
+        self._ready_pending = not _touch_ready_marker(self.cfg.state_dir, self.driver)
+
+    def retry_ready_marker(self, wait_s: float = 1.0) -> None:
+        """Re-run the serving check while an applied boot is still unstamped (#5596).
+
+        Called from the supervisor's tick. The stamp used to be retried only by
+        the next successful apply, which never comes while the control plane is
+        down: a pod serving from its cache stayed NotReady for ever. Cheap when
+        there is nothing pending."""
+        if not self._ready_pending:
+            return
+        if _touch_ready_marker(self.cfg.state_dir, self.driver, wait_s):
+            self._ready_pending = False
 
     def _holds_live_body(self) -> bool:
         """True when ``current.json`` is the bundle this agent is serving, whole

@@ -122,6 +122,7 @@ COPY agent/dns/images/powerdns/entrypoint.sh /usr/local/bin/spatium-dns-entrypoi
 COPY agent/dns/images/powerdns/lmdb-guard.sh /usr/local/bin/spatium-pdns-lmdb-guard
 COPY agent/dns/images/spatium-dns-ready.sh /usr/local/bin/spatium-dns-ready
 RUN chmod +x /usr/local/bin/spatium-dns-entrypoint /usr/local/bin/spatium-pdns-lmdb-guard /usr/local/bin/spatium-dns-ready
+RUN test -x "$(command -v dig)" && dig -v >/dev/null  # #5596: spatium-dns-ready needs dig; a missing one fails the build
 
 ARG PYTHON_VERSION
 ENV AGENT_DRIVER=powerdns \
@@ -146,7 +147,7 @@ EXPOSE 53/udp 53/tcp
 # #5596 -- spatium-dns-ready: the agent's .ready marker (this boot's first
 # apply) AND a non-SERVFAIL reply to the CHAOS-class "id.server" query.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s \
-  CMD /usr/local/bin/spatium-dns-ready
+  CMD /usr/local/bin/spatium-dns-ready ready
 
 ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/spatium-dns-entrypoint"]
 

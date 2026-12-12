@@ -130,7 +130,7 @@ liveness, so a daemon that never listens is still restarted, once the budget
 {{- $p := (.Values.dns | default dict).startupProbe | default dict -}}
 startupProbe:
   exec:
-    command: ["/usr/local/bin/spatium-dns-ready"]
+    command: ["/usr/local/bin/spatium-dns-ready", "startup"]
   periodSeconds: {{ $p.periodSeconds | default 10 }}
   failureThreshold: {{ $p.failureThreshold | default 360 }}
   timeoutSeconds: {{ $p.timeoutSeconds | default 5 }}
@@ -147,7 +147,7 @@ reply from the daemon, read from dig's status line (dig exits 0 on SERVFAIL).
 {{- $p := (.Values.dns | default dict).readinessProbe | default dict -}}
 readinessProbe:
   exec:
-    command: ["/usr/local/bin/spatium-dns-ready"]
+    command: ["/usr/local/bin/spatium-dns-ready", "ready"]
   initialDelaySeconds: {{ $p.initialDelaySeconds | default 5 }}
   periodSeconds: {{ $p.periodSeconds | default 10 }}
   failureThreshold: {{ $p.failureThreshold | default 3 }}
@@ -155,13 +155,13 @@ readinessProbe:
 {{- end -}}
 
 {{/*
-#5596 — preStop sleep (``dns.preStopSleepSeconds``, default 15, 0 disables) so
+#5596 — preStop sleep (``dns.preStopSleepSeconds``, default 25, 0 disables) so
 the pod keeps answering while endpoint removal propagates; SIGTERM then makes
 the agent stop the daemon cleanly inside the rest of the grace period.
 */}}
 {{- define "spatiumddi-appliance.dnsLifecycle" -}}
 {{- $d := .Values.dns | default dict -}}
-{{- $n := 15 -}}
+{{- $n := 25 -}}
 {{- if hasKey $d "preStopSleepSeconds" -}}{{- $n = int $d.preStopSleepSeconds -}}{{- end -}}
 {{- if gt $n 0 -}}
 lifecycle:
@@ -173,7 +173,7 @@ lifecycle:
 
 {{- define "spatiumddi-appliance.dnsGraceSeconds" -}}
 {{- $d := .Values.dns | default dict -}}
-{{- if hasKey $d "terminationGracePeriodSeconds" -}}{{ int $d.terminationGracePeriodSeconds }}{{- else -}}45{{- end -}}
+{{- if hasKey $d "terminationGracePeriodSeconds" -}}{{ int $d.terminationGracePeriodSeconds }}{{- else -}}60{{- end -}}
 {{- end -}}
 
 {{- define "spatiumddi-appliance.dnsMinReadySeconds" -}}
