@@ -12603,6 +12603,80 @@ export const reportsApi = {
       .then((r) => r.data),
 };
 
+// ── Scheduled report email (#4494) ─────────────────────────────────
+
+export interface ReportScheduleRead {
+  id: string;
+  name: string;
+  report_kind: string;
+  format: "csv" | "inline";
+  cadence: "weekly" | "monthly";
+  day_of_week: number | null;
+  day_of_month: number | null;
+  hour_utc: number;
+  recipients: string[];
+  smtp_target_id: string | null;
+  owner_user_id: string | null;
+  enabled: boolean;
+  next_run_at: string | null;
+  last_run_at: string | null;
+  last_status: "ok" | "failed" | "denied" | null;
+  last_error: string | null;
+  created_at: string;
+  modified_at: string;
+}
+
+export type ReportScheduleWrite = Pick<
+  ReportScheduleRead,
+  | "name"
+  | "report_kind"
+  | "format"
+  | "cadence"
+  | "day_of_week"
+  | "day_of_month"
+  | "hour_utc"
+  | "recipients"
+  | "enabled"
+> & { smtp_target_id: string };
+
+export const reportSchedulesApi = {
+  list: () =>
+    api
+      .get<{
+        total: number;
+        items: ReportScheduleRead[];
+      }>("/reports/schedules", { params: { limit: 200 } })
+      .then((r) => r.data),
+  kinds: () =>
+    api
+      .get<
+        { kind: string; label: string; permission: string }[]
+      >("/reports/schedules/kinds")
+      .then((r) => r.data),
+  smtpTargets: () =>
+    api
+      .get<
+        { id: string; name: string; enabled: boolean }[]
+      >("/reports/schedules/smtp-targets")
+      .then((r) => r.data),
+  create: (body: ReportScheduleWrite) =>
+    api
+      .post<ReportScheduleRead>("/reports/schedules", body)
+      .then((r) => r.data),
+  update: (id: string, body: Partial<ReportScheduleWrite>) =>
+    api
+      .patch<ReportScheduleRead>(`/reports/schedules/${id}`, body)
+      .then((r) => r.data),
+  remove: (id: string) => api.delete(`/reports/schedules/${id}`),
+  sendNow: (id: string) =>
+    api
+      .post<{
+        status: string;
+        error: string | null;
+      }>(`/reports/schedules/${id}/send-now`)
+      .then((r) => r.data),
+};
+
 // ── Domain registration (RDAP / WHOIS tracking) ─────────────────────────────
 
 export type DomainWhoisState =

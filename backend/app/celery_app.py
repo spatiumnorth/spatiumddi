@@ -232,6 +232,7 @@ celery_app = SpatiumCelery(
         "app.tasks.bgp_hijack_poll",
         "app.tasks.domain_whois_refresh",
         "app.tasks.ai_digest",
+        "app.tasks.report_schedules",
         "app.tasks.audit_chain_verify",
         "app.tasks.upgrade_orchestrator",
         "app.tasks.time_bound_grant_sweep",
@@ -326,6 +327,7 @@ celery_app.conf.update(
         "app.tasks.bgp_hijack_poll.*": {"queue": "default"},
         "app.tasks.domain_whois_refresh.*": {"queue": "default"},
         "app.tasks.ai_digest.*": {"queue": "default"},
+        "app.tasks.report_schedules.*": {"queue": "default"},
         "app.tasks.audit_chain_verify.*": {"queue": "default"},
         "app.tasks.time_bound_grant_sweep.*": {"queue": "default"},
         "app.tasks.change_request_expiry.*": {"queue": "default"},
@@ -841,6 +843,14 @@ celery_app.conf.update(
         "ai-daily-digest": {
             "task": "app.tasks.ai_digest.send_daily_digest",
             "schedule": crontab(hour=8, minute=0),
+        },
+        # Every 15 min, mail any scheduled report that has come due
+        # (#4494). Each schedule is claimed atomically before it sends, so
+        # a second beat or a retry never mails twice. A no-op until an
+        # operator creates a schedule.
+        "report-schedules-sweep": {
+            "task": "app.tasks.report_schedules.send_due_reports",
+            "schedule": crontab(minute="*/15"),
         },
         # Nightly at 02:00 UTC, walk the audit_log chain and verify
         # every row's hash. Issue #73. Read-only — never tries to
