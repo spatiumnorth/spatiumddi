@@ -303,6 +303,30 @@ TARGET_DISK_BY_ID=""
 MIRROR_MODE="no"
 TARGET_DISK2=""
 TARGET_DISK2_BY_ID=""
+# #3311 — put /var on a SEPARATE disk. The OS disk (TARGET_DISK) then
+# carries only ESP + STATE + root_A + root_B (p1..p5, no p6) and VAR_DISK
+# carries one whole-disk partition named ``var``. Opt-in: empty means the
+# single-disk layout every earlier install used. Not combinable with the
+# RAID1 mirror in this pass (refused, not guessed at).
+VAR_DISK=""
+VAR_DISK_BY_ID=""
+# Hard floor for the data disk. /var holds the k3s image store, Postgres,
+# Redis, logs and slot images; the single-disk layout leaves ~14 GiB usable
+# at its 32 GiB floor, so the data disk gets 20 GiB (the same /var with
+# headroom).
+VAR_DISK_MIN_GIB=20
+# Hard floor for the OS disk of a split install. It then carries only the
+# fixed partitions: 1 MiB alignment + 1 MiB BIOS boot + 512 MiB ESP +
+# 256 MiB STATE + 2 x 8 GiB slots = 17154 MiB (~16.8 GiB), plus the backup
+# GPT. 20 GiB leaves ~3 GiB of slack. A disk between this and MIN_DISK_GIB
+# is accepted ONLY together with a data disk; on its own it is refused
+# exactly as before. Keep in sync with spatium-preseed-parse.
+SPLIT_OS_DISK_MIN_GIB=20
+# Recommended data-disk size for a control plane on a split install: the
+# /var a REC_CP_DISK_GIB single disk leaves (40 - ~17 GiB of OS layout),
+# rounded up. The sizing warnings compare the data disk with this, not the
+# OS disk, because /var is what fills.
+REC_CP_VAR_DISK_GIB=24
 # Whether to turn off password SSH once a key is installed. Only offered
 # when at least one key is present, or it locks the operator out.
 SSH_DISABLE_PASSWORD="no"
@@ -1655,6 +1679,36 @@ _labelled_device_on() {
     return 1
 }
 
+# #3311 — the data disk of a split install, found from its OS disk.
+#
+# A split layout has no `var` on the OS disk at all, so the reinstall that
+# keeps /var has to go and find it. Strict on purpose, because the answer
+# is a disk that will be mounted as /var and NOT wiped: exactly one other
+# whole disk carries a partition labelled `var`, and that partition is the
+# only one on it. Anything murkier (two candidate disks, a `var` partition
+# sharing a disk with other partitions) returns nothing, which makes the
+# layout non-reusable and sends the operator to the full install rather
+# than guessing which disk holds their database.
+#
+# Prints the whole-disk path, or nothing.
+_split_var_disk_for() {
+    local os_disk="$1" os_real d real found="" n=0 parts
+    os_real=$(readlink -f "$os_disk" 2>/dev/null || echo "$os_disk")
+    while read -r d; do
+        [ -n "$d" ] || continue
+        case "${d##*/}" in sr*|loop*|zram*|ram*|fd*|nbd*) continue ;; esac
+        real=$(readlink -f "$d" 2>/dev/null || echo "$d")
+        [ "$real" = "$os_real" ] && continue
+        _labelled_device_on "$d" var >/dev/null || continue
+        parts=$(lsblk -nro NAME "$d" 2>/dev/null | tail -n +2 | wc -l)
+        [ "$parts" -eq 1 ] || return 0
+        found="$d"
+        n=$((n + 1))
+    done < <(lsblk -dnrpo NAME,TYPE 2>/dev/null | awk '$2 == "disk" {print $1}')
+    [ "$n" -eq 1 ] && printf '%s' "$found"
+    return 0
+}
+
 # #1045 — every device on this disk that could be one of the two OS slots,
 # GPT-name matches first.
 #
@@ -1800,6 +1854,11 @@ _layout_is_reusable() {
     # want it. The GPT name is the thing a slot upgrade cannot touch.
     for want in ESP state var; do
         if ! _labelled_device_on "$dev" "$want" >/dev/null; then
+            # #3311 — a split install has no `var` on the OS disk; it is
+            # reusable when its data disk can be found unambiguously.
+            if [ "$want" = "var" ] && [ -n "$(_split_var_disk_for "$dev")" ]; then
+                continue
+            fi
             # Every return below used to be bare, so a missing label was
             # indistinguishable from "this disk is not ours" — which is how
             # #1045 went unnoticed through a release. Name it.
@@ -1941,6 +2000,96 @@ _ask_mirror_disk() {
     TARGET_DISK2="$pick"
     TARGET_DISK2_BY_ID=$(_disk_by_id "$TARGET_DISK2")
     log "Mirror member: $TARGET_DISK2 (${TARGET_DISK2_BY_ID:-no by-id name})"
+    return 0
+}
+
+# #3311 — offer /var on a separate, second disk.
+#
+# Returns 0 to continue (split or not), 1 to send the operator back to the
+# target-disk menu. Sets VAR_DISK / VAR_DISK_BY_ID.
+#
+# Candidates are filtered by the rules every install target meets: the
+# live boot medium is out, one SAN LUN is one row (WWN), and _disk_hazard
+# refuses a foreign md member or a multipath path. Size is the one rule
+# that differs from the mirror: the data disk may be any size from
+# VAR_DISK_MIN_GIB up, because it holds /var alone. Larger is the point.
+#
+# Never offered together with the RAID1 mirror (the caller skips it) and
+# never on the reinstall path (that reuses the table it finds).
+#
+# ``$1`` = 1 when the OS disk is below MIN_DISK_GIB and so holds the OS
+# alone: the data disk is then required, the yes/no is skipped, and
+# returning with VAR_DISK empty means "no eligible disk" (the caller
+# refuses the target).
+_ask_var_disk() {
+    local required="${1:-0}"
+    # Preseed first, for the reason _ask_mirror_disk gives: resetting
+    # before this would clear the value the answer file just supplied.
+    if [ -n "${PRESEED_HAS_VAR_DISK:-}" ]; then
+        log "Preseed: /var on separate disk $VAR_DISK"
+        return 0
+    fi
+    VAR_DISK=""
+    VAR_DISK_BY_ID=""
+    # A preseeded target with no var_disk key is an explicit single-disk
+    # install; do not stop an unattended run to ask.
+    if [ -n "${PRESEED_HAS_DISK:-}" ]; then
+        return 0
+    fi
+
+    local options=() line name size model wwn hazard bytes _d
+    local min_bytes=$((VAR_DISK_MIN_GIB * 1024 * 1024 * 1024))
+    declare -A seen_wwn=()
+    declare -A live_disks=()
+    while IFS= read -r _d; do
+        [ -n "$_d" ] && live_disks["$_d"]=1
+    done < <(_live_boot_disks)
+    wwn=$(_disk_wwn "$TARGET_DISK")
+    [ -n "$wwn" ] && seen_wwn["$wwn"]="$TARGET_DISK"
+    while IFS= read -r line; do
+        name=$(echo "$line" | awk '{print $1}')
+        size=$(echo "$line" | awk '{print $2}')
+        model=$(echo "$line" | cut -d' ' -f3- | sed -e 's/\\x20/ /g' -e 's/  */ /g')
+        [ -z "$model" ] && model="(no model)"
+        [ "/dev/$name" = "$TARGET_DISK" ] && continue
+        [ -n "${live_disks[/dev/$name]:-}" ] && continue
+        wwn=$(_disk_wwn "/dev/$name")
+        if [ -n "$wwn" ]; then
+            [ -n "${seen_wwn[$wwn]:-}" ] && continue
+            seen_wwn["$wwn"]="/dev/$name"
+        fi
+        hazard=$(_disk_hazard "/dev/$name")
+        [ -n "$hazard" ] && continue
+        bytes=$(blockdev --getsize64 "/dev/$name" 2>/dev/null || echo 0)
+        [ "$bytes" -lt "$min_bytes" ] && continue
+        options+=("/dev/$name" "$size - $(_ellipsis "$model" 40)")
+    done < <(lsblk -dn -o NAME,SIZE,MODEL -r 2>/dev/null | grep -vE "^(sr|loop|fd|ram|zram|dm-)")
+
+    if [ ${#options[@]} -eq 0 ]; then
+        log "Separate /var not offered: no eligible second disk (>= ${VAR_DISK_MIN_GIB} GiB, not a hazard)"
+        return 0
+    fi
+
+    local menu_text="Select the disk for /var.\nALL DATA on it will be DESTROYED.\n\nOnly disks of at least ${VAR_DISK_MIN_GIB} GiB are listed."
+    if [ "$required" = "1" ]; then
+        menu_text="$TARGET_DISK is below ${MIN_DISK_GIB} GiB, so it can hold the operating system only: /var needs a second disk.\n\nSelect the disk for /var. ALL DATA on it will be DESTROYED.\nOnly disks of at least ${VAR_DISK_MIN_GIB} GiB are listed."
+    elif ! whiptail --backtitle "$BACKTITLE" --title "Put /var on a separate disk?" \
+        --defaultno --yesno \
+        "SpatiumDDI can keep the operating system on $TARGET_DISK and put /var on a second disk.\n\n/var is the part that grows: the container image store, the database, logs, backups and slot images. A small fast OS disk plus a large data disk is the usual shape.\n\n$TARGET_DISK then holds only the boot partition, STATE and the two OS slots. If the data disk is later missing, the appliance will not boot normally: /var is never silently replaced by a directory on the OS disk.\n\nALL DATA on the second disk will be DESTROYED.\n\nPut /var on a separate disk?" \
+        22 74; then
+        log "Operator declined a separate /var disk; single-disk install"
+        return 0
+    fi
+
+    local pick
+    pick=$(whiptail --backtitle "$BACKTITLE" --title "Data disk for /var" \
+        --cancel-button "Back" \
+        --menu "$menu_text" \
+        20 "$_DISK_MENU_W" 8 "${options[@]}" 3>&1 1>&2 2>&3) || return 1
+
+    VAR_DISK="$pick"
+    VAR_DISK_BY_ID=$(_disk_by_id "$VAR_DISK")
+    log "Data disk for /var: $VAR_DISK (${VAR_DISK_BY_ID:-no by-id name})"
     return 0
 }
 
@@ -2112,6 +2261,7 @@ pick_disk() {
         # target_disk_by_id: "" and exported the unstable /dev/sdX into the
         # answer file whose whole purpose is fleet cloning.
         TARGET_DISK_BY_ID=$(_disk_by_id "$TARGET_DISK")
+        [ -n "${PRESEED_HAS_VAR_DISK:-}" ] && VAR_DISK_BY_ID=$(_disk_by_id "$VAR_DISK")
         return 2
     fi
     # Box width first: every item is then budgeted to fit inside it.
@@ -2244,6 +2394,9 @@ pick_disk() {
     # do_install AFTER the operator had already filled out hostname /
     # admin user / network / timezone, which was wasted typing.
     local MIN_BYTES=$((MIN_DISK_GIB * 1024 * 1024 * 1024))
+    # #3311 — a disk between SPLIT_OS_DISK_MIN_GIB and MIN_DISK_GIB holds
+    # the OS alone, so it is accepted only together with a data disk.
+    local SPLIT_MIN_BYTES=$((SPLIT_OS_DISK_MIN_GIB * 1024 * 1024 * 1024))
     while true; do
         TARGET_DISK=$(whiptail --backtitle "$BACKTITLE" --title "Target Disk" \
             --cancel-button "Back" \
@@ -2260,81 +2413,122 @@ pick_disk() {
                 --msgbox "$TARGET_DISK is $why_not."$'\n\n'"Installing to software RAID or to a multipath LUN is not supported yet (issue #999). Pick a plain disk, or break the array / disable multipathing first."$'\n\n'"Nothing has been written." 16 74 || true
             continue
         fi
-        local DISK_BYTES
+        local DISK_BYTES small_os=0
         DISK_BYTES=$(blockdev --getsize64 "$TARGET_DISK" 2>/dev/null || echo 0)
-        if [ "$DISK_BYTES" -ge "$MIN_BYTES" ]; then
-            # Hard floor cleared. The Control plane role gets a second,
-            # SOFT check against the recommended figures (#312) — it can
-            # proceed under-spec but is warned about first-boot
-            # DiskPressure. A declined warning re-prompts the disk menu.
-            if _control_plane_sizing_ok "$DISK_BYTES"; then
-                # #995 item 26 — resolve and record the stable name.
-                TARGET_DISK_BY_ID=$(_disk_by_id "$TARGET_DISK")
-                # #995 item 25 — offer the reinstall the layout was
-                # designed for. Only when the labels are all there: a
-                # partial or foreign layout must take the full wipe, not a
-                # guess about which partition is which.
-                KEEP_VAR="no"
-                local existing
-                existing=$(_existing_install_version "$TARGET_DISK")
-                if [ -n "$existing" ] && _layout_is_reusable "$TARGET_DISK"; then
-                    # A --yesno here made ESC (whiptail exit 255) AND a
-                    # blind Enter both select the destructive branch. Every
-                    # other destructive gate in this wizard demands positive
-                    # consent; an ambiguous keypress must not authorise
-                    # wiping the database. A menu with no default has no
-                    # accidental answer, and Cancel re-asks.
-                    local keepvar_pick
-                    while true; do
-                        keepvar_pick=$(whiptail --backtitle "$BACKTITLE" \
-                            --title "Existing SpatiumDDI install" \
-                            --cancel-button "Back" \
-                            --menu "$TARGET_DISK already has a SpatiumDDI install ($existing) with the standard layout.\n\n  Keep  - the database, logs, container images and the machine identity (SSH host keys, supervisor keypair) survive. Both OS slots are replaced, and the existing partition table is reused so the sizes cannot change.\n  Erase - everything goes, as a fresh install." \
-                            20 76 2 \
-                            "keep"  "Keep /var and STATE" \
-                            "erase" "Erase everything on $TARGET_DISK" \
-                            3>&1 1>&2 2>&3) || continue
-                        case "$keepvar_pick" in
-                            keep)  KEEP_VAR="yes"; break ;;
-                            erase) KEEP_VAR="no";  break ;;
-                        esac
-                    done
-                fi
-                # #4546 — read what the kept data was built with, and hold
-                # the role and CIDRs to it. Declining the role switch is
-                # "pick another disk".
-                KEPT_ROLE="" KEPT_POD_CIDR="" KEPT_SVC_CIDR=""
-                if [ "$KEEP_VAR" = "yes" ]; then
-                    local role_was="$ROLE"
-                    _load_kept_answers "$TARGET_DISK"
-                    # The sizing gate above ran for the role chosen before
-                    # the kept data overrode it.
-                    if ! _apply_kept_answers || \
-                       { [ "$ROLE" != "$role_was" ] && ! _control_plane_sizing_ok "$DISK_BYTES"; }; then
-                        KEEP_VAR="no"
-                        ROLE="$role_was"
-                        continue
-                    fi
-                fi
-                log "Picked target disk $TARGET_DISK (${TARGET_DISK_BY_ID:-no by-id name}) ($((DISK_BYTES / 1024 / 1024 / 1024)) GiB) keep_var=$KEEP_VAR"
-                # #999 Part C2 — offer the mirror. Only after the target
-                # is settled, and never on the reinstall path: KEEP_VAR
-                # reuses the EXISTING table, and turning a single-disk
-                # install into a mirror means repartitioning both disks,
-                # which is precisely what "keep /var" says not to do.
-                if [ "$KEEP_VAR" = "yes" ]; then
-                    MIRROR_MODE="no"
-                    TARGET_DISK2=""
-                elif ! _ask_mirror_disk "$DISK_BYTES"; then
-                    continue   # operator backed out of the mirror screen
-                fi
-                break
+        if [ "$DISK_BYTES" -lt "$MIN_BYTES" ] && [ "$DISK_BYTES" -ge "$SPLIT_MIN_BYTES" ]; then
+            small_os=1
+        fi
+        if [ "$DISK_BYTES" -ge "$MIN_BYTES" ] || [ "$small_os" = 1 ]; then
+            # Hard floor cleared (for a small OS disk, provisionally: it
+            # still needs a data disk below). The Control plane role's
+            # SOFT check (#312) runs at the end, once it is known which
+            # disk /var lands on (#3311).
+            # #995 item 26 — resolve and record the stable name.
+            TARGET_DISK_BY_ID=$(_disk_by_id "$TARGET_DISK")
+            # #995 item 25 — offer the reinstall the layout was
+            # designed for. Only when the labels are all there: a
+            # partial or foreign layout must take the full wipe, not a
+            # guess about which partition is which.
+            KEEP_VAR="no"
+            VAR_DISK=""
+            VAR_DISK_BY_ID=""
+            local existing role_was="$ROLE"
+            existing=$(_existing_install_version "$TARGET_DISK")
+            # #3311 — a small OS disk is only ever reused as the OS disk of
+            # a split install; a single-disk layout on it is below the floor.
+            if [ -n "$existing" ] && _layout_is_reusable "$TARGET_DISK" && \
+               { [ "$small_os" = 0 ] || ! _labelled_device_on "$TARGET_DISK" var >/dev/null; }; then
+                # A --yesno here made ESC (whiptail exit 255) AND a
+                # blind Enter both select the destructive branch. Every
+                # other destructive gate in this wizard demands positive
+                # consent; an ambiguous keypress must not authorise
+                # wiping the database. A menu with no default has no
+                # accidental answer, and Cancel re-asks.
+                local keepvar_pick
+                while true; do
+                    keepvar_pick=$(whiptail --backtitle "$BACKTITLE" \
+                        --title "Existing SpatiumDDI install" \
+                        --cancel-button "Back" \
+                        --menu "$TARGET_DISK already has a SpatiumDDI install ($existing) with the standard layout.\n\n  Keep  - the database, logs, container images and the machine identity (SSH host keys, supervisor keypair) survive. Both OS slots are replaced, and the existing partition table is reused so the sizes cannot change.\n  Erase - everything goes, as a fresh install." \
+                        20 76 2 \
+                        "keep"  "Keep /var and STATE" \
+                        "erase" "Erase everything on $TARGET_DISK" \
+                        3>&1 1>&2 2>&3) || continue
+                    case "$keepvar_pick" in
+                        keep)  KEEP_VAR="yes"; break ;;
+                        erase) KEEP_VAR="no";  break ;;
+                    esac
+                done
             fi
-            continue
+            # #4546 — read what the kept data was built with, and hold
+            # the role and CIDRs to it. Declining the role switch is
+            # "pick another disk".
+            KEPT_ROLE="" KEPT_POD_CIDR="" KEPT_SVC_CIDR=""
+            if [ "$KEEP_VAR" = "yes" ]; then
+                # #3311 — a split layout keeps /var on its own disk;
+                # name it so the rest of the install treats it as
+                # kept (never wiped) rather than as foreign.
+                if ! _labelled_device_on "$TARGET_DISK" var >/dev/null; then
+                    VAR_DISK=$(_split_var_disk_for "$TARGET_DISK")
+                    VAR_DISK_BY_ID=$(_disk_by_id "$VAR_DISK")
+                fi
+                _load_kept_answers "$TARGET_DISK"
+                if ! _apply_kept_answers; then
+                    KEEP_VAR="no"
+                    VAR_DISK=""
+                    VAR_DISK_BY_ID=""
+                    ROLE="$role_was"
+                    continue
+                fi
+            fi
+            log "Picked target disk $TARGET_DISK (${TARGET_DISK_BY_ID:-no by-id name}) ($((DISK_BYTES / 1024 / 1024 / 1024)) GiB) keep_var=$KEEP_VAR"
+            # #999 Part C2 — offer the mirror. Only after the target
+            # is settled, and never on the reinstall path: KEEP_VAR
+            # reuses the EXISTING table, and turning a single-disk
+            # install into a mirror means repartitioning both disks,
+            # which is precisely what "keep /var" says not to do. Nor
+            # on a small OS disk (#3311): a mirror keeps /var on it.
+            if [ "$KEEP_VAR" = "yes" ] || [ "$small_os" = 1 ]; then
+                MIRROR_MODE="no"
+                TARGET_DISK2=""
+            elif ! _ask_mirror_disk "$DISK_BYTES"; then
+                continue   # operator backed out of the mirror screen
+            fi
+            # #3311 — a separate /var disk. Not on the reinstall path
+            # (the table found is reused) and not together with the
+            # mirror, which this pass refuses rather than half-builds.
+            # A small OS disk makes it a requirement, not a question.
+            if [ "$KEEP_VAR" != "yes" ] && [ "$MIRROR_MODE" != "yes" ]; then
+                _ask_var_disk "$small_os" || continue   # backed out of the data-disk screen
+            fi
+            if [ "$small_os" = 1 ] && [ -z "$VAR_DISK" ]; then
+                log "Operator picked $TARGET_DISK ($((DISK_BYTES / 1024 / 1024 / 1024)) GiB) — below ${MIN_DISK_GIB} GiB and no data disk for /var; re-prompting"
+                whiptail --backtitle "$BACKTITLE" --title "Disk too small" --msgbox \
+                    "Target disk $TARGET_DISK is only $((DISK_BYTES / 1024 / 1024 / 1024)) GiB.\n\nThat is enough for the operating system alone (boot partition, STATE and both OS slots need ${SPLIT_OS_DISK_MIN_GIB} GiB), but only when /var goes on a second disk of at least ${VAR_DISK_MIN_GIB} GiB, and no such disk was chosen.\n\nOn its own a disk needs at least ${MIN_DISK_GIB} GiB.\n\nPick a different disk, or Cancel out to attach a data disk." 17 76
+                continue
+            fi
+            # #312 — the soft sizing gate, against the disk /var is on
+            # (#3311): the data disk of a split install, else the target.
+            # Declining re-prompts the disk menu.
+            local _sz_bytes="$DISK_BYTES" _sz_kind=""
+            if [ -n "$VAR_DISK" ]; then
+                _sz_bytes=$(blockdev --getsize64 "$VAR_DISK" 2>/dev/null || echo 0)
+                _sz_kind="var"
+            fi
+            if ! _control_plane_sizing_ok "$_sz_bytes" $_sz_kind; then
+                KEEP_VAR="no"
+                VAR_DISK=""
+                VAR_DISK_BY_ID=""
+                MIRROR_MODE="no"
+                TARGET_DISK2=""
+                ROLE="$role_was"
+                continue
+            fi
+            break
         fi
         log "Operator picked $TARGET_DISK ($((DISK_BYTES / 1024 / 1024 / 1024)) GiB) — below ${MIN_DISK_GIB} GiB minimum; re-prompting"
         whiptail --backtitle "$BACKTITLE" --title "Disk too small" --msgbox \
-            "Target disk $TARGET_DISK is only $((DISK_BYTES / 1024 / 1024 / 1024)) GiB.\n\nSpatiumDDI's A/B atomic-upgrade layout needs at least ${MIN_DISK_GIB} GiB:\n  ESP        512 MiB\n  STATE      256 MiB\n  root_A       8 GiB\n  root_B       8 GiB\n  var       remainder (≥14 GiB usable)\n\nThe slots carry the full container image set (issue #170 Wave A4) so the appliance works air-gapped without ghcr.io, and /var must hold the k3s image store + database + logs without tipping the kubelet DiskPressure threshold on the Control plane role (issue #312).\n\nPick a different disk, or Cancel out to attach a larger one." 21 76
+            "Target disk $TARGET_DISK is only $((DISK_BYTES / 1024 / 1024 / 1024)) GiB.\n\nSpatiumDDI's A/B atomic-upgrade layout needs at least ${MIN_DISK_GIB} GiB:\n  ESP        512 MiB\n  STATE      256 MiB\n  root_A       8 GiB\n  root_B       8 GiB\n  var       remainder (≥14 GiB usable)\n\nWith /var on a second disk the OS disk needs only ${SPLIT_OS_DISK_MIN_GIB} GiB.\n\nThe slots carry the full container image set (issue #170 Wave A4) so the appliance works air-gapped without ghcr.io, and /var must hold the k3s image store + database + logs without tipping the kubelet DiskPressure threshold on the Control plane role (issue #312).\n\nPick a different disk, or Cancel out to attach a larger one." 23 76
     done
 }
 
@@ -2353,6 +2547,13 @@ pick_disk() {
 _control_plane_sizing_ok() {
     local disk_bytes="$1"
     [ "$ROLE" = "control-plane" ] || return 0
+    # #3311 — ``var`` as $2: the bytes are the data disk of a split
+    # install, which is where /var (and so DiskPressure) lives.
+    local rec_gib="$REC_CP_DISK_GIB" disk_word="disk"
+    if [ "${2:-}" = "var" ]; then
+        rec_gib="$REC_CP_VAR_DISK_GIB"
+        disk_word="/var disk"
+    fi
 
     local disk_gib ram_kib ram_gib under_disk=0 under_ram=0
     disk_gib=$((disk_bytes / 1024 / 1024 / 1024))
@@ -2361,7 +2562,7 @@ _control_plane_sizing_ok() {
     # under provisioned RAM (kernel reserve).
     ram_gib=$(((ram_kib + 524288) / 1024 / 1024))
 
-    [ "$disk_gib" -lt "$REC_CP_DISK_GIB" ] && under_disk=1
+    [ "$disk_gib" -lt "$rec_gib" ] && under_disk=1
     # Warn one GiB under the recommendation so a box provisioned at
     # exactly REC_CP_RAM_GIB (whose MemTotal reads slightly low) doesn't
     # false-warn. ram_kib==0 means /proc/meminfo was unreadable — skip
@@ -2375,8 +2576,8 @@ _control_plane_sizing_ok() {
 
     local msg
     msg="The Control plane is the heaviest role — k3s + PostgreSQL (CloudNativePG) + Redis + api / worker / beat / frontend, plus 2× HA replicas.\n\n"
-    msg+="Recommended:  ≥ ${REC_CP_DISK_GIB} GiB disk,  ≥ ${REC_CP_RAM_GIB} GiB RAM\n"
-    msg+="This machine:  ${disk_gib} GiB disk"
+    msg+="Recommended:  ≥ ${rec_gib} GiB ${disk_word},  ≥ ${REC_CP_RAM_GIB} GiB RAM\n"
+    msg+="This machine:  ${disk_gib} GiB ${disk_word}"
     [ "$ram_kib" -gt 0 ] && msg+=",  ~${ram_gib} GiB RAM"
     msg+="\n\nIt will INSTALL and boot, but at this size the first boot pulls the full control-plane image set onto /var while the Postgres + Redis volumes also land there — very likely tipping the kubelet's DiskPressure threshold into a pod-eviction / image-GC thrash loop that never converges.\n\n"
     msg+="See \"Recommended sizing\" in the README / docs/deployment/APPLIANCE.md.\n\n"
@@ -2400,11 +2601,16 @@ _control_plane_sizing_ok() {
 # ("appliance") role keeps the MIN_DISK_GIB floor and is not warned.
 _warn_control_plane_disk_size() {
     [ "$ROLE" = "control-plane" ] || return 0
-    local bytes gib
+    # #3311 — ``var`` as $2: $1 is the data disk of a split install.
+    local bytes gib rec_gib="$REC_CP_DISK_GIB" disk_word="disk"
+    if [ "${2:-}" = "var" ]; then
+        rec_gib="$REC_CP_VAR_DISK_GIB"
+        disk_word="/var disk"
+    fi
     bytes=$(blockdev --getsize64 "$1" 2>/dev/null || echo 0)
     gib=$((bytes / 1024 / 1024 / 1024))
-    if [ "$bytes" -gt 0 ] && [ "$gib" -lt "$REC_CP_DISK_GIB" ]; then
-        log "WARN: control-plane install on a ${gib} GiB disk, below the recommended ${REC_CP_DISK_GIB} GiB: the first boot is likely to hit kubelet DiskPressure (/var fills while the images and database volumes land). Proceeding."
+    if [ "$bytes" -gt 0 ] && [ "$gib" -lt "$rec_gib" ]; then
+        log "WARN: control-plane install on a ${gib} GiB ${disk_word}, below the recommended ${rec_gib} GiB: the first boot is likely to hit kubelet DiskPressure (/var fills while the images and database volumes land). Proceeding."
     fi
     return 0
 }
@@ -2438,6 +2644,7 @@ confirm_partition_layout() {
     # BIOS boot partition (_BIOS_BOOT_ARGS is empty there).
     local disks_label="$TARGET_DISK"
     [ "$MIRROR_MODE" = "yes" ] && disks_label="$TARGET_DISK and $TARGET_DISK2"
+    [ -n "$VAR_DISK" ] && disks_label="$TARGET_DISK and $VAR_DISK"
     local layout bios_row=""
     [ "$TARGET_ARCH" != "arm64" ] && bios_row="  p1  BIOS boot   1 MiB    legacy boot chain-load\n"
     if [ "$KEEP_VAR" = "yes" ]; then
@@ -2453,7 +2660,19 @@ confirm_partition_layout() {
     layout+="                           slot swaps + a /var factory reset)\n"
     layout+="  p4  root_A      8 GiB    active OS slot (this install)\n"
     layout+="  p5  root_B      8 GiB    standby OS slot (next upgrade)\n"
-    if [ "$KEEP_VAR" = "yes" ]; then
+    if [ -n "$VAR_DISK" ] && [ "$KEEP_VAR" = "yes" ]; then
+        layout+="\nOn $VAR_DISK (kept):\n"
+        layout+="  p1  var       KEPT       /var — database, k3s, logs\n\n"
+        layout+="Both OS slots on $TARGET_DISK are REPLACED. /var and STATE\n"
+        layout+="are kept. There is no undo.\n\n"
+    elif [ -n "$VAR_DISK" ]; then
+        local vdisk_gib
+        vdisk_gib=$(( $(blockdev --getsize64 "$VAR_DISK" 2>/dev/null || echo 0) / 1024 / 1024 / 1024 ))
+        layout+="\nOn $VAR_DISK ($vdisk_gib GiB):\n"
+        layout+="  p1  var       whole disk /var — database, k3s, logs\n\n"
+        layout+="ALL EXISTING DATA on $disks_label will be ERASED.\n"
+        layout+="There is no undo.\n\n"
+    elif [ "$KEEP_VAR" = "yes" ]; then
         layout+="  p6  var       KEPT       /var — database, k3s, logs\n\n"
         layout+="Both OS slots on $TARGET_DISK are REPLACED. /var and STATE\n"
         layout+="are kept. There is no undo.\n\n"
@@ -2465,6 +2684,10 @@ confirm_partition_layout() {
     layout+="Tick the box and choose OK to proceed, or Back to pick\n"
     layout+="a different disk."
 
+    # #3311 — the split layout adds a second table to the screen.
+    local layout_h=24
+    [ -n "$VAR_DISK" ] && layout_h=28
+
     local tick_label="I understand all data on $disks_label will be erased"
     [ "$KEEP_VAR" = "yes" ] && tick_label="I understand both OS slots on $TARGET_DISK will be replaced"
 
@@ -2472,7 +2695,7 @@ confirm_partition_layout() {
         local choice
         choice=$(whiptail --backtitle "$BACKTITLE" --title "Confirm Partition Layout" \
             --cancel-button "Back" \
-            --checklist "$layout" 24 76 1 \
+            --checklist "$layout" "$layout_h" 76 1 \
             "erase" "$tick_label" OFF \
             3>&1 1>&2 2>&3) \
             || return 1
@@ -3881,6 +4104,10 @@ confirm() {
     if [ -n "$TARGET_DISK_BY_ID" ]; then
         s+="             $TARGET_DISK_BY_ID\n"
     fi
+    # #3311 — a separate /var disk is a second disk that is written to.
+    if [ -n "$VAR_DISK" ]; then
+        s+="/var disk:   $VAR_DISK\n"
+    fi
     s+="Hostname:    $HOSTNAME\n"
     s+="OS user:     $ADMIN_USER\n"
     s+="Network:     $NET_MODE"
@@ -3979,6 +4206,9 @@ confirm() {
         s+="\n"
     elif [ "$MIRROR_MODE" = "yes" ]; then
         s+="\nWARNING: BOTH $TARGET_DISK and $TARGET_DISK2 will be ERASED.\n"
+        s+="There is no undo.\n\n"
+    elif [ -n "$VAR_DISK" ]; then
+        s+="\nWARNING: BOTH $TARGET_DISK and $VAR_DISK will be ERASED.\n"
         s+="There is no undo.\n\n"
     else
         s+="\nWARNING: $TARGET_DISK will be ERASED. There is no undo.\n\n"
@@ -4444,13 +4674,14 @@ _release_quietly() {
 # So the release has to be verified here, while nothing has been written.
 # Runs after the teardown loop and before `wipefs`.
 _assert_target_released() {
-    local remaining
-    remaining=$(_dm_maps_on_target "$TARGET_DISK" | tr '\n' ' ')
+    # #3311 — also run for the separate /var disk, which is wiped too.
+    local disk="${1:-$TARGET_DISK}" remaining
+    remaining=$(_dm_maps_on_target "$disk" | tr '\n' ' ')
     remaining="${remaining%"${remaining##*[![:space:]]}"}"
     if [ -z "$remaining" ]; then
         return 0
     fi
-    log "FATAL: device-mapper maps still hold $TARGET_DISK: $remaining"
+    log "FATAL: device-mapper maps still hold $disk: $remaining"
     log "  Refusing to partition a disk something is still using. Nothing"
     log "  has been written. Deactivate them (vgchange -an / cryptsetup"
     log "  close) from a shell and re-run the installer, or pick another"
@@ -4534,6 +4765,10 @@ _assert_safe_wipe_target() {
     # the mirror is wiped in the same breath as the target.
     local disk="${1:-$TARGET_DISK}"
     local what="${2:-Target disk}"
+    # #3311 — the two disks of a split install each have their own,
+    # lower floor; ``$4`` says what that floor is for.
+    local floor_gib="${3:-$MIN_DISK_GIB}"
+    local floor_for="${4:-the A/B partition layout}"
     local why="" real
     real=$(readlink -f "$disk" 2>/dev/null || echo "$disk")
 
@@ -4557,9 +4792,9 @@ _assert_safe_wipe_target() {
     if [ -z "$why" ]; then
         local bytes min
         bytes=$(blockdev --getsize64 "$real" 2>/dev/null || echo 0)
-        min=$((MIN_DISK_GIB * 1024 * 1024 * 1024))
+        min=$((floor_gib * 1024 * 1024 * 1024))
         if [ "$bytes" -lt "$min" ]; then
-            why="$what $disk is $((bytes / 1024 / 1024 / 1024)) GiB — below the ${MIN_DISK_GIB} GiB minimum for the A/B partition layout."
+            why="$what $disk is $((bytes / 1024 / 1024 / 1024)) GiB — below the ${floor_gib} GiB minimum for ${floor_for}."
         fi
     fi
 
@@ -4593,7 +4828,13 @@ _assert_safe_wipe_target() {
         # on a 32 GiB disk went through without a word and then hit
         # DiskPressure on first boot. Warn, do not refuse: the hard floor
         # is MIN_DISK_GIB and the operator knowingly chose this size.
-        _warn_control_plane_disk_size "$real"
+        # #3311 — the warning is about /var, so on a split install it is
+        # given once, for the data disk, and never for the OS disk.
+        if [ -z "${VAR_DISK:-}" ]; then
+            _warn_control_plane_disk_size "$real"
+        elif [ "$real" = "$(readlink -f "$VAR_DISK" 2>/dev/null || echo "$VAR_DISK")" ]; then
+            _warn_control_plane_disk_size "$real" var
+        fi
         return 0
     fi
 
@@ -4984,7 +5225,14 @@ do_install() {
     _assert_arch_bootable
     # Re-validate the wipe target before anything destructive (#581).
     # Runs BEFORE `set -e` so its own probes can fail harmlessly.
-    _assert_safe_wipe_target
+    # #3311 — the OS disk of a split install carries no /var, so it is held
+    # to the lower SPLIT_OS_DISK_MIN_GIB floor.
+    if [ -n "$VAR_DISK" ]; then
+        _assert_safe_wipe_target "$TARGET_DISK" "Target disk" "$SPLIT_OS_DISK_MIN_GIB" \
+            "the OS disk of a split install (/var on $VAR_DISK)"
+    else
+        _assert_safe_wipe_target
+    fi
     # #999 Part C2 — the mirror member is wiped in the same breath, so it
     # goes through the identical gate. Two extra refusals it must also
     # make, which the single-disk gate has no reason to know about:
@@ -5018,9 +5266,42 @@ do_install() {
             on_cancel "pre-wipe safety check (mirror too small)"
         fi
     fi
+    # #3311 — a separate /var disk is wiped in the same breath (unless the
+    # reinstall keeps it), so it goes through the identical gate, with its
+    # own size floor. Refusals specific to it: it must be a different
+    # device (on multipath "the same disk" can wear two names), and it
+    # cannot be combined with the mirror in this pass.
+    if [ -n "$VAR_DISK" ]; then
+        local _v_real _o_real
+        if [ "$MIRROR_MODE" = "yes" ]; then
+            log "Pre-wipe guard REFUSED: separate /var disk together with a RAID1 mirror"
+            if [ "$FULLY_UNATTENDED" = "1" ]; then
+                preseed_halt "var_disk and mirror_disk cannot be combined: a mirrored data disk is not supported yet. Use one or the other."
+            fi
+            whiptail --backtitle "$BACKTITLE" --title "Unsupported combination" \
+                --msgbox "A separate /var disk cannot be combined with a RAID1 mirror yet."$'\n\n'"Nothing has been written." 12 72 || true
+            on_cancel "pre-wipe safety check (var disk + mirror)"
+        fi
+        _v_real=$(readlink -f "$VAR_DISK" 2>/dev/null || echo "$VAR_DISK")
+        _o_real=$(readlink -f "$TARGET_DISK" 2>/dev/null || echo "$TARGET_DISK")
+        if [ "$_v_real" = "$_o_real" ]; then
+            log "Pre-wipe guard REFUSED: /var disk resolves to the OS disk ($_o_real)"
+            if [ "$FULLY_UNATTENDED" = "1" ]; then
+                preseed_halt "var_disk resolves to the same device as target_disk ($_o_real). Leave var_disk out to keep /var on the OS disk."
+            fi
+            whiptail --backtitle "$BACKTITLE" --title "Unsafe data disk" \
+                --msgbox "The /var disk and the OS disk are the same device ($_o_real)."$'\n\n'"Nothing has been written." 12 72 || true
+            on_cancel "pre-wipe safety check (var disk = target)"
+        fi
+        # The reinstall keeps this disk's contents, so it is not wiped and
+        # its "is it big enough / in use" rules do not apply to what it holds.
+        if [ "$KEEP_VAR" != "yes" ]; then
+            _assert_safe_wipe_target "$VAR_DISK" "Data disk" "$VAR_DISK_MIN_GIB" "a separate /var disk"
+        fi
+    fi
     # #4547 — no OTHER disk may answer to the labels the installed system
     # mounts by.
-    _assert_no_foreign_labels "$TARGET_DISK" "${TARGET_DISK2:-}"
+    _assert_no_foreign_labels "$TARGET_DISK" "${TARGET_DISK2:-}" "${VAR_DISK:-}"
     # ...and the account that will be the only way into the installed
     # system, for the same reason and in the same place (#995 item 4).
     _assert_admin_user_available
@@ -5097,6 +5378,13 @@ do_install() {
         ROOT_B=$(md_node 5)
         VAR=$(md_node 6)
     fi
+    # #3311 — separate /var disk. The OS disk has no p6; /var is the one
+    # partition of the data disk. Its filesystem is still labelled `var`,
+    # so the image-baseline fstab (LABEL=var) mounts it with no change,
+    # and every slot's baseline is identical to the single-disk one.
+    if [ -n "$VAR_DISK" ]; then
+        VAR=$(partition_node 1 "$VAR_DISK")
+    fi
     # #995 item 25 — on the KEEP_VAR path the table is NOT rewritten, so
     # the positional names above are whatever the disk already has.
     # _layout_is_reusable gates on all five being findable and its comment
@@ -5105,7 +5393,7 @@ do_install() {
     # asked to keep. Resolve each one, and refuse if any is missing rather
     # than falling back to a position that could be anything.
     if [ "$KEEP_VAR" = "yes" ]; then
-        local _l _dev _name
+        local _l _dev _name _where
         # Resolved against THIS disk only. `blkid -L` searched every disk on
         # the machine, so a box with a second SpatiumDDI disk attached could
         # resolve `var` to the wrong one and mkfs the slots of a disk the
@@ -5115,9 +5403,13 @@ do_install() {
         # — same split, and for the same reason, as _layout_is_reusable.
         for _l in ESP:ESP state:STATE var:VAR; do
             _name="${_l%%:*}"
-            _dev=$(_labelled_device_on "$TARGET_DISK" "$_name" || true)
+            # #3311 — on a split layout /var is the one partition of the
+            # data disk, not of the OS disk.
+            _where="$TARGET_DISK"
+            [ "$_name" = "var" ] && [ -n "$VAR_DISK" ] && _where="$VAR_DISK"
+            _dev=$(_labelled_device_on "$_where" "$_name" || true)
             if [ -z "$_dev" ] || [ ! -b "$_dev" ]; then
-                log "FATAL: reinstall keeping /var, but no partition of $TARGET_DISK is labelled '$_name'."
+                log "FATAL: reinstall keeping /var, but no partition of $_where is labelled '$_name'."
                 log "  Refusing rather than guessing a partition number. Nothing has been written."
                 exit 1
             fi
@@ -5152,7 +5444,7 @@ do_install() {
     # after the operator picks rather than at the end of the wizard
     # after they've typed hostname / admin / network / timezone).
 
-    log "Install starting: target=$TARGET_DISK BBP=$BBP ESP=$ESP STATE=$STATE ROOT_A=$ROOT_A ROOT_B=$ROOT_B VAR=$VAR"
+    log "Install starting: target=$TARGET_DISK BBP=$BBP ESP=$ESP STATE=$STATE ROOT_A=$ROOT_A ROOT_B=$ROOT_B VAR=$VAR${VAR_DISK:+ (separate data disk $VAR_DISK)}"
     # A marker left by an earlier attempt would make this run report a
     # bootloader failure that did not happen.
     rm -f "$BOOT_LEG_MISSING_FILE" 2>/dev/null || true
@@ -5182,7 +5474,8 @@ do_install() {
         # unmounts. A genuine failure still lands in the install log: only
         # "not mounted" / "Invalid argument" are filtered, and anything else
         # is reported as itself.
-        for part in $(lsblk -nr -o NAME "$TARGET_DISK" 2>/dev/null | tail -n +2); do
+        for part in $(lsblk -nr -o NAME "$TARGET_DISK" 2>/dev/null | tail -n +2) \
+                    $([ -n "$VAR_DISK" ] && lsblk -nr -o NAME "$VAR_DISK" 2>/dev/null | tail -n +2); do
             _release_quietly swapoff "/dev/$part"
             _release_quietly umount "/dev/$part"
             _release_quietly umount -l "/dev/$part"
@@ -5195,7 +5488,7 @@ do_install() {
         # ordering. Bounded, because a map that will never release must
         # reach the gate below instead of spinning here.
         local dm dm_maps _rel_disk
-        for _rel_disk in $TARGET_DISK ${MIRROR_MODE:+$TARGET_DISK2}; do
+        for _rel_disk in $TARGET_DISK ${MIRROR_MODE:+$TARGET_DISK2} ${VAR_DISK:+$VAR_DISK}; do
             [ -n "$_rel_disk" ] || continue
             # #999 Part C3 — when the TARGET IS a multipath map, the map
             # is the thing we are installing to, not something holding
@@ -5221,6 +5514,7 @@ EOF
             done
         done
         _assert_target_released
+        [ -n "$VAR_DISK" ] && _assert_target_released "$VAR_DISK"
 
         if [ "$KEEP_VAR" = "yes" ]; then
             # #995 item 25 — reuse the table. Repartitioning would destroy
@@ -5279,12 +5573,16 @@ EOF
         # down, so ``partition_node``, ``_MD_NAMES``, the mirror path and
         # the verification pass all keep working with no arch branch of
         # their own. sgdisk is happy to create p2..p6 with no p1.
+        # #3311 — with a separate /var disk the OS disk stops at p5 and
+        # the remainder is left unallocated; the data disk gets p1.
+        local _VAR_ARGS=(-n6:0:0 -t6:8310 -c6:var)
+        [ -n "$VAR_DISK" ] && _VAR_ARGS=()
         sgdisk "${_BIOS_BOOT_ARGS[@]}" \
                -n2:0:+512M  -t2:ef00 -c2:ESP \
                -n3:0:+256M  -t3:8300 -c3:state \
                -n4:0:+8G    "-t4:$_ROOT_TYPE" -c4:root_A \
                -n5:0:+8G    "-t5:$_ROOT_TYPE" -c5:root_B \
-               -n6:0:0      -t6:8310 -c6:var \
+               "${_VAR_ARGS[@]}" \
                "$TARGET_DISK"               >> "$INSTALL_LOG" 2>&1
         partprobe "$TARGET_DISK"            >> "$INSTALL_LOG" 2>&1 || true
         udevadm settle                      >> "$INSTALL_LOG" 2>&1 || true
@@ -5295,6 +5593,24 @@ EOF
         # them as /dev/mapper/<name>-partN, which is what partition_node
         # returns for this target.
         _kpartx_add "$TARGET_DISK"
+        # #3311 — the data disk: one whole-disk partition, GPT name `var`,
+        # type 8310 (Linux /var). Wiped the same way as the OS disk.
+        if [ -n "$VAR_DISK" ]; then
+            echo "XXX"; echo "6"; echo "Partitioning data disk $VAR_DISK (/var)..."; echo "XXX"
+            _stop_arrays_on "$VAR_DISK"
+            wipefs -af "$VAR_DISK"          >> "$INSTALL_LOG" 2>&1
+            sgdisk -Z "$VAR_DISK"           >> "$INSTALL_LOG" 2>&1
+            blockdev --rereadpt "$VAR_DISK" >> "$INSTALL_LOG" 2>&1 || true
+            sgdisk -n1:0:0 -t1:8310 -c1:var "$VAR_DISK" >> "$INSTALL_LOG" 2>&1
+            partprobe "$VAR_DISK"           >> "$INSTALL_LOG" 2>&1 || true
+            udevadm settle                  >> "$INSTALL_LOG" 2>&1 || true
+            sleep 1
+            _kpartx_add "$VAR_DISK"
+            if [ ! -b "$VAR" ]; then
+                log "FATAL: the data-disk partition $VAR did not appear after partitioning $VAR_DISK."
+                exit 1
+            fi
+        fi
         # #999 Part C2 — the mirror member gets the IDENTICAL table.
         # Written out rather than sgdisk --replicate: --replicate also
         # copies the GPT disk GUID, which must be unique (two disks
@@ -5578,6 +5894,8 @@ admin_user: "$ADMIN_USER"
 # #995 item 26 — the stable name of the disk this was installed to. sdX
 # is assigned in discovery order and can move between boots.
 target_disk_by_id: "$TARGET_DISK_BY_ID"
+# #3311 — set when /var lives on its own disk; empty on a single-disk install.
+var_disk_by_id: "$VAR_DISK_BY_ID"
 role: "$ROLE"
 control_plane_url: "$CONTROL_PLANE_URL"
 bootstrap_pairing_code: "$BOOTSTRAP_PAIRING_CODE"
@@ -5652,6 +5970,7 @@ spatium_preseed:
   role: "$ROLE"
   confirm_wipe: true
   target_disk: "${TARGET_DISK_BY_ID:+/dev/disk/by-id/}${TARGET_DISK_BY_ID:-$TARGET_DISK}"
+$( [ -n "$VAR_DISK" ] && printf '  var_disk: "%s%s"\n' "${VAR_DISK_BY_ID:+/dev/disk/by-id/}" "${VAR_DISK_BY_ID:-$VAR_DISK}" )
   hostname: "$HOSTNAME"
   admin_user: "$ADMIN_USER"
   set_root_password: $([ "$SET_ROOT_PASSWORD" = "yes" ] && echo true || echo false)
@@ -6614,6 +6933,16 @@ PY
         }
         _verify "the machine config on STATE parses and carries the hostname, role and control-plane URL" \
             _machine_config_parses
+        # #3311 — on a split install the label the installed system mounts
+        # /var by must resolve to the data disk, and to nothing else.
+        if [ -n "$VAR_DISK" ]; then
+            # shellcheck disable=SC2329  # invoked indirectly, via _verify "$@"
+            _var_label_is_data_disk() {
+                [ "$(readlink -f "$(blkid -L var)")" = "$(readlink -f "$VAR")" ]
+            }
+            _verify "the 'var' filesystem label resolves to the data disk ($VAR)" \
+                _var_label_is_data_disk
+        fi
         _verify "the admin account exists in the installed system" \
             chroot "$MOUNT" getent passwd "$ADMIN_USER"
         # root_B was unmounted after the clone; re-mount briefly to check
@@ -7406,10 +7735,16 @@ load_preseed() {
 _dep_role_sizing() {
     [ "$ROLE" = "control-plane" ] || return 2
     [ -n "${PRESEED_HAS_DISK:-}" ] && return 2
-    local bytes
-    bytes=$(blockdev --getsize64 "$TARGET_DISK" 2>/dev/null || echo 0)
+    local bytes kind=""
+    # #3311 — on a split install /var is on the data disk.
+    if [ -n "$VAR_DISK" ]; then
+        bytes=$(blockdev --getsize64 "$VAR_DISK" 2>/dev/null || echo 0)
+        kind="var"
+    else
+        bytes=$(blockdev --getsize64 "$TARGET_DISK" 2>/dev/null || echo 0)
+    fi
     [ "$bytes" -gt 0 ] || return 2
-    if _control_plane_sizing_ok "$bytes"; then
+    if _control_plane_sizing_ok "$bytes" $kind; then
         return 0
     fi
     CONFIRM_DEPS=(pick_disk confirm_partition_layout "${CONFIRM_DEPS[@]}")

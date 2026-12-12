@@ -503,6 +503,12 @@ except ImportError:  # pragma: no cover - image always ships python3-yaml
 # preseeded target_disk below this halts loudly (the interactive picker
 # would have refused + re-prompted, but a headless run has no operator).
 MIN_DISK_GIB = 32
+# Floor for a separate /var disk (#3311) — mirror spatium-install's
+# VAR_DISK_MIN_GIB.
+VAR_DISK_MIN_GIB = 20
+# Floor for the OS disk when var_disk is set (#3311): it then holds only
+# ESP + STATE + both slots. Mirror spatium-install's SPLIT_OS_DISK_MIN_GIB.
+SPLIT_OS_DISK_MIN_GIB = 20
 
 
 # Accumulated resolved values (non-secret) and secrets, written out at
@@ -744,11 +750,21 @@ if target_spec:
         # below MIN_DISK_GIB; a headless run has no operator, so halt
         # loudly instead of partitioning an undersized disk (#312).
         nbytes = disk_size_bytes(real)
-        if nbytes is not None and nbytes < MIN_DISK_GIB * 1024**3:
+        # #3311 — with var_disk set the OS disk carries no /var, so its
+        # floor is the fixed partitions only. var_disk itself is validated
+        # below and is a hard stop if unusable, so the lower floor never
+        # lets a small disk through as a single-disk install.
+        if as_str(ps.get("var_disk")):
+            os_floor = SPLIT_OS_DISK_MIN_GIB
+            floor_for = "the OS disk of a split install (var_disk set)"
+        else:
+            os_floor = MIN_DISK_GIB
+            floor_for = "the A/B partition layout"
+        if nbytes is not None and nbytes < os_floor * 1024**3:
             fail(
                 f"target_disk {target_spec!r} is {nbytes // 1024**3} GiB — "
-                f"below the {MIN_DISK_GIB} GiB minimum for the A/B partition "
-                "layout; pick a larger disk"
+                f"below the {os_floor} GiB minimum for {floor_for}; pick a "
+                "larger disk"
             )
         else:
             env["TARGET_DISK"] = real
@@ -814,6 +830,53 @@ if target_spec:
                         if not mirror_spec.startswith("/dev/disk/by-"):
                             note(
                                 f"mirror_disk {mirror_spec!r} is not a stable "
+                                "/dev/disk/by-id or by-path id; prefer one for "
+                                "fleet rollouts"
+                            )
+
+            # ── #3311 — optional separate /var disk ──────────────────
+            #
+            # Same stance as mirror_disk: only considered once the target
+            # is accepted, and a disk that cannot be used is a hard stop,
+            # because silently installing single-disk would put /var on
+            # the small OS disk the operator meant to keep it off.
+            var_spec = as_str(ps.get("var_disk"))
+            if var_spec:
+                vreal, vwhy = resolve_disk(var_spec)
+                if vreal is None:
+                    fail(
+                        (vwhy or f"var_disk {var_spec!r} does not exist").replace(
+                            "target_disk", "var_disk", 1
+                        )
+                        + " — refusing rather than installing /var on the OS "
+                        "disk"
+                    )
+                elif vreal == real:
+                    fail(
+                        f"var_disk {var_spec!r} resolves to the same device "
+                        f"as target_disk ({real}) — leave var_disk out to "
+                        "keep /var on the OS disk"
+                    )
+                elif env.get("MIRROR_MODE") == "yes" or as_str(ps.get("mirror_disk")):
+                    fail(
+                        "var_disk and mirror_disk cannot be combined: a "
+                        "mirrored data disk is not supported yet. Use one or "
+                        "the other"
+                    )
+                else:
+                    vbytes = disk_size_bytes(vreal)
+                    if vbytes is not None and vbytes < VAR_DISK_MIN_GIB * 1024**3:
+                        fail(
+                            f"var_disk {var_spec!r} is {vbytes // 1024**3} GiB "
+                            f"— below the {VAR_DISK_MIN_GIB} GiB minimum for a "
+                            "separate /var disk"
+                        )
+                    else:
+                        env["VAR_DISK"] = vreal
+                        env["PRESEED_HAS_VAR_DISK"] = "1"
+                        if not var_spec.startswith("/dev/disk/by-"):
+                            note(
+                                f"var_disk {var_spec!r} is not a stable "
                                 "/dev/disk/by-id or by-path id; prefer one for "
                                 "fleet rollouts"
                             )
