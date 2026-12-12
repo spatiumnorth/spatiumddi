@@ -898,7 +898,7 @@ def _row_address_fields(
             # hostname skips just this row with a clear reason, matching the
             # per-row error contract above (import never hard-fails a batch).
             try:
-                fields["hostname"] = validate_hostname(h)
+                fields["hostname"] = validate_hostname(h, preserve_case=True)
             except ValueError as exc:
                 return None, {}, str(exc)
     if (m := row.get("mac_address")) is not None:
