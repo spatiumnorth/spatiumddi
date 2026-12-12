@@ -43,7 +43,7 @@ def test_an_ack_appended_mid_request_survives_to_the_next_heartbeat(
     hb = HeartbeatClient(agent_cfg, ["tok"])
     hb.pending_acks.append({"op_id": "early", "result": "ok"})
     sent: list[dict[str, Any]] = []
-    monkeypatch.setattr(hb, "_client", lambda: _Client(hb, sent, 200))
+    monkeypatch.setattr(hb, "_client", lambda timeout=15.0: _Client(hb, sent, 200))
 
     hb.send_once()
     assert [a["op_id"] for a in sent[0]["ops_ack"]] == ["early"]
@@ -57,7 +57,7 @@ def test_a_failed_heartbeat_keeps_every_ack(agent_cfg: AgentConfig, monkeypatch)
     hb = HeartbeatClient(agent_cfg, ["tok"])
     hb.pending_acks.append({"op_id": "early", "result": "ok"})
     sent: list[dict[str, Any]] = []
-    monkeypatch.setattr(hb, "_client", lambda: _Client(hb, sent, 503))
+    monkeypatch.setattr(hb, "_client", lambda timeout=15.0: _Client(hb, sent, 503))
 
     hb.send_once()
     assert [a["op_id"] for a in hb.pending_acks] == ["early", "late"]
@@ -80,7 +80,7 @@ def test_a_heartbeat_sends_at_most_the_control_planes_ack_bound(
         {"op_id": str(i), "result": "ok"} for i in range(MAX_ACKS_PER_HEARTBEAT + 7)
     )
     sent: list[dict[str, Any]] = []
-    monkeypatch.setattr(hb, "_client", lambda: _Plain(hb, sent, 200))
+    monkeypatch.setattr(hb, "_client", lambda timeout=15.0: _Plain(hb, sent, 200))
     hb.send_once()
     assert len(sent[0]["ops_ack"]) == MAX_ACKS_PER_HEARTBEAT
     assert len(hb.pending_acks) == 7

@@ -84,6 +84,12 @@ OP_RETRY_MAX_SECONDS = 15 * 60
 # next heartbeat (~30 s) and keeps an unsent ack across failed heartbeats, so
 # five minutes is several missed heartbeats, not a slow one.
 IN_FLIGHT_ACK_TIMEOUT = timedelta(minutes=5)
+# #5367 — the most stale ``in_flight`` ops one heartbeat locks and resets.
+# Unbounded, a backlog of tens of thousands made the heartbeat's one
+# transaction run past the agent's HTTP timeout; the agent then sent the same
+# acks again while the server committed the first send anyway. The rest are
+# reset by the following heartbeats.
+RESET_BATCH = 2000
 # Keys per statement when matching RRsets in SQL (``candidates_with_keys``). The
 # keys ride as three array parameters (#2289), so this no longer bounds a
 # bind-parameter count; it only bounds what one statement carries.
@@ -367,8 +373,37 @@ async def fail_attempts(
             op.next_attempt_at = now + retry_delay(op.attempts)
 
 
+async def stale_in_flight_ids(
+    db: AsyncSession,
+    server_id: uuid.UUID,
+    *,
+    now: datetime | None = None,
+    limit: int | None = None,
+) -> list[uuid.UUID]:
+    """Ids of the oldest ``in_flight`` ops of ``server_id`` past
+    ``IN_FLIGHT_ACK_TIMEOUT``, at most ``limit`` (default ``RESET_BATCH``, #5367). The heartbeat takes
+    them once, locks them, and hands the same list to
+    :func:`reset_unacknowledged_ops`."""
+    now = now or datetime.now(UTC)
+    rows = await db.execute(
+        select(DNSRecordOp.id)
+        .where(
+            DNSRecordOp.server_id == server_id,
+            DNSRecordOp.state == "in_flight",
+            DNSRecordOp.updated_at < now - IN_FLIGHT_ACK_TIMEOUT,
+        )
+        .order_by(DNSRecordOp.updated_at, DNSRecordOp.id)
+        .limit(limit or RESET_BATCH)
+    )
+    return list(rows.scalars().all())
+
+
 async def reset_unacknowledged_ops(
-    db: AsyncSession, server_id: uuid.UUID, *, now: datetime | None = None
+    db: AsyncSession,
+    server_id: uuid.UUID,
+    *,
+    now: datetime | None = None,
+    only_ids: Collection[uuid.UUID] | None = None,
 ) -> int:
     """Return ops shipped and never acknowledged to the retry path (#1232).
 
@@ -383,14 +418,22 @@ async def reset_unacknowledged_ops(
     (The long-poll does not — a 304 rolls its transaction back — which is why
     this is not done there.)
 
-    ``now`` is the heartbeat's own, so the rows it locked up front
-    (``lock_heartbeat_ops``) are exactly the ones selected here.
+    At most ``RESET_BATCH`` ops per call (#5367). ``only_ids`` is the list the
+    heartbeat locked up front (``stale_in_flight_ids`` +
+    ``lock_heartbeat_ops``), so the rows written are exactly the rows locked;
+    without it the oldest ``RESET_BATCH`` are selected here. ``now`` is the
+    heartbeat's own.
     """
     now = now or datetime.now(UTC)
+    if only_ids is None:
+        only_ids = await stale_in_flight_ids(db, server_id, now=now)
+    if not only_ids:
+        return 0
     stale = (
         (
             await db.execute(
                 select(DNSRecordOp).where(
+                    DNSRecordOp.id.in_(list(only_ids)),
                     DNSRecordOp.server_id == server_id,
                     DNSRecordOp.state == "in_flight",
                     DNSRecordOp.updated_at < now - IN_FLIGHT_ACK_TIMEOUT,
@@ -2839,7 +2882,11 @@ async def apply_pending_agentless_ops(
 
 
 async def lock_heartbeat_ops(
-    db: AsyncSession, server_id: uuid.UUID, acks: Collection[dict[str, Any]], now: datetime
+    db: AsyncSession,
+    server_id: uuid.UUID,
+    acks: Collection[dict[str, Any]],
+    now: datetime,
+    stale_ids: Collection[uuid.UUID] | None = None,
 ) -> None:
     """Lock every op a heartbeat writes — the ones it acks and the ones
     ``reset_unacknowledged_ops`` returns to the retry path — in one ascending
@@ -2847,7 +2894,13 @@ async def lock_heartbeat_ops(
     ``row_locks``). The server row used to be written first, by the autoflush
     of the heartbeat's own ``last_seen_at``, which is the reverse of the order
     a group move and the config poll take; and an op a move deleted between
-    the heartbeat's read and its flush made the flush match nothing."""
+    the heartbeat's read and its flush made the flush match nothing.
+
+    ``stale_ids`` (#5367) is the bounded stale set ``stale_in_flight_ids``
+    chose; the reset then writes exactly those rows. Left out, it is chosen
+    here."""
+    if stale_ids is None:
+        stale_ids = await stale_in_flight_ids(db, server_id, now=now)
     ids: list[uuid.UUID] = []
     for ack in acks:
         try:
@@ -2857,13 +2910,7 @@ async def lock_heartbeat_ops(
     await lock_op_ids(
         db,
         DNSRecordOp.server_id == server_id,
-        or_(
-            ids_in(ids),
-            and_(
-                DNSRecordOp.state == "in_flight",
-                DNSRecordOp.updated_at < now - IN_FLIGHT_ACK_TIMEOUT,
-            ),
-        ),
+        ids_in([*ids, *stale_ids]),
     )
 
 
