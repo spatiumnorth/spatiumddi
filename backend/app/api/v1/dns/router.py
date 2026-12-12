@@ -9433,6 +9433,8 @@ class ZoneMovePreviewResponse(BaseModel):
     #: #4565 — a view the zone or its records would keep in a target group
     #: that cannot serve views; non-null means the commit refuses.
     views_refusal: str | None = None
+    #: #5427 — IPAM subnets bound to the zone; non-null means the commit refuses.
+    bound_subnets_refusal: str | None = None
     warnings: list[str]
     required_acknowledgements: list[str]
 
@@ -9479,6 +9481,7 @@ class ZoneMovePreviewResponse(BaseModel):
             dnssec_policy_refusal=plan.dnssec_policy_refusal,
             powerdns_refusal=plan.powerdns_refusal,
             views_refusal=plan.views_refusal,
+            bound_subnets_refusal=plan.bound_subnets_refusal,
             warnings=plan.warnings,
             required_acknowledgements=plan.required_acknowledgements,
         )
