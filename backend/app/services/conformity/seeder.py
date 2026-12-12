@@ -419,6 +419,27 @@ _BUILTIN_POLICIES: list[dict[str, object]] = [
         "check_kind": "fragile_subnet_probed",
         "check_args": {},
     },
+    # ── DHCP served by two systems (issue #4724) ────────────────────
+    {
+        "name": "Subnets are answered by one DHCP system",
+        "description": (
+            "A subnet that two uncoordinated DHCP systems both answer for — a "
+            "Kea group and a Windows DHCP group, or either and a firewall "
+            "mirroring DHCP leases onto it — gives clients two offers with "
+            "different options, and the fault looks intermittent. Fails when "
+            "the systems' address ranges overlap; warns when they share only "
+            "the prefix. A failover pair (Kea HA, Windows failover) is one "
+            "system and passes. Read from stored scopes and mirrors; nothing "
+            "is probed. Expect it to flag a cutover in progress."
+        ),
+        "framework": "custom",
+        "reference": None,
+        "severity": "warning",
+        "target_kind": "subnet",
+        "target_filter": {},
+        "check_kind": "dhcp_single_system",
+        "check_args": {},
+    },
 ]
 
 

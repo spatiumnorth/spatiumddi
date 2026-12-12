@@ -1564,6 +1564,51 @@ MAC-to-port mapping is a later step.
 (empty for a server whose agent does not run the watch, which is not the same
 as "no flood").
 
+## 4f. A subnet answered by two DHCP systems (#4724)
+
+Two independent DHCP systems on one subnet both answer a DISCOVER, so a client
+gets two offers with different options and the fault looks intermittent. The
+pool-overlap guard (#844) only sees SpatiumDDI's own scopes and the Windows
+failover verdict (#1110) only sees one group's members; this compares every
+*system* known to serve a subnet:
+
+- a SpatiumDDI server group with an active scope on it (its dynamic pools are
+  the ranges);
+- a Windows group that reports the scope but holds no `DHCPScope` for it;
+- a firewall mirroring DHCP leases onto the subnet (OPNsense, FortiGate,
+  PAN-OS). The mirrors store leases, not pool ranges, so the firewall's range
+  is inferred from the leased addresses; Meraki (reservations only) and UniFi
+  (range kept only as description text) are not read. Only an enabled target
+  with lease mirroring on and a sync within the last 5 intervals (at least an
+  hour) counts, and expired / declined leases are ignored, so a paused or
+  decommissioned firewall's leftover rows never warn. A firewall that only
+  relays DHCP records no leases and is never a side. A single lease is a range
+  of one address: it warns (prefix overlap), and fails only if it sits inside
+  the other system's pool.
+
+A failover pair is one system: Kea HA (one group), Windows members of one group,
+or two Windows groups whose servers a failover relationship covering the scope
+names as partners. A Kea and a Windows member inside one group is #1110's
+`uncoordinated` verdict, not reported here.
+
+`range_overlap` means the systems can hand out the same address; `prefix_overlap`
+means disjoint or unknown ranges on one prefix. Disjoint pools still warn: they
+do not stop both systems answering, and only relay separation (which
+SpatiumDDI does not model) would. Nothing is probed: it reads stored scopes,
+Windows observations (fresh ones only) and mirrored leases. Expect it to flag a
+cutover (#756) while both systems run.
+
+Surfaces: a banner on the IPAM subnet view; `GET /dhcp/dual-served-subnets`
+(`severity`, `limit`, `offset`) and `GET /dhcp/subnets/{id}/dual-served`, both
+permissioned on `subnet` read and narrowed to the subnets the caller may read;
+the MCP read tool `find_dhcp_dual_served_subnets`; and the built-in conformity
+policy "Subnets are answered by one DHCP system" (check `dhcp_single_system`,
+off until enabled). It is a conformity check rather than an alert rule because
+the finding is a standing property of one subnet's configuration that needs a
+per-subnet pass/fail history and a PDF line, which is what that framework
+holds; a `fail` (range overlap) already raises through its conformity alert,
+a `warn` (prefix overlap) shows in the report only.
+
 ## 5. DHCP Lease Tracking
 
 Leases are **read-only** in SpatiumDDI — they are pulled from the DHCP server, not managed directly.

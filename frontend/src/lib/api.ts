@@ -9698,6 +9698,28 @@ export interface DHCPScopeServingServer {
   reconcile_owner: boolean;
 }
 
+/** One system serving a subnet in a #4724 dual-served finding. */
+export interface DHCPDualServedSide {
+  kind: "group_scope" | "windows_scope" | "firewall_leases";
+  system: string;
+  name: string;
+  id: string;
+  group_id: string | null;
+  ranges: { start: string; end: string }[] | null;
+  /** True for a firewall: the range is the span of its leased addresses. */
+  ranges_inferred: boolean;
+  failover_pair_with: string[];
+}
+
+export interface DHCPDualServedSubnet {
+  subnet_id: string;
+  network: string;
+  /** range_overlap: both can hand out the same address. */
+  severity: "range_overlap" | "prefix_overlap";
+  sides: DHCPDualServedSide[];
+  conflicts: { kind: string; a: string; b: string }[];
+}
+
 export interface DHCPScopeServing {
   scope_id: string | null;
   cidr: string;
@@ -10132,6 +10154,12 @@ export const dhcpApi = {
   getGroupFailover: (id: string) =>
     api
       .get<DHCPGroupFailover>(`/dhcp/server-groups/${id}/failover`)
+      .then((r) => r.data),
+  // #4724 — the subnet's dual-served finding, or null when one system
+  // serves it. Permissioned on subnet read.
+  getSubnetDualServed: (subnetId: string) =>
+    api
+      .get<DHCPDualServedSubnet | null>(`/dhcp/subnets/${subnetId}/dual-served`)
       .then((r) => r.data),
   getScopeFailover: (scopeId: string) =>
     api

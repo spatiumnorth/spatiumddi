@@ -1,3 +1,4 @@
+import { DualServedBanner } from "./DualServedBanner";
 import { countNoun, pluralize } from "@/lib/count-noun";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { useOwnershipModules } from "@/hooks/useOwnershipModules";
@@ -6384,6 +6385,7 @@ export function SubnetDetail({
           </button>
         </div>
       )}
+      <DualServedBanner subnetId={subnet.id} enabled={dhcpOn} />
       {/* Header */}
       <div className="border-b">
         {/* Top bar: breadcrumb + actions */}

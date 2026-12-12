@@ -1748,6 +1748,7 @@ proactive: prove steady state and produce the auditor PDF.
   - `ot_device_crosses_purdue_boundary` — an OT device's Purdue level differs from the level its subnet is zoned for
   - `ot_zone_missing_purdue_level` — advisory; a subnet carrying OT devices but declaring no OT zone
   - `fragile_subnet_probed` — works *backwards* from the OT / DICOM / `bmc`-role registries: a subnet holding devices known to be probe-fragile that nobody marked do-not-probe
+  - `dhcp_single_system` — a subnet is answered by one DHCP system, not two uncoordinated ones (Kea + Windows, or either + a firewall mirroring leases); a failover pair counts as one (#4724)
   - `dicom_ae_default_title` — no DICOM AE is still on a vendor default title (`AE_TITLE`, `DICOM_SCP`, …)
   - `dicom_ae_title_convention` — AE Titles match an operator-supplied regex, so the estate's naming scheme is enforceable
   - `dicom_ae_outside_hipaa_scope` — AEs sit in subnets actually flagged `hipaa_scope`
