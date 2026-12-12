@@ -18,7 +18,7 @@
 #       powerdns   id.server CH TXT: any status but SERVFAIL.
 #       technitium healthcheck.invalid A: any reply with a status line (CHAOS
 #                  is refused by Technitium; blocking state rides on .ready).
-#   ready              lenient. Used by the readiness probe and the Docker
+#   ready              lenient, and with views only the first view is asked. Used by the readiness probe and the Docker
 #                      HEALTHCHECK: the same query, any reply whose status is
 #                      not SERVFAIL or REFUSED, with +time=2 +tries=2, so a
 #                      slow answer during a big RPZ reload does not fail it
@@ -38,25 +38,53 @@ esac
 
 driver="${AGENT_DRIVER:-bind9}"
 case "$driver" in
-bind9) set -- +recurse health.spatium.invalid TXT ;;
-powerdns) set -- id.server CH TXT ;;
-technitium) set -- healthcheck.invalid A ;;
+bind9) q="+recurse health.spatium.invalid TXT" ;;
+powerdns) q="id.server CH TXT" ;;
+technitium) q="healthcheck.invalid A" ;;
 *)
     echo "spatium-dns-ready: unknown AGENT_DRIVER '$driver'" >&2
     exit 1
     ;;
 esac
 
-if [ "$mode" = ready ]; then
-    out=$(dig +time=2 +tries=2 @127.0.0.1 -p 53 "$@" 2>/dev/null) || true
-    printf '%s\n' "$out" | grep -q 'status: ' || exit 1
-    ! printf '%s\n' "$out" | grep -qE 'status: (SERVFAIL|REFUSED)'
-    exit $?
+# BIND9 with views (#5596): every view has its own TSIG key, so match-clients
+# that exclude loopback cannot hide it. The rendered index lists the key files,
+# one path a line; startup asks every view, ready asks the first. Without one
+# (no views, or an engine other than BIND9) the query is unsigned.
+keys=""
+index="$state/rendered/health-keys.index"
+if [ "$driver" = bind9 ] && [ -s "$index" ]; then
+    if [ "$mode" = ready ]; then
+        keys=$(sed -n '1p' "$index")
+    else
+        keys=$(cat "$index")
+    fi
 fi
 
-out=$(dig +time=1 +tries=1 @127.0.0.1 -p 53 "$@" 2>/dev/null) || true
-case "$driver" in
-bind9) printf '%s\n' "$out" | grep -qE 'status: (NOERROR|NXDOMAIN)' ;;
-powerdns) printf '%s\n' "$out" | grep -q 'status: ' && ! printf '%s\n' "$out" | grep -q 'status: SERVFAIL' ;;
-technitium) printf '%s\n' "$out" | grep -q 'status: ' ;;
-esac
+check() { # $1 = key file or empty
+    keyargs=""
+    [ -n "$1" ] && keyargs="-k $1"
+    if [ "$mode" = ready ]; then
+        # shellcheck disable=SC2086
+        out=$(dig $keyargs +time=2 +tries=2 @127.0.0.1 -p 53 $q 2>/dev/null) || true
+        printf '%s\n' "$out" | grep -q 'status: ' || return 1
+        ! printf '%s\n' "$out" | grep -qE 'status: (SERVFAIL|REFUSED)'
+        return $?
+    fi
+    # shellcheck disable=SC2086
+    out=$(dig $keyargs +time=1 +tries=1 @127.0.0.1 -p 53 $q 2>/dev/null) || true
+    case "$driver" in
+    bind9) printf '%s\n' "$out" | grep -qE 'status: (NOERROR|NXDOMAIN)' ;;
+    powerdns) printf '%s\n' "$out" | grep -q 'status: ' && ! printf '%s\n' "$out" | grep -q 'status: SERVFAIL' ;;
+    technitium) printf '%s\n' "$out" | grep -q 'status: ' ;;
+    esac
+}
+
+if [ -z "$keys" ]; then
+    check ""
+    exit $?
+fi
+for k in $keys; do
+    check "$k" || exit 1
+done
+exit 0

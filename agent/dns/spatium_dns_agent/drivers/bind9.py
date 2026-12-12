@@ -37,6 +37,7 @@ try:
     import dns.rdata
     import dns.rdataclass
     import dns.rdatatype
+    import dns.tsig
     import dns.tsigkeyring
     import dns.update
     import dns.zone
@@ -399,7 +400,9 @@ def _view_transfer_keys(views: list[dict[str, Any]]) -> dict[str, dict[str, Any]
 
 
 def _render_match_clients(
-    view: dict[str, Any], view_keys: dict[str, dict[str, Any]]
+    view: dict[str, Any],
+    view_keys: dict[str, dict[str, Any]],
+    health: tuple[str, list[str]] | None = None,
 ) -> str:
     """The body of one view's ``match-clients { … }`` (#920).
 
@@ -414,6 +417,11 @@ def _render_match_clients(
     """
     vname = view.get("name") or ""
     items: list[str] = []
+    if health is not None:
+        # #5596 — the view's own health key selects it; every other view's is
+        # refused. First, so no operator list can capture a probe.
+        items.append(f'key "{health[0]}"')
+        items += [f'!key "{o}"' for o in health[1]]
     own = view_keys.get(vname)
     if own is not None:
         items.append(f'key "{own["name"]}"')
@@ -1276,6 +1284,18 @@ PLACEHOLDER_GLUE_FILE = "placeholder-glue.json"
 HEALTH_ZONE = "health.spatium.invalid."
 HEALTH_DIR_NAME = "health"
 HEALTH_FILE_NAME = "health.db"
+#: Per-view health keys (#5596). With split-horizon a query for the health
+#: name from loopback is answered by whichever view matches 127.0.0.1, and
+#: one the operator's match-clients exclude would REFUSE it for ever. So the
+#: agent mints one TSIG key per view (``spatium-health-<n>``, files under
+#: ``<state>/health-keys/``, stable across renders) that selects exactly that
+#: view, and the probe asks every view, so a pod is Ready only once every
+#: view's RPZ has loaded. ``HEALTH_INDEX_NAME`` (in the rendered tree, so it
+#: swaps with the config it describes) lists the key files, one path a line.
+HEALTH_KEYS_DIR_NAME = "health-keys"
+HEALTH_INDEX_NAME = "health-keys.index"
+_HEALTH_KEY_NAME = "spatium-health-{n}"
+_HEALTH_KEY_SECRET = re.compile(r'secret\s+"([^"]+)"')
 _HEALTH_ZONE_TEXT = (
     "$TTL 60\n"
     "@ IN SOA localhost. hostmaster.invalid. 1 3600 600 86400 60\n"
@@ -3547,6 +3567,29 @@ def _render_trust_anchors(anchors: Any) -> str:
     return "trust-anchors {\n" + "".join(lines) + "};\n"
 
 
+def _ensure_health_key(path: Path, name: str) -> None:
+    """Create the TSIG key file ``path`` unless a valid one for ``name`` is there.
+
+    Stable across renders (the probe signs with it and named reads it), 0600,
+    written atomically so it is never visible half-written or world-readable."""
+    try:
+        text = path.read_text()
+        if f'key "{name}"' in text and _HEALTH_KEY_SECRET.search(text):
+            return
+    except OSError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    secret = base64.b64encode(os.urandom(32)).decode()
+    payload = f'key "{name}" {{ algorithm hmac-sha256; secret "{secret}"; }};\n'
+    tmp = path.with_name(path.name + ".new")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, payload.encode())
+    finally:
+        os.close(fd)
+    tmp.replace(path)
+
+
 class Bind9Driver(DriverBase):
     rendered_dir_name = "rendered"
     #: Records the current render left out because their rdata does not parse
@@ -3719,6 +3762,18 @@ class Bind9Driver(DriverBase):
         )
         if view_keys:
             tsig_include += f'include "{self.state_dir / self.rendered_dir_name / "tsig" / "view-transfer.key"}";\n'
+        # #5596 — one health key per named view, defined at global scope above
+        # the views that name them.
+        health_keys: dict[str, str] = {}
+        health_files: list[Path] = []
+        if has_views:
+            for n, view in enumerate(v for v in views if v.get("name")):
+                kname = _HEALTH_KEY_NAME.format(n=n + 1)
+                kfile = self.state_dir / HEALTH_KEYS_DIR_NAME / f"{n + 1}.key"
+                _ensure_health_key(kfile, kname)
+                health_keys[view["name"]] = kname
+                health_files.append(kfile)
+                tsig_include += f'include "{kfile}";\n'
         # Server-wide transfer policy (issue #734). Rendered once here so it
         # covers every zone type — primary, secondary, stub, RPZ — and so the
         # control plane can read any zone this server serves. A zone with its
@@ -4063,7 +4118,14 @@ class Bind9Driver(DriverBase):
                 vname = view.get("name") or ""
                 if not vname:
                     continue
-                match_clients = _render_match_clients(view, view_keys)
+                own_health = health_keys.get(vname)
+                match_clients = _render_match_clients(
+                    view,
+                    view_keys,
+                    (own_health, [k for v, k in health_keys.items() if v != vname])
+                    if own_health
+                    else None,
+                )
                 recursion_v = "yes" if view.get("recursion", True) else "no"
                 own_bls = [bl for bl in blocklists if bl.get("view_name") == vname]
                 # #1706 — a view's own zone already folds in the group's
@@ -4134,6 +4196,8 @@ class Bind9Driver(DriverBase):
                 # the server row names) is refused by the destination half.
                 if md and vname in view_keys:
                     md = [f'key "{view_keys[vname]["name"]}"', *md]
+                if md and own_health:
+                    md = [f'key "{own_health}"', *md]
                 md_line = (
                     f"    match-destinations {{ {'; '.join(md)}; }};\n" if md else ""
                 )
@@ -4222,6 +4286,10 @@ class Bind9Driver(DriverBase):
             json.dumps(sorted({z for z, k, _ in apex_notes if k == "placeholder"}))
         )
         (new_dir / "named.conf").write_text(conf)
+        if health_files:
+            (new_dir / HEALTH_INDEX_NAME).write_text(
+                "".join(f"{f}\n" for f in health_files)
+            )
 
         # TSIG keys — written to tsig/ddns.key (stable path). ALL keys in
         # the bundle are rendered as ``key {}`` blocks, not just the group
@@ -7631,13 +7699,35 @@ class Bind9Driver(DriverBase):
             return
         log.info("named_started", pid=self.daemon_pid)
 
+    def _health_probes(self) -> list[tuple[str, str] | None]:
+        """What to ask: one signed ``(key name, secret)`` per view named in the
+        rendered index, or a single unsigned ``None`` without views."""
+        index = self.state_dir / self.rendered_dir_name / HEALTH_INDEX_NAME
+        try:
+            paths = [ln.strip() for ln in index.read_text().splitlines() if ln.strip()]
+        except OSError:
+            return [None]
+        out: list[tuple[str, str] | None] = []
+        for path in paths:
+            try:
+                text = Path(path).read_text()
+            except OSError:
+                continue
+            m_name = re.search(r'key\s+"([^"]+)"', text)
+            m_secret = _HEALTH_KEY_SECRET.search(text)
+            if m_name and m_secret:
+                out.append((m_name.group(1), m_secret.group(1)))
+        return out or [None]
+
     def wait_until_serving(self, timeout_s: float) -> bool:
-        """Wait until ``named`` answers the health zone to an RD=1 query (#5596).
+        """Wait until every view answers the health zone to an RD=1 query (#5596).
 
         Ready means the answer a client would get: with ``servfail-until-ready``
-        an RD=1 query SERVFAILs until every response-policy zone has loaded, and
-        the health zone is the one name that never depends on operator data.
-        Bounded; logs how long it took, or that it gave up."""
+        an RD=1 query SERVFAILs until every response-policy zone of that view
+        has loaded, and the health zone is the one name that never depends on
+        operator data. With views each is asked with its own health key, so
+        match-clients that exclude loopback cannot hide a view. Bounded; logs
+        how long it took, or that it gave up."""
         if dns is None:  # pragma: no cover - runtime-optional
             return True
         if not self.daemon_running():
@@ -7647,21 +7737,32 @@ class Bind9Driver(DriverBase):
             return False
         started = time.monotonic()
         deadline = started + timeout_s
-        q = dns.message.make_query(HEALTH_ZONE, "TXT")
+        pending = self._health_probes()
         while True:
-            try:
-                r = dns.query.udp(q, "127.0.0.1", timeout=1.0)
-                # NOERROR, or NXDOMAIN when an operator RPZ entry (``*.invalid``)
-                # rewrites the probe: either proves the policy zones loaded.
-                # SERVFAIL (servfail-until-ready) and REFUSED are not serving.
-                if r.rcode() in (0, 3):
-                    log.info(
-                        "named_serving",
-                        waited_s=round(time.monotonic() - started, 1),
+            still: list[tuple[str, str] | None] = []
+            for probe in pending:
+                q = dns.message.make_query(HEALTH_ZONE, "TXT")
+                if probe is not None:
+                    q.use_tsig(
+                        dns.tsigkeyring.from_text({probe[0]: probe[1]}),
+                        keyname=probe[0],
+                        algorithm=dns.tsig.HMAC_SHA256,
                     )
-                    return True
-            except Exception:  # noqa: BLE001 - not up yet / timeout: keep polling
-                pass
+                try:
+                    r = dns.query.udp(q, "127.0.0.1", timeout=1.0)
+                    # NOERROR, or NXDOMAIN when an operator RPZ entry
+                    # (``*.invalid``) rewrites the probe: either proves the
+                    # policy zones loaded. SERVFAIL (servfail-until-ready) and
+                    # REFUSED are not serving.
+                    if r.rcode() in (0, 3):
+                        continue
+                except Exception:  # noqa: BLE001 - not up yet / timeout: keep polling
+                    pass
+                still.append(probe)
+            pending = still
+            if not pending:
+                log.info("named_serving", waited_s=round(time.monotonic() - started, 1))
+                return True
             if time.monotonic() >= deadline:
                 log.warning("named_not_serving_in_time", waited_s=round(timeout_s, 1))
                 return False

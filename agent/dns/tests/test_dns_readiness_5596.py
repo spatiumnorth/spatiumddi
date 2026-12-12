@@ -424,3 +424,159 @@ def test_ready_mode_is_lenient_startup_mode_is_strict(tmp_path: Path) -> None:
 
 def test_unknown_probe_mode_is_refused(tmp_path: Path) -> None:
     assert _probe(tmp_path, "bind9", "NOERROR", mode="bogus") == 2
+
+
+# ── per-view health keys (#5596) ──────────────────────────────────────────
+
+
+def _views_bundle(md: list[str] | None = None) -> dict:
+    def view(name: str, clients: list[str], order: int) -> dict:
+        v = {
+            "id": name,
+            "name": name,
+            "match_clients": clients,
+            "match_destinations": md or [],
+            "recursion": True,
+            "order": order,
+            "transfer_key": {
+                "name": f"spatium-view-{name}",
+                "secret": "c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0MTIzNDU2Nzg=",
+                "algorithm": "hmac-sha256",
+            },
+        }
+        return v
+
+    return {
+        "options": {},
+        # Neither view's match-clients admit loopback.
+        "views": [view("a", ["10.0.0.0/8"], 0), view("b", ["192.168.0.0/16"], 1)],
+        "zones": [_zone("example.com.", "a"), _zone("example.com.", "b")],
+        "blocklists": [],
+    }
+
+
+def test_each_view_gets_its_own_health_key_first_and_refuses_the_others(
+    tmp_path: Path,
+) -> None:
+    conf = _conf(tmp_path, _views_bundle())
+    a = conf.split('view "a" {', 1)[1].split('view "b" {', 1)[0]
+    b = conf.split('view "b" {', 1)[1]
+    ma = re.search(r"match-clients \{ ([^\n]*) \};", a).group(1)  # type: ignore[union-attr]
+    mb = re.search(r"match-clients \{ ([^\n]*) \};", b).group(1)  # type: ignore[union-attr]
+    # Its own health key FIRST, the other refused, then the #920 items and
+    # the operator's list.
+    assert ma.startswith('key "spatium-health-1"; !key "spatium-health-2"; key "spatium-view-a"')
+    assert ma.rstrip(";").endswith("10.0.0.0/8")
+    assert mb.startswith('key "spatium-health-2"; !key "spatium-health-1"; key "spatium-view-b"')
+    for n in (1, 2):
+        assert f'include "{tmp_path / "health-keys" / f"{n}.key"}";' in conf
+        kf = tmp_path / "health-keys" / f"{n}.key"
+        assert f'key "spatium-health-{n}"' in kf.read_text()
+        assert stat.S_IMODE(kf.stat().st_mode) == 0o600
+    index = (tmp_path / "rendered.new" / "health-keys.index").read_text().split()
+    assert index == [str(tmp_path / "health-keys" / "1.key"), str(tmp_path / "health-keys" / "2.key")]
+
+
+def test_a_view_pinned_by_match_destinations_admits_its_health_key(tmp_path: Path) -> None:
+    conf = _conf(tmp_path, _views_bundle(md=["192.0.2.1"]))
+    a = conf.split('view "a" {', 1)[1].split('view "b" {', 1)[0]
+    md = re.search(r"match-destinations \{ ([^\n]*) \};", a).group(1)  # type: ignore[union-attr]
+    assert md.startswith('key "spatium-health-1"; key "spatium-view-a"')
+
+
+def test_health_keys_are_stable_across_renders(tmp_path: Path) -> None:
+    _conf(tmp_path, _views_bundle())
+    first = (tmp_path / "health-keys" / "1.key").read_text()
+    _conf(tmp_path, _views_bundle())
+    assert (tmp_path / "health-keys" / "1.key").read_text() == first
+
+
+def test_flat_config_has_no_health_keys(tmp_path: Path) -> None:
+    conf = _conf(tmp_path, {"options": {}, "zones": [], "blocklists": []})
+    assert "spatium-health-" not in conf
+    assert not (tmp_path / "health-keys").exists()
+    assert not (tmp_path / "rendered.new" / "health-keys.index").exists()
+
+
+def test_bind9_wait_asks_every_view_with_its_key(tmp_path: Path, monkeypatch) -> None:
+    _conf(tmp_path, _views_bundle())
+    (tmp_path / "rendered").mkdir()
+    (tmp_path / "rendered.new" / "health-keys.index").replace(
+        tmp_path / "rendered" / "health-keys.index"
+    )
+    asked: list[str | None] = []
+    servfail_view_2 = {"n": 2}
+
+    class _Resp:
+        def __init__(self, rc: int) -> None:
+            self._rc = rc
+
+        def rcode(self) -> int:
+            return self._rc
+
+    def udp(msg: Any, where: str, timeout: float = 0, **kw: Any) -> _Resp:
+        name = str(msg.keyname) if msg.keyring else None
+        asked.append(name)
+        if name == "spatium-health-2.":
+            servfail_view_2["n"] -= 1
+            return _Resp(2 if servfail_view_2["n"] >= 0 else 0)
+        return _Resp(0)
+
+    monkeypatch.setattr(bind9.dns.query, "udp", udp)
+    monkeypatch.setattr(bind9.time, "sleep", lambda s: None)
+    monkeypatch.setattr(Bind9Driver, "daemon_running", lambda self: True)
+
+    assert Bind9Driver(tmp_path).wait_until_serving(30.0) is True
+    # View 1 passes once and is not asked again; view 2 is asked until it clears.
+    assert asked.count("spatium-health-1.") == 1
+    assert asked.count("spatium-health-2.") == 3
+
+
+# ── probe script with per-view keys ───────────────────────────────────────
+
+
+def _keyed_probe(tmp_path: Path, mode: str, statuses: dict[str, str]) -> tuple[int, list[str]]:
+    """``statuses``: key file stem -> dig status. Returns (exit code, keys asked)."""
+    state = tmp_path / "state"
+    (state / "rendered").mkdir(parents=True)
+    (state / ".ready").touch()
+    keys = []
+    for stem in statuses:
+        kf = state / "health-keys" / f"{stem}.key"
+        kf.parent.mkdir(exist_ok=True)
+        kf.write_text(f"{stem}\n")
+        keys.append(str(kf))
+    (state / "rendered" / "health-keys.index").write_text("\n".join(keys) + "\n")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    log = tmp_path / "asked"
+    dig = bindir / "dig"
+    dig.write_text(
+        "#!/bin/sh\n"
+        'k=""\n'
+        'while [ $# -gt 0 ]; do [ "$1" = -k ] && k="$2"; shift; done\n'
+        f'echo "$k" >> {log}\n'
+        'st=$(cat "$k" 2>/dev/null | head -1)\n'
+        'case "$st" in\n'
+        + "".join(f'{stem}) echo ";; ->>HEADER<<- status: {s}, id: 1";;\n' for stem, s in statuses.items())
+        + "esac\nexit 0\n"
+    )
+    dig.chmod(0o755)
+    env = {"PATH": f"{bindir}:/usr/bin:/bin", "AGENT_DRIVER": "bind9", "AGENT_STATE_DIR": str(state)}
+    rc = subprocess.run(["/bin/sh", str(SCRIPT), mode], env=env, capture_output=True).returncode
+    asked = [Path(k).stem for k in log.read_text().split()] if log.exists() else []
+    return rc, asked
+
+
+def test_startup_probe_checks_every_view_and_one_bad_view_fails_it(tmp_path: Path) -> None:
+    rc, asked = _keyed_probe(tmp_path / "ok", "startup", {"1": "NOERROR", "2": "NXDOMAIN", "3": "NOERROR"})
+    assert rc == 0 and asked == ["1", "2", "3"]
+    rc, asked = _keyed_probe(tmp_path / "bad", "startup", {"1": "NOERROR", "2": "SERVFAIL", "3": "NOERROR"})
+    assert rc != 0 and asked == ["1", "2"]  # stops at the first failing view
+
+
+def test_ready_probe_asks_only_the_first_view_leniently(tmp_path: Path) -> None:
+    rc, asked = _keyed_probe(tmp_path / "a", "ready", {"1": "NOERROR", "2": "SERVFAIL"})
+    assert rc == 0 and asked == ["1"]
+    rc, asked = _keyed_probe(tmp_path / "b", "ready", {"1": "SERVFAIL", "2": "NOERROR"})
+    assert rc != 0 and asked == ["1"]
