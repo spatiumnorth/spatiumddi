@@ -7769,20 +7769,32 @@ class Bind9Driver(DriverBase):
             time.sleep(0.5)
 
     def stop_daemon(self, timeout_s: float = 30.0) -> bool:
-        """``rndc stop`` (flushes journals, closes zones), SIGTERM if rndc fails."""
+        """``rndc halt`` (immediate exit), SIGTERM if rndc fails.
+
+        ``halt``, not ``stop``, on purpose (#5596): ``stop`` also writes every
+        dynamic zone back to its file and frees all memory, which with a large
+        RPZ took 1.3-6 s on the rig, and that is a window where named no longer
+        answers but the pod is not yet gone (MetalLB moves the address only
+        once it is, and EndpointSlices keep a terminating pod serving until
+        then), so clients lose queries. ``halt`` exits at once and loses
+        nothing: journals are kept and replayed on the next start, so DDNS
+        changes survive (the render path already copes with a journal that is
+        newer than the zone file, as after a SIGKILL). Nothing else relies on
+        the dump at shutdown: ``rndc sync`` is called explicitly where a file
+        must be current, and rendered zone files are rewritten on every apply."""
         if not self.daemon_running():
             return True
         # One budget for the whole stop: the pod's grace period is fixed, and a
-        # wedged named makes ``rndc stop`` itself take its own 10 s timeout.
+        # wedged named makes ``rndc halt`` itself take its own 10 s timeout.
         started = time.monotonic()
         base = self._rndc_base()
         key = self.state_dir / "rndc.key"
         if len(base) == 1 and key.exists():
             # No rndc.conf: name the key and control channel explicitly.
             base = [*base, "-k", str(key), "-s", "127.0.0.1", "-p", "953"]
-        rc, _out, err = _rndc_run(base, "stop")
+        rc, _out, err = _rndc_run(base, "halt")
         if rc != 0:
-            log.warning("rndc_stop_failed", stderr=err.strip())
+            log.warning("rndc_halt_failed", stderr=err.strip())
             return super().stop_daemon(max(1.0, timeout_s - (time.monotonic() - started)))
         deadline = started + timeout_s
         while time.monotonic() < deadline:

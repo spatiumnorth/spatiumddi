@@ -260,7 +260,7 @@ def test_shipper_does_not_buffer_the_probe(agent_cfg: AgentConfig, tmp_path: Pat
 # ── SIGTERM drain ─────────────────────────────────────────────────────────
 
 
-def test_bind9_stop_is_rndc_stop_then_wait(tmp_path: Path, monkeypatch) -> None:
+def test_bind9_stop_is_rndc_halt_then_wait(tmp_path: Path, monkeypatch) -> None:
     drv = Bind9Driver(tmp_path)
     drv.daemon_pid = 4242
     alive = [True, True, False]
@@ -277,12 +277,14 @@ def test_bind9_stop_is_rndc_stop_then_wait(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(os, "kill", lambda *a: kills.append(a))
 
     assert drv.stop_daemon(5.0) is True
-    assert calls == [("stop",)]
-    assert kills == []  # rndc stop sufficed; no SIGKILL-style fallback
+    # halt, not stop: stop dumps dynamic zones and frees memory, seconds in
+    # which named no longer answers but the pod is still the endpoint.
+    assert calls == [("halt",)]
+    assert kills == []  # rndc halt sufficed; no SIGKILL-style fallback
 
 
 def test_a_wedged_rndc_stop_does_not_spend_the_budget_twice(tmp_path: Path, monkeypatch) -> None:
-    """``rndc stop`` that times out (10 s) then the SIGTERM wait must fit one
+    """``rndc halt`` that times out (10 s) then the SIGTERM wait must fit one
     ``timeout_s`` together, or the drain overruns the pod's grace period."""
     drv = Bind9Driver(tmp_path)
     drv.daemon_pid = 4242
@@ -292,7 +294,7 @@ def test_a_wedged_rndc_stop_does_not_spend_the_budget_twice(tmp_path: Path, monk
 
     def rndc(base: list[str], *args: str) -> tuple[int, str, str]:
         clock[0] += 10.0  # rndc's own timeout
-        return 1, "", "rndc stop timed out"
+        return 1, "", "rndc halt timed out"
 
     monkeypatch.setattr(bind9, "_rndc_run", rndc)
     waits: list[float] = []

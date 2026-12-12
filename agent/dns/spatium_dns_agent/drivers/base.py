@@ -143,7 +143,7 @@ class DriverBase(ABC):
 
         The default sends SIGTERM to ``daemon_pid`` and waits for it to exit
         (``pdns_server`` and ``dotnet`` both drain on it). BIND9 asks
-        ``rndc stop`` first."""
+        ``rndc halt`` first."""
         pid = self.daemon_pid
         if pid is None or not self.daemon_running():
             return True
