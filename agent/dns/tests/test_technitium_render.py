@@ -2222,6 +2222,26 @@ def test_a_refused_blocklist_import_is_recorded_not_a_name_error(tmp_path: Path)
     assert not any(c[2] in ("blocked/flush", "blocked/delete") for c in calls)
 
 
+def test_refused_deletes_are_one_failure_note_not_one_per_name(tmp_path: Path) -> None:
+    d = TechnitiumDriver(state_dir=tmp_path)
+    stale = [f"s{i}.test" for i in range(50)]
+
+    def responder(path, params, n):
+        if path.endswith("/export"):
+            return "".join(f"{x}\n" for x in stale) if path.startswith("blocked") else ""
+        if path == "blocked/delete":
+            return {"status": "error", "errorMessage": "Access was denied."}
+        return {"status": "ok"}
+
+    calls = _install_fake_request(d, responder)
+    d._apply_failures = []
+    d._apply_blocking("t", {"enabled": True, "blocked": [], "blocking_type": "NxDomain"})
+    assert sum(1 for c in calls if c[2] == "blocked/delete") == 50
+    assert d._apply_failures == [
+        "blocking blocked delete (50 of 50, first s0.test): Access was denied."
+    ]
+
+
 def test_apply_blocking_empty_list_still_clears_the_daemon(tmp_path: Path) -> None:
     """An emptied list has to actually clear on the daemon, name by name."""
     d = TechnitiumDriver(state_dir=tmp_path)
