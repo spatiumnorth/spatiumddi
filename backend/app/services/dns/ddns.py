@@ -237,7 +237,12 @@ async def _static_hostname_for(db: AsyncSession, subnet: Subnet, ip_str: str) ->
     row = res.first()
     if row is None:
         return None
-    return _sanitise(row[0]) or None
+    # Case survives (#5335): the reservation's hostname is what the operator
+    # typed, and the sanitiser only ever lower-cases a name it has no other
+    # fault with. Every DNS name derived from it is folded at the record.
+    raw = (row[0] or "").strip()
+    folded = _sanitise(raw)
+    return (raw if raw.lower() == folded else folded) or None
 
 
 async def resolve_ddns_hostname(
@@ -362,7 +367,7 @@ async def _ddns_records_current(
     if ipam_row.dns_record_id is None:
         return False
     published = await db.get(DNSRecord, ipam_row.dns_record_id)
-    if published is None or published.name != hostname:
+    if published is None or published.name.lower() != hostname.lower():
         return False
     if cache is not None and ipam_row.id in cache.generated:
         generated = cache.generated[ipam_row.id]
@@ -408,7 +413,7 @@ async def _ddns_records_current(
         ptr_name = "@"
     else:
         ptr_name = rev_pointer_full[: -(len(rev_zone_name) + 1)]
-    ptr_value = f"{hostname}.{fwd_zone.name.rstrip('.')}."
+    ptr_value = f"{hostname.lower()}.{fwd_zone.name.rstrip('.')}."
     ptrs = [rec for rec in generated if rec.record_type == "PTR"]
     if not ptrs:
         twin = await _operator_record_twin(
@@ -416,7 +421,7 @@ async def _ddns_records_current(
         )
         return twin is not None
     return all(
-        rec.zone_id == rev_zone.id and rec.name == ptr_name and rec.value == ptr_value
+        rec.zone_id == rev_zone.id and rec.name == ptr_name and rec.value.lower() == ptr_value
         for rec in ptrs
     )
 
@@ -767,7 +772,7 @@ async def ddns_lease_writes_nothing(
     if not hostname:
         # A blank row retracts what an earlier name published.
         return bool((row_hostname or "").strip())
-    if row_hostname != hostname:
+    if (row_hostname or "").lower() != hostname.lower():
         return False
     if not await _ddns_records_current(db, subnet, ipam_row, hostname, eff, cache):
         return False
@@ -805,12 +810,14 @@ async def _publish_ddns_name(
     # #3773: ``ddns_lease_writes_nothing`` reaches the same no-write outcome
     # through the same ``_ddns_records_current`` to let a lease-events batch
     # skip its zone locks.
-    if ipam_row.hostname == hostname and await _ddns_records_current(
-        db, subnet, ipam_row, hostname, eff
-    ):
+    # Names compare as DNS does, case-insensitively (#5335): a row typed
+    # ``Web1`` is not renamed by a lease that says ``web1``, and keeps its case.
+    same_name = (ipam_row.hostname or "").lower() == hostname.lower()
+    if same_name and await _ddns_records_current(db, subnet, ipam_row, hostname, eff):
         return False
 
-    ipam_row.hostname = hostname
+    if not same_name:
+        ipam_row.hostname = hostname
 
     # #428 — honor the effective DDNS config that was resolved but never
     # consumed: publish into ddns_domain_override's zone when set (else the

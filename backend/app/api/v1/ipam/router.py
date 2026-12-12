@@ -2662,7 +2662,8 @@ async def _create_alias_records(
         # names, so IPAM writes no alias into it.
         return
     zone_domain = zone.name.rstrip(".")
-    primary_fqdn = f"{ip.hostname}.{zone_domain}."
+    # Lower-cased like every DNS name derived from the hostname (#5335).
+    primary_fqdn = f"{ip.hostname.strip().lower()}.{zone_domain}."
     # Pick the correct default for secondary-A aliases based on the IP family.
     try:
         addr_obj = ipaddress.ip_address(str(ip.address))
@@ -2832,7 +2833,7 @@ async def _restore_aliases_after_orphan(
         zone_domain = zone.name.rstrip(".")
         for rec in recs:
             if rec.record_type == "CNAME":
-                rec.value = f"{ip.hostname}.{zone_domain}."
+                rec.value = f"{(ip.hostname or '').strip().lower()}.{zone_domain}."
             else:
                 rec.value = str(ip.address)
             rec.deleted_at = None
@@ -3404,7 +3405,12 @@ async def _sync_dns_record(
     if effective_zone_id is None and not ip.extra_zone_ids:
         # Nothing to publish to — no primary zone, no extras.
         return False
-    # The hostname becomes the record owner verbatim. The request models
+    # IPAM keeps the hostname's case as typed (#5335); DNS names are
+    # case-insensitive, so every record owner, FQDN and PTR target derived
+    # from it is the lower-cased form. That keeps the served zone, the drift
+    # check and DDNS matching on one spelling.
+    owner = ip.hostname.strip().lower()
+    # The hostname becomes the record owner (in ``owner`` form). The request models
     # validate it, but a row reaches this sync by other paths too (DHCP
     # reservations, importers, rows stored before a validator existed). A
     # whitespace-bearing or control-character owner renders a zone line BIND
@@ -3449,7 +3455,7 @@ async def _sync_dns_record(
         )
     )
     fqdn = (
-        f"{ip.hostname}.{zone_domain}"
+        f"{owner}.{zone_domain}"
         if zone_domain and not primary_too_long and not primary_unpublishable
         else None
     )
@@ -3472,6 +3478,9 @@ async def _sync_dns_record(
     # When a user renames the gateway IP to something specific (e.g.
     # "core-rtr1"), normal A-record sync resumes. Reverse PTR is still
     # created below since reverse lookups for the gateway IP are useful.
+    # Exact match on the stored name, as before #5335: only the placeholder
+    # IPAM writes is skipped. A row an integration (or, since #5335, an
+    # operator) stored as "Gateway" is a real name and keeps its A record.
     is_default_gateway_name = ip.hostname == "gateway"
 
     # Desired set of forward zones: primary + extras, deduped, with
@@ -3545,7 +3554,7 @@ async def _sync_dns_record(
                 logger.warning(
                     "ipam_dns_record_skipped_own_alias",
                     address=str(ip.address),
-                    hostname=ip.hostname,
+                    hostname=owner,
                     zones=[str(z) for z in dup_zones],
                 )
                 desired_zone_ids = [z for z in desired_zone_ids if z not in dup_zones]
@@ -3645,7 +3654,7 @@ async def _sync_dns_record(
             if target_zone is None:
                 continue
             target_zone_domain = target_zone.name.rstrip(".")
-            target_fqdn = f"{ip.hostname}.{target_zone_domain}"
+            target_fqdn = f"{owner}.{target_zone_domain}"
 
             existing = existing_by_zone.get(desired_zone_id)
             if existing is not None and existing.id in skip_existing:
@@ -3661,7 +3670,7 @@ async def _sync_dns_record(
                 twin = await _operator_record_twin(
                     db,
                     desired_zone_id,
-                    name=ip.hostname,
+                    name=owner,
                     rtype=forward_rtype,
                     value=str(ip.address),
                 )
@@ -3677,7 +3686,7 @@ async def _sync_dns_record(
                     continue  # #2471 — the operator unticked this record
                 new_rec = DNSRecord(
                     zone_id=desired_zone_id,
-                    name=ip.hostname,
+                    name=owner,
                     fqdn=target_fqdn,
                     record_type=forward_rtype,
                     value=str(ip.address),
@@ -3696,7 +3705,7 @@ async def _sync_dns_record(
                     db,
                     target_zone,
                     "create",
-                    ip.hostname,
+                    owner,
                     forward_rtype,
                     str(ip.address),
                     ttl,
@@ -3731,7 +3740,7 @@ async def _sync_dns_record(
                 twin = await _operator_record_twin(
                     db,
                     desired_zone_id,
-                    name=ip.hostname,
+                    name=owner,
                     rtype=forward_rtype,
                     value=str(ip.address),
                 )
@@ -3743,7 +3752,7 @@ async def _sync_dns_record(
                     continue
                 new_rec = DNSRecord(
                     zone_id=desired_zone_id,
-                    name=ip.hostname,
+                    name=owner,
                     fqdn=target_fqdn,
                     record_type=forward_rtype,
                     value=str(ip.address),
@@ -3761,7 +3770,7 @@ async def _sync_dns_record(
                     db,
                     target_zone,
                     "create",
-                    ip.hostname,
+                    owner,
                     forward_rtype,
                     str(ip.address),
                     ttl,
@@ -3771,7 +3780,10 @@ async def _sync_dns_record(
             else:
                 old_name = existing.name
                 old_value = existing.value
-                name_changed = old_name != ip.hostname
+                # Case-insensitive, like DNS (#5335): a record published in
+                # another case (an integration name stored before #5335, or a
+                # case-only rename) is the same name, and is left as it is.
+                name_changed = old_name.lower() != owner
                 value_changed = old_value != str(ip.address)
                 if name_changed and await _cname_at(
                     db, target_zone, ip, forward_rtype, exclude_id=existing.id
@@ -3798,7 +3810,7 @@ async def _sync_dns_record(
                     twin = await _operator_record_twin(
                         db,
                         desired_zone_id,
-                        name=ip.hostname,
+                        name=owner,
                         rtype=forward_rtype,
                         value=str(ip.address),
                     )
@@ -3846,8 +3858,9 @@ async def _sync_dns_record(
                 ttl_changed = enforce_ttl and existing.ttl != ttl
                 if ttl_changed:
                     existing.ttl = ttl
-                existing.name = ip.hostname
-                existing.fqdn = target_fqdn
+                if name_changed:
+                    existing.name = owner
+                    existing.fqdn = target_fqdn
                 existing.value = str(ip.address)
                 if desired_zone_id == effective_zone_id:
                     ip.dns_record_id = existing.id
@@ -3857,7 +3870,7 @@ async def _sync_dns_record(
                         db,
                         target_zone,
                         "create",
-                        ip.hostname,
+                        owner,
                         forward_rtype,
                         str(ip.address),
                         existing.ttl,
@@ -3869,7 +3882,7 @@ async def _sync_dns_record(
                         db,
                         target_zone,
                         "update",
-                        ip.hostname,
+                        existing.name,
                         forward_rtype,
                         str(ip.address),
                         existing.ttl,
@@ -4102,7 +4115,10 @@ async def _sync_dns_record(
             else:
                 old_ptr_name, old_ptr_value = record.name, record.value
                 name_changed = old_ptr_name != ptr_name
-                changed = record.value != ptr_value or name_changed
+                # The target compares as DNS does (#5335), so a PTR published
+                # with a target in another case is not rewritten.
+                value_changed = record.value.lower() != ptr_value.lower()
+                changed = value_changed or name_changed
                 if changed and await _operator_record_twin(
                     db, rev_zone.id, name=ptr_name, rtype="PTR", value=ptr_value
                 ):
@@ -4125,7 +4141,8 @@ async def _sync_dns_record(
                     record.ttl = ttl
                 record.name = ptr_name
                 record.fqdn = rev_pointer_full
-                record.value = ptr_value
+                if value_changed:
+                    record.value = ptr_value
                 if name_changed:
                     # #1822 — the address moved inside the same reverse zone:
                     # the PTR's owner name changed. An "update" replaces the
@@ -4154,11 +4171,11 @@ async def _sync_dns_record(
                             record_id=record.id,
                         )
                         await _enqueue_dns_op(
-                            db, rev_zone, "create", ptr_name, "PTR", ptr_value, record.ttl
+                            db, rev_zone, "create", ptr_name, "PTR", record.value, record.ttl
                         )
                 elif changed or ttl_changed:
                     await _enqueue_dns_op(
-                        db, rev_zone, "update", ptr_name, "PTR", ptr_value, record.ttl
+                        db, rev_zone, "update", ptr_name, "PTR", record.value, record.ttl
                     )
     return True
 
@@ -5284,7 +5301,7 @@ class IPAddressCreate(BaseModel):
         # Required + must be a valid RFC 1123 host name. ``validate_hostname``
         # normalizes to lowercase A-labels and raises on empty (issue #597),
         # so the old "required" check is subsumed.
-        return validate_hostname(v)
+        return validate_hostname(v, preserve_case=True)
 
     @field_validator("status")
     @classmethod
@@ -5368,7 +5385,7 @@ class IPAddressUpdate(BaseModel):
             return v
         if v.strip() == "":
             return ""
-        return validate_hostname(v)
+        return validate_hostname(v, preserve_case=True)
 
     @field_validator("status")
     @classmethod
@@ -5596,7 +5613,7 @@ class NextIPRequest(BaseModel):
         # Required + must be a valid RFC 1123 host name. ``validate_hostname``
         # normalizes to lowercase A-labels and raises on empty (issue #597),
         # so the old "required" check is subsumed.
-        return validate_hostname(v)
+        return validate_hostname(v, preserve_case=True)
 
     @field_validator("strategy")
     @classmethod
