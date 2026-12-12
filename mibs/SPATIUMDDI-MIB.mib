@@ -1,0 +1,1192 @@
+-- SPDX-License-Identifier: Apache-2.0
+--
+-- Copyright 2026 Spatium North Inc.
+--
+-- Licensed under the Apache License, Version 2.0 (the "License"); you may
+-- not use this file except in compliance with the License. You may obtain
+-- a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+--
+-- This MIB module may be freely copied and redistributed, unmodified, by
+-- anyone, including bundling it with network management software (for
+-- example LibreNMS, Observium, Zabbix, Nagios or Net-SNMP). Modified
+-- copies must not carry the module name SPATIUMDDI-MIB.
+
+SPATIUMDDI-MIB DEFINITIONS ::= BEGIN
+
+IMPORTS
+    MODULE-IDENTITY, OBJECT-TYPE, NOTIFICATION-TYPE,
+    Counter64, Gauge32, Unsigned32
+        FROM SNMPv2-SMI
+    TEXTUAL-CONVENTION, DisplayString, TruthValue, DateAndTime
+        FROM SNMPv2-TC
+    SnmpAdminString
+        FROM SNMP-FRAMEWORK-MIB
+    MODULE-COMPLIANCE, OBJECT-GROUP, NOTIFICATION-GROUP
+        FROM SNMPv2-CONF
+    InetAddressType, InetAddress, InetAddressPrefixLength
+        FROM INET-ADDRESS-MIB
+    spatiumMibs
+        FROM SPATIUM-SMI;
+
+spatiumDdiMIB MODULE-IDENTITY
+    LAST-UPDATED "202612100000Z"
+    ORGANIZATION "Spatium North Inc."
+    CONTACT-INFO
+        "Spatium North Inc.
+         Project:       SpatiumDDI
+         Web:           https://www.spatiumddi.com
+         Issue tracker: https://github.com/spatiumnorth/spatiumddi"
+    DESCRIPTION
+        "Status and statistics of a SpatiumDDI node: platform and A/B
+         slot upgrade state, assigned roles and their health,
+         host-configuration apply status, the DNS service, the DHCP
+         service (including per-scope and per-pool occupancy and
+         high-availability state), and the notifications a node
+         emits.
+
+         Every object is read-only. Counters are Counter64 and count
+         from the start of the daemon, so a restart of the daemon
+         resets them; a management station must handle that as a
+         counter discontinuity. Counter64 cannot be carried by
+         SNMPv1: the counters are served over SNMPv2c and SNMPv3
+         only.
+
+         Objects that describe a service (the DNS and DHCP groups)
+         are present only on a node that runs that service.
+
+         This module is subject to the compatibility rules in
+         mibs/README.md: an OID is never renumbered or reused, and an
+         object's syntax and semantics never change once released."
+    REVISION "202612100000Z"
+    DESCRIPTION
+        "Initial version of this MIB module."
+    ::= { spatiumMibs 1 }
+
+-- ---------------------------------------------------------------------
+-- Textual conventions
+-- ---------------------------------------------------------------------
+
+SpddiSlotType ::= TEXTUAL-CONVENTION
+    STATUS current
+    DESCRIPTION
+        "One of the two OS image slots of an A/B appliance. The value
+         unknown is returned when the node has not reported a slot,
+         for example on a node that is not an OS appliance."
+    SYNTAX INTEGER {
+        slotA(1),
+        slotB(2),
+        unknown(3)
+    }
+
+SpddiUpgradeStateType ::= TEXTUAL-CONVENTION
+    STATUS current
+    DESCRIPTION
+        "The state of the most recent slot upgrade.
+
+         ready      a new image is staged in the inactive slot.
+         inFlight   an upgrade is being applied now.
+         done       the last upgrade finished successfully.
+         failed     the last upgrade failed.
+         notReported  no upgrade has been reported on this node."
+    SYNTAX INTEGER {
+        ready(1),
+        inFlight(2),
+        done(3),
+        failed(4),
+        notReported(5)
+    }
+
+SpddiRoleHealthType ::= TEXTUAL-CONVENTION
+    STATUS current
+    DESCRIPTION
+        "The watchdog verdict for one assigned role.
+
+         healthy    the role's workload is running and ready.
+         missing    the role is assigned but its workload is absent.
+         unhealthy  the workload is crash-looping, cannot pull its
+                    image, or has failed.
+         starting   the workload is not ready yet.
+         held       the role is deliberately not running, for
+                    example during maintenance."
+    SYNTAX INTEGER {
+        healthy(1),
+        missing(2),
+        unhealthy(3),
+        starting(4),
+        held(5)
+    }
+
+SpddiHostConfigPlaneType ::= TEXTUAL-CONVENTION
+    STATUS current
+    DESCRIPTION
+        "A host-configuration plane: a part of the operating system
+         that the control plane renders and the node applies."
+    SYNTAX INTEGER {
+        snmp(1),
+        ntp(2),
+        lldp(3),
+        syslog(4),
+        ssh(5),
+        resolver(6),
+        firewall(7),
+        timezone(8),
+        apt(9),
+        consoleMode(10),
+        removable(11),
+        netif(12)
+    }
+
+SpddiHostConfigStateType ::= TEXTUAL-CONVENTION
+    STATUS current
+    DESCRIPTION
+        "The apply status of one host-configuration plane.
+
+         applied   the desired configuration is in effect.
+         retrying  the first apply attempt did not take effect and
+                   the apply is being retried; this is usually
+                   transient.
+         failing   the apply keeps failing and needs attention.
+         applying  the configuration was handed to the node's
+                   runner and no failure has been seen yet."
+    SYNTAX INTEGER {
+        applied(1),
+        retrying(2),
+        failing(3),
+        applying(4)
+    }
+
+SpddiConfigApplyStatusType ::= TEXTUAL-CONVENTION
+    STATUS current
+    DESCRIPTION
+        "The outcome of the last configuration bundle a DNS or DHCP
+         daemon was given.
+
+         ok            the bundle was applied.
+         reverted      the bundle was rejected and the daemon runs the
+                       previous good configuration.
+         revertFailed  the bundle was rejected and restoring the
+                       previous configuration failed too; the daemon
+                       may be down or half configured.
+         noPrevious    the bundle was rejected and there was no good
+                       configuration to return to.
+         notReported   the daemon has not reported an outcome."
+    SYNTAX INTEGER {
+        ok(1),
+        reverted(2),
+        revertFailed(3),
+        noPrevious(4),
+        notReported(5)
+    }
+
+SpddiOptDateAndTime ::= TEXTUAL-CONVENTION
+    DISPLAY-HINT "2d-1d-1d,1d:1d:1d.1d,1a1d:1d"
+    STATUS current
+    DESCRIPTION
+        "A DateAndTime value, or a zero-length string where no time
+         is known. DateAndTime itself cannot be empty."
+    SYNTAX OCTET STRING (SIZE (0 | 8 | 11))
+
+SpddiServiceType ::= TEXTUAL-CONVENTION
+    STATUS current
+    DESCRIPTION
+        "A managed network service."
+    SYNTAX INTEGER {
+        dns(1),
+        dhcp(2)
+    }
+
+SpddiPercent ::= TEXTUAL-CONVENTION
+    DISPLAY-HINT "d"
+    STATUS current
+    DESCRIPTION
+        "A whole percentage, 0 to 100 inclusive."
+    SYNTAX Unsigned32 (0..100)
+
+SpddiAlertSeverityType ::= TEXTUAL-CONVENTION
+    STATUS current
+    DESCRIPTION
+        "The severity of an alert, as set on its rule."
+    SYNTAX INTEGER {
+        info(1),
+        warning(2),
+        critical(3)
+    }
+
+SpddiDhcpHaStateType ::= TEXTUAL-CONVENTION
+    STATUS current
+    DESCRIPTION
+        "The state of the local DHCP high-availability peer, as the
+         Kea high-availability hook reports it.
+
+         unknown               the state is not available, or the
+                               daemon is not in a high-availability
+                               relationship.
+         waiting               starting up and waiting for the
+                               partner.
+         syncing               synchronising its lease database from
+                               the partner.
+         ready                 synchronised and about to start
+                               serving.
+         loadBalancing         serving in load-balancing mode.
+         hotStandby            serving in hot-standby mode.
+         backup                a backup server.
+         partnerDown           the partner is unreachable and this
+                               server serves its clients too.
+         partnerInMaintenance  the partner is in maintenance.
+         inMaintenance         this server is in maintenance.
+         communicationRecovery the partner cannot be reached while its
+                               state is being resolved.
+         passiveBackup         a passive backup server.
+         terminated            high availability stopped for this
+                               server.
+         unavailable           the server is not responding."
+    SYNTAX INTEGER {
+        unknown(1),
+        waiting(2),
+        syncing(3),
+        ready(4),
+        loadBalancing(5),
+        hotStandby(6),
+        backup(7),
+        partnerDown(8),
+        partnerInMaintenance(9),
+        inMaintenance(10),
+        communicationRecovery(11),
+        passiveBackup(12),
+        terminated(13),
+        unavailable(14)
+    }
+
+-- ---------------------------------------------------------------------
+-- Top-level structure
+-- ---------------------------------------------------------------------
+
+spatiumDdiObjects       OBJECT IDENTIFIER ::= { spatiumDdiMIB 1 }
+spatiumDdiNotifications OBJECT IDENTIFIER ::= { spatiumDdiMIB 2 }
+spatiumDdiConformance   OBJECT IDENTIFIER ::= { spatiumDdiMIB 3 }
+
+spddiPlatform     OBJECT IDENTIFIER ::= { spatiumDdiObjects 1 }
+spddiRoles        OBJECT IDENTIFIER ::= { spatiumDdiObjects 2 }
+spddiHostConfig   OBJECT IDENTIFIER ::= { spatiumDdiObjects 3 }
+spddiDns          OBJECT IDENTIFIER ::= { spatiumDdiObjects 4 }
+spddiDhcp         OBJECT IDENTIFIER ::= { spatiumDdiObjects 5 }
+spddiNotifyObjects OBJECT IDENTIFIER ::= { spatiumDdiObjects 6 }
+
+-- ---------------------------------------------------------------------
+-- Platform
+-- ---------------------------------------------------------------------
+
+spddiVersion OBJECT-TYPE
+    SYNTAX      DisplayString (SIZE (0..64))
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The SpatiumDDI release the node is running, for example
+         2026.12.10-1 or 1.2.0. The empty string if unknown."
+    ::= { spddiPlatform 1 }
+
+spddiSlotAVersion OBJECT-TYPE
+    SYNTAX      DisplayString (SIZE (0..64))
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The release installed in OS image slot A. The empty string
+         if the slot is empty or the node is not an A/B appliance."
+    ::= { spddiPlatform 2 }
+
+spddiSlotBVersion OBJECT-TYPE
+    SYNTAX      DisplayString (SIZE (0..64))
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The release installed in OS image slot B. The empty string
+         if the slot is empty or the node is not an A/B appliance."
+    ::= { spddiPlatform 3 }
+
+spddiActiveSlot OBJECT-TYPE
+    SYNTAX      SpddiSlotType
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The OS image slot the node booted from."
+    ::= { spddiPlatform 4 }
+
+spddiTrialBoot OBJECT-TYPE
+    SYNTAX      TruthValue
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "true(1) while the node runs a slot it has not yet committed:
+         if the node reboots before the slot is committed, it falls
+         back to the previous slot."
+    ::= { spddiPlatform 5 }
+
+spddiLastUpgradeState OBJECT-TYPE
+    SYNTAX      SpddiUpgradeStateType
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The state of the most recent slot upgrade."
+    ::= { spddiPlatform 6 }
+
+spddiLastUpgradeTime OBJECT-TYPE
+    SYNTAX      SpddiOptDateAndTime
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "When spddiLastUpgradeState last changed, in UTC. A
+         zero-length string if no upgrade has been reported."
+    ::= { spddiPlatform 7 }
+
+-- ---------------------------------------------------------------------
+-- Roles
+-- ---------------------------------------------------------------------
+
+spddiRoleTable OBJECT-TYPE
+    SYNTAX      SEQUENCE OF SpddiRoleEntry
+    MAX-ACCESS  not-accessible
+    STATUS      current
+    DESCRIPTION
+        "The roles assigned to this node, with the health of each."
+    ::= { spddiRoles 1 }
+
+spddiRoleEntry OBJECT-TYPE
+    SYNTAX      SpddiRoleEntry
+    MAX-ACCESS  not-accessible
+    STATUS      current
+    DESCRIPTION
+        "One assigned role."
+    INDEX { spddiRoleIndex }
+    ::= { spddiRoleTable 1 }
+
+SpddiRoleEntry ::= SEQUENCE {
+    spddiRoleIndex   Unsigned32,
+    spddiRoleName    DisplayString,
+    spddiRoleHealth  SpddiRoleHealthType,
+    spddiRoleSince   DateAndTime
+}
+
+spddiRoleIndex OBJECT-TYPE
+    SYNTAX      Unsigned32 (1..4294967295)
+    MAX-ACCESS  not-accessible
+    STATUS      current
+    DESCRIPTION
+        "An arbitrary index that identifies the role on this node.
+         The agent assigns it the first time it sees the role,
+         keeps it in persistent storage, and never gives it to
+         another role, so it survives a restart of the agent and a
+         reboot of the node."
+    ::= { spddiRoleEntry 1 }
+
+spddiRoleName OBJECT-TYPE
+    SYNTAX      DisplayString (SIZE (1..64))
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The name of the role, for example dns-bind9, dhcp or
+         control-plane."
+    ::= { spddiRoleEntry 2 }
+
+spddiRoleHealth OBJECT-TYPE
+    SYNTAX      SpddiRoleHealthType
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The current health of the role."
+    ::= { spddiRoleEntry 3 }
+
+spddiRoleSince OBJECT-TYPE
+    SYNTAX      DateAndTime
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "When the role first reported its current health, in UTC."
+    ::= { spddiRoleEntry 4 }
+
+-- ---------------------------------------------------------------------
+-- Host configuration
+-- ---------------------------------------------------------------------
+
+spddiHostConfigTable OBJECT-TYPE
+    SYNTAX      SEQUENCE OF SpddiHostConfigEntry
+    MAX-ACCESS  not-accessible
+    STATUS      current
+    DESCRIPTION
+        "The apply status of each host-configuration plane. The
+         table has one row for every plane defined in
+         SpddiHostConfigPlaneType."
+    ::= { spddiHostConfig 1 }
+
+spddiHostConfigEntry OBJECT-TYPE
+    SYNTAX      SpddiHostConfigEntry
+    MAX-ACCESS  not-accessible
+    STATUS      current
+    DESCRIPTION
+        "One host-configuration plane."
+    INDEX { spddiHostConfigPlane }
+    ::= { spddiHostConfigTable 1 }
+
+SpddiHostConfigEntry ::= SEQUENCE {
+    spddiHostConfigPlane     SpddiHostConfigPlaneType,
+    spddiHostConfigState     SpddiHostConfigStateType,
+    spddiHostConfigAttempts  Gauge32
+}
+
+spddiHostConfigPlane OBJECT-TYPE
+    SYNTAX      SpddiHostConfigPlaneType
+    MAX-ACCESS  not-accessible
+    STATUS      current
+    DESCRIPTION
+        "The plane this row describes."
+    ::= { spddiHostConfigEntry 1 }
+
+spddiHostConfigState OBJECT-TYPE
+    SYNTAX      SpddiHostConfigStateType
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The apply status of the plane."
+    ::= { spddiHostConfigEntry 2 }
+
+spddiHostConfigAttempts OBJECT-TYPE
+    SYNTAX      Gauge32
+    UNITS       "attempts"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of times the node has tried to apply the
+         plane's current configuration without it taking effect.
+         0 while spddiHostConfigState is applied."
+    ::= { spddiHostConfigEntry 3 }
+
+-- ---------------------------------------------------------------------
+-- DNS
+-- ---------------------------------------------------------------------
+
+spddiDnsDaemonUp OBJECT-TYPE
+    SYNTAX      TruthValue
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "true(1) if the DNS daemon on this node is running and
+         answering."
+    ::= { spddiDns 1 }
+
+spddiDnsConfigApplyStatus OBJECT-TYPE
+    SYNTAX      SpddiConfigApplyStatusType
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The outcome of the last configuration bundle given to the
+         DNS daemon."
+    ::= { spddiDns 2 }
+
+spddiDnsQueries OBJECT-TYPE
+    SYNTAX      Counter64
+    UNITS       "queries"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of queries received by the DNS daemon."
+    ::= { spddiDns 3 }
+
+spddiDnsNoError OBJECT-TYPE
+    SYNTAX      Counter64
+    UNITS       "responses"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of responses sent with response code NOERROR."
+    ::= { spddiDns 4 }
+
+spddiDnsNxDomain OBJECT-TYPE
+    SYNTAX      Counter64
+    UNITS       "responses"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of responses sent with response code NXDOMAIN."
+    ::= { spddiDns 5 }
+
+spddiDnsServFail OBJECT-TYPE
+    SYNTAX      Counter64
+    UNITS       "responses"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of responses sent with response code SERVFAIL."
+    ::= { spddiDns 6 }
+
+spddiDnsRecursion OBJECT-TYPE
+    SYNTAX      Counter64
+    UNITS       "queries"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of queries that triggered recursion."
+    ::= { spddiDns 7 }
+
+spddiDnsRateDropped OBJECT-TYPE
+    SYNTAX      Counter64
+    UNITS       "responses"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of responses dropped by response rate limiting.
+         Always 0 while response rate limiting is off."
+    ::= { spddiDns 8 }
+
+spddiDnsRateSlipped OBJECT-TYPE
+    SYNTAX      Counter64
+    UNITS       "responses"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of responses truncated (TC=1) by response rate
+         limiting so that a legitimate client can retry over TCP.
+         Always 0 while response rate limiting is off."
+    ::= { spddiDns 9 }
+
+spddiDnsRpzHits OBJECT-TYPE
+    SYNTAX      Counter64
+    UNITS       "queries"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of queries answered by a response policy zone,
+         that is, blocked or rewritten by a blocklist."
+    ::= { spddiDns 10 }
+
+-- ---------------------------------------------------------------------
+-- DHCP
+-- ---------------------------------------------------------------------
+
+spddiDhcpDaemonUp OBJECT-TYPE
+    SYNTAX      TruthValue
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "true(1) if the DHCP daemon on this node is running and
+         answering."
+    ::= { spddiDhcp 1 }
+
+spddiDhcpConfigApplyStatus OBJECT-TYPE
+    SYNTAX      SpddiConfigApplyStatusType
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The outcome of the last configuration bundle given to the
+         DHCP daemon."
+    ::= { spddiDhcp 2 }
+
+spddiDhcpDiscovers OBJECT-TYPE
+    SYNTAX      Counter64
+    UNITS       "packets"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of DHCPDISCOVER (DHCPv4) and SOLICIT (DHCPv6)
+         packets received."
+    ::= { spddiDhcp 3 }
+
+spddiDhcpOffers OBJECT-TYPE
+    SYNTAX      Counter64
+    UNITS       "packets"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of DHCPOFFER (DHCPv4) and ADVERTISE (DHCPv6)
+         packets sent."
+    ::= { spddiDhcp 4 }
+
+spddiDhcpRequests OBJECT-TYPE
+    SYNTAX      Counter64
+    UNITS       "packets"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of DHCPREQUEST (DHCPv4) and REQUEST (DHCPv6)
+         packets received."
+    ::= { spddiDhcp 5 }
+
+spddiDhcpAcks OBJECT-TYPE
+    SYNTAX      Counter64
+    UNITS       "packets"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of DHCPACK (DHCPv4) and REPLY (DHCPv6) packets
+         sent."
+    ::= { spddiDhcp 6 }
+
+spddiDhcpNaks OBJECT-TYPE
+    SYNTAX      Counter64
+    UNITS       "packets"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of DHCPNAK packets sent."
+    ::= { spddiDhcp 7 }
+
+spddiDhcpDeclines OBJECT-TYPE
+    SYNTAX      Counter64
+    UNITS       "packets"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of DHCPDECLINE packets received."
+    ::= { spddiDhcp 8 }
+
+spddiDhcpReleases OBJECT-TYPE
+    SYNTAX      Counter64
+    UNITS       "packets"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of DHCPRELEASE packets received."
+    ::= { spddiDhcp 9 }
+
+spddiDhcpInforms OBJECT-TYPE
+    SYNTAX      Counter64
+    UNITS       "packets"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of DHCPINFORM (DHCPv4) and INFORMATION-REQUEST
+         (DHCPv6) packets received."
+    ::= { spddiDhcp 10 }
+
+spddiDhcpReceiveDrops OBJECT-TYPE
+    SYNTAX      Counter64
+    UNITS       "packets"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of packets the DHCP daemon read and then dropped,
+         for example because they were malformed or matched no
+         subnet."
+    ::= { spddiDhcp 11 }
+
+spddiDhcpSocketDrops OBJECT-TYPE
+    SYNTAX      Counter64
+    UNITS       "packets"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of packets the kernel dropped from the DHCP
+         socket receive buffer before the daemon read them. A
+         non-zero rate means the daemon is not keeping up."
+    ::= { spddiDhcp 12 }
+
+spddiDhcpQueueEvictions OBJECT-TYPE
+    SYNTAX      Counter64
+    UNITS       "packets"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of packets evicted from the daemon's work queue
+         before they were processed, because a burst outran the
+         worker."
+    ::= { spddiDhcp 13 }
+
+spddiDhcpActiveLeases OBJECT-TYPE
+    SYNTAX      Gauge32
+    UNITS       "leases"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of active leases held by the DHCP daemon."
+    ::= { spddiDhcp 14 }
+
+spddiDhcpScopeTable OBJECT-TYPE
+    SYNTAX      SEQUENCE OF SpddiDhcpScopeEntry
+    MAX-ACCESS  not-accessible
+    STATUS      current
+    DESCRIPTION
+        "The DHCP scopes served by this node, with their occupancy."
+    ::= { spddiDhcp 15 }
+
+spddiDhcpScopeEntry OBJECT-TYPE
+    SYNTAX      SpddiDhcpScopeEntry
+    MAX-ACCESS  not-accessible
+    STATUS      current
+    DESCRIPTION
+        "One DHCP scope."
+    INDEX { spddiDhcpScopeIndex }
+    ::= { spddiDhcpScopeTable 1 }
+
+SpddiDhcpScopeEntry ::= SEQUENCE {
+    spddiDhcpScopeIndex          Unsigned32,
+    spddiDhcpScopeName           SnmpAdminString,
+    spddiDhcpScopeSubnetType     InetAddressType,
+    spddiDhcpScopeSubnet         InetAddress,
+    spddiDhcpScopePrefixLength   InetAddressPrefixLength,
+    spddiDhcpScopeAddresses      Gauge32,
+    spddiDhcpScopeUsed           Gauge32,
+    spddiDhcpScopePercentUsed    SpddiPercent
+}
+
+spddiDhcpScopeIndex OBJECT-TYPE
+    SYNTAX      Unsigned32 (1..4294967295)
+    MAX-ACCESS  not-accessible
+    STATUS      current
+    DESCRIPTION
+        "An arbitrary index that identifies the scope on this node.
+         The agent assigns it the first time it sees the scope,
+         keeps it in persistent storage keyed by the scope's
+         identity, not its name or subnet, and never gives it to
+         another scope, so it survives a restart of the agent and
+         a rename of the scope."
+    ::= { spddiDhcpScopeEntry 1 }
+
+spddiDhcpScopeName OBJECT-TYPE
+    SYNTAX      SnmpAdminString (SIZE (0..255))
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The name of the scope."
+    ::= { spddiDhcpScopeEntry 2 }
+
+spddiDhcpScopeSubnetType OBJECT-TYPE
+    SYNTAX      InetAddressType
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The address type of spddiDhcpScopeSubnet: ipv4(1) or
+         ipv6(2)."
+    ::= { spddiDhcpScopeEntry 3 }
+
+spddiDhcpScopeSubnet OBJECT-TYPE
+    SYNTAX      InetAddress
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The network address of the scope's subnet, of the type given
+         by spddiDhcpScopeSubnetType."
+    ::= { spddiDhcpScopeEntry 4 }
+
+spddiDhcpScopePrefixLength OBJECT-TYPE
+    SYNTAX      InetAddressPrefixLength
+    UNITS       "bits"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The prefix length of the scope's subnet."
+    ::= { spddiDhcpScopeEntry 5 }
+
+spddiDhcpScopeAddresses OBJECT-TYPE
+    SYNTAX      Gauge32
+    UNITS       "addresses"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of addresses in the scope's dynamic pools. The
+         value is capped at 4294967295."
+    ::= { spddiDhcpScopeEntry 6 }
+
+spddiDhcpScopeUsed OBJECT-TYPE
+    SYNTAX      Gauge32
+    UNITS       "addresses"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of addresses in the scope's dynamic pools that
+         are leased now."
+    ::= { spddiDhcpScopeEntry 7 }
+
+spddiDhcpScopePercentUsed OBJECT-TYPE
+    SYNTAX      SpddiPercent
+    UNITS       "percent"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "spddiDhcpScopeUsed as a whole percentage of
+         spddiDhcpScopeAddresses, rounded down. 0 for a scope with
+         no addresses."
+    ::= { spddiDhcpScopeEntry 8 }
+
+spddiDhcpPoolTable OBJECT-TYPE
+    SYNTAX      SEQUENCE OF SpddiDhcpPoolEntry
+    MAX-ACCESS  not-accessible
+    STATUS      current
+    DESCRIPTION
+        "The dynamic address pools of the scopes in
+         spddiDhcpScopeTable, with their occupancy."
+    ::= { spddiDhcp 16 }
+
+spddiDhcpPoolEntry OBJECT-TYPE
+    SYNTAX      SpddiDhcpPoolEntry
+    MAX-ACCESS  not-accessible
+    STATUS      current
+    DESCRIPTION
+        "One pool of one scope."
+    INDEX { spddiDhcpScopeIndex, spddiDhcpPoolIndex }
+    ::= { spddiDhcpPoolTable 1 }
+
+SpddiDhcpPoolEntry ::= SEQUENCE {
+    spddiDhcpPoolIndex         Unsigned32,
+    spddiDhcpPoolStartType     InetAddressType,
+    spddiDhcpPoolStart         InetAddress,
+    spddiDhcpPoolEnd           InetAddress,
+    spddiDhcpPoolAddresses     Gauge32,
+    spddiDhcpPoolUsed          Gauge32,
+    spddiDhcpPoolPercentUsed   SpddiPercent
+}
+
+spddiDhcpPoolIndex OBJECT-TYPE
+    SYNTAX      Unsigned32 (1..4294967295)
+    MAX-ACCESS  not-accessible
+    STATUS      current
+    DESCRIPTION
+        "An arbitrary index that identifies the pool within its
+         scope. The agent assigns it the first time it sees the
+         pool, keeps it in persistent storage keyed by the pool's
+         identity, and never gives it to another pool of the same
+         scope, so it survives a restart of the agent and a change
+         of the pool's range."
+    ::= { spddiDhcpPoolEntry 1 }
+
+spddiDhcpPoolStartType OBJECT-TYPE
+    SYNTAX      InetAddressType
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The address type of spddiDhcpPoolStart and
+         spddiDhcpPoolEnd: ipv4(1) or ipv6(2)."
+    ::= { spddiDhcpPoolEntry 2 }
+
+spddiDhcpPoolStart OBJECT-TYPE
+    SYNTAX      InetAddress
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The first address of the pool."
+    ::= { spddiDhcpPoolEntry 3 }
+
+spddiDhcpPoolEnd OBJECT-TYPE
+    SYNTAX      InetAddress
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The last address of the pool."
+    ::= { spddiDhcpPoolEntry 4 }
+
+spddiDhcpPoolAddresses OBJECT-TYPE
+    SYNTAX      Gauge32
+    UNITS       "addresses"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of addresses in the pool. The value is capped at
+         4294967295."
+    ::= { spddiDhcpPoolEntry 5 }
+
+spddiDhcpPoolUsed OBJECT-TYPE
+    SYNTAX      Gauge32
+    UNITS       "addresses"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The number of addresses in the pool that are leased now."
+    ::= { spddiDhcpPoolEntry 6 }
+
+spddiDhcpPoolPercentUsed OBJECT-TYPE
+    SYNTAX      SpddiPercent
+    UNITS       "percent"
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "spddiDhcpPoolUsed as a whole percentage of
+         spddiDhcpPoolAddresses, rounded down."
+    ::= { spddiDhcpPoolEntry 7 }
+
+spddiDhcpHaState OBJECT-TYPE
+    SYNTAX      SpddiDhcpHaStateType
+    MAX-ACCESS  read-only
+    STATUS      current
+    DESCRIPTION
+        "The high-availability state of the local DHCP peer. unknown
+         if the node is not part of a high-availability pair."
+    ::= { spddiDhcp 17 }
+
+-- ---------------------------------------------------------------------
+-- Notification varbinds
+--
+-- These objects exist to be carried in notifications. They have no
+-- meaningful value when read.
+-- ---------------------------------------------------------------------
+
+spddiAlertRule OBJECT-TYPE
+    SYNTAX      SnmpAdminString (SIZE (0..255))
+    MAX-ACCESS  accessible-for-notify
+    STATUS      current
+    DESCRIPTION
+        "The name of the alert rule that fired or resolved."
+    ::= { spddiNotifyObjects 1 }
+
+spddiAlertSeverity OBJECT-TYPE
+    SYNTAX      SpddiAlertSeverityType
+    MAX-ACCESS  accessible-for-notify
+    STATUS      current
+    DESCRIPTION
+        "The severity of the alert."
+    ::= { spddiNotifyObjects 2 }
+
+spddiAlertSubject OBJECT-TYPE
+    SYNTAX      SnmpAdminString (SIZE (0..255))
+    MAX-ACCESS  accessible-for-notify
+    STATUS      current
+    DESCRIPTION
+        "What the alert is about, for example a subnet, a server or a
+         zone."
+    ::= { spddiNotifyObjects 3 }
+
+spddiAlertMessage OBJECT-TYPE
+    SYNTAX      SnmpAdminString (SIZE (0..255))
+    MAX-ACCESS  accessible-for-notify
+    STATUS      current
+    DESCRIPTION
+        "A human-readable description of the alert. Longer text is
+         truncated to 255 octets."
+    ::= { spddiNotifyObjects 4 }
+
+spddiNotifyPrevRoleHealth OBJECT-TYPE
+    SYNTAX      SpddiRoleHealthType
+    MAX-ACCESS  accessible-for-notify
+    STATUS      current
+    DESCRIPTION
+        "The health a role had before it changed."
+    ::= { spddiNotifyObjects 5 }
+
+spddiNotifyService OBJECT-TYPE
+    SYNTAX      SpddiServiceType
+    MAX-ACCESS  accessible-for-notify
+    STATUS      current
+    DESCRIPTION
+        "The service a notification is about."
+    ::= { spddiNotifyObjects 6 }
+
+spddiNotifyConfigStatus OBJECT-TYPE
+    SYNTAX      SpddiConfigApplyStatusType
+    MAX-ACCESS  accessible-for-notify
+    STATUS      current
+    DESCRIPTION
+        "The outcome of the configuration apply a notification
+         reports."
+    ::= { spddiNotifyObjects 7 }
+
+spddiNotifyConfigError OBJECT-TYPE
+    SYNTAX      SnmpAdminString (SIZE (0..255))
+    MAX-ACCESS  accessible-for-notify
+    STATUS      current
+    DESCRIPTION
+        "The reason the daemon gave for rejecting a configuration.
+         Longer text is truncated to 255 octets."
+    ::= { spddiNotifyObjects 8 }
+
+spddiNotifyThreshold OBJECT-TYPE
+    SYNTAX      SpddiPercent
+    UNITS       "percent"
+    MAX-ACCESS  accessible-for-notify
+    STATUS      current
+    DESCRIPTION
+        "The occupancy threshold that was crossed."
+    ::= { spddiNotifyObjects 9 }
+
+spddiNotifyPrevHaState OBJECT-TYPE
+    SYNTAX      SpddiDhcpHaStateType
+    MAX-ACCESS  accessible-for-notify
+    STATUS      current
+    DESCRIPTION
+        "The high-availability state the local peer had before it
+         changed."
+    ::= { spddiNotifyObjects 10 }
+
+-- ---------------------------------------------------------------------
+-- Notifications
+--
+-- They sit under spatiumDdiNotificationsPrefix, whose last arc is 0, so
+-- that they map to SNMPv1 traps unambiguously (RFC 3584, section 3.1).
+-- ---------------------------------------------------------------------
+
+spatiumDdiNotificationsPrefix OBJECT IDENTIFIER
+    ::= { spatiumDdiNotifications 0 }
+
+spatiumAlertFired NOTIFICATION-TYPE
+    OBJECTS { spddiAlertRule, spddiAlertSeverity, spddiAlertSubject,
+              spddiAlertMessage }
+    STATUS  current
+    DESCRIPTION
+        "An alert rule fired. The varbinds mirror the alert as the
+         control plane records it."
+    ::= { spatiumDdiNotificationsPrefix 1 }
+
+spatiumAlertResolved NOTIFICATION-TYPE
+    OBJECTS { spddiAlertRule, spddiAlertSeverity, spddiAlertSubject,
+              spddiAlertMessage }
+    STATUS  current
+    DESCRIPTION
+        "An alert that had fired is resolved."
+    ::= { spatiumDdiNotificationsPrefix 2 }
+
+spatiumRoleHealthChange NOTIFICATION-TYPE
+    OBJECTS { spddiRoleName, spddiRoleHealth, spddiNotifyPrevRoleHealth }
+    STATUS  current
+    DESCRIPTION
+        "The health of an assigned role changed. spddiRoleHealth is
+         the new health."
+    ::= { spatiumDdiNotificationsPrefix 3 }
+
+spatiumConfigRejected NOTIFICATION-TYPE
+    OBJECTS { spddiNotifyService, spddiNotifyConfigStatus,
+              spddiNotifyConfigError }
+    STATUS  current
+    DESCRIPTION
+        "A DNS or DHCP daemon rejected a configuration bundle."
+    ::= { spatiumDdiNotificationsPrefix 4 }
+
+spatiumDhcpPoolHigh NOTIFICATION-TYPE
+    OBJECTS { spddiDhcpScopeName, spddiDhcpPoolStartType,
+              spddiDhcpPoolStart, spddiDhcpPoolPercentUsed,
+              spddiNotifyThreshold }
+    STATUS  current
+    DESCRIPTION
+        "The occupancy of a DHCP pool crossed its threshold."
+    ::= { spatiumDdiNotificationsPrefix 5 }
+
+spatiumDhcpHaStateChange NOTIFICATION-TYPE
+    OBJECTS { spddiDhcpHaState, spddiNotifyPrevHaState }
+    STATUS  current
+    DESCRIPTION
+        "The high-availability state of the local DHCP peer changed.
+         spddiDhcpHaState is the new state."
+    ::= { spatiumDdiNotificationsPrefix 6 }
+
+-- ---------------------------------------------------------------------
+-- Conformance
+-- ---------------------------------------------------------------------
+
+spatiumDdiCompliances OBJECT IDENTIFIER ::= { spatiumDdiConformance 1 }
+spatiumDdiGroups      OBJECT IDENTIFIER ::= { spatiumDdiConformance 2 }
+
+spatiumDdiCompliance MODULE-COMPLIANCE
+    STATUS current
+    DESCRIPTION
+        "The compliance statement for a SpatiumDDI node. Only the
+         platform group is mandatory: a node implements the groups
+         for the services and roles it runs."
+    MODULE -- this module
+        MANDATORY-GROUPS { spddiPlatformGroup }
+        GROUP spddiRolesGroup
+        DESCRIPTION
+            "Required on a node that reports role health."
+        GROUP spddiHostConfigGroup
+        DESCRIPTION
+            "Required on an OS appliance node."
+        GROUP spddiDnsGroup
+        DESCRIPTION
+            "Required on a node that runs the DNS service."
+        GROUP spddiDhcpGroup
+        DESCRIPTION
+            "Required on a node that runs the DHCP service."
+        GROUP spddiDhcpOccupancyGroup
+        DESCRIPTION
+            "Required on a node that runs the DHCP service."
+        GROUP spddiDhcpHaGroup
+        DESCRIPTION
+            "Required on a node that runs the DHCP service in a
+             high-availability pair."
+        GROUP spddiNotifyObjectsGroup
+        DESCRIPTION
+            "Required on a node that sends any of the notifications."
+        GROUP spddiNotificationsGroup
+        DESCRIPTION
+            "Required on a node that sends notifications."
+    ::= { spatiumDdiCompliances 1 }
+
+spddiPlatformGroup OBJECT-GROUP
+    OBJECTS { spddiVersion, spddiSlotAVersion, spddiSlotBVersion,
+              spddiActiveSlot, spddiTrialBoot, spddiLastUpgradeState,
+              spddiLastUpgradeTime }
+    STATUS  current
+    DESCRIPTION
+        "Platform version and slot upgrade state."
+    ::= { spatiumDdiGroups 1 }
+
+spddiRolesGroup OBJECT-GROUP
+    OBJECTS { spddiRoleName, spddiRoleHealth, spddiRoleSince }
+    STATUS  current
+    DESCRIPTION
+        "Assigned roles and their health."
+    ::= { spatiumDdiGroups 2 }
+
+spddiHostConfigGroup OBJECT-GROUP
+    OBJECTS { spddiHostConfigState, spddiHostConfigAttempts }
+    STATUS  current
+    DESCRIPTION
+        "Host-configuration apply status."
+    ::= { spatiumDdiGroups 3 }
+
+spddiDnsGroup OBJECT-GROUP
+    OBJECTS { spddiDnsDaemonUp, spddiDnsConfigApplyStatus,
+              spddiDnsQueries, spddiDnsNoError, spddiDnsNxDomain,
+              spddiDnsServFail, spddiDnsRecursion, spddiDnsRateDropped,
+              spddiDnsRateSlipped, spddiDnsRpzHits }
+    STATUS  current
+    DESCRIPTION
+        "DNS daemon status and counters."
+    ::= { spatiumDdiGroups 4 }
+
+spddiDhcpGroup OBJECT-GROUP
+    OBJECTS { spddiDhcpDaemonUp, spddiDhcpConfigApplyStatus,
+              spddiDhcpDiscovers, spddiDhcpOffers, spddiDhcpRequests,
+              spddiDhcpAcks, spddiDhcpNaks, spddiDhcpDeclines,
+              spddiDhcpReleases, spddiDhcpInforms,
+              spddiDhcpReceiveDrops, spddiDhcpSocketDrops,
+              spddiDhcpQueueEvictions, spddiDhcpActiveLeases }
+    STATUS  current
+    DESCRIPTION
+        "DHCP daemon status, packet counters and drops."
+    ::= { spatiumDdiGroups 5 }
+
+spddiDhcpOccupancyGroup OBJECT-GROUP
+    OBJECTS { spddiDhcpScopeName, spddiDhcpScopeSubnetType,
+              spddiDhcpScopeSubnet, spddiDhcpScopePrefixLength,
+              spddiDhcpScopeAddresses, spddiDhcpScopeUsed,
+              spddiDhcpScopePercentUsed, spddiDhcpPoolStartType,
+              spddiDhcpPoolStart, spddiDhcpPoolEnd,
+              spddiDhcpPoolAddresses, spddiDhcpPoolUsed,
+              spddiDhcpPoolPercentUsed }
+    STATUS  current
+    DESCRIPTION
+        "Per-scope and per-pool occupancy."
+    ::= { spatiumDdiGroups 6 }
+
+spddiDhcpHaGroup OBJECT-GROUP
+    OBJECTS { spddiDhcpHaState }
+    STATUS  current
+    DESCRIPTION
+        "DHCP high-availability state."
+    ::= { spatiumDdiGroups 7 }
+
+spddiNotifyObjectsGroup OBJECT-GROUP
+    OBJECTS { spddiAlertRule, spddiAlertSeverity, spddiAlertSubject,
+              spddiAlertMessage, spddiNotifyPrevRoleHealth,
+              spddiNotifyService, spddiNotifyConfigStatus,
+              spddiNotifyConfigError, spddiNotifyThreshold,
+              spddiNotifyPrevHaState }
+    STATUS  current
+    DESCRIPTION
+        "Objects carried only in notifications."
+    ::= { spatiumDdiGroups 8 }
+
+spddiNotificationsGroup NOTIFICATION-GROUP
+    NOTIFICATIONS { spatiumAlertFired, spatiumAlertResolved,
+                    spatiumRoleHealthChange, spatiumConfigRejected,
+                    spatiumDhcpPoolHigh, spatiumDhcpHaStateChange }
+    STATUS  current
+    DESCRIPTION
+        "Notifications a SpatiumDDI node sends."
+    ::= { spatiumDdiGroups 9 }
+
+END

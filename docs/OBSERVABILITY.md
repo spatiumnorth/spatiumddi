@@ -1492,6 +1492,31 @@ Agent logs are structured JSON (non-negotiable #7) and include the canonical
 
 ---
 
+## SNMP MIBs
+
+SpatiumDDI publishes two SNMP MIB modules under `mibs/` in the repository, so
+a monitoring system can be taught what a SpatiumDDI node reports before it
+reports anything. They are rooted at `1.3.6.1.4.1.67298`, the Private
+Enterprise Number IANA assigned to Spatium North Inc.:
+
+- `SPATIUM-SMI` — the root identities: product `sysObjectID` values, the MIB
+  registration arc, agent capabilities, an experimental arc.
+- `SPATIUMDDI-MIB` — platform and A/B slot upgrade state, assigned roles and
+  their health, per-plane host-config apply status, DNS and DHCP status and
+  counters, per-scope and per-pool DHCP occupancy, DHCP HA state, and six
+  notifications (alert fired / resolved, role health change, config rejected,
+  DHCP pool high, DHCP HA state change).
+
+The files are Apache-2.0 and may be copied and redistributed unmodified, so
+LibreNMS, Observium, Zabbix and similar can bundle them. Their OIDs are
+permanent: `mibs/README.md` has the never-renumber and revision rules.
+`make mibs-check` (and CI's "MIBs — Validate" job) compiles them with
+`smilint -l 6`, Net-SNMP and pysmi.
+
+This is the definition only. Serving the objects over SNMP is #2150 and sending
+the notifications as traps is #2151, both under the umbrella #2155; until they
+ship, a node does not answer for these OIDs.
+
 ## Reference summaries — dashboards, Platform Insights, alert delivery, webhooks
 
 _Moved here from the README feature tour (#3410), so the detail stays in the documentation._

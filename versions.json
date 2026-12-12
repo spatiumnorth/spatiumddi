@@ -871,7 +871,26 @@
       ],
       "upstream": {"kind": "none"},
       "note": "Fingerprint of the GNU bison release signing key, pinned in the UBI dhcp-kea build (build-time tool). Tarballs with no signature check: log4cplus (upstream signs it, but its key carries a Brainpool subkey UBI's GnuPG cannot import), tini (only its release binaries are signed), Boost and jemalloc (none published): those are sha256-only."
+    },
+
+    "mibs-check-image": {
+      "version": "3.12-alpine3.24",
+      "pinned_in": [
+        { "path": "Makefile", "match": "MIBS_IMAGE ?= python:{version}", "count": 1 }
+      ],
+      "upstream": { "kind": "none" },
+      "note": "The container `make mibs-check` and CI's MIBs job run scripts/mibs_check.sh in (#2149). Alpine because its libsmi package carries the IETF and IANA MIBs the modules import (Debian's smitools does not: they are in non-free). Build-time CI tool only; nothing ships it. A floating python:3.12 tag, so it follows patch releases, but the Alpine minor is pinned because the libsmi and net-snmp versions come with it."
+    },
+
+    "pysmi": {
+      "version": "2.0.1",
+      "pinned_in": [
+        { "path": "Makefile", "match": "pysmi=={version}", "count": 1 }
+      ],
+      "upstream": { "kind": "none" },
+      "note": "The second, independent MIB compiler in scripts/mibs_check.sh (`mibdump`, #2149). Build-time CI tool only; nothing ships it. Installed by `make mibs-check`, which is also what CI's MIBs job runs."
     }
+
   },
 
   "holds": [
