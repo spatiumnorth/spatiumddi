@@ -442,6 +442,8 @@ async def test_issue_creates_pending_order_and_enqueues(
     row = await db_session.get(ACMEOrder, uuid.UUID(body["id"]))
     assert row is not None
     assert row.status == ACME_ORDER_PENDING
+    assert row.directory_url is not None  # #5361 — pinned at placement
+    assert body["directory_url"] == row.directory_url
 
     # Audited.
     audits = (
