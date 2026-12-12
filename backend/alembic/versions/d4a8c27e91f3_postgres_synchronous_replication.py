@@ -7,7 +7,7 @@ spatium-control HelmChartConfig. ``{}`` (the default) means unset, which is
 asynchronous replication exactly as before, so this is purely additive.
 
 Revision ID: d4a8c27e91f3
-Revises: d7a3b9c15e48
+Revises: d4a7c2e9f1b3
 Create Date: 2026-11-19
 """
 
@@ -19,7 +19,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from alembic import op
 
 revision: str = "d4a8c27e91f3"
-down_revision: str | None = "d7a3b9c15e48"
+down_revision: str | None = "d4a7c2e9f1b3"
 branch_labels: str | None = None
 depends_on: str | None = None
 
