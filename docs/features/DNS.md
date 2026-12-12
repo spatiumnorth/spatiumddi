@@ -3718,6 +3718,18 @@ activity tab has no export yet.
 
 ---
 
+## 21a. Query-log sampling — 1 in N with exact counters (issue #4730)
+
+At high query rates the query log is either cut off or becomes the largest table in the install. **Options → Query logging → Sample 1 in N queries** (`query_log_sample_rate`, per server group, default `1` = every query) makes the agent ship one query line in N. The agent sees every line, so the choice is made where the volume is paid: the control plane and the outage spool carry roughly 1/N of the lines.
+
+The counts stay exact. For every query the agent counts total, qtype, rcode (when response logging is on), client and name over the interval and ships those counters in the same batch as the sampled lines. Because they share one `batch_id` they replay idempotently after an outage exactly as the rows do (#1077). The control plane adds them to per-minute buckets in `dns_query_log_counter` (pruned with the query log).
+
+The sampler is a deterministic every-Nth counter over query lines. Always kept, whatever N is: response-policy (RPZ) hits and any line that is not a plain query or response, and every SERVFAIL / REFUSED query with its response (needs response logging; a sampled-out query is held briefly so an error response can bring it back). Each stored row carries `sample_rate` and `sample_weight` (how many queries it stands for: N for a sampled row, 1 for an always-kept one).
+
+The Logs page marks a sampled log: a "sampled 1 in N" chip on the analytics strip, a notice above the list and `×weight` on each row. When a window holds sampled data, **total, qtype, rcode, top names and top clients** are the exact counters (names and clients are each batch's heaviest keys, the tail is not listed); the per-view split is a sample-weighted estimate. Names and clients are approximate by construction: a name that is never among an agent batch's 100 heaviest keys is summed into an unlisted remainder, so a long tail of rare names is missing from the top-N (the total is not). Unsampled groups read exactly as before. Applies to BIND9 and PowerDNS agents. The SERVFAIL / REFUSED carve-out needs response logging: BIND9's query line carries no RCODE, so with response logging off nothing can be recognised as an error and every query is sampled alike (the rcode counter is then empty and analytics show those queries as `UNKNOWN`); PowerDNS logs no response line at all. Changing the rate ships the lines already buffered at the old rate before the new one applies.
+
+Consumers of stored rows: the top-DNS-clients report, the MCP `query_logs` count and the analytics sum `sample_weight`; the syslog / SIEM stream (#4545) forwards the stored rows, so its events carry `sample_rate` and `sample_weight` for the collector to scale by. DNS threat analytics scores the **sampled** rows: its 25-query floor, fan-out counts and beaconing timing see roughly 1/N of the traffic, so keep sampling off (or low) on groups where threat scoring matters. Not yet done: a keep-list of names or clients that bypass sampling, an adaptive rate above a lines-per-second threshold, and tying the syslog / SIEM stream (#4545) to the full stream.
+
 ## 22. Zone name scope — public, private, undelegated (issue #986)
 
 `validate_fqdn` only ever told you a zone name was *syntactically* a

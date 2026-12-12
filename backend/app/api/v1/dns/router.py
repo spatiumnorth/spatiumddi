@@ -1376,6 +1376,8 @@ class ServerOptionsUpdate(BaseModel):
     # Issue #914 — BIND9 only, and only alongside query logging (see the
     # 422 in ``update_options``).
     response_log_enabled: bool | None = None
+    # #4730 — 1 keeps every query; N ships one in N and keeps exact counters.
+    query_log_sample_rate: int | None = Field(default=None, ge=1, le=100_000)
     query_log_channel: str | None = None
     query_log_file: str | None = None
     query_log_severity: str | None = None
@@ -1526,6 +1528,7 @@ class ServerOptionsResponse(BaseModel):
     blackhole: list[str]
     query_log_enabled: bool
     response_log_enabled: bool
+    query_log_sample_rate: int = 1
     query_log_channel: str
     query_log_file: str
     query_log_severity: str

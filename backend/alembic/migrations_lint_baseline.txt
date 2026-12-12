@@ -163,6 +163,10 @@ backend/alembic/versions/a4040c7e91d3_dns_server_packed_blocklists.py:drop_colum
 backend/alembic/versions/a4b8c2d619e7_ai_provider.py:drop_table:92
 backend/alembic/versions/a4d92f61c08b_drop_discovery_scan_settings.py:drop_column:31
 backend/alembic/versions/a4d92f61c08b_drop_discovery_scan_settings.py:drop_column:32
+backend/alembic/versions/a4e7c91d3b58_dns_query_log_sampling.py:drop_column:59
+backend/alembic/versions/a4e7c91d3b58_dns_query_log_sampling.py:drop_column:60
+backend/alembic/versions/a4e7c91d3b58_dns_query_log_sampling.py:drop_column:61
+backend/alembic/versions/a4e7c91d3b58_dns_query_log_sampling.py:drop_table:58
 backend/alembic/versions/a4e91c7b3d82_dns_dga.py:drop_column:83
 backend/alembic/versions/a4e91c7b3d82_dns_dga.py:drop_column:84
 backend/alembic/versions/a4e91c7b3d82_dns_dga.py:drop_column:85

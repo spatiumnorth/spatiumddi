@@ -559,6 +559,11 @@ class DNSQueryLogRow(BaseModel):
     # render the two differently or an unrecorded query reads as healthy.
     rcode: str | None = None
     answer_count: int | None = None
+    # Sampling (#4730). ``sample_rate`` > 1 means the agent logs one query in
+    # that many, and ``sample_weight`` is how many queries THIS row stands for
+    # (1 for an always-kept error row). Both are 1 on an unsampled server.
+    sample_rate: int = 1
+    sample_weight: int = 1
     # How the server produced the answer (#4251): ``authoritative`` /
     # ``cache`` / ``forwarded`` / ``recursion``, or NULL when the server's
     # log does not say (every BIND9 row). NULL is UNKNOWN, not a source.
@@ -661,6 +666,8 @@ async def query_dns_queries(
             view=r.view,
             rcode=r.rcode,
             answer_count=r.answer_count,
+            sample_rate=r.sample_rate,
+            sample_weight=r.sample_weight,
             answer_source=r.answer_source,
             answer_upstream=r.answer_upstream,
             raw=r.raw,
@@ -943,6 +950,12 @@ class DNSQueryAnalyticsResponse(BaseModel):
     # with response logging off shows one honest bar instead of an empty
     # panel that reads as "no failures".
     rcode_distribution: list[DNSQueryAnalyticsRow]
+    # Sampling (#4730). When ``sampled``, the agent logs one query in
+    # ``sample_rate``: ``total_queries``, the qtype / rcode split and the top
+    # names / clients come from the agent's exact counters (heaviest keys per
+    # batch), and ``top_views`` is a sample-weighted estimate.
+    sampled: bool = False
+    sample_rate: int = 1
 
 
 def _rows(pairs: list[tuple[str, int]]) -> list[DNSQueryAnalyticsRow]:
@@ -996,6 +1009,8 @@ async def query_dns_analytics(
         qtype_distribution=_rows(a.qtype_distribution),
         top_views=_rows(a.top_views),
         rcode_distribution=_rows(a.rcode_distribution),
+        sampled=a.sampled,
+        sample_rate=a.sample_rate,
     )
 
 

@@ -1556,6 +1556,14 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
 
       {events.length > 0 && (
         <div className="flex-1 overflow-auto">
+          {events.some((e) => (e.sample_rate ?? 1) > 1) && (
+            <div className="border-b bg-amber-500/10 px-6 py-1 text-[11px] text-amber-600">
+              Sampled: this log keeps one query in{" "}
+              {Math.max(...events.map((e) => e.sample_rate ?? 1))}. Rows are a
+              sample, not every query. Total, query types and response codes are
+              exact counts; top names and clients are approximate.
+            </div>
+          )}
           <div
             className={cn(
               "grid gap-x-3 border-b bg-muted/30 px-6 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground",
@@ -1644,6 +1652,15 @@ function DNSQueryAnalyticsStrip({
             ? "computing…"
             : `${total.toLocaleString()} ${total === 1 ? "query" : "queries"} in window`}
         </span>
+        {analytics?.sampled && (
+          <span
+            className="rounded bg-amber-500/15 px-1.5 py-0.5 normal-case tracking-normal text-amber-600"
+            title="The log keeps one query in N. Total, query-type and response-code panels are the agent's exact counters; top names and clients are approximate (each agent batch reports its heaviest keys); individual rows are a sample."
+          >
+            sampled 1 in {analytics.sample_rate ?? 1} · totals exact, top-N
+            approximate
+          </span>
+        )}
       </div>
       <div className={cn("grid grid-cols-1 gap-3", cols)}>
         <AnalyticsCard
@@ -1831,9 +1848,16 @@ export function DNSQueryRow({
       )}
       <span
         className="font-mono tabular-nums text-muted-foreground"
-        title={row.ts}
+        title={
+          (row.sample_rate ?? 1) > 1
+            ? `${row.ts} — sampled 1 in ${row.sample_rate}; this row stands for ${row.sample_weight ?? 1} ${(row.sample_weight ?? 1) === 1 ? "query" : "queries"}`
+            : row.ts
+        }
       >
         {formatTime(row.ts)}
+        {(row.sample_rate ?? 1) > 1 && (
+          <span className="ml-1 text-amber-600">×{row.sample_weight ?? 1}</span>
+        )}
       </span>
       {showServer && <ServerCell name={row.server_name} />}
       <span

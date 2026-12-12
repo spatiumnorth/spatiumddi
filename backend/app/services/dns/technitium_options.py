@@ -69,6 +69,7 @@ UNSUPPORTED_OPTIONS: dict[str, tuple[Any, str]] = {
     # PowerDNS front.
     "query_log_enabled": (False, _NO_QUERY_LOG),
     "response_log_enabled": (False, _NO_QUERY_LOG),
+    "query_log_sample_rate": (1, _NO_QUERY_LOG),
     "query_log_severity": ("info", _NO_QUERY_LOG),
     "query_log_print_category": (True, _NO_QUERY_LOG),
     "query_log_print_severity": (True, _NO_QUERY_LOG),

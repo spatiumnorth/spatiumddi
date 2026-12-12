@@ -48,7 +48,7 @@ from app.models.dhcp import DHCPConfigOp
 from app.models.dns import DNSRecordOp
 from app.models.dns_rpz_hit import DNSRPZHit
 from app.models.event_subscription import EventOutbox
-from app.models.logs import DHCPLogEntry, DNSQueryLogEntry
+from app.models.logs import DHCPLogEntry, DNSQueryLogCounter, DNSQueryLogEntry
 from app.models.settings import PlatformSettings
 from app.services.agents.ingest_receipt import RECEIPT_RETENTION_DAYS, prune_receipts
 
@@ -174,6 +174,11 @@ async def _sweep_with_session(db: AsyncSession) -> dict[str, Any]:
     counts = {
         "dns_query_log_removed": await _prune_table(
             db, "dns_query_log_entry", chunk(DNSQueryLogEntry, DNSQueryLogEntry.ts < cutoff)
+        ),
+        "dns_query_log_counter_removed": await _prune_table(
+            db,
+            "dns_query_log_counter",
+            lambda: delete(DNSQueryLogCounter).where(DNSQueryLogCounter.bucket_at < cutoff),
         ),
         "dhcp_log_removed": await _prune_table(
             db, "dhcp_log_entry", chunk(DHCPLogEntry, DHCPLogEntry.ts < cutoff)

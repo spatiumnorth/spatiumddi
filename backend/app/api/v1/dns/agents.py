@@ -102,6 +102,11 @@ from app.services.dns.agent_token import (
 from app.services.dns.blocklist_pack import renders_packed_blocklists
 from app.services.dns.bundle_dirty import enqueue_renders, mark_bundles_dirty
 from app.services.dns.new_object_defaults import add_group_with_defaults
+from app.services.dns.query_log_sampling import (
+    ALWAYS_KEPT_RCODES,
+    QueryLogCounters,
+    store_counters,
+)
 from app.services.dns.record_ops import (
     ack_op,
     apply_acks,
@@ -2433,6 +2438,14 @@ class QueryLogBatch(BaseModel):
 
     lines: list[str]
     batch_id: BatchId = None
+    #: Query-log sampling (#4730). ``sample_rate`` is the 1-in-N the agent
+    #: applied; ``exact`` lists the indices of ``lines`` it kept regardless
+    #: (errors), each standing for one query; ``counters`` are exact figures
+    #: for every query it saw, shipped or not. A pre-#4730 agent sends none of
+    #: the three, which reads as "every query was shipped".
+    sample_rate: int = Field(default=1, ge=1, le=100_000)
+    exact: list[int] = Field(default_factory=list, max_length=1000)
+    counters: QueryLogCounters | None = None
 
 
 class QueryLogAck(IngestAck):
@@ -2447,6 +2460,8 @@ class QueryLogAck(IngestAck):
     #: (``PlatformSettings.log_retention_hours``, #2273) — skipped rather than
     #: inserted into a table the nightly prune would empty straight away.
     expired: int = 0
+    #: Counter rows added or incremented from the batch's ``counters`` (#4730).
+    counters_stored: int = 0
 
 
 @router.post("/query-log-entries", response_model=QueryLogAck)
@@ -2544,7 +2559,8 @@ async def agent_query_log_entries(
     # when the 1000-line cap or the shipper's own batch boundary fell
     # between the two lines. Resolved against the DB after the loop.
     deferred: list[bind9_parser.ParsedResponseLine] = []
-    for raw in capped:
+    exact_idx = set(body.exact)
+    for idx, raw in enumerate(capped):
         # RPZ policy hits (issue #699) ride the same channel as queries —
         # named logs them under its own ``rpz`` category, which the
         # BIND9 template points at ``queries_channel`` so no second
@@ -2612,6 +2628,10 @@ async def agent_query_log_entries(
             flags=parsed.flags,
             view=parsed.view,
             raw=parsed.raw,
+            # #4730 — what the row stands for. Kept-regardless lines are one
+            # query; a sampled-in line stands for ``sample_rate`` of them.
+            sample_rate=body.sample_rate,
+            sample_weight=1 if idx in exact_idx else body.sample_rate,
             answer_source=getattr(parsed, "answer_source", None),
             answer_upstream=getattr(parsed, "answer_upstream", None),
         )
@@ -2625,7 +2645,18 @@ async def agent_query_log_entries(
             pending[_correlation_key(parsed)] = entry
         inserted += 1
 
+    # A sampled-in query whose response is an error is an always-kept row too
+    # (the agent kept every such query): weight 1, not ``sample_rate``, or
+    # errors would be counted twice over in the estimate.
+    for entry in new_entries:
+        if entry.rcode in ALWAYS_KEPT_RCODES:
+            entry.sample_weight = 1
     deferred_matched = await _stamp_deferred_responses(db, server.id, deferred)
+    counters_stored = (
+        await store_counters(db, server.id, body.counters, now=now, cutoff=expired_cutoff)
+        if body.counters is not None
+        else 0
+    )
     # Built before the commit (which expires the rows), after the in-batch
     # response correlation, so ``rcode`` is set where this batch knew it. A
     # response that arrives in a LATER batch stamps the stored row only: the
@@ -2648,6 +2679,7 @@ async def agent_query_log_entries(
         "responses_unmatched": len(deferred) - deferred_matched,
         "dropped": dropped,
         "expired": expired,
+        "counters_stored": counters_stored,
     }
 
 
@@ -2717,6 +2749,8 @@ async def _stamp_deferred_responses(
             continue
         row.rcode = resp.rcode
         row.answer_count = resp.answer_count
+        if resp.rcode in ALWAYS_KEPT_RCODES:
+            row.sample_weight = 1
         matched += 1
     return matched
 

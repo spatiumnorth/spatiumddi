@@ -277,7 +277,10 @@ async def query_logs(db: AsyncSession, user: User, args: QueryLogsArgs) -> dict[
     cutoff = datetime.now(UTC) - timedelta(hours=args.since_hours)
     dns_count = (
         await db.execute(
-            select(func.count()).select_from(DNSQueryLogEntry).where(DNSQueryLogEntry.ts >= cutoff)
+            # Weighted: a sampled log (#4730) stores one query in N.
+            select(func.coalesce(func.sum(DNSQueryLogEntry.sample_weight), 0)).where(
+                DNSQueryLogEntry.ts >= cutoff
+            )
         )
     ).scalar_one()
     dhcp_count = (
