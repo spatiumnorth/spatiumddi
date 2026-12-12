@@ -273,6 +273,9 @@ def verify_served(ops: list[dict]) -> bool:
 
 
 class _Heartbeat:
+    def queue_ack(self, ack: Any) -> None:
+        self.pending_acks.append(ack)
+
     def __init__(self):
         from spatium_dns_agent.config_apply import ApplyStatus
 
