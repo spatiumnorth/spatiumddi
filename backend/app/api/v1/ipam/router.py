@@ -40,6 +40,7 @@ from app.core.dns_names import (
     validate_record_owner,
 )
 from app.core.permissions import (
+    InstanceRoutes,
     effective_grants,
     is_effective_superadmin,
     require_any_resource_or_scoped,
@@ -70,6 +71,7 @@ from app.models.ipam import (
     SubnetUtilizationHistory,
 )
 from app.models.settings import PlatformSettings
+from app.models.tenant import Tenant
 from app.models.vlans import VLAN
 from app.services.ai.operations import get_operation
 from app.services.ai.operations_risky import (
@@ -168,6 +170,7 @@ from app.services.search.providers import IP_MAC_NORMALIZED_SQL
 from app.services.search.ranking import escape_like, like_pattern
 from app.services.search.schemas import shape_of
 from app.services.tags import apply_tag_filter
+from app.services.tenancy import session_scope
 
 logger = structlog.get_logger(__name__)
 
@@ -206,9 +209,10 @@ _IPAM_GATE_TYPES = (
     "manage_ipam_templates",
 )
 
-_SUBNET_INSTANCE_ROUTES = (
+_SUBNET_INSTANCE_ROUTES: InstanceRoutes = (
     "subnet",
-    "GET /subnets",
+    # Collections: each handler narrows its rows to the granted subnets.
+    frozenset({"GET /subnets", "GET /subnets/capacity-forecast"}),
     frozenset(
         {
             "GET /subnets/{subnet_id}",
@@ -339,6 +343,7 @@ _IPAM_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "PUT /subnets/{subnet_id}": _SUBNET,
     "DELETE /subnets/{subnet_id}": _SUBNET,
     "GET /subnets/{subnet_id}/utilization-history": _SUBNET,
+    "GET /subnets/capacity-forecast": _SUBNET,
     "GET /subnets/{subnet_id}/probe-policy": _SUBNET,
     "GET /subnets/{subnet_id}/effective-dns": _SUBNET,
     "GET /subnets/{subnet_id}/writable-zones": _SUBNET,
@@ -1214,6 +1219,7 @@ async def _check_public_facing_warnings(
     address: str,
     forward_zone_id: uuid.UUID | None,
     extra_zone_ids: list[str] | None,
+    user: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Issue #25 safety guard. Return warnings when a private IP is
     being published into a zone whose group is flagged
@@ -1224,6 +1230,14 @@ async def _check_public_facing_warnings(
     as MAC / FQDN collisions so the frontend's existing
     ``requires_confirmation`` path lights up automatically — operator
     types the CIDR to confirm and re-submits with ``force=True``.
+
+    The warning names only what ``user`` can read: the zone needs ``read`` on
+    that ``dns_zone``, the server group ``read`` on that ``dns_group``. For
+    anything unreadable the wording is generic and the ``zone`` / ``group``
+    key is left out, as ``_redact_foreign_collisions`` leaves out what a
+    caller may not see. ``user=None`` is for a caller that never returns the
+    warning as-is but words it for its own reader (the request portal's
+    ``_describe_address_warnings``): it gets both names.
     """
     from app.services.ipam.classify import is_private_ip
 
@@ -1250,22 +1264,34 @@ async def _check_public_facing_warnings(
     ).all()
 
     warnings: list[dict[str, Any]] = []
-    for _, zone_name, _, group_name in rows:
-        warnings.append(
-            {
-                "type": "public_facing_private_ip",
-                "field": "extra_zone_ids",
-                "message": (
-                    f"{address} is a private (RFC 1918 / CGNAT / ULA / "
-                    f"link-local) address; publishing it into zone "
-                    f"'{zone_name}' in group '{group_name}' (marked "
-                    f"public-facing) would expose internal IPs through a "
-                    f"publicly reachable resolver."
-                ),
-                "zone": zone_name,
-                "group": group_name,
-            }
-        )
+    for zone_id, zone_name, group_id, group_name in rows:
+        zone_shown = user is None or user_has_permission(user, "read", "dns_zone", str(zone_id))
+        group_shown = user is None or user_has_permission(user, "read", "dns_group", str(group_id))
+        if zone_shown and group_shown:
+            message = (
+                f"{address} is a private (RFC 1918 / CGNAT / ULA / "
+                f"link-local) address; publishing it into zone "
+                f"'{zone_name}' in group '{group_name}' (marked "
+                f"public-facing) would expose internal IPs through a "
+                f"publicly reachable resolver."
+            )
+        else:
+            where = f"its DNS zone '{zone_name}'" if zone_shown else "its DNS zone"
+            message = (
+                f"{address} is a private (RFC 1918 / CGNAT / ULA / "
+                f"link-local) address but {where} is served by a "
+                f"public-facing server group."
+            )
+        warning: dict[str, Any] = {
+            "type": "public_facing_private_ip",
+            "field": "extra_zone_ids",
+            "message": message,
+        }
+        if zone_shown:
+            warning["zone"] = zone_name
+        if group_shown:
+            warning["group"] = group_name
+        warnings.append(warning)
     return warnings
 
 
@@ -1556,8 +1582,13 @@ async def _assert_scoped_zones(
     this a grant on one subnet or set would publish into any zone whose id the
     holder knew. A scoped grant must not reach a zone it never named. A zone in
     ``already`` (a row's current binding) passes, so a re-save is not refused.
-    A caller holding the type-level subnet write is not checked."""
-    if not _subnet_write_is_scoped(user):
+    A caller holding the type-level subnet write is not checked.
+
+    A tenant user (#4263) is always checked, and no grant lets them past: DNS
+    zones stay install-wide in multi-tenancy phase 1, so a tenant publishes
+    only into the zones its subnet was given by a global operator."""
+    tenant_user = session_scope(db) is not None
+    if not tenant_user and not _subnet_write_is_scoped(user):
         return
     wanted = {str(z) for z in zone_ids if z}
     if not wanted:
@@ -1568,6 +1599,14 @@ async def _assert_scoped_zones(
     if primary is not None:
         allowed.add(str(primary))
     for zid in sorted(wanted - allowed):
+        if tenant_user:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    "A tenant user can publish only into the DNS zones the subnet already "
+                    "uses (DNS zones are shared across tenants)"
+                ),
+            )
         if not user_has_permission(user, "write", "dns_zone", zid):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -4185,6 +4224,10 @@ def _validate_ddns_policy_optional(v: str | None) -> str | None:
 
 class IPSpaceCreate(BaseModel):
     name: str
+    # Tenant that owns the space (#4263). A tenant user's spaces always belong
+    # to their tenant: it is filled in for them (a user of several tenants must
+    # name one), and naming a tenant outside their scope reads as not found.
+    tenant_id: uuid.UUID | None = None
     description: str = ""
     is_default: bool = False
     tags: dict[str, Any] = {}
@@ -4304,6 +4347,7 @@ class IPSpaceUpdate(BaseModel):
 class IPSpaceResponse(BaseModel):
     id: uuid.UUID
     name: str
+    tenant_id: uuid.UUID | None = None
     description: str
     is_default: bool
     tags: dict[str, Any]
@@ -5573,7 +5617,20 @@ async def create_space(body: IPSpaceCreate, current_user: CurrentUser, db: DB) -
     await _assert_dns_groups_exist(db, body.dns_group_ids)
     # Pre-check the unique-name constraint so we can return a clean 409
     # instead of letting the DB raise an IntegrityError (→ 500).
-    existing = await db.execute(select(IPSpace).where(IPSpace.name == body.name))
+    if body.tenant_id is not None and await db.get(Tenant, body.tenant_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found")
+    # Names are unique per tenant (#4263); a tenant user's own spaces are all a
+    # tenant session can see, and an untenanted name is only compared to other
+    # untenanted ones.
+    scope = session_scope(db)
+    clash_tenant = body.tenant_id
+    if clash_tenant is None and scope is not None and len(scope) == 1:
+        clash_tenant = next(iter(scope))
+    existing = await db.execute(
+        select(IPSpace).where(
+            IPSpace.name == body.name, IPSpace.tenant_id.is_not_distinct_from(clash_tenant)
+        )
+    )
     if existing.scalar_one_or_none():
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -5589,7 +5646,7 @@ async def create_space(body: IPSpaceCreate, current_user: CurrentUser, db: DB) -
         await db.flush()
     except IntegrityError as exc:
         await db.rollback()
-        if "ix_ip_space_name" not in str(exc.orig):
+        if not any(n in str(exc.orig) for n in ("ix_ip_space_name", "ix_ip_space_tenant_name")):
             raise
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -5656,7 +5713,11 @@ async def update_space(
     # would otherwise raise a raw IntegrityError → 500 on a colliding rename.
     if body.name is not None and body.name != space.name:
         clash = await db.execute(
-            select(IPSpace.id).where(IPSpace.name == body.name, IPSpace.id != space_id)
+            select(IPSpace.id).where(
+                IPSpace.name == body.name,
+                IPSpace.id != space_id,
+                IPSpace.tenant_id.is_not_distinct_from(space.tenant_id),
+            )
         )
         if clash.scalar_one_or_none():
             raise HTTPException(
@@ -7419,6 +7480,53 @@ async def allocate_subnet(
         }
     )
     return await create_subnet(create_body, current_user, db)
+
+
+class CapacityForecastEntry(BaseModel):
+    subnet_id: uuid.UUID
+    network: str
+    name: str
+    utilization_percent: float
+    slope_percent_per_day: float
+    sample_count: int
+    days_to_full: int
+    forecast_full_date: date
+
+
+# Registered before ``/subnets/{subnet_id}`` so the literal path wins.
+@router.get("/subnets/capacity-forecast", response_model=list[CapacityForecastEntry])
+async def get_subnet_capacity_forecast(
+    current_user: CurrentUser,
+    db: DB,
+    subnet_id: list[uuid.UUID] = Query(default_factory=list),
+    max_days: int | None = Query(default=None, ge=0, le=3650),
+) -> list[CapacityForecastEntry]:
+    """Projected full date per subnet (#43), soonest first.
+
+    A least-squares fit over the last 30 days of the #44 utilisation history,
+    computed for every subnet in one query. Only subnets with a projectable
+    trend appear: no row means too little history (snapshots on < 14 days), a flat or
+    falling trend, or a prefix excluded from utilisation. ``subnet_id``
+    (repeatable) narrows to specific subnets; ``max_days`` keeps those full
+    within that many days.
+    """
+    from app.services.ipam.capacity_forecast import compute_capacity_forecasts
+
+    scoped = _token_subnet_scope_uuids(current_user)
+    ids: list[uuid.UUID] | None = list(subnet_id) if subnet_id else None
+    if scoped is not None:
+        ids = [i for i in ids if i in scoped] if ids is not None else list(scoped)
+    if ids is not None and not ids:
+        return []
+    rows = await compute_capacity_forecasts(db, subnet_ids=ids)
+    # A caller admitted only by grants scoped to individual subnets (#2438;
+    # the gate lists this route as a subnet collection) sees those and no
+    # others, as on ``GET /subnets``.
+    if not type_level_allows(current_user, "read", "subnet"):
+        rows = [r for r in rows if user_has_permission(current_user, "read", "subnet", r.subnet_id)]
+    if max_days is not None:
+        rows = [r for r in rows if r.days_to_full <= max_days]
+    return [CapacityForecastEntry(**vars(r)) for r in rows]
 
 
 @router.get("/subnets/{subnet_id}", response_model=SubnetResponse)
@@ -10874,6 +10982,7 @@ async def address_create_warnings(
     role: str | None,
     forward_zone_id: uuid.UUID | None,
     extra_zone_ids: list[str] | None = None,
+    user: Any | None = None,
 ) -> list[dict[str, Any]]:
     """The confirm-or-force warnings the address create refuses with a 409.
 
@@ -10909,6 +11018,7 @@ async def address_create_warnings(
             address=address,
             forward_zone_id=forward_zone_id,
             extra_zone_ids=extra_zone_ids,
+            user=user,
         )
     )
     # Allocating inside a dynamic DHCP pool is allowed but flagged (#631):
@@ -11006,6 +11116,7 @@ async def create_address(
             role=body.role,
             forward_zone_id=effective_zone,
             extra_zone_ids=body.extra_zone_ids,
+            user=current_user,
         )
         if warnings:
             if scoped_writer:
@@ -11488,6 +11599,7 @@ async def update_address(
                 address=str(ip.address),
                 forward_zone_id=new_zone_id,
                 extra_zone_ids=new_extras,
+                user=current_user,
             )
         )
         if warnings:
@@ -13068,6 +13180,7 @@ async def allocate_next_ip(
             address=str(chosen),
             forward_zone_id=effective_zone,
             extra_zone_ids=body.extra_zone_ids,
+            user=current_user,
         )
         if public_warnings:
             raise _collision_http_exc(public_warnings)

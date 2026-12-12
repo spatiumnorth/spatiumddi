@@ -594,6 +594,7 @@ backend/alembic/versions/d3f8b6c02a41_branding_banners_and_logo.py:drop_column:1
 backend/alembic/versions/d3f8b6c02a41_branding_banners_and_logo.py:drop_table:151
 backend/alembic/versions/d4a18b20e3c7_dhcp_mac_blocks.py:drop_table:83
 backend/alembic/versions/d4a7c18e6b92_drop_unmapped_gss_tsig_columns.py:drop_column:47
+backend/alembic/versions/d4a7c2e9f1b3_dhcp_server_applied_subnet_ids.py:drop_column:35
 backend/alembic/versions/d4a8b2e6f193_dns_group_tsig_key.py:drop_column:40
 backend/alembic/versions/d4a8b2e6f193_dns_group_tsig_key.py:drop_column:41
 backend/alembic/versions/d4a8b2e6f193_dns_group_tsig_key.py:drop_column:42
@@ -629,6 +630,9 @@ backend/alembic/versions/d6e1a4b9f082_add_dns_auto_sync_settings.py:drop_column:
 backend/alembic/versions/d72a36e159c4_ai_prompts.py:drop_table:102
 backend/alembic/versions/d7a2b6e9f134_add_address_family_to_dhcp_scope.py:drop_column:44
 backend/alembic/versions/d7a2e94b1c60_influxdb_target_last_success_at.py:drop_column:47
+backend/alembic/versions/d7a3b9c15e48_tenant_boundary.py:drop_column:111
+backend/alembic/versions/d7a3b9c15e48_tenant_boundary.py:drop_constraint_fk:110
+backend/alembic/versions/d7a3b9c15e48_tenant_boundary.py:drop_table:114
 backend/alembic/versions/d7a3c5e91f20_dns_resolver_limits_serve_stale.py:drop_column:38
 backend/alembic/versions/d7a3c5e91f20_dns_resolver_limits_serve_stale.py:drop_column:39
 backend/alembic/versions/d7a3c5e91f20_dns_resolver_limits_serve_stale.py:drop_column:40

@@ -116,6 +116,7 @@ RUN echo "apk snapshot ${APK_SNAPSHOT}" >/dev/null \
       --repository https://dl-cdn.alpinelinux.org/alpine/v3.25/main \
       'kea=3.2.1-r1' 'kea-dhcp4=3.2.1-r1' 'kea-dhcp6=3.2.1-r1' 'kea-admin=3.2.1-r1' \
       'kea-hook-lease-cmds=3.2.1-r1' 'kea-hook-ha=3.2.1-r1' \
+      'kea-hook-subnet-cmds=3.2.1-r1' 'kea-hook-host-cmds=3.2.1-r1' \
  && setcap cap_net_bind_service,cap_net_raw=+ep /usr/sbin/kea-dhcp4 \
  && setcap cap_net_bind_service,cap_net_raw=+ep /usr/sbin/kea-dhcp6 \
  # radvd (issue #524) — opt-in IPv6 Router Advertisement daemon, started
