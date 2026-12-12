@@ -29,7 +29,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 import structlog
-from sqlalchemy import Boolean, Text, and_, cast, func, literal, not_, or_, select
+from sqlalchemy import Boolean, Text, and_, cast, func, literal, literal_column, not_, or_, select
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -2579,7 +2579,10 @@ async def page_pending_ops(
     batch = max(1, int(settings.dns_agent_ops_batch))
     conds: list[Any] = [
         DNSRecordOp.server_id == server.id,
-        DNSRecordOp.state == "pending",
+        # #5317 — a literal, not a bind parameter: the planner only proves a
+        # partial index's predicate (``ix_dns_record_op_server_pending``)
+        # against a constant, and a generic plan over ``$n`` never would.
+        DNSRecordOp.state == literal_column("'pending'"),
         # #1232 — an op backing off after a failed attempt waits its turn.
         or_(DNSRecordOp.next_attempt_at.is_(None), DNSRecordOp.next_attempt_at <= now),
     ]
