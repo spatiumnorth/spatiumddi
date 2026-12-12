@@ -314,7 +314,7 @@ async def test_policy_create_nongateable_action_422(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
     """An approval policy for an action that isn't wired to a registered risky
-    op (e.g. bulk_delete in P1) is rejected 422 — no enabled-but-inert rules."""
+    op (e.g. bulk_edit, not yet gated) is rejected 422 — no enabled-but-inert rules."""
     await _enable_module(db_session)
     _, token = await _user(db_session, name="super", superadmin=True)
 
@@ -324,7 +324,7 @@ async def test_policy_create_nongateable_action_422(
         json={
             "name": "Bulk delete",
             "resource_type": "subnet",
-            "action": "bulk_delete",
+            "action": "bulk_edit",
             "enabled": True,
         },
     )
@@ -696,6 +696,7 @@ def test_gate_import_assert_rejects_non_gateable_pair() -> None:
 
     class _FakeOp:
         required_permission = ("delete", "totally_not_gateable")
+        approval_key = None
 
     def _fake_get(name: str):
         return _FakeOp()

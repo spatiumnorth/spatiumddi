@@ -931,6 +931,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     except Exception as exc:  # noqa: BLE001
         logger.debug("backup_alert_rules_seed_skipped", reason=str(exc))
     try:
+        from app.services.alerts import (  # noqa: PLC0415
+            seed_change_request_pending_alert_rule,
+        )
+
+        await seed_change_request_pending_alert_rule()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("change_request_pending_alert_rule_seed_skipped", reason=str(exc))
+    try:
         from app.services.alerts import seed_dns_tunneling_alert_rule  # noqa: PLC0415
 
         await seed_dns_tunneling_alert_rule()

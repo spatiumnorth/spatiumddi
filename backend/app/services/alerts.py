@@ -761,6 +761,14 @@ RULE_TYPE_RESTORE_DRILL_FAILED = "restore_drill_failed"
 RULE_TYPE_BACKUP_FAILED = "backup_failed"
 RULE_TYPE_BACKUP_STALE = "backup_stale"
 
+# Two-person approval (#717). A change request waiting for a second person was
+# only visible to an approver who happened to open the Change Requests page.
+# Subject is the **request**: one event opens when it is filed and resolves when
+# it is approved, rejected, cancelled or expires, so the rule's own channels
+# (syslog / webhook / SMTP) carry the "someone needs to look at this" signal.
+# Silent while the ``governance.approvals`` module is off.
+RULE_TYPE_CHANGE_REQUEST_PENDING = "change_request_pending"
+
 # ``dns_tunneling_suspected`` (issue #699) — a client's DNS behaviour
 # scored above the tunneling threshold in a recent hourly window.
 # Subject is the **client IP**, so a host tunnelling for six hours holds
@@ -887,6 +895,7 @@ RULE_TYPES = frozenset(
         RULE_TYPE_RESTORE_DRILL_FAILED,
         RULE_TYPE_BACKUP_FAILED,
         RULE_TYPE_BACKUP_STALE,
+        RULE_TYPE_CHANGE_REQUEST_PENDING,
         RULE_TYPE_DNS_TUNNELING,
         RULE_TYPE_DNS_BEACONING,
         RULE_TYPE_DNS_DGA,
@@ -1721,6 +1730,49 @@ async def _matching_backup_failed_subjects(
         elif h.last_run_status == "in_progress" and subject_id in held:
             matches.append((subject_id, h.name, "", held[subject_id]))
     return matches
+
+
+async def _matching_change_request_pending_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+) -> list[tuple[str, str, str]]:
+    """Change requests still waiting for an approver (#717).
+
+    Empty while ``governance.approvals`` is off, so installs that never turned
+    the workflow on pay one cached module lookup per tick and nothing else.
+    The message names the operation, the requester and the policy that matched,
+    not the request's preview text: the preview can carry object names, and an
+    alert payload leaves the install by syslog / webhook / SMTP.
+    """
+    from app.models.change_request import ChangeRequest  # noqa: PLC0415
+
+    if not await feature_modules.is_module_enabled(db, "governance.approvals"):
+        return []
+    rows = (
+        (
+            await db.execute(
+                select(ChangeRequest)
+                .where(ChangeRequest.state == "pending")
+                .order_by(ChangeRequest.created_at)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    out: list[tuple[str, str, str]] = []
+    for cr in rows:
+        who = cr.requested_by_display or "a user"
+        out.append(
+            (
+                str(cr.id),
+                f"{cr.operation} requested by {who}",
+                f"Change request awaiting approval: {cr.operation} on {cr.resource_type}, "
+                f"requested by {who} ({cr.risk_reason}). A user holding the approve "
+                "permission on change requests can approve or reject it on the "
+                "Change Requests page.",
+            )
+        )
+    return out
 
 
 async def _matching_backup_stale_subjects(
@@ -8809,6 +8861,43 @@ async def seed_backup_alert_rules() -> None:
             await session.commit()
 
 
+async def seed_change_request_pending_alert_rule() -> None:
+    """Seed ``change_request_pending`` (#717), ENABLED.
+
+    Enabled because it can only match while ``governance.approvals`` is on and
+    a request is actually waiting; on every other install it matches nothing.
+    Keyed on ``rule_type``; an operator who disables or renames it is never
+    overridden.
+    """
+    from app.db import AsyncSessionLocal  # noqa: PLC0415
+    from app.models.alerts import AlertRule  # noqa: PLC0415
+
+    async with AsyncSessionLocal() as session:
+        existing = await session.scalar(
+            select(AlertRule).where(AlertRule.rule_type == RULE_TYPE_CHANGE_REQUEST_PENDING)
+        )
+        if existing is not None:
+            return
+        session.add(
+            AlertRule(
+                name="Change request awaiting approval",
+                description=(
+                    "Fires when a change request is waiting for a second person "
+                    "to approve it (two-person approval, governance.approvals). "
+                    "Subject is the request; auto-resolves when it is approved, "
+                    "rejected, cancelled or expires."
+                ),
+                rule_type=RULE_TYPE_CHANGE_REQUEST_PENDING,
+                severity="info",
+                enabled=True,
+                notify_syslog=True,
+                notify_webhook=True,
+                notify_smtp=True,
+            )
+        )
+        await session.commit()
+
+
 async def seed_dns_tunneling_alert_rule() -> None:
     """Seed the ``dns_tunneling_suspected`` rule (#699), ENABLED.
 
@@ -8999,6 +9088,8 @@ _RULE_TYPE_MODULE: dict[str, str] = {
     RULE_TYPE_TLS_CERT_UNREACHABLE: "security.tls_certs",
     RULE_TYPE_TLS_CERT_CHANGED: "security.tls_certs",
     RULE_TYPE_TLS_CERT_ISSUER_CHANGED: "security.tls_certs",
+    # #717 — raised only by the change-request lifecycle the approvals module owns.
+    RULE_TYPE_CHANGE_REQUEST_PENDING: "governance.approvals",
     RULE_TYPE_CIRCUIT_TERM_EXPIRING: "network.circuit",
     RULE_TYPE_CIRCUIT_STATUS_CHANGED: "network.circuit",
     RULE_TYPE_SERVICE_TERM_EXPIRING: "network.service",
@@ -9276,6 +9367,10 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
             elif rule.rule_type == RULE_TYPE_BACKUP_STALE:
                 matches = await _matching_backup_stale_subjects(db, rule, now)
                 subject_type = "backup_target"
+            elif rule.rule_type == RULE_TYPE_CHANGE_REQUEST_PENDING:
+                base = await _matching_change_request_pending_subjects(db, rule)
+                matches = [(sid, disp, msg, None) for sid, disp, msg in base]
+                subject_type = "change_request"
             elif rule.rule_type == RULE_TYPE_DNS_TUNNELING:
                 base = await _matching_dns_tunneling_subjects(db, rule)
                 matches = [(sid, disp, msg, None) for sid, disp, msg in base]

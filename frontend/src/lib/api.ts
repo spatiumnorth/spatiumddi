@@ -2167,16 +2167,17 @@ export const ipamApi = {
     api
       .get<SubnetAlias[]>(`/ipam/subnets/${subnetId}/aliases`)
       .then((r) => r.data),
+  // #717: returns the FULL axios response (may be 202 queued-for-approval,
+  // a ``ChangeRequestQueued`` body instead of the counts). Do NOT add
+  // ``.then((r) => r.data)``; pass the response to ``handleApprovalQueued``.
   bulkDeleteAddresses: (data: { ip_ids: string[]; permanent?: boolean }) =>
-    api
-      .post<{
-        deleted_count: number;
-        not_found: string[];
-        skipped: string[];
-        /** Per-row reason for skips that are not system rows (#1714). */
-        skipped_reasons?: Record<string, string>;
-      }>(`/ipam/addresses/bulk-delete`, data)
-      .then((r) => r.data),
+    api.post<{
+      deleted_count: number;
+      not_found: string[];
+      skipped: string[];
+      /** Per-row reason for skips that are not system rows (#1714). */
+      skipped_reasons?: Record<string, string>;
+    }>(`/ipam/addresses/bulk-delete`, data),
   bulkEditAddresses: (data: {
     ip_ids: string[];
     changes: {

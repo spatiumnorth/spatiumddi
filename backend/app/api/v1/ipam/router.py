@@ -75,6 +75,7 @@ from app.models.tenant import Tenant
 from app.models.vlans import VLAN
 from app.services.ai.operations import get_operation
 from app.services.ai.operations_risky import (
+    BulkDeleteAddressesArgs,
     DeleteBlockArgs,
     DeleteSpaceArgs,
     DeleteSubnetArgs,
@@ -13815,23 +13816,101 @@ class IPAddressBulkDeleteResponse(BaseModel):
     skipped_reasons: dict[str, str] = {}
 
 
-@router.post("/addresses/bulk-delete", response_model=IPAddressBulkDeleteResponse)
+@router.post(
+    "/addresses/bulk-delete",
+    response_model=IPAddressBulkDeleteResponse,
+    responses={202: {"description": "Queued for two-person approval (#717)"}},
+)
 async def bulk_delete_addresses(
     body: IPAddressBulkDeleteRequest,
     current_user: CurrentUser,
     db: DB,
-) -> IPAddressBulkDeleteResponse:
+    request: Request,
+) -> Any:
     """Soft-delete (→ orphan) or permanently delete multiple IPs in one call.
 
     System rows (``network``/``broadcast``) are always skipped. When
     ``permanent=False``, rows already in ``orphan`` are skipped; when
     ``permanent=True``, any row is purged.
+
+    Two-person approval (#717): when the ``governance.approvals`` module is on
+    and a ``bulk_delete:ip_address`` policy matches (``min_count`` is compared
+    with the number of ids sent), returns ``202`` with a pending change request
+    and deletes nothing. Otherwise runs inline, exactly as before.
     """
     if not body.ip_ids:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="ip_ids must not be empty",
         )
+    op = get_operation("bulk_delete_addresses")
+    assert op is not None  # registered at import
+    # What is frozen on a request is only what the REQUESTER may delete, now.
+    # The approve runs under the approver's grants, which may be broader (a
+    # subnet-scoped requester, a superadmin approver): without this cut an
+    # approval would delete addresses the requester could never have touched.
+    # The replay can still only narrow it further, by the approver's own grants.
+    allowed_ids = await _ids_user_may_delete(db, current_user, body.ip_ids)
+    if not allowed_ids:
+        # Nothing the caller may delete: nothing to review. Run inline, where
+        # every row is skipped with its reason, as today.
+        return await _bulk_delete_addresses_impl(db, current_user, body)
+    args = BulkDeleteAddressesArgs(ip_ids=allowed_ids, permanent=body.permanent)
+    pending = await gate_or_execute(
+        db, current_user, request, operation=op, args=args, count=len(set(body.ip_ids))
+    )
+    if pending is not None:
+        return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=pending.as_dict())
+    return await _bulk_delete_addresses_impl(db, current_user, body)
+
+
+async def _ids_user_may_delete(
+    db: AsyncSession, user: User, ip_ids: list[uuid.UUID]
+) -> list[uuid.UUID]:
+    """``ip_ids`` minus the live rows ``user`` is not allowed to delete (#717).
+
+    The per-row grant checks of :func:`_bulk_delete_addresses_impl` (token
+    scope, write and delete on the subnet or a covering address set, the
+    linked DHCP reservation rule). Ids that match no live row are kept: they
+    carry no authority and the delete reports them as ``not_found``.
+    """
+    rows = list(
+        (await db.execute(select(IPAddress).where(IPAddress.id.in_(ip_ids), live_subnet_clause())))
+        .scalars()
+        .all()
+    )
+    statics_by_ip = await _linked_statics_by_ip(db, rows)
+    caches: dict[tuple[str, uuid.UUID], tuple[bool, WritableSetRanges]] = {}
+    denied: set[uuid.UUID] = set()
+    for ip in rows:
+        if not token_scope_allows(user, "subnet", ip.subnet_id):
+            denied.add(ip.id)
+            continue
+        n = int(ipaddress.ip_address(str(ip.address)))
+        ok = True
+        for action in ("write", "delete"):
+            key = (action, ip.subnet_id)
+            if key not in caches:
+                caches[key] = (
+                    user_has_permission(user, action, "subnet", ip.subnet_id),
+                    await _load_writable_set_ranges(db, user, ip.subnet_id, action=action),
+                )
+            if not _user_can_write_ip(user, n, *caches[key]):
+                ok = False
+                break
+        if ok and _static_delete_refusal(user, statics_by_ip.get(ip.id, []), "") is not None:
+            ok = False
+        if not ok:
+            denied.add(ip.id)
+    return [i for i in ip_ids if i not in denied]
+
+
+async def _bulk_delete_addresses_impl(
+    db: AsyncSession,
+    current_user: User,
+    body: IPAddressBulkDeleteRequest,
+) -> IPAddressBulkDeleteResponse:
+    """The bulk delete itself — shared by the route and the approved replay."""
     batch_id = uuid.uuid4()
     rows = list(
         (

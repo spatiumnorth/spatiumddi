@@ -12538,13 +12538,22 @@ export function BulkDeleteAddressesModal({
   const qc = useQueryClient();
   const [permanent, setPermanent] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Queued for two-person approval (#717): not an error, and nothing was
+  // deleted, so the dialog stays open on a link to the request.
+  const [queued, setQueued] = useState(false);
   const chosen = (addresses ?? []).filter((a) => ipIds.includes(a.id));
   const named = chosen.slice(0, RECORDS_SHOWN);
   const unnamed = ipIds.length - named.length;
 
   const mutation = useMutation({
     mutationFn: () => ipamApi.bulkDeleteAddresses({ ip_ids: ipIds, permanent }),
-    onSuccess: (res) => {
+    onSuccess: (resp) => {
+      if (handleApprovalQueued(resp)) {
+        setQueued(true);
+        qc.invalidateQueries({ queryKey: CHANGE_REQUEST_QUERY_KEY });
+        return;
+      }
+      const res = resp.data;
       qc.invalidateQueries({
         queryKey: subnetId ? ["addresses", subnetId] : ["addresses"],
       });
@@ -12638,19 +12647,28 @@ export function BulkDeleteAddressesModal({
             {error}
           </p>
         )}
+        {queued && (
+          <p role="status" className="text-xs text-muted-foreground">
+            {APPROVAL_QUEUED_MESSAGE} Nothing has been deleted.{" "}
+            <Link to="/admin/change-requests" className="underline">
+              View the change request
+            </Link>
+            .
+          </p>
+        )}
         <div className="flex justify-end gap-2 pt-2">
           <button
             onClick={onClose}
             className="rounded-md border px-3 py-1.5 text-sm hover:bg-muted"
           >
-            Cancel
+            {queued ? "Close" : "Cancel"}
           </button>
           <button
             onClick={() => {
               setError(null);
               mutation.mutate();
             }}
-            disabled={mutation.isPending}
+            disabled={mutation.isPending || queued}
             className={cn(
               "rounded-md px-3 py-1.5 text-sm text-primary-foreground disabled:opacity-50",
               permanent

@@ -588,6 +588,12 @@ _SPECS: list[tuple[str, str, str, list[ParamSpec]]] = [
     (a.RULE_TYPE_AGENT_BUNDLE_RENDER_FAILED, "Agent bundle render failed", "Infrastructure", []),
     (a.RULE_TYPE_AUDIT_CHAIN_BROKEN, "Audit chain broken", "Infrastructure", []),
     (a.RULE_TYPE_SCHEMA_BEHIND_HEAD, "Database schema behind head", "Infrastructure", []),
+    (
+        a.RULE_TYPE_CHANGE_REQUEST_PENDING,
+        "Change request awaiting approval",
+        "Governance",
+        [],
+    ),
     # ── Backup ─────────────────────────────────────────────────────────
     (a.RULE_TYPE_BACKUP_FAILED, "Backup failed", "Backup", []),
     (

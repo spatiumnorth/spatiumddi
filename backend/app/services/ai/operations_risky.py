@@ -2198,6 +2198,110 @@ for _trash_type, _op_name in PURGE_TRASHED_OPERATIONS.items():
     )
 
 
+# ── bulk_delete_addresses (#717) ───────────────────────────────────────────
+
+
+class BulkDeleteAddressesArgs(BaseModel):
+    ip_ids: list[UUID]
+    permanent: bool = False
+
+
+async def _eligible_bulk_delete_rows(
+    db: AsyncSession, args: BulkDeleteAddressesArgs
+) -> tuple[list[Any], int]:
+    """The rows a bulk delete would act on, and how many ids matched no live row.
+
+    Only what is true of the row itself (not what the caller may do to it): a
+    system row, a DHCP lease mirror and, for a soft delete, an orphan are left
+    alone by the delete, so they are left out here too. The per-caller checks
+    stay in the apply, where they skip a row with a reason.
+    """
+    from app.models.ipam import IPAddress  # noqa: PLC0415
+    from app.services.ipam.live_address import live_subnet_clause  # noqa: PLC0415
+
+    ids = set(args.ip_ids)
+    rows = list(
+        (await db.execute(select(IPAddress).where(IPAddress.id.in_(ids), live_subnet_clause())))
+        .scalars()
+        .all()
+    )
+    eligible = [
+        ip
+        for ip in rows
+        if ip.status not in ("network", "broadcast")
+        and not ip.auto_from_lease
+        and (args.permanent or ip.status != "orphan")
+    ]
+    return eligible, len(ids) - len(rows)
+
+
+async def _preview_bulk_delete_addresses(
+    db: AsyncSession, user: User, args: BulkDeleteAddressesArgs
+) -> PreviewResult:
+    import hashlib  # noqa: PLC0415
+
+    if not args.ip_ids:
+        return PreviewResult(ok=False, detail="ip_ids must not be empty")
+    eligible, missing = await _eligible_bulk_delete_rows(db, args)
+    if not eligible:
+        return PreviewResult(ok=False, detail="None of the selected addresses can be deleted")
+    # The digest is what makes an approval of a stale list refuse: it covers
+    # every eligible row's id, status and subnet, so an address that was
+    # deleted, moved or changed since the request was filed changes the text,
+    # and the approve spine's scope-drift guard answers 409 instead of deleting
+    # a set nobody reviewed.
+    digest = hashlib.sha256(
+        "\n".join(sorted(f"{ip.id}:{ip.status}:{ip.subnet_id}" for ip in eligible)).encode()
+    ).hexdigest()[:12]
+    mode = "Permanently delete" if args.permanent else "Soft-delete (orphan)"
+    subnets = len({ip.subnet_id for ip in eligible})
+    parts = [f"{mode} {len(eligible)} IP address(es) in {subnets} subnet(s)"]
+    skipped = len(set(args.ip_ids)) - len(eligible) - missing
+    if skipped:
+        parts.append(f"{skipped} system / lease / orphan row(s) will be skipped")
+    if missing:
+        parts.append(f"{missing} id(s) not found")
+    parts.append(f"list {digest}")
+    return PreviewResult(ok=True, detail="ready", preview_text="; ".join(parts))
+
+
+async def _apply_bulk_delete_addresses(
+    db: AsyncSession, user: User, args: BulkDeleteAddressesArgs
+) -> dict[str, Any]:
+    """The handler body of ``POST /ipam/addresses/bulk-delete``, replayed.
+
+    Run under the approver's identity: the per-row delete grants it applies are
+    the approver's, so a row the approver may not delete is skipped with its
+    reason, and a row that vanished since the request is reported in
+    ``not_found``. The per-item outcome is the result stored on the request.
+    """
+    from app.api.v1.ipam.router import (  # noqa: PLC0415
+        IPAddressBulkDeleteRequest,
+        _bulk_delete_addresses_impl,
+    )
+
+    res = await _bulk_delete_addresses_impl(
+        db, user, IPAddressBulkDeleteRequest(ip_ids=args.ip_ids, permanent=args.permanent)
+    )
+    return res.model_dump(mode="json")
+
+
+_OP_BULK_DELETE_ADDRESSES = Operation(
+    name="bulk_delete_addresses",
+    description=(
+        "Delete several IP addresses at once (soft-delete to orphan, or permanent). "
+        "Gated by a bulk_delete:ip_address approval policy, which can carry a row-count threshold."
+    ),
+    args_model=BulkDeleteAddressesArgs,
+    preview=_preview_bulk_delete_addresses,
+    apply=_apply_bulk_delete_addresses,
+    category="ipam",
+    required_permission=("delete", "ip_address"),
+    approval_key=("bulk_delete", "ip_address"),
+)
+register(_OP_BULK_DELETE_ADDRESSES)
+
+
 # Registry-completeness anchor for the startup assertion (sibling slice):
 # every operation name the seeded policies reference must exist here.
 RISKY_OPERATION_NAMES: frozenset[str] = frozenset(
@@ -2209,6 +2313,7 @@ RISKY_OPERATION_NAMES: frozenset[str] = frozenset(
         "delete_scope",
         "delete_group",
         "create_network_block",
+        "bulk_delete_addresses",
         *PURGE_TRASHED_OPERATIONS.values(),
     }
 )

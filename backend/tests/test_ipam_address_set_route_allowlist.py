@@ -43,6 +43,8 @@ _PER_ROW_CHECKS = ("_user_can_write_ip", "user_can_write_ip")
 _PER_ROW_HELPERS = {
     "_require_ip_writable": ipam_router._require_ip_writable,
     "_address_import_write_gate": ipam_io_router._address_import_write_gate,
+    # The bulk delete's body lives here since #717 (the route gates it, then calls it).
+    "_bulk_delete_addresses_impl": ipam_router._bulk_delete_addresses_impl,
 }
 
 

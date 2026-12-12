@@ -28,9 +28,10 @@ logger = structlog.get_logger(__name__)
 # are the six delete-covered families. The policy CRUD validates against these
 # sets so an operator can't create an *enabled-but-inert* policy for an action
 # that isn't wired yet (the fail-open #2/#4 the seed used to ship). P2 widens
-# both sets as bulk_delete / bulk_edit / bulk_allocate / factory_reset /
-# import_commit ops land their gate threading.
-GATEABLE_ACTIONS: frozenset[str] = frozenset({"delete", "admin"})
+# both sets as ops land their gate threading: ``bulk_delete`` of addresses is
+# the first (#717); bulk_edit / bulk_allocate / factory_reset / import_commit
+# are still to come.
+GATEABLE_ACTIONS: frozenset[str] = frozenset({"delete", "admin", "bulk_delete"})
 GATEABLE_RESOURCE_TYPES: frozenset[str] = frozenset(
     {
         "subnet",
@@ -43,6 +44,8 @@ GATEABLE_RESOURCE_TYPES: frozenset[str] = frozenset(
         # real firewall/gateway block (broad blast radius), so it is a
         # two-person-rule candidate. Gated as ``admin:manage_block_sync``.
         "manage_block_sync",
+        # #717 — ``bulk_delete:ip_address``: the multi-row address delete.
+        "ip_address",
     }
 )
 
@@ -64,8 +67,9 @@ def gateable_pairs() -> frozenset[tuple[str, str]]:
     pairs: set[tuple[str, str]] = set()
     for name in RISKY_OPERATION_NAMES:
         op = get_operation(name)
-        if op is not None and op.required_permission is not None:
-            pairs.add(op.required_permission)
+        key = None if op is None else op.approval_key or op.required_permission
+        if key is not None:
+            pairs.add(key)
     return frozenset(pairs)
 
 

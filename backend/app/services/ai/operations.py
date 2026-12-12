@@ -116,6 +116,13 @@ class Operation:
     # (e.g. archiving your own chat session) that gate on ownership
     # inside their own apply rather than on a coarse RBAC permission.
     required_permission: tuple[str, str] | None = None
+    # The ``(action, resource_type)`` an approval policy is written against,
+    # when that is not the RBAC pair above (#717): a bulk delete is authorised
+    # by ``delete`` on ``ip_address`` but gated by a ``bulk_delete`` policy, so
+    # an operator can require approval for the bulk path (or past a row count)
+    # without also gating every single delete. ``None`` keeps
+    # ``required_permission`` as the policy key.
+    approval_key: tuple[str, str] | None = None
     # Types on which a grant of ``required_permission``'s action ALSO passes
     # ``enforce_operation_permission`` when it is scoped to one instance, the
     # way the REST twin's router gate admits a subnet-scoped writer or an
