@@ -22,7 +22,7 @@ from app.api.token_binding import honours_token_binding
 from app.config import settings
 from app.core import jwt_compat
 from app.core.auth.ldap import LDAPServiceError, authenticate_ldap
-from app.core.auth.oidc import OIDCConfig, OIDCServiceError
+from app.core.auth.oidc import OIDCClockSkewError, OIDCConfig, OIDCServiceError
 from app.core.auth.oidc import build_authorize_url as oidc_authorize_url
 from app.core.auth.oidc import exchange_code as oidc_exchange_code
 from app.core.auth.radius import RADIUSServiceError, authenticate_radius
@@ -1833,6 +1833,7 @@ _LOGIN_ERROR_REASONS = frozenset(
         "oidc_state_mismatch",
         "oidc_no_code",
         "oidc_exchange_failed",
+        "oidc_clock_skew",
         "oidc_idp_error",
         "oidc_rejected",
         # SAML
@@ -2229,7 +2230,13 @@ async def oidc_callback(
         redirect_uri = _oidc_callback_url(base, provider.id)
         result = await oidc_exchange_code(cfg, str(provider.id), code, redirect_uri, flow["nonce"])
     except OIDCServiceError as exc:
-        logger.warning("oidc_exchange_failed", provider=provider.name, error=str(exc))
+        skewed = isinstance(exc, OIDCClockSkewError)
+        logger.warning(
+            "oidc_clock_skew" if skewed else "oidc_exchange_failed",
+            provider=provider.name,
+            error=str(exc),
+            **({"hint": "check NTP on this host and the identity provider"} if skewed else {}),
+        )
         db.add(
             AuditLog(
                 user_display_name="<unknown>",
@@ -2245,7 +2252,7 @@ async def oidc_callback(
             )
         )
         await db.commit()
-        return _login_error_redirect("oidc_exchange_failed")
+        return _login_error_redirect("oidc_clock_skew" if skewed else "oidc_exchange_failed")
 
     try:
         user = await sync_external_user(db, provider, result)
