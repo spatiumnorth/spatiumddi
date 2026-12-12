@@ -579,3 +579,116 @@ async def test_mcp_preview_clamps_sample_to_caller_scope(db_session: AsyncSessio
     assert out["sample"][0]["mac"] == "aa:bb:cc:dd:ee:0b"
     macs = {s["mac"] for s in out["sample"]}
     assert "aa:bb:cc:dd:ee:0a" not in macs
+
+
+# ══════════════════════════════════════════════════════════════════════
+# A disabled schedule reports no next run (#5395)
+# ══════════════════════════════════════════════════════════════════════
+
+
+async def test_disabled_schedule_reports_null_next_run(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    _, token = await _superadmin(db_session)
+    await _wakeable_host(db_session)
+    r = await client.post(f"{_BASE}/schedules", json=_create_body(), headers=_hdr(token))
+    assert r.status_code == 201, r.text
+    assert r.json()["next_run_at"] is not None
+    sid = r.json()["id"]
+
+    r = await client.patch(f"{_BASE}/schedules/{sid}", json={"enabled": False}, headers=_hdr(token))
+    assert r.status_code == 200, r.text
+    assert r.json()["next_run_at"] is None
+
+    r = await client.get(f"{_BASE}/schedules/{sid}", headers=_hdr(token))
+    assert r.json()["next_run_at"] is None
+    listed = await client.get(f"{_BASE}/schedules", headers=_hdr(token))
+    assert all(s["next_run_at"] is None for s in listed.json())
+
+
+async def test_disabled_schedule_preview_and_reenable(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The saved-schedule preview masks next_run_at too, and re-enabling
+    recomputes a future next run from the cron (#5395)."""
+    _, token = await _superadmin(db_session)
+    await _wakeable_host(db_session)
+    r = await client.post(
+        f"{_BASE}/schedules", json=_create_body(enabled=False), headers=_hdr(token)
+    )
+    assert r.status_code == 201, r.text
+    assert r.json()["next_run_at"] is None
+    sid = r.json()["id"]
+
+    r = await client.post(f"{_BASE}/schedules/{sid}/preview-targets", headers=_hdr(token))
+    assert r.status_code == 200, r.text
+    assert r.json()["next_run_at"] is None
+
+    r = await client.patch(f"{_BASE}/schedules/{sid}", json={"enabled": True}, headers=_hdr(token))
+    assert r.status_code == 200, r.text
+    nxt = r.json()["next_run_at"]
+    assert nxt is not None
+    assert datetime.fromisoformat(nxt) > datetime.now(UTC)
+    r = await client.post(f"{_BASE}/schedules/{sid}/preview-targets", headers=_hdr(token))
+    assert r.json()["next_run_at"] == nxt
+
+
+async def test_mcp_disabled_schedule_reports_no_next_run(db_session: AsyncSession) -> None:
+    """find / get / preview tools and the set-enabled + create operations
+    report no next run for a disabled schedule, and preview says it would not
+    fire (#5395)."""
+    from app.services.ai.operations import (
+        CreateWolScheduleArgs,
+        SetWolScheduleEnabledArgs,
+        WolSelectorArgs,
+        _apply_create_wol_schedule,
+        _apply_set_wol_schedule_enabled,
+    )
+    from app.services.ai.tools.wol_scheduler import FindWolSchedulesArgs, GetWolScheduleArgs
+
+    owner, _ = await _superadmin(db_session)
+    await _wakeable_host(db_session)
+    schedule = WolSchedule(
+        name="paused-lab",
+        enabled=False,
+        target_selector={"mode": "address_tags", "tags": ["wake:nightly"]},
+        schedule_cron="0 7 * * *",
+        timezone="UTC",
+        vantage={"kind": "server", "id": None},
+        created_by_user_id=owner.id,
+        # The stale value the sweep froze while the schedule was off.
+        next_run_at=datetime(2026, 6, 1, 7, 0, tzinfo=UTC),
+    )
+    db_session.add(schedule)
+    await db_session.flush()
+
+    find = REGISTRY.get("find_wol_schedules")
+    get = REGISTRY.get("get_wol_schedule")
+    assert find is not None and get is not None
+    rows = await find.executor(db_session, owner, FindWolSchedulesArgs())
+    assert [r["next_run_at"] for r in rows] == [None]
+    detail = await get.executor(db_session, owner, GetWolScheduleArgs(schedule_id=schedule.id))
+    assert detail["next_run_at"] is None
+
+    out = await _mcp_preview(db_session, owner, schedule.id)
+    assert out["next_run_at"] is None
+    assert out["would_fire"] is False
+
+    res = await _apply_set_wol_schedule_enabled(
+        db_session, owner, SetWolScheduleEnabledArgs(schedule_id=str(schedule.id), enabled=False)
+    )
+    assert res["enabled"] is False
+    assert res["next_run_at"] is None
+
+    created = await _apply_create_wol_schedule(
+        db_session,
+        owner,
+        CreateWolScheduleArgs(
+            name="created-off",
+            enabled=False,
+            selector=WolSelectorArgs(mode="address_tags", tags=["wake:nightly"]),
+            schedule_cron="0 7 * * *",
+        ),
+    )
+    assert created["enabled"] is False
+    assert created["next_run_at"] is None

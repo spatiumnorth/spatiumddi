@@ -437,6 +437,10 @@ def _capabilities_payload() -> dict[str, Any]:
         # Registrations are signed with the supervisor's own key; once a row
         # has reported this, an unsigned registration of it is refused.
         "register_proof": True,
+        # #5368 — this appliance ships the spatiumddi-k3s-cert-rotate host
+        # runner and fires it on ``rotate_k3s_certs``; the control plane hands
+        # a renewal grant only to a node that says so.
+        "k3s_cert_rotate": appliance_state.detect_deployment_kind() == "appliance",
     }
     # Every baked appliance has every service image preloaded; the
     # control plane's role-checkbox UI uses these flags to gate
@@ -1984,6 +1988,13 @@ def heartbeat_once(
     if reboot_requested:
         if appliance_state.maybe_fire_reboot(True):
             log.info("supervisor.heartbeat.reboot_trigger_fired")
+
+    # #5368 — the control plane's go to renew k3s's certificates (one node at
+    # a time, decided there). Fires once per grant id.
+    rotate_grant = body_out.get("k3s_cert_rotate_grant")
+    if body_out.get("rotate_k3s_certs") and isinstance(rotate_grant, int):
+        if appliance_state.maybe_fire_k3s_cert_rotate(rotate_grant):
+            log.info("supervisor.heartbeat.k3s_cert_rotate_fired", grant=rotate_grant)
 
     # Issue #165 — operator-set timezone. Empty / missing → no
     # override (host stays on install-time default). Non-empty +

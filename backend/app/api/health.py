@@ -387,7 +387,7 @@ async def platform_health(current_user: OptionalUser) -> JSONResponse:
     of returning a single binary verdict, so the UI can show a
     per-component status dot and explain what's wrong. Individual
     failures never make the endpoint itself fail — the caller always
-    gets a 200 with the rollup. The top-level ``status`` folds the
+    gets a 200 with the rollup (a rejected credential is the one 401). The top-level ``status`` folds the
     components into a single ``ok`` / ``degraded`` verdict for headline
     display.
 
@@ -409,7 +409,10 @@ async def platform_health(current_user: OptionalUser) -> JSONResponse:
     ``status`` and nothing else: enough for an uptime monitor or a client
     asking "is this a working control plane", and nothing about what it is
     built from. The banners that read ``demo_mode`` / ``maintenance_*``
-    render inside the signed-in console, which sends its Bearer.
+    render inside the signed-in console, which sends its Bearer. A Bearer
+    the server cannot accept (expired, invalid, revoked) is answered 401,
+    not with the anonymous body, so the console refreshes its token and
+    retries (#5352); a caller that sends no credential is unaffected.
     """
     components: list[dict[str, Any]] = [{"name": "api", "status": "ok", "detail": "responding"}]
 

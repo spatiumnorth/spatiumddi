@@ -312,6 +312,9 @@ def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
         # radvd from when RADVD_MANAGED=1. Empty string when
         # no scope in the group has ``ra_enabled`` set.
         "radvd_conf": bundle.radvd_conf,
+        # #3790 — incremental subnet apply permission + the HA ordering input.
+        # Absent = reload everything.
+        **({"incremental": bundle.incremental} if bundle.incremental else {}),
     }
 
 
@@ -417,6 +420,7 @@ _SERVER_COLUMNS = (
     "server_group_id",
     "ha_peer_url",
     "agent_capabilities",
+    "applied_subnet_ids",  # #3790 — the HA partner's bundle names it
 )
 # Columns of a Subnet the bundle reads.
 _SUBNET_COLUMNS = ("network", "site_id", "vlan_ref_id", "dns_servers", "domain_name")

@@ -2606,6 +2606,7 @@ export function ApplianceTableRow({
         ) : (
           <span className="text-muted-foreground">—</span>
         )}
+        {row.state === "approved" && <K3sCertCell row={row} />}
       </td>
       <td className="px-4 py-3 text-xs text-muted-foreground">
         {relativeTime(row.last_seen_at)}
@@ -3004,6 +3005,7 @@ export function ApplianceDrilldownModal({
                   "—"
                 )}
               </dd>
+              <K3sCertDetailRows row={row} />
             </dl>
           </div>
         )}
@@ -4920,12 +4922,53 @@ export function PodLogsModal({
   );
 }
 
-// Issue #183 Phase 6 — cert-expiry chip. Colour scales with
+// #5368 — the k3s certificate expiry next to the supervisor one, in the Fleet
+// table's Cert column and in the drawer's Certificate block.
+export function K3sCertCell({ row }: { row: ApplianceRow }) {
+  if (!row.k3s_api_cert_expires_at) return null;
+  return (
+    <div className="mt-1 flex items-center gap-1">
+      <span className="text-[10px] text-muted-foreground">k3s</span>
+      <CertExpiryChip iso={row.k3s_api_cert_expires_at} />
+    </div>
+  );
+}
+
+export function K3sCertDetailRows({ row }: { row: ApplianceRow }) {
+  if (!row.k3s_api_cert_expires_at) return null;
+  return (
+    <>
+      <dt className="text-muted-foreground">k3s API cert</dt>
+      <dd>
+        {new Date(row.k3s_api_cert_expires_at).toLocaleString()}{" "}
+        <CertExpiryChip iso={row.k3s_api_cert_expires_at} />
+        {row.k3s_cert_rotate_requested_at && (
+          <span className="ml-2 text-[11px] text-muted-foreground">
+            renewal in progress
+          </span>
+        )}
+        {row.k3s_cert_rotate_last_error && (
+          <div
+            role="alert"
+            className="mt-1 text-[11px] text-rose-700 dark:text-rose-300"
+          >
+            Last renewal attempt failed:{" "}
+            <span className="font-mono">{row.k3s_cert_rotate_last_error}</span>.
+            It is retried automatically.
+          </div>
+        )}
+      </dd>
+    </>
+  );
+}
+
+// Issue #183 Phase 6 — k3s cert-expiry chip. Colour scales with
 // days-remaining: emerald > 30 d, amber 7-30 d, rose < 7 d, red on
-// already-expired. k3s rotates the cert automatically on
-// k3s.service restart so the red state is rarely reachable in
-// practice.
-function CertExpiryChip({ iso }: { iso: string }) {
+// already-expired. k3s only renews its one-year certificates when it
+// starts, so since #5368 the control plane has the supervisor renew them
+// automatically from 60 days out: amber / rose here mean that did not
+// happen (the node's last failure is shown beside it in the drawer).
+export function CertExpiryChip({ iso }: { iso: string }) {
   const expiresAt = new Date(iso);
   const now = new Date();
   const days = Math.floor(
@@ -4949,7 +4992,7 @@ function CertExpiryChip({ iso }: { iso: string }) {
   return (
     <span
       className={cn("rounded-full px-1.5 py-0.5 font-mono text-[10px]", cls)}
-      title={`k3s API server cert expires ${expiresAt.toLocaleString()}`}
+      title={`k3s API server certificate expires ${expiresAt.toLocaleString()}. Renewed automatically once it is within 60 days.`}
     >
       {label}
     </span>
