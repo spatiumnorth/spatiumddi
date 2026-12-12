@@ -6309,6 +6309,12 @@ export interface DNSView {
   forward_policy: "first" | "only" | null;
   forward_transport: "do53" | "tls";
   forward_tls_hostname: string | null;
+  /** #4728 — rebinding protection (BIND9 only): refuse recursive answers that
+   *  map a name to a private address. `deny_answer_ranges` null = the built-in
+   *  preset; `deny_answer_except_from` lists domains where it is intended. */
+  deny_answer_private: boolean;
+  deny_answer_ranges: string[] | null;
+  deny_answer_except_from: string[] | null;
   /** #3551 — set on the list when the group's estimated named memory is at
    *  80 % or more of its agents' limit. */
   memory_warning?: string | null;
