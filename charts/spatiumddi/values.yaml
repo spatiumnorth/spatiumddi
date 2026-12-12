@@ -1392,9 +1392,36 @@ dnsAgents:
   # measured with BIND 9.20, named-checkzone costs ~70 ms a zone, so 20,000
   # zones take ~23 minutes on a release without #2180's batched checks.
   # 10 s x 360 = 60 minutes. Per server: servers[].startupProbe.
+  #
+  # #5596 — the startup and readiness probes exec ``spatium-dns-ready`` (in
+  # every agent image): the agent's ``.ready`` marker, which it stamps only
+  # after THIS boot's first successful apply (for BIND9, once named also
+  # serves its RPZ policy zones), plus a correct answer from the daemon. The
+  # liveness probe stays tcp :53. All three take periodSeconds /
+  # failureThreshold / timeoutSeconds here, and per server under
+  # servers[].<probe> (deep-merged over these).
   startupProbe:
     periodSeconds: 10
     failureThreshold: 360
+    timeoutSeconds: 5
+  readinessProbe:
+    periodSeconds: 10
+    failureThreshold: 3
+    timeoutSeconds: 5
+  livenessProbe:
+    initialDelaySeconds: 30
+    periodSeconds: 30
+    failureThreshold: 3
+    timeoutSeconds: 1
+  # #5596 — shutdown and rollout pacing. A pod sleeps ``preStopSleepSeconds``
+  # (0 disables it) while Service endpoint removal propagates, then SIGTERM
+  # stops the daemon cleanly (``rndc stop`` / SIGTERM) inside the rest of
+  # ``terminationGracePeriodSeconds``; ``minReadySeconds`` holds a rolling
+  # update on each new pod that long before it replaces the next. Each is
+  # overridable per server under servers[].
+  preStopSleepSeconds: 15
+  terminationGracePeriodSeconds: 45
+  minReadySeconds: 15
   # Agent Services default to ClusterIP (#3229): set servers[].service.type
   # to LoadBalancer (MetalLB / cloud LB) or NodePort to reach DNS from
   # clients. k3s's bundled servicelb breaks the node's own resolver on :53;

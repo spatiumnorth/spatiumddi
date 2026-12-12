@@ -392,6 +392,24 @@ dns:
   startupProbe:
     periodSeconds: 10
     failureThreshold: 360
+    timeoutSeconds: 5
+  # #5596 — startup and readiness exec ``spatium-dns-ready``: the agent's
+  # ``.ready`` marker (cleared at agent start, stamped only after this boot's
+  # first successful apply; BIND9 also waits for the RPZ policy zones to load)
+  # plus a correct reply from the daemon. Liveness stays tcp :53.
+  readinessProbe:
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    failureThreshold: 3
+    timeoutSeconds: 5
+  # #5596 — shutdown / rollout pacing for the three DNS DaemonSets. The pod
+  # sleeps ``preStopSleepSeconds`` (0 disables) while endpoint removal
+  # propagates, then SIGTERM stops the daemon cleanly within the rest of
+  # ``terminationGracePeriodSeconds``; ``minReadySeconds`` holds a rolling
+  # update on each new pod that long before the next node's pod is replaced.
+  preStopSleepSeconds: 15
+  terminationGracePeriodSeconds: 45
+  minReadySeconds: 15
 
 # Observer — placeholder for future metrics / log shipper role. No
 # service container in Phase 2; this just lets the supervisor pre-

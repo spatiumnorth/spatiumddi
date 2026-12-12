@@ -386,6 +386,10 @@ subcharts verbatim — any option those charts accept works here. See:
 | `dnsAgents.enabled` | `false` |  |
 | `dnsAgents.image.repository` | `ghcr.io/spatiumnorth/dns-bind9` | Default image (BIND9 flavor) |
 | `dnsAgents.flavors.powerdns.repository` | `ghcr.io/spatiumnorth/dns-powerdns` | Per-flavor image override (issue #127) |
+| `dnsAgents.readinessProbe` / `livenessProbe` / `startupProbe` | exec `spatium-dns-ready` / tcp :53 / exec `spatium-dns-ready` | #5596: readiness and startup need the agent's `.ready` marker (this boot's first apply; BIND9 also waits for the RPZ policy zones) AND a correct reply from the daemon. Each takes `periodSeconds` / `failureThreshold` / `timeoutSeconds` (liveness also `initialDelaySeconds`), per server under `servers[].<probe>` |
+| `dnsAgents.preStopSleepSeconds` | `15` | #5596: sleep before SIGTERM while Service endpoint removal propagates; `0` disables. Per server: `servers[].preStopSleepSeconds` |
+| `dnsAgents.terminationGracePeriodSeconds` | `45` | #5596: the agent stops the daemon cleanly on SIGTERM inside this budget (minus the preStop sleep). Per server too |
+| `dnsAgents.minReadySeconds` | `15` | #5596: a rolling update holds on each new pod this long before replacing the next. Per server too |
 | `dnsAgents.flavors.technitium.repository` | `ghcr.io/spatiumnorth/dns-technitium` | Per-flavor image override |
 | `dnsAgents.agentKey.existingSecret` | `""` | Carries `DNS_AGENT_KEY` (shared between flavors). Unset (and no `value`) = the chart generates `<fullname>-agent-keys` once and keeps it across upgrades (#4648); the api and worker always get the key, so appliance agent nodes can join with no in-cluster agents |
 | `dnsAgents.prefixWithFullname` | `false` | #3209 — name the StatefulSet and Services `<fullname>-dns-<flavor>-<name>` instead of `dns-<flavor>-<name>`. Flipping it on a live install recreates the StatefulSet with new PVCs; see [upgrade note](#agent-object-names-3209) |
