@@ -41,6 +41,7 @@ from app.services.looking_glass import ipam_link
 from app.services.looking_glass.config_bundle import build_lg_config_bundle
 from app.services.looking_glass.reachability import multicast_bgp_reachability
 from app.services.looking_glass.routes_ingest import ingest_routes
+from app.tasks import looking_glass as lg_tasks
 from app.tasks.looking_glass import _reresolve_route_links_async
 
 # ── helpers ────────────────────────────────────────────────────────────
@@ -726,6 +727,74 @@ async def test_reresolve_sweep_applies_vrf_rt_match(db_session: AsyncSession) ->
 
     await db_session.refresh(row)
     assert row.matched_vrf_id == vrf.id
+
+
+@pytest.mark.asyncio
+async def test_reresolve_sweep_converges_across_batches(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5426: with a tiny batch size every route is still re-resolved, and a
+    second pass is a no-op (idempotent)."""
+    monkeypatch.setattr(lg_tasks, "RERESOLVE_BATCH_SIZE", 3)
+    col = await _make_collector(db_session)
+    peer = await _make_peer(db_session, col)
+    await ingest_routes(
+        db_session,
+        peer,
+        [
+            _route(f"10.40.{i}.0/24", origin_asn=65001, ext_communities=["65007:1"])
+            for i in range(8)
+        ],
+        snapshot=True,
+    )
+    vrf = await _make_vrf(db_session, import_targets=["65007:1"])
+    await db_session.commit()
+
+    stats = await _reresolve_route_links_async()
+    assert stats == {"checked": 8, "changed": 8}
+    rows = (
+        (await db_session.execute(select(BGPLGRoute).where(BGPLGRoute.peer_id == peer.id)))
+        .scalars()
+        .all()
+    )
+    for r in rows:
+        await db_session.refresh(r)
+    assert len(rows) == 8
+    assert all(r.matched_vrf_id == vrf.id for r in rows)
+    assert await _reresolve_route_links_async() == {"checked": 8, "changed": 0}
+
+
+@pytest.mark.asyncio
+async def test_reresolve_sweep_selects_are_limit_bounded(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5426: every route SELECT the sweep issues carries a LIMIT of the batch
+    size (never one load-all), so memory is independent of table size."""
+    monkeypatch.setattr(lg_tasks, "RERESOLVE_BATCH_SIZE", 2)
+    col = await _make_collector(db_session)
+    peer = await _make_peer(db_session, col)
+    await ingest_routes(
+        db_session,
+        peer,
+        [_route(f"10.50.{i}.0/24", origin_asn=65001) for i in range(5)],
+        snapshot=True,
+    )
+    await db_session.commit()
+
+    limits: list[int | None] = []
+    real_execute = AsyncSession.execute
+
+    async def spy(self, stmt, *a, **kw):  # type: ignore[no-untyped-def]
+        if "bgp_lg_route" in str(stmt) and str(stmt).lstrip().upper().startswith("SELECT"):
+            lim = getattr(stmt, "_limit", None)
+            limits.append(lim)
+        return await real_execute(self, stmt, *a, **kw)
+
+    monkeypatch.setattr(AsyncSession, "execute", spy)
+    stats = await _reresolve_route_links_async()
+    assert stats["checked"] == 5
+    assert limits == [2, 2, 2, 2]  # pages of 2, 2, 1, then the empty terminator
+    assert all(lim == 2 for lim in limits)
 
 
 @pytest.mark.asyncio
