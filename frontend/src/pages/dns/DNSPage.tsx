@@ -101,6 +101,7 @@ import { cascadeList } from "@/lib/delete-cascade";
 import { ConfirmDestroyModal } from "./ConfirmDestroyModal";
 import { DeleteZoneDialog, BulkDeleteZonesDialog } from "./ZoneDeleteDialogs";
 import { DriftView } from "./DriftView";
+import { DelegationView } from "./DelegationView";
 import {
   CertsCompactTable,
   TLSStatePill,
@@ -4826,7 +4827,7 @@ export function MoveZoneModal({
 
 // Sub-tabs on the zone detail surface. Mirrored in the ``subtab`` URL param
 // (``records`` is the default and is left out of the URL entirely).
-type ZoneSubtab = "records" | "pools" | "certs" | "drift";
+type ZoneSubtab = "records" | "pools" | "certs" | "drift" | "delegation";
 
 // Matches BULK_DELETE_RECORDS_MAX server-side. A selection larger than this
 // is split, and each call is its own trash batch — the confirm copy says so.
@@ -5226,7 +5227,9 @@ export function ZoneDetailView({
         ? "certs"
         : subtabParam === "drift"
           ? "drift"
-          : "records";
+          : subtabParam === "delegation"
+            ? "delegation"
+            : "records";
   const [zoneView, _setZoneView] = useState<ZoneSubtab>(initialSubtab);
   const zoneTabsId = useId();
   const setZoneView = (v: ZoneSubtab) => {
@@ -5800,6 +5803,20 @@ export function ZoneDetailView({
           >
             Drift
           </button>
+          <button
+            type="button"
+            {...tabProps(zoneTabsId, "delegation", zoneView === "delegation")}
+            onClick={() => setZoneView("delegation")}
+            title="Compare what the parent zone publishes (NS, glue, DS) with what this zone serves"
+            className={
+              "border-b-2 px-3 py-2 text-xs font-medium transition-colors " +
+              (zoneView === "delegation"
+                ? "border-primary text-foreground"
+                : "border-transparent text-muted-foreground hover:text-foreground")
+            }
+          >
+            Delegation
+          </button>
         </div>
       )}
 
@@ -5812,6 +5829,10 @@ export function ZoneDetailView({
           expensive per-server AXFR fan-out isn't fired on every zone open. */}
       {!isForward && !zone.tailscale_tenant_id && zoneView === "drift" && (
         <DriftView group={group} zone={zone} />
+      )}
+
+      {!isForward && !zone.tailscale_tenant_id && zoneView === "delegation" && (
+        <DelegationView group={group} zone={zone} />
       )}
 
       {/* Certificates sub-view */}

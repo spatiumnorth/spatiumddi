@@ -3950,3 +3950,47 @@ A zone in the Trash, a paused server, a server in maintenance or being removed,
 and a report older than 30 minutes are never evaluated (a silent agent is
 `server_unreachable`'s). Restoring the zone resumes evaluation; purging it
 deletes its rows and closes its alerts.
+
+## 25. Delegation health (issue #4736)
+
+A zone can be served correctly and still be unreachable because the delegation
+above it is wrong: the parent's NS set names a retired server, glue points at an
+old address, the parent and the zone's own apex NS disagree, or the parent
+publishes a DS the zone no longer signs with. `delegation.py` computes the
+records a delegation should hold when you create it; the delegation health check
+re-compares them afterwards.
+
+**What is compared.** What the parent publishes (NS set, glue, DS) against what
+the zone serves (apex NS, the addresses of its in-zone NS names, the DS the
+signer reported, #49). Findings: `lame` (a parent nameserver that does not
+answer authoritatively for the zone), `ns_mismatch`, `glue_missing`,
+`glue_mismatch`, `single_ns` (warning), `ds_mismatch`, `ds_stale` (the parent
+holds a DS for an unsigned zone), `ds_missing` (warning), `no_delegation`.
+Status is `unhealthy` when any finding is an error, `warning` when only
+warnings, `healthy` otherwise. `skipped` (nothing to compare: no parent, a
+secondary / stub zone, a public zone with the lookup off) and `error` are
+never read as healthy, and never raise the alert.
+
+**Where the parent's side comes from.** A zone whose parent is a primary zone in
+the same server group and view is compared against that parent's own records,
+and its nameservers are probed (an SOA query, recursion off, must come back with
+the AA bit): no traffic leaves the install. A zone with no parent in the group
+whose name the scope classifier (section 22) calls `public` is looked up in the
+public DNS: a recursive resolver finds the parent's nameservers, which are then
+asked for the delegation. That is an outbound connection, so it has its own
+switch, off by default, listed in [PRIVACY.md](../PRIVACY.md). Private, reverse
+and undelegated names are never looked up. An address that sits in an IPAM
+subnet marked do-not-probe (#722) is not probed.
+
+**Switches** (Settings, DNS, **Delegation health**): the scheduled sweep
+(`dns_delegation_check_enabled`, every six hours, skipped in platform
+maintenance mode) and the public lookup (`dns_delegation_public_lookup_enabled`).
+Each query has a 3 s timeout, a zone gets 40 s in all, and a sweep stops after 20
+minutes and starts with the stalest zones next time.
+
+**Where it shows.** Zone detail, **Delegation** (with Check now); the
+**Delegation health** list under DNS; `GET /api/v1/dns/delegation-health`,
+`GET` and `POST .../zones/{zid}/delegation-health[/check]`; and the
+`find_dns_delegation_health` Copilot tool (it reads the stored result and sends
+nothing). The alert `dns_delegation_unhealthy` (seeded **disabled**) raises one
+event per zone: critical for an error finding, warning for a lone warning.

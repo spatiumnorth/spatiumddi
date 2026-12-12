@@ -239,6 +239,7 @@ celery_app = SpatiumCelery(
         "app.tasks.acme",
         "app.tasks.tls_certs",
         "app.tasks.dnsbl_sweep",
+        "app.tasks.dns_delegation_check",
         "app.tasks.schema_check",
         "app.tasks.wol_scheduler",
         "app.tasks.wol_calendar",
@@ -346,6 +347,7 @@ celery_app.conf.update(
         "app.tasks.upgrade_image_reclaim.*": {"queue": "default"},
         "app.tasks.upgrade_orchestrator.*": {"queue": "default"},
         "app.tasks.dnsbl_sweep.*": {"queue": "default"},
+        "app.tasks.dns_delegation_check.*": {"queue": "default"},
         # #1111 — DNS agent bundle renders. Their own queue so a 30–60 s
         # render of a million-row group never sits in front of the
         # latency-bound ipam/dns/dhcp work, and so an operator can give
@@ -656,6 +658,14 @@ celery_app.conf.update(
         "dnsbl-daily-sweep": {
             "task": "app.tasks.dnsbl_sweep.sweep_dnsbl",
             "schedule": crontab(hour=4, minute=30),
+        },
+        # DNS delegation health (#4736): compare each zone's parent NS / glue /
+        # DS with what the zone serves. Gated inside the task on core.dns, the
+        # ``dns_delegation_check_enabled`` switch (default off) and maintenance
+        # mode; the public-DNS lookup has its own opt-in.
+        "dns-delegation-check": {
+            "task": "app.tasks.dns_delegation_check.sweep_delegation_checks",
+            "schedule": crontab(hour="*/6", minute=17),
         },
         # Daily at 05:00 UTC (also once at beat start), check GitHub for the latest release tag. Gated
         # on ``PlatformSettings.github_release_check_enabled`` — so

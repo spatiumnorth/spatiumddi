@@ -85,6 +85,45 @@ class DNSServerZoneState(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
 
 
+class DNSDelegationCheck(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    """The latest delegation health check of one zone (#4736).
+
+    A zone can be served correctly and still be unreachable because what its
+    parent publishes (NS set, glue, DS) is wrong. One row per zone, replaced
+    by each check, cascading with the zone.
+
+    ``status`` is ``healthy`` | ``warning`` | ``unhealthy`` | ``skipped`` |
+    ``error``. ``skipped`` means there was nothing to compare against (no
+    parent in the group, or a public parent and the outbound lookup is off)
+    and says so in ``summary``; it is never read as healthy. ``findings`` is a
+    list of ``{code, severity, subject, message}``. ``source`` is where the
+    parent's side came from: ``group`` (the parent zone in the same server
+    group) or ``public`` (the parent's own nameservers).
+    """
+
+    __tablename__ = "dns_delegation_check"
+    __table_args__ = (
+        UniqueConstraint("zone_id", name="uq_dns_delegation_check_zone"),
+        Index("ix_dns_delegation_check_status", "status"),
+    )
+
+    zone_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("dns_zone.id", ondelete="CASCADE"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    source: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    parent_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    summary: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    findings: Mapped[list] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=sa_text("'[]'::jsonb")
+    )
+    parent_ns: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    child_ns: Mapped[list | None] = mapped_column(JSONB, nullable=True)
+    checked_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
 class DNSSecondaryZoneState(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     """What one secondary's own daemon says about one secondary zone (#4732).
 

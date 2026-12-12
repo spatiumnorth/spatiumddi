@@ -633,6 +633,10 @@ RULE_TYPE_DNS_POOL_HEALTH_STALE = "dns_pool_health_stale"
 # the SOA refresh, or the copy expires within the window. Both ship disabled.
 RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED = "dns_secondary_transfer_failed"
 RULE_TYPE_DNS_SECONDARY_ZONE_STALE = "dns_secondary_zone_stale"
+# Issue #4736 — the delegation a zone's parent publishes (NS, glue, DS) no
+# longer matches what the zone serves, or a parent nameserver is lame. One
+# event per zone, from the stored scheduled-check result.
+RULE_TYPE_DNS_DELEGATION_UNHEALTHY = "dns_delegation_unhealthy"
 
 # Issue #4545 — a syslog forward target that opted into the DNS query log or
 # the DHCP activity log dropped entries because its collector could not keep up
@@ -855,6 +859,7 @@ RULE_TYPES = frozenset(
         RULE_TYPE_DNS_POOL_HEALTH_STALE,
         RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED,
         RULE_TYPE_DNS_SECONDARY_ZONE_STALE,
+        RULE_TYPE_DNS_DELEGATION_UNHEALTHY,
         RULE_TYPE_LOG_FORWARD_DROPPING,
         RULE_TYPE_DNSSEC_MULTI_SIGNER,
         RULE_TYPE_NODE_PRESSURE,
@@ -5009,6 +5014,41 @@ async def _matching_dns_secondary_zone_stale_subjects(
     return matches
 
 
+async def _matching_dns_delegation_unhealthy_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+    now: datetime | None = None,
+) -> list[tuple[str, str, str, str | None]]:
+    """``dns_delegation_unhealthy`` — one event per zone whose latest delegation
+    check found a problem (#4736). Delegation errors (a lame nameserver, an NS
+    or glue mismatch, a DS the zone does not sign with) are critical; a lone
+    warning (a single-NS delegation, a DS not yet published) is a warning.
+    ``skipped`` and ``error`` results never fire: they say nothing was compared.
+    """
+    from app.models.dns import DNSDelegationCheck, DNSZone  # noqa: PLC0415
+
+    rows = (
+        await db.execute(
+            select(DNSDelegationCheck, DNSZone)
+            .join(DNSZone, DNSZone.id == DNSDelegationCheck.zone_id)
+            .where(DNSDelegationCheck.status.in_(("unhealthy", "warning")))
+        )
+    ).all()
+    matches: list[tuple[str, str, str, str | None]] = []
+    for chk, zone in rows:
+        bad = [f for f in chk.findings or [] if f.get("severity") in ("error", "warning")]
+        detail = " ".join(str(f.get("message", "")) for f in bad[:3])
+        matches.append(
+            (
+                str(zone.id),
+                zone.name,
+                f"Delegation of '{zone.name.rstrip('.')}' is unhealthy: {detail}".strip(),
+                "critical" if chk.status == "unhealthy" else "warning",
+            )
+        )
+    return matches
+
+
 def _daemon_degraded_source_text(reason: str) -> str:
     """The closing sentences of an ``agent_daemon_degraded`` message, worded by
     who actually reported (#2962). The agent's own report is the only case in
@@ -7435,6 +7475,40 @@ async def seed_dns_secondary_alert_rules() -> None:
         await session.commit()
 
 
+async def seed_dns_delegation_alert_rule() -> None:
+    """Seed the #4736 rule, DISABLED by default.
+
+    It reads the stored result of the scheduled delegation check, which is
+    itself off until the operator turns it on, so the rule has nothing to say
+    on a fresh install. Keyed on ``name``; one the operator renamed or
+    enabled is never overridden.
+    """
+    from app.db import AsyncSessionLocal  # noqa: PLC0415
+    from app.models.alerts import AlertRule  # noqa: PLC0415
+
+    name = "DNS delegation unhealthy"
+    async with AsyncSessionLocal() as session:
+        if await session.scalar(select(AlertRule).where(AlertRule.name == name)) is None:
+            session.add(
+                AlertRule(
+                    name=name,
+                    description=(
+                        "Fires for each zone whose parent's delegation no longer matches what "
+                        "the zone serves: a lame nameserver, parent and zone NS sets that "
+                        "differ, missing or stale glue, or a DS the zone does not sign with. "
+                        "Resolves when the next scheduled check passes."
+                    ),
+                    rule_type=RULE_TYPE_DNS_DELEGATION_UNHEALTHY,
+                    severity="warning",
+                    enabled=False,
+                    notify_syslog=True,
+                    notify_webhook=True,
+                    notify_smtp=False,
+                )
+            )
+            await session.commit()
+
+
 async def seed_agent_daemon_degraded_alert_rule() -> None:
     """Seed the #1067 rule, ENABLED by default.
 
@@ -8981,6 +9055,7 @@ _RULE_TYPE_MODULE: dict[str, str] = {
     RULE_TYPE_DNS_POOL_HEALTH_STALE: "core.dns",
     RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED: "core.dns",
     RULE_TYPE_DNS_SECONDARY_ZONE_STALE: "core.dns",
+    RULE_TYPE_DNS_DELEGATION_UNHEALTHY: "core.dns",
     RULE_TYPE_VOICE_LEASE_COUNT_BELOW: "core.dhcp",
     RULE_TYPE_STALE_RESERVATION: "core.dhcp",
     RULE_TYPE_UNKNOWN_MAC_IN_STATIC_RANGE: "core.dhcp",
@@ -9399,6 +9474,10 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                 zone_stale = await _matching_dns_secondary_zone_stale_subjects(db, rule, now)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in zone_stale]
                 subject_type = "dns_secondary_zone"
+            elif rule.rule_type == RULE_TYPE_DNS_DELEGATION_UNHEALTHY:
+                deleg = await _matching_dns_delegation_unhealthy_subjects(db, rule, now)
+                matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in deleg]
+                subject_type = "dns_zone"
             elif rule.rule_type == RULE_TYPE_AGENT_CONFIG_REJECTED:
                 rejected = await _matching_agent_config_rejected_subjects(db, rule)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in rejected]
