@@ -101,14 +101,9 @@ def _select_driver(cfg: AgentConfig) -> DriverBase:
     raise RuntimeError(f"Unknown driver: {cfg.driver}")
 
 
-def stop_timeout_seconds() -> float:
-    """How long a SIGTERM drain may wait for the daemon (``DNS_STOP_TIMEOUT_SECONDS``,
-    default 25 s: the charts' 60 s grace period minus the 25 s preStop sleep,
-    with a margin)."""
-    try:
-        return max(1.0, float(os.environ.get("DNS_STOP_TIMEOUT_SECONDS", "25")))
-    except ValueError:
-        return 25.0
+class _StopRequested(BaseException):
+    """Raised by the signal handler to break the main loop's tick (BaseException
+    so no ``except Exception`` between here and ``run`` swallows it)."""
 
 
 def run(cfg: AgentConfig) -> int:
@@ -217,6 +212,7 @@ def run(cfg: AgentConfig) -> int:
         t.start()
 
     stopping = threading.Event()
+    in_loop = [False]
 
     def _sig(_signum, _frame):  # noqa: ANN001
         log.info("dns_agent_signal_received")
@@ -231,6 +227,10 @@ def run(cfg: AgentConfig) -> int:
             rndc_status.stop()
         if ingest is not None:
             ingest.stop()
+        if in_loop[0]:
+            # Wake the main thread out of its 1 s tick (a signal handler runs
+            # in the main thread): exit now instead of up to a second later.
+            raise _StopRequested()
 
     signal.signal(signal.SIGTERM, _sig)
     signal.signal(signal.SIGINT, _sig)
@@ -265,126 +265,133 @@ def run(cfg: AgentConfig) -> int:
     up_since: float | None = None
     waiting = False
     waiting_ticks = 0
-    while not stopping.is_set():
-        time.sleep(1.0)
-        # A stop requested during the tick (SIGTERM / SIGINT: a DaemonSet
-        # rollout, a scale-down, an operator) has already stopped every
-        # worker thread through ``_sig`` and may have taken the daemon with
-        # it. Whatever the checks below would find dead now died because we
-        # were told to stop — take the designed exit, not the crash exits,
-        # so the container's last state reads 0 rather than "thread died"
-        # / "daemon exited" (#1056: every rollout ended the old container
-        # with exit 2 and a dns_agent_thread_died in its log).
-        if stopping.is_set():
-            break
-        # #5596 — an applied boot whose serving check timed out keeps trying
-        # here, so a control plane that is down (no further apply to retry on)
-        # does not leave a pod that serves from its cache NotReady for ever.
-        syncer.retry_ready_marker()
-        # #1402 — no verdict while the driver restarts its own daemon (PowerDNS
-        # re-reading a changed pdns.conf): mid-restart the old daemon is gone
-        # while ``daemon_pid`` still names it, then ``daemon_pid`` is cleared
-        # before the new spawn, and those read as a death and as a deferred
-        # start. The restart is bounded (stop timeout, spawn wait, API wait),
-        # and a daemon it fails to bring up is judged on the next tick.
-        if cfg.driver in daemon_managed_drivers and not driver.daemon_restarting():
-            if driver.daemon_running():
-                if waiting:
-                    log.info(
-                        "dns_daemon_launched_after_deferred_start",
-                        driver=cfg.driver,
-                        waited_s=round(time.monotonic() - loop_started, 1),
-                    )
-                    waiting = False
-                    waiting_ticks = 0
-                    _clear_deferred_status(heartbeat, oom)
-                # #1725 — the OOM record clears only once the daemon has stayed
-                # up longer than a crash loop's back-off.
-                if up_since is None:
-                    up_since = time.monotonic()
-                elif oom.record and time.monotonic() - up_since >= STABLE_SECONDS:
-                    log.info("dns_daemon_oom_record_cleared", stable_s=STABLE_SECONDS)
-                    oom.clear()
-                    if is_oom_status(heartbeat.daemon_status):
+    in_loop[0] = True
+    try:
+        while not stopping.is_set():
+            time.sleep(1.0)
+            # A stop requested during the tick (SIGTERM / SIGINT: a DaemonSet
+            # rollout, a scale-down, an operator) has already stopped every
+            # worker thread through ``_sig`` and may have taken the daemon with
+            # it. Whatever the checks below would find dead now died because we
+            # were told to stop — take the designed exit, not the crash exits,
+            # so the container's last state reads 0 rather than "thread died"
+            # / "daemon exited" (#1056: every rollout ended the old container
+            # with exit 2 and a dns_agent_thread_died in its log).
+            if stopping.is_set():
+                break
+            # #5596 — an applied boot whose serving check timed out keeps trying
+            # here, so a control plane that is down (no further apply to retry on)
+            # does not leave a pod that serves from its cache NotReady for ever.
+            syncer.retry_ready_marker()
+            # #1402 — no verdict while the driver restarts its own daemon (PowerDNS
+            # re-reading a changed pdns.conf): mid-restart the old daemon is gone
+            # while ``daemon_pid`` still names it, then ``daemon_pid`` is cleared
+            # before the new spawn, and those read as a death and as a deferred
+            # start. The restart is bounded (stop timeout, spawn wait, API wait),
+            # and a daemon it fails to bring up is judged on the next tick.
+            if cfg.driver in daemon_managed_drivers and not driver.daemon_restarting():
+                if driver.daemon_running():
+                    if waiting:
+                        log.info(
+                            "dns_daemon_launched_after_deferred_start",
+                            driver=cfg.driver,
+                            waited_s=round(time.monotonic() - loop_started, 1),
+                        )
+                        waiting = False
+                        waiting_ticks = 0
+                        _clear_deferred_status(heartbeat, oom)
+                    # #1725 — the OOM record clears only once the daemon has stayed
+                    # up longer than a crash loop's back-off.
+                    if up_since is None:
+                        up_since = time.monotonic()
+                    elif oom.record and time.monotonic() - up_since >= STABLE_SECONDS:
+                        log.info("dns_daemon_oom_record_cleared", stable_s=STABLE_SECONDS)
+                        oom.clear()
+                        if is_oom_status(heartbeat.daemon_status):
+                            heartbeat.daemon_status = {"status": "ok"}
+                    # #1067 — a daemon that is up, and about which nothing else has
+                    # been said, is ``ok``. Until now a normal boot (rendered config
+                    # present, ``named`` started at once) left ``daemon_status`` as
+                    # the empty dict for the life of the process, so the heartbeat
+                    # carried ``daemon: {}`` and the control plane, which now keeps
+                    # the state, could only read UNKNOWN for a healthy server. Only
+                    # the empty dict is filled: a verdict the sync loop set
+                    # (``degraded`` on a failed apply) is its to clear.
+                    if not heartbeat.daemon_status:
                         heartbeat.daemon_status = {"status": "ok"}
-                # #1067 — a daemon that is up, and about which nothing else has
-                # been said, is ``ok``. Until now a normal boot (rendered config
-                # present, ``named`` started at once) left ``daemon_status`` as
-                # the empty dict for the life of the process, so the heartbeat
-                # carried ``daemon: {}`` and the control plane, which now keeps
-                # the state, could only read UNKNOWN for a healthy server. Only
-                # the empty dict is filled: a verdict the sync loop set
-                # (``degraded`` on a failed apply) is its to clear.
-                if not heartbeat.daemon_status:
-                    heartbeat.daemon_status = {"status": "ok"}
-            elif driver.daemon_launched():
-                # The stop check above closes the 1 s sleep, not the checks
-                # themselves: ``_sig`` runs between bytecodes, so a SIGTERM
-                # that lands inside ``daemon_running()`` (a rollout that took
-                # named first) arrives here with the daemon gone and the stop
-                # already requested. A stop is a stop, whenever it lands.
-                # The restart check above ran before these reads, so a restart
-                # can have begun since (the old pid is what died) or finished
-                # since (a new daemon is up). Ask again before calling it a
-                # death.
-                if not stopping.is_set() and not (
-                    driver.daemon_restarting() or driver.daemon_running()
-                ):
-                    log.error("dns_daemon_exited", driver=cfg.driver)
-                    # #2019 — the agent outlived the daemon: a watched death,
-                    # the evidence a bundle needs before it is quarantined
-                    # (an unexplained end of the whole process is not).
-                    # #3552 — and whether the OOM killer did it, so the
-                    # restarted agent names it on the apply verdict too (the
-                    # cgroup counter does not survive the container restart).
-                    oom_killed = oom.fired()
-                    syncer.note_daemon_death(oom_killed=oom_killed)
-                    if oom_killed:
-                        # Persisted before the exit, so the restarted agent
-                        # reports it (#1725).
-                        oom.note_daemon_killed()
-                    return 2
-            elif driver.daemon_restarting():
-                pass  # ``daemon_pid`` cleared mid-restart: not a deferred start
-            else:
-                if not waiting:
-                    waiting = True
-                    # #2019 — a start the sync loop deferred on purpose (the
-                    # cached bundle held back after the daemon died on it)
-                    # already carries the reason; "no bundle yet" would hide it.
-                    reason = str(heartbeat.daemon_status.get("reason") or "")
-                    if not reason.startswith("config_apply_"):
-                        heartbeat.daemon_status = dict(DEFERRED_DAEMON_STATUS)
-                waiting_ticks += 1
-                if wait_log_due(waiting_ticks):
-                    log.info(
-                        "dns_daemon_start_deferred_waiting",
-                        driver=cfg.driver,
-                        waited_s=round(time.monotonic() - loop_started, 1),
-                        note="start_daemon spawned nothing (no rendered config yet); "
-                        "the sync loop launches the daemon after the first bundle",
-                    )
-        # If any critical thread died, exit so the container orchestrator
-        # restarts us. A 401/404 is not a death: the sync and heartbeat
-        # threads re-register in process (#2052), so the daemon serving from
-        # cache is never taken down for one.
-        dead = [t.name for t in threads if not t.is_alive()]
-        if dead and not stopping.is_set():
-            log.error("dns_agent_thread_died", threads=dead)
-            # #2019 — the agent chose this exit; whatever bundle is still
-            # settling did not kill the daemon, so it is not counted as a death.
-            syncer.note_orderly_exit()
-            return 2
+                elif driver.daemon_launched():
+                    # The stop check above closes the 1 s sleep, not the checks
+                    # themselves: ``_sig`` runs between bytecodes, so a SIGTERM
+                    # that lands inside ``daemon_running()`` (a rollout that took
+                    # named first) arrives here with the daemon gone and the stop
+                    # already requested. A stop is a stop, whenever it lands.
+                    # The restart check above ran before these reads, so a restart
+                    # can have begun since (the old pid is what died) or finished
+                    # since (a new daemon is up). Ask again before calling it a
+                    # death.
+                    if not stopping.is_set() and not (
+                        driver.daemon_restarting() or driver.daemon_running()
+                    ):
+                        log.error("dns_daemon_exited", driver=cfg.driver)
+                        # #2019 — the agent outlived the daemon: a watched death,
+                        # the evidence a bundle needs before it is quarantined
+                        # (an unexplained end of the whole process is not).
+                        # #3552 — and whether the OOM killer did it, so the
+                        # restarted agent names it on the apply verdict too (the
+                        # cgroup counter does not survive the container restart).
+                        oom_killed = oom.fired()
+                        syncer.note_daemon_death(oom_killed=oom_killed)
+                        if oom_killed:
+                            # Persisted before the exit, so the restarted agent
+                            # reports it (#1725).
+                            oom.note_daemon_killed()
+                        return 2
+                elif driver.daemon_restarting():
+                    pass  # ``daemon_pid`` cleared mid-restart: not a deferred start
+                else:
+                    if not waiting:
+                        waiting = True
+                        # #2019 — a start the sync loop deferred on purpose (the
+                        # cached bundle held back after the daemon died on it)
+                        # already carries the reason; "no bundle yet" would hide it.
+                        reason = str(heartbeat.daemon_status.get("reason") or "")
+                        if not reason.startswith("config_apply_"):
+                            heartbeat.daemon_status = dict(DEFERRED_DAEMON_STATUS)
+                    waiting_ticks += 1
+                    if wait_log_due(waiting_ticks):
+                        log.info(
+                            "dns_daemon_start_deferred_waiting",
+                            driver=cfg.driver,
+                            waited_s=round(time.monotonic() - loop_started, 1),
+                            note="start_daemon spawned nothing (no rendered config yet); "
+                            "the sync loop launches the daemon after the first bundle",
+                        )
+            # If any critical thread died, exit so the container orchestrator
+            # restarts us. A 401/404 is not a death: the sync and heartbeat
+            # threads re-register in process (#2052), so the daemon serving from
+            # cache is never taken down for one.
+            dead = [t.name for t in threads if not t.is_alive()]
+            if dead and not stopping.is_set():
+                log.error("dns_agent_thread_died", threads=dead)
+                # #2019 — the agent chose this exit; whatever bundle is still
+                # settling did not kill the daemon, so it is not counted as a death.
+                syncer.note_orderly_exit()
+                return 2
+    except _StopRequested:
+        # SIGTERM / SIGINT interrupted the tick: leave now, not up to 1 s later.
+        pass
 
     syncer.note_orderly_exit()
-    # #5596 — a requested stop drains the daemon instead of leaving it to be
-    # SIGKILLed with the container. Bounded to fit inside the pod's grace
-    # period (the chart's preStop sleep comes out of the same budget).
-    if driver.daemon_running():
-        if driver.stop_daemon(stop_timeout_seconds()):
-            log.info("dns_daemon_stopped", driver=cfg.driver)
-        else:
-            log.warning("dns_daemon_stop_timed_out", driver=cfg.driver)
+    # #5596 — a requested stop does NOT stop the daemon. named / pdns / dotnet
+    # stop answering within ~0.3 s of a stop request, but the pod stays the
+    # Service endpoint (and MetalLB keeps the address) until the CONTAINER
+    # exits, 1.5-3 s later: every restart then lost queries in that gap. So
+    # the agent just exits promptly and the daemon keeps answering until the
+    # container is torn down and the kernel kills it with the container.
+    # tini (no -g) signals only its child, the agent (the entrypoint execs
+    # it); the daemon is the agent's child and is never signalled. Its state
+    # is safe: zones are re-rendered from the bundle and DDNS journals survive
+    # a kill. ``stop_daemon`` stays on the drivers for any other caller.
     log.info("dns_agent_exiting")
     return 0
 

@@ -1418,8 +1418,11 @@ dnsAgents:
     timeoutSeconds: 1
   # #5596 — shutdown and rollout pacing. A pod sleeps ``preStopSleepSeconds``
   # (0 disables it) while Service endpoint removal propagates, then SIGTERM
-  # stops the daemon cleanly (``rndc stop`` / SIGTERM) inside the rest of
-  # ``terminationGracePeriodSeconds``; ``minReadySeconds`` holds a rolling
+  # makes the agent exit at once WITHOUT stopping the daemon: named / pdns /
+  # dotnet stop answering within ~0.3 s of a stop request but the pod stays the
+  # endpoint until the container exits, so the daemon keeps answering until the
+  # container is torn down (zones are re-rendered, DDNS journals survive).
+  # ``terminationGracePeriodSeconds`` is the hard cap; ``minReadySeconds`` holds a rolling
   # update on each new pod that long before it replaces the next. Each is
   # overridable per server under servers[].
   # Sized for MetalLB BGP: route withdrawal converged in about 20 s when measured,
@@ -1428,6 +1431,10 @@ dnsAgents:
   preStopSleepSeconds: 25
   terminationGracePeriodSeconds: 60
   minReadySeconds: 15
+  # #5596 — CPU: with a large RPZ (hundreds of thousands of entries) a low CPU
+  # limit stalls named during RPZ updates (measured at 300m: freezes of 4-27 s;
+  # at 1 CPU: none). Give DNS agents (servers[].resources) at least 1 CPU, or
+  # no CPU limit.
   # Agent Services default to ClusterIP (#3229): set servers[].service.type
   # to LoadBalancer (MetalLB / cloud LB) or NodePort to reach DNS from
   # clients. k3s's bundled servicelb breaks the node's own resolver on :53;

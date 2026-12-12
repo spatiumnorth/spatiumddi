@@ -138,8 +138,10 @@ class DriverBase(ABC):
         return True
 
     def stop_daemon(self, timeout_s: float = 30.0) -> bool:
-        """Stop the daemon cleanly on SIGTERM instead of leaving it to be
-        SIGKILLed (#5596). Returns True once it is gone, within ``timeout_s``.
+        """Stop the daemon and wait for it (#5596). Returns True once it is gone,
+        within ``timeout_s``. NOT called by the supervisor on SIGTERM: the daemon
+        keeps answering until the container is torn down, because the pod stays
+        the endpoint until then. Kept for any other caller.
 
         The default sends SIGTERM to ``daemon_pid`` and waits for it to exit
         (``pdns_server`` and ``dotnet`` both drain on it). BIND9 asks

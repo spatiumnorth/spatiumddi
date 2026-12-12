@@ -404,7 +404,7 @@ dns:
     timeoutSeconds: 5
   # #5596 — shutdown / rollout pacing for the three DNS DaemonSets. The pod
   # sleeps ``preStopSleepSeconds`` (0 disables) while endpoint removal
-  # propagates, then SIGTERM stops the daemon cleanly within the rest of
+  # propagates, then SIGTERM makes the agent exit at once WITHOUT stopping the daemon (it keeps answering until the container is torn down) within the rest of
   # ``terminationGracePeriodSeconds``; ``minReadySeconds`` holds a rolling
   # update on each new pod that long before the next node's pod is replaced.
   # Sized for MetalLB BGP: route withdrawal converged in about 20 s when measured,

@@ -325,21 +325,17 @@ def test_stop_falls_back_to_sigterm_when_rndc_fails(tmp_path: Path, monkeypatch)
     assert sent and sent[0][0] == 4242
 
 
-def test_supervisor_drains_the_daemon_on_sigterm(agent_cfg: AgentConfig, monkeypatch) -> None:
+def test_supervisor_leaves_the_daemon_running_on_sigterm_and_exits_at_once(
+    agent_cfg: AgentConfig, monkeypatch
+) -> None:
+    """#5596: the daemon keeps answering until the container is torn down (it
+    stops answering ~0.3 s after a stop request, but the pod stays the endpoint
+    until the container exits). The agent exits straight out of its tick."""
     from tests.test_supervisor_deferred_start import _ScriptedDriver  # type: ignore[import-not-found]
 
-    drv = _ScriptedDriver(agent_cfg.state_dir)
+    drv = _ScriptedDriver(agent_cfg.state_dir)  # its stop_daemon raises if called
     drv.launch()
-    stops: list[float] = []
     retries: list[int] = []
-
-    def stop_daemon(timeout_s: float = 30.0) -> bool:
-        stops.append(timeout_s)
-        drv.die()
-        return True
-
-    drv.stop_daemon = stop_daemon  # type: ignore[method-assign]
-    monkeypatch.setenv("DNS_STOP_TIMEOUT_SECONDS", "20")
 
     class _Idle:
         def __init__(self, *a: Any, **kw: Any) -> None:
@@ -364,11 +360,13 @@ def test_supervisor_drains_the_daemon_on_sigterm(agent_cfg: AgentConfig, monkeyp
               "RndcStatusPoller", "IngestWorker"):
         monkeypatch.setattr(supervisor, n, _Idle)
     ticks: list[int] = []
+    after_signal: list[str] = []
 
     def tick(_s: float) -> None:
         ticks.append(1)
-        if len(ticks) == 2:  # one full tick first, then the stop
+        if len(ticks) == 2:  # one full tick first, then the stop, mid-sleep
             os.kill(os.getpid(), 15)
+            after_signal.append("sleep returned")  # must not be reached
 
     monkeypatch.setattr(supervisor.time, "sleep", tick)
     import signal as _signal
@@ -377,8 +375,10 @@ def test_supervisor_drains_the_daemon_on_sigterm(agent_cfg: AgentConfig, monkeyp
         assert supervisor.run(agent_cfg) == 0
     finally:
         _signal.signal(_signal.SIGTERM, saved)
-    assert stops == [20.0]
-    assert retries  # the tick retries a withheld stamp
+    assert len(ticks) == 2  # no third tick: the signal broke the tick
+    assert after_signal == []
+    assert retries  # an earlier tick retried a withheld stamp
+    assert drv.running  # the daemon was left alone
 
 
 # ── spatium-dns-ready ─────────────────────────────────────────────────────
