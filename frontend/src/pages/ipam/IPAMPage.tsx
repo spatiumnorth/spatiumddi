@@ -13,6 +13,10 @@ import { FormError } from "@/components/ui/form-error";
 import { DHCPSubnetPanel } from "@/pages/dhcp/DHCPSubnetPanel";
 import { CreateScopeModal } from "@/pages/dhcp/CreateScopeModal";
 import { Field } from "@/pages/dhcp/_shared";
+import { ReprovisionAddressModal } from "@/pages/dhcp/ReprovisionLeaseModal";
+import { IconCell } from "@/components/icons/IconCell";
+import { IconField } from "@/components/icons/IconField";
+import { SHOW_ICONS_KEY, useLocalBoolPref } from "@/lib/useLocalPref";
 import {
   useQuery,
   useQueries,
@@ -53,8 +57,10 @@ import {
   Radio,
   Boxes,
 } from "lucide-react";
+import { dndAccessibility } from "@/lib/dndAccessibility";
 import {
   DndContext,
+  KeyboardSensor,
   PointerSensor,
   useSensor,
   useSensors,
@@ -121,7 +127,7 @@ import {
   handleApprovalQueued,
 } from "@/lib/approvalQueue";
 import { cascadeList } from "@/lib/delete-cascade";
-import { copyToClipboard } from "@/lib/clipboard";
+import { copyOrAlert, copyToClipboard } from "@/lib/clipboard";
 import {
   customFieldChecked,
   customFieldDisplay,
@@ -146,6 +152,7 @@ import {
   type IpDnsState,
 } from "@/lib/gatewayDns";
 import { CustomFieldMultiSelect } from "@/components/CustomFieldMultiSelect";
+import { TenantChip } from "@/components/TenantChip";
 import { GatewayHostnameNote } from "@/components/GatewayHostnameNote";
 import { cn, selectedRowClass, swatchTintCls, zebraBodyCls } from "@/lib/utils";
 import { withoutEmptyValues } from "@/lib/withoutEmptyValues";
@@ -208,7 +215,9 @@ import {
   ExportButton,
   SubnetImportExportButton,
 } from "./ImportExportModals";
+import { PopulateFromDnsButton } from "./PopulateFromDnsModal";
 import { ResizeBlockModal, ResizeSubnetModal } from "./ResizeModals";
+import { HoldsPanel } from "./HoldsPanel";
 import { MoveBlockModal } from "./MoveBlockModal";
 import {
   IPNetworkTab,
@@ -230,6 +239,7 @@ import { PlanAllocationModal } from "@/components/ipam/PlanAllocationModal";
 import { AggregationCandidatesBadge } from "@/components/ipam/AggregationSuggestions";
 import { toLocalInputValue } from "@/lib/localTime";
 import { FreeSpaceTreemap } from "@/components/ipam/FreeSpaceTreemap";
+import { DaysToFull } from "@/components/ipam/DaysToFull";
 import { SubnetUtilizationHistory } from "@/components/ipam/SubnetUtilizationHistory";
 import {
   ContextMenu,
@@ -1306,7 +1316,7 @@ function DnsSettingsSection({
   // (#5006). The server still decides which zones come back.
   const subnetWriter = !!subnetId && can("write", "subnet", subnetId);
   const canListZones = canReadZones || subnetWriter;
-  const { data: allGroups = [] } = useQuery({
+  const { data: allGroups = [], error: allGroupsError } = useQuery({
     queryKey: ["dns-groups"],
     queryFn: dnsApi.listGroups,
     enabled: dnsOn && canReadGroups,
@@ -1446,7 +1456,9 @@ function DnsSettingsSection({
             </select>
           ) : allGroups.length === 0 ? (
             <p className="text-xs text-muted-foreground italic">
-              No groups configured.
+              <ListEmpty error={allGroupsError} what="the DNS server groups">
+                No groups configured.
+              </ListEmpty>
             </p>
           ) : (
             <select
@@ -1622,7 +1634,7 @@ function DhcpSettingsSection({
   // never as "No DHCP server groups configured.".
   const dhcpPerms = usePermissions();
   const canReadGroups = dhcpPerms.can("read", "dhcp_server");
-  const { data: allGroups = [] } = useQuery({
+  const { data: allGroups = [], error: allGroupsError } = useQuery({
     queryKey: ["dhcp-groups"],
     queryFn: () => dhcpApi.listGroups(),
     staleTime: 0,
@@ -1720,7 +1732,9 @@ function DhcpSettingsSection({
             </select>
           ) : allGroups.length === 0 ? (
             <p className="text-xs text-muted-foreground italic">
-              No DHCP server groups configured.
+              <ListEmpty error={allGroupsError} what="the DHCP server groups">
+                No DHCP server groups configured.
+              </ListEmpty>
             </p>
           ) : (
             <select
@@ -3229,6 +3243,7 @@ export function CreateSubnetModal({
             <button
               key={m}
               type="button"
+              aria-pressed={subnetMode === m}
               onClick={() => switchMode(m)}
               className={cn(
                 "flex-1 rounded-md border px-3 py-1.5 text-sm",
@@ -3859,9 +3874,13 @@ export function AddAddressModal({
   );
   const [hostname, setHostname] = useState("");
   const [mac, setMac] = useState("");
+  // DHCPv6 DUID (#3900) — keys a static_dhcp IPv6 reservation instead of a MAC.
+  const [duid, setDuid] = useState("");
   const [description, setDescription] = useState("");
   const [ipStatus, setIpStatus] = useState("allocated");
   const [role, setRole] = useState<string>("");
+  // #5022 - optional built-in icon; null = automatic.
+  const [icon, setIcon] = useState<string | null>(null);
   const [reservedUntil, setReservedUntil] = useState<string>("");
   const [customFields, setCustomFields] = useState<Record<string, unknown>>({});
   const [tagRows, setTagRows] = useState<TagRow[]>([]);
@@ -3999,6 +4018,13 @@ export function AddAddressModal({
     staleTime: 30_000,
   });
   const splitHorizon = subnetDetailForSplit?.dns_split_horizon ?? false;
+  // A DUID only identifies a DHCPv6 client, so the field belongs to an IPv6
+  // subnet / address (#3900).
+  const isV6Target =
+    mode === "manual" && address
+      ? address.includes(":")
+      : (subnetDetailForSplit?.network ?? "").includes(":");
+  const showDuid = ipStatus === "static_dhcp" && isV6Target;
 
   // Load zones from all effective group IDs
   // #2135 — no zone reads while core.dns is off, so no zone picker either.
@@ -4102,6 +4128,7 @@ export function AddAddressModal({
               hostname,
               status: ipStatus,
               mac_address: mac || undefined,
+              duid: showDuid && duid.trim() ? duid.trim() : undefined,
               description: description || undefined,
               custom_fields: shownCustomFields,
               tags: tagRowsToRecord(tagRows),
@@ -4110,6 +4137,7 @@ export function AddAddressModal({
               aliases: cleanedAliases.length ? cleanedAliases : undefined,
               role: roleParam as IPRole | undefined,
               reserved_until: reservedIso,
+              icon: icon ?? undefined,
               force,
             })
           : await ipamApi.createAddress({
@@ -4117,6 +4145,7 @@ export function AddAddressModal({
               address,
               hostname,
               mac_address: mac || undefined,
+              duid: showDuid && duid.trim() ? duid.trim() : undefined,
               description: description || undefined,
               status: ipStatus,
               custom_fields: shownCustomFields,
@@ -4126,6 +4155,7 @@ export function AddAddressModal({
               aliases: cleanedAliases.length ? cleanedAliases : undefined,
               role: roleParam as IPRole | undefined,
               reserved_until: reservedIso,
+              icon: icon ?? undefined,
               force,
             });
       // #1628 — the backend now creates the DHCP reservation server-side
@@ -4471,6 +4501,16 @@ export function AddAddressModal({
               placeholder="e.g. aa:bb:cc:dd:ee:ff"
             />
           </Field>
+          {showDuid && (
+            <Field label="DHCPv6 DUID (optional with a MAC)">
+              <input
+                className={`${inputCls} font-mono`}
+                value={duid}
+                onChange={(e) => setDuid(e.target.value)}
+                placeholder="e.g. 00:01:00:01:2a:3b:4c:5d:aa:bb:cc:dd:ee:ff"
+              />
+            </Field>
+          )}
           <Field label="Type / Status">
             <select
               className={inputCls}
@@ -4505,6 +4545,9 @@ export function AddAddressModal({
                 for this IP.
               </p>
             ) : null}
+          </Field>
+          <Field label="Icon">
+            <IconField value={icon} onChange={setIcon} />
           </Field>
           {ipStatus === "reserved" ? (
             <Field label="Reserved until">
@@ -5690,6 +5733,8 @@ export function SubnetDetail({
 
   const [editingAddress, setEditingAddress] = useState<IPAddress | null>(null);
   const [viewingAddress, setViewingAddress] = useState<IPAddress | null>(null);
+  // #1287 — re-provision a lease-mirror row onto a static address.
+  const [reprovisionIp, setReprovisionIp] = useState<string | null>(null);
   const [scanFromDetail, setScanFromDetail] = useState<IPAddress | null>(null);
   const [showFilters, setShowFilters] = useState(false);
   // Per-user sticky toggle to hide the protocol-padding rows (network /
@@ -5702,6 +5747,8 @@ export function SubnetDetail({
   // "Hide free ranges" (#2137): a per-subnet session override of the subnet's
   // own setting / default rule. Keyed by subnet id so flipping it on one
   // subnet does not leak to the next; absent = follow the setting.
+  // #5022 - per-user toggle for the icon column (remembered by the browser).
+  const [showIcons, setShowIcons] = useLocalBoolPref(SHOW_ICONS_KEY, true);
   const [freeRangeOverride, setFreeRangeOverride] = useSessionState<
     Record<string, boolean>
   >("ipam-hide-free-ranges", {});
@@ -6411,6 +6458,16 @@ export function SubnetDetail({
                 qc.invalidateQueries({ queryKey: ["blocks"] });
               }}
             />
+            <PopulateFromDnsButton
+              scope={{ subnet_id: subnet.id }}
+              label={subnet.network}
+              canWrite={canAllocate}
+              onCommitted={() => {
+                qc.invalidateQueries({ queryKey: ["addresses"] });
+                qc.invalidateQueries({ queryKey: ["subnets"] });
+                qc.invalidateQueries({ queryKey: ["blocks"] });
+              }}
+            />
             <ToolsMenu
               can={{
                 allocate: canAllocateBulk,
@@ -6909,6 +6966,15 @@ export function SubnetDetail({
                   />
                   Hide free ranges
                 </label>
+                <label className="flex flex-shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap text-xs text-muted-foreground hover:text-foreground">
+                  <input
+                    type="checkbox"
+                    className="h-3.5 w-3.5"
+                    checked={showIcons}
+                    onChange={(e) => setShowIcons(e.target.checked)}
+                  />
+                  Show icons
+                </label>
               </div>
               {inlineEditError && (
                 <div
@@ -7045,6 +7111,11 @@ export function SubnetDetail({
                           );
                         })()}
                       </th>
+                      {showIcons && (
+                        <th className="w-8 px-2 py-2">
+                          <span className="sr-only">Icon</span>
+                        </th>
+                      )}
                       {addressColumns(dhcpOn, dnsOn).map((col) => {
                         const label =
                           col === "mac"
@@ -7143,6 +7214,7 @@ export function SubnetDetail({
                     {showFilters && (
                       <tr className="border-b bg-muted/10 text-xs">
                         <td />
+                        {showIcons && <td />}
                         {addressColumns(dhcpOn, dnsOn).map((col) => (
                           <td key={col} className="px-2 py-1">
                             {col === "status" ? (
@@ -7435,6 +7507,14 @@ export function SubnetDetail({
                                   />
                                 )}
                               </td>
+                              {showIcons && (
+                                <td className="w-8 px-2 py-2 text-muted-foreground">
+                                  <IconCell
+                                    icon={addr.effective_icon}
+                                    source={addr.icon_source}
+                                  />
+                                </td>
+                              )}
                               <td className="px-4 py-2 font-mono font-medium">
                                 <span className="inline-flex items-center gap-0.5">
                                   {/* The keyboard path to the row's detail
@@ -7798,13 +7878,13 @@ export function SubnetDetail({
                             <ContextMenuLabel>{addr.address}</ContextMenuLabel>
                             <ContextMenuSeparator />
                             <ContextMenuItem
-                              onSelect={() => copyToClipboard(addr.address)}
+                              onSelect={() => void copyOrAlert(addr.address)}
                             >
                               Copy IP
                             </ContextMenuItem>
                             {addr.fqdn && (
                               <ContextMenuItem
-                                onSelect={() => copyToClipboard(addr.fqdn!)}
+                                onSelect={() => void copyOrAlert(addr.fqdn!)}
                               >
                                 Copy FQDN
                               </ContextMenuItem>
@@ -7812,7 +7892,7 @@ export function SubnetDetail({
                             {addr.mac_address && (
                               <ContextMenuItem
                                 onSelect={() =>
-                                  copyToClipboard(addr.mac_address!)
+                                  void copyOrAlert(addr.mac_address!)
                                 }
                               >
                                 Copy MAC
@@ -7869,6 +7949,15 @@ export function SubnetDetail({
                                 <ContextMenuItem disabled>
                                   Managed by DHCP — read-only
                                 </ContextMenuItem>
+                                {perms.isSuperadmin && (
+                                  <ContextMenuItem
+                                    onSelect={() =>
+                                      setReprovisionIp(addr.address)
+                                    }
+                                  >
+                                    Re-provision to static…
+                                  </ContextMenuItem>
+                                )}
                               </>
                             )}
                           </ContextMenuContent>
@@ -8016,6 +8105,12 @@ export function SubnetDetail({
         <EditAddressModal
           address={editingAddress}
           onClose={() => setEditingAddress(null)}
+        />
+      )}
+      {reprovisionIp && (
+        <ReprovisionAddressModal
+          ip={reprovisionIp}
+          onClose={() => setReprovisionIp(null)}
         />
       )}
       {viewingAddress && (
@@ -8434,8 +8529,10 @@ export function DnsSyncModal({
 
               {result && (
                 <div className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs">
-                  Applied: {result.created} created · {result.updated} updated ·{" "}
-                  {result.deleted} deleted
+                  <div role="status">
+                    Applied: {result.created} created · {result.updated} updated
+                    · {result.deleted} deleted
+                  </div>
                   {(result.skipped_stale_record_ids?.length ?? 0) > 0 && (
                     <div
                       role="status"
@@ -8647,13 +8744,14 @@ export function OrphansModal({
   const qc = useQueryClient();
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [purgeError, setPurgeError] = useState<string | null>(null);
+  // Only the orphans — not the whole subnet (#1256).
   const {
     data: addrs,
     isLoading,
     error: addrsError,
   } = useQuery({
-    queryKey: ["addresses", subnetId],
-    queryFn: () => ipamApi.listAddresses(subnetId),
+    queryKey: ["addresses", subnetId, "orphans"],
+    queryFn: () => ipamApi.listAddresses(subnetId, { status_filter: "orphan" }),
   });
   const orphans = (addrs ?? []).filter((a) => a.status === "orphan");
 
@@ -9052,14 +9150,19 @@ function EditSubnetModalForm({
     tabChoice === "dns" && !dnsOn ? "general" : tabChoice;
 
   // Detect whether network/broadcast records currently exist
-  const { data: addresses } = useQuery({
-    queryKey: ["addresses", subnet.id],
-    queryFn: () => ipamApi.listAddresses(subnet.id),
+  // One row of each is enough to know (#1256).
+  const { data: autoAddressProbe } = useQuery({
+    queryKey: ["addresses", subnet.id, "auto-probe"],
+    queryFn: async () => {
+      const [net, bc] = await Promise.all(
+        ["network", "broadcast"].map((status_filter) =>
+          ipamApi.listAddresses(subnet.id, { status_filter, limit: 1 }),
+        ),
+      );
+      return net.length + bc.length > 0;
+    },
   });
-  const hasAutoAddresses =
-    addresses?.some(
-      (a) => a.status === "network" || a.status === "broadcast",
-    ) ?? true;
+  const hasAutoAddresses = autoAddressProbe ?? true;
   const [autoAddresses, setAutoAddresses] = useState<boolean | null>(null);
   // Use detected value as the default; allow override
   const effectiveAutoAddresses =
@@ -9232,9 +9335,14 @@ function EditSubnetModalForm({
       };
       const diff = changedFields(was, body);
       // The API replaces the whole map it is sent: apply only the keys this
-      // dialog changed onto what is stored now (#5084).
-      await mergeMapsIntoDiff(diff, was, body, () =>
-        ipamApi.getSubnet(subnet.id),
+      // dialog changed onto what is stored now (#5084); the additional zone ids
+      // are a set, so only the zones added or removed are applied (#5389).
+      await mergeMapsIntoDiff(
+        diff,
+        was,
+        body,
+        () => ipamApi.getSubnet(subnet.id),
+        ["dns_additional_zone_ids"],
       );
       if (manageAuto !== undefined)
         Object.assign(diff, { manage_auto_addresses: manageAuto });
@@ -10159,8 +10267,14 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   const [hostname, setHostname] = useState(address.hostname ?? "");
   const [description, setDescription] = useState(address.description ?? "");
   const [macAddress, setMacAddress] = useState(address.mac_address ?? "");
+  // DHCPv6 DUID (#3900): an IPv6 static_dhcp row may be keyed on it alone.
+  const [duid, setDuid] = useState(address.duid ?? "");
+  const isV6Address = address.address.includes(":");
   const [status, setStatus] = useState(address.status);
   const [role, setRole] = useState<string>(address.role ?? "");
+  // #5022 - the explicit icon; null = automatic (the row's effective icon is
+  // shown as the picker's first choice).
+  const [icon, setIcon] = useState<string | null>(address.icon ?? null);
   // datetime-local needs ``YYYY-MM-DDTHH:MM`` in *local* wall-clock (#500).
   const [reservedUntil, setReservedUntil] = useState<string>(
     address.reserved_until ? toLocalInputValue(address.reserved_until) : "",
@@ -10381,11 +10495,14 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
         hostname: hostname || null,
         description,
         mac_address: macAddress || null,
+        // Only an IPv6 row has a DUID; the field is not even shown on IPv4.
+        ...(isV6Address ? { duid: duid.trim() || null } : {}),
         status,
         custom_fields: customFields,
         tags: tagRowsToRecord(tagRows),
         role: (role || null) as IPRole | null,
         reserved_until: reservedIso,
+        icon,
       };
       // Send only what changed (#3091): the row was read fresh on open, but
       // another surface can still change it while the dialog is open, and a
@@ -10397,10 +10514,12 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
           hostname: address.hostname ?? null,
           description: address.description ?? "",
           mac_address: address.mac_address ?? null,
+          ...(isV6Address ? { duid: address.duid ?? null } : {}),
           status: address.status,
           custom_fields: address.custom_fields ?? {},
           tags: address.tags ?? {},
           role: address.role ?? null,
+          icon: address.icon ?? null,
           // Through the form's own round trip: the picker holds minutes, so a
           // stored instant with seconds would otherwise read as a change on
           // every Save, and a stray TTL on a row that is not reserved is what
@@ -10664,6 +10783,16 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
             placeholder="e.g. 00:1a:2b:3c:4d:5e"
           />
         </Field>
+        {isV6Address && (
+          <Field label="DHCPv6 DUID">
+            <input
+              className={`${inputCls} font-mono`}
+              value={duid}
+              onChange={(e) => setDuid(e.target.value)}
+              placeholder="e.g. 00:01:00:01:2a:3b:4c:5d:aa:bb:cc:dd:ee:ff"
+            />
+          </Field>
+        )}
         <Field label="Status">
           <select
             className={inputCls}
@@ -10717,11 +10846,15 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
               )}
             </div>
           )}
-        {status === "static_dhcp" && !macAddress && (
-          <p className="text-xs text-amber-600">
-            MAC address required to create a static DHCP reservation.
-          </p>
-        )}
+        {status === "static_dhcp" &&
+          !macAddress &&
+          !(isV6Address && duid.trim()) && (
+            <p className="text-xs text-amber-600">
+              {isV6Address
+                ? "A MAC address or a DHCPv6 DUID is required to create a static DHCP reservation."
+                : "MAC address required to create a static DHCP reservation."}
+            </p>
+          )}
         {status === "static_dhcp" && address.static_assignment_id && (
           <p className="text-[11px] text-muted-foreground">
             A DHCP reservation is linked to this address. Saving keeps it in
@@ -10756,6 +10889,16 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
                 Shared-by-design role — MAC collision warnings are suppressed.
               </p>
             ) : null}
+          </Field>
+          <Field label="Icon">
+            <IconField
+              value={icon}
+              onChange={setIcon}
+              auto={{
+                icon: address.automatic_icon ?? null,
+                source: address.automatic_icon_source ?? "none",
+              }}
+            />
           </Field>
           {status === "reserved" ? (
             <Field label="Reserved until">
@@ -11893,6 +12036,9 @@ export function BulkEditAddressesModal({
   const [role, setRole] = useState<string>("");
   const [editReservedUntil, setEditReservedUntil] = useState(false);
   const [reservedUntil, setReservedUntil] = useState<string>("");
+  // #5022 - opt-in like the other fields; "Automatic" (null) clears.
+  const [editIcon, setEditIcon] = useState(false);
+  const [icon, setIcon] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const { data: cfDefs = [] } = useQuery({
@@ -11976,7 +12122,8 @@ export function BulkEditAddressesModal({
   const { data: subnetAddresses = [] } = useQuery({
     queryKey: ["addresses", subnetId ?? "none"],
     queryFn: () => ipamApi.listAddresses(subnetId as string),
-    enabled: !!subnetId,
+    // Only "replace all tags" reads existing tag keys (#1256).
+    enabled: !!subnetId && replaceAllTags,
   });
   const selectedIpSet = new Set(ipIds);
   const existingTagKeys = new Set<string>();
@@ -11996,7 +12143,9 @@ export function BulkEditAddressesModal({
         dns_zone_id?: string;
         role?: IPRole | "" | null;
         reserved_until?: string | null;
+        icon?: string;
       } = {};
+      if (editIcon) changes.icon = icon ?? "";
       if (editStatus) changes.status = status;
       if (editDescription) changes.description = description;
       if (editRole) {
@@ -12085,6 +12234,7 @@ export function BulkEditAddressesModal({
     hasCfChanges ||
     dnsZoneEditing ||
     editRole ||
+    editIcon ||
     editReservedUntil;
 
   return (
@@ -12174,6 +12324,26 @@ export function BulkEditAddressesModal({
                 </option>
               ))}
             </select>
+          )}
+        </div>
+
+        <div className="rounded-md border p-3 space-y-2">
+          <label className="flex items-center gap-2 text-sm font-medium">
+            <input
+              type="checkbox"
+              checked={editIcon}
+              onChange={(e) => setEditIcon(e.target.checked)}
+            />
+            Icon
+          </label>
+          {editIcon && (
+            <>
+              <IconField value={icon} onChange={setIcon} />
+              <p className="text-[11px] text-muted-foreground">
+                Choose Automatic to clear the icon on every selected IP; the
+                device class or role default then applies.
+              </p>
+            </>
           )}
         </div>
 
@@ -12512,6 +12682,15 @@ export const TREE_CHIP_CLS = "block min-w-0 max-w-[6rem] shrink truncate";
  *  sets `aria-disabled="true"`, which on a row that selects when clicked tells
  *  a screen reader (and Playwright's enabled check) that the row itself is
  *  unavailable; a read-only user's whole tree would read as disabled. */
+const treeDndAccessibility = dndAccessibility((item) => {
+  const d = item.data.current as
+    | { subnet?: Subnet; block?: IPBlock }
+    | undefined;
+  const cidr = d?.subnet?.network ?? d?.block?.network;
+  if (!cidr) return undefined;
+  return d?.subnet ? `subnet ${cidr}` : `block ${cidr}`;
+}, "the row");
+
 function treeDragAttributes(
   attrs: DraggableAttributes,
   draggable: boolean,
@@ -12546,17 +12725,21 @@ export function SubnetRow({
   const perms = usePermissions();
   const canEditSubnet = perms.can("write", "subnet", subnet.id);
   const canDeleteSubnet = perms.can("delete", "subnet");
-  const { attributes, listeners, setNodeRef, isDragging } = useDraggable({
-    id: `subnet:${subnet.id}`,
-    data: { kind: "subnet", subnet },
-    disabled: !canEditSubnet,
-  });
+  const { attributes, listeners, setNodeRef, setActivatorNodeRef, isDragging } =
+    useDraggable({
+      id: `subnet:${subnet.id}`,
+      data: { kind: "subnet", subnet },
+      disabled: !canEditSubnet,
+    });
 
   return (
     <ContextMenu>
       <ContextMenuTrigger asChild>
         <div
-          ref={setNodeRef}
+          ref={(el) => {
+            setNodeRef(el);
+            setActivatorNodeRef(el);
+          }}
           {...treeDragAttributes(attributes, canEditSubnet)}
           {...listeners}
           onClick={onSelect}
@@ -12992,8 +13175,8 @@ export function ConfirmDestroyModal({
 
 /** Resolves ``space.vrf_id`` against the VRF list (cached) and renders the
  * linked VRF's name + RD + RTs as badges. Falls back to the legacy freeform
- * ``vrf_name`` / ``route_distinguisher`` / ``route_targets`` columns for
- * backward-compat with rows created before issue #86 phase 1. */
+ * ``vrf_name`` / ``route_distinguisher`` / ``route_targets`` columns only for
+ * a space with no ``vrf_id`` (rows created before issue #86 phase 1). */
 export function SpaceVrfBadges({
   space,
   onEdit,
@@ -13020,12 +13203,19 @@ export function SpaceVrfBadges({
     ? (vrfs ?? []).find((v) => v.id === space.vrf_id)
     : null;
 
-  const vrfName = linkedVrf?.name ?? space.vrf_name ?? null;
+  // The freeform columns are the pre-#86 values and nothing updates them
+  // when the space is relinked, so they are read only for a space with no
+  // VRF link (#5398). A linked space whose VRF is unreadable shows the
+  // "linked, not shown" chip and no old name / RD / targets.
+  const legacy = !space.vrf_id;
+  const vrfName = linkedVrf?.name ?? (legacy ? space.vrf_name : null) ?? null;
   const rd =
-    linkedVrf?.route_distinguisher ?? space.route_distinguisher ?? null;
+    linkedVrf?.route_distinguisher ??
+    (legacy ? space.route_distinguisher : null) ??
+    null;
   const importTargets = linkedVrf?.import_targets ?? null;
   const exportTargets = linkedVrf?.export_targets ?? null;
-  const legacyTargets = !linkedVrf ? (space.route_targets ?? null) : null;
+  const legacyTargets = legacy ? (space.route_targets ?? null) : null;
 
   const hasAny =
     vrfName ||
@@ -13270,8 +13460,15 @@ function EditSpaceModalForm({
       );
       // The API replaces the whole tag map it is sent: apply only the tags
       // this dialog changed onto what is stored now (#5084).
-      await mergeMapsIntoDiff(diff, { tags: space.tags ?? {} }, now, () =>
-        ipamApi.getSpace(space.id),
+      await mergeMapsIntoDiff(
+        diff,
+        {
+          tags: space.tags ?? {},
+          dns_additional_zone_ids: space.dns_additional_zone_ids ?? [],
+        },
+        now,
+        () => ipamApi.getSpace(space.id),
+        ["dns_additional_zone_ids"],
       );
       if (Object.keys(diff).length === 0) return space;
       return ipamApi.updateSpace(space.id, diff);
@@ -14263,8 +14460,15 @@ function EditBlockModalForm({
       };
       const diff = changedFields(was, now);
       // The API replaces the whole map it is sent: apply only the keys this
-      // dialog changed onto what is stored now (#5084).
-      await mergeMapsIntoDiff(diff, was, now, () => ipamApi.getBlock(block.id));
+      // dialog changed onto what is stored now (#5084); the additional zone ids
+      // are a set, so only the zones added or removed are applied (#5389).
+      await mergeMapsIntoDiff(
+        diff,
+        was,
+        now,
+        () => ipamApi.getBlock(block.id),
+        ["dns_additional_zone_ids"],
+      );
       // A blanked name is dropped from the body as it always was (a block
       // keeps its name); it is not a change to send.
       if (diff.name === undefined) delete diff.name;
@@ -14674,6 +14878,7 @@ export function BlockTreeRow({
     attributes: dragAttrs,
     listeners: dragListeners,
     setNodeRef: setDragRef,
+    setActivatorNodeRef,
     isDragging,
   } = useDraggable({
     id: `block:${node.block.id}`,
@@ -14687,6 +14892,7 @@ export function BlockTreeRow({
 
   const setRefs = (el: HTMLDivElement | null) => {
     setDragRef(el);
+    setActivatorNodeRef(el);
     setDropRef(el);
   };
 
@@ -15218,6 +15424,16 @@ export function BlockDetailView({
                   </HeaderButton>
                 )}
                 <ExportButton scope={{ block_id: block.id }} label="Export" />
+                <PopulateFromDnsButton
+                  scope={{ block_id: block.id }}
+                  label={block.network}
+                  canWrite={perms.can("write", "subnet")}
+                  onCommitted={() => {
+                    qc.invalidateQueries({ queryKey: ["addresses"] });
+                    qc.invalidateQueries({ queryKey: ["subnets"] });
+                    qc.invalidateQueries({ queryKey: ["blocks"] });
+                  }}
+                />
                 <ServicesUsingButton
                   kind="ip_block"
                   resourceId={block.id}
@@ -15340,6 +15556,7 @@ export function BlockDetailView({
               <div className="inline-flex overflow-hidden rounded border text-[10px]">
                 <button
                   type="button"
+                  aria-pressed={allocationView === "band"}
                   onClick={() => setAllocationView("band")}
                   className={
                     allocationView === "band"
@@ -15351,6 +15568,7 @@ export function BlockDetailView({
                 </button>
                 <button
                   type="button"
+                  aria-pressed={allocationView === "treemap"}
                   onClick={() => setAllocationView("treemap")}
                   className={
                     allocationView === "treemap"
@@ -15392,6 +15610,7 @@ export function BlockDetailView({
           )}
         </div>
       </div>
+      <HoldsPanel block={block} />
       {showPlanAllocation && (
         <PlanAllocationModal
           block={block}
@@ -16133,6 +16352,7 @@ export function BlockDetailView({
                               percent={s.utilization_percent}
                               uncountable={isUncountable(s.total_ips)}
                             />
+                            <DaysToFull subnetId={s.id} />
                           </td>
                           <td className="px-4 py-2 text-right tabular-nums text-muted-foreground">
                             {subnetSizeLabel(s.total_ips, s.network)}
@@ -16758,6 +16978,16 @@ export function SpaceTableView({
               </HeaderButton>
             )}
             <ExportButton scope={{ space_id: space.id }} label="Export" />
+            <PopulateFromDnsButton
+              scope={{ space_id: space.id }}
+              label={space.name}
+              canWrite={perms.can("write", "subnet")}
+              onCommitted={() => {
+                qc.invalidateQueries({ queryKey: ["addresses"] });
+                qc.invalidateQueries({ queryKey: ["subnets"] });
+                qc.invalidateQueries({ queryKey: ["blocks"] });
+              }}
+            />
             {/* Add block is a primary space-level structural action (blocks are
                 the top-level child of a space), so it sits as a visible button
                 next to Add Subnet rather than hidden in a Tools ▾ dropdown
@@ -17176,6 +17406,7 @@ export function SpaceTableView({
                             percent={s.utilization_percent}
                             uncountable={isUncountable(s.total_ips)}
                           />
+                          <DaysToFull subnetId={s.id} />
                         </td>
                         <td className="px-4 py-2 text-right tabular-nums text-muted-foreground">
                           {subnetSizeLabel(s.total_ips, s.network)}
@@ -17553,6 +17784,7 @@ export function SpaceSection({
   const canWriteSubnets = perms.can("write", "subnet");
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(KeyboardSensor),
   );
 
   const {
@@ -17837,6 +18069,7 @@ export function SpaceSection({
               >
                 {space.name}
               </span>
+              <TenantChip tenantId={space.tenant_id} />
               <CustomerChip customerId={space.customer_id} />
             </button>
           </div>
@@ -17871,7 +18104,11 @@ export function SpaceSection({
 
       {/* Tree with vertical connecting line */}
       {(expanded || filtering) && (
-        <DndContext sensors={sensors} onDragEnd={handleDragEnd}>
+        <DndContext
+          sensors={sensors}
+          accessibility={treeDndAccessibility}
+          onDragEnd={handleDragEnd}
+        >
           <div
             role="tree"
             aria-label={`${space.name} — blocks and subnets`}
@@ -19059,7 +19296,16 @@ export function IPAMPage() {
                 Nothing in the tree matches “{treeFilter.trim()}”.{" "}
                 <button
                   type="button"
-                  onClick={() => setTreeFilter("")}
+                  onClick={(e) => {
+                    // Hand focus to the filter box before the line (and this
+                    // button) unmount, as the box's own clear button does.
+                    handOffFocusOnRemove(e.currentTarget, () =>
+                      document.querySelector<HTMLInputElement>(
+                        'input[aria-label="Filter the IP space tree by CIDR or name"]',
+                      ),
+                    );
+                    setTreeFilter("");
+                  }}
                   className="text-primary hover:underline"
                 >
                   Clear the filter

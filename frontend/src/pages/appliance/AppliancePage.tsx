@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import {
   useNavigate as useRouterNavigate,
   useSearchParams,
@@ -337,13 +338,17 @@ export function AppliancePage() {
             </>
           )}
         </p>
-        <div className="-mb-px mt-3 flex flex-wrap gap-1 border-b">
+        <div
+          className="-mb-px mt-3 flex flex-wrap gap-1 border-b"
+          {...tabListProps("Appliance sections")}
+        >
           {visibleTabs.map((t) => {
             const Icon = t.icon;
             return (
               <button
                 key={t.key}
                 type="button"
+                {...tabButtonProps(effectiveTab === t.key)}
                 onClick={() => setTab(t.key)}
                 className={`-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 py-1.5 text-sm ${
                   effectiveTab === t.key

@@ -102,6 +102,10 @@ DNSSEC_REFRESH_SECONDS = 300.0
 # secondary's transfer is the same (#4065): named takes a newer serial, or a
 # first one, with no apply here.
 SERVED_REPORT_SECONDS = 60.0
+# #4732 — how often a secondary's refresh / expiry state is re-read and posted.
+# A full snapshot each time: the expiry moves on every refresh, and the control
+# plane reads a report older than a few of these as a silent agent.
+SECONDARY_REPORT_SECONDS = 120.0
 # #5025 — while record ops are still being drained the sweep waits (it ran on
 # the sync loop between pages and cost about 22 s of every page at 20,000
 # zones), but never longer than this: a zone named moved some other way is
@@ -300,6 +304,7 @@ class SyncLoop:
         # #2835 — the next periodic served-serial read; the first one waits a
         # full interval, since startup and every apply report on their own.
         self._served_report_at = time.monotonic() + SERVED_REPORT_SECONDS
+        self._secondary_report_at = time.monotonic() + SECONDARY_REPORT_SECONDS
         # #882 — last-known-good revert. ``quarantine`` remembers an etag
         # whose apply failed so we stop re-applying it every poll;
         # ``apply_status`` is what the heartbeat reports upward.
@@ -1177,6 +1182,7 @@ class SyncLoop:
             self._draining = False
             if self._live_etag is not None and self._live_etag == self._current_etag:
                 self._confirm_live_bundle()
+            self._retry_released_zones()
             return
         if resp.status_code in (401, 404):
             # 401 = token expired/invalid. 404 = the server row was deleted
@@ -1627,6 +1633,26 @@ class SyncLoop:
             # stayed up (``oom_watch.STABLE_SECONDS``).
             self.heartbeat.daemon_status = {"status": "ok"}
 
+    def _retry_released_zones(self) -> None:
+        """Re-apply once a zone the driver refused is gone from the daemon (#5460).
+
+        Technitium refuses a zone an operator made by hand and says to delete
+        it; that delete moves nothing in the bundle, so no 200 would follow.
+        Forgetting both etags makes the next poll fetch and apply it again.
+        """
+        hook = getattr(getattr(self, "driver", None), "released_foreign_zones", None)
+        if not callable(hook):
+            return
+        try:
+            released = hook()
+        except Exception as exc:  # a failed probe must not end the poll loop
+            log.warning("sync_released_zone_probe_failed", error=str(exc))
+            return
+        if released:
+            log.info("sync_refused_zone_released", zones=list(released)[:10])
+            self._current_etag = None
+            self._current_structural_etag = None
+
     def _applied_fingerprint(self, bundle: dict[str, Any]) -> str | None:
         """The structural etag to record for a bundle the driver just applied.
 
@@ -1957,6 +1983,38 @@ class SyncLoop:
             log.info("zone_state_served_serial_changed", zones=len(entries))
             self._post_zone_state(entries)
 
+    def _report_secondary_state(self) -> None:
+        """Post every secondary / stub zone's refresh and expiry state (#4732)
+        from the driver's own read of its daemon. Best-effort: a failed read
+        or post is retried at the next interval."""
+        self._secondary_report_at = time.monotonic() + SECONDARY_REPORT_SECONDS
+        hook = getattr(self.driver, "periodic_secondary_state", None)
+        if not callable(hook):
+            return
+        try:
+            entries = hook()
+        except Exception as e:  # noqa: BLE001 — reporting is best-effort
+            log.warning("secondary_state_read_failed", error=str(e))
+            return
+        if not entries:
+            return
+        headers = {"Authorization": f"Bearer {self.token_ref[0]}"}
+        try:
+            with self._client() as c:
+                resp = c.post(
+                    "/api/v1/dns/agents/secondary-state",
+                    headers=headers,
+                    json={"zones": entries},
+                )
+            if resp.status_code != 200:
+                log.warning(
+                    "secondary_state_report_non200",
+                    status=resp.status_code,
+                    body=resp.text[:200],
+                )
+        except httpx.HTTPError as e:
+            log.warning("secondary_state_report_failed", error=str(e))
+
     def _post_zone_state(self, entries: list[dict[str, Any]]) -> bool:
         headers = {"Authorization": f"Bearer {self.token_ref[0]}"}
         try:
@@ -2077,3 +2135,5 @@ class SyncLoop:
                 self._prune_dnssec_keys()
             if time.monotonic() >= self._served_report_at:
                 self._report_served_serials()
+            if time.monotonic() >= self._secondary_report_at:
+                self._report_secondary_state()

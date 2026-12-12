@@ -152,6 +152,22 @@ def _record_capabilities(server: DHCPServer, reported: list[str]) -> None:
     collect_wake(*dhcp_wake_channels(server))
 
 
+def _record_applied_subnet_ids(server: DHCPServer, reported: list[int] | None) -> None:
+    """Store the subnet ids the agent applied (#3790); wake the partner on change.
+
+    Only overwritten when the heartbeat carries the field. The partner's bundle
+    names this set (the HA ordering rule), so a change wakes the whole group
+    rather than leaving the partner to the safety tick.
+    """
+    if reported is None:
+        return
+    ids = sorted(set(reported))
+    if server.applied_subnet_ids == ids:
+        return
+    server.applied_subnet_ids = ids
+    collect_wake(*dhcp_wake_channels(server))
+
+
 class AgentRegisterRequest(BaseModel):
     # Bounds mirror the columns these land in (DHCPServer.name/host 255,
     # .driver 50, .agent_fingerprint 128, DHCPServerGroup.name 255) — an
@@ -216,6 +232,8 @@ class AgentHeartbeatRequest(BaseModel):
     capabilities: list[Annotated[str, Field(max_length=64)]] | None = Field(
         default=None, max_length=32
     )
+    # #3790 — Kea subnet ids the agent has applied (None = not reported).
+    applied_subnet_ids: list[int] | None = Field(default=None, max_length=100000)
     daemon: dict[str, Any] = {}
     # #882 — the agent's last config-apply verdict:
     # ``{status, etag, failed_etag, phase, error}``. See the DNS agent's
@@ -297,6 +315,10 @@ class LeaseEvent(BaseModel):
     starts_at: datetime | None = None
     ends_at: datetime | None = None
     expires_at: datetime | None = None
+    # A memfile deletion record (``lease4-del`` / ``lease6-del``, #1287): the
+    # lease is gone on the server. It carries no real times, never creates a
+    # lease row, and only retires one the control plane still lists.
+    deleted: bool = False
 
     @field_validator("hostname")
     @classmethod
@@ -422,6 +444,54 @@ class RAObservationBatch(BaseModel):
     batch_id: BatchId = None
 
 
+class DiscoverClientEntry(BaseModel):
+    """One client MAC whose DISCOVER count in the window cleared the agent's floor (#4737)."""
+
+    mac: str = Field(min_length=12, max_length=32)
+    discovers: int = Field(ge=1, le=10_000_000)
+    giaddr: str | None = Field(default=None, max_length=45)
+
+    @field_validator("giaddr")
+    @classmethod
+    def _v_giaddr(cls, v: str | None) -> str | None:
+        return _valid_ip_or_none(v)
+
+
+class DiscoverRelayEntry(BaseModel):
+    """One relay and how many distinct MACs it forwarded DISCOVERs for (#4737)."""
+
+    giaddr: str = Field(max_length=45)
+    discovers: int = Field(ge=1, le=10_000_000)
+    distinct_macs: int = Field(ge=1, le=10_000_000)
+
+    @field_validator("giaddr")
+    @classmethod
+    def _v_giaddr(cls, v: str) -> str:
+        out = _valid_ip_or_none(v)
+        if out is None:
+            raise ValueError("giaddr must be an IP address")
+        return out
+
+
+def _valid_ip_or_none(v: str | None) -> str | None:
+    if v is None or not v.strip():
+        return None
+    try:
+        return str(ipaddress.ip_address(v.strip()))
+    except ValueError as exc:
+        raise ValueError("giaddr must be an IP address") from exc
+
+
+class DiscoverRateBatch(BaseModel):
+    window_seconds: int = Field(default=60, ge=10, le=3600)
+    # The end of the counted window; the agent stamps it so a replayed batch
+    # keeps its age. Omitted = now.
+    window_end: datetime | None = None
+    clients: list[DiscoverClientEntry] = Field(default_factory=list, max_length=500)
+    relays: list[DiscoverRelayEntry] = Field(default_factory=list, max_length=200)
+    batch_id: BatchId = None
+
+
 # ── Batch-ingest responses (#1077) ──────────────────────────────────────────
 #
 # Every batch-ingest route answers an ``IngestAck`` subclass: the shared
@@ -461,6 +531,12 @@ class DHCPFingerprintsAck(IngestAck):
 class DHCPOffersAck(IngestAck):
     """Per-classification counts (``expected`` / ``acknowledged`` / ``rogue`` /
     ``skipped``) from ``record_offers``."""
+
+
+class DiscoverRatesAck(IngestAck):
+    clients: int = 0
+    relays: int = 0
+    skipped: int = 0
 
 
 class RAObservationsAck(IngestAck):
@@ -1050,6 +1126,7 @@ async def _apply_heartbeat_reports(
     if body.kea_version:
         server.kea_version = body.kea_version
     _record_capabilities(server, body.capabilities or [])
+    _record_applied_subnet_ids(server, body.applied_subnet_ids)
 
     # Phase 8f-2 — persist whatever slot state the agent reported. Only
     # overwrite when the agent actually sent a value (older agents
@@ -1466,7 +1543,21 @@ async def agent_lease_events(
         # — which filters `expires_at IS NOT NULL` — can never reap the row.
         expires_at = ev.expires_at or ev.ends_at
         lease = lease_by_key.get(key)
-        if lease is None:
+        if ev.deleted:
+            # #1287 — a deletion record never creates a lease (re-provision
+            # had just removed it) and never rewrites a listed one's start.
+            # A lease still listed is retired as expired, ending now at the
+            # latest, so the normal expired path retracts its mirror + DDNS.
+            if lease is None:
+                stale.add(idx)
+                continue
+            lease.state = "expired"
+            if lease.ends_at is None or _utc(lease.ends_at) > now:
+                lease.ends_at = now
+            if lease.expires_at is None or _utc(lease.expires_at) > now:
+                lease.expires_at = now
+            lease.last_seen_at = now
+        elif lease is None:
             lease = DHCPLease(
                 server_id=server.id,
                 ip_address=ev.ip_address,
@@ -1489,7 +1580,11 @@ async def agent_lease_events(
             db.add(lease)
             lease_by_key[key] = lease
         else:
-            lease.hostname = ev.hostname
+            # #5510: Kea's reclaimed copy of a lease carries an empty
+            # host name; an expired/released row keeps the last name it
+            # was seen with. A live lease's name still follows the wire.
+            if ev.hostname or ev.state == "active":
+                lease.hostname = ev.hostname
             if ev.mac_address:
                 # A v6 lease's hardware address can arrive on a later report
                 # than the lease itself; keep it once known (#1141).
@@ -2886,4 +2981,48 @@ async def agent_ra_observations(
         for o in body.observations[:200]
     ]
     counts = await record_observations(db, server, observations)
+    return counts
+
+
+@router.post("/discover-rates", response_model=DiscoverRatesAck)
+async def agent_discover_rates(
+    body: DiscoverRateBatch,
+    db: DB,
+    auth: tuple[DHCPServer, dict[str, Any]] = Depends(_auth_agent),
+) -> dict[str, Any]:
+    """Ingest the DISCOVER-rate readings from the agent's DISCOVER watch (#4737).
+
+    The agent ships, once a window, the client MACs and relays whose DISCOVER
+    count cleared its floor. We keep the latest reading per source; the
+    ``dhcp_discover_flood`` alert reads them. An agent that never sends this
+    (older, or the watch not enabled) leaves the table empty and the rule with
+    nothing to fire on. Capped at 500 clients and 200 relays per request. No
+    audit row -- high-volume telemetry.
+    """
+    from app.services.dhcp.discover_rates import (  # noqa: PLC0415
+        ClientReading,
+        RelayReading,
+        record_rates,
+    )
+
+    server, _ = auth
+    if not await claim_batch(
+        db, server_id=server.id, batch_id=body.batch_id, stream="dhcp.discover_rates"
+    ):
+        return duplicate_response()
+    window_end = body.window_end or datetime.now(UTC)
+    if window_end.tzinfo is None:
+        window_end = window_end.replace(tzinfo=UTC)
+    counts = await record_rates(
+        db,
+        server,
+        window_seconds=body.window_seconds,
+        window_end=window_end,
+        clients=[ClientReading(c.mac, c.discovers, c.giaddr) for c in body.clients],
+        relays=[RelayReading(r.giaddr, r.discovers, r.distinct_macs) for r in body.relays],
+    )
+    # ``get_db`` never commits and ``record_rates`` / ``claim_batch`` do not
+    # either: without this the 200 below is a lie and the batch is rolled back
+    # when the session closes (the table stays empty, the alert never fires).
+    await db.commit()
     return counts

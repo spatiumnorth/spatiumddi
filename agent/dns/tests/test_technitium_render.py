@@ -3121,11 +3121,9 @@ def test_render_apex_declared_ns_records_win(tmp_path: Path) -> None:
     assert [r["domain"] for r in out["records"] if r["type"] == "NS"] == ["sub.example.test"]
 
 
-def test_render_apex_absent_when_zone_sets_nothing(tmp_path: Path) -> None:
-    """A zone with no Primary NS or Admin Email keeps the daemon's apex
-    untouched — the behaviour before the apex was managed. The bundle ships
-    every zone's SOA timers since #1171 (the defaults, here), so they alone
-    must not make an apex."""
+def test_render_apex_carries_timers_when_zone_sets_no_names(tmp_path: Path) -> None:
+    """A zone with no Primary NS or Admin Email (an auto-created reverse zone)
+    keeps the daemon's names but still gets its SOA timers and TTL (#1774)."""
     out = _render_zone(
         tmp_path,
         {
@@ -3139,10 +3137,12 @@ def test_render_apex_absent_when_zone_sets_nothing(tmp_path: Path) -> None:
             "records": [],
         },
     )
-    assert "apex" not in out
-    out = _render_zone(
-        tmp_path, {"name": "bare.test.", "type": "primary", "ttl": 3600, "records": []}
-    )
+    assert out["apex"] == {
+        "ns": [],
+        "soa": {"refresh": 3600, "retry": 600, "expire": 86400, "minimum": 300},
+        "ttl": 3600,
+    }
+    out = _render_zone(tmp_path, {"name": "bare.test.", "type": "primary", "records": []})
     assert "apex" not in out
 
 

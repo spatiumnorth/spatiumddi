@@ -714,6 +714,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await seed_dns_pool_health_stale_alert_rule()
     except Exception as exc:  # noqa: BLE001
         logger.debug("dns_pool_health_stale_alert_rule_seed_skipped", reason=str(exc))
+    # Secondary zone transfer alert rules — DISABLED by default (issue #4732).
+    # The operator opts in and sets the thresholds. Idempotent.
+    try:
+        from app.services.alerts import (  # noqa: PLC0415
+            seed_dns_secondary_alert_rules,
+        )
+
+        await seed_dns_secondary_alert_rules()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("dns_secondary_alert_rules_seed_skipped", reason=str(exc))
     # The ``log_forward_dropping`` rule (#4545) is NOT seeded here either: it is
     # inserted once by migration e5a2c8d4f7b1, so deleting it is final.
     # The ``secret_expiring`` rule (#2138) is NOT seeded here: it is inserted
@@ -798,6 +808,17 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await seed_dhcp_packets_dropped_alert_rule()
     except Exception as exc:  # noqa: BLE001
         logger.debug("dhcp_packets_dropped_alert_rule_seed_skipped", reason=str(exc))
+    # DHCP DISCOVER-flood alert rule — singleton, DISABLED by default (issue
+    # #4737). Reads the per-source counts of the agent's opt-in DISCOVER
+    # watch; discoverable in the Alerts UI. Idempotent.
+    try:
+        from app.services.alerts import (  # noqa: PLC0415
+            seed_dhcp_discover_flood_alert_rule,
+        )
+
+        await seed_dhcp_discover_flood_alert_rule()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("dhcp_discover_flood_alert_rule_seed_skipped", reason=str(exc))
     # DNS query-anomaly alert rules — NXDOMAIN-spike + query-rate-spike,
     # singletons, DISABLED by default (issue #371). Discoverable in the
     # Alerts UI; fire only on agent-based BIND9 installs with metric data.
@@ -1246,7 +1267,12 @@ def create_app() -> FastAPI:
         # frontend the feature would silently degrade to the dead end it
         # fixes. ``X-Stepup-Required`` marks a 403 that wants the operator
         # step-up, so a dialog can prompt and resubmit (#1412).
-        expose_headers=["X-Total-Count", "X-Adoption-Required", "X-Stepup-Required"],
+        expose_headers=[
+            "X-Total-Count",
+            "X-Result-Truncated",
+            "X-Adoption-Required",
+            "X-Stepup-Required",
+        ],
     )
 
     # SECURITY (#400 / L3): Host-header allow-list. Added LAST so — given

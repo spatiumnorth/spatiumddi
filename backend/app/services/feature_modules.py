@@ -485,6 +485,20 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         description="Guided migration from Windows DNS / DHCP onto managed BIND9 / PowerDNS / Kea — parity verification, parallel-run shadow queries, per-zone and per-scope cutover with rollback, and the decommission checklist. Configuration → Import → Windows cutover; superadmin-only.",
         default_enabled=False,
     ),
+    # Commercial-DDI live mirror (#4729): a read-only, continuously refreshed
+    # copy of an Infoblox (BlueCat / EfficientIP later) estate to rehearse a
+    # cutover against while the old system still serves. One-shot migration
+    # tooling that calls out to the operator's own infrastructure with a stored
+    # credential, so default-OFF (#1069). Deliberately NOT an ``integrations.*``
+    # module: it mirrors into its own store, never into live IPAM, and so has
+    # no IP-space binding or Settings → Integrations flag.
+    ModuleSpec(
+        id="migration.ddi_mirror",
+        label="Commercial DDI mirror",
+        group="Tools",
+        description="Read-only live mirror of an Infoblox estate (networks, ranges, fixed addresses, host / A / PTR records, zones, views) into a separate store, with a cutover-rehearsal view showing what an import would create and what differs. Nothing is written to the source or to live IPAM / DNS / DHCP. Configuration → Import → DDI mirror; superadmin writes.",
+        default_enabled=False,
+    ),
     ModuleSpec(
         id="ipam.import.netbox",
         label="NetBox import",
@@ -523,6 +537,25 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
     # mirrors: they keep writing ``nat_mapping`` provenance rows while this is
     # off, so turning it on later shows a current picture rather than a gap.
     # Disabling is allowed with rows present — the data is hidden, not lost.
+    # Multi-tenancy phase 1 (#4263). The module gates the management surface
+    # (Tenants page, /tenants routes, sidebar row); it is NOT what enforces the
+    # boundary: a group bound to a tenant stays confined while the module is
+    # off, so switching it off can never widen anyone's access. Off on a fresh
+    # install, on wherever a tenant already exists.
+    ModuleSpec(
+        id="ipam.tenants",
+        label="Tenants",
+        group="IPAM",
+        description=(
+            "Multi-tenancy for managed-service use: a tenant owns IP spaces, and groups "
+            "bound to it confine their members to that tenant's spaces on every IPAM page, "
+            "search and export. Off on a fresh install, but on wherever a tenant already "
+            "exists. Turning it off hides the Tenants page; it does not lift the "
+            "confinement of groups already bound to a tenant."
+        ),
+        default_enabled=False,
+        default_on_if_rows_in="tenant",
+    ),
     ModuleSpec(
         id="ipam.nat",
         label="NAT mappings",
@@ -624,6 +657,13 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         label="Cisco Meraki (MX)",
         group="Integrations",
         description="Read-only mirror of a Meraki organization's appliance VLANs → subnets, DHCP fixed-IP reservations → IPAM, org policy objects/groups → firewall objects, and 1:1 NAT / port-forward → NAT mappings (+ optional network clients). Optional per-client Blocked enforcement (move a client to a restrictive device policy via the Dashboard API — no on-prem deploy) is a separate, default-off master switch gated by the Active block sync module. Connect an org from the Meraki page once enabled.",
+        default_enabled=False,
+    ),
+    ModuleSpec(
+        id="integrations.vsphere",
+        label="VMware vSphere",
+        group="Integrations",
+        description="Read-only mirror of VMware vCenter VM guest addresses (through VMware Tools) and ESXi hosts into IPAM, over the vSphere Automation REST API (vCenter 7.0 U2 or later). Mirrors into subnets you already have; creates none. Connect a vCenter from the vSphere page once enabled.",
         default_enabled=False,
     ),
     # Appliance — the declarative fleet-firewall policy surface (#285
@@ -813,6 +853,7 @@ INTEGRATION_SETTINGS_MIRROR: Final[dict[str, str]] = {
     "integrations.paloalto": "integration_panos_enabled",
     "integrations.fortinet": "integration_fortinet_enabled",
     "integrations.meraki": "integration_meraki_enabled",
+    "integrations.vsphere": "integration_vsphere_enabled",
 }
 
 # The reverse view: settings-API field name -> module id.

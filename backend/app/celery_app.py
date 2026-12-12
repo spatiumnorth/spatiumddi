@@ -175,6 +175,7 @@ celery_app = SpatiumCelery(
         "app.tasks.dns",
         "app.tasks.blocklist_refresh_sweep",
         "app.tasks.dns_pull",
+        "app.tasks.dns_scheduled_changes",
         "app.tasks.looking_glass",
         "app.tasks.dhcp_health",
         "app.tasks.dhcp_lease_cleanup",
@@ -211,10 +212,12 @@ celery_app = SpatiumCelery(
         "app.tasks.proxmox_sync",
         "app.tasks.opnsense_sync",
         "app.tasks.panos_sync",
+        "app.tasks.ddi_mirror_sync",
         "app.tasks.fortinet_sync",
         "app.tasks.meraki_sync",
         "app.tasks.tailscale_sync",
         "app.tasks.netbird_sync",
+        "app.tasks.vsphere_sync",
         "app.tasks.unifi_sync",
         "app.tasks.block_sync",
         "app.tasks.cloud_sync",
@@ -270,6 +273,7 @@ celery_app.conf.update(
         "app.tasks.dns.*": {"queue": "dns"},
         "app.tasks.blocklist_refresh_sweep.*": {"queue": "dns"},
         "app.tasks.dns_pull.*": {"queue": "dns"},
+        "app.tasks.dns_scheduled_changes.*": {"queue": "dns"},
         "app.tasks.dhcp_health.*": {"queue": "dhcp"},
         "app.tasks.dhcp_lease_cleanup.*": {"queue": "dhcp"},
         "app.tasks.dhcp_mac_blocks.*": {"queue": "dhcp"},
@@ -302,11 +306,13 @@ celery_app.conf.update(
         "app.tasks.proxmox_sync.*": {"queue": "default"},
         "app.tasks.opnsense_sync.*": {"queue": "default"},
         "app.tasks.panos_sync.*": {"queue": "default"},
+        "app.tasks.ddi_mirror_sync.*": {"queue": "default"},
         "app.tasks.fortinet_sync.*": {"queue": "default"},
         "app.tasks.meraki_sync.*": {"queue": "default"},
         "app.tasks.block_sync.*": {"queue": "default"},
         "app.tasks.tailscale_sync.*": {"queue": "default"},
         "app.tasks.netbird_sync.*": {"queue": "default"},
+        "app.tasks.vsphere_sync.*": {"queue": "default"},
         "app.tasks.unifi_sync.*": {"queue": "default"},
         "app.tasks.cloud_sync.*": {"queue": "default"},
         "app.tasks.snmp_poll.*": {"queue": "default"},
@@ -376,6 +382,12 @@ celery_app.conf.update(
         "dns-agent-stale-sweep": {
             "task": "app.tasks.dns.agent_stale_sweep",
             "schedule": schedule(run_every=60.0),
+        },
+        # Every 30 s, run the DNS record changes an operator scheduled for a
+        # set time (#4830).
+        "dns-scheduled-changes": {
+            "task": "app.tasks.dns_scheduled_changes.run_due",
+            "schedule": schedule(run_every=30.0),
         },
         # Every 60 s, replay agentless DNS record ops a transient provider
         # error rescheduled (#1538) — agentless servers have no agent
@@ -574,7 +586,8 @@ celery_app.conf.update(
             "schedule": crontab(hour=2, minute=15),
         },
         # Hourly (:05 UTC) prune of agent-shipped query / activity log
-        # entries older than the retention window (default 24 h). Query
+        # entries older than the retention window (default 24 h), plus
+        # terminal outbox / record-op / config-op rows (#1254). Query
         # logs are a firehose, so the table must hold ~retention rows,
         # not retention + a day. A crontab, not a 24 h interval: beat
         # keeps no state, so every restart reset that timer and the
@@ -689,6 +702,13 @@ celery_app.conf.update(
             "task": "app.tasks.panos_sync.sweep_panos_firewalls",
             "schedule": schedule(run_every=30.0),
         },
+        # Commercial-DDI live mirror (#4729) — same 30 s beat, per-target
+        # interval gate (default 15 min: it is bulk data). Gated overall by the
+        # ``migration.ddi_mirror`` module.
+        "ddi-mirror-sync-sweep": {
+            "task": "app.tasks.ddi_mirror_sync.sweep_ddi_mirror_targets",
+            "schedule": schedule(run_every=30.0),
+        },
         # Fortinet FortiGate (#606) — same 30 s beat, per-firewall interval
         # gate. Gated overall by the ``integrations.fortinet`` module.
         "fortinet-sync-sweep": {
@@ -727,6 +747,12 @@ celery_app.conf.update(
         # Gated overall by the ``integrations.netbird`` module.
         "netbird-sync-sweep": {
             "task": "app.tasks.netbird_sync.sweep_netbird_instances",
+            "schedule": schedule(run_every=30.0),
+        },
+        # VMware vSphere (#4740) — same 30 s beat, per-vCenter interval gate.
+        # Gated overall by the ``integrations.vsphere`` module.
+        "vsphere-sync-sweep": {
+            "task": "app.tasks.vsphere_sync.sweep_vsphere_targets",
             "schedule": schedule(run_every=30.0),
         },
         # UniFi — same 30 s beat, per-controller interval gate.

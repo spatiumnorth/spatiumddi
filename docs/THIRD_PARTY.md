@@ -78,6 +78,7 @@ to their control channels, it does not link against them.
 | [Technitium DNS Server](https://technitium.com/dns/) | 15.6.2 (digest-pinned) | GPL v3 | DNS agent image | `agent/dns/images/technitium/Dockerfile` |
 | [PowerDNS dnsdist](https://dnsdist.org/) | `>= 2.0.8-r0` (Alpine) | GPL v2 | DNS agent image | `agent/dns/images/dnsdist/Dockerfile` |
 | [ISC Kea DHCP](https://www.isc.org/kea/) | `3.2.1-r1` (Alpine v3.25 branch, pinned), v4 + v6 | MPL 2.0 | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
+| ISC Kea `subnet_cmds` and `host_cmds` hooks (#3790) | Alpine `kea-hook-subnet-cmds`, `kea-hook-host-cmds` (same source package and version as Kea, pinned `3.2.1-r1`) | MPL 2.0 | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
 | [radvd](https://radvd.litech.org/) | Alpine `radvd` | BSD-style | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
 | [GoBGP](https://github.com/osrg/gobgp) | 4.10.0 (built from source) | Apache 2.0 | Looking Glass image | `agent/looking-glass/images/gobgp/Dockerfile` |
 | [BIND `dig` / `nsupdate`](https://www.isc.org/bind/) | `bind-tools` | MPL 2.0 | DNS + supervisor + API images | several Dockerfiles |
@@ -114,9 +115,8 @@ Notes worth carrying:
 | [Traefik](https://traefik.io/) | in k3s bundle, **disabled** | MIT | Appliance OS | `config.yaml` `disable:` list |
 | [metrics-server](https://github.com/kubernetes-sigs/metrics-server) | in k3s bundle, **disabled** | Apache 2.0 | Appliance OS | `config.yaml` `disable:` list |
 | [MetalLB](https://metallb.io/) | chart + images 0.15.3 | Apache 2.0 | Helm chart (opt-in) | `charts/spatiumddi-metallb/Chart.yaml` |
-| [FRRouting](https://frrouting.org/) | 10.4.5, via MetalLB frr-k8s | GPL v2 | Helm chart (opt-in) | `charts/spatiumddi-metallb` values |
-| [frr-k8s](https://github.com/metallb/frr-k8s) | v0.0.21, MetalLB's BGP backend | Apache 2.0 | Helm chart (opt-in) | `charts/spatiumddi-metallb` values |
-| [kube-rbac-proxy](https://github.com/brancz/kube-rbac-proxy) | v0.23.0, frr-k8s metrics sidecar | Apache 2.0 | Helm chart (opt-in) | `charts/spatiumddi-metallb` values |
+| [FRRouting](https://frrouting.org/) | 10.6.2, via MetalLB frr-k8s | GPL v2 | Helm chart (opt-in) | `charts/spatiumddi-metallb` values |
+| [frr-k8s](https://github.com/metallb/frr-k8s) | v0.0.27, MetalLB's BGP backend | Apache 2.0 | Helm chart (opt-in) | `charts/spatiumddi-metallb` values |
 | [CloudNativePG](https://cloudnative-pg.io/) | chart 0.29.1 (operator 1.30.1) | Apache 2.0 | Helm chart (opt-in) | `charts/spatiumddi-appliance/Chart.yaml` |
 | [Patroni](https://github.com/patroni/patroni) | `k8s/ha/` overlay | MIT | Compose HA overlay (non-functional, unsupported in 1.0, #1236) | `k8s/ha/` |
 | [HAProxy](https://www.haproxy.org/) | 3.4-alpine | GPL v2 (+ LGPL libs) | Compose Patroni overlay (non-functional, #1236) | `k8s/ha/` |
@@ -135,12 +135,15 @@ assume from their presence:
   only the images while keeping the newer chart crashloops on a health probe the
   older binary does not serve.
 - **FRRouting is GPL v2** and only enters the picture when an operator opts into
-  BGP-mode MetalLB. Both `bgp.enabled` and `frrk8s.enabled` default to false.
-  FRRouting and kube-rbac-proxy run newer images than the MetalLB 0.15.3 chart
-  ships with, to clear CRITICAL CVEs
-  ([#2239](https://github.com/spatiumnorth/spatiumddi/issues/2239)). frr-k8s
-  stays on the chart's own version, because from v0.0.23 its binary needs
-  templates the 0.15.3 chart does not have.
+  BGP-mode MetalLB. Both `bgp.enabled` and `metallb.frrk8s.external` default to
+  false. frr-k8s is the chart's own dependency
+  ([#2245](https://github.com/spatiumnorth/spatiumddi/issues/2245)), not the
+  0.0.21 subchart vendored in the MetalLB 0.15.3 chart, so it follows its own
+  releases; from v0.0.23 it serves metrics over native TLS and the
+  kube-rbac-proxy sidecar is gone. Its Helm chart (Apache 2.0) is carried in
+  `charts/spatiumddi-metallb/vendor/frr-k8s` with one marked change, a
+  retire-first rollout (`maxSurge: 0`) for the status cleaner, which upstream exposes no value
+  for; see `vendor/README.md` there.
 
 ## Data services
 
@@ -261,6 +264,7 @@ Runs in the **frontend image**. Authoritative list:
 | [axios](https://axios-http.com/) | MIT | HTTP client |
 | [Recharts](https://recharts.org/) | MIT | Charts |
 | [lucide-react](https://lucide.dev/) | ISC | Icons |
+| [Material Design Icons](https://pictogrammers.com/library/mdi/) (`@mdi/js` 7.4.47) | Pictogrammers Free License (icons Apache 2.0, code MIT) | Built-in device icons on IP addresses and DNS records (#5022): one SVG path per icon, rendered inline. Chosen over lucide for its hardware vocabulary (printer, cctv, access point, NAS, …); the full set loads only when the icon picker opens. Pinned exactly, because icon names are stored in the database. Brand-logo icons (deprecated in the set's metadata) are excluded |
 | [react-markdown](https://github.com/remarkjs/react-markdown) + remark-gfm | MIT | Copilot message rendering |
 | [dnd-kit](https://dndkit.com/) | MIT | Drag-and-drop |
 | clsx, tailwind-merge | MIT | Class composition |

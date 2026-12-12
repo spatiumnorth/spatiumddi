@@ -48,6 +48,7 @@ Each entry in `Role.permissions` (JSONB) is an object with this shape:
 | `manage_domains`  | Domain registration tracking (registrar / expiry / NS drift) |
 | `dns_zone`        | DNS zones (forward and reverse)                       |
 | `dns_record`      | DNS records within a zone                             |
+| `icon`            | The default-icon mappings (`/api/v1/icons/defaults`, #5022). `read` is open to every signed-in user, because everyone must be able to see icons; `write` / `delete` change a mapping for the whole install and are held by Superadmin only (no built-in role is granted them). Setting an icon on an address or record needs no new permission: it is the `write` the row already takes. The catalog (`/api/v1/icons/catalog`) is read-only |
 | `dns_group`       | DNS server groups, servers, views, ACLs, trust anchors |
 | `server`          | Server logs on the **Logs** page (Windows event log, DHCP audit, DNS queries, DHCP activity) and DNS threat analytics. For the agent-log reads (DNS Queries, DHCP Activity) the grant may be scoped: a `resource_id` of a server id reads that server, a DNS or DHCP server-group id reads every server in that group, and group / "all" reads are narrowed to those servers (#2120). Unlike most types, the `resource_id` may name a server group as well as a server: `server` is a surface, not a table, and a group grant is how one delegate reads a load-balanced group. The Windows event-log and DHCP-audit reads, DNS threat analytics and the Copilot log tools still need it unscoped (the tools do narrow a resource-bound API token the same way) |
 | `dns_blocklist`   | Response Policy Zones / blocking lists                |
@@ -79,6 +80,7 @@ Each entry in `Role.permissions` (JSONB) is an object with this shape:
 | `looking_glass_collector` | BGP Looking Glass receive-only GoBGP collectors — register / CRUD + learned-route reads (#566) |
 | `bgp_lg_peer`     | BGP Looking Glass configured peer sessions within a collector (#566) |
 | `proxmox_node` | Proxmox VE integration targets (`/proxmox`) |
+| `vsphere_target` | VMware vSphere (vCenter) integration targets (`/vsphere`) |
 | `unifi_controller` | UniFi Network controllers (`/unifi`) |
 | `kubernetes_cluster` | Kubernetes cluster integrations (`/kubernetes`) |
 | `docker_host` | Docker host integrations (`/docker`) |
@@ -90,6 +92,7 @@ Each entry in `Role.permissions` (JSONB) is an object with this shape:
 | `fortinet_firewall` | Fortinet FortiGate firewalls (`/fortinet`) |
 | `netbird_instance` | NetBird management instances (`/netbird`) |
 | `firewall_feed` | Firewall block-list feeds (`/firewall-feeds`) |
+| `ddi_mirror_target` | Commercial DDI mirror sources — Infoblox live mirror + cutover rehearsal (`/migration/ddi-mirror`) |
 | `conformity`      | Conformity policies + results + auditor PDF export (#106) |
 | `manage_packet_capture` | On-demand packet capture (tcpdump) — start / read / download / delete captures (#59). High-sensitivity (captured bytes can contain plaintext creds/PII); granted to `Network Editor`, not `Viewer`. Download is audited. |
 | `manage_block_sync` | Active block sync / write-back enforcement (#601) — create/lift SpatiumDDI-owned IP/MAC blocks, arm per-target OPNsense/UniFi enforcement + write-scoped creds, reveal + reconcile. High blast-radius (pushes a real firewall/gateway block that can lock devices out); granted to `Network Editor`, not `Viewer`. Every push is audited and eligible for two-person approval (`admin:manage_block_sync`). |
@@ -387,6 +390,36 @@ typically `dns_group`, `dns_zone` and `dns_record` together (the DNS page
 starts at the server groups). The built-in roles keep what they had
 (`Auditor` and `Compliance Editor` gain `read` on `dns_group` and
 `dns_record`, which their zone read used to open).
+
+## Tenant users (#4263)
+
+Multi-tenancy phase 1 of #695 adds a boundary *around* the grammar above rather
+than a new entry in it. A **tenant** owns IP spaces; a **group** bound to a tenant
+makes its members **tenant users**. Roles keep their meaning: a tenant user holding
+`IPAM Editor` edits IPAM, but only inside the tenant's spaces, with no id list in the
+role and nothing for the role to name when a subnet is added later.
+
+| Question | Answer |
+| --- | --- |
+| Who is a tenant user? | A user, not an effective superadmin, with at least one group whose `tenant_id` is set. Users of several tenant groups are confined to the union of those tenants; one tenant group plus an ordinary group still makes a tenant user. |
+| Who is never confined? | An effective superadmin (the legacy flag or a `*` / `*` role). A group bound to a tenant therefore cannot carry a `*` / `*` role: the API refuses that combination (422). |
+| How do tenant and role combine? | The role decides *what* the user may do, the tenant decides *where*. Both must allow: a refusal by either wins. |
+| What do they see? | Spaces whose `tenant_id` is theirs, and every block, subnet and address under them. Anything else is **absent**: a guessed id answers `404`, never `403`, so existence is not revealed. This holds for lists, detail, address search, free space, the planner, imports and exports, utilization history and the IPAM reports, global search (IPAM types only) and the Copilot / MCP tools that declare themselves tenant-aware. |
+| What if the route is not tenant-aware? | It answers `403` ("This endpoint is not available to tenant users"). The default is closed, so a feature added later starts closed for tenants until someone decides how it behaves. DNS, DHCP, audit, alerts, dashboards, settings, integrations, users and groups are all in this state in phase 1. |
+| Can a tenant user write outside the tenant? | No. A new space lands in the user's own tenant (a user of several tenants must name one), moving a space to another tenant or assigning a DNS / DHCP server group to an IPAM row is refused, and a block or subnet under another tenant's space is not found. |
+| API tokens | A token may be pinned to a tenant (`tenant_id` on create). A pin only narrows: for a tenant user it intersects with their own tenants, so a token pinned to a tenant its owner does not belong to sees nothing. The existing resource-bound tokens (#374) are unaffected, and combine with tenancy as an intersection. |
+| An install with no tenants | Behaves exactly as before: nothing is bound, nothing is filtered. |
+
+Enforcement is one rule in one place (`app/services/tenancy.py`): the auth dependency
+stores the user's tenants on the request's database session, and an ORM hook then adds
+the tenant predicate to every `SELECT` over an IPAM model, joins and subqueries
+included, the same way the soft-delete filter works. A trashed row of another tenant is
+as invisible as a live one (the filter does not depend on `include_deleted`). Raw SQL over
+IPAM tables is not covered by the hook and must filter by hand.
+
+Managing tenants (create, assign spaces, bind groups, pin tokens) is superadmin-only.
+The `ipam.tenants` feature module gates the Tenants page and routes only; it is not what
+confines a bound group, so turning it off never widens anyone's access.
 
 ## Built-in roles (seeded on first start)
 

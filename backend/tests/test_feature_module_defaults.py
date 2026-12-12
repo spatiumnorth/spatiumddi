@@ -84,6 +84,7 @@ EXPECTED_DEFAULTS: dict[str, bool] = {
     "dhcp.import": True,
     # ── Tools ───────────────────────────────────────────────────────
     "migration.cutover": False,
+    "migration.ddi_mirror": False,
     # ── IPAM ────────────────────────────────────────────────────────
     "ipam.import.netbox": True,
     "ipam.import.phpipam": True,
@@ -92,6 +93,7 @@ EXPECTED_DEFAULTS: dict[str, bool] = {
     # data, so an upgraded install that uses NAT keeps it. This file pins
     # the fresh-install value; ``test_feature_module_nat_2100.py`` pins the rest.
     "ipam.nat": False,
+    "ipam.tenants": False,
     # ── Integrations ────────────────────────────────────────────────
     "integrations.kubernetes": False,
     "integrations.docker": False,
@@ -101,6 +103,7 @@ EXPECTED_DEFAULTS: dict[str, bool] = {
     "integrations.cloud": False,
     "integrations.opnsense": False,
     "integrations.netbird": False,
+    "integrations.vsphere": False,
     "integrations.paloalto": False,
     "integrations.fortinet": False,
     "integrations.meraki": False,

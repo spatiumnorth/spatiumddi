@@ -55,6 +55,7 @@ SHIPPED: frozenset[str] = frozenset(
         "relay_info_retention",  # #54 → "server" block, only when True
         "radvd_conf",
         "ra_configs",
+        "incremental",  # #3790
     }
 )
 

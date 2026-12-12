@@ -128,6 +128,7 @@ function FilterChips<T extends string>({
       </span>
       <button
         type="button"
+        aria-pressed={value === "all"}
         onClick={() => onChange("all")}
         className={`rounded-full px-2 py-0.5 text-[11px] ${
           value === "all"
@@ -141,6 +142,7 @@ function FilterChips<T extends string>({
         <button
           key={opt}
           type="button"
+          aria-pressed={value === opt}
           onClick={() => onChange(opt)}
           className={`rounded-full px-2 py-0.5 text-[11px] capitalize ${
             value === opt
