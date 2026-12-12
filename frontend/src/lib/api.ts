@@ -6076,6 +6076,7 @@ export interface DNSServer {
   host: string;
   port: number;
   api_port: number | null;
+  /** Reported by the server's agent (#5336): read-only unless `is_agentless`. */
   roles: string[];
   status: string;
   /** User-controlled pause. When false, health sweeps, the bi-directional
