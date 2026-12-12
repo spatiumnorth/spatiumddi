@@ -18,7 +18,7 @@ operator opts a token or a subscription in.
   has seen yet).
 
 Revision ID: a4d7e2b95c13
-Revises: d5b2f8a1c3e7
+Revises: d4a7c2e9f1b3
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "a4d7e2b95c13"
-down_revision: str | None = "d5b2f8a1c3e7"
+down_revision: str | None = "d4a7c2e9f1b3"
 branch_labels: str | None = None
 depends_on: str | None = None
 
