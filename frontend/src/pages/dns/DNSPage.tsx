@@ -9526,6 +9526,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     "localhost, localnets",
   );
   const [blackhole, setBlackhole] = useState("");
+  const [updateForwarding, setUpdateForwarding] = useState("");
   const [queryLogEnabled, setQueryLogEnabled] = useState(false);
   const [responseLogEnabled, setResponseLogEnabled] = useState(false);
   const [queryLogChannel, setQueryLogChannel] = useState("file");
@@ -9550,6 +9551,9 @@ export function OptionsTab({ groupId }: { groupId: string }) {
   const [serveStale, setServeStale] = useState(false);
   const [staleAnswerTtl, setStaleAnswerTtl] = useState("");
   const [maxStaleTtl, setMaxStaleTtl] = useState("");
+  const [staleRefreshTime, setStaleRefreshTime] = useState("");
+  const [maxRecursionQueries, setMaxRecursionQueries] = useState("");
+  const [maxQueryCount, setMaxQueryCount] = useState("");
   // dnsdist front for PowerDNS (#146 Phase 2).
   const [dnsdistEnabled, setDnsdistEnabled] = useState(false);
   const [dnsdistMaxQps, setDnsdistMaxQps] = useState("");
@@ -9599,6 +9603,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     setAllowNotify((o.allow_notify ?? []).join(", "));
     setAllowQueryCache((o.allow_query_cache ?? []).join(", "));
     setBlackhole((o.blackhole ?? []).join(", "));
+    setUpdateForwarding((o.allow_update_forwarding ?? []).join(", "));
     setQueryLogEnabled(o.query_log_enabled);
     setResponseLogEnabled(o.response_log_enabled);
     setQueryLogChannel(o.query_log_channel);
@@ -9619,6 +9624,9 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     setServeStale(o.serve_stale_enabled);
     setStaleAnswerTtl(o.stale_answer_ttl?.toString() ?? "");
     setMaxStaleTtl(o.max_stale_ttl?.toString() ?? "");
+    setStaleRefreshTime(o.stale_refresh_time?.toString() ?? "");
+    setMaxRecursionQueries(o.max_recursion_queries?.toString() ?? "");
+    setMaxQueryCount(o.max_query_count?.toString() ?? "");
     setDnsdistEnabled(o.dnsdist_enabled);
     setDnsdistMaxQps(o.dnsdist_max_qps_per_client?.toString() ?? "");
     setDnsdistAction(o.dnsdist_action);
@@ -9808,6 +9816,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       allow_notify: list(allowNotify),
       allow_query_cache: list(allowQueryCache),
       blackhole: list(blackhole),
+      allow_update_forwarding: list(updateForwarding),
       query_log_enabled: queryLogEnabled,
       // Only meaningful with query logging on; the API 422s the other
       // combination, so never send it (#914).
@@ -9830,6 +9839,9 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       serve_stale_enabled: serveStale,
       stale_answer_ttl: numOrNull(staleAnswerTtl),
       max_stale_ttl: numOrNull(maxStaleTtl),
+      stale_refresh_time: numOrNull(staleRefreshTime),
+      max_recursion_queries: numOrNull(maxRecursionQueries),
+      max_query_count: numOrNull(maxQueryCount),
       dnsdist_enabled: dnsdistEnabled,
       dnsdist_max_qps_per_client: numOrNull(dnsdistMaxQps),
       dnsdist_action: dnsdistAction,
@@ -9866,6 +9878,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       allow_notify: o.allow_notify ?? [],
       allow_query_cache: o.allow_query_cache ?? [],
       blackhole: o.blackhole ?? [],
+      allow_update_forwarding: o.allow_update_forwarding ?? [],
       query_log_enabled: o.query_log_enabled,
       response_log_enabled: o.query_log_enabled && o.response_log_enabled,
       query_log_channel: o.query_log_channel,
@@ -9886,6 +9899,9 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       serve_stale_enabled: o.serve_stale_enabled,
       stale_answer_ttl: o.stale_answer_ttl ?? null,
       max_stale_ttl: o.max_stale_ttl ?? null,
+      stale_refresh_time: o.stale_refresh_time ?? null,
+      max_recursion_queries: o.max_recursion_queries ?? null,
+      max_query_count: o.max_query_count ?? null,
       dnsdist_enabled: o.dnsdist_enabled,
       dnsdist_max_qps_per_client: o.dnsdist_max_qps_per_client ?? null,
       dnsdist_action: o.dnsdist_action,
@@ -9929,6 +9945,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
         allow_notify: "Allow notify",
         allow_query_cache: "Allow query cache",
         blackhole: "Blackhole",
+        allow_update_forwarding: "Allow update forwarding",
         rrl_exempt_clients: "RRL exempt clients",
       },
       OPTIONS_RELOAD_HINT,
@@ -10438,6 +10455,9 @@ export function OptionsTab({ groupId }: { groupId: string }) {
             "serve_stale_enabled",
             "stale_answer_ttl",
             "max_stale_ttl",
+            "stale_refresh_time",
+            "max_recursion_queries",
+            "max_query_count",
           )}
           <label className="flex items-center gap-2 cursor-pointer text-sm">
             <input
@@ -10562,8 +10582,55 @@ export function OptionsTab({ groupId }: { groupId: string }) {
                   placeholder="default"
                 />
               </Field>
+              <Field label="stale-refresh-time (seconds)">
+                <input
+                  type="number"
+                  min={0}
+                  className={inputCls}
+                  value={staleRefreshTime}
+                  disabled={lock("stale_refresh_time")}
+                  title={lockTitle("stale_refresh_time")}
+                  onChange={(e) => {
+                    setStaleRefreshTime(e.target.value);
+                    setDirty(true);
+                  }}
+                  placeholder="default"
+                />
+              </Field>
             </div>
           )}
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="max-recursion-queries">
+              <input
+                type="number"
+                min={1}
+                className={inputCls}
+                value={maxRecursionQueries}
+                disabled={lock("max_recursion_queries")}
+                title={lockTitle("max_recursion_queries")}
+                onChange={(e) => {
+                  setMaxRecursionQueries(e.target.value);
+                  setDirty(true);
+                }}
+                placeholder="BIND default"
+              />
+            </Field>
+            <Field label="max-query-count">
+              <input
+                type="number"
+                min={1}
+                className={inputCls}
+                value={maxQueryCount}
+                disabled={lock("max_query_count")}
+                title={lockTitle("max_query_count")}
+                onChange={(e) => {
+                  setMaxQueryCount(e.target.value);
+                  setDirty(true);
+                }}
+                placeholder="BIND default"
+              />
+            </Field>
+          </div>
         </div>
       </div>
 
@@ -11134,6 +11201,28 @@ export function OptionsTab({ groupId }: { groupId: string }) {
           <p className="text-xs text-muted-foreground">
             Clients whose queries are dropped without any answer, and which this
             server never queries. BIND9 only. Blank = none.
+          </p>
+        </Field>
+        <Field label="allow-update-forwarding (comma-separated CIDRs / ACL names)">
+          <input
+            className={inputCls}
+            value={updateForwarding}
+            disabled={lock("allow_update_forwarding")}
+            title={lockTitle("allow_update_forwarding")}
+            onChange={(e) => {
+              setUpdateForwarding(e.target.value);
+              setDirty(true);
+            }}
+            placeholder="none"
+          />
+          <p className="text-xs text-muted-foreground">
+            Clients whose dynamic updates a secondary forwards to its primary
+            (BIND9 only). A grant: blank = none, the default. The primary sees
+            the forwarded update as coming from this secondary, so listing{" "}
+            <code>any</code> or a wide range lets those clients through any
+            address-based allow-update on the primary; prefer a narrow range or{" "}
+            <code>key &lt;name&gt;</code>. A secondary zone can set its own list
+            through the API.
           </p>
         </Field>
       </div>

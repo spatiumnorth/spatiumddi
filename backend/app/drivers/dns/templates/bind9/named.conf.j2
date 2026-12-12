@@ -62,6 +62,9 @@ options {
     {%- if options.blackhole %}
     blackhole { {% for a in options.blackhole %}{{ a }}; {% endfor %}};
     {%- endif %}
+    {%- if options.allow_update_forwarding %}
+    allow-update-forwarding { {% for a in options.allow_update_forwarding %}{{ a }}; {% endfor %}};
+    {%- endif %}
     dnssec-validation {{ options.dnssec_validation }};
     {#- #2935: nothing about the daemon over CHAOS queries. ``version.bind``
         answers "none" and ``hostname.bind`` is off; mirrors the agent
@@ -127,6 +130,15 @@ options {
     {%- if options.max_stale_ttl is not none %}
     max-stale-ttl {{ options.max_stale_ttl }};
     {%- endif %}
+    {%- if options.stale_refresh_time is not none %}
+    stale-refresh-time {{ options.stale_refresh_time }};
+    {%- endif %}
+    {%- endif %}
+    {%- if options.max_recursion_queries is not none %}
+    max-recursion-queries {{ options.max_recursion_queries }};
+    {%- endif %}
+    {%- if options.max_query_count is not none %}
+    max-query-count {{ options.max_query_count }};
     {%- endif %}
     {%- if options.rrl_enabled %}
     rate-limit {

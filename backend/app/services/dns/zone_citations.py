@@ -12,7 +12,7 @@ from app.services.dns.named_conf_validation import is_name_reference, key_refere
 from app.services.dns.tsig import group_key_names
 
 #: The zone fields rendered as address-match lists / ``also-notify``.
-ZONE_CITING_FIELDS = ("allow_query", "allow_transfer", "also_notify")
+ZONE_CITING_FIELDS = ("allow_query", "allow_transfer", "also_notify", "allow_update_forwarding")
 
 
 async def undefined_zone_citations(db: AsyncSession, zone: DNSZone) -> list[str]:

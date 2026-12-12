@@ -6155,6 +6155,8 @@ export interface DNSServerOptions {
   allow_query_cache: string[];
   allow_transfer: string[];
   blackhole: string[];
+  /** BIND9 ``allow-update-forwarding`` address-match list (#3570); empty = off. */
+  allow_update_forwarding: string[];
   query_log_enabled: boolean;
   /** Per-query RCODE logging (#914). BIND9 only; requires query_log_enabled. */
   response_log_enabled: boolean;
@@ -6181,6 +6183,10 @@ export interface DNSServerOptions {
   serve_stale_enabled: boolean;
   stale_answer_ttl: number | null;
   max_stale_ttl: number | null;
+  // #3570
+  stale_refresh_time: number | null;
+  max_recursion_queries: number | null;
+  max_query_count: number | null;
   // dnsdist front for PowerDNS (issue #146 Phase 2)
   dnsdist_enabled: boolean;
   dnsdist_max_qps_per_client: number | null;

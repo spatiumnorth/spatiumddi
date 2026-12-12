@@ -1456,6 +1456,10 @@ async def find_dns_rate_limit_settings(
                 "serve_stale_enabled": False,
                 "stale_answer_ttl": None,
                 "max_stale_ttl": None,
+                "stale_refresh_time": None,
+                "max_recursion_queries": None,
+                "max_query_count": None,
+                "allow_update_forwarding": [],
                 "dnsdist_enabled": False,
                 "dnsdist_max_qps_per_client": None,
                 "dnsdist_action": "truncate",
@@ -1481,6 +1485,10 @@ async def find_dns_rate_limit_settings(
             "serve_stale_enabled": o.serve_stale_enabled,
             "stale_answer_ttl": o.stale_answer_ttl,
             "max_stale_ttl": o.max_stale_ttl,
+            "stale_refresh_time": o.stale_refresh_time,
+            "max_recursion_queries": o.max_recursion_queries,
+            "max_query_count": o.max_query_count,
+            "allow_update_forwarding": list(o.allow_update_forwarding or []),
             "dnsdist_enabled": o.dnsdist_enabled,
             "dnsdist_max_qps_per_client": o.dnsdist_max_qps_per_client,
             "dnsdist_action": o.dnsdist_action,
@@ -1940,7 +1948,7 @@ class FindDnsGroupOptionsArgs(BaseModel):
         "REST ``GET /dns/groups/{id}/options``: forwarders and forward policy, "
         "recursion, DNSSEC validation mode, the query / transfer / notify ACLs "
         "(allow-query, allow-query-cache, allow-transfer, allow-notify, "
-        "also-notify, blackhole), query logging, RRL, encrypted transports, "
+        "also-notify, blackhole, allow-update-forwarding), query logging, RRL, encrypted transports, "
         "and its trust anchors, plus warnings for stored values a server in "
         "the group will not apply. A group with no stored options row answers "
         "with the defaults. Read-only — ``propose_update_dns_group_options`` "
