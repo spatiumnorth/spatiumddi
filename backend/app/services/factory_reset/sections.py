@@ -465,6 +465,8 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "dns_rpz_hit",
             "dns_threat_mute",
             "dhcp_log_entry",
+            # The child first: it references ``internal_error`` (#5067).
+            "internal_error_occurrence",
             "internal_error",
         ),
     ),
