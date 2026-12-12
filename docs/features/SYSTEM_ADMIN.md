@@ -1752,6 +1752,11 @@ proactive: prove steady state and produce the auditor PDF.
   - `dicom_ae_title_convention` — AE Titles match an operator-supplied regex, so the estate's naming scheme is enforceable
   - `dicom_ae_outside_hipaa_scope` — AEs sit in subnets actually flagged `hipaa_scope`
   - `dicom_ae_no_tls` — AEs are recorded as TLS-enabled
+  - `lorawan_duplicate_gateway_eui` — no two LoRaWAN gateways share an EUI-64
+  - `lorawan_gateway_no_address` — advisory; LoRaWAN gateways with no IPAM address anchor
+  - `lorawan_block_outside_netid_prefix` — every DevAddr block sits inside the range its NetID owns
+  - `lorawan_devaddr_block_overlap` — no two DevAddr blocks overlap
+  - `lorawan_public_netid_reserved` — a NetID marked public is not one of the reserved private/experimental values
   - `e911_voice_subnet_unbound` — a voice subnet can reach an Emergency Response Location
   - `e911_erl_validated` — every in-use ERL carries a provider validation verdict, and not an old one
   - `e911_port_binding_evidence_fresh` — switch-port ERL bindings sit on devices that are still polled

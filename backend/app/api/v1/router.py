@@ -67,6 +67,7 @@ from app.api.v1.kubernetes import router as kubernetes_router
 from app.api.v1.logs import logs_router
 from app.api.v1.looking_glass.agents import router as looking_glass_agents_router
 from app.api.v1.looking_glass.router import router as looking_glass_router
+from app.api.v1.lorawan import router as lorawan_router
 from app.api.v1.meraki.router import router as meraki_router
 from app.api.v1.metrics import router as metrics_router
 from app.api.v1.multicast import router as multicast_router
@@ -444,6 +445,12 @@ api_v1_router.include_router(
     prefix="/looking-glass",
     tags=["looking-glass-agents"],
     dependencies=[Depends(require_module("network.looking_glass"))],
+)
+api_v1_router.include_router(
+    lorawan_router,
+    prefix="/lorawan",
+    tags=["lorawan"],
+    dependencies=[Depends(require_module("network.lorawan"))],
 )
 api_v1_router.include_router(metrics_router, prefix="/metrics", tags=["metrics"])
 api_v1_router.include_router(

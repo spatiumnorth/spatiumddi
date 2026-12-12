@@ -1,6 +1,7 @@
 import {
   Activity,
   AlertTriangle,
+  Antenna,
   AudioLines,
   BarChart3,
   BellRing,
@@ -268,6 +269,12 @@ export const networkInfrastructureNav: NavEntry[] = [
     icon: Binoculars,
     to: "/network/looking-glass",
     module: "network.looking_glass",
+  },
+  {
+    label: "LoRaWAN",
+    icon: Antenna,
+    to: "/network/lorawan",
+    module: "network.lorawan",
   },
   {
     label: "Multicast",

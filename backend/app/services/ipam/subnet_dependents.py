@@ -55,6 +55,7 @@ from app.models.dicom import DICOMApplicationEntity
 from app.models.dns import DNSZone
 from app.models.e911 import ERLBinding
 from app.models.ipam import NATMapping
+from app.models.lorawan import LoRaWANGateway
 from app.models.network_service import NetworkServiceResource
 from app.models.ot import OTZone
 from app.models.overlay import OverlaySite
@@ -67,6 +68,7 @@ LINKS: tuple[tuple[str, Any, str], ...] = (
     ("NAT mapping", NATMapping, "internal_subnet_id"),
     ("BACnet device", BACnetDevice, "subnet_id"),
     ("DICOM application entity", DICOMApplicationEntity, "subnet_id"),
+    ("LoRaWAN gateway", LoRaWANGateway, "subnet_id"),
     ("overlay site loopback", OverlaySite, "loopback_subnet_id"),
     ("auto reverse zone link", DNSZone, "linked_subnet_id"),
 )

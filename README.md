@@ -178,6 +178,7 @@ Features.
 | 🏢 | **BACnet/IP** (`network.bacnet`) | building-automation device registry keyed on the **internetwork-unique device instance number** · BACnet network numbers · per-subnet BBMD designation with BDT / FDT snapshots · the exactly-one-BBMD-per-subnet rule checked in *both* directions (0 = unreachable across routers, >1 = duplicated broadcasts) |
 | 🏭 | **Industrial / OT** (`network.ot`) | PROFINET / EtherNet-IP / Modbus TCP / OPC UA role + vendor + criticality per address · **Purdue-level zoning** per subnet (`Numeric(2,1)`, so level 3.5 — the DMZ — is representable) · CSV import of engineering-tool exports · devices whose Purdue level contradicts their subnet's zone are flagged |
 | 🏥 | **DICOM AE registry** (`network.dicom`) | the institution-wide-unique **AE Titles** PS3.15 Annex H specifies a registry for and that in practice live in a spreadsheet · directed AE→AE association map behind *"what breaks if I renumber this host"* · PS3.5-exact title validation (16 **bytes**, spaces legal as padding) · an AE outlives its host, so decommissioning demotes it to a reservation rather than freeing a name peers still send to. **Network identity only — no patient data, ever** |
+| 📡 | **LoRaWAN** (`network.lorawan`) | gateways keyed on their unique **EUI-64** and anchored to an IPAM address · 24-bit **NetIDs** with the DevAddr range each Type owns (LoRa Alliance TS002) · non-overlapping DevAddr blocks per tenant or region · registry only, no root or session keys stored |
 
 ### Discovery & visibility
 
@@ -923,7 +924,7 @@ Full docs at **[www.spatiumddi.com](https://www.spatiumddi.com)** — republishe
 | [Integrations](docs/features/INTEGRATIONS.md) | Read-only mirrors — Kubernetes, Docker, Proxmox, Cloud, Tailscale, NetBird, UniFi, OPNsense, Palo Alto, Fortinet, Meraki — plus active block sync + firewall feeds (the one write path) |
 | [Migration / Import](docs/features/MIGRATION.md) | One-shot DNS + DHCP + NetBox importers (BIND9 / Windows / PowerDNS / Technitium / Kea / ISC dhcpd), plus the guided Windows → SpatiumDDI cutover |
 | [ACME DNS-01](docs/features/ACME.md) | acme-dns-compatible provider for Let's Encrypt / public-CA cert issuance |
-| [Vertical network awareness](docs/features/VERTICALS.md) | AV-over-IP (Dante / AES67 / SMPTE 2110), BACnet/IP device-instance registry + BBMD conformity, Industrial-OT inventory + Purdue zoning, DICOM AE Title registry + peer-association map — plus the un-gated fragile-device `do_not_probe` flag |
+| [Vertical network awareness](docs/features/VERTICALS.md) | AV-over-IP (Dante / AES67 / SMPTE 2110), BACnet/IP device-instance registry + BBMD conformity, Industrial-OT inventory + Purdue zoning, DICOM AE Title registry + peer-association map, LoRaWAN gateway / NetID / DevAddr-block registry — plus the un-gated fragile-device `do_not_probe` flag |
 | [Auth & Permissions](docs/features/AUTH.md) | LDAP, OIDC, SAML, RADIUS, TACACS+, roles, scoped permissions |
 | [Permissions (RBAC)](docs/PERMISSIONS.md) | Permission grammar, builtin roles, wildcards, group-scoped access |
 | [System Admin](docs/features/SYSTEM_ADMIN.md) | Health dashboard, backup, notifications |

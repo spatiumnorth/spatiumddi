@@ -251,6 +251,13 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         description="Industrial device descriptors and Purdue-level zoning for OT networks — PROFINET / EtherNet-IP / Modbus TCP / OPC UA role + vendor + criticality per address, per-subnet zone records, and CSV import of engineering-tool exports. Read-only identification: no tag reads, no control-protocol writes, ever.",
         default_enabled=False,
     ),
+    ModuleSpec(
+        id="network.lorawan",
+        label="LoRaWAN registry",
+        group="Network",
+        description="LoRaWAN gateway + address-planning registry — gateways anchored to an IPAM address, operator-assigned 24-bit NetIDs, and the DevAddr blocks carved out of each one's Type-derived prefix range (LoRa Alliance Backend Interfaces TS002). Registry only: no DevEUI/device rows, no root or session keys stored, no join-server or network-server traffic.",
+        default_enabled=False,
+    ),
     # BGP Looking Glass (#566) — a receive-only GoBGP collector peers with the
     # operator's routers and mirrors the live Adj-RIB-In, linking every learned
     # prefix / origin ASN / community back into IPAM. Default-OFF (#1069):

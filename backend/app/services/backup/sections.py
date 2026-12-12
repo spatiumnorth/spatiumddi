@@ -197,17 +197,18 @@ SECTIONS: tuple[Section, ...] = (
     ),
     Section(
         key="verticals",
-        label="Vertical network awareness (multicast / AV / BACnet / OT / DICOM / E911)",
+        label="Vertical network awareness (multicast / AV / BACnet / OT / DICOM / E911 / LoRaWAN)",
         description=(
             "The multicast stream registry (groups + PIM domains + "
             "ports + memberships) and the vertical descriptors layered "
             "on it: AV-over-IP flow profiles + reserved ranges "
             "(Dante / AES67 / SMPTE 2110), BACnet/IP devices with "
             "their internetwork-unique device instance numbers and "
-            "BBMD tables, industrial-OT devices + Purdue zoning, and "
-            "the DICOM AE Title registry with its configured "
-            "peer-association map, and the E911 Emergency Response "
-            "Locations + their network bindings. "
+            "BBMD tables, industrial-OT devices + Purdue zoning, the "
+            "DICOM AE Title registry with its configured "
+            "peer-association map, the E911 Emergency Response "
+            "Locations + their network bindings, and the LoRaWAN "
+            "gateway + NetID + DevAddr-block registry. "
             "References IPAM (space / subnet / address) and VLANs. "
             "NOTE: E911 bindings reference network_interface / subnet / "
             "vlan / ip_address / site with ON DELETE CASCADE, so a "
@@ -224,6 +225,9 @@ SECTIONS: tuple[Section, ...] = (
             "av_flow_profile",
             "av_reserved_range",
             "bacnet_device",
+            "lorawan_gateway",
+            "lorawan_netid",
+            "lorawan_devaddr_block",
             "ot_device",
             "ot_zone",
             "dicom_ae",

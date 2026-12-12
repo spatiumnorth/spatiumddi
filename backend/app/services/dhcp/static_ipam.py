@@ -960,11 +960,12 @@ async def _row_kept_through_trash(db: AsyncSession, ip_id: uuid.UUID) -> bool:
 
     An E911 ``ip`` binding (#4286), a DNS alias (``ip_alias`` records are deleted
     outright with the row) or an OT descriptor (``ON DELETE CASCADE``) (#4870), a
-    BACnet/IP device or multicast membership (``CASCADE``) or a DICOM AE (``SET NULL``,
-    which unlinks it) (#5129).
+    BACnet/IP device or multicast membership (``CASCADE``) or a DICOM AE or LoRaWAN
+    gateway (``SET NULL``, which unlinks it) (#5129, #4747).
     """
     from app.models.bacnet import BACnetDevice  # noqa: PLC0415
     from app.models.dicom import DICOMApplicationEntity  # noqa: PLC0415
+    from app.models.lorawan import LoRaWANGateway  # noqa: PLC0415
     from app.models.multicast import MulticastMembership  # noqa: PLC0415
     from app.models.ot import OTDevice  # noqa: PLC0415
 
@@ -977,7 +978,13 @@ async def _row_kept_through_trash(db: AsyncSession, ip_id: uuid.UUID) -> bool:
     )
     if alias.first() is not None:
         return True
-    for child in (OTDevice, BACnetDevice, MulticastMembership, DICOMApplicationEntity):
+    for child in (
+        OTDevice,
+        BACnetDevice,
+        MulticastMembership,
+        DICOMApplicationEntity,
+        LoRaWANGateway,
+    ):
         hit = await db.execute(select(child.id).where(child.ip_address_id == ip_id).limit(1))
         if hit.first() is not None:
             return True
