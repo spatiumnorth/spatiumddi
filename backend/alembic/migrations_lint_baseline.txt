@@ -510,6 +510,12 @@ backend/alembic/versions/c8e3a7f10b54_ai_usage_observability.py:drop_column:77
 backend/alembic/versions/c8e3a7f10b54_ai_usage_observability.py:drop_column:78
 backend/alembic/versions/c8e4f7a91d36_session_viewer.py:drop_column:65
 backend/alembic/versions/c8e4f7a91d36_session_viewer.py:drop_column:66
+backend/alembic/versions/c8f4a1d27e53_copilot_watch.py:drop_column:229
+backend/alembic/versions/c8f4a1d27e53_copilot_watch.py:drop_table:221
+backend/alembic/versions/c8f4a1d27e53_copilot_watch.py:drop_table:222
+backend/alembic/versions/c8f4a1d27e53_copilot_watch.py:drop_table:225
+backend/alembic/versions/c8f4a1d27e53_copilot_watch.py:drop_table:227
+backend/alembic/versions/c8f4a1d27e53_copilot_watch.py:drop_table:228
 backend/alembic/versions/c93f1a72e408_dhcp_drop_metrics_and_thread_pool.py:drop_column:84
 backend/alembic/versions/c93f1a72e408_dhcp_drop_metrics_and_thread_pool.py:drop_column:85
 backend/alembic/versions/c93f1a72e408_dhcp_drop_metrics_and_thread_pool.py:drop_column:86
