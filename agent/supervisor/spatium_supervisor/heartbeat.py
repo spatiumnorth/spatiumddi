@@ -2040,6 +2040,9 @@ def heartbeat_once(
     # Issue #157 — SSH authorized_keys + sshd config-reload trigger.
     if appliance_state.maybe_fire_ssh_reload(body_out.get("ssh_settings")):
         log.info("supervisor.heartbeat.ssh_trigger_fired")
+    # #5486 — the install-time keys we just reported are now in the bundle.
+    if appliance_state.ack_ssh_install_keys(body_out.get("ssh_settings")):
+        log.info("supervisor.heartbeat.ssh_install_keys_imported")
     # Issue #158 — systemd-resolved config-reload trigger.
     if appliance_state.maybe_fire_resolver_reload(body_out.get("resolver_settings")):
         log.info("supervisor.heartbeat.resolver_trigger_fired")
