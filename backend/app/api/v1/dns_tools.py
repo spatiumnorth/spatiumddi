@@ -13,24 +13,33 @@ from __future__ import annotations
 
 import asyncio
 import time
+import uuid
+from typing import Annotated
 
 import dns.asyncresolver
 import dns.exception
 import dns.name
 import dns.resolver
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import CurrentUser
 from app.api.token_binding import honours_token_binding
 from app.core.permissions import require_route_types
+from app.db import get_db
 from app.services.api_token_scopes import token_write
+from app.services.dns.simulate import Simulation, SimulationError, simulate_query
 from app.services.nettools.schemas import assert_target_allowed
 
 # Route templates relative to the ``/dns`` mount, as the DNS router's map.
 _DNS_TOOLS_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "POST /tools/propagation-check": ("dns_record",),
     "GET /tools/default-resolvers": ("dns_record",),
+    # #4726: reads the group's views + ACLs, zones, records and blocklists; the
+    # response names blocklist rules, which ``dns_blocklist`` read gates
+    # everywhere else.
+    "GET /tools/simulate": ("dns_group", "dns_zone", "dns_record", "dns_blocklist"),
 }
 _DNS_TOOLS_GATE = require_route_types(_DNS_TOOLS_ROUTE_TYPES, "/dns")
 
@@ -250,3 +259,38 @@ async def list_default_resolvers(
     request returns, so the user sees what's about to happen.
     """
     return DEFAULT_RESOLVERS
+
+
+@router.get("/simulate", response_model=Simulation)
+async def simulate_dns_query(
+    db: Annotated[AsyncSession, Depends(get_db)],
+    current_user: CurrentUser,
+    client_ip: Annotated[str, Query(min_length=2, max_length=45)],
+    name: Annotated[str, Query(min_length=1, max_length=253)],
+    record_type: Annotated[str, Query(max_length=10)] = "A",
+    group_id: uuid.UUID | None = None,
+    tsig_key: Annotated[str | None, Query(max_length=255)] = None,
+    destination_ip: Annotated[str | None, Query(max_length=45)] = None,
+) -> Simulation:
+    """What does this client see? (#4726)
+
+    Works out, from the control plane's configuration alone, which view the
+    client lands in, which response-policy rule acts first, and the answer the
+    group would give. Sends no query: it is safe to run against production.
+    ``group_id`` may be left out when there is exactly one server group.
+    """
+    # A resource-bound token is refused before this point (the route does not
+    # declare it honours the binding), so no per-zone narrowing is needed.
+    del current_user
+    try:
+        return await simulate_query(
+            db,
+            group_id=group_id,
+            client_ip=client_ip,
+            qname=name,
+            qtype=record_type,
+            tsig_key=tsig_key,
+            destination_ip=destination_ip,
+        )
+    except SimulationError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc

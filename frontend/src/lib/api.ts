@@ -6924,6 +6924,39 @@ export interface PropagationCheckResult {
   results: PropagationResolverResult[];
 }
 
+/** #4726 — the resolution simulator ("what does this client see?"). */
+export interface DNSSimulationStep {
+  stage: string;
+  outcome: string;
+  reason: string;
+}
+
+export interface DNSSimulation {
+  group_id: string;
+  group_name: string;
+  client_ip: string;
+  tsig_key: string | null;
+  qname: string;
+  qtype: string;
+  view: string | null;
+  disposition: string;
+  rcode: string;
+  answers: string[];
+  zone: string | null;
+  rpz: {
+    list_name: string | null;
+    rule: string;
+    action: string;
+    block_mode: string | null;
+    target: string | null;
+    exception: string | null;
+    overridden: string[];
+  } | null;
+  steps: DNSSimulationStep[];
+  view_trace: { view: string; matched: boolean; reason: string }[];
+  notes: string[];
+}
+
 /** One DNSSEC key's public state (issue #49). No private material. */
 export interface DNSKeyState {
   key_tag: number;
@@ -7007,6 +7040,18 @@ export const dnsApi = {
       .then((r) => r.data),
   defaultResolvers: () =>
     api.get<ResolverInfo[]>(`/dns/tools/default-resolvers`).then((r) => r.data),
+  // #4726 — computed from stored state; sends no query.
+  simulate: (params: {
+    group_id: string;
+    client_ip: string;
+    name: string;
+    record_type?: string;
+    tsig_key?: string;
+    destination_ip?: string;
+  }) =>
+    api
+      .get<DNSSimulation>(`/dns/tools/simulate`, { params })
+      .then((r) => r.data),
   createGroup: (data: Partial<DNSServerGroup>) =>
     api.post<DNSServerGroup>("/dns/groups", data).then((r) => r.data),
   updateGroup: (id: string, data: Partial<DNSServerGroup>) =>
