@@ -13462,12 +13462,12 @@ function BlocklistModalFormBody({
   const mut = useMutation({
     mutationFn: async (d: Partial<DNSBlockList>) => {
       if (!list) return dnsBlocklistApi.create(d);
-      // An unchanged list body is not re-sent; the scope section (#4182)
-      // goes through the existing assignments endpoint, as deltas.
-      if (Object.keys(d).length > 0) await dnsBlocklistApi.update(list.id, d);
+      // The list's changed fields and the scope section's deltas (#4182)
+      // go in ONE request, so a refused scope stores none of the list's
+      // edits (#5430). An unchanged half is simply left out.
       const delta = scope?.state.delta() ?? {};
-      if (Object.keys(delta).length > 0)
-        await dnsBlocklistApi.updateAssignments(list.id, delta);
+      if (Object.keys(d).length > 0 || Object.keys(delta).length > 0)
+        await dnsBlocklistApi.edit(list.id, d, delta);
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["dns-blocklists"] });
