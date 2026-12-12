@@ -715,6 +715,35 @@ A `FirewallFeed` row exposes `GET /api/v1/firewall-feeds/feeds/{id}/blocklist.tx
 
 **Subscribers:** a **Fortinet FortiGate** *External Threat Feed* (Security Fabric → External Connectors → Threat Feeds → IP Address) points at the feed URL — no write creds on the FortiGate at all. **Cisco FTD/FMC** *Security Intelligence* network feeds and **Check Point** IOC feeds follow the same shape (Phase 2). Managed from the **Security → Firewall Feeds** page; three superadmin-safe MCP reads and `list_firewall_feeds`.
 
+### F5 BIG-IP formats (#5154)
+
+The same poll URL serves a BIG-IP two extra file shapes, chosen with `?format=` (default `txt`, the plain list above). The Firewall Feeds page's URL dialogs carry a format picker that builds the URL and says where to paste it. Both render the same active `NetworkBlock` set, IPv4 before IPv6 in numeric order, one entry per line, LF line endings, and an **empty file when nothing is blocked**.
+
+| `?format=` | Content-Type | Line | BIG-IP object |
+|---|---|---|---|
+| `f5-afm` | `text/csv` | `10.0.0.0,8,bl,` / `2001:db8::5,128,bl,` | AFM IP Intelligence feed list |
+| `f5-datagroup` | `text/plain` | `network 10.0.0.0/8,` / `host 192.0.2.7,` | LTM external data group, `type ip` |
+
+`f5-afm` accepts an optional `?category=NAME` (1-64 of `A-Z a-z 0-9 _ -`; anything else is a 422), written into the fourth column. Without it the column is blank and the feed's `default-blacklist-category` on the BIG-IP applies. A value that is not an IP or CIDR is dropped from both F5 renderings instead of reaching the BIG-IP, whose parsers reject a whole file on one bad line.
+
+**AFM feed list.** The category must exist on the BIG-IP first (Security > Network Firewall > IP Intelligence > Blacklist Categories). Then point a feed list at the URL (Security > Network Firewall > IP Intelligence > Feed Lists, or tmsh):
+
+```
+tmsh create security ip-intelligence feed-list spatium feeds add { spatium_blocks { default-blacklist-category spatium_blocks poll { url "https://spatium.example.com/api/v1/firewall-feeds/feeds/<id>/blocklist.txt?token=<token>&format=f5-afm" } } }
+```
+
+Reference the category from a firewall rule's source `ipi-category`. The BIG-IP polls on the feed's `poll-interval`. An empty feed removes the entries on the next poll; it does not touch the category or the rules that use it.
+
+**LTM external data group.** A data group file is imported, not polled, so fetch it and re-import on your own schedule (cron, or an iCall script) with `tmsh modify sys file data-group`:
+
+```
+curl -fsS -o /var/tmp/spatium_blocks.class "https://spatium.example.com/api/v1/firewall-feeds/feeds/<id>/blocklist.txt?token=<token>&format=f5-datagroup"
+tmsh create sys file data-group spatium_blocks_file type ip source-path file:/var/tmp/spatium_blocks.class
+tmsh create ltm data-group external spatium_blocks external-file-name spatium_blocks_file type ip
+```
+
+Later refreshes: `tmsh modify sys file data-group spatium_blocks_file source-path file:/var/tmp/spatium_blocks.class`. Use it in an iRule with `[class match [IP::client_addr] equals spatium_blocks]`. Do not import an empty file into a data group that an iRule depends on without testing on your TMOS version: guard the cron script with `[ -s file ]` to keep the last good list when the feed is empty.
+
 ---
 
 ## Dashboard surface
