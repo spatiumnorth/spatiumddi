@@ -281,6 +281,31 @@ def test_bind9_stop_is_rndc_stop_then_wait(tmp_path: Path, monkeypatch) -> None:
     assert kills == []  # rndc stop sufficed; no SIGKILL-style fallback
 
 
+def test_a_wedged_rndc_stop_does_not_spend_the_budget_twice(tmp_path: Path, monkeypatch) -> None:
+    """``rndc stop`` that times out (10 s) then the SIGTERM wait must fit one
+    ``timeout_s`` together, or the drain overruns the pod's grace period."""
+    drv = Bind9Driver(tmp_path)
+    drv.daemon_pid = 4242
+    clock = [0.0]
+    monkeypatch.setattr(bind9.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(Bind9Driver, "daemon_running", lambda self: True)
+
+    def rndc(base: list[str], *args: str) -> tuple[int, str, str]:
+        clock[0] += 10.0  # rndc's own timeout
+        return 1, "", "rndc stop timed out"
+
+    monkeypatch.setattr(bind9, "_rndc_run", rndc)
+    waits: list[float] = []
+
+    def fallback(self, timeout_s: float = 30.0) -> bool:  # DriverBase.stop_daemon
+        waits.append(timeout_s)
+        return False
+
+    monkeypatch.setattr(bind9.DriverBase, "stop_daemon", fallback)
+    assert drv.stop_daemon(25.0) is False
+    assert waits == [15.0]
+
+
 def test_stop_falls_back_to_sigterm_when_rndc_fails(tmp_path: Path, monkeypatch) -> None:
     drv = Bind9Driver(tmp_path)
     drv.daemon_pid = 4242
@@ -414,12 +439,21 @@ def test_ready_mode_is_lenient_startup_mode_is_strict(tmp_path: Path) -> None:
         assert _probe(tmp_path, "bind9", status, mode="ready") == 0
     for status in ("SERVFAIL", "REFUSED"):
         assert _probe(tmp_path, "bind9", status, mode="ready") != 0
-        assert _probe(tmp_path, "technitium", status, mode="ready") != 0
     assert _probe(tmp_path, "bind9", None, mode="ready") != 0
     assert _probe(tmp_path / "unstamped", "bind9", "NOERROR", ready=False, mode="ready") != 0
     # Strict mode: BIND9 does not accept what ready mode shrugs at.
     assert _probe(tmp_path, "bind9", "FORMERR", mode="ready") == 0
     assert _probe(tmp_path, "bind9", "FORMERR", mode="startup") != 0
+
+
+def test_technitium_ready_mode_accepts_refused(tmp_path: Path) -> None:
+    """An authoritative-only Technitium (recursion off) REFUSEs a name it does
+    not host. Startup already took that as an answer; readiness must too, or a
+    pod that became Ready flips NotReady on its first readiness probe."""
+    for status in ("NOERROR", "NXDOMAIN", "REFUSED", "SERVFAIL"):
+        assert _probe(tmp_path, "technitium", status, mode="ready") == 0
+        assert _probe(tmp_path, "technitium", status, mode="startup") == 0
+    assert _probe(tmp_path, "technitium", None, mode="ready") != 0
 
 
 def test_unknown_probe_mode_is_refused(tmp_path: Path) -> None:

@@ -20,7 +20,8 @@
 #                  is refused by Technitium; blocking state rides on .ready).
 #   ready              lenient, and with views only the first view is asked. Used by the readiness probe and the Docker
 #                      HEALTHCHECK: the same query, any reply whose status is
-#                      not SERVFAIL or REFUSED, with +time=2 +tries=2, so a
+#                      not SERVFAIL or REFUSED (Technitium: any reply, as
+#                      its recursion may be off), with +time=2 +tries=2, so a
 #                      slow answer during a big RPZ reload does not fail it
 #                      while a named restarted inside the container (SERVFAIL
 #                      until its RPZ loads) still does.
@@ -68,6 +69,9 @@ check() { # $1 = key file or empty
         # shellcheck disable=SC2086
         out=$(dig $keyargs +time=2 +tries=2 @127.0.0.1 -p 53 $q 2>/dev/null) || true
         printf '%s\n' "$out" | grep -q 'status: ' || return 1
+        # Technitium REFUSEs a name it does not host when recursion is off
+        # (an authoritative-only group): that is an answer, as in startup.
+        [ "$driver" = technitium ] && return 0
         ! printf '%s\n' "$out" | grep -qE 'status: (SERVFAIL|REFUSED)'
         return $?
     fi

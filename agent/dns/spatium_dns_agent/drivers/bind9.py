@@ -7772,6 +7772,9 @@ class Bind9Driver(DriverBase):
         """``rndc stop`` (flushes journals, closes zones), SIGTERM if rndc fails."""
         if not self.daemon_running():
             return True
+        # One budget for the whole stop: the pod's grace period is fixed, and a
+        # wedged named makes ``rndc stop`` itself take its own 10 s timeout.
+        started = time.monotonic()
         base = self._rndc_base()
         key = self.state_dir / "rndc.key"
         if len(base) == 1 and key.exists():
@@ -7780,8 +7783,8 @@ class Bind9Driver(DriverBase):
         rc, _out, err = _rndc_run(base, "stop")
         if rc != 0:
             log.warning("rndc_stop_failed", stderr=err.strip())
-            return super().stop_daemon(timeout_s)
-        deadline = time.monotonic() + timeout_s
+            return super().stop_daemon(max(1.0, timeout_s - (time.monotonic() - started)))
+        deadline = started + timeout_s
         while time.monotonic() < deadline:
             if not self.daemon_running():
                 return True
