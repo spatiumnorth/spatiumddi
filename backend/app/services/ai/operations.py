@@ -1861,7 +1861,8 @@ async def _apply_create_wol_schedule(
         "enabled": row.enabled,
         "schedule_cron": row.schedule_cron,
         "timezone": row.timezone,
-        "next_run_at": row.next_run_at.isoformat() if row.next_run_at else None,
+        # A disabled schedule is never swept, so it has no next run (#5395).
+        "next_run_at": (row.next_run_at.isoformat() if row.enabled and row.next_run_at else None),
         "hint": "Schedule created." + ("" if row.enabled else " It is disabled until enabled."),
     }
 
@@ -2009,7 +2010,10 @@ async def _apply_set_wol_schedule_enabled(
         "id": str(sched.id),
         "name": sched.name,
         "enabled": sched.enabled,
-        "next_run_at": sched.next_run_at.isoformat() if sched.next_run_at else None,
+        # A paused schedule keeps its stale column value; report no next run (#5395).
+        "next_run_at": (
+            sched.next_run_at.isoformat() if sched.enabled and sched.next_run_at else None
+        ),
     }
 
 
