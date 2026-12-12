@@ -2,10 +2,13 @@
 
 import contextlib
 import contextvars
+import csv
 import hashlib
 import heapq
+import io
 import ipaddress
 import itertools
+import json
 import re
 import secrets
 import string
@@ -28,6 +31,7 @@ from sqlalchemy.orm import selectinload
 from app.api.deps import DB, CurrentUser
 from app.api.v1.ipam.io_router import router as io_router
 from app.core.agent_wake import collect_wake
+from app.core.content_disposition import content_disposition
 from app.core.dns_names import (
     MAX_NAME_LEN,
     bind_check_names_error,
@@ -107,6 +111,7 @@ from app.services.e911.delete_guard import (
 )
 from app.services.feature_modules import is_module_enabled, require_module
 from app.services.icons import resolve_ip_icon, validate_icon
+from app.services.ipam import timeline as ip_timeline
 from app.services.ipam.address_create_rules import (
     assert_address_unallocated,
     assert_not_boundary_address,
@@ -386,6 +391,8 @@ _IPAM_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "GET /addresses/search/ids": _ADDR,
     "GET /addresses/{address_id}": _ADDR,
     "GET /addresses/{address_id}/mac-history": _ADDR,
+    "GET /addresses/{address_id}/timeline": _ADDR,
+    "GET /addresses/{address_id}/timeline/export": _ADDR,
     "GET /addresses/{address_id}/aliases": _ADDR,
     "GET /addresses/{address_id}/dhcp-fingerprint": _ADDR,
     "GET /addresses/{address_id}/network-context": _ADDR,
@@ -11327,17 +11334,16 @@ async def search_address_ids(
     return AddressSearchIdsResponse(ids=ids, total=total, capped=total > _SEARCH_IDS_CAP)
 
 
-@router.get("/addresses/{address_id}", response_model=IPAddressResponse)
-async def get_address(address_id: uuid.UUID, current_user: CurrentUser, db: DB) -> IPAddress:
-    ip = await get_live_address(db, address_id)
-    if ip is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP address not found")
+def _require_address_read(current_user: Any, ip: IPAddress) -> None:
+    """The by-id read gate of one address (get, timeline).
+
+    The gate admits a read scoped to ONE subnet (#5206) without knowing which
+    subnet the address is in: it must cover this one, as for the subnet's
+    address list. A type-level ``subnet`` read stays refused here (#3058: the
+    by-id read is typed ``ip_address``); a type-level ``ip_address`` read
+    reads any address.
+    """
     _enforce_subnet_token_scope(current_user, ip.subnet_id)
-    # The gate admits a read scoped to ONE subnet (#5206) without knowing which
-    # subnet the address is in: it must cover this one, as for the subnet's
-    # address list. A type-level ``subnet`` read stays refused here (#3058: the
-    # by-id read is typed ``ip_address``); a type-level ``ip_address`` read
-    # reads any address.
     if not type_level_allows(current_user, "read", "ip_address") and not (
         not type_level_allows(current_user, "read", "subnet")
         and user_has_permission(current_user, "read", "subnet", ip.subnet_id)
@@ -11346,6 +11352,14 @@ async def get_address(address_id: uuid.UUID, current_user: CurrentUser, db: DB) 
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Permission denied: need 'read' on 'ip_address' or on its subnet",
         )
+
+
+@router.get("/addresses/{address_id}", response_model=IPAddressResponse)
+async def get_address(address_id: uuid.UUID, current_user: CurrentUser, db: DB) -> IPAddress:
+    ip = await get_live_address(db, address_id)
+    if ip is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP address not found")
+    _require_address_read(current_user, ip)
     # #2625 — the schema promises alias_count / nat_mapping_count / vendor on
     # get as well as list; without this the single GET answered 0 for an
     # address the subnet list counted an alias on.
@@ -11419,6 +11433,149 @@ async def list_mac_history(
             )
         )
     return out
+
+
+class TimelineEventResponse(BaseModel):
+    id: str
+    timestamp: datetime
+    source: str
+    kind: str
+    title: str
+    actor: str | None = None
+    detail: dict[str, Any] = {}
+    link: dict[str, str] | None = None
+
+
+class TimelineResponse(BaseModel):
+    items: list[TimelineEventResponse]
+    next_cursor: str | None = None
+    # The sources this caller may read; the UI greys out the rest.
+    sources_available: list[str]
+
+
+async def _timeline_page(
+    db: AsyncSession,
+    current_user: Any,
+    address_id: uuid.UUID,
+    source: list[str] | None,
+    since: datetime | None,
+    until: datetime | None,
+    cursor: str | None,
+    limit: int,
+) -> tuple[list[ip_timeline.TimelineEvent], str | None, ip_timeline.TimelineAccess]:
+    ip = await get_live_address(db, address_id)
+    if ip is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP address not found")
+    _require_address_read(current_user, ip)
+    unknown = sorted(set(source or []) - set(ip_timeline.SOURCES))
+    if unknown:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"unknown source(s) {unknown}; expected any of {list(ip_timeline.SOURCES)}",
+        )
+    access = await ip_timeline.allowed_sources(db, current_user, ip)
+    try:
+        events, nxt = await ip_timeline.build_timeline(
+            db,
+            ip,
+            access,
+            sources=set(source) if source else None,
+            since=since,
+            until=until,
+            cursor=cursor,
+            limit=limit,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="bad cursor"
+        ) from exc
+    return events, nxt, access
+
+
+@router.get("/addresses/{address_id}/timeline", response_model=TimelineResponse)
+async def get_address_timeline(
+    address_id: uuid.UUID,
+    current_user: CurrentUser,
+    db: DB,
+    source: list[str] | None = Query(None, description="restrict to these sources"),
+    since: datetime | None = Query(None, description="oldest event to include"),
+    until: datetime | None = Query(None, description="newest event to include"),
+    cursor: str | None = Query(None, description="next_cursor of the previous page"),
+    limit: int = Query(ip_timeline.DEFAULT_LIMIT, ge=1, le=ip_timeline.MAX_LIMIT),
+) -> TimelineResponse:
+    """One newest-first history of this address (#4733).
+
+    Merges IPAM changes, DNS record changes, DHCP leases and discovery
+    sightings — all read from data already collected. Each source is returned
+    only when the caller may read it elsewhere (``sources_available``).
+    """
+    events, nxt, access = await _timeline_page(
+        db, current_user, address_id, source, since, until, cursor, limit
+    )
+    return TimelineResponse(
+        items=[TimelineEventResponse(**e.as_dict()) for e in events],
+        next_cursor=nxt,
+        sources_available=sorted(access.sources),
+    )
+
+
+_TIMELINE_EXPORT_CONTENT: dict[int | str, dict[str, Any]] = {
+    200: {
+        "description": "The timeline as CSV or JSON, by ``format``",
+        "content": {"text/csv": {}},
+    }
+}
+
+
+def _csv_cell(value: Any) -> str:
+    text_value = "" if value is None else str(value)
+    # Neutralise spreadsheet formulas in operator-controlled text.
+    return "'" + text_value if text_value[:1] in ("=", "+", "-", "@", "\t", "\r") else text_value
+
+
+@router.get(
+    "/addresses/{address_id}/timeline/export",
+    response_class=Response,
+    responses=_TIMELINE_EXPORT_CONTENT,
+)
+async def export_address_timeline(
+    address_id: uuid.UUID,
+    current_user: CurrentUser,
+    db: DB,
+    format: Literal["csv", "json"] = Query("csv"),
+    source: list[str] | None = Query(None),
+    since: datetime | None = Query(None),
+    until: datetime | None = Query(None),
+    limit: int = Query(ip_timeline.MAX_EXPORT_LIMIT, ge=1, le=ip_timeline.MAX_EXPORT_LIMIT),
+) -> Response:
+    """The newest ``limit`` events of the (filtered) timeline as a download."""
+    events, _nxt, _access = await _timeline_page(
+        db, current_user, address_id, source, since, until, None, limit
+    )
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    name = f"ip-timeline-{address_id}-{stamp}.{format}"
+    headers = {"Content-Disposition": content_disposition(name)}
+    if format == "json":
+        return Response(
+            content=json.dumps([e.as_dict() for e in events], default=str),
+            media_type="application/json",
+            headers=headers,
+        )
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["timestamp", "source", "kind", "title", "actor", "detail"])
+    for e in events:
+        writer.writerow(
+            [
+                _csv_cell(e.ts.isoformat()),
+                e.source,
+                e.kind,
+                _csv_cell(e.title),
+                _csv_cell(e.actor),
+                _csv_cell(json.dumps(e.detail, default=str)),
+            ]
+        )
+    return Response(content=buf.getvalue(), media_type="text/csv", headers=headers)
 
 
 # Network-context endpoint is registered after this module finishes
