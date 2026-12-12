@@ -81,6 +81,7 @@ Where the two disagree about a license, THIS file is authoritative.
 - python:3.12-slim — PSF + Debian — https://python.org
 - node (frontend build stage) — MIT — https://nodejs.org
 - ASP.NET Core runtime (Technitium agent image) — MIT — https://dotnet.microsoft.com
+- Microsoft.Bcl.Cryptography (Technitium agent image, patched copy) — MIT — https://www.nuget.org/packages/Microsoft.Bcl.Cryptography
 - tini — MIT — https://github.com/krallin/tini
 - jemalloc — BSD-2-Clause — https://jemalloc.net
 - su-exec — MIT — https://github.com/ncopa/su-exec
