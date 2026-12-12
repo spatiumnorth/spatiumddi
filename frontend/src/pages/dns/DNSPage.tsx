@@ -13429,6 +13429,10 @@ function BlocklistModalFormScoped(props: {
   );
 }
 
+function triStateText(v: boolean | null | undefined): string {
+  return v == null ? "" : v ? "yes" : "no";
+}
+
 function BlocklistModalFormBody({
   list,
   scope,
@@ -13457,6 +13461,15 @@ function BlocklistModalFormBody({
     list?.feed_wildcard_mode ?? "by_syntax",
   );
   const [enabled, setEnabled] = useState(list?.enabled ?? true);
+  const [rpzPolicy, setRpzPolicy] = useState(list?.rpz_policy ?? "");
+  const [rpzEde, setRpzEde] = useState(list?.rpz_ede ?? "");
+  const [rpzLog, setRpzLog] = useState(triStateText(list?.rpz_log));
+  const [rpzMaxTtl, setRpzMaxTtl] = useState(
+    list?.rpz_max_policy_ttl != null ? String(list.rpz_max_policy_ttl) : "",
+  );
+  const [rpzRecursiveOnly, setRpzRecursiveOnly] = useState(
+    triStateText(list?.rpz_recursive_only),
+  );
   const [error, setError] = useState("");
 
   const mut = useMutation({
@@ -13499,6 +13512,11 @@ function BlocklistModalFormBody({
               updateHours,
               feedWildcard,
               enabled,
+              rpzPolicy,
+              rpzEde,
+              rpzLog,
+              rpzMaxTtl,
+              rpzRecursiveOnly,
             },
             !!list,
           );
@@ -13520,6 +13538,11 @@ function BlocklistModalFormBody({
               update_interval_hours: list.update_interval_hours ?? 24,
               feed_wildcard_mode: list.feed_wildcard_mode ?? "by_syntax",
               enabled: list.enabled ?? true,
+              rpz_policy: list.rpz_policy ?? null,
+              rpz_ede: list.rpz_ede ?? null,
+              rpz_log: list.rpz_log ?? null,
+              rpz_max_policy_ttl: list.rpz_max_policy_ttl ?? null,
+              rpz_recursive_only: list.rpz_recursive_only ?? null,
             },
             body,
           );
@@ -13582,6 +13605,85 @@ function BlocklistModalFormBody({
             </p>
           </Field>
         )}
+        <details className="rounded border p-2">
+          <summary className="cursor-pointer text-sm font-medium">
+            RPZ options (BIND9 only)
+          </summary>
+          <div className="mt-2 grid grid-cols-2 gap-3">
+            <Field label="Policy override">
+              <select
+                className={inputCls}
+                value={rpzPolicy}
+                onChange={(e) => setRpzPolicy(e.target.value)}
+              >
+                <option value="">Use block mode</option>
+                <option value="nxdomain">nxdomain</option>
+                <option value="nodata">nodata</option>
+                <option value="drop">drop</option>
+              </select>
+            </Field>
+            <Field label="Extended DNS error">
+              <select
+                className={inputCls}
+                value={rpzEde}
+                onChange={(e) => setRpzEde(e.target.value)}
+              >
+                <option value="">Not set</option>
+                {[
+                  "none",
+                  "forged",
+                  "blocked",
+                  "censored",
+                  "filtered",
+                  "prohibited",
+                ].map((v) => (
+                  <option key={v} value={v}>
+                    {v}
+                  </option>
+                ))}
+              </select>
+            </Field>
+            <Field label="Log hits">
+              <select
+                className={inputCls}
+                value={rpzLog}
+                onChange={(e) => setRpzLog(e.target.value)}
+              >
+                <option value="">Default (yes)</option>
+                <option value="yes">yes</option>
+                <option value="no">no</option>
+              </select>
+            </Field>
+            <Field label="Recursive only">
+              <select
+                className={inputCls}
+                value={rpzRecursiveOnly}
+                onChange={(e) => setRpzRecursiveOnly(e.target.value)}
+              >
+                <option value="">Default (yes)</option>
+                <option value="yes">yes</option>
+                <option value="no">no</option>
+              </select>
+            </Field>
+            <Field label="Max policy TTL (seconds)">
+              <input
+                className={inputCls}
+                type="number"
+                min={0}
+                value={rpzMaxTtl}
+                onChange={(e) => setRpzMaxTtl(e.target.value)}
+                placeholder="not set"
+              />
+            </Field>
+          </div>
+          <p className="mt-2 text-xs text-muted-foreground">
+            A policy override replaces the block mode for this list's block
+            entries, sinkhole included. The other options apply to the whole
+            policy zone this list feeds; where lists disagree, the first by name
+            that sets one wins. The control plane refuses these on a group with
+            a non-BIND9 server.
+          </p>
+        </details>
         <div className="grid grid-cols-2 gap-3">
           <Field label="Source type">
             <select
@@ -14094,6 +14196,17 @@ export function BlocklistDetail({
           {list.unapplied_warning}
         </p>
       )}
+      {/* #3575 — one RPZ zone takes each option from the first list by name
+          that sets it, so an option set here may be ignored. */}
+      {(list.rpz_option_conflicts ?? []).map((c) => (
+        <p
+          key={`${c.zone}-${c.option}`}
+          role="note"
+          className="text-xs text-amber-700 dark:text-amber-400"
+        >
+          {`RPZ option ${c.option} is ignored in ${c.zone}: list "${c.winner}" also sets it (${String(c.winner_value)}) and wins by name.`}
+        </p>
+      ))}
 
       {/* Blocked domains (the list itself) */}
       <div className="rounded-md border-2 border-destructive/30">

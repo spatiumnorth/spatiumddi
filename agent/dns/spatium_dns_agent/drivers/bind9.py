@@ -158,6 +158,32 @@ _RPZ_POLICY_OPTIONS = (
     "break-dnssec yes qname-wait-recurse no servfail-until-ready yes"
 )
 
+#: Per-zone ``response-policy`` options a list may set (#3575). The control
+#: plane validates them; the agent re-checks every one, because the token goes
+#: into ``named.conf`` and a bad one would stop named from loading.
+_RPZ_EDE_VALUES = frozenset({"none", "forged", "blocked", "censored", "filtered", "prohibited"})
+_RPZ_MAX_TTL = 2_147_483_647
+
+
+def _rpz_zone_option_tokens(options: Any) -> str:
+    """`` ede blocked log no ...`` for ``bl["rpz_options"]``, or ``""`` when
+    nothing valid is set, so an unconfigured zone renders as it always did."""
+    if not isinstance(options, dict):
+        return ""
+    out = ""
+    ede = options.get("ede")
+    if isinstance(ede, str) and ede in _RPZ_EDE_VALUES:
+        out += f" ede {ede}"
+    for key, word in (("log", "log"), ("recursive_only", "recursive-only")):
+        val = options.get(key)
+        if isinstance(val, bool):
+            out += f" {word} {'yes' if val else 'no'}"
+    ttl = options.get("max_policy_ttl")
+    if isinstance(ttl, int) and not isinstance(ttl, bool) and 0 <= ttl <= _RPZ_MAX_TTL:
+        out += f" max-policy-ttl {ttl}"
+    return out
+
+
 # RPZ policy hits (issue #699). named logs a rewrite to its OWN ``rpz``
 # category, never to ``queries`` — so without these two lines a blocked
 # lookup is invisible to the control plane and every per-client
@@ -3734,8 +3760,10 @@ class Bind9Driver(DriverBase):
             (measured on 9.20: a name added by update was not blocked for ~50
             s), where a reload applies the whole zone at once."""
             name = bl["rpz_zone_name"].rstrip(".")
-            return f'zone "{name}"' + (
-                " min-update-interval 0" if _rpz_key(view) else ""
+            return (
+                f'zone "{name}"'
+                + _rpz_zone_option_tokens(bl.get("rpz_options"))
+                + (" min-update-interval 0" if _rpz_key(view) else "")
             )
 
         # Response-policy block needs to list every RPZ zone we're about to
@@ -4689,6 +4717,11 @@ class Bind9Driver(DriverBase):
                 rdatas, usable = sinkhole_rdatas(e.get("sinkhole_ip"))
                 if not usable and bad_sinkholes is not None:
                     bad_sinkholes.add(str(e.get("sinkhole_ip")))
+            elif block_mode == "nodata":
+                # A list's ``rpz_policy`` override (#3575): NOERROR, no answer.
+                rdatas = ("CNAME *.",)
+            elif block_mode == "drop":
+                rdatas = ("CNAME rpz-drop.",)
             else:  # nxdomain, and a legacy ``refused`` (#2124)
                 rdatas = ("CNAME .",)
             if key in seen:

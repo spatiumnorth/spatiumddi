@@ -1293,6 +1293,22 @@ sinkhole without an address is `AnyAddress` (Technitium's name for
 `0.0.0.0` / `::`); with one it is `CustomAddress` with that address and
 the other family's unspecified address.
 
+#### Per-list RPZ options (BIND9)
+
+A list can also set `rpz_policy`, `rpz_ede`, `rpz_log`, `rpz_max_policy_ttl`
+and `rpz_recursive_only` ([#3575](https://github.com/spatiumnorth/spatiumddi/issues/3575));
+unset (null) renders exactly as before. `rpz_policy` (`nxdomain`, `nodata`,
+`drop`) **replaces** `block_mode` for the list's `block` entries, a `sinkhole`
+mode included; redirect entries (SafeSearch) keep their own answer. The other
+four become options on the `zone` element of `response-policy`
+(`ede`, `log`, `max-policy-ttl`, `recursive-only`). One policy zone merges every
+list a group or view draws on, so each is resolved per zone: the first list, in
+name order (a view's own lists first), that sets it wins, and a disabled list
+contributes nothing. A list whose option loses reports it in
+`rpz_option_conflicts` on the blocklist API and the list detail page. They
+are refused when the list would apply to a group with a non-BIND9 server.
+`ede` needs BIND 9.20.
+
 There is **no `refused` mode**, deliberately. BIND's RPZ has no action that answers
 REFUSED (its actions are NXDOMAIN, NODATA, PASSTHRU, DROP, TCP-only and
 local data), so the API refuses `refused` with a 422. It used to be

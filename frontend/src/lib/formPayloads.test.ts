@@ -61,6 +61,29 @@ describe("blocklistPayload", () => {
     expect(body).toHaveProperty("sinkhole_ip", null);
   });
 
+  it("sends the RPZ options (#3575) and null for an emptied one", () => {
+    const body = blocklistPayload(
+      {
+        ...manualNx,
+        rpzPolicy: "nodata",
+        rpzEde: "",
+        rpzLog: "no",
+        rpzMaxTtl: "30",
+        rpzRecursiveOnly: "",
+      },
+      true,
+    );
+    expect(body.rpz_policy).toBe("nodata");
+    expect(body.rpz_ede).toBeNull();
+    expect(body.rpz_log).toBe(false);
+    expect(body.rpz_max_policy_ttl).toBe(30);
+    expect(body.rpz_recursive_only).toBeNull();
+  });
+
+  it("leaves the RPZ options out when the form does not carry them", () => {
+    expect(blocklistPayload(manualNx, true)).not.toHaveProperty("rpz_ede");
+  });
+
   it("sends the visible values", () => {
     const body = blocklistPayload(
       { ...manualNx, sourceType: "url", blockMode: "sinkhole" },

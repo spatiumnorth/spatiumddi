@@ -126,7 +126,7 @@ async def _collect_lists(
 
         entry_result = await db.execute(_entry_rows(bl.id))
         block_mode, sinkhole_ip, list_id, list_name = (
-            bl.block_mode,
+            bl.effective_block_mode,
             bl.sinkhole_ip,
             bl.id,
             bl.name,
@@ -161,6 +161,36 @@ def _stable_list_order(lists: list[DNSBlockList]) -> list[DNSBlockList]:
     would lazy-load inside the async session.
     """
     return sorted(lists, key=lambda bl: bl.name)
+
+
+def rpz_zone_option_sources(
+    lists: list[DNSBlockList] | None,
+) -> dict[str, tuple[Any, DNSBlockList]]:
+    """Each ``response-policy`` zone option of the RPZ zone ``lists`` feed
+    (#3575), with the list that supplies it.
+
+    One zone merges every enabled list, so each option is the first value set
+    by a list in ``lists`` order (name order; a view's own lists first).
+    """
+    out: dict[str, tuple[Any, DNSBlockList]] = {}
+    for bl in lists or []:
+        if not bl.enabled:
+            continue
+        for key, value in (
+            ("ede", bl.rpz_ede),
+            ("log", bl.rpz_log),
+            ("max_policy_ttl", bl.rpz_max_policy_ttl),
+            ("recursive_only", bl.rpz_recursive_only),
+        ):
+            if value is not None and key not in out:
+                out[key] = (value, bl)
+    return out
+
+
+def rpz_zone_options(lists: list[DNSBlockList] | None) -> dict[str, Any]:
+    """The zone options as the bundle ships them. Only options that are set
+    appear, so a zone whose lists set none ships the bundle it always did."""
+    return {k: v for k, (v, _bl) in rpz_zone_option_sources(lists).items()}
 
 
 async def effective_lists_for_view(
@@ -398,7 +428,7 @@ async def stream_entries(
     at most ``batch`` at a time: one server-side cursor per list, so neither
     the driver nor this process ever holds more than a batch of a list."""
     for bl in _enabled(lists):
-        block_mode, sinkhole_ip = bl.block_mode, bl.sinkhole_ip
+        block_mode, sinkhole_ip = bl.effective_block_mode, bl.sinkhole_ip
         result = await db.stream(_entry_rows(bl.id).execution_options(yield_per=batch))
         try:
             async for rows in result.partitions():

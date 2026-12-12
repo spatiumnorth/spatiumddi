@@ -7883,6 +7883,19 @@ export interface DNSBlockList {
   update_interval_hours: number;
   block_mode: string;
   sinkhole_ip: string | null;
+  /** Per-list RPZ options (#3575), BIND9 only; null = not set. */
+  rpz_policy?: string | null; // nxdomain | nodata | drop
+  rpz_ede?: string | null;
+  rpz_log?: boolean | null;
+  rpz_max_policy_ttl?: number | null;
+  rpz_recursive_only?: boolean | null;
+  /** Options this list sets that another list of the same RPZ zone overrides. */
+  rpz_option_conflicts?: {
+    option: string;
+    winner: string;
+    winner_value: string | number | boolean;
+    zone: string;
+  }[];
   /**
    * How feed entries treat subdomains (#4190): `by_syntax` follows each
    * line's own syntax, `always` blocks subdomains of every entry, `never`
