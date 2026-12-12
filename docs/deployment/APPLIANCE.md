@@ -594,7 +594,12 @@ the reference topologies are in
   seed's own lowering stays the fallback). The seed supervisor does the same
   patch on the heartbeat that carries the demote's target, and the demote
   wakes the seed's and the leavers' heartbeat long-poll at once, so none of it
-  waits for the ~30 s heartbeat interval. Nothing changes with the setting off
+  waits for the ~30 s heartbeat interval. A heartbeat that arrives after the
+  demote committed (a node is between two heartbeats for a few seconds of every
+  beat, and a wake reaches only a held one) is answered at once, not held: the
+  control plane compares the node's desired cluster role with the join state it
+  reports, and the seed's last answer with when the demote was stamped, and
+  re-reads the row after subscribing to the wake before it waits. Nothing changes with the setting off
   or when the block already fits the target (3 → 2 with one replica). Otherwise the primary would keep naming standbys that
   no longer stream, and CloudNativePG keeps counting them ready, so commits
   would wait on them until the scale-down. The later shrink patch repeats the

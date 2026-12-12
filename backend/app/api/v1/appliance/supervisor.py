@@ -2485,6 +2485,69 @@ _REBOOT_GIVE_UP_SECONDS = 900.0
 _HEARTBEAT_HOLD_CAP_S = 28.0
 
 
+# #1261 — what a node reports for a cluster-role change it is already acting
+# on. A desired role whose progress the node does not yet report is a change
+# it has not seen: answer it at once, do not hold the heartbeat for a wake that
+# was published before this heartbeat subscribed.
+_ACTING_ON_DEMOTE = (CLUSTER_JOIN_STATE_LEAVING, CLUSTER_JOIN_STATE_LEFT, CLUSTER_JOIN_STATE_FAILED)
+_ACTING_ON_PROMOTE = (
+    CLUSTER_JOIN_STATE_JOINING,
+    CLUSTER_JOIN_STATE_READY,
+    CLUSTER_JOIN_STATE_FAILED,
+)
+
+
+def _cluster_role_unacted(desired_role: str | None, reported_state: str | None) -> bool:
+    """PURE (#1261): the desired cluster role names a transition the node's
+    reported join state does not show it acting on. ``desired == reported``
+    steady state (no desired role at all, or the node already ``leaving`` /
+    ``joining``) is False, so it never short-circuits the hold."""
+    if desired_role == DESIRED_CLUSTER_ROLE_NONE:
+        return reported_state not in _ACTING_ON_DEMOTE
+    if desired_role == DESIRED_CLUSTER_ROLE_MEMBER:
+        return reported_state not in _ACTING_ON_PROMOTE
+    return False
+
+
+async def _has_pending_desired_change(
+    db: DB,
+    row: Appliance,
+    reported_join_state: str | None,
+    answered_at: datetime | None,
+) -> bool:
+    """A committed change this node has not been told about (#1261).
+
+    The wake that announces a demote / promote reaches only a heartbeat that
+    is held at that moment, and a node is between two heartbeats for a few
+    seconds of every beat, so a heartbeat arriving after the commit must not
+    hold for a change it has not yet been handed. Two cases, both read from
+    committed rows:
+
+    * the node's own desired cluster role against the join state it reports
+      (:func:`_cluster_role_unacted`) — the leaver's / joiner's case;
+    * for the seed, which carries a demote's target size
+      (``control_plane_size_target``) but reports nothing back, any
+      demote / promote stamped (``cluster_join_state_at``) since the node's
+      last answer, ``answered_at``.
+    """
+    if _cluster_role_unacted(row.desired_cluster_role, reported_join_state):
+        return True
+    if row.cluster_role == CLUSTER_ROLE_PRIMARY and answered_at is not None:
+        newer = (
+            await db.execute(
+                select(Appliance.id)
+                .where(
+                    Appliance.state == APPLIANCE_STATE_APPROVED,
+                    Appliance.desired_cluster_role.isnot(None),
+                    Appliance.cluster_join_state_at > answered_at,
+                )
+                .limit(1)
+            )
+        ).first()
+        return newer is not None
+    return False
+
+
 async def _apply_role_container_oom(db: DB, appliance: Appliance) -> None:
     """Stamp the supervisor's verdict from ``appliance.role_health`` onto the
     DNS and DHCP server rows this appliance's containers serve: a current
@@ -2859,6 +2922,7 @@ async def _supervisor_heartbeat(
     # #2961 — the previous heartbeat, so the role_health carry can tell an
     # unbroken run of supervisor heartbeats from one resuming after a gap.
     supervisor_prev_seen = row.last_seen_at
+    heartbeat_answered_at = supervisor_prev_seen
     row.last_seen_at = datetime.now(UTC)
     row.last_seen_ip = _client_ip(request)
     if body.capabilities is not None:
@@ -3634,6 +3698,14 @@ async def _supervisor_heartbeat(
             or row.desired_next_boot_slot is not None
             or row.desired_default_slot is not None
         )
+        # #1261 — a demote / promote already committed and not yet acted on.
+        # Checked against the node's last answer (``heartbeat_answered_at``),
+        # not its arrival: the wake that announced the change reached nobody
+        # while the node sat between two heartbeats.
+        if not has_pending_command:
+            has_pending_command = await _has_pending_desired_change(
+                db, row, body.cluster_join_state, heartbeat_answered_at
+            )
         if not has_pending_command:
             long_poll = True
             # #2807 — captured before the hold: after it the instance may be
@@ -3642,7 +3714,23 @@ async def _supervisor_heartbeat(
             hold_for = min(float(body.wait_seconds), _HEARTBEAT_HOLD_CAP_S)
             deadline = asyncio.get_running_loop().time() + hold_for
             async with wake_subscription([*appliance_wake_channels(row), HOSTCONFIG_ALL]) as wake:
-                while True:
+                # #1261 — subscribed, so anything committed from here on wakes
+                # us; anything committed since the row was read above did not.
+                # Look once more, now, before waiting. Reads committed state
+                # (``populate_existing``); the transaction is then ended so no
+                # connection is held across the wait.
+                changed = await db.get(Appliance, held_appliance_id, populate_existing=True)
+                already_changed = (
+                    changed is None
+                    or _heartbeat_refusal(changed) is not None
+                    or await _has_pending_desired_change(
+                        db, changed, body.cluster_join_state, heartbeat_answered_at
+                    )
+                )
+                await db.rollback()
+                if already_changed:
+                    long_poll = False
+                while not already_changed:
                     remaining = deadline - asyncio.get_running_loop().time()
                     if remaining <= 0:
                         break
@@ -3659,6 +3747,11 @@ async def _supervisor_heartbeat(
             # permanently deleted) → 403 ``unknown``. Previously a revoked
             # row failed the response model and a deleted one failed its
             # refresh — both 500s, so the revoke landed a heartbeat late.
+            # #1261 — this is the node's answer: the next heartbeat compares
+            # committed changes against THIS moment, not its own arrival.
+            # Taken before the read, so a change committed after it is
+            # reported again next beat, never lost.
+            answered_at = datetime.now(UTC)
             fresh = await db.get(Appliance, held_appliance_id, populate_existing=True)
             refusal = _heartbeat_refusal(fresh)
             if refusal is not None:
@@ -3669,6 +3762,8 @@ async def _supervisor_heartbeat(
                 )
                 raise refusal
             assert fresh is not None
+            fresh.last_seen_at = answered_at
+            await db.commit()
             row = fresh
 
     # Resolve assigned role config so the supervisor can bring up
