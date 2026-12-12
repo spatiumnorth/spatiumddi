@@ -3764,6 +3764,8 @@ async def _matching_secret_expiring_subjects(
       ``k3s_api_cert_expiring`` rule and is intentionally NOT duplicated.)
     * **API tokens** (``api_token.expires_at``) — active tokens with an
       expiry.
+    * **Rotated webhook signing secrets** (#4738) whose new value is still
+      uncollected as the overlap with the old one runs out.
     * **Tailscale API access tokens** (``tailscale_tenant.api_key_expires_at``,
       #2138) — plus any tenant whose last sync got HTTP 401, which fires
       critical regardless of the recorded date.
@@ -3828,6 +3830,15 @@ async def _matching_secret_expiring_subjects(
                 .where(APIToken.is_active.is_(True))
                 .where(APIToken.expires_at.is_not(None))
                 .where(APIToken.expires_at <= cutoff)
+                # A token the rotation sweep already replaced (#4738) expires on
+                # purpose at the end of its overlap: not an alert, unless its
+                # successor is still waiting to be collected.
+                .where(
+                    or_(
+                        APIToken.successor_token_id.is_(None),
+                        APIToken.successor_secret_encrypted.is_not(None),
+                    )
+                )
             )
         )
         .scalars()
@@ -3846,6 +3857,38 @@ async def _matching_secret_expiring_subjects(
             f"Rotate it from Administration → API Tokens."
         )
         matches.append((f"api_token:{t.id}", f"{t.name} API token", message, sev))
+
+    # 2b. Webhook signing secrets rotated on schedule (#4738) whose new value
+    #     nobody has collected: when the overlap ends the old secret stops
+    #     signing and a receiver still on it starts rejecting deliveries.
+    from app.models.event_subscription import EventSubscription  # noqa: PLC0415
+
+    pending_subs = (
+        (
+            await db.execute(
+                select(EventSubscription)
+                .where(EventSubscription.secret_reveal_pending.is_(True))
+                .where(EventSubscription.previous_secret_expires_at.is_not(None))
+                .where(EventSubscription.previous_secret_expires_at <= cutoff)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for sub in pending_subs:
+        if sub.previous_secret_expires_at is None:
+            continue
+        days = (sub.previous_secret_expires_at - now).days
+        sev = _escalate_severity_for_expiring(
+            rule.severity, threshold_days=threshold_days, days_to_expiry=days
+        )
+        message = (
+            f"Webhook '{sub.name}' had its signing secret rotated and the new "
+            f"secret has not been collected. The previous secret stops signing "
+            f"{sub.previous_secret_expires_at.isoformat()}; collect the new one from "
+            f"Administration → Webhooks."
+        )
+        matches.append((f"webhook_secret:{sub.id}", f"{sub.name} webhook secret", message, sev))
 
     # 3. ACME-issued Web UI TLS certs (#438) — active letsencrypt certs
     #    nearing expiry. Distinct subject prefix from the supervisor cert

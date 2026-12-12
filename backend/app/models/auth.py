@@ -1,5 +1,5 @@
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from sqlalchemy import (
@@ -366,6 +366,39 @@ class APIToken(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
 
+    # Scheduled rotation (#4738). ``rotation_days`` NULL = never rotated by
+    # schedule (the default). When a token ages past ``created_at +
+    # rotation_days`` the sweep issues a successor with the same scopes and
+    # grants, points ``successor_token_id`` at it, and shortens THIS token's
+    # ``expires_at`` to ``rotation_overlap_days`` out: both authenticate until
+    # then, so no integration breaks mid-rotation. The successor's raw value is
+    # held Fernet-encrypted in ``successor_secret_encrypted`` until the owner
+    # collects it once (or the old token expires), then it is wiped.
+    rotation_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    rotation_overlap_days: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=7, server_default=sa_text("7")
+    )
+    rotated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    successor_token_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("api_token.id", ondelete="SET NULL"), nullable=True
+    )
+    successor_secret_encrypted: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+
     user: Mapped[User | None] = relationship(
         "User", foreign_keys=[user_id], back_populates="api_tokens"
     )
+
+    @property
+    def successor_pickup_pending(self) -> bool:
+        """A successor exists whose value its owner has not collected yet."""
+        return bool(self.successor_secret_encrypted)
+
+    @property
+    def next_rotation_at(self) -> datetime | None:
+        """When the schedule next rotates this token; None when it will not."""
+        if not self.rotation_days or self.successor_token_id is not None or not self.is_active:
+            return None
+        created = self.created_at
+        if created is None:
+            return None
+        return created + timedelta(days=self.rotation_days)

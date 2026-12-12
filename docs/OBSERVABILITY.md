@@ -700,6 +700,10 @@ operator review.
   `X-SpatiumDDI-Delivery: <outbox_id>`,
   `X-SpatiumDDI-Timestamp: <unix-seconds>`,
   `X-SpatiumDDI-Signature: sha256=<hex>`.
+- During a signing-secret rotation overlap (#4738) a delivery also carries
+  `X-SpatiumDDI-Signature-Next`: `X-SpatiumDDI-Signature` is still signed with
+  the old secret and `-Next` with the new one; accept either. See
+  [AUTH.md](features/AUTH.md#scheduled-rotation-of-tokens-and-webhook-secrets-issue-4738).
 - Receivers verify by recomputing the HMAC over `<ts>.<body>` and
   rejecting requests whose timestamp is outside their tolerance
   window (default 5 minutes is sensible).
