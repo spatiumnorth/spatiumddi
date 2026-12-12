@@ -68,6 +68,7 @@ from app.services.dns.dnssec_trust import (
 from app.services.dns.ingest import EXTERNAL_IMPORT_SOURCE
 from app.services.dns.named_conf_validation import (
     ADDRESS_MATCH_LIST_OPTIONS,
+    UPDATE_POLICY_IDENTITY_SCOPES,
     UPDATE_POLICY_NAMED_SCOPES,
     AclCycleError,
     ViewValidationError,
@@ -590,6 +591,12 @@ def _safe_update_acl(zone_id: Any, entries: list[dict[str, Any]]) -> list[dict[s
         # value left over on a ``zonesub`` entry is never written.
         scope = entry.get("name_scope")
         pattern = entry.get("name_pattern") if scope in UPDATE_POLICY_NAMED_SCOPES else None
+        if scope in UPDATE_POLICY_IDENTITY_SCOPES and entry.get("name_pattern") not in (None, "."):
+            # A ``self`` rule saved with a name (``self *``, before the API
+            # refused one) would render a rule BIND rejects, and one rejected
+            # rule fails the whole named.conf. BIND ignores the name for this
+            # family, so ship ``.`` instead; the agent renders ``.`` regardless.
+            entry = {**entry, "name_pattern": "."}
         try:
             # Validity only: a renderable row ships as stored, so a bundle
             # that was fine before #1357 keeps its ETag.
@@ -1515,6 +1522,15 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         if getattr(z, "zone_type", None) == "forward" and zone_transport != "do53":
             base_zp["forward_transport"] = zone_transport
             base_zp["forward_tls_hostname"] = getattr(z, "forward_tls_hostname", None)
+        # Per-zone ``check-names`` / ``max-records-per-type`` (#3582), shipped
+        # only when set for the same reason as the transport above: an absent
+        # key is BIND's default, so a zone that sets neither ships the bundle
+        # it did before and no agent's etag moves at the upgrade. Inside
+        # zone_payload, so setting or clearing one re-renders the zone.
+        if server.driver == "bind9":
+            for key in ("check_names", "max_records_per_type"):
+                if getattr(z, key, None) is not None:
+                    base_zp[key] = getattr(z, key)
         return base_zp
 
     def _zone_copies(z: Any, base_zp: dict[str, Any], rec_rows: list[Any]) -> list[dict[str, Any]]:

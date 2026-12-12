@@ -32,7 +32,9 @@ import { FormError } from "@/components/ui/form-error";
 type Row = UpdateAclEntryInput & { _key: number; _types_text?: string };
 
 // BIND update-policy ruletypes that take a name argument.
-const NAMED_SCOPES = ["subdomain", "name", "wildcard", "self"];
+const NAMED_SCOPES = ["subdomain", "name", "wildcard"];
+// The self family matches on the signing key alone: no name is sent.
+const SELF_SCOPES = ["self", "selfsub", "selfwild"];
 
 type AclModalProps = {
   groupId: string;
@@ -50,7 +52,11 @@ function wireEntry(r: UpdateAclEntryInput): UpdateAclEntryInput {
     ip_cidr: r.match_kind === "ip" ? (r.ip_cidr ?? null) : null,
     tsig_key_id: r.match_kind === "tsig_key" ? (r.tsig_key_id ?? null) : null,
     name_scope: r.match_kind === "tsig_key" ? r.name_scope || null : null,
-    name_pattern: r.match_kind === "tsig_key" ? r.name_pattern || null : null,
+    name_pattern:
+      r.match_kind === "tsig_key" &&
+      !(r.name_scope && SELF_SCOPES.includes(r.name_scope))
+        ? r.name_pattern || null
+        : null,
     record_types:
       r.match_kind === "tsig_key" && r.record_types && r.record_types.length
         ? r.record_types
@@ -347,7 +353,13 @@ function DynamicUpdateAclForm({
                             <option value="subdomain">subdomain of…</option>
                             <option value="name">exact name…</option>
                             <option value="wildcard">wildcard…</option>
-                            <option value="self">self…</option>
+                            <option value="self">self (own name only)</option>
+                            <option value="selfsub">
+                              self + below (own name and everything under it)
+                            </option>
+                            <option value="selfwild">
+                              below self (everything under own name)
+                            </option>
                           </select>
                           {needsName(r) && (
                             <input

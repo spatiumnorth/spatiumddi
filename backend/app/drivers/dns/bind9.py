@@ -124,7 +124,13 @@ def _allow_transfer_items(allow_transfer: Any, tsig_keys: Any) -> list[str]:
     return items or ["none;"]
 
 
-_UPDATE_POLICY_NAMED_SCOPES = frozenset({"subdomain", "name", "wildcard", "self"})
+_UPDATE_POLICY_NAMED_SCOPES = frozenset({"subdomain", "name", "wildcard"})
+#: The ``self`` family (``self`` / ``selfsub`` / ``selfwild``) matches on the signing identity alone. BIND ignores
+#: the rule's name field and refuses one that is not the identity itself
+#: ("identity and name fields are not the same"), so ``.`` is rendered (#3582).
+#: ``tcp-self`` / ``6to4-self`` (they trust a TCP source address) and ``external``
+#: (needs a daemon) are deliberately not offered.
+_UPDATE_POLICY_IDENTITY_SCOPES = frozenset({"self", "selfsub", "selfwild"})
 
 
 def _redirect_rdata(target: str) -> str | None:
@@ -212,6 +218,8 @@ def _render_update_clause(zone: ZoneData) -> str:
                 if not name:
                     continue
                 lines.append(f"{action} {e.tsig_key_name} {scope} {name}{suffix};")
+            elif scope in _UPDATE_POLICY_IDENTITY_SCOPES:
+                lines.append(f"{action} {e.tsig_key_name} {scope} .{suffix};")
             else:
                 lines.append(f"{action} {e.tsig_key_name} zonesub{suffix};")
         return f"update-policy {{ {' '.join(lines)} }};" if lines else ""
