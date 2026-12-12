@@ -76,8 +76,9 @@ to their control channels, it does not link against them.
 | [ISC BIND 9](https://www.isc.org/bind/) | `>= 9.20.29-r0` (Alpine) | MPL 2.0 | DNS agent image | `agent/dns/images/bind9/Dockerfile` |
 | [PowerDNS Authoritative Server](https://www.powerdns.com/) | `>= 5.0.7-r0` (Alpine) | GPL v2 | DNS agent image | `agent/dns/images/powerdns/Dockerfile` |
 | [Technitium DNS Server](https://technitium.com/dns/) | 15.6.2 (digest-pinned) | GPL v3 | DNS agent image | `agent/dns/images/technitium/Dockerfile` |
+| [Microsoft.Bcl.Cryptography](https://www.nuget.org/packages/Microsoft.Bcl.Cryptography) | 10.0.16 (nuget.org, sha512-pinned) | MIT | DNS agent image (Technitium) — replaces the 10.0.2 copy Technitium bundles (#5568) | `agent/dns/images/technitium/Dockerfile` |
 | [PowerDNS dnsdist](https://dnsdist.org/) | `>= 2.0.8-r0` (Alpine) | GPL v2 | DNS agent image | `agent/dns/images/dnsdist/Dockerfile` |
-| [ISC Kea DHCP](https://www.isc.org/kea/) | `>= 3.0.3-r0` (Alpine), v4 + v6 | MPL 2.0 | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
+| [ISC Kea DHCP](https://www.isc.org/kea/) | `3.2.1-r1` (Alpine v3.25 branch, pinned), v4 + v6 | MPL 2.0 | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
 | [radvd](https://radvd.litech.org/) | Alpine `radvd` | BSD-style | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
 | [GoBGP](https://github.com/osrg/gobgp) | 4.10.0 (built from source) | Apache 2.0 | Looking Glass image | `agent/looking-glass/images/gobgp/Dockerfile` |
 | [BIND `dig` / `nsupdate`](https://www.isc.org/bind/) | `bind-tools` | MPL 2.0 | DNS + supervisor + API images | several Dockerfiles |
@@ -90,7 +91,13 @@ Notes worth carrying:
 - **dnsdist is not a general DNS server here.** It exists to give PowerDNS
   inbound DoT/DoH, which pdns-auth does not speak natively. See
   [DNS](features/DNS.md).
-- **Kea 3.0 imposes path restrictions** on hook libraries and socket paths as a
+- **Kea comes from the Alpine v3.25 package branch, pinned to 3.2.1-r1** ([#5054](https://github.com/spatiumnorth/spatiumddi/issues/5054)):
+  Alpine 3.24 ships only Kea 3.0.3, and 3.2 is the first release whose raw
+  socket ignores 802.1Q-tagged frames. Only the Kea packages come from v3.25
+  (libgcc and libstdc++ stay at the 3.24 build, which satisfies them); the rest of the image is
+  Alpine 3.24. The Dockerfile drops the v3.25 repository once the base image
+  moves to alpine:3.25.
+- **Kea 3.0 and later impose path restrictions** on hook libraries and socket paths as a
   result of CVE-2025-32801/2/3. The Dockerfile carries a prominent warning
   about this; the paths in it are load-bearing, not stylistic.
 
@@ -348,7 +355,7 @@ from checksummed upstream source tarballs in a builder stage (each
 | [ISC BIND 9](https://www.isc.org/bind/) | 9.20.30 (built from source, UBI image) | MPL 2.0 | `dns-bind9` UBI image |
 | [libuv](https://libuv.org/) | 1.52.1 (built from source, UBI image) | MIT | `dns-bind9` UBI image |
 | [Userspace RCU](https://liburcu.org/) | 0.15.6 (built from source, UBI image) | LGPL v2.1 (dynamically linked) | `dns-bind9` UBI image |
-| [ISC Kea DHCP](https://www.isc.org/kea/) | 3.0.5 (built from source, UBI image) | MPL 2.0 | `dhcp-kea` UBI image |
+| [ISC Kea DHCP](https://www.isc.org/kea/) | 3.2.1 (built from source, UBI image) | MPL 2.0 | `dhcp-kea` UBI image |
 | [log4cplus](https://github.com/log4cplus/log4cplus) | 2.2.1 (built from source, UBI image) | BSD-2-Clause / Apache 2.0 | `dhcp-kea` UBI image |
 | [jemalloc](https://jemalloc.net/) | 5.3.0 (built from source, UBI image) | BSD-2-Clause | Allocator `named` is linked to in the `dns-bind9` UBI image (#4192) |
 | [radvd](https://radvd.litech.org/) | 2.21 (built from source, UBI image) | BSD-style | `dhcp-kea` UBI image (opt-in `RADVD_MANAGED=1`) |
@@ -376,15 +383,17 @@ page's whois / traceroute report the missing binary). Dropped from the UBI `dhcp
 | [technitium/dns-server](https://hub.docker.com/r/technitium/dns-server) | 15.6.2 (digest-pinned; Ubuntu-based) | GPL v3 | Technitium agent image **runtime** — the one agent image that is not Alpine |
 | [python:3.12-slim](https://www.python.org/) | 3.12 | PSF + Debian | API image |
 | [node](https://nodejs.org/) | 22-alpine | MIT | Frontend build stage |
-| [nginx](https://nginx.org/) | 1.31.9-alpine | BSD 2-Clause | Frontend runtime |
+| [nginx](https://nginx.org/) | 1.31.10-alpine | BSD 2-Clause | Frontend runtime |
 | [ASP.NET Core runtime](https://dotnet.microsoft.com/) | 10.0 | MIT | Technitium agent image |
 | [tini](https://github.com/krallin/tini) | Alpine/Debian pkg | MIT | PID 1 in every agent image |
 | [jemalloc](https://jemalloc.net/) | Alpine pkg | BSD-2-Clause | Allocator linked into `named` in the BIND9 agent image (#4192) |
 | [su-exec](https://github.com/ncopa/su-exec) / [gosu](https://github.com/tianon/gosu) | Alpine / Debian pkg | MIT / Apache 2.0 | Privilege drop at entrypoint |
 
 Alpine is pinned at **3.24** (#1037 moved it from 3.23). Alpine 3.24 ships
-Python 3.14, so every agent Dockerfile declares `ARG PYTHON_VERSION=3.14` and
-installs its agent into `/usr/local/lib/python${PYTHON_VERSION}/site-packages`;
+Python 3.14, so the Alpine agent Dockerfiles that declare it (BIND9, Kea,
+PowerDNS, GoBGP and the supervisor) carry `ARG PYTHON_VERSION=3.14` and
+install their agent into `/usr/local/lib/python${PYTHON_VERSION}/site-packages`
+(the Technitium image and the BIND9 and Kea `-ubi` images declare 3.12);
 that `ARG` and the Alpine package set must move together, or the image
 crashloops with a `ModuleNotFoundError` rather than failing the build.
 Dependabot ignores Alpine minor and major updates, so the pin only moves by a

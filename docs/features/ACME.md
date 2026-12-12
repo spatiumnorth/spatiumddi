@@ -492,7 +492,7 @@ cloud-hosted DNS-01 layer on top of it (Phases 3–4 below).
    advisory lock so one replica patches). The active row is the source
    of truth, as it has always been at api start: a certificate written
    into the Secret by hand is replaced within a minute, so set one
-   under Appliance → Fleet → Web UI Certificate instead. The api publishes what
+   on the **Certificates** page (`/admin/certificates`) instead. The api publishes what
    the Secret holds to Redis on each tick, and the `secret_expiring`
    alert (evaluated in the worker, which cannot read the Secret) judges
    that served certificate, saying so when the stored one is not
@@ -530,7 +530,7 @@ DoT / DoH / DoQ certificate sends `activate: false`. Secret material — the acc
 | Method | Path | Auth | Notes |
 |---|---|---|---|
 | `GET` | `/account` | read | Account metadata, or `null` if none configured (not 404). |
-| `PUT` | `/account` | write | Upsert the install's ACME account. `directory_url` https-validated; `eab_hmac_b64` write-only (omit to leave unchanged). On an appliance whose active Web UI certificate came from Let's Encrypt, changing the directory URL or EAB binding also needs `admin` on `appliance` (the account renews that certificate). |
+| `PUT` | `/account` | write | Upsert the install's ACME account. `directory_url` https-validated; `eab_hmac_b64` write-only (omit to leave unchanged). On an appliance whose active Web UI certificate came from Let's Encrypt, changing the directory URL or EAB binding also needs `admin` on `appliance` (the account renews that certificate). Changing the directory URL also drops the stored EAB HMAC and the old key ID (both belong to the old CA) unless a new HMAC is sent, and the audit row carries `eab_hmac_cleared` / `eab_kid_cleared`. Host case, an explicit `:443` and a trailing slash do not count as a change. |
 | `DELETE` | `/account` | delete | 204. Orders cascade (`ON DELETE CASCADE`). Also needs `admin` on `appliance` while the account renews an active Let's Encrypt Web UI certificate. |
 | `POST` | `/preview` | read | Body `domains[]`. Returns one `ACMEDomainResolution` per domain — whether the name is auto-solvable, and how (`managed` boolean + `zone_name` / `record_name` / `driver`). No mutation; safe to call before `/issue`. |
 | `POST` | `/issue` | write | Body `domains[]` + `challenge_type` (`dns-01` default, or `http-01`; `tls-alpn-01` → 422) + optional `dns_provider` + `allow_manual` + `activate` (default `true`: make the issued cert the Web UI certificate, which also needs `admin` on `appliance`). Creates a `pending` order + enqueues the task. 201. Requires an account to exist first. |

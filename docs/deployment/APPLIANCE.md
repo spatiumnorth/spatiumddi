@@ -46,10 +46,10 @@ A fresh appliance boot never reaches out to ghcr.io or any external registry. Th
 
 ### HelmChart CRs
 
-Four HelmChart CRs make up an appliance. Firstboot writes three of them into k3s's auto-deploy directory on every boot; the supervisor writes the fourth.
+Four HelmChart CRs make up an appliance. Firstboot writes up to three of them into k3s's auto-deploy directory on every boot — all three on the Control plane role, only `spatium-bootstrap` on an Appliance, none on a joined cluster member (the seed's releases govern it); the supervisor writes the fourth.
 
-- **`spatium-bootstrap`** — written by `spatiumddi-firstboot` as `spatium-bootstrap.yaml`, from the `spatiumddi-appliance` chart tarball. Content depends on install role (Control plane / Appliance). Owns only the always-on resources: the supervisor on every role, plus agent-landing on an Appliance. It does **not** own the control plane pods.
-- **`spatium-control`** — written by firstboot as `spatium-control.yaml`, from the `spatiumddi` umbrella chart tarball, on the Control plane role. Owns the control plane pods (api, frontend, worker, beat, migrate, Postgres, Redis). The supervisor's sizing overrides land in the `spatium-control` HelmChartConfig.
+- **`spatium-bootstrap`** — written by `spatiumddi-firstboot` as `spatium-bootstrap.yaml`, from the `spatiumddi-appliance` chart tarball. Content depends on install role (Control plane / Appliance). Owns only the always-on resources: the supervisor on every role, plus agent-landing on an Appliance, plus the CloudNativePG operator (`cnpg.enabled`) on the Control plane. It does **not** own the control plane pods.
+- **`spatium-control`** — written by firstboot as `spatium-control.yaml` (staged as `spatium-control.yaml.deferred` until the CNPG webhook is ready), from the `spatiumddi` umbrella chart tarball, on the Control plane role. Owns the control plane pods (api, frontend, worker, beat, migrate, Postgres, Redis). The supervisor's sizing overrides land in the `spatium-control` HelmChartConfig.
 - **`spatium-metallb`** — written by firstboot as `spatium-metallb.yaml`, from the `spatiumddi-metallb` chart tarball. Runs MetalLB in its own `metallb-system` namespace for the shared control-plane VIP; the seed supervisor enables it and writes the pool through its HelmChartConfig.
 - **`spatiumddi-appliance`** — written by the supervisor on its first successful heartbeat (every role runs a supervisor). Deploys the role DaemonSets (dns-bind9 / dns-powerdns / dns-technitium / dhcp-kea / looking-glass). After #183 Phase 10, this release is installed once and never re-PATCHed for role changes — role swaps happen through node labels (`spatium.io/role-<role>=true`); the DaemonSet's matching-nodes semantics mean an unassigned role produces zero pods rather than a Pending one.
 
@@ -63,7 +63,7 @@ The pre-#183 docker-compose path fought us on three things every operator-facing
 2. **No declarative target.** Compose had no notion of "this appliance should always have N pods of kind X running"; the supervisor's drift checker reimplemented this by parsing `docker compose ps` JSON every 5 min.
 3. **A/B slot upgrades had to migrate compose state** across slot rootfs swaps. `/var/lib/docker/` was on `/var` (persistent), but the compose file lived on rootfs, so a new slot could carry a different compose schema while old containers still ran against the old.
 
-k3s solves all three: HelmChart CRs as the declarative target, helm-controller as the reconciler, kine (SQLite) as the state store (survives slot swap because `/var/lib/rancher/` is on `/var`). The supervisor becomes a thin controller that PATCHes node labels per role-assignment change — the role pod schedules or terminates as a consequence of the label, not as a consequence of a `docker compose` invocation.
+k3s solves all three: HelmChart CRs as the declarative target, helm-controller as the reconciler, embedded etcd as the state store (`cluster-init: true` from first boot, so a single node can later be joined into an HA quorum; survives slot swap because `/var/lib/rancher/` is on `/var`). The supervisor becomes a thin controller that PATCHes node labels per role-assignment change — the role pod schedules or terminates as a consequence of the label, not as a consequence of a `docker compose` invocation.
 
 The trade-off: k3s adds ~70 MB to the slot rootfs and a steady ~150 MB RAM footprint for the k3s server process itself. On the 32 GiB disk floor the appliance targets, both are well under budget.
 
@@ -213,7 +213,7 @@ The `/appliance` section in the SpatiumDDI UI talks to k3s directly via the api 
 
 - **Cluster tab** (#402 — folds the former Containers/Pods tab + the etcd-snapshots section into one tab via a left sub-nav, named *Cluster* rather than *Kubernetes* for operator clarity). Three sub-sections: **Overview** — a live SSE-fed (2 s) health dashboard (KPI ribbon, CPU / memory hero chart, per-node radial gauges with the host's real partition list, workload-health panel, top-pods leaderboard) built from kubeapi node / pod listings + per-node kubelet `stats/summary` (there is no Prometheus on the appliance); **Pods** — lists every pod in the spatium namespace via kubeapi `GET /api/v1/namespaces/spatium/pods`, restart = `DELETE` the pod (owning Deployment / DaemonSet recreates it), logs = SSE wrapping kubeapi's `?follow=true` pod-log endpoint; **etcd** — the recoverable `ETCDSnapshotFile` inventory.
 - **TLS cert manager**. Patches the `spatium-appliance-tls` Secret in place via `kubectl patch secret`, and that is all. The frontend mounts the Secret as a directory, so the kubelet updates the certificate files in its running pods (at each pod's next sync, within about 90 s), and the frontend image's `40-tls-reload-watch.sh` reloads nginx in place when they change. A reload keeps the web ports open; until #1173 a certificate change rolled the frontend Deployment, which on a multi-node control plane closed each node's :80/:443 in turn.
-- **Logs & Diagnostics → Self-test**. Five-check battery: external DNS resolution, kubeapi reachability via the ServiceAccount, every spatium pod's health (Running + healthy / Succeeded Jobs OK), informational DHCP + DNS role presence (OK when not assigned).
+- **Logs & Diagnostics → Self-test**. Five-check battery: a nameserver in the host's `/etc/resolv.conf` answers a query for the host's own name, any reply including NXDOMAIN counting (external names are not tested, so no internet access is needed), kubeapi reachability via the ServiceAccount, every spatium pod's health (Running + healthy / Succeeded Jobs OK), informational DHCP + DNS role presence (OK when not assigned).
 - **Log text needs `admin` on `appliance`**. The host log viewer, a pod's logs (one-shot and streamed) and the Cluster live log pane take `admin` on `appliance`, the same permission as the diagnostic bundle, because a log line can carry whatever a process printed. A role with only `read` on `appliance` keeps the pod list, the cluster health view and the self-test, and the console does not draw the log panes for it. A running log stream re-checks the permission, so cutting a role back to `read` ends it. Every line is passed through the same credential sweep as the bundle before it is sent.
 - **Diagnostic bundle**. Per-pod log tails (last 500 lines via kubeapi) + host logs + system info + redacted env, zipped for support tickets. Environment values appear only for known non-secret settings (every other variable is listed with its value replaced), and every file is swept for credential-shaped values such as keys, tokens and passwords embedded in URLs. That sweep is best effort, so review the bundle before sharing it.
 - **Fleet → Upgrade images**. Atomic A/B slot upgrades — same machinery as pre-#183 (Phase 8); the slot raw.xz carries a complete rootfs with k3s + baked images + chart tarballs. A slot upgrade is also an effective container upgrade because images are baked. For an upgrade scheduled from an imported/uploaded image (#199), the download is **verified by the stored sha256** (the integrity guarantee), which lets the host runner relax TLS cert-verify *only* for the appliance's own self-served URL behind the self-signed web cert — external public-CA URLs stay fully verified (#386). The Fleet drilldown shows a **live per-phase progress stepper** (download % → verify → write → bootloader → reboot-pending) with an expandable `slot-upgrade.log` tail and an honest failure card, and a stuck apply re-fires once per distinct desired-state rather than looping (#386). Uploaded/imported image bytes are persisted on a host-path mount so they survive an api restart (#386).
@@ -609,7 +609,7 @@ single-node appliance restarting cluster DNS is a footgun.
 ### From-zero operator flow
 
 1. Boot the ISO → installer wizard asks for **role** + target disk + hostname + admin + network + timezone (+ pairing code / control-plane URL on Appliance).
-2. Installer partitions (BIOS Boot + ESP + root_A + root_B + var), writes fstab + grub menuentries, runs postinst hardening, reboots.
+2. Installer partitions (BIOS Boot [x86-64 only] + ESP + STATE + root_A + root_B + var), writes fstab + grub menuentries, runs postinst hardening, reboots.
 3. First-boot: `spatiumddi-firstboot` generates `/etc/spatiumddi/.env` with secrets, bakes the self-signed cert, writes the HelmChart bootstrap manifest, starts k3s.
 4. k3s comes up + imports baked images + helm-controller installs the bootstrap release. 30-90 s for control plane pods to reach Ready; another 15-30 s for migrate Job to complete schema migrations.
 5. Operator browses to `https://<appliance-ip>/`. Until the api is serving, the frontend nginx answers every page with the **"SpatiumDDI is initialising"** page (`frontend/public/_starting.html`, auto-refreshing every 5 s) instead of the SPA shell — `location /` gates on an `auth_request` probe of the api Service, so a cold boot reads as "still coming up" rather than a wall of failed XHRs (#767).
@@ -708,12 +708,13 @@ the reference topologies are in
 - **Redis HA = Sentinel.** Each member pairs a redis-server + a sentinel
   sidecar; app / worker / beat resolve the master via a `sentinel://`
   URL. `sentinel.replicas` scales with the member count.
-- **MetalLB, v0.15.3, L2 mode** (air-gap baked: controller + speaker
-  only, `frrk8s.enabled=false`; pinned to the full v0.15.3 release —
+- **MetalLB, v0.15.3, L2 mode by default** (air-gap baked: controller +
+  speaker, `frrk8s.enabled=false` until BGP is configured; pinned to the full v0.15.3 release —
   chart + images + CRDs — because v0.16.0 regressed the speaker's
   ServiceL2Status reconciler into an apiserver-flooding loop, metallb#3063).
-  Provides the control-plane VIP; BGP templates render spec-only for the
-  anycast-DNS follow-up.
+  Provides the control-plane VIP, the DNS VIP and the DHCP relay VIP.
+  BGP mode (#566 D1) is opt-in: configuring a BGP peer under Fleet →
+  Network & Host makes the seed supervisor enable `bgp` and frr-k8s.
 - **One TLS cert, cluster-wide**, in the `spatium-appliance-tls` Secret,
   mounted by every frontend replica. The self-signed default is the one
   firstboot wrote — the api's startup bootstrap adopts it rather than
@@ -1863,6 +1864,26 @@ By default the appliance boots quietly (`loglevel=3` — only kernel errors reac
 - **`text_console` gets a real login.** `getty@tty1` is gated on `spatium-console=off` (the mirror of the dashboard's gate) and enabled into `getty.target.wants`, so the dashboard and getty are mutually exclusive by their opposite conditions and `text_console` lands a standard agetty login. (A unit-load-time `Conflicts=getty` leak that left `text_console` with *no* login was fixed in #393 / #394 — see CHANGELOG.)
 - **Anti-brick.** Only changes log verbosity + which process owns the TTY — never the slot / root UUID / kernel. A missing or corrupt grubenv makes the menuentry's conditional fail closed to `loglevel=3` + the dashboard. The always-present GRUB verbose-boot menuentry remains the zero-config one-shot fallback (drops the loglevel cap for a single boot, selectable from the boot menu with no reinstall).
 
+### GRUB recovery entry (#5027)
+
+The boot menu's **recovery** entry (`--id=rescue`, `grub-reboot rescue` for a one-shot) boots the active slot into `rescue.target`: no k3s, no appliance services, no dashboard. Root is locked on a default install, so systemd's stock `sulogin` shell could not open. `rescue.service` is overridden by a drop-in (`rescue.service.d/spatium-recovery-login.conf`) that runs `spatium-recovery-login`:
+
+- It asks `recovery login:` on **every enabled console** (`tty0` and `ttyS0`; the entry passes both) and checks the password itself (pam_unix's helper, for exactly the name typed), then opens that account's login shell with `runuser -l`. Log in as the admin account the installer created (it may not be called `admin`); `sudo -i` works from its shell.
+- Only **root** and members of the **`sudo`** group are accepted. A wrong or empty password, an expired account, or an account outside `sudo` is refused and the `recovery login:` prompt comes back; the boot never continues from a failed login. A root password set at install works at the same prompt; with root locked it simply fails the password check.
+- A slot upgrade from an install made before #5081 also locks root (`!*`) and drops the live installer's login banner (host patch `004-live-banner-root-lock.sh`), so an old install whose root password still worked at this prompt needs the admin account instead. A root password the operator set on purpose is kept.
+- A shell that cannot be opened (an account in `sudo` whose login shell is `nologin`, say) prints `Could not open a session for <name>` and returns to `recovery login:` on that same console.
+- Leaving a shell that opened (`exit`, Ctrl-D) is the only thing that ends the console: it continues to the default target, as `rescue.target` did before. The first console to finish wins and the other prompt is closed.
+- It is a `rescue.service` drop-in only: normal boots, the console dashboard and the tty1 / ttyS0 getty gates are unchanged. `emergency.service` has the same drop-in (see below).
+
+#### Emergency mode (#5027)
+
+`emergency.target` (a root filesystem or `/var` that will not mount; to try it, add `systemd.unit=emergency.target` to the kernel command line in GRUB) gets the same `recovery login:` prompt on every slot, from `emergency.service.d/spatium-recovery-login.conf`. It is never password-free. Earlier installs gave a password-free root shell on the slot the installer wrote (`SYSTEMD_SULOGIN_FORCE`) and no shell on the other; the installer no longer writes that, and an old copy is inert.
+
+Emergency mode mounts only the root filesystem, so the admin account (kept in the `/etc` overlay on `/var`) is not visible yet. With `/var` missing the boot still mounts an empty `/etc` over the root filesystem's own stub, which the script does not take for the account store. It mounts `/var` and a read-only `/etc` overlay for the session and unmounts both before the boot continues. So in that shell `/var` and `/etc` are read-only: `sudo mount -o remount,rw /var` for data, `sudo umount /etc` to reach the slot's own `/etc` (for example a bad `fstab`; `/` is already read-write), or edit the operator layer directly under `/var/persist/etc` after remounting `/var` read-write.
+
+If `/var` cannot be mounted (the usual reason for being there) the console says why, and offers the prompt only if the slot's bare `/etc` has an account that can log in (a root password, or a `sudo` member). Otherwise it prints how to recover (reboot with Ctrl-Alt-Del and pick the other slot in the boot menu, or repair the disk from the installer ISO) and waits: there is no shell without a password.
+
+
 ### Fleet UI updates
 
 - File rename `frontend/src/pages/appliance/ApprovalsTab.tsx` → `FleetTab.tsx` (component + React-Query keys + URL hash all migrated from `approvals` → `fleet`). The original "Approvals" framing predates the full Fleet management surface that now lives in the tab.
@@ -2139,10 +2160,12 @@ The builder image's `Dockerfile` lives at `appliance/builder/Dockerfile`
 and republishes via `.github/workflows/build-appliance-builder.yml` on
 changes to `appliance/builder/**`.
 
-**The builder is multi-arch; the ISO is not.** Since #991 the image
-publishes for `linux/amd64` *and* `linux/arm64`, so a developer on an
-Apple Silicon Mac or an ARM server gets a native builder and mkosi
-cross-builds the x86-64 image inside it. One `Dockerfile` serves both:
+**The builder is multi-arch, and so is the ISO.** Release CI builds an
+amd64 and an arm64 ISO, one leg per architecture (#1026; the arm64 one
+is UEFI-only). Since #991 the builder image publishes for `linux/amd64`
+*and* `linux/arm64`, so a developer on an Apple Silicon Mac or an ARM
+server gets a native builder and mkosi can cross-build the x86-64 image
+inside it. One `Dockerfile` serves both:
 `grub-pc-bin` and `grub-efi-amd64-bin` are amd64-only packages carrying
 only the x86 GRUB modules grub-mkrescue embeds in the ISO, so on arm64
 they install via `dpkg --add-architecture amd64` alongside the native
@@ -4490,7 +4513,7 @@ the operator installing a CA anywhere:
    is sent to a server that does not hold the pinned key. The hostname does
    not have to match, so an IP works. The supervisor logs the fingerprint as
    `supervisor.tls.pinned_on_first_contact`; it should match the one shown
-   under **Appliance → Fleet → Web UI Certificate** on the control plane. If it does not, something
+   under **Appliance → Fleet → Web UI Certificate** on the control plane (the card shows the served certificate and its fingerprint; the store itself is the **Certificates** page). If it does not, something
    intercepted the connection.
 2. **Rotation goes through the appliance CA.** The Web UI certificate changes
    in normal operation: a self-signed one is re-minted when a member joins or
@@ -4582,7 +4605,7 @@ the long ``DNS_AGENT_KEY`` / ``DHCP_AGENT_KEY`` hex string.
 > **Generic Kubernetes / Helm control planes:** appliance registration
 > is **disabled by default** — only OS-appliance control-plane installs
 > self-enable it on first boot. Flip it on once at **Appliance →
-> Pairing** ("Appliance registration → Enable"), or set
+> Fleet → Pairing codes** ("Enable registration"), or set
 > ``supervisor_registration_enabled: true`` via ``PUT /api/v1/settings``,
 > *before* the first pairing — otherwise
 > ``POST /api/v1/appliance/supervisor/register`` returns 404 and the

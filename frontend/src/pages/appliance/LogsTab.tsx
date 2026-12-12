@@ -87,10 +87,11 @@ function SelfTestCard() {
             Self-test
           </h3>
           <p className="mt-0.5 text-[11px] text-muted-foreground">
-            Runs five checks: external DNS resolution, kubeapi reachability via
-            the api pod's ServiceAccount, every spatium pod's health (Running +
-            healthy, Succeeded Jobs OK), and informational role presence (DHCP /
-            DNS — OK when not assigned to this appliance).
+            Runs five checks: the configured DNS resolver answers for this
+            host's own name (external names are not tested), kubeapi
+            reachability via the api pod's ServiceAccount, every spatium pod's
+            health (Running + healthy, Succeeded Jobs OK), and informational
+            role presence (DHCP / DNS — OK when not assigned to this appliance).
           </p>
         </div>
         <button
@@ -105,7 +106,10 @@ function SelfTestCard() {
       </div>
 
       {run.isError && (
-        <div className="mt-3 flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2 text-xs text-destructive">
+        <div
+          role="alert"
+          className="mt-3 flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2 text-xs text-destructive"
+        >
           <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <span>{formatApiError(run.error)}</span>
         </div>

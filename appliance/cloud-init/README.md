@@ -69,7 +69,7 @@ Summary:
 | `network.ip6` / `network.prefix6` / `network.gateway6` | optional static IPv6 alongside the v4 address (`static` mode only). Default is RA / SLAAC. `prefix6` defaults to 64; a **link-local** `gateway6` (`fe80::…`) is normal and accepted, a global one must be inside the prefix. `prefix6` / `gateway6` without `ip6` is refused |
 | `k3s.pod_cidr` / `k3s.service_cidr` | default `10.42.0.0/16` / `10.43.0.0/16`; validated ≤ /22, disjoint, no LAN overlap. **Ignored for `role: appliance`** (with a `WARN`): k3s compares these against the datastore when a node joins, a mismatch is fatal, and nothing removes the drop-in — so pinning them on an Additional node makes its later promotion impossible |
 | `control_plane_url` | **required for `role: appliance`** — the control plane URL (VIP for HA) |
-| `pairing_code` | **required for `role: appliance`** — 8-digit code from Appliance → Pairing |
+| `pairing_code` | **required for `role: appliance`** — 8-digit code from Appliance → Fleet → Pairing codes |
 
 ### Secrets
 

@@ -89,7 +89,8 @@ def test_beat_sends_do_not_subscribe(redis_client: mock.MagicMock, tmp_path: Pat
 
 
 def test_results_are_still_stored_by_the_redis_backend() -> None:
-    # Only the send-time subscribe is gone; the backend workers store results
-    # in, and the api reads task state from, is unchanged.
+    # Only the send-time subscribe is gone; the backend the api reads task
+    # state from is unchanged. Results are opt-in since #5068 (see
+    # test_task_ignore_result_5068.py), so a reader still gets stored ones.
     assert isinstance(celery_app.backend, RedisBackend)
-    assert celery_app.conf.task_ignore_result is False
+    assert celery_app.conf.task_ignore_result is True

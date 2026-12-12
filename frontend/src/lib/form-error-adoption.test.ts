@@ -90,6 +90,31 @@ export function plainTintedBoxes(source: string, rel = ""): string[] {
   return out;
 }
 
+// An amber warning box that blocks the commit is a refusal too (#4986): Bulk
+// allocate's conflicts box stops "Abort if any conflict", yet is amber, so no
+// scan above reads it. A box is blocking when its body is conditional on a
+// `blockedBy*` flag; an amber note without one is informational and exempt.
+const AMBER_OPENING =
+  /<(?<tag>div|p|section|aside)\b(?<attrs>[^<>]*?\bclassName="(?<cls>[^"]*)"[^<>]*)>/g;
+
+export function plainAmberBlockingBoxes(source: string): string[] {
+  if (!source.includes("Modal") && !source.includes("fixed inset")) return [];
+  const out: string[] = [];
+  for (const m of source.matchAll(AMBER_OPENING)) {
+    const { attrs, cls } = m.groups as { attrs: string; cls: string };
+    if (!/\bborder-amber-\d+/.test(cls) || !/\bbg-amber-\d+/.test(cls))
+      continue;
+    if (/role=/.test(attrs)) continue;
+    const rest = source.slice(m.index + m[0].length);
+    // Up to the box's own end: the next amber box or the function's close.
+    const end = rest.search(/\n\}\n|border-amber-\d+/);
+    const inner = end < 0 ? rest : rest.slice(0, end);
+    if (!/\bblockedBy\w*\s*&&/.test(inner)) continue;
+    out.push(`line ${source.slice(0, m.index).split("\n").length}`);
+  }
+  return out;
+}
+
 // A red chip (`bg-red-500/15 text-red-600`) drawn with a `.msg`: a Test result
 // beside a row's status. Its class used to be built by string concatenation
 // under a condition that named no error, so none of the scans above could
@@ -118,12 +143,78 @@ export function plainRedChips(source: string): string[] {
   return out;
 }
 
+// A Test result line whose red is built in an expression, under a condition
+// that holds a result rather than an error: `className={`text-xs ${r.ok ?
+// "text-emerald-600" : "text-destructive"}`}`. No scan above reads a class
+// that is not a literal, so every Test Connection dialog drew its failure
+// unannounced (#5123). Such a line needs a role (status when ok, alert not).
+// Any `className={...}` expression counts, not just a template or cn(): the IP
+// detail Wake line built its class as `{"a " + (msg.ok ? "x" : "y")}` and a
+// scan keyed on `{\`` / `{cn(` walked past it (#5213).
+const RESULT_OPENING =
+  /<(?<tag>span|p|div)\b(?<attrs>[^<>]*?\bclassName=\{[^<>]*?)>/g;
+
+export function plainResultLines(source: string): string[] {
+  const out: string[] = [];
+  for (const m of source.matchAll(RESULT_OPENING)) {
+    const attrs = (m.groups as { attrs: string }).attrs;
+    if (!/\.(?:ok|success)\s*\?|status\s*===\s*"ok"\s*\?/.test(attrs)) continue;
+    if (!/(?:text|border)-(destructive|red-|rose-)/.test(attrs)) continue;
+    if (/role=/.test(attrs)) continue;
+    out.push(`line ${source.slice(0, m.index).split("\n").length}`);
+  }
+  return out;
+}
+
+// A red box that holds a button or a nested block, on a page with no dialog:
+// the sign-in refusal, the import tabs' errors, Features' toggle refusal. The
+// scans above skip a box with a nested element (PLAIN_BOX) or a file without a
+// dialog (plainTintedBoxes), so each drew unannounced (#5212). Any element
+// tinted red (`border-X/n bg-X/n`) opened right after an error-ish `cond &&`
+// needs a role, in any file; so does a red `<ul>` list of refusals.
+const RED_BOX_OPENING =
+  /\{(?<cond>[^{}\n]*?(?:[eE]rr|[fF]ail|[rR]efus)[^{}\n]*?)\s*&&\s*\(?\s*<(?<tag>div|p|section|aside)\b(?<attrs>[^<>]*?\bclassName="(?<cls>[^"]*)"[^<>]*)>/g;
+const RED_LIST_OPENING =
+  /\{(?<cond>[^{}\n]*?(?:[eE]rr|[fF]ail|[rR]efus)[^{}\n]*?)\s*&&\s*\(?\s*<ul\b(?<attrs>[^<>]*?\bclassName="(?<cls>[^"]*)"[^<>]*)>/g;
+
+export function plainRedTintedBoxes(source: string): string[] {
+  const out: string[] = [];
+  for (const m of source.matchAll(RED_BOX_OPENING)) {
+    const { cond, attrs, cls } = m.groups as {
+      cond: string;
+      attrs: string;
+      cls: string;
+    };
+    if (NOT_A_REFUSAL.test(cond)) continue;
+    if (!/\bborder-(destructive|red-\d+|rose-\d+)\/\d+/.test(cls)) continue;
+    if (!/\bbg-(destructive|red-\d+|rose-\d+)\/\d+/.test(cls)) continue;
+    if (/role=/.test(attrs)) continue;
+    out.push(cond.trim());
+  }
+  for (const m of source.matchAll(RED_LIST_OPENING)) {
+    const { cond, attrs, cls } = m.groups as {
+      cond: string;
+      attrs: string;
+      cls: string;
+    };
+    if (NOT_A_REFUSAL.test(cond)) continue;
+    if (!/\btext-(destructive|red-\d+|rose-\d+)/.test(cls)) continue;
+    if (/role=/.test(attrs)) continue;
+    out.push(`${cond.trim()} (list)`);
+  }
+  return out;
+}
+
 // Boxes that are stored or passive state, shown on page load rather than in
 // response to something the operator just did. A role="alert" there would be
 // announced on every load (FleetTab and ClusterUpgradeTab render many rows), so
 // they are exempt by name, with the reason. Everything else the scan finds must
 // carry a role (#4765).
 const STANDING_STATE: Record<string, { names: string[]; why: string }> = {
+  "components/ServicesPanel.tsx": {
+    names: ["query.data?.error"],
+    why: "the inventory fetch's own failure, drawn on load rather than after an action",
+  },
   "pages/RequestsPage.tsx": {
     names: ["r.error"],
     why: "a failed request's stored reason, one per table row",
@@ -153,39 +244,6 @@ const STANDING_STATE: Record<string, { names: string[]; why: string }> = {
   },
 };
 
-// Refusal boxes in files that hold no dialog, found once the scan stopped
-// skipping them (#4965). Each is the same defect as the ones fixed, not yet
-// converted: an entry goes when its box gets a role, and the last test below
-// fails on a stale one. A NEW box in these files, or any other, fails the scan.
-const NOT_YET_ANNOUNCED: Record<string, string[]> = {
-  "components/AptSection.tsx": ["saveErr"],
-  "components/KubePodsPanel.tsx": ["error"],
-  "components/LLDPSection.tsx": ["saveErr"],
-  "components/NTPSection.tsx": ["saveErr"],
-  "components/ResolverSection.tsx": ["overrideNeedsServers", "saveErr"],
-  "components/SNMPSection.tsx": ["revealMutation.isError", "saveErr"],
-  "components/SyslogSection.tsx": ["saveErr"],
-  "components/TimezoneSection.tsx": ["save.error && !savedNote"],
-  "pages/ChangePasswordPage.tsx": ["error"],
-  "pages/DashboardPage.tsx": ["pdfError", "e.error_detail"],
-  "pages/ReportsPage.tsx": ["!withheld && !isLoading && isError"],
-  "pages/admin/AuditPage.tsx": ["exportPdfMut.isError"],
-  "pages/admin/DiagnosticsErrorsPage.tsx": ["listQ.isError", "detailQ.isError"],
-  "pages/appliance/LogsTab.tsx": ["run.isError"],
-  "pages/appliance/SetupWizardPage.tsx": ["finish.isError"],
-  "pages/dns/DriftView.tsx": ["failed.length > 0", "error"],
-  "pages/network/AsnDetailPage.tsx": [
-    "refreshMut.isError",
-    "refreshRpkiMut.isError",
-  ],
-  "pages/network/MulticastReachabilityTab.tsx": ["error"],
-  "pages/network/looking-glass/QueryTab.tsx": [
-    'submitted?.kind === "error"',
-    "queryQ.error",
-  ],
-  "pages/nmap/NmapScanForm.tsx": ["error"],
-};
-
 const found = new Map<string, string[]>();
 const exempted = new Map<string, string[]>();
 for (const f of files(SRC)) {
@@ -195,12 +253,13 @@ for (const f of files(SRC)) {
     ...plainRefusalBoxes(text, true),
     ...plainErrorComponents(text),
     ...plainTintedBoxes(text, rel),
+    ...plainAmberBlockingBoxes(text),
     ...plainRedChips(text),
+    ...plainResultLines(text),
   ];
-  const skip = [
-    ...(STANDING_STATE[rel]?.names ?? []),
-    ...(NOT_YET_ANNOUNCED[rel] ?? []),
-  ];
+  // The #5212 scan overlaps the ones above for a box they already read.
+  for (const h of plainRedTintedBoxes(text)) if (!all.includes(h)) all.push(h);
+  const skip = [...(STANDING_STATE[rel]?.names ?? [])];
   const hits = all.filter((h) => !skip.includes(h));
   if (hits.length) found.set(rel, hits);
   const ex = all.filter((h) => skip.includes(h));
@@ -259,12 +318,65 @@ describe("dialog refusals are announced (#3821)", () => {
     ).toEqual([]);
   });
 
+  it("detects an amber box that blocks the commit, not an amber note (#4986)", () => {
+    const box = `function XModal(){ return <Modal>{n > 0 && (<div className="rounded border border-amber-300 bg-amber-50 p-3"><ul/>{blockedByAbort && <p>Mode is abort</p>}</div>)}</Modal>; }`;
+    expect(plainAmberBlockingBoxes(box)).toEqual(["line 1"]);
+    expect(
+      plainAmberBlockingBoxes(
+        box.replace(
+          "<div ",
+          '<div role={blockedByAbort ? "alert" : undefined} ',
+        ),
+      ),
+    ).toEqual([]);
+    const note = `function XModal(){ return <Modal><div className="rounded border border-amber-300 bg-amber-50 p-3">{w}</div></Modal>; }`;
+    expect(plainAmberBlockingBoxes(note)).toEqual([]);
+  });
+
   it("detects a red chip without a role (#4966)", () => {
     const chip = `function XModal(){ return <Modal><span className="ml-2 rounded bg-red-500/15 px-1 text-red-600">{ts.msg}</span></Modal>; }`;
     expect(plainRedChips(chip)).toEqual(["line 1"]);
     expect(
       plainRedChips(chip.replace("<span ", '<span role="alert" ')),
     ).toEqual([]);
+  });
+
+  it("detects a Test result line whose red class is built in an expression (#5123)", () => {
+    const line = `function XModal(){ return <Modal>{testResult && (<span className={\`text-xs \${testResult.ok ? "text-emerald-600" : "text-destructive"}\`}>{testResult.message}</span>)}</Modal>; }`;
+    expect(plainResultLines(line)).toEqual(["line 1"]);
+    expect(
+      plainResultLines(
+        line.replace(
+          "<span ",
+          '<span role={testResult.ok ? "status" : "alert"} ',
+        ),
+      ),
+    ).toEqual([]);
+    const run = `function X(){ return <div className={\`text-xs \${d.success ? "text-emerald-700" : "text-destructive"}\`}>{d.error}</div>; }`;
+    expect(plainResultLines(run)).toEqual(["line 1"]);
+    const cnBox = `function X(){ return <div className={cn("p-2", r.ok ? "bg-emerald-50" : "bg-rose-50 text-rose-800")}>x</div>; }`;
+    expect(plainResultLines(cnBox)).toEqual(["line 1"]);
+    const concat = `<div className={"a " + (m.ok ? "text-emerald-700" : "text-destructive")}>x</div>`;
+    expect(plainResultLines(concat)).toEqual(["line 1"]);
+    expect(
+      plainResultLines(concat.replace("<div ", '<div role="alert" ')),
+    ).toEqual([]);
+  });
+
+  it("detects a red box with a button or nested block, and a red list (#5212)", () => {
+    const box = `function Page(){ return <div>{error && (<div className="flex rounded-md border border-destructive/30 bg-destructive/10 text-destructive"><span>{error}</span><button type="button">x</button></div>)}</div>; }`;
+    expect(plainRedTintedBoxes(box)).toEqual(["error"]);
+    expect(
+      plainRedTintedBoxes(
+        box.replace("<div className", '<div role="alert" className'),
+      ),
+    ).toEqual([]);
+    const red = `function P(){ return <div>{toggleError && (<div className="border border-red-500/40 bg-red-500/10 text-red-700">{toggleError}</div>)}</div>; }`;
+    expect(plainRedTintedBoxes(red)).toEqual(["toggleError"]);
+    const list = `function P(){ return <div>{policyErrors.length > 0 && (<ul className="list-disc text-sm text-destructive"><li>x</li></ul>)}</div>; }`;
+    expect(plainRedTintedBoxes(list)).toEqual([
+      "policyErrors.length > 0 (list)",
+    ]);
   });
 
   it("no error or refusal box is drawn without a role", () => {
@@ -276,15 +388,6 @@ describe("dialog refusals are announced (#3821)", () => {
 
   it("every standing-state exemption still matches a box", () => {
     for (const [file, { names }] of Object.entries(STANDING_STATE)) {
-      const mine = exempted.get(file) ?? [];
-      expect(mine.filter((n) => names.includes(n)).sort(), file).toEqual(
-        names.slice().sort(),
-      );
-    }
-  });
-
-  it("every not-yet-announced entry still matches a box", () => {
-    for (const [file, names] of Object.entries(NOT_YET_ANNOUNCED)) {
       const mine = exempted.get(file) ?? [];
       expect(mine.filter((n) => names.includes(n)).sort(), file).toEqual(
         names.slice().sort(),

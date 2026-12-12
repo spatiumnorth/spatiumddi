@@ -276,7 +276,7 @@
 
     "nginx": {
       "network_facing": true,
-      "version": "1.31.9-alpine",
+      "version": "1.31.10-alpine",
       "pinned_in": [
         { "path": "frontend/Dockerfile", "match": "FROM nginx:{version}", "count": 1 },
         { "path": "charts/spatiumddi-appliance/values.yaml", "match": "tag: {version}", "count": 1 },
@@ -394,6 +394,20 @@
       ],
       "upstream": { "kind": "dockerhub", "repo": "technitium/dns-server" },
       "note": "The ONLY component here pinned by tag AND digest, and the two must move together: the Dockerfile pulls `technitium/dns-server:${TECHNITIUM_VERSION}@${TECHNITIUM_DIGEST}`, so bumping the tag alone builds the OLD image while every literal assertion still passes. The offline lint cannot catch that -- a digest does not derive from a version -- so `--check-upstream` resolves the tag on Docker Hub and reports a mismatch. Currently latest; listed so the next sweep is a lookup rather than a hunt."
+    },
+
+    "technitium-bcl-cryptography": {
+      "version": "10.0.16",
+      "pinned_in": [
+        {
+          "path": "agent/dns/images/technitium/Dockerfile",
+          "match": "ARG BCL_CRYPTO_VERSION={version}",
+          "count": 1
+        },
+        { "path": "docs/THIRD_PARTY.md", "match": "| {version} (nuget.org, sha512-pinned)", "count": 1 }
+      ],
+      "upstream": { "kind": "none" },
+      "note": "Microsoft.Bcl.Cryptography (MIT), fetched from nuget.org at build time and swapped over the 10.0.2 copy Technitium 15.6.2 bundles (CVE-2026-128145, fixed in 10.0.16; #5568). Not tracked by Dependabot or a lockfile. Bumping needs three coupled values in the Dockerfile that this lint cannot derive: BCL_CRYPTO_SHA512 (hex of the nupkg hash nuget.org publishes), BCL_CRYPTO_FILE_VERSION, and BCL_CRYPTO_REPLACES (what Technitium bundles). The step fails the build if Technitium bundles anything other than BCL_CRYPTO_REPLACES, so drop the whole override once Technitium ships >= 10.0.16 itself."
     },
 
     "haproxy": {
@@ -555,13 +569,13 @@
     },
     "kea": {
       "network_facing": true,
-      "version": "3.0.3-r0",
+      "version": "3.2.1-r1",
       "pinned_in": [
-        { "path": "agent/dhcp/images/kea/Dockerfile", "match": "'kea>={version}'", "count": 1 },
-        { "path": "docs/THIRD_PARTY.md", "match": "[ISC Kea DHCP](https://www.isc.org/kea/) | `>= {version}` (Alpine), v4 + v6", "count": 1 }
+        { "path": "agent/dhcp/images/kea/Dockerfile", "match": "'kea={version}'", "count": 1 },
+        { "path": "docs/THIRD_PARTY.md", "match": "[ISC Kea DHCP](https://www.isc.org/kea/) | `{version}` (Alpine v3.25 branch, pinned), v4 + v6", "count": 1 }
       ],
       "upstream": { "kind": "alpine-package", "repo": "main/kea" },
-      "note": "Alpine-packaged daemon (#1240). The Dockerfile pins a FLOOR (`>=`), not an exact version: `apk add` takes whatever the Alpine index ships at or above it, and the nightly rebuilds the package layer daily (APK_SNAPSHOT). The floor is the version to raise when a CVE lands -- it is also what busts a cached `apk add` layer -- and the upstream check (kind alpine-package, on the branch of the `alpine` component) reports when Alpine ships a newer build, including an -rN rebuild."
+      "note": "Alpine-packaged daemon (#1240), installed at EXACTLY this version from the pinned v3.25/main repository (#5054): alpine 3.24 ships only Kea 3.0.3, whose raw (LPF) socket also answers 802.1Q-tagged requests meant for a NIC's VLANs; ISC fixed that in 3.2.0. The Kea packages (kea, kea-dhcp4, kea-dhcp6, kea-admin, kea-hook-lease-cmds, kea-hook-ha) are installed by their own `apk add` with `--repository .../v3.25/main` (a package branch, not edge: edge keeps only its newest build, so an exact pin on it would stop resolving), separate from every other package so python3, libpcap and openssl stay on the stable branch; v3.25 supplies nothing else in the built image (libgcc and libstdc++ stay at the 3.24 build). The upstream check reads the stable `alpine` branch, an `ahead` pin is not reported as behind; drop the v3.25 repository and the `=` pins from the Dockerfile when the base moves to alpine:3.25."
     },
     "swagger-ui": {
       "version": "5.34.0",
@@ -600,7 +614,7 @@
 
     "ubi9": {
       "version": "9.9",
-      "digest": "sha256:1e9f0ed9fceafb40878bc1705ff124aa150e3fed873f18c42cdc2dded319e0a8",
+      "digest": "sha256:6636b79fba9e5044360366f189333c30b5ce528efd92c40c68b074592b971fcd",
       "pinned_in": [
         { "path": "backend/Dockerfile.ubi", "match": "FROM registry.access.redhat.com/ubi9/ubi:{version}@", "count": 1 },
         { "path": "agent/dns/images/bind9/Dockerfile.ubi", "match": "FROM registry.access.redhat.com/ubi9/ubi:{version}@", "count": 2 },
@@ -612,7 +626,7 @@
 
     "ubi9-minimal": {
       "version": "9.9",
-      "digest": "sha256:baafce2d34783a28b4a472779f304e97e00f9d35c99553bc53b068b14344d9a9",
+      "digest": "sha256:08d4c70f1baf6537a0728656cf7942d561e74a35916509d205b6519861266352",
       "pinned_in": [
         { "path": "backend/Dockerfile.ubi", "match": "FROM registry.access.redhat.com/ubi9/ubi-minimal:{version}@", "count": 1 },
         { "path": "frontend/Dockerfile.ubi", "match": "FROM registry.access.redhat.com/ubi9/ubi-minimal:{version}@", "count": 1 },
@@ -664,13 +678,13 @@
     },
 
     "kea-ubi": {
-      "version": "3.0.5",
+      "version": "3.2.1",
       "pinned_in": [
         { "path": "agent/dhcp/images/kea/Dockerfile.ubi", "match": "ARG KEA_VERSION={version}", "count": 1 },
         { "path": "docs/THIRD_PARTY.md", "match": "ISC Kea DHCP](https://www.isc.org/kea/) | {version} (built from source, UBI image)", "count": 1 }
       ],
       "upstream": {"kind": "none"},
-      "note": "Kea built from the ISC source tarball in the UBI dhcp-kea image (#3913): RHEL 9 has no Kea, and ISC's RPMs need log4cplus from EPEL. Stay on the 3.0 LTS line at or above the `kea` floor. ARG KEA_SHA256 pins the tarball. https://downloads.isc.org/isc/kea/"
+      "note": "Kea built from the ISC source tarball in the UBI dhcp-kea image (#3913): RHEL 9 has no Kea, and ISC's RPMs need log4cplus from EPEL. Same release as the Alpine image's `kea` pin (#5054), kept in step by hand: both carry the 3.2 raw socket that ignores 802.1Q-tagged frames. ARG KEA_SHA256 pins the tarball; ARG KEA_PGP_FPR is the 3.2.1 signing key. https://downloads.isc.org/isc/kea/"
     },
 
     "boost-headers": {
@@ -776,12 +790,12 @@
     },
 
     "isc-signing-key-kea": {
-      "version": "DA6A3508E672A49DD382AFD95B8F4D91B88ED909",
+      "version": "090A2A07923F925B5767803A42E5DF78C83271DB",
       "pinned_in": [
         { "path": "agent/dhcp/images/kea/Dockerfile.ubi", "match": "ARG KEA_PGP_FPR={version}", "count": 1 }
       ],
       "upstream": {"kind": "none"},
-      "note": "Fingerprint of the OpenPGP key that signs ISC's Kea tarballs, pinned in the UBI dhcp-kea build (same check as BIND's). Key block: https://www.isc.org/docs/isc-keyblock.asc."
+      "note": "Fingerprint of the OpenPGP key that signs ISC's Kea tarballs, pinned in the UBI dhcp-kea build (same check as BIND's). The 3.2.1 tarball is signed by this key (the Code-Signing key 090A...71DB); 3.0.5 was signed by DA6A3508E672A49DD382AFD95B8F4D91B88ED909, which is in the same block. Key block: https://www.isc.org/docs/isc-keyblock.asc."
     },
 
     "libuv-signing-key": {

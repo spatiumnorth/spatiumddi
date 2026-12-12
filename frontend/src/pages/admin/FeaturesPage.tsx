@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
+import { tabListProps, tabProps } from "@/components/ui/tabs";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -86,6 +87,7 @@ export function FeaturesPage() {
     "features-page-tab",
     "features",
   );
+  const tabsId = useId();
   const { data, isLoading, refetch, isFetching } = useQuery({
     queryKey: ["feature-modules"],
     queryFn: featureModulesApi.list,
@@ -228,6 +230,13 @@ export function FeaturesPage() {
         ? m.group === INTEGRATIONS_GROUP
         : m.group !== INTEGRATIONS_GROUP,
     );
+    // Integrations are listed alphabetically, as the sidebar lists them
+    // (#5076); feature modules keep the catalog's order.
+    if (activeTab === "integrations") {
+      visible.sort((a, b) =>
+        a.label.localeCompare(b.label, undefined, { sensitivity: "base" }),
+      );
+    }
     // Group order follows the catalog's own order (the API returns
     // MODULES order), rather than alphabetical or a list kept here that
     // could disagree with it. Every group the catalog defines gets a
@@ -279,11 +288,15 @@ export function FeaturesPage() {
       </div>
 
       {/* Tabs — each tab shows a different slice of the catalog. */}
-      <div className="flex shrink-0 items-center gap-1 border-b px-4 pt-2">
+      <div
+        className="flex shrink-0 items-center gap-1 border-b px-4 pt-2"
+        {...tabListProps("Features & Integrations sections", { manual: true })}
+      >
         {TABS.map((t) => (
           <button
             key={t.id}
             type="button"
+            {...tabProps(tabsId, t.id, activeTab === t.id)}
             onClick={() => setActiveTab(t.id)}
             className={cn(
               "rounded-t-md border-b-2 px-3 py-2 text-sm font-medium transition-colors",
@@ -339,7 +352,10 @@ export function FeaturesPage() {
        *  the subsystem still owns servers, zones or scopes, and the response
        *  body names the counts; without this the toggle just snapped back. */}
       {toggleError && (
-        <div className="mx-4 mt-3 flex items-start gap-2 rounded-md border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-700 dark:text-red-300">
+        <div
+          role="alert"
+          className="mx-4 mt-3 flex items-start gap-2 rounded-md border border-red-500/40 bg-red-500/10 p-3 text-sm text-red-700 dark:text-red-300"
+        >
           <span className="flex-1">{toggleError}</span>
           <button
             type="button"

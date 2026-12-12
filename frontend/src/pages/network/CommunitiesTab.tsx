@@ -1,3 +1,4 @@
+import { armRemovalFocus } from "@/components/ui/focus-return";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ChevronRight, Pencil, Plus, Trash2 } from "lucide-react";
@@ -517,6 +518,7 @@ export function CommunitiesTab({ asnId }: { asnId: string }) {
                                   `Delete community "${c.value}"? This cannot be undone.`,
                                 )
                               ) {
+                                armRemovalFocus();
                                 deleteMut.mutate(c.id);
                               }
                             }}

@@ -6,6 +6,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { humanTime } from "../network/_shared";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useStickyLocation } from "@/lib/stickyLocation";
+import { useAutoSelectOnly } from "@/lib/useAutoSelectOnly";
 import {
   useMutation,
   useQueries,
@@ -103,6 +104,7 @@ import {
   CHANGE_REQUEST_QUERY_KEY,
   handleApprovalQueued,
 } from "@/lib/approvalQueue";
+import { UngroupedServerNote } from "./UngroupedServerNote";
 
 // #1861 — the DHCP data surfaces (scopes, statics, client classes, option
 // templates) gate each control on the route's own resource permission; the
@@ -147,10 +149,13 @@ function GroupSidebar({
   selection,
   onSelect,
   onCreateGroup,
+  autoExpandGroupId,
 }: {
   selection: Selection;
   onSelect: (s: Selection) => void;
   onCreateGroup: () => void;
+  // #5069 — a group the page just auto-selected; open it like a click would.
+  autoExpandGroupId?: string | null;
 }) {
   // #1339 — every DHCP server group, server and Kea-tab write takes a
   // superadmin (the DHCP routers' handlers take SuperAdmin).
@@ -176,6 +181,12 @@ function GroupSidebar({
     queryFn: () => dhcpApi.listServers(),
   });
   const ungrouped = serversData ?? [];
+
+  useEffect(() => {
+    if (autoExpandGroupId)
+      setExpanded((prev) => new Set([...prev, autoExpandGroupId]));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoExpandGroupId]);
 
   function toggle(id: string) {
     setExpanded((prev) => {
@@ -845,7 +856,7 @@ export function RespondersTab({ groupId }: { groupId: string }) {
 // RA-enabled scopes render to (M/O flags, lifetimes, RDNSS/DNSSL) plus the
 // routers the passive RA sniffer has observed, with an acknowledge action
 // that allowlists an expected router so the rogue_ra alert auto-resolves.
-function RouterAdvertisementsTab({ groupId }: { groupId: string }) {
+export function RouterAdvertisementsTab({ groupId }: { groupId: string }) {
   const qc = useQueryClient();
   // Acknowledging allowlists the source: a POST the router gates as
   // write on dhcp_server (no SuperAdmin on the handler).
@@ -945,8 +956,9 @@ function RouterAdvertisementsTab({ groupId }: { groupId: string }) {
           IPv6 routers seen advertising on this group's segments by the passive
           RA sniffer (enable <code>DHCP_RA_SNIFFER_ENABLED=1</code> on the
           agent). Unknown routers classify{" "}
-          <span className="text-rose-600">rogue</span> and fire the Rogue IPv6
-          router alert
+          <span className="text-rose-600">rogue</span>, and fire the Rogue IPv6
+          router alert once that rule is enabled (Alerts → Rules; it ships
+          disabled)
           {!ackGate.disabled &&
             " — acknowledge an expected one to allowlist it"}
           .
@@ -1044,6 +1056,7 @@ const SERVER_STATUS_PILL_CLS: Record<string, string> = {
   active: "bg-emerald-500/15 text-emerald-600",
   unreachable: "bg-red-500/15 text-red-600",
   syncing: "bg-blue-500/15 text-blue-600",
+  pending: "bg-amber-500/15 text-amber-600",
   error: "bg-red-500/15 text-red-600",
   disabled: "bg-muted text-muted-foreground",
 };
@@ -1052,6 +1065,7 @@ const SERVER_STATUS_DOT_CLS: Record<string, string> = {
   active: "bg-emerald-500",
   unreachable: "bg-red-500",
   syncing: "bg-blue-500",
+  pending: "bg-amber-500",
   error: "bg-red-500",
   disabled: "bg-muted-foreground/40",
 };
@@ -1114,16 +1128,17 @@ function GroupServersList({
             <span className="font-medium text-muted-foreground uppercase tracking-wider">
               Health
             </span>
-            {(["active", "unreachable", "syncing", "error"] as const).map(
-              (s) =>
-                healthCounts[s] ? (
-                  <span key={s} className="flex items-center gap-1.5">
-                    <span
-                      className={`inline-block h-2 w-2 rounded-full ${SERVER_STATUS_DOT_CLS[s]}`}
-                    />
-                    {healthCounts[s]} {s}
-                  </span>
-                ) : null,
+            {(
+              ["active", "pending", "unreachable", "syncing", "error"] as const
+            ).map((s) =>
+              healthCounts[s] ? (
+                <span key={s} className="flex items-center gap-1.5">
+                  <span
+                    className={`inline-block h-2 w-2 rounded-full ${SERVER_STATUS_DOT_CLS[s]}`}
+                  />
+                  {healthCounts[s]} {s}
+                </span>
+              ) : null,
             )}
           </div>
         </div>
@@ -2004,7 +2019,15 @@ export function ServerPoolsOrStaticsTab({
             ) : kind === "pools" ? (
               "No pools yet."
             ) : allScopes.length === 0 ? (
-              "No DHCP scopes in this group yet — create a scope first, then add reservations here."
+              // #5099 — the steps are a scope (write on dhcp_scope) then a
+              // reservation (write on dhcp_static); only a user who may take
+              // both is told to.
+              perms.can("write", "dhcp_scope") &&
+              perms.can("write", "dhcp_static") ? (
+                "No DHCP scopes in this group yet — create a scope first, then add reservations here."
+              ) : (
+                "No DHCP scopes in this group yet. Reservations are added to a scope."
+              )
             ) : (
               "No static assignments yet."
             )}
@@ -2272,12 +2295,7 @@ export function ClientClassesTab({ groupId }: { groupId: string }) {
   });
 
   if (!groupId) {
-    return (
-      <p className="p-6 text-center text-sm text-muted-foreground">
-        Client classes are configured on the server group — attach this server
-        to a group first.
-      </p>
-    );
+    return <UngroupedServerNote what="Client classes" />;
   }
 
   return (
@@ -2414,12 +2432,7 @@ export function OptionTemplatesTab({ groupId }: { groupId: string }) {
   });
 
   if (!groupId) {
-    return (
-      <p className="p-6 text-center text-sm text-muted-foreground">
-        Option templates are configured on the server group — attach this server
-        to a group first.
-      </p>
-    );
+    return <UngroupedServerNote what="Option templates" />;
   }
 
   return (
@@ -3674,6 +3687,9 @@ export function DHCPPage() {
   // standalone ServerDetailView is still reachable via the sidebar tree
   // and from the modal's "Open full view" button.
   const [modalServer, setModalServer] = useState<DHCPServer | null>(null);
+  const [autoExpandGroupId, setAutoExpandGroupId] = useState<string | null>(
+    null,
+  );
   const urlRestored = useRef(false);
 
   // Pull cached group + server lists (populated by the sidebar query) so we
@@ -3743,6 +3759,19 @@ export function DHCPPage() {
       if (group) setSelectionState({ type: "group", group });
     }
   }, [allGroups, allServers, searchParams]);
+
+  // #5069 — a lone server group opens selected and expanded, as if clicked.
+  useAutoSelectOnly({
+    ready: allGroups !== undefined,
+    entries: allGroups ?? [],
+    hasSelection: selection != null,
+    urlParams: ["group", "server"],
+    stickyKey: "spatium.lastUrl.dhcp",
+    onSelect: (g: DHCPServerGroup) => {
+      setSelection({ type: "group", group: g });
+      setAutoExpandGroupId(g.id);
+    },
+  });
 
   const deleteGroupMut = useMutation({
     mutationFn: (id: string) => dhcpApi.deleteGroup(id),
@@ -3823,6 +3852,7 @@ export function DHCPPage() {
         selection={selection}
         onSelect={setSelection}
         onCreateGroup={() => setShowCreateGroup(true)}
+        autoExpandGroupId={autoExpandGroupId}
       />
 
       <div className="flex-1 overflow-hidden">

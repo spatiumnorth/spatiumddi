@@ -20,7 +20,7 @@ The README names the feature in one line; this page is the reference for how the
 
 ## Tool registry (hundreds of tools — highlights below)
 
-Each tool is gated by both the `feature_module` it belongs to (`integrations.unifi` off → UniFi tool disappears from the registry) and an admin-controlled per-tool allowlist at **Admin → AI → Tools**, so operators can trim what the model can see without touching code. Every tool can also be limited per-provider through the API (the provider's `enabled_tools`; the AI Providers page has no control for it) — the right call for small Ollama models that struggle with hundreds of tool schemas.
+Each tool is gated by both the `feature_module` it belongs to (`integrations.unifi` off → UniFi tool disappears from the registry) and an admin-controlled per-tool allowlist at **Administration → AI Tool Catalog**, so operators can trim what the model can see without touching code. Every tool can also be limited per-provider through the API (the provider's `enabled_tools`; the AI Providers page has no control for it) — the right call for small Ollama models that struggle with hundreds of tool schemas.
 
 The per-category bullets below are a representative tour, not an exhaustive enumeration — the canonical inventory is `backend/app/services/ai/tools/` (one module per category, every `@register_tool(...)` decorator is a live entry) and the live `/api/v1/ai/tools` endpoint on a running install. Categories not surfaced here (multicast, host-config firewall / LLDP / syslog / SSH, …) round out the full registry.
 
@@ -69,7 +69,7 @@ The per-category bullets below are a representative tour, not an exhaustive enum
 ## Token / cost observability + per-user caps
 
 - Per-request usage tracked in `ai_chat_message`; pricing table covers the major hosted models; per-user daily token + cost caps; AI usage card on Platform Insights aggregates the last 7 days by provider + model
-- **Daily digest** — optional 0900 local Operator Copilot summary fired through audit-forward / SMTP / webhook channels
+- **Daily digest** — optional Operator Copilot summary, fired daily at 08:00 UTC as an `info` event of resource type `ai.digest` to the enabled audit-forward targets (syslog, webhook or SMTP) whose own minimum severity and resource type filters accept it; a target set to `warn` or above, or one whose resource types leave out `ai.digest`, never receives it
 
 ## Self-host with Ollama in five minutes
 

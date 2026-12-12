@@ -279,6 +279,20 @@ Default ruleset (enforced, cannot be deleted):
 - Allow: all established/related
 - Deny: all other inbound
 
+### 2.10 Certificates (`/admin/certificates`)
+
+The TLS certificate store has its own page in the left menu, under
+Administration → Identity next to Auth Providers (#5071). It lists, uploads,
+generates CSRs for, issues from Let's Encrypt (when the `security.certificates`
+module is on), activates and deletes certificates, and is the same on Docker
+Compose, Kubernetes and the appliance. Activating a certificate as the Web UI
+certificate is appliance-only. The entry shows to anyone who can read
+`certificate_store` (or `appliance`); the module gates only the Let's Encrypt
+client inside the page. DNS server groups pick their DoT / DoH / DoQ
+certificate from this store. Appliance → Fleet → Web UI Certificate keeps a
+card with the served certificate, its fingerprint and expiry, and a link here;
+the older `/appliance?tab=tls` link redirects to the page.
+
 ### 2.4 Users and Groups (Platform-Level)
 
 Separate from IP-range-scoped permissions — this section manages:
@@ -400,7 +414,7 @@ That is tracked as a planned feature ([#4494](https://github.com/spatiumnorth/sp
 
 The Backup admin page (`/admin/backup`) ships four tabs: **Manual** (build-and-download / restore-from-file), **Destinations** (configured remote targets, scheduling, restore-from-destination), **Restore Drills** (scheduled proof that an archive is actually restorable), and **Factory Reset** (per-section wipe back to defaults). Everything described here is reachable from the UI; the same surface is exposed via REST under `/api/v1/backup`, `/api/v1/backup/targets`, and `/api/v1/backup/drills` so operators can drive it from automation.
 
-On Edit, an empty secret field keeps the stored secret (it is what the console sends for a field left blank). A secret is taken away by sending `null` for that field through the API, or by moving the destination to its other auth mode: setting an Azure `account_key` drops a stored `connection_string` (and the reverse), an SCP `password` drops a stored key and its passphrase (and the reverse), and `https_put` auth `none` drops the stored credential. Setting both modes of Azure or SCP in one request is refused with a 422, on Add as well as Edit, and Add with `https_put` auth `none` stores no credential. A destination saved with two modes before this rule stays editable: an edit that sets no new secret keeps what is stored. The audit row names any secret field an edit cleared (`config_fields_cleared`), never its value. Name (1 to 120 characters), description (500) and the other text fields hold the same bounds as Add.
+On Edit, an empty secret field keeps the stored secret while the destination stays where it is (it is what the console sends for a field left blank). An edit that moves the destination (host, port, server, URL or endpoint) or makes it less protected (FTPS to FTP, TLS verification or host-key checking off, a changed SCP `known_hosts`) must send the secret again, or `null` to take it away, or it is refused with a 422 naming the field. A secret is taken away by sending `null` for that field through the API, or by moving the destination to its other auth mode: setting an Azure `account_key` drops a stored `connection_string` (and the reverse), an SCP `password` drops a stored key and its passphrase (and the reverse), and `https_put` auth `none` drops the stored credential. Setting both modes of Azure or SCP in one request is refused with a 422, on Add as well as Edit, and Add with `https_put` auth `none` stores no credential. A destination saved with two modes before this rule stays editable: an edit that sets no new secret keeps what is stored, unless it moves the destination or makes it less protected (then the same 422). The audit row names any secret field an edit cleared (`config_fields_cleared`), never its value. Name (1 to 120 characters), description (500) and the other text fields hold the same bounds as Add.
 
 **Factory Reset removes only what a section names.** A section never uses `TRUNCATE … CASCADE` (which would empty every table with a foreign key into the wiped one, whatever its `ON DELETE` rule — #1835). Tables nothing else references are truncated; the rest are deleted so `ON DELETE SET NULL` references are cleared and the referencing rows kept: a Tools reset leaves every IP address, DNS record and DHCP static in place. The one exception is a row that cannot exist without its parent (`ON DELETE CASCADE` — a DHCP scope without its subnet, a zone's DNSSEC keys): each section declares those, and the preview lists them as `<table> (cascade)` with the exact number of rows that go (an Integrations reset counts the records of integration-owned zones, not every record). The whole reset is one transaction, and a reset that a `RESTRICT` reference from a surviving row would break (IPAM while an integration, network device or multicast group still points at an IP space; Integrations while an operator's subnet sits under an integration-owned block) is refused with a 409 that names the referencing table and row count, and nothing is deleted.
 
@@ -815,7 +829,7 @@ Same code path is hit whether the archive comes from an upload or a destination 
 
 The restore endpoint is superadmin-only. Operators must type the literal phrase `RESTORE-FROM-BACKUP` server-side to confirm, so accidental drag-and-drops don't nuke the install. Selective restore is opt-in via the section checklist on the restore modal.
 
-A restore replaces the auth tables, so it revokes every session: the browser that applied it is signed out and the `POST /backup/restore` response (duration, pre-restore safety dump path, warnings) usually never reaches it. The restore's audit row (`backup_restored`, written after the replay) stores the same outcome, and `GET /backup/restore/last` (superadmin) returns it, with `performed_at` / `performed_by`, or 404 when none is recorded. The sign-in page says a restore was applied, and **Administration → Backup** shows it as a *Last restore* card after you sign in again. The audit row holds the names of the archive's secret keys, never their values.
+A restore replaces the auth tables, so it revokes every session: the browser that applied it is signed out and the `POST /backup/restore` response (duration, pre-restore safety dump path, warnings) usually never reaches it. The restore's audit row (`backup_restored`, written after the replay) stores the same outcome, and `GET /backup/restore/last` (superadmin) returns it, with `performed_at` / `performed_by`, or `null` (200) when none is recorded. The sign-in page says a restore was applied, and **Administration → Backup** shows it as a *Last restore* card after you sign in again. The audit row holds the names of the archive's secret keys, never their values.
 
 #### Confirmation phrase + selective restore
 
@@ -1366,12 +1380,15 @@ InfluxDBTarget                    -- backend/app/models/influxdb.py
   database: str
   username: str
   password_encrypted: bytes       -- Fernet at rest; API returns password_set only;
-                                  -- blank on save keeps it, clear_password removes it (#1989)
+                                  -- blank on save keeps it while the URL is unchanged; a new url needs
+                                  -- the password again or clear_password, else 422 (#1989)
   -- v2 / v3 fields:
   org: str                        -- required on v2; optional on v3
   bucket: str                     -- on v3 this is the database name
   token_encrypted: bytes          -- Fernet at rest; API returns token_set only;
-                                  -- blank on save keeps it, clear_token removes it (#1989)
+                                  -- blank on save keeps it while the URL is unchanged; a new url needs
+                                  -- the token again or clear_token, else 422; every edit drops
+                                  -- the secret the version does not use (#4889)
   measurement_prefix: str (default "spatiumddi_")
   push_interval_seconds: int (default 60, min 30)
   push_dns_metrics / push_dhcp_metrics /
@@ -1717,7 +1734,7 @@ accidental deletes are recoverable; the `Delete` button moves rows to a holding 
 - **Global ORM filter** — a `do_orm_execute` event listener injects `Model.deleted_at IS NULL` into every SELECT touching one of these models, so the rest of the codebase doesn't need to remember. Callers that need to see the trash opt in via `execution_options(include_deleted=True)`
 - **Cascade-aware restore** — when you delete a subnet its DHCP scopes are stamped under the same `deletion_batch_id`; one click on Restore brings the whole batch back atomically, with a pre-flight conflict check (rejects 409 when a live row would clash on a uniqueness key)
 - Admin page at `/admin/trash` lists soft-deleted rows newest-first with type / since / substring filters and "Restore" / "Delete permanently" per row. Sidebar entry under Admin
-- **Nightly purge** — `trash_purge` Celery beat task hard-deletes rows older than `PlatformSettings.soft_delete_purge_days` (default 30; set 0 to disable forever). The retention window is operator-tunable in Settings → Security
+- **Nightly purge** — `trash_purge` Celery beat task hard-deletes rows older than `PlatformSettings.soft_delete_purge_days` (default 30; set 0 to disable forever). The retention window is operator-tunable in Settings → Application → Data Retention (the **Trash** row)
 - Endpoints: `GET /admin/trash` · `POST /admin/trash/{type}/{id}/restore` · `DELETE /admin/trash/{type}/{id}` (hard-delete a soft-deleted row before the purge sweep)
 
 ### Backup + restore

@@ -362,8 +362,8 @@ def test_version_label_in_verbose_title() -> None:
 def test_version_label_in_rescue_title() -> None:
     """The recovery entry title carries each slot's version."""
     out = _render(ver_a="2026.06.11-1", ver_b="2026.06.12-1")
-    assert "SpatiumDDI Appliance 2026.06.11-1 (slot A, recovery)" in out
-    assert "SpatiumDDI Appliance 2026.06.12-1 (slot B, recovery)" in out
+    assert "SpatiumDDI Appliance 2026.06.11-1 (slot A, recovery login)" in out
+    assert "SpatiumDDI Appliance 2026.06.12-1 (slot B, recovery login)" in out
 
 
 def test_bare_title_when_no_version() -> None:
@@ -618,8 +618,17 @@ def test_serial_and_terminal_directives_present() -> None:
 def test_insmod_directives_present() -> None:
     """Required insmod directives must be present."""
     out = _render()
-    for mod in ("insmod part_gpt", "insmod ext2", "insmod ext4", "insmod search_fs_uuid"):
+    for mod in ("insmod part_gpt", "insmod ext2", "insmod search_fs_uuid"):
         assert mod in out, f"{mod!r} directive missing"
+
+
+def test_no_insmod_for_a_module_grub_does_not_have() -> None:
+    """#5036: GRUB has no ``ext4`` module (``ext2`` reads ext4), so
+    ``insmod ext4`` printed "file `/grub/i386-pc/ext4.mod' not found" before
+    every boot menu. Every insmod must name a module GRUB ships."""
+    out = _render()
+    insmods = [line.strip() for line in out.splitlines() if line.strip().startswith("insmod ")]
+    assert "insmod ext4" not in insmods, insmods
 
 
 def test_next_entry_boot_counting_block() -> None:
