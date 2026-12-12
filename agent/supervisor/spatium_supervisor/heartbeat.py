@@ -797,6 +797,71 @@ class _DemoteShrink:
 _demote_shrink = _DemoteShrink()
 
 
+class _LeaveSyncGate:
+    """#1261 — a demoted member does not start leaving until the synchronous
+    Postgres block no longer names it.
+
+    The leave (``maybe_fire_cluster_leave``) stops this node's k3s, and
+    CloudNativePG then moves the primary off it within seconds. If the block
+    still reads ``ANY n (leavers…)`` when that happens, the new primary names
+    standbys that no longer stream and every commit — sign-in, the seed's own
+    heartbeat — waits on them until the seed's next heartbeat lowers the block,
+    which the API cannot answer during the switchover. So the leaving member
+    lowers it itself, through its own apiserver (the seed does the same patch;
+    it is a merge patch, so both landing is a no-op), and only then fires the
+    leave. Bounded: after ``MAX_HOLD_S`` the leave goes ahead regardless, so a
+    webhook that refuses the patch cannot wedge a demote. A no-op when the
+    setting is off, when the heartbeat names no shrink, or when the block
+    already fits the target. Module state, like :class:`_DemoteShrink`: a
+    restart forgets the clock, which only lengthens the bound."""
+
+    MAX_HOLD_S = 90.0
+
+    def __init__(self) -> None:
+        self.since: float | None = None
+
+    def clear(self) -> None:
+        self.since = None
+
+    def hold(self, body_out: dict[str, Any], log: Any, now: float | None = None) -> bool:
+        """True when the leave must wait this tick."""
+        from . import k8s_api  # noqa: PLC0415
+
+        sync = body_out.get("desired_postgres_synchronous")
+        cp_size = body_out.get("control_plane_size")
+        target = body_out.get("control_plane_size_target")
+        if (
+            not (isinstance(sync, dict) and sync.get("enabled"))
+            or not isinstance(cp_size, int)
+            or not isinstance(target, int)
+            or not 1 <= target < cp_size
+        ):
+            return False
+        now = time.monotonic() if now is None else now
+        if self.since is None:
+            self.since = now
+        _changed, err = k8s_api.lower_cnpg_synchronous_with_retry(target)
+        if not err:
+            return False
+        if now - self.since >= self.MAX_HOLD_S:
+            log.warning(
+                "supervisor.heartbeat.cnpg_synchronous_leave_unheld",
+                error=err,
+                target=target,
+                waited_s=round(now - self.since),
+            )
+            return False
+        log.warning(
+            "supervisor.heartbeat.cnpg_synchronous_leave_held",
+            error=err,
+            target=target,
+        )
+        return True
+
+
+_leave_sync_gate = _LeaveSyncGate()
+
+
 def _release_size(cp_size: int, hold: str, cnpg_instances: int) -> int:
     """#1313 — the control-plane size the spatium-control release renders.
 
@@ -2068,9 +2133,15 @@ def heartbeat_once(
                 server_url=body_out.get("desired_k3s_server_url"),
             )
     elif desired_cluster_role == "none":
-        if appliance_state.maybe_fire_cluster_leave(desired_cluster_role):
+        # #1261 — lower the synchronous block before this node's k3s goes
+        # (CNPG moves the primary off it then), not after. Only while the
+        # leave has not started: once k3s is down there is no apiserver here.
+        if appliance_state.cluster_leave_pending() and _leave_sync_gate.hold(body_out, log):
+            pass
+        elif appliance_state.maybe_fire_cluster_leave(desired_cluster_role):
             log.info("supervisor.heartbeat.cluster_leave_trigger_fired")
     else:
+        _leave_sync_gate.clear()
         # #590 — no desired cluster role: the control plane settled this
         # episode (or gave up on it after a reported ``failed``). Two
         # cleanups, both of which make the NEXT promote work:
@@ -2167,6 +2238,31 @@ def heartbeat_once(
         # never report ready again.
         hold = _replace_hold.reason(_replace_names(body_out), cp_size)
         shrink = _demote_shrink.allow(body_out.get("demote_evict_node_names") or [], cp_size)
+        # #1261 — an accepted demote names its target (``cp_target``) while the
+        # leavers still count in ``cp_size``. Lower the synchronous block for
+        # it NOW, as its own patch ahead of everything else: once the leavers'
+        # standbys stop streaming, CNPG still counts them ready and every
+        # commit waits on them until the scale-down below lands. Skipped
+        # under a dead-node Replace hold (the replacement restores the count).
+        # It goes to this node's own apiserver and is retried here on a
+        # transient error (the leavers are tearing their k3s down just then),
+        # on the housekeeping worker, so the wait holds up nothing else.
+        cp_target = body_out.get("control_plane_size_target")
+        cp_target = cp_target if isinstance(cp_target, int) and 1 <= cp_target <= cp_size else None
+        if cp_target is not None and cp_target < cp_size and not hold:
+            sync_changed, sync_err = k8s_api.lower_cnpg_synchronous_with_retry(cp_target)
+            if sync_changed:
+                log.info(
+                    "supervisor.heartbeat.cnpg_synchronous_lowered",
+                    target=cp_target,
+                    committed=cp_size,
+                )
+            elif sync_err:
+                log.warning(
+                    "supervisor.heartbeat.cnpg_synchronous_lower_failed",
+                    error=sync_err,
+                    target=cp_target,
+                )
         pg_scale = k8s_api.patch_cnpg_instances(
             cp_size, scale_down=not hold, hold_reason=hold, shrink_past_unready=shrink
         )
@@ -2230,6 +2326,8 @@ def heartbeat_once(
                 mem_total_mib=k8s_api.sizing_memory_mib(cfg.state_dir),
                 cpu_count=k8s_api.node_cpu_count(),
                 cnpg_instances=cnpg_instances,
+                postgres_synchronous=body_out.get("desired_postgres_synchronous") or {},
+                cp_target=None if hold else cp_target,
             )
             if cp_changed:
                 log.info(

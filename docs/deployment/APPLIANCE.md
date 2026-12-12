@@ -569,8 +569,53 @@ the reference topologies are in
 - **PostgreSQL HA = CloudNativePG.** The operator-managed `Cluster` CR
   is the permanent appliance default (`postgresql.kind=cnpg`); instances
   scale with the committed member count (1 → 3/5/7, primary + streaming
-  replicas + automatic failover). Replication is asynchronous, so a
-  failover can lose the last few commits (RPO > 0). The CNPG **operator** pod itself is
+  replicas + automatic failover). Replication is asynchronous by default, so a
+  failover can lose the last few commits (RPO > 0). **Appliance → Cluster →
+  Database** opts in to synchronous replication (#1261, superadmin; needs at
+  least 2 control-plane members): `number` replicas must confirm each commit,
+  so a failover loses nothing. With durability *required* the database stops
+  accepting writes while fewer than `number` synchronous replicas are
+  available; *preferred* falls back to asynchronous instead. The seed
+  supervisor renders it as `postgresql.cnpg.synchronous`; if the cluster
+  later shrinks, `number` is lowered to fit and the block turns off below 2
+  members, so a demote or dead-node replace never fails the chart render.
+  With *required* durability, a demote that would leave fewer than `number + 1`
+  members is refused (422): every commit would wait on a standby that is gone,
+  sign-in and the supervisor's own heartbeat included, before the supervisor
+  could lower the block. Lower `number`, switch to *preferred*, or turn
+  synchronous replication off, first. *Preferred* is not refused: the
+  block is lowered (`number` reduced, or removed when one member stays) on the
+  `Cluster`, as its own patch, **before the primary can move off a leaving
+  member**. That move is triggered by the leaving member's own supervisor
+  firing its leave (its k3s stops, and CloudNativePG fails over from it within
+  seconds), so each leaving supervisor lowers the block itself, through its
+  own apiserver, and holds its leave until that succeeds, for at most 90 s (a
+  refusing webhook cannot wedge a demote: the leave then goes ahead and the
+  seed's own lowering stays the fallback). The seed supervisor does the same
+  patch on the heartbeat that carries the demote's target, and the demote
+  wakes the seed's and the leavers' heartbeat long-poll at once, so none of it
+  waits for the ~30 s heartbeat interval. A heartbeat that arrives after the
+  demote committed (a node is between two heartbeats for a few seconds of every
+  beat, and a wake reaches only a held one) is answered at once, not held: the
+  control plane compares the node's desired cluster role with the join state it
+  reports, and the seed's last answer with when the demote was stamped, and
+  re-reads the row after subscribing to the wake before it waits. Nothing changes with the setting off
+  or when the block already fits the target (3 → 2 with one replica). Otherwise the primary would keep naming standbys that
+  no longer stream, and CloudNativePG keeps counting them ready, so commits
+  would wait on them until the scale-down. The later shrink patch repeats the
+  lowering, which CloudNativePG's webhook requires. The patch goes to
+  *this node's own* apiserver (`HOST_IP:6443`, the supervisor pod's
+  `status.hostIP`; the `kubernetes` Service is only the fallback, as it also
+  balances onto the leaving members, whose k3s is going down just then) and is
+  retried within the same heartbeat (4 tries over about 15 s) on a refused
+  connection, a TLS failure or a 5xx (a 4xx answer, such as a webhook refusal,
+  is not retried), so it does not wait for a heartbeat that the blocked commits
+  would 503. A local apiserver that fails at connection level is skipped for
+  60 s, so a dead port costs one timeout, not one per call. An install already stuck (sign-in answers 503, the heartbeat 503s)
+  recovers by removing the block from the `Cluster` on the seed:
+  `k3s kubectl -n spatium patch clusters.postgresql.cnpg.io <cluster> --type=json
+  -p '[{"op":"remove","path":"/spec/postgresql/synchronous"}]'`. The waiting
+  commits go through at once and the supervisor finishes the shrink. The CNPG **operator** pod itself is
   pinned to a small Burstable footprint (`cnpg.resources`: 50m/128Mi
   requests, 500m/512Mi limits) so it isn't the first thing kubelet OOM-
   kills when the all-in-one control node gets tight — an unbounded
