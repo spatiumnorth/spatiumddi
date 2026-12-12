@@ -14647,6 +14647,10 @@ export interface ApplianceRow {
   // (ISO-8601 UTC). Drives the cluster-health "expires in N days"
   // chip + the ``k3s_api_cert_expiring`` alert rule.
   k3s_api_cert_expires_at: string | null;
+  // #5368 — automatic renewal: when an open renewal grant was handed to
+  // this node (null = none), and what the last failed attempt reported.
+  k3s_cert_rotate_requested_at: string | null;
+  k3s_cert_rotate_last_error: string | null;
   // Issue #183 Phase 6 — operator-controlled CIDR allowlist for
   // direct kubeapi access on tcp/6443. Empty = proxy-only.
   kubeapi_expose_cidrs: string[];

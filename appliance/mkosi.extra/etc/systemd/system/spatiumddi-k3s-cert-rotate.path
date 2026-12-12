@@ -1,0 +1,12 @@
+[Unit]
+Description=Watch for the SpatiumDDI k3s certificate-renewal trigger (issue #5368)
+Documentation=https://github.com/spatiumnorth/spatiumddi/issues/5368
+ConditionKernelCommandLine=!boot=live
+
+[Path]
+# Same atomic-rename trigger pattern the tz / chrony units use: the supervisor
+# writes <name>.new, then renames it over <name>.
+PathChanged=/var/lib/spatiumddi/release-state/k3s-cert-rotate-pending
+
+[Install]
+WantedBy=multi-user.target

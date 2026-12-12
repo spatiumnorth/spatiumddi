@@ -864,9 +864,12 @@ class Appliance(Base):
     # Issue #183 Phase 6 — k3s server-cert expiry + direct-kubeapi
     # firewall allowlist.
     #
-    # ``k3s_api_cert_expires_at`` is the supervisor-reported ``Not
-    # After`` of the local k3s serving cert. Drives the
-    # ``k3s_api_cert_expiring`` alert rule (30 / 7 day thresholds).
+    # ``k3s_api_cert_expires_at`` is the supervisor-reported EARLIEST ``Not
+    # After`` among THIS node's own k3s leaf certificates, the ones only a k3s
+    # start renews (#5368; the name is historical). It is not the certificate on
+    # port 6443, which is one shared, self-renewing certificate for the whole
+    # cluster. Drives the renewal grant and the ``k3s_api_cert_expiring`` alert
+    # rule (30 / 7 day thresholds).
     #
     # ``kubeapi_expose_cidrs`` is the operator-controlled list of
     # CIDRs allowed to reach the appliance's kubeapi on tcp/6443.
@@ -885,6 +888,23 @@ class Appliance(Base):
         default=list,
         server_default=sa.text("'[]'::jsonb"),
     )
+
+    # #5368 — automatic k3s certificate renewal. k3s issues one-year
+    # certificates and only renews them when it starts, so the control plane
+    # hands a node a grant once its reported expiry is inside the renewal
+    # window, one node at a time (``services/appliance/k3s_cert_rotation``).
+    # ``k3s_cert_rotate_requested_at`` is the open grant (NULL = none); it is
+    # closed by the node reporting a renewed certificate, by a reported
+    # failure, or by its timeout. ``k3s_cert_rotate_last_attempt_at`` drives
+    # the back-off after a failure; ``k3s_cert_rotate_last_error`` is what the
+    # last failed attempt reported (NULL once one succeeds).
+    k3s_cert_rotate_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    k3s_cert_rotate_last_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    k3s_cert_rotate_last_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
     # ── #272 Phase 7 — control-plane cluster membership ──────────────
     # ``cluster_role`` is the appliance's settled role in the k3s
