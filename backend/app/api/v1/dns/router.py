@@ -176,6 +176,7 @@ from app.services.dns.cname_conflict import (
     types_conflict,
     views_overlap,
 )
+from app.services.dns.dangling_records import build_dangling_record_report
 from app.services.dns.delegation import (
     compute_delegation,
     find_parent_zone,
@@ -462,6 +463,8 @@ _DNS_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "POST /groups/{group_id}/zones/{zone_id}/delegate-from-parent": ("dns_zone", "dns_record"),
     # records
     "GET /groups/{group_id}/records": _R,
+    # a record row carries its zone's name and id, so the report needs both
+    "GET /dangling-records": ("dns_zone", "dns_record"),
     "GET /groups/{group_id}/zones/{zone_id}/records": _R,
     "POST /groups/{group_id}/zones/{zone_id}/records": _R,
     "PUT /groups/{group_id}/zones/{zone_id}/records/{record_id}": _R,
@@ -11080,6 +11083,82 @@ class GroupRecordResponse(BaseModel):
     pool_member_id: uuid.UUID | None = None
     created_at: datetime
     modified_at: datetime
+
+
+class DanglingRecord(BaseModel):
+    record_id: str
+    group_id: str
+    zone_id: str
+    zone_name: str
+    view_id: str | None
+    view_name: str | None
+    name: str
+    fqdn: str
+    record_type: str
+    value: str
+    # no_subnet | unallocated | decommissioned | dead
+    reason: str
+    ip_address_id: str | None
+    subnet_id: str | None
+    subnet: str | None
+    ip_status: str | None
+    decom_date: str | None
+    last_seen_at: str | None
+    days_stale: int | None
+
+
+class DanglingRecordReport(BaseModel):
+    generated_at: str
+    stale_days: int
+    include_never_seen: bool
+    counts: dict[str, int]
+    total: int
+    page: int
+    page_size: int
+    items: list[DanglingRecord]
+
+
+@router.get("/dangling-records", response_model=DanglingRecordReport)
+async def get_dangling_records(
+    db: DB,
+    current_user: CurrentUser,
+    group_id: uuid.UUID | None = Query(None),
+    zone_id: uuid.UUID | None = Query(None),
+    reason: Literal["no_subnet", "unallocated", "decommissioned", "dead"] | None = Query(None),
+    stale_days: int = Query(90, ge=1, le=3650),
+    include_never_seen: bool = Query(False),
+    page: int = Query(1, ge=1, le=MAX_PAGE),
+    page_size: int = Query(100, ge=1, le=MAX_PAGE_SIZE),
+) -> DanglingRecordReport:
+    """A / AAAA records pointing at an IP IPAM says nobody holds (#4723).
+
+    Reasons: ``no_subnet`` (in no subnet), ``unallocated`` (no row or
+    ``available``), ``decommissioned`` (``deprecated`` or ``decom_date``
+    reached) and ``dead`` (``allocated`` but not seen for ``stale_days``;
+    never-seen rows only with ``include_never_seen``). Read-only: this is the
+    cleanup preview. Delete a zone's flagged records with that zone's
+    ``POST .../records/bulk-delete``, which soft-deletes to Trash, retracts the
+    records from the servers and audits. Records mirrored from an integration
+    or managed by a DNS pool are not listed.
+    """
+    return DanglingRecordReport.model_validate(
+        await build_dangling_record_report(
+            db,
+            stale_days=stale_days,
+            include_never_seen=include_never_seen,
+            group_id=group_id,
+            zone_id=zone_id,
+            reason=reason,
+            # A zone-bound token's report covers its own zones only.
+            zone_ids=_zone_token_id_filter(current_user),
+            # The IPAM evidence is IPAM data: without read on addresses and
+            # subnets the caller gets the reason only.
+            include_ipam_detail=type_level_allows(current_user, "read", "ip_address")
+            and type_level_allows(current_user, "read", "subnet"),
+            page=page,
+            page_size=page_size,
+        )
+    )
 
 
 @router.get(

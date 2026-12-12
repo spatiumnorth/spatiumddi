@@ -43,6 +43,7 @@ AUDITED_TOKEN_BINDING_TOOLS = frozenset(
         "list_dns_zones",
         "query_dns_records",
         "list_dns_records",
+        "find_dangling_dns_records",
         "find_zone_dnssec_info",
         "find_dns_zone_drift",
         "find_dns_secondary_health",

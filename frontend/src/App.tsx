@@ -18,6 +18,7 @@ import { SetupWizardPage } from "@/pages/appliance/SetupWizardPage";
 import { DashboardPage } from "@/pages/DashboardPage";
 import { IPAMPage } from "@/pages/ipam/IPAMPage";
 import { NATPage } from "@/pages/ipam/NATPage";
+import { DanglingRecordsPage } from "@/pages/dns/DanglingRecordsPage";
 import { StaleIPReportPage } from "@/pages/ipam/StaleIPReportPage";
 import { DNSSECPoliciesPage } from "@/pages/dns/DNSSECPoliciesPage";
 import { DNSPage } from "@/pages/dns/DNSPage";
@@ -183,6 +184,7 @@ export default function App() {
         <Route path="ipam/plans" element={<SubnetPlannerListPage />} />
         <Route path="ipam/plans/:id" element={<SubnetPlannerEditorPage />} />
         <Route path="dns" element={<DNSPage />} />
+        <Route path="dns/dangling" element={<DanglingRecordsPage />} />
         <Route path="dns/pools" element={<DNSPoolsPage />} />
         <Route path="dns/dnssec-policies" element={<DNSSECPoliciesPage />} />
         {/* Network section — Devices / VLANs / VRFs / ASNs. The old top-

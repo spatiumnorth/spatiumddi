@@ -853,6 +853,55 @@ export interface StaleIPEntry {
   subnet_name: string | null;
 }
 
+/** Dangling DNS records — A / AAAA pointing at an IP IPAM says nobody holds (#4723). */
+export type DanglingReason =
+  | "no_subnet"
+  | "unallocated"
+  | "decommissioned"
+  | "dead";
+
+export interface DanglingRecord {
+  record_id: string;
+  group_id: string;
+  zone_id: string;
+  zone_name: string;
+  view_id: string | null;
+  view_name: string | null;
+  name: string;
+  fqdn: string;
+  record_type: string;
+  value: string;
+  reason: DanglingReason;
+  ip_address_id: string | null;
+  subnet_id: string | null;
+  subnet: string | null;
+  ip_status: string | null;
+  decom_date: string | null;
+  last_seen_at: string | null;
+  days_stale: number | null;
+}
+
+export interface DanglingRecordReport {
+  generated_at: string;
+  stale_days: number;
+  include_never_seen: boolean;
+  counts: Record<DanglingReason, number>;
+  total: number;
+  page: number;
+  page_size: number;
+  items: DanglingRecord[];
+}
+
+export interface DanglingRecordParams {
+  group_id?: string;
+  zone_id?: string;
+  reason?: DanglingReason;
+  stale_days?: number;
+  include_never_seen?: boolean;
+  page?: number;
+  page_size?: number;
+}
+
 /** Stale-IP report — allocated IPs nothing has seen in N days (issue #45). */
 export interface StaleIPReport {
   generated_at: string;
@@ -6978,6 +7027,12 @@ export interface DNSSECPolicy {
 }
 
 export const dnsApi = {
+  // Cleanup preview (#4723): read-only. Delete a zone's flagged records with
+  // bulkDeleteRecords (soft delete, restorable from Trash).
+  getDanglingRecords: (params?: DanglingRecordParams) =>
+    api
+      .get<DanglingRecordReport>("/dns/dangling-records", { params })
+      .then((r) => r.data),
   // Server groups
   listGroups: () =>
     api.get<DNSServerGroup[]>("/dns/groups").then((r) => r.data),
