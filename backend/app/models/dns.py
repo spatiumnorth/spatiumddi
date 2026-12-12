@@ -2239,6 +2239,33 @@ class DNSSECPolicy(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         Boolean, nullable=False, default=False, server_default=sa_text("false")
     )
 
+    # More ``dnssec-policy`` knobs (#3573). ``key_mode`` ``split`` renders the
+    # ksk + zsk pair above; ``csk`` renders ONE combined key with
+    # ``csk_lifetime_days`` (0 = unlimited) and ignores the two lifetimes.
+    # Switching a policy between them rolls the keys of every zone using it.
+    key_mode: Mapped[str] = mapped_column(
+        String(8), nullable=False, default="split", server_default="split"
+    )
+    csk_lifetime_days: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    # Every knob below is NULL = unset = not rendered (BIND keeps its own
+    # default); the unit is in the column name. Bounds and the cross-field
+    # rules BIND enforces live in ``named_conf_validation`` (``POLICY_KNOB_RANGES``).
+    signatures_validity_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    signatures_validity_dnskey_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    signatures_refresh_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    dnskey_ttl_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    max_zone_ttl_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    publish_safety_hours: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    retire_safety_hours: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    purge_keys_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # CDS / CDNSKEY publication for registrars that automate DS maintenance
+    # (BIND 9.20+). NULL = BIND's default; ``cds_digest_types`` is a list of
+    # ``sha-1`` / ``sha-256`` / ``sha-384``.
+    cdnskey: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    cds_digest_types: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
+
     zones: Mapped[list["DNSZone"]] = relationship(
         "DNSZone",
         primaryjoin="DNSSECPolicy.id == foreign(DNSZone.dnssec_policy_id)",

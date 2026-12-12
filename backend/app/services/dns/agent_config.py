@@ -74,6 +74,7 @@ from app.services.dns.named_conf_validation import (
     bind9_refused_prefix,
     effective_key_lifetime_days,
     effective_nsec3_iterations,
+    effective_policy_knobs,
     is_name_reference,
     key_reference,
     order_acls_for_render,
@@ -2178,6 +2179,7 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             "nsec3_iterations": effective_nsec3_iterations(p.name, p.nsec3_iterations, logger),
             "nsec3_salt_length": p.nsec3_salt_length,
             "nsec3_optout": p.nsec3_optout,
+            **effective_policy_knobs(p.name, p, logger),
         }
         for p in dnssec_policy_rows
         if p.name != "default" and p.name in _referenced_policy_names

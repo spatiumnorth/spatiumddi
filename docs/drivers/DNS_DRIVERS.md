@@ -398,7 +398,9 @@ config-driven, not op-driven (unlike PowerDNS's REST sign):
    into the structural ETag, so a sign/policy change triggers a re-render.
 2. **Agent render.** `named.conf` gets `key-directory "/var/cache/bind/keys"`,
    a top-level `dnssec-policy "<name>" { keys { ksk … ; zsk … ; }; nsec3param … ; };`
-   per custom policy, and each signed primary zone's stanza gets
+   per custom policy (`keys { csk … ; }` for a CSK policy, plus each optional
+   timing / `cdnskey` / `cds-digest-types` statement the operator set, which
+   ship in the bundle only when set, #3573), and each signed primary zone's stanza gets
    `dnssec-policy "<name>"; inline-signing yes;`. BIND auto-generates keys in
    the key-directory and signs on load.
 3. **DS + key-state report.** After a reload the agent's `collect_dnssec_state`
