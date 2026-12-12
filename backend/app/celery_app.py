@@ -174,6 +174,7 @@ celery_app = SpatiumCelery(
         "app.tasks.ipam_utilization_recount",
         "app.tasks.dns",
         "app.tasks.blocklist_refresh_sweep",
+        "app.tasks.content_filter_refresh",
         "app.tasks.dns_pull",
         "app.tasks.dns_scheduled_changes",
         "app.tasks.looking_glass",
@@ -272,6 +273,7 @@ celery_app.conf.update(
         "app.tasks.ipam_utilization_recount.*": {"queue": "ipam"},
         "app.tasks.dns.*": {"queue": "dns"},
         "app.tasks.blocklist_refresh_sweep.*": {"queue": "dns"},
+        "app.tasks.content_filter_refresh.*": {"queue": "dns"},
         "app.tasks.dns_pull.*": {"queue": "dns"},
         "app.tasks.dns_scheduled_changes.*": {"queue": "dns"},
         "app.tasks.dhcp_health.*": {"queue": "dhcp"},
@@ -430,6 +432,13 @@ celery_app.conf.update(
         "dns-blocklist-refresh": {
             "task": "app.tasks.blocklist_refresh_sweep.dispatch_due_blocklists",
             "schedule": schedule(run_every=3600.0),
+        },
+        # Daily: re-fetch the content-filtering services catalog (#3298) and
+        # re-sync the blocklists that use it. No-op until the operator
+        # enables the feed.
+        "dns-content-filter-refresh": {
+            "task": "app.tasks.content_filter_refresh.refresh_content_filter_catalog",
+            "schedule": crontab(hour=3, minute=35),
         },
         # Every 60s, fan-out health checks to every registered DNS server.
         "dns-health-sweep": {

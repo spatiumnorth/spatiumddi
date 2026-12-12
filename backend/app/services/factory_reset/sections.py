@@ -169,6 +169,8 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "dns_scheduled_change",
             "dns_pool_member",
             "dns_pool",
+            "dns_content_filter_selection",
+            "dns_content_filter_catalog",
             "dns_blocklist_view_assoc",
             "dns_blocklist_group_assoc",
             "dns_blocklist_exception",
