@@ -19,3 +19,12 @@ export function schemaRollbackRefusal(
     ? body
     : null;
 }
+
+/** #5357 — the confirmation checkbox. A restore of a backup is refused after
+ *  the rollback, so it commits the operator to the put-back only when the 409
+ *  carried a snapshot. */
+export function schemaRollbackAckLabel(check: SchemaRollbackCheck): string {
+  return check.pre_upgrade_snapshot
+    ? "I will put the pre-upgrade snapshot back after the rollback"
+    : "I understand the control plane will not start on that release";
+}

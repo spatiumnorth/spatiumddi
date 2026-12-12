@@ -50,7 +50,10 @@ import {
   type SchemaRollbackCheck,
   formatApiError,
 } from "@/lib/api";
-import { schemaRollbackRefusal } from "@/lib/schema-rollback";
+import {
+  schemaRollbackAckLabel,
+  schemaRollbackRefusal,
+} from "@/lib/schema-rollback";
 import {
   hostUpgradeActivity,
   upgradeAlreadyStartedRefusal,
@@ -6776,12 +6779,10 @@ function ApplianceOsUpgradeSection({
                   {schemaRefusal.check.target_head ?? "unknown"}
                 </dd>
               </dl>
-              <p className="mt-2 text-xs text-muted-foreground">
-                The database stays on <code>/var</code> when the slot changes.
-                Proceed only if you will restore a copy of the database taken
-                before the upgrade; otherwise the control plane on{" "}
-                <strong>{row.hostname}</strong> will not start.
-              </p>
+              <SchemaRollbackWayBack
+                check={schemaRefusal.check}
+                hostname={row.hostname}
+              />
             </>
           }
           confirmLabel="Proceed anyway"
@@ -6792,10 +6793,50 @@ function ApplianceOsUpgradeSection({
             proceed();
           }}
           onClose={() => setSchemaRefusal(null)}
-          requireCheckboxLabel="I will restore a pre-upgrade copy of the database"
+          requireCheckboxLabel={schemaRollbackAckLabel(schemaRefusal.check)}
         />
       )}
     </div>
+  );
+}
+
+// #5357 — what the schema-rollback confirmation tells the operator about the
+// way back (the checkbox wording lives in lib/schema-rollback.ts).
+export function SchemaRollbackWayBack({
+  check,
+  hostname,
+}: {
+  check: SchemaRollbackCheck;
+  hostname: string;
+}) {
+  return (
+    <>
+      <p className="mt-2 text-xs text-muted-foreground">
+        The database stays on <code>/var</code> when the slot changes, and a
+        restore of a backup is refused while the host and the console run
+        different releases.
+      </p>
+      {check.pre_upgrade_snapshot ? (
+        <p className="mt-2 text-xs text-muted-foreground">
+          The way back is the pre-upgrade snapshot&apos;s put-back (
+          <code>POST /api/v1/backup/pre-upgrade-snapshot/put-back</code>
+          ), confirmed with the filename{" "}
+          <code className="break-all">
+            {check.pre_upgrade_snapshot.filename}
+          </code>
+          . Everything changed after{" "}
+          {check.pre_upgrade_snapshot.created_at ?? "the snapshot was taken"} is
+          lost.
+        </p>
+      ) : (
+        <p className="mt-2 text-xs text-muted-foreground">
+          No pre-upgrade snapshot goes back to this release. Boot the newer
+          release again and restore there, or reinstall the older release and
+          restore its own backup; otherwise the control plane on{" "}
+          <strong>{hostname}</strong> will not start.
+        </p>
+      )}
+    </>
   );
 }
 
