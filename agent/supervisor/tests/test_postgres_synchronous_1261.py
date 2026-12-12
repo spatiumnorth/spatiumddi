@@ -327,6 +327,81 @@ def test_a_target_back_at_the_committed_size_renders_the_block_again(monkeypatch
     assert back["enabled"] and back["number"] == 1
 
 
+# ── a leaving member lowers the block BEFORE it fires its leave (#1261) ──────
+
+
+def _leaver_tick(seed, monkeypatch, *, instances=3, sync=None, enabled=True, target=1, fail=None):
+    """One heartbeat of a demoted member (the answer names ``desired_cluster_role
+    none``); records the cluster patch and the leave trigger in call order."""
+    from spatium_supervisor import appliance_state as st
+
+    log: list = []
+    cluster = _FakeCluster(instances, sync, log)
+
+    def request(method, path, body=None, content_type=None):
+        if fail and method == "PATCH":
+            return fail
+        return cluster.request(method, path, body, content_type)
+
+    monkeypatch.setattr(k8s_api, "_request", request)
+    monkeypatch.setattr(k8s_api, "patch_cnpg_instances", lambda *a, **k: None)
+    monkeypatch.setattr(st, "detect_appliance_variant", lambda: "appliance")
+    monkeypatch.setattr(st, "cluster_leave_pending", lambda: True, raising=False)
+    monkeypatch.setattr(
+        st, "maybe_fire_cluster_leave", lambda role: log.append(("leave", role)) or True
+    )
+    monkeypatch.setattr(heartbeat, "_leave_sync_gate", heartbeat._LeaveSyncGate())
+    seed.answer.update(
+        desired_cluster_role="none",
+        control_plane_size=instances,
+        control_plane_size_target=target,
+        desired_postgres_synchronous={"enabled": enabled, "method": "any", "number": 1},
+    )
+    assert seed.tick() is True
+    seed.keeper.drain(5.0)
+    return log, cluster
+
+
+def test_a_leaver_lowers_the_block_before_it_leaves(seed, monkeypatch) -> None:
+    log, cluster = _leaver_tick(seed, monkeypatch, sync={"number": 1, "method": "any"})
+    assert [e[0] for e in log] == ["sync-patch", "leave"]
+    assert "synchronous" not in cluster.spec["postgresql"]
+
+
+def test_a_leaver_holds_its_leave_while_the_lowering_fails(seed, monkeypatch) -> None:
+    monkeypatch.setattr(k8s_api, "_SYNC_LOWER_BACKOFF_S", ())
+    log, _ = _leaver_tick(
+        seed, monkeypatch, sync={"number": 1, "method": "any"}, fail=(500, b"webhook down")
+    )
+    assert [e[0] for e in log] == []  # no leave this tick
+
+
+def test_the_hold_is_bounded_so_a_broken_webhook_cannot_wedge_a_demote(
+    seed, monkeypatch
+) -> None:
+    monkeypatch.setattr(k8s_api, "_SYNC_LOWER_BACKOFF_S", ())
+    log, _ = _leaver_tick(
+        seed, monkeypatch, sync={"number": 1, "method": "any"}, fail=(500, b"webhook down")
+    )
+    assert log == []
+    gate = heartbeat._leave_sync_gate
+    gate.since -= heartbeat._LeaveSyncGate.MAX_HOLD_S + 1  # the bound has passed
+    assert seed.tick() is True
+    seed.keeper.drain(5.0)
+    assert [e[0] for e in log] == ["leave"]
+
+
+def test_a_leaver_with_the_setting_off_leaves_at_once(seed, monkeypatch) -> None:
+    log, _ = _leaver_tick(seed, monkeypatch, sync={"number": 1}, enabled=False)
+    assert [e[0] for e in log] == ["leave"]
+
+
+def test_a_leaver_whose_block_already_fits_leaves_at_once(seed, monkeypatch) -> None:
+    # 3 -> 2 with number 1: target 2 > number, nothing to lower.
+    log, _ = _leaver_tick(seed, monkeypatch, sync={"number": 1, "method": "any"}, target=2)
+    assert [e[0] for e in log] == ["leave"]
+
+
 # ── the lowering goes to this node's apiserver and is retried (#1261) ────────
 
 import http.client  # noqa: E402

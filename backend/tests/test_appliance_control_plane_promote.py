@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.crypto import encrypt_str
@@ -307,6 +308,48 @@ async def test_demote_preferred_sync_allowed_1261(
     await _set_sync(db_session, data_durability="preferred")
     resp, _ = await _three_node_demote(db_session, client, 2)
     assert resp.status_code == 200, resp.text
+
+
+async def test_demote_wakes_the_seed_and_the_leavers_1261(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    """The seed's heartbeat long-poll returns at once with the demote's target
+    (the lowering no longer waits for its next ~30 s tick), and so do the
+    leavers' (each lowers the block before it leaves)."""
+    from unittest.mock import AsyncMock, patch
+
+    from app.api.v1.appliance import supervisor as sup
+    from app.core.agent_wake import appliance_channel
+
+    await _set_sync(db_session, data_durability="preferred")
+    wake = AsyncMock()
+    with patch.object(sup, "publish_wake", new=wake):
+        resp, members = await _three_node_demote(db_session, client, 2)
+    assert resp.status_code == 200, resp.text
+    seed_id = (
+        await db_session.execute(
+            select(Appliance.id).where(Appliance.cluster_role == CLUSTER_ROLE_PRIMARY)
+        )
+    ).scalar_one()
+    wake.assert_awaited_once()
+    assert set(wake.await_args.args) == {
+        appliance_channel(i) for i in (seed_id, members[0].id, members[1].id)
+    }
+
+
+async def test_refused_demote_wakes_nothing_1261(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    from unittest.mock import AsyncMock, patch
+
+    from app.api.v1.appliance import supervisor as sup
+
+    await _set_sync(db_session)  # required: 3 -> 1 is refused
+    wake = AsyncMock()
+    with patch.object(sup, "publish_wake", new=wake):
+        resp, _ = await _three_node_demote(db_session, client, 2)
+    assert resp.status_code == 422
+    wake.assert_not_awaited()
 
 
 async def test_demote_required_sync_five_to_three_allowed_1261(

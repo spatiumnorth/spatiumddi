@@ -2821,6 +2821,17 @@ def maybe_fire_cluster_join(
     return True
 
 
+def cluster_leave_pending() -> bool:
+    """True while this node has been asked to leave but its leave has not
+    started: appliance, no trigger file waiting, host runner not ``leaving`` /
+    ``left``. The window in which the node's k3s (and so its apiserver) is
+    still up, and the one ``maybe_fire_cluster_leave`` may act in (#1261)."""
+    if detect_deployment_kind() != "appliance" or _CLUSTER_LEAVE_TRIGGER_FILE.exists():
+        return False
+    state, _target = read_cluster_join_state()
+    return state not in ("leaving", "left")
+
+
 def maybe_fire_cluster_leave(desired_cluster_role: str | None) -> bool:
     """Write the cluster-leave trigger when the control plane asks this
     node to leave the cluster (``desired_cluster_role == "none"``).

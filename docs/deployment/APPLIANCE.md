@@ -584,9 +584,18 @@ the reference topologies are in
   sign-in and the supervisor's own heartbeat included, before the supervisor
   could lower the block. Lower `number`, switch to *preferred*, or turn
   synchronous replication off, first. *Preferred* is not refused: the
-  moment a demote is accepted, the seed supervisor lowers `number` (or removes
-  the block, when one member stays) on the `Cluster`, as its own patch, before
-  the leaving members go. Otherwise the primary would keep naming standbys that
+  block is lowered (`number` reduced, or removed when one member stays) on the
+  `Cluster`, as its own patch, **before the primary can move off a leaving
+  member**. That move is triggered by the leaving member's own supervisor
+  firing its leave (its k3s stops, and CloudNativePG fails over from it within
+  seconds), so each leaving supervisor lowers the block itself, through its
+  own apiserver, and holds its leave until that succeeds, for at most 90 s (a
+  refusing webhook cannot wedge a demote: the leave then goes ahead and the
+  seed's own lowering stays the fallback). The seed supervisor does the same
+  patch on the heartbeat that carries the demote's target, and the demote
+  wakes the seed's and the leavers' heartbeat long-poll at once, so none of it
+  waits for the ~30 s heartbeat interval. Nothing changes with the setting off
+  or when the block already fits the target (3 → 2 with one replica). Otherwise the primary would keep naming standbys that
   no longer stream, and CloudNativePG keeps counting them ready, so commits
   would wait on them until the scale-down. The later shrink patch repeats the
   lowering, which CloudNativePG's webhook requires. The patch goes to

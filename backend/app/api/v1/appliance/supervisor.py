@@ -6695,6 +6695,25 @@ async def demote_control_plane(
         remaining=remaining,
         user=current_user.username,
     )
+    # #1261 — wake the seed's heartbeat long-poll so it carries the demote's
+    # target (``control_plane_size_target``) at once and lowers the synchronous
+    # Postgres block, rather than at its next ~30 s tick. The leaving members
+    # are woken too: each lowers the same block itself before it starts its
+    # leave (the supervisor's ``_LeaveSyncGate``), so the order holds whichever
+    # heartbeat lands first. Advisory; the heartbeat interval is the fallback.
+    seed_ids = (
+        (
+            await db.execute(
+                select(Appliance.id).where(
+                    Appliance.state == APPLIANCE_STATE_APPROVED,
+                    Appliance.cluster_role == CLUSTER_ROLE_PRIMARY,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    await publish_wake(*[appliance_channel(i) for i in [*seed_ids, *(r.id for r in targets)]])
     return ApplianceList(appliances=[_row_to_schema(r) for r in targets])
 
 
