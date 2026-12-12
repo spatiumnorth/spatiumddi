@@ -2390,9 +2390,19 @@ export function DashboardPage() {
         )}
 
         {/* ── Platform health (Overview only) ───────────────────────── */}
-        {tab === "overview" && platformHealth && (
-          <WidgetErrorBoundary title="Platform health">
-            <PlatformHealthCard health={platformHealth} />
+        {/* /health/platform gives a caller it treats as anonymous the
+            ``{status}`` body only, no ``components`` (#2935). An expired
+            token is a 401 now, so the client refreshes and retries (#5352);
+            a reply without components (a disabled account, one that must
+            change its password) has nothing to draw, so the card is left
+            out rather than throwing. The reset keys let a panel that did
+            trip retry when the next poll brings new data. */}
+        {tab === "overview" && Array.isArray(platformHealth?.components) && (
+          <WidgetErrorBoundary
+            title="Platform health"
+            resetKeys={[platformHealth]}
+          >
+            <PlatformHealthCard health={platformHealth!} />
           </WidgetErrorBoundary>
         )}
 
