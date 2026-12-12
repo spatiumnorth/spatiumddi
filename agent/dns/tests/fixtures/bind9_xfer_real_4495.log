@@ -1,0 +1,16 @@
+10-Dec-2026 16:19:43.157 xfer-out: info: client @0x7f9f13a23020 172.31.77.11#55416 (open.test): transfer of 'open.test/IN': AXFR started (serial 7)
+10-Dec-2026 16:19:43.157 xfer-out: info: client @0x7f9f13a23020 172.31.77.11#55416 (open.test): transfer of 'open.test/IN': AXFR ended: 1 messages, 5 records, 191 bytes, 0.001 secs (191000 bytes/sec) (serial 7)
+10-Dec-2026 16:19:43.821 security: error: client @0x7f9f16e6a020 172.31.77.12#40600 (open.test): zone transfer 'open.test/AXFR/IN' denied
+10-Dec-2026 16:19:44.513 xfer-out: info: client @0x7f9f17223020 172.31.77.11#55428 (open.test): transfer of 'open.test/IN': IXFR version not in journal, falling back to AXFR (serial 5)
+10-Dec-2026 16:19:44.513 xfer-out: info: client @0x7f9f17223020 172.31.77.11#55428 (open.test): transfer of 'open.test/IN': AXFR-style IXFR started (serial 7)
+10-Dec-2026 16:19:44.517 xfer-out: info: client @0x7f9f17223020 172.31.77.11#55428 (open.test): transfer of 'open.test/IN': AXFR-style IXFR ended: 1 messages, 5 records, 191 bytes, 0.004 secs (47750 bytes/sec) (serial 7)
+10-Dec-2026 16:19:45.109 security: error: client @0x7f9f13a23020 172.31.77.12#40616 (open.test): zone transfer 'open.test/IXFR/IN' denied
+10-Dec-2026 16:19:45.713 xfer-out: info: client @0x7f9f16e6a020 172.31.77.11#55444/key xfer-key (example.com): transfer of 'example.com/IN': AXFR started: TSIG xfer-key (serial 7)
+10-Dec-2026 16:19:45.713 xfer-out: info: client @0x7f9f16e6a020 172.31.77.11#55444/key xfer-key (example.com): transfer of 'example.com/IN': AXFR ended: 1 messages, 5 records, 274 bytes, 0.001 secs (274000 bytes/sec) (serial 7)
+10-Dec-2026 16:19:46.301 security: error: client @0x7f9f15d7d020 172.31.77.12#40622 (example.com): zone transfer 'example.com/AXFR/IN' denied
+10-Dec-2026 16:19:46.777 security: error: client @0x7f9f16e6a020 172.31.77.12#40626 (example.com): zone transfer 'example.com/AXFR/IN' denied
+10-Dec-2026 16:19:47.277 xfer-out: info: client @0x7f9f13a23020 172.31.77.11#55458 (nozone.test): bad zone transfer request: 'nozone.test/IN': non-authoritative zone (NOTAUTH)
+10-Dec-2026 16:19:49.189 security: error: client @0x7f9f16635020 172.31.77.12#40638: request has invalid signature: TSIG xfer-key: tsig verify failure (BADSIG)
+10-Dec-2026 16:21:51.517 xfer-out: info: client @0x7f4e1e459020 172.31.77.11#38790 (example.com): view ext: transfer of 'example.com/IN': AXFR started (serial 7)
+10-Dec-2026 16:21:51.517 xfer-out: info: client @0x7f4e1e459020 172.31.77.11#38790 (example.com): view ext: transfer of 'example.com/IN': AXFR ended: 1 messages, 5 records, 193 bytes, 0.001 secs (193000 bytes/sec) (serial 7)
+10-Dec-2026 16:21:52.145 security: error: client @0x7f4e19c35020 172.31.77.12#39316 (example.com): view ext: zone transfer 'example.com/AXFR/IN' denied

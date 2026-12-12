@@ -468,6 +468,28 @@ _SPECS: list[tuple[str, str, str, list[ParamSpec]]] = [
         ],
     ),
     (
+        a.RULE_TYPE_DNS_TRANSFER_REFUSED,
+        "DNS zone transfer refused",
+        "DNS",
+        [
+            _count(
+                "Refused requests per hour",
+                3,
+                "Fires once one client address has had this many zone-transfer "
+                "requests for one zone refused within an hour, from the "
+                "primary's own xfer-out / security log. Default 3.",
+                min_=1,
+                max_=100000,
+            )
+        ],
+    ),
+    (
+        a.RULE_TYPE_DNS_TRANSFER_UNEXPECTED_CLIENT,
+        "DNS zone transferred to an unexpected client",
+        "DNS",
+        [],
+    ),
+    (
         a.RULE_TYPE_DNS_SECONDARY_ZONE_STALE,
         "DNS secondary zone stale",
         "DNS",

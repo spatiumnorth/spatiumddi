@@ -6455,6 +6455,33 @@ export interface DNSSecondaryHealthResponse {
   summary: Record<string, number>;
 }
 
+// ── Zone transfers (#4495) ───────────────────────────────────────────────────
+
+export type ZoneTransferResult = "started" | "completed" | "refused" | "failed";
+
+export interface ZoneTransferEntry {
+  id: number;
+  ts: string;
+  server_id: string | null;
+  server_name: string | null;
+  zone_name: string;
+  view: string | null;
+  client_ip: string | null;
+  client_port: number | null;
+  transfer_type: string | null;
+  result: ZoneTransferResult;
+  tsig_key: string | null;
+  serial: number | null;
+  bytes_sent: number | null;
+}
+
+export interface ZoneTransferList {
+  items: ZoneTransferEntry[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
 // ── Zone server-state (per-server serial reporting) ──────────────────────────
 
 export interface ZoneServerStateEntry {
@@ -7140,6 +7167,23 @@ export const dnsApi = {
   getServerZoneState: (serverId: string) =>
     api
       .get<DNSPerServerZoneStateResponse>(`/dns/servers/${serverId}/zone-state`)
+      .then((r) => r.data),
+  getZoneTransfers: (
+    groupId: string,
+    zoneId: string,
+    params: {
+      result?: ZoneTransferResult;
+      client_ip?: string;
+      hours?: number;
+      limit?: number;
+      offset?: number;
+    } = {},
+  ) =>
+    api
+      .get<ZoneTransferList>(
+        `/dns/groups/${groupId}/zones/${zoneId}/transfers`,
+        { params },
+      )
       .then((r) => r.data),
   getServerSecondaryHealth: (serverId: string) =>
     api

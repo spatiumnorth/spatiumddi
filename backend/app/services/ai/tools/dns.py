@@ -522,6 +522,80 @@ async def find_dns_secondary_health(
     return out
 
 
+class FindZoneTransfersArgs(BaseModel):
+    zone_id: str | None = Field(default=None, description="Only this zone (UUID).")
+    result: str | None = Field(
+        default=None,
+        description="Only this outcome: started, completed, refused or failed.",
+    )
+    client_ip: str | None = Field(default=None, description="Only this client address.")
+    hours: int = Field(default=168, ge=1, le=24 * 30, description="Trailing window, in hours.")
+    limit: int = Field(default=100, ge=1, le=500)
+
+
+@register_tool(
+    name="find_zone_transfers",
+    honours_token_binding=True,
+    permission=("read", "dns_zone"),
+    description=(
+        "Zone-transfer requests (AXFR / IXFR) that DNS servers served or "
+        "refused, newest first (#4495): when, the zone, the client address, "
+        "the server that answered, the TSIG key the client signed with, and "
+        "the outcome (started / completed / refused / failed). Answers 'who "
+        "transferred this zone?' and 'who asked for it and was refused?'. "
+        "From each BIND9 server's own xfer-out / security log, kept 30 days; "
+        "no row means nothing was logged, which on a server that has not "
+        "restarted onto the current agent is not proof nothing happened. "
+        "Read-only."
+    ),
+    args_model=FindZoneTransfersArgs,
+    category="dns",
+    module="core.dns",
+    default_enabled=True,
+)
+async def find_zone_transfers(
+    db: AsyncSession, user: User, args: FindZoneTransfersArgs
+) -> list[dict[str, Any]]:
+    from datetime import UTC, datetime, timedelta  # noqa: PLC0415
+
+    from app.models.dns_zone_transfer import DNSZoneTransferEvent as Ev  # noqa: PLC0415
+
+    conds = [Ev.ts >= datetime.now(UTC) - timedelta(hours=args.hours)]
+    try:
+        if args.zone_id:
+            conds.append(Ev.zone_id == uuid.UUID(args.zone_id))
+        if args.client_ip:
+            conds.append(Ev.client_ip == str(ipaddress.ip_address(args.client_ip.strip())))
+    except ValueError:
+        return []
+    if args.result:
+        conds.append(Ev.result == args.result)
+    out: list[dict[str, Any]] = []
+    # A token bound to zones sees only those, so filter before the limit.
+    stmt = select(Ev).where(*conds).order_by(Ev.ts.desc(), Ev.id.desc())
+    for row in (await db.execute(stmt.limit(args.limit * 5 + 100))).scalars():
+        if not token_allows_zone(user, row.zone_id):
+            continue
+        out.append(
+            {
+                "ts": row.ts.isoformat(),
+                "zone_id": str(row.zone_id) if row.zone_id else None,
+                "zone_name": row.zone_name,
+                "view": row.view,
+                "server_name": row.server_name,
+                "client_ip": str(row.client_ip) if row.client_ip is not None else None,
+                "transfer_type": row.transfer_type,
+                "result": row.result,
+                "tsig_key": row.tsig_key,
+                "serial": row.serial,
+                "bytes_sent": row.bytes_sent,
+            }
+        )
+        if len(out) >= args.limit:
+            break
+    return out
+
+
 class GetDnsGroupMemoryEstimateArgs(BaseModel):
     group_id: str = Field(..., description="UUID of the DNS server group.")
 

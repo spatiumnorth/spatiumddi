@@ -101,6 +101,7 @@ import { cascadeList } from "@/lib/delete-cascade";
 import { ConfirmDestroyModal } from "./ConfirmDestroyModal";
 import { DeleteZoneDialog, BulkDeleteZonesDialog } from "./ZoneDeleteDialogs";
 import { DriftView } from "./DriftView";
+import { TransfersView } from "./TransfersView";
 import {
   CertsCompactTable,
   TLSStatePill,
@@ -4826,7 +4827,7 @@ export function MoveZoneModal({
 
 // Sub-tabs on the zone detail surface. Mirrored in the ``subtab`` URL param
 // (``records`` is the default and is left out of the URL entirely).
-type ZoneSubtab = "records" | "pools" | "certs" | "drift";
+type ZoneSubtab = "records" | "pools" | "certs" | "drift" | "transfers";
 
 // Matches BULK_DELETE_RECORDS_MAX server-side. A selection larger than this
 // is split, and each call is its own trash batch — the confirm copy says so.
@@ -5226,7 +5227,9 @@ export function ZoneDetailView({
         ? "certs"
         : subtabParam === "drift"
           ? "drift"
-          : "records";
+          : subtabParam === "transfers"
+            ? "transfers"
+            : "records";
   const [zoneView, _setZoneView] = useState<ZoneSubtab>(initialSubtab);
   const zoneTabsId = useId();
   const setZoneView = (v: ZoneSubtab) => {
@@ -5800,6 +5803,21 @@ export function ZoneDetailView({
           >
             Drift
           </button>
+          {/* Fetched only once opened, like Drift. */}
+          <button
+            type="button"
+            {...tabProps(zoneTabsId, "transfers", zoneView === "transfers")}
+            onClick={() => setZoneView("transfers")}
+            title="Who transferred this zone, and who asked and was refused"
+            className={
+              "border-b-2 px-3 py-2 text-xs font-medium transition-colors " +
+              (zoneView === "transfers"
+                ? "border-primary text-foreground"
+                : "border-transparent text-muted-foreground hover:text-foreground")
+            }
+          >
+            Transfers
+          </button>
         </div>
       )}
 
@@ -5812,6 +5830,11 @@ export function ZoneDetailView({
           expensive per-server AXFR fan-out isn't fired on every zone open. */}
       {!isForward && !zone.tailscale_tenant_id && zoneView === "drift" && (
         <DriftView group={group} zone={zone} />
+      )}
+
+      {/* Transfers sub-view (#4495) */}
+      {!isForward && !zone.tailscale_tenant_id && zoneView === "transfers" && (
+        <TransfersView group={group} zone={zone} />
       )}
 
       {/* Certificates sub-view */}

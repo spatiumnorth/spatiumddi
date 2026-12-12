@@ -61,6 +61,9 @@ def test_channel_file_and_quiet_severity_cannot_starve_the_shipper() -> None:
         query_log_print_time=False,
     )
     assert 'file "/var/log/named/queries.log" versions 5 size 50m;' in out
-    assert "syslog" not in out and "elsewhere" not in out
+    # The channel itself is never syslog or another path; the categories that
+    # follow it also keep the default destinations (#4495).
+    channel = out.split("category", 1)[0]
+    assert "syslog" not in channel and "elsewhere" not in out
     assert "severity info;" in out
     assert "print-time yes;" in out

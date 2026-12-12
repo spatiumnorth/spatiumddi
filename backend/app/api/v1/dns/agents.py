@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hmac
+import ipaddress
 import json
 import os
 import time
@@ -15,7 +16,7 @@ import uuid
 import zlib
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import structlog
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
@@ -56,9 +57,11 @@ from app.models.dns import (
     DNSServerGroup,
     DNSServerRuntimeState,
     DNSServerZoneState,
+    DNSView,
     DNSZone,
 )
 from app.models.dns_rpz_hit import DNSRPZHit
+from app.models.dns_zone_transfer import DNSZoneTransferEvent
 from app.models.logs import DNSQueryLogEntry
 from app.models.metrics import DNSMetricSample
 from app.services import log_stream_forward
@@ -131,6 +134,9 @@ from app.services.dns.tsig import ensure_group_tsig_key, transfer_view_name, zon
 from app.services.dns.tsig_algorithms import UNSUPPORTED_TSIG_ALGORITHMS, group_key_refusal
 from app.services.feature_modules import is_module_enabled
 from app.tasks.prune_logs import log_retention_hours
+
+if TYPE_CHECKING:
+    from app.services.logs.bind9_parser import ParsedTransferLine
 
 logger = structlog.get_logger(__name__)
 
@@ -2440,6 +2446,8 @@ class QueryLogAck(IngestAck):
 
     inserted: int = 0
     rpz_inserted: int = 0
+    #: Zone-transfer events stored from the ``xfer-out`` / ``security`` lines (#4495).
+    transfers_inserted: int = 0
     responses_matched: int = 0
     responses_unmatched: int = 0
     dropped: int = 0
@@ -2524,6 +2532,13 @@ async def agent_query_log_entries(
     with contextlib.suppress(Exception):
         response_capable = bool(get_dns_driver(server.driver).capabilities().get("response_log"))
 
+    # Zone-transfer lines (#4495): the capability, not the driver name,
+    # decides whether they are probed for, same as ``response_log``.
+    xfer_capable = False
+    with contextlib.suppress(Exception):
+        xfer_capable = bool(get_dns_driver(server.driver).capabilities().get("xfer_log"))
+    xfer_ctx = _TransferIngest(db, server) if xfer_capable else None
+
     capped = body.lines[:1000]
     dropped = max(0, len(body.lines) - len(capped))
     now = datetime.now(UTC)
@@ -2531,6 +2546,7 @@ async def agent_query_log_entries(
     inserted = 0
     expired = 0
     rpz_inserted = 0
+    transfers_inserted = 0
     responses_matched = 0
     # Query rows added in THIS batch, keyed for the response line that
     # follows them microseconds later. named writes the pair together, so
@@ -2574,6 +2590,16 @@ async def agent_query_log_entries(
                     )
                 )
                 rpz_inserted += 1
+                continue
+        # Zone-transfer lines (issue #4495) ride the same channel too, from
+        # named's ``xfer-out`` and ``security`` categories. Probed before the
+        # query parser for the same reason RPZ is: they carry no
+        # ``: query: `` separator and would be dropped as noise.
+        if xfer_ctx is not None:
+            xfer = bind9_parser.parse_transfer_line(raw, fallback_ts=now)
+            if xfer is not None:
+                if await xfer_ctx.add(xfer):
+                    transfers_inserted += 1
                 continue
         # Response lines (issue #914) ride the same channel as queries when
         # the operator enabled ``response_log_enabled``. They are tried
@@ -2641,6 +2667,7 @@ async def agent_query_log_entries(
         "status": "ok",
         "inserted": inserted,
         "rpz_inserted": rpz_inserted,
+        "transfers_inserted": transfers_inserted,
         "responses_matched": responses_matched + deferred_matched,
         # Reported rather than swallowed: a persistently non-zero count
         # means the correlation is failing, and the operator-visible
@@ -2649,6 +2676,88 @@ async def agent_query_log_entries(
         "dropped": dropped,
         "expired": expired,
     }
+
+
+def _is_loopback(addr: str) -> bool:
+    try:
+        return ipaddress.ip_address(addr).is_loopback
+    except ValueError:
+        return False
+
+
+class _TransferIngest:
+    """Stores the zone-transfer lines of one query-log batch (#4495).
+
+    Resolves the zone once per (name, view) per batch: a transfer burst is
+    many lines for few zones. ``zone_id`` stays NULL for a name this group
+    does not hold, which is still evidence (a probe asks for zones nobody
+    configured). BIND 9.20 logs the TSIG key on both lines of a signed
+    transfer; the key seen on ``started`` is still remembered per client
+    connection for an ``ended`` line from a build that omits it.
+    """
+
+    def __init__(self, db: AsyncSession, server: DNSServer) -> None:
+        self.db = db
+        self.server = server
+        self._zones: dict[tuple[str, str | None], uuid.UUID | None] = {}
+        self._keys: dict[tuple[str | None, int | None, str], str] = {}
+
+    async def _zone_id(self, name: str, view: str | None) -> uuid.UUID | None:
+        key = (name, view)
+        if key in self._zones:
+            return self._zones[key]
+        rows = (
+            await self.db.execute(
+                select(DNSZone.id, DNSView.name)
+                .select_from(DNSZone)
+                .outerjoin(DNSView, DNSView.id == DNSZone.view_id)
+                .where(DNSZone.group_id == self.server.group_id)
+                .where(func.lower(DNSZone.name) == name)
+                .where(DNSZone.deleted_at.is_(None))
+                .order_by(DNSZone.created_at)
+            )
+        ).all()
+        zone_id: uuid.UUID | None = None
+        for zid, vname in rows:
+            if view is not None and vname == view:
+                zone_id = zid
+                break
+        if zone_id is None and rows and (view is None or len(rows) == 1):
+            zone_id = rows[0][0]
+        self._zones[key] = zone_id
+        return zone_id
+
+    async def add(self, x: ParsedTransferLine) -> bool:
+        # The agent's own ingest worker AXFRs dynamic zones over loopback
+        # (#641) on a timer; stored, those would bury every real transfer.
+        # A loopback REFUSAL is still kept: that is a misconfiguration.
+        if x.result != "refused" and x.client_ip and _is_loopback(x.client_ip):
+            return False
+        conn = (x.client_ip, x.client_port, x.zone_name)
+        tsig = x.tsig_key
+        if x.result == "started" and tsig:
+            self._keys[conn] = tsig
+        elif tsig is None:
+            tsig = self._keys.get(conn)
+        self.db.add(
+            DNSZoneTransferEvent(
+                server_id=self.server.id,
+                server_name=self.server.name,
+                zone_id=await self._zone_id(x.zone_name, x.view),
+                zone_name=x.zone_name,
+                view=x.view,
+                ts=x.ts,
+                client_ip=x.client_ip,
+                client_port=x.client_port,
+                transfer_type=x.transfer_type,
+                result=x.result,
+                tsig_key=tsig,
+                serial=x.serial,
+                bytes_sent=x.bytes_sent,
+                raw=x.raw,
+            )
+        )
+        return True
 
 
 # ── Response-line correlation (issue #914) ───────────────────────────
