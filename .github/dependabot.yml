@@ -1,3 +1,5 @@
+# Every ecosystem below targets the current patch branch, not main (which is
+# frozen). Move target-branch to the next patch branch at each release-prep.
 # Dependabot — proactive dependency, base-image and Actions version bumps.
 #
 # Complements the scheduled Trivy scan (trivy-scheduled.yml, #640): Trivy flags
@@ -34,6 +36,7 @@ updates:
   # GitHub Actions pinned across every workflow (actions/checkout@v4,
   # setup-python@v5, github-script@v7, aquasecurity/trivy-action, …).
   - package-ecosystem: "github-actions"
+    target-branch: "release/1.0.3"
     directory: "/"
     schedule:
       interval: "weekly"
@@ -56,6 +59,7 @@ updates:
   # scheduled Trivy scan catches after the fact (e.g. #639's stale golang pin);
   # Dependabot bumps them proactively instead.
   - package-ecosystem: "docker"
+    target-branch: "release/1.0.3"
     directories:
       - "/backend"
       - "/frontend"
@@ -122,6 +126,7 @@ updates:
   # every other ecosystem (redis 6 -> 7+ is one: it cost ~25 % of /health/ready
   # throughput, see the header of requirements.txt).
   - package-ecosystem: "pip"
+    target-branch: "release/1.0.3"
     directory: "/backend"
     schedule:
       interval: "weekly"
@@ -143,6 +148,7 @@ updates:
 
   # Python — the three standalone agents (no lock file yet; see #3693 follow-up).
   - package-ecosystem: "pip"
+    target-branch: "release/1.0.3"
     directories:
       - "/agent/dhcp"
       - "/agent/dns"
@@ -169,6 +175,7 @@ updates:
 
   # Frontend — React / Vite / TypeScript (package-lock.json present).
   - package-ecosystem: "npm"
+    target-branch: "release/1.0.3"
     directory: "/frontend"
     schedule:
       interval: "weekly"
