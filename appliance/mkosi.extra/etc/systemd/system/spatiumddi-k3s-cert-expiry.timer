@@ -4,6 +4,8 @@ Documentation=https://github.com/spatiumnorth/spatiumddi/issues/5368
 ConditionKernelCommandLine=!boot=live
 
 [Timer]
+# Backstop: k3s.service also starts the helper after every k3s start, so this
+# only covers a missed run.
 # k3s regenerates what is due at start, so look again a few minutes after boot.
 OnBootSec=3min
 OnUnitActiveSec=6h

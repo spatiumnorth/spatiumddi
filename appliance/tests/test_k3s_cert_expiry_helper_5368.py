@@ -148,3 +148,24 @@ def test_units_and_postinst_wire_the_helper() -> None:
     assert "spatiumddi-k3s-cert-expiry.timer \\" in post
     assert 'chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-k3s-cert-expiry"' in post
     assert os.access(SCRIPT, os.X_OK)
+
+
+def test_k3s_start_refreshes_the_expiry_without_delaying_k3s():
+    """A join rewrites every leaf certificate at a k3s start; the date must
+    follow at once, not at the next 6 h timer run, and the helper must never
+    fail or delay k3s itself."""
+    unit = (UNITS / "k3s.service").read_text()
+    assert "Type=notify" in unit  # ExecStartPost therefore runs after READY
+    posts = [
+        ln for ln in unit.splitlines()
+        if ln.startswith("ExecStartPost=") and "spatiumddi-k3s-cert-expiry.service" in ln
+    ]
+    assert len(posts) == 2, posts
+    for ln in posts:
+        assert ln.startswith("ExecStartPost=-"), ln  # a failure never fails k3s
+        assert "--no-block" in ln, ln  # never waits for the helper
+    assert any("systemctl start" in ln and "systemd-run" not in ln for ln in posts)
+    # the second run, after the embedded agent has written its kubelet certs
+    assert any("systemd-run" in ln and "--on-active=" in ln for ln in posts)
+    # the 6 h timer stays as the backstop
+    assert "OnUnitActiveSec=6h" in (UNITS / "spatiumddi-k3s-cert-expiry.timer").read_text()

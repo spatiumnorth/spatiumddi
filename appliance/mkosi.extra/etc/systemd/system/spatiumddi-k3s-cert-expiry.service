@@ -7,4 +7,5 @@ ConditionKernelCommandLine=!boot=live
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/spatiumddi-k3s-cert-expiry
-# Driven by spatiumddi-k3s-cert-expiry.timer and by the rotate runner.
+# Driven by spatiumddi-k3s-cert-expiry.timer, the rotate runner, and k3s.service's
+# ExecStartPost (right after each k3s start, and 2 minutes later).

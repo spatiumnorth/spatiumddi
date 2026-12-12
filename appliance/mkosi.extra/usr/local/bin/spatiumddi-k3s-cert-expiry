@@ -34,8 +34,9 @@
 # certificate, above). A file that does not exist is skipped (an application
 # appliance has no etcd, for one).
 #
-# Runs from spatiumddi-k3s-cert-expiry.timer (boot + every 6 h) and straight
-# after every successful rotation. Exit 0 always writes or leaves a file;
+# Runs from spatiumddi-k3s-cert-expiry.timer (boot + every 6 h), straight
+# after every successful rotation, and (k3s.service ExecStartPost) right after
+# every k3s start and again 2 minutes later, so a join shows at once. Exit 0 always writes or leaves a file;
 # exit 1 means no certificate could be read (the stale file is removed so the
 # supervisor reports nothing rather than a wrong date).
 
