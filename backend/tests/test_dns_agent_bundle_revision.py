@@ -166,6 +166,12 @@ PINNED_DIGESTS: dict[int, dict[str, str]] = {
         "plain": "cd9566fad7b5c887701f82063e3a704b9ea3d2e438608d6f36288c2fe1383587",
         "views": "4d3114d90cdd5cd076d1c484c1b848c84049abbe1de78bcd0e39620d063e2142",
     },
+    # #3576: the bundle options gain ixfr_from_differences, max_journal_size
+    # and notify_defer.
+    20: {
+        "plain": "bd3d0ee360adb3f7fa22d249eb60cc21f9cb4d30ee241f141653b5c06a79c12a",
+        "views": "157b4b468b946d219811d50b6c40d973c882a2f042ac032a18cbef5ac686b42d",
+    },
 }
 
 

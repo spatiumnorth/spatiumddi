@@ -90,6 +90,15 @@ options {
     {%- if options.allow_notify %}
     allow-notify { {% for a in options.allow_notify %}{{ a }}; {% endfor %}};
     {%- endif %}
+    {%- if options.notify_defer is not none %}
+    notify-defer {{ options.notify_defer }};
+    {%- endif %}
+    {%- if options.ixfr_from_differences %}
+    ixfr-from-differences {{ options.ixfr_from_differences }};
+    {%- endif %}
+    {%- if options.max_journal_size is not none %}
+    max-journal-size {{ options.max_journal_size }};
+    {%- endif %}
     {#- Over DoT the port defaults to 853 (RFC 7858), and each upstream
         carries the tls statement defined above. ``ip@port`` is the
         control-plane wire shape; splitting it here keeps a forwarder that

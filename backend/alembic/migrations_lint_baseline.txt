@@ -331,6 +331,9 @@ backend/alembic/versions/b7e4d1a92c30_ipv6_ra_management.py:drop_table:185
 backend/alembic/versions/b7e4d1a92c30_ipv6_ra_management.py:drop_table:188
 backend/alembic/versions/b7f24d1e9a35_dns_rpz_hit.py:drop_table:64
 backend/alembic/versions/b8c3f2a9e147_appliance_lldp_settings.py:drop_column:109
+backend/alembic/versions/b8e2d4a7c615_dns_ixfr_journal_notify_defer.py:drop_column:34
+backend/alembic/versions/b8e2d4a7c615_dns_ixfr_journal_notify_defer.py:drop_column:35
+backend/alembic/versions/b8e2d4a7c615_dns_ixfr_journal_notify_defer.py:drop_column:36
 backend/alembic/versions/b8e3f1c47a92_packet_capture.py:drop_column:110
 backend/alembic/versions/b8e3f1c47a92_packet_capture.py:drop_table:115
 backend/alembic/versions/b8f4c02e7a19_backup_target_write_only.py:drop_column:45

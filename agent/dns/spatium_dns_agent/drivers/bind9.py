@@ -424,6 +424,8 @@ def _render_match_clients(
 
 #: The ``notify`` statement's grammar (control-plane validator, #1316).
 _NOTIFY_CHOICES = frozenset({"yes", "no", "explicit", "master-only", "primary-only"})
+#: ``ixfr-from-differences`` values (#3576); anything else is not rendered.
+_IXFR_FROM_DIFFERENCES_CHOICES = frozenset({"yes", "no", "primary", "secondary"})
 
 #: Characters that would break out of a ``{ ... };`` statement in
 #: named.conf. The control plane validates these lists on write (#1316),
@@ -468,6 +470,8 @@ def _render_notify_block(opts: dict[str, Any]) -> str:
     also-notify targets were never notified. Entries are already in BIND
     grammar (``<ip> [port <n>] [key <name>]`` / address-match lists) from
     the #1316 validators; unsafe legacy entries are dropped, not rendered.
+    ``notify-defer``, ``ixfr-from-differences`` and ``max-journal-size``
+    (#3576) follow, each only when set, so an unset group is byte-identical.
     """
     lines: list[str] = []
     notify = str(opts.get("notify_enabled") or "").strip().lower()
@@ -479,6 +483,14 @@ def _render_notify_block(opts: dict[str, Any]) -> str:
     allow_notify = _safe_conf_entries(opts.get("allow_notify"))
     if allow_notify:
         lines.append(f"    allow-notify {{ {'; '.join(allow_notify)}; }};\n")
+    # Transfer efficiency + NOTIFY batching (#3576), each only when set.
+    if opts.get("notify_defer") is not None:
+        lines.append(f"    notify-defer {int(opts['notify_defer'])};\n")
+    ixfr = str(opts.get("ixfr_from_differences") or "").strip().lower()
+    if ixfr in _IXFR_FROM_DIFFERENCES_CHOICES:
+        lines.append(f"    ixfr-from-differences {ixfr};\n")
+    if opts.get("max_journal_size") is not None:
+        lines.append(f"    max-journal-size {int(opts['max_journal_size'])};\n")
     return "".join(lines)
 
 

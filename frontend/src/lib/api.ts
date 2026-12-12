@@ -6181,6 +6181,10 @@ export interface DNSServerOptions {
   serve_stale_enabled: boolean;
   stale_answer_ttl: number | null;
   max_stale_ttl: number | null;
+  // Transfer efficiency + NOTIFY batching (#3576)
+  ixfr_from_differences: string | null;
+  max_journal_size: number | null;
+  notify_defer: number | null;
   // dnsdist front for PowerDNS (issue #146 Phase 2)
   dnsdist_enabled: boolean;
   dnsdist_max_qps_per_client: number | null;
