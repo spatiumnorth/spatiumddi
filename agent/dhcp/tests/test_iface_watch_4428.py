@@ -139,17 +139,17 @@ def test_the_snapshot_covers_only_the_interfaces_the_config_names(
         "if_nameindex",
         lambda: [(1, "lo"), (2, "eth0"), (3, "eth1")],
     )
-    monkeypatch.setattr(
-        iface_watch, "_primary_ipv4", lambda n: {"eth0": "10.0.0.2", "eth1": None}[n]
-    )
+    monkeypatch.setattr(iface_watch, "_ipv4_addresses", lambda: {"eth0": ("10.0.0.2",)})
     conf = tmp_path / "kea.conf"
     _write_kea(conf, ["eth1"])
-    assert interface_snapshot(conf) == frozenset({("eth1", 3, None)})
+    assert interface_snapshot(conf) == frozenset()
     _write_kea(conf, ["*"])
-    assert interface_snapshot(conf) == frozenset({("eth0", 2, "10.0.0.2"), ("eth1", 3, None)})
+    assert interface_snapshot(conf) == frozenset({("eth0", 2, "10.0.0.2")})
     # eth1 gaining an address is a different snapshot.
-    monkeypatch.setattr(iface_watch, "_primary_ipv4", lambda n: "10.9.0.1")
-    assert interface_snapshot(conf) != frozenset({("eth0", 2, "10.0.0.2"), ("eth1", 3, None)})
+    monkeypatch.setattr(
+        iface_watch, "_ipv4_addresses", lambda: {"eth0": ("10.0.0.2",), "eth1": ("10.9.0.1",)}
+    )
+    assert interface_snapshot(conf) != frozenset({("eth0", 2, "10.0.0.2")})
     assert interface_snapshot(tmp_path / "absent") is None
 
 
@@ -216,3 +216,179 @@ def test_a_reload_kea_keeps_refusing_is_retried_at_growing_intervals() -> None:
     h.now = 48
     w.check()  # attempt 3
     assert len(h.reloads) == 3
+
+
+def _served_eth0(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr(iface_watch.socket, "if_nameindex", lambda: [(2, "eth0")])
+    conf = tmp_path / "kea.conf"
+    _write_kea(conf, ["eth0"])
+    return conf
+
+
+def test_adding_and_removing_a_secondary_address_reloads_kea(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5072: a second address on a served NIC, and its removal, each reload Kea once.
+
+    The address read is replaced at the ``getifaddrs`` boundary and the watcher
+    runs on the real ``interface_snapshot``, so this fails at an assertion (not
+    an import) against a watcher that compares only the primary address.
+    """
+    conf = _served_eth0(tmp_path, monkeypatch)
+    entries = [("eth0", "10.0.0.2")]
+    monkeypatch.setattr(iface_watch, "_getifaddrs_ipv4", lambda: list(entries), raising=False)
+    now = [0.0]
+    reloads: list[str] = []
+    w = InterfaceAddressWatcher(
+        conf,
+        lambda reason: reloads.append(reason) is None,
+        debounce=10.0,
+        clock=lambda: now[0],
+    )
+    w.check()  # baseline: one address
+    entries.append(("eth0", "10.0.0.3"))
+    now[0] = 5
+    assert w.check() is False  # settling
+    now[0] = 20
+    assert w.check() is True
+    assert reloads == ["interface_addresses_changed"]
+    entries.remove(("eth0", "10.0.0.3"))
+    now[0] = 25
+    w.check()
+    now[0] = 40
+    assert w.check() is True
+    assert len(reloads) == 2
+    now[0] = 100
+    assert w.check() is False  # settled: no further reloads
+    assert len(reloads) == 2
+
+
+def test_a_labelled_alias_counts_as_an_address_of_its_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``ip addr add ... label eth0:1`` is reported by getifaddrs as ``eth0:1``;
+    Kea serves it on eth0, so the snapshot must too."""
+    conf = _served_eth0(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        iface_watch,
+        "_getifaddrs_ipv4",
+        lambda: [("eth0", "10.0.0.2"), ("eth0:1", "10.0.0.3")],
+        raising=False,
+    )
+    assert interface_snapshot(conf) == frozenset({("eth0", 2, "10.0.0.2"), ("eth0", 2, "10.0.0.3")})
+
+
+def test_the_getifaddrs_binding_reads_the_real_loopback() -> None:
+    """The ctypes binding itself, against the running kernel and libc (the
+    agent image is musl, CI is glibc)."""
+    assert ("lo", "127.0.0.1") in iface_watch._getifaddrs_ipv4()
+
+
+def _watcher_on(conf: Path, now: list[float], reloads: list[str]) -> InterfaceAddressWatcher:
+    return InterfaceAddressWatcher(
+        conf,
+        lambda reason: reloads.append(reason) is None,
+        debounce=10.0,
+        clock=lambda: now[0],
+    )
+
+
+def _settle(w: InterfaceAddressWatcher, now: list[float]) -> bool:
+    """Poll across the debounce window; True if any poll reloaded Kea."""
+    fired = False
+    for _ in range(5):
+        now[0] += 5
+        fired = w.check() or fired
+    return fired
+
+
+def test_an_addressless_veth_coming_and_going_never_reloads_kea(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5585: with interfaces ["*"] a pod veth (no IPv4) appearing or vanishing
+    must not reload Kea (a reload restarts HA on a hot-standby pair)."""
+    conf = tmp_path / "kea.conf"
+    _write_kea(conf, ["*"])
+    ifaces = [(1, "lo"), (2, "eth0")]
+    monkeypatch.setattr(iface_watch.socket, "if_nameindex", lambda: list(ifaces))
+    monkeypatch.setattr(iface_watch, "_getifaddrs_ipv4", lambda: [("eth0", "10.0.0.2")])
+    now = [0.0]
+    reloads: list[str] = []
+    w = _watcher_on(conf, now, reloads)
+    w.check()
+    ifaces.append((9, "veth1a2b3c"))
+    assert _settle(w, now) is False
+    ifaces.remove((9, "veth1a2b3c"))
+    assert _settle(w, now) is False
+    assert reloads == []
+
+
+def test_an_interface_outside_the_explicit_list_is_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conf = tmp_path / "kea.conf"
+    _write_kea(conf, ["eth0"])
+    ifaces = [(2, "eth0"), (3, "eth1")]
+    addrs = [("eth0", "10.0.0.2")]
+    monkeypatch.setattr(iface_watch.socket, "if_nameindex", lambda: list(ifaces))
+    monkeypatch.setattr(iface_watch, "_getifaddrs_ipv4", lambda: list(addrs))
+    now = [0.0]
+    reloads: list[str] = []
+    w = _watcher_on(conf, now, reloads)
+    w.check()
+    addrs.append(("eth1", "10.9.0.1"))  # not served
+    assert _settle(w, now) is False
+    assert reloads == []
+
+
+def test_a_served_nics_address_change_reloads_kea(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    conf = _served_eth0(tmp_path, monkeypatch)
+    addrs = [("eth0", "10.0.0.2")]
+    monkeypatch.setattr(iface_watch, "_getifaddrs_ipv4", lambda: list(addrs))
+    now = [0.0]
+    reloads: list[str] = []
+    w = _watcher_on(conf, now, reloads)
+    w.check()
+    addrs[:] = [("eth0", "10.0.0.9")]
+    assert _settle(w, now) is True
+    assert len(reloads) == 1
+
+
+def test_an_interface_recreated_with_the_same_address_reloads_kea(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kea's socket is bound to the old ifindex, so a recreated interface with
+    an unchanged name and address still needs a reload."""
+    conf = tmp_path / "kea.conf"
+    _write_kea(conf, ["eth1"])
+    ifaces = [(3, "eth1")]
+    monkeypatch.setattr(iface_watch.socket, "if_nameindex", lambda: list(ifaces))
+    monkeypatch.setattr(iface_watch, "_getifaddrs_ipv4", lambda: [("eth1", "10.9.0.1")])
+    now = [0.0]
+    reloads: list[str] = []
+    w = _watcher_on(conf, now, reloads)
+    w.check()
+    ifaces[:] = [(7, "eth1")]
+    assert _settle(w, now) is True
+    assert len(reloads) == 1
+
+
+def test_the_change_log_lists_differ_when_a_reload_fires(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from structlog.testing import capture_logs
+
+    conf = _served_eth0(tmp_path, monkeypatch)
+    addrs = [("eth0", "10.0.0.2")]
+    monkeypatch.setattr(iface_watch, "_getifaddrs_ipv4", lambda: list(addrs))
+    now = [0.0]
+    w = _watcher_on(conf, now, [])
+    w.check()
+    addrs.append(("eth0", "10.0.0.3"))
+    with capture_logs() as logs:
+        _settle(w, now)
+    ev = next(e for e in logs if e["event"] == "dhcp_interface_addresses_changed")
+    assert ev["before"] == ["eth0/10.0.0.2"]
+    assert ev["after"] == ["eth0/10.0.0.2", "eth0/10.0.0.3"]

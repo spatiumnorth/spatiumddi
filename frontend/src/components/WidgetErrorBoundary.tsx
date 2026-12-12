@@ -6,6 +6,8 @@ import { ErrorBoundary } from "./ErrorBoundary";
 interface WidgetErrorBoundaryProps {
   children: ReactNode;
   title?: string;
+  /** Forwarded to ErrorBoundary: a change retries the render. */
+  resetKeys?: readonly unknown[];
 }
 
 /**
@@ -15,9 +17,11 @@ interface WidgetErrorBoundaryProps {
 export function WidgetErrorBoundary({
   children,
   title = "This panel",
+  resetKeys,
 }: WidgetErrorBoundaryProps) {
   return (
     <ErrorBoundary
+      resetKeys={resetKeys}
       fallback={(reset) => (
         <div
           className="rounded-lg border bg-card p-4"
