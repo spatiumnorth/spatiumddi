@@ -91,7 +91,12 @@ from app.core.stored_secret_guard import (
     require_secret_with_destination_change,
     sent_server_credential,
 )
-from app.core.update_nulls import apply_clear_list, changed_keys, resolve_update_changes
+from app.core.update_nulls import (
+    apply_clear_list,
+    audit_diff,
+    audit_value,
+    resolve_update_changes,
+)
 from app.drivers._winrm import validate_transport, winrm_settings_diff
 from app.drivers.dns import _DRIVERS as _DNS_DRIVERS
 from app.drivers.dns import (
@@ -2880,7 +2885,7 @@ async def update_group(
             resource_type="dns_server_group",
             resource_id=str(group.id),
             resource_display=group.name,
-            changed_fields=changed_keys(before, changes),
+            **audit_diff(before, changes),
             result="success",
         )
     )
@@ -3280,6 +3285,30 @@ def _server_update_audit_value(
     return value or None
 
 
+def _server_audit_kwargs(
+    before: dict[str, Any],
+    changes: dict[str, Any],
+    move_result: ServerMoveResult | None,
+    winrm_diff: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """``AuditLog`` kwargs of a server update: old -> new of each changed
+    field (#883) plus the group-move / WinRM detail ``new_value`` carries."""
+    # The credential markers (``windows_credentials_updated`` ...) are handler
+    # bookkeeping, not columns: named in changed_fields, never diffed (their
+    # names look secret and would come out as ``..._set_set``).
+    plain = {
+        k: v
+        for k, v in changes.items()
+        if not k.startswith(("windows_credentials_", "cloud_credentials_"))
+    }
+    kwargs = audit_diff(before, plain)
+    kwargs["changed_fields"] += [k for k in changes if k not in plain]
+    extra = _server_update_audit_value(move_result, winrm_diff)
+    if extra:
+        kwargs["new_value"] = {**(kwargs["new_value"] or {}), **extra}
+    return kwargs
+
+
 @router.put("/groups/{group_id}/servers/{server_id}", response_model=ServerResponse)
 async def update_server(
     group_id: uuid.UUID,
@@ -3552,8 +3581,7 @@ async def update_server(
             resource_type="dns_server",
             resource_id=str(server.id),
             resource_display=server.name,
-            changed_fields=changed_keys(before, changes),
-            new_value=_server_update_audit_value(move_result, winrm_diff),
+            **_server_audit_kwargs(before, changes, move_result, winrm_diff),
             result="success",
         )
     )
@@ -5363,7 +5391,7 @@ async def update_options(
             resource_type="dns_server_options",
             resource_id=str(opts.id),
             resource_display=f"options for group {group_id}",
-            changed_fields=changed_keys(before, changes),
+            **audit_diff(before, changes),
             result="success",
         )
     )
@@ -5832,12 +5860,21 @@ async def update_acl(
         # A rename orphans every reference to the OLD name, exactly as a
         # delete would.
         await _assert_acl_is_unreferenced(group_id, acl, db, action="rename")
+    before = {k: getattr(acl, k, None) for k in changes}
     for k, v in changes.items():
         setattr(acl, k, v)
 
     if body.entries is not None:
         result = await db.execute(select(DNSAclEntry).where(DNSAclEntry.acl_id == acl.id))
-        for entry in result.scalars().all():
+        old_acl_entries = list(result.scalars().all())
+        before["entries"] = [
+            {"value": e.value, "negate": e.negate}
+            for e in sorted(old_acl_entries, key=lambda r: r.order)
+        ]
+        changes["entries"] = [
+            {"value": v, "negate": e.negate} for e, v in zip(body.entries, values, strict=True)
+        ]
+        for entry in old_acl_entries:
             await db.delete(entry)
         await db.flush()
         for e, value in zip(body.entries, values, strict=True):
@@ -5856,6 +5893,7 @@ async def update_acl(
             resource_type="dns_acl",
             resource_id=str(acl.id),
             resource_display=acl.name,
+            **audit_diff(before, changes),
             result="success",
         )
     )
@@ -6263,7 +6301,7 @@ async def update_tsig_key(
             resource_type="dns_tsig_key",
             resource_id=str(key.id),
             resource_display=key.name,
-            changed_fields=changed_keys(before, changes),
+            **audit_diff(before, changes),
             result="success",
         )
     )
@@ -6579,7 +6617,7 @@ async def update_view(
             resource_type="dns_view",
             resource_id=str(view.id),
             resource_display=view.name,
-            changed_fields=changed_keys(before, changes),
+            **audit_diff(before, changes),
             result="success",
         )
     )
@@ -8128,7 +8166,7 @@ async def update_zone(
             resource_type="dns_zone",
             resource_id=str(zone.id),
             resource_display=zone.name,
-            changed_fields=changed_keys(before, changes),
+            **audit_diff(before, changes),
             result="success",
         )
     )
@@ -8705,6 +8743,16 @@ async def replace_zone_update_acl(
     if not changed_fields:
         return await get_zone_update_acl(group_id, zone_id, db, current_user)
 
+    # #883 — old -> new for revert: the ACL as its canonical rows, the flag as is.
+    acl_old: dict[str, Any] = {}
+    acl_new: dict[str, Any] = {}
+    if "update_acl" in changed_fields:
+        acl_old["update_acl"] = audit_value(_canon(old_entries))
+        acl_new["update_acl"] = audit_value(_canon(body.entries))
+    if "dynamic_update_enabled" in changed_fields:
+        acl_old["dynamic_update_enabled"] = zone.dynamic_update_enabled
+        acl_new["dynamic_update_enabled"] = body.dynamic_update_enabled
+
     driver_names, warnings = await _replace_update_acl_rows(
         db, group_id, zone, body, tolerate_conflict="update_acl" not in changed_fields
     )
@@ -8719,6 +8767,8 @@ async def replace_zone_update_acl(
             resource_id=str(zone.id),
             resource_display=f"{zone.name} dynamic-update ACL",
             changed_fields=changed_fields,
+            old_value=acl_old,
+            new_value=acl_new,
             result="success",
         )
     )
@@ -8901,6 +8951,7 @@ async def update_dnssec_policy(
     if pol.is_builtin:
         raise HTTPException(status_code=422, detail="Built-in policies cannot be edited")
     changes = body.model_dump(exclude_none=True)
+    before = {k: getattr(pol, k, None) for k in changes}
     for k, v in changes.items():
         setattr(pol, k, v)
     db.add(
@@ -8912,7 +8963,7 @@ async def update_dnssec_policy(
             resource_type="dnssec_policy",
             resource_id=str(pol.id),
             resource_display=pol.name,
-            new_value=changes,
+            **audit_diff(before, changes),
             result="success",
         )
     )
@@ -11683,6 +11734,7 @@ async def update_record(
         if zone is not None and "view_id" in changes and changes["view_id"] != before_view
         else None
     )
+    before_fields = {k: getattr(record, k, None) for k in changes}
     for k, v in changes.items():
         setattr(record, k, v)
     if render_guard is not None and zone is not None:
@@ -11811,9 +11863,9 @@ async def update_record(
             resource_type="dns_record",
             resource_id=str(record.id),
             resource_display=record.fqdn,
-            changed_fields=list(changes.keys()),
-            old_value={"icon": before_icon} if "icon" in changes else None,
-            new_value={"icon": record.icon} if "icon" in changes else None,
+            # #883 — old -> new of the fields that moved; the new side is the
+            # stored row, so a defaulted MX priority is what is recorded.
+            **audit_diff(before_fields, {k: getattr(record, k, None) for k in changes}),
             result="error" if provider_warning else "success",
         )
     )

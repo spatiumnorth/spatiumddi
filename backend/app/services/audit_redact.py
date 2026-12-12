@@ -72,6 +72,11 @@ def _secret_key(name: str) -> bool:
     return looks_secret_key(name) or bool(_EXTRA_SECRET_KEY_RE.search(name))
 
 
+def is_secret_field_name(name: str) -> bool:
+    """True when a field NAME marks a credential (the read-side redaction rule)."""
+    return _secret_key(name)
+
+
 def _is_session_row_id(name: str, value: Any) -> bool:
     """``<x>session_id`` holding a UUID: an identifier, not a credential (#5522)."""
     if not isinstance(value, str) or not _SESSION_ID_KEY_RE.search(name):

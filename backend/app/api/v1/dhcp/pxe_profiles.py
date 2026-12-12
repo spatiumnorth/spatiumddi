@@ -42,7 +42,7 @@ from app.api.deps import DB, CurrentUser
 from app.api.v1.dhcp._audit import write_audit
 from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.permissions import require_resource_permission
-from app.core.update_nulls import changed_keys, snapshot
+from app.core.update_nulls import audit_diff, snapshot
 from app.models.dhcp import (
     DHCPPXEArchMatch,
     DHCPPXEProfile,
@@ -233,6 +233,21 @@ def _selector(key: tuple[Any, ...]) -> tuple[Any, ...]:
     """The part of a match key that says WHICH clients the rule selects
     (kind, vendor class, arch codes) — priority and boot files aside."""
     return key[1:4]
+
+
+def _match_summary(p: DHCPPXEProfile) -> list[dict[str, Any]]:
+    """The profile's boot rules as plain data, for the audit row's old -> new."""
+    return [
+        {
+            "priority": m.priority,
+            "match_kind": m.match_kind,
+            "vendor_class_match": m.vendor_class_match,
+            "arch_codes": m.arch_codes,
+            "boot_filename": m.boot_filename,
+            "boot_file_url_v6": m.boot_file_url_v6,
+        }
+        for m in sorted(p.matches, key=lambda x: (x.priority, str(x.id)))
+    ]
 
 
 def _replace_matches(
@@ -557,6 +572,7 @@ async def update_profile(
         _reject_duplicate_selectors(matches_input, list(prof.matches))
 
     before = snapshot(prof, payload)
+    matches_before = _match_summary(prof)
     for k, v in payload.items():
         setattr(prof, k, v)
 
@@ -564,6 +580,11 @@ async def update_profile(
     if matches_input is not None:
         matches_changed, removed = _replace_matches(prof, matches_input)
         await _refuse_if_pool_bound(db, prof, removed, "remove that boot rule")
+    # #883 — the boot rules ride the audit row as old -> new when they changed.
+    payload_audit = dict(payload)
+    if matches_changed:
+        before["matches"] = matches_before
+        payload_audit["matches"] = _match_summary(prof)
 
     write_audit(
         db,
@@ -572,8 +593,7 @@ async def update_profile(
         resource_type="dhcp_pxe_profile",
         resource_id=str(prof.id),
         resource_display=prof.name,
-        changed_fields=changed_keys(before, payload) + (["matches"] if matches_changed else []),
-        new_value=body.model_dump(mode="json", exclude_none=True),
+        **audit_diff(before, payload_audit),
     )
     collect_wake(dhcp_group_channel(prof.group_id))
     await db.commit()
