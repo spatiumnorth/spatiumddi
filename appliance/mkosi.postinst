@@ -58,6 +58,7 @@ for unit in chrony.service ssh.service \
             spatiumddi-apt-reload.path \
             spatiumddi-chrony-reload.path \
             spatiumddi-chrony-status.timer \
+            spatiumddi-k3s-cert-expiry.timer \
             spatiumddi-smart-collect.timer \
             spatiumddi-lldp-reload.path \
             spatiumddi-syslog-reload.path \
@@ -441,6 +442,9 @@ chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-tz-reload.path"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-tz-reload.service"
 # #5368 — automatic k3s certificate renewal runner.
 chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-k3s-cert-rotate"
+chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-k3s-cert-expiry"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-k3s-cert-expiry.timer"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-k3s-cert-expiry.service"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-k3s-cert-rotate.path"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-k3s-cert-rotate.service"
 chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-verbose-boot-reload"

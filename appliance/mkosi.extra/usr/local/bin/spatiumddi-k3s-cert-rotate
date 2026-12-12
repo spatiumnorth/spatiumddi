@@ -12,7 +12,8 @@
 #   2. ``k3s certificate rotate`` — new client + server certificates
 #   3. start k3s.service — ALWAYS, even when step 2 failed, so a failed
 #      rotation never leaves the node without a control plane
-#   4. write the k3s-cert-rotate-status sidecar the supervisor reports on its
+#   4. re-run spatiumddi-k3s-cert-expiry so the reported date moves at once
+#   5. write the k3s-cert-rotate-status sidecar the supervisor reports on its
 #      next heartbeat: ``state=ok|failed``, ``grant=<id>``, ``reason=...``
 #
 # A failure is reported, not retried here: the control plane backs the node
@@ -41,6 +42,7 @@ LOG="$LOG_DIR/k3s-cert-rotate.log"
 LOCK="${SPATIUM_K3S_ROTATE_LOCK:-/run/spatiumddi-k3s-cert-rotate.lock}"
 K3S_BIN="${SPATIUM_K3S_BIN:-/usr/local/bin/k3s}"
 SYSTEMCTL="${SPATIUM_SYSTEMCTL:-systemctl}"
+EXPIRY_BIN="${SPATIUM_K3S_EXPIRY_BIN:-/usr/local/bin/spatiumddi-k3s-cert-expiry}"
 
 mkdir -p "$LOG_DIR" "$STATE_DIR"
 
@@ -102,5 +104,10 @@ if [ -n "$reason" ]; then
     report failed "$reason"
     exit 1
 fi
+# Republish this node's certificate expiry BEFORE the verdict, so the very
+# next heartbeat carries the new date (the control plane closes the grant on
+# it). The 6 h timer would otherwise leave the old date up for hours and the
+# grant would time out as "unchanged". Not fatal: the timer catches up.
+"$EXPIRY_BIN" 2>&1 | tee -a "$LOG" || log "WARNING: could not republish the certificate expiry"
 report ok ""
 log "OK"

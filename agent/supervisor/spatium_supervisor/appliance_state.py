@@ -3964,153 +3964,50 @@ def read_kubeconfig() -> str | None:
     return None
 
 
-# Issue #183 Phase 6 — k3s server cert expiry probe. The k3s
-# default serving cert lives at one of two paths depending on
-# whether the supervisor's host bind mount picked up /var/lib/
-# rancher (the standard layout) or /var/lib/spatiumddi-host/
-# rancher (the bind-mount-everything fallback). Probe both.
-_K3S_SERVING_CERT_CANDIDATES = (
-    Path("/var/lib/spatiumddi-host/rancher/k3s/server/tls/serving-kube-apiserver.crt"),
-    Path("/var/lib/rancher/k3s/server/tls/serving-kube-apiserver.crt"),
-)
-
-
-# #5584 — the file reader above cannot work from the supervisor pod: neither
-# path is mounted, and k3s keeps ``server/tls`` at mode 0700 root while the
-# supervisor runs as uid 10001 with no capabilities. What the apiserver SERVES
-# on 6443 needs no file access (and is the very certificate a renewal has to
-# change), so that is the primary source and the file the fallback.
-_K3S_APISERVER_PORT = 6443
-_K3S_APISERVER_PROBE_TIMEOUT_S = 3.0
-# The heartbeat runs every few seconds to ~30 s; one handshake per this many
-# seconds is plenty (the expiry moves once a year, or once per renewal, and a
-# renewal's confirmation only has to land within the grant's 30 minutes).
-_K3S_CERT_PROBE_TTL_S = 30.0
-# A probe that found nothing is remembered longer. Where the apiserver is
-# unreachable (a firewall that DROPs rather than REJECTs, a node whose k3s is
-# down) every probe costs the full connect timeout on the heartbeat thread:
-# 3 s per 30 s is a tenth of the loop; 3 s per 120 s is not. A renewal's
-# confirmation has 30 minutes, so the longer wait costs nothing.
-_K3S_CERT_PROBE_FAILURE_TTL_S = 120.0
-_k3s_cert_probe_cache: tuple[float, str | None] | None = None
-
-
-def _k3s_apiserver_host() -> str | None:
-    """THIS node's apiserver address: the node's own IP, from the downward API
-    (``status.hostIP`` as ``HOST_IP`` in the supervisor DaemonSet). The pod is
-    not ``hostNetwork``, so 127.0.0.1 would be the pod's own loopback; and the
-    ``kubernetes`` Service (``KUBERNETES_SERVICE_HOST``) load-balances across
-    every control-plane member, so it could answer with another node's
-    certificate. ``None`` when unset."""
-    return (os.environ.get("HOST_IP") or "").strip() or None
-
-
-def _cert_not_after_iso(cert: object) -> str | None:
-    # cert.not_valid_after_utc lands in cryptography 42+; the older
-    # naive-datetime accessor is deprecated but still works as a fallback for
-    # forks that pin an older version.
-    not_after = getattr(cert, "not_valid_after_utc", None) or getattr(cert, "not_valid_after", None)
-    if not_after is None:
-        return None
-    if not_after.tzinfo is None:
-        from datetime import timezone  # noqa: PLC0415
-
-        not_after = not_after.replace(tzinfo=timezone.utc)
-    return str(not_after.isoformat())
-
-
-def _probe_k3s_apiserver_cert_expiry(
-    host: str | None = None, port: int | None = None
-) -> str | None:
-    """``notAfter`` of the certificate this node's apiserver serves (#5584).
-
-    A TLS handshake only: no client certificate, no request, no file access.
-    The peer certificate is fetched WITHOUT verification (``CERT_NONE``) because
-    all this reads is a date out of it: nothing is sent to the peer and nothing
-    it returns is trusted, so there is nothing for a forged certificate to gain.
-    Never raises; ``None`` on refusal, timeout or an unparseable certificate."""
-    import socket  # noqa: PLC0415
-    import ssl  # noqa: PLC0415
-
-    host = host or _k3s_apiserver_host()
-    if not host:
-        return None
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    try:
-        with socket.create_connection(
-            (host, port or _K3S_APISERVER_PORT), timeout=_K3S_APISERVER_PROBE_TIMEOUT_S
-        ) as raw:
-            with ctx.wrap_socket(raw, server_hostname=None) as tls:
-                der = tls.getpeercert(binary_form=True)
-    except (OSError, ValueError):
-        return None
-    if not der:
-        return None
-    try:
-        from cryptography import x509  # noqa: PLC0415
-
-        return _cert_not_after_iso(x509.load_der_x509_certificate(der))
-    except (ValueError, ImportError):
-        return None
-
-
-def _read_k3s_api_cert_expiry_file() -> str | None:
-    for path in _K3S_SERVING_CERT_CANDIDATES:
-        if not path.exists():
-            continue
-        try:
-            pem = path.read_bytes()
-        except OSError:
-            continue
-        try:
-            # cryptography is already a supervisor dep (cert_auth
-            # signs heartbeat bodies with the supervisor's Ed25519
-            # key). Lazy-import so non-cert-bearing imports stay
-            # fast.
-            from cryptography import x509  # noqa: PLC0415
-
-            cert = x509.load_pem_x509_certificate(pem)
-        except (ValueError, ImportError):
-            return None
-        return _cert_not_after_iso(cert)
-    return None
+# Issue #183 Phase 6 / #5368 — this node's k3s certificate expiry.
+#
+# NOT what port 6443 serves: that is ONE certificate for the whole cluster
+# (kube-system/k3s-serving), which k3s renews by itself while running, so it
+# reports the same date on every member, moves when ANOTHER member restarts, and
+# jumps a year ahead ~120 days before expiry. What expires on a member, a year
+# after it was installed or joined, are its own leaf certificates, which only a
+# k3s start renews. The supervisor (uid 10001, no capabilities) cannot read
+# ``server/tls`` (0700 root), so the host helper ``spatiumddi-k3s-cert-expiry``
+# computes the earliest ``notAfter`` among those and writes it here, on the
+# release-state plane the pod already mounts:
+#   {"expires_at": "<ISO-8601 UTC>", "cert": "<earliest cert>", "count": N,
+#    "computed_at": "<ISO-8601 UTC>"}
+_K3S_CERT_EXPIRY_SIDECAR = Path("/var/lib/spatiumddi-host/release-state/k3s-cert-expiry.json")
 
 
 def read_k3s_api_cert_expiry() -> str | None:
-    """Issue #183 Phase 6 — k3s server-cert ``Not After`` timestamp.
+    """The earliest ``notAfter`` among this node's own k3s certificates that
+    only a k3s start renews, as an ISO-8601 UTC string (#5368).
 
-    k3s issues this cert for one year and renews it only when it starts
-    (#5368: the control plane grants a renewal once the expiry is inside the
-    window, see ``maybe_fire_k3s_cert_rotate``). Surfacing the expiry on the
-    heartbeat lets the Fleet UI render an "expires in N days" chip, drives
-    that grant, and drives the ``k3s_api_cert_expiring`` alert rule.
+    The name is historical (Issue #183 Phase 6 reported the serving cert on
+    disk); it feeds ``Appliance.k3s_api_cert_expires_at``, which drives the
+    renewal grant, the Fleet chip and the ``k3s_api_cert_expiring`` rule.
 
-    Read from the certificate THIS node's apiserver serves (#5584), so a
-    renewal shows up on the next probe with no file access; the serving-cert
-    file is only a fallback. The result is cached for
-    ``_K3S_CERT_PROBE_TTL_S`` so a heartbeat never opens a socket each time.
-
-    Returns the ISO-8601 UTC timestamp string the backend stores in
-    ``Appliance.k3s_api_cert_expires_at``. ``None`` when neither source is
-    readable. The backend's "only update when not None" semantics leave the
-    column untouched in that case.
+    ``None`` when this is not a k3s appliance or the helper's file is missing,
+    unreadable or not a valid date: the backend then leaves the column alone and
+    grants nothing. Deliberately no fallback to what port 6443 serves: it is the
+    wrong certificate, and a grant keyed on it never comes (see above).
     """
-    global _k3s_cert_probe_cache
     if detect_runtime() != "k3s":
         return None
-    import time  # noqa: PLC0415
+    try:
+        data = json.loads(_K3S_CERT_EXPIRY_SIDECAR.read_text(encoding="utf-8"))
+        raw = data["expires_at"]
+        if not isinstance(raw, str):
+            return None
+        from datetime import datetime, timezone  # noqa: PLC0415
 
-    now = time.monotonic()
-    cached = _k3s_cert_probe_cache
-    if cached is not None:
-        ttl = _K3S_CERT_PROBE_TTL_S if cached[1] is not None else _K3S_CERT_PROBE_FAILURE_TTL_S
-        if now - cached[0] < ttl:
-            return cached[1]
-    value = _probe_k3s_apiserver_cert_expiry() or _read_k3s_api_cert_expiry_file()
-    _k3s_cert_probe_cache = (now, value)
-    return value
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return str(parsed.astimezone(timezone.utc).isoformat())
 
 
 def read_cluster_health() -> dict[str, object] | None:

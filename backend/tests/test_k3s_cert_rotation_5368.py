@@ -299,6 +299,52 @@ async def test_a_control_plane_member_waits_for_the_others_to_be_up_and_settled(
     ] is True
 
 
+async def test_members_with_different_own_dates_are_granted_each_on_their_own_date(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Each member reports its OWN certificates' expiry (not the shared 6443
+    one), so dates differ: only a member inside the window is granted, one at a
+    time, and one member's renewal does not touch another's date."""
+    a = await _supervisor(db_session)
+    b = await _supervisor(db_session)
+    c = await _supervisor(db_session)
+    for s in (a, b, c):
+        s.row.cluster_role = "member"
+        s.row.last_seen_at = datetime.now(UTC)
+    await db_session.commit()
+
+    # a and b are inside the window (b a little later), c is a year out.
+    assert (await _beat(client, c, k3s_api_cert_expires_at=_iso(300))).json()[
+        "rotate_k3s_certs"
+    ] is False
+    assert (await _beat(client, a, k3s_api_cert_expires_at=_iso(50))).json()[
+        "rotate_k3s_certs"
+    ] is True
+    assert (await _beat(client, b, k3s_api_cert_expires_at=_iso(52))).json()[
+        "rotate_k3s_certs"
+    ] is False
+
+    # a renews; b still reports its own, unchanged date and waits out the settle
+    # time, then is granted on that date.
+    assert (await _beat(client, a, k3s_api_cert_expires_at=_iso(364))).json()[
+        "rotate_k3s_certs"
+    ] is False
+    assert (await _beat(client, b, k3s_api_cert_expires_at=_iso(52))).json()[
+        "rotate_k3s_certs"
+    ] is False
+    a.row.k3s_cert_rotate_last_attempt_at = (
+        datetime.now(UTC) - K3S_CERT_ROTATE_CLUSTER_SETTLE - timedelta(minutes=1)
+    )
+    await db_session.commit()
+    assert (await _beat(client, b, k3s_api_cert_expires_at=_iso(52))).json()[
+        "rotate_k3s_certs"
+    ] is True
+    # c is never granted while its own date is out of the window.
+    assert (await _beat(client, c, k3s_api_cert_expires_at=_iso(300))).json()[
+        "rotate_k3s_certs"
+    ] is False
+
+
 async def test_an_ok_result_whose_certificate_did_not_move_says_so(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:

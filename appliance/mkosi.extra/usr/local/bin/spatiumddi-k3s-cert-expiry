@@ -1,0 +1,100 @@
+#!/bin/bash
+# spatiumddi-k3s-cert-expiry — this node's own k3s certificate expiry (#5368).
+#
+# The supervisor runs as uid 10001 with no capabilities and cannot read
+# /var/lib/rancher/k3s/server/tls (0700 root), so this root helper computes the
+# date and publishes it where the supervisor already reads host sidecars:
+#
+#   $STATE_DIR/k3s-cert-expiry.json
+#   {"expires_at": "<ISO-8601 UTC>", "cert": "<earliest cert, path under the
+#    k3s data dir>", "count": <certs read>, "computed_at": "<ISO-8601 UTC>"}
+#
+# WHICH certificates, and why NOT the one on port 6443: the certificate k3s
+# serves on 6443 is ONE certificate for the whole cluster (the
+# kube-system/k3s-serving secret, shared by every server) and k3s's
+# dynamiclistener renews it by itself while running, within 120 days of expiry.
+# It says nothing about this node. What expires on this node, one year after it
+# was installed or joined, are the leaf certificates that only a k3s START
+# renews; when they lapse the member goes NotReady and etcd refuses it. So the
+# date reported is the EARLIEST notAfter of exactly the leaf certificates that
+# ``k3s certificate rotate`` deletes (k3s v1.36 pkg/util/services
+# FilesForServices, with the names from pkg/daemons/control/deps
+# CreateRuntimeCertFiles) and the next k3s start regenerates, so the date
+# always moves when a renewal works. Under <data>/server/tls:
+#   client-admin client-supervisor client-controller client-k3s-cloud-controller
+#   client-scheduler client-kube-apiserver client-kube-proxy
+#   client-k3s-controller client-auth-proxy      (client certs)
+#   serving-kube-apiserver (6444)  kube-scheduler/kube-scheduler
+#   kube-controller-manager/kube-controller-manager  (serving certs)
+#   etcd/server-client etcd/peer-server-client etcd/client   (embedded etcd)
+# and under <data>/agent:
+#   client-kubelet serving-kubelet client-kube-proxy client-k3s-controller
+# Deliberately NOT read: the CA certificates (ten years, and ``rotate`` leaves
+# them), and server/tls/dynamic-cert.json (the shared 6443 listener
+# certificate, above). A file that does not exist is skipped (an application
+# appliance has no etcd, for one).
+#
+# Runs from spatiumddi-k3s-cert-expiry.timer (boot + every 6 h) and straight
+# after every successful rotation. Exit 0 always writes or leaves a file;
+# exit 1 means no certificate could be read (the stale file is removed so the
+# supervisor reports nothing rather than a wrong date).
+
+set -euo pipefail
+
+STATE_DIR="${SPATIUM_RELEASE_STATE:-/var/lib/spatiumddi/release-state}"
+DATA_DIR="${SPATIUM_K3S_DATA_DIR:-/var/lib/rancher/k3s}"
+OUT="$STATE_DIR/k3s-cert-expiry.json"
+OPENSSL="${SPATIUM_OPENSSL:-openssl}"
+
+CERTS=(
+    server/tls/client-admin.crt
+    server/tls/client-supervisor.crt
+    server/tls/client-controller.crt
+    server/tls/client-k3s-cloud-controller.crt
+    server/tls/client-scheduler.crt
+    server/tls/client-kube-apiserver.crt
+    server/tls/client-kube-proxy.crt
+    server/tls/client-k3s-controller.crt
+    server/tls/client-auth-proxy.crt
+    server/tls/serving-kube-apiserver.crt
+    server/tls/kube-scheduler/kube-scheduler.crt
+    server/tls/kube-controller-manager/kube-controller-manager.crt
+    server/tls/etcd/server-client.crt
+    server/tls/etcd/peer-server-client.crt
+    server/tls/etcd/client.crt
+    agent/client-kubelet.crt
+    agent/serving-kubelet.crt
+    agent/client-kube-proxy.crt
+    agent/client-k3s-controller.crt
+)
+
+mkdir -p "$STATE_DIR"
+
+best_epoch=""
+best_name=""
+count=0
+for rel in "${CERTS[@]}"; do
+    f="$DATA_DIR/$rel"
+    [ -f "$f" ] || continue
+    line="$("$OPENSSL" x509 -noout -enddate -in "$f" 2>/dev/null)" || continue
+    epoch="$(date -u -d "${line#notAfter=}" +%s 2>/dev/null)" || continue
+    count=$((count + 1))
+    if [ -z "$best_epoch" ] || [ "$epoch" -lt "$best_epoch" ]; then
+        best_epoch="$epoch"
+        best_name="$rel"
+    fi
+done
+
+if [ -z "$best_epoch" ]; then
+    echo "spatiumddi-k3s-cert-expiry: no k3s certificate could be read under $DATA_DIR" >&2
+    rm -f -- "$OUT"
+    exit 1
+fi
+
+# Temp name + rename, as spatiumddi-tz-reload does, so a symlink planted at the
+# name in the shared release-state directory is replaced, not followed.
+tmp="$(mktemp "$STATE_DIR/.k3s-cert-expiry.json.XXXXXX")"
+printf '{"expires_at": "%s", "cert": "%s", "count": %d, "computed_at": "%s"}\n' \
+    "$(date -u -d "@$best_epoch" +%FT%TZ)" "$best_name" "$count" "$(date -u +%FT%TZ)" > "$tmp"
+chmod 0644 "$tmp"
+mv -fT -- "$tmp" "$OUT"

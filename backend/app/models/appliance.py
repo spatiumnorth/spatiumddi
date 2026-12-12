@@ -864,9 +864,12 @@ class Appliance(Base):
     # Issue #183 Phase 6 — k3s server-cert expiry + direct-kubeapi
     # firewall allowlist.
     #
-    # ``k3s_api_cert_expires_at`` is the supervisor-reported ``Not
-    # After`` of the local k3s serving cert. Drives the
-    # ``k3s_api_cert_expiring`` alert rule (30 / 7 day thresholds).
+    # ``k3s_api_cert_expires_at`` is the supervisor-reported EARLIEST ``Not
+    # After`` among THIS node's own k3s leaf certificates, the ones only a k3s
+    # start renews (#5368; the name is historical). It is not the certificate on
+    # port 6443, which is one shared, self-renewing certificate for the whole
+    # cluster. Drives the renewal grant and the ``k3s_api_cert_expiring`` alert
+    # rule (30 / 7 day thresholds).
     #
     # ``kubeapi_expose_cidrs`` is the operator-controlled list of
     # CIDRs allowed to reach the appliance's kubeapi on tcp/6443.

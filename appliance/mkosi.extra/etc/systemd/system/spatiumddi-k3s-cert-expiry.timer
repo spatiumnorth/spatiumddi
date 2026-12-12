@@ -1,0 +1,13 @@
+[Unit]
+Description=Periodically publish the k3s certificate expiry (issue #5368)
+Documentation=https://github.com/spatiumnorth/spatiumddi/issues/5368
+ConditionKernelCommandLine=!boot=live
+
+[Timer]
+# k3s regenerates what is due at start, so look again a few minutes after boot.
+OnBootSec=3min
+OnUnitActiveSec=6h
+Persistent=false
+
+[Install]
+WantedBy=timers.target
