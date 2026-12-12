@@ -53,9 +53,9 @@ IMAGES = REPO_ROOT / ".github" / "images.json"
 # not — that is the half that was already there and was not enough.
 _UPGRADES = (
     re.compile(r"\bapk\s+upgrade\b"),
-    re.compile(r"\bapt-get\s+(?:-\S+\s+)*(?:dist-upgrade|upgrade)\b"),
+    re.compile(r"\bapt-get\s+(?:-\S+\s+){0,20}(?:dist-upgrade|upgrade)\b"),
     # Red Hat UBI (#3913): ``microdnf upgrade`` (ubi-minimal) or ``dnf upgrade``.
-    re.compile(r"\b(?:micro)?dnf\s+(?:-\S+\s+)*(?:upgrade|update)\b"),
+    re.compile(r"\b(?:micro)?dnf\s+(?:-\S+\s+){0,20}(?:upgrade|update)\b"),
 )
 
 # The cache-busting ARG, declared in the Dockerfile so the build arg the

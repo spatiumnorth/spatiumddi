@@ -1,5 +1,6 @@
 import { AlertTriangle, CloudOff } from "lucide-react";
 import type { VersionInfo } from "@/lib/api";
+import { usePermissions } from "@/hooks/usePermissions";
 
 /**
  * The stored result of the last release check, when it failed. Renders
@@ -27,6 +28,8 @@ export function UpdateCheckError({
   >;
   compact?: boolean;
 }) {
+  // The switch it points at (Settings → Updates) takes a superadmin (#5391).
+  const { isSuperadmin } = usePermissions();
   const err = updateCheckErrorText(info);
   if (!err) return null;
   const when = info.latest_checked_at
@@ -35,8 +38,9 @@ export function UpdateCheckError({
   // No route to GitHub is a normal state for an air-gapped install, not a
   // fault (#4799): neutral, with the way out. Amber stays for an HTTP error.
   if (info.latest_check_error_kind === "unreachable") {
-    const hint =
-      "GitHub isn't reachable from this install. If it has no internet, turn the release check off in Settings → Updates.";
+    const hint = `GitHub isn't reachable from this install. If it has no internet, ${
+      isSuperadmin ? "turn" : "a superadmin can turn"
+    } the release check off in Settings → Updates.`;
     if (compact) {
       return (
         <span

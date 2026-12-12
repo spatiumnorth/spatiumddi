@@ -1,3 +1,5 @@
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
 import { useMemo, useState } from "react";
@@ -182,11 +184,15 @@ export function OverlayDetailPage() {
           </div>
         </div>
 
-        <div className="mt-4 -mb-px flex gap-1 border-b">
+        <div
+          className="mt-4 -mb-px flex gap-1 border-b"
+          {...tabListProps("Overlay sections")}
+        >
           {TABS.map(([key, label]) => (
             <button
               key={key}
               type="button"
+              {...tabButtonProps(tab === key)}
               onClick={() => setTab(key)}
               className={`-mb-px border-b-2 px-3 py-1.5 text-sm ${
                 tab === key
@@ -1599,10 +1605,13 @@ function SimulateTab({ overlayId }: { overlayId: string }) {
     <div className="space-y-4">
       <div className="rounded-md border bg-muted/20 p-4">
         <p className="text-sm">
-          Pure read-only what-if. Toggle one or more circuits to "down" and run
-          the simulation to see the effective routing — per site, the surviving
-          preferred-circuit chain + the new primary; per policy, whether it's
-          impacted and the operator-readable consequence.
+          Pure read-only what-if.{" "}
+          {writeGate.disabled
+            ? 'A user with write permission on overlay networks can mark circuits "down" and run the simulation to see the effective routing'
+            : 'Toggle one or more circuits to "down" and run the simulation to see the effective routing'}{" "}
+          — per site, the surviving preferred-circuit chain + the new primary;
+          per policy, whether it's impacted and the operator-readable
+          consequence.
         </p>
         <p className="mt-2 text-xs text-muted-foreground">
           Only circuits referenced by this overlay's sites are listed. Nothing
@@ -1658,7 +1667,8 @@ function SimulateTab({ overlayId }: { overlayId: string }) {
         {downCircuits.size > 0 && (
           <button
             type="button"
-            onClick={() => {
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
               setDownCircuits(new Set());
               setResult(null);
             }}

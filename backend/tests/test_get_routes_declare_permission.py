@@ -111,6 +111,8 @@ NO_PERMISSION_DEPENDENCY: dict[str, str] = {
     "/api/v1/bgp/asn/{asn}/overview": "public RIPEstat / PeeringDB data, no install data",
     "/api/v1/bgp/prefix/origin": "public RIPEstat / PeeringDB data, no install data",
     "/api/v1/bgp/prefix/routing-history": "public RIPEstat / PeeringDB data, no install data",
+    "/api/v1/icons/catalog": "built-in icon names; every signed-in screen draws icons (#5022)",
+    "/api/v1/icons/defaults": "default-icon mapping; every signed-in screen draws icons (#5022)",
     # ── checked in the handler ──────────────────────────────────────────
     "/api/v1/settings/resolver": "needs read (or write) on settings, checked in the handler",
     "/api/v1/settings": (
@@ -119,6 +121,10 @@ NO_PERMISSION_DEPENDENCY: dict[str, str] = {
     ),
     "/api/v1/tags/keys": "unions only the tagged tables the caller may read (_readable_tables)",
     "/api/v1/tags/values": "unions only the tagged tables the caller may read (_readable_tables)",
+    "/api/v1/summary": (
+        "the snapshot gates each section on the permission its own list route needs "
+        "and withholds the rest (app.services.platform_summary.resolve_access)"
+    ),
     "/api/v1/search": "the search engine filters every result type by the caller's read grant",
     "/api/v1/dashboards/security/summary": "per-panel user_has_permission in the handler",
     "/api/v1/sessions": "superadmin sees all, others their own (checked in the handler)",

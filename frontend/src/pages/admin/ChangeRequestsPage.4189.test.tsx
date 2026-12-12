@@ -25,6 +25,7 @@ vi.mock("@/lib/api", async () => {
         items: [cr("blocked", false, REASON), cr("allowed", true, null)],
         total: 2,
       }),
+      get: async (id: string) => cr(id, true, null),
     },
   };
 });
@@ -96,6 +97,8 @@ describe("change-request queue Approve gate", () => {
     });
     expect(button(blocked, "Approve").title).toBe(REASON);
     expect(button(blocked, "Reject").disabled).toBe(false);
-    expect(button(allowed, "Approve").disabled).toBe(false);
+    await vi.waitFor(() =>
+      expect(button(allowed, "Approve").disabled).toBe(false),
+    );
   });
 });

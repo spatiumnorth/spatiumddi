@@ -370,6 +370,13 @@ class BackupDestination(ABC):
     #: Supplying two modes in one update is refused.
     secret_alternatives: tuple[tuple[str, ...], ...] = ()
 
+    #: Declarative twin of ``unused_secret_fields`` for the form (#5434):
+    #: ``(field, default, value, secrets)`` entries meaning "when ``field``
+    #: (blank reads as ``default``) equals ``value``, the save drops
+    #: ``secrets``". Lets the dialog skip asking for a credential the save
+    #: removes. Keep in step with ``unused_secret_fields``.
+    unused_secrets_when: tuple[tuple[str, str, str, tuple[str, ...]], ...] = ()
+
     def unused_secret_fields(self, config: dict[str, Any]) -> frozenset[str]:
         """Secret fields the merged ``config`` no longer uses (#3289), to
         be dropped from storage. Default: none.
@@ -470,6 +477,15 @@ def list_destination_kinds() -> list[dict[str, Any]]:
                 "kind": d.kind,
                 "label": d.label,
                 "inherently_write_only": d.inherently_write_only,
+                # The auth modes the update merge switches between, so the
+                # form knows which stored secret an edit takes away (#5151).
+                "secret_alternatives": [list(alt) for alt in d.secret_alternatives],
+                # Secrets the save drops while a config field has a given
+                # value (HTTPS PUT: the credential under auth "none", #5434).
+                "unused_secrets_when": [
+                    {"field": f, "default": dflt, "value": v, "secrets": list(sec)}
+                    for f, dflt, v, sec in d.unused_secrets_when
+                ],
                 "config_fields": [
                     {
                         "name": f.name,

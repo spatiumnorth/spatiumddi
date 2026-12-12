@@ -514,6 +514,8 @@ async def find_block_instances(db: AsyncSession, template_id: uuid.UUID) -> list
                     IPBlock.applied_template_id == template_id,
                     IPBlock.deleted_at.is_(None),
                 )
+                # A fixed order, so a capped /reapply-all run is resumable (#5106).
+                .order_by(IPBlock.network, IPBlock.id)
             )
         )
         .scalars()
@@ -526,10 +528,12 @@ async def find_subnet_instances(db: AsyncSession, template_id: uuid.UUID) -> lis
     rows = (
         (
             await db.execute(
-                select(Subnet).where(
+                select(Subnet)
+                .where(
                     Subnet.applied_template_id == template_id,
                     Subnet.deleted_at.is_(None),
                 )
+                .order_by(Subnet.network, Subnet.id)
             )
         )
         .scalars()

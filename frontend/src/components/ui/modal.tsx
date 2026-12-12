@@ -1,7 +1,8 @@
-import { type ReactNode } from "react";
+import { createContext, type ReactNode, useContext, useId } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { tabListProps, tabProps } from "./tabs";
 import { MODAL_BACKDROP_CLS, useModalDialog } from "./use-draggable-modal";
 
 /** Tab strip for breaking long modals into themed sub-sections.
@@ -10,28 +11,48 @@ import { MODAL_BACKDROP_CLS, useModalDialog } from "./use-draggable-modal";
  * Templates editor had a one-off implementation; the IPAM
  * Space / Block / Subnet modals now reuse this so every tabbed
  * modal in the app reads the same. Active tab gets a primary-coloured
- * underline; disabled tabs grey out + reject clicks.
+ * underline; disabled tabs grey out + reject clicks. Carries the
+ * WAI-ARIA tab semantics (#5261, see ./tabs).
  *
  * Place above the per-tab content blocks; render content with a
  * ``{tab === "..." && <div>…</div>}`` guard. The shared Modal above
  * already gives you ``max-h-[90vh] overflow-y-auto`` on the dialog
  * body, so long tab content scrolls within the modal itself.
  */
+/** Id of the enclosing ``Modal``'s title, which names its ``ModalTabs``
+ * strip when the caller passes no ``label`` (#5261). */
+const ModalTitleIdContext = createContext<string | undefined>(undefined);
+
 export function ModalTabs<T extends string>({
   tabs,
   active,
   onChange,
+  label,
 }: {
   tabs: ReadonlyArray<{ key: T; label: string; disabled?: boolean }>;
   active: T;
   onChange: (key: T) => void;
+  /** Accessible name of the tab list. Defaults to the enclosing
+   * ``Modal``'s title, or "Sections" outside one. */
+  label?: string;
 }) {
+  const prefix = useId();
+  const titleId = useContext(ModalTitleIdContext);
+  const name =
+    label === undefined && titleId
+      ? { "aria-label": undefined, "aria-labelledby": titleId }
+      : { "aria-label": label ?? "Sections" };
   return (
-    <div className="mb-4 flex flex-wrap gap-1 border-b">
+    <div
+      className="mb-4 flex flex-wrap gap-1 border-b"
+      {...tabListProps("")}
+      {...name}
+    >
       {tabs.map(({ key, label, disabled }) => (
         <button
           key={key}
           type="button"
+          {...tabProps(prefix, key, active === key)}
           onClick={() => !disabled && onChange(key)}
           disabled={disabled}
           className={cn(
@@ -125,7 +146,11 @@ export function Modal({
             <X className="h-4 w-4" />
           </button>
         </div>
-        <div className="flex-1 overflow-y-auto p-4 sm:p-6">{children}</div>
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+          <ModalTitleIdContext.Provider value={titleProps.id}>
+            {children}
+          </ModalTitleIdContext.Provider>
+        </div>
       </div>
     </div>
   );

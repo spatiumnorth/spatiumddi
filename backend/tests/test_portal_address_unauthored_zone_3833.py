@@ -20,7 +20,7 @@ async def test_request_says_no_record_for_unauthored_zone(
     client: AsyncClient, db_session: AsyncSession, zone_type: str
 ) -> None:
     admin = await _user(db_session, "admin")
-    sid, zone, _ = await _subnet_with_zone(db_session, client, admin)
+    sid, zone, appr = await _subnet_with_zone(db_session, client, admin)
     zone.zone_type = zone_type
     await db_session.flush()
     hdr = await _requester_hdr(db_session)
@@ -31,7 +31,13 @@ async def test_request_says_no_record_for_unauthored_zone(
     text = resp.text
     assert "publishes" not in text
     assert "no A record is published" in text
-    assert f"is a {zone_type} zone" in text
+    # The stored text names no zone (#5258), so it gives the reason without it.
+    assert "not one SpatiumDDI serves as primary" in text
+    # The live preview gives the zone's own reason to a user who can read it.
+    rid = resp.json()["id"]
+    live = await client.get(f"/api/v1/requests/{rid}/current-preview", headers=appr)
+    assert "publishes" not in live.json()["preview_text"]
+    assert f"is a {zone_type} zone" in live.json()["preview_text"]
 
 
 @pytest.mark.asyncio

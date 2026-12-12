@@ -46,7 +46,7 @@ users:
 # Drop the file below (mode 0600 — the pairing code is sensitive even
 # before firstboot transcribes it into .env) and the firstboot script
 # wires COMPOSE_PROFILES=supervisor,agent automatically. Mint a code
-# at https://<control-plane>/appliance → Pairing → 'New pairing code'.
+# at https://<control-plane>/appliance → Fleet → Pairing codes → 'New pairing code'.
 #
 # write_files:
 #   - path: /etc/spatiumddi/role-config

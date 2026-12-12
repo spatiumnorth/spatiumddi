@@ -28,8 +28,14 @@ async def test_edit_not_blocked_by_option_removed_from_definition_4443(
         json={"name": "renamed", "custom_fields": {"sites": ["a", "b"]}},
     )
     assert upd.status_code == 200, upd.text
-    # Changing the value to a removed option is still refused.
+    # Adding a removed option to a row that does not hold it is still refused
+    # (an item the row already holds may be kept, #5083).
+    other = await _subnet(client, headers, sp, blk, "10.2.0.0/24", sites=["a"])
+    assert other.status_code == 201, other.text
     bad = await client.put(
-        f"/api/v1/ipam/subnets/{sid}", headers=headers, json={"custom_fields": {"sites": ["b"]}}
+        f"/api/v1/ipam/subnets/{other.json()['id']}",
+        headers=headers,
+        json={"custom_fields": {"sites": ["a", "b"]}},
     )
     assert bad.status_code == 422, bad.text
+    assert "not in its list: b" in bad.text

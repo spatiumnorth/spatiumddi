@@ -496,6 +496,9 @@ starving the C generators and NIC/CPU contention):
 | **lg-1 (protocol floors)** | perfdhcp shards (≥2–4 procs, sharded by MAC range) + dnsperf/resperf/flamethrower | The C blasters; isolated NIC/CPU from the orchestrator. |
 | **lg-2 (orchestrator)** | the custom diurnal orchestrator (the DB-pressure driver) — sharded across N procs | Kept on its own box so perfdhcp's raw blast can't starve the lifecycle engine we care about. |
 
+The controller launches workers only as local processes (§7.0), so placing them
+on lg-1 / lg-2 is a manual step today.
+
 Box/shard **counts are pinned by the smoke run's capacity calibration** (§1.9).
 Each box NTP-synced to the in-lab source (§4.9, §7.5.1). `≥2 boxes` is the
 floor; the morning-surge peak offered rate may require a third for the
@@ -629,9 +632,10 @@ exercised as production would.
   lands on a different IP would get a new IP-derived name → full 6-DNS-write
   cascade → ceiling collapse. The report makes a low short-circuit ratio a
   **named correctness FAIL** (§8.2.4).
-- **REBINDING at T2=1800s** (only if T1 unanswered) — broadcast REQUEST; modeled
+- **REBINDING 4 s after an unanswered T1 renew** (`RENEW_TIMEOUT_S`; the model
+  does not wait for T2=1800s) — broadcast REQUEST; modeled
   so a Kea/agent stall produces realistic rebind traffic instead of silent loss.
-  A rebind that also goes unanswered lapses the lease and the device goes
+  A rebind that also goes unanswered for 4 s lapses the lease and the device goes
   straight to LEFT; if Kea's rebind ACK still arrives afterwards, the device
   comes back ONLINE with the extended lease. A NAK at any point drops the
   lease and sends a fresh DISCOVER.
@@ -1438,9 +1442,13 @@ against the live API during provisioning (response schemas in
 1. **Two-tier runner.** A thin durable **`spddi-perf` controller** (one process on
    lg-0, never on the appliance) owns the lifecycle: provision → seed → t0
    baseline → ramp → steady → peak → soak → drain → collect → teardown. It drives
-   worker generators (perfdhcp shards, dnsperf/flamethrower, the diurnal
-   orchestrator) via a setpoint bus and supervises them. No protocol I/O — it is a
-   conductor + watchdog + checkpointer.
+   worker generators (perfdhcp shards, dnsperf, the diurnal orchestrator) via a
+   setpoint bus and supervises them. The controller itself does no protocol I/O —
+   it is a conductor + watchdog + checkpointer — but it launches every worker as
+   a local child process (`spddi_perf/workers.py`); it has no remote launch, so
+   the lg-1 / lg-2 split in §2 means starting those generators on their boxes by
+   hand. flamethrower is not a controller worker at all; it is always run by
+   hand.
 2. **Generators NEVER on the appliance** (§2.3) — co-locating contaminates every
    criterion.
 3. **The primary ramp dimension is control-plane write pressure** (lease-events +

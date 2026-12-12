@@ -48,6 +48,7 @@ import {
   type Subnet,
 } from "@/lib/api";
 import { zoneKindForName } from "@/lib/dnsNames";
+import { useZoneLabeler } from "@/hooks/useZoneLabeler";
 import {
   expandTemplate,
   hostLabelError,
@@ -264,6 +265,7 @@ export function BulkAllocateModal({
     explicitZoneIds.length > 0
       ? allGroupZones.filter((z) => explicitZoneIds.includes(z.id))
       : allGroupZones;
+  const zoneLabel = useZoneLabeler(availableZones);
 
   // Pre-select the primary zone, as Allocate IP does (#2469 / #3079): the
   // subnet's zones can come from several DNS groups, each its own request, so
@@ -645,7 +647,7 @@ export function BulkAllocateModal({
                   >
                     {availableZones.map((z) => (
                       <option key={z.id} value={z.id}>
-                        {z.name}
+                        {zoneLabel(z)}
                       </option>
                     ))}
                   </select>
@@ -871,10 +873,13 @@ function PreviewResults({
 function CommitResults({ data }: { data: BulkAllocateCommitResponse }) {
   return (
     <>
-      <div className="flex items-center gap-2 rounded border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-900 dark:border-emerald-900 dark:bg-emerald-900/20 dark:text-emerald-200">
+      <div
+        role="status"
+        className="flex items-center gap-2 rounded border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-900 dark:border-emerald-900 dark:bg-emerald-900/20 dark:text-emerald-200"
+      >
         <CheckCircle2 className="h-5 w-5" />
         <span className="font-medium">
-          Created {data.created} IP{data.created === 1 ? "" : "s"}.
+          Created {countNoun(data.created, "IP")}.
         </span>
       </div>
       {data.summary.length > 0 && (

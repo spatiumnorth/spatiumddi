@@ -986,8 +986,8 @@ async def list_memberships_by_filter(
         ),
     ),
 ) -> list[MulticastMembershipReadWithGroup]:
-    """Cross-group membership lookup. Drives the IP-detail page's
-    Multicast tab; an IP can be a member of N groups under different
+    """Cross-group membership lookup. Drives the IP detail dialog's
+    Multicast memberships section; an IP can be a member of N groups under different
     roles, so the result is naturally a list."""
     rows = (
         await db.execute(

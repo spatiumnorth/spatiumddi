@@ -30,14 +30,14 @@
     <text x="172" y="141" text-anchor="middle" font-size="11" fill="#fed7aa">Kea</text>
 
     <text x="58" y="180" font-size="13" font-weight="600" fill="#0f172a">Control plane</text>
-    <text x="58" y="202" font-size="11" fill="#334155">render_config()</text>
-    <text x="58" y="220" font-size="11" fill="#334155">ETag long-poll → ConfigBundle</text>
+    <text x="58" y="202" font-size="11" fill="#334155">build ConfigBundle (ETag long-poll)</text>
+    <text x="58" y="220" font-size="11" fill="#334155">render_config() = preview only</text>
 
     <rect x="54" y="252" width="236" height="100" rx="8" fill="#fff7ed" stroke="#fed7aa" stroke-width="1.5"/>
-    <text x="68" y="276" font-size="13" font-weight="600" fill="#9a3412">Agent (sidecar)</text>
-    <text x="68" y="298" font-size="11" fill="#9a3412">fetch bundle</text>
-    <text x="68" y="316" font-size="11" fill="#9a3412">apply_config()</text>
-    <text x="68" y="334" font-size="11" fill="#9a3412">reload / restart</text>
+    <text x="68" y="276" font-size="13" font-weight="600" fill="#9a3412">Agent (in the Kea container)</text>
+    <text x="68" y="298" font-size="11" fill="#9a3412">fetch bundle → render_kea</text>
+    <text x="68" y="316" font-size="11" fill="#9a3412">kea-dhcp4 -t (check only)</text>
+    <text x="68" y="334" font-size="11" fill="#9a3412">config-reload (control socket)</text>
   </g>
 
   <!-- Card 2 — Agentless + read-only (Windows DHCP, Path A) -->

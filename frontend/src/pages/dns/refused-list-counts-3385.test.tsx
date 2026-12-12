@@ -134,7 +134,7 @@ function drawn(count: RegExp): string | null {
 async function openGroupTab(tab: RegExp) {
   open(<DNSPage />);
   fireEvent.click(await screen.findByText("grp1"));
-  fireEvent.click(await screen.findByRole("button", { name: tab }));
+  fireEvent.click(await screen.findByRole("tab", { name: tab }));
 }
 
 describe("a server group's Zones tab", () => {
@@ -195,7 +195,7 @@ describe("a zone's record list", () => {
     openZone();
     await screen.findByText(/don't have permission to see this zone's records/);
     expect(drawn(RECORDS_TAB_COUNT)).toBeNull();
-    expect(screen.getByRole("button", { name: "Records" })).toBeTruthy();
+    expect(screen.getByRole("tab", { name: "Records" })).toBeTruthy();
     expect(drawn(RECORD_COUNT)).toBeNull();
   });
 

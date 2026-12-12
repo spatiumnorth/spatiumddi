@@ -1,3 +1,4 @@
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -26,8 +27,21 @@ const BULK_CAP = 5000;
 
 // The route's gate (#2521, #3058, #3906): write on subnets, or a write grant
 // on an address set (#103), whose delegate the route admits and holds to each
-// row its set covers (the rest come back in ``skipped``).
+// row its set covers; every other counted row, including those of subnets
+// it cannot write, is counted as skipped (#5160).
 const DEPRECATE_DENIED = "Requires write permission on subnets";
+
+/** ", skipped K" plus how many of those the caller may not write (#5160):
+ * a delegate's "Deprecate all N" counts rows of the whole filter, and the
+ * server returns the ones outside its grants as skipped. */
+function skippedText(res: StaleIPDeprecateResponse): string {
+  const skipped = res.skipped_count ?? res.skipped.length;
+  if (skipped === 0) return "";
+  const denied = res.skipped_not_permitted ?? 0;
+  return denied > 0
+    ? `, skipped ${skipped} (${denied} outside your write permission)`
+    : `, skipped ${skipped}`;
+}
 
 const inputCls =
   "rounded-md border bg-background px-2 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-ring";
@@ -42,11 +56,10 @@ const inputCls =
 export function StaleIPReportPage() {
   const qc = useQueryClient();
   const perms = usePermissions();
-  const deprecateGate = permissionGate(
+  const canWriteAddresses =
     perms.can("write", "subnet") ||
-      perms.hasAnyGrantFor("write", "address_set"),
-    DEPRECATE_DENIED,
-  );
+    perms.hasAnyGrantFor("write", "address_set");
+  const deprecateGate = permissionGate(canWriteAddresses, DEPRECATE_DENIED);
   const [staleDays, setStaleDays] = useState(90);
   const [includeNeverSeen, setIncludeNeverSeen] = useState(false);
   const [spaceId, setSpaceId] = useState<string>("");
@@ -150,8 +163,10 @@ export function StaleIPReportPage() {
             Allocated IPs nothing has seen on the wire in {staleDays}+ days,
             drawn from the discovery last-seen signal. Deprecate marks an
             address for review; it still counts as allocated and is not offered
-            by Next available. Delete the row to free the address. Deprecating
-            is reversible from the normal IP edit path.
+            by Next available.{" "}
+            {canWriteAddresses
+              ? "Delete the row to free the address. Deprecating is reversible from the normal IP edit path."
+              : "A user with write permission on the subnet can delete the row to free the address, and can reverse a deprecation from the normal IP edit path."}
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
@@ -189,10 +204,7 @@ export function StaleIPReportPage() {
         >
           <span>
             Deprecated {lastResult.deprecated_count} IP(s)
-            {lastResult.skipped.length > 0
-              ? `, skipped ${lastResult.skipped.length}`
-              : ""}
-            .
+            {skippedText(lastResult)}.
             {lastResult.capped
               ? ` Hit the ${BULK_CAP}-row per-call limit — more matches remain. Run "Deprecate all" again to continue.`
               : ""}
@@ -200,7 +212,10 @@ export function StaleIPReportPage() {
           <button
             type="button"
             className="ml-3 shrink-0 text-muted-foreground hover:text-foreground"
-            onClick={() => setLastResult(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setLastResult(null);
+            }}
             aria-label="Dismiss"
           >
             ✕

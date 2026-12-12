@@ -262,7 +262,7 @@
     <text x="258" y="1040" text-anchor="middle" class="card-sub-dim">ghcr.io/spatiumnorth/looking-glass</text>
     <text x="258" y="1056" text-anchor="middle" class="card-sub">spatium-lg-agent · GoBGP · receive-only BGP · TCP/179</text>
   </g>
-  <text x="258" y="1084" text-anchor="middle" class="lane-label" font-size="10.5px" fill="#64748b">PSK/pairing→JWT · long-poll ETag</text>
+  <text x="258" y="1084" text-anchor="middle" class="lane-label" font-size="10.5px" fill="#64748b">PSK→JWT · long-poll ETag</text>
   <text x="258" y="1100" text-anchor="middle" class="lane-label" font-size="10.5px" fill="#64748b">last-known-good cache · DNS engine mutually exclusive</text>
 
   <!-- Lane B: Agentless on-prem (Windows) -->
@@ -272,9 +272,9 @@
     <text x="698" y="771" text-anchor="middle" class="card-title">Windows DNS</text>
     <text x="698" y="788" text-anchor="middle" class="card-sub-dim">existing Active Directory DC</text>
     <rect x="508" y="796" width="380" height="26" rx="6" class="pill"/>
-    <text x="698" y="813" text-anchor="middle" class="pill-text">Path A — RFC 2136 record CRUD</text>
+    <text x="698" y="813" text-anchor="middle" class="pill-text">Path A — RFC 2136 records (no WinRM creds, or TLSA)</text>
     <rect x="508" y="826" width="380" height="26" rx="6" class="pill"/>
-    <text x="698" y="843" text-anchor="middle" class="pill-text">Path B — WinRM zone CRUD (DnsServer PS)</text>
+    <text x="698" y="843" text-anchor="middle" class="pill-text">Path B — WinRM zone + record CRUD (DnsServer PS)</text>
   </g>
   <g>
     <rect x="488" y="870" width="420" height="88" rx="9" class="card" fill="url(#g-agentless)" fill-opacity="0.9"/>
@@ -373,8 +373,8 @@
   <path d="M 721 188 L 721 254" class="edge" marker-end="url(#arrow)"/>
   <text x="728" y="228" class="edge-label">MCP</text>
 
-  <!-- Control plane → appliance supervisor -->
-  <path d="M 440 494 L 440 536" class="edge-dashed" marker-end="url(#arrow-dashed)"/>
+  <!-- Appliance supervisor → control plane (the supervisor is the caller) -->
+  <path d="M 440 536 L 440 494" class="edge-dashed" marker-end="url(#arrow-dashed)"/>
   <text x="452" y="511" class="edge-label">supervisor: register · heartbeat · pull desired-state (roles · upgrade · firewall · host-config)</text>
 
   <!-- Appliance → data plane (supervisor schedules role pods) -->

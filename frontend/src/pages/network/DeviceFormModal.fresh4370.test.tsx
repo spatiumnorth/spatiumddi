@@ -198,7 +198,7 @@ describe("network device Edit dialog (#4370)", { timeout: 30000 }, () => {
       await screen.findByDisplayValue("192.0.2.10", {}, { timeout: 10000 }),
       { target: { value: "192.0.2.99" } },
     );
-    fireEvent.click(screen.getByRole("button", { name: "v3" }));
+    fireEvent.click(screen.getByRole("radio", { name: "v3" }));
     fireEvent.change(screen.getByPlaceholderText("snmpv3-readonly"), {
       target: { value: "monitor" },
     });

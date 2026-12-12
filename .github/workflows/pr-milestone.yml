@@ -17,12 +17,16 @@ name: PR — Milestone
 #   one, before anything above is consulted.
 # - A milestone already on the PR is never changed.
 #
-# pull_request_target so fork PRs get a token that can write the milestone.
-# Safe because nothing here checks out or runs the PR's code: the script reads
-# the PR and its issues through the API and sets one field.
+# Runs on pull_request, not pull_request_target: GitHub now refuses
+# pull_request_target on public repositories unless an Actions policy allows
+# it, and every run failed to start from 2 Dec 2026. A PR from a branch of
+# this repository gets a token that can write the milestone; a PR from a fork
+# gets a read-only one, so the job skips it and its milestone is set by hand.
+# Nothing here checks out or runs the PR's code: the script reads the PR and
+# its issues through the API and sets one field.
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, reopened, ready_for_review, closed]
 
 permissions:
@@ -38,6 +42,7 @@ jobs:
     name: Set the PR's milestone
     runs-on: ubuntu-latest
     if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
       github.event.pull_request.milestone == null &&
       (github.event.action != 'closed' || github.event.pull_request.merged == true)
     steps:

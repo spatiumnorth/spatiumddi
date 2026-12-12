@@ -25,9 +25,9 @@ grant the store's own REST reads take (#3067).
 Read-only. The matching ``propose_*`` issuance write (model proposes
 "issue a cert for X via Let's Encrypt", operator clicks Apply) is
 deferred — issuance is irreversible at the CA (the serial is logged)
-and the friendly path is the "Issue via Let's Encrypt" flow under
-Appliance → Fleet → Web UI Certificate (TLS certificates on Docker / Kubernetes). The Operation/preview seam can be filled in a later
-wave without touching this module.
+and the friendly path is the "Issue via Let's Encrypt" flow on the
+Administration → Certificates page (#5071). The Operation/preview seam can be
+filled in a later wave without touching this module.
 
 All three carry ``module="security.certificates"`` so disabling the
 feature module strips them from the AI surface (NN #14).
@@ -107,9 +107,8 @@ class FindCertificatesArgs(BaseModel):
         "active?', 'do we have a Let's Encrypt cert yet?', or 'what's "
         "the expiry on the wildcard?'. Filter by source or active_only. "
         "Read-only — the private key is NEVER returned. Issuance goes "
-        "through the 'Issue via Let's Encrypt' flow under Appliance → "
-        "Fleet → Web UI Certificate (the same entry reads 'TLS "
-        "certificates' on Docker and Kubernetes installs)."
+        "through the 'Issue via Let's Encrypt' flow on the "
+        "Administration → Certificates page."
     ),
     args_model=FindCertificatesArgs,
     category="admin",

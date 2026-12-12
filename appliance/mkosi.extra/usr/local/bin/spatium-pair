@@ -80,7 +80,7 @@ fi
 
 while true; do
     NEW_CODE=$(whiptail --title "Pairing code" \
-        --inputbox "Paste the 8-digit pairing code minted at\n\n  $NEW_URL/appliance → Pairing → New pairing code\n\nSingle-use ephemeral codes expire after the duration set at\nmint time (default 15 min)." \
+        --inputbox "Paste the 8-digit pairing code minted at\n\n  $NEW_URL/appliance → Fleet → Pairing codes → New pairing code\n\nSingle-use ephemeral codes expire after the duration set at\nmint time (default 15 min)." \
         16 78 "" 3>&1 1>&2 2>&3) || exit 1
     NEW_CODE=$(echo "$NEW_CODE" | tr -d '[:space:]')
     if [[ "$NEW_CODE" =~ ^[0-9]{8}$ ]]; then

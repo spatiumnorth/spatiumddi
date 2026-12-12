@@ -464,7 +464,7 @@ describe("#1339 the DHCP page", () => {
 
   async function eachKeaTab(check: (create: string, reason: string) => void) {
     for (const [tab, create, reason] of KEA_TABS) {
-      button(tab).click();
+      screen.getByRole("tab", { name: tab }).click();
       await screen.findByRole("button", { name: create });
       check(create, reason);
     }

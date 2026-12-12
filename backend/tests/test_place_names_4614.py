@@ -11,8 +11,18 @@ CASES = [
         "System > Support bundle",
         "Diagnostics → Support bundle",
     ),
-    ("services/ai/tools/certificates.py", "Certificates tab's", "Fleet → Web UI Certificate"),
-    ("services/ai/tools/certificates.py", "Fleet → Web UI Certificate.", "'TLS "),  # #4687
+    ("services/ai/tools/certificates.py", "Certificates tab's", "Administration → Certificates"),
+    # #5071 — the store left Appliance → Fleet for its own page.
+    (
+        "services/ai/tools/certificates.py",
+        "Fleet → Web UI Certificate",
+        "Administration → Certificates",
+    ),
+    (
+        "services/appliance/bootstrap.py",
+        "Fleet → Web UI Certificate",
+        "Administration → Certificates",
+    ),
     ("api/v1/admin/feature_modules.py", "Settings → Security", "Account → Two-factor"),
     ("services/backup/archive.py", "Platform -> Backup", "Administration -> Backup"),
     ("api/v1/auth/router.py", "Settings > General", "Branding & URL"),

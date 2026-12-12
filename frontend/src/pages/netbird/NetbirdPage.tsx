@@ -345,9 +345,13 @@ export function NetbirdPage() {
       {del && (
         <DeleteInstanceModal
           instance={del}
-          onClose={() => setDel(null)}
+          onClose={() => {
+            delMut.reset();
+            setDel(null);
+          }}
           onConfirm={() => delMut.mutate(del.id)}
           isPending={delMut.isPending}
+          error={delMut.isError ? errMsg(delMut.error, "Delete failed") : null}
         />
       )}
     </div>
@@ -711,11 +715,13 @@ function DeleteInstanceModal({
   onConfirm,
   onClose,
   isPending,
+  error,
 }: {
   instance: NetbirdInstance;
   onConfirm: () => void;
   onClose: () => void;
   isPending: boolean;
+  error?: string | null;
 }) {
   const [checked, setChecked] = useState(false);
   return (
@@ -738,6 +744,11 @@ function DeleteInstanceModal({
           />
           <span>I understand.</span>
         </label>
+        {error && (
+          <FormError className="break-words rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+            {error}
+          </FormError>
+        )}
         <div className="flex justify-end gap-2">
           <button
             onClick={onClose}

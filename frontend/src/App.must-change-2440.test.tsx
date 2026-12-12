@@ -33,6 +33,9 @@ vi.mock("@/hooks/usePublicSettings", async () => ({
 vi.mock("@/hooks/useFeatureModules", () => ({
   useFeatureModules: () => ({ enabled: () => true }),
 }));
+vi.mock("@/hooks/usePermissions", () => ({
+  usePermissions: () => ({ can: () => true }),
+}));
 function Where() {
   return <span data-testid="location">{useLocation().pathname}</span>;
 }

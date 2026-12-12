@@ -27,6 +27,8 @@ vi.mock("@/lib/api", async () => {
     changeRequestsApi: {
       ...actual.changeRequestsApi,
       listPage: async () => ({ items: [cr("grown")], total: 1 }),
+      // The lazy drift check (#5142) finds nothing: the press is what refuses.
+      get: async (id: string) => cr(id),
       approve: (...a: unknown[]) =>
         (approve as (...x: unknown[]) => unknown)(...a),
     },
@@ -90,7 +92,7 @@ describe("scope-changed approve", { timeout: 15000 }, () => {
       </QueryClientProvider>,
     );
     const row = (await screen.findByText("op-grown")).closest("tr")!;
-    expect(button(row, "Approve").disabled).toBe(false);
+    await vi.waitFor(() => expect(button(row, "Approve").disabled).toBe(false));
     fireEvent.click(button(row, "Approve"));
     await screen.findByText("Approve change request");
     fireEvent.click(screen.getByRole("checkbox"));

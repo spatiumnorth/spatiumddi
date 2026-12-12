@@ -213,7 +213,7 @@ describe("the template dialogs apply the template as stored now (#4029)", () => 
     const second = await control("Apply template (optional)");
     await waitFor(() => expect(second.disabled).toBe(false));
     fireEvent.change(second, { target: { value: "t" } });
-    fireEvent.click(screen.getByRole("button", { name: "DHCP" }));
+    fireEvent.click(screen.getByRole("tab", { name: "DHCP" }));
     await waitFor(() => {
       const group = screen.getByText("DHCP Server Group")
         .nextElementSibling as HTMLSelectElement;

@@ -326,7 +326,10 @@ export function InfluxDBTargets({ isSuperadmin }: { isSuperadmin: boolean }) {
                         </span>
                       )}
                       {ts && ts.status === "ok" && (
-                        <span className="ml-2 inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[11px] text-emerald-600">
+                        <span
+                          role="status"
+                          className="ml-2 inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[11px] text-emerald-600"
+                        >
                           <Check className="h-3 w-3" />
                           {ts.msg}
                         </span>

@@ -242,7 +242,7 @@ const ABSENT: [string, (g: Grants) => Promise<boolean>][] = [
       answers.ipamApi = { getAddress: () => Promise.resolve(ADDR) };
       answers.customFieldsApi = { list: () => Promise.resolve([]) };
       await mount(<EditAddressModal address={ADDR} onClose={() => {}} />);
-      await screen.findByRole("button", { name: /Network/ });
+      await screen.findByRole("tab", { name: /Network/ });
       return (
         screen.queryAllByRole("button", { name: /Scan with Nmap/ }).length === 0
       );

@@ -76,23 +76,23 @@
   <rect x="52" y="366" width="520" height="40" rx="8" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
   <text x="68" y="391" font-size="12" fill="#0f172a"
         font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">/var/lib/rancher/k3s/server/manifests/spatium-bootstrap.yaml</text>
-  <rect x="610" y="373" width="230" height="26" rx="6"
+  <rect x="610" y="373" width="250" height="26" rx="6"
         fill="#ffffff" stroke="#94a3b8" stroke-dasharray="4 4" stroke-width="1"/>
-  <text x="624" y="390" font-size="11" fill="#475569">→ supervisor, agent-landing</text>
+  <text x="624" y="390" font-size="11" fill="#475569">→ supervisor · agent-landing · CNPG op.</text>
   <path d="M 606 386 H 578" stroke="#64748b" stroke-width="1.5" fill="none" marker-end="url(#appk-arrow)"/>
   <rect x="52" y="414" width="520" height="40" rx="8" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
   <text x="68" y="439" font-size="12" fill="#0f172a"
         font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">/var/lib/rancher/k3s/server/manifests/spatium-control.yaml</text>
-  <rect x="610" y="421" width="200" height="26" rx="6"
+  <rect x="610" y="421" width="250" height="26" rx="6"
         fill="#ffffff" stroke="#94a3b8" stroke-dasharray="4 4" stroke-width="1"/>
-  <text x="624" y="438" font-size="11" fill="#475569">→ control plane pods</text>
+  <text x="624" y="438" font-size="11" fill="#475569">→ control plane pods (Control plane)</text>
   <path d="M 606 434 H 578" stroke="#64748b" stroke-width="1.5" fill="none" marker-end="url(#appk-arrow)"/>
   <rect x="52" y="462" width="520" height="40" rx="8" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
   <text x="68" y="487" font-size="12" fill="#0f172a"
         font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">/var/lib/rancher/k3s/server/manifests/spatium-metallb.yaml</text>
-  <rect x="610" y="469" width="140" height="26" rx="6"
+  <rect x="610" y="469" width="200" height="26" rx="6"
         fill="#ffffff" stroke="#94a3b8" stroke-dasharray="4 4" stroke-width="1"/>
-  <text x="624" y="486" font-size="11" fill="#475569">→ MetalLB</text>
+  <text x="624" y="486" font-size="11" fill="#475569">→ MetalLB (Control plane)</text>
   <path d="M 606 482 H 578" stroke="#64748b" stroke-width="1.5" fill="none" marker-end="url(#appk-arrow)"/>
   <rect x="52" y="510" width="520" height="40" rx="8" fill="#f1f5f9" stroke="#94a3b8" stroke-width="1.5"/>
   <text x="68" y="535" font-size="12" fill="#0f172a"
@@ -111,7 +111,7 @@
   <text x="60" y="604" font-size="13" font-weight="600" fill="#334155">boot sequence — helm-controller reconciles each HelmChart</text>
   <rect x="52" y="622" width="520" height="50" rx="8" fill="#64748b"/>
   <text x="68" y="644" font-size="13" font-weight="600" fill="#ffffff">helm-controller reconciles</text>
-  <text x="68" y="662" font-size="11" fill="#cbd5e1">→ installs spatium-bootstrap, spatium-control and spatium-metallb</text>
+  <text x="68" y="662" font-size="11" fill="#cbd5e1">→ installs spatium-bootstrap; + spatium-control, spatium-metallb on Control plane</text>
   <path d="M 200 672 V 700" stroke="#64748b" stroke-width="2" fill="none" marker-end="url(#appk-arrow)"/>
   <rect x="52" y="704" width="520" height="50" rx="8" fill="url(#appk-worker)"/>
   <text x="68" y="726" font-size="13" font-weight="600" fill="#ffffff">spatium-supervisor pod</text>
@@ -142,7 +142,7 @@
   <path d="M 606 945 H 578" stroke="#64748b" stroke-width="1.5" fill="none" marker-end="url(#appk-arrow)"/>
   <rect x="52" y="982" width="520" height="50" rx="8" fill="#0f766e"/>
   <text x="68" y="1004" font-size="13" font-weight="600" fill="#ffffff">MetalLB — metallb-system namespace</text>
-  <text x="68" y="1022" font-size="11" fill="#99f6e4">control-plane VIP (multi-node)</text>
+  <text x="68" y="1022" font-size="11" fill="#99f6e4">control-plane, DNS and DHCP-relay VIPs (multi-node) · L2, opt-in BGP</text>
   <rect x="610" y="994" width="150" height="26" rx="6"
         fill="#ffffff" stroke="#94a3b8" stroke-dasharray="4 4" stroke-width="1"/>
   <text x="624" y="1011" font-size="11" fill="#475569">spatium-metallb</text>

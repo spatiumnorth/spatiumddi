@@ -221,7 +221,7 @@ def register(
             raise RegisterCodeRejected(
                 "Pairing code rejected by control plane "
                 "(invalid / expired / already used). "
-                "Generate a fresh pairing code in the Pairing tab."
+                "Generate a fresh pairing code in Appliance → Fleet → Pairing codes."
             )
         if resp.status_code == 429:
             raise RegisterThrottled(

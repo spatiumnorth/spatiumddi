@@ -67,6 +67,7 @@ def _stale_stmt(
     block_id: uuid.UUID | None,
     subnet_id: uuid.UUID | None,
     subnet_ids: Collection[uuid.UUID] | None = None,
+    exclude_subnet_ids: Collection[uuid.UUID] | None = None,
 ) -> Select[Any]:
     """Base SELECT over stale IPAddress rows, scope filters applied.
 
@@ -88,6 +89,8 @@ def _stale_stmt(
         stmt = stmt.where(IPAddress.subnet_id == subnet_id)
     if subnet_ids is not None:
         stmt = stmt.where(IPAddress.subnet_id.in_(list(subnet_ids)))
+    if exclude_subnet_ids:
+        stmt = stmt.where(IPAddress.subnet_id.not_in(list(exclude_subnet_ids)))
     if block_id is not None:
         stmt = stmt.where(Subnet.block_id == block_id)
     if space_id is not None:
@@ -117,7 +120,8 @@ async def build_stale_ip_report(
 
     Stalest rows first — NULL ``last_seen_at`` sorts before any timestamp
     (PostgreSQL ``NULLS FIRST`` on ascending), so never-seen rows lead when
-    ``include_never_seen`` is on, then oldest-seen, then by address.
+    ``include_never_seen`` is on, then oldest-seen, then by address, then by row id (a unique tiebreaker so
+    pages never repeat or drop a row, #5079).
     """
     now = datetime.now(UTC)
     stale_cutoff = now - timedelta(days=max(1, stale_days))
@@ -139,6 +143,10 @@ async def build_stale_ip_report(
                 base.order_by(
                     IPAddress.last_seen_at.asc().nullsfirst(),
                     IPAddress.address.asc(),
+                    # Unique tiebreaker: two IP spaces can hold the same
+                    # address with the same last_seen_at (e.g. NULL), and
+                    # without it LIMIT/OFFSET pages repeat one and drop its twin.
+                    IPAddress.id.asc(),
                 )
                 .limit(max(1, min(limit, 1000)))
                 .offset(max(0, offset))
@@ -197,6 +205,7 @@ async def select_stale_ip_ids(
     block_id: uuid.UUID | None = None,
     subnet_id: uuid.UUID | None = None,
     subnet_ids: Collection[uuid.UUID] | None = None,
+    exclude_subnet_ids: Collection[uuid.UUID] | None = None,
     cap: int = MAX_BULK_DEPRECATE,
 ) -> list[uuid.UUID]:
     """Resolve the full set of stale IP ids matching the filter (capped).
@@ -214,9 +223,68 @@ async def select_stale_ip_ids(
         block_id=block_id,
         subnet_id=subnet_id,
         subnet_ids=subnet_ids,
+        exclude_subnet_ids=exclude_subnet_ids,
     )
     rows = (await db.execute(base.with_only_columns(IPAddress.id).limit(max(1, cap)))).all()
     return [row[0] for row in rows]
+
+
+async def count_stale_ips(
+    db: AsyncSession,
+    *,
+    stale_days: int = STALE_IP_DEFAULT_DAYS,
+    include_never_seen: bool = False,
+    space_id: uuid.UUID | None = None,
+    block_id: uuid.UUID | None = None,
+    subnet_id: uuid.UUID | None = None,
+    subnet_ids: Collection[uuid.UUID] | None = None,
+    exclude_subnet_ids: Collection[uuid.UUID] | None = None,
+) -> int:
+    """Exact (uncapped) number of stale rows the filter selects, so a bulk
+    action can account for rows it does not list (#5160)."""
+    stale_cutoff = datetime.now(UTC) - timedelta(days=max(1, stale_days))
+    base = _stale_stmt(
+        stale_cutoff,
+        include_never_seen,
+        space_id=space_id,
+        block_id=block_id,
+        subnet_id=subnet_id,
+        subnet_ids=subnet_ids,
+        exclude_subnet_ids=exclude_subnet_ids,
+    )
+    return int((await db.execute(select(func.count()).select_from(base.subquery()))).scalar_one())
+
+
+async def select_stale_id_subnet_pairs(
+    db: AsyncSession,
+    *,
+    stale_days: int = STALE_IP_DEFAULT_DAYS,
+    include_never_seen: bool = False,
+    space_id: uuid.UUID | None = None,
+    block_id: uuid.UUID | None = None,
+    subnet_id: uuid.UUID | None = None,
+    subnet_ids: Collection[uuid.UUID] | None = None,
+    exclude_subnet_ids: Collection[uuid.UUID] | None = None,
+    cap: int = MAX_BULK_DEPRECATE,
+) -> list[tuple[uuid.UUID, uuid.UUID]]:
+    """``(ip_id, subnet_id)`` of the stale rows the filter selects (capped),
+    so a caller can name only the rows of subnets it may read (#5160)."""
+    stale_cutoff = datetime.now(UTC) - timedelta(days=max(1, stale_days))
+    base = _stale_stmt(
+        stale_cutoff,
+        include_never_seen,
+        space_id=space_id,
+        block_id=block_id,
+        subnet_id=subnet_id,
+        subnet_ids=subnet_ids,
+        exclude_subnet_ids=exclude_subnet_ids,
+    )
+    rows = (
+        await db.execute(
+            base.with_only_columns(IPAddress.id, IPAddress.subnet_id).limit(max(1, cap))
+        )
+    ).all()
+    return [(row[0], row[1]) for row in rows]
 
 
 async def count_stale_per_subnet(
@@ -249,6 +317,8 @@ __all__ = [
     "STALE_CANDIDATE_STATUSES",
     "STALE_IP_DEFAULT_DAYS",
     "build_stale_ip_report",
+    "count_stale_ips",
     "count_stale_per_subnet",
+    "select_stale_id_subnet_pairs",
     "select_stale_ip_ids",
 ]

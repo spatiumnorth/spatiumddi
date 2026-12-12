@@ -910,6 +910,28 @@ def host_in_zone_error(hostname: str, zone_name: str, *, field: str = "hostname"
     return bind_check_names_error("A", f"{host}.{zone}.", None, origin=zone, check_target=False)
 
 
+def host_in_zone_error_for_user(
+    hostname: str, zone_name: str, *, name_zone: bool, field: str = "hostname"
+) -> str | None:
+    """``host_in_zone_error``, naming the zone only when *name_zone* is true.
+
+    A caller who cannot read the zone gets the same reason worded for "its DNS
+    zone" (the hostname is their own input; the length is the whole name's).
+    """
+    err = host_in_zone_error(hostname, zone_name, field=field)
+    if err is None or name_zone:
+        return err
+    host = hostname.strip().rstrip(".")
+    full_len = len(host) + 1 + len(zone_name.strip().rstrip("."))
+    if full_len > MAX_NAME_LEN:
+        return (
+            f"{field}: '{host}' makes a {full_len}-character name in its DNS zone; a "
+            f"DNS name holds at most {MAX_NAME_LEN} characters, and BIND refuses a "
+            "zone that holds one longer. Shorten the hostname or choose another zone."
+        )
+    return f"{field}: '{host}' is not a name its DNS zone can publish. Choose another hostname."
+
+
 def publishable_host_owner_error(hostname: str | None) -> str | None:
     """Why *hostname* cannot be published as a record owner, or None.
 

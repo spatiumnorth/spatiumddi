@@ -272,6 +272,11 @@ async def _previous_status_for(
     return row
 
 
+def _fail_message(policy_name: str, framework: str, kind: str, display: str) -> str:
+    """A conformity event's message, up to the check's detail."""
+    return f"Conformity policy {policy_name!r} ({framework}) newly failing on {kind} {display}: "
+
+
 async def _maybe_fire_alert(
     db: AsyncSession,
     *,
@@ -305,12 +310,10 @@ async def _maybe_fire_alert(
         return
 
     subject_id = _subject_id(policy.id, target.kind, target.row_id)
-    if (
-        previous_status == STATUS_FAIL
-        and not rewired
-        and not await _last_event_cleared_by_engine(db, rule_id=rule.id, subject_id=subject_id)
-    ):
-        return  # already failing — don't re-page
+    message = _fail_message(policy.name, policy.framework, target.kind, target.display) + (
+        outcome.detail
+    )
+    subject_display = f"{policy.name} :: {target.display}"
     existing = (
         await db.execute(
             select(AlertEvent).where(
@@ -322,18 +325,49 @@ async def _maybe_fire_alert(
         )
     ).scalar_one_or_none()
     if existing is not None:
+        # #5222 — the subnet or the policy may have been renamed since the
+        # event opened (as #3930 does on the central path). Follow it; the
+        # event stays open and nobody is re-paged. Only the names move in
+        # the message; it keeps the detail it opened with, as #3930 keeps
+        # the reading.
+        if existing.subject_display != subject_display:
+            lov = existing.last_observed_value or {}
+            old_name = lov.get("policy_name")
+            old_prefix = None
+            if isinstance(old_name, str) and existing.subject_display.startswith(f"{old_name} :: "):
+                old_prefix = _fail_message(
+                    old_name,
+                    lov.get("framework", policy.framework),
+                    target.kind,
+                    existing.subject_display[len(old_name) + 4 :],
+                )
+            if old_prefix is not None and existing.message.startswith(old_prefix):
+                existing.message = (
+                    _fail_message(policy.name, policy.framework, target.kind, target.display)
+                    + existing.message[len(old_prefix) :]
+                )
+            else:
+                existing.message = message
+            existing.subject_display = subject_display
+            existing.last_observed_value = {
+                **lov,
+                "policy_name": policy.name,
+                "framework": policy.framework,
+            }
         return
+    if (
+        previous_status == STATUS_FAIL
+        and not rewired
+        and not await _last_event_cleared_by_engine(db, rule_id=rule.id, subject_id=subject_id)
+    ):
+        return  # already failing — don't re-page
 
     targets = await audit_forward._load_targets()  # noqa: SLF001
-    message = (
-        f"Conformity policy {policy.name!r} ({policy.framework}) "
-        f"newly failing on {target.kind} {target.display}: {outcome.detail}"
-    )
     event = AlertEvent(
         rule_id=rule.id,
         subject_type="conformity",
         subject_id=subject_id,
-        subject_display=f"{policy.name} :: {target.display}",
+        subject_display=subject_display,
         severity=policy.severity,
         message=message,
         fired_at=now,

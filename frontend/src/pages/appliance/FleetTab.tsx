@@ -1,7 +1,7 @@
 import { copyOrAlert } from "@/lib/clipboard";
 import { countNoun } from "@/lib/count-noun";
 import { Fragment, useEffect, useMemo, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, Navigate } from "react-router-dom";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { usePermissions } from "@/hooks/usePermissions";
@@ -50,7 +50,10 @@ import {
   type SchemaRollbackCheck,
   formatApiError,
 } from "@/lib/api";
-import { schemaRollbackRefusal } from "@/lib/schema-rollback";
+import {
+  schemaRollbackAckLabel,
+  schemaRollbackRefusal,
+} from "@/lib/schema-rollback";
 import {
   hostUpgradeActivity,
   upgradeAlreadyStartedRefusal,
@@ -58,6 +61,8 @@ import {
 import { Modal } from "@/components/ui/modal";
 import { HeaderButton } from "@/components/ui/header-button";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
+import { CaKeyUnreadableNotice } from "./CaKeyUnreadableNotice";
+import { caKeyUnreadable } from "./caKeyUnreadable";
 import { ReauthFields } from "@/components/ReauthFields";
 import { useSessionState } from "@/lib/useSessionState";
 import { safeLocalStorage } from "@/lib/safeStorage";
@@ -87,7 +92,7 @@ import { SyslogTab } from "./SyslogTab";
 import { UpgradeDirectionNotice } from "./UpgradeDirectionNotice";
 import { UpgradeImagesTable } from "./UpgradeImagesTable";
 // #404 — these three moved out of the top-level tab bar into this sidebar.
-import { CertificatesTab } from "./CertificatesTab";
+import { WebUiCertificateCard } from "./WebUiCertificateCard";
 import { ClusterUpgradeTab } from "./ClusterUpgradeTab";
 import { ReleasesTab } from "./ReleasesTab";
 import { FormError } from "@/components/ui/form-error";
@@ -938,8 +943,16 @@ export function FleetTab({
   );
   const [vipDismissAck, setVipDismissAck] = useState(false);
 
+  // #5169 — the coded "CA key unreadable" refusal from Approve or Re-key,
+  // kept after the Re-key dialog closes (which resets that mutation) so the
+  // notice and its Regenerate action stay on the page.
+  const [caKeyError, setCaKeyError] = useState<unknown>(null);
+  const rememberCaKeyError = (err: unknown) => {
+    if (caKeyUnreadable(err)) setCaKeyError(err);
+  };
   const approve = useMutation({
     mutationFn: (id: string) => applianceApprovalApi.approve(id),
+    onError: rememberCaKeyError,
     onSuccess: (row) => {
       qc.invalidateQueries({ queryKey: ["appliance", "fleet"] });
       // Refresh the open drilldown with the updated row so the
@@ -1027,6 +1040,7 @@ export function FleetTab({
   });
   const rekey = useMutation({
     mutationFn: (id: string) => applianceApprovalApi.rekey(id),
+    onError: rememberCaKeyError,
     onSuccess: (row) => {
       qc.invalidateQueries({ queryKey: ["appliance", "fleet"] });
       setRekeyTarget(null);
@@ -1137,7 +1151,7 @@ export function FleetTab({
             </div>
           </div>
         </div>
-        {canReadCertStore && <CertificatesTab />}
+        {canReadCertStore && <WebUiCertificateCard />}
       </div>
     );
   }
@@ -1200,16 +1214,19 @@ export function FleetTab({
           summary: "GitHub import or air-gap .raw.xz upload.",
         },
         // #404 — Web UI Certificate moved here from a top-level tab.
-        // #3061 — the certificate store is on every install type (DoT / DoH
-        // pick from it); only the Web UI activation is appliance-specific, so
-        // off-appliance the entry is the store-only view.
-        {
-          key: "web-ui-certificate" as const,
-          label: isApplianceHost ? "Web UI Certificate" : "TLS certificates",
-          summary: isApplianceHost
-            ? "TLS upload / CSR / Let's Encrypt."
-            : "Certificate store: upload / CSR / Let's Encrypt.",
-        },
+        // #5071 — the store itself is the top-level Certificates page (it
+        // serves every install type); only the served-cert card stays here,
+        // and only an appliance has a served cert.
+        ...(isApplianceHost
+          ? [
+              {
+                key: "web-ui-certificate" as const,
+                label: "Web UI Certificate",
+                summary:
+                  "The served certificate; the store is on Certificates.",
+              },
+            ]
+          : []),
       ],
     },
     {
@@ -1360,7 +1377,12 @@ export function FleetTab({
           )}
 
           {/* #404 — Web UI Certificate, moved from a top-level tab. */}
-          {view === "web-ui-certificate" && <CertificatesTab />}
+          {view === "web-ui-certificate" &&
+            (isApplianceHost ? (
+              <WebUiCertificateCard />
+            ) : (
+              <Navigate to="/admin/certificates" replace />
+            ))}
 
           {view === "lldp" && (
             <div>
@@ -1593,6 +1615,14 @@ export function FleetTab({
                   </div>
                 </div>
               )}
+
+              <CaKeyUnreadableNotice
+                error={caKeyError}
+                isSuperadmin={isSuperadmin}
+                onRegenerated={() =>
+                  qc.invalidateQueries({ queryKey: ["appliance", "fleet"] })
+                }
+              />
 
               {error ? (
                 <div
@@ -2050,7 +2080,8 @@ export function ReplacementCodeModal({
           </div>
           <p className="text-xs text-muted-foreground">
             Expires {new Date(result.pairing_expires_at).toLocaleString()}.
-            Shown once — regenerate from the Pairing tab if you lose it.
+            Shown once — regenerate from Appliance → Fleet → Pairing codes if
+            you lose it.
           </p>
           <div className="flex justify-end">
             <button
@@ -2065,6 +2096,48 @@ export function ReplacementCodeModal({
       </Modal>
       {guard.confirm}
     </>
+  );
+}
+
+// The supervisor mTLS cert is renewed automatically on a heartbeat once it is
+// inside SUPERVISOR_CERT_RENEWAL_DAYS (#5175), and also once it has expired,
+// since the heartbeat falls back to the appliance's session token. Still
+// inside the window, or expired, means the appliance is not heartbeating (or
+// the CA cannot sign), so warn. Re-key does not help an expired one that has
+// lost its session token too: nothing can reach it, it has to register again.
+export const SUPERVISOR_CERT_RENEWAL_DAYS = 30;
+
+export function SupervisorCertChip({ iso }: { iso: string }) {
+  const expiresAt = new Date(iso);
+  const remainingMs = expiresAt.getTime() - Date.now();
+  const days = Math.floor(remainingMs / 86_400_000);
+  let cls: string;
+  let label: string;
+  let title = `Supervisor certificate expires ${expiresAt.toLocaleString()}`;
+  if (remainingMs < 0) {
+    cls = "bg-rose-500/10 text-rose-700 dark:text-rose-300";
+    label = `expired ${-days}d ago`;
+    title +=
+      ". It renews on the appliance's next heartbeat. If the supervisor logs supervisor_cert_expired, it has no valid session token either: revoke the appliance so it registers again.";
+  } else if (remainingMs <= SUPERVISOR_CERT_RENEWAL_DAYS * 86_400_000) {
+    cls = "bg-amber-500/10 text-amber-700 dark:text-amber-300";
+    label = `renewal due · ${days}d`;
+    title +=
+      ". Renews automatically on the next heartbeat; if this persists the appliance is not heartbeating.";
+  } else {
+    cls = "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+    label = `${days}d remaining`;
+  }
+  return (
+    <span
+      className={cn(
+        "whitespace-nowrap rounded-full px-1.5 py-0.5 font-mono text-[10px]",
+        cls,
+      )}
+      title={title}
+    >
+      {label}
+    </span>
   );
 }
 
@@ -2329,6 +2402,7 @@ function ApplianceTableSection({
                 <th className="px-4 py-3 text-left font-medium">Slots</th>
                 <th className="px-4 py-3 text-left font-medium">Fingerprint</th>
                 <th className="px-4 py-3 text-left font-medium">Paired</th>
+                <th className="px-4 py-3 text-left font-medium">Cert</th>
                 <th className="px-4 py-3 text-left font-medium">Last seen</th>
                 <th className="px-4 py-3 text-right font-medium">Actions</th>
               </tr>
@@ -2528,6 +2602,14 @@ export function ApplianceTableRow({
         {row.paired_from_ip && (
           <div className="font-mono">{row.paired_from_ip}</div>
         )}
+      </td>
+      <td className="px-4 py-3 text-xs">
+        {row.state === "approved" && row.cert_expires_at ? (
+          <SupervisorCertChip iso={row.cert_expires_at} />
+        ) : (
+          <span className="text-muted-foreground">—</span>
+        )}
+        {row.state === "approved" && <K3sCertCell row={row} />}
       </td>
       <td className="px-4 py-3 text-xs text-muted-foreground">
         {relativeTime(row.last_seen_at)}
@@ -2917,10 +2999,16 @@ export function ApplianceDrilldownModal({
               </dd>
               <dt className="text-muted-foreground">Expires</dt>
               <dd>
-                {row.cert_expires_at
-                  ? new Date(row.cert_expires_at).toLocaleString()
-                  : "—"}
+                {row.cert_expires_at ? (
+                  <>
+                    {new Date(row.cert_expires_at).toLocaleString()}{" "}
+                    <SupervisorCertChip iso={row.cert_expires_at} />
+                  </>
+                ) : (
+                  "—"
+                )}
               </dd>
+              <K3sCertDetailRows row={row} />
             </dl>
           </div>
         )}
@@ -4837,12 +4925,53 @@ export function PodLogsModal({
   );
 }
 
-// Issue #183 Phase 6 — cert-expiry chip. Colour scales with
+// #5368 — the k3s certificate expiry next to the supervisor one, in the Fleet
+// table's Cert column and in the drawer's Certificate block.
+export function K3sCertCell({ row }: { row: ApplianceRow }) {
+  if (!row.k3s_api_cert_expires_at) return null;
+  return (
+    <div className="mt-1 flex items-center gap-1">
+      <span className="text-[10px] text-muted-foreground">k3s</span>
+      <CertExpiryChip iso={row.k3s_api_cert_expires_at} />
+    </div>
+  );
+}
+
+export function K3sCertDetailRows({ row }: { row: ApplianceRow }) {
+  if (!row.k3s_api_cert_expires_at) return null;
+  return (
+    <>
+      <dt className="text-muted-foreground">k3s API cert</dt>
+      <dd>
+        {new Date(row.k3s_api_cert_expires_at).toLocaleString()}{" "}
+        <CertExpiryChip iso={row.k3s_api_cert_expires_at} />
+        {row.k3s_cert_rotate_requested_at && (
+          <span className="ml-2 text-[11px] text-muted-foreground">
+            renewal in progress
+          </span>
+        )}
+        {row.k3s_cert_rotate_last_error && (
+          <div
+            role="alert"
+            className="mt-1 text-[11px] text-rose-700 dark:text-rose-300"
+          >
+            Last renewal attempt failed:{" "}
+            <span className="font-mono">{row.k3s_cert_rotate_last_error}</span>.
+            It is retried automatically.
+          </div>
+        )}
+      </dd>
+    </>
+  );
+}
+
+// Issue #183 Phase 6 — k3s cert-expiry chip. Colour scales with
 // days-remaining: emerald > 30 d, amber 7-30 d, rose < 7 d, red on
-// already-expired. k3s rotates the cert automatically on
-// k3s.service restart so the red state is rarely reachable in
-// practice.
-function CertExpiryChip({ iso }: { iso: string }) {
+// already-expired. k3s only renews its one-year certificates when it
+// starts, so since #5368 the control plane has the supervisor renew them
+// automatically from 60 days out: amber / rose here mean that did not
+// happen (the node's last failure is shown beside it in the drawer).
+export function CertExpiryChip({ iso }: { iso: string }) {
   const expiresAt = new Date(iso);
   const now = new Date();
   const days = Math.floor(
@@ -4866,7 +4995,7 @@ function CertExpiryChip({ iso }: { iso: string }) {
   return (
     <span
       className={cn("rounded-full px-1.5 py-0.5 font-mono text-[10px]", cls)}
-      title={`k3s API server cert expires ${expiresAt.toLocaleString()}`}
+      title={`k3s API server certificate expires ${expiresAt.toLocaleString()}. Renewed automatically once it is within 60 days.`}
     >
       {label}
     </span>
@@ -6436,6 +6565,7 @@ function ApplianceOsUpgradeSection({
           <div className="flex gap-1 text-xs">
             <button
               type="button"
+              aria-pressed={sourceKind === "uploaded"}
               onClick={() => setSourceKind("uploaded")}
               className={cn(
                 "rounded-md border px-2 py-1",
@@ -6448,6 +6578,7 @@ function ApplianceOsUpgradeSection({
             </button>
             <button
               type="button"
+              aria-pressed={sourceKind === "url"}
               onClick={() => setSourceKind("url")}
               className={cn(
                 "rounded-md border px-2 py-1",
@@ -6648,12 +6779,10 @@ function ApplianceOsUpgradeSection({
                   {schemaRefusal.check.target_head ?? "unknown"}
                 </dd>
               </dl>
-              <p className="mt-2 text-xs text-muted-foreground">
-                The database stays on <code>/var</code> when the slot changes.
-                Proceed only if you will restore a copy of the database taken
-                before the upgrade; otherwise the control plane on{" "}
-                <strong>{row.hostname}</strong> will not start.
-              </p>
+              <SchemaRollbackWayBack
+                check={schemaRefusal.check}
+                hostname={row.hostname}
+              />
             </>
           }
           confirmLabel="Proceed anyway"
@@ -6664,10 +6793,50 @@ function ApplianceOsUpgradeSection({
             proceed();
           }}
           onClose={() => setSchemaRefusal(null)}
-          requireCheckboxLabel="I will restore a pre-upgrade copy of the database"
+          requireCheckboxLabel={schemaRollbackAckLabel(schemaRefusal.check)}
         />
       )}
     </div>
+  );
+}
+
+// #5357 — what the schema-rollback confirmation tells the operator about the
+// way back (the checkbox wording lives in lib/schema-rollback.ts).
+export function SchemaRollbackWayBack({
+  check,
+  hostname,
+}: {
+  check: SchemaRollbackCheck;
+  hostname: string;
+}) {
+  return (
+    <>
+      <p className="mt-2 text-xs text-muted-foreground">
+        The database stays on <code>/var</code> when the slot changes, and a
+        restore of a backup is refused while the host and the console run
+        different releases.
+      </p>
+      {check.pre_upgrade_snapshot ? (
+        <p className="mt-2 text-xs text-muted-foreground">
+          The way back is the pre-upgrade snapshot&apos;s put-back (
+          <code>POST /api/v1/backup/pre-upgrade-snapshot/put-back</code>
+          ), confirmed with the filename{" "}
+          <code className="break-all">
+            {check.pre_upgrade_snapshot.filename}
+          </code>
+          . Everything changed after{" "}
+          {check.pre_upgrade_snapshot.created_at ?? "the snapshot was taken"} is
+          lost.
+        </p>
+      ) : (
+        <p className="mt-2 text-xs text-muted-foreground">
+          No pre-upgrade snapshot goes back to this release. Boot the newer
+          release again and restore there, or reinstall the older release and
+          restore its own backup; otherwise the control plane on{" "}
+          <strong>{hostname}</strong> will not start.
+        </p>
+      )}
+    </>
   );
 }
 

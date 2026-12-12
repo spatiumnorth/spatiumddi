@@ -339,6 +339,7 @@ them:
 | Key | Default | Description |
 |-----|---------|-------------|
 | `api.replicas` | `2` | The api's count while `api.autoscaling.enabled` is `false`. With the autoscaler on (the default) the chart renders no count and the HPA alone sets it (#3111) |
+| `api.podDisruptionBudget.enabled` / `.maxUnavailable` (and `worker.…`, `frontend.…`) | `true` / `1` | #1250 — a PDB per replicated workload, so a drain cannot evict every pod at once. `maxUnavailable`, never `minAvailable`, so a drain always progresses; rendered only while the workload can run more than one pod (the api counts its `autoscaling.minReplicas`). Beat is a singleton and has none |
 | `api.service.type` | `ClusterIP` |  |
 | `api.service.port` | `8000` |  |
 | `api.service.trafficDistribution` | `""` | #1805 — `""` renders no field (kube-proxy spreads every caller over every api pod). `PreferSameNode` keeps each node's in-cluster callers (the supervisor, the DNS/DHCP agents, the frontend's `/api` proxy) on the api pod on their own node while it is ready, so a lost node's api pod cannot hold their requests. The appliance sets it (firstboot's `spatium-control` values and the supervisor's HelmChartConfig), where every control-plane node runs one api pod. Elsewhere it pins a node's callers to the one api pod on that node, which can leave the others idle and the HPA reacting late. Rendered on Kubernetes 1.34+ |
@@ -389,7 +390,7 @@ subcharts verbatim — any option those charts accept works here. See:
 | `dnsAgents.agentKey.existingSecret` | `""` | Carries `DNS_AGENT_KEY` (shared between flavors). Unset (and no `value`) = the chart generates `<fullname>-agent-keys` once and keeps it across upgrades (#4648); the api and worker always get the key, so appliance agent nodes can join with no in-cluster agents |
 | `dnsAgents.prefixWithFullname` | `false` | #3209 — name the StatefulSet and Services `<fullname>-dns-<flavor>-<name>` instead of `dns-<flavor>-<name>`. Flipping it on a live install recreates the StatefulSet with new PVCs; see [upgrade note](#agent-object-names-3209) |
 | `dnsAgents.storageClass` | `""` | #3206 — StorageClass of both claims (`agent-state`, `dns-state`); unset = cluster default. Per server: `servers[].storageClass`. Setting it on an existing install needs a one-off step: [see below](#adopting-storageclass-on-an-existing-install) |
-| `dnsAgents.servers` | `[]` | One entry → one StatefulSet + Services. `flavor: bind9` (default), `powerdns`, or `technitium` |
+| `dnsAgents.servers` | `[]` | One entry → one StatefulSet + Services. `flavor: bind9` (default), `powerdns`, or `technitium`. `replicas: N` (#4175, default 1) runs N agents from the entry, each registering as its own server; with `requiredAntiAffinity`, `topologySpreadConstraints`, `podDisruptionBudget` (replicas > 1 only) and `groupLabel`. See `docs/deployment/KUBERNETES.md` section 3. DHCP entries accept `replicas: 1` only |
 | `dhcpAgents.enabled` | `false` |  |
 | `dhcpAgents.image.repository` | `ghcr.io/spatiumnorth/dhcp-kea` |  |
 | `dhcpAgents.agentKey.existingSecret` | `""` | Carries `SPATIUM_AGENT_KEY`; unset = chart-generated, as for `dnsAgents.agentKey.existingSecret` (#4648) |

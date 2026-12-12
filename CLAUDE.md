@@ -47,7 +47,7 @@ Always read the relevant spec doc(s) before writing code for a feature area.
 | `docs/features/ACME.md` | ACME DNS-01 provider — acme-dns-compatible HTTP surface for LE / public-CA cert issuance |
 | `docs/features/INTEGRATIONS.md` | Read-only Kubernetes + Docker mirror integrations; setup, semantics, dashboard surface |
 | `docs/features/MIGRATION.md` | One-shot importers — DNS (BIND9 / Windows DNS / PowerDNS / Technitium) + DHCP (Kea / Windows DHCP / ISC dhcpd.conf) + NetBox → IPAM, into native rows; preview → commit, provenance, IPAM linkage. Also the **Windows → SpatiumDDI cutover** (#756), which is *not* an importer — parity → parallel run → per-item switch + rollback → decommission |
-| `docs/features/LOOKING_GLASS.md` | BGP Looking Glass — receive-only GoBGP collector peering with operator routers; Sessions + Routes grid, IPAM/ASN/VRF linkage at ingest, `bgp_lg_*` alerts, as-path Query tab + collector-vantage tools; distinct from the #527 public-table hijack monitor. The MetalLB BGP-mode VIP advertiser (#566 D1) ships alongside it, opt-in (`bgp.enabled=false`, `frrk8s.enabled=false` by default; enabling pulls in FRRouting / GPL-2.0) |
+| `docs/features/LOOKING_GLASS.md` | BGP Looking Glass — receive-only GoBGP collector peering with operator routers; Sessions + Routes grid, IPAM/ASN/VRF linkage at ingest, `bgp_lg_*` alerts, as-path Query tab + collector-vantage tools; distinct from the #527 public-table hijack monitor. The MetalLB BGP-mode VIP advertiser (#566 D1) ships alongside it, opt-in (`bgp.enabled=false`, `frrk8s.external=false` by default; enabling pulls in FRRouting / GPL-2.0) |
 | `docs/features/VERTICALS.md` | Vertical network awareness — AV-over-IP (Dante / AES67 / SMPTE 2110) flow descriptors + reserved multicast ranges, BACnet/IP device-instance registry + BBMD conformity, Industrial-OT device inventory + Purdue zoning, DICOM AE Title registry + peer-association map. Four default-on Network feature modules (`network.av` / `network.bacnet` / `network.ot` / `network.dicom`); registry + conformity only, no network probing (and why each discovery phase is deferred). Also the un-gated fragile-device `do_not_probe` flag (#722) that suppresses SpatiumDDI's own active probes |
 | `docs/features/E911.md` | E911 dispatchable location — SpatiumDDI as a Location Information Server. Emergency Response Locations as the 31 separate RFC 5139 civic elements, bindings from switch port / subnet / VLAN / device to an ERL at a **fixed** precedence, and a resolver whose load-bearing rule is that a stale precise answer is worse than a fresh coarse one. RAY BAUM'S Act §506 puts the duty on the enterprise; this is a location *source* only — no call routing, no ALI upload, no PSAP, and it never asserts an address is valid on its own say-so |
 | `docs/features/COPILOT.md` | Operator Copilot reference — provider failover, per-provider system prompt + tool allowlist, the tool registry by category, MCP HTTP endpoint, chat surface, reliability guards (dedup loop guard, tool-not-found correction), token / cost caps, Ollama self-host |
@@ -253,10 +253,11 @@ write surface, not a read-only pull mirror.
 - ✅ [**NetBox read-only import (one-shot)**](docs/SHIPPED.md#issue-36) (#36) — shipped `2026.06.28-1`: One-shot migration importer (not a continuous reconciler): live-pulls prefixes / addresses / VRFs /…
 - ✅ [**Cloud connectors — unified "Cloud" integration with per-provider picker (Azure / AWS / GCP)**](docs/SHIPPED.md#issue-37) (#37) — shipped `2026.06.04-1`: Part A: read-only infra mirror (cloud_endpoint + AWS/Azure/GCP connectors → IPBlock/Subnet/IPAddress…
 - ⬜ [**Load balancer family (F5 BIG-IP, HAProxy, nginx, KEMP, A10, Citrix ADC)**](https://github.com/spatiumnorth/spatiumddi/issues/38)
-- **VMware vCenter / ESXi.** Bigger enterprise audience, but
-  vCenter's SOAP-heavy + licensed API makes it a significantly
-  bigger dev effort than the tier 1 candidates. Revisit only if
-  a deployment specifically needs it.
+- 🟡 [**VMware vSphere (vCenter 7.0 U2+)**](https://github.com/spatiumnorth/spatiumddi/issues/4740) (#4740) — read-only mirror of
+  VM guest addresses (VMware Tools through the vSphere Automation REST API — no SOAP) and ESXi
+  hosts named by IP into IPAM, behind the default-off `integrations.vsphere` module. **Still
+  open:** creating subnets from guest prefix lengths, ESXi management addresses that are not the
+  inventory name, VM-level DNS.
 - **SNMP device polling** as an integration. Already tracked as
   its own line item above (IPAM ARP discovery); belongs with
   ping-sweep / ARP-scan, not the read-only integration shelf.

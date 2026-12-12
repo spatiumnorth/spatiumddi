@@ -41,6 +41,8 @@ _MANIFEST = _REPO_ROOT / ".github" / "scripts" / "ci-backend-must-run.txt"
 # declaring only one of them would leave the other manifest prefix looking
 # unnecessary, which is the drift this guard exists to prevent.
 _KNOWN_REPO_ROOT_READS: dict[str, str | tuple[str, ...]] = {
+    # #1253: the safe-DDL rules live in the migration linter itself.
+    "test_migration_safety_1253.py": "scripts/lint_migrations.py",
     "test_grafana_dashboards.py": "charts/spatiumddi/dashboards/spatiumddi-overview.json",
     "test_spatium_console.py": "appliance/mkosi.extra/usr/local/bin/spatium-console",
     "test_appliance_join_auto_retry.py": (
@@ -127,6 +129,7 @@ _KNOWN_REPO_ROOT_READS: dict[str, str | tuple[str, ...]] = {
     "test_caa_helper_parity.py": ("agent/dns/spatium_dns_agent/drivers/_caa.py"),
     # #1765 — the BIND address-match translator is duplicated in the agent.
     "test_technitium_acl_parity.py": ("agent/dns/spatium_dns_agent/drivers/technitium.py"),
+    "test_technitium_apex_parity_1774.py": ("agent/dns/spatium_dns_agent/drivers/technitium.py"),
     # #2121 — the forward-zone transport helper is duplicated, whole, in the
     # agent; covered by the agent/dns/spatium_dns_agent/ carve-out.
     "test_zone_forward_transport.py": ("agent/dns/spatium_dns_agent/drivers/_forwarders.py"),

@@ -154,7 +154,7 @@ const subnet = {
 
 describe("Edit modals' Danger zone and delete steps", () => {
   async function walk(openLabel: RegExp) {
-    fireEvent.click(await screen.findByRole("button", { name: "Danger zone" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Danger zone" }));
     let said = words(topDialog());
     expectNamesSuperadmin(said);
     fireEvent.click(screen.getByRole("button", { name: openLabel }));

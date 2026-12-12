@@ -45,7 +45,7 @@ const createPool = vi.fn((_g: string, _z: string, data: unknown) =>
   Promise.resolve({ id: "pool-1", ...(data as object) }),
 );
 const updatePool = vi.fn((_id: string, data: unknown) =>
-  Promise.resolve({ ...STORED, ...(data as object) }),
+  Promise.resolve({ ...STORED, ...((data as { pool: object }).pool ?? {}) }),
 );
 
 vi.mock("@/lib/api", async () => {
@@ -56,7 +56,7 @@ vi.mock("@/lib/api", async () => {
       ...actual.dnsApi,
       createPool: (g: string, z: string, data: unknown) =>
         createPool(g, z, data),
-      updatePool: (id: string, data: unknown) => updatePool(id, data),
+      editPool: (id: string, data: unknown) => updatePool(id, data),
       getPool: () => Promise.resolve(STORED),
     },
     sitesApi: {
@@ -125,7 +125,9 @@ describe("edit pool Target port (#4307)", () => {
     fireEvent.change(field("Name"), { target: { value: "web2" } });
     save();
     await waitFor(() => expect(updatePool).toHaveBeenCalledTimes(1));
-    expect(updatePool.mock.calls[0][1]).toEqual({ name: "web2" });
+    expect((updatePool.mock.calls[0][1] as { pool: object }).pool).toEqual({
+      name: "web2",
+    });
   });
 
   it("sends a port the operator typed", async () => {
@@ -134,7 +136,9 @@ describe("edit pool Target port (#4307)", () => {
     fireEvent.change(field("Target port"), { target: { value: "8443" } });
     save();
     await waitFor(() => expect(updatePool).toHaveBeenCalledTimes(1));
-    expect(updatePool.mock.calls[0][1]).toEqual({ hc_target_port: 8443 });
+    expect((updatePool.mock.calls[0][1] as { pool: object }).pool).toEqual({
+      hc_target_port: 8443,
+    });
   });
 
   it("sends null when a stored port is cleared", async () => {
@@ -144,7 +148,9 @@ describe("edit pool Target port (#4307)", () => {
     fireEvent.change(field("Target port"), { target: { value: "" } });
     save();
     await waitFor(() => expect(updatePool).toHaveBeenCalledTimes(1));
-    expect(updatePool.mock.calls[0][1]).toEqual({ hc_target_port: null });
+    expect((updatePool.mock.calls[0][1] as { pool: object }).pool).toEqual({
+      hc_target_port: null,
+    });
   });
 });
 

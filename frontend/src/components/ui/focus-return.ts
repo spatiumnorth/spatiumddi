@@ -117,11 +117,14 @@ const WATCH_MS = 5000;
  * focus has not already been placed elsewhere in the page), or
  * the one chosen leaves the page within a few seconds (the list refetch that
  * removes the deleted row's own button), and focus has then fallen to the
- * body, move it to the first usable successor instead.
+ * body, move it to the first usable successor instead. With `settled` (the
+ * request whose answer removes the target), those few seconds count from
+ * when it settles, not from now: a slow answer still hands focus on (#5208).
  */
 export function returnFocus(
   targets: (HTMLElement | null | undefined)[],
   successors: FocusSuccessor[],
+  settled?: PromiseLike<unknown>,
 ): void {
   const target = targets.find(usable);
   if (target) focusProgrammatic(target);
@@ -130,14 +133,21 @@ export function returnFocus(
     // item, a card's Delete, #4221). The watcher acts only if the target
     // leaves the page and focus falls to the body.
     if (typeof MutationObserver === "undefined") return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let done = false;
     const obs = new MutationObserver(() => {
       if (target.isConnected) return;
       obs.disconnect();
+      done = true;
       clearTimeout(timer);
       const a = document.activeElement;
       if (!a || a === document.body) focusSuccessor(successors);
     });
-    const timer = setTimeout(() => obs.disconnect(), WATCH_MS);
+    const arm = () => {
+      if (!done) timer = setTimeout(() => obs.disconnect(), WATCH_MS);
+    };
+    if (settled) settled.then(arm, arm);
+    else arm();
     obs.observe(document.body, { childList: true, subtree: true });
     return;
   }
@@ -157,11 +167,14 @@ export function returnFocus(
  * page body (#4862). Call it from the click handler, BEFORE the state setter
  * that unmounts the control. Focus goes to the nearest table's check box
  * (its select-all), then the table, then the usual fallbacks; pass
- * `preferred` to name a better successor (a filter's textbox).
+ * `preferred` to name a better successor (a filter's textbox), and
+ * `settled` when the control goes only once a request answers (a bulk
+ * delete whose success clears the selection, #5208).
  */
 export function handOffFocusOnRemove(
   from: Element | null | undefined,
   preferred?: FocusSuccessor,
+  settled?: PromiseLike<unknown>,
 ): void {
   if (!(from instanceof HTMLElement)) return;
   // Resolved now: once `from` is gone, so is the bar around it, and walking
@@ -187,6 +200,7 @@ export function handOffFocusOnRemove(
       () => table,
       ...captureSuccessors(from),
     ],
+    settled,
   );
 }
 

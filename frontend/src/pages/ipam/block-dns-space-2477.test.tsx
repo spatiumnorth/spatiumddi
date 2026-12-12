@@ -124,7 +124,7 @@ async function openDnsTab(b: IPBlock) {
   );
   answer("ipamApi", "getBlock", () => Promise.resolve(b));
   open(<EditBlockModal block={b} onClose={() => {}} />);
-  fireEvent.click(await screen.findByRole("button", { name: "DNS" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "DNS" }));
 }
 
 describe("Edit IP Block's DNS tab (#2477)", () => {

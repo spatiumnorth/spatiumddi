@@ -3,7 +3,7 @@
      preserveAspectRatio="xMidYMid meet"
      font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
   <title>IPAM block and subnet tree — worked example</title>
-  <desc>The Corporate IP space holds a 10.0.0.0/8 block at 42 percent utilization, which nests HQ and Branch Office /16 blocks with their VLAN-tagged subnets, alongside a separate 172.16.0.0/12 DMZ block.</desc>
+  <desc>The Corporate IP space holds a 10.0.0.0/8 block, which nests HQ and Branch Office /16 blocks with their subnets, each subnet row ending in a utilization dot, alongside a separate 172.16.0.0/12 DMZ block.</desc>
 
   <defs>
     <linearGradient id="ipame-surface" x1="0" y1="0" x2="0" y2="1">
@@ -13,7 +13,7 @@
   </defs>
 
   <text x="32" y="36" font-size="18" font-weight="600" fill="#0f172a">IPAM tree — worked example</text>
-  <text x="32" y="58" font-size="12" fill="#475569">Blocks nest inside blocks; subnets are the leaves. Blocks can show a rolled-up utilization bar; subnets carry their VLAN.</text>
+  <text x="32" y="58" font-size="12" fill="#475569">Blocks nest inside blocks; subnets are the leaves. Each subnet row ends in a utilization dot (hover it for the percentage).</text>
 
   <rect x="32" y="72" width="856" height="480" rx="16" fill="url(#ipame-surface)" stroke="#94a3b8" stroke-width="1.5"/>
 
@@ -42,14 +42,11 @@
   <text x="214" y="116" text-anchor="middle" font-size="11" font-weight="600" fill="#ffffff">IPSpace</text>
 
   <!-- 10.0.0.0/8 -->
-  <rect x="88" y="137" width="404" height="30" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <rect x="88" y="137" width="208" height="30" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
   <text x="100" y="156" font-size="13" font-weight="600" fill="#0f172a"
         font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace">10.0.0.0/8</text>
   <rect x="216" y="143" width="68" height="18" rx="9" fill="#ede9fe"/>
   <text x="250" y="156" text-anchor="middle" font-size="11" font-weight="600" fill="#6d28d9">IPBlock</text>
-  <rect x="296" y="148" width="110" height="8" rx="4" fill="#e2e8f0"/>
-  <rect x="296" y="148" width="46" height="8" rx="4" fill="#10b981"/>
-  <text x="418" y="156" font-size="11" font-weight="600" fill="#334155">42% used</text>
 
   <!-- 10.0.0.0/16 — HQ -->
   <rect x="124" y="177" width="260" height="30" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
@@ -66,8 +63,7 @@
   <rect x="288" y="223" width="68" height="18" rx="9" fill="#cffafe"/>
   <text x="322" y="236" text-anchor="middle" font-size="11" font-weight="600" fill="#0e7490">Subnet</text>
   <text x="368" y="236" font-size="11" fill="#475569">Servers</text>
-  <rect x="476" y="223" width="76" height="18" rx="9" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="514" y="236" text-anchor="middle" font-size="11" font-weight="600" fill="#475569">VLAN 10</text>
+  <circle cx="540" cy="232" r="5" fill="#10b981"/>
 
   <!-- 10.0.2.0/24 — Workstations -->
   <rect x="160" y="257" width="404" height="30" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
@@ -76,8 +72,7 @@
   <rect x="288" y="263" width="68" height="18" rx="9" fill="#cffafe"/>
   <text x="322" y="276" text-anchor="middle" font-size="11" font-weight="600" fill="#0e7490">Subnet</text>
   <text x="368" y="276" font-size="11" fill="#475569">Workstations</text>
-  <rect x="476" y="263" width="76" height="18" rx="9" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="514" y="276" text-anchor="middle" font-size="11" font-weight="600" fill="#475569">VLAN 20</text>
+  <circle cx="540" cy="272" r="5" fill="#f59e0b"/>
 
   <!-- 10.0.3.0/24 — VoIP -->
   <rect x="160" y="297" width="404" height="30" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
@@ -86,8 +81,7 @@
   <rect x="288" y="303" width="68" height="18" rx="9" fill="#cffafe"/>
   <text x="322" y="316" text-anchor="middle" font-size="11" font-weight="600" fill="#0e7490">Subnet</text>
   <text x="368" y="316" font-size="11" fill="#475569">VoIP</text>
-  <rect x="476" y="303" width="76" height="18" rx="9" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="514" y="316" text-anchor="middle" font-size="11" font-weight="600" fill="#475569">VLAN 30</text>
+  <circle cx="540" cy="312" r="5" fill="#10b981"/>
 
   <!-- 10.1.0.0/16 — Branch Office -->
   <rect x="124" y="337" width="296" height="30" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
@@ -104,8 +98,7 @@
   <rect x="288" y="383" width="68" height="18" rx="9" fill="#cffafe"/>
   <text x="322" y="396" text-anchor="middle" font-size="11" font-weight="600" fill="#0e7490">Subnet</text>
   <text x="368" y="396" font-size="11" fill="#475569">Branch LAN</text>
-  <rect x="476" y="383" width="76" height="18" rx="9" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="514" y="396" text-anchor="middle" font-size="11" font-weight="600" fill="#475569">VLAN 100</text>
+  <circle cx="540" cy="392" r="5" fill="#ef4444"/>
 
   <!-- 172.16.0.0/12 — DMZ -->
   <rect x="88" y="417" width="256" height="30" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
@@ -116,20 +109,21 @@
   <text x="296" y="436" font-size="11" fill="#475569">DMZ</text>
 
   <!-- 172.16.0.0/24 — Public Services -->
-  <rect x="124" y="457" width="304" height="30" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <rect x="124" y="457" width="332" height="30" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
   <text x="136" y="476" font-size="13" font-weight="600" fill="#0f172a"
         font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace">172.16.0.0/24</text>
   <rect x="252" y="463" width="68" height="18" rx="9" fill="#cffafe"/>
   <text x="286" y="476" text-anchor="middle" font-size="11" font-weight="600" fill="#0e7490">Subnet</text>
   <text x="332" y="476" font-size="11" fill="#475569">Public Services</text>
+  <circle cx="440" cy="472" r="5" fill="#10b981"/>
 
   <!-- legend -->
   <path d="M 52 508 H 868" stroke="#cbd5e1" stroke-width="1.5"/>
-  <text x="52" y="532" font-size="11" fill="#475569">Bar colour (default thresholds):</text>
-  <rect x="268" y="524" width="18" height="8" rx="4" fill="#10b981"/>
+  <text x="52" y="532" font-size="11" fill="#475569">Dot colour (default thresholds):</text>
+  <circle cx="277" cy="528" r="5" fill="#10b981"/>
   <text x="294" y="532" font-size="11" fill="#475569">&lt; 80%</text>
-  <rect x="346" y="524" width="18" height="8" rx="4" fill="#f59e0b"/>
+  <circle cx="355" cy="528" r="5" fill="#f59e0b"/>
   <text x="372" y="532" font-size="11" fill="#475569">80–95%</text>
-  <rect x="436" y="524" width="18" height="8" rx="4" fill="#ef4444"/>
+  <circle cx="445" cy="528" r="5" fill="#ef4444"/>
   <text x="462" y="532" font-size="11" fill="#475569">≥ 95%</text>
 </svg>

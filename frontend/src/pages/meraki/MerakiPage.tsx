@@ -433,7 +433,13 @@ function ObjectsModal({
   org: MerakiOrg;
   onClose: () => void;
 }) {
-  const { data: objects = [], isLoading } = useQuery<FirewallObject[]>({
+  // #5099 — Sync Now takes a superadmin (its route does too).
+  const { isSuperadmin } = usePermissions();
+  const {
+    data: objects = [],
+    isLoading,
+    error: objectsError,
+  } = useQuery<FirewallObject[]>({
     queryKey: ["meraki-objects", org.id],
     queryFn: () => merakiApi.listObjects(org.id),
   });
@@ -447,8 +453,11 @@ function ObjectsModal({
           </p>
         ) : objects.length === 0 ? (
           <p className="p-6 text-center text-sm text-muted-foreground">
-            No policy objects mirrored from this organization yet. Run a sync
-            first.
+            <ListEmpty error={objectsError} what="the mirrored objects">
+              {isSuperadmin
+                ? "No policy objects mirrored from this organization yet. Run a sync first."
+                : "No policy objects mirrored from this organization yet. A superadmin can run a sync."}
+            </ListEmpty>
           </p>
         ) : (
           <div className="max-h-[60vh] overflow-auto rounded-md border">

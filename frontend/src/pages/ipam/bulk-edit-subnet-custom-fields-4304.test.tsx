@@ -78,6 +78,7 @@ function mount() {
         def("owner", "Owner"),
         def("site", "Site", { field_type: "select", options: ["a", "b"] }),
         def("other", "Other"),
+        def("flag", "Flag", { field_type: "boolean" }),
         def("tags2", "Teams", {
           field_type: "multi_select",
           options: ["net", "sec"],
@@ -137,6 +138,22 @@ describe("Subnet bulk edit custom fields (#4304)", () => {
     await waitFor(() => expect(bulk).toHaveBeenCalled());
     expect((bulk.mock.calls[0] as unknown[])[1]).toEqual({
       custom_fields: { site: null },
+    });
+  });
+
+  it("sends false for a ticked boolean whose box is left as drawn (#5159)", async () => {
+    const bulk = mount();
+    await openSection();
+    fireEvent.click(await screen.findByLabelText("Flag"));
+    const box = screen
+      .getByLabelText("Flag")
+      .closest("div")
+      ?.querySelector<HTMLInputElement>('.pl-5 input[type="checkbox"]');
+    expect(box?.checked).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    await waitFor(() => expect(bulk).toHaveBeenCalled());
+    expect((bulk.mock.calls[0] as unknown[])[1]).toEqual({
+      custom_fields: { flag: false },
     });
   });
 

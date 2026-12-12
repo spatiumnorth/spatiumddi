@@ -129,14 +129,17 @@ from app.services.agents.container_oom import (
     carry_restart_history,
     verdict_needs_write,
 )
-from app.services.api_token_scopes import token_outbound
+from app.services.api_token_scopes import token_outbound, token_write
 from app.services.appliance.apt import apt_bundle
 from app.services.appliance.ca import (
+    ApplianceCAKeyUnreadable,
     ensure_ca,
     generate_session_token,
+    needs_renewal,
     sign_supervisor_cert,
     verify_session_token,
 )
+from app.services.appliance.ca_regenerate import CAKeyStillReadable, regenerate_ca
 from app.services.appliance.cert_auth import (
     RegisterProofRefused,
     RegisterProofUnavailable,
@@ -147,7 +150,11 @@ from app.services.appliance.cluster_dns_group import (
     promote_dns_group_refusal,
 )
 from app.services.appliance.firewall import firewall_bundle
+from app.services.appliance.firewall_lint import sanitize_firewall_extra
 from app.services.appliance.group_names import group_name_problem
+from app.services.appliance.k3s_cert_rotation import (
+    settle_and_grant as settle_and_grant_k3s_cert_rotation,
+)
 from app.services.appliance.lldp import lldp_bundle
 from app.services.appliance.netif import netif_bundle_safe
 from app.services.appliance.network_mtu import (
@@ -183,7 +190,12 @@ from app.services.appliance.slot_image_target import (
     stamp_desired_slot_image,
 )
 from app.services.appliance.snmp import snmp_bundle
-from app.services.appliance.ssh import effective_ssh_scope, ssh_bundle
+from app.services.appliance.ssh import (
+    effective_ssh_scope,
+    key_fingerprint,
+    merge_install_keys,
+    ssh_bundle,
+)
 from app.services.appliance.storage_health import (
     StorageFinding,
     evaluate_storage,
@@ -402,8 +414,27 @@ def _hash_code(code: str) -> str:
     return hashlib.sha256(code.encode("ascii")).hexdigest()
 
 
+_LOOPBACK_PEERS = frozenset({"127.0.0.1", "::1"})
+
+
 def _client_ip(request: Request) -> str | None:
-    return request.client.host if request.client else None
+    """The supervisor's address.
+
+    The api pod's TLS sidecar (#4430, ``api.tlsListener``) reaches the app over
+    the pod's loopback, so the TCP peer is 127.0.0.1 for a supervisor that came
+    in over TLS. Only a process in the pod's own network namespace can be that
+    peer, and the sidecar OVERWRITES ``X-Forwarded-For`` with the address it
+    accepted the connection from, so that header is believed from a loopback
+    peer and from nobody else (uvicorn runs with ``--no-proxy-headers``).
+    """
+    if request.client is None:
+        return None
+    host = request.client.host
+    if host in _LOOPBACK_PEERS:
+        forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        if forwarded:
+            return forwarded
+    return host
 
 
 # #272 Phase 1 — self-bootstrap path for the control-plane appliance.
@@ -548,6 +579,10 @@ class SupervisorCapabilities(BaseModel):
     # re-registration without that signature is refused, so the older,
     # unsigned form is accepted only for supervisors that never sent one.
     register_proof: bool = False
+    # #5368 — this node has the host runner that renews k3s's certificates
+    # (an appliance supervisor that understands ``rotate_k3s_certs``). The
+    # control plane grants a renewal only to a node that reports it.
+    k3s_cert_rotate: bool = False
 
 
 class SupervisorRoleRestore(BaseModel):
@@ -566,7 +601,7 @@ class SupervisorRegisterRequest(BaseModel):
     pairing_code: str = Field(
         min_length=_CODE_LENGTH,
         max_length=_CODE_LENGTH,
-        description="8-digit pairing code minted by an admin in the Pairing tab.",
+        description="8-digit pairing code minted by an admin in Appliance → Fleet → Pairing codes.",
     )
     hostname: str = Field(
         min_length=1,
@@ -1051,7 +1086,10 @@ async def supervisor_tls_pins(db: DB) -> SupervisorTlsPinsResponse:
     503 until a CA exists, since until then no supervisor holds one to verify
     with.
     """
-    pin_set = await signed_pin_set(db)
+    try:
+        pin_set = await signed_pin_set(db)
+    except ApplianceCAKeyUnreadable as exc:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, exc.detail()) from exc
     if pin_set is None:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -1471,8 +1509,8 @@ async def supervisor_register(
     # local supervisor on full-stack / frontend-core). The operator
     # has no other choice but to approve themselves; doing it inline
     # here saves a click + makes the Fleet row green from the first
-    # render. Operator-typed pairing codes from the Fleet → Pairing
-    # tab keep ``auto_approve=False`` so manual approval stays the
+    # render. Operator-typed pairing codes from the Appliance → Fleet → Pairing
+    # codes section keep ``auto_approve=False`` so manual approval stays the
     # norm for any remote pairing.
     restore_not_applied: str | None = None
     if code_row.auto_approve:
@@ -1871,6 +1909,10 @@ class SupervisorHeartbeatRequest(BaseModel):
     # applied to ``~admin/.ssh/authorized_keys``. PER-HOST. None = not
     # collected (leave the stored column alone); a value (incl. 0) persists.
     ssh_key_count: int | None = None
+    # #5486 — authorized_keys lines the host runner found in an unmanaged
+    # file (the installer's) before replacing it with the rendered one. The
+    # control plane merges them into the SSH settings. None / absent = none.
+    ssh_install_keys: list[str] | None = Field(default=None, max_length=32)
     # Issue #158 — systemd-resolved state the host runner reports after
     # applying the resolver config. None = not collected (leave the stored
     # column alone); a value persists. ``override`` = spatiumddi.conf
@@ -1968,6 +2010,12 @@ class SupervisorHeartbeatRequest(BaseModel):
     # (ISO-8601 UTC). None when not k3s; the heartbeat handler
     # leaves the column untouched in that case.
     k3s_api_cert_expires_at: datetime | None = None
+    # #5368 — outcome of the last k3s certificate rotation the host ran for a
+    # grant: ``ok`` / ``failed`` + the reason, and the grant id (echoed from
+    # ``k3s_cert_rotate_grant``) it applies to, so a stale result is ignored.
+    k3s_cert_rotate_result: Literal["ok", "failed"] | None = None
+    k3s_cert_rotate_error: str | None = Field(default=None, max_length=512)
+    k3s_cert_rotate_result_grant: int | None = None
     # #272 Phase 7 — control-plane cluster membership.
     # ``k3s_join_token`` is the seed's node-token (read by the PRIMARY's
     # supervisor from /var/lib/rancher/k3s/server/token); the backend
@@ -2157,6 +2205,12 @@ class SupervisorHeartbeatResponse(BaseModel):
     desired_next_boot_slot: Literal["slot_a", "slot_b"] | None = None
     desired_default_slot: Literal["slot_a", "slot_b"] | None = None
     reboot_requested: bool = False
+    # #5368 — the control plane's go to renew this node's k3s certificates
+    # (stop k3s, ``k3s certificate rotate``, start k3s). ``k3s_cert_rotate_grant``
+    # identifies the grant; the supervisor fires once per id and echoes it with
+    # the result. Only one node holds a grant at a time.
+    rotate_k3s_certs: bool = False
+    k3s_cert_rotate_grant: int | None = None
     # #786 — one-shot: reset the host's slot-upgrade sidecars + drop any
     # stranded trigger, so a cleared failure stays cleared instead of
     # being re-published on the next heartbeat.
@@ -2621,6 +2675,74 @@ async def supervisor_heartbeat(
         ) from exc
 
 
+async def _renew_cert_if_due(db: AsyncSession, row: Appliance) -> bool:
+    """Re-sign ``row``'s supervisor cert when it is inside the renewal window
+    (#5175). Same operation as the Re-key endpoint (existing public key, new
+    serial + validity), shipped through the heartbeat response's ``cert_pem``.
+
+    Race-safe across api pods: the UPDATE is conditional on the serial this
+    request read, so of N concurrent heartbeats exactly one renews and
+    audits; the others reload the winner's cert. The caller's transaction
+    commits it with the rest of the heartbeat."""
+    if row.state != APPLIANCE_STATE_APPROVED or row.cert_pem is None or not needs_renewal(row):
+        return False
+    try:
+        ca = await ensure_ca(db)
+        cert_pem, serial_hex, issued_at, expires_at = sign_supervisor_cert(
+            ca=ca,
+            appliance_id=row.id,
+            public_key_der=row.public_key_der,
+            public_key_fingerprint=row.public_key_fingerprint,
+            hostname=row.hostname,
+        )
+    except Exception as exc:  # noqa: BLE001
+        # A CA that cannot sign must not take the heartbeat down with it: the
+        # current cert still works until it expires, and the next heartbeat
+        # tries again.
+        logger.warning("appliance_cert_renewal_failed", appliance_id=str(row.id), error=str(exc))
+        return False
+    previous_serial = row.cert_serial
+    claimed = await db.execute(
+        update(Appliance)
+        .where(Appliance.id == row.id, Appliance.cert_serial.is_not_distinct_from(previous_serial))
+        .values(
+            cert_pem=cert_pem,
+            cert_serial=serial_hex,
+            cert_issued_at=issued_at,
+            cert_expires_at=expires_at,
+        )
+    )
+    await db.refresh(row, ["cert_pem", "cert_serial", "cert_issued_at", "cert_expires_at"])
+    if claimed.rowcount != 1:  # type: ignore[attr-defined]
+        return False
+    db.add(
+        AuditLog(
+            user_id=None,
+            user_display_name="system",
+            auth_source="system",
+            action="appliance.cert_renewed",
+            resource_type="appliance",
+            resource_id=str(row.id),
+            resource_display=row.hostname,
+            result="success",
+            new_value={
+                "previous_cert_serial": previous_serial,
+                "new_cert_serial": serial_hex,
+                "expires_at": expires_at.isoformat(),
+                "renewed": "automatically",
+            },
+        )
+    )
+    logger.info(
+        "appliance_cert_renewed_automatically",
+        appliance_id=str(row.id),
+        hostname=row.hostname,
+        new_cert_serial=serial_hex,
+        previous_cert_serial=previous_serial,
+    )
+    return True
+
+
 async def _supervisor_heartbeat(
     body: SupervisorHeartbeatRequest,
     request: Request,
@@ -2634,12 +2756,14 @@ async def _supervisor_heartbeat(
     # as the fallback for pending_approval rows (which don't have a
     # cert yet).
     from app.services.appliance.cert_auth import (  # noqa: PLC0415
+        CertAuthExpired,
         CertAuthFailed,
         CertAuthReplayed,
         authenticate_cert,
     )
 
     cert_principal = None
+    cert_expired: CertAuthExpired | None = None
     try:
         cert_principal = await authenticate_cert(request, db)
     except CertAuthReplayed as exc:
@@ -2653,6 +2777,14 @@ async def _supervisor_heartbeat(
         await asyncio.sleep(_CONSUME_FAILURE_DELAY_S)
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, exc.detail) from exc
     except CertAuthFailed as exc:
+        # #5175 — an expired cert is remembered so that, when the session
+        # token below does not rescue the request, the refusal carries the
+        # ``supervisor_cert_expired`` code instead of the bare "unknown" one.
+        # When the token does rescue it, the heartbeat renews the cert below,
+        # so an appliance whose cert ran out while it was offline recovers on
+        # its first heartbeat back.
+        if isinstance(exc, CertAuthExpired):
+            cert_expired = exc
         # #411 — a cert-auth FAILURE no longer hard-403s. The mTLS verifier
         # is a fallback that supersedes the session token only when the cert
         # actually validates; when it doesn't (no cert delivered yet, clock
@@ -2706,6 +2838,21 @@ async def _supervisor_heartbeat(
         )
         if not valid:
             await asyncio.sleep(_CONSUME_FAILURE_DELAY_S)
+            if (
+                cert_expired is not None
+                and row is not None
+                and row.id == cert_expired.appliance_id
+                and _heartbeat_refusal(row) is None
+            ):
+                # Still a 403, but NOT the revocation marker: the row is fine,
+                # its certificate is not, so the supervisor must not count a
+                # revocation strike. A deleted or revoked row keeps the marker
+                # below, so an expired cert never stops a teardown.
+                raise HTTPException(
+                    status.HTTP_403_FORBIDDEN,
+                    cert_expired.detail,
+                    headers=cert_expired.headers,
+                )
             refusal = _heartbeat_refusal(None)
             assert refusal is not None
             raise refusal
@@ -2720,6 +2867,10 @@ async def _supervisor_heartbeat(
     refusal = _heartbeat_refusal(row)
     if refusal is not None:
         raise refusal
+
+    # #5175 — renew the supervisor cert inside its window, before the
+    # response below ships ``row.cert_pem``.
+    await _renew_cert_if_due(db, row)
 
     # #2961 — the previous heartbeat, so the role_health carry can tell an
     # unbroken run of supervisor heartbeats from one resuming after a gap.
@@ -2856,6 +3007,35 @@ async def _supervisor_heartbeat(
     # collected (leave the column alone); a value (incl. 0) persists.
     if body.ssh_key_count is not None:
         row.ssh_key_count = body.ssh_key_count
+    # #5486 — fold the install-time keys into the SSH settings (audited; the
+    # wake after the commit below reaches the rest of the fleet).
+    ssh_keys_imported = False
+    if body.ssh_install_keys:
+        ssh_cfg = (
+            await db.execute(select(PlatformSettings).where(PlatformSettings.id == 1))
+        ).scalar_one_or_none()
+        if ssh_cfg is not None:
+            ssh_added = merge_install_keys(ssh_cfg, body.ssh_install_keys, row.hostname or "")
+            if ssh_added:
+                ssh_keys_imported = True
+                db.add(
+                    AuditLog(
+                        user_id=None,
+                        user_display_name=row.hostname,
+                        auth_source="supervisor",
+                        action="appliance.ssh_install_keys_imported",
+                        resource_type="appliance",
+                        resource_id=str(row.id),
+                        resource_display=row.hostname,
+                        result="success",
+                        new_value={
+                            "keys": [
+                                {"name": k["name"], "fingerprint": key_fingerprint(k["public_key"])}
+                                for k in ssh_added
+                            ]
+                        },
+                    )
+                )
     # Issue #158 — applied systemd-resolved state (per-host). None = not
     # collected (leave the column alone); a value persists.
     if body.resolver_status is not None:
@@ -3419,6 +3599,16 @@ async def _supervisor_heartbeat(
             row.reboot_requested_boot_id = None
             deliver_reboot = False
 
+    # #5368 — renew k3s's one-year certificates before they expire, one node
+    # at a time: settle this node's open grant, or hand it a new one.
+    rotate_grant = await settle_and_grant_k3s_cert_rotation(
+        db,
+        row,
+        reported_grant=body.k3s_cert_rotate_result_grant,
+        reported_result=body.k3s_cert_rotate_result,
+        reported_error=body.k3s_cert_rotate_error,
+    )
+
     # Retire clear_upgrade_requested on ACKNOWLEDGEMENT, not on a clock
     # (#786). The host's compliance is already observable: the clear's
     # whole job is to turn a ``failed`` sidecar into ``ready``, so the
@@ -3461,6 +3651,8 @@ async def _supervisor_heartbeat(
             row.clear_upgrade_requested_at = None
 
     await db.commit()
+    if ssh_keys_imported:
+        await publish_wake(HOSTCONFIG_ALL)
 
     # #358 Phase 1b — heartbeat long-poll. When the supervisor opts in
     # (wait_seconds > 0) and there's no concrete pending host command,
@@ -3841,6 +4033,8 @@ async def _supervisor_heartbeat(
         desired_next_boot_slot=row.desired_next_boot_slot,  # type: ignore[arg-type]
         desired_default_slot=row.desired_default_slot,  # type: ignore[arg-type]
         reboot_requested=deliver_reboot,
+        rotate_k3s_certs=rotate_grant is not None,
+        k3s_cert_rotate_grant=rotate_grant,
         clear_upgrade_requested=deliver_clear_upgrade,
         cert_pem=row.cert_pem,
         ca_chain_pem=ca_chain_pem,
@@ -3954,6 +4148,10 @@ async def firewall_render_inputs(db: DB, row: Appliance) -> dict[str, Any]:
     }
 
 
+# appliance id -> sha256 of the firewall_extra a skipped-lines warning was logged for.
+_FIREWALL_EXTRA_WARNED: dict[str, str] = {}
+
+
 async def _build_role_assignment(db: DB, row: Appliance) -> SupervisorRoleAssignment:
     """Resolve the assigned roles + group identities for a supervisor
     heartbeat response. Best-effort — a missing group falls through
@@ -4038,6 +4236,22 @@ async def _build_role_assignment(db: DB, row: Appliance) -> SupervisorRoleAssign
     if lg_role_assigned:
         lg_agent_key = app_settings.lg_agent_key or None
 
+    # #5478 — a stored line nft refuses would fail the host's ``nft -c`` and be
+    # re-sent on every heartbeat; leave it out of what the node renders (the
+    # admin read model keeps showing the stored text) and say why.
+    firewall_extra, refused = sanitize_firewall_extra(row.firewall_extra)
+    if refused:
+        # Once per stored value, not once per heartbeat (a node beats every
+        # few seconds and the value stays the same until an admin edits it).
+        stamp = hashlib.sha256((row.firewall_extra or "").encode()).hexdigest()
+        if _FIREWALL_EXTRA_WARNED.get(str(row.id)) != stamp:
+            _FIREWALL_EXTRA_WARNED[str(row.id)] = stamp
+            logger.warning(
+                "firewall_extra_lines_skipped",
+                appliance_id=str(row.id),
+                findings=[f"line {f.line}: {f.message}" for f in refused],
+            )
+
     return SupervisorRoleAssignment(
         roles=assigned_roles,
         dns_group_id=row.assigned_dns_group_id,
@@ -4049,7 +4263,7 @@ async def _build_role_assignment(db: DB, row: Appliance) -> SupervisorRoleAssign
         dhcp_network_mode=dhcp_network_mode,
         dhcp_agent_key=dhcp_agent_key,
         lg_agent_key=lg_agent_key,
-        firewall_extra=row.firewall_extra,
+        firewall_extra=firewall_extra,
         kubeapi_expose_cidrs=list(row.kubeapi_expose_cidrs or []),
         dns_encrypted_tcp_ports=dns_encrypted_tcp_ports,
         dns_encrypted_udp_ports=dns_encrypted_udp_ports,
@@ -4238,6 +4452,9 @@ class ApplianceRow(BaseModel):
     # NULL on legacy compose appliances; drives the
     # ``k3s_api_cert_expiring`` alert rule.
     k3s_api_cert_expires_at: datetime | None
+    # #5368 — automatic renewal: an open grant, and the last failure reported.
+    k3s_cert_rotate_requested_at: datetime | None
+    k3s_cert_rotate_last_error: str | None
     # Issue #183 Phase 6 — operator-controlled CIDR allowlist for
     # direct kubeapi access on tcp/6443. Empty = proxy-only.
     kubeapi_expose_cidrs: list[str]
@@ -4438,6 +4655,8 @@ def _row_to_schema(row: Appliance) -> ApplianceRow:
         k3s_version=row.k3s_version,
         kubeconfig_set=row.kubeconfig_encrypted is not None,
         k3s_api_cert_expires_at=row.k3s_api_cert_expires_at,
+        k3s_cert_rotate_requested_at=row.k3s_cert_rotate_requested_at,
+        k3s_cert_rotate_last_error=row.k3s_cert_rotate_last_error,
         kubeapi_expose_cidrs=list(row.kubeapi_expose_cidrs or []),
         cluster_role=row.cluster_role,
         desired_cluster_role=row.desired_cluster_role,
@@ -5149,6 +5368,99 @@ async def rekey_appliance(
     return _row_to_schema(row)
 
 
+class RegenerateCARequest(BaseModel):
+    confirm: str = Field(..., description='Must be exactly "REGENERATE CA".')
+    force: bool = Field(
+        False,
+        description=(
+            "Regenerate even though the current CA key is readable. Without it "
+            "the request is refused (409 appliance_ca_key_readable)."
+        ),
+    )
+
+
+class RegenerateCAResponse(BaseModel):
+    old_fingerprint: str | None
+    new_fingerprint: str
+    resigned: int
+    skipped: int
+    offline: list[str] = Field(
+        description=(
+            "Re-signed appliances not heard from recently. They receive the new "
+            "certificate on their next heartbeat; any that cannot reconnect "
+            "must be re-paired."
+        )
+    )
+    skipped_hostnames: list[str]
+
+
+REGENERATE_CA_CONFIRMATION = "REGENERATE CA"
+
+
+@router.post(
+    "/ca/regenerate",
+    response_model=RegenerateCAResponse,
+    summary="Regenerate the appliance CA and re-sign every approved appliance (superadmin)",
+)
+@token_write("Replaces the appliance CA and re-signs every approved appliance certificate")
+async def regenerate_appliance_ca(
+    body: RegenerateCARequest, current_user: SuperAdmin, db: DB
+) -> RegenerateCAResponse:
+    """#5169 recovery for an undecryptable CA key. One transaction: new CA,
+    every approved appliance re-signed. Supervisors take the new certificate
+    and CA chain on their next heartbeat; ``offline`` lists the appliances
+    that have not heartbeated recently, which must be re-paired if they cannot
+    reconnect. Refused (409) while the current CA key still decrypts unless
+    ``force`` is set. Audited with fingerprints and counts, never key
+    material."""
+    if body.confirm != REGENERATE_CA_CONFIRMATION:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f'Type "{REGENERATE_CA_CONFIRMATION}" to confirm.',
+        )
+    try:
+        result = await regenerate_ca(db, force=body.force)
+    except CAKeyStillReadable as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, exc.detail()) from exc
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            user_display_name=current_user.display_name,
+            auth_source=current_user.auth_source,
+            action="appliance.ca_regenerated",
+            resource_type="appliance_ca",
+            resource_id="1",
+            resource_display="Appliance CA",
+            result="success",
+            old_value={"ca_fingerprint_sha256": result.old_fingerprint},
+            new_value={
+                "ca_fingerprint_sha256": result.new_fingerprint,
+                "appliances_resigned": result.resigned,
+                "appliances_skipped": result.skipped,
+                "appliances_offline": result.offline,
+                "forced": body.force,
+            },
+        )
+    )
+    await db.commit()
+    logger.info(
+        "appliance_ca_regenerated",
+        resigned=result.resigned,
+        skipped=result.skipped,
+        offline=len(result.offline),
+        forced=body.force,
+        user=current_user.username,
+    )
+    return RegenerateCAResponse(
+        old_fingerprint=result.old_fingerprint,
+        new_fingerprint=result.new_fingerprint,
+        resigned=result.resigned,
+        skipped=result.skipped,
+        offline=result.offline,
+        skipped_hostnames=result.skipped_hostnames,
+    )
+
+
 # ── Admin: role assignment + tags (#170 Wave C2) ──────────────────
 
 
@@ -5477,10 +5789,11 @@ async def update_appliance_roles(
     if body.firewall_extra is not None:
         # #285 Phase 3d — lint ONLY the delta (this PATCH carries a new
         # firewall_extra), so a pre-3d value that predates the grammar is
-        # never retro-rejected. Hard-422 only on genuinely dangerous patterns
-        # (nft-injection chars / unbalanced braces / drop-22); grammar nits
-        # are advisory warnings surfaced in the preview, and `nft -c -f` on
-        # the host is the final syntax authority.
+        # never retro-rejected. Hard-422 on genuinely dangerous patterns
+        # (nft-injection chars / drop-or-reject of 22) and on lines nft itself
+        # refuses (bad port / address / braces / quotes, text after a
+        # comment); grammar nits are advisory warnings surfaced in the
+        # preview, and `nft -c -f` on the host is the final syntax authority.
         from app.services.appliance.firewall_lint import errors, lint_firewall_extra
 
         fw_errors = errors(lint_firewall_extra(body.firewall_extra))

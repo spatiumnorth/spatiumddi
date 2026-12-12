@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
@@ -129,11 +130,15 @@ export function BlocklistCatalogModal({ onClose }: { onClose: () => void }) {
   return (
     <Modal title="Add a curated blocklist" onClose={onClose} wide>
       <div className="space-y-3 text-sm">
-        <div className="flex flex-wrap items-center gap-1 border-b">
+        <div
+          className="flex flex-wrap items-center gap-1 border-b"
+          {...tabListProps("Catalog sections")}
+        >
           {TABS.map((t) => (
             <button
               key={t.id}
               type="button"
+              {...tabButtonProps(tab === t.id)}
               onClick={() => setTab(t.id)}
               className={`-mb-px border-b-2 px-3 py-1.5 text-xs ${
                 tab === t.id

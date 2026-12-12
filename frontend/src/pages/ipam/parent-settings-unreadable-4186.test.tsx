@@ -102,7 +102,7 @@ async function openTab(tab: "DNS" | "DHCP") {
   grants([["write", "ip_block", "b-1"]]);
   answer("ipamApi", "getBlock", () => Promise.resolve(block));
   open(<EditBlockModal block={block} onClose={() => {}} />);
-  fireEvent.click(await screen.findByRole("button", { name: tab }));
+  fireEvent.click(await screen.findByRole("tab", { name: tab }));
 }
 
 describe("Edit Block with the parent's settings refused (#4186)", () => {

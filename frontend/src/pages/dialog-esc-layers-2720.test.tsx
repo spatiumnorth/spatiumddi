@@ -12,6 +12,10 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 
 vi.mock("@/lib/api", () => ({
+  // The palette reads the caller's grants for permission-gated commands (#5071).
+  authApi: {
+    myPermissions: () => Promise.resolve({ is_superadmin: true, grants: [] }),
+  },
   searchApi: {
     types: () => Promise.resolve([]),
     search: () =>

@@ -58,12 +58,14 @@ for unit in chrony.service ssh.service \
             spatiumddi-apt-reload.path \
             spatiumddi-chrony-reload.path \
             spatiumddi-chrony-status.timer \
+            spatiumddi-k3s-cert-expiry.timer \
             spatiumddi-smart-collect.timer \
             spatiumddi-lldp-reload.path \
             spatiumddi-syslog-reload.path \
             spatiumddi-ssh-reload.path \
             spatiumddi-resolved-reload.path \
             spatiumddi-tz-reload.path \
+            spatiumddi-k3s-cert-rotate.path \
             spatiumddi-verbose-boot-reload.path \
             spatiumddi-pcap.path \
             spatiumddi-storage-action.path \
@@ -339,6 +341,9 @@ chmod 0755 "$BUILDROOT/usr/local/bin/spatium-k3s-node-ip"
 chmod 0755 "$BUILDROOT/etc/NetworkManager/dispatcher.d/50-spatium-k3s-service-route"
 # #395 — host-migration framework: renderer + orchestrator + patch registry.
 chmod 0755 "$BUILDROOT/usr/local/bin/spatium-grub-render"
+# #5027 — rescue.service ExecStart (drop-in); the `-` prefix would swallow a 203/EXEC
+# and leave the recovery entry with no shell at all.
+chmod 0755 "$BUILDROOT/usr/local/bin/spatium-recovery-login"
 # #999 Part C2 — keeps the mirror member's ESP in step with the primary's.
 # Called by spatium-install, spatium-upgrade-slot (apply / set-next-boot /
 # set-default) and spatium-grub-render — i.e. every writer of grub.cfg or
@@ -435,6 +440,13 @@ chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-resolved-reload.service"
 chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-tz-reload"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-tz-reload.path"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-tz-reload.service"
+# #5368 — automatic k3s certificate renewal runner.
+chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-k3s-cert-rotate"
+chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-k3s-cert-expiry"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-k3s-cert-expiry.timer"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-k3s-cert-expiry.service"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-k3s-cert-rotate.path"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-k3s-cert-rotate.service"
 chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-verbose-boot-reload"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-verbose-boot-reload.path"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-verbose-boot-reload.service"

@@ -52,6 +52,7 @@ from app.drivers.dns.base import RecordChange, RecordData, RRsetData, RRsetMembe
 from app.models.audit import AuditLog
 from app.models.dns import DNSKey, DNSRecord, DNSRecordOp, DNSServer, DNSZone, servable_ttl
 from app.models.ipam import IPAddress, Subnet
+from app.services.dns import technitium_api_apex
 from app.services.dns.bundle_dirty import mark_bundles_dirty
 from app.services.dns.row_locks import ids_in, lock_op_ids, lock_ops
 from app.services.dns.rrset import rrset_key as record_rrset_key
@@ -1116,7 +1117,65 @@ async def _dispatch_claimed(
             applied=applied,
             failed=len(failures),
         )
+    # Queue order, so the last applied op of a zone carries its latest serial.
+    applied_zones = {
+        row.zone_id: (row.zone_name, row.target_serial)
+        for row in current
+        if row.state == "applied" and row.zone_id is not None
+    }
+    await _report_served_serials(bind, server, applied_zones)
     return {r.id: r for r in current}
+
+
+async def _report_served_serials(
+    bind: Any, server: DNSServer, zones: dict[uuid.UUID, tuple[str, int | None]]
+) -> None:
+    """Store the serial ``server`` serves for each zone a dispatch wrote to (#1779).
+
+    Only for a driver whose server numbers the zone itself and can be asked
+    what it serves (``reconcile_zone_serial``: ``technitium_api``). Every
+    record write there moves the server's own serial, so the one read when
+    the zone was created goes stale on the first write and the sync status
+    would compare it with ours; a server behind ours (our serial moved to a
+    new day's ``YYYYMMDD00``) is raised to it first. What is stored is what
+    the server answered, never ours. Best effort, after the outcome commit: a
+    failure leaves the previous state, and never the op's outcome, changed.
+    """
+    if not zones:
+        return
+    try:
+        hook = getattr(get_driver(server.driver), "reconcile_zone_serial", None)
+    except Exception:  # noqa: BLE001 — an unknown driver has nothing to report
+        return
+    if not callable(hook):
+        return
+    served: dict[uuid.UUID, int] = {}
+    for zone_id, (zone_name, target) in zones.items():
+        try:
+            serial = await hook(server, zone_name, target)
+        except Exception as exc:  # noqa: BLE001 — reporting is best effort
+            logger.warning(
+                "dns.zone.served_serial_unread",
+                server=str(server.id),
+                zone=zone_name,
+                error=str(exc)[:500],
+            )
+            continue
+        if serial is not None:
+            served[zone_id] = serial
+    if not served:
+        return
+    try:
+        async with AsyncSession(bind, expire_on_commit=False) as s:
+            for zone_id, serial in served.items():
+                if await s.get(DNSZone, zone_id) is None:
+                    continue  # deleted while the dispatch ran
+                await technitium_api_apex.record_served_serial(s, server.id, zone_id, serial)
+            await s.commit()
+    except Exception as exc:  # noqa: BLE001 — reporting is best effort
+        logger.warning(
+            "dns.zone.served_serial_store_failed", server=str(server.id), error=str(exc)[:500]
+        )
 
 
 async def _retract_zone_removed_mid_dispatch(
@@ -1341,6 +1400,9 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
             return {}
         group_id = zone.group_id
         servers = await _agentless_zone_targets(s, group_id)
+        apex: dict[str, Any] | None = None
+        if any(srv.driver == technitium_api_apex.DRIVER for srv in servers):
+            apex = await technitium_api_apex.zone_apex_for(s, zone)
     outcomes: dict[uuid.UUID, str | None] = {}
     created: list[str] = []
     for server in servers:
@@ -1348,6 +1410,27 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
             outcomes[server.id], made = await _create_zone_at_provider(server, zone)
             if made:
                 created.append(str(server.id))
+            write_apex = (
+                getattr(get_driver(server.driver), "apply_zone_apex", None)
+                if server.driver == technitium_api_apex.DRIVER
+                else None
+            )
+            if outcomes[server.id] is None and callable(write_apex):
+                # #1774: the create gave the zone Technitium's own SOA and NS,
+                # as on the zone-create route. A failure leaves the create due,
+                # so the next sweep writes the apex again.
+                try:
+                    await write_apex(
+                        server, zone.name, apex, serial=int(zone.last_serial or 0) or None
+                    )
+                except Exception as exc:  # noqa: BLE001 — post-commit; retried
+                    logger.warning(
+                        "dns.zone.provision_agentless_apex_failed",
+                        server=str(server.id),
+                        zone=zone.name,
+                        error=str(exc)[:500],
+                    )
+                    outcomes[server.id] = str(exc)[:500] or exc.__class__.__name__
     done = len(outcomes) == len(servers) and all(e is None for e in outcomes.values())
     async with AsyncSession(bind) as s:
         await s.execute(

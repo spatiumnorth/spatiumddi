@@ -23,6 +23,14 @@ Policy:
   only the parent's network address to go on, so they follow the first child
   and the preview says so.
 
+* Network-service attachments (#5158): a service resource row names the subnet
+  by id with no FK. A split copies it onto every child (the row itself goes to
+  the first); a merge keeps one per service on the merged subnet.
+
+* Wake-on-LAN schedules (#5374): the target selector names subnets by id in a
+  JSONB list with no FK. A split replaces the parent's id with every child's;
+  a merge replaces the sources' ids with the merged subnet's.
+
 * E911 location bindings keyed to the subnet (#3899): a split keeps the binding
   on the first child and copies it onto every other, since every device in the
   parent keeps its location; a merge keeps one binding when the sources agree
@@ -51,9 +59,11 @@ from app.models.dicom import DICOMApplicationEntity
 from app.models.dns import DNSZone
 from app.models.e911 import ERLBinding
 from app.models.ipam import NATMapping
+from app.models.network_service import NetworkServiceResource
 from app.models.ot import OTZone
 from app.models.overlay import OverlaySite
 from app.models.time_bound_grant import TimeBoundGrant
+from app.models.wol_schedule import WolSchedule
 
 # (label, model, column) for every SET NULL link we re-point.
 LINKS: tuple[tuple[str, Any, str], ...] = (
@@ -72,6 +82,10 @@ class Dependents:
     address_sets: list[AddressSet] = field(default_factory=list)
     ot_zones: list[OTZone] = field(default_factory=list)
     e911_bindings: list[ERLBinding] = field(default_factory=list)
+    # Network-service attachments (#5158): no FK, so nothing cut them for us.
+    service_attachments: list[NetworkServiceResource] = field(default_factory=list)
+    # Wake-on-LAN schedules (#5374) whose subnet-mode selector names the subnet.
+    wol_schedules: list[WolSchedule] = field(default_factory=list)
     links: dict[str, int] = field(default_factory=dict)
     # Grants (role permissions, API-token grants, live time-bound grants) that
     # name the subnet(s) by id, keyed by resource_type.
@@ -93,6 +107,23 @@ async def load_dependents(db: AsyncSession, subnet_ids: list[uuid.UUID]) -> Depe
         .scalars()
         .all()
     )
+    out.service_attachments = list(
+        (
+            await db.execute(
+                select(NetworkServiceResource)
+                .where(NetworkServiceResource.resource_kind == "subnet")
+                .where(NetworkServiceResource.resource_id.in_(subnet_ids))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    wanted = {str(i) for i in subnet_ids}
+    out.wol_schedules = [
+        sch
+        for sch in (await db.execute(select(WolSchedule))).scalars().all()
+        if wanted & set(_selector_subnet_ids(sch))
+    ]
     out.subnet_grants = await count_grants(db, "subnet", [str(i) for i in subnet_ids])
     for label, model, col in LINKS:
         n = (
@@ -103,6 +134,23 @@ async def load_dependents(db: AsyncSession, subnet_ids: list[uuid.UUID]) -> Depe
         if n:
             out.links[label] = out.links.get(label, 0) + int(n)
     return out
+
+
+def _selector_subnet_ids(sch: WolSchedule) -> list[str]:
+    raw = (sch.target_selector or {}).get("subnet_ids")
+    return [str(x) for x in raw] if isinstance(raw, list) else []
+
+
+def _retarget_wol(dep: Dependents, mapping: dict[str, list[str]]) -> None:
+    """Swap each old subnet id in the schedules' selectors for its new ids."""
+    for sch in dep.wol_schedules:
+        new: list[str] = []
+        for sid in _selector_subnet_ids(sch):
+            for n in mapping.get(sid, [sid]):
+                if n not in new:
+                    new.append(n)
+        # A fresh dict: the JSONB column does not track in-place mutation.
+        sch.target_selector = {**(sch.target_selector or {}), "subnet_ids": new}
 
 
 def _entry_matches(entry: Any, rtype: str, ids: Any) -> bool:
@@ -256,6 +304,16 @@ def split_warnings(dep: Dependents, child_nets: list[Any]) -> list[str]:
             "The parent's E911 location binding is kept on the first child and copied "
             "onto every other child, so devices there keep their dispatchable location."
         )
+    if dep.service_attachments:
+        out.append(
+            f"{len(dep.service_attachments)} network service attachment(s) on the parent "
+            "are moved onto every child, so each service keeps the address space."
+        )
+    if dep.wol_schedules:
+        out.append(
+            f"{len(dep.wol_schedules)} Wake-on-LAN schedule(s) target the parent subnet; "
+            "they are re-pointed to every child so they keep waking the same hosts."
+        )
     if dep.subnet_grants:
         out.append(
             f"{dep.subnet_grants} permission grant(s) name the parent subnet; they are "
@@ -272,7 +330,12 @@ def split_warnings(dep: Dependents, child_nets: list[Any]) -> list[str]:
 
 async def carry_for_split(
     db: AsyncSession, parent_id: uuid.UUID, child_nets: list[Any], children: list[Any]
-) -> None:
+) -> tuple[int, int]:
+    """Carry the parent's dependents onto the children.
+
+    Returns how many network-service attachments and Wake-on-LAN schedules
+    were carried, for the split's summary (and so its audit row).
+    """
     dep = await load_dependents(db, [parent_id])
     set_copies: dict[str, list[str]] = {}
     for aset in dep.address_sets:
@@ -327,12 +390,25 @@ async def carry_for_split(
                 )
             )
         zone.subnet_id = children[0].id
+    for att in dep.service_attachments:
+        for child in children[1:]:
+            db.add(
+                NetworkServiceResource(
+                    service_id=att.service_id,
+                    resource_kind="subnet",
+                    resource_id=child.id,
+                    role=att.role,
+                )
+            )
+        att.resource_id = children[0].id
+    _retarget_wol(dep, {str(parent_id): [str(c.id) for c in children]})
     await db.flush()
     await _repoint_links(db, [parent_id], children[0].id)
     # Delegations follow: a copy covers part of the original's range, and each
     # child part of the parent's, so the holder keeps what they had.
     await grant_also_to(db, "address_set", set_copies)
     await grant_also_to(db, "subnet", {str(parent_id): [str(c.id) for c in children]})
+    return len(dep.service_attachments), len(dep.wol_schedules)
 
 
 async def _repoint_links(db: AsyncSession, old_ids: list[uuid.UUID], new_id: uuid.UUID) -> None:
@@ -403,6 +479,16 @@ def merge_warnings(dep: Dependents) -> list[str]:
             "The sources' E911 location binding moves onto the merged subnet, so every "
             "device in it, including those from a source that had none, gets that location."
         )
+    if dep.service_attachments:
+        out.append(
+            "Network service attachments on the sources move onto the merged subnet "
+            "(a service attached to several sources keeps one attachment)."
+        )
+    if dep.wol_schedules:
+        out.append(
+            f"{len(dep.wol_schedules)} Wake-on-LAN schedule(s) target a source subnet; "
+            "they are re-pointed to the merged subnet."
+        )
     if dep.subnet_grants:
         out.append(
             f"{dep.subnet_grants} permission grant(s) (role, API token or time-bound) name a "
@@ -418,7 +504,13 @@ def merge_warnings(dep: Dependents) -> list[str]:
 
 async def carry_for_merge(
     db: AsyncSession, source_ids: list[uuid.UUID], target_id: uuid.UUID, merged_id: uuid.UUID
-) -> None:
+) -> tuple[int, int]:
+    """Carry the sources' dependents onto the merged subnet.
+
+    Returns how many services keep an attachment on the merged subnet and how
+    many Wake-on-LAN schedules were re-pointed, for the merge's summary (and
+    so its audit row).
+    """
     dep = await load_dependents(db, source_ids)
     for aset in dep.address_sets:
         aset.subnet_id = merged_id
@@ -444,4 +536,18 @@ async def carry_for_merge(
     if kept is not None:
         kept.subnet_id = merged_id
     await db.flush()
+    # One attachment per service (uq on service/kind/resource): keep the
+    # target's, so its role survives, else the first; drop the duplicates.
+    kept_att: dict[uuid.UUID, NetworkServiceResource] = {}
+    for att in sorted(dep.service_attachments, key=lambda a: a.resource_id != target_id):
+        kept_att.setdefault(att.service_id, att)
+    for att in dep.service_attachments:
+        if kept_att[att.service_id] is not att:
+            await db.delete(att)
+    await db.flush()
+    for att in kept_att.values():
+        att.resource_id = merged_id
+    _retarget_wol(dep, {str(i): [str(merged_id)] for i in source_ids})
+    await db.flush()
     await _repoint_links(db, source_ids, merged_id)
+    return len(kept_att), len(dep.wol_schedules)

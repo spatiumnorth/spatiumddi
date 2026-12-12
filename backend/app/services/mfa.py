@@ -132,7 +132,7 @@ def consume_recovery_code(blob: bytes, candidate: str) -> tuple[bool, bytes | No
 
 def remaining_recovery_codes(blob: bytes | None) -> int:
     """Count how many recovery codes are still live. Surfaced on the
-    Settings panel so the operator knows when to regenerate."""
+    Account page (Two-factor authentication) so the operator knows when to regenerate."""
     if blob is None:
         return 0
     try:

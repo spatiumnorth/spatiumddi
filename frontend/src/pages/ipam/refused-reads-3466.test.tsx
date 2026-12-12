@@ -221,7 +221,7 @@ describe("IP space dialogs for the IPAM Editor (#3466)", () => {
         onDeleted={() => {}}
       />,
     );
-    fireEvent.click(await screen.findByRole("button", { name: "DHCP" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "DHCP" }));
     linked(
       (await screen.findByTitle(
         /cannot read DHCP server groups/,
@@ -240,7 +240,7 @@ describe("IP space dialogs for the IPAM Editor (#3466)", () => {
     )) as HTMLSelectElement;
     expect(dns.disabled).toBe(true);
     expect(dns.selectedOptions[0].textContent).toBe("\u2014 None \u2014");
-    fireEvent.click(screen.getByRole("button", { name: "DHCP" }));
+    fireEvent.click(screen.getByRole("tab", { name: "DHCP" }));
     const dhcp = (await screen.findByTitle(
       /cannot read DHCP server groups/,
     )) as HTMLSelectElement;
@@ -279,7 +279,7 @@ describe("IP space dialogs for the IPAM Editor (#3466)", () => {
       }),
     );
     await open(<EditBlockModal block={block as never} onClose={() => {}} />);
-    fireEvent.click(await screen.findByRole("button", { name: "DNS" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "DNS" }));
     await waitFor(() =>
       expect(screen.getByText(/Inheriting from/).textContent).toMatch(
         /zone: linked, not shown/,
@@ -317,7 +317,7 @@ describe("IP space dialogs for the IPAM Editor (#3466)", () => {
     expect(
       await screen.findAllByRole("option", { name: "corp.example." }),
     ).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "DHCP" }));
+    fireEvent.click(screen.getByRole("tab", { name: "DHCP" }));
     expect(
       await screen.findByRole("option", { name: "kea-pair" }),
     ).toBeTruthy();

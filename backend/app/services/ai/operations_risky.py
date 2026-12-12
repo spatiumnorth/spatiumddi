@@ -75,6 +75,7 @@ from app.services.ai.operations import (
     register,
 )
 from app.services.ipam.utilization import recount_subnets_and_blocks
+from app.services.log_stream_forward import prune_filter_ids
 
 logger = structlog.get_logger(__name__)
 
@@ -181,9 +182,12 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
     does the preview's count of it (spatiumddi#3536); nor does the stamp of a
     reverse zone the delete trashes, so the preview's count of that zone's
     records leaves them out too (spatiumddi#3511)."""
+    from app.models.bacnet import BACnetDevice  # noqa: PLC0415
     from app.models.dhcp import DHCPLease, DHCPScope, DHCPStaticAssignment  # noqa: PLC0415
+    from app.models.dicom import DICOMApplicationEntity  # noqa: PLC0415
     from app.models.dns import DNSRecord  # noqa: PLC0415
     from app.models.ipam import IPAddress, Subnet  # noqa: PLC0415
+    from app.models.multicast import MulticastMembership  # noqa: PLC0415
     from app.models.ot import OTDevice  # noqa: PLC0415
 
     # Uncorrelated, so Postgres builds each set once per statement and probes
@@ -222,7 +226,7 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
         and_(
             IPAddress.static_assignment_id.is_not(None),
             IPAddress.static_assignment_id.in_(reservations),
-            # A reservation's row a DNS alias or an OT descriptor hangs off is kept
+            # A reservation's row a DNS alias, an OT descriptor, a BACnet device and the like hang off is kept
             # through the Trash (#4870), so its records are not withdrawn here: they
             # ride the batch and the restore brings them back.
             IPAddress.id.not_in(
@@ -231,6 +235,15 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
                 )
             ),
             IPAddress.id.not_in(select(OTDevice.ip_address_id)),
+            # ...as is one a BACnet/IP device, a multicast membership or a DICOM AE
+            # names (#5129); the AE's link is nullable, and NOT IN over a NULL is never true.
+            IPAddress.id.not_in(select(BACnetDevice.ip_address_id)),
+            IPAddress.id.not_in(select(MulticastMembership.ip_address_id)),
+            IPAddress.id.not_in(
+                select(DICOMApplicationEntity.ip_address_id).where(
+                    DICOMApplicationEntity.ip_address_id.is_not(None)
+                )
+            ),
         ),
     ]
     if isinstance(root, Subnet):
@@ -628,8 +641,6 @@ async def _apply_delete_subnet(
         .scalars()
         .all()
     )
-    for tsc in trashed_scopes:
-        db.add(_audit(user, "delete", "dhcp_scope", str(tsc.id), tsc.name))
     agent_servers_to_refresh: dict[uuid.UUID, DHCPServer] = {}
     # Recounted with the block below, never per scope: a recount holds its
     # locks to commit, through the next scope's push (#3354).
@@ -646,6 +657,32 @@ async def _apply_delete_subnet(
         # batches (each holding a scope ``FOR KEY SHARE``) would otherwise starve.
         await lock_scope_gates(db, [s.id for s in scope_rows], exclusive=True)
         await lock_lease_rows(db, DHCPLease.scope_id.in_([s.id for s in scope_rows]))
+    # #5370: then every address row the cascade deletes, then the zones, BEFORE
+    # the first audit row is staged. Staging one makes the next flush take the
+    # audit-chain lock, and the cascade's ``DELETE FROM ip_address`` after it
+    # waits for a row a concurrent Sync DNS Apply holds while it waits for that
+    # lock at its commit: 40P01. Steps 2 and 3 of ``app.services.lock_order``.
+    from app.models.ipam import IPAddress  # noqa: PLC0415
+    from app.services.lock_order import (  # noqa: PLC0415
+        lock_address_rows,
+        lock_zones_for_subnets,
+    )
+
+    await lock_address_rows(
+        db,
+        (
+            await db.execute(
+                select(IPAddress.id)
+                .where(IPAddress.subnet_id == args.subnet_id)
+                .execution_options(include_deleted=True)
+            )
+        )
+        .scalars()
+        .all(),
+    )
+    await lock_zones_for_subnets(db, [args.subnet_id])
+    for tsc in trashed_scopes:
+        db.add(_audit(user, "delete", "dhcp_scope", str(tsc.id), tsc.name))
     for scope in scope_rows:
         await push_scope_delete(db, scope)
         # Leases have a nullable ON DELETE SET NULL backlink to the scope, so the
@@ -1871,6 +1908,7 @@ async def _apply_delete_group(
             "trashed_scopes_deleted": len(group_scopes),
         },
     )
+    await prune_filter_ids(db, "dhcp_server_group_ids", [g.id], user=user, deleted=g.name)  # #5219
     await db.delete(g)
     await recount_subnets_and_blocks(db, touched)
     await db.commit()
@@ -2073,6 +2111,7 @@ def _purge_trashed_preview(trash_type: str) -> Any:
             f"Permanently delete trashed {PURGE_TRASHED_TYPES[trash_type]} "
             f"`{_row_label(target)}` from the Trash"
         )
+        subnet_ids: list[UUID] = []
         if trash_type in ("ip_block", "ip_space"):
             # Counts move as the subtree grows, so the approve-time drift check
             # catches a Trash that gained rows under it since the request.
@@ -2081,6 +2120,68 @@ def _purge_trashed_preview(trash_type: str) -> Any:
                 f"; also removes {len(subnets)} subnet(s) and "
                 f"{max(len(blocks) - (1 if trash_type == 'ip_block' else 0), 0)} block(s) under it"
             )
+            subnet_ids = [sn.id for sn in subnets]
+        elif trash_type == "subnet":
+            subnet_ids = [target.id]
+        if subnet_ids:
+            # The purge takes the DHCP scopes (trashed ones included) and the
+            # addresses of every subnet with it, as the subnet's own permanent
+            # delete says (#5217).
+            from app.models.dhcp import DHCPScope  # noqa: PLC0415
+            from app.models.ipam import IPAddress  # noqa: PLC0415
+
+            scope_count = (
+                await db.execute(
+                    select(func.count(DHCPScope.id))
+                    .where(DHCPScope.subnet_id.in_(subnet_ids))
+                    .execution_options(include_deleted=True)
+                )
+            ).scalar_one()
+            ip_count = (
+                await db.execute(
+                    select(func.count(IPAddress.id))
+                    .where(IPAddress.subnet_id.in_(subnet_ids))
+                    .execution_options(include_deleted=True)
+                )
+            ).scalar_one()
+            # The purge also withdraws the DNS records IPAM published for those
+            # addresses and the reverse zones it auto-created, worded as the
+            # subnet's own permanent delete words it.
+            text += (
+                f"; cascades {scope_count} DHCP scope(s) + {ip_count} IP row(s)"
+                " + auto DNS cleanup"
+            )
+        elif trash_type == "dhcp_scope":
+            # A scope's purge takes its pools and reservations (trashed with it).
+            from app.models.dhcp import DHCPPool, DHCPStaticAssignment  # noqa: PLC0415
+
+            pool_count = (
+                await db.execute(
+                    select(func.count(DHCPPool.id))
+                    .where(DHCPPool.scope_id == target.id)
+                    .execution_options(include_deleted=True)
+                )
+            ).scalar_one()
+            static_count = (
+                await db.execute(
+                    select(func.count(DHCPStaticAssignment.id))
+                    .where(DHCPStaticAssignment.scope_id == target.id)
+                    .execution_options(include_deleted=True)
+                )
+            ).scalar_one()
+            text += f"; cascades {pool_count} DHCP pool(s) + {static_count} reservation(s)"
+        elif trash_type == "dns_zone":
+            # A zone's purge takes its records, the trashed ones included.
+            from app.models.dns import DNSRecord  # noqa: PLC0415
+
+            record_count = (
+                await db.execute(
+                    select(func.count(DNSRecord.id))
+                    .where(DNSRecord.zone_id == target.id)
+                    .execution_options(include_deleted=True)
+                )
+            ).scalar_one()
+            text += f"; cascades {record_count} DNS record(s)"
         return PreviewResult(ok=True, detail="ready", preview_text=text + "; it cannot be restored")
 
     return _preview

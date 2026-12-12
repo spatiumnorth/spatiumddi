@@ -80,4 +80,17 @@ describe("a Copilot proposal", () => {
     expect(await screen.findByText("approved")).toBeTruthy();
     expect(screen.queryByRole("status")).toBeNull();
   });
+
+  it("an approve whose execution failed reads failed, with the reason (#5280)", async () => {
+    proposal = {
+      ...base,
+      operation: "approve_change_request",
+      result: { id: "cr-1", state: "failed", error: "driver exploded" },
+      error: "Approved, but the change failed: driver exploded",
+    };
+    show();
+    expect(await screen.findByText("failed")).toBeTruthy();
+    expect(screen.queryByText("approved")).toBeNull();
+    expect(screen.getAllByText(/driver exploded/).length).toBeGreaterThan(0);
+  });
 });

@@ -46,6 +46,7 @@ import structlog
 from sqlalchemy import func, select, update
 
 from app.metrics import LOG_STREAM_DROPPED, LOG_STREAM_SENT
+from app.models.audit import AuditLog
 from app.models.audit_forward import AuditForwardTarget
 from app.services import audit_forward, dispatch_db
 
@@ -118,6 +119,84 @@ def normalize_filters(raw: dict[str, Any] | None) -> dict[str, list[str]] | None
         if cleaned:
             out[key] = cleaned
     return out or None
+
+
+#: The stream each id filter narrows: emptying one of its lists widens it.
+_FILTER_STREAM = {
+    "dns_server_group_ids": DNS_QUERY_LOG,
+    "dns_server_ids": DNS_QUERY_LOG,
+    "dhcp_server_group_ids": DHCP_ACTIVITY_LOG,
+    "dhcp_server_ids": DHCP_ACTIVITY_LOG,
+}
+
+
+async def prune_filter_ids(
+    db: Any, key: str, ids: list[uuid.UUID], *, user: Any = None, deleted: str = ""
+) -> int:
+    """Take deleted group / server ids out of every target's stream filters (#5219).
+
+    ``log_stream_filters`` is JSONB with no foreign key, so a deleted group or
+    server left its id behind: the forwarder kept applying a filter that
+    matches nothing and the Edit dialog drew no box for it. Called from each
+    group / server delete before commit (groups and servers are hard-deleted;
+    there is no Trash to restore them from).
+
+    A list the prune empties would read as "none = all" and widen the target
+    from the deleted object's entries to the whole stream, sending a collector
+    data it was never set up to receive. So the key goes, and that stream's
+    switch is turned off for the target: it forwarded nothing of the stream
+    once the object was gone, and it still forwards nothing until an operator
+    turns the stream back on and sees "none = all". Each changed target gets
+    an audit row naming why. ``deleted`` is the object's display name for that
+    row. Returns the targets changed.
+    """
+    if key not in ID_FILTER_KEYS or not ids:
+        return 0
+    gone = {str(i) for i in ids}
+    stream = _FILTER_STREAM[key]
+    changed = 0
+    for t in (await db.execute(select(AuditForwardTarget))).scalars().all():
+        cur = t.log_stream_filters or {}
+        held = cur.get(key)
+        if not held or not gone.intersection(held):
+            continue
+        was_on = bool(getattr(t, f"stream_{stream}"))
+        old = {"log_stream_filters": cur, f"stream_{stream}": was_on}
+        nxt = {k: v for k, v in cur.items() if k != key}
+        kept = [v for v in held if v not in gone]
+        if kept:
+            nxt[key] = kept
+        else:
+            setattr(t, f"stream_{stream}", False)
+        t.log_stream_filters = nxt or None
+        changed += 1
+        db.add(
+            AuditLog(
+                user_id=getattr(user, "id", None),
+                user_display_name=getattr(user, "display_name", None) or "<system>",
+                auth_source=getattr(user, "auth_source", None) or "system",
+                action="update",
+                resource_type="audit_forward_target",
+                resource_id=str(t.id),
+                resource_display=t.name,
+                result="success",
+                old_value=old,
+                new_value={
+                    "log_stream_filters": t.log_stream_filters,
+                    f"stream_{stream}": bool(getattr(t, f"stream_{stream}")),
+                    "reason": (
+                        f"{key} named a deleted object {deleted or ', '.join(sorted(gone))}"
+                        + (
+                            ""
+                            if kept or not was_on
+                            else f"; it was the only one, so the {stream} stream was "
+                            "turned off rather than widened to every entry"
+                        )
+                    ),
+                },
+            )
+        )
+    return changed
 
 
 # ── Event construction (called by the ingest handlers) ─────────────────────

@@ -15,6 +15,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter } from "react-router-dom";
 import { dnsApi, logsApi, type AgentLogSource } from "@/lib/api";
 import { DNSQueriesTab } from "./LogsPage";
 import { ExportControl } from "./logs/DNSQueryFilterControls";
@@ -35,7 +36,9 @@ function renderTab() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={qc}>
-      <DNSQueriesTab sources={sources} />
+      <MemoryRouter>
+        <DNSQueriesTab sources={sources} />
+      </MemoryRouter>
     </QueryClientProvider>,
   );
 }

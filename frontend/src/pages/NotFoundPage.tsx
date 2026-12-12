@@ -2,6 +2,7 @@ import { Link, useLocation } from "react-router-dom";
 import { ArrowLeft, ToggleLeft } from "lucide-react";
 
 import { useFeatureModules } from "@/hooks/useFeatureModules";
+import { usePermissions } from "@/hooks/usePermissions";
 import {
   ALL_NAV_DESTINATIONS,
   filterNav,
@@ -105,8 +106,9 @@ function firstSegment(path: string): string {
 function suggestions(
   pathname: string,
   moduleEnabled: (id: string) => boolean,
+  can: (action: string, resource: string) => boolean,
 ): NavDestination[] {
-  const visible = filterNav(ALL_NAV_DESTINATIONS, moduleEnabled);
+  const visible = filterNav(ALL_NAV_DESTINATIONS, moduleEnabled, can);
   const path = pathname.toLowerCase();
   const seg = firstSegment(path);
   const out: NavDestination[] = [];
@@ -137,9 +139,10 @@ function suggestions(
 export function NotFoundPage() {
   const { pathname } = useLocation();
   const { enabled: moduleEnabled } = useFeatureModules();
+  const { can } = usePermissions();
   const readable = readablePath(pathname);
   const shown = elide(readable);
-  const links = suggestions(pathname, moduleEnabled);
+  const links = suggestions(pathname, moduleEnabled, can);
 
   return (
     <div className="mx-auto max-w-3xl p-6">

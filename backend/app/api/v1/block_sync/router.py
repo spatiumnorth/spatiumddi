@@ -575,6 +575,17 @@ async def arm_unifi(target_id: uuid.UUID, body: UnifiArm, db: DB, user: ManageUs
         c.block_sync_username_encrypted = encrypt_str(changes["block_sync_username"])
     if changes.get("block_sync_password"):
         c.block_sync_password_encrypted = encrypt_str(changes["block_sync_password"])
+    # The arm dialog draws only the chosen auth kind's credential, so the other
+    # kind's is dropped rather than kept out of sight (#5137). A refusal below
+    # is never committed, so it keeps them.
+    unused = (
+        ("block_sync_username_encrypted", "block_sync_password_encrypted")
+        if (c.block_sync_auth_kind or "api_key") == "api_key"
+        else ("block_sync_api_key_encrypted",)
+    )
+    cleared = [col.removesuffix("_encrypted") for col in unused if getattr(c, col)]
+    for col in unused:
+        setattr(c, col, b"")
     if c.block_sync_enabled:
         # Reuse the reconcile-side validator so arm-time and push-time agree —
         # this also rejects the cloud-mode + user_password combo the reconciler
@@ -595,7 +606,8 @@ async def arm_unifi(target_id: uuid.UUID, body: UnifiArm, db: DB, user: ManageUs
             k
             for k in changes
             if k not in {"block_sync_api_key", "block_sync_username", "block_sync_password"}
-        ],
+        ]
+        + [f"{name}_cleared" for name in cleared],
         new_value={"block_sync_enabled": c.block_sync_enabled},
     )
     await db.commit()

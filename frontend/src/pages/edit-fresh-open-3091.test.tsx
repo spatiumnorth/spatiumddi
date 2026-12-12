@@ -591,7 +591,7 @@ describe("clears and inherit toggles go out in the diff (#3091)", () => {
         }),
     };
     open(<EditBlockModal block={b} onClose={() => {}} />);
-    fireEvent.click(await screen.findByRole("button", { name: "DHCP" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "DHCP" }));
     return updateBlock;
   }
 

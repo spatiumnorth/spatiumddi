@@ -27,10 +27,11 @@ from cryptography.x509.oid import NameOID
 
 # #3045 — where an operator manages ``ApplianceCertificate`` rows, for the
 # texts that send them there (the DoT / DoH refusal, the expiry alert). Since
-# #404 the Web UI Certificate page is an entry in the Appliance page's Fleet
-# side list, and Fleet shows it only on an appliance-hosted control plane; a
-# Docker or Kubernetes control plane reaches the same store through the API.
-WEB_UI_CERTIFICATE_PAGE = "Appliance → Fleet → Web UI Certificate"
+# #5071 the store is the top-level Certificates page in the Administration
+# menu, on every install type; Appliance → Fleet keeps only a card showing the
+# served Web UI certificate. A Docker or Kubernetes control plane is also
+# pointed at the API, which is where automation reaches the same store.
+CERTIFICATES_PAGE = "Administration → Certificates"
 CERTIFICATE_API = "POST /api/v1/appliance/tls/upload"
 ACME_ISSUE_API = "POST /api/v1/appliance/acme/issue"
 
@@ -38,10 +39,10 @@ ACME_ISSUE_API = "POST /api/v1/appliance/acme/issue"
 def certificate_store_location(appliance_mode: bool) -> str:
     """Name the place a certificate is uploaded or issued, as a noun phrase."""
     if appliance_mode:
-        return WEB_UI_CERTIFICATE_PAGE
+        return CERTIFICATES_PAGE
     return (
-        f"the API ({CERTIFICATE_API}, or {ACME_ISSUE_API} for Let's Encrypt; "
-        "on a Docker or Kubernetes control plane it is Fleet → TLS certificates)"
+        f"{CERTIFICATES_PAGE} (or the API: {CERTIFICATE_API}, "
+        f"or {ACME_ISSUE_API} for Let's Encrypt)"
     )
 
 

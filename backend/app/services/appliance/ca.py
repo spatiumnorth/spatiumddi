@@ -85,6 +85,16 @@ async def ensure_ca(db: AsyncSession) -> ApplianceCA:
     if row is not None:
         return row
 
+    row = ApplianceCA(id=1, **mint_ca_fields())
+    db.add(row)
+    await db.flush()
+    return row
+
+
+def mint_ca_fields() -> dict[str, object]:
+    """A fresh self-signed CA as ``ApplianceCA`` column values (key encrypted).
+    Shared by :func:`ensure_ca` and the #5169 regenerate, which rewrites row 1
+    in place."""
     now = datetime.now(UTC)
     expires = now + timedelta(days=CA_VALIDITY_DAYS)
 
@@ -137,26 +147,48 @@ async def ensure_ca(db: AsyncSession) -> ApplianceCA:
     ).decode("ascii")
     key_encrypted = encrypt_str(key_pem)
 
-    row = ApplianceCA(
-        id=1,
-        subject_cn=CA_SUBJECT_CN,
-        algorithm=f"rsa-{CA_KEY_SIZE_BITS}",
-        cert_pem=cert_pem,
-        key_encrypted=key_encrypted,
-        created_at=now,
-        expires_at=expires,
+    return {
+        "subject_cn": CA_SUBJECT_CN,
+        "algorithm": f"rsa-{CA_KEY_SIZE_BITS}",
+        "cert_pem": cert_pem,
+        "key_encrypted": key_encrypted,
+        "created_at": now,
+        "expires_at": expires,
+    }
+
+
+class ApplianceCAKeyUnreadable(Exception):
+    """The stored CA private key cannot be decrypted with this install's keys.
+
+    Raised by :func:`_load_ca_private_key` so callers can answer a coded 409 /
+    503 (``appliance_ca_key_unreadable``) instead of a 500 (#5169). Carries no
+    key material.
+    """
+
+    code = "appliance_ca_key_unreadable"
+    message = (
+        "The appliance CA private key cannot be decrypted with this install's "
+        "keys. Existing appliances keep working until their certificates "
+        "expire; Approve and Re-key are blocked. An administrator can restore "
+        "the original keys or regenerate the appliance CA (Fleet, superadmin)."
     )
-    db.add(row)
-    await db.flush()
-    return row
+    docs = "/TROUBLESHOOTING#appliance-ca-key-unreadable"
+
+    def __init__(self) -> None:
+        super().__init__(self.message)
+
+    def detail(self) -> dict[str, str]:
+        return {"code": self.code, "message": self.message, "docs": self.docs}
 
 
 def _load_ca_private_key(row: ApplianceCA) -> rsa.RSAPrivateKey:
-    """Decrypt + parse the CA's RSA private key. Raises on Fernet
-    failure (means SECRET_KEY changed between CA generation + use —
-    same operator-painful scenario as every other Fernet column in
-    the schema)."""
-    pem = decrypt_str(row.key_encrypted).encode("ascii")
+    """Decrypt + parse the CA's RSA private key. Raises
+    :class:`ApplianceCAKeyUnreadable` on Fernet failure (the credential key /
+    SECRET_KEY changed between CA generation and use, #5169)."""
+    try:
+        pem = decrypt_str(row.key_encrypted).encode("ascii")
+    except ValueError as exc:
+        raise ApplianceCAKeyUnreadable() from exc
     key = load_pem_private_key(pem, password=None)
     if not isinstance(key, rsa.RSAPrivateKey):
         raise RuntimeError(
@@ -304,8 +336,8 @@ def verify_session_token(submitted: str, stored_hash: str | None) -> bool:
 # Convenience for the supervisor's renewal-window calculation
 def needs_renewal(appliance: Appliance, *, now: datetime | None = None) -> bool:
     """True when the supervisor should request a fresh cert. Driven
-    by the global renewal-window constant; called by the supervisor's
-    /poll handler to decide whether to ask for a re-issue."""
+    by the global renewal-window constant; called by the supervisor
+    heartbeat handler, which re-signs the cert in place (#5175)."""
     if appliance.cert_expires_at is None:
         return False
     now = now or datetime.now(UTC)

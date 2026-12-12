@@ -1,3 +1,0 @@
-### Fixed
-
-- On the appliance, the first slot upgrade into a release that changed the boot menu template kept the old `grub.cfg` until the upgrade after it, because the upgrade writes it with the old slot's renderer and the one-shot host patch that re-renders it had already run. The new slot's first boot now re-renders `grub.cfg` with its own renderer whenever the result differs from what is on the ESP, so every future template change reaches the first upgrade. The saved slot and any pending one-shot boot are untouched, and a render failure keeps the old menu without blocking the boot. (#5045)

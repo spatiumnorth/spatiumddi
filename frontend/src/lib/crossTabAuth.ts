@@ -64,7 +64,7 @@ const MAX_TOKEN_LENGTH = 8192;
 const JWT_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/;
 
 export type RefreshResult = {
-  access_token: string;
+  access_token: string | null;
   force_password_change?: boolean;
 };
 

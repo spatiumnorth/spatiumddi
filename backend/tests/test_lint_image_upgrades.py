@@ -276,3 +276,10 @@ def test_the_real_tree_passes(lint: types.ModuleType) -> None:
     if not (_REPO_ROOT / ".github" / "images.json").is_file():
         pytest.skip("full checkout not present in this image")
     assert lint.main() == 0
+
+
+def test_upgrade_patterns_have_no_unbounded_option_repeat(lint: types.ModuleType) -> None:
+    """The option-skipping group is bounded, so matching stays linear."""
+    for pat in lint._UPGRADES:
+        assert r"(?:-\S+\s+)*" not in pat.pattern
+        assert r"(?:-\S+\s+){0,20}" in pat.pattern or "apk" in pat.pattern

@@ -107,7 +107,7 @@ describe("Delete subnet, step 1", () => {
         </MemoryRouter>
       </QueryClientProvider>,
     );
-    fireEvent.click(await screen.findByRole("button", { name: "Danger zone" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Danger zone" }));
     fireEvent.click(
       screen.getByRole("button", { name: /^Delete this subnet/ }),
     );

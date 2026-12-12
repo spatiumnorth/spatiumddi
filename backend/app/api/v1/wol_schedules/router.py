@@ -175,7 +175,8 @@ def _to_schedule_read(row: WolSchedule) -> WakeScheduleRead:
         last_run_status=row.last_run_status,
         last_run_skip_reason=row.last_run_skip_reason,
         last_target_count=row.last_target_count,
-        next_run_at=row.next_run_at,
+        # A disabled schedule is never swept, so it has no next run (#5395).
+        next_run_at=row.next_run_at if row.enabled else None,
         created_by_user_id=row.created_by_user_id,
         created_at=row.created_at,
         modified_at=row.modified_at,
@@ -709,7 +710,8 @@ async def preview_schedule_targets(
     verdict = gate_verdict(candidate, row, calendar_events=calendar_events)
     return _resolved_to_preview(
         resolved,
-        next_run_at=row.next_run_at,
+        # A disabled schedule is never swept, so it has no next fire (#5395).
+        next_run_at=row.next_run_at if row.enabled else None,
         verdict=verdict,
         visible_subnet_ids=visible,
     )
@@ -904,11 +906,17 @@ async def update_calendar(
         raise HTTPException(status_code=404, detail="Calendar not found")
 
     fields = body.model_dump(exclude_unset=True)
+    # Only a CalDAV calendar authenticates; an iCal feed is fetched with no
+    # credential, so a switch to it drops the password and the move check
+    # does not ask for one the dialog no longer draws (#5136, #5137).
+    # ``or``: an explicit ``kind: null`` keeps the kind (see below), so it
+    # must not read as a switch away from CalDAV.
+    uses_password = (fields.get("kind") or row.kind) == "caldav"
     require_secret_with_destination_change(
         row,
         fields,
         destination=("url",),
-        secrets={"password": row.password_encrypted},
+        secrets={"password": row.password_encrypted if uses_password else None},
     )
     changed: list[str] = []
     # Non-nullable columns where an explicit null means "unchanged".
@@ -925,6 +933,10 @@ async def update_calendar(
             continue
         setattr(row, field, value)
         changed.append(field)
+    if not uses_password and row.password_encrypted is not None:
+        row.password_encrypted = None
+        if "password" not in changed:
+            changed.append("password")
 
     write_audit(
         db,

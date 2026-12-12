@@ -112,8 +112,8 @@ class RemoteDoor(BaseModel):
 class RemoteAccessResponse(BaseModel):
     """Which remote doors currently admit the caller (#1013).
 
-    Read by BOTH lockout-sensitive screens — Fleet \u2192 Firewall (the Web UI
-    allow-list) and Fleet \u2192 SSH (the SSH allow-list) — so each can show
+    Read by BOTH lockout-sensitive screens — Appliance \u2192 Firewall (the Web UI
+    allow-list) and Appliance \u2192 Fleet \u2192 SSH (the SSH allow-list) — so each can show
     the state of the OTHER door at the moment the operator is deciding. Same
     resolver the two write paths raise their 422s from, so the warning an
     operator reads and the refusal they hit cannot disagree.

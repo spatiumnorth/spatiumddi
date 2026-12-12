@@ -7,7 +7,7 @@ the 250 MB bundle it already held, applied the ops one UPDATE each, and ran the
 * a reply that is only the ops page of the bundle the agent holds (the control
   plane's answer to ``X-Spatium-Ops-Only``), and a full reply that carries the
   ETag already held (an older control plane), neither parse nor re-save it;
-* consecutive ops of a zone are one RFC 2136 UPDATE, in order, and a batch that
+* the ops of a zone are one RFC 2136 UPDATE, in order, and a batch that
   fails is applied op by op with the per-op errors it always had;
 * the TSIG key is parsed once;
 * the served-serial sweep waits while ops are draining and skips the zones the
@@ -443,9 +443,10 @@ def test_ops_of_one_zone_are_one_update_and_order_is_kept(tmp_path: Path, wire: 
         _rrset_op("5", "a.test.", "h4", "10.0.0.4"),
     ]
     plan = drv.plan_op_batches(ops)
-    assert [[o["op_id"] for o in b] for b in plan] == [["1", "2"], ["3"], ["4", "5"]]
+    # #5251 — a zone's later ops join its run across another zone's op.
+    assert [[o["op_id"] for o in b] for b in plan] == [["1", "2", "4", "5"], ["3"]]
 
-    assert drv.apply_record_op_batch(plan[0]) == [None, None]
+    assert drv.apply_record_op_batch(plan[0][:2]) == [None, None]
     assert len(wire) == 1
     msg = wire[0]
     assert msg.origin.to_text() == "a.test."
@@ -504,10 +505,13 @@ def test_an_op_that_can_change_the_apex_is_applied_on_its_own(tmp_path: Path) ->
 
 def test_the_batch_is_bounded(tmp_path: Path) -> None:
     drv = _driver(tmp_path)
-    ops = [_rrset_op(str(i), "a.test.", f"h{i}", "10.0.0.1") for i in range(450)]
+    # Three changes of 150 ops each: closed between changes (#5251).
+    ops = [
+        _rrset_op(str(i), "a.test.", f"h{i}", "10.0.0.1", target=10 + i // 150) for i in range(450)
+    ]
     plan = drv.plan_op_batches(ops)
-    assert [len(b) for b in plan] == [200, 200, 50]
-    fat = [_rrset_op(str(i), "a.test.", "h", "x" * 9000) for i in range(6)]
+    assert [len(b) for b in plan] == [150, 150, 150]
+    fat = [_rrset_op(str(i), "a.test.", "h", "x" * 9000, target=10 + i) for i in range(6)]
     assert max(len(b) for b in drv.plan_op_batches(fat)) <= 4
 
 

@@ -124,7 +124,7 @@ async function dnsSyncItem() {
 
 async function deleteButton() {
   fireEvent.click(screen.getByRole("button", { name: "Edit" }));
-  fireEvent.click(await screen.findByRole("button", { name: "Danger zone" }));
+  fireEvent.click(await screen.findByRole("tab", { name: "Danger zone" }));
   return (await screen.findByText(/Delete this subnet/)).closest(
     "button",
   ) as HTMLButtonElement;

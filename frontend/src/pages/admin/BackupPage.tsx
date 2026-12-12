@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useId, useState } from "react";
+import { tabListProps, tabProps } from "@/components/ui/tabs";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -25,6 +26,8 @@ import {
 import { FormError } from "@/components/ui/form-error";
 import { BackupSectionsPicker } from "./BackupSectionsPicker";
 import { BackupTargetsSection } from "./BackupTargetsSection";
+import { SecretsExcludedNotice } from "./SecretsExcludedNotice";
+import { isSecretsExcluded } from "./secretsExcluded";
 import { FactoryResetSection } from "./FactoryResetSection";
 import { RestoreDrillsSection } from "./RestoreDrillsSection";
 
@@ -51,6 +54,7 @@ type Tab = "manual" | "destinations" | "drills" | "factory-reset";
 
 export function BackupPage() {
   const [tab, setTab] = useState<Tab>("manual");
+  const tabsId = useId();
   // Every backup route requires a superadmin (server-side, authoritative);
   // the page only stops offering writes the API will refuse (#2204).
   const { data: me } = useQuery({
@@ -76,7 +80,10 @@ export function BackupPage() {
           <strong>Factory Reset</strong> — wipe configuration back to defaults
           per-section or everything-at-once.
         </p>
-        <div className="-mb-px mt-3 flex gap-1 border-b">
+        <div
+          className="-mb-px mt-3 flex gap-1 border-b"
+          {...tabListProps("Backup sections", { manual: true })}
+        >
           {(
             [
               ["manual", "Manual"],
@@ -88,6 +95,7 @@ export function BackupPage() {
             <button
               key={key}
               type="button"
+              {...tabProps(tabsId, key, tab === key)}
               onClick={() => setTab(key)}
               className={`-mb-px border-b-2 px-3 py-1.5 text-sm ${
                 tab === key
@@ -243,8 +251,11 @@ function CreateBackupCard() {
             and the install&rsquo;s own encryption key from the archive at dump
             time. Use when sharing a snapshot with support / consultants — a
             restore yields an install with empty credential fields: operators
-            re-enter integration / auth-provider creds, reset local passwords
-            and re-key appliances.
+            re-enter integration / auth-provider creds and re-key appliances,
+            and <strong>nobody can sign in after restoring it</strong> until a
+            local password is reset by hand outside the console (see the
+            password-reset recipe in the troubleshooting guide; on the appliance
+            or Helm, run it inside the api container or pod).
           </span>
         </label>
         <div className="flex items-center gap-2">
@@ -292,6 +303,7 @@ function RestoreBackupCard() {
   const [outcome, setOutcome] = useState<BackupRestoreResponse | null>(null);
   const [mode, setMode] = useState<"full" | "selective">("full");
   const [sections, setSections] = useState<string[]>([]);
+  const [lockoutAck, setLockoutAck] = useState(false);
 
   const previewMut = useMutation({
     mutationFn: (f: File) => backupApi.previewManifest(f),
@@ -343,6 +355,7 @@ function RestoreBackupCard() {
     setFile(f);
     setPreview(null);
     setPreviewError(null);
+    setLockoutAck(false);
     setOutcome(null);
     if (f) previewMut.mutate(f);
   }
@@ -366,9 +379,11 @@ function RestoreBackupCard() {
     !restoreRefused &&
     dumpFormat !== "custom";
 
+  const secretsExcluded = isSecretsExcluded(preview);
   const canSubmit =
     !!file &&
     !!preview &&
+    (!secretsExcluded || lockoutAck) &&
     passphrase.length >= 8 &&
     confirm === CONFIRM_PHRASE &&
     !restoreMut.isPending &&
@@ -436,6 +451,9 @@ function RestoreBackupCard() {
           </FormError>
         )}
         {preview && <ManifestPreview preview={preview} />}
+        {secretsExcluded && (
+          <SecretsExcludedNotice ack={lockoutAck} onAck={setLockoutAck} />
+        )}
 
         {preview && (
           <BackupSectionsPicker
