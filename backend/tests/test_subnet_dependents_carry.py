@@ -14,6 +14,7 @@ from app.models.ipam import IPBlock, IPSpace, NATMapping, Subnet
 from app.models.network_service import NetworkService, NetworkServiceResource
 from app.models.ot import OTZone
 from app.models.ownership import Customer
+from app.models.wol_schedule import WolSchedule
 from app.services.ipam.subnet_merge import commit_subnet_merge, preview_subnet_merge
 from app.services.ipam.subnet_split import commit_subnet_split, preview_subnet_split
 
@@ -275,3 +276,52 @@ async def test_merge_keeps_target_attachment_role(db_session: AsyncSession) -> N
             .all()
         )
         assert [(r.resource_id, r.role) for r in rows] == [(merged, "primary")]
+
+
+async def _wol(db: AsyncSession, *subnets: Subnet) -> uuid.UUID:
+    sch = WolSchedule(
+        name=f"w-{uuid.uuid4().hex[:6]}",
+        enabled=False,
+        target_selector={
+            "mode": "subnet",
+            "tags": [],
+            "subnet_ids": [str(s.id) for s in subnets],
+            "address_ids": [],
+        },
+    )
+    db.add(sch)
+    await db.flush()
+    return sch.id
+
+
+async def _wol_subnets(db: AsyncSession, sid: uuid.UUID) -> list[str]:
+    db.expire_all()
+    sch = await db.get(WolSchedule, sid)
+    assert sch is not None
+    return sch.target_selector["subnet_ids"]
+
+
+@pytest.mark.asyncio
+async def test_split_retargets_wol_schedule_onto_children(db_session: AsyncSession) -> None:
+    (p,) = await _subnets(db_session, "10.0.0.0/24")
+    sid = await _wol(db_session, p)
+    preview = await preview_subnet_split(db_session, p, 25)
+    assert "wake-on-lan" in " ".join(preview.warnings).lower()
+    res = await commit_subnet_split(db_session, p, 25, confirm_cidr="10.0.0.0/24")
+    child_ids = {str(c.id) for c in res.children}
+    assert set(await _wol_subnets(db_session, sid)) == child_ids
+    assert any("Wake-on-LAN" in line for line in res.summary)
+
+
+@pytest.mark.asyncio
+async def test_merge_retargets_wol_schedule_onto_merged(db_session: AsyncSession) -> None:
+    a, b, other = await _subnets(db_session, "10.0.0.0/25", "10.0.0.128/25", "10.0.1.0/24")
+    both = await _wol(db_session, a, b, other)
+    one = await _wol(db_session, b)
+    preview = await preview_subnet_merge(db_session, a, [b.id])
+    assert "wake-on-lan" in " ".join(preview.warnings).lower()
+    res = await commit_subnet_merge(db_session, a, [b.id], confirm_cidr="10.0.0.0/24")
+    merged, other_id = str(res.merged_subnet.id), str(other.id)
+    assert await _wol_subnets(db_session, both) == [merged, other_id]
+    assert await _wol_subnets(db_session, one) == [merged]
+    assert any("Wake-on-LAN" in line for line in res.summary)
