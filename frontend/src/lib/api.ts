@@ -3212,6 +3212,8 @@ export interface BackupManifest {
   created_at?: string;
   included_sections?: string[];
   secret_passphrase_hint?: string;
+  /** Written by an Exclude-secrets build (#5433). */
+  secrets_excluded?: boolean;
 }
 
 export interface BackupRestoreResponse {
@@ -3265,6 +3267,11 @@ export interface BackupManifestPreviewResponse {
    *  Absent from a server older than #2949. */
   restorable?: boolean;
   restore_refusal?: string | null;
+  /** True for an Exclude-secrets archive: restoring it clears every local
+   *  password, session and API token, so nobody can sign in afterwards
+   *  (#5433). Absent from an older server; the manifest carries the same
+   *  flag. */
+  secrets_excluded?: boolean;
 }
 
 export const backupApi = {

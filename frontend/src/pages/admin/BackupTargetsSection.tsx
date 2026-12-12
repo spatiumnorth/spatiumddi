@@ -34,6 +34,8 @@ import {
 import { useModalDialog } from "@/components/ui/use-draggable-modal";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { BackupSectionsPicker } from "./BackupSectionsPicker";
+import { SecretsExcludedNotice } from "./SecretsExcludedNotice";
+import { isSecretsExcluded } from "./secretsExcluded";
 import { FormError } from "@/components/ui/form-error";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, refetchRow, useFreshRow } from "@/hooks/useFreshRow";
@@ -728,7 +730,10 @@ function RestoreFromArchiveModal({
   // may meet the same failure. Apply stays available (a preview-only error,
   // e.g. a timeout, must not strand a disaster restore) but the modal says so.
   const previewFailed = previewQ.isError;
+  const [lockoutAck, setLockoutAck] = useState(false);
+  const secretsExcluded = isSecretsExcluded(previewQ.data);
   const canSubmit =
+    (!secretsExcluded || lockoutAck) &&
     passphrase.length >= 8 &&
     confirm === "RESTORE-FROM-BACKUP" &&
     !restoreMut.isPending &&
@@ -784,6 +789,11 @@ function RestoreFromArchiveModal({
           >
             This archive cannot be restored:{" "}
             {previewQ.data?.restore_refusal ?? "the restore refuses it"}
+          </div>
+        )}
+        {secretsExcluded && (
+          <div className="mb-3">
+            <SecretsExcludedNotice ack={lockoutAck} onAck={setLockoutAck} />
           </div>
         )}
         {previewFailed && (

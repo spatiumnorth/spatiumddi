@@ -238,6 +238,10 @@ def _readme_text(manifest: dict[str, Any]) -> str:
             "  and this archive carries no key. After restoring, re-enter the\n"
             "  integration and auth-provider credentials and reset local passwords.\n"
             "  There is no key to copy anywhere.\n"
+            "  WARNING: every local password hash, session and API token was cleared,\n"
+            "  so nobody can sign in after a restore until a password is reset by\n"
+            "  hand (docs/TROUBLESHOOTING.md, password reset; on the appliance or\n"
+            "  Helm run the same recipe inside the api container or pod).\n"
         )
     elif manifest.get("keys_omitted"):
         secrets_note = (
@@ -828,6 +832,10 @@ def manifest_preview_payload(archive_bytes: bytes) -> dict[str, Any]:
         # recorded schema head it cannot migrate forward (#3287).
         "restorable": refusal is None,
         "restore_refusal": refusal,
+        # An Exclude-secrets archive restores to an install nobody can sign
+        # in to (password hashes, sessions and token digests are scrubbed),
+        # so the console confirms it before Apply (#5433).
+        "secrets_excluded": bool(manifest.get("secrets_excluded")),
     }
 
 
