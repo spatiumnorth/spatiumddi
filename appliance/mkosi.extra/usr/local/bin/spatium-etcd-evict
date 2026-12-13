@@ -104,6 +104,11 @@ STOP_K3S_CMD = os.environ.get("SPATIUM_STOP_K3S_CMD", "systemctl stop k3s")
 # member. A control-plane VIP this node was announcing moves in seconds.
 LEAVE_CONFIRM_S = float(os.environ.get("SPATIUM_LEAVE_CONFIRM_S", "90"))
 LEAVE_POLL_S = float(os.environ.get("SPATIUM_LEAVE_POLL_S", "3"))
+# --leave-self's first read of this node's own member list is retried this long
+# before the leave is refused (#5613): k3s answers HTTP 500 when its own
+# MemberList misses its 2 s deadline, which a loaded seed or a slow link does.
+# Nothing is removed or stopped until a read has answered.
+LEAVE_READ_S = float(os.environ.get("SPATIUM_LEAVE_READ_S", "30"))
 # k3s writes this, then closes etcd, when a peer rejects its etcd as a removed
 # member, which a peer does only once it has applied that member's removal. The
 # next k3s start finds it and rejoins as a new member (k3s v1.36.4+k3s1:
@@ -632,17 +637,24 @@ def leave_self() -> int:
     without one for an election timeout, and with both members leaving at once
     that cost the seed its quorum for good. When the lead cannot be handed off
     within LEAD_HANDOFF_S the leave is refused at once, with k3s left running,
-    as for a removal etcd refused."""
+    as for a removal etcd refused. The first read of this node's own member list
+    is retried for LEAVE_READ_S before the leave is refused (#5613)."""
     server = survivor_url()
     if not server:
         log("leave-self: no server: in the join drop-in; not a joined member, nothing to remove")
         return 2
-    try:
-        members = list_members()
-        mine = own_members(members)
-    except Exception as exc:  # noqa: BLE001 — reported, and the wipe is refused
-        log(f"leave-self: this node's etcd member list is unreadable: {exc}")
-        return 1
+    read_deadline = time.monotonic() + LEAVE_READ_S
+    while True:
+        try:
+            members = list_members()
+            mine = own_members(members)
+            break
+        except Exception as exc:  # noqa: BLE001 — retried within LEAVE_READ_S, then refused
+            if time.monotonic() + LEAVE_POLL_S >= read_deadline:
+                log(f"leave-self: this node's etcd member list is unreadable: {exc}")
+                return 1
+            log(f"leave-self: this node's etcd member list is unreadable, retrying: {exc}")
+            time.sleep(LEAVE_POLL_S)
     why = hand_off_lead(members, server) if mine else ""
     if why:
         log(f"leave-self: this node's etcd may still lead ({why}); not removing its member "
