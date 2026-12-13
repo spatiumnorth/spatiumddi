@@ -831,6 +831,10 @@ _SSH_KEY_COUNT_SIDECAR = Path("/var/lib/spatiumddi-host/release-state/ssh-key-co
 # (the installer's, written before any control plane setting existed) the
 # moment before it replaced the file with the settings-rendered one.
 _SSH_INSTALL_KEYS_SIDECAR = Path("/var/lib/spatiumddi-host/release-state/ssh-install-keys")
+# The supervisor cannot unlink the (root-owned) sidecar from the sticky
+# release-state directory, so it acknowledges the import by writing the
+# sidecar's sha256 here; the root runner consumes both files.
+_SSH_INSTALL_KEYS_ACK = Path("/var/lib/spatiumddi-host/release-state/ssh-install-keys-ack")
 # Bound on what one heartbeat carries; a real install holds a handful.
 _SSH_INSTALL_KEYS_MAX = 32
 # Issue #158 — systemd-resolved equivalents. Same shape as SNMP / NTP /
@@ -3445,6 +3449,10 @@ def _is_plain_public_key(line: str) -> bool:
     return 0 < n <= len(raw) - 4 and raw[4 : 4 + n].decode("ascii", "replace") == parts[0]
 
 
+def _install_keys_digest(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
 def read_ssh_install_keys() -> list[str] | None:
     """Install-time authorized_keys lines the host runner captured (#5486).
 
@@ -3453,13 +3461,30 @@ def read_ssh_install_keys() -> list[str] | None:
     rendered apply used to drop it. The runner leaves those lines in a
     sidecar the moment before it replaces the file; this reports them so the
     control plane can merge them into its settings. ``None`` = nothing to
-    report (no sidecar, unreadable, or not an appliance)."""
-    if not _SSH_INSTALL_KEYS_SIDECAR.exists():
+    report: no sidecar, an unreadable one (logged), a sidecar whose content
+    was already acknowledged (the root runner has yet to consume it), or not
+    an appliance."""
+    try:
+        raw = _SSH_INSTALL_KEYS_SIDECAR.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        # The sidecar is written by the root runner; a mode the supervisor's
+        # group cannot read used to make this silent, and the key was then
+        # never imported (and could never be removed from the settings).
+        log.warning(
+            "supervisor.ssh.install_keys_unreadable",
+            path=str(_SSH_INSTALL_KEYS_SIDECAR),
+            error=str(exc),
+        )
         return None
     try:
-        text = _SSH_INSTALL_KEYS_SIDECAR.read_text(encoding="utf-8")
+        acked = _SSH_INSTALL_KEYS_ACK.read_text(encoding="ascii").strip()
     except (OSError, UnicodeDecodeError):
+        acked = ""
+    if acked and acked == _install_keys_digest(raw):
         return None
+    text = raw.decode("utf-8", errors="replace")
     keys: list[str] = []
     for line in text.splitlines():
         line = line.strip()
@@ -3472,15 +3497,20 @@ def read_ssh_install_keys() -> list[str] | None:
 
 
 def ack_ssh_install_keys(bundle_block: object) -> bool:
-    """Remove the install-keys sidecar once the control plane has taken the
-    keys (#5486): True when it was removed.
+    """Acknowledge the install-keys sidecar once the control plane has taken
+    the keys (#5486): True when the acknowledgement was written.
 
     "Taken" means the rendered bundle that came back on this heartbeat
     carries every reported key. Judged from the bundle rather than from a
     separate acknowledgement, so a control plane that predates the import
-    never matches and the sidecar stays for a later heartbeat. Removing it
-    is what keeps the import one-shot: a key the operator later deletes from
-    the settings is not reported, and so not merged, again."""
+    never matches and the sidecar stays for a later heartbeat.
+
+    The supervisor cannot remove the sidecar: it is root-owned in a sticky
+    directory. It writes ``ssh-install-keys-ack`` (the sha256 of the sidecar
+    it saw) instead, which the root runner consumes along with the sidecar.
+    From then on ``read_ssh_install_keys`` reports nothing for that content,
+    so the import is one-shot: a key the operator later deletes from the
+    settings is not reported, and so not merged, again."""
     keys = read_ssh_install_keys()
     if keys is None or not isinstance(bundle_block, dict):
         return False
@@ -3488,9 +3518,17 @@ def ack_ssh_install_keys(bundle_block: object) -> bool:
     blobs = {line.split()[1] for line in rendered.splitlines() if len(line.split()) >= 2}
     if not all(k.split()[1] in blobs for k in keys):
         return False
+    tmp = _SSH_INSTALL_KEYS_ACK.with_name(_SSH_INSTALL_KEYS_ACK.name + ".new")
     try:
-        _SSH_INSTALL_KEYS_SIDECAR.unlink()
-    except OSError:
+        digest = _install_keys_digest(_SSH_INSTALL_KEYS_SIDECAR.read_bytes())
+        tmp.write_text(digest + "\n", encoding="ascii")
+        os.replace(tmp, _SSH_INSTALL_KEYS_ACK)
+    except OSError as exc:
+        log.warning(
+            "supervisor.ssh.install_keys_ack_failed",
+            path=str(_SSH_INSTALL_KEYS_ACK),
+            error=str(exc),
+        )
         return False
     return True
 

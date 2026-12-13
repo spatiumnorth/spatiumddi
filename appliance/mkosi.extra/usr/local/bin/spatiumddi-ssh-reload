@@ -70,11 +70,14 @@ set -euo pipefail
 # file is created exclusively (mktemp) next to it and renamed over the name:
 # whatever was at the name, a symlink included, is replaced, never written
 # through. -T: a directory at the name fails the rename instead of receiving
-# the file. $2 = mode, default 0644.
+# the file. $2 = mode, default 0644. $3 = optional numeric group, chgrp'd
+# best effort (the supervisor reads these files through that group).
 state_write() {
     local _dst="$1" _tmp
     _tmp=$(mktemp "$(dirname -- "$_dst")/.$(basename -- "$_dst").XXXXXX") || return 1
-    if cat > "$_tmp" && chmod "${2:-0644}" "$_tmp" && mv -fT -- "$_tmp" "$_dst"; then
+    if cat > "$_tmp" && chmod "${2:-0644}" "$_tmp" \
+        && { [ -z "${3:-}" ] || chgrp "$3" "$_tmp" 2>/dev/null || true; } \
+        && mv -fT -- "$_tmp" "$_dst"; then
         return 0
     fi
     rm -f -- "$_tmp"
@@ -85,6 +88,13 @@ TRIGGER=/var/lib/spatiumddi/release-state/ssh-config-pending
 HASH_SIDECAR=/var/lib/spatiumddi/release-state/ssh-config-hash
 COUNT_SIDECAR=/var/lib/spatiumddi/release-state/ssh-key-count
 INSTALL_KEYS_SIDECAR=/var/lib/spatiumddi/release-state/ssh-install-keys
+# The supervisor (uid 10001) cannot unlink the sidecar from the sticky
+# release-state directory, so it writes the sidecar's sha256 here once the
+# control plane has imported the keys; consume_install_keys_ack removes both.
+INSTALL_KEYS_ACK=/var/lib/spatiumddi/release-state/ssh-install-keys-ack
+# The supervisor's group: the sidecar holds public keys only, and is readable
+# through it (a root:root 0600 file made the import silently never happen).
+SIDECAR_GID="${SPATIUM_HOST_GID:-2770}"
 LOG_DIR=/var/log/spatiumddi
 LOG="$LOG_DIR/ssh-reload.log"
 # #995 item 18 — the admin account is operator-chosen at install, not
@@ -110,10 +120,33 @@ NFT_DROPIN=/etc/nftables.d/50-spatium-ssh.nft
 NFT_MAIN=/etc/nftables.conf
 LOCK=/run/spatiumddi-ssh-reload.lock
 
+# Remove the sidecar once the supervisor has acknowledged it. The ack carries
+# the sha256 of the sidecar the supervisor imported, so an ack for older
+# content never removes a newer capture. Whatever the outcome the ack is
+# consumed, and only a regular file (not a symlink) is read.
+consume_install_keys_ack() {
+    [ -e "$INSTALL_KEYS_ACK" ] || [ -L "$INSTALL_KEYS_ACK" ] || return 0
+    local acked="" have=""
+    if [ -f "$INSTALL_KEYS_ACK" ] && [ ! -L "$INSTALL_KEYS_ACK" ]; then
+        acked=$(head -c 128 "$INSTALL_KEYS_ACK" 2>/dev/null | tr -d '[:space:]' || true)
+    fi
+    if [ -n "$acked" ] && [ -f "$INSTALL_KEYS_SIDECAR" ] && [ ! -L "$INSTALL_KEYS_SIDECAR" ]; then
+        have=$(sha256sum < "$INSTALL_KEYS_SIDECAR" | cut -d' ' -f1)
+        if [ "$acked" = "$have" ]; then
+            rm -f -- "$INSTALL_KEYS_SIDECAR"
+            echo "  install-time keys imported by the control plane; sidecar removed"
+        fi
+    fi
+    rm -f -- "$INSTALL_KEYS_ACK"
+    return 0
+}
+
 mkdir -p "$LOG_DIR" "$(dirname "$HASH_SIDECAR")" "$(dirname "$NFT_DROPIN")"
 exec >> "$LOG" 2>&1
 echo
 echo "[$(date -Iseconds)] === spatiumddi-ssh-reload fired ==="
+
+consume_install_keys_ack
 
 if [ ! -f "$TRIGGER" ]; then
     echo "  no trigger file at $TRIGGER, nothing to do"
@@ -373,7 +406,8 @@ fail() {
 # first. A file without our banner is such an unmanaged file: hand its key
 # lines to the supervisor through a sidecar, which reports them on its next
 # heartbeat; the control plane merges them into the SSH settings once, and the
-# supervisor removes the sidecar when the rendered bundle carries them.
+# supervisor acknowledges the import when the rendered bundle carries them, and
+# this runner then removes the sidecar.
 # Once this runner has written the file it carries the banner, so a key the
 # operator later removes from the settings is never captured again.
 capture_install_keys() {
@@ -384,14 +418,14 @@ capture_install_keys() {
     local keys
     keys=$(grep -v '^[[:space:]]*\(#\|$\)' "$AK_FILE" 2>/dev/null || true)
     [ -n "$keys" ] || return 0
-    if printf '%s\n' "$keys" | state_write "$INSTALL_KEYS_SIDECAR" 0600; then
+    if printf '%s\n' "$keys" | state_write "$INSTALL_KEYS_SIDECAR" 0640 "$SIDECAR_GID"; then
         echo "  captured install-time authorized_keys for the control plane"
     fi
     return 0
 }
 
-# Until the control plane has taken the captured keys (the supervisor removes
-# the sidecar then), the file this apply writes keeps them: the rendered file
+# Until the control plane has taken the captured keys (the sidecar is removed
+# when the supervisor's acknowledgement is consumed), the file this apply writes keeps them: the rendered file
 # is built from settings that do not hold them yet, and replacing the file
 # without them leaves the admin with no key for as long as the next heartbeat
 # takes, or indefinitely against a control plane older than the import.
