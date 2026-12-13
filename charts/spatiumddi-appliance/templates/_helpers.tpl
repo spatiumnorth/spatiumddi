@@ -135,3 +135,39 @@ startupProbe:
   failureThreshold: {{ $p.failureThreshold | default 360 }}
   timeoutSeconds: {{ $p.timeoutSeconds | default 1 }}
 {{- end -}}
+
+{{/* Agent pre-shared key, handed to the pod through a Secret rather than as
+     a literal env value, so reading a workload's spec (``kubectl get -o
+     yaml``, ``describe``, a captured manifest) does not carry the key.
+     One Secret per workload, named ``<workload>-agent-key``, rendered by the
+     same release that owns the workload. The key values still arrive in
+     ``<role>.agentKey`` exactly as before; only where the pod reads them
+     from changes, so an upgrade needs nothing from the operator.
+       dict "name" <workload> "key" <value> "env" <ENV_VAR_NAME> */}}
+{{- define "spatiumddi-appliance.agentKey.secret" -}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ printf "%s-agent-key" .name }}
+  labels:
+    {{- include "spatiumddi-appliance.labels" .ctx | nindent 4 }}
+    app.kubernetes.io/component: {{ .name }}
+type: Opaque
+stringData:
+  {{ .env }}: {{ .key | quote }}
+{{- end -}}
+
+{{- define "spatiumddi-appliance.agentKey.env" -}}
+- name: {{ .env }}
+  valueFrom:
+    secretKeyRef:
+      name: {{ printf "%s-agent-key" .name }}
+      key: {{ .env }}
+{{- end -}}
+
+{{/* Pod-template annotation: a rotated key changes the hash, so the
+     workload rolls and the new key is read (env from a Secret is only
+     resolved at container start). */}}
+{{- define "spatiumddi-appliance.agentKey.checksum" -}}
+checksum/agent-key: {{ .key | sha256sum | quote }}
+{{- end -}}

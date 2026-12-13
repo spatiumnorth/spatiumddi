@@ -12,6 +12,8 @@
        ``.enabled`` — role swap = label flip, no chart upgrade
        (closes the kine footprint Phase 9 follow-up). */}}
 {{- if .Values.dnsBind9.enabled }}
+{{ include "spatiumddi-appliance.agentKey.secret" (dict "name" "dns-bind9" "env" "DNS_AGENT_KEY" "key" .Values.dnsBind9.agentKey "ctx" $) }}
+---
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -42,6 +44,8 @@ spec:
       app.kubernetes.io/name: dns-bind9
   template:
     metadata:
+      annotations:
+        {{- include "spatiumddi-appliance.agentKey.checksum" (dict "key" .Values.dnsBind9.agentKey) | nindent 8 }}
       labels:
         {{- include "spatiumddi-appliance.podLabels" . | nindent 8 }}
         app.kubernetes.io/name: dns-bind9
@@ -134,8 +138,7 @@ spec:
             {{- if .Values.dnsBind9.controlPlaneUrl }}
             {{- include "spatiumddi-appliance.cpPin.env" . | nindent 12 }}
             {{- end }}
-            - name: DNS_AGENT_KEY
-              value: {{ .Values.dnsBind9.agentKey | quote }}
+            {{- include "spatiumddi-appliance.agentKey.env" (dict "name" "dns-bind9" "env" "DNS_AGENT_KEY" "key" .Values.dnsBind9.agentKey "ctx" $) | nindent 12 }}
             - name: AGENT_GROUP
               value: {{ .Values.dnsBind9.serverGroupName | quote }}
             {{- if .Values.dns.useMetalLBVIP }}
