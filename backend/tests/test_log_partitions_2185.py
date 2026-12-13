@@ -27,6 +27,7 @@ from app.api.v1.admin.postgres import postgres_table_sizes
 from app.models.dns_rpz_hit import DNSRPZHit
 from app.models.feature_module import FeatureModule
 from app.models.logs import DHCPLogEntry, DNSQueryLogEntry
+from app.models.settings import PlatformSettings
 from app.services.logs import partitions as lp
 from app.services.logs.partitions import (
     DHCP_LOG,
@@ -144,17 +145,58 @@ async def test_changing_the_window_never_overlaps_partitions(bare: AsyncConnecti
     longer = await maintain(bare, DNS_QUERY_LOG, 72, now=NOW)
 
     # Hourly ends at 14:00 on the 28th. The rest of that day is one partition,
-    # then the new grain takes over.
-    assert longer.created == 3
+    # then the new grain takes over. Behind, hourly starts at 13:00 on the 26th:
+    # the hours before it are one partition from midnight, then whole days back
+    # to the 24th, where the three days now start.
+    assert longer.created == 6
     bounds = await _bounds(bare, DNS_QUERY_LOG.name)
     assert bounds[-3:] == [(_t(28, 14), _t(29)), (_t(29), _t(30)), (_t(30), _t(31))]
+    assert bounds[:3] == [(_t(24), _t(25)), (_t(25), _t(26)), (_t(26), _t(26, 13))]
     _assert_contiguous(bounds)
     names = {p.name for p in await list_partitions(bare, DNS_QUERY_LOG.name)}
-    assert {"dns_query_log_entry_p2026102814", "dns_query_log_entry_p20261029"} <= names
+    assert {
+        "dns_query_log_entry_p2026102814",
+        "dns_query_log_entry_p20261029",
+        "dns_query_log_entry_p20261024",
+        "dns_query_log_entry_p2026102600",
+    } <= names
 
     back = await maintain(bare, DNS_QUERY_LOG, 24, now=NOW)
 
-    assert back.created == 0
+    assert (back.created, back.dropped) == (0, 3)
+    assert (await _bounds(bare, DNS_QUERY_LOG.name))[0] == (_t(26, 13), _t(26, 14))
+
+
+async def test_a_longer_window_takes_lines_from_the_hours_it_added(
+    client: AsyncClient, db_session: AsyncSession, bare: AsyncConnection
+) -> None:
+    """A line from 50 hours ago, sent once the window is 72 hours, is stored: an
+    agent's spool can be holding it after an outage. Under the 24 hours before,
+    the partitions for it were retired, and it used to be dropped as
+    ``no_partition`` although it is inside the window."""
+    dns = await _dns_server(db_session)
+    dhcp = await _dhcp_server(db_session)
+    now = datetime.now(UTC)
+    for table in (DNS_QUERY_LOG, DHCP_LOG):
+        await maintain(bare, table, 24, now=now)
+    db_session.add(PlatformSettings(id=1, log_retention_hours=72))
+    await db_session.commit()
+
+    for table in (DNS_QUERY_LOG, DHCP_LOG):
+        result = await maintain(bare, table, 72, now=now)
+        assert result.failed == 0, result.errors
+        _assert_contiguous(await _bounds(bare, table.name))
+    lp.invalidate_coverage_cache()
+
+    late = now - timedelta(hours=50)
+    r = await _post(
+        client, "dns", dns, "query-log-entries", {"lines": [_bind_line(late, "late.example")]}
+    )
+    assert _counts(r, "inserted", "expired", "no_partition") == (1, 0, 0)
+    r = await _post(
+        client, "dhcp", dhcp, "log-entries", {"lines": [_kea_line(late, "aa:bb:cc:dd:ee:01")]}
+    )
+    assert _counts(r, "inserted", "expired", "no_partition") == (1, 0, 0)
 
 
 async def test_a_long_gap_is_not_filled_in(bare: AsyncConnection) -> None:

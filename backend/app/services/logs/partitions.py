@@ -12,7 +12,9 @@ the control plane's own reads and writes.
   ``ATTACH``ed, which takes ``SHARE UPDATE EXCLUSIVE`` on the parent, so it
   neither waits for a long reader nor queues the agents' inserts behind it.
   Partitions are created from the end of the last one, so the ranges never
-  overlap and a few skipped ticks change nothing.
+  overlap and a few skipped ticks change nothing. When the window is made
+  longer, the partitions back to where it now starts are created too, before
+  the first one, so a line from those hours still has somewhere to go.
 * **retire** — a partition whose whole range is older than the retention
   window is ``DETACH ... CONCURRENTLY`` and dropped. If the concurrent
   detach times out PostgreSQL leaves the partition marked detach-pending
@@ -307,6 +309,40 @@ async def _drop_orphans(conn: AsyncConnection, table: str, result: MaintenanceRe
             result.orphans_dropped += 1
 
 
+async def _create_one(
+    conn: AsyncConnection,
+    table: LogTable,
+    lower: datetime,
+    upper: datetime,
+    result: MaintenanceResult,
+) -> bool:
+    """Create and attach the partition ``[lower, upper)``. False when it failed."""
+    name = _partition_name(table.name, lower, upper)
+    try:
+        await conn.exec_driver_sql(f'CREATE TABLE "{name}" (LIKE "{table.name}")')
+        try:
+            await conn.exec_driver_sql(
+                f'ALTER TABLE "{table.name}" ATTACH PARTITION "{name}" '
+                f"FOR VALUES FROM ('{lower.isoformat()}') TO ('{upper.isoformat()}')"
+            )
+        except BaseException:
+            with suppress(Exception):
+                await conn.exec_driver_sql(f'DROP TABLE IF EXISTS "{name}"')
+            raise
+    except DBAPIError as exc:
+        result.failed += 1
+        result.errors.append(f"create {name}: {exc.orig!r}")
+        logger.warning(
+            "log_partition_create_failed",
+            table=table.name,
+            partition=name,
+            error=repr(exc.orig),
+        )
+        return False
+    result.created += 1
+    return True
+
+
 async def _create_ahead(
     conn: AsyncConnection,
     table: LogTable,
@@ -315,43 +351,42 @@ async def _create_ahead(
     result: MaintenanceResult,
 ) -> None:
     hourly = table.hourly(window)
-    uppers = [
-        p.upper
+    parts = [
+        p
         for p in await list_partitions(conn, table.name)
-        if p.upper is not None and not p.detach_pending
+        if p.lower is not None and p.upper is not None and not p.detach_pending
     ]
     start = _floor(now - window, HOUR if hourly else DAY)
-    cursor = max([start, *uppers])
+    cursor = max([start, *(p.upper for p in parts if p.upper is not None)])
     target = now + table.lead(window)
 
     while cursor < target and result.created < MAX_CREATES_PER_TICK:
         # Daily once a day starts at midnight; the hours left over from an
         # earlier hourly grain are one partition up to the next midnight.
         upper = cursor + HOUR if hourly else _floor(cursor, DAY) + DAY
-        name = _partition_name(table.name, cursor, upper)
-        try:
-            await conn.exec_driver_sql(f'CREATE TABLE "{name}" (LIKE "{table.name}")')
-            try:
-                await conn.exec_driver_sql(
-                    f'ALTER TABLE "{table.name}" ATTACH PARTITION "{name}" '
-                    f"FOR VALUES FROM ('{cursor.isoformat()}') TO ('{upper.isoformat()}')"
-                )
-            except BaseException:
-                with suppress(Exception):
-                    await conn.exec_driver_sql(f'DROP TABLE IF EXISTS "{name}"')
-                raise
-        except DBAPIError as exc:
-            result.failed += 1
-            result.errors.append(f"create {name}: {exc.orig!r}")
-            logger.warning(
-                "log_partition_create_failed",
-                table=table.name,
-                partition=name,
-                error=repr(exc.orig),
-            )
+        if not await _create_one(conn, table, cursor, upper, result):
             return
-        result.created += 1
         cursor = upper
+
+    # Back to where the window starts. Only a longer window gets here: the
+    # partitions it now wants were retired under the shorter one, and without
+    # them the lines an agent's spool still holds for those hours would have
+    # nowhere to go. Rows already dropped do not come back.
+    oldest = min(
+        (p.lower for p in parts if p.lower is not None and p.upper is not None and p.upper > start),
+        default=None,
+    )
+    lower = oldest
+    while lower is not None and lower > start and result.created < MAX_CREATES_PER_TICK:
+        upper = lower
+        if hourly:
+            lower = upper - HOUR
+        else:
+            # Whole days, and the hours an hourly grain left before its first
+            # partition as one partition from that midnight.
+            lower = _floor(upper - HOUR, DAY)
+        if not await _create_one(conn, table, lower, upper, result):
+            return
 
 
 async def _retire(

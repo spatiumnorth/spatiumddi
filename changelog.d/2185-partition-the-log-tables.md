@@ -14,7 +14,10 @@
     so neither waits for a long reader or queues the agents' inserts.
     A per-table advisory lock keeps two workers from racing.
   - Retention is applied at the grain of the partitions: a row can
-    outlive `log_retention_hours` by up to an hour, or a day.
+    outlive `log_retention_hours` by up to an hour, or a day. Raising
+    it creates the partitions back to where the longer window starts,
+    so lines from those hours that an agent replays after an outage are
+    stored; rows the shorter window already dropped do not come back.
   - `server_id` on these tables is no longer a foreign key. With one,
     attaching a partition and dropping a retired one would each lock
     `dns_server` / `dhcp_server`, and every connected agent's config long
