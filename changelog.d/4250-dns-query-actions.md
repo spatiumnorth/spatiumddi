@@ -18,3 +18,4 @@
   `find_blocklist_matches` Copilot tool) answers "which lists cover this
   name, and is it blocked here?"; it is also the missing "Test a domain"
   lookup.
+  Screenshot: logs

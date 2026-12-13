@@ -27,6 +27,27 @@ Indent wrapped lines as in CHANGELOG.md: a line starting with `#` in
 column 0 is refused, because the release-notes formatter reads it as a
 heading. Lines inside a fenced code block are left alone.
 
+**Screenshots (#5623).** Every new UI feature in the release notes has a
+screenshot. Under each `### Added` bullet, add an indented line naming the
+route that shows it:
+
+```markdown
+- **Subnet holds (#4492).** A CIDR can be held for a future project.
+  Screenshot: ipam-holds
+```
+
+`<route-id>` is a `name` in `scripts/screenshots/routes.mjs`; add a route
+there when the page has none (it may declare `modules: [...]`, the
+feature modules the capture switches on). A feature with no page of its own
+(an API, a metric, a dialog or tab reached by clicking) says so instead:
+`Screenshot: none — <why>`. The check refuses an unknown id and a `none`
+with no reason. CI requires the line on every `### Added` bullet of a
+fragment that a PR changing `frontend/src/pages/` (or adding a component)
+adds or edits; a PR with no fragment or no UI change is not asked. You do
+not capture the image: release prep does (`make release-screenshots`),
+and `make changelog` folds the line into CHANGELOG.md as an HTML comment
+that GitHub does not render.
+
 Nothing else belongs in this directory: a subdirectory, a dotfile or a
 file not named `<issue>-<slug>.md` fails the check, the fold and the
 release gate rather than being skipped.

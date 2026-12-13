@@ -11,6 +11,7 @@
   the node itself and reported as `reverted`. The copilot gains
   `find_appliance_network_interfaces` (on) and
   `propose_appliance_network_interfaces` (off by default).
+  Screenshot: none — a section in the node drilldown of the Fleet view
 
 - **Appliance network interfaces: reboots, busy runs, unchanged
   interfaces and DHCP sockets (#4428).** A reboot inside the confirm
@@ -27,6 +28,7 @@
   sockets when they change, so a scope on an interface or VLAN added or
   re-addressed after Kea last loaded its configuration starts answering
   without another DHCP change.
+  Screenshot: none — behaviour of the same section, no new screen
 
 ### Migrations
 

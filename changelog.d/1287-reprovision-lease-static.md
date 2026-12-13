@@ -14,3 +14,4 @@
   A deleted lease's memfile record (`valid_lifetime` 0) is shipped
   flagged `deleted`: it never re-creates the lease and never rewrites
   a listed lease's start or end time.
+  Screenshot: none — a lease-row action and its preview dialog

@@ -214,6 +214,35 @@ async function probe(baseUrl) {
   }
 }
 
+// ── Feature modules a route needs (#5623) ──────────────────────────────
+// A route may declare ``modules: ["network.e911", …]``: the default-off
+// feature modules whose pages it shows. Switch them on through the admin
+// API before capturing, as the demo admin. This CHANGES the instance, which
+// is why the README says to point the script at a throwaway demo stack only.
+async function enableModules(baseUrl, user, password, modules) {
+  const api = `${baseUrl}/api/v1`;
+  const login = await fetch(`${api}/auth/login`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ username: user, password }),
+  });
+  const token = login.ok ? (await login.json()).access_token : null;
+  if (!token) {
+    throw new Error(`cannot log in as '${user}' to enable feature modules (HTTP ${login.status})`);
+  }
+  for (const id of modules) {
+    const r = await fetch(`${api}/admin/feature-modules/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ enabled: true }),
+    });
+    // Fail loud: a page captured with its module off is a screenshot of
+    // the sidebar's 404, committed to the release notes.
+    if (!r.ok) throw new Error(`enabling module '${id}' failed: HTTP ${r.status} ${await r.text()}`);
+    console.log(`🧩  module ${id} on`);
+  }
+}
+
 // ── Main ───────────────────────────────────────────────────────────────
 async function main() {
   const args = parseArgs(process.argv);
@@ -236,6 +265,16 @@ async function main() {
   if (targets.length === 0) {
     console.error("no routes selected (check --only filter)");
     process.exit(2);
+  }
+
+  const missing = (args.only || []).filter((n) => !routes.some((r) => r.name === n));
+  if (missing.length > 0) {
+    console.error(`unknown route(s) in --only: ${missing.join(", ")} (see routes.mjs)`);
+    process.exit(2);
+  }
+  const modules = [...new Set(targets.flatMap((r) => r.modules || []))];
+  if (modules.length > 0) {
+    await enableModules(args.baseUrl, args.user, args.password, modules);
   }
 
   console.log(`📷  ${targets.length} route(s) → ${args.outDir}`);

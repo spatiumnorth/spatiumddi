@@ -63,6 +63,49 @@ failed (so it slots into CI naturally).
 Add a new entry to [`routes.mjs`](routes.mjs) to extend coverage. The
 `name` field becomes the output file stem.
 
+## Release-note screenshots (#5623)
+
+Every new UI feature in the release notes has a screenshot. A changelog
+bullet cites a route's `name` with `Screenshot: <name>` (see
+`changelog.d/README.md`); at release prep, `make release-screenshots` captures
+just those routes.
+
+> **Never point this at a real install.** It logs in as the demo admin,
+> **switches feature modules on** through the admin API, and captures
+> whatever the instance holds. Use a throwaway demo stack.
+
+1. Bring up a dev stack: `make dev` (or `make up`), with `COMPOSE_PROFILES=dns,dhcp`
+   if the features need agents.
+2. Seed it with the demo data: `scripts/seed_demo.py` (see its header for the
+   container invocation).
+3. Make sure the admin login works without a forced password change (see
+   "Login flow" below). The default is `admin` / `admin`.
+4. Run, from the repo root:
+
+   ```bash
+   make release-screenshots VERSION=1.1.0
+   # a stack elsewhere or with another login:
+   make release-screenshots VERSION=1.1.0 \
+     SCREENSHOT_ARGS="--base-url http://localhost:8077 --password 'My$tr0ng!'"
+   ```
+
+   The ids come from the fragments still in `changelog.d/`, or from the
+   `## 1.1.0` section of CHANGELOG.md once folded. PNGs land in
+   `docs/assets/screenshots/releases/1.1.0/<id>.png`. The clock is not frozen
+   (seed data is dated now); pass `--freeze-clock ISO` to pin it.
+5. Look at every PNG: a page that rendered empty needs seed data the demo
+   lacks, or a `waitFor` that waits for a data row. Commit the PNGs.
+
+A route may declare `modules: ["network.e911", …]`: the feature modules its
+page needs. The capture enables them through
+`PATCH /api/v1/admin/feature-modules/<id>` and stops with an error if one
+cannot be enabled (a module whose parent is off needs the parent listed too).
+`--only` takes the same names and fails on one that is not in `routes.mjs`.
+
+`release.yml` embeds each PNG in the release body from the tag's tree, so
+the PNGs must be in the commit that is tagged. A missing file is only a
+`::warning::` and the note ships without the image.
+
 ## Determinism levers
 
 These exist so re-running the script produces byte-identical PNGs (or
