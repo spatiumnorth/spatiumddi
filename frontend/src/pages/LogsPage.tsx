@@ -1404,10 +1404,7 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
   );
   const events = dnsQueriesQuery.data?.events ?? [];
   const showServer = coversManyServers(dnsQueriesQuery.data);
-  const selectedHost = useMemo(
-    () => selectionHost(selection, sources),
-    [selection, sources],
-  );
+  const selectedHost = selectionHost(selection, sources);
 
   if (sources.length === 0) {
     return <EmptyAgentTab kind="DNS" drivers="bind9 / powerdns" />;
@@ -1971,10 +1968,7 @@ function DHCPActivityTab({ sources }: { sources: AgentLogSource[] }) {
   );
   const events = activityQuery.data?.events ?? [];
   const showServer = coversManyServers(activityQuery.data);
-  const selectedHost = useMemo(
-    () => selectionHost(selection, sources),
-    [selection, sources],
-  );
+  const selectedHost = selectionHost(selection, sources);
 
   if (sources.length === 0) {
     return <EmptyAgentTab kind="DHCP" drivers="kea" />;
