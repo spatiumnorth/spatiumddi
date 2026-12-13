@@ -108,6 +108,11 @@ _KNOWN_REPO_ROOT_READS: dict[str, str | tuple[str, ...]] = {
     "test_release_version_script.py": "scripts/release_version.py",
     "test_changelog_assemble.py": "scripts/changelog_assemble.py",
     "test_format_release_notes.py": "scripts/format_release_notes.py",
+    # #5623 — the marker parser, the PR check and the route ids read from routes.mjs.
+    "test_release_screenshots.py": (
+        "scripts/release_screenshots.py",
+        "scripts/screenshots/routes.mjs",
+    ),
     "test_check_contributors.py": (
         ".github/scripts/check_contributors.py",
         ".github/contributors-ignore.txt",
