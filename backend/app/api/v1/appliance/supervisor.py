@@ -3104,8 +3104,10 @@ async def _supervisor_heartbeat(
                         resource_id=str(row.id),
                         resource_display=row.hostname,
                         result="success",
+                        # Not "keys": the audit API redacts a value under a
+                        # credential-shaped name, fingerprints included.
                         new_value={
-                            "keys": [
+                            "imported": [
                                 {"name": k["name"], "fingerprint": key_fingerprint(k["public_key"])}
                                 for k in ssh_added
                             ]
