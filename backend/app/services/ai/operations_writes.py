@@ -308,6 +308,64 @@ async def _apply_update_conformity_policy(
     return {"id": str(p.id), "name": p.name, "updated_fields": list(applied)}
 
 
+class CloneConformityPolicyArgs(BaseModel):
+    policy_id: uuid.UUID = Field(description="The policy to copy (usually a built-in one).")
+    name: str | None = Field(
+        default=None, min_length=1, max_length=255, description="Name for the copy."
+    )
+
+
+async def _preview_clone_conformity_policy(
+    db: AsyncSession, user: User, args: CloneConformityPolicyArgs
+) -> PreviewResult:
+    from app.models.conformity import ConformityPolicy  # noqa: PLC0415
+
+    p = await db.get(ConformityPolicy, args.policy_id)
+    if p is None:
+        return PreviewResult(ok=False, detail=f"Conformity policy {args.policy_id} not found")
+    return PreviewResult(
+        ok=True,
+        detail="ready",
+        preview_text=(
+            f"Clone policy {p.name!r} into an editable, disabled custom policy "
+            f"{args.name or 'Copy of ' + p.name!r}"
+        ),
+    )
+
+
+async def _apply_clone_conformity_policy(
+    db: AsyncSession, user: User, args: CloneConformityPolicyArgs
+) -> dict[str, Any]:
+    _enforce_declared_gate(user, "clone_conformity_policy")
+    from app.models.conformity import ConformityPolicy  # noqa: PLC0415
+    from app.services.conformity.clone import clone_policy_row  # noqa: PLC0415
+
+    src = await db.get(ConformityPolicy, args.policy_id)
+    if src is None:
+        raise ValueError(f"Conformity policy {args.policy_id} not found")
+    row = clone_policy_row(src, args.name)
+    db.add(row)
+    await db.flush()
+    write_audit(
+        db,
+        user=user,
+        action="create",
+        resource_type="conformity_policy",
+        resource_id=str(row.id),
+        resource_display=row.name,
+        new_value={
+            "via": "ai_proposal",
+            "cloned_from": str(src.id),
+            "framework": row.framework,
+            "check_kind": row.check_kind,
+            "target_kind": row.target_kind,
+        },
+    )
+    await db.commit()
+    await db.refresh(row)
+    return {"id": str(row.id), "name": row.name, "framework": row.framework}
+
+
 class EvaluateConformityPolicyArgs(BaseModel):
     policy_id: uuid.UUID
 
@@ -373,6 +431,17 @@ register(
         args_model=UpdateConformityPolicyArgs,
         preview=_preview_update_conformity_policy,
         apply=_apply_update_conformity_policy,
+        category="compliance",
+        required_permission=("admin", "conformity"),
+    )
+)
+register(
+    Operation(
+        name="clone_conformity_policy",
+        description="Clone a conformity policy into an editable, disabled custom copy.",
+        args_model=CloneConformityPolicyArgs,
+        preview=_preview_clone_conformity_policy,
+        apply=_apply_clone_conformity_policy,
         category="compliance",
         required_permission=("admin", "conformity"),
     )

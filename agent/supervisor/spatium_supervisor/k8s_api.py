@@ -27,6 +27,8 @@ import os
 import re
 import socket
 import ssl
+import threading
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -225,9 +227,11 @@ def _parse_host_kubeconfig(path: Path) -> KubeConfig:
     )
 
 
-# Cache the resolved config for the supervisor's lifetime. A pod
-# restart re-resolves (which is what we want — picks up rotated
-# service-account tokens).
+# Cache the resolved config (host / port / CA) for the supervisor's
+# lifetime. The in-cluster service-account token is NOT part of that
+# cache: the kubelet rotates the projected token file in place and the
+# apiserver refuses the old one once its lifetime ends (#5587), so
+# ``current_token`` re-reads it.
 _config_cache: KubeConfig | None = None
 _config_resolved: bool = False
 
@@ -240,6 +244,50 @@ def get_config() -> KubeConfig | None:
         _config_cache = _resolve_config()
         _config_resolved = True
     return _config_cache
+
+
+# Re-read the projected token at most this often (client-go does the same).
+_TOKEN_REFRESH_SECONDS = 60.0
+_token_lock = threading.Lock()
+_token_value: str | None = None
+_token_read_at: float | None = None
+
+
+def current_token(*, force: bool = False) -> str | None:
+    """Bearer token for the kubeapi, re-read when the cached copy is older
+    than 60 s (or immediately with ``force``). Only the in-cluster
+    service-account token rotates; a kubeconfig token is returned as
+    resolved. A failed read keeps the last good token. Never logged."""
+    global _token_value, _token_read_at
+    cfg = get_config()
+    if cfg is None:
+        return None
+    if not cfg.in_cluster:
+        return cfg.token
+    with _token_lock:
+        now = time.monotonic()
+        if (
+            force
+            or _token_read_at is None
+            or now - _token_read_at >= _TOKEN_REFRESH_SECONDS
+        ):
+            try:
+                _token_value = _SA_TOKEN_PATH.read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                log.warning("supervisor.k8s_api.token_reread_failed", error=str(exc))
+                if _token_value is None:
+                    _token_value = cfg.token
+            _token_read_at = now
+        return _token_value
+
+
+def rotated_token_after_401(sent: str | None) -> str | None:
+    """After a 401: re-read the token now and return it only if it differs
+    from the one that was sent, i.e. a retry can help. ``None`` means do not
+    retry, so a caller retries at most once and a genuinely refused token
+    never loops."""
+    new = current_token(force=True)
+    return new if new and new != sent else None
 
 
 def _ssl_context(ca_path: str | None) -> ssl.SSLContext:
@@ -278,6 +326,7 @@ def _request(
     body: bytes | None = None,
     content_type: str | None = None,
     timeout: float = 10.0,
+    _retried: bool = False,
 ) -> tuple[int, bytes]:
     """Issue a request to the kubeapi server. Returns
     ``(status_code, response_body)``. Raises ``RuntimeError`` on
@@ -290,13 +339,26 @@ def _request(
     )
     try:
         headers = {"Host": cfg.host, "Accept": "application/json"}
-        if cfg.token:
-            headers["Authorization"] = f"Bearer {cfg.token}"
+        token = current_token()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         if content_type:
             headers["Content-Type"] = content_type
         conn.request(method, path, body=body, headers=headers)
         resp = conn.getresponse()
-        return resp.status, resp.read()
+        status, data = resp.status, resp.read()
+        if status == 401 and not _retried and cfg.in_cluster:
+            # #5587 — the projected token rotated under us: retry once.
+            if rotated_token_after_401(token):
+                return _request(
+                    method,
+                    path,
+                    body=body,
+                    content_type=content_type,
+                    timeout=timeout,
+                    _retried=True,
+                )
+        return status, data
     except (OSError, socket.timeout, ssl.SSLError) as exc:
         raise RuntimeError(f"kubeapi {method} {path}: {exc}") from exc
     finally:
@@ -3925,6 +3987,8 @@ __all__ = [
     "delete_helmchart",
     "delete_node",
     "get_config",
+    "current_token",
+    "rotated_token_after_401",
     "patch_cnpg_instances",
     "patch_node_labels",
     "list_pods",

@@ -51,6 +51,7 @@ from app.models.appliance import (
 )
 from app.models.audit import AuditLog
 from app.services.acme_client import dns01, http01
+from app.services.acme_client.directory import same_directory
 from app.services.acme_client.engine import (
     ACMEClient,
     ACMEProtocolError,
@@ -110,6 +111,20 @@ async def run_order(
     account = await db.get(ACMEClientAccount, order.account_id)
     if account is None:
         return await _fail(db, oid, "ACME account row not found")
+
+    # #5361 — an order runs at the CA it was placed under. The account's
+    # directory is editable, so an account re-pointed since placement would
+    # otherwise register and order at the new CA.
+    if order.directory_url is None:
+        order.directory_url = account.directory_url  # predates the column
+    elif not same_directory(order.directory_url, account.directory_url):
+        return await _fail(
+            db,
+            oid,
+            f"the ACME account was re-pointed from {order.directory_url} to "
+            f"{account.directory_url} after this order was placed; request a new "
+            "certificate to order at the new CA",
+        )
 
     # A retry after a network error (below) finds the order already
     # ``processing`` with its "retrying: …" note. Keep the note until this
