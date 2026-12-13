@@ -248,7 +248,9 @@ def test_control_helmchart_reads_its_keys_from_a_secret() -> None:
     keys = yaml.safe_load(secret["stringData"]["values.yaml"])
     assert keys["dnsAgents"]["agentKey"]["value"] == DNS_KEY
     assert keys["dhcpAgents"]["agentKey"]["value"] == DHCP_KEY
-    assert {"name": "LG_AGENT_KEY", "value": LG_KEY} in keys["api"]["env"]
+    assert keys["lookingGlass"]["agentKey"]["value"] == LG_KEY
+    # The api reads it through a secretKeyRef the chart renders, never an api.env literal.
+    assert "api" not in keys
     # The Secret is created before the CR that mounts it.
     assert [d["kind"] for d in docs].index("Secret") < [d["kind"] for d in docs].index("HelmChart")
 
