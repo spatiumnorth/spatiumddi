@@ -220,7 +220,7 @@ spec:
           {{- $ready := mergeOverwrite (dict "periodSeconds" 10 "failureThreshold" 3 "timeoutSeconds" 5) (deepCopy ($root.Values.dnsAgents.readinessProbe | default dict)) (deepCopy ($server.readinessProbe | default dict)) }}
           readinessProbe:
             exec:
-              command: ["/usr/local/bin/spatium-dns-ready", "ready"]
+              command: ["sh", "-c", "if [ -x /usr/local/bin/spatium-dns-ready ]; then exec /usr/local/bin/spatium-dns-ready ready; fi; test -f /var/lib/spatium-dns-agent/.ready && dig +time=2 +tries=1 @127.0.0.1 -p 53 . NS >/dev/null"]
             periodSeconds: {{ $ready.periodSeconds }}
             failureThreshold: {{ $ready.failureThreshold }}
             timeoutSeconds: {{ $ready.timeoutSeconds }}
@@ -248,7 +248,7 @@ spec:
           {{- $startup := mergeOverwrite (dict "periodSeconds" 10 "failureThreshold" 360 "timeoutSeconds" 5) (deepCopy ($root.Values.dnsAgents.startupProbe | default dict)) (deepCopy ($server.startupProbe | default dict)) }}
           startupProbe:
             exec:
-              command: ["/usr/local/bin/spatium-dns-ready", "startup"]
+              command: ["sh", "-c", "if [ -x /usr/local/bin/spatium-dns-ready ]; then exec /usr/local/bin/spatium-dns-ready startup; fi; test -f /var/lib/spatium-dns-agent/.ready && dig +time=2 +tries=1 @127.0.0.1 -p 53 . NS >/dev/null"]
             periodSeconds: {{ $startup.periodSeconds }}
             failureThreshold: {{ $startup.failureThreshold }}
             timeoutSeconds: {{ $startup.timeoutSeconds }}
