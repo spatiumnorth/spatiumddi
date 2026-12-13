@@ -40,7 +40,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from sqlalchemy import func, or_, select, text, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -3687,6 +3687,19 @@ async def _matching_circuit_term_expiring_subjects(
 # ── Appliance k3s cert evaluator (#183 Phase 6) ────────────────────
 
 
+def _k3s_rotation_detail(a: Any) -> str:
+    """What the node's last renewal attempt reported, for the alert message."""
+    if a.k3s_cert_rotate_last_error:
+        return f" Last renewal attempt failed: {a.k3s_cert_rotate_last_error}."
+    if a.k3s_cert_rotate_requested_at is not None:
+        return " A renewal is in progress."
+    return (
+        " No renewal has been attempted yet: check the supervisor is heartbeating, and"
+        " that no reboot, OS upgrade or cluster change is holding the node (or, on a"
+        " control plane, another member that is down)."
+    )
+
+
 async def _matching_k3s_api_cert_expiring_subjects(
     db: AsyncSession,
     rule: AlertRule,
@@ -3704,6 +3717,9 @@ async def _matching_k3s_api_cert_expiring_subjects(
     operator-actionable but not via this alert.
     """
     from app.models.appliance import Appliance  # noqa: PLC0415
+    from app.services.appliance.k3s_cert_rotation import (  # noqa: PLC0415
+        K3S_CERT_ROTATE_WINDOW_DAYS,
+    )
 
     threshold_days = rule.threshold_days or _DEFAULT_EXPIRING_THRESHOLD_DAYS
     cutoff = now + timedelta(days=threshold_days)
@@ -3741,8 +3757,9 @@ async def _matching_k3s_api_cert_expiring_subjects(
         message = (
             f"k3s API server cert on {a.hostname} {descriptor} "
             f"({a.k3s_api_cert_expires_at.isoformat()}, threshold "
-            f"{_thr(threshold_days)} d). k3s rotates this automatically; "
-            f"a restart of k3s.service should pick up a refreshed cert."
+            f"{_thr(threshold_days)} d). The supervisor renews it automatically "
+            f"once it is within {K3S_CERT_ROTATE_WINDOW_DAYS} days, one node at a time, "
+            f"so this alert means that did not happen.{_k3s_rotation_detail(a)}"
         )
         matches.append((str(a.id), a.hostname, message, sev))
     return matches
@@ -4516,31 +4533,70 @@ async def _matching_dns_record_op_failed_subjects(
     from app.models.dns import DNSRecordOp, DNSServer  # noqa: PLC0415
 
     now = now or datetime.now(UTC)
-    rows = (
+    # Aggregate in SQL (#5369): a flood of failed ops (hundreds of thousands)
+    # must cost the same as a handful, so nothing here loads per-op rows.
+    # Everything below is bounded by the number of servers (x5 zone names).
+    since = now - _DNS_OP_FAILED_WINDOW
+    failed = and_(DNSRecordOp.state == "failed", DNSRecordOp.updated_at >= since)
+    # Zone names are stored as FQDNs; drop the root dot so the sentence
+    # does not end "example.com.." (#1298 review).
+    zone = func.rtrim(DNSRecordOp.zone_name, ".")
+    totals = (
         await db.execute(
-            select(DNSRecordOp, DNSServer.name)
-            .join(DNSServer, DNSServer.id == DNSRecordOp.server_id)
-            .where(
-                DNSRecordOp.state == "failed",
-                DNSRecordOp.updated_at >= now - _DNS_OP_FAILED_WINDOW,
+            select(
+                DNSRecordOp.server_id,
+                DNSServer.name,
+                func.count(),
+                func.count(zone.distinct()),
             )
-            .order_by(DNSRecordOp.updated_at.desc())
+            .join(DNSServer, DNSServer.id == DNSRecordOp.server_id)
+            .where(failed)
+            .group_by(DNSRecordOp.server_id, DNSServer.name)
         )
     ).all()
-    by_server: dict[Any, list[tuple[Any, str]]] = {}
-    for op, server_name in rows:
-        by_server.setdefault(op.server_id, []).append((op, server_name))
+    if not totals:
+        return []
+    ranked = (
+        select(
+            DNSRecordOp.server_id.label("server_id"),
+            zone.label("zone"),
+            func.row_number().over(partition_by=DNSRecordOp.server_id, order_by=zone).label("rn"),
+        )
+        .where(failed)
+        .group_by(DNSRecordOp.server_id, zone)
+        .subquery()
+    )
+    zone_rows = (
+        await db.execute(
+            select(ranked.c.server_id, ranked.c.zone)
+            .where(ranked.c.rn <= 5)
+            .order_by(ranked.c.server_id, ranked.c.rn)
+        )
+    ).all()
+    zones_by_server: dict[Any, list[str]] = {}
+    for sid, z in zone_rows:
+        zones_by_server.setdefault(sid, []).append(z)
+    latest_rows = (
+        (
+            await db.execute(
+                select(DNSRecordOp)
+                .where(failed)
+                .distinct(DNSRecordOp.server_id)
+                .order_by(DNSRecordOp.server_id, DNSRecordOp.updated_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    latest_by_server = {op.server_id: op for op in latest_rows}
     matches: list[tuple[str, str, str, str | None]] = []
-    for server_id, ops in by_server.items():
-        server_name = ops[0][1]
-        latest = ops[0][0]
+    for server_id, server_name, op_count, zone_count in totals:
+        latest = latest_by_server[server_id]
         record = latest.record or {}
-        # Zone names are stored as FQDNs; drop the root dot so the sentence
-        # does not end "example.com.." (#1298 review).
-        zones = sorted({op.zone_name.rstrip(".") for op, _ in ops})
-        zone_list = ", ".join(zones[:5]) + (f" and {len(zones) - 5} more" if len(zones) > 5 else "")
+        zones = zones_by_server.get(server_id, [])
+        zone_list = ", ".join(zones) + (f" and {zone_count - 5} more" if zone_count > 5 else "")
         message = (
-            f"DNS server '{server_name}' could not apply {len(ops)} record change(s) in the "
+            f"DNS server '{server_name}' could not apply {op_count} record change(s) in the "
             f"last 24 h after every retry, in zone(s) {zone_list}. The records are in "
             "SpatiumDDI but not on this server, which keeps answering with the old data. "
             "A full config render or an agent restart sends them again, but a change the "

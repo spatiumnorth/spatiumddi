@@ -331,3 +331,89 @@ async def test_resolver_servers_fold_into_dhcp_config_etag(db_session: AsyncSess
     s.resolver_servers = ["9.9.9.9"]
     hash_after = resolver_bundle(s)["config_hash"]
     assert hash_before != hash_after
+
+
+# ── Issue #5486 — install-time keys survive the first settings apply ──
+
+
+async def test_heartbeat_imports_install_time_key_into_ssh_settings(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The installer's key reaches the SSH settings, so the rendered
+    authorized_keys keeps it, and the import is audited."""
+    from sqlalchemy import select
+
+    from app.models.audit import AuditLog
+
+    s = await _settings(db_session)
+    s.ssh_authorized_keys = []
+    row, token = await _approved_supervisor(db_session)
+    await db_session.commit()
+    install_key = _ed25519_key("admin@laptop")
+
+    r = await client.post(
+        "/api/v1/appliance/supervisor/heartbeat",
+        json={
+            "appliance_id": str(row.id),
+            "session_token": token,
+            "ssh_install_keys": [install_key, "not a key", install_key],
+        },
+    )
+    assert r.status_code == 200, r.text
+    block = r.json()["ssh_settings"]
+    assert install_key in block["authorized_keys"]
+    assert block["key_count"] == 1
+
+    await db_session.refresh(s)
+    assert [k["public_key"] for k in s.ssh_authorized_keys] == [install_key]
+    audit = (
+        (
+            await db_session.execute(
+                select(AuditLog).where(AuditLog.action == "appliance.ssh_install_keys_imported")
+            )
+        )
+        .scalars()
+        .all()
+    )
+    assert len(audit) == 1
+
+
+async def test_heartbeat_install_key_already_held_is_not_duplicated(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    s = await _settings(db_session)
+    s.ssh_authorized_keys = [{"name": "mine", "public_key": _ed25519_key(), "comment": ""}]
+    row, token = await _approved_supervisor(db_session)
+    await db_session.commit()
+
+    r = await client.post(
+        "/api/v1/appliance/supervisor/heartbeat",
+        json={
+            "appliance_id": str(row.id),
+            "session_token": token,
+            "ssh_install_keys": [_ed25519_key("other-comment")],
+        },
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["ssh_settings"]["key_count"] == 1
+    await db_session.refresh(s)
+    assert len(s.ssh_authorized_keys) == 1
+
+
+def test_merge_install_keys_refuses_options_and_sanitises_hostname() -> None:
+    """Only an option-free key line is merged (``command=...`` before the type is
+    not a key), and a hostname with control characters cannot reach the
+    rendered line through the entry's comment."""
+    from types import SimpleNamespace
+
+    from app.services.appliance.ssh import merge_install_keys
+
+    cfg = SimpleNamespace(ssh_authorized_keys=[])
+    good = _ed25519_key("admin@laptop")
+    added = merge_install_keys(
+        cfg,  # type: ignore[arg-type]
+        [f'command="/bin/true" {good}', good],
+        "node\nssh-rsa injected",
+    )
+    assert [a["public_key"] for a in added] == [good]
+    assert "\n" not in added[0]["comment"]
