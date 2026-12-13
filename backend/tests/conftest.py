@@ -15,6 +15,7 @@ behaviour exactly.
 
 import os
 from collections.abc import AsyncGenerator, Iterator
+from datetime import UTC, datetime
 from urllib.parse import urlsplit, urlunsplit
 
 # IMPORTANT: the per-worker DATABASE_URL override below MUST run before any
@@ -143,11 +144,14 @@ async def _ensure_worker_database() -> None:
 
 #: The agent-shipped log tables are partitioned by time (#2185) and a row needs a
 #: partition to land in. ``create_all`` makes the parents only, so the suite
-#: gets partitions around "now": daily ones from four days back to two days
-#: ahead, named as ``maintain_log_partitions`` names them, and one partition for
-#: everything older back to 60 days (RPZ hits are kept 30). Few on purpose:
-#: every test ends with a TRUNCATE of every table, partitions included.
+#: gets partitions around the day it started: daily ones from four days back to
+#: two days ahead, named as ``maintain_log_partitions`` names them, and one
+#: partition for everything older back to 60 days (RPZ hits are kept 30). Few on
+#: purpose: every test ends with a TRUNCATE of every table, partitions included.
+#: The day is fixed for the session, so putting them back after midnight UTC
+#: makes the same partitions rather than ones overlapping them.
 _LOG_TABLES = ("dns_query_log_entry", "dhcp_log_entry", "dns_rpz_hit")
+_LOG_PARTITION_DAY = datetime.now(UTC).date()
 _LOG_PARTITION_DAYS_BACK = 60
 _LOG_PARTITION_DAILY_BACK = 4
 _LOG_PARTITION_DAYS_AHEAD = 2
@@ -159,7 +163,7 @@ async def create_test_log_partitions(conn: AsyncConnection) -> None:
         await conn.execute(text(f"""
 DO $$
 DECLARE
-  today date := (now() AT TIME ZONE 'UTC')::date;
+  today date := '{_LOG_PARTITION_DAY.isoformat()}';
   d date;
 BEGIN
   EXECUTE format(
@@ -460,6 +464,10 @@ async def _isolate_db() -> AsyncGenerator[None, None]:
         return
     async with _test_engine.begin() as conn:
         await conn.execute(text(f"TRUNCATE {tables} RESTART IDENTITY CASCADE"))
+        # Anything that ran partition maintenance against this database (a
+        # restore ends with it) retired the suite's older log partitions, and
+        # the next test to write a row from a few days ago would find none.
+        await create_test_log_partitions(conn)
 
 
 @pytest_asyncio.fixture

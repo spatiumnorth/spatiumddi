@@ -25,7 +25,7 @@ from app.models.logs import DNSQueryLogEntry
 from app.models.metrics import DNSMetricSample
 from app.models.settings import PlatformSettings
 from app.tasks import prune_metrics
-from tests.conftest import _test_engine, create_test_log_partitions
+from tests.conftest import _test_engine
 
 # field -> (non-default value, defaults, lowest accepted, highest accepted)
 RETENTION: dict[str, tuple[int, int, int, int]] = {
@@ -189,18 +189,14 @@ async def test_partition_retention_honours_log_retention_hours(db_session: Async
 
     hours = await log_partitions.log_retention_hours(db_session)
     assert hours == 72
+    # The partitions this retires belong to the whole suite; the per-test
+    # teardown puts them back.
     async with _test_engine.connect() as conn:
         conn = await conn.execution_options(isolation_level="AUTOCOMMIT")
-        try:
-            await log_partitions.maintain(conn, log_partitions.DNS_QUERY_LOG, hours, now=now)
-            # Under the old fixed 24 h window the 30 h row would be gone; the 6 day
-            # row sits in a partition wholly past the 72 h window.
-            assert await _qnames(db_session, server) == {"30h.example"}
-        finally:
-            # The partitions this retired belong to the whole suite. The
-            # session's open read would hold their re-creation back.
-            await db_session.rollback()
-            await create_test_log_partitions(conn)
+        await log_partitions.maintain(conn, log_partitions.DNS_QUERY_LOG, hours, now=now)
+    # Under the old fixed 24 h window the 30 h row would be gone; the 6 day
+    # row sits in a partition wholly past the 72 h window.
+    assert await _qnames(db_session, server) == {"30h.example"}
 
 
 @pytest.mark.asyncio

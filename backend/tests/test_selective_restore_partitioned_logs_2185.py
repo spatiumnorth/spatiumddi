@@ -31,7 +31,11 @@ from app.models.dns_rpz_hit import DNSRPZHit
 from app.models.logs import DHCPLogEntry, DNSQueryLogEntry
 from app.services.backup import restore
 from app.services.logs.partitions import list_partitions
-from tests.conftest import _LOG_PARTITION_DAYS_BACK, create_test_log_partitions
+from tests.conftest import (
+    _LOG_PARTITION_DAY,
+    _LOG_PARTITION_DAYS_BACK,
+    create_test_log_partitions,
+)
 from tests.test_selective_restore_app_role_1693 import (
     _admin,
     _archive,
@@ -49,7 +53,7 @@ pytestmark = pytest.mark.skipif(
 _HEAD = "r2185_archive_head"
 NOW = datetime.now(UTC).replace(microsecond=0)
 #: Where the suite's oldest log partition starts, and what it is named after.
-_OLDEST = NOW.date() - timedelta(days=_LOG_PARTITION_DAYS_BACK)
+_OLDEST = _LOG_PARTITION_DAY - timedelta(days=_LOG_PARTITION_DAYS_BACK)
 
 
 @pytest.fixture
