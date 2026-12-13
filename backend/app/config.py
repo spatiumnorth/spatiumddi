@@ -140,6 +140,12 @@ class Settings(BaseSettings):
     secret_key: str = _SECRET_KEY_DEV_SENTINEL
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 7
+    # Absolute session lifetime (#1252), in days from SIGN-IN. Refresh slides
+    # a session's ``expires_at`` by ``refresh_token_expire_days`` on every
+    # rotation, so without this cap a session that keeps refreshing never
+    # ends. ``0`` disables the cap. Compared against ``UserSession.created_at``,
+    # which rotation carries across (#1241).
+    session_absolute_max_days: int = 30
     credential_encryption_key: str = ""
     # #1358 — the release that FIRST carried ``credential_encryption_key`` on
     # this install, stamped by the Helm chart / appliance firstboot when they
@@ -258,6 +264,13 @@ class Settings(BaseSettings):
     # one response — 500k ops took the api to 4.2 GB and a memcg kill on
     # every poll (appliance sizing campaign, 2026-09-02/03).
     dns_agent_ops_batch: int = 5000
+    # #5366 — the most record ops one server may hold ``in_flight`` (shipped,
+    # not yet acknowledged). The agent applies a page faster than it can
+    # acknowledge it (acks ride the heartbeat), so an unbounded hand-out let
+    # the backlog pass the 5-minute reset and ship ops DNS already served
+    # again. Four pages: an agent acking 5000 per 30 s heartbeat (the old,
+    # slowest case) drains it in two minutes, inside the reset window.
+    dns_agent_max_in_flight: int = 20000
     # #1111 — the bundle is rendered once per (server, watermark) and stored
     # in ``dns_agent_bundle``; this many versions per server are kept (the
     # agent's own N-1 rule, #882), older ones are pruned on store.

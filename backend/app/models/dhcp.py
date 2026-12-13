@@ -320,6 +320,12 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # older than 2.7, so upgrading an HA pair one node at a time breaks HA
     # mid-run. NULL = not reported yet (treat as UNKNOWN, never as "old").
     kea_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # #3790 — the Kea subnet ids the agent has applied, as last reported on the
+    # heartbeat. A member of an HA pair only ever carries subnets its partner
+    # also has, so each member's bundle names the other's set
+    # (``ConfigBundle.incremental``). NULL = never reported (older agent, or no
+    # apply yet): UNKNOWN, never "no subnets".
+    applied_subnet_ids: Mapped[list[int] | None] = mapped_column(JSONB, nullable=True)
 
     # ── #882 last config-apply verdict ────────────────────────────────────
     #
@@ -968,6 +974,17 @@ class DHCPStaticAssignment(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin,
             unique=True,
             postgresql_where=sa_text("deleted_at IS NULL"),
         ),
+        # DHCPv6 DUID-keyed reservations (#3900): unique per scope while live.
+        Index(
+            "uq_dhcp_static_scope_duid",
+            "scope_id",
+            "duid",
+            unique=True,
+            postgresql_where=sa_text("deleted_at IS NULL AND duid IS NOT NULL"),
+        ),
+        CheckConstraint(
+            "mac_address IS NOT NULL OR duid IS NOT NULL", name="ck_dhcp_static_identity"
+        ),
         Index("ix_dhcp_static_scope", "scope_id"),
         Index("ix_dhcp_static_mac", "mac_address"),
     )
@@ -978,12 +995,17 @@ class DHCPStaticAssignment(UUIDPrimaryKeyMixin, TimestampMixin, SoftDeleteMixin,
         nullable=False,
     )
     ip_address: Mapped[str] = mapped_column(INET, nullable=False)
-    mac_address: Mapped[str] = mapped_column(MACADDR, nullable=False)
+    # Nullable since #3900: a DHCPv6 reservation may be keyed on ``duid``
+    # alone (the CHECK requires a MAC or a DUID). A v4 reservation still
+    # needs a MAC; the API refuses one without.
+    mac_address: Mapped[str | None] = mapped_column(MACADDR, nullable=True)
     client_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     # DHCPv6 DUID identifier (issue #368). When set on a v6 scope's
     # reservation, the Kea driver keys the host reservation on ``duid``
     # instead of ``hw-address`` (DHCPv6 clients are identified by DUID).
-    duid: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Stored in canonical colon-hex form (``canonical_duid``); 400 wide like
+    # ``dhcp_lease.duid``, since RFC 8415's 130 octets are 389 characters (#3900).
+    duid: Mapped[str | None] = mapped_column(String(400), nullable=True)
     hostname: Mapped[str] = mapped_column(String(255), nullable=False, default="")
     description: Mapped[str] = mapped_column(Text, nullable=False, default="")
     options_override: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
@@ -1257,7 +1279,15 @@ class DHCPConfigOp(UUIDPrimaryKeyMixin, Base):
     """Queued op for the agent to apply (config push, restart, reload)."""
 
     __tablename__ = "dhcp_config_op"
-    __table_args__ = (Index("ix_dhcp_config_op_server_status", "server_id", "status"),)
+    __table_args__ = (
+        Index("ix_dhcp_config_op_server_status", "server_id", "status"),
+        # #1254 — terminal-row age prune.
+        Index(
+            "ix_dhcp_config_op_terminal_created",
+            "created_at",
+            postgresql_where=sa_text("status IN ('acked', 'failed')"),
+        ),
+    )
 
     server_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),

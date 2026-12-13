@@ -228,6 +228,15 @@ async def _live_reverse_zones(
     return list(by_name.values())
 
 
+def _serves_view(z: DNSZone, view_id: uuid.UUID | None) -> bool:
+    """Whether ``z`` answers for every view the forward zone is served in
+    (#5469): a zone of no view always does, one pinned to a view only when the
+    forward zone is pinned to that same view. A forward zone of NO view is
+    served in every view, so a covering zone pinned to just one of them leaves
+    the others without a reverse zone for the subnet."""
+    return z.view_id is None or z.view_id == view_id
+
+
 async def _covering_reverse_zones(
     db: AsyncSession,
     group: DNSServerGroup,
@@ -265,7 +274,7 @@ async def _covering_reverse_zones(
     usable = [
         z
         for z in rows
-        if (view_id is None or z.view_id is None or z.view_id == view_id)
+        if _serves_view(z, view_id)
         and not (z.is_auto_generated and z.linked_subnet_id not in (None, subnet.id))
     ]
     out: dict[str, DNSZone] = {}
@@ -337,6 +346,7 @@ async def ensure_reverse_zones_for_subnet(
     dns_group_id: uuid.UUID | None = None,
     dns_zone_id: uuid.UUID | None = None,
     honour_opt_out: bool = True,
+    view_zone_id: uuid.UUID | None = None,
 ) -> list[DNSZone]:
     """Create the matching reverse zones for ``subnet`` where they do not exist:
     one per /24 it spans (``compute_reverse_zone_names``, spatiumddi#1840).
@@ -367,6 +377,11 @@ async def ensure_reverse_zones_for_subnet(
     the subnet's reverse names, so that zone is left out of the result and
     nothing is created beside it (spatiumddi#1419).
 
+    ``view_zone_id`` names the forward zone an ADDRESS is written to (#5470): the
+    reverse zones are then pinned to that zone's view rather than the subnet's
+    own forward zone's, so an address put in an additional zone of another
+    view gets a reverse zone served where its PTR goes.
+
     Writes an ``audit_log`` entry on newly-created zones.
     """
     if honour_opt_out and getattr(subnet, "skip_reverse_zone", False):
@@ -396,7 +411,7 @@ async def ensure_reverse_zones_for_subnet(
     # pinned to ANOTHER view of the group is not the subnet's: it neither
     # stands in for it nor is it returned, and the one made below is pinned
     # to the forward zone's view (the (group, view, name) key lets both exist).
-    view_id = await _forward_view_id(db, subnet, dns_zone_id, group.id)
+    view_id = await _forward_view_id(db, subnet, dns_zone_id, group.id, view_zone_id)
     found = await _live_reverse_zones(db, group, names, view_id)
     by_name = {z.name: z for z in found}
     # #5146 — a name a wider zone of the group already holds is that zone's.
@@ -468,10 +483,16 @@ async def _forward_view_id(
     subnet: Subnet,
     dns_zone_id: uuid.UUID | None,
     group_id: uuid.UUID,
+    view_zone_id: uuid.UUID | None = None,
 ) -> uuid.UUID | None:
     """The view of the subnet's forward zone, when that zone is in ``group_id``
     (#4941): the view its reverse zone must be pinned to. ``None`` when the
-    subnet has no forward zone (own or inherited), or it is pinned to no view."""
+    subnet has no forward zone (own or inherited), or it is pinned to no view.
+    ``view_zone_id`` (an address's own zone, #5470) takes precedence."""
+    if view_zone_id is not None:
+        own = await db.get(DNSZone, view_zone_id)
+        if own is not None and own.deleted_at is None and own.group_id == group_id:
+            return own.view_id
     zone_id = getattr(subnet, "dns_zone_id", None) or dns_zone_id
     if zone_id is None:
         # #5145 — a subnet on "Inherit from parent" names no zone of its own:
@@ -691,7 +712,7 @@ async def auto_reverse_zones_in_view_of(
             await db.execute(
                 text(
                     "SELECT id FROM subnet WHERE deleted_at IS NULL "
-                    "AND network <<= CAST(:covered AS cidr) ORDER BY network, id"
+                    "AND network && CAST(:covered AS cidr) ORDER BY network, id"
                 ),
                 {"covered": str(covered)},
             )

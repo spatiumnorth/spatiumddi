@@ -152,6 +152,22 @@ def _record_capabilities(server: DHCPServer, reported: list[str]) -> None:
     collect_wake(*dhcp_wake_channels(server))
 
 
+def _record_applied_subnet_ids(server: DHCPServer, reported: list[int] | None) -> None:
+    """Store the subnet ids the agent applied (#3790); wake the partner on change.
+
+    Only overwritten when the heartbeat carries the field. The partner's bundle
+    names this set (the HA ordering rule), so a change wakes the whole group
+    rather than leaving the partner to the safety tick.
+    """
+    if reported is None:
+        return
+    ids = sorted(set(reported))
+    if server.applied_subnet_ids == ids:
+        return
+    server.applied_subnet_ids = ids
+    collect_wake(*dhcp_wake_channels(server))
+
+
 class AgentRegisterRequest(BaseModel):
     # Bounds mirror the columns these land in (DHCPServer.name/host 255,
     # .driver 50, .agent_fingerprint 128, DHCPServerGroup.name 255) — an
@@ -216,6 +232,8 @@ class AgentHeartbeatRequest(BaseModel):
     capabilities: list[Annotated[str, Field(max_length=64)]] | None = Field(
         default=None, max_length=32
     )
+    # #3790 — Kea subnet ids the agent has applied (None = not reported).
+    applied_subnet_ids: list[int] | None = Field(default=None, max_length=100000)
     daemon: dict[str, Any] = {}
     # #882 — the agent's last config-apply verdict:
     # ``{status, etag, failed_etag, phase, error}``. See the DNS agent's
@@ -297,6 +315,10 @@ class LeaseEvent(BaseModel):
     starts_at: datetime | None = None
     ends_at: datetime | None = None
     expires_at: datetime | None = None
+    # A memfile deletion record (``lease4-del`` / ``lease6-del``, #1287): the
+    # lease is gone on the server. It carries no real times, never creates a
+    # lease row, and only retires one the control plane still lists.
+    deleted: bool = False
 
     @field_validator("hostname")
     @classmethod
@@ -1104,6 +1126,7 @@ async def _apply_heartbeat_reports(
     if body.kea_version:
         server.kea_version = body.kea_version
     _record_capabilities(server, body.capabilities or [])
+    _record_applied_subnet_ids(server, body.applied_subnet_ids)
 
     # Phase 8f-2 — persist whatever slot state the agent reported. Only
     # overwrite when the agent actually sent a value (older agents
@@ -1520,7 +1543,21 @@ async def agent_lease_events(
         # — which filters `expires_at IS NOT NULL` — can never reap the row.
         expires_at = ev.expires_at or ev.ends_at
         lease = lease_by_key.get(key)
-        if lease is None:
+        if ev.deleted:
+            # #1287 — a deletion record never creates a lease (re-provision
+            # had just removed it) and never rewrites a listed one's start.
+            # A lease still listed is retired as expired, ending now at the
+            # latest, so the normal expired path retracts its mirror + DDNS.
+            if lease is None:
+                stale.add(idx)
+                continue
+            lease.state = "expired"
+            if lease.ends_at is None or _utc(lease.ends_at) > now:
+                lease.ends_at = now
+            if lease.expires_at is None or _utc(lease.expires_at) > now:
+                lease.expires_at = now
+            lease.last_seen_at = now
+        elif lease is None:
             lease = DHCPLease(
                 server_id=server.id,
                 ip_address=ev.ip_address,
@@ -1543,7 +1580,11 @@ async def agent_lease_events(
             db.add(lease)
             lease_by_key[key] = lease
         else:
-            lease.hostname = ev.hostname
+            # #5510: Kea's reclaimed copy of a lease carries an empty
+            # host name; an expired/released row keeps the last name it
+            # was seen with. A live lease's name still follows the wire.
+            if ev.hostname or ev.state == "active":
+                lease.hostname = ev.hostname
             if ev.mac_address:
                 # A v6 lease's hardware address can arrive on a later report
                 # than the lease itself; keep it once known (#1141).

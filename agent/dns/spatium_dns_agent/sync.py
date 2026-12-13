@@ -1182,6 +1182,7 @@ class SyncLoop:
             self._draining = False
             if self._live_etag is not None and self._live_etag == self._current_etag:
                 self._confirm_live_bundle()
+            self._retry_released_zones()
             return
         if resp.status_code in (401, 404):
             # 401 = token expired/invalid. 404 = the server row was deleted
@@ -1371,7 +1372,7 @@ class SyncLoop:
                 note = getattr(self.driver, "note_record_op_applied", None)
                 if callable(note):
                     note(op)
-                self.heartbeat.pending_acks.append(_ack(op, "ok"))
+                self.heartbeat.queue_ack(_ack(op, "ok"))
                 log.info(
                     "record_op_applied",
                     op_id=op["op_id"],
@@ -1399,7 +1400,7 @@ class SyncLoop:
                     dnssec_states.append(result["dnssec_state"])
             except Exception as e:
                 log.exception("op_apply_failed", op_id=op.get("op_id"))
-                self.heartbeat.pending_acks.append(_ack(op, "error", str(e)))
+                self.heartbeat.queue_ack(_ack(op, "error", str(e)))
                 self.heartbeat.failed_ops_count += 1
                 failed_zones.add(_zone_key(op.get("zone_name")))
         self._draining = bool(pending_ops) or int(bundle.get("pending_ops_remaining") or 0) > 0
@@ -1632,6 +1633,26 @@ class SyncLoop:
             # stayed up (``oom_watch.STABLE_SECONDS``).
             self.heartbeat.daemon_status = {"status": "ok"}
 
+    def _retry_released_zones(self) -> None:
+        """Re-apply once a zone the driver refused is gone from the daemon (#5460).
+
+        Technitium refuses a zone an operator made by hand and says to delete
+        it; that delete moves nothing in the bundle, so no 200 would follow.
+        Forgetting both etags makes the next poll fetch and apply it again.
+        """
+        hook = getattr(getattr(self, "driver", None), "released_foreign_zones", None)
+        if not callable(hook):
+            return
+        try:
+            released = hook()
+        except Exception as exc:  # a failed probe must not end the poll loop
+            log.warning("sync_released_zone_probe_failed", error=str(exc))
+            return
+        if released:
+            log.info("sync_refused_zone_released", zones=list(released)[:10])
+            self._current_etag = None
+            self._current_structural_etag = None
+
     def _applied_fingerprint(self, bundle: dict[str, Any]) -> str | None:
         """The structural etag to record for a bundle the driver just applied.
 
@@ -1715,7 +1736,7 @@ class SyncLoop:
         """
         ops = [op for op in bundle.get("pending_record_ops") or [] if op.get("op_id")]
         for op in ops:
-            self.heartbeat.pending_acks.append(_ack(op, "error", f"not applied: {reason}"))
+            self.heartbeat.queue_ack(_ack(op, "error", f"not applied: {reason}"))
         if ops:
             log.warning("record_ops_returned_unapplied", count=len(ops), reason=reason)
 

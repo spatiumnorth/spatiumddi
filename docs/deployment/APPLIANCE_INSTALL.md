@@ -180,8 +180,9 @@ it; its console shows a **Pairing** row that goes green once registered.
 
 Browse to `https://<appliance-ip>/` — `:80` redirects. Accept the
 self-signed certificate once; it is the same one the installer minted, and
-it does not change under you mid-boot. Sign in as `admin` / `admin` and set
-a real password when prompted.
+it does not change under you mid-boot. Sign in as `admin` with the web UI password you set in the installer;
+there is no forced change. Only if the installer could not hash that password does the
+node start on `admin` / `admin`, and then you are asked to set a real password.
 
 Two things worth doing straight away:
 

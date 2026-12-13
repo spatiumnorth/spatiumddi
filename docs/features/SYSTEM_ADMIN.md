@@ -367,11 +367,14 @@ tables nothing prunes are tracked in
 [#2274](https://github.com/spatiumnorth/spatiumddi/issues/2274).
 
 **Data retention** (Settings → Application → Data Retention, #2273).
-Each window below is read by a nightly prune task, which deletes
-anything older. All are superadmin-only to change, and every change is
+Each window below is read by a prune task, which deletes anything
+older. The query / activity log window and the deleted-appliances
+window are pruned hourly (log entries at five past the hour); every
+other window is pruned once a day, between 02:45 and 04:10 UTC. All are superadmin-only to change, and every change is
 written to the audit log (`resource_type=platform_settings`,
 `resource_id=retention`) with the old and new values. Shortening a
-window deletes the older data on the next nightly run.
+window deletes the older data on the next run of its prune task (within the hour for the log and
+deleted-appliance windows, within a day for the rest).
 
 | Setting | Data | Default | Range |
 |---|---|---|---|
@@ -381,9 +384,11 @@ window deletes the older data on the next nightly run.
 | `soft_delete_purge_days` | Trash (soft-deleted IPAM / DNS / DHCP rows) | 30 days | 0–365 days (0 = never purge) |
 | `pcap_retention_days` | Finished packet captures and their `.pcap` files | 7 days | 1–90 days |
 | `appliance_revoked_retention_days` | Deleted (revoked) Fleet appliance rows | 30 days | 0–365 days (0 = keep until permanently deleted) |
+
+Terminal queue rows are aged out by the same hourly sweep on fixed windows (#1254): delivered / applied / acked `event_outbox`, `dns_record_op` and `dhcp_config_op` rows after 7 days; dead / failed ones after 30 days.
 | `e911_resolution_log_retention_days` | The E911 location-lookup trail (`e911_resolution_log`, #3514) | 90 days | 7–3650 days |
 
-`log_retention_hours` is capped at a week because the prune is a single
+`log_retention_hours` is capped at a week because the hourly prune is a single
 `DELETE`, and a longer window makes that one transaction larger;
 [#2185](https://github.com/spatiumnorth/spatiumddi/issues/2185) replaces
 it with partition drops and raises the cap. The agent ingest endpoints
@@ -982,6 +987,10 @@ NotificationRule
   cooldown_minutes: int   -- don't re-notify for same event within N minutes
   is_enabled: bool
 ```
+
+### Appliance certificate alerts
+
+The `k3s_api_cert_expiring` rule ("k3s certificate expiring", warning, 30 days, enabled) is created by the migration that added automatic k3s certificate renewal (#5368), only when no rule of that type exists; a deleted rule stays deleted. The appliance supervisor renews a k3s certificate automatically from 60 days out, one node at a time (see [Appliance → k3s certificate renewal](../deployment/APPLIANCE.md#k3s-certificate-renewal-5368)), so this alert means the renewal did not happen, and its message names the last failure the node reported. Supervisor mTLS certificates renew on the heartbeat inside 30 days and are covered by `secret_expiring`.
 
 ### Email Configuration
 

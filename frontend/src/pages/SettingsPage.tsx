@@ -509,7 +509,7 @@ function OUIRefreshModal({ onClose }: { onClose: () => void }) {
   );
 }
 
-// #2273 — every window a nightly prune task reads. Ranges mirror the
+// #2273 — every window a prune task reads (hourly for log_retention_hours and appliance_revoked_retention_days, daily for the rest). Ranges mirror the
 // server-side limits in ``SettingsUpdate``; the API rejects anything outside
 // them with a 422. ``offAtZero`` rows treat 0 as "never delete".
 type RetentionKey =
@@ -535,7 +535,7 @@ const RETENTION_ROWS: {
     key: "log_retention_hours",
     label: "DNS query & DHCP activity logs",
     description:
-      "Agent-shipped query and activity log rows. 1–168 hours. Capped at a week: the nightly prune is one DELETE, and a longer window makes it larger. Ship to Loki or a SIEM for longer history.",
+      "Agent-shipped query and activity log rows. 1–168 hours. Capped at a week: the hourly prune is one DELETE, and a longer window makes it larger. Ship to Loki or a SIEM for longer history.",
     unit: "hours",
     min: 1,
     max: 168,
@@ -926,7 +926,7 @@ const SECTIONS: SectionDef[] = [
     title: "Data Retention",
     group: "Application",
     description:
-      "How long SpatiumDDI keeps what it collects: query and activity logs, metrics, lease history, trash, packet captures, deleted appliances, and the E911 location-lookup trail. A nightly sweep deletes anything older. Audit log entries are never pruned.",
+      "How long SpatiumDDI keeps what it collects: query and activity logs, metrics, lease history, trash, packet captures, deleted appliances, and the E911 location-lookup trail. Sweeps delete anything older: hourly for query and activity logs and deleted appliances, daily for the rest. Audit log entries are never pruned.",
     keywords: [
       "retention",
       "retain",

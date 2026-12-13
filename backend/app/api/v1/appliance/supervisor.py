@@ -150,7 +150,11 @@ from app.services.appliance.cluster_dns_group import (
     promote_dns_group_refusal,
 )
 from app.services.appliance.firewall import firewall_bundle
+from app.services.appliance.firewall_lint import sanitize_firewall_extra
 from app.services.appliance.group_names import group_name_problem
+from app.services.appliance.k3s_cert_rotation import (
+    settle_and_grant as settle_and_grant_k3s_cert_rotation,
+)
 from app.services.appliance.lldp import lldp_bundle
 from app.services.appliance.netif import netif_bundle_safe
 from app.services.appliance.network_mtu import (
@@ -186,7 +190,12 @@ from app.services.appliance.slot_image_target import (
     stamp_desired_slot_image,
 )
 from app.services.appliance.snmp import snmp_bundle
-from app.services.appliance.ssh import effective_ssh_scope, ssh_bundle
+from app.services.appliance.ssh import (
+    effective_ssh_scope,
+    key_fingerprint,
+    merge_install_keys,
+    ssh_bundle,
+)
 from app.services.appliance.storage_health import (
     StorageFinding,
     evaluate_storage,
@@ -405,8 +414,27 @@ def _hash_code(code: str) -> str:
     return hashlib.sha256(code.encode("ascii")).hexdigest()
 
 
+_LOOPBACK_PEERS = frozenset({"127.0.0.1", "::1"})
+
+
 def _client_ip(request: Request) -> str | None:
-    return request.client.host if request.client else None
+    """The supervisor's address.
+
+    The api pod's TLS sidecar (#4430, ``api.tlsListener``) reaches the app over
+    the pod's loopback, so the TCP peer is 127.0.0.1 for a supervisor that came
+    in over TLS. Only a process in the pod's own network namespace can be that
+    peer, and the sidecar OVERWRITES ``X-Forwarded-For`` with the address it
+    accepted the connection from, so that header is believed from a loopback
+    peer and from nobody else (uvicorn runs with ``--no-proxy-headers``).
+    """
+    if request.client is None:
+        return None
+    host = request.client.host
+    if host in _LOOPBACK_PEERS:
+        forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+        if forwarded:
+            return forwarded
+    return host
 
 
 # #272 Phase 1 — self-bootstrap path for the control-plane appliance.
@@ -551,6 +579,10 @@ class SupervisorCapabilities(BaseModel):
     # re-registration without that signature is refused, so the older,
     # unsigned form is accepted only for supervisors that never sent one.
     register_proof: bool = False
+    # #5368 — this node has the host runner that renews k3s's certificates
+    # (an appliance supervisor that understands ``rotate_k3s_certs``). The
+    # control plane grants a renewal only to a node that reports it.
+    k3s_cert_rotate: bool = False
 
 
 class SupervisorRoleRestore(BaseModel):
@@ -1877,6 +1909,10 @@ class SupervisorHeartbeatRequest(BaseModel):
     # applied to ``~admin/.ssh/authorized_keys``. PER-HOST. None = not
     # collected (leave the stored column alone); a value (incl. 0) persists.
     ssh_key_count: int | None = None
+    # #5486 — authorized_keys lines the host runner found in an unmanaged
+    # file (the installer's) before replacing it with the rendered one. The
+    # control plane merges them into the SSH settings. None / absent = none.
+    ssh_install_keys: list[str] | None = Field(default=None, max_length=32)
     # Issue #158 — systemd-resolved state the host runner reports after
     # applying the resolver config. None = not collected (leave the stored
     # column alone); a value persists. ``override`` = spatiumddi.conf
@@ -1974,6 +2010,12 @@ class SupervisorHeartbeatRequest(BaseModel):
     # (ISO-8601 UTC). None when not k3s; the heartbeat handler
     # leaves the column untouched in that case.
     k3s_api_cert_expires_at: datetime | None = None
+    # #5368 — outcome of the last k3s certificate rotation the host ran for a
+    # grant: ``ok`` / ``failed`` + the reason, and the grant id (echoed from
+    # ``k3s_cert_rotate_grant``) it applies to, so a stale result is ignored.
+    k3s_cert_rotate_result: Literal["ok", "failed"] | None = None
+    k3s_cert_rotate_error: str | None = Field(default=None, max_length=512)
+    k3s_cert_rotate_result_grant: int | None = None
     # #272 Phase 7 — control-plane cluster membership.
     # ``k3s_join_token`` is the seed's node-token (read by the PRIMARY's
     # supervisor from /var/lib/rancher/k3s/server/token); the backend
@@ -2163,6 +2205,12 @@ class SupervisorHeartbeatResponse(BaseModel):
     desired_next_boot_slot: Literal["slot_a", "slot_b"] | None = None
     desired_default_slot: Literal["slot_a", "slot_b"] | None = None
     reboot_requested: bool = False
+    # #5368 — the control plane's go to renew this node's k3s certificates
+    # (stop k3s, ``k3s certificate rotate``, start k3s). ``k3s_cert_rotate_grant``
+    # identifies the grant; the supervisor fires once per id and echoes it with
+    # the result. Only one node holds a grant at a time.
+    rotate_k3s_certs: bool = False
+    k3s_cert_rotate_grant: int | None = None
     # #786 — one-shot: reset the host's slot-upgrade sidecars + drop any
     # stranded trigger, so a cleared failure stays cleared instead of
     # being re-published on the next heartbeat.
@@ -2959,6 +3007,35 @@ async def _supervisor_heartbeat(
     # collected (leave the column alone); a value (incl. 0) persists.
     if body.ssh_key_count is not None:
         row.ssh_key_count = body.ssh_key_count
+    # #5486 — fold the install-time keys into the SSH settings (audited; the
+    # wake after the commit below reaches the rest of the fleet).
+    ssh_keys_imported = False
+    if body.ssh_install_keys:
+        ssh_cfg = (
+            await db.execute(select(PlatformSettings).where(PlatformSettings.id == 1))
+        ).scalar_one_or_none()
+        if ssh_cfg is not None:
+            ssh_added = merge_install_keys(ssh_cfg, body.ssh_install_keys, row.hostname or "")
+            if ssh_added:
+                ssh_keys_imported = True
+                db.add(
+                    AuditLog(
+                        user_id=None,
+                        user_display_name=row.hostname,
+                        auth_source="supervisor",
+                        action="appliance.ssh_install_keys_imported",
+                        resource_type="appliance",
+                        resource_id=str(row.id),
+                        resource_display=row.hostname,
+                        result="success",
+                        new_value={
+                            "keys": [
+                                {"name": k["name"], "fingerprint": key_fingerprint(k["public_key"])}
+                                for k in ssh_added
+                            ]
+                        },
+                    )
+                )
     # Issue #158 — applied systemd-resolved state (per-host). None = not
     # collected (leave the column alone); a value persists.
     if body.resolver_status is not None:
@@ -3522,6 +3599,16 @@ async def _supervisor_heartbeat(
             row.reboot_requested_boot_id = None
             deliver_reboot = False
 
+    # #5368 — renew k3s's one-year certificates before they expire, one node
+    # at a time: settle this node's open grant, or hand it a new one.
+    rotate_grant = await settle_and_grant_k3s_cert_rotation(
+        db,
+        row,
+        reported_grant=body.k3s_cert_rotate_result_grant,
+        reported_result=body.k3s_cert_rotate_result,
+        reported_error=body.k3s_cert_rotate_error,
+    )
+
     # Retire clear_upgrade_requested on ACKNOWLEDGEMENT, not on a clock
     # (#786). The host's compliance is already observable: the clear's
     # whole job is to turn a ``failed`` sidecar into ``ready``, so the
@@ -3564,6 +3651,8 @@ async def _supervisor_heartbeat(
             row.clear_upgrade_requested_at = None
 
     await db.commit()
+    if ssh_keys_imported:
+        await publish_wake(HOSTCONFIG_ALL)
 
     # #358 Phase 1b — heartbeat long-poll. When the supervisor opts in
     # (wait_seconds > 0) and there's no concrete pending host command,
@@ -3944,6 +4033,8 @@ async def _supervisor_heartbeat(
         desired_next_boot_slot=row.desired_next_boot_slot,  # type: ignore[arg-type]
         desired_default_slot=row.desired_default_slot,  # type: ignore[arg-type]
         reboot_requested=deliver_reboot,
+        rotate_k3s_certs=rotate_grant is not None,
+        k3s_cert_rotate_grant=rotate_grant,
         clear_upgrade_requested=deliver_clear_upgrade,
         cert_pem=row.cert_pem,
         ca_chain_pem=ca_chain_pem,
@@ -4057,6 +4148,10 @@ async def firewall_render_inputs(db: DB, row: Appliance) -> dict[str, Any]:
     }
 
 
+# appliance id -> sha256 of the firewall_extra a skipped-lines warning was logged for.
+_FIREWALL_EXTRA_WARNED: dict[str, str] = {}
+
+
 async def _build_role_assignment(db: DB, row: Appliance) -> SupervisorRoleAssignment:
     """Resolve the assigned roles + group identities for a supervisor
     heartbeat response. Best-effort — a missing group falls through
@@ -4141,6 +4236,22 @@ async def _build_role_assignment(db: DB, row: Appliance) -> SupervisorRoleAssign
     if lg_role_assigned:
         lg_agent_key = app_settings.lg_agent_key or None
 
+    # #5478 — a stored line nft refuses would fail the host's ``nft -c`` and be
+    # re-sent on every heartbeat; leave it out of what the node renders (the
+    # admin read model keeps showing the stored text) and say why.
+    firewall_extra, refused = sanitize_firewall_extra(row.firewall_extra)
+    if refused:
+        # Once per stored value, not once per heartbeat (a node beats every
+        # few seconds and the value stays the same until an admin edits it).
+        stamp = hashlib.sha256((row.firewall_extra or "").encode()).hexdigest()
+        if _FIREWALL_EXTRA_WARNED.get(str(row.id)) != stamp:
+            _FIREWALL_EXTRA_WARNED[str(row.id)] = stamp
+            logger.warning(
+                "firewall_extra_lines_skipped",
+                appliance_id=str(row.id),
+                findings=[f"line {f.line}: {f.message}" for f in refused],
+            )
+
     return SupervisorRoleAssignment(
         roles=assigned_roles,
         dns_group_id=row.assigned_dns_group_id,
@@ -4152,7 +4263,7 @@ async def _build_role_assignment(db: DB, row: Appliance) -> SupervisorRoleAssign
         dhcp_network_mode=dhcp_network_mode,
         dhcp_agent_key=dhcp_agent_key,
         lg_agent_key=lg_agent_key,
-        firewall_extra=row.firewall_extra,
+        firewall_extra=firewall_extra,
         kubeapi_expose_cidrs=list(row.kubeapi_expose_cidrs or []),
         dns_encrypted_tcp_ports=dns_encrypted_tcp_ports,
         dns_encrypted_udp_ports=dns_encrypted_udp_ports,
@@ -4341,6 +4452,9 @@ class ApplianceRow(BaseModel):
     # NULL on legacy compose appliances; drives the
     # ``k3s_api_cert_expiring`` alert rule.
     k3s_api_cert_expires_at: datetime | None
+    # #5368 — automatic renewal: an open grant, and the last failure reported.
+    k3s_cert_rotate_requested_at: datetime | None
+    k3s_cert_rotate_last_error: str | None
     # Issue #183 Phase 6 — operator-controlled CIDR allowlist for
     # direct kubeapi access on tcp/6443. Empty = proxy-only.
     kubeapi_expose_cidrs: list[str]
@@ -4541,6 +4655,8 @@ def _row_to_schema(row: Appliance) -> ApplianceRow:
         k3s_version=row.k3s_version,
         kubeconfig_set=row.kubeconfig_encrypted is not None,
         k3s_api_cert_expires_at=row.k3s_api_cert_expires_at,
+        k3s_cert_rotate_requested_at=row.k3s_cert_rotate_requested_at,
+        k3s_cert_rotate_last_error=row.k3s_cert_rotate_last_error,
         kubeapi_expose_cidrs=list(row.kubeapi_expose_cidrs or []),
         cluster_role=row.cluster_role,
         desired_cluster_role=row.desired_cluster_role,
@@ -5673,10 +5789,11 @@ async def update_appliance_roles(
     if body.firewall_extra is not None:
         # #285 Phase 3d — lint ONLY the delta (this PATCH carries a new
         # firewall_extra), so a pre-3d value that predates the grammar is
-        # never retro-rejected. Hard-422 only on genuinely dangerous patterns
-        # (nft-injection chars / unbalanced braces / drop-22); grammar nits
-        # are advisory warnings surfaced in the preview, and `nft -c -f` on
-        # the host is the final syntax authority.
+        # never retro-rejected. Hard-422 on genuinely dangerous patterns
+        # (nft-injection chars / drop-or-reject of 22) and on lines nft itself
+        # refuses (bad port / address / braces / quotes, text after a
+        # comment); grammar nits are advisory warnings surfaced in the
+        # preview, and `nft -c -f` on the host is the final syntax authority.
         from app.services.appliance.firewall_lint import errors, lint_firewall_extra
 
         fw_errors = errors(lint_firewall_extra(body.firewall_extra))

@@ -1073,9 +1073,13 @@ function rowsToRules(rows: EditRow[]): FirewallRuleInput[] {
     seq: Number(r.seq) || 0,
     action: r.action,
     protocol: r.protocol,
-    ports: parseList(r.ports)
-      .map((p) => Number(p))
-      .filter((n) => !Number.isNaN(n)),
+    // A stored icmp row may still carry ports; the API refuses them.
+    ports:
+      r.protocol === "icmp" || r.protocol === "icmpv6"
+        ? []
+        : parseList(r.ports)
+            .map((p) => Number(p))
+            .filter((n) => !Number.isNaN(n)),
     source_kind: r.source_kind,
     source_cidrs: r.source_kind === "cidr" ? parseList(r.source) : [],
     source_alias: r.source_kind === "alias" ? r.source.trim() || null : null,
@@ -1138,11 +1142,22 @@ function RuleRowsEditor({
                 <td className="px-1 py-1">
                   <select
                     value={r.protocol}
-                    onChange={(e) =>
-                      update(i, {
-                        protocol: e.target.value as FirewallProtocol,
-                      })
-                    }
+                    onChange={(e) => {
+                      const protocol = e.target.value as FirewallProtocol;
+                      const patch: Partial<EditRow> = { protocol };
+                      // icmp / icmpv6 carry no ports and only match their own
+                      // address family; the API refuses anything else.
+                      if (protocol === "icmp" || protocol === "icmpv6") {
+                        patch.ports = "";
+                        if (
+                          (protocol === "icmp" && r.family === "v6") ||
+                          (protocol === "icmpv6" && r.family === "v4")
+                        ) {
+                          patch.family = "both";
+                        }
+                      }
+                      update(i, patch);
+                    }}
                     className="rounded border bg-background px-1 py-0.5"
                   >
                     {PROTOCOLS.map((p) => (
@@ -1156,7 +1171,13 @@ function RuleRowsEditor({
                   <input
                     value={r.ports}
                     onChange={(e) => update(i, { ports: e.target.value })}
-                    placeholder="53, 80"
+                    disabled={r.protocol === "icmp" || r.protocol === "icmpv6"}
+                    placeholder={
+                      r.protocol === "icmp" || r.protocol === "icmpv6"
+                        ? "n/a"
+                        : "all ports"
+                    }
+                    title="Leave empty to match every port of this protocol"
                     className="w-20 rounded border bg-background px-1 py-0.5"
                   />
                 </td>
@@ -1203,7 +1224,14 @@ function RuleRowsEditor({
                     className="rounded border bg-background px-1 py-0.5"
                   >
                     {FAMILIES.map((f) => (
-                      <option key={f} value={f}>
+                      <option
+                        key={f}
+                        value={f}
+                        disabled={
+                          (r.protocol === "icmp" && f === "v6") ||
+                          (r.protocol === "icmpv6" && f === "v4")
+                        }
+                      >
                         {f}
                       </option>
                     ))}

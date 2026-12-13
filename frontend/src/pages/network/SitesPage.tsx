@@ -1,8 +1,10 @@
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { dndAccessibility } from "@/lib/dndAccessibility";
 import {
   DndContext,
+  KeyboardSensor,
   PointerSensor,
   useSensor,
   useSensors,
@@ -634,6 +636,17 @@ function SiteTreeView({
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
+    useSensor(KeyboardSensor),
+  );
+
+  const sitesAccessibility = useMemo(
+    () =>
+      dndAccessibility((item) => {
+        if (item.id === ROOT_DROP_ID) return "the top level";
+        const s = sites.find((x) => x.id === item.id);
+        return s ? `site ${s.name}` : undefined;
+      }, "the site"),
+    [sites],
   );
 
   const childrenByParent = useMemo(() => {
@@ -726,6 +739,7 @@ function SiteTreeView({
       )}
       <DndContext
         sensors={sensors}
+        accessibility={sitesAccessibility}
         onDragStart={handleDragStart}
         onDragEnd={handleDragEnd}
         onDragCancel={() => setActiveId(null)}

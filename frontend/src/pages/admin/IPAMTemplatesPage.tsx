@@ -1,3 +1,4 @@
+import { mergeMapsIntoDiff, StaleKeysError } from "@/lib/keyedMerge";
 import { armRemovalFocus } from "@/components/ui/focus-return";
 import { ListEmpty } from "@/components/ui/list-read-error";
 import { useMemo, useState } from "react";
@@ -800,15 +801,40 @@ export function IPAMTemplatesPage() {
   });
 
   const updateMut = useMutation({
-    mutationFn: ({ id, body }: { id: string; body: IPAMTemplateUpdate }) =>
-      ipamApi.updateTemplate(id, body),
+    mutationFn: async ({
+      id,
+      body,
+      base,
+    }: {
+      id: string;
+      body: IPAMTemplateUpdate;
+      base: IPAMTemplate;
+    }) => {
+      // The API replaces the whole tags / custom_fields map it is sent:
+      // apply only the keys this dialog changed onto what is stored now
+      // (#5375, the #5084 merge).
+      const diff = body as Record<string, unknown>;
+      const mine = {
+        tags: body.tags as Record<string, unknown> | undefined,
+        custom_fields: body.custom_fields as
+          | Record<string, unknown>
+          | undefined,
+      };
+      await mergeMapsIntoDiff(diff, base, mine, () => ipamApi.getTemplate(id));
+      if (Object.keys(diff).length === 0) return null;
+      return ipamApi.updateTemplate(id, body);
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["ipam-templates"] });
       setEditor(null);
       setEditorErr("");
     },
     onError: (err: unknown) => {
-      setEditorErr(formatApiError(err, String(err)));
+      setEditorErr(
+        err instanceof StaleKeysError
+          ? err.message
+          : formatApiError(err, String(err)),
+      );
     },
   });
 
@@ -872,7 +898,7 @@ export function IPAMTemplatesPage() {
         setEditor(null);
         return;
       }
-      updateMut.mutate({ id: base.id, body: diff });
+      updateMut.mutate({ id: base.id, body: diff, base });
       return;
     }
     createMut.mutate(payload);

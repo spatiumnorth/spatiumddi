@@ -818,8 +818,13 @@ jobs:
       # it), so a lockfile that `npm ci` refuses on node 22's npm 10 passed CI
       # twice: before #3280, and again after a Dependabot group bump dropped
       # the entry #3280 added. --dry-run checks the tree without downloading.
+      # #5505 — and the job's own node 24 ships npm 11, which tolerates the
+      # skew too, so this step was green on a lock `npm ci` refused (picomatch
+      # after #5448). Run it under npm 10 — node 22's npm, the one frontend/
+      # Dockerfile.ubi and anyone on an LTS node installs with — not the
+      # runner's default.
       - name: Lockfile in sync (npm ci)
-        run: npm ci --dry-run --ignore-scripts
+        run: npx --yes npm@10.9.9 ci --dry-run --ignore-scripts
 
       - name: Install dependencies
         run: npm install

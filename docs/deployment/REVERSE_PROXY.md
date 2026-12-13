@@ -96,7 +96,7 @@ chat (`/api/v1/ai/chat`), the cluster-health stream
 (`/api/v1/appliance/cluster/health/stream`) and the container-log follow
 streams (`/api/v1/appliance/containers/.../logs/stream`; the nmap scan
 progress stream behaves the same). The frontend nginx already serves them
-unbuffered with a one hour timeout. **Your proxy must too**: response
+unbuffered, with a ten minute timeout on the AI chat and a one hour timeout on the other streams. **Your proxy must too**: response
 buffering off and a read timeout of **at least an hour**. No websocket upgrade
 is needed. A buffering or short-timeout proxy makes these features look
 broken (a chat that hangs, a log view that stays empty), while everything

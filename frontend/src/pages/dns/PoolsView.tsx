@@ -3,6 +3,7 @@ import { Field } from "@/components/ui/field";
 import { useState } from "react";
 import { humanTime } from "../network/_shared";
 import { memberCheckCell } from "@/lib/pool-health";
+import { memberFamilyHint } from "@/lib/pool-family";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
@@ -26,10 +27,12 @@ import {
   type SiteRead,
   formatApiError,
 } from "@/lib/api";
+import { isAxiosError } from "axios";
 import { Modal } from "@/components/ui/modal";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, useFreshRow } from "@/hooks/useFreshRow";
+import { mergeMemberList } from "@/lib/keyedMerge";
 import {
   NEEDS_SUPERADMIN,
   permissionGate,
@@ -240,7 +243,7 @@ function PoolCard({
     { healthy: 0, unhealthy: 0, unknown: 0 } as Record<string, number>,
   );
   const live = pool.members.filter(
-    (m) => m.enabled && m.last_check_state === "healthy",
+    (m) => m.enabled && m.last_check_state === "healthy" && !m.family_mismatch,
   ).length;
   return (
     <div className="rounded-md border bg-card">
@@ -383,6 +386,14 @@ function MemberRow({ member }: { member: DNSPoolMember }) {
               geo
             </span>
           )}
+          {member.family_mismatch && (
+            <span
+              title={familyMismatchTitle(member.address)}
+              className="rounded bg-red-500/15 px-1 py-0.5 text-[9px] font-medium uppercase tracking-wider text-red-600 dark:text-red-400"
+            >
+              wrong family · not served
+            </span>
+          )}
         </span>
       </td>
       <td className="py-1.5">
@@ -427,6 +438,16 @@ function MemberRow({ member }: { member: DNSPoolMember }) {
         </button>
       </td>
     </tr>
+  );
+}
+
+/** Why a wrong-family member is out of rotation (#5333). */
+function familyMismatchTitle(address: string): string {
+  const v6 = address.includes(":");
+  return (
+    `${address} is ${v6 ? "IPv6" : "IPv4"}, but this pool's record type is ` +
+    `${v6 ? "A (IPv4 only)" : "AAAA (IPv6 only)"}, so it is never served. ` +
+    "Change the address or remove the member."
   );
 }
 
@@ -617,6 +638,64 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
           if (Object.keys(fields).length > 0) updates.push({ id, ...fields });
         }
         const addMembers = members.filter((m) => !m.id);
+        // Both lists are sets and the API stores a list as sent, so apply the
+        // operator's added and removed entries onto a fresh read rather than
+        // sending the list as read at open (#5387).
+        if (
+          diff.hc_expected_status_codes ||
+          updates.some((u) => u.serving_cidrs)
+        ) {
+          let now: DNSPool | undefined;
+          try {
+            now = await dnsApi.getPool(pool!.id);
+          } catch (e) {
+            if (isAxiosError(e) && e.response?.status === 404)
+              throw new Error(
+                "The pool was not found, and may have been deleted. Nothing was saved.",
+              );
+            throw new Error(
+              "Could not re-read the pool to check that nobody else changed its lists, so nothing was saved. Try again.",
+            );
+          }
+          if (!now)
+            throw new Error(
+              "The pool was not found, and may have been deleted.",
+            );
+          if (diff.hc_expected_status_codes) {
+            const merged = mergeMemberList(
+              pool!.hc_expected_status_codes,
+              diff.hc_expected_status_codes,
+              now.hc_expected_status_codes,
+            );
+            if (
+              JSON.stringify(merged) ===
+              JSON.stringify(now.hc_expected_status_codes)
+            )
+              delete diff.hc_expected_status_codes;
+            else diff.hc_expected_status_codes = merged;
+          }
+          for (const u of [...updates]) {
+            if (!u.serving_cidrs) continue;
+            const was = existing.get(u.id)!;
+            const cur = now.members.find((m) => m.id === u.id);
+            if (!cur)
+              throw new Error(
+                `Member ${was.address} was removed by someone else since this dialog opened. Nothing was saved. Close the dialog and open it again to see the current pool.`,
+              );
+            const merged = mergeMemberList(
+              was.serving_cidrs ?? [],
+              u.serving_cidrs,
+              cur.serving_cidrs ?? [],
+            );
+            if (
+              JSON.stringify(merged) === JSON.stringify(cur.serving_cidrs ?? [])
+            )
+              delete u.serving_cidrs;
+            else u.serving_cidrs = merged;
+            if (Object.keys(u).length === 1)
+              updates.splice(updates.indexOf(u), 1);
+          }
+        }
         // Nothing changed: no request, as before.
         if (
           Object.keys(diff).length === 0 &&
@@ -747,10 +826,18 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
               placeholder="www"
             />
           </Field>
-          <Field label="Record type">
+          <Field
+            label="Record type"
+            hint={
+              editing
+                ? "Fixed once the pool exists: create a new pool for the other family."
+                : undefined
+            }
+          >
             <select
               value={recordType}
               onChange={(e) => setRecordType(e.target.value as "A" | "AAAA")}
+              disabled={editing}
               className={inputCls}
             >
               <option value="A">A (IPv4)</option>
@@ -995,6 +1082,11 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
                     <X className="h-4 w-4" />
                   </button>
                 </div>
+                {memberFamilyHint(m.address, recordType) && (
+                  <p className="mt-1 text-[11px] text-destructive">
+                    {memberFamilyHint(m.address, recordType)}
+                  </p>
+                )}
                 <div className="mt-2 grid grid-cols-2 gap-2">
                   <div className="space-y-1">
                     <label

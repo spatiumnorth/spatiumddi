@@ -43,6 +43,7 @@ from app.models.ipam import (
     IPSpace,
     Subnet,
 )
+from app.services.dhcp.normalize import canonical_duid
 from app.services.icons import validate_icon
 from app.services.ipam.address_create_rules import (
     assert_subnet_takes_addresses,
@@ -60,6 +61,7 @@ from app.services.ipam.subnet_placeholders import (
     subnet_kind_for,
 )
 from app.services.ipam_io.parser import ParsedPayload
+from app.services.tenancy import session_scope
 
 logger = structlog.get_logger(__name__)
 
@@ -142,8 +144,12 @@ async def _resolve_space(
             )
         return space
     if space_name:
-        result = await db.execute(select(IPSpace).where(IPSpace.name == space_name))
-        space = result.scalar_one_or_none()
+        stmt = select(IPSpace).where(IPSpace.name == space_name)
+        # Names are unique per tenant (#4263). A tenant user's session already
+        # sees only their tenant's spaces; anyone else matches an untenanted one.
+        if session_scope(db) is None:
+            stmt = stmt.where(IPSpace.tenant_id.is_(None))
+        space = (await db.execute(stmt.limit(1))).scalar_one_or_none()
         if space is not None:
             return space
     raise HTTPException(
@@ -579,6 +585,12 @@ async def commit_import(
             result_obj.errors.append(gw_error)
             continue
         custom_fields = row.get("custom_fields") or {}
+        tags = row.get("tags")
+        if tags is None:
+            tags = {}
+        elif not isinstance(tags, dict):
+            result_obj.errors.append(f"{raw_network}: tags must be a JSON object")
+            continue
 
         existing = existing_subnets.get(canonical)
         if existing is not None:
@@ -627,6 +639,8 @@ async def commit_import(
                     merged = dict(existing.custom_fields or {})
                     merged.update(custom_fields)
                     existing.custom_fields = merged
+                if tags:
+                    existing.tags = {**(existing.tags or {}), **tags}
                 db.add(
                     AuditLog(
                         user_id=current_user.id,
@@ -726,6 +740,7 @@ async def commit_import(
             allocated_ips=0,
             utilization_percent=0.0,
             custom_fields=custom_fields,
+            tags=tags,
         )
         db.add(subnet)
         await db.flush()
@@ -892,7 +907,7 @@ def _row_address_fields(
             # hostname skips just this row with a clear reason, matching the
             # per-row error contract above (import never hard-fails a batch).
             try:
-                fields["hostname"] = validate_hostname(h)
+                fields["hostname"] = validate_hostname(h, preserve_case=True)
             except ValueError as exc:
                 return None, {}, str(exc)
     if (m := row.get("mac_address")) is not None:
@@ -901,6 +916,16 @@ def _row_address_fields(
             if not _MAC_RE.match(m):
                 return None, {}, f"Invalid MAC address {m!r}"
             fields["mac_address"] = m
+    if (du := row.get("duid")) is not None:
+        du = str(du).strip() or None
+        if du:
+            # DHCPv6 DUID (#3900): identifies a static_dhcp IPv6 address.
+            if ipaddress.ip_address(canonical).version != 6:
+                return None, {}, f"DUID {du!r} is only valid on an IPv6 address"
+            try:
+                fields["duid"] = canonical_duid(du)
+            except ValueError as exc:
+                return None, {}, f"Invalid DUID {du!r}: {exc}"
     if (d := row.get("description")) is not None:
         d = str(d).strip()
         fields["description"] = d
@@ -913,8 +938,9 @@ def _row_address_fields(
             except ValueError as exc:
                 return None, {}, str(exc)
     if (t := row.get("tags")) is not None:
-        if isinstance(t, dict):
-            fields["tags"] = t
+        if not isinstance(t, dict):
+            return None, {}, "tags must be a JSON object"
+        fields["tags"] = t
     if (cf := row.get("custom_fields")) is not None and isinstance(cf, dict):
         fields["custom_fields"] = cf
     return canonical, fields, None
@@ -982,7 +1008,8 @@ async def preview_address_import(
             if existing_ip is not None and existing_ip.mac_address
             else None
         )
-        if status != "static_dhcp" or not mac:
+        duid = fields.get("duid") or (existing_ip.duid if existing_ip is not None else None)
+        if status != "static_dhcp" or not (mac or duid):
             return {}
         # #1629 (GHSA-44ph) — the commit-side sync gates on the acting
         # user's ``dhcp_static`` grant; preview the same outcome when
@@ -1305,6 +1332,7 @@ async def commit_address_import(
                     "mac_address": (
                         str(existing_ip.mac_address) if existing_ip.mac_address else None
                     ),
+                    "duid": existing_ip.duid,
                     "description": existing_ip.description,
                     "icon": existing_ip.icon,
                 }
@@ -1392,6 +1420,7 @@ async def commit_address_import(
             status=ip_status,
             hostname=fields.get("hostname"),
             mac_address=fields.get("mac_address"),
+            duid=fields.get("duid"),
             description=fields.get("description") or "",
             icon=fields.get("icon"),
             tags=fields.get("tags") or {},
@@ -1426,7 +1455,7 @@ async def commit_address_import(
             except Exception as exc:  # noqa: BLE001
                 # Don't fail the whole import — user can re-run DNS Sync after.
                 result_obj.errors.append(f"{canonical}: DNS sync failed: {exc}")
-        if ip_status == "static_dhcp" and new_ip.mac_address:
+        if ip_status == "static_dhcp" and (new_ip.mac_address or new_ip.duid):
             await _sync_dhcp(new_ip, canonical)
         result_obj.created += 1
 

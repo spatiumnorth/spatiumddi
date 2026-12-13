@@ -372,3 +372,55 @@ async def test_scoped_grant_cannot_export_another_servers_rows_by_id(
         headers=_h(token),
     )
     assert r.status_code == 403
+
+
+async def test_exports_carry_how_each_query_was_answered(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    # #4459 walk: both files followed the answer-source filter but carried
+    # neither answer_source nor answer_upstream.
+    e = await _estate(db_session)
+    db_session.add_all(
+        [
+            DNSQueryLogEntry(
+                server_id=e["srv"].id,
+                ts=_NOW,
+                qname="cached.test",
+                qtype="A",
+                answer_source="cache",
+                raw="query: cached",
+            ),
+            DNSQueryLogEntry(
+                server_id=e["srv"].id,
+                ts=_NOW,
+                qname="fwd.test",
+                qtype="A",
+                answer_source="forwarded",
+                answer_upstream="192.0.2.53",
+                raw="query: fwd",
+            ),
+        ]
+    )
+    token = await _user(db_session, None)
+    await db_session.commit()
+
+    r = await client.get(
+        "/api/v1/logs/dns-queries/export.csv",
+        params={"group_id": str(e["g"].id), "answer_source": "cache"},
+        headers=_h(token),
+    )
+    assert r.status_code == 200, r.text
+    rows = list(csv.DictReader(io.StringIO(r.text)))
+    assert [x["qname"] for x in rows] == ["cached.test"]
+    assert rows[0]["answer_source"] == "cache" and rows[0]["answer_upstream"] == ""
+
+    r = await client.get(
+        "/api/v1/logs/dns-queries/export.jsonl",
+        params={"group_id": str(e["g"].id), "answer_source": "forwarded"},
+        headers=_h(token),
+    )
+    assert r.status_code == 200, r.text
+    lines = [json.loads(x) for x in r.text.splitlines()]
+    assert len(lines) == 1
+    assert lines[0]["answer_source"] == "forwarded"
+    assert lines[0]["answer_upstream"] == "192.0.2.53"

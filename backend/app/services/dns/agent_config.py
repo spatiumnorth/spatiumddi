@@ -1448,6 +1448,15 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             # as ``masters { <ip> [port <n>]; … };`` for slave/stub zones;
             # ignored for primary / forward.
             "masters": list(getattr(z, "masters", []) or []),
+            # #3568 — per-primary TSIG key / TLS hostname, keyed by a
+            # ``masters`` entry. Present only when set, so a zone without
+            # any keeps its bundle (and ETag) byte for byte, and an agent
+            # that predates the field renders the plain list it always did.
+            **(
+                {"master_options": dict(z.master_options)}
+                if getattr(z, "master_options", None)
+                else {}
+            ),
             # DNSSEC inline-signing (issue #49). policy_name None ⇒ BIND
             # built-in "default".
             "dnssec_enabled": bool(getattr(z, "dnssec_enabled", False)),
@@ -1647,6 +1656,13 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         ),
         "allow_query": getattr(opts, "allow_query", ["any"]) if opts else ["any"],
         "allow_transfer": (getattr(opts, "allow_transfer", ["none"]) if opts else ["none"]),
+        # #3568 — present only when on, so every other group's bundle is
+        # unchanged and an older agent simply ignores it.
+        **(
+            {"allow_transfer_tls_only": True}
+            if opts and getattr(opts, "allow_transfer_tls_only", False)
+            else {}
+        ),
         # NOTIFY behaviour (#1523). Settable in the UI / API, validated
         # (#1316) and persisted, but never shipped, so `notify no` (a
         # stealth primary) still sent NOTIFY from BIND9 (whose default is
@@ -1813,6 +1829,24 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         }
         for vd in view_descs
     ]
+    # #3523 — a view's own default forwarders, shipped only when it has some so
+    # every other view's entry (and so the structural ETag) is unchanged. Only a
+    # BIND9 server receives them: the other drivers do not render a view's
+    # forwarders, and the API refuses to set them on a group holding one.
+    for vd, view_entry in zip(view_descs, views_block, strict=True):
+        # Written through the API's validator, but a row an importer or an older
+        # release stored is held to the same grammar rather than trusted:
+        # BIND refuses the whole file over one unparseable entry.
+        view_forwarders, _dropped = split_zone_forwarders(
+            [str(f) for f in (vd.get("forwarders") or []) if f]
+        )
+        if view_forwarders and server.driver == "bind9":
+            view_entry["forwarders"] = view_forwarders
+            if vd.get("forward_policy"):
+                view_entry["forward_policy"] = vd["forward_policy"]
+            if vd.get("forward_transport", "do53") != "do53":
+                view_entry["forward_transport"] = vd["forward_transport"]
+                view_entry["forward_tls_hostname"] = vd.get("forward_tls_hostname")
     # #920 — the key that lets the control plane's own transfers (drift,
     # sync-with-servers) select each view. The agent admits it into its view's
     # match-clients and refuses it in every other; without it a signed transfer
@@ -2505,6 +2539,9 @@ async def page_pending_ops(
     (``record_ops.reset_unacknowledged_ops``), and an op backing off is
     retired (``superseded``) once a newer op for its RRset ships.
 
+    #5366 — and never more than ``dns_agent_max_in_flight`` unacknowledged
+    ops per server: nothing ships while that many are ``in_flight``.
+
     One PAGE of the queue, never the whole backlog: the agent applies a page
     and acks it on its next heartbeat; the page it was shipped is
     ``in_flight`` meanwhile, so the next long-poll (which returns
@@ -2543,6 +2580,23 @@ async def page_pending_ops(
         return [], 0
     now = datetime.now(UTC)
     batch = max(1, int(settings.dns_agent_ops_batch))
+    # #5366 — ship no more than the agent can acknowledge: ops already
+    # ``in_flight`` count against the cap, and a page only fills what is left.
+    # Acks free room (the heartbeat wakes this poll), so the queue still
+    # drains; it just cannot outrun the acks past the 5-minute reset.
+    in_flight = int(
+        (
+            await db.execute(
+                select(func.count()).where(
+                    DNSRecordOp.server_id == server.id, DNSRecordOp.state == "in_flight"
+                )
+            )
+        ).scalar_one()
+    )
+    room = max(1, int(settings.dns_agent_max_in_flight)) - in_flight
+    if room <= 0:
+        return [], 0
+    batch = min(batch, room)
     conds: list[Any] = [
         DNSRecordOp.server_id == server.id,
         DNSRecordOp.state == "pending",

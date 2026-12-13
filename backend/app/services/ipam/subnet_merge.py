@@ -71,6 +71,7 @@ from app.models.dhcp import (
 )
 from app.models.ipam import IPAddress, Subnet, SubnetDomain
 from app.services.dhcp.config_bundle import build_config_bundle
+from app.services.ipam.holds import hold_conflicts
 from app.services.ipam.subnet_boundary import (
     boundary_addresses,
     boundary_host_conflicts,
@@ -429,6 +430,13 @@ async def preview_subnet_merge(
                     ),
                 )
             )
+
+    # A merged CIDR must not take a CIDR held for a future project (#4492).
+    if merged is not None:
+        conflicts.extend(
+            MergeConflict(type="subnet_hold", detail=d)
+            for d in await hold_conflicts(db, sources[0].space_id, str(merged))
+        )
 
     # Metadata compatibility.
     conflicts.extend(_check_metadata_compat(sources))
@@ -839,7 +847,7 @@ async def commit_subnet_merge(
     # Address sets, the OT zone and the SET NULL links follow the merged
     # subnet (#3957): nothing keyed to a source is RESTRICT, so whatever is
     # not carried here goes with the delete below.
-    services_carried = await carry_for_merge(
+    services_carried, wol_carried = await carry_for_merge(
         db, [s.id for s in sources], target.id, merged_subnet.id
     )
 
@@ -878,6 +886,8 @@ async def commit_subnet_merge(
         summary.append(
             f"Moved {services_carried} network service attachment(s) onto the merged subnet"
         )
+    if wol_carried:
+        summary.append(f"Re-pointed {wol_carried} Wake-on-LAN schedule(s) onto the merged subnet")
 
     logger.info(
         "subnet_merged",
