@@ -652,9 +652,11 @@ function PoolModalForm({ group, zone, pool, onClose }: PoolModalProps) {
             if (isAxiosError(e) && e.response?.status === 404)
               throw new Error(
                 "The pool was not found, and may have been deleted. Nothing was saved.",
+                { cause: e },
               );
             throw new Error(
               "Could not re-read the pool to check that nobody else changed its lists, so nothing was saved. Try again.",
+              { cause: e },
             );
           }
           if (!now)
