@@ -1372,7 +1372,7 @@ class SyncLoop:
                 note = getattr(self.driver, "note_record_op_applied", None)
                 if callable(note):
                     note(op)
-                self.heartbeat.pending_acks.append(_ack(op, "ok"))
+                self.heartbeat.queue_ack(_ack(op, "ok"))
                 log.info(
                     "record_op_applied",
                     op_id=op["op_id"],
@@ -1400,7 +1400,7 @@ class SyncLoop:
                     dnssec_states.append(result["dnssec_state"])
             except Exception as e:
                 log.exception("op_apply_failed", op_id=op.get("op_id"))
-                self.heartbeat.pending_acks.append(_ack(op, "error", str(e)))
+                self.heartbeat.queue_ack(_ack(op, "error", str(e)))
                 self.heartbeat.failed_ops_count += 1
                 failed_zones.add(_zone_key(op.get("zone_name")))
         self._draining = bool(pending_ops) or int(bundle.get("pending_ops_remaining") or 0) > 0
@@ -1736,7 +1736,7 @@ class SyncLoop:
         """
         ops = [op for op in bundle.get("pending_record_ops") or [] if op.get("op_id")]
         for op in ops:
-            self.heartbeat.pending_acks.append(_ack(op, "error", f"not applied: {reason}"))
+            self.heartbeat.queue_ack(_ack(op, "error", f"not applied: {reason}"))
         if ops:
             log.warning("record_ops_returned_unapplied", count=len(ops), reason=reason)
 
