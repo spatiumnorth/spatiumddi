@@ -104,11 +104,6 @@ STOP_K3S_CMD = os.environ.get("SPATIUM_STOP_K3S_CMD", "systemctl stop k3s")
 # member. A control-plane VIP this node was announcing moves in seconds.
 LEAVE_CONFIRM_S = float(os.environ.get("SPATIUM_LEAVE_CONFIRM_S", "90"))
 LEAVE_POLL_S = float(os.environ.get("SPATIUM_LEAVE_POLL_S", "3"))
-# --leave-self's first read of this node's own member list is retried this long
-# before the leave is refused (#5613): k3s answers HTTP 500 when its own
-# MemberList misses its 2 s deadline, which a loaded seed or a slow link does.
-# Nothing is removed or stopped until a read has answered.
-LEAVE_READ_S = float(os.environ.get("SPATIUM_LEAVE_READ_S", "30"))
 # k3s writes this, then closes etcd, when a peer rejects its etcd as a removed
 # member, which a peer does only once it has applied that member's removal. The
 # next k3s start finds it and rejoins as a new member (k3s v1.36.4+k3s1:
@@ -122,6 +117,11 @@ LEAD_HANDOFF_S = float(os.environ.get("SPATIUM_LEAD_HANDOFF_S", "30"))
 METRICS_URL = os.environ.get("SPATIUM_ETCD_METRICS_URL", "http://127.0.0.1:2381/metrics")
 # appliance/tests replace the MoveLeader call as they replace the removal.
 MOVE_LEADER_CMD = os.environ.get("SPATIUM_ETCD_MOVE_LEADER_CMD", "")
+# --leave-self's first read of this node's own member list is retried this long
+# before the leave is refused (#5613): k3s answers HTTP 500 when its own
+# MemberList misses its 2 s deadline, which a loaded seed or a slow link does.
+# Nothing is removed or stopped until a read has answered.
+LEAVE_READ_S = float(os.environ.get("SPATIUM_LEAVE_READ_S", "30"))
 
 
 def log(msg: str) -> None:
