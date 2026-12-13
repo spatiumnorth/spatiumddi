@@ -1822,7 +1822,12 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             "name": vd["name"],
             "match_clients": list(vd["match_clients"]) or ["any"],
             "match_destinations": list(vd["match_destinations"]),
-            "recursion": vd["recursion"],
+            # A view's own flag can only tighten the group's effective
+            # recursion, never loosen it. ``allow-recursion`` is rendered in
+            # ``options {}`` only, and not at all when recursion is off, so a
+            # view left on would answer recursive queries for whoever
+            # allow-query admits. Geo views carry True, so they need this too.
+            "recursion": bool(vd["recursion"]) and bool(options_block["recursion_enabled"]),
             "order": vd["order"],
             "allow_query": vd["allow_query"],
             "allow_query_cache": vd["allow_query_cache"],
