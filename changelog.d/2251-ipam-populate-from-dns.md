@@ -12,7 +12,7 @@
   `preview_populate_ipam_from_dns` and an approval-gated
   `propose_populate_ipam_from_dns`. The Windows Path B pull now keeps
   the record's aging timestamp (dynamic vs static).
-  Screenshot: none — a button and preview dialog on a selected space, block or subnet
+  Screenshot: ipam-populate-from-dns
 
 ### Migrations
 

@@ -949,16 +949,19 @@ directly.
 notes carries a screenshot. Each `### Added` bullet that shows up in the UI
 gets an indented `Screenshot: <route-id>` line (`<route-id>` is a `name` in
 `scripts/screenshots/routes.mjs`, which you extend when the page has no
-route), or `Screenshot: none — <why>` for an API, a metric or a dialog
-reached by clicking. `changelog_assemble.py --check` validates the id.
+route; a route can click through tabs and dialogs with `steps`, and shows
+only the feature with `crop` or a red `highlight`), or `Screenshot: none —
+<why>` for an API, a metric, or something only a live system can fill. `changelog_assemble.py --check` validates the id.
 CI's "Changelog — Release-note screenshots" job
 (`scripts/release_screenshots.py check-pr`) fails a PR that changes
 `frontend/src/pages/` (or adds a component), adds or edits a fragment, and
 leaves an `### Added` bullet without the line; it names the fragment and the
-fix. The fold turns the line into an HTML comment in CHANGELOG.md. At
+fix; only the bullets the PR itself adds count (not ones a fragment already
+had), and a `release/*` head is skipped. The fold turns the line into an HTML comment in CHANGELOG.md. At
 release prep, after `make changelog` (or before it: the ids are read from
 the fragments or from the `## X` section), bring up a stack, seed it with
-`scripts/seed_demo.py` and run `make release-screenshots VERSION=X`, which
+`scripts/seed_demo.py` (plus `scripts/seed_demo_history.sql` for the capacity
+forecast) and run `make release-screenshots VERSION=X`, which
 captures only the cited routes into
 `docs/assets/screenshots/releases/X/<id>.png`; commit the PNGs in the
 release-prep PR. `release.yml` replaces each marker with an image served

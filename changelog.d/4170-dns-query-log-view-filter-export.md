@@ -11,4 +11,4 @@
   and a note on the page when capped), has spreadsheet-formula cells
   quoted, and each export writes an audit row recording the filter. The
   copilot's `find_dns_queries` tool also takes a `view`.
-  Screenshot: logs
+  Screenshot: logs-dns-query-filters

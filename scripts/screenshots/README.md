@@ -57,8 +57,8 @@ failed (so it slots into CI naturally).
 | `vlans.png`                         | `/vlans`               |
 | `logs.png`                          | `/logs`                |
 | `trash.png`                         | `/admin/trash`         |
-| `platform-insights.png`             | `/admin/insights`      |
-| `integrations.png`                  | `/admin/integrations`  |
+| `platform-insights.png`             | `/admin/platform-insights` |
+| `integrations.png`                  | `/` (the Integrations tab) |
 
 Add a new entry to [`routes.mjs`](routes.mjs) to extend coverage. The
 `name` field becomes the output file stem.
@@ -77,7 +77,13 @@ just those routes.
 1. Bring up a dev stack: `make dev` (or `make up`), with `COMPOSE_PROFILES=dns,dhcp`
    if the features need agents.
 2. Seed it with the demo data: `scripts/seed_demo.py` (see its header for the
-   container invocation).
+   container invocation). It also writes the rows the release shots need (a
+   tenant and its space, a CIDR hold, a scheduled DNS change, record and
+   address icons, a nearly-full DHCP pool, an E911 location with a binding and
+   two lookups, a git backup destination, agentless server rows). The capacity
+   forecast needs 14 days of utilization history, whose only writer is a daily
+   beat task, so load `scripts/seed_demo_history.sql` into the demo database
+   too (its header has the one-liner).
 3. Make sure the admin login works without a forced password change (see
    "Login flow" below). The default is `admin` / `admin`.
 4. Run, from the repo root:
@@ -95,6 +101,28 @@ just those routes.
    (seed data is dated now); pass `--freeze-clock ISO` to pin it.
 5. Look at every PNG: a page that rendered empty needs seed data the demo
    lacks, or a `waitFor` that waits for a data row. Commit the PNGs.
+
+A route shows ONE feature, not the whole GUI. After the page loads, `steps`
+click a tab, open a menu or a dialog, fill a field or pick an option (the
+grammar is at `runStep` in `capture.mjs`: a CSS string, or `{ role, name }`,
+`{ text }`, `{ label }`, `{ placeholder }`, with `within`, `nth` and `up`; a step
+that cannot be done fails the route, `optional: true` skips quietly). Then one
+of:
+
+- `crop: <target>`: only that element's box plus a small padding. For a dialog,
+  drawer, card or panel.
+- `highlight: <target>`: keep the page and draw a red box round the element (a
+  new column, button, chip, tab), optionally trimmed with `cropTo: <target>`.
+  The box is an overlay removed after the shot.
+- neither: the whole viewport, only when the page itself is the feature.
+
+`cropPad` widens the padding and `viewportHeight` gives one route a taller
+window. A failed step leaves the page's picture in the system temp dir
+(`release-shot-<id>-failed.png`); `SHOT_DEBUG=1` prints each clip.
+
+A feature that only a live system can fill (query-log rows, leases, a paired
+appliance node, secondary-zone health from an agent) has no honest screenshot
+on a demo stack: its bullet says `Screenshot: none — <why>`.
 
 A route may declare `modules: ["network.e911", …]`: the feature modules its
 page needs. The capture enables them through

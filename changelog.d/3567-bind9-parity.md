@@ -1,7 +1,7 @@
 ### Added
 
 - DNS server groups gain BIND9 `recursive-clients` and serve-stale (`stale-answer-enable`, `stale-answer-ttl`, `max-stale-ttl`) options, editable on the group Options tab and through the API and the copilot's settings read tool; PowerDNS and Technitium groups refuse them (#3567).
-  Screenshot: none — the Options tab of a DNS server group
+  Screenshot: dns-group-options-serve-stale
 
 ### Migrations
 

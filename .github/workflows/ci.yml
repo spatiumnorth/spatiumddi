@@ -432,6 +432,8 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # A release/* head (a release carried into main) is skipped.
+          PR_HEAD_REF: ${{ github.head_ref }}
         run: python3 scripts/release_screenshots.py check-pr "$BASE_SHA" "$HEAD_SHA"
 
   # The ~4,200-test suite is DB-bound (conftest TRUNCATEs every table per

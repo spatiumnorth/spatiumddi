@@ -33,17 +33,19 @@ route that shows it:
 
 ```markdown
 - **Subnet holds (#4492).** A CIDR can be held for a future project.
-  Screenshot: ipam-holds
+  Screenshot: ipam-block-holds
 ```
 
 `<route-id>` is a `name` in `scripts/screenshots/routes.mjs`; add a route
 there when the page has none (it may declare `modules: [...]`, the
-feature modules the capture switches on). A feature with no page of its own
-(an API, a metric, a dialog or tab reached by clicking) says so instead:
+feature modules the capture switches on, `steps` that click to a tab or
+dialog, and `crop` or `highlight` so the picture shows the feature, not the
+whole GUI). A feature with nothing to show, or only a live system could
+fill (an API, a metric, a paired appliance), says so instead:
 `Screenshot: none — <why>`. The check refuses an unknown id and a `none`
 with no reason. CI requires the line on every `### Added` bullet of a
 fragment that a PR changing `frontend/src/pages/` (or adding a component)
-adds or edits; a PR with no fragment or no UI change is not asked. You do
+adds (a bullet the fragment already had is not asked again); a PR with no fragment or no UI change is not asked. You do
 not capture the image: release prep does (`make release-screenshots`),
 and `make changelog` folds the line into CHANGELOG.md as an HTML comment
 that GitHub does not render.

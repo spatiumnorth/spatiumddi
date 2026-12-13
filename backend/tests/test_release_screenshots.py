@@ -76,6 +76,9 @@ def test_routes_mjs_ids_are_listed() -> None:
     ids = rs.route_ids()
     assert "dashboard" in ids and "e911" in ids
     assert len(ids) == len(set(ids)), "duplicate route names overwrite each other's PNG"
+    # Step targets carry ``name:`` too (an accessible name); they are not ids.
+    assert "Options" not in ids and "Data" not in ids
+    assert "dns-zone-apply-template" in ids and "ipam-block-holds" in ids
 
 
 # ── The fragment check ───────────────────────────────────────────────────────
@@ -164,6 +167,29 @@ def test_pr_that_does_not_touch_the_ui_is_out_of_scope() -> None:
 def test_a_new_component_counts_as_ui_but_an_edited_one_does_not() -> None:
     assert rs.touches_ui(["A\tfrontend/src/components/Foo.tsx"])
     assert not rs.touches_ui(["M\tfrontend/src/components/Foo.tsx"])
+
+
+def test_a_bullet_the_base_already_had_is_not_asked_for_a_marker() -> None:
+    # A typo fixed elsewhere in the fragment, or a forward-merge bringing an
+    # older fragment in: the bullet was unmarked before this PR and still is.
+    base = _frag("- **Old thing (#9).** the original wording")
+    head = _frag("- **Old thing (#9).** the original wording, typo fixed")
+    rows = [PAGE, "M\tchangelog.d/9-new.md"]
+    assert rs.pr_problems(rows, lambda path: head, lambda path: base) == []
+
+
+def test_a_new_bullet_in_an_edited_fragment_is_still_asked() -> None:
+    base = _frag("- **Old thing (#9).** x")
+    head = _frag("- **Old thing (#9).** x\n- **Brand new (#9).** y")
+    rows = [PAGE, "M\tchangelog.d/9-new.md"]
+    probs = rs.pr_problems(rows, lambda path: head, lambda path: base)
+    assert len(probs) == 1 and "Brand new" in probs[0]
+
+
+def test_a_release_branch_head_is_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
+    # release/X carried into main: no git needed, nothing of its own to check.
+    monkeypatch.setenv("PR_HEAD_REF", "release/1.1.0")
+    assert rs.main(["release_screenshots.py", "check-pr", "nope", "nope"]) == 0
 
 
 def test_a_deleted_fragment_is_ignored() -> None:

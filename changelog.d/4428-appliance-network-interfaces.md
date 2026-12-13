@@ -11,7 +11,7 @@
   the node itself and reported as `reverted`. The copilot gains
   `find_appliance_network_interfaces` (on) and
   `propose_appliance_network_interfaces` (off by default).
-  Screenshot: none — a section in the node drilldown of the Fleet view
+  Screenshot: none — the Network interfaces section of a paired appliance's drilldown; the demo has no appliance
 
 - **Appliance network interfaces: reboots, busy runs, unchanged
   interfaces and DHCP sockets (#4428).** A reboot inside the confirm

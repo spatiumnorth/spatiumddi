@@ -32,6 +32,7 @@ section of CHANGELOG.md (after it). Stdlib only; pinned by
 
 from __future__ import annotations
 
+import os
 import pathlib
 import re
 import subprocess
@@ -59,8 +60,17 @@ class Marker(NamedTuple):
 
 
 def route_ids(path: pathlib.Path = ROUTES) -> list[str]:
-    """Every route ``name`` in routes.mjs: the ids a marker may use."""
-    return re.findall(r"""\bname:\s*["']([^"']+)["']""", path.read_text(encoding="utf-8"))
+    """Every route ``name`` in routes.mjs: the ids a marker may use.
+
+    A route's ``name`` is the first key of its entry (``  { name: "x", ...`` or
+    ``    name: "x",``). The step targets inside ``steps`` also carry a ``name:``
+    (an accessible name, ``{ role: "tab", name: "Options" }``) and are not ids.
+    """
+    return re.findall(
+        r"""^(?: {2}\{ | {4})name:\s*["']([^"']+)["']""",
+        path.read_text(encoding="utf-8"),
+        flags=re.MULTILINE,
+    )
 
 
 def parse_marker(line: str) -> Marker | None:
@@ -228,12 +238,24 @@ def touches_ui(name_status: list[str]) -> bool:
     return False
 
 
-def pr_problems(name_status: list[str], read) -> list[str]:
+def _key(bullet_line: str) -> str:
+    """What identifies a bullet across an edit: its bold title when it has
+    one (the fragments' convention), else its first words, lower-cased."""
+    line = re.sub(r"\s+", " ", bullet_line).strip().lower()
+    title = re.match(r"- \*\*(.+?)\*\*", line)
+    return title.group(0) if title else line[:60]
+
+
+def pr_problems(name_status: list[str], read, read_base=lambda path: "") -> list[str]:
     """Problems for a PR whose ``git diff --name-status`` is NAME_STATUS.
 
-    READ(path) returns a fragment's text at the PR head. Empty unless the PR
-    touches the UI and adds or changes a fragment with ``### Added`` bullets
-    that carry no marker. A PR with no fragment is out of scope.
+    READ(path) returns a fragment's text at the PR head, READ_BASE(path) at
+    its base ("" when it did not exist). Empty unless the PR touches the UI
+    and adds or changes a fragment with ``### Added`` bullets that carry no
+    marker AND are the PR's own: a bullet already in the base (a typo fixed
+    elsewhere in the fragment, a forward-merge bringing older fragments in)
+    is not asked for a marker it never had. A PR with no fragment is out of
+    scope.
     """
     if not touches_ui(name_status):
         return []
@@ -242,7 +264,10 @@ def pr_problems(name_status: list[str], read) -> list[str]:
         status, _, path = row.partition("\t")
         if status[:1] not in ("A", "M") or not _FRAGMENT.match(path):
             continue
+        already = {_key(b) for b in unmarked_added(read_base(path))}
         for bullet in unmarked_added(read(path)):
+            if _key(bullet) in already:
+                continue
             problems.append(
                 f"{path}: this PR changes the UI, and this '### Added' bullet has no screenshot "
                 f"marker: {bullet[:90]}"
@@ -267,6 +292,13 @@ def main(argv: list[str]) -> int:
         return 0
     if len(argv) == 4 and argv[1] == "check-pr":
         base, head = argv[2], argv[3]
+        # A release branch carried into main (or into the next release branch)
+        # brings every fragment of that release along; each was checked in its
+        # own PR, so this one has nothing of its own to ask.
+        head_ref = os.environ.get("PR_HEAD_REF", "")
+        if head_ref.startswith("release/"):
+            print(f"{head_ref} is a release branch: its fragments were checked in their own PRs")
+            return 0
         diff = subprocess.run(
             ["git", "diff", "--no-renames", "--name-status", f"{base}...{head}"],
             check=True,
@@ -284,7 +316,16 @@ def main(argv: list[str]) -> int:
                 cwd=ROOT,
             ).stdout
 
-        problems = pr_problems(diff, read)
+        def read_base(path: str) -> str:
+            shown = subprocess.run(
+                ["git", "show", f"{base}:{path}"],
+                capture_output=True,
+                text=True,
+                cwd=ROOT,
+            )
+            return shown.stdout if shown.returncode == 0 else ""
+
+        problems = pr_problems(diff, read, read_base)
         for p in problems:
             print(f"::error file={p.split(':', 1)[0]}::{p}")
         if problems:

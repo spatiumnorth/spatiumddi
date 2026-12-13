@@ -38,6 +38,7 @@
 import { createRequire } from "node:module";
 import { mkdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -134,6 +135,8 @@ const NO_ANIM_CSS = `
     caret-color: transparent !important;
     scroll-behavior: auto !important;
   }
+  /* The React Query devtools button a vite dev server renders (a prod build has none). */
+  .tsqd-parent-container, [class*="tsqd-open-btn"] { display: none !important; }
 `;
 
 // ── Login flow ─────────────────────────────────────────────────────────
@@ -179,8 +182,81 @@ async function login(page, baseUrl, user, password) {
   }
 }
 
+// ── Route steps (#5623) ────────────────────────────────────────────────
+// A route may carry ``steps: [...]`` that run after the page loads and before
+// the screenshot, so a feature that lives in a tab, a menu, a dialog or a row
+// action (no URL of its own) can still be shown. Each step is an object with
+// one action key:
+//   { click: <target> }          click it (first match)
+//   { hover: <target> }
+//   { fill: <target>, value }    type into an input
+//   { select: <target>, value }  choose an option of a <select> (value: "x" or { label })
+//   { waitFor: <target> }        wait until it is visible
+//   { scroll: <target> }         scroll it into view (a panel below the fold)
+//   { settle: ms }               fixed pause (use sparingly)
+//   { press: "Escape" }          a key
+// Any step takes ``optional: true`` (skip quietly when it cannot be done).
+// ``<target>`` is a CSS string, or an object: { role, name, exact? } (ARIA
+// role + accessible name, the stable choice), { text, exact? }, { label },
+// { placeholder }, { css } — each optionally with { within: "<css>" } to scope
+// it, { nth: N } to pick the Nth match and { up: N } to take its Nth ancestor. Unlike ``waitFor`` on the route, a
+// step that cannot be done FAILS the route: a screenshot of the wrong state
+// must not land in the release notes.
+function locate(page, t) {
+  if (typeof t === "string") return page.locator(t).first();
+  const scope = t.within ? page.locator(t.within).first() : page;
+  let loc;
+  if (t.role) loc = scope.getByRole(t.role, { name: t.name, exact: t.exact ?? false });
+  else if (t.text) loc = scope.getByText(t.text, { exact: t.exact ?? false });
+  else if (t.label) loc = scope.getByLabel(t.label, { exact: t.exact ?? false });
+  else if (t.placeholder) loc = scope.getByPlaceholder(t.placeholder);
+  else if (t.css) loc = scope.locator(t.css);
+  else throw new Error(`bad step target ${JSON.stringify(t)}`);
+  loc = loc.nth(t.nth ?? 0);
+  // ``up: N`` — the Nth ancestor of the match: how a crop reaches the card or
+  // panel that a heading sits in, when the card has no label of its own.
+  return t.up ? loc.locator(`xpath=ancestor::*[${t.up}]`) : loc;
+}
+
+async function runStep(page, step) {
+  // ``optional: true`` — a state the page may or may not already be in (a tree
+  // node already expanded): try briefly, carry on if it is not there.
+  if (step.optional) {
+    try {
+      await runStep(page, { ...step, optional: false, timeoutMs: 2_000 });
+    } catch {
+      // Not there: nothing to do.
+    }
+    return;
+  }
+  const T = step.timeoutMs ?? 10_000;
+  if (step.click !== undefined) await locate(page, step.click).click({ timeout: T });
+  else if (step.hover !== undefined) await locate(page, step.hover).hover({ timeout: T });
+  else if (step.fill !== undefined) await locate(page, step.fill).fill(step.value, { timeout: T });
+  else if (step.select !== undefined) await locate(page, step.select).selectOption(step.value, { timeout: T });
+  else if (step.waitFor !== undefined) await locate(page, step.waitFor).waitFor({ state: "visible", timeout: T });
+  else if (step.scroll !== undefined) await locate(page, step.scroll).scrollIntoViewIfNeeded({ timeout: T });
+  else if (step.settle !== undefined) await page.waitForTimeout(step.settle);
+  else if (step.press !== undefined) await page.keyboard.press(step.press);
+  else throw new Error(`unknown step ${JSON.stringify(step)}`);
+  // Let the query a click kicked off finish before the next step looks.
+  await page.waitForLoadState("networkidle", { timeout: 5_000 }).catch(() => {});
+}
+
 // ── Per-route capture ──────────────────────────────────────────────────
 async function captureRoute(page, baseUrl, route, outDir) {
+  // ``viewportHeight``: a taller window for one route whose card does not fit
+  // in the default 900 px; restored afterwards.
+  const normal = page.viewportSize();
+  if (route.viewportHeight) await page.setViewportSize({ width: normal.width, height: route.viewportHeight });
+  try {
+    return await captureRouteIn(page, baseUrl, route, outDir);
+  } finally {
+    await page.setViewportSize(normal);
+  }
+}
+
+async function captureRouteIn(page, baseUrl, route, outDir) {
   const target = `${baseUrl}${route.path}`;
   await page.goto(target, { waitUntil: "domcontentloaded" });
   if (route.waitFor) {
@@ -193,12 +269,107 @@ async function captureRoute(page, baseUrl, route, outDir) {
   }
   // Let React Query settle + any post-mount refetches finish.
   await page.waitForLoadState("networkidle", { timeout: 15_000 }).catch(() => {});
+  for (const [i, step] of (route.steps || []).entries()) {
+    try {
+      await runStep(page, step);
+    } catch (e) {
+      // Keep what the page looked like, outside the output dir, for debugging.
+      const dbg = resolve(tmpdir(), `release-shot-${route.name}-failed.png`);
+      await page.screenshot({ path: dbg }).catch(() => {});
+      throw new Error(`(page saved to ${dbg}) step ${i + 1} ${JSON.stringify(step)} failed: ${String(e.message).split("\n")[0]}`);
+    }
+  }
   // Belt + braces: a small final settle for chart libs that animate
   // even with our CSS override (Recharts uses inline transforms).
   await page.waitForTimeout(500);
   const out = resolve(outDir, `${route.name}.png`);
-  await page.screenshot({ path: out, fullPage: false });
+  await shoot(page, route, out);
   return out;
+}
+
+// ── What goes in the picture (#5623) ───────────────────────────────────
+// A release-note screenshot shows the NEW feature, not the whole GUI. A route
+// picks ONE mode:
+//   crop: <target>        only that element's box (+ padding): a dialog, a
+//                         drawer, a card, a panel — anything self-contained.
+//   highlight: <target>   keep the page's context and draw a red box round
+//                         the element (a new column, button, chip, tab).
+//                         Optional cropTo: <target> trims the picture to the
+//                         region around it so the shot stays small.
+//   (neither)             the whole viewport — only when the page IS the feature.
+// ``<target>`` is the same grammar as a step target. The red box is an overlay
+// removed straight after the shot; it never stays in the app.
+const PAD = 12; // px of context round a crop; a route's ``cropPad`` overrides it
+
+async function boxOf(page, target) {
+  const loc = locate(page, target);
+  await loc.waitFor({ state: "visible", timeout: 10_000 });
+  const b = await loc.boundingBox();
+  if (!b) throw new Error(`no box for ${JSON.stringify(target)}`);
+  return b;
+}
+
+// A clip rectangle in page (document) coordinates, padded and kept inside the page.
+async function clipFor(page, target, pad = PAD) {
+  const b = await boxOf(page, target);
+  const doc = await page.evaluate(() => ({
+    w: document.documentElement.scrollWidth,
+    h: document.documentElement.scrollHeight,
+    x: window.scrollX,
+    y: window.scrollY,
+  }));
+  const x = Math.max(0, b.x + doc.x - pad);
+  const y = Math.max(0, b.y + doc.y - pad);
+  return {
+    x,
+    y,
+    width: Math.min(doc.w - x, b.width + 2 * pad),
+    height: Math.min(doc.h - y, b.height + 2 * pad),
+  };
+}
+
+// Screenshot options for a clip. ``fullPage`` re-lays the app out at the page's
+// full height (its panels scroll inside ``h-full`` containers), which moves
+// what the clip was measured against, so it is used only when the clip
+// really reaches below the viewport.
+async function clipOpts(page, target, pad) {
+  const clip = await clipFor(page, target, pad);
+  if (process.env.SHOT_DEBUG) console.log("    clip", JSON.stringify(clip), JSON.stringify(target));
+  const vh = page.viewportSize().height;
+  return { clip, fullPage: clip.y + clip.height > vh };
+}
+
+async function shoot(page, route, out) {
+  if (route.crop && route.highlight) {
+    throw new Error(`route '${route.name}' sets both crop and highlight; pick one`);
+  }
+  if (route.crop) {
+    await page.screenshot({ path: out, ...(await clipOpts(page, route.crop, route.cropPad)) });
+    return;
+  }
+  if (route.highlight) {
+    const b = await boxOf(page, route.highlight);
+    await page.evaluate((r) => {
+      const d = document.createElement("div");
+      d.id = "__release-shot-highlight";
+      d.style.cssText =
+        `position:absolute;left:${r.x + window.scrollX - 5}px;top:${r.y + window.scrollY - 5}px;` +
+        `width:${r.width + 10}px;height:${r.height + 10}px;border:3px solid #e11d48;` +
+        "border-radius:8px;pointer-events:none;z-index:2147483647;box-sizing:border-box;";
+      document.body.appendChild(d);
+    }, b);
+    try {
+      const opts = { path: out };
+      if (route.cropTo) {
+        Object.assign(opts, await clipOpts(page, route.cropTo, route.cropPad));
+      }
+      await page.screenshot(opts);
+    } finally {
+      await page.evaluate(() => document.getElementById("__release-shot-highlight")?.remove());
+    }
+    return;
+  }
+  await page.screenshot({ path: out, fullPage: false });
 }
 
 // ── Stack reachability probe ───────────────────────────────────────────
@@ -291,6 +462,13 @@ async function main() {
       locale: "en-US",
       timezoneId: "UTC",
       deviceScaleFactor: 1,
+    });
+    // The app remembers the last URL of the DNS / DHCP / IPAM pages and re-opens
+    // it on a bare visit; a route's steps assume a fresh page, so forget it.
+    await context.addInitScript(() => {
+      for (const store of [localStorage, sessionStorage]) {
+        for (const k of Object.keys(store)) if (k.startsWith("spatium.lastUrl")) store.removeItem(k);
+      }
     });
     if (args.freezeClock) {
       await context.addInitScript(freezeClockScript(args.freezeClock));
