@@ -79,9 +79,7 @@ def test_supervisor_clears_the_marker_before_anything_starts(
     assert seen == [False]
 
 
-def test_bind9_serving_means_the_health_zone_answers_noerror(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_bind9_serving_means_the_health_zone_answers_noerror(tmp_path: Path, monkeypatch) -> None:
     asked: list[str] = []
 
     class _Resp:
@@ -190,7 +188,9 @@ def test_flat_render_has_the_health_zone(tmp_path: Path) -> None:
     assert not (tmp_path / "rendered.new" / "zones" / "health.spatium.invalid.db").exists()
 
 
-def test_every_view_has_the_health_zone_and_it_is_not_in_the_rpz(tmp_path: Path) -> None:
+def test_every_view_has_the_health_zone_and_it_is_not_in_the_rpz(
+    tmp_path: Path,
+) -> None:
     bundle = {
         "options": {},
         "views": [
@@ -243,6 +243,30 @@ def test_probe_line_is_dropped_only_for_loopback_and_the_health_name(fmt: str) -
     assert not is_health_probe_line(fmt.format(ip="127.0.0.1", name="example.com"))
 
 
+# With views the probe is signed; this is the line named wrote on the
+# ddi-pg walk of #5601 (case 3).
+_BIND_SIGNED = (
+    "13-Dec-2026 02:16:25.218 queries: info: client @0x7fc3a0c32020 "
+    "{ip}#36448/key {key} ({name}): view V-in: query: {name} IN TXT +E(0)SK (127.0.0.1)"
+)
+
+
+def test_signed_probe_line_in_a_view_is_dropped() -> None:
+    probe = "health.spatium.invalid"
+    assert is_health_probe_line(
+        _BIND_SIGNED.format(ip="127.0.0.1", key="spatium-health-1", name=probe)
+    )
+    assert is_health_probe_line(_BIND_SIGNED.format(ip="::1", key="spatium-health-12", name=probe))
+    # Signed by another key, from another client, or for another name: shipped.
+    assert not is_health_probe_line(_BIND_SIGNED.format(ip="127.0.0.1", key="xfer-key", name=probe))
+    assert not is_health_probe_line(
+        _BIND_SIGNED.format(ip="10.1.2.3", key="spatium-health-1", name=probe)
+    )
+    assert not is_health_probe_line(
+        _BIND_SIGNED.format(ip="127.0.0.1", key="spatium-health-1", name="example.com")
+    )
+
+
 def test_shipper_does_not_buffer_the_probe(agent_cfg: AgentConfig, tmp_path: Path) -> None:
     log = tmp_path / "q.log"
     lines = [
@@ -264,7 +288,9 @@ def test_bind9_stop_is_rndc_halt_then_wait(tmp_path: Path, monkeypatch) -> None:
     drv = Bind9Driver(tmp_path)
     drv.daemon_pid = 4242
     alive = [True, True, False]
-    monkeypatch.setattr(Bind9Driver, "daemon_running", lambda self: alive.pop(0) if alive else False)
+    monkeypatch.setattr(
+        Bind9Driver, "daemon_running", lambda self: alive.pop(0) if alive else False
+    )
     calls: list[tuple[str, ...]] = []
 
     def rndc(base: list[str], *args: str) -> tuple[int, str, str]:
@@ -362,8 +388,14 @@ def test_sigterm_during_the_idle_wait_exits_at_once_and_leaves_the_daemon(
 
     monkeypatch.setattr(supervisor, "ensure_token", lambda cfg: ("id", "tok"))
     monkeypatch.setattr(supervisor, "_select_driver", lambda cfg: drv)
-    for n in ("HeartbeatClient", "SyncLoop", "MetricsPoller", "QueryLogShipper",
-              "RndcStatusPoller", "IngestWorker"):
+    for n in (
+        "HeartbeatClient",
+        "SyncLoop",
+        "MetricsPoller",
+        "QueryLogShipper",
+        "RndcStatusPoller",
+        "IngestWorker",
+    ):
         monkeypatch.setattr(supervisor, n, _Idle)
     # The REAL idle wait, widened so only the event can end it early.
     real_wait = supervisor._idle_wait
@@ -450,13 +482,19 @@ def _probe(
         dig.write_text("#!/bin/sh\nexit 9\n")
     else:
         # dig exits 0 whatever the status: the script must read the line.
-        dig.write_text(f"#!/bin/sh\necho ';; ->>HEADER<<- opcode: QUERY, status: {dig_status}, id: 1'\nexit 0\n")
+        dig.write_text(
+            f"#!/bin/sh\necho ';; ->>HEADER<<- opcode: QUERY, status: {dig_status}, id: 1'\nexit 0\n"
+        )
     dig.chmod(dig.stat().st_mode | stat.S_IXUSR)
     state = tmp_path / "state"
     state.mkdir(exist_ok=True)
     if ready:
         (state / ".ready").touch()
-    env = {"PATH": f"{bindir}:/usr/bin:/bin", "AGENT_DRIVER": driver, "AGENT_STATE_DIR": str(state)}
+    env = {
+        "PATH": f"{bindir}:/usr/bin:/bin",
+        "AGENT_DRIVER": driver,
+        "AGENT_STATE_DIR": str(state),
+    }
     return subprocess.run(["/bin/sh", str(SCRIPT), mode], env=env, capture_output=True).returncode
 
 
@@ -561,10 +599,15 @@ def test_each_view_gets_its_own_health_key_first_and_refuses_the_others(
         assert f'key "spatium-health-{n}"' in kf.read_text()
         assert stat.S_IMODE(kf.stat().st_mode) == 0o600
     index = (tmp_path / "rendered.new" / "health-keys.index").read_text().split()
-    assert index == [str(tmp_path / "health-keys" / "1.key"), str(tmp_path / "health-keys" / "2.key")]
+    assert index == [
+        str(tmp_path / "health-keys" / "1.key"),
+        str(tmp_path / "health-keys" / "2.key"),
+    ]
 
 
-def test_a_view_pinned_by_match_destinations_admits_its_health_key(tmp_path: Path) -> None:
+def test_a_view_pinned_by_match_destinations_admits_its_health_key(
+    tmp_path: Path,
+) -> None:
     conf = _conf(tmp_path, _views_bundle(md=["192.0.2.1"]))
     a = conf.split('view "a" {', 1)[1].split('view "b" {', 1)[0]
     md = re.search(r"match-destinations \{ ([^\n]*) \};", a).group(1)  # type: ignore[union-attr]
@@ -645,20 +688,32 @@ def _keyed_probe(tmp_path: Path, mode: str, statuses: dict[str, str]) -> tuple[i
         f'echo "$k" >> {log}\n'
         'st=$(cat "$k" 2>/dev/null | head -1)\n'
         'case "$st" in\n'
-        + "".join(f'{stem}) echo ";; ->>HEADER<<- status: {s}, id: 1";;\n' for stem, s in statuses.items())
+        + "".join(
+            f'{stem}) echo ";; ->>HEADER<<- status: {s}, id: 1";;\n' for stem, s in statuses.items()
+        )
         + "esac\nexit 0\n"
     )
     dig.chmod(0o755)
-    env = {"PATH": f"{bindir}:/usr/bin:/bin", "AGENT_DRIVER": "bind9", "AGENT_STATE_DIR": str(state)}
+    env = {
+        "PATH": f"{bindir}:/usr/bin:/bin",
+        "AGENT_DRIVER": "bind9",
+        "AGENT_STATE_DIR": str(state),
+    }
     rc = subprocess.run(["/bin/sh", str(SCRIPT), mode], env=env, capture_output=True).returncode
     asked = [Path(k).stem for k in log.read_text().split()] if log.exists() else []
     return rc, asked
 
 
-def test_startup_probe_checks_every_view_and_one_bad_view_fails_it(tmp_path: Path) -> None:
-    rc, asked = _keyed_probe(tmp_path / "ok", "startup", {"1": "NOERROR", "2": "NXDOMAIN", "3": "NOERROR"})
+def test_startup_probe_checks_every_view_and_one_bad_view_fails_it(
+    tmp_path: Path,
+) -> None:
+    rc, asked = _keyed_probe(
+        tmp_path / "ok", "startup", {"1": "NOERROR", "2": "NXDOMAIN", "3": "NOERROR"}
+    )
     assert rc == 0 and asked == ["1", "2", "3"]
-    rc, asked = _keyed_probe(tmp_path / "bad", "startup", {"1": "NOERROR", "2": "SERVFAIL", "3": "NOERROR"})
+    rc, asked = _keyed_probe(
+        tmp_path / "bad", "startup", {"1": "NOERROR", "2": "SERVFAIL", "3": "NOERROR"}
+    )
     assert rc != 0 and asked == ["1", "2"]  # stops at the first failing view
 
 
