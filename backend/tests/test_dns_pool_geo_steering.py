@@ -685,3 +685,26 @@ async def test_group_recursion_off_turns_geo_views_and_catch_all_off(
     off = await _recursion_of_views(db_session, grp, server)
     assert set(off) == set(on)
     assert set(off.values()) == {False}
+
+
+async def test_server_option_recursion_off_turns_views_off_with_group_on(
+    db_session: AsyncSession,
+) -> None:
+    """The per-group server option ``recursion_enabled`` switches ``options {}``
+    off the same way the group flag does, so a view must follow it too."""
+    from sqlalchemy import update
+
+    from app.models.dns import DNSView
+
+    grp, _zone, server = await _bind9_group(db_session)
+    db_session.add(DNSView(group_id=grp.id, name="corp", order=10, match_clients=["any"]))
+    await db_session.flush()
+    assert grp.is_recursive is True
+    assert set((await _recursion_of_views(db_session, grp, server)).values()) == {True}
+
+    await db_session.execute(
+        update(DNSServerOptions)
+        .where(DNSServerOptions.group_id == grp.id)
+        .values(recursion_enabled=False)
+    )
+    assert set((await _recursion_of_views(db_session, grp, server)).values()) == {False}

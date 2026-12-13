@@ -13,7 +13,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from spatium_dns_agent.drivers.bind9 import Bind9Driver
+from spatium_dns_agent.drivers.bind9 import Bind9Driver, _resolver_cache_count
 
 
 def _view(name: str, clients: list[str]) -> dict[str, Any]:
@@ -41,7 +41,9 @@ def _conf(tmp_path: Path, recursion_enabled: bool) -> str:
     )
     path = tmp_path / "rendered.new" / "named.conf"
     if shutil.which("named-checkconf") is not None:
-        r = subprocess.run(["named-checkconf", str(path)], capture_output=True, text=True)
+        r = subprocess.run(
+            ["named-checkconf", str(path)], check=False, capture_output=True, text=True
+        )
         assert r.returncode == 0, r.stdout + r.stderr
     return path.read_text()
 
@@ -64,3 +66,12 @@ def test_recursion_on_is_unchanged(tmp_path: Path) -> None:
     assert "recursion no;" not in conf
     for block in _blocks(conf):
         assert "recursion yes;" in block
+
+
+def test_cache_count_is_one_when_recursion_is_off() -> None:
+    """A bundle from an older control plane still carries ``recursion: true``
+    per view; with recursion off nothing recurses, so the cache ceiling is not
+    split across them."""
+    views = [_view("corp", ["10.0.0.0/8"]), _view("spatium-geo-default", ["any"])]
+    assert _resolver_cache_count({"views": views, "options": {"recursion_enabled": True}}) == 2
+    assert _resolver_cache_count({"views": views, "options": {"recursion_enabled": False}}) == 1
