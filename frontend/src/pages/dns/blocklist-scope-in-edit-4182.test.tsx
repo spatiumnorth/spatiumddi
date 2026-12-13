@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const updateAssignments = vi.fn();
 const update = vi.fn();
+const edit = vi.fn();
 const list = vi.fn();
 const get = vi.fn();
 
@@ -28,6 +29,7 @@ vi.mock("@/lib/api", async () => {
       get: (...a: unknown[]) => get(...a),
       update: (...a: unknown[]) => update(...a),
       updateAssignments: (...a: unknown[]) => updateAssignments(...a),
+      edit: (...a: unknown[]) => edit(...a),
     },
     dnsApi: {
       ...actual.dnsApi,
@@ -78,6 +80,7 @@ function open() {
   list.mockResolvedValue([l]);
   get.mockResolvedValue(l);
   updateAssignments.mockResolvedValue({});
+  edit.mockResolvedValue({});
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={qc}>
@@ -106,11 +109,39 @@ describe("blocklist scope lives in Edit (#4182)", () => {
     await userEvent.click(whole);
     await userEvent.click(screen.getByRole("checkbox", { name: /guest/ }));
     await userEvent.click(screen.getByRole("button", { name: /^Save/ }));
-    await waitFor(() => expect(updateAssignments).toHaveBeenCalled());
-    expect(updateAssignments).toHaveBeenCalledWith("l1", {
-      remove_server_group_ids: ["g1"],
-      add_view_ids: ["v1"],
-    });
+    await waitFor(() => expect(edit).toHaveBeenCalled());
+    expect(edit).toHaveBeenCalledWith(
+      "l1",
+      {},
+      {
+        remove_server_group_ids: ["g1"],
+        add_view_ids: ["v1"],
+      },
+    );
     expect(update).not.toHaveBeenCalled();
+    expect(updateAssignments).not.toHaveBeenCalled();
+  });
+
+  it("a field change and a scope change go in one request (#5430)", async () => {
+    open();
+    await userEvent.click(
+      await screen.findByRole("button", { name: /Edit blocking list/ }),
+    );
+    const name = await screen.findByDisplayValue("ads-list");
+    await userEvent.clear(name);
+    await userEvent.type(name, "ads-2");
+    await userEvent.click(screen.getByRole("checkbox", { name: /guest/ }));
+    await userEvent.click(screen.getByRole("button", { name: /^Save/ }));
+    await waitFor(() => expect(edit).toHaveBeenCalled());
+    // A refused scope must store none of the list's edits, so the list's
+    // fields never travel in a request of their own.
+    expect(edit).toHaveBeenCalledTimes(1);
+    expect(edit).toHaveBeenCalledWith(
+      "l1",
+      { name: "ads-2" },
+      { add_view_ids: ["v1"] },
+    );
+    expect(update).not.toHaveBeenCalled();
+    expect(updateAssignments).not.toHaveBeenCalled();
   });
 });

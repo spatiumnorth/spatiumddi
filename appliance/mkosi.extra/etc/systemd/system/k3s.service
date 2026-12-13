@@ -131,6 +131,19 @@ ExecStartPre=-/usr/bin/install -m 0600 /usr/lib/spatiumddi/kubelet.conf.d/50-spa
 # k3s/config.yaml so they're operator-editable without touching the
 # unit.
 ExecStart=/usr/local/bin/k3s server
+# #5368 — republish this node's own k3s certificate expiry every time k3s has
+# started, so a join (k3s rewrites every leaf certificate when a member
+# joins) or a start-time renewal shows on Fleet at once instead of at the
+# next 6 h timer run. Type=notify (above): these run after k3s has sent
+# READY, i.e. after a join has completed and the control plane is up. The
+# embedded agent writes agent/serving-kubelet.crt shortly after that, so a
+# second run follows 2 minutes later from a transient timer (a .path unit
+# cannot do this: PathChanged does not see files in sub-directories, and
+# would fire repeatedly while k3s writes them). ``-`` and --no-block: the
+# helper is never waited for and can never fail or delay k3s. The 6 h
+# spatiumddi-k3s-cert-expiry.timer stays as the backstop.
+ExecStartPost=-/usr/bin/systemctl start --no-block spatiumddi-k3s-cert-expiry.service
+ExecStartPost=-/usr/bin/systemd-run --quiet --no-block --on-active=2min --timer-property=AccuracySec=1s /usr/bin/systemctl start --no-block spatiumddi-k3s-cert-expiry.service
 
 [Install]
 WantedBy=multi-user.target
