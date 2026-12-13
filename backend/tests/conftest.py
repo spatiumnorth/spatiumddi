@@ -253,7 +253,6 @@ async def _reset_global_caches() -> AsyncGenerator[None, None]:
     # clock, so a test that ran with no subscription / target would keep the
     # next test's after-commit publish and forward from running.
     from app.services import audit_forward, event_publisher, log_stream_forward
-    from app.services.logs import partitions as log_partitions
 
     # #5022 — the operator icon overrides are held in process memory; the
     # per-test TRUNCATE would leave a test's mapping behind for the next one.
@@ -274,6 +273,8 @@ async def _reset_global_caches() -> AsyncGenerator[None, None]:
     # What ingest may store is cached per table for a short while, keyed on the
     # clock rather than the per-test DB, so a test that reshapes the partitions
     # would otherwise leave the next test a stale answer.
+    from app.services.logs import partitions as log_partitions
+
     log_partitions.invalidate_coverage_cache()
     yield
     shutdown.reset()
