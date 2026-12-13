@@ -6,6 +6,8 @@
        supervisor-side: it sets at most one of ``role-dns-bind9`` /
        ``role-dns-powerdns`` labels on any heartbeat. */}}
 {{- if .Values.dnsPowerdns.enabled }}
+{{ include "spatiumddi-appliance.agentKey.secret" (dict "name" "dns-powerdns" "env" "DNS_AGENT_KEY" "key" .Values.dnsPowerdns.agentKey "ctx" $) }}
+---
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -29,6 +31,8 @@ spec:
       app.kubernetes.io/name: dns-powerdns
   template:
     metadata:
+      annotations:
+        {{- include "spatiumddi-appliance.agentKey.checksum" (dict "key" .Values.dnsPowerdns.agentKey) | nindent 8 }}
       labels:
         {{- include "spatiumddi-appliance.podLabels" . | nindent 8 }}
         app.kubernetes.io/name: dns-powerdns
@@ -81,8 +85,7 @@ spec:
             {{- if .Values.dnsPowerdns.controlPlaneUrl }}
             {{- include "spatiumddi-appliance.cpPin.env" . | nindent 12 }}
             {{- end }}
-            - name: DNS_AGENT_KEY
-              value: {{ .Values.dnsPowerdns.agentKey | quote }}
+            {{- include "spatiumddi-appliance.agentKey.env" (dict "name" "dns-powerdns" "env" "DNS_AGENT_KEY" "key" .Values.dnsPowerdns.agentKey "ctx" $) | nindent 12 }}
             - name: AGENT_GROUP
               value: {{ .Values.dnsPowerdns.serverGroupName | quote }}
             {{- if .Values.dns.useMetalLBVIP }}

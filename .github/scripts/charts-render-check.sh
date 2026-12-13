@@ -184,6 +184,9 @@ render() { # name chart [helm --set args...]
     python3 "$ROOT/.github/scripts/chart-no-besteffort.py" "$file" || failures=$((failures + 1))
     # #4648 — a repeated env name renders fine and is refused at apply time.
     python3 "$ROOT/.github/scripts/chart-env-unique.py" "$file" || failures=$((failures + 1))
+    # An agent key is read from a Secret, never carried as a literal env value.
+    python3 "$ROOT/.github/scripts/chart-no-literal-agent-keys.py" "$file" \
+        || failures=$((failures + 1))
     # #1042 — a generated credential Secret must carry resource-policy: keep,
     # checked on the RENDER so a value typo or a false condition cannot hide it.
     python3 "$ROOT/.github/scripts/chart-credential-secrets-kept.py" "$file" \
@@ -1071,6 +1074,19 @@ if ! grep -q "env DNS_AGENT_KEY listed 2 times" <<<"$dup_out"; then
     failures=$((failures + 1))
 else
     echo "   ok: duplicated env name refused"
+fi
+# Negative control: an agent key as a literal env value must be refused (the
+# appliance chart's pod templates used to carry them that way).
+echo "── negative control: a literal agent key env value must fail"
+helm template lit-key "$UMBRELLA" --kube-version "$K8S_VERSION" \
+    --set api.env[0].name=DNS_AGENT_KEY --set-string api.env[0].value=x \
+    > "$OUT/umbrella-literal-key.yaml"
+if python3 "$ROOT/.github/scripts/chart-no-literal-agent-keys.py" "$OUT/umbrella-literal-key.yaml" \
+    2>/dev/null; then
+    echo "   FAIL: chart-no-literal-agent-keys.py did not refuse a literal DNS_AGENT_KEY" >&2
+    failures=$((failures + 1))
+else
+    echo "   ok: literal agent key refused"
 fi
 # Negative control: a worker without the variable must be refused, or the
 # guard above could be passing on a render it cannot read.
