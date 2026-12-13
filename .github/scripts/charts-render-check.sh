@@ -1837,6 +1837,20 @@ python3 "$ROOT/.github/scripts/chart-dhcp-readiness.py" \
     "$OUT/umbrella-posture.yaml" "$ROOT/k8s/dhcp/kea-statefulset.yaml" \
     || failures=$((failures + 1))
 
+# #5596 — a DNS agent image older than the chart has no spatium-dns-ready, and
+# an exec probe on a missing file never passes. Every probe that execs it must
+# test for it first and fall back to the previous .ready + dig check; the
+# appliance render must carry the same, for startup and readiness alike.
+echo "── DNS probes fall back when spatium-dns-ready is missing (#5596)"
+for f in "$OUT/umbrella-posture.yaml" "$OUT/appliance-all-on.yaml"; do
+    total="$(grep -c 'command:.*spatium-dns-ready' "$f" || true)"
+    guarded="$(grep -c 'if \[ -x /usr/local/bin/spatium-dns-ready \]; then exec /usr/local/bin/spatium-dns-ready' "$f" || true)"
+    if [ "$total" -eq 0 ] || [ "$total" -ne "$guarded" ]; then
+        echo "   FAIL: $f: $total spatium-dns-ready probe commands, $guarded guarded by an -x fallback" >&2
+        failures=$((failures + 1))
+    fi
+done
+
 # The guard must still FIRE on the probe shape it exists to catch.
 # Grep the message, not just the exit code (same reasoning as the
 # priorityClasses negative control above).
