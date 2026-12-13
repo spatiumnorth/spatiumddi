@@ -1335,6 +1335,15 @@ externalRedis:
   existingSecret: ""
   existingSecretPasswordKey: "password"
 
+# Looking-glass collector pre-shared key (LG_AGENT_KEY). The api reads it from
+# a Secret, like the DNS / DHCP agent keys below: `existingSecret` (key
+# LG_AGENT_KEY) or, from `value`, the Secret the chart renders. Unset renders
+# nothing; an LG_AGENT_KEY already listed in api.env keeps working as it is.
+lookingGlass:
+  agentKey:
+    existingSecret: ""
+    value: ""
+
 # ── DNS agents (optional — managed BIND9 / PowerDNS StatefulSets) ────────────
 # One StatefulSet + Services pair per entry. `enabled: false` skips the
 # whole block; typical deployments run DNS agents in a separate cluster

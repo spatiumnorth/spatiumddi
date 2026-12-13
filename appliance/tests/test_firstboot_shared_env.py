@@ -54,7 +54,7 @@ def _values() -> dict:
         CHART_APP_SECRET=spatium-control-spatiumddi-app
         DNS_AGENT_KEY_VAL=dnskey123
         DHCP_AGENT_KEY_VAL=dhcpkey456
-        LG_AGENT_KEY_VAL=x
+        LG_AGENT_KEY_VAL=lgkey789
         APPLIANCE_HOSTNAME_VAL=test
         APPLIANCE_HOST_IPS_VAL=10.0.0.1
         INITIAL_NTP_SERVERS_VAL=""
@@ -112,7 +112,10 @@ def test_agent_keys_have_one_source_the_chart_value_not_api_env() -> None:
     assert "DHCP_AGENT_KEY" not in api_env
     assert vals["dnsAgents"]["agentKey"]["value"] == "dnskey123"
     assert vals["dhcpAgents"]["agentKey"]["value"] == "dhcpkey456"
-    assert "LG_AGENT_KEY" in api_env  # still api-only
+    # The looking-glass key is the same shape: the chart value, never a
+    # literal api.env entry (that put it in the Deployment's pod env).
+    assert "LG_AGENT_KEY" not in api_env
+    assert vals["lookingGlass"]["agentKey"]["value"] == "lgkey789"
 
 
 def test_appliance_version_is_a_value_of_its_own_not_a_shared_env_entry() -> None:

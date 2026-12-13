@@ -1166,10 +1166,9 @@ stringData:
     dhcpAgents:
       agentKey:
         value: "${DHCP_AGENT_KEY_VAL}"
-    api:
-      env:
-        - name: LG_AGENT_KEY
-          value: "${LG_AGENT_KEY_VAL}"
+    lookingGlass:
+      agentKey:
+        value: "${LG_AGENT_KEY_VAL}"
 ---
 apiVersion: helm.cattle.io/v1
 kind: HelmChart
@@ -1406,11 +1405,11 @@ ${API_SIZING_YAML}
       # from dnsAgents.agentKey.value / dhcpAgents.agentKey.value, and
       # a name listed in env too is a duplicate env entry that the k3s helm
       # controller's server-side apply refuses (the api is never created). One
-      # source: /etc/spatiumddi/.env. Those values, and api.env's LG_AGENT_KEY
-      # (it feeds settings.lg_agent_key, which the supervisor ships in its
-      # heartbeat role-assignment so the running collector DaemonSet gets the
-      # matching client-side key), are in the
-      # spatium-control-agent-keys Secret rendered ahead of this CR, not here.
+      # source: /etc/spatiumddi/.env. Those values, and lookingGlass.agentKey
+      # (the api reads LG_AGENT_KEY from a Secret the chart renders from it;
+      # the supervisor ships the same key in its heartbeat role-assignment so
+      # the running collector DaemonSet gets the matching client-side key), are
+      # in the spatium-control-agent-keys Secret rendered ahead of this CR, not here.
       serviceAccount:
         enabled: true
       # #296 Phase A-H — the rolling-upgrade orchestrator needs three
