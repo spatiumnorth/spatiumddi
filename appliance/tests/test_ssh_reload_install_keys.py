@@ -15,8 +15,11 @@ HOW TO RUN: python3 -m pytest appliance/tests/test_ssh_reload_install_keys.py -v
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 SCRIPT = (
@@ -40,6 +43,7 @@ def _run(tmp: Path, ak_body: str | None) -> Path:
     sidecar = tmp / "ssh-install-keys"
     prog = (
         f'AK_FILE="{ak}"\nINSTALL_KEYS_SIDECAR="{sidecar}"\nSIDECAR_GID=""\n'
+        f'INSTALL_KEYS_ACK="{tmp}/ssh-install-keys-ack"\n'
         + state.group(0)
         + capture.group(0)
         + "capture_install_keys\n"
@@ -199,3 +203,54 @@ def test_sidecar_is_chgrped_to_the_supervisor_group(tmp_path: Path) -> None:
     )
     subprocess.run(["bash", "-c", prog], check=True, capture_output=True, text=True)
     assert log.read_text().split()[0] == "2770"
+
+
+def test_ack_alone_wakes_the_runner() -> None:
+    # The service's ExecCondition guard skips a run when it names no trigger
+    # that exists: with only the config trigger, an ack-only wake-up (the
+    # supervisor's acknowledgement is the sole change) never consumed it.
+    unit = SCRIPT.parent.parent.parent.parent / "etc/systemd/system/spatiumddi-ssh-reload.service"
+    cond = re.search(r"^ExecCondition=(.*)$", unit.read_text(), re.M)
+    assert cond
+    assert "/var/lib/spatiumddi/release-state/ssh-install-keys-ack" in cond.group(1).split()
+    guard = SCRIPT.parent / "spatiumddi-trigger-guard"
+    root = Path(tempfile.mkdtemp())
+    try:
+        (root / "ssh-install-keys-ack").write_text("0" * 64 + "\n")
+        env = {
+            **os.environ,
+            "SPATIUM_TRIGGER_ROOT": str(root),
+            "SPATIUM_TRIGGER_GUARD_LOG": str(root / "guard.log"),
+            "SPATIUM_TRIGGER_ALLOWED_UIDS": str(os.getuid()),
+        }
+        r = subprocess.run(
+            ["bash", str(guard), str(root / "ssh-config-pending"), str(root / "ssh-install-keys-ack")],
+            env=env, capture_output=True, text=True,
+        )
+        assert r.returncode == 0, r.stderr
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def test_fresh_capture_drops_a_stale_ack(tmp_path: Path) -> None:
+    text = SCRIPT.read_text()
+    state = re.search(r"^state_write\(\) \{.*?^\}\n", text, re.S | re.M)
+    capture = re.search(r"^capture_install_keys\(\) \{.*?^\}\n", text, re.S | re.M)
+    assert state and capture
+    ak = tmp_path / "authorized_keys"
+    ak.write_text(_key(b"\x06") + "\n")
+    ack = tmp_path / "ssh-install-keys-ack"
+    ack.write_text("0" * 64 + "\n")
+    prog = (
+        f'AK_FILE="{ak}"\nINSTALL_KEYS_SIDECAR="{tmp_path}/ssh-install-keys"\n'
+        f'INSTALL_KEYS_ACK="{ack}"\nSIDECAR_GID=""\n' + state.group(0) + capture.group(0)
+        + "capture_install_keys\n"
+    )
+    subprocess.run(["bash", "-c", prog], check=True, capture_output=True, text=True)
+    assert (tmp_path / "ssh-install-keys").exists()
+    assert not ack.exists()
+
+
+def test_tmpfiles_remodes_an_existing_root_only_sidecar() -> None:
+    post = (SCRIPT.parent.parent.parent.parent.parent / "mkosi.postinst").read_text()
+    assert "z /var/lib/spatiumddi/release-state/ssh-install-keys 0640 root 2770 - -" in post

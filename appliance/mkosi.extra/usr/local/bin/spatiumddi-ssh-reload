@@ -418,6 +418,9 @@ capture_install_keys() {
     local keys
     keys=$(grep -v '^[[:space:]]*\(#\|$\)' "$AK_FILE" 2>/dev/null || true)
     [ -n "$keys" ] || return 0
+    # A fresh capture is new content: an acknowledgement left from an earlier
+    # one must not make the supervisor skip it.
+    rm -f -- "$INSTALL_KEYS_ACK"
     if printf '%s\n' "$keys" | state_write "$INSTALL_KEYS_SIDECAR" 0640 "$SIDECAR_GID"; then
         echo "  captured install-time authorized_keys for the control plane"
     fi
@@ -425,10 +428,11 @@ capture_install_keys() {
 }
 
 # Until the control plane has taken the captured keys (the sidecar is removed
-# when the supervisor's acknowledgement is consumed), the file this apply writes keeps them: the rendered file
-# is built from settings that do not hold them yet, and replacing the file
-# without them leaves the admin with no key for as long as the next heartbeat
-# takes, or indefinitely against a control plane older than the import.
+# when the supervisor's acknowledgement is consumed), the file this apply
+# writes keeps them: the rendered file is built from settings that do not hold
+# them yet, and replacing the file without them leaves the admin with no key
+# for as long as the next heartbeat takes, or indefinitely against a control
+# plane older than the import.
 # Only well-formed, option-free key lines are kept (the type must come first,
 # so ``command="…" ssh-rsa …`` is dropped), and a blob the rendered file
 # already holds is not repeated. Once the sidecar is gone the next render is

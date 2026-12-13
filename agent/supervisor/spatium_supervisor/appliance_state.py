@@ -3454,6 +3454,11 @@ def _install_keys_digest(raw: bytes) -> str:
 
 
 def read_ssh_install_keys() -> list[str] | None:
+    """The install-time keys to report, or ``None`` (see _install_keys_snapshot)."""
+    return _install_keys_snapshot()[0]
+
+
+def _install_keys_snapshot() -> tuple[list[str] | None, str | None]:
     """Install-time authorized_keys lines the host runner captured (#5486).
 
     The installer writes the admin's key to ``~admin/.ssh/authorized_keys``
@@ -3463,11 +3468,15 @@ def read_ssh_install_keys() -> list[str] | None:
     control plane can merge them into its settings. ``None`` = nothing to
     report: no sidecar, an unreadable one (logged), a sidecar whose content
     was already acknowledged (the root runner has yet to consume it), or not
-    an appliance."""
+    an appliance.
+
+    Returns ``(keys, digest)``, the digest being that of the very bytes the keys
+    were parsed from: an acknowledgement has to cover what was checked, not
+    whatever the file holds a moment later."""
     try:
         raw = _SSH_INSTALL_KEYS_SIDECAR.read_bytes()
     except FileNotFoundError:
-        return None
+        return None, None
     except OSError as exc:
         # The sidecar is written by the root runner; a mode the supervisor's
         # group cannot read used to make this silent, and the key was then
@@ -3477,13 +3486,14 @@ def read_ssh_install_keys() -> list[str] | None:
             path=str(_SSH_INSTALL_KEYS_SIDECAR),
             error=str(exc),
         )
-        return None
+        return None, None
     try:
         acked = _SSH_INSTALL_KEYS_ACK.read_text(encoding="ascii").strip()
     except (OSError, UnicodeDecodeError):
         acked = ""
-    if acked and acked == _install_keys_digest(raw):
-        return None
+    digest = _install_keys_digest(raw)
+    if acked and acked == digest:
+        return None, digest
     text = raw.decode("utf-8", errors="replace")
     keys: list[str] = []
     for line in text.splitlines():
@@ -3493,7 +3503,7 @@ def read_ssh_install_keys() -> list[str] | None:
         # reported, or it would never be taken and the sidecar never removed.
         if _is_plain_public_key(line) and line not in keys:
             keys.append(line)
-    return keys[:_SSH_INSTALL_KEYS_MAX] or None
+    return (keys[:_SSH_INSTALL_KEYS_MAX] or None), digest
 
 
 def ack_ssh_install_keys(bundle_block: object) -> bool:
@@ -3511,8 +3521,8 @@ def ack_ssh_install_keys(bundle_block: object) -> bool:
     From then on ``read_ssh_install_keys`` reports nothing for that content,
     so the import is one-shot: a key the operator later deletes from the
     settings is not reported, and so not merged, again."""
-    keys = read_ssh_install_keys()
-    if keys is None or not isinstance(bundle_block, dict):
+    keys, digest = _install_keys_snapshot()
+    if keys is None or digest is None or not isinstance(bundle_block, dict):
         return False
     rendered = str(bundle_block.get("authorized_keys") or "")
     blobs = {line.split()[1] for line in rendered.splitlines() if len(line.split()) >= 2}
@@ -3520,7 +3530,6 @@ def ack_ssh_install_keys(bundle_block: object) -> bool:
         return False
     tmp = _SSH_INSTALL_KEYS_ACK.with_name(_SSH_INSTALL_KEYS_ACK.name + ".new")
     try:
-        digest = _install_keys_digest(_SSH_INSTALL_KEYS_SIDECAR.read_bytes())
         tmp.write_text(digest + "\n", encoding="ascii")
         os.replace(tmp, _SSH_INSTALL_KEYS_ACK)
     except OSError as exc:

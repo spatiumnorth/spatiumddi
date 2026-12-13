@@ -152,7 +152,9 @@ def _key(comment: str = "admin@laptop", fill: bytes = b"\x00") -> str:
 def install_keys(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     p = tmp_path / "ssh-install-keys"
     monkeypatch.setattr(appliance_state, "_SSH_INSTALL_KEYS_SIDECAR", p)
-    monkeypatch.setattr(appliance_state, "_SSH_INSTALL_KEYS_ACK", tmp_path / "ssh-install-keys-ack")
+    monkeypatch.setattr(
+        appliance_state, "_SSH_INSTALL_KEYS_ACK", tmp_path / "ssh-install-keys-ack", raising=False
+    )
     return p
 
 
@@ -241,3 +243,30 @@ def test_ack_failure_is_logged(install_keys: Path, monkeypatch: pytest.MonkeyPat
     )
     assert appliance_state.ack_ssh_install_keys({"authorized_keys": k}) is False
     assert events == ["supervisor.ssh.install_keys_ack_failed"]
+
+
+def test_ack_covers_the_bytes_that_were_checked(
+    install_keys: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A sidecar rewritten after the keys were checked against the bundle must
+    not be acknowledged: the ack names the digest of what was read and checked,
+    so the newer capture is still reported."""
+    import hashlib
+
+    k1, k2 = _key(fill=b"\x01"), _key(fill=b"\x02")
+    install_keys.write_text(k1 + "\n")
+    first = install_keys.read_bytes()
+    real = Path.read_bytes
+
+    def rewrite_after_read(self: Path) -> bytes:
+        data = real(self)
+        if self == install_keys:
+            install_keys.write_text(k2 + "\n")
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", rewrite_after_read)
+    assert appliance_state.ack_ssh_install_keys({"authorized_keys": k1}) is True
+    monkeypatch.setattr(Path, "read_bytes", real)
+    ack = appliance_state._SSH_INSTALL_KEYS_ACK
+    assert ack.read_text().strip() == hashlib.sha256(first).hexdigest()
+    assert appliance_state.read_ssh_install_keys() == [k2]
