@@ -171,6 +171,9 @@ import {
   type DNSTSIGKey,
   type WindowsDNSCredentials,
   type DNSGroupSyncResult,
+  type DNSSyncJob,
+  isSyncJobFinished,
+  syncJobToGroupResult,
   type ResolverPreset,
 } from "@/lib/api";
 import {
@@ -4555,7 +4558,8 @@ export function MoveZoneModal({
       !!preview.classless_refusal ||
       !!preview.powerdns_refusal ||
       !!preview.dnssec_policy_refusal ||
-      !!preview.views_refusal);
+      !!preview.views_refusal ||
+      !!preview.bound_subnets_refusal);
   const canSubmit =
     !!targetGroupId &&
     !!preview &&
@@ -4679,6 +4683,14 @@ export function MoveZoneModal({
                 className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300"
               >
                 {preview.views_refusal}
+              </div>
+            )}
+            {preview.bound_subnets_refusal && (
+              <div
+                role="alert"
+                className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300"
+              >
+                {preview.bound_subnets_refusal}
               </div>
             )}
             {preview.acl_names_lost.length > 0 && (
@@ -13462,12 +13474,12 @@ function BlocklistModalFormBody({
   const mut = useMutation({
     mutationFn: async (d: Partial<DNSBlockList>) => {
       if (!list) return dnsBlocklistApi.create(d);
-      // An unchanged list body is not re-sent; the scope section (#4182)
-      // goes through the existing assignments endpoint, as deltas.
-      if (Object.keys(d).length > 0) await dnsBlocklistApi.update(list.id, d);
+      // The list's changed fields and the scope section's deltas (#4182)
+      // go in ONE request, so a refused scope stores none of the list's
+      // edits (#5430). An unchanged half is simply left out.
       const delta = scope?.state.delta() ?? {};
-      if (Object.keys(delta).length > 0)
-        await dnsBlocklistApi.updateAssignments(list.id, delta);
+      if (Object.keys(d).length > 0 || Object.keys(delta).length > 0)
+        await dnsBlocklistApi.edit(list.id, d, delta);
     },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["dns-blocklists"] });
@@ -14541,6 +14553,9 @@ function ExperimentalBadge() {
   );
 }
 
+/** How often the Sync with Servers dialog asks for its job's progress (#5337). */
+const SYNC_POLL_MS = 2000;
+
 function GroupDetailView({
   group,
   onSelectZone,
@@ -14567,24 +14582,103 @@ function GroupDetailView({
     error: string | null;
   } | null>(null);
 
-  async function runGroupSync() {
+  // The sync runs in the worker (#5337): start it, then poll its job. A
+  // transient poll failure (a proxy 504, a restarting API) does not end the
+  // wait; the job itself keeps running.
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const [syncProgress, setSyncProgress] = useState<DNSSyncJob | null>(null);
+
+  async function followSyncJob(first: DNSSyncJob) {
     setSyncing(true);
-    setGroupSyncResult({ result: null, error: null });
+    setSyncProgress(first);
+    setGroupSyncResult((cur) => cur ?? { result: null, error: null });
+    let job = first;
+    let failures = 0;
     try {
-      const result = await dnsApi.syncGroupWithServers(group.id);
-      setGroupSyncResult({ result, error: null });
+      while (!isSyncJobFinished(job)) {
+        await new Promise((r) => setTimeout(r, SYNC_POLL_MS));
+        if (!mounted.current) return;
+        try {
+          job = await dnsApi.getSyncJob(group.id, job.job_id);
+          failures = 0;
+          setSyncProgress(job);
+        } catch (e) {
+          failures += 1;
+          if (failures >= 5) throw e;
+        }
+      }
+      if (!mounted.current) return;
+      setGroupSyncResult(
+        job.status === "failed"
+          ? { result: null, error: job.error ?? "Sync with servers failed" }
+          : { result: syncJobToGroupResult(job), error: null },
+      );
       qc.invalidateQueries({ queryKey: ["dns-zones", group.id] });
       qc.invalidateQueries({ queryKey: ["dns-group-records", group.id] });
       qc.invalidateQueries({ queryKey: ["dns-servers", group.id] });
     } catch (e) {
+      if (mounted.current) {
+        setGroupSyncResult({
+          result: null,
+          error: formatApiError(e as ApiError, "Sync with servers failed"),
+        });
+      }
+    } finally {
+      if (mounted.current) {
+        setSyncing(false);
+        setSyncProgress(null);
+      }
+    }
+  }
+
+  async function runGroupSync() {
+    setSyncing(true);
+    setGroupSyncResult({ result: null, error: null });
+    try {
+      await followSyncJob(await dnsApi.syncGroupWithServers(group.id));
+    } catch (e) {
+      // 409: a sync of this group is already running (started here, or from
+      // another tab); follow that one instead of showing an error.
+      if ((e as { response?: { status?: number } })?.response?.status === 409) {
+        const running = await dnsApi
+          .getActiveSyncJob(group.id)
+          .catch(() => null);
+        if (running) {
+          await followSyncJob(running);
+          return;
+        }
+      }
       setGroupSyncResult({
         result: null,
         error: formatApiError(e as ApiError, "Sync with servers failed"),
       });
-    } finally {
       setSyncing(false);
     }
   }
+
+  // Reopening the page mid-sync picks the running job up again.
+  useEffect(() => {
+    if (!isSuperadmin) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const running = await dnsApi.getActiveSyncJob(group.id);
+        if (running && !cancelled) void followSyncJob(running);
+      } catch {
+        // Best effort: without it the button simply starts a new sync.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [group.id, isSuperadmin]);
 
   const [searchParams, setSearchParams] = useSearchParams();
   const tab = (searchParams.get("tab") as GroupTab) || "servers";
@@ -14674,12 +14768,22 @@ function GroupDetailView({
             </button>
             <button
               className="flex items-center gap-1 rounded-md border px-2 py-1 text-xs hover:bg-accent disabled:opacity-50"
-              onClick={runGroupSync}
-              disabled={syncing || powerdnsOnlyGroup}
+              // While a sync runs the button reopens its dialog (closed
+              // mid-sync, #5337) instead of being dead until the job ends.
+              onClick={() =>
+                syncing
+                  ? setGroupSyncResult(
+                      (cur) => cur ?? { result: null, error: null },
+                    )
+                  : void runGroupSync()
+              }
+              disabled={powerdnsOnlyGroup}
               title={
-                powerdnsOnlyGroup
-                  ? "Not supported for PowerDNS groups: the PowerDNS driver cannot read zones back from the server, so every zone would be reported unsupported. SpatiumDDI pushes changes to PowerDNS automatically."
-                  : "Bi-directional additive sync against every enabled server in this group. Pulls missing zones and records from the servers (imports into SpatiumDDI), and pushes any SpatiumDDI zones / records not yet on the servers."
+                syncing
+                  ? "A sync of this group is running; click to follow it"
+                  : powerdnsOnlyGroup
+                    ? "Not supported for PowerDNS groups: the PowerDNS driver cannot read zones back from the server, so every zone would be reported unsupported. SpatiumDDI pushes changes to PowerDNS automatically."
+                    : "Bi-directional additive sync against every enabled server in this group. Pulls missing zones and records from the servers (imports into SpatiumDDI), and pushes any SpatiumDDI zones / records not yet on the servers."
               }
               {...permissionGate(isSuperadmin, NEEDS_SUPERADMIN)}
             >
@@ -14770,6 +14874,7 @@ function GroupDetailView({
           error={groupSyncResult.error}
           syncing={syncing}
           serverCount={enabledServerCount}
+          progress={syncProgress}
           onClose={() => setGroupSyncResult(null)}
         />
       )}
@@ -14783,6 +14888,7 @@ export function SyncWithServersResultModal({
   error,
   syncing = false,
   serverCount = 0,
+  progress = null,
   onClose,
 }: {
   group: DNSServerGroup;
@@ -14790,6 +14896,8 @@ export function SyncWithServersResultModal({
   error: string | null;
   syncing?: boolean;
   serverCount?: number;
+  /** The running job (#5337); drives the "zone N of M" line. */
+  progress?: DNSSyncJob | null;
   onClose: () => void;
 }) {
   // Zones whose own sync failed, across every server (#4953).
@@ -14812,6 +14920,25 @@ export function SyncWithServersResultModal({
                 {serverCount === 1 ? "server" : "servers"}… a Windows server can
                 take a minute.
               </p>
+              {progress && progress.status === "queued" && (
+                <p className="text-xs" data-testid="sync-progress">
+                  Waiting for a worker to pick the sync up…
+                </p>
+              )}
+              {progress && progress.status === "running" && (
+                <p className="text-xs tabular-nums" data-testid="sync-progress">
+                  {progress.current_server
+                    ? `Server ${progress.current_server} (${progress.servers_done + 1} of ${progress.servers_total}): `
+                    : ""}
+                  zone {progress.zones_done.toLocaleString()} of{" "}
+                  {progress.zones_total.toLocaleString()}
+                  {progress.zones_failed > 0
+                    ? `, ${progress.zones_failed.toLocaleString()} failed`
+                    : ""}
+                  . Records found missing are queued zone by zone as they are
+                  found.
+                </p>
+              )}
               <p className="text-xs">
                 You can close this window; the sync keeps running and the result
                 reopens here when it finishes.
