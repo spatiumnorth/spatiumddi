@@ -309,7 +309,7 @@ async def test_view_filter_on_copilot_find_dns_queries(db_session: AsyncSession)
     db_session.add(su)
     await db_session.commit()
     out = await find_dns_queries(
-        db_session, su, FindDNSQueriesArgs(server_id=str(e["srv"].id), view="external")
+        db_session, su, FindDNSQueriesArgs(server_id=str(e["srv"].id), view="external", minutes=1440)
     )
     assert {r["qname"] for r in out} == {"b.example.test", "c.example.test"}
 
