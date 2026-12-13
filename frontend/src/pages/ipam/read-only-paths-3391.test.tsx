@@ -670,13 +670,24 @@ describe("an address's Delete matches the server's gate (#3409)", () => {
     expect(await detailButtons(row)).toContain("Delete");
   });
 
-  it("disables it on a delete grant scoped to this one subnet", async () => {
-    // DELETE /addresses/{id} is not on the gate's subnet instance
-    // allow-list, so a delete grant naming the subnet is refused there.
+  it("offers it on a delete grant scoped to this one subnet (#5338)", async () => {
+    // The gate admits a delete grant naming a subnet on DELETE /addresses/{id};
+    // the handler checks it against the address's own subnet.
     signInAs([
       ["read", "*"],
       ["write", "subnet"],
       ["delete", "subnet", "sub-1"],
+    ]);
+    const row = await open();
+    await settle();
+    expect(inline(row).disabled).toBe(false);
+  });
+
+  it("disables it on a delete grant scoped to some other subnet", async () => {
+    signInAs([
+      ["read", "*"],
+      ["write", "subnet"],
+      ["delete", "subnet", "sub-other"],
     ]);
     const row = await open();
     await settle();

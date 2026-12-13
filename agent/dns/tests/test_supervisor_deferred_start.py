@@ -249,6 +249,9 @@ class _ScriptedDriver(DriverBase):
 class _Idle:
     """Stands in for every thread-bearing component: blocks until stopped."""
 
+    def queue_ack(self, ack: Any) -> None:
+        self.pending_acks.append(ack)
+
     def __init__(self, *a: Any, **kw: Any) -> None:
         self._stop = threading.Event()
         self.config_apply: Any = None

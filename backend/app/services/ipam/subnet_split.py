@@ -848,7 +848,9 @@ async def commit_subnet_split(
     # Address sets, the OT zone and the SET NULL links follow the children
     # (#3957): their FKs are CASCADE / SET NULL, so the delete below would
     # otherwise take or cut them without a word.
-    services_carried = await carry_for_split(db, subnet.id, list(children_nets), new_children)
+    services_carried, wol_carried = await carry_for_split(
+        db, subnet.id, list(children_nets), new_children
+    )
 
     # Finally, delete the parent. Nothing keyed to it is RESTRICT, so every
     # row that should survive has to be carried above.
@@ -869,6 +871,8 @@ async def commit_subnet_split(
         summary.append(f"Notified {dhcp_servers_notified} DHCP server(s) to re-render config")
     if services_carried:
         summary.append(f"Carried {services_carried} network service attachment(s) onto every child")
+    if wol_carried:
+        summary.append(f"Re-pointed {wol_carried} Wake-on-LAN schedule(s) onto every child")
 
     logger.info(
         "subnet_split",
