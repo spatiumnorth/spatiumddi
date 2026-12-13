@@ -787,6 +787,8 @@ def _resolver_cache_count(bundle: dict[str, Any]) -> int:
     views = [v for v in (bundle.get("views") or []) if v.get("name")]
     if not views:
         return 1
+    if not (bundle.get("options") or {}).get("recursion_enabled", True):
+        return 1
     return max(sum(1 for v in views if v.get("recursion", True)), 1)
 
 
@@ -4126,7 +4128,16 @@ class Bind9Driver(DriverBase):
                     if own_health
                     else None,
                 )
-                recursion_v = "yes" if view.get("recursion", True) else "no"
+                # Defence in depth: ``allow-recursion`` is rendered in
+                # ``options {}`` only, and not at all when recursion is off, so
+                # a view left on there would fall back to ``allow-query``
+                # (open). A bundle from an older control plane may still carry
+                # ``recursion: true`` per view; the options-level switch wins.
+                recursion_v = (
+                    "yes"
+                    if view.get("recursion", True) and opts.get("recursion_enabled", True)
+                    else "no"
+                )
                 own_bls = [bl for bl in blocklists if bl.get("view_name") == vname]
                 # #1706 — a view's own zone already folds in the group's
                 # lists, so the group zone behind it would load the same

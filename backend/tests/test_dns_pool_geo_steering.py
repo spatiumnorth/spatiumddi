@@ -633,3 +633,55 @@ async def test_site_delete_refused_while_pool_member_references_it(
         await bulk_delete_sites(SiteBulkDelete(ids=[site.id]), db_session, user)
     assert ei.value.status_code == 409
     assert await db_session.get(Site, site.id) is not None
+
+
+# ── group recursion off reaches every view ────────────────────────────
+
+
+async def _recursion_of_views(db: AsyncSession, grp: DNSServerGroup, server: object) -> dict:
+    await db.commit()
+    bundle = await build_agent_bundle(db, server)  # type: ignore[arg-type]
+    return {v["name"]: v["recursion"] for v in bundle["views"]}
+
+
+async def test_group_recursion_off_turns_every_operator_view_off(
+    db_session: AsyncSession,
+) -> None:
+    """``is_recursive=False`` only reached ``options {}``, where it also drops
+    ``allow-recursion``; a view still carrying ``recursion: true`` then fell
+    back to ``allow-query``. Every view now carries the group's setting."""
+    from app.models.dns import DNSView
+
+    grp, _zone, server = await _bind9_group(db_session)
+    db_session.add_all(
+        [
+            DNSView(group_id=grp.id, name="corp", order=10, match_clients=["10.0.0.0/8"]),
+            DNSView(group_id=grp.id, name="outside", order=20, match_clients=["any"]),
+        ]
+    )
+    await db_session.flush()
+    assert set((await _recursion_of_views(db_session, grp, server)).values()) == {True}
+
+    grp.is_recursive = False
+    recursion = await _recursion_of_views(db_session, grp, server)
+    assert set(recursion) == {"corp", "outside"}
+    assert set(recursion.values()) == {False}
+
+
+async def test_group_recursion_off_turns_geo_views_and_catch_all_off(
+    db_session: AsyncSession,
+) -> None:
+    grp, zone, server = await _bind9_group(db_session)
+    await _pool_with_members(
+        db_session,
+        grp,
+        zone,
+        [{"address": "10.0.0.1"}, {"address": "10.0.0.2", "serving_cidrs": ["203.0.113.0/24"]}],
+    )
+    on = await _recursion_of_views(db_session, grp, server)
+    assert GEO_DEFAULT_VIEW in on and set(on.values()) == {True}
+
+    grp.is_recursive = False
+    off = await _recursion_of_views(db_session, grp, server)
+    assert set(off) == set(on)
+    assert set(off.values()) == {False}
