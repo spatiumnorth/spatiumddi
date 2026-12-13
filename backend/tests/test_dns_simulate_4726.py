@@ -412,11 +412,12 @@ async def test_allow_query_guards_zones_not_unknown_names(db_session: AsyncSessi
 
 
 @pytest.mark.asyncio
-async def test_cname_into_another_zone_of_the_view_is_chased_with_or_without_recursion(
+async def test_cname_chased_only_for_a_client_that_may_recurse(
     db_session: AsyncSession,
 ) -> None:
-    """named serves its own authoritative data whether or not it may recurse:
-    the CNAME is followed into any zone the view holds (aa, no ra)."""
+    """A client that may recurse gets the CNAME followed into any zone of its
+    view. One that may not gets the CNAME alone (a fresh named), with a note
+    that the real answer can vary; a missing target is still NOERROR."""
     g = await _group(db_session)
     await _view(db_session, g, "rec", ["10.1.0.0/16"], 0, recursion=True)
     await _view(db_session, g, "auth", ["any"], 1, recursion=False)
@@ -427,26 +428,27 @@ async def test_cname_into_another_zone_of_the_view_is_chased_with_or_without_rec
             g,
             "a.test.",
             view,
-            [("x", "CNAME", "www.b.test."), ("out", "CNAME", "www.elsewhere.example.")],
+            [("x", "CNAME", "www.b.test."), ("nx", "CNAME", "none.b.test.")],
         )
         await _zone(db_session, g, "b.test.", view, [("www", "A", "192.0.2.5")])
-    both = [
+    chased = await simulate_query(db_session, group_id=g.id, client_ip="10.1.0.1", qname="x.a.test")
+    assert chased.view == "rec"
+    assert chased.answers == [
         "x.a.test. 3600 IN CNAME www.b.test.",
         "www.b.test. 3600 IN A 192.0.2.5",
     ]
-    chased = await simulate_query(db_session, group_id=g.id, client_ip="10.1.0.1", qname="x.a.test")
-    assert chased.answers == both
+    # recursion-off view: the CNAME alone, with the variability note
     off = await simulate_query(db_session, group_id=g.id, client_ip="203.0.113.1", qname="x.a.test")
-    assert off.view == "auth" and off.answers == both and off.rcode == "NOERROR"
-    # A target in no zone of the view needs recursion: without it, CNAME alone.
-    alone = await simulate_query(
-        db_session, group_id=g.id, client_ip="203.0.113.1", qname="out.a.test"
-    )
-    assert alone.answers == ["out.a.test. 3600 IN CNAME www.elsewhere.example."]
+    assert off.view == "auth" and off.rcode == "NOERROR"
+    assert off.answers == ["x.a.test. 3600 IN CNAME www.b.test."]
+    assert any("response-policy work" in n for n in off.notes)
+    # a CNAME to a name the other zone lacks: NOERROR with the CNAME, not NXDOMAIN
+    nx = await simulate_query(db_session, group_id=g.id, client_ip="203.0.113.1", qname="nx.a.test")
+    assert nx.rcode == "NOERROR" and nx.answers == ["nx.a.test. 3600 IN CNAME none.b.test."]
 
 
 @pytest.mark.asyncio
-async def test_cname_chased_for_a_client_outside_allow_recursion(
+async def test_cname_alone_for_a_client_outside_allow_recursion_chased_inside(
     db_session: AsyncSession,
 ) -> None:
     g = await _group(db_session)
@@ -455,8 +457,15 @@ async def test_cname_chased_for_a_client_outside_allow_recursion(
     )
     await _zone(db_session, g, "a.test.", None, [("x", "CNAME", "www.b.test.")])
     await _zone(db_session, g, "b.test.", None, [("www", "A", "192.0.2.5")])
-    r = await simulate_query(db_session, group_id=g.id, client_ip="203.0.113.1", qname="x.a.test")
-    assert r.answers == ["x.a.test. 3600 IN CNAME www.b.test.", "www.b.test. 3600 IN A 192.0.2.5"]
+    out = await simulate_query(db_session, group_id=g.id, client_ip="203.0.113.1", qname="x.a.test")
+    assert out.answers == ["x.a.test. 3600 IN CNAME www.b.test."]
+    assert any("response-policy work" in n for n in out.notes)
+    inside = await simulate_query(db_session, group_id=g.id, client_ip="10.1.2.3", qname="x.a.test")
+    assert inside.answers == [
+        "x.a.test. 3600 IN CNAME www.b.test.",
+        "www.b.test. 3600 IN A 192.0.2.5",
+    ]
+    assert not any("response-policy work" in n for n in inside.notes)
 
 
 @pytest.mark.asyncio

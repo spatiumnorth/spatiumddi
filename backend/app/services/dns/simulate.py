@@ -1084,18 +1084,26 @@ async def simulate_query(
             "server follows the delegation itself and the answer depends on those servers"
         )
         ctx.note("The answer depends on the delegated child servers; nothing is computed for it.")
+    elif za.follow is not None and not rpz_on:
+        # A client that may not recurse (view recursion off, or outside
+        # allow-recursion): a freshly started named answers with the CNAME alone
+        # (aa, EDE 20) and does not look into the view's other zones. It only
+        # sometimes adds the target, once it has done response-policy work, so
+        # the simulator models the fresh-server answer and says so (#4726).
+        reason = f"{reason}; {rec_why}, so the server returns the CNAME alone"
+        ctx.note(
+            f"The CNAME target {za.follow} is not chased because this client may not recurse. "
+            "named may also include the target once it has done response-policy work, so the "
+            "answer can vary."
+        )
     elif za.follow is not None:
-        # The server's own authoritative data is served whether or not it may
-        # recurse: named follows the CNAME into any zone this view serves, with
-        # ``aa`` set and no ``ra`` (verified on 9.20). Only a target in no zone
-        # of the view needs recursion.
+        # A client that may recurse: named follows the CNAME into any zone this
+        # view serves; a target in no zone of the view is resolved by recursion.
         chased = await _chase(za.follow, qtype, find_zone, admits)
         answers = answers + chased.answers
         rcode = chased.rcode
         reason = f"{reason}; {chased.reason}" if chased.reason else reason
-        if chased.unresolved and not rpz_on:
-            reason += f"; {rec_why}, so the server does not chase it and returns what it holds"
-        elif chased.unresolved:
+        if chased.unresolved:
             ctx.note(
                 f"The CNAME target {za.follow} is outside every zone this view serves; the "
                 "server resolves it by recursion and the answer also holds that data."
