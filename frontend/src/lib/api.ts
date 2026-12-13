@@ -6191,6 +6191,7 @@ export interface DNSServer {
   host: string;
   port: number;
   api_port: number | null;
+  /** Reported by the server's agent (#5336): read-only unless `is_agentless`. */
   roles: string[];
   status: string;
   /** User-controlled pause. When false, health sweeps, the bi-directional
@@ -11677,6 +11678,13 @@ export interface DNSQueryAnalyticsRow {
 export interface DNSQueryAnalyticsRequest extends AgentLogScope {
   since?: string | null;
   until?: string | null;
+  /** Optional narrowing, same meaning as on the grid request (#4072). */
+  q?: string | null;
+  qtype?: string | null;
+  client_ip?: string | null;
+  view?: string | null;
+  rcode?: string | null;
+  answer_source?: string | null;
   limit?: number;
 }
 
