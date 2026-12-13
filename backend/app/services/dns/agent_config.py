@@ -1279,6 +1279,16 @@ def _records_query(where: Any) -> Any:
     )
 
 
+def effective_recursion(opts: Any, grp: Any) -> bool:
+    """Whether a group's servers recurse: the options' ``recursion_enabled``
+    AND the group's ``is_recursive``, so the group flag only ever tightens.
+    Shared by the bundle builder and the resolution simulator (#4726), which
+    must agree on what the agent renders."""
+    group_is_recursive = bool(getattr(grp, "is_recursive", True)) if grp else True
+    opts_recursion_enabled = bool(getattr(opts, "recursion_enabled", True)) if opts else True
+    return opts_recursion_enabled and group_is_recursive
+
+
 async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _Assembled:
     """Build everything in the bundle except the ops page and the two
     ETags. ``stream``: leave each RPZ zone's entries out, for
@@ -1630,12 +1640,10 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
     # (default True) drove the render, so a group created with ``is_recursive=False``
     # silently stayed an open recursive resolver (perf #454). AND the two so the
     # group flag can only ever tighten, never loosen, recursion.
-    group_is_recursive = bool(getattr(grp, "is_recursive", True)) if grp else True
-    opts_recursion_enabled = getattr(opts, "recursion_enabled", True) if opts else True
     options_block: dict[str, Any] = {
         "forwarders": getattr(opts, "forwarders", []) if opts else [],
         "forward_policy": getattr(opts, "forward_policy", "first") if opts else "first",
-        "recursion_enabled": opts_recursion_enabled and group_is_recursive,
+        "recursion_enabled": effective_recursion(opts, grp),
         "dnssec_validation": (
             effective_dnssec_validation(
                 getattr(opts, "dnssec_validation", "auto"),

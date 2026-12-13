@@ -51,6 +51,7 @@ from app.models.dns import (
     DNSView,
     DNSZone,
 )
+from app.services.dns.agent_config import effective_recursion
 from app.services.dns.pool_geo import (
     build_geo_steering,
     build_view_descriptors,
@@ -134,9 +135,11 @@ def _key_norm(name: str | None) -> str:
     return (name or "").strip().rstrip(".").lower()
 
 
-def _element(tok: str, ctx: _Ctx, depth: int) -> tuple[bool | None, str]:
+def _element(tok: str, ctx: _Ctx, depth: int, unknown: list[str]) -> tuple[bool | None, str]:
     """One address-match element: True matched, False matched negatively
-    (inside a nested ACL), None no match."""
+    (inside a nested ACL), None no match. An element that cannot be evaluated
+    here appends its note to ``unknown``; :func:`_match_list` decides whether
+    the note matters."""
     low = tok.lower()
     if low == "any":
         return True, "any"
@@ -145,13 +148,13 @@ def _element(tok: str, ctx: _Ctx, depth: int) -> tuple[bool | None, str]:
     if low == "localhost":
         if ctx.ip.is_loopback:
             return True, "localhost"
-        ctx.note(
+        unknown.append(
             "`localhost` only matches a loopback client here: the server's own "
             "interface addresses are not known to the control plane."
         )
         return None, "localhost"
     if low == "localnets":
-        ctx.note(
+        unknown.append(
             "`localnets` cannot be evaluated (the server's interface networks are "
             "not known to the control plane) and is treated as not matching."
         )
@@ -186,7 +189,14 @@ def _element(tok: str, ctx: _Ctx, depth: int) -> tuple[bool | None, str]:
 def _match_list(items: list[str], ctx: _Ctx, depth: int = 0) -> tuple[bool | None, str]:
     """BIND address-match-list semantics: the first element that matches
     decides, and a ``!`` turns that into an explicit no. Returns (True, why) for
-    a match, (False, why) for an explicit exclusion, (None, why) for no match."""
+    a match, (False, why) for an explicit exclusion, (None, why) for no match.
+
+    An element this module cannot evaluate (``localhost`` for a non-loopback
+    client, ``localnets``) is skipped, and its note is kept only when it could
+    have changed the answer: a later definite match that agrees with what the
+    skipped element would have said makes the note noise."""
+    pending: list[tuple[str, bool]] = []
+    result: tuple[bool | None, str] = (None, "no element matched")
     for raw in items:
         tok = str(raw).strip()
         if not tok:
@@ -194,12 +204,19 @@ def _match_list(items: list[str], ctx: _Ctx, depth: int = 0) -> tuple[bool | Non
         neg = tok.startswith("!")
         if neg:
             tok = tok[1:].strip()
-        res, why = _element(tok, ctx, depth)
+        unknown: list[str] = []
+        res, why = _element(tok, ctx, depth, unknown)
+        pending.extend((n, neg) for n in unknown)
         if res is None:
             continue
         final = (not res) if neg else res
-        return final, (f"!{why}" if neg else why)
-    return None, "no element matched"
+        result = final, (f"!{why}" if neg else why)
+        break
+    for text, neg in pending:
+        # Had the skipped element matched, the list would have said ``not neg``.
+        if result[0] is None or result[0] != (not neg):
+            ctx.note(text)
+    return result
 
 
 def _fmt_list(items: list[str] | tuple[str, ...]) -> str:
@@ -859,13 +876,20 @@ async def simulate_query(
     # in a view with ``recursion no`` (or for a client outside allow-recursion
     # or allow-query-cache) a blocked name that a local zone holds is answered
     # from the zone, unrewritten. Verified against named 9.20 for #4726.
+    # The effective flag is the bundle builder's own (the group's Recursive flag
+    # AND the options' flag); a view's own flag can only tighten it further.
+    options_recursion = effective_recursion(opts, group)
     recursion_on = (
-        chosen["recursion"] if chosen is not None else (opts.recursion_enabled if opts else True)
+        bool(chosen["recursion"]) and options_recursion if chosen is not None else options_recursion
     )
     rec_ok, cache_ok, rec_why = True, True, ""
     if not recursion_on:
         rec_ok, cache_ok = False, False
-        rec_why = "recursion is off in this view" if chosen else "recursion is off"
+        rec_why = (
+            "recursion is off in this view"
+            if chosen is not None and options_recursion
+            else "recursion is off"
+        )
     else:
         allow_rec = (
             list(DEFAULT_ALLOW_RECURSION)
@@ -1060,16 +1084,18 @@ async def simulate_query(
             "server follows the delegation itself and the answer depends on those servers"
         )
         ctx.note("The answer depends on the delegated child servers; nothing is computed for it.")
-    elif za.follow is not None and not rpz_on:
-        # Without recursion named hands back the CNAME and leaves the client to
-        # chase it, even into another zone it serves (verified on 9.20).
-        reason = f"{reason}; {rec_why}, so the server does not chase it and returns the CNAME alone"
     elif za.follow is not None:
+        # The server's own authoritative data is served whether or not it may
+        # recurse: named follows the CNAME into any zone this view serves, with
+        # ``aa`` set and no ``ra`` (verified on 9.20). Only a target in no zone
+        # of the view needs recursion.
         chased = await _chase(za.follow, qtype, find_zone, admits)
         answers = answers + chased.answers
         rcode = chased.rcode
         reason = f"{reason}; {chased.reason}" if chased.reason else reason
-        if chased.unresolved:
+        if chased.unresolved and not rpz_on:
+            reason += f"; {rec_why}, so the server does not chase it and returns what it holds"
+        elif chased.unresolved:
             ctx.note(
                 f"The CNAME target {za.follow} is outside every zone this view serves; the "
                 "server resolves it by recursion and the answer also holds that data."

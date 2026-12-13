@@ -412,25 +412,104 @@ async def test_allow_query_guards_zones_not_unknown_names(db_session: AsyncSessi
 
 
 @pytest.mark.asyncio
-async def test_cname_into_another_zone_of_the_view_is_chased_only_with_recursion(
+async def test_cname_into_another_zone_of_the_view_is_chased_with_or_without_recursion(
     db_session: AsyncSession,
 ) -> None:
+    """named serves its own authoritative data whether or not it may recurse:
+    the CNAME is followed into any zone the view holds (aa, no ra)."""
     g = await _group(db_session)
     await _view(db_session, g, "rec", ["10.1.0.0/16"], 0, recursion=True)
     await _view(db_session, g, "auth", ["any"], 1, recursion=False)
     for v in ("rec", "auth"):
         view = (await db_session.execute(select(DNSView).where(DNSView.name == v))).scalar_one()
-        await _zone(db_session, g, "a.test.", view, [("x", "CNAME", "www.b.test.")])
+        await _zone(
+            db_session,
+            g,
+            "a.test.",
+            view,
+            [("x", "CNAME", "www.b.test."), ("out", "CNAME", "www.elsewhere.example.")],
+        )
         await _zone(db_session, g, "b.test.", view, [("www", "A", "192.0.2.5")])
-    chased = await simulate_query(db_session, group_id=g.id, client_ip="10.1.0.1", qname="x.a.test")
-    assert chased.answers == [
+    both = [
         "x.a.test. 3600 IN CNAME www.b.test.",
         "www.b.test. 3600 IN A 192.0.2.5",
     ]
+    chased = await simulate_query(db_session, group_id=g.id, client_ip="10.1.0.1", qname="x.a.test")
+    assert chased.answers == both
+    off = await simulate_query(db_session, group_id=g.id, client_ip="203.0.113.1", qname="x.a.test")
+    assert off.view == "auth" and off.answers == both and off.rcode == "NOERROR"
+    # A target in no zone of the view needs recursion: without it, CNAME alone.
     alone = await simulate_query(
-        db_session, group_id=g.id, client_ip="203.0.113.1", qname="x.a.test"
+        db_session, group_id=g.id, client_ip="203.0.113.1", qname="out.a.test"
     )
-    assert alone.answers == ["x.a.test. 3600 IN CNAME www.b.test."]
+    assert alone.answers == ["out.a.test. 3600 IN CNAME www.elsewhere.example."]
+
+
+@pytest.mark.asyncio
+async def test_cname_chased_for_a_client_outside_allow_recursion(
+    db_session: AsyncSession,
+) -> None:
+    g = await _group(db_session)
+    db_session.add(
+        DNSServerOptions(group_id=g.id, recursion_enabled=True, allow_recursion=["10.0.0.0/8"])
+    )
+    await _zone(db_session, g, "a.test.", None, [("x", "CNAME", "www.b.test.")])
+    await _zone(db_session, g, "b.test.", None, [("www", "A", "192.0.2.5")])
+    r = await simulate_query(db_session, group_id=g.id, client_ip="203.0.113.1", qname="x.a.test")
+    assert r.answers == ["x.a.test. 3600 IN CNAME www.b.test.", "www.b.test. 3600 IN A 192.0.2.5"]
+
+
+@pytest.mark.asyncio
+async def test_group_recursive_flag_off_means_no_recursion_and_no_rpz(
+    db_session: AsyncSession,
+) -> None:
+    """The agent renders recursion from the options flag AND the group's
+    ``is_recursive``; a view-less group with the latter off does not recurse."""
+    g = await _group(db_session)
+    g.is_recursive = False
+    db_session.add(DNSServerOptions(group_id=g.id, forwarders=["9.9.9.9"], recursion_enabled=True))
+    await _zone(db_session, g, "z.test.", None, [("ads", "A", "192.0.2.7")])
+    await _blocklist(db_session, "bl-q", [("ads.z.test", False)], groups=[g])
+    r = await simulate_query(db_session, group_id=g.id, client_ip="10.0.0.1", qname="x.other.test")
+    assert r.disposition == "refused" and r.rcode == "REFUSED"
+    z = await simulate_query(db_session, group_id=g.id, client_ip="10.0.0.1", qname="ads.z.test")
+    assert z.disposition == "authoritative" and z.answers == ["ads.z.test. 3600 IN A 192.0.2.7"]
+    assert z.rpz is None
+
+    # A recursive group with a recursion-off view stays off; the view flag only tightens.
+    g2 = await _group(db_session)
+    db_session.add(DNSServerOptions(group_id=g2.id, recursion_enabled=False))
+    await _view(db_session, g2, "v", ["any"], 0, recursion=True)
+    r2 = await simulate_query(
+        db_session, group_id=g2.id, client_ip="10.0.0.1", qname="x.other.test"
+    )
+    assert r2.rcode == "REFUSED"
+
+
+@pytest.mark.asyncio
+async def test_unevaluable_acl_elements_only_note_when_they_could_matter(
+    db_session: AsyncSession,
+) -> None:
+    g = await _group(db_session)
+    await _zone(db_session, g, "z.test.", None, [("a", "A", "192.0.2.7")])
+    opts = DNSServerOptions(
+        group_id=g.id,
+        recursion_enabled=True,
+        allow_recursion=["localhost", "localnets", "10.0.0.0/8"],
+    )
+    db_session.add(opts)
+    await db_session.flush()
+    # A later entry admits the client: the skipped elements decided nothing.
+    r = await simulate_query(db_session, group_id=g.id, client_ip="10.1.2.3", qname="x.other.test")
+    assert r.disposition == "recursion"
+    assert not any("localhost" in n or "localnets" in n for n in r.notes)
+    # No entry admits the client: localnets could have, so the note stays.
+    r = await simulate_query(
+        db_session, group_id=g.id, client_ip="203.0.113.1", qname="x.other.test"
+    )
+    assert r.disposition == "refused"
+    assert any("localnets" in n for n in r.notes)
+    assert any("localhost" in n for n in r.notes)
 
 
 @pytest.mark.asyncio
