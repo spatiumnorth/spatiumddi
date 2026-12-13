@@ -524,9 +524,8 @@ async def _apply_delete_subnet(
         _update_block_utilization,
     )
     from app.drivers.dhcp import is_agentless
-    from app.models.dhcp import DHCPConfigOp, DHCPScope, DHCPServer
+    from app.models.dhcp import DHCPScope, DHCPServer
     from app.models.ipam import Subnet
-    from app.services.dhcp.config_bundle import build_config_bundle
     from app.services.dhcp.lease_cleanup import delete_leases_for_scope
     from app.services.dhcp.windows_writethrough import push_scope_delete
     from app.services.dns.record_ops import retract_trashed_subnet_records
@@ -767,27 +766,10 @@ async def _apply_delete_subnet(
     await recount_subnets_and_blocks(db, touched)
     await _update_block_utilization(db, block_id)
 
-    for server in agent_servers_to_refresh.values():
-        bundle = await build_config_bundle(db, server)
-        server.config_etag = bundle.etag
-        existing = (
-            await db.execute(
-                select(DHCPConfigOp).where(
-                    DHCPConfigOp.server_id == server.id,
-                    DHCPConfigOp.op_type == "apply_config",
-                    DHCPConfigOp.status == "pending",
-                )
-            )
-        ).scalar_one_or_none()
-        if existing is None:
-            db.add(
-                DHCPConfigOp(
-                    server_id=server.id,
-                    op_type="apply_config",
-                    payload={"etag": bundle.etag},
-                    status="pending",
-                )
-            )
+    # No ``apply_config`` op here (#5627). The scopes' removal already shifts the
+    # bundle ETag, so the agents' long-poll answers on the group wake or its poll
+    # tick; an op on top only held that long-poll open until the agent's next
+    # periodic report acked it, re-applying the unchanged config every second.
 
     await db.commit()
     for gid in dns_wake_group_ids:

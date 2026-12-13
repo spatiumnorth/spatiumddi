@@ -41,9 +41,10 @@ Side-effects committed atomically with the CIDR change:
 * Re-create default-named placeholder rows at the **new** boundaries.
 * Call ``ensure_reverse_zones_for_subnet`` so any new reverse-zone
   coverage is backfilled — this is idempotent if the zone already exists.
-* Bump the DHCP ``config_etag`` + enqueue an ``apply_config`` op for any
-  agent-based DHCP server that serves a scope on this subnet. Agentless
-  (Windows DHCP read-only) drivers are skipped — they have no write path.
+* Wake every agent-based DHCP server that serves a scope on this subnet so
+  its long-poll picks up the shifted bundle ETag (no ``apply_config`` op:
+  #5627). Agentless (Windows DHCP read-only) drivers are skipped — they have
+  no write path.
 * Update block utilization rollups.
 
 Concurrency:
@@ -83,7 +84,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.agent_wake import collect_wake, dhcp_server_channel
 from app.drivers.dhcp import is_agentless
 from app.models.dhcp import (
-    DHCPConfigOp,
     DHCPLease,
     DHCPPool,
     DHCPScope,
@@ -92,7 +92,6 @@ from app.models.dhcp import (
 )
 from app.models.dns import DNSRecord
 from app.models.ipam import IPAddress, IPBlock, Subnet
-from app.services.dhcp.config_bundle import build_config_bundle
 from app.services.ipam.holds import hold_conflicts
 from app.services.ipam.subnet_boundary import (
     boundary_addresses,
@@ -1416,10 +1415,10 @@ async def commit_subnet_resize(
 
 
 async def _bump_dhcp_bundles_for_subnet(db: AsyncSession, subnet_id: uuid.UUID) -> int:
-    """Rebuild the DHCP ConfigBundle for every agent-based server whose
-    group has a scope targeting this subnet, and enqueue an
-    ``apply_config`` op if one isn't already pending. Returns the number
-    of servers notified.
+    """Wake every agent-based DHCP server whose group has a scope targeting
+    this subnet. Returns the number of servers woken. No ``apply_config`` op is queued (#5627): the shifted bundle ETag
+    already makes the agent's long-poll answer, and a pending op would keep it
+    answering, re-applying the unchanged config, until the next heartbeat ack.
 
     Under the group-centric model, one scope change cascades to every
     member of the scope's group — all peers render the same config.
@@ -1444,26 +1443,6 @@ async def _bump_dhcp_bundles_for_subnet(db: AsyncSession, subnet_id: uuid.UUID) 
         # Agentless (Windows DHCP read-only) has no write path — skip.
         if is_agentless(server.driver):
             continue
-        bundle = await build_config_bundle(db, server)
-        server.config_etag = bundle.etag
-        existing = (
-            await db.execute(
-                select(DHCPConfigOp).where(
-                    DHCPConfigOp.server_id == server.id,
-                    DHCPConfigOp.op_type == "apply_config",
-                    DHCPConfigOp.status == "pending",
-                )
-            )
-        ).scalar_one_or_none()
-        if existing is None:
-            db.add(
-                DHCPConfigOp(
-                    server_id=server.id,
-                    op_type="apply_config",
-                    payload={"etag": bundle.etag, "reason": "subnet_resize"},
-                    status="pending",
-                )
-            )
         collect_wake(dhcp_server_channel(server.id))
         seen.add(server.id)
     return len(seen)
