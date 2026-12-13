@@ -56,6 +56,17 @@ rules:
   - apiGroups: ["helm.cattle.io"]
     resources: ["helmcharts", "helmchartconfigs"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    # The agents' pre-shared keys live in this one Secret, which the role
+    # HelmChart reads through ``spec.valuesSecrets`` instead of carrying them
+    # in its ``valuesContent``. ``create`` cannot be narrowed by name (a
+    # server-side apply of an absent object is a create); every other verb is.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["spatiumddi-appliance-agent-keys"]
+    verbs: ["get", "update", "patch", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

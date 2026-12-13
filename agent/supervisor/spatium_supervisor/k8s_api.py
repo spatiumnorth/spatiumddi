@@ -21,6 +21,7 @@ converts those to a ``failed`` state so heartbeats surface them.
 
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import os
@@ -266,11 +267,7 @@ def current_token(*, force: bool = False) -> str | None:
         return cfg.token
     with _token_lock:
         now = time.monotonic()
-        if (
-            force
-            or _token_read_at is None
-            or now - _token_read_at >= _TOKEN_REFRESH_SECONDS
-        ):
+        if force or _token_read_at is None or now - _token_read_at >= _TOKEN_REFRESH_SECONDS:
             try:
                 _token_value = _SA_TOKEN_PATH.read_text(encoding="utf-8").strip()
             except OSError as exc:
@@ -379,9 +376,7 @@ def check_kubeapi_ready(timeout: float = 2.0) -> bool:
     return status == 200 and body.strip() == b"ok"
 
 
-def list_pods(
-    namespace: str = "spatium", label_selector: str | None = None
-) -> list[PodStatus]:
+def list_pods(namespace: str = "spatium", label_selector: str | None = None) -> list[PodStatus]:
     """List pods in ``namespace``, optionally filtered by
     ``label_selector`` (standard kubeapi label-selector syntax).
 
@@ -396,9 +391,7 @@ def list_pods(
         log.warning("supervisor.k8s_api.list_pods_failed", error=str(exc))
         return []
     if status != 200:
-        log.warning(
-            "supervisor.k8s_api.list_pods_status", status=status, body=body[:200]
-        )
+        log.warning("supervisor.k8s_api.list_pods_status", status=status, body=body[:200])
         return []
     try:
         data = json.loads(body)
@@ -429,6 +422,87 @@ def list_pods(
     return out
 
 
+def apply_secret(
+    name: str,
+    string_data: dict[str, str],
+    *,
+    namespace: str = "kube-system",
+) -> tuple[bool, str | None]:
+    """Create or update an ``Opaque`` Secret from ``string_data``.
+
+    Server-side apply under the supervisor's field manager, so the keys the
+    caller leaves out are dropped on the next write. Used for the chart values
+    that must not sit in a ``HelmChart``'s ``spec.valuesContent``
+    (:func:`apply_helmchart`'s ``values_secret``)."""
+    body = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": name, "namespace": namespace},
+        "type": "Opaque",
+        "stringData": string_data,
+    }
+    path = (
+        f"/api/v1/namespaces/{quote(namespace)}/secrets/{quote(name)}"
+        "?fieldManager=spatium-supervisor&force=true"
+    )
+    try:
+        status, resp = _request(
+            "PATCH",
+            path,
+            body=json.dumps(body).encode("utf-8"),
+            content_type="application/apply-patch+yaml",
+        )
+    except RuntimeError as exc:
+        return False, str(exc)
+    if status in (200, 201):
+        return True, None
+    return False, f"kubeapi status {status}: {resp[:200]!r}"
+
+
+def delete_secret(name: str, namespace: str = "kube-system") -> tuple[bool, str | None]:
+    """Delete a Secret; an absent one counts as deleted."""
+    path = f"/api/v1/namespaces/{quote(namespace)}/secrets/{quote(name)}"
+    try:
+        status, resp = _request("DELETE", path)
+    except RuntimeError as exc:
+        return False, str(exc)
+    if status in (200, 202, 404):
+        return True, None
+    return False, f"kubeapi status {status}: {resp[:200]!r}"
+
+
+def read_values_secret(name: str, key: str, *, namespace: str = "kube-system") -> dict | None:
+    """The YAML mapping stored under ``key`` of Secret ``name``.
+
+    ``{}`` when the Secret or the key is absent or empty (nothing was ever
+    written there); ``None`` when the answer is unknown (kubeapi unreachable,
+    an unexpected status, an unparseable value). Same contract as
+    :func:`_helmchart_values`: an unknown read is never an empty one."""
+    path = f"/api/v1/namespaces/{quote(namespace)}/secrets/{quote(name)}"
+    try:
+        status, resp = _request("GET", path)
+    except (RuntimeError, OSError) as exc:
+        log.warning("supervisor.values_secret.read_failed", secret=name, error=str(exc))
+        return None
+    if status == 404:
+        return {}
+    if status != 200:
+        log.warning("supervisor.values_secret.read_failed", secret=name, status=status)
+        return None
+    try:
+        raw = ((json.loads(resp).get("data") or {}).get(key) or "").strip()
+        doc = yaml.safe_load(base64.b64decode(raw).decode("utf-8")) if raw else None
+    except (ValueError, AttributeError, yaml.YAMLError):
+        log.warning("supervisor.values_secret.unparseable", secret=name)
+        return None
+    if doc is None:
+        return {}
+    if not isinstance(doc, dict):
+        log.warning("supervisor.values_secret.not_a_mapping", secret=name)
+        return None
+    return doc
+
+
 def apply_helmchart(
     name: str,
     *,
@@ -436,6 +510,7 @@ def apply_helmchart(
     values: dict[str, Any],
     target_namespace: str = "spatium",
     chart_namespace: str = "kube-system",
+    values_secret: tuple[str, str] | None = None,
 ) -> tuple[bool, str | None]:
     """Create or update a ``HelmChart`` custom resource (k3s's
     built-in helm-controller picks it up + runs helm upgrade).
@@ -449,22 +524,30 @@ def apply_helmchart(
     chart sees the operator's per-role flags + the supervisor's
     derived control-plane URL.
 
+    ``values_secret`` is ``(secret name, key)`` of a Secret in
+    ``chart_namespace`` whose YAML values helm-controller merges over
+    ``valuesContent`` (``spec.valuesSecrets``): what must not be readable from
+    the CR itself goes there.
+
     Returns ``(success, error_string)``. Same idempotent shape as
     apply_role_assignment in the compose path: re-applying with the
     same content is a no-op for k3s's helm-controller (Helm tracks
     revision diffs internally).
     """
     values_yaml = yaml.safe_dump(values, default_flow_style=False, sort_keys=False)
+    spec: dict[str, Any] = {
+        "chartContent": chart_content_b64,
+        "targetNamespace": target_namespace,
+        "createNamespace": True,
+        "valuesContent": values_yaml,
+    }
+    if values_secret:
+        spec["valuesSecrets"] = [{"name": values_secret[0], "keys": [values_secret[1]]}]
     body = {
         "apiVersion": "helm.cattle.io/v1",
         "kind": "HelmChart",
         "metadata": {"name": name, "namespace": chart_namespace},
-        "spec": {
-            "chartContent": chart_content_b64,
-            "targetNamespace": target_namespace,
-            "createNamespace": True,
-            "valuesContent": values_yaml,
-        },
+        "spec": spec,
     }
     payload = json.dumps(body).encode("utf-8")
     # Server-side apply with field manager — k3s's helm-controller is
@@ -489,9 +572,7 @@ def apply_helmchart(
     return False, f"kubeapi status {status}: {resp[:200]!r}"
 
 
-def delete_helmchart(
-    name: str, chart_namespace: str = "kube-system"
-) -> tuple[bool, str | None]:
+def delete_helmchart(name: str, chart_namespace: str = "kube-system") -> tuple[bool, str | None]:
     """Delete a HelmChart CR. k3s's helm-controller catches the
     delete event and runs ``helm uninstall``. Idempotent — deleting
     a non-existent CR returns success."""
@@ -546,9 +627,7 @@ def list_etcd_snapshots() -> list[dict[str, Any]]:
         st = it.get("status") or {}
         out.append(
             {
-                "name": spec.get("snapshotName")
-                or (it.get("metadata") or {}).get("name")
-                or "",
+                "name": spec.get("snapshotName") or (it.get("metadata") or {}).get("name") or "",
                 "location": spec.get("location") or "",
                 "node_name": spec.get("nodeName") or "",
                 "size": st.get("size"),
@@ -766,9 +845,7 @@ def reclaim_stranded_redis_storage(
             out.terminating.append(name)
         else:
             try:
-                status, resp = _request(
-                    "DELETE", f"{base}/persistentvolumeclaims/{quote(name)}"
-                )
+                status, resp = _request("DELETE", f"{base}/persistentvolumeclaims/{quote(name)}")
             except (RuntimeError, OSError) as exc:
                 out.error = str(exc)
                 break
@@ -900,9 +977,7 @@ def reclaim_stranded_mirror_storage(
             continue
         manifest = _recreatable_claim(pvc)
         try:
-            status, resp = _request(
-                "DELETE", f"{base}/persistentvolumeclaims/{quote(name)}"
-            )
+            status, resp = _request("DELETE", f"{base}/persistentvolumeclaims/{quote(name)}")
         except RuntimeError as exc:
             return owed, str(exc)
         if status not in (200, 202, 404):
@@ -917,13 +992,9 @@ def _delete_component_pods(component: str, namespace: str) -> None:
     so pvc-protection releases the claim it references and the Deployment
     re-creates the pod against the new one. Best effort: the claim reclaim
     is what matters, and a pod that is already gone is the goal."""
-    for pod in list_pods(
-        namespace, label_selector=f"app.kubernetes.io/component={component}"
-    ):
+    for pod in list_pods(namespace, label_selector=f"app.kubernetes.io/component={component}"):
         try:
-            _request(
-                "DELETE", f"/api/v1/namespaces/{quote(namespace)}/pods/{quote(pod.name)}"
-            )
+            _request("DELETE", f"/api/v1/namespaces/{quote(namespace)}/pods/{quote(pod.name)}")
         except RuntimeError:
             pass  # gone already, or the next tick retries via the 409 path
 
@@ -1163,9 +1234,9 @@ def reclaim_stranded_postgres_storage(
         return PostgresReclaim(error="unparseable Cluster CR")
     if ready >= want and not forced:
         return PostgresReclaim()
-    primaries = {
-        str(cr_status.get(key) or "") for key in ("currentPrimary", "targetPrimary")
-    } - {""}
+    primaries = {str(cr_status.get(key) or "") for key in ("currentPrimary", "targetPrimary")} - {
+        ""
+    }
     # A Cluster that names NO primary (no status yet, a status wiped by an
     # operator restart, a bootstrap in progress) is not one where every
     # instance is a replica — it is one where the primary is unknown.
@@ -1250,16 +1321,20 @@ def reclaim_stranded_postgres_storage(
                 terminating.append(name)
                 continue
             try:
-                status, resp = _request(
-                    "DELETE", f"{base}/persistentvolumeclaims/{quote(name)}"
-                )
+                status, resp = _request("DELETE", f"{base}/persistentvolumeclaims/{quote(name)}")
             except RuntimeError as exc:
-                return PostgresReclaim(reclaimed, deferred, str(exc), sources,
-                                       deferred_reason, terminating=terminating)
+                return PostgresReclaim(
+                    reclaimed, deferred, str(exc), sources, deferred_reason, terminating=terminating
+                )
             if status not in (200, 202, 404):
-                return PostgresReclaim(reclaimed, deferred,
-                                       f"kubeapi status {status}: {resp[:200]!r}",
-                                       sources, deferred_reason, terminating=terminating)
+                return PostgresReclaim(
+                    reclaimed,
+                    deferred,
+                    f"kubeapi status {status}: {resp[:200]!r}",
+                    sources,
+                    deferred_reason,
+                    terminating=terminating,
+                )
             if status != 404:  # 404: vanished between the list and the delete — not ours
                 reclaimed.append(name)
         # The pod the operator re-created against the stranded claim is
@@ -1273,17 +1348,29 @@ def reclaim_stranded_postgres_storage(
         try:
             status, resp = _request("DELETE", pod_path)
         except RuntimeError as exc:
-            return PostgresReclaim(reclaimed, deferred, f"pod {instance}: {exc}", sources,
-                                   deferred_reason, terminating=terminating)
+            return PostgresReclaim(
+                reclaimed,
+                deferred,
+                f"pod {instance}: {exc}",
+                sources,
+                deferred_reason,
+                terminating=terminating,
+            )
         if status not in (200, 202, 404):
-            return PostgresReclaim(reclaimed, deferred,
-                                   f"pod {instance}: kubeapi status {status}: {resp[:200]!r}",
-                                   sources, deferred_reason, terminating=terminating)
+            return PostgresReclaim(
+                reclaimed,
+                deferred,
+                f"pod {instance}: kubeapi status {status}: {resp[:200]!r}",
+                sources,
+                deferred_reason,
+                terminating=terminating,
+            )
     pending = set()
     for instance in deferred:
         pending |= pinned_to.get(instance, set())
-    return PostgresReclaim(reclaimed, deferred, None, sources, deferred_reason, pending,
-                           terminating)
+    return PostgresReclaim(
+        reclaimed, deferred, None, sources, deferred_reason, pending, terminating
+    )
 
 
 # #2132 — re-clone a CloudNativePG instance stuck on WAL it can never get.
@@ -1979,8 +2066,7 @@ def _merge_owned_overrides(
     this call CREATES the CR, and never on a PATCH (#2826, see
     ``_CONTROL_FAILURE_POLICY``)."""
     path = (
-        f"/apis/helm.cattle.io/v1/namespaces/{quote(namespace)}"
-        f"/helmchartconfigs/{quote(name)}"
+        f"/apis/helm.cattle.io/v1/namespaces/{quote(namespace)}" f"/helmchartconfigs/{quote(name)}"
     )
     current_doc, exists, resource_version = _values_content_read(
         path, kind="helmchartconfig", name=name
@@ -2214,10 +2300,7 @@ def _helmchart_values(name: str, *, namespace: str = "kube-system") -> dict | No
     an empty one, or the skip below would never fire — which is merely
     today's behaviour — but, worse, a Chart we half-read could look like it
     already agrees."""
-    path = (
-        f"/apis/helm.cattle.io/v1/namespaces/{quote(namespace)}"
-        f"/helmcharts/{quote(name)}"
-    )
+    path = f"/apis/helm.cattle.io/v1/namespaces/{quote(namespace)}" f"/helmcharts/{quote(name)}"
     return _values_content_doc(path, kind="helmchart", name=name)
 
 
@@ -2244,8 +2327,7 @@ def _helmchartconfig_doc(name: str, *, namespace: str = "kube-system") -> dict |
     warning below is how they find out, rather than discovering it as a
     silently rolled-back control-plane version."""
     path = (
-        f"/apis/helm.cattle.io/v1/namespaces/{quote(namespace)}"
-        f"/helmchartconfigs/{quote(name)}"
+        f"/apis/helm.cattle.io/v1/namespaces/{quote(namespace)}" f"/helmchartconfigs/{quote(name)}"
     )
     return _values_content_doc(path, kind="helmchartconfig", name=name)
 
@@ -2633,9 +2715,7 @@ def control_plane_resources(
             out,
             {
                 "api": {"resources": {"limits": {"cpu": _millicores(cores["api"])}}},
-                "postgresql": {
-                    "resources": {"limits": {"cpu": _millicores(cores["postgres"])}}
-                },
+                "postgresql": {"resources": {"limits": {"cpu": _millicores(cores["postgres"])}}},
             },
         )
     return out
@@ -2931,8 +3011,7 @@ def apply_control_plane_overrides(
         # The slot-image mirror latch (#787) reads the live document, so
         # the owned keys are computed from the same read the merge uses.
         return {
-            "api": dict(scaled)
-            | sized.get("api", {})
+            "api": dict(scaled) | sized.get("api", {})
             # #2156 — the pool per api pod shrinks as pods are added, so the
             # connections Postgres' limit is sized for are all it can be sent.
             | {"databasePool": api_db_pool(cp_size)}
@@ -2946,9 +3025,7 @@ def apply_control_plane_overrides(
                 "loadBalancerSourceRanges": cidrs,
             },
             "worker": dict(scaled) | sized.get("worker", {}),
-            "slotImageMirror": {
-                "enabled": _slot_image_mirror_enabled(cp_size, current_doc)
-            },
+            "slotImageMirror": {"enabled": _slot_image_mirror_enabled(cp_size, current_doc)},
             # #1115 — the CNPG instance memory limit and shared_buffers ride along
             # with the instance count (both live under ``postgresql``; the merge
             # keeps ``cnpg.instances`` beside ``cnpg.parameters``). #1313 — the
@@ -3058,9 +3135,7 @@ def apply_metallb_overrides(
         return out
 
     def _adv(a: dict) -> dict:
-        out: dict = {
-            "ipAddressPools": a.get("ip_address_pools") or ["spatium-control-plane"]
-        }
+        out: dict = {"ipAddressPools": a.get("ip_address_pools") or ["spatium-control-plane"]}
         if a.get("communities"):
             out["communities"] = a["communities"]
         if a.get("aggregation_length"):
@@ -3082,9 +3157,7 @@ def apply_metallb_overrides(
     return _merge_owned_overrides("spatium-metallb", owned)
 
 
-def apply_dataplane_vip_overrides(
-    *, dns_vip: str, dhcp_relay_vip: str
-) -> tuple[bool, str | None]:
+def apply_dataplane_vip_overrides(*, dns_vip: str, dhcp_relay_vip: str) -> tuple[bool, str | None]:
     """Durably set the data-plane resolver VIPs (#272 Phase 10) on the
     spatiumddi-appliance HelmChartConfig.
 
@@ -3517,12 +3590,8 @@ def ensure_coredns_ha() -> tuple[bool, str | None]:
     # still differing from the canonical body — and that difference is a new
     # pod-template hash, i.e. a rollout. Deciding the gate on the loose
     # predicate would let exactly that rollout skip the guard it exists to be.
-    want_affinity = (
-        None if affinity_patch is None else _merge_patch(affinity, affinity_patch)
-    )
-    rewrites_template = want_tolerations != tolerations or want_affinity != (
-        affinity or None
-    )
+    want_affinity = None if affinity_patch is None else _merge_patch(affinity, affinity_patch)
+    rewrites_template = want_tolerations != tolerations or want_affinity != (affinity or None)
 
     if current_replicas == desired and not rewrites_template:
         return False, None
@@ -3941,8 +4010,12 @@ def patch_cnpg_instances(
             deferred = "the Cluster reports no readiness yet"
         elif ready < reported and not (shrink_past_unready and instances >= ready):
             deferred = f"readyInstances {ready} < instances {reported}"
-    result = CnpgScale(current=current if isinstance(current, int) else None,
-                       ready=ready, reported=reported, deferred=deferred)
+    result = CnpgScale(
+        current=current if isinstance(current, int) else None,
+        ready=ready,
+        reported=reported,
+        deferred=deferred,
+    )
     if not affinity_change and (not size_change or deferred):
         return result
     spec_patch: dict = {
