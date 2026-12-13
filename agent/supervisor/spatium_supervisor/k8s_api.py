@@ -3288,6 +3288,152 @@ def daemonset_template_env(
     return True, None, None
 
 
+_AGENT_KEY_ENV_SUFFIX = "_AGENT_KEY"
+
+
+def _literal_agent_key_envs(pod_spec: dict) -> list[str]:
+    """Names of the ``*_AGENT_KEY`` env entries of ``pod_spec`` that carry a
+    literal ``value`` (no ``valueFrom``). Names only: the value is never read
+    out, logged or stored."""
+    found: list[str] = []
+    for group in ("containers", "initContainers"):
+        for container in pod_spec.get(group) or []:
+            for env in (container or {}).get("env") or []:
+                if not isinstance(env, dict):
+                    continue
+                name = str(env.get("name") or "")
+                if (
+                    name.endswith(_AGENT_KEY_ENV_SUFFIX)
+                    and env.get("value")
+                    and "valueFrom" not in env
+                ):
+                    found.append(name)
+    return sorted(set(found))
+
+
+def _list_items(path: str) -> tuple[list[dict] | None, str | None]:
+    try:
+        status, body = _request("GET", path)
+    except (RuntimeError, OSError) as exc:
+        return None, str(exc)
+    if status != 200:
+        return None, f"kubeapi status {status} on {path}"
+    try:
+        doc = json.loads(body)
+    except (json.JSONDecodeError, ValueError):
+        return None, f"unparseable list from {path}"
+    items = doc.get("items") if isinstance(doc, dict) else None
+    return [i for i in (items or []) if isinstance(i, dict)], None
+
+
+def _owner(meta: dict, kind: str) -> str:
+    for ref in meta.get("ownerReferences") or []:
+        if (ref or {}).get("kind") == kind:
+            return str(ref.get("name") or "")
+    return ""
+
+
+def prune_literal_agent_key_history(
+    namespace: str = "spatium",
+) -> tuple[list[tuple[str, str, list[str]]], str | None]:
+    """Delete the rollout history that still carries an agent key as a literal.
+
+    Before the agent keys moved into Secrets, the api Deployment and the agent
+    DaemonSets set ``*_AGENT_KEY`` as a plain env ``value``. After the upgrade
+    the live template reads a ``secretKeyRef``, but the superseded ReplicaSets
+    (scaled to 0, kept as rollout history) and the DaemonSets' older
+    ControllerRevisions keep the old template, for ``revisionHistoryLimit``
+    upgrades. This removes those, in ``namespace`` only.
+
+    Never the object a workload is using: a ReplicaSet with replicas, or the
+    Deployment's current revision; a DaemonSet's highest-revision
+    ControllerRevision, or a StatefulSet's current / update revision. If the
+    current one still carries a literal the rollout has not finished, so it is
+    skipped and the next call tries again.
+
+    Returns ``([(kind, name, env_names)] deleted, error)``. One list per kind,
+    filtered here, deleted by name; nothing deleted on a fresh install."""
+    ns = quote(namespace)
+    rss, err = _list_items(f"/apis/apps/v1/namespaces/{ns}/replicasets")
+    if rss is None:
+        return [], err
+    deployments, err = _list_items(f"/apis/apps/v1/namespaces/{ns}/deployments")
+    if deployments is None:
+        return [], err
+    revisions, err = _list_items(f"/apis/apps/v1/namespaces/{ns}/controllerrevisions")
+    if revisions is None:
+        return [], err
+
+    dep_rev = {
+        (d.get("metadata") or {}).get("name"): ((d.get("metadata") or {}).get("annotations") or {})
+        .get("deployment.kubernetes.io/revision")
+        for d in deployments
+    }
+    victims: list[tuple[str, str, list[str]]] = []
+    for rs in rss:
+        meta = rs.get("metadata") or {}
+        envs = _literal_agent_key_envs(
+            ((rs.get("spec") or {}).get("template") or {}).get("spec") or {}
+        )
+        if not envs:
+            continue
+        in_use = (
+            int((rs.get("spec") or {}).get("replicas") or 0) > 0
+            or int((rs.get("status") or {}).get("replicas") or 0) > 0
+        )
+        owner = _owner(meta, "Deployment")
+        current = dep_rev.get(owner)
+        rev = (meta.get("annotations") or {}).get("deployment.kubernetes.io/revision")
+        if in_use or (current is not None and current == rev):
+            continue
+        victims.append(("replicaset", str(meta.get("name") or ""), envs))
+
+    ds_top: dict[str, int] = {}
+    for cr in revisions:
+        owner = _owner(cr.get("metadata") or {}, "DaemonSet")
+        if owner:
+            ds_top[owner] = max(ds_top.get(owner, 0), int(cr.get("revision") or 0))
+    sts_current: dict[str, set[str]] = {}
+    sts, err = _list_items(f"/apis/apps/v1/namespaces/{ns}/statefulsets")
+    if sts is None:
+        return [], err
+    for s in sts:
+        st = s.get("status") or {}
+        sts_current[str((s.get("metadata") or {}).get("name") or "")] = {
+            str(st.get("updateRevision") or ""),
+            str(st.get("currentRevision") or ""),
+        }
+    for cr in revisions:
+        meta = cr.get("metadata") or {}
+        pod_spec = ((((cr.get("data") or {}).get("spec") or {}).get("template") or {}).get("spec")) or {}
+        envs = _literal_agent_key_envs(pod_spec)
+        if not envs:
+            continue
+        name = str(meta.get("name") or "")
+        ds = _owner(meta, "DaemonSet")
+        st_owner = _owner(meta, "StatefulSet")
+        if ds and int(cr.get("revision") or 0) >= ds_top.get(ds, 0):
+            continue
+        if st_owner and name in sts_current.get(st_owner, set()):
+            continue
+        if not ds and not st_owner:
+            continue
+        victims.append(("controllerrevision", name, envs))
+
+    deleted: list[tuple[str, str, list[str]]] = []
+    for kind, name, envs in victims:
+        path = f"/apis/apps/v1/namespaces/{ns}/{kind}s/{quote(name)}"
+        try:
+            status, resp = _request("DELETE", path)
+        except (RuntimeError, OSError) as exc:
+            return deleted, str(exc)
+        if status in (200, 202, 404):
+            deleted.append((kind, name, envs))
+        else:
+            return deleted, f"kubeapi status {status} deleting {kind} {name}"
+    return deleted, None
+
+
 def count_nodes(timeout: float = 5.0) -> tuple[int, int, str | None]:
     """``(registered, ready_and_schedulable, error)`` over ``/api/v1/nodes``.
 

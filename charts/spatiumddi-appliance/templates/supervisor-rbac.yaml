@@ -144,13 +144,21 @@ rules:
     # on deployments / daemonsets / statefulsets and a PATCH carrying nothing
     # but the ``kubectl.kubernetes.io/restartedAt`` annotation. Without these
     # grants kubeapi answers 403 to both. ``patch`` is what a rollout restart
-    # is; no create / update / delete, and the Role is namespaced to spatium.
+    # is; no create / update / delete on these three kinds, and the Role is
+    # namespaced to spatium.
   - apiGroups: ["apps"]
     resources: ["deployments", "statefulsets"]
     verbs: ["get", "list", "patch"]
   - apiGroups: ["apps"]
     resources: ["daemonsets"]
     verbs: ["get", "list", "patch"]
+    # #5631 — k8s_api.prune_literal_agent_key_history removes the superseded
+    # ReplicaSets and ControllerRevisions that still hold an agent key as a
+    # literal env value after the upgrade that moved the keys into Secrets
+    # (list to find them, delete by name). Namespaced to spatium.
+  - apiGroups: ["apps"]
+    resources: ["replicasets", "controllerrevisions"]
+    verbs: ["list", "delete"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
