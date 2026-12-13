@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import { NavLink, useLocation } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import {
-  Github,
   Info,
   ChevronsLeft,
   ChevronsRight,
@@ -26,6 +25,7 @@ import { safeLocalStorage } from "@/lib/safeStorage";
 import { BrandLogo } from "@/components/BrandLogo";
 import { captureSuccessors, returnFocus } from "@/components/ui/focus-return";
 import { hasOpenModal } from "@/components/ui/use-draggable-modal";
+import { GithubMark } from "@/components/ui/github-mark";
 import { UpdateCheckError } from "@/components/UpdateCheckError";
 import {
   usePublicSettings,
@@ -428,23 +428,32 @@ export function Sidebar({
         {/* Nav */}
         <nav className="flex-1 overflow-y-auto p-2 space-y-4">
           {tenantUser ? (
-            <NavSection
-              label="IPAM"
-              storageKey="sidebar-section-core-open"
-              collapsed={effectiveCollapsed}
-            >
-              {[
+            (() => {
+              // A tenant user whose roles can read none of the IPAM pages
+              // (a DNS-only editor) gets no IPAM heading at all, the way the
+              // Network / Tools / Reports sections hide when empty (#4263).
+              const tenantIpam = [
                 ...filterByModule(baseMainNav),
                 ...filterByModule(coreIpamNav),
-              ].map((item) => (
-                <NavItem
-                  key={item.to}
-                  {...item}
+              ];
+              if (tenantIpam.length === 0) return null;
+              return (
+                <NavSection
+                  label="IPAM"
+                  storageKey="sidebar-section-core-open"
                   collapsed={effectiveCollapsed}
-                  onNavigate={mobileOpen ? onMobileClose : undefined}
-                />
-              ))}
-            </NavSection>
+                >
+                  {tenantIpam.map((item) => (
+                    <NavItem
+                      key={item.to}
+                      {...item}
+                      collapsed={effectiveCollapsed}
+                      onNavigate={mobileOpen ? onMobileClose : undefined}
+                    />
+                  ))}
+                </NavSection>
+              );
+            })()
           ) : (
             <>
               <NavSection
@@ -823,7 +832,7 @@ export function Sidebar({
               aria-label="GitHub (opens in a new tab)"
               className={FOOTER_ICON_CLS}
             >
-              <Github className="h-4 w-4" aria-hidden />
+              <GithubMark className="h-4 w-4" aria-hidden />
             </a>
 
             {/* Collapse toggle — desktop only; the mobile drawer has none. */}

@@ -282,23 +282,30 @@ async def test_bulk_delete_says_why_a_row_was_skipped(
 
 
 @pytest.mark.asyncio
-async def test_a_delete_grant_scoped_to_one_subnet_is_refused_at_the_gate(
+async def test_a_delete_grant_scoped_to_one_subnet_covers_only_that_subnet(
     db_session: AsyncSession, client: AsyncClient
 ) -> None:
-    """The console's per-row Delete takes the subnet half at the type level
-    because the gate does: the delete routes are not on the subnet instance
-    allow-list, so a grant naming the subnet does not reach them."""
+    """The gate admits a delete grant naming a subnet on the address delete
+    (#5338); the handler matches it against the address's own subnet, so a
+    grant naming another subnet is refused and the row stays."""
     w = await _world(db_session)
     row = IPAddress(subnet_id=w.subnet.id, address="10.0.5.20", status="allocated")
     db_session.add(row)
-    headers = await _session(
+    base = [
+        {"action": "read", "resource_type": "subnet"},
+        {"action": "write", "resource_type": "subnet"},
+    ]
+    other = await _session(
         db_session,
-        [
-            {"action": "read", "resource_type": "subnet"},
-            {"action": "write", "resource_type": "subnet"},
-            {"action": "delete", "resource_type": "subnet", "resource_id": str(w.subnet.id)},
-        ],
+        [*base, {"action": "delete", "resource_type": "subnet", "resource_id": str(uuid.uuid4())}],
+    )
+    mine = await _session(
+        db_session,
+        [*base, {"action": "delete", "resource_type": "subnet", "resource_id": str(w.subnet.id)}],
     )
     await db_session.commit()
-    r = await client.delete(f"/api/v1/ipam/addresses/{row.id}?permanent=true", headers=headers)
+    row_id = row.id
+    r = await client.delete(f"/api/v1/ipam/addresses/{row_id}?permanent=true", headers=other)
     assert r.status_code == 403, r.text
+    r = await client.delete(f"/api/v1/ipam/addresses/{row_id}?permanent=true", headers=mine)
+    assert r.status_code == 204, r.text

@@ -130,7 +130,7 @@ def test_the_heartbeat_names_the_same_process(agent_cfg: AgentConfig, monkeypatc
             return httpx.Response(200, json={}, request=httpx.Request("POST", url))
 
     hb = HeartbeatClient(agent_cfg, ["tok"])
-    monkeypatch.setattr(hb, "_client", lambda: _Client())
+    monkeypatch.setattr(hb, "_client", lambda timeout=15.0: _Client())
     hb.send_once()
     assert seen and seen[0][sync.AGENT_INSTANCE_HEADER] == sync.AGENT_INSTANCE
     assert seen[0]["Authorization"] == "Bearer tok"

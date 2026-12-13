@@ -175,7 +175,8 @@ def _to_schedule_read(row: WolSchedule) -> WakeScheduleRead:
         last_run_status=row.last_run_status,
         last_run_skip_reason=row.last_run_skip_reason,
         last_target_count=row.last_target_count,
-        next_run_at=row.next_run_at,
+        # A disabled schedule is never swept, so it has no next run (#5395).
+        next_run_at=row.next_run_at if row.enabled else None,
         created_by_user_id=row.created_by_user_id,
         created_at=row.created_at,
         modified_at=row.modified_at,
@@ -709,7 +710,8 @@ async def preview_schedule_targets(
     verdict = gate_verdict(candidate, row, calendar_events=calendar_events)
     return _resolved_to_preview(
         resolved,
-        next_run_at=row.next_run_at,
+        # A disabled schedule is never swept, so it has no next fire (#5395).
+        next_run_at=row.next_run_at if row.enabled else None,
         verdict=verdict,
         visible_subnet_ids=visible,
     )
