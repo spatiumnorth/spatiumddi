@@ -641,8 +641,6 @@ async def _apply_delete_subnet(
         .scalars()
         .all()
     )
-    for tsc in trashed_scopes:
-        db.add(_audit(user, "delete", "dhcp_scope", str(tsc.id), tsc.name))
     agent_servers_to_refresh: dict[uuid.UUID, DHCPServer] = {}
     # Recounted with the block below, never per scope: a recount holds its
     # locks to commit, through the next scope's push (#3354).
@@ -659,6 +657,32 @@ async def _apply_delete_subnet(
         # batches (each holding a scope ``FOR KEY SHARE``) would otherwise starve.
         await lock_scope_gates(db, [s.id for s in scope_rows], exclusive=True)
         await lock_lease_rows(db, DHCPLease.scope_id.in_([s.id for s in scope_rows]))
+    # #5370: then every address row the cascade deletes, then the zones, BEFORE
+    # the first audit row is staged. Staging one makes the next flush take the
+    # audit-chain lock, and the cascade's ``DELETE FROM ip_address`` after it
+    # waits for a row a concurrent Sync DNS Apply holds while it waits for that
+    # lock at its commit: 40P01. Steps 2 and 3 of ``app.services.lock_order``.
+    from app.models.ipam import IPAddress  # noqa: PLC0415
+    from app.services.lock_order import (  # noqa: PLC0415
+        lock_address_rows,
+        lock_zones_for_subnets,
+    )
+
+    await lock_address_rows(
+        db,
+        (
+            await db.execute(
+                select(IPAddress.id)
+                .where(IPAddress.subnet_id == args.subnet_id)
+                .execution_options(include_deleted=True)
+            )
+        )
+        .scalars()
+        .all(),
+    )
+    await lock_zones_for_subnets(db, [args.subnet_id])
+    for tsc in trashed_scopes:
+        db.add(_audit(user, "delete", "dhcp_scope", str(tsc.id), tsc.name))
     for scope in scope_rows:
         await push_scope_delete(db, scope)
         # Leases have a nullable ON DELETE SET NULL backlink to the scope, so the

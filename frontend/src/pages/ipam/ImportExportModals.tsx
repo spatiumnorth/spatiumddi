@@ -565,9 +565,11 @@ export function AddressImportModal({
                   address, hostname, mac_address, description, status, tags
                 </code>
                 <p className="mt-2">
-                  <strong>address</strong> (or <strong>ip</strong>) is required;
-                  anything else is optional. Unrecognised columns become custom
-                  fields. All rows must fall within {subnet.network}.
+                  <strong>address</strong> (or <strong>ip</strong>) is required;{" "}
+                  <strong>tags</strong> is a JSON object such as{" "}
+                  {'{"role":"printer"}'}; anything else is optional.
+                  Unrecognised columns become custom fields. All rows must fall
+                  within {subnet.network}.
                 </p>
               </div>
               <div>
