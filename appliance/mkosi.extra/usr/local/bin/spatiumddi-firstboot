@@ -1402,14 +1402,14 @@ ${API_SIZING_YAML}
       autoscaling:
         enabled: false
       # The DNS / DHCP agent pre-shared keys are NOT set in api.env: the chart
-      # injects DNS_AGENT_KEY / DHCP_AGENT_KEY into api AND worker itself
-      # (#4648), from dnsAgents.agentKey.value / dhcpAgents.agentKey.value, and
+      # injects DNS_AGENT_KEY / DHCP_AGENT_KEY into api AND worker itself,
+      # from dnsAgents.agentKey.value / dhcpAgents.agentKey.value, and
       # a name listed in env too is a duplicate env entry that the k3s helm
       # controller's server-side apply refuses (the api is never created). One
       # source: /etc/spatiumddi/.env. Those values, and api.env's LG_AGENT_KEY
       # (it feeds settings.lg_agent_key, which the supervisor ships in its
       # heartbeat role-assignment so the running collector DaemonSet gets the
-      # matching client-side key, issue #576), are in the
+      # matching client-side key), are in the
       # spatium-control-agent-keys Secret rendered ahead of this CR, not here.
       serviceAccount:
         enabled: true

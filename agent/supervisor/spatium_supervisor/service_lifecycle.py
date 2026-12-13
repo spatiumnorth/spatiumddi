@@ -658,7 +658,9 @@ def shared_chart_hold_refusal(hold: dict[str, str] | None) -> str | None:
     target = str(hold.get("target_version") or "")
     # #3026 — not a string compare: a nightly run's target is its release
     # tag, which never equals the slot's ``0.0.0-nightly-…+<sha>``.
-    if not appliance_state.installed_is_target(appliance_state.read_installed_version(), target):
+    if not appliance_state.installed_is_target(
+        appliance_state.read_installed_version(), target
+    ):
         return None
     if not hold.get("run_id"):
         others = hold.get("from_tag") or "another version"
