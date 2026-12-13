@@ -487,7 +487,7 @@ Every open issue is on the public org project **[SpatiumDDI](https://github.com/
 
 | What | Where | Values |
 |---|---|---|
-| Release scope | milestone | 1.0.0 ships in drops: `1.0.0-beta.4` (4 Nov), `1.0.0-beta.5` (7 Nov, feature freeze), `1.0.0-rc.1` (10 Nov, code freeze), then `rc.N` until a clean soak. Until rc.1 every new bug and QA / Academy finding, P0 to P3, goes on the open drop with the earliest due date; from rc.1, P0 and P1 go on the current rc and P2 and P3 on `1.0.1`. The plain `1.0.0` milestone holds only the tracking issues. A feature is in only when a maintainer adds a milestone. The ship criteria are in [#1181](https://github.com/spatiumnorth/spatiumddi/issues/1181) |
+| Release scope | milestone | 1.0.0 shipped 20 Nov. While 1.1.0 is in its release candidates, a new **P0 or P1** bug goes on `1.1.0`, a new **P2 or P3** bug on `1.1.1` (branch `release/1.1.1`), and a **feature** on `1.2.0`; once 1.1.0 ships, P0 and P1 go on `1.1.1` as well. When the priority is not clear, leave the milestone unset and triage sets it. A feature is in only when a maintainer adds a milestone. Each release's work is on its `release/X.Y.Z` branch (see Release branches below) |
 | Urgency | project field **Priority** | **P0** data loss, a security hole, wrong DNS / DHCP / IPAM answers, or an install or upgrade that never converges · **P1** fix before the release, or move it out with a reason · **P2** may slip to a patch release · **P3** polish |
 | Where it was found | label | `source:qa` (the ddi-pg proving ground) · `source:academy` (building the Academy course) · `source:community` |
 | State | project field **Status** | Triage → Backlog or Todo → In progress → In review → Done. The project's workflows move most of these |
@@ -505,7 +505,7 @@ The QA loop (`spatiumnorth/ddi-pg`) reads two things from issues, and both are e
 **Release branches ([#3948](https://github.com/spatiumnorth/spatiumddi/issues/3948)).** While `main` is frozen for a release candidate, the next releases' work goes on long-lived `release/X.Y.Z` branches (`release/1.0.1`, `release/1.1.0`): an issue on milestone X.Y.Z gets its `issue-NNN` branch and its PR off `release/X.Y.Z`, CI runs as for `main`, and the PR takes milestone X.Y.Z by itself. Tags stay on `main`: a release branch is squash-merged into `main` through a PR (`protect-main` requires linear history) once the release before it ships, and the release is tagged on that commit. Merge `main` into the release branches after each rc fix, and `release/1.0.1` into `release/1.1.0`; re-point `down_revision` when a merge brings migrations from both sides. `docs/DEVELOPMENT.md` §12 has the details.
 
 ```bash
-gh issue list --milestone 1.0.0-beta.4                  # the current drop
+gh issue list --milestone 1.1.0                         # the release in candidates
 gh project item-list 2 --owner spatiumnorth --limit 500 --format json \
   --jq '.items[] | select(.priority=="P0" and .status!="Done") | "#\(.content.number) \(.status) \(.content.title)"'
 ```
