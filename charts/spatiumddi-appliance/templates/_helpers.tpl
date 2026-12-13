@@ -129,9 +129,54 @@ liveness, so a daemon that never listens is still restarted, once the budget
 {{- define "spatiumddi-appliance.dnsStartupProbe" -}}
 {{- $p := (.Values.dns | default dict).startupProbe | default dict -}}
 startupProbe:
-  tcpSocket:
-    port: 53
+  exec:
+    command: ["sh", "-c", "if [ -x /usr/local/bin/spatium-dns-ready ]; then exec /usr/local/bin/spatium-dns-ready startup; fi; test -f /var/lib/spatium-dns-agent/.ready && dig +time=2 +tries=1 @127.0.0.1 -p 53 . NS >/dev/null"]
   periodSeconds: {{ $p.periodSeconds | default 10 }}
   failureThreshold: {{ $p.failureThreshold | default 360 }}
-  timeoutSeconds: {{ $p.timeoutSeconds | default 1 }}
+  timeoutSeconds: {{ $p.timeoutSeconds | default 5 }}
+{{- end -}}
+
+{{/*
+#5596 — the DNS serving container's readiness probe: ``spatium-dns-ready``
+(shipped in every DNS agent image) needs the agent's ``.ready`` marker, which
+is cleared at agent start and stamped only after this boot's first successful
+apply (BIND9: once named also serves its RPZ policy zones), AND a correct
+reply from the daemon, read from dig's status line (dig exits 0 on SERVFAIL).
+*/}}
+{{- define "spatiumddi-appliance.dnsReadinessProbe" -}}
+{{- $p := (.Values.dns | default dict).readinessProbe | default dict -}}
+readinessProbe:
+  exec:
+    command: ["sh", "-c", "if [ -x /usr/local/bin/spatium-dns-ready ]; then exec /usr/local/bin/spatium-dns-ready ready; fi; test -f /var/lib/spatium-dns-agent/.ready && dig +time=2 +tries=1 @127.0.0.1 -p 53 . NS >/dev/null"]
+  initialDelaySeconds: {{ $p.initialDelaySeconds | default 5 }}
+  periodSeconds: {{ $p.periodSeconds | default 10 }}
+  failureThreshold: {{ $p.failureThreshold | default 3 }}
+  timeoutSeconds: {{ $p.timeoutSeconds | default 5 }}
+{{- end -}}
+
+{{/*
+#5596 — preStop sleep (``dns.preStopSleepSeconds``, default 25, 0 disables) so
+the pod keeps answering while endpoint removal propagates; SIGTERM then makes
+the agent stop the daemon cleanly inside the rest of the grace period.
+*/}}
+{{- define "spatiumddi-appliance.dnsLifecycle" -}}
+{{- $d := .Values.dns | default dict -}}
+{{- $n := 25 -}}
+{{- if hasKey $d "preStopSleepSeconds" -}}{{- $n = int $d.preStopSleepSeconds -}}{{- end -}}
+{{- if gt $n 0 -}}
+lifecycle:
+  preStop:
+    exec:
+      command: ["sleep", {{ $n | quote }}]
+{{- end -}}
+{{- end -}}
+
+{{- define "spatiumddi-appliance.dnsGraceSeconds" -}}
+{{- $d := .Values.dns | default dict -}}
+{{- if hasKey $d "terminationGracePeriodSeconds" -}}{{ int $d.terminationGracePeriodSeconds }}{{- else -}}60{{- end -}}
+{{- end -}}
+
+{{- define "spatiumddi-appliance.dnsMinReadySeconds" -}}
+{{- $d := .Values.dns | default dict -}}
+{{- if hasKey $d "minReadySeconds" -}}{{ int $d.minReadySeconds }}{{- else -}}15{{- end -}}
 {{- end -}}

@@ -27,7 +27,7 @@ from .metrics import MetricsPoller
 from .oom_watch import STABLE_SECONDS, OomWatch, cgroup_memory_limit_bytes, is_oom_status
 from .query_log_shipper import QueryLogShipper
 from .spool import SpoolManager
-from .sync import SyncLoop
+from .sync import SyncLoop, clear_ready_marker
 
 log = structlog.get_logger(__name__)
 
@@ -101,11 +101,29 @@ def _select_driver(cfg: AgentConfig) -> DriverBase:
     raise RuntimeError(f"Unknown driver: {cfg.driver}")
 
 
+#: How long, after a stop request, the exit waits for the sync thread to
+#: finish whatever apply it is in the middle of (a render, the directory swap,
+#: the fallback cache write). A thread parked in the control-plane long-poll
+#: does not count: it holds nothing and is simply left behind. Well inside the
+#: charts' 60 s grace period even after the preStop sleep.
+QUIESCE_SECONDS = 20.0
+
+
+def _idle_wait(stopping: threading.Event, seconds: float) -> bool:
+    """The main loop's tick: sleeps ``seconds``, or returns at once when a stop
+    was requested (the signal handler only sets the event, it never raises)."""
+    return stopping.wait(seconds)
+
+
 def run(cfg: AgentConfig) -> int:
     # Every start, so it cannot scroll out of view (#1220).
     tls_warning = cfg.tls_warning()
     if tls_warning:
         log.warning("control_plane_tls", detail=tls_warning)
+
+    # #5596 — readiness is this boot's claim: drop the previous run's marker
+    # before anything can start the daemon (a hostPath state dir keeps it).
+    clear_ready_marker(cfg.state_dir)
 
     # Bootstrap / token
     _agent_id, token = ensure_token(cfg)
@@ -252,7 +270,7 @@ def run(cfg: AgentConfig) -> int:
     waiting = False
     waiting_ticks = 0
     while not stopping.is_set():
-        time.sleep(1.0)
+        _idle_wait(stopping, 1.0)
         # A stop requested during the tick (SIGTERM / SIGINT: a DaemonSet
         # rollout, a scale-down, an operator) has already stopped every
         # worker thread through ``_sig`` and may have taken the daemon with
@@ -263,6 +281,10 @@ def run(cfg: AgentConfig) -> int:
         # with exit 2 and a dns_agent_thread_died in its log).
         if stopping.is_set():
             break
+        # #5596 — an applied boot whose serving check timed out keeps trying
+        # here, so a control plane that is down (no further apply to retry on)
+        # does not leave a pod that serves from its cache NotReady for ever.
+        syncer.retry_ready_marker()
         # #1402 — no verdict while the driver restarts its own daemon (PowerDNS
         # re-reading a changed pdns.conf): mid-restart the old daemon is gone
         # while ``daemon_pid`` still names it, then ``daemon_pid`` is cleared
@@ -359,6 +381,22 @@ def run(cfg: AgentConfig) -> int:
             return 2
 
     syncer.note_orderly_exit()
+    # #5596 — a requested stop does NOT stop the daemon. named / pdns / dotnet
+    # stop answering within ~0.3 s of a stop request, but the pod stays the
+    # Service endpoint (and MetalLB keeps the address) until the CONTAINER
+    # exits, 1.5-3 s later: every restart then lost queries in that gap. So
+    # the agent exits promptly and the daemon keeps answering until the
+    # container is torn down. tini (no -g) signals only its child, the agent
+    # (the entrypoint execs it); the daemon is the agent's child and is never
+    # signalled. Its state is safe: zones are re-rendered from the bundle and
+    # DDNS journals survive a kill. ``stop_daemon`` stays on the drivers for
+    # any other caller.
+    #
+    # The one thing the exit does wait for: an apply already in progress on the
+    # sync thread (it is a daemon thread, killed with the process), so a render,
+    # the directory swap or the fallback cache write (#882, non-negotiable #5)
+    # is never cut in half. A long-poll in flight is not waited for.
+    syncer.wait_quiescent(threads[0], QUIESCE_SECONDS)
     log.info("dns_agent_exiting")
     return 0
 
