@@ -39,7 +39,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, select
 
 from app.api.deps import DB, CurrentUser
-from app.api.stepup import require_operator_stepup
+from app.api.stepup import refuse_api_token_auth, require_operator_stepup
 from app.config import settings
 from app.core.permissions import (
     is_effective_superadmin,
@@ -53,7 +53,12 @@ from app.models.auth import APIToken, User
 from app.models.dns import DNSZone
 from app.models.ipam import Subnet
 from app.models.tenant import Tenant
-from app.services.api_token_scopes import validate_resource_grant_shape, validate_scopes
+from app.services import secret_rotation
+from app.services.api_token_scopes import (
+    token_write,
+    validate_resource_grant_shape,
+    validate_scopes,
+)
 
 router = APIRouter()
 
@@ -143,6 +148,17 @@ class ApiTokenResponse(BaseModel):
     last_used_at: datetime | None
     is_active: bool
     created_at: datetime
+    # Scheduled rotation (#4738). Dates, ids and flags only.
+    rotation_days: int | None = None
+    rotation_overlap_days: int = 7
+    rotated_at: datetime | None = None
+    next_rotation_at: datetime | None = None
+    # Set once this token has been rotated: the token that replaced it. The
+    # old token keeps working until ``expires_at`` (the overlap cutoff).
+    successor_token_id: uuid.UUID | None = None
+    # A scheduled rotation issued a successor its owner has not collected;
+    # POST /{id}/successor/reveal hands it over once.
+    successor_pickup_pending: bool = False
 
     model_config = {"from_attributes": True}
 
@@ -622,6 +638,199 @@ async def update_token(
     await db.commit()
     await db.refresh(token)
     return await _with_owner(db, token)
+
+
+# ── Rotation (#4738) ───────────────────────────────────────────────────────
+
+
+class RotationPolicyWrite(BaseModel):
+    # ``None`` turns scheduled rotation off (the default).
+    rotation_days: int | None = Field(
+        None, ge=secret_rotation.MIN_ROTATION_DAYS, le=secret_rotation.MAX_ROTATION_DAYS
+    )
+    overlap_days: int = Field(
+        7, ge=secret_rotation.MIN_OVERLAP_DAYS, le=secret_rotation.MAX_OVERLAP_DAYS
+    )
+
+
+class RotateBody(BaseModel):
+    overlap_days: int | None = Field(
+        None, ge=secret_rotation.MIN_OVERLAP_DAYS, le=secret_rotation.MAX_OVERLAP_DAYS
+    )
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
+
+
+class RevealBody(BaseModel):
+    stepup_password: str | None = None
+    stepup_totp_code: str | None = None
+
+
+async def _require_own(token_id: uuid.UUID, db: DB, current_user: CurrentUser) -> APIToken:
+    """The caller's OWN token, superadmin or not (#4738).
+
+    Rotate-now and pickup hand back a working raw token. Tokens are only ever
+    created for oneself, so letting a superadmin do this on someone else's
+    token would mint a credential that acts as that user.
+    """
+    token = await db.get(APIToken, token_id)
+    if token is None or token.user_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Token not found")
+    return token
+
+
+async def _created_response(db: DB, token: APIToken, raw: str) -> dict:
+    row = await _with_owner(db, token)
+    return {**row.model_dump(), "token": raw}
+
+
+@router.put("/{token_id}/rotation-policy", response_model=ApiTokenResponse)
+async def set_rotation_policy(
+    token_id: uuid.UUID, body: RotationPolicyWrite, db: DB, current_user: CurrentUser
+) -> ApiTokenResponse:
+    """Turn scheduled rotation on / off for one token. Needs no step-up:
+    rotating more often only shortens a credential's life."""
+    token = await _require_owned(token_id, db, current_user)
+    if token.successor_token_id is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This token has already been rotated; set the policy on its successor.",
+        )
+    old = {
+        "rotation_days": token.rotation_days,
+        "rotation_overlap_days": token.rotation_overlap_days,
+    }
+    token.rotation_days = body.rotation_days
+    token.rotation_overlap_days = body.overlap_days
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            user_display_name=current_user.display_name,
+            auth_source=current_user.auth_source,
+            action="update",
+            resource_type="api_token",
+            resource_id=str(token.id),
+            resource_display=token.name,
+            result="success",
+            changed_fields=["rotation_days", "rotation_overlap_days"],
+            old_value=old,
+            new_value={
+                "rotation_days": body.rotation_days,
+                "rotation_overlap_days": body.overlap_days,
+            },
+        )
+    )
+    await db.commit()
+    await db.refresh(token)
+    return await _with_owner(db, token)
+
+
+@router.post("/{token_id}/rotate", response_model=ApiTokenCreateResponse, status_code=201)
+@token_write("Mints a successor token and schedules the old one's retirement.")
+async def rotate_token_now(
+    token_id: uuid.UUID, body: RotateBody, db: DB, current_user: CurrentUser
+) -> dict:
+    """Issue a successor now. The successor's raw value is in the response,
+    once. The old token keeps authenticating until the end of the overlap
+    window (its ``expires_at`` moves to then), so a consumer can switch
+    without an outage."""
+    token = await _require_own(token_id, db, current_user)
+    method = await require_operator_stepup(
+        db,
+        current_user,
+        password=body.stepup_password,
+        totp_code=body.stepup_totp_code,
+        action="rotate",
+        resource_type="api_token",
+        resource_id=str(token.id),
+        resource_display=token.name,
+    )
+    # Lock the row so two concurrent rotates cannot both issue a successor.
+    locked = (
+        await db.execute(
+            select(APIToken)
+            .where(APIToken.id == token.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    try:
+        successor, raw = await secret_rotation.rotate_api_token(
+            db, locked, overlap_days=body.overlap_days, escrow=False
+        )
+    except secret_rotation.RotationRefused as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    audit_value = secret_rotation.token_rotation_audit_value(locked, successor, trigger="manual")
+    audit_value["stepup_method"] = method
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            user_display_name=current_user.display_name,
+            auth_source=current_user.auth_source,
+            action="rotate",
+            resource_type="api_token",
+            resource_id=str(locked.id),
+            resource_display=locked.name,
+            result="success",
+            new_value=audit_value,
+        )
+    )
+    await db.commit()
+    await db.refresh(successor)
+    return await _created_response(db, successor, raw)
+
+
+@router.post("/{token_id}/successor/reveal", response_model=ApiTokenCreateResponse)
+@token_write("Hands over a newly minted secret; API-token callers are refused (403).")
+async def reveal_successor(
+    request: Request, token_id: uuid.UUID, body: RevealBody, db: DB, current_user: CurrentUser
+) -> dict:
+    """Collect the successor a scheduled rotation issued — once. Needs the
+    owner's step-up, so a stolen (old) token cannot mint its own replacement."""
+    refuse_api_token_auth(request)
+    token = await _require_own(token_id, db, current_user)
+    method = await require_operator_stepup(
+        db,
+        current_user,
+        password=body.stepup_password,
+        totp_code=body.stepup_totp_code,
+        action="reveal",
+        resource_type="api_token",
+        resource_id=str(token.id),
+        resource_display=token.name,
+    )
+    locked = (
+        await db.execute(
+            select(APIToken)
+            .where(APIToken.id == token.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one()
+    try:
+        successor, raw = await secret_rotation.reveal_token_successor(db, locked)
+    except secret_rotation.RotationRefused as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            user_display_name=current_user.display_name,
+            auth_source=current_user.auth_source,
+            action="reveal",
+            resource_type="api_token",
+            resource_id=str(locked.id),
+            resource_display=locked.name,
+            result="success",
+            new_value={
+                "successor_id": str(successor.id),
+                "successor_prefix": successor.prefix,
+                "stepup_method": method,
+            },
+        )
+    )
+    await db.commit()
+    await db.refresh(successor)
+    return await _created_response(db, successor, raw)
 
 
 @router.delete("/{token_id}", status_code=204)
