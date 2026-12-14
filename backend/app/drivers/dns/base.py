@@ -16,7 +16,7 @@ import hashlib
 import json
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any, Literal
 
@@ -173,6 +173,20 @@ class DNSSECPolicyData:
     nsec3_iterations: int = 0
     nsec3_salt_length: int = 0
     nsec3_optout: bool = False
+    # The knobs beyond the above that the operator set (#3573): ``key_mode``
+    # / ``csk_lifetime_days`` for a CSK policy, plus each timing / CDS knob in
+    # force. Only keys in force are present, so an untouched policy renders
+    # (and hashes) as before.
+    knobs: dict[str, Any] = field(default_factory=dict)
+
+
+def _policy_payload(p: DNSSECPolicyData) -> dict[str, Any]:
+    """``asdict`` with an empty ``knobs`` left out, so a policy that sets none
+    hashes as it did before the field existed."""
+    d = asdict(p)
+    if not d["knobs"]:
+        del d["knobs"]
+    return d
 
 
 @dataclass(frozen=True)
@@ -356,7 +370,7 @@ class ConfigBundle:
                 }
                 for b in self.blocklists
             ],
-            "dnssec_policies": [asdict(p) for p in self.dnssec_policies],
+            "dnssec_policies": [_policy_payload(p) for p in self.dnssec_policies],
         }
         blob = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
         return "sha256:" + hashlib.sha256(blob).hexdigest()

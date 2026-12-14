@@ -62,6 +62,7 @@ _PASS = "exclude-secrets-passphrase"
 # Columns whose NAME looks like a secret but whose content is not one. Each
 # needs a reason; anything else matching the pattern must be scrubbed.
 _NOT_SECRETS: dict[tuple[str, str], str] = {
+    ("dnssec_policy", "key_mode"): "signing-key layout, split or csk; no key material",
     ("acme_http_challenge", "token"): "HTTP-01 token, served publicly by design",
     ("acme_http_challenge", "key_authorization"): "HTTP-01 response, served publicly",
     ("appliance", "public_key_der"): "public key",
