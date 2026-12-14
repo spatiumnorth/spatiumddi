@@ -285,7 +285,7 @@ class TsigKey:
 class BlocklistEntry:
     domain: str
     action: str  # block | redirect | nxdomain
-    block_mode: str  # nxdomain | sinkhole (``refused`` retired in #2124)
+    block_mode: str  # nxdomain | sinkhole | nodata | drop (``refused`` retired in #2124; the last two are a list's rpz_policy, #3575)
     sinkhole_ip: str | None
     target: str | None
     is_wildcard: bool
