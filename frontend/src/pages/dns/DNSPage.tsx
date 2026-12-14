@@ -88,6 +88,7 @@ import { TagFilterChips } from "@/components/TagFilterChips";
 import { PropagationCheckModal } from "./PropagationCheckModal";
 import { SimulateModal } from "./SimulateModal";
 import { BlocklistCatalogModal } from "./BlocklistCatalogModal";
+import { ContentFilterModal } from "./ContentFilterModal";
 import { DnsMemoryBanner } from "./DnsMemoryBanner";
 import { DelegationModal } from "./DelegationModal";
 import { ScheduleChangeModal, ScheduledChangesPanel } from "./ScheduledChanges";
@@ -12789,6 +12790,9 @@ export function BlocklistsTab({ group }: { group: DNSServerGroup }) {
   const [selected, setSelected] = useState<DNSBlockList | null>(null);
   const [showCreate, setShowCreate] = useState(false);
   const [showCatalog, setShowCatalog] = useState(false);
+  const [showServices, setShowServices] = useState(false);
+  const { enabled: moduleOn } = useFeatureModules();
+  const contentFilterOn = moduleOn("dns.content_filtering");
   const [editList, setEditList] = useState<DNSBlockList | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<DNSBlockList | null>(null);
   // #876 — per-view scoping. Editing which views a list applies to is a
@@ -13111,6 +13115,16 @@ export function BlocklistsTab({ group }: { group: DNSServerGroup }) {
           >
             <Sparkles className="h-3 w-3" /> Browse Catalog
           </button>
+          {contentFilterOn && (
+            <button
+              className="flex items-center gap-1 rounded-md border px-2 py-1 text-xs hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
+              onClick={() => setShowServices(true)}
+              title="Block whole services (YouTube, TikTok, gaming, …) on a blocklist"
+              {...permissionGate(isSuperadmin, NEEDS_SUPERADMIN)}
+            >
+              <Shield className="h-3 w-3" /> Services
+            </button>
+          )}
           <button
             className="flex items-center gap-1 rounded-md bg-primary px-2 py-1 text-xs text-primary-foreground hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-50"
             onClick={() => setShowCreate(true)}
@@ -13141,6 +13155,9 @@ export function BlocklistsTab({ group }: { group: DNSServerGroup }) {
       )}
       {showCatalog && (
         <BlocklistCatalogModal onClose={() => setShowCatalog(false)} />
+      )}
+      {showServices && (
+        <ContentFilterModal onClose={() => setShowServices(false)} />
       )}
 
       {/* Bulk-action toolbar — only visible when at least one row is

@@ -407,6 +407,28 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         description="One-shot import from BIND9 / Windows DNS / PowerDNS into SpatiumDDI's native zones + records. Run it from Administration → Import → DNS; each source asks for its own credentials or file upload.",
         requires=("core.dns",),
     ),
+    # Per-service content filtering (#3298): YouTube / TikTok / gaming ...
+    # toggles that materialise as ordinary blocklist entries. Default-OFF:
+    # the service domain lists come from an OPTIONAL runtime fetch of
+    # AdGuard's HostlistsRegistry (an outbound call, docs/PRIVACY.md), and
+    # a domain-specific policy surface most installs will not use.
+    ModuleSpec(
+        id="dns.content_filtering",
+        label="Content filtering",
+        group="DNS",
+        description=(
+            "Per-service blocking on the DNS Blocklists page — pick YouTube, "
+            "TikTok, Roblox, Discord and so on from a grouped toggle grid and "
+            "the services' domains are kept in a blocklist you scope to DNS "
+            "views or server groups. The service lists come from AdGuard's "
+            "HostlistsRegistry (GPL-3.0), downloaded at runtime and never "
+            "bundled; that download is a separate opt-in inside the page, off "
+            "until you turn it on. No new enforcement path: it renders "
+            "through the existing RPZ blocklists."
+        ),
+        default_enabled=False,
+        requires=("core.dns",),
+    ),
     # Dynamic-update (RFC 2136) ACLs on zones (issue #641). Lets an
     # operator authorize third-party DDNS writers (an AD DC, a DHCP
     # server registering A/PTR) to a managed zone by TSIG key or source

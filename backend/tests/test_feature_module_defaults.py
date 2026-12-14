@@ -79,6 +79,7 @@ EXPECTED_DEFAULTS: dict[str, bool] = {
     "tools.wake_scheduler": False,
     # ── DNS ─────────────────────────────────────────────────────────
     "dns.import": True,
+    "dns.content_filtering": False,
     "dns.dynamic_update_acl": True,
     # ── DHCP ────────────────────────────────────────────────────────
     "dhcp.import": True,
