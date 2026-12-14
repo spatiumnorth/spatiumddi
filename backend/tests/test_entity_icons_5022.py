@@ -510,8 +510,9 @@ async def test_record_icon_create_update_clear_is_display_only(
     assert r.json()["icon"] is None
     assert await _ops(db_session) > ops
     last = (await _audit(db_session, "dns_record", rid))[-1]
-    assert last.old_value == {"icon": "mdi:server"}
-    assert last.new_value == {"icon": None}
+    # #883: an update audits the old and new value of every changed field
+    assert last.old_value == {"icon": "mdi:server", "value": "10.150.9.9"}
+    assert last.new_value == {"icon": None, "value": "10.150.9.10"}
 
     bad = await client.put(_rec_url(world, rid), headers=h, json={"icon": "mdi:nonsense"})
     assert bad.status_code == 422
