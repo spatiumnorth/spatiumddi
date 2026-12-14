@@ -5,7 +5,7 @@ Adds nullable ``rpz_policy`` / ``rpz_ede`` / ``rpz_log`` /
 stored list renders exactly as before.
 
 Revision ID: b7e2d4a9c615
-Revises: e6b1d8a47c25
+Revises: d4a8c27e91f3
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision: str = "b7e2d4a9c615"
-down_revision: str | None = "e6b1d8a47c25"
+down_revision: str | None = "d4a8c27e91f3"
 branch_labels: str | None = None
 depends_on: str | None = None
 

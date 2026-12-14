@@ -116,6 +116,13 @@ class Operation:
     # (e.g. archiving your own chat session) that gate on ownership
     # inside their own apply rather than on a coarse RBAC permission.
     required_permission: tuple[str, str] | None = None
+    # The ``(action, resource_type)`` an approval policy is written against,
+    # when that is not the RBAC pair above (#717): a bulk delete is authorised
+    # by ``delete`` on ``ip_address`` but gated by a ``bulk_delete`` policy, so
+    # an operator can require approval for the bulk path (or past a row count)
+    # without also gating every single delete. ``None`` keeps
+    # ``required_permission`` as the policy key.
+    approval_key: tuple[str, str] | None = None
     # Types on which a grant of ``required_permission``'s action ALSO passes
     # ``enforce_operation_permission`` when it is scoped to one instance, the
     # way the REST twin's router gate admits a subnet-scoped writer or an
@@ -5767,9 +5774,13 @@ async def _preview_toggle_firewall_policy(
 async def _apply_toggle_firewall_policy(
     db: AsyncSession, user: User, args: ToggleFirewallPolicyArgs
 ) -> dict[str, Any]:
+    from app.core.agent_wake import HOSTCONFIG_ALL, publish_wake  # noqa: PLC0415
     from app.models.audit import AuditLog  # noqa: PLC0415
     from app.models.firewall import FirewallPolicy  # noqa: PLC0415
-    from app.services.appliance.firewall_merge import reset_policy_cache  # noqa: PLC0415
+    from app.services.appliance.firewall_merge import (  # noqa: PLC0415
+        bump_policy_generation,
+        reset_policy_cache,
+    )
 
     # SECURITY (#400, C2): RBAC backstop — the fleet-firewall routes
     # gate on require_permission("admin", "appliance").
@@ -5795,6 +5806,8 @@ async def _apply_toggle_firewall_policy(
     )
     await db.commit()
     reset_policy_cache()
+    await bump_policy_generation()
+    await publish_wake(HOSTCONFIG_ALL)
     return {"policy_id": str(p.id), "name": p.name, "enabled": p.enabled}
 
 

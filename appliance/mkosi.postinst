@@ -282,6 +282,9 @@ cat > "$BUILDROOT/usr/lib/tmpfiles.d/spatium-release-state.conf" <<'EOF'
 d /var/lib/spatiumddi/release-state 1770 root 2770 - -
 z /var/lib/spatiumddi/release-state/slot-upgrade-pending.state 0660 root 2770 - -
 z /var/lib/spatiumddi/release-state/slot-upgrade.progress 0660 root 2770 - -
+# #5486 — the install-time key sidecar was root:root 0600 before the fix, which
+# the supervisor cannot read; re-mode one an upgraded appliance still holds.
+z /var/lib/spatiumddi/release-state/ssh-install-keys 0640 root 2770 - -
 EOF
 
 # ── Hardening (subset of APPLIANCE.md §7 — full pass in Phase 1.x) ────────────

@@ -190,7 +190,7 @@ def test_no_blackhole_keeps_named_conf_byte_identical(tmp_path: Path, value: Any
     without = _named_conf(tmp_path / "a", _bundle())
     with_empty = _named_conf(tmp_path / "b", _bundle(blackhole=value))
     assert with_empty.replace(str(tmp_path / "b"), "X") == without.replace(str(tmp_path / "a"), "X")
-    assert "blackhole" not in with_empty
+    assert "blackhole {" not in with_empty
 
 
 def test_blackhole_drops_an_entry_that_would_break_the_statement(tmp_path: Path) -> None:

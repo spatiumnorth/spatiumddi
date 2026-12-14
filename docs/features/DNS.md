@@ -118,6 +118,8 @@ Groups:
 
 A server may belong to only one group but may have **multiple roles** (e.g., both authoritative and recursive).
 
+For an agent-managed server (BIND9 / PowerDNS / Technitium agent) the roles are **reported by the agent** (`AGENT_ROLES`, default `authoritative`) at registration and are read-only: the Edit dialog shows them with a hint, and `PUT …/servers/{id}` answers 422 for a `roles` value that differs from the stored one (an unchanged value is accepted, so a GET body can be sent back). They are informational and drive no rendering: recursion is decided by the group's recursive setting and the options' recursion switch. Agentless drivers (Windows, cloud, `technitium_api`) have no agent to report them, so the operator-set value stays editable there (#5336).
+
 ### Moving a server between groups (#934)
 
 An auto-registered agent lands in the group its `AGENT_GROUP` names, or in
@@ -3718,6 +3720,13 @@ optional `group_id`, each row names the server that logged it, and the
 analytics roll up across the selection. The selection is always narrowed
 to the servers the caller may read. See
 [`OBSERVABILITY.md` §4½](../OBSERVABILITY.md).
+
+`/logs/dns-queries/analytics` also takes the grid's `q`, `qtype`,
+`client_ip` (an address, a prefix or a CIDR), `view` and `rcode`
+filters (issue #4072). Omitted, it rolls up the whole window as before.
+The analytics strip's **Analytics follow filters** checkbox sends them;
+it is off by default, remembered for the browser session, and the strip
+header names the filters it is showing.
 
 ### 21.5 Filtering by view, and exporting the log (issues #4170, #4171)
 

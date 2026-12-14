@@ -2167,16 +2167,17 @@ export const ipamApi = {
     api
       .get<SubnetAlias[]>(`/ipam/subnets/${subnetId}/aliases`)
       .then((r) => r.data),
+  // #717: returns the FULL axios response (may be 202 queued-for-approval,
+  // a ``ChangeRequestQueued`` body instead of the counts). Do NOT add
+  // ``.then((r) => r.data)``; pass the response to ``handleApprovalQueued``.
   bulkDeleteAddresses: (data: { ip_ids: string[]; permanent?: boolean }) =>
-    api
-      .post<{
-        deleted_count: number;
-        not_found: string[];
-        skipped: string[];
-        /** Per-row reason for skips that are not system rows (#1714). */
-        skipped_reasons?: Record<string, string>;
-      }>(`/ipam/addresses/bulk-delete`, data)
-      .then((r) => r.data),
+    api.post<{
+      deleted_count: number;
+      not_found: string[];
+      skipped: string[];
+      /** Per-row reason for skips that are not system rows (#1714). */
+      skipped_reasons?: Record<string, string>;
+    }>(`/ipam/addresses/bulk-delete`, data),
   bulkEditAddresses: (data: {
     ip_ids: string[];
     changes: {
@@ -2687,7 +2688,7 @@ export const ipamIoApi = {
         } catch {
           // body wasn't JSON — fall back to the raw text
         }
-        throw new Error(detail);
+        throw Object.assign(new Error(detail), { cause: err });
       }
       throw err;
     }
@@ -3174,7 +3175,7 @@ export const auditApi = {
         } catch {
           // body wasn't JSON — fall back to the raw text
         }
-        throw new Error(detail);
+        throw Object.assign(new Error(detail), { cause: err });
       }
       throw err;
     }
@@ -6191,6 +6192,7 @@ export interface DNSServer {
   host: string;
   port: number;
   api_port: number | null;
+  /** Reported by the server's agent (#5336): read-only unless `is_agentless`. */
   roles: string[];
   status: string;
   /** User-controlled pause. When false, health sweeps, the bi-directional
@@ -9857,6 +9859,28 @@ export interface DHCPScopeServingServer {
   reconcile_owner: boolean;
 }
 
+/** One system serving a subnet in a #4724 dual-served finding. */
+export interface DHCPDualServedSide {
+  kind: "group_scope" | "windows_scope" | "firewall_leases";
+  system: string;
+  name: string;
+  id: string;
+  group_id: string | null;
+  ranges: { start: string; end: string }[] | null;
+  /** True for a firewall: the range is the span of its leased addresses. */
+  ranges_inferred: boolean;
+  failover_pair_with: string[];
+}
+
+export interface DHCPDualServedSubnet {
+  subnet_id: string;
+  network: string;
+  /** range_overlap: both can hand out the same address. */
+  severity: "range_overlap" | "prefix_overlap";
+  sides: DHCPDualServedSide[];
+  conflicts: { kind: string; a: string; b: string }[];
+}
+
 export interface DHCPScopeServing {
   scope_id: string | null;
   cidr: string;
@@ -10291,6 +10315,12 @@ export const dhcpApi = {
   getGroupFailover: (id: string) =>
     api
       .get<DHCPGroupFailover>(`/dhcp/server-groups/${id}/failover`)
+      .then((r) => r.data),
+  // #4724 — the subnet's dual-served finding, or null when one system
+  // serves it. Permissioned on subnet read.
+  getSubnetDualServed: (subnetId: string) =>
+    api
+      .get<DHCPDualServedSubnet | null>(`/dhcp/subnets/${subnetId}/dual-served`)
       .then((r) => r.data),
   getScopeFailover: (scopeId: string) =>
     api
@@ -11690,6 +11720,13 @@ export interface DNSQueryAnalyticsRow {
 export interface DNSQueryAnalyticsRequest extends AgentLogScope {
   since?: string | null;
   until?: string | null;
+  /** Optional narrowing, same meaning as on the grid request (#4072). */
+  q?: string | null;
+  qtype?: string | null;
+  client_ip?: string | null;
+  view?: string | null;
+  rcode?: string | null;
+  answer_source?: string | null;
   limit?: number;
 }
 
@@ -14113,6 +14150,16 @@ export interface MetalLBBgpAdvertisement {
   aggregation_length?: number | null;
 }
 
+// #1261 — opt-in synchronous Postgres replication. `instances` is the
+// settled control-plane member count (read-only; not sent on PUT).
+export interface PostgresSynchronousConfig {
+  enabled: boolean;
+  method: "any" | "first";
+  number: number;
+  data_durability: "required" | "preferred";
+  instances?: number;
+}
+
 // #272 Phase 7c — cluster-wide MetalLB / control-plane-VIP config.
 export interface MetalLBConfig {
   enabled: boolean;
@@ -15027,6 +15074,19 @@ export const applianceApprovalApi = {
   getMetalLBConfig: () =>
     api
       .get<MetalLBConfig>("/appliance/fleet/control-plane/metallb")
+      .then((r) => r.data),
+  getPostgresSynchronous: () =>
+    api
+      .get<PostgresSynchronousConfig>(
+        "/appliance/fleet/control-plane/postgres-synchronous",
+      )
+      .then((r) => r.data),
+  setPostgresSynchronous: (body: PostgresSynchronousConfig) =>
+    api
+      .put<PostgresSynchronousConfig>(
+        "/appliance/fleet/control-plane/postgres-synchronous",
+        body,
+      )
       .then((r) => r.data),
   setMetalLBConfig: (body: MetalLBConfig) =>
     api
