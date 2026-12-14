@@ -205,7 +205,9 @@ function PopulateFromDnsModal({
                     <span>Conflicts: {c.conflict ?? 0}</span>
                     <span>Dynamic: {c.dynamic ?? 0}</span>
                     <span>Skipped: {c.skipped ?? 0}</span>
-                    <span>Outside every subnet: {preview.outside_total}</span>
+                    <span>
+                      Records outside every subnet: {preview.outside_total}
+                    </span>
                   </div>
                   {preview.dynamic_unknown > 0 && (
                     <p className="text-xs text-muted-foreground">

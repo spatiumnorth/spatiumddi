@@ -7,6 +7,7 @@
 import { describe, expect, it } from "vitest";
 import type { DNSBlockList } from "@/lib/api";
 import {
+  allowListCaption,
   blockedDomainsCaption,
   feedSkippedTitle,
   feedSkippedTotal,
@@ -166,5 +167,22 @@ describe("blockedDomainsCaption (#5108)", () => {
     expect(c({ unapplied_warning: "x" })).not.toBe(
       "Domains added here are blocked by the DNS server.",
     );
+  });
+});
+
+describe("allowListCaption (#5394)", () => {
+  const base = {
+    enabled: true,
+    applied_group_ids: ["g1"],
+    applied_view_ids: [],
+  };
+  const c = (o: Record<string, unknown>) =>
+    allowListCaption({ ...base, ...o } as unknown as DNSBlockList);
+  it("promises 'never blocked' only for an enabled, applied list", () => {
+    expect(c({})).toContain("never blocked on the servers");
+    expect(c({ enabled: false })).not.toContain("are never blocked");
+    expect(c({ enabled: false })).toContain("disabled");
+    expect(c({ applied_group_ids: [] })).toContain("applied to no group");
+    expect(c({ unapplied_warning: "x" })).toContain("that render a blocklist");
   });
 });

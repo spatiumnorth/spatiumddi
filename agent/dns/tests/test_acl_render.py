@@ -116,7 +116,8 @@ def test_acls_precede_the_views_that_reference_them(tmp_path: Path) -> None:
         )
     )
     conf = (tmp_path / "rendered.new" / "named.conf").read_text()
-    assert "match-clients { office; };" in conf
+    # (after the #5596 per-view health key)
+    assert "match-clients { key \"spatium-health-1\"; office; };" in conf
     assert conf.index('acl "office"') < conf.index('view "internal"')
 
 

@@ -17,7 +17,7 @@ from app.api.v1.dhcp._audit import write_audit
 from app.api.v1.dhcp.scopes import validate_dhcp_options
 from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.permissions import require_resource_permission
-from app.core.update_nulls import changed_keys, resolve_update_changes, snapshot
+from app.core.update_nulls import audit_diff, resolve_update_changes, snapshot
 from app.models.dhcp import DHCPClientClass, DHCPLease, DHCPPool, DHCPScope, DHCPServerGroup
 from app.models.dhcp_device_policy import DHCPDevicePolicy
 from app.models.ipam import IPAddress, Subnet
@@ -70,6 +70,18 @@ def _check_ip_literal(v: str | None) -> str | None:
     return v
 
 
+def _check_pool_type(v: str) -> str:
+    """One rule for create AND edit (#5526). Case and surrounding space are
+    normalised (the console labels the type "Dynamic"), anything else outside
+    ``VALID_POOL_TYPES`` is a 422 naming ``pool_type``. Without it an edit
+    stored "Dynamic" / "" / any word, and every renderer then dropped the
+    pool (Kea) or mis-pushed it (Windows exclusion, FortiGate)."""
+    norm = v.strip().lower()
+    if norm not in VALID_POOL_TYPES:
+        raise ValueError(f"pool_type must be one of {sorted(VALID_POOL_TYPES)}")
+    return norm
+
+
 def _refuse_lease_override(v: int | None) -> int | None:
     if v is not None:
         raise ValueError(LEASE_OVERRIDE_UNSUPPORTED)
@@ -98,9 +110,7 @@ class PoolCreate(BaseModel):
     @field_validator("pool_type")
     @classmethod
     def _p(cls, v: str) -> str:
-        if v not in VALID_POOL_TYPES:
-            raise ValueError(f"pool_type must be one of {sorted(VALID_POOL_TYPES)}")
-        return v
+        return _check_pool_type(v)
 
     @field_validator("lease_time_override")
     @classmethod
@@ -124,6 +134,12 @@ class PoolUpdate(BaseModel):
     @classmethod
     def _ip_literal(cls, v: str | None) -> str | None:
         return _check_ip_literal(v)
+
+    @field_validator("pool_type")
+    @classmethod
+    def _p(cls, v: str | None) -> str | None:
+        # null = leave unchanged; a sent value is held to the create's rule.
+        return None if v is None else _check_pool_type(v)
 
     @field_validator("lease_time_override")
     @classmethod
@@ -554,8 +570,7 @@ async def update_pool(
         resource_type="dhcp_pool",
         resource_id=str(pool.id),
         resource_display=f"{pool.start_ip}-{pool.end_ip}",
-        changed_fields=changed_keys(before, changes),
-        new_value=body.model_dump(mode="json", exclude_unset=True),
+        **audit_diff(before, changes),
     )
     await db.commit()
     await db.refresh(pool)

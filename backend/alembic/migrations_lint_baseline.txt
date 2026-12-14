@@ -422,6 +422,7 @@ backend/alembic/versions/c4e7a2f813b9_network_devices.py:drop_table:298
 backend/alembic/versions/c4e7a2f813b9_network_devices.py:drop_table:303
 backend/alembic/versions/c4e7a2f813b9_network_devices.py:drop_table:306
 backend/alembic/versions/c4e7a2f813b9_network_devices.py:drop_table:310
+backend/alembic/versions/c4e8a1d7b392_subnet_hold.py:drop_table:72
 backend/alembic/versions/c4e8b71f0d23_ai_provider_enabled_tools.py:drop_column:27
 backend/alembic/versions/c4e8f1a25d93_dns_server_is_enabled.py:drop_column:40
 backend/alembic/versions/c4f19a2e7d53_dns_zone_agentless_create_due_at.py:drop_column:100
@@ -435,6 +436,7 @@ backend/alembic/versions/c4f81e2a9d37_user_session_rotation_grace.py:drop_column
 backend/alembic/versions/c4f81e2a9d37_user_session_rotation_grace.py:drop_column:45
 backend/alembic/versions/c4f8a2e61d37_dns_zone_forward_transport.py:drop_column:49
 backend/alembic/versions/c4f8a2e61d37_dns_zone_forward_transport.py:drop_column:50
+backend/alembic/versions/c5a1e7d94b20_acme_order_directory_url.py:drop_column:24
 backend/alembic/versions/c5a7e2f9b1d6_dns_rrl_metrics.py:drop_column:36
 backend/alembic/versions/c5a7e2f9b1d6_dns_rrl_metrics.py:drop_column:37
 backend/alembic/versions/c5e8a1f3d027_agent_ingest_receipt_and_spool_status.py:drop_column:63
@@ -465,6 +467,8 @@ backend/alembic/versions/c7d3f9a15e28_dhcp_lease_cache.py:drop_column:72
 backend/alembic/versions/c7d3f9a15e28_dhcp_lease_cache.py:drop_column:73
 backend/alembic/versions/c7d3f9a15e28_dhcp_lease_cache.py:drop_column:74
 backend/alembic/versions/c7e2f5a91d48_audit_forward_targets.py:drop_table:172
+backend/alembic/versions/c7e3a91d5b24_dns_query_log_answer_source.py:drop_column:33
+backend/alembic/versions/c7e3a91d5b24_dns_query_log_answer_source.py:drop_column:34
 backend/alembic/versions/c7e5d918a3f2_appliance_cluster_health.py:drop_column:42
 backend/alembic/versions/c7e9b3a481f2_appliance_approval_workflow.py:drop_column:152
 backend/alembic/versions/c7e9b3a481f2_appliance_approval_workflow.py:drop_column:153
@@ -564,6 +568,8 @@ backend/alembic/versions/d2a6e81f3b57_dns_serial_columns_bigint.py:alter_column_
 backend/alembic/versions/d2a6e81f3b57_dns_serial_columns_bigint.py:alter_column_type:39
 backend/alembic/versions/d2a8e417b9f3_backup_target.py:drop_table:112
 backend/alembic/versions/d2f7a91e4c8b_nmap_scans.py:drop_table:96
+backend/alembic/versions/d3568a7f1c42_dns_primary_tsig_tls_xot.py:drop_column:49
+backend/alembic/versions/d3568a7f1c42_dns_primary_tsig_tls_xot.py:drop_column:50
 backend/alembic/versions/d3a9c5b71e84_subnet_kind.py:drop_column:71
 backend/alembic/versions/d3b9f42a1c05_active_block_sync.py:drop_column:194
 backend/alembic/versions/d3b9f42a1c05_active_block_sync.py:drop_column:203
@@ -585,9 +591,11 @@ backend/alembic/versions/d3f8b6c02a41_branding_banners_and_logo.py:drop_column:1
 backend/alembic/versions/d3f8b6c02a41_branding_banners_and_logo.py:drop_table:151
 backend/alembic/versions/d4a18b20e3c7_dhcp_mac_blocks.py:drop_table:83
 backend/alembic/versions/d4a7c18e6b92_drop_unmapped_gss_tsig_columns.py:drop_column:47
+backend/alembic/versions/d4a7c2e9f1b3_dhcp_server_applied_subnet_ids.py:drop_column:35
 backend/alembic/versions/d4a8b2e6f193_dns_group_tsig_key.py:drop_column:40
 backend/alembic/versions/d4a8b2e6f193_dns_group_tsig_key.py:drop_column:41
 backend/alembic/versions/d4a8b2e6f193_dns_group_tsig_key.py:drop_column:42
+backend/alembic/versions/d4a8c27e91f3_postgres_synchronous_replication.py:drop_column:40
 backend/alembic/versions/d4a8e2b16f39_dhcp_server_kea_version.py:drop_column:42
 backend/alembic/versions/d4c1f7e3b821_appliance_k3s_cert_and_cidrs.py:drop_column:52
 backend/alembic/versions/d4c1f7e3b821_appliance_k3s_cert_and_cidrs.py:drop_column:53
@@ -605,6 +613,7 @@ backend/alembic/versions/d5b2e8a14c93_dhcpv6_prefix_delegation_duid.py:drop_colu
 backend/alembic/versions/d5b2e8a14c93_dhcpv6_prefix_delegation_duid.py:drop_column:34
 backend/alembic/versions/d5b2e8a14c93_dhcpv6_prefix_delegation_duid.py:drop_column:35
 backend/alembic/versions/d5b2e8a14c93_dhcpv6_prefix_delegation_duid.py:drop_column:36
+backend/alembic/versions/d5b2f8a1c3e7_dns_scheduled_change.py:drop_table:78
 backend/alembic/versions/d5b2f8a3c6e1_dhcp_discover_rate.py:drop_table:62
 backend/alembic/versions/d5b8a3f12e64_dhcp_pxe_profiles.py:drop_column:136
 backend/alembic/versions/d5b8a3f12e64_dhcp_pxe_profiles.py:drop_table:140
@@ -619,6 +628,9 @@ backend/alembic/versions/d6e1a4b9f082_add_dns_auto_sync_settings.py:drop_column:
 backend/alembic/versions/d72a36e159c4_ai_prompts.py:drop_table:102
 backend/alembic/versions/d7a2b6e9f134_add_address_family_to_dhcp_scope.py:drop_column:44
 backend/alembic/versions/d7a2e94b1c60_influxdb_target_last_success_at.py:drop_column:47
+backend/alembic/versions/d7a3b9c15e48_tenant_boundary.py:drop_column:111
+backend/alembic/versions/d7a3b9c15e48_tenant_boundary.py:drop_constraint_fk:110
+backend/alembic/versions/d7a3b9c15e48_tenant_boundary.py:drop_table:114
 backend/alembic/versions/d7a3c5e91f20_dns_resolver_limits_serve_stale.py:drop_column:38
 backend/alembic/versions/d7a3c5e91f20_dns_resolver_limits_serve_stale.py:drop_column:39
 backend/alembic/versions/d7a3c5e91f20_dns_resolver_limits_serve_stale.py:drop_column:40
@@ -791,6 +803,9 @@ backend/alembic/versions/e5c1b3d8f29a_ddns_inheritance.py:drop_column:96
 backend/alembic/versions/e5c1b3d8f29a_ddns_inheritance.py:drop_column:97
 backend/alembic/versions/e5c1b3d8f29a_ddns_inheritance.py:drop_column:98
 backend/alembic/versions/e5c1b3d8f29a_ddns_inheritance.py:drop_column:99
+backend/alembic/versions/e6b1d8a47c25_k3s_cert_rotation_and_default_rule.py:drop_column:90
+backend/alembic/versions/e6b1d8a47c25_k3s_cert_rotation_and_default_rule.py:drop_column:91
+backend/alembic/versions/e6b1d8a47c25_k3s_cert_rotation_and_default_rule.py:drop_column:92
 backend/alembic/versions/e6b2d94f1a37_dns_agent_bundle_renderer_revision.py:drop_column:41
 backend/alembic/versions/e6b2d94f1a37_dns_agent_bundle_renderer_revision.py:drop_column:42
 backend/alembic/versions/e6f12b9a3c84_tailscale_phase2_dns.py:drop_column:45

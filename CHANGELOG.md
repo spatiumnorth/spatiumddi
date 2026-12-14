@@ -23,7 +23,25 @@ the formatter handles the rest.
 
 ---
 
-## 1.0.3-rc.1 — 2026-12-06
+## 1.0.3 — 2026-12-11
+
+SpatiumDDI 1.0.3, the third patch release on 1.0. It is built from
+1.0.3-rc.1; since rc.1 it adds two changes: auto-created reverse
+zones now follow DNS views in three cases rc.1 left out (#5468), and
+the Technitium DNS image no longer ships the vulnerable
+Microsoft.Bcl.Cryptography 10.0.2 (CVE-2026-128145, #5568). It
+carries the fixes listed below, and has no database migration.
+
+### Upgrading
+
+- **Take a Full backup before upgrading** and copy the archive off
+  the appliance, as for every release.
+- **No schema change.** 1.0.3 adds no Alembic migration over 1.0.2,
+  so the upgrade's migrate step has nothing to apply, and a rollback
+  to 1.0.2 needs no snapshot put-back.
+- Settings audit rows written after the upgrade record SSH / APT /
+  syslog value digests as a keyed HMAC, so they differ in form from
+  older rows (see Changed).
 
 ### Changed
 
@@ -37,6 +55,8 @@ the formatter handles the rest.
 - Messages that pointed at the old place now name Administration → Certificates: the refusal when DoT / DoH / DoQ is enabled without a certificate, the Let's Encrypt expiry alert, the Certificates (ACME) feature description and the copilot's certificate tool. Opening the page without read access to the store says so instead of showing an empty list.
 
 ### Fixed
+
+- Auto-created reverse zones now follow the views correctly in three cases #5316 left out: Edit Zone moving a forward zone to another view carries the reverse zones of a subnet wider than one reverse zone (a /23, a /22) with it; a subnet whose forward zone is served in every view gets its own reverse zone when the group's wider reverse zone is pinned to one view only, instead of leaving the other views with no PTR; and an address put in an additional zone of another view than its subnet's gets a reverse zone, and its PTR, in that view (#5468, #5469, #5470).
 
 - A DNS agent config poll that ran past the agent's request timeout (a huge group rendered inline) no longer pages record ops for a client that has already gone; they stay queued and ship on the agent's next poll instead of waiting out the 5 minute reset. The cut-off is `dns_agent_dispatch_deadline_seconds` (default 45 s). (#5351)
 
@@ -301,6 +321,10 @@ the formatter handles the rest.
 - A subnet's address list, Clean Orphans, Allocate IP's Next available and New Subnet's Find by size now say so when their read fails, instead of drawing the subnet as having no addresses, no orphans, no free IP or no available subnets (#4985)
 
 - Error and refusal boxes on pages without a dialog (appliance settings sections, first-login Change Password and Setup wizard, Dashboard, Reports, Audit, Diagnostics, drift, ASN, multicast, Looking Glass, nmap) are now announced to screen readers, and the guard that watches for them has no exemptions left. (#4970)
+
+### Security
+
+- The Technitium DNS image no longer ships the vulnerable Microsoft.Bcl.Cryptography 10.0.2 (CVE-2026-128145, HIGH) that Technitium 15.6.2 bundles. The build now replaces it with the fixed 10.0.16 from nuget.org, checked against a pinned sha512, and records the new version in Technitium's dependency manifest. (#5568)
 
 ## 1.0.2 — 2026-12-04
 

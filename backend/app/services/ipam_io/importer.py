@@ -61,6 +61,7 @@ from app.services.ipam.subnet_placeholders import (
     subnet_kind_for,
 )
 from app.services.ipam_io.parser import ParsedPayload
+from app.services.tenancy import session_scope
 
 logger = structlog.get_logger(__name__)
 
@@ -143,8 +144,12 @@ async def _resolve_space(
             )
         return space
     if space_name:
-        result = await db.execute(select(IPSpace).where(IPSpace.name == space_name))
-        space = result.scalar_one_or_none()
+        stmt = select(IPSpace).where(IPSpace.name == space_name)
+        # Names are unique per tenant (#4263). A tenant user's session already
+        # sees only their tenant's spaces; anyone else matches an untenanted one.
+        if session_scope(db) is None:
+            stmt = stmt.where(IPSpace.tenant_id.is_(None))
+        space = (await db.execute(stmt.limit(1))).scalar_one_or_none()
         if space is not None:
             return space
     raise HTTPException(
@@ -580,6 +585,12 @@ async def commit_import(
             result_obj.errors.append(gw_error)
             continue
         custom_fields = row.get("custom_fields") or {}
+        tags = row.get("tags")
+        if tags is None:
+            tags = {}
+        elif not isinstance(tags, dict):
+            result_obj.errors.append(f"{raw_network}: tags must be a JSON object")
+            continue
 
         existing = existing_subnets.get(canonical)
         if existing is not None:
@@ -628,6 +639,8 @@ async def commit_import(
                     merged = dict(existing.custom_fields or {})
                     merged.update(custom_fields)
                     existing.custom_fields = merged
+                if tags:
+                    existing.tags = {**(existing.tags or {}), **tags}
                 db.add(
                     AuditLog(
                         user_id=current_user.id,
@@ -727,6 +740,7 @@ async def commit_import(
             allocated_ips=0,
             utilization_percent=0.0,
             custom_fields=custom_fields,
+            tags=tags,
         )
         db.add(subnet)
         await db.flush()
@@ -893,7 +907,7 @@ def _row_address_fields(
             # hostname skips just this row with a clear reason, matching the
             # per-row error contract above (import never hard-fails a batch).
             try:
-                fields["hostname"] = validate_hostname(h)
+                fields["hostname"] = validate_hostname(h, preserve_case=True)
             except ValueError as exc:
                 return None, {}, str(exc)
     if (m := row.get("mac_address")) is not None:
@@ -924,8 +938,9 @@ def _row_address_fields(
             except ValueError as exc:
                 return None, {}, str(exc)
     if (t := row.get("tags")) is not None:
-        if isinstance(t, dict):
-            fields["tags"] = t
+        if not isinstance(t, dict):
+            return None, {}, "tags must be a JSON object"
+        fields["tags"] = t
     if (cf := row.get("custom_fields")) is not None and isinstance(cf, dict):
         fields["custom_fields"] = cf
     return canonical, fields, None

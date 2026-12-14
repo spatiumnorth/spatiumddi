@@ -118,6 +118,8 @@ Groups:
 
 A server may belong to only one group but may have **multiple roles** (e.g., both authoritative and recursive).
 
+For an agent-managed server (BIND9 / PowerDNS / Technitium agent) the roles are **reported by the agent** (`AGENT_ROLES`, default `authoritative`) at registration and are read-only: the Edit dialog shows them with a hint, and `PUT …/servers/{id}` answers 422 for a `roles` value that differs from the stored one (an unchanged value is accepted, so a GET body can be sent back). They are informational and drive no rendering: recursion is decided by the group's recursive setting and the options' recursion switch. Agentless drivers (Windows, cloud, `technitium_api`) have no agent to report them, so the operator-set value stays editable there (#5336).
+
 ### Moving a server between groups (#934)
 
 An auto-registered agent lands in the group its `AGENT_GROUP` names, or in
@@ -1021,6 +1023,47 @@ that already exist — made before this check, or by an import or the IPAM sync,
 which do not refuse — keep serving whichever copy is deleted. The wire never
 carries the same RR twice.
 
+### Scheduled record changes (#4830)
+
+A record create, update or delete can be held until a set time, to activate a
+record at a cutover, deactivate it afterwards, or change a value at 02:00.
+There is no "disabled" record state: activating is a scheduled **create**,
+deactivating a scheduled **delete** (the record goes to the Trash, so a
+restore is one click), updating a scheduled **update** that names only the
+fields to change.
+
+- **API**: `POST/GET /dns/groups/{g}/zones/{z}/scheduled-changes`, `GET`/`PUT`
+  `…/{id}`, `POST …/{id}/cancel`. `scheduled_at` needs a UTC offset (`Z` is
+  fine) and is stored and returned in UTC; a time in the past, or more than 366
+  days ahead, is a 422. The list filters on `state`, `action` and `record_id`.
+  The record's content is validated when it is scheduled (type, value, driver
+  rules), so a bad payload fails now and not at 02:00.
+- **Execution**: a beat task (every 30 s, gated on `core.dns`) claims each due
+  change with one conditional `UPDATE`, so with several control-plane nodes
+  exactly one runs it, then replays it through the same handlers a live edit
+  uses, **as the user who scheduled it**. The record-op queue (RFC 2136 or the
+  driver's API) and the record's own audit row are therefore the ordinary ones;
+  the scheduler adds an audit row on `schedule`, `update`, `scheduled_cancel`
+  and `scheduled_execute`. The scheduling user's permission is checked again at
+  run time (deactivated or demoted: the change fails, it does not run).
+- **States**: `pending` (editable, cancellable), `running`, `executed`,
+  `failed` (the row says why: a twin appeared, the provider refused, the
+  permission is gone), `cancelled`. A worker that dies mid-change leaves it
+  `running`; after 15 minutes it is settled as `failed` rather than replayed,
+  because whether the write landed is unknown.
+- **Conflicts**: an update or delete remembers the record's fields when it was
+  scheduled; if the record was edited since, the change fails instead of
+  overwriting that edit. Re-saving the change's content re-bases it.
+- **Trash**: moving a zone, or a record, to the Trash cancels its pending changes
+  (the reason is on the row), and a restore does **not** re-arm them; schedule
+  again. A trashed zone's changes are hidden from the API and the Copilot with
+  the zone.
+- **Copilot**: `find_scheduled_dns_changes` (read, default-on). Scheduling and
+  cancelling stay REST-only for now; there is no `propose_*` twin.
+- **Not covered**: the zone and record views in the UI do not show scheduled
+  changes yet, and a scheduled change does not go through the approvals
+  workflow (#62).
+
 ### Record icons (#5022)
 
 A record can carry an optional built-in icon (`mdi:<name>`), drawn first in the record list; set
@@ -1130,7 +1173,7 @@ The New Subnet and Edit Subnet DDNS tabs carry an "Inherit from parent" toggle l
 
 **Name conflicts (#3362):** DDNS publishes a name only when nothing else is at it in the zone it writes into, or the address already owns it (RFC 4703). Any record holds the name: an operator A / AAAA / CNAME of another value, an MX- or TXT-only name, an NS delegation, a record in any view, or a record generated for another address (a static host, another lease). Not holders: the address's own generated records (a renewal keeps its name) and an operator A / AAAA in no view with the address's own value, which is adopted as before (#1867). Another address's generated `dhcp-<tail>` name is reserved and never taken from a client. On a clash the lease is published under its own generated name; if that is held too, nothing is published and the IPAM row is left without a name. Each clash logs `ddns_name_conflict` and writes an audit row (`result=denied`, details in `new_value`), at most once per address every five minutes. Two leases that ask for the same new name at the same moment, through different requests, can both publish it; the first of them to renew then moves to its generated name. Windows DHCP's own dynamic updates straight to Windows DNS do not pass through SpatiumDDI and are not covered.
 
-**Sanitisation:** all hostnames (client-provided or static) are folded to lower-case, non-`[a-z0-9-]` characters collapse to `-`, leading/trailing hyphens strip, and the result truncates at RFC 1035's 63-character label limit.
+**Sanitisation:** client-provided hostnames are folded to lower-case, and a static reservation's hostname keeps the case the operator typed (#5335; DNS names are compared case-insensitively, and every published record owner and PTR target is lower-case). Beyond the case, non-`[a-z0-9-]` characters collapse to `-`, leading/trailing hyphens strip, and the result truncates at RFC 1035's 63-character label limit.
 
 ### Idempotency
 
@@ -1298,6 +1341,13 @@ send deltas. Adding an id already present or removing one that is not is a
 no-op. A request carrying both the full set and deltas for one relationship,
 or the same id in its add and remove, is refused with 422. An empty body
 changes nothing and writes no audit row.
+
+The Edit Blocking List dialog saves the list's own fields and its scope in
+one request, `PUT /api/v1/dns/blocklists/{id}/edit` with a body of
+`{"blocklist": {…}, "assignments": {…}}` (the two halves take what
+`PUT /api/v1/dns/blocklists/{id}` and `…/assignments` take). It applies both
+or neither: a refused scope, such as a view another client deleted, stores
+none of the list's changes and writes no audit row (#5430).
 
 A **view** is a set of clients, identified by source address. `match_clients`
 is a BIND address-match-list: addresses, CIDR prefixes, a named ACL from
@@ -2268,7 +2318,21 @@ Every DNS server group has a **Sync with Servers** button on its detail header. 
 
 > **AXFR against an agent-managed BIND9 or Technitium group is TSIG-signed** ([#734](https://github.com/spatiumnorth/spatiumddi/issues/734)). Both agents grant `allow-transfer` to the group's TSIG *key* rather than to a source address — behind an HA VIP the request can come from any control-plane node, and on the appliance the address isn't knowable at render time — so the control plane signs with the group key, resolved by `resolve_group_transfer_key`. A group with **no** TSIG key can't be transferred from at all; that surfaces as `unsupported` naming the missing key, not as a generic error pointing at an `allow-transfer` the agent owns and you can't edit. A refused transfer is always surfaced as an error rather than an empty diff — an empty diff would read as "in sync", which is the worst possible answer.
 
-The UI surfaces per-server results with zones-imported / zones-pushed / errors, plus a per-zone table.
+The UI surfaces per-server results with zones-imported / zones-pushed / errors, plus a table of the zones that failed.
+
+**It runs as a background job (#5337).** `POST /dns/groups/{gid}/sync-with-servers` and `POST /dns/groups/{gid}/servers/{sid}/sync-from-server` (superadmin) no longer walk the zones inside the request. Each validates, claims the group, writes an audit row (`dns.group.sync_with_servers.start` / `dns.server.sync_from_server.start`, committed before the response), enqueues the `app.tasks.dns_sync_job.run_sync_job` Celery task and answers **202** with the job:
+
+```json
+{"job_id": "…", "kind": "group", "status": "queued", "servers_total": 0, "servers_done": 0,
+ "current_server": null, "zones_total": 0, "zones_done": 0, "zones_failed": 0,
+ "total_imported": 0, "total_pushed": 0, "total_queued": 0, "total_push_errors": 0,
+ "error": null, "result": null, "…": "…"}
+```
+
+- **Follow it** with `GET /dns/groups/{gid}/sync-jobs/{job_id}`. `status` is `queued` → `running` → `succeeded`, `completed_with_errors` (a zone or server failed) or `failed` (the job itself could not run). While it runs, `current_server`, `zones_total`, `zones_done` and `zones_failed` (the server being walked; they restart at each server of a group) move after every zone. When it ends, `result` holds `servers_succeeded` and one entry per server: its counts, the zones imported / pushed, and up to 100 failed zones (`failed_items`, with `failed_items_total` for the rest). `GET /dns/groups/{gid}/sync-job` returns the group's running job, or `null`, so a console that was closed mid-sync finds it again. The record lives in Redis for a week after its last change; the audit log is the durable trail (the start row above, the per-server `dns.server.sync_from_server` row and, for a group, `dns.group.sync_with_servers` at the end).
+- **One sync per group at a time.** A start while the group's sync is running, for the same server or any other, answers **409** naming the running job and the URL to follow it, and starts nothing. While the job runs, a heartbeat beside the walk keeps the group's claim alive, however long one zone takes. A job whose worker died frees the group within two minutes, and its status then reads `failed` ("the worker running this sync stopped before it finished") instead of `running`; a job no worker picked up within 15 minutes reads `failed` the same way. A second delivery of the same job (a broker restore of a message still running) does not walk beside the first, and a run that finds another job holding the claim stops at its next zone.
+- **Committed per zone.** The walk commits after the zone import and push steps and after every zone, so a record found missing is queued for the agent when its zone is done (not when the last zone is), and no zone row stays locked for the rest of the walk. A zone that fails is rolled back alone and listed; the others carry on.
+- **Safe to retry.** A redelivered task re-walks the group; a create op already `pending` or `in_flight` for the server is skipped, so nothing is queued twice, and a job already finished is not run again.
 
 **Each zone is synced with the server being walked (#1697).** The per-zone sync reads and writes the server named on that row, not the zone's primary, so a server whose API or transfer is unreachable shows its zones as failed instead of repeating the primary's result. The single-server sync (`POST /dns/groups/{gid}/servers/{sid}/sync-from-server`) runs the same loop, so it now syncs with that server too. The per-zone *Sync with server* button on a zone, and the scheduled pull, still sync with the zone's primary.
 
@@ -2416,6 +2480,24 @@ most of these feed the IPAM / DNS / DHCP UI error banners directly.
 - **`zone_type` enum.** One of `primary` / `secondary` / `stub` /
   `forward`. Pydantic validator in
   `backend/app/api/v1/dns/router.py`.
+- **`master_options` (#3568).** A secondary / stub zone's `masters` are
+  `ip` or `ip@port`; `master_options` keys each one to an optional
+  `{tsig_key, tls_hostname}`. `tsig_key` names an operator TSIG key of the
+  zone's own group (the group's generated key is never offered); the
+  transfer is signed with it, which is what a primary that requires TSIG (a
+  Windows DC, an Infoblox grid, EfficientIP) needs. `tls_hostname` makes the
+  transfer XFR-over-TLS (RFC 9103) and is the certificate name the primary
+  must present; the port defaults to 853 unless the entry pins another, and
+  an explicit `@53` stays plain DNS. The agent renders
+  `primaries { ip port 853 key "k" tls <statement>; }` and one `tls`
+  statement per distinct hostname (`ca-file` + `remote-hostname`, so the
+  primary's certificate is verified). A key the bundle does not hold is left
+  off with a warning rather than breaking the file. BIND9 groups only: the
+  API refuses it on a group with a PowerDNS or Technitium server (PowerDNS
+  signs transfers through zone metadata and has no XFR-over-TLS; the
+  Technitium mapping is not verified). Needs BIND 9.18+ for `tls`. An agent
+  older than this feature ignores the field and transfers as before.
+  Editing `masters` drops the options of a primary that is no longer listed.
 - **`color` enum.** Must be in `VALID_ZONE_COLORS` (`slate`, `red`,
   `amber`, `emerald`, `cyan`, `blue`, `violet`, `pink`). Free-form
   hex is deliberately not accepted so both themes stay legible.
@@ -3427,6 +3509,24 @@ on nothing worse than a half-written cert. The entrypoint therefore
 pre-flights every `*.crt` / `*.key` path referenced by the rendered rules
 and keeps the current instance serving if any is unreadable.
 
+### 20.4a Zone transfers over TLS (XoT, #3568)
+
+*Inbound, as a secondary:* a per-primary `tls_hostname` on the secondary zone
+(§ zone validation, `master_options`) pulls the zone over TLS from a primary
+that serves XoT.
+
+*Outbound, as a primary:* the group option `allow_transfer_tls_only` renders
+the group's `allow-transfer` (and every zone-level override, which shadows
+it) as `allow-transfer transport tls { … }`, so secondaries pull zones
+through the DoT listener of §20.2 with the same certificate. It needs DoT
+enabled and BIND9 only (422 otherwise), and the agent renders it only while
+the DoT listener itself is rendered: without a usable certificate the group
+falls back to plain transfers rather than to none. **Read before enabling:**
+BIND applies the list to the TLS transport only, so transfers over plain TCP
+stop matching it, including the control plane's own drift and ingest reads.
+Enable it when every consumer of the group's zones speaks XoT. Default off;
+Settings → DNS → group options → Encrypted transports.
+
 ### 20.5 Verifying
 
 ```bash
@@ -3548,6 +3648,25 @@ omitting them, and the copilot tool spells the reason out in the field
 itself. A server with the toggle off shows one honest bar instead of an
 empty panel that reads as "no failures".
 
+### 21.3a How the answer was produced (issue #4251)
+
+`dns_query_log_entry.answer_source` (`authoritative` / `cache` /
+`forwarded` / `recursion`) and `answer_upstream` say how the server
+produced the answer. The details modal shows them as "Answered by" and
+the filter bar filters on them (`answer_source` on
+`POST /api/v1/logs/dns-queries`; the value `unknown` selects rows with none).
+
+| Driver | `answer_source` |
+|---|---|
+| PowerDNS Authoritative | yes, from its own per-query verdict: `packetcache HIT` is `cache`; a non-empty `N RR(s)` answer is `authoritative`. `0 RR(s)` is left unknown, since it is NXDOMAIN, NODATA or REFUSED and the line does not say which |
+| BIND9 | no. The `queries` and `responses` categories carry nothing about cache, zone or upstream (the trailing address is the interface the query arrived on). Reporting it needs dnstap, which the BIND image is not built with; tracked in #3580 |
+| Technitium, Windows DNS, cloud drivers | no query log shipped |
+
+`NULL` means the server did not say, never "authoritative": nothing is
+inferred from zone membership or the rcode. `answer_upstream` is stored
+and returned but no driver fills it yet; it is the slot for dnstap's
+forwarder / resolver addresses.
+
 ### 21.4 Individual RPZ hits
 
 `GET /api/v1/dns-threat/rpz/hits` returns the per-hit rows behind the
@@ -3586,6 +3705,13 @@ analytics roll up across the selection. The selection is always narrowed
 to the servers the caller may read. See
 [`OBSERVABILITY.md` §4½](../OBSERVABILITY.md).
 
+`/logs/dns-queries/analytics` also takes the grid's `q`, `qtype`,
+`client_ip` (an address, a prefix or a CIDR), `view` and `rcode`
+filters (issue #4072). Omitted, it rolls up the whole window as before.
+The analytics strip's **Analytics follow filters** checkbox sends them;
+it is off by default, remembered for the browser session, and the strip
+header names the filters it is showing.
+
 ### 21.5 Filtering by view, and exporting the log (issues #4170, #4171)
 
 The DNS Queries tab's filter bar has a **View** select for split-horizon
@@ -3608,7 +3734,8 @@ GET /api/v1/logs/dns-queries/export.jsonl?group_id=…&since=2026-11-14T00:00:00
 ```
 
 Columns: `ts` (UTC, ISO 8601), `server`, `client_ip`, `client_port`, `qname`,
-`qclass`, `qtype`, `flags`, `view`, `rcode`, `answer_count`, `raw`. A blank
+`qclass`, `qtype`, `flags`, `view`, `rcode`, `answer_count`,
+`answer_source`, `answer_upstream`, `raw`. A blank
 `rcode` means the outcome was never recorded, as in the grid. The file is
 streamed, newest first, capped at 100,000 rows; the response headers
 `X-Export-Rows`, `X-Export-Row-Cap` and `X-Export-Truncated` say what it
@@ -3853,3 +3980,48 @@ A zone in the Trash, a paused server, a server in maintenance or being removed,
 and a report older than 30 minutes are never evaluated (a silent agent is
 `server_unreachable`'s). Restoring the zone resumes evaluation; purging it
 deletes its rows and closes its alerts.
+
+## 25. "What does this client see?" simulator (issue #4726)
+
+`GET /api/v1/dns/tools/simulate?group_id=…&client_ip=…&name=…&record_type=A`
+(optionally `tsig_key` and `destination_ip`), the **What does this client
+see?** button on a server group's page, and the `simulate_dns_query` Copilot
+tool answer a split-horizon support question from the control plane's own
+state, **without sending a query**. It needs read on DNS groups, zones, records and
+blocking lists (the response names list rules); a resource-bound API token is refused.
+
+The result names, in order, each with a one-line reason:
+
+* **view** — views are tried in `(order, name)` order and a view needs both
+  `match-clients` and `match-destinations` (pass `destination_ip` to evaluate
+  the latter) to match; the first match wins. Address-match lists follow BIND:
+  the first element that matches decides, `!` excludes, named ACLs are
+  followed (the trace names the ACL and entry), and `key <name>` matches the
+  `tsig_key`. A group with views where none matches answers `REFUSED`.
+* **zone** — the longest-suffix zone the view renders; "exists only in another
+  view" is called out. `allow-query` (zone, then view, then group) is checked
+  for names a zone holds; a name no zone holds is governed by the recursion
+  rules below.
+* **response policy** — the blocking-list rule that acts first, with the
+  agent's rendering semantics: an exact owner beats a wildcard and the closest
+  wildcard beats a farther one; an exception for `N` covers `N` and `*.N` and
+  overrides a block of the same owner (the overridden rules are listed); a
+  list assigned to a view applies only to that view's clients. BIND applies
+  response policy only to queries it would recurse for, so in a `recursion no`
+  view, or for a client outside `allow-recursion` / `allow-query-cache`, no
+  rule acts, even on a name a local zone holds.
+* **answer** — the authoritative RRset (relative CNAME / NS / MX targets read
+  relative to the apex, a CNAME into another zone of the same view chased when
+  the client may recurse), NODATA, NXDOMAIN, a delegation referral (followed
+  by the server itself when the client may recurse), a forward, or recursion
+  (the forwarders are named; the upstream answer itself is not computed). A
+  name no zone holds is `REFUSED` when recursion is off or the cache ACL
+  excludes the client, and a referral to the root hints when only
+  `allow-recursion` excludes it.
+
+Limits are listed in the response's `notes`: `localnets` cannot be evaluated
+and counts as not matching, the SOA and the apex NS set are generated by the
+agent and are not computed, and DNSSEC and negative caching are not modelled.
+The answer is the cold-cache one: a client the zone's `allow-query` refuses can
+still be served from the view's cache, which only a live query shows.
+An optional "verify live" query is not part of this change.

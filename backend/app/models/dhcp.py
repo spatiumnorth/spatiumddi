@@ -320,6 +320,12 @@ class DHCPServer(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # older than 2.7, so upgrading an HA pair one node at a time breaks HA
     # mid-run. NULL = not reported yet (treat as UNKNOWN, never as "old").
     kea_version: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # #3790 — the Kea subnet ids the agent has applied, as last reported on the
+    # heartbeat. A member of an HA pair only ever carries subnets its partner
+    # also has, so each member's bundle names the other's set
+    # (``ConfigBundle.incremental``). NULL = never reported (older agent, or no
+    # apply yet): UNKNOWN, never "no subnets".
+    applied_subnet_ids: Mapped[list[int] | None] = mapped_column(JSONB, nullable=True)
 
     # ── #882 last config-apply verdict ────────────────────────────────────
     #
@@ -1273,7 +1279,15 @@ class DHCPConfigOp(UUIDPrimaryKeyMixin, Base):
     """Queued op for the agent to apply (config push, restart, reload)."""
 
     __tablename__ = "dhcp_config_op"
-    __table_args__ = (Index("ix_dhcp_config_op_server_status", "server_id", "status"),)
+    __table_args__ = (
+        Index("ix_dhcp_config_op_server_status", "server_id", "status"),
+        # #1254 — terminal-row age prune.
+        Index(
+            "ix_dhcp_config_op_terminal_created",
+            "created_at",
+            postgresql_where=sa_text("status IN ('acked', 'failed')"),
+        ),
+    )
 
     server_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),

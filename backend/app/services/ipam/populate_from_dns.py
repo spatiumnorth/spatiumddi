@@ -313,7 +313,8 @@ async def build_plan(
                 g["sample"].append(f"{rec.fqdn}={ip}")
             continue
         by_addr[str(ip)].append(rec)
-    plan.outside_total = len(outside)
+    # Records, not groups: every other count on the preview is a count of records.
+    plan.outside_total = sum(g["records"] for g in outside.values())
     plan.outside = sorted(outside.values(), key=lambda g: -g["records"])[:MAX_OUTSIDE_GROUPS]
 
     # Existing rows and PTRs for just the addresses in play.

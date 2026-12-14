@@ -116,6 +116,13 @@ class Operation:
     # (e.g. archiving your own chat session) that gate on ownership
     # inside their own apply rather than on a coarse RBAC permission.
     required_permission: tuple[str, str] | None = None
+    # The ``(action, resource_type)`` an approval policy is written against,
+    # when that is not the RBAC pair above (#717): a bulk delete is authorised
+    # by ``delete`` on ``ip_address`` but gated by a ``bulk_delete`` policy, so
+    # an operator can require approval for the bulk path (or past a row count)
+    # without also gating every single delete. ``None`` keeps
+    # ``required_permission`` as the policy key.
+    approval_key: tuple[str, str] | None = None
     # Types on which a grant of ``required_permission``'s action ALSO passes
     # ``enforce_operation_permission`` when it is scoped to one instance, the
     # way the REST twin's router gate admits a subnet-scoped writer or an
@@ -571,7 +578,7 @@ class CreateIPAddressArgs(BaseModel):
     @field_validator("hostname")
     @classmethod
     def _hostname(cls, v: str | None) -> str | None:
-        return validate_optional_hostname(v) or None
+        return validate_optional_hostname(v, preserve_case=True) or None
 
     @field_validator("fqdn")
     @classmethod
@@ -628,12 +635,14 @@ async def _hostname_from_fqdn(
             f"this subnet. Give a hostname, or an fqdn ending in .{zone_name}."
         )
     hostname = args.fqdn[: -len(zone_name) - 1]
-    if args.hostname and args.hostname != hostname:
+    # Names compare as DNS does (#5335): ``Web1`` and ``web1.<zone>`` are one
+    # host, and the hostname keeps the case it was given.
+    if args.hostname and args.hostname.lower() != hostname.lower():
         return args, (
             f"hostname {args.hostname} and fqdn {args.fqdn} name different hosts: "
             f"the hostname gives {args.hostname}.{zone_name}. Give one of them."
         )
-    return args.model_copy(update={"hostname": hostname}), None
+    return args.model_copy(update={"hostname": args.hostname or hostname}), None
 
 
 async def _preview_create_ip_address(
@@ -1861,7 +1870,8 @@ async def _apply_create_wol_schedule(
         "enabled": row.enabled,
         "schedule_cron": row.schedule_cron,
         "timezone": row.timezone,
-        "next_run_at": row.next_run_at.isoformat() if row.next_run_at else None,
+        # A disabled schedule is never swept, so it has no next run (#5395).
+        "next_run_at": (row.next_run_at.isoformat() if row.enabled and row.next_run_at else None),
         "hint": "Schedule created." + ("" if row.enabled else " It is disabled until enabled."),
     }
 
@@ -2009,7 +2019,10 @@ async def _apply_set_wol_schedule_enabled(
         "id": str(sched.id),
         "name": sched.name,
         "enabled": sched.enabled,
-        "next_run_at": sched.next_run_at.isoformat() if sched.next_run_at else None,
+        # A paused schedule keeps its stale column value; report no next run (#5395).
+        "next_run_at": (
+            sched.next_run_at.isoformat() if sched.enabled and sched.next_run_at else None
+        ),
     }
 
 
@@ -2874,6 +2887,81 @@ register(
         apply=_apply_create_address_set,
         category="ipam",
         required_permission=("admin", "address_set"),
+    )
+)
+
+
+# ── create_subnet_hold operation (issue #4492) ──────────────────────────────
+
+
+class CreateSubnetHoldArgs(BaseModel):
+    """Args for the ``create_subnet_hold`` operation."""
+
+    space_id: UUID = Field(description="UUID of the IP space the CIDR is in")
+    network: str = Field(description="CIDR to hold, e.g. 10.20.0.0/22")
+    reason: str = Field(description="Why the space is held (project, ticket, owner)")
+    expires_at: datetime | None = Field(
+        default=None, description="ISO-8601 date the hold lapses; omit for no expiry"
+    )
+
+
+async def _preview_create_subnet_hold(
+    db: AsyncSession, user: User, args: CreateSubnetHoldArgs
+) -> PreviewResult:
+    from app.core.permissions import user_has_permission  # noqa: PLC0415 — avoid cycle
+
+    if not user_has_permission(user, "write", "subnet"):
+        return PreviewResult(ok=False, detail="You need write on subnet to hold a CIDR.")
+    try:
+        ipaddress.ip_network(args.network, strict=False)
+    except ValueError as exc:
+        return PreviewResult(ok=False, detail=f"Invalid CIDR: {exc}")
+    when = args.expires_at.date().isoformat() if args.expires_at else "no expiry"
+    return PreviewResult(
+        ok=True,
+        detail="ready",
+        preview_text=f"Hold {args.network} ({args.reason}), expires: {when}",
+    )
+
+
+async def _apply_create_subnet_hold(
+    db: AsyncSession, user: User, args: CreateSubnetHoldArgs
+) -> dict[str, Any]:
+    from fastapi import HTTPException  # noqa: PLC0415
+
+    from app.api.v1.subnet_holds.router import HoldCreate, create_hold  # noqa: PLC0415
+
+    enforce_operation_permission(user, _OPERATIONS["create_subnet_hold"])
+    try:
+        out = await create_hold(
+            HoldCreate(
+                space_id=args.space_id,
+                network=args.network,
+                reason=args.reason,
+                expires_at=args.expires_at,
+            ),
+            user,
+            db,
+        )
+    except HTTPException as exc:
+        raise ValueError(str(exc.detail)) from exc
+    return {"id": str(out.id), "network": out.network, "status": out.status}
+
+
+register(
+    Operation(
+        name="create_subnet_hold",
+        description=(
+            "Hold a CIDR for a future project with a reason and optional expiry. "
+            "No subnet, placeholder addresses, reverse zone or DHCP is created; "
+            "subnet creation refuses the space until the hold is released. "
+            "Always go through propose_subnet_hold."
+        ),
+        args_model=CreateSubnetHoldArgs,
+        preview=_preview_create_subnet_hold,
+        apply=_apply_create_subnet_hold,
+        category="ipam",
+        required_permission=("write", "subnet"),
     )
 )
 
@@ -3987,7 +4075,7 @@ class CreateDHCPStaticArgs(BaseModel):
     @field_validator("hostname")
     @classmethod
     def _hostname(cls, v: str | None) -> str | None:
-        return validate_optional_hostname(v)
+        return validate_optional_hostname(v, preserve_case=True)
 
     @field_validator("mac_address")
     @classmethod
@@ -5686,9 +5774,13 @@ async def _preview_toggle_firewall_policy(
 async def _apply_toggle_firewall_policy(
     db: AsyncSession, user: User, args: ToggleFirewallPolicyArgs
 ) -> dict[str, Any]:
+    from app.core.agent_wake import HOSTCONFIG_ALL, publish_wake  # noqa: PLC0415
     from app.models.audit import AuditLog  # noqa: PLC0415
     from app.models.firewall import FirewallPolicy  # noqa: PLC0415
-    from app.services.appliance.firewall_merge import reset_policy_cache  # noqa: PLC0415
+    from app.services.appliance.firewall_merge import (  # noqa: PLC0415
+        bump_policy_generation,
+        reset_policy_cache,
+    )
 
     # SECURITY (#400, C2): RBAC backstop — the fleet-firewall routes
     # gate on require_permission("admin", "appliance").
@@ -5714,6 +5806,8 @@ async def _apply_toggle_firewall_policy(
     )
     await db.commit()
     reset_policy_cache()
+    await bump_policy_generation()
+    await publish_wake(HOSTCONFIG_ALL)
     return {"policy_id": str(p.id), "name": p.name, "enabled": p.enabled}
 
 

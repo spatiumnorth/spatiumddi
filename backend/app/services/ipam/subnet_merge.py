@@ -63,14 +63,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.agent_wake import collect_wake, dhcp_server_channel
 from app.drivers.dhcp import is_agentless
 from app.models.dhcp import (
-    DHCPConfigOp,
     DHCPPool,
     DHCPScope,
     DHCPServer,
     DHCPStaticAssignment,
 )
 from app.models.ipam import IPAddress, Subnet, SubnetDomain
-from app.services.dhcp.config_bundle import build_config_bundle
+from app.services.ipam.holds import hold_conflicts
 from app.services.ipam.subnet_boundary import (
     boundary_addresses,
     boundary_host_conflicts,
@@ -429,6 +428,13 @@ async def preview_subnet_merge(
                     ),
                 )
             )
+
+    # A merged CIDR must not take a CIDR held for a future project (#4492).
+    if merged is not None:
+        conflicts.extend(
+            MergeConflict(type="subnet_hold", detail=d)
+            for d in await hold_conflicts(db, sources[0].space_id, str(merged))
+        )
 
     # Metadata compatibility.
     conflicts.extend(_check_metadata_compat(sources))
@@ -812,26 +818,6 @@ async def commit_subnet_merge(
         for server in servers:
             if is_agentless(server.driver):
                 continue
-            bundle = await build_config_bundle(db, server)
-            server.config_etag = bundle.etag
-            existing_op = (
-                await db.execute(
-                    select(DHCPConfigOp).where(
-                        DHCPConfigOp.server_id == server.id,
-                        DHCPConfigOp.op_type == "apply_config",
-                        DHCPConfigOp.status == "pending",
-                    )
-                )
-            ).scalar_one_or_none()
-            if existing_op is None:
-                db.add(
-                    DHCPConfigOp(
-                        server_id=server.id,
-                        op_type="apply_config",
-                        payload={"etag": bundle.etag, "reason": "subnet_merge"},
-                        status="pending",
-                    )
-                )
             collect_wake(dhcp_server_channel(server.id))
             dhcp_servers_notified += 1
     await db.flush()
@@ -839,7 +825,7 @@ async def commit_subnet_merge(
     # Address sets, the OT zone and the SET NULL links follow the merged
     # subnet (#3957): nothing keyed to a source is RESTRICT, so whatever is
     # not carried here goes with the delete below.
-    services_carried = await carry_for_merge(
+    services_carried, wol_carried = await carry_for_merge(
         db, [s.id for s in sources], target.id, merged_subnet.id
     )
 
@@ -878,6 +864,8 @@ async def commit_subnet_merge(
         summary.append(
             f"Moved {services_carried} network service attachment(s) onto the merged subnet"
         )
+    if wol_carried:
+        summary.append(f"Re-pointed {wol_carried} Wake-on-LAN schedule(s) onto the merged subnet")
 
     logger.info(
         "subnet_merged",

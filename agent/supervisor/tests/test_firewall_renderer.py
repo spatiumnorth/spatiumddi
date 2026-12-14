@@ -374,3 +374,19 @@ def test_kubelet_rule_is_family_split() -> None:
     v6 = next(ln for ln in p.body.splitlines() if "kubelet-v6" in ln)
     assert "2001:cafe:42::/56" not in v4
     assert "10.42.0.0/16" not in v6
+
+
+def test_kubeapi_allowlist_only_narrows_6443_at_second_cp_member() -> None:
+    # #5482 — with the operator allowlist set, a single control-plane node
+    # still keeps the LAN-wide 6443 bootstrap sentinel (the list changes
+    # nothing there); the second settled member retires it, leaving the
+    # scoped kubeapi rule (with the allowlist) as the only path to 6443.
+    ra = {"roles": [], "kubeapi_expose_cidrs": ["10.9.0.0/24"]}
+    kw = {"pod_cidrs": ["10.42.0.0/16"], "service_cidrs": ["10.43.0.0/16"]}
+    one = render_drop_in(ra, _PEERS_V4, cp_member_count=1, **kw)
+    two = render_drop_in(ra, _PEERS_V4, cp_member_count=2, **kw)
+    assert "# spatium-bootstrap: keep" in one.body
+    assert "# spatium-bootstrap: retire" in two.body
+    for p in (one, two):
+        line = next(ln for ln in p.body.splitlines() if "kubeapi-v4" in ln and "dport 6443" in ln)
+        assert "10.9.0.0/24" in line
