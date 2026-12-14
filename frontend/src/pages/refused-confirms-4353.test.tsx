@@ -222,7 +222,7 @@ describe("a refused confirm says why in an announced line", () => {
         onChange={() => {}}
       />,
     );
-    fireEvent.click(await screen.findByTitle("Detach"));
+    fireEvent.click(await screen.findByLabelText("Detach"));
     const dialog = await screen.findByRole("dialog", {
       name: "Detach resource",
     });

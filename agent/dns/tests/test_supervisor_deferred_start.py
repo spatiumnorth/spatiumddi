@@ -238,6 +238,11 @@ class _ScriptedDriver(DriverBase):
             self.hook_running()
         return self.running
 
+    def stop_daemon(self, timeout_s: float = 30.0) -> bool:
+        # #5596 — a SIGTERM must NOT stop the daemon: it keeps answering until
+        # the container is torn down. The supervisor never calls this.
+        raise AssertionError("the supervisor must not stop the daemon on SIGTERM")
+
     def launch(self) -> None:
         self.daemon_pid = 4242
         self.running = True
@@ -248,6 +253,9 @@ class _ScriptedDriver(DriverBase):
 
 class _Idle:
     """Stands in for every thread-bearing component: blocks until stopped."""
+
+    def queue_ack(self, ack: Any) -> None:
+        self.pending_acks.append(ack)
 
     def __init__(self, *a: Any, **kw: Any) -> None:
         self._stop = threading.Event()
@@ -263,6 +271,15 @@ class _Idle:
 
     def announce(self) -> None:
         # HeartbeatClient's (#4139): the pre-boot-apply announce heartbeat.
+        pass
+
+    def wait_quiescent(self, thread: Any, timeout_s: float) -> bool:
+        # SyncLoop's (#5596): the exit waits for an apply in progress.
+        self.quiesce_calls = getattr(self, "quiesce_calls", 0) + 1
+        return True
+
+    def retry_ready_marker(self) -> None:
+        # SyncLoop's (#5596): the per-tick stamp retry.
         pass
 
     def note_orderly_exit(self) -> None:
@@ -333,15 +350,16 @@ def supervised(agent_cfg: AgentConfig, monkeypatch):
     ticks: list[int] = []
 
     def run(script: dict[int, Any], cfg: AgentConfig | None = None) -> int:
-        def fake_sleep(seconds: float) -> None:
+        def fake_sleep(stopping_event: threading.Event, seconds: float) -> bool:
             assert seconds == 1.0
             ticks.append(len(ticks) + 1)
             action = script.get(ticks[-1])
             if action is not None:
                 action()
             assert len(ticks) < 1000, "the supervisor never exited"
+            return False
 
-        monkeypatch.setattr(supervisor.time, "sleep", fake_sleep)
+        monkeypatch.setattr(supervisor, "_idle_wait", fake_sleep)
         saved = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
         try:
             return supervisor.run(cfg if cfg is not None else agent_cfg)

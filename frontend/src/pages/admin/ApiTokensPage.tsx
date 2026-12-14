@@ -1028,7 +1028,8 @@ export function ApiTokensPage() {
                           <button
                             onClick={() => setRevokeTarget(t)}
                             className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
-                            title="Revoke"
+                            title="Disable this token: calls using it fail at once. You confirm first; a superadmin can usually re-enable it."
+                            aria-label="Revoke"
                           >
                             <PowerOff className="h-3.5 w-3.5" />
                           </button>
@@ -1054,7 +1055,8 @@ export function ApiTokensPage() {
                             <button
                               onClick={() => setReenable(t)}
                               className="rounded p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
-                              title="Re-enable"
+                              title="Re-enable this token after you confirm your identity. It authenticates again at once."
+                              aria-label="Re-enable"
                             >
                               <Power className="h-3.5 w-3.5" />
                             </button>

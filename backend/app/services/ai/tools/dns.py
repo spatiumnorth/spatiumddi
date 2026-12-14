@@ -1036,6 +1036,10 @@ class ListDNSBlockListsArgs(BaseModel):
         "file_upload), feed_url + feed_format when remote, "
         "block_mode (nxdomain / sinkhole — sinkhole answers with "
         "sinkhole_ip, else 0.0.0.0 and ::), "
+        "BIND9 RPZ options, null = not set: rpz_policy (nxdomain / "
+        "nodata / drop, overrides block_mode), rpz_ede, rpz_log, "
+        "rpz_max_policy_ttl, rpz_recursive_only (the last four apply "
+        "per RPZ zone; the first enabled list by name that sets one wins), "
         "feed_wildcard_mode (by_syntax = each feed entry follows its "
         "source syntax: adblock ||name^ blocks subdomains too, a hosts "
         "line or bare domain blocks only that name; always = every "
@@ -1090,6 +1094,11 @@ async def list_dns_blocklists(
             "block_mode": r.block_mode,
             "feed_wildcard_mode": r.feed_wildcard_mode,
             "sinkhole_ip": r.sinkhole_ip,
+            "rpz_policy": r.rpz_policy,
+            "rpz_ede": r.rpz_ede,
+            "rpz_log": r.rpz_log,
+            "rpz_max_policy_ttl": r.rpz_max_policy_ttl,
+            "rpz_recursive_only": r.rpz_recursive_only,
             "enabled": r.enabled,
             "entry_count": r.entry_count,
             "feed_parse_skipped": r.feed_parse_skipped,
@@ -1456,6 +1465,9 @@ async def find_dns_rate_limit_settings(
                 "serve_stale_enabled": False,
                 "stale_answer_ttl": None,
                 "max_stale_ttl": None,
+                "ixfr_from_differences": None,
+                "max_journal_size": None,
+                "notify_defer": None,
                 "dnsdist_enabled": False,
                 "dnsdist_max_qps_per_client": None,
                 "dnsdist_action": "truncate",
@@ -1481,6 +1493,9 @@ async def find_dns_rate_limit_settings(
             "serve_stale_enabled": o.serve_stale_enabled,
             "stale_answer_ttl": o.stale_answer_ttl,
             "max_stale_ttl": o.max_stale_ttl,
+            "ixfr_from_differences": o.ixfr_from_differences,
+            "max_journal_size": o.max_journal_size,
+            "notify_defer": o.notify_defer,
             "dnsdist_enabled": o.dnsdist_enabled,
             "dnsdist_max_qps_per_client": o.dnsdist_max_qps_per_client,
             "dnsdist_action": o.dnsdist_action,

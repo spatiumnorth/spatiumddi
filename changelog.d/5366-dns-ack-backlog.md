@@ -1,0 +1,3 @@
+### Fixed
+
+- A DNS agent that applies record ops faster than it can acknowledge them no longer loops on ops the DNS server already serves, and a slow heartbeat no longer freezes acknowledgements. The control plane ships no more than 20,000 unacknowledged ops per server (`DNS_AGENT_MAX_IN_FLIGHT`) and wakes the next page when acks arrive; one heartbeat resets at most 2,000 unacknowledged ops; the agent acknowledges early once 1,000 acks are queued, queues each ack once, waits up to 45 s for a heartbeat that carries acks, and halves its ack batch after a timeout. A resent ack stays a no-op, and older agents and control planes keep working. (#5366, #5367)
