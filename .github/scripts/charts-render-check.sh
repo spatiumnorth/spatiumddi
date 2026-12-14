@@ -134,6 +134,8 @@ K8S_VERSION="${K8S_VERSION:-1.36.0}"
 # we render today is postgresql.cnpg.io/Cluster.
 CRD_SCHEMAS='https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
 
+python3 "$ROOT/scripts/artifacthub.py" check   # #3858
+
 UMBRELLA="$ROOT/charts/spatiumddi"
 APPLIANCE="$ROOT/charts/spatiumddi-appliance"
 METALLB="$ROOT/charts/spatiumddi-metallb"
@@ -1252,6 +1254,36 @@ else
     echo "   FAIL: a one-instance Cluster did not render smartShutdownTimeout: 15" >&2
     failures=$((failures + 1))
 fi
+# #1261: opt-in synchronous replication. Off renders no ``synchronous`` block
+# (asynchronous, unchanged); on renders it; with one instance, or a number the
+# instances cannot satisfy, the render is refused.
+echo "── CNPG synchronous replication is off by default (#1261)"
+if helm template sync "$UMBRELLA" --kube-version "$K8S_VERSION" "${UMBRELLA_HA[@]}" \
+    | grep -q '^    synchronous:'; then
+    echo "   FAIL: the default render carries a synchronous block" >&2
+    failures=$((failures + 1))
+else
+    echo "   ok: default render is asynchronous"
+fi
+echo "── CNPG synchronous replication renders when enabled (#1261)"
+if helm template sync "$UMBRELLA" --kube-version "$K8S_VERSION" "${UMBRELLA_HA[@]}" \
+    --set postgresql.cnpg.synchronous.enabled=true --set postgresql.cnpg.synchronous.dataDurability=preferred \
+    | grep -A4 '^    synchronous:' | grep -q 'dataDurability: preferred'; then
+    echo "   ok: synchronous block rendered"
+else
+    echo "   FAIL: enabled synchronous replication did not render" >&2
+    failures=$((failures + 1))
+fi
+for bad in "postgresql.cnpg.instances=1" "postgresql.cnpg.synchronous.number=3" "postgresql.cnpg.synchronous.method=bogus"; do
+    echo "── negative control: synchronous with $bad must fail to render (#1261)"
+    if helm template neg "$UMBRELLA" --kube-version "$K8S_VERSION" "${UMBRELLA_HA[@]}" \
+        --set postgresql.cnpg.synchronous.enabled=true --set "$bad" >/dev/null 2>&1; then
+        echo "   FAIL: $bad rendered with synchronous replication on" >&2
+        failures=$((failures + 1))
+    else
+        echo "   ok: refused"
+    fi
+done
 POSTURE_ARGS=""
 coverage "$UMBRELLA" "${UMBRELLA_ALL_ON[@]}" "${UMBRELLA_HA[@]}" "${UMBRELLA_EXTERNAL[@]}" \
     "${UMBRELLA_APPLIANCE_CNPG[@]}"
@@ -1850,6 +1882,20 @@ python3 "$ROOT/.github/scripts/chart-dhcp-readiness.py" \
     --require --require-kea-socket \
     "$OUT/umbrella-posture.yaml" "$ROOT/k8s/dhcp/kea-statefulset.yaml" \
     || failures=$((failures + 1))
+
+# #5596 — a DNS agent image older than the chart has no spatium-dns-ready, and
+# an exec probe on a missing file never passes. Every probe that execs it must
+# test for it first and fall back to the previous .ready + dig check; the
+# appliance render must carry the same, for startup and readiness alike.
+echo "── DNS probes fall back when spatium-dns-ready is missing (#5596)"
+for f in "$OUT/umbrella-posture.yaml" "$OUT/appliance-all-on.yaml"; do
+    total="$(grep -c 'command:.*spatium-dns-ready' "$f" || true)"
+    guarded="$(grep -c 'if \[ -x /usr/local/bin/spatium-dns-ready \]; then exec /usr/local/bin/spatium-dns-ready' "$f" || true)"
+    if [ "$total" -eq 0 ] || [ "$total" -ne "$guarded" ]; then
+        echo "   FAIL: $f: $total spatium-dns-ready probe commands, $guarded guarded by an -x fallback" >&2
+        failures=$((failures + 1))
+    fi
+done
 
 # The guard must still FIRE on the probe shape it exists to catch.
 # Grep the message, not just the exit code (same reasoning as the

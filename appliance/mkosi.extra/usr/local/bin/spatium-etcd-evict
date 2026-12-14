@@ -104,6 +104,11 @@ STOP_K3S_CMD = os.environ.get("SPATIUM_STOP_K3S_CMD", "systemctl stop k3s")
 # member. A control-plane VIP this node was announcing moves in seconds.
 LEAVE_CONFIRM_S = float(os.environ.get("SPATIUM_LEAVE_CONFIRM_S", "90"))
 LEAVE_POLL_S = float(os.environ.get("SPATIUM_LEAVE_POLL_S", "3"))
+# raft takes one membership change at a time and drops a second one proposed
+# while the first is pending, so two members leaving at once can each lose a
+# removal to the other (#5594). A removal that timed out is proposed again for
+# at most this long, while its member still shows in the list.
+LEAVE_RETRY_S = float(os.environ.get("SPATIUM_LEAVE_RETRY_S", "60"))
 # k3s writes this, then closes etcd, when a peer rejects its etcd as a removed
 # member, which a peer does only once it has applied that member's removal. The
 # next k3s start finds it and rejoins as a new member (k3s v1.36.4+k3s1:
@@ -606,6 +611,57 @@ def hand_off_lead(members: list[dict], server: str) -> str:
         time.sleep(LEAVE_POLL_S)
 
 
+def dropped_or_timed_out(err: str) -> bool:
+    """True when remove_member()'s error is the kind a removal gets when raft
+    drops it for another membership change in flight (#5594): curl's own
+    timeout (28), or etcd's "request timed out" / deadline / dropped-proposal
+    answers. "server stopped" is not: it means this member's etcd shut down,
+    which the survivor's list decides (#2394)."""
+    if re.match(r"curl exit 28:", err):
+        return True
+    return bool(re.search(r"timed out|deadline exceeded|proposal dropped", err, re.I))
+
+
+def still_listed(m: dict, server: str) -> bool | None:
+    """Whether member ``m`` is still in the member list: asked of the survivor
+    first, then of this node's own etcd. None when neither answers."""
+    for url, cmd in ((server, SURVIVOR_MEMBERS_CMD), ("", "")):
+        try:
+            members = list_members(url=url, cmd=cmd)
+        except Exception:  # noqa: BLE001 — a member list mid-failover; the next one is asked
+            continue
+        return any(int(x["ID"]) == int(m["ID"]) for x in members)
+    return None
+
+
+def retry_removal(m: dict, server: str) -> str:
+    """Propose this node's member removal again after a timeout, with k3s still
+    running, for at most LEAVE_RETRY_S (#5594). A dropped removal is safe to
+    propose again once the change that displaced it is applied, and k3s must
+    not stop meanwhile: this member still votes, and with the other leaver gone
+    it is half the quorum. '' once the member is gone from the list or etcd
+    accepted the call; else the last error (a non-empty reason also when the
+    list cannot be read, which leaves the verdict to the survivor, #2394)."""
+    deadline = time.monotonic() + LEAVE_RETRY_S
+    err = ""
+    delay = LEAVE_POLL_S
+    while time.monotonic() < deadline:
+        listed = still_listed(m, server)
+        if listed is None:
+            return "its member list is unreadable"
+        if not listed:
+            return ""
+        time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+        err = remove_member(int(m["ID"]))
+        if not err:
+            return ""
+        log(f"leave-self: removing this node's etcd member {describe(m)} again answered {err}")
+        if not dropped_or_timed_out(err):
+            return err
+        delay = min(delay * 2, 10 * LEAVE_POLL_S)
+    return err or "still listed after retrying"
+
+
 def leave_self() -> int:
     """0: this node's etcd member is gone and k3s is stopped. 2: this node
     joined nobody, so there is no member to remove. 1: the removal did not
@@ -620,7 +676,11 @@ def leave_self() -> int:
     So only an error showing that etcd never acted on the call refuses at
     once, with k3s left running (refused_before_proposing: curl never sent
     it, or etcd refused it before proposing). After any other error k3s is
-    stopped and the survivor is asked, as after an accepted one.
+    stopped and the survivor is asked, as after an accepted one. A timeout is
+    the exception to "stopped at once": two members leaving together can drop
+    each other's removal in raft (#5594), and stopping k3s on a member that
+    still votes can end the quorum, so a timed-out removal is first proposed
+    again, with k3s running, for LEAVE_RETRY_S while the member list shows it.
 
     Only a survivor that answers and still lists the member refuses the
     leave. One that cannot be reached in the window does not refuse an
@@ -663,6 +723,11 @@ def leave_self() -> int:
     unsure: list[dict] = []  # members whose removal etcd answered with an error
     for m in mine:
         err = remove_member(int(m["ID"]))
+        if err and dropped_or_timed_out(err):
+            log(f"leave-self: removing this node's etcd member {describe(m)} answered {err}; "
+                "another member change may have dropped it, so it is proposed again while "
+                "k3s keeps running (#5594)")
+            err = retry_removal(m, server)
         if not err:
             log(f"leave-self: removed this node's etcd member {describe(m)}")
         elif refused_before_proposing(err):

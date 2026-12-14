@@ -35,6 +35,7 @@ spec:
   # time: the old hostNetwork:53 pod terminates (releasing the port)
   # before the new one binds, and the cluster's other DNS nodes keep
   # serving during the brief per-node gap.
+  minReadySeconds: {{ include "spatiumddi-appliance.dnsMinReadySeconds" . }}
   updateStrategy:
     type: RollingUpdate
     rollingUpdate:
@@ -74,7 +75,7 @@ spec:
       # a rolling-upgrade drain. Without an explicit grace SIGTERM races
       # the kernel's default 30s anyway, but stamping it here documents
       # the contract the orchestrator's per-node cordon → drain relies on.
-      terminationGracePeriodSeconds: 30
+      terminationGracePeriodSeconds: {{ include "spatiumddi-appliance.dnsGraceSeconds" . }}
       nodeSelector:
         {{- toYaml .Values.global.nodeSelector | nindent 8 }}
         # Phase 10 (#183) — per-role scheduling label. Pod stays
@@ -188,28 +189,24 @@ spec:
           #      + driver-apply. Persists across container restarts on
           #      the hostPath volume (#292), so a warm-restart pod is
           #      Ready immediately. A failed sync does NOT stamp it.
-          #   2. ``dig`` against the local listener confirms named is
-          #      actually answering queries. ``+timeout=2`` keeps the
-          #      probe well under the timeoutSeconds:3 budget.
+          #   2. ``spatium-dns-ready`` (#5596) asks ``health.spatium.invalid``
+          #      TXT with RD=1 and wants NOERROR: with servfail-until-ready
+          #      that is only true once the RPZ policy zones have loaded.
+          #      The marker itself is also cleared at agent start and
+          #      stamped only after this boot's apply AND that load.
           # initialDelaySeconds:5 / periodSeconds:10 / failureThreshold:3
           # means a hung named takes ~35 s to NotReady — not flaky, but
           # fast enough that the orchestrator notices a sick node.
-          readinessProbe:
-            exec:
-              command:
-                - sh
-                - -c
-                - "test -f /var/lib/spatium-dns-agent/.ready && dig @127.0.0.1 -p 53 . NS +short +timeout=2 +tries=1 >/dev/null"
-            initialDelaySeconds: 5
-            periodSeconds: 10
-            failureThreshold: 3
-            timeoutSeconds: 3
+          {{- include "spatiumddi-appliance.dnsReadinessProbe" . | nindent 10 }}
           {{- include "spatiumddi-appliance.dnsStartupProbe" . | nindent 10 }}
           livenessProbe:
             tcpSocket:
               port: 53
             initialDelaySeconds: 30
             periodSeconds: 30
+          {{- with (include "spatiumddi-appliance.dnsLifecycle" .) }}
+          {{- . | nindent 10 }}
+          {{- end }}
           volumeMounts:
             # #292 — the agent's state dir (AGENT_STATE_DIR). named runs with
             # ``-c /var/lib/spatium-dns-agent/rendered/named.conf`` and the

@@ -54,6 +54,14 @@
        persisted here — it's daemon-internal logging, not zone state, and
        lives fine on the pod's ephemeral writable layer). The volume claim
        itself ("dns-state") is the same; only the mount path changes. */ -}}
+{{- /* #5596 — shutdown / rollout pacing: the chart default, then
+       dnsAgents.<key>, then servers[].<key>. hasKey, not ``default``, so an
+       explicit 0 (no preStop sleep) is honoured. */ -}}
+{{- $pacing := dict "preStopSleepSeconds" 25 "terminationGracePeriodSeconds" 60 "minReadySeconds" 15 -}}
+{{- range $k, $_ := $pacing -}}
+  {{- if hasKey $root.Values.dnsAgents $k -}}{{- $_ := set $pacing $k (get $root.Values.dnsAgents $k) -}}{{- end -}}
+  {{- if hasKey $server $k -}}{{- $_ := set $pacing $k (get $server $k) -}}{{- end -}}
+{{- end -}}
 {{- $dnsStatePath := "/var/cache/bind" -}}
 {{- if eq $flavor "powerdns" -}}
   {{- $dnsStatePath = "/var/lib/powerdns" -}}
@@ -73,6 +81,10 @@ metadata:
 spec:
   serviceName: {{ $instance }}-headless
   replicas: {{ $replicas }}
+  {{- /* #5596 — a replaced pod must stay Ready this long before the next one
+         is taken, so a rolling update never lands on a pod that answered one
+         probe and then SERVFAILed. */}}
+  minReadySeconds: {{ $pacing.minReadySeconds | int }}
   selector:
     matchLabels:
       {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" "dns-agent") $root) | nindent 6 }}
@@ -87,6 +99,7 @@ spec:
         {{ . }}
         {{- end }}
     spec:
+      terminationGracePeriodSeconds: {{ $pacing.terminationGracePeriodSeconds | int }}
       {{- with (include "spatiumddi.priorityClassName" (dict "component" $root.Values.dnsAgents.priorityClassName "fallback" ($root.Values.global).servicePriorityClassName)) }}
       priorityClassName: {{ . | quote }}
       {{- end }}
@@ -193,10 +206,24 @@ spec:
             {{- with $server.doqPort }}
             - { name: dns-doq, containerPort: {{ . }}, protocol: UDP }
             {{- end }}
+          {{- /* #5596 — two modes of the same script. ``startup`` is strict
+                 (the first time the pod becomes Ready); ``ready`` is lenient
+                 (any non-SERVFAIL / non-REFUSED reply, +time=2 +tries=2) so a
+                 runtime RPZ reload does not flip a Ready pod, while a named
+                 restarted inside the container still does.
+                 Readiness is the agent's .ready marker (stamped once
+                 this boot's zones + blocklists have applied and, for BIND9,
+                 named serves its RPZ policy zones) plus a correct answer
+                 from the daemon; a bare tcp :53 check passed while named was
+                 still SERVFAILing everything. spatium-dns-ready ships in
+                 every agent image. */}}
+          {{- $ready := mergeOverwrite (dict "periodSeconds" 10 "failureThreshold" 3 "timeoutSeconds" 5) (deepCopy ($root.Values.dnsAgents.readinessProbe | default dict)) (deepCopy ($server.readinessProbe | default dict)) }}
           readinessProbe:
-            tcpSocket: { port: 53 }
-            initialDelaySeconds: 5
-            periodSeconds: 10
+            exec:
+              command: ["sh", "-c", "if [ -x /usr/local/bin/spatium-dns-ready ]; then exec /usr/local/bin/spatium-dns-ready ready; fi; test -f /var/lib/spatium-dns-agent/.ready && dig +time=2 +tries=1 @127.0.0.1 -p 53 . NS >/dev/null"]
+            periodSeconds: {{ $ready.periodSeconds }}
+            failureThreshold: {{ $ready.failureThreshold }}
+            timeoutSeconds: {{ $ready.timeoutSeconds }}
           {{- /* #1056 — the agent now WAITS for its first bundle instead of
                  exiting 2 one second after "startup deferred". A readiness
                  probe never restarts a pod, so without a liveness probe a
@@ -214,16 +241,34 @@ spec:
                  time, and never came back. Same check as liveness, so a
                  daemon that never listens is still restarted once the budget
                  (10 s x 360 = 60 min by default) is spent. */}}
-          {{- $startup := mergeOverwrite (dict "periodSeconds" 10 "failureThreshold" 360 "timeoutSeconds" 1) (deepCopy ($root.Values.dnsAgents.startupProbe | default dict)) (deepCopy ($server.startupProbe | default dict)) }}
+          {{- /* #5596 — the startup probe is now the readiness check too
+                 (spatium-dns-ready), so a slow cold start is still bounded by
+                 the same generous budget, and liveness stays the plain tcp
+                 :53 check that restarts a daemon that never listens. */}}
+          {{- $startup := mergeOverwrite (dict "periodSeconds" 10 "failureThreshold" 360 "timeoutSeconds" 5) (deepCopy ($root.Values.dnsAgents.startupProbe | default dict)) (deepCopy ($server.startupProbe | default dict)) }}
           startupProbe:
-            tcpSocket: { port: 53 }
+            exec:
+              command: ["sh", "-c", "if [ -x /usr/local/bin/spatium-dns-ready ]; then exec /usr/local/bin/spatium-dns-ready startup; fi; test -f /var/lib/spatium-dns-agent/.ready && dig +time=2 +tries=1 @127.0.0.1 -p 53 . NS >/dev/null"]
             periodSeconds: {{ $startup.periodSeconds }}
             failureThreshold: {{ $startup.failureThreshold }}
             timeoutSeconds: {{ $startup.timeoutSeconds }}
+          {{- $live := mergeOverwrite (dict "initialDelaySeconds" 30 "periodSeconds" 30 "failureThreshold" 3 "timeoutSeconds" 1) (deepCopy ($root.Values.dnsAgents.livenessProbe | default dict)) (deepCopy ($server.livenessProbe | default dict)) }}
           livenessProbe:
             tcpSocket: { port: 53 }
-            initialDelaySeconds: 30
-            periodSeconds: 30
+            initialDelaySeconds: {{ $live.initialDelaySeconds }}
+            periodSeconds: {{ $live.periodSeconds }}
+            failureThreshold: {{ $live.failureThreshold }}
+            timeoutSeconds: {{ $live.timeoutSeconds }}
+          {{- /* #5596 — keep answering while the Service endpoint removal
+                 propagates, then SIGTERM drains the daemon (the agent stops
+                 it on SIGTERM). 0 disables the sleep. */}}
+          {{- $preStop := $pacing.preStopSleepSeconds | int }}
+          {{- if gt $preStop 0 }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", {{ $preStop | quote }}]
+          {{- end }}
           resources:
             {{- toYaml ($server.resources | default (dict "requests" (dict "cpu" "100m" "memory" "256Mi") "limits" (dict "cpu" "500m" "memory" "2Gi"))) | nindent 12 }}
           volumeMounts:
