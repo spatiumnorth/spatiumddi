@@ -63,6 +63,7 @@ from app.models.acme_client import (
 from app.models.appliance import CERT_SOURCE_LETSENCRYPT, ApplianceCertificate
 from app.models.audit import AuditLog
 from app.models.settings import PlatformSettings
+from app.services.acme_client.directory import same_directory
 from app.services.api_token_scopes import read_only_post
 from app.services.nettools.schemas import resolve_checked_target
 
@@ -95,6 +96,7 @@ class ACMEAccountSummary(BaseModel):
 class ACMEOrderSummary(BaseModel):
     id: uuid.UUID
     domains: list[str]
+    directory_url: str | None
     challenge_type: str
     dns_provider: str | None
     status: str
@@ -129,6 +131,7 @@ def _order_summary(row: ACMEOrder) -> ACMEOrderSummary:
     return ACMEOrderSummary(
         id=row.id,
         domains=list(row.domains),
+        directory_url=row.directory_url,
         challenge_type=row.challenge_type,
         dns_provider=row.dns_provider,
         status=row.status,
@@ -226,32 +229,7 @@ async def _require_https(directory_url: str) -> str:
     return cleaned
 
 
-def _same_directory(a: str, b: str) -> bool:
-    """Whether two directory URLs name the same CA directory (#5303).
-
-    The scheme and host compare case-insensitively, an explicit default port
-    matches none, and a trailing slash on the path is ignored, so re-saving
-    the account with the URL spelled differently is not a CA change. Staging
-    and production Let's Encrypt are different hosts, so different CAs.
-    """
-
-    def key(url: str) -> tuple[str, str, int | None, str, str] | str:
-        parts = urlsplit(url.strip())
-        try:
-            port = parts.port
-        except ValueError:
-            return url.strip()
-        if port == 443 and parts.scheme.lower() == "https":
-            port = None
-        return (
-            parts.scheme.lower(),
-            (parts.hostname or "").lower(),
-            port,
-            parts.path.rstrip("/"),
-            parts.query,
-        )
-
-    return key(a) == key(b)
+_same_directory = same_directory
 
 
 async def _get_account(db: DB) -> ACMEClientAccount | None:
@@ -581,6 +559,7 @@ async def issue_certificate(
     order = ACMEOrder(
         account_id=account.id,
         domains=domains,
+        directory_url=account.directory_url,  # #5361 — pin the CA at placement
         challenge_type=body.challenge_type,
         dns_provider=body.dns_provider,
         allow_manual=body.allow_manual,

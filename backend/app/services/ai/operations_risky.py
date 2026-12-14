@@ -524,9 +524,8 @@ async def _apply_delete_subnet(
         _update_block_utilization,
     )
     from app.drivers.dhcp import is_agentless
-    from app.models.dhcp import DHCPConfigOp, DHCPScope, DHCPServer
+    from app.models.dhcp import DHCPScope, DHCPServer
     from app.models.ipam import Subnet
-    from app.services.dhcp.config_bundle import build_config_bundle
     from app.services.dhcp.lease_cleanup import delete_leases_for_scope
     from app.services.dhcp.windows_writethrough import push_scope_delete
     from app.services.dns.record_ops import retract_trashed_subnet_records
@@ -642,6 +641,7 @@ async def _apply_delete_subnet(
         .all()
     )
     agent_servers_to_refresh: dict[uuid.UUID, DHCPServer] = {}
+    dhcp_wake_group_ids: set[UUID] = set()  # groups serving the scopes this delete removes
     # Recounted with the block below, never per scope: a recount holds its
     # locks to commit, through the next scope's push (#3354).
     touched: set[UUID] = set()
@@ -683,6 +683,27 @@ async def _apply_delete_subnet(
     await lock_zones_for_subnets(db, [args.subnet_id])
     for tsc in trashed_scopes:
         db.add(_audit(user, "delete", "dhcp_scope", str(tsc.id), tsc.name))
+    # The live scopes go the same way (FK cascade), and so do their pools,
+    # reservations and leases: one row each, naming the subnet and what went
+    # with the scope, counted before the teardown below (#5614, non-negotiable #4).
+    scope_cleanup = await _scope_delete_audit_detail(db, [s.id for s in scope_rows])
+    for scope in scope_rows:
+        db.add(
+            _audit(
+                user,
+                "delete",
+                "dhcp_scope",
+                str(scope.id),
+                scope.name,
+                old_value={
+                    "name": scope.name,
+                    "subnet_id": str(subnet.id),
+                    "subnet": f"{subnet.network} ({subnet.name})",
+                    "group_id": str(scope.group_id),
+                    **scope_cleanup[scope.id],
+                },
+            )
+        )
     for scope in scope_rows:
         await push_scope_delete(db, scope)
         # Leases have a nullable ON DELETE SET NULL backlink to the scope, so the
@@ -699,6 +720,7 @@ async def _apply_delete_subnet(
             .scalars()
             .all()
         )
+        dhcp_wake_group_ids.add(scope.group_id)
         for srv in group_servers:
             if not is_agentless(srv.driver):
                 agent_servers_to_refresh[srv.id] = srv
@@ -719,7 +741,11 @@ async def _apply_delete_subnet(
     # a sibling that still lives in it, else deleted the way the zone-delete
     # operation does it (agentless servers told, queued ops swept, records
     # deleted set-based, the group woken) instead of a bare row DELETE.
-    from app.core.agent_wake import collect_wake, dns_group_channel  # noqa: PLC0415
+    from app.core.agent_wake import (  # noqa: PLC0415
+        collect_wake,
+        dhcp_group_channel,
+        dns_group_channel,
+    )
     from app.services.dns.reverse_zone import retire_auto_reverse_zones  # noqa: PLC0415
 
     _retired, _relinked, zone_wake_group_ids = await retire_auto_reverse_zones(db, subnet)
@@ -740,31 +766,16 @@ async def _apply_delete_subnet(
     await recount_subnets_and_blocks(db, touched)
     await _update_block_utilization(db, block_id)
 
-    for server in agent_servers_to_refresh.values():
-        bundle = await build_config_bundle(db, server)
-        server.config_etag = bundle.etag
-        existing = (
-            await db.execute(
-                select(DHCPConfigOp).where(
-                    DHCPConfigOp.server_id == server.id,
-                    DHCPConfigOp.op_type == "apply_config",
-                    DHCPConfigOp.status == "pending",
-                )
-            )
-        ).scalar_one_or_none()
-        if existing is None:
-            db.add(
-                DHCPConfigOp(
-                    server_id=server.id,
-                    op_type="apply_config",
-                    payload={"etag": bundle.etag},
-                    status="pending",
-                )
-            )
+    # No ``apply_config`` op here (#5627). The scopes' removal already shifts the
+    # bundle ETag, so the agents' long-poll answers on the group wake or its poll
+    # tick; an op on top only held that long-poll open until the agent's next
+    # periodic report acked it, re-applying the unchanged config every second.
 
     await db.commit()
     for gid in dns_wake_group_ids:
         collect_wake(dns_group_channel(gid))
+    for gid in dhcp_wake_group_ids:
+        collect_wake(dhcp_group_channel(gid))
     return {"subnet_id": str(args.subnet_id), "mode": "delete"}
 
 
@@ -1485,6 +1496,31 @@ async def _lease_teardown_counts(
     for sid in scope_ids:
         leases, mirrors = await scope_lease_counts(db, sid)
         out[sid] = {"leases_removed": leases, "lease_mirrors_removed": mirrors}
+    return out
+
+
+async def _scope_delete_audit_detail(
+    db: AsyncSession, scope_ids: list[UUID]
+) -> dict[UUID, dict[str, int]]:
+    """Per live scope a permanent subnet delete removes, the pools, reservations,
+    leases and lease mirrors that go with it, for its audit row (#5614)."""
+    from app.models.dhcp import DHCPPool, DHCPStaticAssignment  # noqa: PLC0415
+
+    out = await _lease_teardown_counts(db, scope_ids)
+    for sid in scope_ids:
+        pools = (
+            await db.execute(
+                select(func.count()).select_from(DHCPPool).where(DHCPPool.scope_id == sid)
+            )
+        ).scalar_one()
+        statics = (
+            await db.execute(
+                select(func.count())
+                .select_from(DHCPStaticAssignment)
+                .where(DHCPStaticAssignment.scope_id == sid)
+            )
+        ).scalar_one()
+        out[sid] = {**out[sid], "pools_removed": pools, "reservations_removed": statics}
     return out
 
 
