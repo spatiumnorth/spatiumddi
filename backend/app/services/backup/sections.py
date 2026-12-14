@@ -76,6 +76,7 @@ SECTIONS: tuple[Section, ...] = (
             "pointing at users that don't exist in the destination."
         ),
         tables=(
+            "tenant",
             "user",
             "group",
             "role",
@@ -410,7 +411,7 @@ SECTIONS: tuple[Section, ...] = (
             "Self-managed via daily prune; safe to skip on a "
             "diagnostic-snapshot backup."
         ),
-        tables=("internal_error",),
+        tables=("internal_error", "internal_error_occurrence"),
         volatile=True,
     ),
     Section(

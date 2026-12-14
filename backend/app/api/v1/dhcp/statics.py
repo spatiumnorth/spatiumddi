@@ -17,7 +17,7 @@ from app.api.v1.dhcp.scopes import validate_dhcp_options
 from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.dns_names import validate_optional_hostname
 from app.core.permissions import require_resource_permission
-from app.core.update_nulls import changed_keys, resolve_update_changes, snapshot
+from app.core.update_nulls import audit_diff, resolve_update_changes, snapshot
 from app.models.audit import AuditLog
 from app.models.dhcp import DHCPScope, DHCPStaticAssignment
 from app.models.ipam import Subnet
@@ -47,7 +47,7 @@ def _validate_optional_hostname(v: str | None) -> str | None:
     whitespace-only value becomes ``""`` (no hostname) rather than being kept
     verbatim, where the IPAM mirror would publish it as a record owner.
     """
-    return validate_optional_hostname(v)
+    return validate_optional_hostname(v, preserve_case=True)
 
 
 def _validate_duid(v: str | None) -> str | None:
@@ -379,8 +379,7 @@ async def update_static(
         resource_type="dhcp_static_assignment",
         resource_id=str(st.id),
         resource_display=f"{st.mac_address or st.duid}->{st.ip_address}",
-        changed_fields=changed_keys(before, changes),
-        new_value=body.model_dump(mode="json", exclude_unset=True),
+        **audit_diff(before, changes),
     )
     await db.commit()
     await db.refresh(st)

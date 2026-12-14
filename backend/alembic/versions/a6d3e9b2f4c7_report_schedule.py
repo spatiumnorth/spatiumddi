@@ -7,7 +7,7 @@ last-run outcome). No seed row: no schedule exists until an operator makes
 one.
 
 Revision ID: a6d3e9b2f4c7
-Revises: d5b2f8a1c3e7
+Revises: b8e2d4a7c615
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "a6d3e9b2f4c7"
-down_revision: str | None = "d5b2f8a1c3e7"
+down_revision: str | None = "b8e2d4a7c615"
 branch_labels: str | None = None
 depends_on: str | None = None
 

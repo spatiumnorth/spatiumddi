@@ -8,7 +8,7 @@ when opted in (so existing groups render byte-identical named.conf).
 
 from __future__ import annotations
 
-from spatium_dns_agent.drivers.bind9 import _render_rate_limit_block
+from spatium_dns_agent.drivers.bind9 import _render_notify_block, _render_rate_limit_block
 
 
 def test_default_is_noop() -> None:
@@ -144,3 +144,24 @@ def test_dnsdist_dynblock() -> None:
     assert "dynBlockRulesGroup()" in out
     assert 'dbr:setQueryRate(200, 10, "exceeded query rate", 120)' in out
     assert "function maintenance() dbr:apply() end" in out
+
+
+def test_ixfr_journal_notify_defer_render() -> None:
+    out = _render_notify_block(
+        {"ixfr_from_differences": "yes", "max_journal_size": 10485760, "notify_defer": 30}
+    )
+    assert "    notify-defer 30;\n" in out
+    assert "    ixfr-from-differences yes;\n" in out
+    assert "    max-journal-size 10485760;\n" in out
+
+
+def test_unset_or_bad_transfer_options_render_nothing() -> None:
+    assert _render_notify_block({}) == ""
+    assert (
+        _render_notify_block(
+            {"ixfr_from_differences": None, "max_journal_size": None, "notify_defer": None}
+        )
+        == ""
+    )
+    # A value outside the grammar is dropped, never written into named.conf.
+    assert _render_notify_block({"ixfr_from_differences": "yes; };"}) == ""

@@ -40,6 +40,7 @@ import asyncio
 import os
 import secrets as secrets_mod
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -244,7 +245,10 @@ def _scratch_db_name(live_dbname: str) -> str:
     place where a bug would replay a backup over production, so it
     is asserted explicitly rather than reasoned about.
     """
-    name = f"{SCRATCH_DB_PREFIX}{secrets_mod.token_hex(6)}"
+    # The creation time rides in the name: pg_database has no creation
+    # timestamp, and the reaper needs one to leave a just-created database
+    # alone until its keeper connection is up (#5583).
+    name = f"{SCRATCH_DB_PREFIX}{int(time.time())}_{secrets_mod.token_hex(6)}"
     if name == live_dbname:
         raise DrillError("generated scratch database name collided with the live database")
     return name
@@ -398,6 +402,22 @@ async def _drop_scratch_db(name: str, *, live_db_url: str) -> None:
         logger.error("restore_drill_scratch_drop_failed", dbname=name, error=str(exc))
 
 
+# A scratch database younger than this is never reaped. It covers the gap
+# between CREATE DATABASE and the keeper connection (#5583), during which
+# the database exists with no backend. A crashed drill's database is
+# still collected once it is older than this.
+_REAP_GRACE_SECONDS = 300
+
+
+def _scratch_db_age_seconds(name: str, *, now: float) -> float | None:
+    """Age encoded in a scratch name (``<prefix><epoch>_<hex>``), or
+    ``None`` for a name without a timestamp (left by an older release)."""
+    stamp, sep, _rest = name[len(SCRATCH_DB_PREFIX) :].partition("_")
+    if not sep or not stamp.isdigit():
+        return None
+    return now - int(stamp)
+
+
 async def reap_orphaned_scratch_dbs(*, live_db_url: str) -> list[str]:
     """Drop ``spatiumddi_drill_*`` databases left behind by a drill that
     never reached its ``finally``.
@@ -417,6 +437,10 @@ async def reap_orphaned_scratch_dbs(*, live_db_url: str) -> list[str]:
     drill that is still working. That avoids having to guess a safe age
     threshold, and it stays correct however long a legitimate drill
     runs.
+
+    The one gap in that signal is the instant between CREATE DATABASE and
+    the keeper connecting, so a database whose name-encoded creation time
+    is within ``_REAP_GRACE_SECONDS`` is skipped as well (#5583).
     """
     listing = await _query_scalar(
         "SELECT string_agg(d.datname, ',') FROM pg_database d "
@@ -429,6 +453,9 @@ async def reap_orphaned_scratch_dbs(*, live_db_url: str) -> list[str]:
     reaped: list[str] = []
     for name in names:
         if not name.startswith(SCRATCH_DB_PREFIX):
+            continue
+        age = _scratch_db_age_seconds(name, now=time.time())
+        if age is not None and age < _REAP_GRACE_SECONDS:
             continue
         await _drop_scratch_db(name, live_db_url=live_db_url)
         reaped.append(name)

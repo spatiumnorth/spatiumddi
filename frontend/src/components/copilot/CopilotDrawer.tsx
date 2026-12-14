@@ -1019,7 +1019,7 @@ export function CopilotDrawer({
               // focus to the question box rather than the page body (#4355).
               drawerRef.current?.querySelector("textarea")?.focus();
             }}
-            title="Clear context"
+            title="Drop the attached context so your question is sent without it."
             aria-label="Clear context"
             className="ml-auto inline-flex shrink-0 rounded p-0.5 hover:bg-amber-500/20"
           >
@@ -2025,7 +2025,8 @@ function SessionRow({
       <button
         type="button"
         onClick={onArchive}
-        title="Archive"
+        title="Hide this chat from the list. It is archived, not deleted."
+        aria-label="Archive"
         className="opacity-0 group-hover:opacity-100"
       >
         <Archive className="h-3 w-3 text-muted-foreground hover:text-foreground" />

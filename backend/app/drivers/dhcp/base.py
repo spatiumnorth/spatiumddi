@@ -346,12 +346,28 @@ class ConfigBundle:
     # at the cost of the two per-packet log codes that carry the source
     # address and interface). See DHCPServerGroup.kea_packet_logging.
     kea_packet_logging: bool = True
+    # #54 — keep each client's relay agent information (option 82) on its
+    # lease, so a unicast renewal, which never carries option 82, still
+    # matches the class its pool is restricted to. Set when a Dhcp4 client
+    # class of the group tests option 82 (``option_validation.
+    # relay_info_retention``). Kea renders it as ``stash-agent-options`` +
+    # ``store-extended-info``; the Windows driver ignores it. Hashed into the
+    # ETag only when True, so a group with no such class keeps its ETag.
+    relay_info_retention: bool = False
     # IPv6 Router-Advertisement config (issue #524) — one entry per
     # RA-enabled IPv6 subnet the server's group serves. ``radvd_conf`` is
     # the pre-rendered radvd.conf text the agent writes verbatim; the
     # structured ``ra_configs`` rides along for the etag + debug/MCP view.
     ra_configs: tuple[RAConfigDef, ...] = ()
     radvd_conf: str = ""
+    # #3790 — incremental subnet apply. ``None`` = the agent reloads the whole
+    # config on every change, as before. Otherwise ``{"ok": True, "role":
+    # "standalone" | "primary" | "standby", "partner_applied_subnet_ids":
+    # [...] | None}``: the agent may apply a subnet-only change through Kea's
+    # subnet_cmds / host_cmds hooks, and in an HA pair applies the ordering
+    # rule (the standby carries desired + what the primary has, the primary
+    # carries desired limited to what the standby has).
+    incremental: dict[str, Any] | None = None
 
     def compute_etag(self) -> str:
         """Compute a stable SHA-256 of the bundle contents (excluding etag/timestamp)."""
@@ -376,6 +392,13 @@ class ConfigBundle:
             "ra_configs": [asdict(r) for r in self.ra_configs],
             "radvd_conf": self.radvd_conf,
         }
+        # #54 — only when set: adding the key unconditionally would move the
+        # ETag of every group on upgrade and re-push a config nothing changed.
+        if self.relay_info_retention:
+            payload["relay_info_retention"] = True
+        # Only when set, so every bundle that does not use it keeps its etag.
+        if self.incremental is not None:
+            payload["incremental"] = self.incremental
         blob = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
         return "sha256:" + hashlib.sha256(blob).hexdigest()
 

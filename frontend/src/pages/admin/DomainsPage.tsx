@@ -807,7 +807,7 @@ function DomainRow({
           <button
             onClick={onRefresh}
             disabled={refreshing}
-            title="Refresh WHOIS"
+            title="Looks up this domain now at its public RDAP registry, which learns what you asked about."
             aria-label="Refresh WHOIS"
             className="rounded p-1.5 hover:bg-accent disabled:opacity-50"
             {...writeGate}
