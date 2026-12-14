@@ -7,7 +7,7 @@ were never stored. This adds the child table the capture path now appends to
 backfill: the times in between were never recorded, and their count stays.
 
 Revision ID: a5c1e7d92b46
-Revises: d5b2f8a1c3e7
+Revises: b7e2d4a9c615
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from alembic import op
 from sqlalchemy.dialects.postgresql import UUID
 
 revision: str = "a5c1e7d92b46"
-down_revision: str | None = "d5b2f8a1c3e7"
+down_revision: str | None = "b7e2d4a9c615"
 branch_labels: str | None = None
 depends_on: str | None = None
 
