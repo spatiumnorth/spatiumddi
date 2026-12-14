@@ -29,7 +29,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 import structlog
-from sqlalchemy import Boolean, Text, and_, cast, func, literal, not_, or_, select
+from sqlalchemy import Boolean, Text, and_, cast, func, literal, literal_column, not_, or_, select
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -1822,7 +1822,12 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             "name": vd["name"],
             "match_clients": list(vd["match_clients"]) or ["any"],
             "match_destinations": list(vd["match_destinations"]),
-            "recursion": vd["recursion"],
+            # A view's own flag can only tighten the group's effective
+            # recursion, never loosen it. ``allow-recursion`` is rendered in
+            # ``options {}`` only, and not at all when recursion is off, so a
+            # view left on would answer recursive queries for whoever
+            # allow-query admits. Geo views carry True, so they need this too.
+            "recursion": bool(vd["recursion"]) and bool(options_block["recursion_enabled"]),
             "order": vd["order"],
             "allow_query": vd["allow_query"],
             "allow_query_cache": vd["allow_query_cache"],
@@ -2539,6 +2544,9 @@ async def page_pending_ops(
     (``record_ops.reset_unacknowledged_ops``), and an op backing off is
     retired (``superseded``) once a newer op for its RRset ships.
 
+    #5366 — and never more than ``dns_agent_max_in_flight`` unacknowledged
+    ops per server: nothing ships while that many are ``in_flight``.
+
     One PAGE of the queue, never the whole backlog: the agent applies a page
     and acks it on its next heartbeat; the page it was shipped is
     ``in_flight`` meanwhile, so the next long-poll (which returns
@@ -2577,9 +2585,29 @@ async def page_pending_ops(
         return [], 0
     now = datetime.now(UTC)
     batch = max(1, int(settings.dns_agent_ops_batch))
+    # #5366 — ship no more than the agent can acknowledge: ops already
+    # ``in_flight`` count against the cap, and a page only fills what is left.
+    # Acks free room (the heartbeat wakes this poll), so the queue still
+    # drains; it just cannot outrun the acks past the 5-minute reset.
+    in_flight = int(
+        (
+            await db.execute(
+                select(func.count()).where(
+                    DNSRecordOp.server_id == server.id, DNSRecordOp.state == "in_flight"
+                )
+            )
+        ).scalar_one()
+    )
+    room = max(1, int(settings.dns_agent_max_in_flight)) - in_flight
+    if room <= 0:
+        return [], 0
+    batch = min(batch, room)
     conds: list[Any] = [
         DNSRecordOp.server_id == server.id,
-        DNSRecordOp.state == "pending",
+        # #5317 — a literal, not a bind parameter: the planner only proves a
+        # partial index's predicate (``ix_dns_record_op_server_pending``)
+        # against a constant, and a generic plan over ``$n`` never would.
+        DNSRecordOp.state == literal_column("'pending'"),
         # #1232 — an op backing off after a failed attempt waits its turn.
         or_(DNSRecordOp.next_attempt_at.is_(None), DNSRecordOp.next_attempt_at <= now),
     ]

@@ -571,7 +571,7 @@ class CreateIPAddressArgs(BaseModel):
     @field_validator("hostname")
     @classmethod
     def _hostname(cls, v: str | None) -> str | None:
-        return validate_optional_hostname(v) or None
+        return validate_optional_hostname(v, preserve_case=True) or None
 
     @field_validator("fqdn")
     @classmethod
@@ -628,12 +628,14 @@ async def _hostname_from_fqdn(
             f"this subnet. Give a hostname, or an fqdn ending in .{zone_name}."
         )
     hostname = args.fqdn[: -len(zone_name) - 1]
-    if args.hostname and args.hostname != hostname:
+    # Names compare as DNS does (#5335): ``Web1`` and ``web1.<zone>`` are one
+    # host, and the hostname keeps the case it was given.
+    if args.hostname and args.hostname.lower() != hostname.lower():
         return args, (
             f"hostname {args.hostname} and fqdn {args.fqdn} name different hosts: "
             f"the hostname gives {args.hostname}.{zone_name}. Give one of them."
         )
-    return args.model_copy(update={"hostname": hostname}), None
+    return args.model_copy(update={"hostname": args.hostname or hostname}), None
 
 
 async def _preview_create_ip_address(
@@ -1861,7 +1863,8 @@ async def _apply_create_wol_schedule(
         "enabled": row.enabled,
         "schedule_cron": row.schedule_cron,
         "timezone": row.timezone,
-        "next_run_at": row.next_run_at.isoformat() if row.next_run_at else None,
+        # A disabled schedule is never swept, so it has no next run (#5395).
+        "next_run_at": (row.next_run_at.isoformat() if row.enabled and row.next_run_at else None),
         "hint": "Schedule created." + ("" if row.enabled else " It is disabled until enabled."),
     }
 
@@ -2009,7 +2012,10 @@ async def _apply_set_wol_schedule_enabled(
         "id": str(sched.id),
         "name": sched.name,
         "enabled": sched.enabled,
-        "next_run_at": sched.next_run_at.isoformat() if sched.next_run_at else None,
+        # A paused schedule keeps its stale column value; report no next run (#5395).
+        "next_run_at": (
+            sched.next_run_at.isoformat() if sched.enabled and sched.next_run_at else None
+        ),
     }
 
 
@@ -4062,7 +4068,7 @@ class CreateDHCPStaticArgs(BaseModel):
     @field_validator("hostname")
     @classmethod
     def _hostname(cls, v: str | None) -> str | None:
-        return validate_optional_hostname(v)
+        return validate_optional_hostname(v, preserve_case=True)
 
     @field_validator("mac_address")
     @classmethod

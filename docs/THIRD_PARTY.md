@@ -76,8 +76,10 @@ to their control channels, it does not link against them.
 | [ISC BIND 9](https://www.isc.org/bind/) | `>= 9.20.29-r0` (Alpine) | MPL 2.0 | DNS agent image | `agent/dns/images/bind9/Dockerfile` |
 | [PowerDNS Authoritative Server](https://www.powerdns.com/) | `>= 5.0.7-r0` (Alpine) | GPL v2 | DNS agent image | `agent/dns/images/powerdns/Dockerfile` |
 | [Technitium DNS Server](https://technitium.com/dns/) | 15.6.2 (digest-pinned) | GPL v3 | DNS agent image | `agent/dns/images/technitium/Dockerfile` |
+| [Microsoft.Bcl.Cryptography](https://www.nuget.org/packages/Microsoft.Bcl.Cryptography) | 10.0.16 (nuget.org, sha512-pinned) | MIT | DNS agent image (Technitium) — replaces the 10.0.2 copy Technitium bundles (#5568) | `agent/dns/images/technitium/Dockerfile` |
 | [PowerDNS dnsdist](https://dnsdist.org/) | `>= 2.0.8-r0` (Alpine) | GPL v2 | DNS agent image | `agent/dns/images/dnsdist/Dockerfile` |
 | [ISC Kea DHCP](https://www.isc.org/kea/) | `3.2.1-r1` (Alpine v3.25 branch, pinned), v4 + v6 | MPL 2.0 | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
+| ISC Kea `subnet_cmds` and `host_cmds` hooks (#3790) | Alpine `kea-hook-subnet-cmds`, `kea-hook-host-cmds` (same source package and version as Kea, pinned `3.2.1-r1`) | MPL 2.0 | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
 | [radvd](https://radvd.litech.org/) | Alpine `radvd` | BSD-style | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
 | [GoBGP](https://github.com/osrg/gobgp) | 4.10.0 (built from source) | Apache 2.0 | Looking Glass image | `agent/looking-glass/images/gobgp/Dockerfile` |
 | [BIND `dig` / `nsupdate`](https://www.isc.org/bind/) | `bind-tools` | MPL 2.0 | DNS + supervisor + API images | several Dockerfiles |
@@ -422,6 +424,7 @@ because CI gates depend on specific behaviour from several.
 | [Playwright](https://playwright.dev/) | Apache 2.0 | README/docs screenshot generation |
 | [Jekyll](https://jekyllrb.com/) + kramdown | MIT | This documentation site |
 | [Helm](https://helm.sh/) | Apache 2.0 | Chart packaging |
+| [ORAS](https://oras.land/) | Apache 2.0 | ORAS 1.3.0 in the release workflow: pushes the Artifact Hub repository metadata to the chart's OCI repository (#3858) |
 
 ## License obligations
 

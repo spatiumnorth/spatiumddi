@@ -30,6 +30,7 @@ circuited by ``detect_deployment_kind()``'s appliance gate.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -597,6 +598,21 @@ _REBOOT_TRIGGER_FILE = Path(
 _REBOOT_FIRED_BOOT_MARKER = Path(
     "/var/lib/spatiumddi-host/release-state/reboot-fleet-fired-boot"
 )
+# #5368 — automatic k3s certificate renewal. The control plane's grant id is
+# written to the trigger; the host runner (spatiumddi-k3s-cert-rotate) removes
+# it, runs stop / ``k3s certificate rotate`` / start, and writes the status
+# sidecar (``state=ok|failed``, ``grant=<id>``, ``reason=...``). The fired
+# marker holds the last grant id fired, so one grant fires once however many
+# heartbeats carry it.
+_K3S_ROTATE_TRIGGER_FILE = Path(
+    "/var/lib/spatiumddi-host/release-state/k3s-cert-rotate-pending"
+)
+_K3S_ROTATE_STATUS_SIDECAR = Path(
+    "/var/lib/spatiumddi-host/release-state/k3s-cert-rotate-status"
+)
+_K3S_ROTATE_FIRED_MARKER = Path(
+    "/var/lib/spatiumddi-host/release-state/k3s-cert-rotate-fired-grant"
+)
 # #3008 — written by the console's F9 ("<boot_id>\n") when it cancels a
 # reboot. The heartbeat reports it so the control plane retires the request.
 _REBOOT_CANCEL_MARKER = Path(
@@ -811,6 +827,16 @@ _SYSLOG_STATUS_SIDECAR = Path("/var/lib/spatiumddi-host/release-state/syslog-sta
 _SSH_TRIGGER_FILE = Path("/var/lib/spatiumddi-host/release-state/ssh-config-pending")
 _SSH_HASH_SIDECAR = Path("/var/lib/spatiumddi-host/release-state/ssh-config-hash")
 _SSH_KEY_COUNT_SIDECAR = Path("/var/lib/spatiumddi-host/release-state/ssh-key-count")
+# #5486 — authorized_keys lines the host runner found in an UNMANAGED file
+# (the installer's, written before any control plane setting existed) the
+# moment before it replaced the file with the settings-rendered one.
+_SSH_INSTALL_KEYS_SIDECAR = Path("/var/lib/spatiumddi-host/release-state/ssh-install-keys")
+# The supervisor cannot unlink the (root-owned) sidecar from the sticky
+# release-state directory, so it acknowledges the import by writing the
+# sidecar's sha256 here; the root runner consumes both files.
+_SSH_INSTALL_KEYS_ACK = Path("/var/lib/spatiumddi-host/release-state/ssh-install-keys-ack")
+# Bound on what one heartbeat carries; a real install holds a handful.
+_SSH_INSTALL_KEYS_MAX = 32
 # Issue #158 — systemd-resolved equivalents. Same shape as SNMP / NTP /
 # LLDP / syslog / SSH. The trigger carries the rendered resolved.conf
 # drop-in body (a 2-line header) so the host runner can stage it (or
@@ -1980,6 +2006,65 @@ def maybe_fire_reboot(reboot_requested: bool) -> bool:
         return False
 
 
+def maybe_fire_k3s_cert_rotate(grant: int | None) -> bool:
+    """#5368 — ask the host runner to renew k3s's certificates, once per grant.
+
+    ``grant`` is the control plane's grant id (``rotate_k3s_certs`` with
+    ``k3s_cert_rotate_grant`` on the heartbeat response). The control plane
+    hands it to ONE node at a time, so this never needs a host-side lock; what
+    it must guarantee is that a grant fires once: a heartbeat that carries the
+    same grant again while the runner works (or after it failed) is a no-op.
+    A failed run is reported on the heartbeat and the control plane backs the
+    node off with a NEW grant later, never a retry here.
+
+    Appliance-only, like every trigger. Returns True when a trigger was written.
+    """
+    if detect_deployment_kind() != "appliance":
+        return False
+    if grant is None or isinstance(grant, bool) or grant <= 0:
+        return False
+    try:
+        fired = _K3S_ROTATE_FIRED_MARKER.read_text(encoding="utf-8").strip()
+    except OSError:
+        fired = ""
+    if fired == str(grant):
+        return False
+    try:
+        _K3S_ROTATE_TRIGGER_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _K3S_ROTATE_TRIGGER_FILE.with_suffix(".new")
+        tmp.write_text(f"{grant}\n", encoding="utf-8")
+        tmp.replace(_K3S_ROTATE_TRIGGER_FILE)
+        _K3S_ROTATE_FIRED_MARKER.write_text(f"{grant}\n", encoding="utf-8")
+        return True
+    except OSError:
+        return False
+
+
+def read_k3s_cert_rotate_result() -> dict[str, object]:
+    """The host runner's last verdict, for the heartbeat (#5368).
+
+    ``{"k3s_cert_rotate_result": "ok"|"failed", "k3s_cert_rotate_result_grant":
+    <id>, "k3s_cert_rotate_error": <reason>}``; ``{}`` when the runner never
+    ran. The control plane ignores a result whose grant is not its open one.
+    """
+    try:
+        text = _K3S_ROTATE_STATUS_SIDECAR.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    kv = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+    state = kv.get("state")
+    if state not in ("ok", "failed"):
+        return {}
+    out: dict[str, object] = {"k3s_cert_rotate_result": state}
+    try:
+        out["k3s_cert_rotate_result_grant"] = int(kv.get("grant", ""))
+    except ValueError:
+        return {}
+    if state == "failed":
+        out["k3s_cert_rotate_error"] = (kv.get("reason") or "rotation failed")[:200]
+    return out
+
+
 def maybe_fire_timezone(desired_timezone: str | None) -> bool:
     """Issue #165 — write the tz-reload trigger when the operator's
     desired timezone (from ``platform_settings.timezone``) doesn't
@@ -2821,6 +2906,17 @@ def maybe_fire_cluster_join(
     return True
 
 
+def cluster_leave_pending() -> bool:
+    """True while this node has been asked to leave but its leave has not
+    started: appliance, no trigger file waiting, host runner not ``leaving`` /
+    ``left``. The window in which the node's k3s (and so its apiserver) is
+    still up, and the one ``maybe_fire_cluster_leave`` may act in (#1261)."""
+    if detect_deployment_kind() != "appliance" or _CLUSTER_LEAVE_TRIGGER_FILE.exists():
+        return False
+    state, _target = read_cluster_join_state()
+    return state not in ("leaving", "left")
+
+
 def maybe_fire_cluster_leave(desired_cluster_role: str | None) -> bool:
     """Write the cluster-leave trigger when the control plane asks this
     node to leave the cluster (``desired_cluster_role == "none"``).
@@ -3329,6 +3425,132 @@ def read_ssh_key_count() -> int | None:
         return int(text)
     except ValueError:
         return None
+
+
+_SSH_KEY_TYPES = frozenset(
+    {
+        "ssh-ed25519",
+        "ssh-rsa",
+        "ssh-dss",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "sk-ssh-ed25519@openssh.com",
+        "sk-ecdsa-sha2-nistp256@openssh.com",
+    }
+)
+
+
+def _is_plain_public_key(line: str) -> bool:
+    """True for ``<known type> <base64 blob> [printable comment]`` whose blob
+    names the same type. Anything else, including an options prefix such as
+    ``command="…"``, is not a key this reports (#5486)."""
+    if len(line) > 8192 or not re.fullmatch(r"[\x20-\x7e]+", line):
+        return False
+    parts = line.split()
+    if len(parts) < 2 or parts[0] not in _SSH_KEY_TYPES:
+        return False
+    if not re.fullmatch(r"[A-Za-z0-9+/]+={0,2}", parts[1]):
+        return False
+    try:
+        raw = base64.b64decode(parts[1], validate=True)
+    except ValueError:
+        return False
+    n = int.from_bytes(raw[:4], "big")
+    return 0 < n <= len(raw) - 4 and raw[4 : 4 + n].decode("ascii", "replace") == parts[0]
+
+
+def _install_keys_digest(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+def read_ssh_install_keys() -> list[str] | None:
+    """The install-time keys to report, or ``None`` (see _install_keys_snapshot)."""
+    return _install_keys_snapshot()[0]
+
+
+def _install_keys_snapshot() -> tuple[list[str] | None, str | None]:
+    """Install-time authorized_keys lines the host runner captured (#5486).
+
+    The installer writes the admin's key to ``~admin/.ssh/authorized_keys``
+    but never to the control plane's SSH settings, so the first settings-
+    rendered apply used to drop it. The runner leaves those lines in a
+    sidecar the moment before it replaces the file; this reports them so the
+    control plane can merge them into its settings. ``None`` = nothing to
+    report: no sidecar, an unreadable one (logged), a sidecar whose content
+    was already acknowledged (the root runner has yet to consume it), or not
+    an appliance.
+
+    Returns ``(keys, digest)``, the digest being that of the very bytes the keys
+    were parsed from: an acknowledgement has to cover what was checked, not
+    whatever the file holds a moment later."""
+    try:
+        raw = _SSH_INSTALL_KEYS_SIDECAR.read_bytes()
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        # The sidecar is written by the root runner; a mode the supervisor's
+        # group cannot read used to make this silent, and the key was then
+        # never imported (and could never be removed from the settings).
+        log.warning(
+            "supervisor.ssh.install_keys_unreadable",
+            path=str(_SSH_INSTALL_KEYS_SIDECAR),
+            error=str(exc),
+        )
+        return None, None
+    try:
+        acked = _SSH_INSTALL_KEYS_ACK.read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        acked = ""
+    digest = _install_keys_digest(raw)
+    if acked and acked == digest:
+        return None, digest
+    text = raw.decode("utf-8", errors="replace")
+    keys: list[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        # Same shape the control plane accepts: an option-free
+        # ``<type> <blob> [comment]`` line. A line it would refuse is never
+        # reported, or it would never be taken and the sidecar never removed.
+        if _is_plain_public_key(line) and line not in keys:
+            keys.append(line)
+    return (keys[:_SSH_INSTALL_KEYS_MAX] or None), digest
+
+
+def ack_ssh_install_keys(bundle_block: object) -> bool:
+    """Acknowledge the install-keys sidecar once the control plane has taken
+    the keys (#5486): True when the acknowledgement was written.
+
+    "Taken" means the rendered bundle that came back on this heartbeat
+    carries every reported key. Judged from the bundle rather than from a
+    separate acknowledgement, so a control plane that predates the import
+    never matches and the sidecar stays for a later heartbeat.
+
+    The supervisor cannot remove the sidecar: it is root-owned in a sticky
+    directory. It writes ``ssh-install-keys-ack`` (the sha256 of the sidecar
+    it saw) instead, which the root runner consumes along with the sidecar.
+    From then on ``read_ssh_install_keys`` reports nothing for that content,
+    so the import is one-shot: a key the operator later deletes from the
+    settings is not reported, and so not merged, again."""
+    keys, digest = _install_keys_snapshot()
+    if keys is None or digest is None or not isinstance(bundle_block, dict):
+        return False
+    rendered = str(bundle_block.get("authorized_keys") or "")
+    blobs = {line.split()[1] for line in rendered.splitlines() if len(line.split()) >= 2}
+    if not all(k.split()[1] in blobs for k in keys):
+        return False
+    tmp = _SSH_INSTALL_KEYS_ACK.with_name(_SSH_INSTALL_KEYS_ACK.name + ".new")
+    try:
+        tmp.write_text(digest + "\n", encoding="ascii")
+        os.replace(tmp, _SSH_INSTALL_KEYS_ACK)
+    except OSError as exc:
+        log.warning(
+            "supervisor.ssh.install_keys_ack_failed",
+            path=str(_SSH_INSTALL_KEYS_ACK),
+            error=str(exc),
+        )
+        return False
+    return True
 
 
 def maybe_fire_resolver_reload(bundle_block: object) -> bool:
@@ -3890,64 +4112,50 @@ def read_kubeconfig() -> str | None:
     return None
 
 
-# Issue #183 Phase 6 — k3s server cert expiry probe. The k3s
-# default serving cert lives at one of two paths depending on
-# whether the supervisor's host bind mount picked up /var/lib/
-# rancher (the standard layout) or /var/lib/spatiumddi-host/
-# rancher (the bind-mount-everything fallback). Probe both.
-_K3S_SERVING_CERT_CANDIDATES = (
-    Path("/var/lib/spatiumddi-host/rancher/k3s/server/tls/serving-kube-apiserver.crt"),
-    Path("/var/lib/rancher/k3s/server/tls/serving-kube-apiserver.crt"),
-)
+# Issue #183 Phase 6 / #5368 — this node's k3s certificate expiry.
+#
+# NOT what port 6443 serves: that is ONE certificate for the whole cluster
+# (kube-system/k3s-serving), which k3s renews by itself while running, so it
+# reports the same date on every member, moves when ANOTHER member restarts, and
+# jumps a year ahead ~120 days before expiry. What expires on a member, a year
+# after it was installed or joined, are its own leaf certificates, which only a
+# k3s start renews. The supervisor (uid 10001, no capabilities) cannot read
+# ``server/tls`` (0700 root), so the host helper ``spatiumddi-k3s-cert-expiry``
+# computes the earliest ``notAfter`` among those and writes it here, on the
+# release-state plane the pod already mounts:
+#   {"expires_at": "<ISO-8601 UTC>", "cert": "<earliest cert>", "count": N,
+#    "computed_at": "<ISO-8601 UTC>"}
+_K3S_CERT_EXPIRY_SIDECAR = Path("/var/lib/spatiumddi-host/release-state/k3s-cert-expiry.json")
 
 
 def read_k3s_api_cert_expiry() -> str | None:
-    """Issue #183 Phase 6 — k3s server-cert ``Not After`` timestamp.
+    """The earliest ``notAfter`` among this node's own k3s certificates that
+    only a k3s start renews, as an ISO-8601 UTC string (#5368).
 
-    k3s rotates this cert automatically (1-year default). Surfacing
-    the expiry on the heartbeat lets the Fleet UI render an
-    "expires in N days" chip + drives the
-    ``k3s_api_cert_expiring`` alert rule at 30 / 7 day thresholds.
+    The name is historical (Issue #183 Phase 6 reported the serving cert on
+    disk); it feeds ``Appliance.k3s_api_cert_expires_at``, which drives the
+    renewal grant, the Fleet chip and the ``k3s_api_cert_expiring`` rule.
 
-    Returns the ISO-8601 UTC timestamp string the backend stores in
-    ``Appliance.k3s_api_cert_expires_at``. ``None`` when the cert
-    isn't readable (not k3s, no bind mount, file missing, parse
-    error). The backend's "only update when not None" semantics
-    leave the column untouched in those cases.
+    ``None`` when this is not a k3s appliance or the helper's file is missing,
+    unreadable or not a valid date: the backend then leaves the column alone and
+    grants nothing. Deliberately no fallback to what port 6443 serves: it is the
+    wrong certificate, and a grant keyed on it never comes (see above).
     """
     if detect_runtime() != "k3s":
         return None
-    for path in _K3S_SERVING_CERT_CANDIDATES:
-        if not path.exists():
-            continue
-        try:
-            pem = path.read_bytes()
-        except OSError:
-            continue
-        try:
-            # cryptography is already a supervisor dep (cert_auth
-            # signs heartbeat bodies with the supervisor's Ed25519
-            # key). Lazy-import so non-cert-bearing imports stay
-            # fast.
-            from cryptography import x509  # noqa: PLC0415
-
-            cert = x509.load_pem_x509_certificate(pem)
-        except (ValueError, ImportError):
+    try:
+        data = json.loads(_K3S_CERT_EXPIRY_SIDECAR.read_text(encoding="utf-8"))
+        raw = data["expires_at"]
+        if not isinstance(raw, str):
             return None
-        # cert.not_valid_after_utc lands in cryptography 42+; the
-        # older naïve-datetime accessor is deprecated but still
-        # works as a fallback for forks that pin an older version.
-        not_after = getattr(cert, "not_valid_after_utc", None) or getattr(
-            cert, "not_valid_after", None
-        )
-        if not_after is None:
-            return None
-        if not_after.tzinfo is None:
-            from datetime import timezone  # noqa: PLC0415
+        from datetime import datetime, timezone  # noqa: PLC0415
 
-            not_after = not_after.replace(tzinfo=timezone.utc)
-        return not_after.isoformat()
-    return None
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return str(parsed.astimezone(timezone.utc).isoformat())
 
 
 def read_cluster_health() -> dict[str, object] | None:
@@ -5481,6 +5689,9 @@ def collect() -> dict[str, object]:
         # host-side runner's count sidecar. None on non-appliance deploys
         # so the backend leaves the column alone.
         "ssh_key_count": read_ssh_key_count() if is_appliance else None,
+        # #5486 — install-time authorized_keys the control plane has not yet
+        # imported. None when there are none (or off-appliance).
+        "ssh_install_keys": read_ssh_install_keys() if is_appliance else None,
         # Issue #158 — systemd-resolved state from the host-side runner's
         # status sidecar (override / automatic / failed). None on
         # non-appliance deploys so the backend leaves the column alone.
@@ -5507,6 +5718,8 @@ def collect() -> dict[str, object]:
         # alerts. None when not k3s; the backend leaves the column
         # untouched on null.
         "k3s_api_cert_expires_at": k3s_api_cert_expires_at,
+        # #5368 — the host runner's last k3s certificate rotation verdict.
+        **(read_k3s_cert_rotate_result() if is_appliance else {}),
         # #272 Phase 7b — control-plane cluster join/leave telemetry.
         # ``k3s_join_token`` only present on the seed; join state from
         # the host runner's .state sidecar. All None on non-appliance.
