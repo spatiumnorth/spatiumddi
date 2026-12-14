@@ -907,7 +907,7 @@ Same-install restores return `{"same_install": true, ...counters all zero}`. The
 
 A backup you have never restored is a hypothesis. The **Restore Drills** tab turns it into a fact: on its own schedule, SpatiumDDI downloads a target's newest archive, replays it into a throwaway database, runs a fixed assertion set against the result, and drops the throwaway database again.
 
-**The live database is never written to.** The scratch database name is generated from a fixed `spatiumddi_drill_` prefix plus random hex — never from operator input — and is checked against the live database name before anything runs. The drill deliberately does not reuse the operator-facing restore path, which takes a safety dump and disposes the live connection pool; those behaviours are right for a real restore and wrong for an unattended background check.
+**The live database is never written to.** The scratch database name is generated from a fixed `spatiumddi_drill_` prefix plus the creation time and random hex — never from operator input — and is checked against the live database name before anything runs. The drill deliberately does not reuse the operator-facing restore path, which takes a safety dump and disposes the live connection pool; those behaviours are right for a real restore and wrong for an unattended background check.
 
 | Check | What a failure means |
 |---|---|
@@ -926,7 +926,7 @@ Two things a drill needs that a backup doesn't, both checked up front so a drill
 - **`CREATEDB` on the database role.** The scratch database has to be created. On Kubernetes and appliance installs the umbrella chart grants this via CloudNativePG's `managed.roles` (`postgresql.cnpg.appRoleCreateDb`, default `true`), which reconciles onto existing clusters as well as new ones — the role CNPG's `initdb` creates has no `CREATEDB` and superuser access is switched off, so without the grant drills cannot run at all. On docker-compose the default `POSTGRES_USER` is a superuser and nothing is needed; if you run SpatiumDDI as a restricted role, grant it with `ALTER ROLE <user> CREATEDB;`.
 - **Room for a second copy of the database.** The scratch database lands on the *same* Postgres instance, so a drill temporarily doubles the space the database occupies. Postgres offers no portable way to query the free space on its own data volume, so the risk is bounded from the other side: a drill refuses to run when the live database exceeds **20 GiB**. Raise `SPATIUM_DRILL_MAX_DB_BYTES` (bytes; `0` disables the guard) once you have confirmed the volume has room. Sizing this wrong is the one way a read-only verification job can cause a real outage — on the appliance's default 8Gi volume, a 6 GB install would fill it.
 
-Scratch databases are dropped when the drill finishes, whatever the verdict. If a worker is killed outright — pod eviction, OOM, node drain — the drop never runs, so the drill sweep also reaps any `spatiumddi_drill_*` database with no active connections on its next tick.
+Scratch databases are dropped when the drill finishes, whatever the verdict. If a worker is killed outright — pod eviction, OOM, node drain — the drop never runs, so the drill sweep also reaps any `spatiumddi_drill_*` database with no active connections on its next tick, once it is more than five minutes old (a drill's database is left alone while it is being set up).
 
 **`failed` and `error` mean different things.** `failed` is a verdict about the archive — a real finding. `error` means the drill could not run at all (destination unreachable, missing `CREATEDB`, database over the size ceiling) and says nothing about the backup. Only `failed` opens the `restore_drill_failed` alert; an `error` leaves whatever the previous verdict was standing, which is the honest reading — you know no more than you did before.
 
@@ -987,6 +987,10 @@ NotificationRule
   cooldown_minutes: int   -- don't re-notify for same event within N minutes
   is_enabled: bool
 ```
+
+### Appliance certificate alerts
+
+The `k3s_api_cert_expiring` rule ("k3s certificate expiring", warning, 30 days, enabled) is created by the migration that added automatic k3s certificate renewal (#5368), only when no rule of that type exists; a deleted rule stays deleted. The appliance supervisor renews a k3s certificate automatically from 60 days out, one node at a time (see [Appliance → k3s certificate renewal](../deployment/APPLIANCE.md#k3s-certificate-renewal-5368)), so this alert means the renewal did not happen, and its message names the last failure the node reported. Supervisor mTLS certificates renew on the heartbeat inside 30 days and are covered by `secret_expiring`.
 
 ### Email Configuration
 
@@ -1748,6 +1752,7 @@ proactive: prove steady state and produce the auditor PDF.
   - `ot_device_crosses_purdue_boundary` — an OT device's Purdue level differs from the level its subnet is zoned for
   - `ot_zone_missing_purdue_level` — advisory; a subnet carrying OT devices but declaring no OT zone
   - `fragile_subnet_probed` — works *backwards* from the OT / DICOM / `bmc`-role registries: a subnet holding devices known to be probe-fragile that nobody marked do-not-probe
+  - `dhcp_single_system` — a subnet is answered by one DHCP system, not two uncoordinated ones (Kea + Windows, or either + a firewall mirroring leases); a failover pair counts as one (#4724)
   - `dicom_ae_default_title` — no DICOM AE is still on a vendor default title (`AE_TITLE`, `DICOM_SCP`, …)
   - `dicom_ae_title_convention` — AE Titles match an operator-supplied regex, so the estate's naming scheme is enforceable
   - `dicom_ae_outside_hipaa_scope` — AEs sit in subnets actually flagged `hipaa_scope`

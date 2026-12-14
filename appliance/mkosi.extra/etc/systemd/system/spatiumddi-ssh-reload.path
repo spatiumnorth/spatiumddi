@@ -10,6 +10,9 @@ ConditionKernelCommandLine=!boot=live
 # file via an atomic .new → mv rename so the unit only fires once per
 # applied config.
 PathChanged=/var/lib/spatiumddi/release-state/ssh-config-pending
+# The supervisor's acknowledgement that the install-time keys were imported
+# (#5486); the runner removes the sidecar it refers to.
+PathChanged=/var/lib/spatiumddi/release-state/ssh-install-keys-ack
 
 [Install]
 WantedBy=multi-user.target

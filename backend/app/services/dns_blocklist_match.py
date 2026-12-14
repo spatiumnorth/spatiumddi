@@ -155,7 +155,7 @@ async def match_domain(
                 list_id=bl.id,
                 list_name=bl.name,
                 source_type=bl.source_type,
-                block_mode=bl.block_mode,
+                block_mode=bl.effective_block_mode,
                 sinkhole_ip=bl.sinkhole_ip,
                 enabled=bl.enabled,
                 entry_id=entry.id,
