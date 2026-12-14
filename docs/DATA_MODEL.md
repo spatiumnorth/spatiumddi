@@ -476,7 +476,12 @@ Files: [`conformity.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/ba
 A `ConformityPolicy` pass→fail transition can emit an `AlertEvent`
 against the policy's wired `AlertRule`. The two-person-rule governance
 flow (default-off `governance.approvals` module) gates the six delete
-handlers through `ChangeRequest` + `ApprovalPolicy`.
+handlers through `ChangeRequest` + `ApprovalPolicy`, and, since #717, the
+multi-row address delete (`POST /ipam/addresses/bulk-delete`) under a
+`bulk_delete:ip_address` policy whose `min_count` is compared with the number
+of ids sent. A request waiting for an approver opens a `change_request_pending`
+alert event (seeded rule, silent while the module is off), delivered by the
+rule's own syslog / webhook / SMTP channels.
 
 `change_request` carries **both** governance flows, split by `origin`:
 
