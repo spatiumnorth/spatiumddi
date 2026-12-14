@@ -58,6 +58,7 @@ import {
   ToggleLeft,
   Trash2,
   Truck,
+  Unlink,
   Upload,
   Users,
   UsersRound,
@@ -169,6 +170,13 @@ export const coreIpamNav: NavEntry[] = [
 // so it belongs beside DNS in the sidebar even though the route lives under
 // /admin.
 export const dnsSectionNav: NavEntry[] = [
+  {
+    label: "Dangling Records",
+    icon: Unlink,
+    to: "/dns/dangling",
+    module: "core.dns",
+    anyPermission: [["read", "dns_record"]],
+  },
   { label: "DNS Pools", icon: Workflow, to: "/dns/pools", module: "core.dns" },
   {
     label: "DNSSEC Policies",
