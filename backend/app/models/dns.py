@@ -748,6 +748,14 @@ class DNSRecordOp(UUIDPrimaryKeyMixin, Base):
     # (``agent_config._backed_off_candidates``); without this it read every
     # queued op the server had, so its cost grew with the whole backlog.
     # Partial: only the ops actually waiting out a backoff.
+    #
+    # #5317 — the page itself reads a server's PENDING ops in
+    # ``(created_at, seq, id)`` order. Through ``server_created`` alone it
+    # passed every op the server had ever applied that is older than its first
+    # pending one (applied rows are never pruned); this partial index holds
+    # the pending rows only, so the page seeks straight to them and stops at
+    # the LIMIT. ``agent_config.page_pending_ops`` spells ``state = 'pending'``
+    # as a literal so the planner can match the predicate.
     __table_args__ = (
         Index("ix_dns_record_op_server_created", "server_id", "created_at"),
         # #1254 — terminal-row age prune.
@@ -755,6 +763,14 @@ class DNSRecordOp(UUIDPrimaryKeyMixin, Base):
             "ix_dns_record_op_terminal_updated",
             "updated_at",
             postgresql_where=sa_text("state IN ('applied', 'superseded', 'failed')"),
+        ),
+        Index(
+            "ix_dns_record_op_server_pending",
+            "server_id",
+            "created_at",
+            "seq",
+            "id",
+            postgresql_where=sa_text("state = 'pending'"),
         ),
         Index(
             "ix_dns_record_op_server_backoff",
@@ -1982,6 +1998,26 @@ class DNSBlockList(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # addresses (0.0.0.0 and ::); a v4 address replaces 0.0.0.0, a v6 one
     # replaces :: (#2124).
     sinkhole_ip: Mapped[str | None] = mapped_column(String(45), nullable=True)
+    # Per-list RPZ options (#3575), BIND9 only; NULL = not set, and a list with
+    # none set renders exactly as before.
+    #
+    # ``rpz_policy`` (nxdomain | nodata | drop) overrides ``block_mode`` for
+    # this list's ``block`` entries: it wins over a ``sinkhole`` mode (the
+    # sinkhole address is then unused). A redirect entry is a rewrite, not a
+    # block, and keeps its own answer.
+    #
+    # The rest are options of the ``zone`` element in ``response-policy``. One
+    # RPZ zone merges every list a group or view draws on, so each is resolved
+    # per zone: the first list, in name order, that sets it wins.
+    rpz_policy: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # RFC 8914 Extended DNS Error attached to a rewritten answer (9.20.0+).
+    rpz_ede: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # ``log`` : whether named logs this zone's hits (default yes).
+    rpz_log: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # ``max-policy-ttl`` seconds: caps the TTL of a rewritten answer.
+    rpz_max_policy_ttl: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # ``recursive-only``: skip the rewrite for clients that sent RD=0.
+    rpz_recursive_only: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     # Whether a feed-sourced entry blocks the named domain's SUBDOMAINS too
     # (#894, tri-state since #4190):
     #
@@ -2014,6 +2050,12 @@ class DNSBlockList(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     feed_entries_are_wildcard: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default=sa_text("true")
     )
+
+    @property
+    def effective_block_mode(self) -> str:
+        """What this list's ``block`` entries are answered with: the RPZ
+        policy override (#3575) when set, else ``block_mode``."""
+        return self.rpz_policy or self.block_mode
 
     @validates("feed_wildcard_mode")
     def _sync_legacy_wildcard(self, _key: str, value: str) -> str:

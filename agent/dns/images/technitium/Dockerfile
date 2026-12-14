@@ -205,7 +205,9 @@ PY
 
 COPY --from=agent-build /install /usr/local
 COPY agent/dns/images/technitium/entrypoint.sh /usr/local/bin/spatium-dns-entrypoint
-RUN chmod +x /usr/local/bin/spatium-dns-entrypoint
+COPY agent/dns/images/spatium-dns-ready.sh /usr/local/bin/spatium-dns-ready
+RUN chmod +x /usr/local/bin/spatium-dns-entrypoint /usr/local/bin/spatium-dns-ready
+RUN test -x "$(command -v dig)" && dig -v >/dev/null  # #5596: spatium-dns-ready needs dig; a missing one fails the build
 
 # Override the upstream ENTRYPOINT/CMD entirely — the agent launches
 # DnsServerApp.dll itself as a supervised subprocess (same pattern as the
@@ -257,9 +259,10 @@ EXPOSE 53/udp 53/tcp
 # Technitium answers it locally and instantly (NXDOMAIN, no recursion
 # attempted) regardless of any configured zone state, which is exactly the
 # "is the daemon actually listening and answering on :53" signal a
-# healthcheck needs.
+# healthcheck needs. #5596 -- spatium-dns-ready also requires the agent's
+# .ready marker, stamped once this boot's zones + blocking have applied.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s \
-  CMD dig @127.0.0.1 -p 53 healthcheck.invalid A +timeout=2 +tries=1 || exit 1
+  CMD /usr/local/bin/spatium-dns-ready ready
 
 # #1182 — the version the agent reports: the release tag from release.yml,
 # the nightly stamp from nightly.yml. A build that passes nothing reports

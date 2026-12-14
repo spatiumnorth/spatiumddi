@@ -35,10 +35,10 @@ from datetime import UTC, datetime
 from typing import Any
 
 import structlog
-from sqlalchemy import update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.diagnostics import InternalError
+from app.models.diagnostics import InternalError, InternalErrorOccurrence
 
 logger = structlog.get_logger(__name__)
 
@@ -71,6 +71,10 @@ _TRACEBACK_CAP = 16 * 1024
 # task holds its worker slot, which a database outage would otherwise
 # stretch to asyncpg's full connect timeout.
 _SYNC_CAPTURE_WAIT_S = 15.0
+
+# Newest occurrences kept per error (#5067). ``occurrence_count`` on the error
+# row stays the exact total; only the individual rows are bounded.
+MAX_OCCURRENCES_PER_ERROR = 50
 
 
 def _sanitise_dict(d: dict[str, Any], *, redact_headers: bool = False) -> dict[str, Any]:
@@ -185,6 +189,71 @@ def _exception_class_name(exc: BaseException) -> str:
     return f"{cls.__module__}.{cls.__qualname__}"
 
 
+async def _record_occurrence(
+    db: AsyncSession,
+    error_id: Any,
+    occurred_at: datetime,
+    request_id: str | None,
+    route_or_task: str | None,
+) -> None:
+    """Append one occurrence row and trim the error to its newest
+    :data:`MAX_OCCURRENCES_PER_ERROR` (#5067). Runs in the caller's
+    transaction, so the count bump and the row commit together."""
+    db.add(
+        InternalErrorOccurrence(
+            error_id=error_id,
+            occurred_at=occurred_at,
+            request_id=request_id,
+            route_or_task=route_or_task,
+        )
+    )
+    await db.flush()
+    kept = (
+        await db.execute(
+            select(func.count())
+            .select_from(InternalErrorOccurrence)
+            .where(InternalErrorOccurrence.error_id == error_id)
+        )
+    ).scalar_one()
+    if kept > MAX_OCCURRENCES_PER_ERROR:
+        newest = (
+            select(InternalErrorOccurrence.id)
+            .where(InternalErrorOccurrence.error_id == error_id)
+            .order_by(
+                InternalErrorOccurrence.occurred_at.desc(),
+                InternalErrorOccurrence.id.desc(),
+            )
+            .limit(MAX_OCCURRENCES_PER_ERROR)
+        )
+        await db.execute(
+            delete(InternalErrorOccurrence).where(
+                InternalErrorOccurrence.error_id == error_id,
+                InternalErrorOccurrence.id.not_in(newest),
+            )
+        )
+
+
+async def _record_occurrence_safe(
+    db: AsyncSession,
+    error_id: Any,
+    occurred_at: datetime,
+    request_id: str | None,
+    route_or_task: str | None,
+) -> None:
+    """:func:`_record_occurrence` inside a savepoint. The history is a
+    nice-to-have: if the insert or the trim fails (a table not yet migrated,
+    a lock timeout) the count bump / new error row still commits."""
+    try:
+        async with db.begin_nested():
+            await _record_occurrence(db, error_id, occurred_at, request_id, route_or_task)
+    except Exception as occ_exc:
+        logger.warning(
+            "diagnostics_occurrence_failed",
+            error=str(occ_exc),
+            inner_class=type(occ_exc).__name__,
+        )
+
+
 async def record_unhandled_exception_async(
     db: AsyncSession,
     *,
@@ -223,7 +292,9 @@ async def record_unhandled_exception_async(
             )
             .returning(InternalError.id)
         )
-        if result.first() is not None:
+        matched = result.first()
+        if matched is not None:
+            await _record_occurrence_safe(db, matched[0], now, request_id, route_or_task)
             await db.commit()
             return
         row = InternalError(
@@ -235,9 +306,12 @@ async def record_unhandled_exception_async(
             traceback=traceback_str,
             context_json=clean_context,
             fingerprint=fingerprint,
+            timestamp=now,
             last_seen_at=now,
         )
         db.add(row)
+        await db.flush()
+        await _record_occurrence_safe(db, row.id, now, request_id, route_or_task)
         await db.commit()
     except Exception as inner_exc:
         # Never re-raise — the caller is already handling a real

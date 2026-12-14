@@ -19,7 +19,8 @@ async def test_gateable_pairs_listed_and_all_saveable(
     pairs = r.json()
     assert {"action": "admin", "resource_type": "manage_block_sync"} in pairs
     assert {"action": "delete", "resource_type": "subnet"} in pairs
-    assert not {p["action"] for p in pairs} & {"bulk_delete", "bulk_edit", "factory_reset"}
+    assert {"action": "bulk_delete", "resource_type": "ip_address"} in pairs
+    assert not {p["action"] for p in pairs} & {"bulk_edit", "factory_reset"}
     # Every pair offered is one the server then accepts.
     for i, p in enumerate(pairs):
         c = await client.post(

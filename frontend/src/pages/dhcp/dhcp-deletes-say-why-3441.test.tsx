@@ -148,7 +148,7 @@ const DIALOGS = [
     name: "Unblock MAC",
     Tab: MacBlocksTab,
     rows: ["02:98:14:00:00:99", "02:98:14:00:00:98"],
-    deleteTitle: "Delete",
+    deleteTitle: /^Remove this block/,
     mock: del.macBlock,
     calledWith: ["g1", "b1"],
     notFound: "MAC block not found",

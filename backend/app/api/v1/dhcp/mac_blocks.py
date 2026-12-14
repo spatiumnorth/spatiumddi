@@ -25,7 +25,7 @@ from app.api.v1.dhcp._audit import write_audit
 from app.api.v1.dhcp._mac import canonicalize_mac
 from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.permissions import require_resource_permission
-from app.core.update_nulls import changed_keys, snapshot
+from app.core.update_nulls import audit_diff, snapshot
 from app.models.dhcp import DHCPMACBlock, DHCPServerGroup
 from app.models.ipam import IPAddress, Subnet
 from app.services.oui import bulk_lookup_vendors, normalize_mac_key
@@ -279,8 +279,7 @@ async def update_mac_block(
         resource_type="dhcp_mac_block",
         resource_id=str(block.id),
         resource_display=str(block.mac_address),
-        changed_fields=changed_keys(before, changes),
-        new_value=body.model_dump(mode="json", exclude_unset=True),
+        **audit_diff(before, changes),
     )
     collect_wake(dhcp_group_channel(block.group_id))
     await db.commit()
