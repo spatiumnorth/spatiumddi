@@ -268,12 +268,14 @@ async def compute_top_dns_clients(db: AsyncSession, *, limit: int = TOP_N) -> li
     stmt = (
         select(
             DNSQueryLogEntry.client_ip.label("client_ip"),
-            func.count().label("query_count"),
+            # Summed weight, not a row count: a sampled log (#4730) stores one
+            # query in N and each row stands for N.
+            func.sum(DNSQueryLogEntry.sample_weight).label("query_count"),
         )
         .where(DNSQueryLogEntry.ts >= since)
         .where(DNSQueryLogEntry.client_ip.is_not(None))
         .group_by(DNSQueryLogEntry.client_ip)
-        .order_by(desc(func.count()))
+        .order_by(desc(func.sum(DNSQueryLogEntry.sample_weight)))
         .limit(limit)
     )
     rows = (await db.execute(stmt)).all()

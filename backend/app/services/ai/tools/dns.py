@@ -1818,6 +1818,9 @@ async def find_dns_queries(
             # stop (issue #914).
             "rcode": r.rcode or "UNKNOWN (response logging off for this group)",
             "answer_count": r.answer_count,
+            # #4730 — how many queries this row stands for (the log may be a
+            # 1-in-N sample); sum it, don't count rows.
+            "sample_weight": r.sample_weight,
         }
         for r in rows
     ]

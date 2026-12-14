@@ -138,6 +138,7 @@ The Options tab and `PUT /dns/groups/{id}/options` are driver-agnostic, and ever
 | `query_log_print_severity` | yes | no | no |
 | `query_log_print_time` | no | no | no |
 | `response_log_enabled` | yes | no | no |
+| `query_log_sample_rate` | yes | yes | no |
 | `rrl_enabled` | yes | no | yes |
 | `rrl_responses_per_second` | yes | no | yes |
 | `rrl_window` | yes | no | yes |

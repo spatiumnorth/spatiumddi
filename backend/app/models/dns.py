@@ -994,6 +994,12 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # and volume is the reason the query log is capped at a 24 h window
     # in the first place.
     response_log_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # Query-log sampling (#4730): the agent ships one query in N. 1 = every
+    # query (the default, and what every group did before). Exact counters
+    # are kept for the queries not shipped.
+    query_log_sample_rate: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=sa_text("1")
+    )
 
     # ── Response Rate Limiting (RRL) + amplification defenses (issue #146) ──
     # All default to a no-op so an existing install renders byte-identical

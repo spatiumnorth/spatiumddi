@@ -38,13 +38,16 @@ from __future__ import annotations
 import os
 import threading
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
 
 import httpx
 import structlog
 
+from .cache import load_config
 from .config import AgentConfig
+from .query_log_sampler import QueryLogSampler
 from .spool import RETRY, Shipper, Spool
 
 log = structlog.get_logger(__name__)
@@ -66,6 +69,8 @@ FILE_WAIT_INTERVAL = 5.0
 # Upper bound on batches flushed in one loop tick, so a large burst can't
 # starve rotation checks / stop() for long.
 MAX_FLUSHES_PER_TICK = MAX_BUFFER_LINES // MAX_BATCH
+# How often the sampling rate is re-read from the cached bundle (#4730).
+RATE_REFRESH_INTERVAL = 30.0
 
 
 class QueryLogShipper:
@@ -98,12 +103,44 @@ class QueryLogShipper:
             retry_backoff_seconds=BATCH_INTERVAL,
         )
         self._buffer: list[str] = []
+        # Parallel to ``_buffer``: True for a line kept regardless of sampling
+        # (#4730). Shorter than the buffer is fine — missing means False.
+        self._exact: list[bool] = []
+        self.sampler = QueryLogSampler(1)
+        self._rate_checked = 0.0
         self._last_flush = time.monotonic()
         self._fh: TextIO | None = None
         self._inode: int | None = None
 
     def stop(self) -> None:
         self._stop.set()
+
+    def _refresh_rate(self) -> None:
+        """Pick up the group's ``query_log_sample_rate`` from the cached bundle.
+
+        Read from ``current.json`` rather than passed in: the shipper runs
+        in its own thread and the bundle is already the agent's one copy of
+        the group's options (and survives a control-plane outage). A missing
+        or unreadable bundle leaves the rate where it was.
+        """
+        now = time.monotonic()
+        if now - self._rate_checked < RATE_REFRESH_INTERVAL:
+            return
+        self._rate_checked = now
+        try:
+            bundle, _ = load_config(self.cfg.state_dir, records=False)
+            rate = int(((bundle or {}).get("options") or {}).get("query_log_sample_rate") or 1)
+        except (OSError, ValueError, TypeError):
+            return
+        if rate != self.sampler.rate:
+            log.info("dns_query_log_sample_rate", rate=rate)
+            # Lines already buffered were sampled at the OLD rate, but a batch
+            # carries one rate for all its lines: ship them (and the counters
+            # for them) before the new rate applies, or their weight is wrong.
+            while self._buffer or self.sampler.has_counters():
+                if self._flush() == RETRY and not self.shipper.spool.enabled:
+                    break
+            self.sampler.set_rate(rate)
 
     def _cp_client(self) -> httpx.Client:
         verify = self.cfg.httpx_verify()
@@ -162,17 +199,25 @@ class QueryLogShipper:
                 return
             if not line:
                 break
-            # Trim runaway buffers (control plane unreachable).
-            if len(self._buffer) >= MAX_BUFFER_LINES:
-                # Keep the most recent half — old lines are less
-                # actionable than new ones.
-                drop = MAX_BUFFER_LINES // 2
-                self._buffer = self._buffer[drop:]
-                log.warning("dns_query_log_buffer_trimmed", dropped=drop)
-            self._buffer.append(line.rstrip("\n"))
+            for text, exact in self.sampler.process(line.rstrip("\n")):
+                # Trim runaway buffers (control plane unreachable).
+                if len(self._buffer) >= MAX_BUFFER_LINES:
+                    # Keep the most recent half — old lines are less
+                    # actionable than new ones.
+                    drop = MAX_BUFFER_LINES // 2
+                    self._buffer = self._buffer[drop:]
+                    self._exact = self._exact[drop:]
+                    log.warning("dns_query_log_buffer_trimmed", dropped=drop)
+                self._pad_exact()
+                self._buffer.append(text)
+                self._exact.append(exact)
+
+    def _pad_exact(self) -> None:
+        if len(self._exact) < len(self._buffer):
+            self._exact.extend([False] * (len(self._buffer) - len(self._exact)))
 
     def _should_flush(self) -> bool:
-        if not self._buffer:
+        if not self._buffer and not self.sampler.has_counters():
             return False
         if len(self._buffer) >= MAX_BATCH:
             return True
@@ -188,10 +233,26 @@ class QueryLogShipper:
         return resp.status_code
 
     def _flush(self) -> str:
+        self._pad_exact()
         batch = self._buffer[:MAX_BATCH]
+        exact = [i for i, flag in enumerate(self._exact[:MAX_BATCH]) if flag]
         self._buffer = self._buffer[MAX_BATCH:]
+        self._exact = self._exact[MAX_BATCH:]
+        payload: dict = {"lines": batch}
+        if self.sampler.active or self.sampler.has_counters():
+            # #4730: the rate the lines were sampled at, which of them stood
+            # for one query rather than ``rate``, and the exact counters for
+            # every query seen since the last batch (sampled out or not). All
+            # of it rides the one batch, so a spool replay is one idempotent
+            # unit (#1077).
+            payload["sample_rate"] = self.sampler.rate
+            payload["exact"] = exact
+            counters = self.sampler.take_counters()
+            if counters is not None:
+                counters["at"] = datetime.now(UTC).isoformat()
+                payload["counters"] = counters
         try:
-            return self.shipper.ship({"lines": batch})
+            return self.shipper.ship(payload)
         finally:
             self._last_flush = time.monotonic()
 
@@ -207,6 +268,7 @@ class QueryLogShipper:
                         self.shipper.drain()
                     self._stop.wait(timeout=FILE_WAIT_INTERVAL)
                     continue
+            self._refresh_rate()
             self._read_available()
             self._check_rotation()
             if self._should_flush():
@@ -224,7 +286,7 @@ class QueryLogShipper:
         # or the spool rather than dying with the process. Without a spool a
         # failed POST drops the batch, so stop at the first one rather than
         # paying a connect timeout per remaining batch during shutdown.
-        while self._buffer:
+        while self._buffer or self.sampler.has_counters():
             if self._flush() == RETRY and not self.shipper.spool.enabled:
                 break
         self._close()
