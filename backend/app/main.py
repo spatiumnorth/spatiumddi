@@ -879,6 +879,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await seed_tls_cert_alert_rules()
     except Exception as exc:  # noqa: BLE001
         logger.debug("tls_cert_alert_rules_seed_skipped", reason=str(exc))
+    # Certificate Transparency watch rule — DISABLED by default (#4735).
+    try:
+        from app.services.alerts import seed_ct_watch_alert_rule  # noqa: PLC0415
+
+        await seed_ct_watch_alert_rule()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("ct_watch_alert_rule_seed_skipped", reason=str(exc))
     # BGP prefix-hijack alert rules — two, DISABLED by default (issue
     # #527). Fire only once BGP monitoring (bgp_monitoring_enabled) is on
     # and the operator has curated tracked prefixes.

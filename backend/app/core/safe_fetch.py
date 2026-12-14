@@ -332,6 +332,33 @@ class GuardedTransport(httpx.AsyncHTTPTransport):
 HTML_RESPONSE_MESSAGE = "the URL answered with a web page (Content-Type text/html), not a data feed"
 
 
+RESPONSE_TOO_LARGE_MESSAGE = "the URL answered with more data than the size cap allows"
+
+
+async def _get_capped(
+    client: httpx.AsyncClient, url: str, max_bytes: int
+) -> tuple[httpx.Response, str | None]:
+    """GET ``url`` reading at most ``max_bytes`` of body.
+
+    A redirect or error status returns before the body is read; a body over
+    the cap raises :class:`FetchRefusedError` without buffering the rest.
+    """
+    async with client.stream("GET", url) as resp:
+        if resp.is_redirect or resp.status_code >= 400:
+            return resp, None
+        declared = resp.headers.get("content-length", "")
+        if declared.isdigit() and int(declared) > max_bytes:
+            raise FetchRefusedError(RESPONSE_TOO_LARGE_MESSAGE)
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in resp.aiter_bytes():
+            total += len(chunk)
+            if total > max_bytes:
+                raise FetchRefusedError(RESPONSE_TOO_LARGE_MESSAGE)
+            chunks.append(chunk)
+    return resp, b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
+
+
 def _is_html_content_type(value: str | None) -> bool:
     media = (value or "").split(";", 1)[0].strip().lower()
     return media in ("text/html", "application/xhtml+xml")
@@ -345,12 +372,16 @@ async def safe_get_text(
     max_redirects: int = DEFAULT_MAX_REDIRECTS,
     transport: httpx.AsyncBaseTransport | None = None,
     refuse_html: bool = False,
+    max_bytes: int | None = None,
 ) -> str:
     """GET ``url`` through all three checks and return the body text.
 
     With ``refuse_html`` a ``Content-Type: text/html`` (or xhtml) answer is
     refused with :class:`FetchRefusedError` (#3607): a captive portal, login
     page or 404 page served with status 200 is not the data feed asked for.
+
+    With ``max_bytes`` a body larger than that many bytes is refused with
+    :class:`FetchRefusedError` before it is buffered whole.
 
     Raises :class:`FetchRefusedError` (permanent, generic message) when a
     check refuses the URL or a redirect hop, or the hop limit is exceeded;
@@ -370,7 +401,11 @@ async def safe_get_text(
     try:
         async with client:
             for _hop in range(max_redirects + 1):
-                resp = await client.get(current)
+                if max_bytes is None:
+                    resp = await client.get(current)
+                    body: str | None = None
+                else:
+                    resp, body = await _get_capped(client, current, max_bytes)
                 if resp.is_redirect:
                     location = resp.headers.get("location")
                     if not location:
@@ -383,7 +418,7 @@ async def safe_get_text(
                 resp.raise_for_status()
                 if refuse_html and _is_html_content_type(resp.headers.get("content-type")):
                     raise FetchRefusedError(HTML_RESPONSE_MESSAGE)
-                return resp.text
+                return body if body is not None else resp.text
     except SSRFBlockedError as exc:
         # Raised by the connect-time check inside the transport.
         logger.warning("safe_fetch_target_refused", label=label, detail=str(exc))
@@ -411,6 +446,7 @@ __all__ = [
     "GuardedNetworkBackend",
     "GuardedTransport",
     "REDIRECT_LIMIT_MESSAGE",
+    "RESPONSE_TOO_LARGE_MESSAGE",
     "SCHEME_REFUSED_MESSAGE",
     "TARGET_REFUSED_MESSAGE",
     "check_feed_url_shape",

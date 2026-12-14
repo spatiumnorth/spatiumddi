@@ -704,3 +704,50 @@ one cert. No per-appliance code is needed or planned.
 - Pass-through of `allowfrom` enforcement to the CNAME-delegation
   side so upstream resolvers can prune queries they're not
   delegated.
+
+---
+
+## Certificate Transparency watch (#4735)
+
+The ACME client issues certificates; the Certificate Transparency (CT) watch
+notices certificates you did not expect. It is the scheduled sibling of the
+on-demand lookup on the TLS certificate monitor, and it catches a certificate
+that was issued for your domain but never deployed, which the endpoint probe
+cannot see.
+
+**Off by default, and off-prem when on.** The `security.ct_watch` feature module
+ships disabled. Every lookup sends each watched **domain name** to `crt.sh`, a
+third-party CT search service, so that service learns which domains you watch
+(see [PRIVACY.md](../PRIVACY.md) section 3.3). Nothing is looked up until you add a
+domain under **Network → Certificate Transparency watch**, by typing it or by
+ticking zones in the picker. No zone is ever watched automatically.
+
+How it works:
+
+- A beat task ticks every 5 minutes and looks up at most three due domains,
+  five seconds apart. Each domain has its own interval (default 24 h, 1 to 168 h)
+  with a little jitter. A failed lookup (crt.sh is often slow or rate-limited)
+  backs off from 15 minutes up to the interval and keeps the last good state.
+- The **first successful lookup of a domain is a baseline**: the certificates
+  already logged are recorded and raise no alert.
+- After that, a certificate that is **new** (not stored before) and whose issuer
+  name contains none of your **expected issuer** patterns raises one alert event
+  under the `ct_unexpected_certificate` rule. Add `Let's Encrypt` if the ACME
+  client is your only CA. With an empty list every new certificate is unexpected.
+- The rule ships disabled; enable it under Alerts. Certificates are keyed on
+  domain, issuer and serial, so a re-run never duplicates or re-alerts.
+- Issuer matching is a case-insensitive substring test against crt.sh's full
+  issuer distinguished name (for example `C=US, O=Let's Encrypt, CN=R11`), so
+  `Let's Encrypt`, `O=Let's Encrypt` or `CN=R11` all match.
+- Anything logged while the module, the domain or the alert rule was off is not
+  baselined: the next lookup records it, and with the rule on it alerts if its
+  issuer is unexpected. Certificates recorded while the rule was off never
+  alert retroactively.
+- Only unexpired certificates are fetched, up to the newest 1000 per domain. A
+  response over 8 MiB is treated as a failed lookup (backoff, last good state
+  kept, never baselined from partial data).
+- The task does nothing while maintenance mode is on.
+
+Permissions ride on the `tls_cert` resource type. Copilot gets two read-only
+tools, `find_ct_watch_domains` and `find_ct_certificates`; they read stored
+state and never query a CT log.

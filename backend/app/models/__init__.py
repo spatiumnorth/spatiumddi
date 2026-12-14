@@ -31,6 +31,7 @@ from app.models.change_request import ApprovalPolicy, ChangeRequest
 from app.models.circuit import Circuit
 from app.models.cloud import CloudEndpoint
 from app.models.conformity import ConformityPolicy, ConformityResult
+from app.models.ct_watch import CTWatchAllowedIssuer, CTWatchCertificate, CTWatchDomain
 from app.models.cutover import (
     CutoverChecklistItem,
     CutoverEvent,
@@ -323,6 +324,9 @@ __all__ = [
     "SavedView",
     "TLSCertTarget",
     "TLSCertProbe",
+    "CTWatchAllowedIssuer",
+    "CTWatchCertificate",
+    "CTWatchDomain",
     "EventSubscription",
     "EventOutbox",
     "Customer",

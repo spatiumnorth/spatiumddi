@@ -52,6 +52,7 @@ import { E911Page } from "@/pages/network/E911Page";
 import { OTDevicesPage } from "@/pages/network/OTDevicesPage";
 import { CertificatesStorePage } from "@/pages/admin/CertificatesStorePage";
 import { CertificatesPage } from "@/pages/network/CertificatesPage";
+import { CTWatchPage } from "@/pages/network/CTWatchPage";
 import { CircuitsPage } from "@/pages/network/CircuitsPage";
 import { LookingGlassPage } from "@/pages/network/looking-glass/LookingGlassPage";
 import { MulticastGroupsPage } from "@/pages/network/MulticastGroupsPage";
@@ -207,6 +208,7 @@ export default function App() {
         <Route path="network/e911" element={<E911Page />} />
         <Route path="network/ot" element={<OTDevicesPage />} />
         <Route path="network/certificates" element={<CertificatesPage />} />
+        <Route path="network/ct-watch" element={<CTWatchPage />} />
         <Route path="network/circuits" element={<CircuitsPage />} />
         <Route path="network/customers" element={<CustomersPage />} />
         <Route path="network/looking-glass" element={<LookingGlassPage />} />

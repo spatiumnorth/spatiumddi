@@ -246,6 +246,12 @@ export const networkInfrastructureNav: NavEntry[] = [
     module: "security.tls_certs",
   },
   {
+    label: "Certificate Transparency watch",
+    icon: ShieldCheck,
+    to: "/network/ct-watch",
+    module: "security.ct_watch",
+  },
+  {
     label: "Circuits",
     icon: Waypoints,
     to: "/network/circuits",

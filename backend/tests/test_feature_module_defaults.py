@@ -112,6 +112,7 @@ EXPECTED_DEFAULTS: dict[str, bool] = {
     # ── Security ────────────────────────────────────────────────────
     "security.certificates": True,
     "security.tls_certs": False,
+    "security.ct_watch": False,
     "governance.approvals": False,
     "governance.requests": False,
     # ── UI ──────────────────────────────────────────────────────────
