@@ -11,6 +11,8 @@ between processes.
 
 from __future__ import annotations
 
+import threading
+
 import httpx
 import pytest
 
@@ -48,6 +50,10 @@ def test_every_poll_of_one_process_carries_the_same_instance_id(
     loop._current_etag = "sha256:abc"
     # #2052 — the re-registration generation the poll compares against.
     loop._reauth_gen = sync.reauth_generation()
+    # #5596 — every poll is bracketed by _begin_fetch / _end_fetch.
+    loop._stop = threading.Event()
+    loop._fetch_lock = threading.Lock()
+    loop._fetching = False
     loop._client = lambda: httpx.Client(  # type: ignore[method-assign]
         base_url="http://cp", transport=httpx.MockTransport(answer)
     )
@@ -81,6 +87,9 @@ def test_a_duplicate_instance_refusal_backs_off_without_rebootstrapping(
     waits: list[float] = []
 
     class _Stop:
+        def is_set(self) -> bool:  # #5596 — read by _begin_fetch
+            return False
+
         def wait(self, timeout: float) -> bool:
             waits.append(timeout)
             return False
@@ -95,6 +104,8 @@ def test_a_duplicate_instance_refusal_backs_off_without_rebootstrapping(
     loop._current_etag = "sha256:abc"
     loop._reauth_gen = sync.reauth_generation()
     loop._stop = _Stop()  # type: ignore[assignment]
+    loop._fetch_lock = threading.Lock()  # #5596
+    loop._fetching = False
     loop._client = lambda: httpx.Client(  # type: ignore[method-assign]
         base_url="http://cp", transport=httpx.MockTransport(answer)
     )

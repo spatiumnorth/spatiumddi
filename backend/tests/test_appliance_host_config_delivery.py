@@ -376,6 +376,12 @@ async def test_heartbeat_imports_install_time_key_into_ssh_settings(
         .all()
     )
     assert len(audit) == 1
+    # The API redacts a value under a credential-shaped key name, so the
+    # fingerprint has to sit under one that is not.
+    from app.services.audit_redact import redact_audit_value
+
+    shown = redact_audit_value(audit[0].new_value)
+    assert shown["imported"][0]["fingerprint"].startswith("SHA256:")
 
 
 async def test_heartbeat_install_key_already_held_is_not_duplicated(
