@@ -838,3 +838,25 @@ def test_query_log_channel_and_file_stay_on_the_shipper_file(zone: ZoneData) -> 
     assert "syslog" not in out
     assert "severity info;" in out
     assert "print-time yes;" in out
+
+
+def test_render_server_config_ixfr_journal_notify_defer(zone: ZoneData) -> None:
+    """#3576 — the three transfer/NOTIFY options render into options{}."""
+    opts = ServerOptions(ixfr_from_differences="yes", max_journal_size=10485760, notify_defer=30)
+    out = BIND9Driver().render_server_config(
+        SimpleNamespace(id="x", name="ns1"), opts, bundle=_bundle_with_opts(zone, opts)
+    )
+    assert "ixfr-from-differences yes;" in out
+    assert "max-journal-size 10485760;" in out
+    assert "notify-defer 30;" in out
+
+
+def test_render_server_config_unset_ixfr_journal_notify_defer_renders_nothing(
+    zone: ZoneData,
+) -> None:
+    opts = ServerOptions()
+    out = BIND9Driver().render_server_config(
+        SimpleNamespace(id="x", name="ns1"), opts, bundle=_bundle_with_opts(zone, opts)
+    )
+    for word in ("ixfr-from-differences", "max-journal-size", "notify-defer"):
+        assert word not in out
