@@ -2687,7 +2687,7 @@ export const ipamIoApi = {
         } catch {
           // body wasn't JSON — fall back to the raw text
         }
-        throw new Error(detail);
+        throw Object.assign(new Error(detail), { cause: err });
       }
       throw err;
     }
@@ -3174,7 +3174,7 @@ export const auditApi = {
         } catch {
           // body wasn't JSON — fall back to the raw text
         }
-        throw new Error(detail);
+        throw Object.assign(new Error(detail), { cause: err });
       }
       throw err;
     }
@@ -4293,7 +4293,7 @@ export interface PlatformSettings {
    *  firewall keeps its unconditional port-22 floor and the list is
    *  inert; on, that floor is retired and the scope applies. */
   ssh_lockdown: boolean;
-  /** Data retention (#2273) — read by the nightly prune tasks.
+  /** Data retention (#2273) — read by the prune and partition-maintenance tasks.
    *  Superadmin-only to change. */
   soft_delete_purge_days: number;
   dhcp_lease_history_retention_days: number;
@@ -6191,6 +6191,7 @@ export interface DNSServer {
   host: string;
   port: number;
   api_port: number | null;
+  /** Reported by the server's agent (#5336): read-only unless `is_agentless`. */
   roles: string[];
   status: string;
   /** User-controlled pause. When false, health sweeps, the bi-directional
@@ -11677,6 +11678,13 @@ export interface DNSQueryAnalyticsRow {
 export interface DNSQueryAnalyticsRequest extends AgentLogScope {
   since?: string | null;
   until?: string | null;
+  /** Optional narrowing, same meaning as on the grid request (#4072). */
+  q?: string | null;
+  qtype?: string | null;
+  client_ip?: string | null;
+  view?: string | null;
+  rcode?: string | null;
+  answer_source?: string | null;
   limit?: number;
 }
 

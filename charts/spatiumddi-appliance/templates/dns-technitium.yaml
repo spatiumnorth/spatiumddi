@@ -23,6 +23,7 @@ spec:
   # #292 — RollingUpdate (not OnDelete): OnDelete strands a pod on its
   # creation-time spec when CONTROL_PLANE_URL is populated after first
   # render. See dns-bind9.yaml for the full rationale.
+  minReadySeconds: {{ include "spatiumddi-appliance.dnsMinReadySeconds" . }}
   updateStrategy:
     type: RollingUpdate
     rollingUpdate:
@@ -57,10 +58,9 @@ spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       {{- end }}
-      # #296 Phase A2 — see dns-bind9.yaml for the rationale. The
-      # Technitium daemon flushes in-flight queries on SIGTERM; 30 s
-      # matches BIND9 / PowerDNS.
-      terminationGracePeriodSeconds: 30
+      # #296 Phase A2 / #5596 — see dns-bind9.yaml for the rationale. The agent
+      # stops the daemon on SIGTERM; the grace period is dns.terminationGracePeriodSeconds.
+      terminationGracePeriodSeconds: {{ include "spatiumddi-appliance.dnsGraceSeconds" . }}
       nodeSelector:
         {{- toYaml .Values.global.nodeSelector | nindent 8 }}
         # Phase 10 (#183) — per-role scheduling label.
@@ -149,22 +149,16 @@ spec:
           # answered locally and instantly (NXDOMAIN, no recursion)
           # regardless of zone state. See dns-bind9.yaml for the full
           # rationale on why the marker gate matters for rolling upgrade.
-          readinessProbe:
-            exec:
-              command:
-                - sh
-                - -c
-                - "test -f /var/lib/spatium-dns-agent/.ready && dig @127.0.0.1 -p 53 healthcheck.invalid A +timeout=2 +tries=1 >/dev/null"
-            initialDelaySeconds: 5
-            periodSeconds: 10
-            failureThreshold: 3
-            timeoutSeconds: 3
+          {{- include "spatiumddi-appliance.dnsReadinessProbe" . | nindent 10 }}
           {{- include "spatiumddi-appliance.dnsStartupProbe" . | nindent 10 }}
           livenessProbe:
             tcpSocket:
               port: 53
             initialDelaySeconds: 30
             periodSeconds: 30
+          {{- with (include "spatiumddi-appliance.dnsLifecycle" .) }}
+          {{- . | nindent 10 }}
+          {{- end }}
           volumeMounts:
             # #292 — persistent agent config-bundle cache (#5); see
             # dns-bind9.yaml.
