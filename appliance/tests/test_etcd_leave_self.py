@@ -19,6 +19,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -38,6 +39,11 @@ if sys.argv[1] == "list":
     st = json.load(open(sys.argv[2]))
     if st.get("unreadable"):
         print("curl: (7) Failed to connect"); sys.exit(7)
+    if st.get("fail_first"):
+        n = int(open(sys.argv[2] + ".n").read()) if os.path.exists(sys.argv[2] + ".n") else 0
+        open(sys.argv[2] + ".n", "w").write(str(n + 1))
+        if n < st["fail_first"]:
+            print("HTTP Error 500"); sys.exit(1)
     print(json.dumps({"members": st["members"]}))
 else:
     mid = int(sys.argv[2])
@@ -135,6 +141,7 @@ def _run(
     survivor_down: bool = False,
     refuse: bool = False,
     local_unreadable: bool = False,
+    local_fail_first: int = 0,
     answer: str = "",
     applied: bool = True,
     tombstone: bool = False,
@@ -177,7 +184,11 @@ def _run(
     move.write_text(FAKE_MOVE)
     members = [SEED, ME, OTHER]
     local = tmp_path / "local.json"
-    local.write_text(json.dumps({"members": members, "unreadable": local_unreadable}))
+    local.write_text(
+        json.dumps(
+            {"members": members, "unreadable": local_unreadable, "fail_first": local_fail_first}
+        )
+    )
     survivor = tmp_path / "survivor.json"
     survivor.write_text(
         json.dumps({"members": members, "frozen": survivor_frozen, "unreadable": survivor_down})
@@ -199,6 +210,7 @@ def _run(
         "SPATIUM_ETCD_MOVE_LEADER_CMD": f'"{sys.executable}" "{move}" "$1"',
         "SPATIUM_ETCD_METRICS_URL": metrics.as_uri(),
         "SPATIUM_LEAVE_CONFIRM_S": "1",
+        "SPATIUM_LEAVE_READ_S": "2",
         "SPATIUM_LEAD_HANDOFF_S": "1",
         "SPATIUM_LEAVE_POLL_S": "0.2",
         "FAKE_LEAD": str(lead_state),
@@ -289,6 +301,27 @@ def test_an_unreadable_own_list_removes_nothing(tmp_path: Path) -> None:
     assert not stopped
 
 
+def test_a_slow_first_member_list_read_is_retried(tmp_path: Path) -> None:
+    # #5613: k3s answered HTTP 500 twice (its MemberList missed its deadline),
+    # then answered; the leave used to be refused on the first.
+    rc, removed, stopped, log = _run(tmp_path, local_fail_first=2)
+    assert rc == 0
+    assert removed == ["remove", str(ME["ID"])]
+    assert stopped
+    assert log.count("unreadable, retrying") == 2
+
+
+def test_a_first_read_that_never_answers_is_refused_within_its_budget(tmp_path: Path) -> None:
+    start = time.monotonic()
+    rc, removed, stopped, log = _run(tmp_path, local_unreadable=True)
+    assert time.monotonic() - start < 6  # SPATIUM_LEAVE_READ_S=2 plus startup
+    assert rc == 1
+    assert removed == []
+    assert not stopped
+    assert "this node's etcd member list is unreadable: " in log
+    assert "retrying" in log
+
+
 # ---- an error answer for this node's own member (#2394) --------------------------
 #
 # The member removes itself through its own etcd. A peer that has applied the
@@ -347,9 +380,7 @@ def test_an_error_answer_with_no_survivor_and_no_tombstone_is_refused(tmp_path: 
     the #1541 harm, which can cost the seed its quorum; refusing costs this node a
     rejoin. The runner cannot tell this from a removal that applied and left no
     trace, so it refuses both."""
-    rc, _, stopped, log = _run(
-        tmp_path, answer=SERVER_STOPPED, applied=False, survivor_down=True
-    )
+    rc, _, stopped, log = _run(tmp_path, answer=SERVER_STOPPED, applied=False, survivor_down=True)
     assert rc == 1
     assert stopped
     assert "not wiping" in log
