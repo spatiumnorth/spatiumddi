@@ -7,6 +7,8 @@
        ``role-dns-powerdns`` / ``role-dns-technitium`` labels on any
        heartbeat. */}}
 {{- if .Values.dnsTechnitium.enabled }}
+{{ include "spatiumddi-appliance.agentKey.secret" (dict "name" "dns-technitium" "env" "DNS_AGENT_KEY" "key" .Values.dnsTechnitium.agentKey "ctx" $) }}
+---
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -30,6 +32,8 @@ spec:
       app.kubernetes.io/name: dns-technitium
   template:
     metadata:
+      annotations:
+        {{- include "spatiumddi-appliance.agentKey.checksum" (dict "key" .Values.dnsTechnitium.agentKey) | nindent 8 }}
       labels:
         {{- include "spatiumddi-appliance.podLabels" . | nindent 8 }}
         app.kubernetes.io/name: dns-technitium
@@ -83,8 +87,7 @@ spec:
             {{- if .Values.dnsTechnitium.controlPlaneUrl }}
             {{- include "spatiumddi-appliance.cpPin.env" . | nindent 12 }}
             {{- end }}
-            - name: DNS_AGENT_KEY
-              value: {{ .Values.dnsTechnitium.agentKey | quote }}
+            {{- include "spatiumddi-appliance.agentKey.env" (dict "name" "dns-technitium" "env" "DNS_AGENT_KEY" "key" .Values.dnsTechnitium.agentKey "ctx" $) | nindent 12 }}
             - name: AGENT_GROUP
               value: {{ .Values.dnsTechnitium.serverGroupName | quote }}
             {{- if .Values.dns.useMetalLBVIP }}
