@@ -1,0 +1,7 @@
+### Added
+
+- BIND9 zones take a per-zone `check-names` mode (fail / warn / ignore) and `max-records-per-type`, in the zone edit form and the API. The agent validates the zone file in the chosen check-names mode, and the record API now refuses (422) a write that would take one name past BIND 9.20's default of 100 records of a type, instead of the zone failing to load. Dynamic-update ACLs gain the `selfsub` and `selfwild` scopes. Part of #3582; redirect, static-stub and mirror zones are left for a follow-up. (#3582)
+
+### Migrations
+
+- `d5b2c7e41a96`: adds the nullable `dns_zone.check_names` and `dns_zone.max_records_per_type`. (#3582)
