@@ -424,6 +424,7 @@ because CI gates depend on specific behaviour from several.
 | [Playwright](https://playwright.dev/) | Apache 2.0 | README/docs screenshot generation |
 | [Jekyll](https://jekyllrb.com/) + kramdown | MIT | This documentation site |
 | [Helm](https://helm.sh/) | Apache 2.0 | Chart packaging |
+| [ORAS](https://oras.land/) | Apache 2.0 | ORAS 1.3.0 in the release workflow: pushes the Artifact Hub repository metadata to the chart's OCI repository (#3858) |
 
 ## License obligations
 
@@ -448,6 +449,16 @@ The practical consequences:
 - **Technitium is GPL v3** and, unlike the other engines, runs from upstream's
   own container image with a digest pin. SpatiumDDI adds the sync agent as a
   separate process in that image; it does not patch the server.
+
+- **Runtime data feeds are not components.** Blocklist feeds and the
+  per-service content-filter catalogue (#3298, AdGuard's HostlistsRegistry
+  `services.json`, GPL-3.0) are data an operator's own install downloads on
+  request and caches in its database. None of it is shipped in any image or
+  checked into this repository, so no GPL text is distributed with
+  SpatiumDDI; each feed keeps its publisher's license, recorded per source in
+  `backend/app/data/dns_blocklist_catalog.json` where a source is catalogued.
+  The services feed is fetched only after an operator turns it on, and is
+  listed in [PRIVACY.md](PRIVACY.md).
 
 If you are performing a license review and need something this page does not
 answer, [open an issue](https://github.com/spatiumnorth/spatiumddi/issues) — that

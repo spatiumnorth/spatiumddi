@@ -152,6 +152,9 @@ from app.services.appliance.cluster_dns_group import (
 from app.services.appliance.firewall import firewall_bundle
 from app.services.appliance.firewall_lint import sanitize_firewall_extra
 from app.services.appliance.group_names import group_name_problem
+from app.services.appliance.k3s_cert_rotation import (
+    settle_and_grant as settle_and_grant_k3s_cert_rotation,
+)
 from app.services.appliance.lldp import lldp_bundle
 from app.services.appliance.netif import netif_bundle_safe
 from app.services.appliance.network_mtu import (
@@ -187,7 +190,12 @@ from app.services.appliance.slot_image_target import (
     stamp_desired_slot_image,
 )
 from app.services.appliance.snmp import snmp_bundle
-from app.services.appliance.ssh import effective_ssh_scope, ssh_bundle
+from app.services.appliance.ssh import (
+    effective_ssh_scope,
+    key_fingerprint,
+    merge_install_keys,
+    ssh_bundle,
+)
 from app.services.appliance.storage_health import (
     StorageFinding,
     evaluate_storage,
@@ -202,6 +210,7 @@ from app.services.appliance.var_disk import (
     var_disk_fields,
     var_disk_reading,
 )
+from app.services.appliance.web_ui_scope import effective_web_ui_cidrs
 from app.services.dhcp.ha_firewall import dhcp_ha_firewall_inputs
 from app.services.host_timezone import canonical_host_timezone
 from app.services.upgrades import shared_tags as upgrade_shared_tags
@@ -571,6 +580,10 @@ class SupervisorCapabilities(BaseModel):
     # re-registration without that signature is refused, so the older,
     # unsigned form is accepted only for supervisors that never sent one.
     register_proof: bool = False
+    # #5368 — this node has the host runner that renews k3s's certificates
+    # (an appliance supervisor that understands ``rotate_k3s_certs``). The
+    # control plane grants a renewal only to a node that reports it.
+    k3s_cert_rotate: bool = False
 
 
 class SupervisorRoleRestore(BaseModel):
@@ -1897,6 +1910,10 @@ class SupervisorHeartbeatRequest(BaseModel):
     # applied to ``~admin/.ssh/authorized_keys``. PER-HOST. None = not
     # collected (leave the stored column alone); a value (incl. 0) persists.
     ssh_key_count: int | None = None
+    # #5486 — authorized_keys lines the host runner found in an unmanaged
+    # file (the installer's) before replacing it with the rendered one. The
+    # control plane merges them into the SSH settings. None / absent = none.
+    ssh_install_keys: list[str] | None = Field(default=None, max_length=32)
     # Issue #158 — systemd-resolved state the host runner reports after
     # applying the resolver config. None = not collected (leave the stored
     # column alone); a value persists. ``override`` = spatiumddi.conf
@@ -1994,6 +2011,12 @@ class SupervisorHeartbeatRequest(BaseModel):
     # (ISO-8601 UTC). None when not k3s; the heartbeat handler
     # leaves the column untouched in that case.
     k3s_api_cert_expires_at: datetime | None = None
+    # #5368 — outcome of the last k3s certificate rotation the host ran for a
+    # grant: ``ok`` / ``failed`` + the reason, and the grant id (echoed from
+    # ``k3s_cert_rotate_grant``) it applies to, so a stale result is ignored.
+    k3s_cert_rotate_result: Literal["ok", "failed"] | None = None
+    k3s_cert_rotate_error: str | None = Field(default=None, max_length=512)
+    k3s_cert_rotate_result_grant: int | None = None
     # #272 Phase 7 — control-plane cluster membership.
     # ``k3s_join_token`` is the seed's node-token (read by the PRIMARY's
     # supervisor from /var/lib/rancher/k3s/server/token); the backend
@@ -2183,6 +2206,12 @@ class SupervisorHeartbeatResponse(BaseModel):
     desired_next_boot_slot: Literal["slot_a", "slot_b"] | None = None
     desired_default_slot: Literal["slot_a", "slot_b"] | None = None
     reboot_requested: bool = False
+    # #5368 — the control plane's go to renew this node's k3s certificates
+    # (stop k3s, ``k3s certificate rotate``, start k3s). ``k3s_cert_rotate_grant``
+    # identifies the grant; the supervisor fires once per id and echoes it with
+    # the result. Only one node holds a grant at a time.
+    rotate_k3s_certs: bool = False
+    k3s_cert_rotate_grant: int | None = None
     # #786 — one-shot: reset the host's slot-upgrade sidecars + drop any
     # stranded trigger, so a cleared failure stays cleared instead of
     # being re-published on the next heartbeat.
@@ -2263,6 +2292,13 @@ class SupervisorHeartbeatResponse(BaseModel):
     # Deployments scale with the cluster (1 instance single-node →
     # 3/5/7 with streaming replicas + failover after promote).
     control_plane_size: int = 1
+    # #1261 — the size the control plane is on its way to: ``control_plane_size``
+    # less the members an accepted demote is removing (their ``left`` report is
+    # what drops the committed count, minutes later). The seed lowers the
+    # synchronous Postgres block for it before the leavers go, so no commit
+    # waits on a departing standby. Equal to ``control_plane_size`` in the
+    # steady state; a supervisor that predates the field never reads it.
+    control_plane_size_target: int = 1
     # #272 Phase 7c — cluster-wide MetalLB / control-plane-VIP desired
     # state (from platform_settings). Returned to every supervisor but
     # acted on only by the seed (control-plane variant): it patches
@@ -2285,6 +2321,11 @@ class SupervisorHeartbeatResponse(BaseModel):
     desired_metallb_bgp_enabled: bool = False
     desired_metallb_bgp_peers: list[dict] = Field(default_factory=list)
     desired_metallb_bgp_advertisements: list[dict] = Field(default_factory=list)
+    # #1261 — opt-in synchronous Postgres replication. Acted on only by the
+    # seed: it renders ``postgresql.cnpg.synchronous`` on the spatium-control
+    # HelmChartConfig. ``{}`` / ``enabled: false`` = asynchronous. A
+    # supervisor that predates the field ignores it (the key is just unread).
+    desired_postgres_synchronous: dict[str, Any] = Field(default_factory=dict)
     # #272 Phase 9 — dead-node replacement. Hostnames of k8s Nodes the
     # SEED should evict (delete the Node → k3s removes the etcd member).
     # Populated from rows flagged ``evict_requested``; only the
@@ -2471,6 +2512,69 @@ _REBOOT_GIVE_UP_SECONDS = 900.0
 
 # (heartbeat_interval + 10 s) so the hold returns before the client gives up.
 _HEARTBEAT_HOLD_CAP_S = 28.0
+
+
+# #1261 — what a node reports for a cluster-role change it is already acting
+# on. A desired role whose progress the node does not yet report is a change
+# it has not seen: answer it at once, do not hold the heartbeat for a wake that
+# was published before this heartbeat subscribed.
+_ACTING_ON_DEMOTE = (CLUSTER_JOIN_STATE_LEAVING, CLUSTER_JOIN_STATE_LEFT, CLUSTER_JOIN_STATE_FAILED)
+_ACTING_ON_PROMOTE = (
+    CLUSTER_JOIN_STATE_JOINING,
+    CLUSTER_JOIN_STATE_READY,
+    CLUSTER_JOIN_STATE_FAILED,
+)
+
+
+def _cluster_role_unacted(desired_role: str | None, reported_state: str | None) -> bool:
+    """PURE (#1261): the desired cluster role names a transition the node's
+    reported join state does not show it acting on. ``desired == reported``
+    steady state (no desired role at all, or the node already ``leaving`` /
+    ``joining``) is False, so it never short-circuits the hold."""
+    if desired_role == DESIRED_CLUSTER_ROLE_NONE:
+        return reported_state not in _ACTING_ON_DEMOTE
+    if desired_role == DESIRED_CLUSTER_ROLE_MEMBER:
+        return reported_state not in _ACTING_ON_PROMOTE
+    return False
+
+
+async def _has_pending_desired_change(
+    db: DB,
+    row: Appliance,
+    reported_join_state: str | None,
+    answered_at: datetime | None,
+) -> bool:
+    """A committed change this node has not been told about (#1261).
+
+    The wake that announces a demote / promote reaches only a heartbeat that
+    is held at that moment, and a node is between two heartbeats for a few
+    seconds of every beat, so a heartbeat arriving after the commit must not
+    hold for a change it has not yet been handed. Two cases, both read from
+    committed rows:
+
+    * the node's own desired cluster role against the join state it reports
+      (:func:`_cluster_role_unacted`) — the leaver's / joiner's case;
+    * for the seed, which carries a demote's target size
+      (``control_plane_size_target``) but reports nothing back, any
+      demote / promote stamped (``cluster_join_state_at``) since the node's
+      last answer, ``answered_at``.
+    """
+    if _cluster_role_unacted(row.desired_cluster_role, reported_join_state):
+        return True
+    if row.cluster_role == CLUSTER_ROLE_PRIMARY and answered_at is not None:
+        newer = (
+            await db.execute(
+                select(Appliance.id)
+                .where(
+                    Appliance.state == APPLIANCE_STATE_APPROVED,
+                    Appliance.desired_cluster_role.isnot(None),
+                    Appliance.cluster_join_state_at > answered_at,
+                )
+                .limit(1)
+            )
+        ).first()
+        return newer is not None
+    return False
 
 
 async def _apply_role_container_oom(db: DB, appliance: Appliance) -> None:
@@ -2847,6 +2951,7 @@ async def _supervisor_heartbeat(
     # #2961 — the previous heartbeat, so the role_health carry can tell an
     # unbroken run of supervisor heartbeats from one resuming after a gap.
     supervisor_prev_seen = row.last_seen_at
+    heartbeat_answered_at = supervisor_prev_seen
     row.last_seen_at = datetime.now(UTC)
     row.last_seen_ip = _client_ip(request)
     if body.capabilities is not None:
@@ -2979,6 +3084,37 @@ async def _supervisor_heartbeat(
     # collected (leave the column alone); a value (incl. 0) persists.
     if body.ssh_key_count is not None:
         row.ssh_key_count = body.ssh_key_count
+    # #5486 — fold the install-time keys into the SSH settings (audited; the
+    # wake after the commit below reaches the rest of the fleet).
+    ssh_keys_imported = False
+    if body.ssh_install_keys:
+        ssh_cfg = (
+            await db.execute(select(PlatformSettings).where(PlatformSettings.id == 1))
+        ).scalar_one_or_none()
+        if ssh_cfg is not None:
+            ssh_added = merge_install_keys(ssh_cfg, body.ssh_install_keys, row.hostname or "")
+            if ssh_added:
+                ssh_keys_imported = True
+                db.add(
+                    AuditLog(
+                        user_id=None,
+                        user_display_name=row.hostname,
+                        auth_source="supervisor",
+                        action="appliance.ssh_install_keys_imported",
+                        resource_type="appliance",
+                        resource_id=str(row.id),
+                        resource_display=row.hostname,
+                        result="success",
+                        # Not "keys": the audit API redacts a value under a
+                        # credential-shaped name, fingerprints included.
+                        new_value={
+                            "imported": [
+                                {"name": k["name"], "fingerprint": key_fingerprint(k["public_key"])}
+                                for k in ssh_added
+                            ]
+                        },
+                    )
+                )
     # Issue #158 — applied systemd-resolved state (per-host). None = not
     # collected (leave the column alone); a value persists.
     if body.resolver_status is not None:
@@ -3542,6 +3678,16 @@ async def _supervisor_heartbeat(
             row.reboot_requested_boot_id = None
             deliver_reboot = False
 
+    # #5368 — renew k3s's one-year certificates before they expire, one node
+    # at a time: settle this node's open grant, or hand it a new one.
+    rotate_grant = await settle_and_grant_k3s_cert_rotation(
+        db,
+        row,
+        reported_grant=body.k3s_cert_rotate_result_grant,
+        reported_result=body.k3s_cert_rotate_result,
+        reported_error=body.k3s_cert_rotate_error,
+    )
+
     # Retire clear_upgrade_requested on ACKNOWLEDGEMENT, not on a clock
     # (#786). The host's compliance is already observable: the clear's
     # whole job is to turn a ``failed`` sidecar into ``ready``, so the
@@ -3584,6 +3730,8 @@ async def _supervisor_heartbeat(
             row.clear_upgrade_requested_at = None
 
     await db.commit()
+    if ssh_keys_imported:
+        await publish_wake(HOSTCONFIG_ALL)
 
     # #358 Phase 1b — heartbeat long-poll. When the supervisor opts in
     # (wait_seconds > 0) and there's no concrete pending host command,
@@ -3622,6 +3770,14 @@ async def _supervisor_heartbeat(
             or row.desired_next_boot_slot is not None
             or row.desired_default_slot is not None
         )
+        # #1261 — a demote / promote already committed and not yet acted on.
+        # Checked against the node's last answer (``heartbeat_answered_at``),
+        # not its arrival: the wake that announced the change reached nobody
+        # while the node sat between two heartbeats.
+        if not has_pending_command:
+            has_pending_command = await _has_pending_desired_change(
+                db, row, body.cluster_join_state, heartbeat_answered_at
+            )
         if not has_pending_command:
             long_poll = True
             # #2807 — captured before the hold: after it the instance may be
@@ -3630,7 +3786,23 @@ async def _supervisor_heartbeat(
             hold_for = min(float(body.wait_seconds), _HEARTBEAT_HOLD_CAP_S)
             deadline = asyncio.get_running_loop().time() + hold_for
             async with wake_subscription([*appliance_wake_channels(row), HOSTCONFIG_ALL]) as wake:
-                while True:
+                # #1261 — subscribed, so anything committed from here on wakes
+                # us; anything committed since the row was read above did not.
+                # Look once more, now, before waiting. Reads committed state
+                # (``populate_existing``); the transaction is then ended so no
+                # connection is held across the wait.
+                changed = await db.get(Appliance, held_appliance_id, populate_existing=True)
+                already_changed = (
+                    changed is None
+                    or _heartbeat_refusal(changed) is not None
+                    or await _has_pending_desired_change(
+                        db, changed, body.cluster_join_state, heartbeat_answered_at
+                    )
+                )
+                await db.rollback()
+                if already_changed:
+                    long_poll = False
+                while not already_changed:
                     remaining = deadline - asyncio.get_running_loop().time()
                     if remaining <= 0:
                         break
@@ -3647,6 +3819,11 @@ async def _supervisor_heartbeat(
             # permanently deleted) → 403 ``unknown``. Previously a revoked
             # row failed the response model and a deleted one failed its
             # refresh — both 500s, so the revoke landed a heartbeat late.
+            # #1261 — this is the node's answer: the next heartbeat compares
+            # committed changes against THIS moment, not its own arrival.
+            # Taken before the read, so a change committed after it is
+            # reported again next beat, never lost.
+            answered_at = datetime.now(UTC)
             fresh = await db.get(Appliance, held_appliance_id, populate_existing=True)
             refusal = _heartbeat_refusal(fresh)
             if refusal is not None:
@@ -3657,6 +3834,8 @@ async def _supervisor_heartbeat(
                 )
                 raise refusal
             assert fresh is not None
+            fresh.last_seen_at = answered_at
+            await db.commit()
             row = fresh
 
     # Resolve assigned role config so the supervisor can bring up
@@ -3843,6 +4022,15 @@ async def _supervisor_heartbeat(
             "unattended_upgrades_enabled": True,
         }
     )
+    # #5480 — resolved once: the server render below and the response's
+    # ``web_ui_allowed_cidrs`` (the in-pod fallback render + the VIP's
+    # loadBalancerSourceRanges) must carry the same list, and two reads could
+    # straddle another agent's heartbeat commit.
+    effective_web_ui = (
+        await effective_web_ui_cidrs(db, list(cfg_row.web_ui_allowed_cidrs or []))
+        if cfg_row
+        else []
+    )
     # #285 Phase 2a — server-side firewall render. Same inputs the in-pod
     # renderer consumes (byte-identical body). Gated on the firewall_enabled
     # master switch (default off → disabled-shape block → supervisor keeps
@@ -3859,7 +4047,7 @@ async def _supervisor_heartbeat(
         vip_configured=bool(metallb_vip),
         firewall_enabled=bool(cfg_row.firewall_enabled) if cfg_row else False,
         appliance_id=row.id,
-        web_ui_allowed_cidrs=(list(cfg_row.web_ui_allowed_cidrs or []) if cfg_row else []),
+        web_ui_allowed_cidrs=effective_web_ui,
         # #1009 — the EFFECTIVE ssh scope, not the typed list: empty unless
         # the operator turned lockdown on. Non-empty is what retires the
         # baked port-22 floor, so it must be resolved in exactly one place
@@ -3964,6 +4152,8 @@ async def _supervisor_heartbeat(
         desired_next_boot_slot=row.desired_next_boot_slot,  # type: ignore[arg-type]
         desired_default_slot=row.desired_default_slot,  # type: ignore[arg-type]
         reboot_requested=deliver_reboot,
+        rotate_k3s_certs=rotate_grant is not None,
+        k3s_cert_rotate_grant=rotate_grant,
         clear_upgrade_requested=deliver_clear_upgrade,
         cert_pem=row.cert_pem,
         ca_chain_pem=ca_chain_pem,
@@ -3986,7 +4176,7 @@ async def _supervisor_heartbeat(
         cluster_peer_cidrs=cluster_peer_cidrs,
         firewall_pod_cidrs=firewall_pod_cidrs,
         firewall_service_cidrs=firewall_service_cidrs,
-        web_ui_allowed_cidrs=(list(cfg_row.web_ui_allowed_cidrs or []) if cfg_row else []),
+        web_ui_allowed_cidrs=effective_web_ui,
         # #1009 — the EFFECTIVE ssh scope, not the typed list: empty unless
         # the operator turned lockdown on. Non-empty is what retires the
         # baked port-22 floor, so it must be resolved in exactly one place
@@ -3994,6 +4184,7 @@ async def _supervisor_heartbeat(
         # the ssh plane could disagree about whether SSH is restricted.
         ssh_scope_cidrs=(effective_ssh_scope(cfg_row) if cfg_row else []),
         control_plane_size=control_plane_size,
+        control_plane_size_target=await _target_cp_count(db),
         desired_metallb_enabled=metallb_enabled,
         desired_metallb_pool_addresses=metallb_pool,
         desired_control_plane_vip=metallb_vip,
@@ -4002,6 +4193,7 @@ async def _supervisor_heartbeat(
         desired_metallb_bgp_enabled=metallb_bgp_enabled,
         desired_metallb_bgp_peers=metallb_bgp_peers,
         desired_metallb_bgp_advertisements=metallb_bgp_advertisements,
+        desired_postgres_synchronous=(dict(cfg_row.postgres_synchronous or {}) if cfg_row else {}),
         evict_node_names=evict_names,
         replace_node_names=replace_names,
         demote_evict_node_names=demote_names,
@@ -4069,11 +4261,19 @@ async def firewall_render_inputs(db: DB, row: Appliance) -> dict[str, Any]:
         "cp_member_count": await _committed_cp_count(db),
         "vip_configured": bool((cfg_row.control_plane_vip or "") if cfg_row else ""),
         "firewall_enabled": bool(cfg_row.firewall_enabled) if cfg_row else False,
-        "web_ui_allowed_cidrs": (list(cfg_row.web_ui_allowed_cidrs or []) if cfg_row else []),
+        # #5480 — registered agents/appliances are added to the operator's list.
+        "web_ui_allowed_cidrs": (
+            await effective_web_ui_cidrs(db, list(cfg_row.web_ui_allowed_cidrs or []))
+            if cfg_row
+            else []
+        ),
         # #1009 — mirrors web_ui_allowed_cidrs: the supervisor's in-pod
         # fallback renderer needs the same input the server-authoritative
         # render used, or the two would disagree about the floor.
         "ssh_scope_cidrs": (effective_ssh_scope(cfg_row) if cfg_row else []),
+        # #5483 — the log rule is part of the body the node receives, so the
+        # Effective render must carry it too.
+        "firewall_logging_enabled": (bool(cfg_row.firewall_logging_enabled) if cfg_row else False),
     }
 
 
@@ -4381,6 +4581,9 @@ class ApplianceRow(BaseModel):
     # NULL on legacy compose appliances; drives the
     # ``k3s_api_cert_expiring`` alert rule.
     k3s_api_cert_expires_at: datetime | None
+    # #5368 — automatic renewal: an open grant, and the last failure reported.
+    k3s_cert_rotate_requested_at: datetime | None
+    k3s_cert_rotate_last_error: str | None
     # Issue #183 Phase 6 — operator-controlled CIDR allowlist for
     # direct kubeapi access on tcp/6443. Empty = proxy-only.
     kubeapi_expose_cidrs: list[str]
@@ -4581,6 +4784,8 @@ def _row_to_schema(row: Appliance) -> ApplianceRow:
         k3s_version=row.k3s_version,
         kubeconfig_set=row.kubeconfig_encrypted is not None,
         k3s_api_cert_expires_at=row.k3s_api_cert_expires_at,
+        k3s_cert_rotate_requested_at=row.k3s_cert_rotate_requested_at,
+        k3s_cert_rotate_last_error=row.k3s_cert_rotate_last_error,
         kubeapi_expose_cidrs=list(row.kubeapi_expose_cidrs or []),
         cluster_role=row.cluster_role,
         desired_cluster_role=row.desired_cluster_role,
@@ -5839,6 +6044,24 @@ async def _committed_cp_count(db: DB) -> int:
     return max(1, int(n))
 
 
+async def _target_cp_count(db: DB) -> int:
+    """:func:`_committed_cp_count` less the settled members an accepted demote
+    is removing (``desired_cluster_role='none'``, still ``leaving``) — the size
+    the control plane is headed for (#1261). Floored at 1."""
+    n = (
+        await db.execute(
+            select(sa_func.count())
+            .select_from(Appliance)
+            .where(
+                Appliance.state == APPLIANCE_STATE_APPROVED,
+                Appliance.cluster_role.in_((CLUSTER_ROLE_PRIMARY, CLUSTER_ROLE_MEMBER)),
+                Appliance.desired_cluster_role.is_distinct_from(DESIRED_CLUSTER_ROLE_NONE),
+            )
+        )
+    ).scalar() or 0
+    return max(1, int(n))
+
+
 def _split_cidr_csv(value: str | None) -> list[str]:
     """Split a (possibly comma-joined dual-stack) CIDR field into entries.
 
@@ -6598,6 +6821,25 @@ async def demote_control_plane(
             f"{'one fewer' if len(targets) > 1 else 'one more'} so the remainder is odd.",
         )
 
+    # #1261 — with ``required`` durability a commit waits for ``number``
+    # synchronous standbys beside the primary. Leaving fewer than that strands
+    # every commit (sign-in and the supervisor's own heartbeat answer 503)
+    # before the supervisor can lower the block, so it is refused up front.
+    # ``preferred`` is not refused: the supervisor lowers the block as soon as
+    # the heartbeat names the demote's target (``control_plane_size_target``),
+    # before the leavers go, so no commit waits on a departing standby.
+    sync = _postgres_sync_of(await db.get(PlatformSettings, 1))
+    if sync.enabled and sync.data_durability == "required" and remaining < sync.number + 1:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"Demoting {len(targets)} appliance(s) would leave {remaining} control-plane "
+            f"member(s), but synchronous Postgres replication is on with required durability "
+            f"and {sync.number} synchronous replica(s), which needs at least {sync.number + 1} "
+            "members: every write would wait on a replica that is gone. Turn synchronous "
+            "replication off, switch it to preferred durability, or lower the replica count "
+            "(Appliance → Cluster → Database) first.",
+        )
+
     # #1541 (walk finding 2) — never start removing voters while a member is
     # down: the leaver's own etcd may not know, and its removal then costs the
     # survivors their quorum.
@@ -6644,6 +6886,25 @@ async def demote_control_plane(
         remaining=remaining,
         user=current_user.username,
     )
+    # #1261 — wake the seed's heartbeat long-poll so it carries the demote's
+    # target (``control_plane_size_target``) at once and lowers the synchronous
+    # Postgres block, rather than at its next ~30 s tick. The leaving members
+    # are woken too: each lowers the same block itself before it starts its
+    # leave (the supervisor's ``_LeaveSyncGate``), so the order holds whichever
+    # heartbeat lands first. Advisory; the heartbeat interval is the fallback.
+    seed_ids = (
+        (
+            await db.execute(
+                select(Appliance.id).where(
+                    Appliance.state == APPLIANCE_STATE_APPROVED,
+                    Appliance.cluster_role == CLUSTER_ROLE_PRIMARY,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    await publish_wake(*[appliance_channel(i) for i in [*seed_ids, *(r.id for r in targets)]])
     return ApplianceList(appliances=[_row_to_schema(r) for r in targets])
 
 
@@ -7616,6 +7877,147 @@ async def put_metallb_config(
         user=current_user.username,
     )
     return await _metallb_response(db, row)
+
+
+# ── Postgres synchronous replication (#1261) ─────────────────────
+
+
+class PostgresSynchronousConfig(BaseModel):
+    """Opt-in synchronous replication for the appliance's CloudNativePG
+    cluster. ``required`` blocks writes while fewer than ``number`` sync
+    replicas are available (no data loss, less availability); ``preferred``
+    degrades to asynchronous instead (availability over durability)."""
+
+    enabled: bool = False
+    method: Literal["any", "first"] = "any"
+    number: int = Field(default=1, ge=1, le=6)
+    data_durability: Literal["required", "preferred"] = "required"
+
+
+class PostgresSynchronousResponse(PostgresSynchronousConfig):
+    # Settled control-plane members = CNPG instances; read-only context for
+    # the form (``number`` must stay between 1 and instances - 1).
+    instances: int = 1
+
+
+def _postgres_sync_of(row: PlatformSettings | None) -> PostgresSynchronousConfig:
+    raw = dict(row.postgres_synchronous or {}) if row else {}
+    try:
+        return PostgresSynchronousConfig(**raw)
+    except ValueError:
+        return PostgresSynchronousConfig()
+
+
+@router.get(
+    "/fleet/control-plane/postgres-synchronous",
+    response_model=PostgresSynchronousResponse,
+    dependencies=[Depends(require_permission("admin", "appliance"))],
+    summary="Read the cluster synchronous-replication setting (superadmin)",
+)
+async def get_postgres_synchronous(
+    current_user: SuperAdmin,
+    db: DB,
+) -> PostgresSynchronousResponse:
+    row = await _get_or_create_settings(db)
+    cfg = _postgres_sync_of(row)
+    return PostgresSynchronousResponse(**cfg.model_dump(), instances=await _committed_cp_count(db))
+
+
+@router.put(
+    "/fleet/control-plane/postgres-synchronous",
+    response_model=PostgresSynchronousResponse,
+    dependencies=[Depends(require_permission("admin", "appliance"))],
+    summary="Set the cluster synchronous-replication setting (superadmin)",
+)
+async def put_postgres_synchronous(
+    body: PostgresSynchronousConfig,
+    current_user: SuperAdmin,
+    db: DB,
+) -> PostgresSynchronousResponse:
+    """Persist the opt-in synchronous replication setting (#1261).
+
+    Enabling needs at least two control-plane members (a single instance has
+    no replica to confirm a commit) and ``number`` between 1 and instances-1.
+    The seed supervisor picks it up on its next heartbeat and renders
+    ``postgresql.cnpg.synchronous``; CloudNativePG applies it without a
+    restart. If the cluster later shrinks below ``number + 1`` the supervisor
+    clamps ``number`` (and renders nothing under two instances) rather than
+    let the chart refuse to render. Idempotent.
+    """
+    # The size the control plane is headed for, not the committed count: while
+    # an accepted demote's leavers are still counted, saving ``required`` /
+    # ``number`` against them would be undone at once, because the supervisor
+    # lowers the block for the demote's target (#1261).
+    instances = await _target_cp_count(db)
+    if body.enabled:
+        # The messages name the target as "heading for" while a demote is in
+        # progress, so they do not contradict the committed count a GET shows.
+        committed = await _committed_cp_count(db)
+        has = (
+            f"this cluster is heading for {instances} member(s) because of a demote in progress"
+            if instances < committed
+            else f"this cluster has {instances}"
+        )
+        if instances < 2:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                "Synchronous replication needs at least 2 control-plane members: "
+                f"{has}, so there is no replica to confirm a commit.",
+            )
+        if body.number >= instances:
+            members = (
+                f"the cluster is heading for {instances} members because of a demote in progress"
+                if instances < committed
+                else f"the cluster has {instances} members"
+            )
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY,
+                f"Synchronous replicas must be between 1 and {instances - 1} "
+                f"({members}), got {body.number}.",
+            )
+    row = await _get_or_create_settings(db)
+    old = _postgres_sync_of(row).model_dump()
+    new = body.model_dump()
+    row.postgres_synchronous = new
+    db.add(
+        AuditLog(
+            user_id=current_user.id,
+            user_display_name=current_user.display_name,
+            auth_source=current_user.auth_source,
+            action="appliance.postgres_synchronous_updated",
+            resource_type="platform_settings",
+            resource_id="1",
+            resource_display="Postgres synchronous replication",
+            result="success",
+            old_value=old,
+            new_value=new,
+        )
+    )
+    members = (
+        (
+            await db.execute(
+                select(Appliance.id).where(
+                    Appliance.state == APPLIANCE_STATE_APPROVED,
+                    Appliance.cluster_role.in_((CLUSTER_ROLE_PRIMARY, CLUSTER_ROLE_MEMBER)),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    await db.commit()
+    logger.info(
+        "postgres_synchronous_updated",
+        enabled=body.enabled,
+        number=body.number,
+        method=body.method,
+        durability=body.data_durability,
+        user=current_user.username,
+    )
+    # #358 — wake the control-plane supervisors' heartbeat long-poll so the
+    # new desired state applies now; advisory, the heartbeat tick is the fallback.
+    await publish_wake(*[appliance_channel(m) for m in members])
+    return PostgresSynchronousResponse(**body.model_dump(), instances=instances)
 
 
 # ── Admin: OS upgrade + reboot (#170 Wave D1) ────────────────────

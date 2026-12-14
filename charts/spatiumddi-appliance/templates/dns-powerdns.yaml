@@ -6,6 +6,8 @@
        supervisor-side: it sets at most one of ``role-dns-bind9`` /
        ``role-dns-powerdns`` labels on any heartbeat. */}}
 {{- if .Values.dnsPowerdns.enabled }}
+{{ include "spatiumddi-appliance.agentKey.secret" (dict "name" "dns-powerdns" "env" "DNS_AGENT_KEY" "key" .Values.dnsPowerdns.agentKey "ctx" $) }}
+---
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -20,6 +22,7 @@ spec:
   # #292 — RollingUpdate (not OnDelete): OnDelete strands a pod on its
   # creation-time spec when CONTROL_PLANE_URL is populated after first
   # render. See dns-bind9.yaml for the full rationale.
+  minReadySeconds: {{ include "spatiumddi-appliance.dnsMinReadySeconds" . }}
   updateStrategy:
     type: RollingUpdate
     rollingUpdate:
@@ -29,6 +32,8 @@ spec:
       app.kubernetes.io/name: dns-powerdns
   template:
     metadata:
+      annotations:
+        {{- include "spatiumddi-appliance.agentKey.checksum" (dict "key" .Values.dnsPowerdns.agentKey) | nindent 8 }}
       labels:
         {{- include "spatiumddi-appliance.podLabels" . | nindent 8 }}
         app.kubernetes.io/name: dns-powerdns
@@ -52,9 +57,9 @@ spec:
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
       {{- end }}
-      # #296 Phase A2 — see dns-bind9.yaml for the rationale. pdns_server
-      # flushes in-flight queries on SIGTERM; 30 s matches BIND9.
-      terminationGracePeriodSeconds: 30
+      # #296 Phase A2 / #5596 — see dns-bind9.yaml for the rationale. The agent
+      # stops the daemon on SIGTERM; the grace period is dns.terminationGracePeriodSeconds.
+      terminationGracePeriodSeconds: {{ include "spatiumddi-appliance.dnsGraceSeconds" . }}
       nodeSelector:
         {{- toYaml .Values.global.nodeSelector | nindent 8 }}
         # Phase 10 (#183) — per-role scheduling label.
@@ -81,8 +86,7 @@ spec:
             {{- if .Values.dnsPowerdns.controlPlaneUrl }}
             {{- include "spatiumddi-appliance.cpPin.env" . | nindent 12 }}
             {{- end }}
-            - name: DNS_AGENT_KEY
-              value: {{ .Values.dnsPowerdns.agentKey | quote }}
+            {{- include "spatiumddi-appliance.agentKey.env" (dict "name" "dns-powerdns" "env" "DNS_AGENT_KEY" "key" .Values.dnsPowerdns.agentKey "ctx" $) | nindent 12 }}
             - name: AGENT_GROUP
               value: {{ .Values.dnsPowerdns.serverGroupName | quote }}
             {{- if .Values.dns.useMetalLBVIP }}
@@ -122,22 +126,16 @@ spec:
           # of any zone state, same shape as the image's HEALTHCHECK).
           # See dns-bind9.yaml for the full rationale on why the marker
           # gate matters for rolling upgrade.
-          readinessProbe:
-            exec:
-              command:
-                - sh
-                - -c
-                - "test -f /var/lib/spatium-dns-agent/.ready && dig @127.0.0.1 -p 53 id.server CH TXT +short +timeout=2 +tries=1 >/dev/null"
-            initialDelaySeconds: 5
-            periodSeconds: 10
-            failureThreshold: 3
-            timeoutSeconds: 3
+          {{- include "spatiumddi-appliance.dnsReadinessProbe" . | nindent 10 }}
           {{- include "spatiumddi-appliance.dnsStartupProbe" . | nindent 10 }}
           livenessProbe:
             tcpSocket:
               port: 53
             initialDelaySeconds: 30
             periodSeconds: 30
+          {{- with (include "spatiumddi-appliance.dnsLifecycle" .) }}
+          {{- . | nindent 10 }}
+          {{- end }}
           volumeMounts:
             # #292 — persistent agent config-bundle cache (#5); see
             # dns-bind9.yaml.

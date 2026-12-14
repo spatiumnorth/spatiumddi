@@ -95,7 +95,7 @@ async def test_a_bind9_zone_reads_in_sync_only_at_the_serial_named_serves(
     assert state["in_sync"] is False
     (entry,) = state["servers"]
     assert entry["current_serial"] == 3
-    assert state["target_serial"] == target, "a BIND9 report never moves our serial"
+    assert state["target_serial"] == target, "a lower BIND9 report never moves our serial"
 
     # named serves ours: the update carried it
     await _report(client, db_session, server, [(str(zone["name"]), target)])

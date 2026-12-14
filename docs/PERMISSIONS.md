@@ -100,6 +100,7 @@ Each entry in `Role.permissions` (JSONB) is an object with this shape:
 | `address_set`     | Named IP range within a subnet carrying its own RBAC scope — delegates edit of a slice without subnet-wide write (#103). Creating a set / resizing its range additionally requires write on the parent subnet. |
 | `change_request`  | Queued two-person-approval change requests (#62) — `approve` + `read` for the second-person decision (the underlying operation's permission is *also* required server-side). |
 | `provisioning_request` | Self-service request portal (#696) — `write` submits a request for an IP / subnet / DNS record / DHCP reservation, `read` sees your own. Deliberately confers **no** provisioning ability: submitting skips the underlying operation's permission (that inversion is the feature), and the request only becomes a change when a *different* operator who **does** hold that permission approves it. Submitting also needs `read` on the resource the request names (the subnet, block, zone or scope); one the requester cannot read is refused exactly like an id that does not exist, the same filter the request form's picker applies. Approving runs the operation under the approver, with the REST create's own per-resource gate: an address needs `write` on its subnet, or on an address set covering it. Deciding a portal request reuses `approve,change_request`. |
+| `report_schedule` | Scheduled report email (#4494) — `/reports/schedules` CRUD and "send now". The report itself also needs its own read grant (`subnet`, `customer`, `audit_log` or `server`), checked when the schedule is saved and again for the schedule owner at every run |
 | `wol_schedule`    | Scheduled Wake-on-LAN jobs + run history (#586) — recurring, tag-targeted, calendar-gated fleet wake. Every `/wake-scheduler` schedule and run route admits this type **or** `use_network_tools` |
 | `wol_calendar`    | Subscribed iCal / CalDAV calendars whose all-day spans gate scheduled wakes (#586). Every `/wake-scheduler/calendars` route admits this type **or** `use_network_tools`; listing calendars also admits `wol_schedule` (the schedule editor's picker) |
 | `av_flow`         | AV-over-IP flow descriptors + operator-declared reserved multicast ranges (#540) — the Dante / AES67 / SMPTE 2110 layer over the multicast registry |
@@ -186,16 +187,22 @@ on inactive.
    effective DNS / DHCP / fields, network context, next-IP preview, probe
    policy, reconciliation, utilization history), `PUT /ipam/subnets/{id}`,
    `POST /ipam/subnets/{id}/addresses`, and the subnet list, which is
-   narrowed to the granted subnets. Through the scoped grant the holder may
-   not point the subnet at another resource (block, customer, site, VLAN,
+   narrowed to the granted subnets. It also reaches the address routes that
+   name an address by its own id (#5338): `PUT` / `DELETE
+   /ipam/addresses/{id}` (the delete also needs `delete` on the subnet), the
+   address's aliases, and `POST /ipam/addresses/bulk-edit` / `bulk-delete`,
+   each checked against the address's own subnet. An address the holder can
+   neither read nor write answers there as an unknown id does: `404 IP
+   address not found`, or `not_found` in a bulk result. Through the scoped
+   grant the holder may not point the subnet at another resource (block, customer, site, VLAN,
    DHCP server group, DNS server groups, DDNS domain), nor name a DNS zone,
    on the subnet or on an address, that the subnet does not already publish
    into unless they hold `write` on that `dns_zone`. A collision warning
-   on an address create says that a hostname or MAC is in use but not
+   on an address create or edit says that a hostname or MAC is in use but not
    where, when the row is in a subnet the holder cannot read. Spaces,
    blocks, other subnets, the DNS drift report, NAT mappings, delete /
-   resize / split / merge / next-IP / bulk / DNS-sync, and editing or
-   deleting an existing address stay refused unless a type-level grant
+   resize / split / merge / next-IP / bulk / DNS-sync, and the other
+   address routes (profile, wake) stay refused unless a type-level grant
    covers them.
    **IPAM spaces and blocks, customers, sites and providers (#3039).** A
    `read` / `write` grant scoped to one IP space, one IP block, one customer,

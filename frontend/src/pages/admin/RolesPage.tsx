@@ -509,7 +509,7 @@ export function RolesPage() {
                       <button
                         onClick={() => setCloneRole(role)}
                         className="rounded p-1 text-muted-foreground hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
-                        title="Clone"
+                        title="Copy this role's permissions into a new role you name. The original is unchanged."
                         aria-label="Clone"
                         {...adminGate}
                       >

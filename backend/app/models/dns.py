@@ -748,6 +748,14 @@ class DNSRecordOp(UUIDPrimaryKeyMixin, Base):
     # (``agent_config._backed_off_candidates``); without this it read every
     # queued op the server had, so its cost grew with the whole backlog.
     # Partial: only the ops actually waiting out a backoff.
+    #
+    # #5317 — the page itself reads a server's PENDING ops in
+    # ``(created_at, seq, id)`` order. Through ``server_created`` alone it
+    # passed every op the server had ever applied that is older than its first
+    # pending one (applied rows are never pruned); this partial index holds
+    # the pending rows only, so the page seeks straight to them and stops at
+    # the LIMIT. ``agent_config.page_pending_ops`` spells ``state = 'pending'``
+    # as a literal so the planner can match the predicate.
     __table_args__ = (
         Index("ix_dns_record_op_server_created", "server_id", "created_at"),
         # #1254 — terminal-row age prune.
@@ -755,6 +763,14 @@ class DNSRecordOp(UUIDPrimaryKeyMixin, Base):
             "ix_dns_record_op_terminal_updated",
             "updated_at",
             postgresql_where=sa_text("state IN ('applied', 'superseded', 'failed')"),
+        ),
+        Index(
+            "ix_dns_record_op_server_pending",
+            "server_id",
+            "created_at",
+            "seq",
+            "id",
+            postgresql_where=sa_text("state = 'pending'"),
         ),
         Index(
             "ix_dns_record_op_server_backoff",
@@ -1022,6 +1038,15 @@ class DNSServerOptions(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     serve_stale_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     stale_answer_ttl: Mapped[int | None] = mapped_column(Integer, nullable=True)
     max_stale_ttl: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Transfer efficiency + NOTIFY batching (#3576). ``ixfr_from_differences``
+    # (yes / no / primary / secondary) makes named build IXFR journals from the
+    # zone-file diffs of a reload, so external secondaries get IXFR, not AXFR;
+    # ``max_journal_size`` (bytes) caps the journal of a DDNS-heavy zone;
+    # ``notify_defer`` (seconds) holds NOTIFY back so a bulk import sends one.
+    # Null renders nothing (BIND's own defaults).
+    ixfr_from_differences: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    max_journal_size: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    notify_defer: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     # ── dnsdist front for PowerDNS (#146 Phase 2) ──────────────────────────
     # PowerDNS Authoritative has no RRL equivalent, so the project's answer is
@@ -1973,6 +1998,26 @@ class DNSBlockList(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # addresses (0.0.0.0 and ::); a v4 address replaces 0.0.0.0, a v6 one
     # replaces :: (#2124).
     sinkhole_ip: Mapped[str | None] = mapped_column(String(45), nullable=True)
+    # Per-list RPZ options (#3575), BIND9 only; NULL = not set, and a list with
+    # none set renders exactly as before.
+    #
+    # ``rpz_policy`` (nxdomain | nodata | drop) overrides ``block_mode`` for
+    # this list's ``block`` entries: it wins over a ``sinkhole`` mode (the
+    # sinkhole address is then unused). A redirect entry is a rewrite, not a
+    # block, and keeps its own answer.
+    #
+    # The rest are options of the ``zone`` element in ``response-policy``. One
+    # RPZ zone merges every list a group or view draws on, so each is resolved
+    # per zone: the first list, in name order, that sets it wins.
+    rpz_policy: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # RFC 8914 Extended DNS Error attached to a rewritten answer (9.20.0+).
+    rpz_ede: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # ``log`` : whether named logs this zone's hits (default yes).
+    rpz_log: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # ``max-policy-ttl`` seconds: caps the TTL of a rewritten answer.
+    rpz_max_policy_ttl: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # ``recursive-only``: skip the rewrite for clients that sent RD=0.
+    rpz_recursive_only: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     # Whether a feed-sourced entry blocks the named domain's SUBDOMAINS too
     # (#894, tri-state since #4190):
     #
@@ -2005,6 +2050,12 @@ class DNSBlockList(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     feed_entries_are_wildcard: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default=sa_text("true")
     )
+
+    @property
+    def effective_block_mode(self) -> str:
+        """What this list's ``block`` entries are answered with: the RPZ
+        policy override (#3575) when set, else ``block_mode``."""
+        return self.rpz_policy or self.block_mode
 
     @validates("feed_wildcard_mode")
     def _sync_legacy_wildcard(self, _key: str, value: str) -> str:
@@ -2119,6 +2170,60 @@ class DNSBlockListException(UUIDPrimaryKeyMixin, Base):
     )
 
     blocklist: Mapped["DNSBlockList"] = relationship("DNSBlockList", back_populates="exceptions")
+
+
+# ── Content filtering (#3298) ───────────────────────────────────────────────
+#
+# Per-service blocking (YouTube, TikTok, gaming, ...). The per-service domain
+# lists come from AdGuard's HostlistsRegistry ``services.json`` (GPL-3.0),
+# fetched at RUNTIME by an install whose operator turned the feed on and
+# cached here, never shipped with SpatiumDDI. A selected service materialises
+# as ``source = "service"`` entries on an ordinary blocklist, so the existing
+# RPZ rendering and view / group scoping carry it.
+
+
+class DNSContentFilterCatalog(Base):
+    """The cached services catalog. Exactly one row, ``id = 1``.
+
+    ``enabled`` is the operator's opt-in for the outbound fetch (default off:
+    docs/PRIVACY.md). ``services`` is the last SUCCESSFUL parse; a failed
+    refresh only touches the ``last_*`` columns, so the cache and every
+    materialised entry survive an unreachable feed.
+    """
+
+    __tablename__ = "dns_content_filter_catalog"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa_text("false")
+    )
+    # [{"id", "name", "group", "domains": [...], "literals": [...], "skipped": {...}}]
+    services: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB, nullable=True)
+    fetched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # success | error | NULL (never fetched)
+    last_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class DNSContentFilterSelection(UUIDPrimaryKeyMixin, Base):
+    """A service the operator picked for one blocklist."""
+
+    __tablename__ = "dns_content_filter_selection"
+    __table_args__ = (
+        UniqueConstraint("list_id", "service_id", name="uq_dns_content_filter_selection"),
+    )
+
+    list_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("dns_blocklist.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    service_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
 
 
 # ── DNSSEC (issue #49) ──────────────────────────────────────────────────────

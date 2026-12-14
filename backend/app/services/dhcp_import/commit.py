@@ -139,7 +139,7 @@ def drop_unservable_hostnames(scopes: list[ImportedScope]) -> list[str]:
             if not r.hostname:
                 continue
             try:
-                cleaned = validate_optional_hostname(r.hostname) or ""
+                cleaned = validate_optional_hostname(r.hostname, preserve_case=True) or ""
             except ValueError as exc:
                 # The warning carries the source name whole (the validator's
                 # message names only the offending label), so it is not lost.

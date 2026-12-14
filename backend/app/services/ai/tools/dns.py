@@ -1036,6 +1036,10 @@ class ListDNSBlockListsArgs(BaseModel):
         "file_upload), feed_url + feed_format when remote, "
         "block_mode (nxdomain / sinkhole — sinkhole answers with "
         "sinkhole_ip, else 0.0.0.0 and ::), "
+        "BIND9 RPZ options, null = not set: rpz_policy (nxdomain / "
+        "nodata / drop, overrides block_mode), rpz_ede, rpz_log, "
+        "rpz_max_policy_ttl, rpz_recursive_only (the last four apply "
+        "per RPZ zone; the first enabled list by name that sets one wins), "
         "feed_wildcard_mode (by_syntax = each feed entry follows its "
         "source syntax: adblock ||name^ blocks subdomains too, a hosts "
         "line or bare domain blocks only that name; always = every "
@@ -1090,6 +1094,11 @@ async def list_dns_blocklists(
             "block_mode": r.block_mode,
             "feed_wildcard_mode": r.feed_wildcard_mode,
             "sinkhole_ip": r.sinkhole_ip,
+            "rpz_policy": r.rpz_policy,
+            "rpz_ede": r.rpz_ede,
+            "rpz_log": r.rpz_log,
+            "rpz_max_policy_ttl": r.rpz_max_policy_ttl,
+            "rpz_recursive_only": r.rpz_recursive_only,
             "enabled": r.enabled,
             "entry_count": r.entry_count,
             "feed_parse_skipped": r.feed_parse_skipped,
@@ -1456,6 +1465,9 @@ async def find_dns_rate_limit_settings(
                 "serve_stale_enabled": False,
                 "stale_answer_ttl": None,
                 "max_stale_ttl": None,
+                "ixfr_from_differences": None,
+                "max_journal_size": None,
+                "notify_defer": None,
                 "dnsdist_enabled": False,
                 "dnsdist_max_qps_per_client": None,
                 "dnsdist_action": "truncate",
@@ -1481,6 +1493,9 @@ async def find_dns_rate_limit_settings(
             "serve_stale_enabled": o.serve_stale_enabled,
             "stale_answer_ttl": o.stale_answer_ttl,
             "max_stale_ttl": o.max_stale_ttl,
+            "ixfr_from_differences": o.ixfr_from_differences,
+            "max_journal_size": o.max_journal_size,
+            "notify_defer": o.notify_defer,
             "dnsdist_enabled": o.dnsdist_enabled,
             "dnsdist_max_qps_per_client": o.dnsdist_max_qps_per_client,
             "dnsdist_action": o.dnsdist_action,
@@ -2548,3 +2563,82 @@ async def preview_zone_template(
     except HTTPException as exc:
         return {"error": str(exc.detail)}
     return _template_preview(zone, template, classified).model_dump(mode="json")
+
+
+# ── find_content_filter_services (#3298) ──────────────────────────────
+
+
+class FindContentFilterServicesArgs(BaseModel):
+    query: str | None = Field(
+        default=None, description="Case-insensitive substring of a service id or name."
+    )
+    group: str | None = Field(
+        default=None, description="Only services in this group (social_network, gaming, ...)."
+    )
+    selected_in: uuid.UUID | None = Field(
+        default=None, description="A blocklist id: report which services it has selected."
+    )
+    limit: int = Field(default=100, ge=1, le=500)
+
+
+@register_tool(
+    name="find_content_filter_services",
+    permission=("read", "dns_blocklist"),
+    description=(
+        "List the per-service content-filter catalog (YouTube, TikTok, Roblox, "
+        "Discord, ...) with each service's group and domain count, and whether "
+        "the optional services feed is on and when it last refreshed. Pass "
+        "selected_in with a blocklist id to see which of them that list blocks. "
+        "Use for 'can I block TikTok?' or 'which services does the guest list "
+        "block?'. Selecting services is done in DNS > Blocklists."
+    ),
+    args_model=FindContentFilterServicesArgs,
+    category="dns",
+    # Read-only; names and counts, never the domain lists themselves.
+    default_enabled=True,
+    module="dns.content_filtering",
+)
+async def find_content_filter_services(
+    db: AsyncSession, user: User, args: FindContentFilterServicesArgs
+) -> dict[str, Any]:
+    from app.models.dns import DNSContentFilterSelection  # noqa: PLC0415
+    from app.services.dns.content_filter import get_catalog_row  # noqa: PLC0415
+
+    row = await get_catalog_row(db)
+    selected: set[str] = set()
+    if args.selected_in is not None:
+        selected = set(
+            (
+                await db.execute(
+                    select(DNSContentFilterSelection.service_id).where(
+                        DNSContentFilterSelection.list_id == args.selected_in
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    q = (args.query or "").strip().lower()
+    items = []
+    for s in sorted(row.services or [], key=lambda x: (x["group"], x["name"].lower())):
+        if args.group and s["group"] != args.group:
+            continue
+        if q and q not in s["id"].lower() and q not in s["name"].lower():
+            continue
+        item = {
+            "id": s["id"],
+            "name": s["name"],
+            "group": s["group"],
+            "domain_count": len(s["domains"]) + len(s["literals"]),
+        }
+        if args.selected_in is not None:
+            item["selected"] = s["id"] in selected
+        items.append(item)
+    return {
+        "feed_enabled": row.enabled,
+        "fetched_at": row.fetched_at.isoformat() if row.fetched_at else None,
+        "last_status": row.last_status,
+        "last_error": row.last_error,
+        "total": len(items),
+        "services": items[: args.limit],
+    }

@@ -298,7 +298,7 @@ export function MacBlocksTab({ groupId }: { groupId: string }) {
                       <button
                         onClick={() => setDel(b)}
                         className="rounded p-1 text-muted-foreground hover:text-destructive disabled:cursor-not-allowed disabled:opacity-50"
-                        title="Delete"
+                        title="Remove this block after you confirm. The device can request DHCP leases again at once."
                         aria-label="Delete"
                         {...deleteGate}
                       >

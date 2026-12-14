@@ -164,8 +164,12 @@ async function openZone(superadmin: boolean) {
 function badgeAndButton() {
   const row = screen.getByText("192.0.2.50").closest("tr") as HTMLElement;
   const badge = row.querySelector("span[title*='DNS pool']") as HTMLElement;
-  const info = row.querySelector("button[title$='Pools tab']") as HTMLElement;
-  return { badge: badge.title, info: info.title };
+  const info = row.querySelector("button[aria-label$='Pools tab']")!;
+  return {
+    badge: badge.title,
+    info: info.getAttribute("aria-label"),
+    infoTip: (info as HTMLElement).title,
+  };
 }
 
 describe(
@@ -174,17 +178,21 @@ describe(
   () => {
     it("does not tell a user who is not a superadmin to manage the pool", async () => {
       await openZone(false);
-      const { badge, info } = badgeAndButton();
+      const { badge, info, infoTip } = badgeAndButton();
       expect(badge).not.toMatch(/Manage it from the Pools tab/);
       expect(badge).toMatch(/A superadmin manages the pool/);
       expect(info).toBe("View in Pools tab");
+      // The longer hover text (#4211) keeps the same promise.
+      expect(infoTip).toMatch(/A superadmin manages it/);
+      expect(infoTip).not.toMatch(/is managed/);
     });
 
     it("still does a superadmin", async () => {
       await openZone(true);
-      const { badge, info } = badgeAndButton();
+      const { badge, info, infoTip } = badgeAndButton();
       expect(badge).toMatch(/Manage it from the Pools tab/);
       expect(info).toBe("Manage in Pools tab");
+      expect(infoTip).toMatch(/is managed/);
     });
   },
 );

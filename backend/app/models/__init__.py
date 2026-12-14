@@ -56,7 +56,7 @@ from app.models.dhcp import (
 )
 from app.models.dhcp_device_policy import DHCPDevicePolicy
 from app.models.dhcp_fingerprint import DHCPFingerprint
-from app.models.diagnostics import InternalError
+from app.models.diagnostics import InternalError, InternalErrorOccurrence
 from app.models.dicom import DICOMApplicationEntity, DICOMPeer
 from app.models.dns import (
     DNSAcl,
@@ -151,6 +151,7 @@ from app.models.panos import FirewallObject, PANOSFirewall
 from app.models.pcap import PacketCapture
 from app.models.proxmox import ProxmoxNode
 from app.models.release_schema import ReleaseSchemaHead
+from app.models.report_schedule import ReportSchedule
 from app.models.saved_view import SavedView
 from app.models.settings import BrandingAsset, PlatformSettings
 from app.models.subnet_hold import SubnetHold  # noqa: F401
@@ -320,6 +321,7 @@ __all__ = [
     "NmapScan",
     "PacketCapture",
     "IconDefault",
+    "ReportSchedule",
     "SavedView",
     "TLSCertTarget",
     "TLSCertProbe",
@@ -345,6 +347,7 @@ __all__ = [
     "FirewallRule",
     "InfluxDBTarget",
     "InternalError",
+    "InternalErrorOccurrence",
     "BackupTarget",
     "RestoreDrill",
     "TimeBoundGrant",
