@@ -21,6 +21,7 @@ from fastapi import APIRouter
 
 from app.api.v1.dhcp.client_classes import router as client_classes_router
 from app.api.v1.dhcp.device_policies import router as device_policies_router
+from app.api.v1.dhcp.dual_served import router as dual_served_router
 from app.api.v1.dhcp.lease_history import router as lease_history_router
 from app.api.v1.dhcp.leases import router as leases_router
 from app.api.v1.dhcp.mac_blocks import router as mac_blocks_router
@@ -57,5 +58,6 @@ router.include_router(option_templates_router)
 router.include_router(voip_options_router)
 router.include_router(vendor_presets_router)
 router.include_router(responders_router)
+router.include_router(dual_served_router)
 
 __all__ = ["router"]
