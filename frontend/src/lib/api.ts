@@ -2687,7 +2687,7 @@ export const ipamIoApi = {
         } catch {
           // body wasn't JSON — fall back to the raw text
         }
-        throw new Error(detail);
+        throw Object.assign(new Error(detail), { cause: err });
       }
       throw err;
     }
@@ -3174,7 +3174,7 @@ export const auditApi = {
         } catch {
           // body wasn't JSON — fall back to the raw text
         }
-        throw new Error(detail);
+        throw Object.assign(new Error(detail), { cause: err });
       }
       throw err;
     }
@@ -6191,6 +6191,7 @@ export interface DNSServer {
   host: string;
   port: number;
   api_port: number | null;
+  /** Reported by the server's agent (#5336): read-only unless `is_agentless`. */
   roles: string[];
   status: string;
   /** User-controlled pause. When false, health sweeps, the bi-directional
@@ -11677,6 +11678,13 @@ export interface DNSQueryAnalyticsRow {
 export interface DNSQueryAnalyticsRequest extends AgentLogScope {
   since?: string | null;
   until?: string | null;
+  /** Optional narrowing, same meaning as on the grid request (#4072). */
+  q?: string | null;
+  qtype?: string | null;
+  client_ip?: string | null;
+  view?: string | null;
+  rcode?: string | null;
+  answer_source?: string | null;
   limit?: number;
 }
 
@@ -14100,6 +14108,16 @@ export interface MetalLBBgpAdvertisement {
   aggregation_length?: number | null;
 }
 
+// #1261 — opt-in synchronous Postgres replication. `instances` is the
+// settled control-plane member count (read-only; not sent on PUT).
+export interface PostgresSynchronousConfig {
+  enabled: boolean;
+  method: "any" | "first";
+  number: number;
+  data_durability: "required" | "preferred";
+  instances?: number;
+}
+
 // #272 Phase 7c — cluster-wide MetalLB / control-plane-VIP config.
 export interface MetalLBConfig {
   enabled: boolean;
@@ -15014,6 +15032,19 @@ export const applianceApprovalApi = {
   getMetalLBConfig: () =>
     api
       .get<MetalLBConfig>("/appliance/fleet/control-plane/metallb")
+      .then((r) => r.data),
+  getPostgresSynchronous: () =>
+    api
+      .get<PostgresSynchronousConfig>(
+        "/appliance/fleet/control-plane/postgres-synchronous",
+      )
+      .then((r) => r.data),
+  setPostgresSynchronous: (body: PostgresSynchronousConfig) =>
+    api
+      .put<PostgresSynchronousConfig>(
+        "/appliance/fleet/control-plane/postgres-synchronous",
+        body,
+      )
       .then((r) => r.data),
   setMetalLBConfig: (body: MetalLBConfig) =>
     api

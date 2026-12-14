@@ -227,7 +227,8 @@ def merge_install_keys(
 
     One-shot by construction rather than by a flag here: the host reports only
     while its file is unmanaged and stops once the supervisor sees the rendered
-    bundle carry the keys, so a key the operator later deletes is not
+    bundle carry the keys (it acknowledges, and the host runner removes the
+    sidecar), so a key the operator later deletes is not
     reported, and so not added, again.
     """
     held = {

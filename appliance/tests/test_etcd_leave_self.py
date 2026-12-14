@@ -49,6 +49,9 @@ else:
     mid = int(sys.argv[2])
     log = os.environ["FAKE_LOG"]
     open(log, "a").write(f"remove {mid}\n")
+    open(log + ".stopped", "a").write(f"{os.path.exists(os.environ['FAKE_STOPPED'])}\n")
+    if int(os.environ.get("FAKE_TIMEOUTS") or 0) >= len(open(log + ".stopped").readlines()):
+        print("curl exit 28: Operation timed out after 15002 milliseconds"); sys.exit(1)
     if os.environ.get("FAKE_LEAD"):
         st = json.load(open(os.environ["FAKE_LEAD"]))
         st["removed_under"].append(st["leader"])
@@ -150,6 +153,7 @@ def _run(
     winner: str = "seed",
     stuck: bool = False,
     gauge: bool = True,
+    timeouts: int = 0,
     server: str = "https://192.168.122.245:6443",
 ) -> tuple[int, list[str], bool, str]:
     """`lead` names the member whose etcd leads when the leave starts ("" while an
@@ -213,6 +217,9 @@ def _run(
         "SPATIUM_LEAVE_READ_S": "2",
         "SPATIUM_LEAD_HANDOFF_S": "1",
         "SPATIUM_LEAVE_POLL_S": "0.2",
+        "SPATIUM_LEAVE_RETRY_S": "3",
+        "FAKE_STOPPED": str(stopped),
+        "FAKE_TIMEOUTS": str(timeouts),
         "FAKE_LEAD": str(lead_state),
         "FAKE_LOCAL": str(local),
         "FAKE_SURVIVOR": str(survivor),
@@ -399,6 +406,47 @@ def test_an_error_answer_with_no_survivor_goes_on_when_k3s_left_its_tombstone(
     assert removed == ["remove", str(ME["ID"])]
     assert stopped
     assert "tombstone" in log
+
+
+# ---- two members leaving at once drop each other's removal (#5594) ----------------
+#
+# raft takes one membership change at a time and drops a second. The dropped
+# leaver's MemberRemove timed out, k3s was stopped on it while its member still
+# voted, and with the other leaver gone the seed lost its quorum.
+
+
+def _stopped_at_each_call(tmp_path: Path) -> list[str]:
+    return (tmp_path / "removals.stopped").read_text().split()
+
+
+def test_a_removal_that_timed_out_is_proposed_again_with_k3s_running(tmp_path: Path) -> None:
+    rc, removed, stopped, log = _run(tmp_path, timeouts=2)
+    assert rc == 0, log
+    assert removed == ["remove", str(ME["ID"])] * 3
+    # k3s was still running at every proposal, the retries included.
+    assert _stopped_at_each_call(tmp_path) == ["False"] * 3
+    assert stopped
+    assert "proposed again while k3s keeps running" in log
+    assert "no longer lists" in log
+
+
+def test_a_removal_that_never_lands_still_stops_k3s_and_the_survivor_decides(
+    tmp_path: Path,
+) -> None:
+    rc, removed, stopped, log = _run(tmp_path, timeouts=99, applied=False)
+    assert rc == 1
+    assert len(removed) > 2 * 2
+    assert _stopped_at_each_call(tmp_path) == ["False"] * (len(removed) // 2)
+    assert stopped
+    assert "did not confirm" in log
+
+
+def test_a_removal_that_never_lands_with_no_survivor_is_not_wiped(tmp_path: Path) -> None:
+    """The #1541 refusal is unchanged: nothing shows the member gone."""
+    rc, _, stopped, log = _run(tmp_path, timeouts=99, applied=False, survivor_down=True)
+    assert rc == 1
+    assert stopped
+    assert "not wiping" in log
 
 
 # ---- a curl that failed (#2394) ---------------------------------------------------
