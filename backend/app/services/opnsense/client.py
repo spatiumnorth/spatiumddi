@@ -628,7 +628,8 @@ class OPNsenseClient:
         logical name) when the overview endpoint is absent.
 
         Both shapes carry addresses as ``ipv4[]`` / ``ipv6[]`` arrays of
-        ``{ipaddr, subnetbits}`` (26.7: ``ipaddr`` alone, as ``addr/prefix``). The first entry is treated as the
+        ``{ipaddr, subnetbits}`` (26.7: ``ipaddr`` alone, as
+        ``addr/prefix``). The first entry is treated as the
         primary address; secondaries / VIPs are ignored for now.
 
         Raises rather than returning ``[]`` when a non-empty payload
