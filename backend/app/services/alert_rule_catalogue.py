@@ -203,6 +203,20 @@ _SPECS: list[tuple[str, str, str, list[ParamSpec]]] = [
     (a.RULE_TYPE_DECOM_EXPIRING, "Subnet decommission approaching", "IPAM", [_expiry()]),
     (a.RULE_TYPE_SUBNET_HOLD_EXPIRING, "Subnet hold expiring", "IPAM", [_expiry()]),
     (
+        a.RULE_TYPE_SUBNET_CAPACITY_FORECAST,
+        "Subnet projected to fill up",
+        "IPAM",
+        [
+            _days(
+                "Days until full",
+                a._CAPACITY_FORECAST_DEFAULT_DAYS,
+                "Fires when the last 30 days of utilisation history trend to 100% "
+                "within this many days. Needs 14+ daily snapshots; no forecast for "
+                "a flat or falling trend. History is kept 90 days.",
+            )
+        ],
+    ),
+    (
         a.RULE_TYPE_IP_FREE_BUT_RESPONDING,
         "IP marked free but responding",
         "IPAM",
@@ -575,6 +589,12 @@ _SPECS: list[tuple[str, str, str, list[ParamSpec]]] = [
     (a.RULE_TYPE_AGENT_BUNDLE_RENDER_FAILED, "Agent bundle render failed", "Infrastructure", []),
     (a.RULE_TYPE_AUDIT_CHAIN_BROKEN, "Audit chain broken", "Infrastructure", []),
     (a.RULE_TYPE_SCHEMA_BEHIND_HEAD, "Database schema behind head", "Infrastructure", []),
+    (
+        a.RULE_TYPE_CHANGE_REQUEST_PENDING,
+        "Change request awaiting approval",
+        "Governance",
+        [],
+    ),
     # ── Backup ─────────────────────────────────────────────────────────
     (a.RULE_TYPE_BACKUP_FAILED, "Backup failed", "Backup", []),
     (

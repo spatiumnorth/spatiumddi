@@ -407,6 +407,28 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
         description="One-shot import from BIND9 / Windows DNS / PowerDNS into SpatiumDDI's native zones + records. Run it from Administration → Import → DNS; each source asks for its own credentials or file upload.",
         requires=("core.dns",),
     ),
+    # Per-service content filtering (#3298): YouTube / TikTok / gaming ...
+    # toggles that materialise as ordinary blocklist entries. Default-OFF:
+    # the service domain lists come from an OPTIONAL runtime fetch of
+    # AdGuard's HostlistsRegistry (an outbound call, docs/PRIVACY.md), and
+    # a domain-specific policy surface most installs will not use.
+    ModuleSpec(
+        id="dns.content_filtering",
+        label="Content filtering",
+        group="DNS",
+        description=(
+            "Per-service blocking on the DNS Blocklists page — pick YouTube, "
+            "TikTok, Roblox, Discord and so on from a grouped toggle grid and "
+            "the services' domains are kept in a blocklist you scope to DNS "
+            "views or server groups. The service lists come from AdGuard's "
+            "HostlistsRegistry (GPL-3.0), downloaded at runtime and never "
+            "bundled; that download is a separate opt-in inside the page, off "
+            "until you turn it on. No new enforcement path: it renders "
+            "through the existing RPZ blocklists."
+        ),
+        default_enabled=False,
+        requires=("core.dns",),
+    ),
     # Dynamic-update (RFC 2136) ACLs on zones (issue #641). Lets an
     # operator authorize third-party DDNS writers (an AD DC, a DHCP
     # server registering A/PTR) to a managed zone by TSIG key or source
@@ -537,6 +559,25 @@ MODULES: Final[tuple[ModuleSpec, ...]] = (
     # mirrors: they keep writing ``nat_mapping`` provenance rows while this is
     # off, so turning it on later shows a current picture rather than a gap.
     # Disabling is allowed with rows present — the data is hidden, not lost.
+    # Multi-tenancy phase 1 (#4263). The module gates the management surface
+    # (Tenants page, /tenants routes, sidebar row); it is NOT what enforces the
+    # boundary: a group bound to a tenant stays confined while the module is
+    # off, so switching it off can never widen anyone's access. Off on a fresh
+    # install, on wherever a tenant already exists.
+    ModuleSpec(
+        id="ipam.tenants",
+        label="Tenants",
+        group="IPAM",
+        description=(
+            "Multi-tenancy for managed-service use: a tenant owns IP spaces, and groups "
+            "bound to it confine their members to that tenant's spaces on every IPAM page, "
+            "search and export. Off on a fresh install, but on wherever a tenant already "
+            "exists. Turning it off hides the Tenants page; it does not lift the "
+            "confinement of groups already bound to a tenant."
+        ),
+        default_enabled=False,
+        default_on_if_rows_in="tenant",
+    ),
     ModuleSpec(
         id="ipam.nat",
         label="NAT mappings",

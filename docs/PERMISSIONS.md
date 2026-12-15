@@ -100,6 +100,7 @@ Each entry in `Role.permissions` (JSONB) is an object with this shape:
 | `address_set`     | Named IP range within a subnet carrying its own RBAC scope — delegates edit of a slice without subnet-wide write (#103). Creating a set / resizing its range additionally requires write on the parent subnet. |
 | `change_request`  | Queued two-person-approval change requests (#62) — `approve` + `read` for the second-person decision (the underlying operation's permission is *also* required server-side). |
 | `provisioning_request` | Self-service request portal (#696) — `write` submits a request for an IP / subnet / DNS record / DHCP reservation, `read` sees your own. Deliberately confers **no** provisioning ability: submitting skips the underlying operation's permission (that inversion is the feature), and the request only becomes a change when a *different* operator who **does** hold that permission approves it. Submitting also needs `read` on the resource the request names (the subnet, block, zone or scope); one the requester cannot read is refused exactly like an id that does not exist, the same filter the request form's picker applies. Approving runs the operation under the approver, with the REST create's own per-resource gate: an address needs `write` on its subnet, or on an address set covering it. Deciding a portal request reuses `approve,change_request`. |
+| `report_schedule` | Scheduled report email (#4494) — `/reports/schedules` CRUD and "send now". The report itself also needs its own read grant (`subnet`, `customer`, `audit_log` or `server`), checked when the schedule is saved and again for the schedule owner at every run |
 | `wol_schedule`    | Scheduled Wake-on-LAN jobs + run history (#586) — recurring, tag-targeted, calendar-gated fleet wake. Every `/wake-scheduler` schedule and run route admits this type **or** `use_network_tools` |
 | `wol_calendar`    | Subscribed iCal / CalDAV calendars whose all-day spans gate scheduled wakes (#586). Every `/wake-scheduler/calendars` route admits this type **or** `use_network_tools`; listing calendars also admits `wol_schedule` (the schedule editor's picker) |
 | `av_flow`         | AV-over-IP flow descriptors + operator-declared reserved multicast ranges (#540) — the Dante / AES67 / SMPTE 2110 layer over the multicast registry |
@@ -186,16 +187,22 @@ on inactive.
    effective DNS / DHCP / fields, network context, next-IP preview, probe
    policy, reconciliation, utilization history), `PUT /ipam/subnets/{id}`,
    `POST /ipam/subnets/{id}/addresses`, and the subnet list, which is
-   narrowed to the granted subnets. Through the scoped grant the holder may
-   not point the subnet at another resource (block, customer, site, VLAN,
+   narrowed to the granted subnets. It also reaches the address routes that
+   name an address by its own id (#5338): `PUT` / `DELETE
+   /ipam/addresses/{id}` (the delete also needs `delete` on the subnet), the
+   address's aliases, and `POST /ipam/addresses/bulk-edit` / `bulk-delete`,
+   each checked against the address's own subnet. An address the holder can
+   neither read nor write answers there as an unknown id does: `404 IP
+   address not found`, or `not_found` in a bulk result. Through the scoped
+   grant the holder may not point the subnet at another resource (block, customer, site, VLAN,
    DHCP server group, DNS server groups, DDNS domain), nor name a DNS zone,
    on the subnet or on an address, that the subnet does not already publish
    into unless they hold `write` on that `dns_zone`. A collision warning
-   on an address create says that a hostname or MAC is in use but not
+   on an address create or edit says that a hostname or MAC is in use but not
    where, when the row is in a subnet the holder cannot read. Spaces,
    blocks, other subnets, the DNS drift report, NAT mappings, delete /
-   resize / split / merge / next-IP / bulk / DNS-sync, and editing or
-   deleting an existing address stay refused unless a type-level grant
+   resize / split / merge / next-IP / bulk / DNS-sync, and the other
+   address routes (profile, wake) stay refused unless a type-level grant
    covers them.
    **IPAM spaces and blocks, customers, sites and providers (#3039).** A
    `read` / `write` grant scoped to one IP space, one IP block, one customer,
@@ -390,6 +397,36 @@ typically `dns_group`, `dns_zone` and `dns_record` together (the DNS page
 starts at the server groups). The built-in roles keep what they had
 (`Auditor` and `Compliance Editor` gain `read` on `dns_group` and
 `dns_record`, which their zone read used to open).
+
+## Tenant users (#4263)
+
+Multi-tenancy phase 1 of #695 adds a boundary *around* the grammar above rather
+than a new entry in it. A **tenant** owns IP spaces; a **group** bound to a tenant
+makes its members **tenant users**. Roles keep their meaning: a tenant user holding
+`IPAM Editor` edits IPAM, but only inside the tenant's spaces, with no id list in the
+role and nothing for the role to name when a subnet is added later.
+
+| Question | Answer |
+| --- | --- |
+| Who is a tenant user? | A user, not an effective superadmin, with at least one group whose `tenant_id` is set. Users of several tenant groups are confined to the union of those tenants; one tenant group plus an ordinary group still makes a tenant user. |
+| Who is never confined? | An effective superadmin (the legacy flag or a `*` / `*` role). A group bound to a tenant therefore cannot carry a `*` / `*` role: the API refuses that combination (422). |
+| How do tenant and role combine? | The role decides *what* the user may do, the tenant decides *where*. Both must allow: a refusal by either wins. |
+| What do they see? | Spaces whose `tenant_id` is theirs, and every block, subnet and address under them. Anything else is **absent**: a guessed id answers `404`, never `403`, so existence is not revealed. This holds for lists, detail, address search, free space, the planner, imports and exports, utilization history and the IPAM reports, global search (IPAM types only) and the Copilot / MCP tools that declare themselves tenant-aware. |
+| What if the route is not tenant-aware? | It answers `403` ("This endpoint is not available to tenant users"). The default is closed, so a feature added later starts closed for tenants until someone decides how it behaves. DNS, DHCP, audit, alerts, dashboards, settings, integrations, users and groups are all in this state in phase 1. |
+| Can a tenant user write outside the tenant? | No. A new space lands in the user's own tenant (a user of several tenants must name one), moving a space to another tenant or assigning a DNS / DHCP server group to an IPAM row is refused, and a block or subnet under another tenant's space is not found. |
+| API tokens | A token may be pinned to a tenant (`tenant_id` on create). A pin only narrows: for a tenant user it intersects with their own tenants, so a token pinned to a tenant its owner does not belong to sees nothing. The existing resource-bound tokens (#374) are unaffected, and combine with tenancy as an intersection. |
+| An install with no tenants | Behaves exactly as before: nothing is bound, nothing is filtered. |
+
+Enforcement is one rule in one place (`app/services/tenancy.py`): the auth dependency
+stores the user's tenants on the request's database session, and an ORM hook then adds
+the tenant predicate to every `SELECT` over an IPAM model, joins and subqueries
+included, the same way the soft-delete filter works. A trashed row of another tenant is
+as invisible as a live one (the filter does not depend on `include_deleted`). Raw SQL over
+IPAM tables is not covered by the hook and must filter by hand.
+
+Managing tenants (create, assign spaces, bind groups, pin tokens) is superadmin-only.
+The `ipam.tenants` feature module gates the Tenants page and routes only; it is not what
+confines a bound group, so turning it off never widens anyone's access.
 
 ## Built-in roles (seeded on first start)
 

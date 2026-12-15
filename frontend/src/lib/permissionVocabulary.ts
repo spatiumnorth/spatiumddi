@@ -81,6 +81,7 @@ export const GRANT_RESOURCE_TYPES = [
   "nat_mapping",
   "ot_device",
   "provisioning_request",
+  "report_schedule",
   "tls_cert",
   "use_network_tools",
   "wol_calendar",

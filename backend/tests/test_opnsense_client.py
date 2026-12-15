@@ -637,6 +637,48 @@ async def test_vlans_parsed_from_nested_shape() -> None:
     assert vlans[0].description == "IoT"
 
 
+_VLAN_PATH = "/api/interfaces/vlan_settings/get"
+_VLAN_ROW = {"vlanif": "vlan0.20", "if": "igb1", "tag": "20", "descr": "IoT"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        ({"vlan": {"vlan": {}}}, 0),
+        # OPNsense 26.7 with no VLANs defined (#5575).
+        ({"vlan": {"vlan": []}}, 0),
+        ({"vlan": {"vlan": [_VLAN_ROW]}}, 1),
+        ({"vlan": {"vlan": {"u1": _VLAN_ROW}}}, 1),
+    ],
+)
+async def test_vlans_empty_and_list_shapes(body: Any, expected: int) -> None:
+    client = _client_with_handler(_routes({_VLAN_PATH: body}))
+    vlans = await _run(client, "list_vlans")
+    assert len(vlans) == expected
+    if expected:
+        assert (vlans[0].device, vlans[0].parent, vlans[0].tag) == ("vlan0.20", "igb1", 20)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"vlan": None},
+        {"vlan": {}},
+        {"vlan": {"vlan": None}},
+        {"vlan": {"vlan": "x"}},
+        {"vlan": {"vlan": 5}},
+        "x",
+    ],
+)
+async def test_vlans_degraded_envelope_still_raises(body: Any) -> None:
+    client = _client_with_handler(_routes({_VLAN_PATH: body}))
+    with pytest.raises(OPNsenseClientError):
+        await _run(client, "list_vlans")
+
+
 @pytest.mark.asyncio
 async def test_arp_parsed_from_bare_list() -> None:
     client = _client_with_handler(

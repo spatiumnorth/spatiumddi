@@ -100,6 +100,11 @@ def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
             # silent no-op the lease-cache keys above call out.
             "kea_thread_pool_size": bundle.kea_thread_pool_size,
             "kea_packet_logging": bundle.kea_packet_logging,
+            # #54 — sent only when set, like its ETag input:
+            # a group with no option-82 class gets the same
+            # wire bundle as before. The agent renders
+            # stash-agent-options + store-extended-info.
+            **({"relay_info_retention": True} if bundle.relay_info_retention else {}),
         },
         "scopes": [
             {
@@ -312,6 +317,9 @@ def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
         # radvd from when RADVD_MANAGED=1. Empty string when
         # no scope in the group has ``ra_enabled`` set.
         "radvd_conf": bundle.radvd_conf,
+        # #3790 — incremental subnet apply permission + the HA ordering input.
+        # Absent = reload everything.
+        **({"incremental": bundle.incremental} if bundle.incremental else {}),
     }
 
 
@@ -417,6 +425,7 @@ _SERVER_COLUMNS = (
     "server_group_id",
     "ha_peer_url",
     "agent_capabilities",
+    "applied_subnet_ids",  # #3790 — the HA partner's bundle names it
 )
 # Columns of a Subnet the bundle reads.
 _SUBNET_COLUMNS = ("network", "site_id", "vlan_ref_id", "dns_servers", "domain_name")

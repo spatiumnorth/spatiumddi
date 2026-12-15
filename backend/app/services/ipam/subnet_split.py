@@ -59,7 +59,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.agent_wake import collect_wake, dhcp_server_channel
 from app.drivers.dhcp import is_agentless
 from app.models.dhcp import (
-    DHCPConfigOp,
     DHCPLease,
     DHCPPool,
     DHCPScope,
@@ -67,7 +66,6 @@ from app.models.dhcp import (
     DHCPStaticAssignment,
 )
 from app.models.ipam import IPAddress, Subnet, SubnetDomain
-from app.services.dhcp.config_bundle import build_config_bundle
 from app.services.ipam.holds import hold_conflicts
 from app.services.ipam.subnet_boundary import (
     boundary_addresses,
@@ -810,26 +808,6 @@ async def commit_subnet_split(
         for server in servers:
             if is_agentless(server.driver):
                 continue
-            bundle = await build_config_bundle(db, server)
-            server.config_etag = bundle.etag
-            existing_op = (
-                await db.execute(
-                    select(DHCPConfigOp).where(
-                        DHCPConfigOp.server_id == server.id,
-                        DHCPConfigOp.op_type == "apply_config",
-                        DHCPConfigOp.status == "pending",
-                    )
-                )
-            ).scalar_one_or_none()
-            if existing_op is None:
-                db.add(
-                    DHCPConfigOp(
-                        server_id=server.id,
-                        op_type="apply_config",
-                        payload={"etag": bundle.etag, "reason": "subnet_split"},
-                        status="pending",
-                    )
-                )
             collect_wake(dhcp_server_channel(server.id))
             dhcp_servers_notified += 1
     await db.flush()
@@ -848,7 +826,9 @@ async def commit_subnet_split(
     # Address sets, the OT zone and the SET NULL links follow the children
     # (#3957): their FKs are CASCADE / SET NULL, so the delete below would
     # otherwise take or cut them without a word.
-    services_carried = await carry_for_split(db, subnet.id, list(children_nets), new_children)
+    services_carried, wol_carried = await carry_for_split(
+        db, subnet.id, list(children_nets), new_children
+    )
 
     # Finally, delete the parent. Nothing keyed to it is RESTRICT, so every
     # row that should survive has to be carried above.
@@ -869,6 +849,8 @@ async def commit_subnet_split(
         summary.append(f"Notified {dhcp_servers_notified} DHCP server(s) to re-render config")
     if services_carried:
         summary.append(f"Carried {services_carried} network service attachment(s) onto every child")
+    if wol_carried:
+        summary.append(f"Re-pointed {wol_carried} Wake-on-LAN schedule(s) onto every child")
 
     logger.info(
         "subnet_split",

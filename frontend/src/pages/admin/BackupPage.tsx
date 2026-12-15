@@ -26,6 +26,8 @@ import {
 import { FormError } from "@/components/ui/form-error";
 import { BackupSectionsPicker } from "./BackupSectionsPicker";
 import { BackupTargetsSection } from "./BackupTargetsSection";
+import { SecretsExcludedNotice } from "./SecretsExcludedNotice";
+import { isSecretsExcluded } from "./secretsExcluded";
 import { FactoryResetSection } from "./FactoryResetSection";
 import { RestoreDrillsSection } from "./RestoreDrillsSection";
 
@@ -249,8 +251,11 @@ function CreateBackupCard() {
             and the install&rsquo;s own encryption key from the archive at dump
             time. Use when sharing a snapshot with support / consultants — a
             restore yields an install with empty credential fields: operators
-            re-enter integration / auth-provider creds, reset local passwords
-            and re-key appliances.
+            re-enter integration / auth-provider creds and re-key appliances,
+            and <strong>nobody can sign in after restoring it</strong> until a
+            local password is reset by hand outside the console (see the
+            password-reset recipe in the troubleshooting guide; on the appliance
+            or Helm, run it inside the api container or pod).
           </span>
         </label>
         <div className="flex items-center gap-2">
@@ -298,6 +303,7 @@ function RestoreBackupCard() {
   const [outcome, setOutcome] = useState<BackupRestoreResponse | null>(null);
   const [mode, setMode] = useState<"full" | "selective">("full");
   const [sections, setSections] = useState<string[]>([]);
+  const [lockoutAck, setLockoutAck] = useState(false);
 
   const previewMut = useMutation({
     mutationFn: (f: File) => backupApi.previewManifest(f),
@@ -349,6 +355,7 @@ function RestoreBackupCard() {
     setFile(f);
     setPreview(null);
     setPreviewError(null);
+    setLockoutAck(false);
     setOutcome(null);
     if (f) previewMut.mutate(f);
   }
@@ -372,9 +379,11 @@ function RestoreBackupCard() {
     !restoreRefused &&
     dumpFormat !== "custom";
 
+  const secretsExcluded = isSecretsExcluded(preview);
   const canSubmit =
     !!file &&
     !!preview &&
+    (!secretsExcluded || lockoutAck) &&
     passphrase.length >= 8 &&
     confirm === CONFIRM_PHRASE &&
     !restoreMut.isPending &&
@@ -442,6 +451,9 @@ function RestoreBackupCard() {
           </FormError>
         )}
         {preview && <ManifestPreview preview={preview} />}
+        {secretsExcluded && (
+          <SecretsExcludedNotice ack={lockoutAck} onAck={setLockoutAck} />
+        )}
 
         {preview && (
           <BackupSectionsPicker

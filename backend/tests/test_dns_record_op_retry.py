@@ -283,6 +283,47 @@ async def test_a_failed_op_raises_the_alert_for_24_hours(db_session: AsyncSessio
     assert await alerts._matching_dns_record_op_failed_subjects(db_session, None, later) == []  # type: ignore[arg-type]
 
 
+async def test_the_failed_alert_aggregates_in_sql_not_per_op(db_session: AsyncSession) -> None:
+    """#5369: a flood of failed ops must not be loaded row by row. The message
+    still carries the exact count, the first five zone names (sorted) and the
+    newest op, but only one ``DNSRecordOp`` is materialised for the server."""
+    from sqlalchemy import event
+
+    server, zone = await _server(db_session)
+    now = datetime.now(UTC)
+    for i in range(40):
+        op = _op(server, zone, name=f"h{i}", state="failed", created_at=now - timedelta(minutes=i))
+        op.zone_name = f"z{i % 7}.example.com."
+        op.last_error = f"err{i}"
+        db_session.add(op)
+    old = _op(server, zone, name="old", state="failed", created_at=now - timedelta(hours=30))
+    db_session.add(old)
+    await db_session.flush()
+    db_session.expunge_all()
+
+    loaded: list[object] = []
+
+    def _count(target: object, _ctx: object) -> None:
+        loaded.append(target)
+
+    event.listen(DNSRecordOp, "load", _count)
+    try:
+        matches = await alerts._matching_dns_record_op_failed_subjects(
+            db_session, None, now  # type: ignore[arg-type]
+        )
+    finally:
+        event.remove(DNSRecordOp, "load", _count)
+    assert len(matches) == 1
+    message = matches[0][2]
+    assert "could not apply 40 record change(s)" in message
+    assert (
+        "z0.example.com, z1.example.com, z2.example.com, z3.example.com, z4.example.com" in message
+    )
+    assert "and 2 more" in message
+    assert "h0 A in z0.example.com: err0" in message
+    assert len(loaded) <= 1
+
+
 # ── Review follow-ups ────────────────────────────────────────────────────────
 
 

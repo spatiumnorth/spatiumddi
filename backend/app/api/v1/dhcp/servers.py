@@ -31,7 +31,7 @@ from app.core.stored_secret_guard import (
     require_secret_with_destination_change,
     sent_server_credential,
 )
-from app.core.update_nulls import changed_keys, snapshot
+from app.core.update_nulls import audit_diff, snapshot
 from app.drivers._winrm import validate_transport, winrm_settings_diff
 from app.drivers.dhcp import is_agentless, is_cloud, is_read_only
 from app.drivers.dhcp.base import MACBlockDef
@@ -723,6 +723,23 @@ async def get_server(server_id: uuid.UUID, db: DB, _: CurrentUser) -> ServerResp
     return ServerResponse.from_model(s)
 
 
+def _audit_kwargs(
+    before: dict[str, Any], changes: dict[str, Any], audit_payload: dict[str, Any]
+) -> dict[str, Any]:
+    """``write_audit`` kwargs of a server update: old -> new of each changed
+    field (#883), under the markers the handler already records (credential
+    flags, WinRM diff, group moves)."""
+    plain = {
+        k: v
+        for k, v in changes.items()
+        if not k.startswith(("windows_credentials_", "cloud_credentials_"))
+    }
+    kwargs = audit_diff(before, plain)
+    kwargs["changed_fields"] += [k for k in changes if k not in plain]
+    kwargs["new_value"] = {**(kwargs["new_value"] or {}), **audit_payload} or None
+    return kwargs
+
+
 @router.put("/{server_id}", response_model=ServerResponse)
 async def update_server(
     server_id: uuid.UUID, body: ServerUpdate, db: DB, user: SuperAdmin
@@ -889,9 +906,9 @@ async def update_server(
                 s.credentials_encrypted = encrypt_dict(patch)
                 changes["cloud_credentials_set"] = True
 
-    audit_payload = body.model_dump(
-        mode="json", exclude_none=True, exclude={"windows_credentials", "cloud_credentials"}
-    )
+    # The changed fields' old -> new come from audit_diff (#883); this holds
+    # only the markers the handler adds on top of them.
+    audit_payload: dict[str, Any] = {}
     if clear_group:
         audit_payload["server_group_id"] = None
     if appliance_repointed_id is not None:
@@ -920,8 +937,7 @@ async def update_server(
         resource_type="dhcp_server",
         resource_id=str(s.id),
         resource_display=s.name,
-        changed_fields=changed_keys(before, changes),
-        new_value=audit_payload,
+        **_audit_kwargs(before, changes, audit_payload),
     )
     await db.commit()
     await db.refresh(s)
