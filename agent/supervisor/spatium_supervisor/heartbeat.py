@@ -898,6 +898,38 @@ def _carry_stranded(previous: set[str], evicted_now: list[str], outcome) -> set[
     return set(outcome.pending_nodes)
 
 
+_KEY_HISTORY_PRUNE_INTERVAL_S = 600.0
+_last_key_history_prune_at: float | None = None
+
+
+def _prune_literal_agent_key_history(log: structlog.stdlib.BoundLogger) -> None:
+    """Drop rollout history (old ReplicaSets, ControllerRevisions) that still
+    holds an agent key as a literal env value, after the upgrade that moved
+    the keys into Secrets. At most every ten minutes, so a rollout that
+    finishes after the upgrade is still caught; quiet when nothing is left.
+    Logs kind, name and env names, never a value."""
+    global _last_key_history_prune_at
+    now = time.monotonic()
+    if (
+        _last_key_history_prune_at is not None
+        and now - _last_key_history_prune_at < _KEY_HISTORY_PRUNE_INTERVAL_S
+    ):
+        return
+    _last_key_history_prune_at = now
+    from . import k8s_api  # noqa: PLC0415
+
+    deleted, err = k8s_api.prune_literal_agent_key_history()
+    for kind, name, envs in deleted:
+        log.info(
+            "supervisor.heartbeat.agent_key_history_pruned",
+            kind=kind,
+            name=name,
+            env=envs,
+        )
+    if err:
+        log.warning("supervisor.heartbeat.agent_key_history_prune_failed", error=err)
+
+
 def _reclaim_stranded_redis(evicted_now: list[str], log: structlog.stdlib.BoundLogger) -> None:
     """#590 / #2404: one seed tick of the Redis reclaim.
 
@@ -2549,6 +2581,8 @@ def heartbeat_once(
         # for the re-clone a person would do by hand (one instance at a time,
         # never the primary).
         _reclone_stuck_postgres(log)
+
+        _prune_literal_agent_key_history(log)
 
         # #590 — cluster DNS must survive a node loss. k3s's bundled
         # CoreDNS is a single replica that deterministically sits on the

@@ -283,7 +283,7 @@ def _render_control_values_at(mem_mib: int | None, cpu_count: int | None = None)
         _render_control_helmchart "Y2hhcnQ="
     """
     out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, check=True)
-    manifest = yaml.safe_load(out.stdout)
+    manifest = next(d for d in yaml.safe_load_all(out.stdout) if d["kind"] == "HelmChart")
     return yaml.safe_load(manifest["spec"]["valuesContent"])
 
 
