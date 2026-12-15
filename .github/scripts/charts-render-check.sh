@@ -1023,7 +1023,8 @@ render umbrella-shared-env "$UMBRELLA" \
     --set sharedEnv[3].name=INITIAL_NTP_SERVERS --set sharedEnv[3].value=ntp.example \
     --set-string applianceVersion=0.0.0-nightly-20261019+abcdef1 \
     --set-string dnsAgents.agentKey.value=appliance-dns-key \
-    --set-string dhcpAgents.agentKey.value=appliance-dhcp-key
+    --set-string dhcpAgents.agentKey.value=appliance-dhcp-key \
+    --set-string lookingGlass.agentKey.value=appliance-lg-key
 echo "── shared env (umbrella, #1826, #2176)"
 python3 "$ROOT/.github/scripts/chart-shared-env.py" \
     --expect VERSION --expect SECRET_KEY --expect DATABASE_URL --expect REDIS_URL \
@@ -1035,6 +1036,7 @@ python3 "$ROOT/.github/scripts/chart-shared-env.py" \
     --absent beat:SLOT_IMAGE_MIRROR_SECRET \
     --expect-on api:DNS_AGENT_KEY --expect-on api:DHCP_AGENT_KEY \
     --expect-on worker:DNS_AGENT_KEY --expect-on worker:DHCP_AGENT_KEY \
+    --expect-on api:LG_AGENT_KEY --absent worker:LG_AGENT_KEY \
     --absent slot-image-mirror:APPLIANCE_MODE \
     --absent slot-image-mirror:SLOT_IMAGE_MIRROR_URL \
     "$OUT/umbrella-shared-env.yaml" || failures=$((failures + 1))
@@ -1060,6 +1062,16 @@ for comp in ("api", "worker"):
             if len(ref) != 1 or secrets.get(ref[0]["name"], {}).get(key) != want:
                 print(f"FAIL: {comp} {name} does not read the appliance's value: {ref}", file=sys.stderr)
                 bad = 1
+# The looking-glass key: api only, a secretKeyRef to the Secret the value renders.
+for d in docs:
+    if d["kind"] != "Deployment" or d["metadata"]["labels"].get("app.kubernetes.io/component") != "api":
+        continue
+    c = next(c for c in d["spec"]["template"]["spec"]["containers"] if c["name"] == "api")
+    envs = [e for e in c["env"] if e["name"] == "LG_AGENT_KEY"]
+    ref = [e["valueFrom"]["secretKeyRef"] for e in envs if "valueFrom" in e]
+    if len(envs) != 1 or len(ref) != 1 or secrets.get(ref[0]["name"], {}).get("LG_AGENT_KEY") != "appliance-lg-key":
+        print(f"FAIL: api LG_AGENT_KEY is not a secretKeyRef to the rendered value: {envs}", file=sys.stderr)
+        bad = 1
 sys.exit(bad)
 PYEOF
 python3 "$ROOT/.github/scripts/chart-env-unique.py" "$OUT/umbrella-shared-env.yaml" \

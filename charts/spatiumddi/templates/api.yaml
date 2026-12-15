@@ -89,6 +89,9 @@ spec:
               containerPort: 8000
           env:
             {{- include "spatiumddi.commonEnv" . | nindent 12 }}
+            {{- with (include "spatiumddi.lgAgentKeyEnv" .) }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- include "spatiumddi.sharedEnv" . | nindent 12 }}
             {{- include "spatiumddi.slotImageMirrorClientEnv" . | nindent 12 }}
             {{- if $kubeletCA.enabled }}
