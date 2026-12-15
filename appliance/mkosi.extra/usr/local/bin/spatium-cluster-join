@@ -212,6 +212,9 @@ clean_k3s_runtime() {
 # State sidecar the supervisor reads (state<TAB>reason). Keep the
 # vocabulary in lock-step with the supervisor's appliance_state.py:
 #   joining | ready | leaving | left | failed
+# A ``failed`` whose reason starts ``leave refused: `` is a node that is still
+# a member (#5632, _CLUSTER_LEAVE_REFUSED_PREFIX there): only do_leave's
+# refusal may write that start.
 write_state() { printf '%s\t%s\n' "$1" "${2:-}" | state_write "$STATE"; }
 
 require_appliance() {

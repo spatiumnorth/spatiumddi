@@ -859,6 +859,12 @@ a live node if the removed node held it. On a one-node control plane the
 api and worker roll out by retiring the old pod first, so each rollout there
 costs a brief api outage.
 
+A member whose leave was refused keeps everything a member has (#5632): its
+`spatium.io/role-control-plane` label, so control-plane pods and its own
+Postgres instance can still be placed on it, the node-local api, and the right
+to write the shared role chart. Its row reads `failed` with the reason until
+the next demote, which can be tried at once.
+
 A promote stamps a fresh transition id and time on the row, and the heartbeat
 hands the node the id and the promote's age (#1903). The node's join sidecar can
 still say `ready <seed>` from an earlier membership, as on a box Replace evicted

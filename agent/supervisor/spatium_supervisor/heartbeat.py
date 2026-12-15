@@ -141,7 +141,8 @@ def _is_control_plane_member() -> bool:
         was installed as a control-plane seed.
       * ``read_cluster_join_state()[0] == "ready"`` — an appliance
         that was promoted into the control plane and whose host
-        runner has reported the join completed.
+        runner has reported the join completed (or has refused its
+        leave since, #5632: such a node is still a member).
     """
     return appliance_state.is_control_plane_member()
 
