@@ -41,6 +41,7 @@ from app.services.ai.tools import (  # noqa: F401, E402
     integrations,
     ipam,
     lldp,
+    lorawan,
     maintenance,
     multicast,
     nettools,

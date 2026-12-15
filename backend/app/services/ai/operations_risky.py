@@ -187,6 +187,7 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
     from app.models.dicom import DICOMApplicationEntity  # noqa: PLC0415
     from app.models.dns import DNSRecord  # noqa: PLC0415
     from app.models.ipam import IPAddress, Subnet  # noqa: PLC0415
+    from app.models.lorawan import LoRaWANGateway  # noqa: PLC0415
     from app.models.multicast import MulticastMembership  # noqa: PLC0415
     from app.models.ot import OTDevice  # noqa: PLC0415
 
@@ -242,6 +243,12 @@ def _mirrors_torn_down_first(root: Any, batch: Any) -> Any:
             IPAddress.id.not_in(
                 select(DICOMApplicationEntity.ip_address_id).where(
                     DICOMApplicationEntity.ip_address_id.is_not(None)
+                )
+            ),
+            # ...and a LoRaWAN gateway's (#4747), whose link is nullable the same way.
+            IPAddress.id.not_in(
+                select(LoRaWANGateway.ip_address_id).where(
+                    LoRaWANGateway.ip_address_id.is_not(None)
                 )
             ),
         ),

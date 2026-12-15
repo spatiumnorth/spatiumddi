@@ -120,6 +120,7 @@ from app.models.ipam import (
 )
 from app.models.kubernetes import KubernetesCluster
 from app.models.logs import DHCPLogEntry, DNSQueryLogEntry
+from app.models.lorawan import LoRaWANDevAddrBlock, LoRaWANGateway, LoRaWANNetID
 from app.models.meraki import MerakiOrg
 from app.models.metrics import DHCPMetricSample, DNSMetricSample
 from app.models.multicast import (
@@ -299,6 +300,9 @@ __all__ = [
     "FirewallObject",
     "FirewallFeed",
     "FortinetFirewall",
+    "LoRaWANDevAddrBlock",
+    "LoRaWANGateway",
+    "LoRaWANNetID",
     "MerakiOrg",
     "NetbirdInstance",
     "OPNsenseRouter",

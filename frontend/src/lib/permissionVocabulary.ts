@@ -68,6 +68,7 @@ export const GRANT_RESOURCE_TYPES = [
   "e911_location",
   "e911_resolution_log",
   "icon",
+  "lorawan_gateway",
   "looking_glass_collector",
   "manage_asns",
   "manage_domains",
