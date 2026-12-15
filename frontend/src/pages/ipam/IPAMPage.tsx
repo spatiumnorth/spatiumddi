@@ -1,3 +1,4 @@
+import { displayHost } from "@/lib/host-display";
 import { countNoun, pluralize } from "@/lib/count-noun";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { useOwnershipModules } from "@/hooks/useOwnershipModules";
@@ -7016,7 +7017,7 @@ export function SubnetDetail({
                   {visibleRows.map((row) => {
                     if (row.kind !== "ip") return null;
                     const addr = row.addr;
-                    const host = addr.fqdn || addr.hostname || "";
+                    const host = displayHost(addr.hostname, addr.fqdn);
                     return (
                       <button
                         key={`m-${addr.id}`}
@@ -7544,7 +7545,10 @@ export function SubnetDetail({
                                     display={
                                       addr.fqdn ? (
                                         <span className="font-mono text-xs">
-                                          {addr.fqdn}
+                                          {displayHost(
+                                            addr.hostname,
+                                            addr.fqdn,
+                                          )}
                                         </span>
                                       ) : addr.hostname ? (
                                         <span className="text-muted-foreground">
@@ -8826,7 +8830,7 @@ export function OrphansModal({
                     {o.address}
                   </span>
                   <span className="flex-1 truncate text-xs text-muted-foreground">
-                    {o.fqdn || o.hostname || "—"}
+                    {displayHost(o.hostname, o.fqdn) || "—"}
                   </span>
                   {o.mac_address && (
                     <span className="font-mono text-xs text-muted-foreground">
@@ -12880,7 +12884,7 @@ function rowHost(a: {
   hostname?: string | null;
   fqdn?: string | null;
 }): string {
-  return a.hostname ? a.fqdn || a.hostname : "";
+  return a.hostname ? displayHost(a.hostname, a.fqdn) : "";
 }
 
 /** "192.168.0.22 (printer-3.corp.example.com)", or the bare IP when the row
@@ -18669,7 +18673,7 @@ function GlobalIpSearchModal({ onClose }: { onClose: () => void }) {
                           {it.address}
                         </span>
                         <span className="w-40 truncate text-muted-foreground">
-                          {it.fqdn || it.hostname || "—"}
+                          {displayHost(it.hostname, it.fqdn) || "—"}
                         </span>
                         <span className="w-32 truncate font-mono text-xs text-muted-foreground">
                           {it.mac_address || "—"}
