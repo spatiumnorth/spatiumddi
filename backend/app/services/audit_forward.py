@@ -828,8 +828,12 @@ async def _send_smtp(
     subject: str,
     body: str,
     reply_to: str | None = None,
+    attachments: list[tuple[str, str, bytes]] | None = None,
 ) -> None:
     """Send a single text email via stdlib ``smtplib`` in a thread.
+
+    ``attachments`` is a list of ``(filename, mime_subtype, data)`` text
+    attachments (scheduled reports, #4494); alert and audit mail sends none.
 
     Async-friendly via ``asyncio.to_thread`` — alert volumes are low
     enough that a dedicated async SMTP client (``aiosmtplib``) doesn't
@@ -852,6 +856,8 @@ async def _send_smtp(
         if reply_to:
             msg["Reply-To"] = reply_to
         msg.set_content(body)
+        for filename, subtype, data in attachments or []:
+            msg.add_attachment(data, maintype="text", subtype=subtype, filename=filename)
 
         if security == "ssl":
             with smtplib.SMTP_SSL(host, port, timeout=10) as smtp:
@@ -870,6 +876,39 @@ async def _send_smtp(
             smtp.send_message(msg)
 
     await asyncio.to_thread(_sync_send)
+
+
+async def deliver_report_mail(
+    target: dict[str, Any],
+    recipients: list[str],
+    subject: str,
+    body: str,
+    attachments: list[tuple[str, str, bytes]],
+) -> str | None:
+    """Mail a scheduled report (#4494) through an SMTP target dict. The one
+    sender outside ``_deliver_to_target``: report content is aggregate rows
+    from the Top-N helpers, not an audit payload, so it needs no payload
+    redaction, but the relay's own failure text is scrubbed of the target's
+    password exactly as ``_deliver_to_target`` does. Returns an error string,
+    or None when the relay accepted the message. Never raises."""
+    password = target.get("smtp_password") or ""
+    try:
+        await _send_smtp(
+            target["smtp_host"],
+            int(target.get("smtp_port", 587)),
+            target.get("smtp_security", "starttls"),
+            target.get("smtp_username", ""),
+            password,
+            target["smtp_from_address"],
+            recipients,
+            subject,
+            body,
+            reply_to=target.get("smtp_reply_to") or None,
+            attachments=attachments,
+        )
+    except Exception as exc:  # noqa: BLE001 — a relay refusal is a run outcome
+        return _failure_reason(exc, password)[:500]
+    return None
 
 
 def _smtp_subject_body(payload: dict[str, Any]) -> tuple[str, str]:
@@ -1324,6 +1363,7 @@ async def _load_targets_held() -> list[dict[str, Any]]:
                     continue
             out.append(
                 {
+                    "id": str(t.id),
                     "name": t.name,
                     "kind": "smtp",
                     "smtp_host": t.smtp_host,

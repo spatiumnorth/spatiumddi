@@ -236,3 +236,35 @@ async def test_a_demoted_member_settles_left_only_once_the_seed_confirms(
     assert member.cluster_join_state == CLUSTER_JOIN_STATE_LEFT
     assert member.evict_requested is False
     assert member.evict_after_demote is False
+
+
+@pytest.mark.asyncio
+async def test_the_seed_is_told_the_demote_target_before_the_leavers_leave(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#1261 — an accepted demote drops the committed count only when the
+    leaver reports ``left``, minutes later. The seed is told the size the
+    cluster is headed for at once, so it can lower the synchronous Postgres
+    block before a commit waits on a departing standby."""
+    seed, seed_token, _ = await _seed_and_ghost(db_session)
+    await _row(
+        db_session,
+        f"member-{uuid.uuid4().hex[:6]}",
+        appliance_variant="appliance",
+        cluster_role=CLUSTER_ROLE_MEMBER,
+        desired_cluster_role=DESIRED_CLUSTER_ROLE_NONE,
+        cluster_join_state=CLUSTER_JOIN_STATE_LEAVING,
+        cluster_join_state_at=datetime.now(UTC),
+    )
+    stays, _ = await _row(
+        db_session,
+        f"member-{uuid.uuid4().hex[:6]}",
+        appliance_variant="appliance",
+        cluster_role=CLUSTER_ROLE_MEMBER,
+    )
+    await db_session.commit()
+
+    out = await _beat(client, seed, seed_token)
+    assert out["control_plane_size"] == 3
+    assert out["control_plane_size_target"] == 2
+    assert stays.hostname not in out["evict_node_names"]

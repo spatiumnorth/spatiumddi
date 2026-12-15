@@ -407,13 +407,38 @@ Dashboard tiles showing platform-wide stats:
 - DNS query rates by server
 - Recent audit log summary (top actors, most-changed resources)
 
-Reports are on demand today: the `/reports` page (top subnets by
-utilization, owners by IP count, most-modified resources; #47), the
-auditor-facing change report `GET /api/v1/audit/export.pdf` (#48), the
-IPAM PDF export `GET /api/v1/ipam/export.pdf` (#82) and the conformity
-PDF. **There is no scheduled report delivery yet**: nothing builds a
-report on a schedule or sends one by email, webhook or object storage.
-That is tracked as a planned feature ([#4494](https://github.com/spatiumnorth/spatiumddi/issues/4494)).
+Reports are on demand in the console: the `/reports` page (top subnets by
+utilization, owners by IP count, most-modified resources, noisiest DNS
+clients; #47), the auditor-facing change report `GET /api/v1/audit/export.pdf`
+(#48), the IPAM PDF export `GET /api/v1/ipam/export.pdf` (#82) and the
+conformity PDF.
+
+**Scheduled delivery by email (#4494).** The four Top-N reports can also be
+mailed weekly or monthly. Reports → *Scheduled delivery* (or
+`/api/v1/reports/schedules`) takes a name, the report, a cadence (weekly on a
+weekday, or monthly on day 1 to 28, at an hour in UTC), the recipients, a
+format (a CSV attachment plus the table in the mail, or the table only) and
+the SMTP target to send through. There is no mail setup of its own: the host,
+credentials and sender are those of an SMTP target under Settings → Audit
+forwarding, and the recipients are the schedule's, not the target's. Nothing
+is sent until a schedule exists, and the mail goes only to the relay you
+configured ([PRIVACY.md](../PRIVACY.md)).
+
+Each run renders with the schedule owner's permissions at that moment: the
+user who last saved the schedule. The schedule needs `read` on the report's
+own resource when it is saved, and the owner must still hold it when it runs;
+a run whose owner has lost it, or was deleted, sends nothing and records
+`denied`. *Send now* sends the report at once to the same recipients and does
+not move the next run. The row shows the last run's outcome (`ok`, `failed`
+or `denied`) and its error, and every run, scheduled or manual, is an audit
+row. A beat task checks every 15 minutes and claims a due schedule atomically
+before it sends, so two beat replicas or a retry never mail twice; the price
+is at-most-once delivery, so a send that fails is not retried until the next
+occurrence (use *Send now*). Managing schedules takes the `report_schedule`
+permission ([PERMISSIONS.md](../PERMISSIONS.md)). Not included yet: PDF
+output, a per-schedule time zone (all times are UTC), and the audit summary,
+certificate and credential expiry reports, which have no Top-N endpoint to
+reuse.
 
 ### 2.9 Backup and Restore
 
@@ -907,7 +932,7 @@ Same-install restores return `{"same_install": true, ...counters all zero}`. The
 
 A backup you have never restored is a hypothesis. The **Restore Drills** tab turns it into a fact: on its own schedule, SpatiumDDI downloads a target's newest archive, replays it into a throwaway database, runs a fixed assertion set against the result, and drops the throwaway database again.
 
-**The live database is never written to.** The scratch database name is generated from a fixed `spatiumddi_drill_` prefix plus random hex — never from operator input — and is checked against the live database name before anything runs. The drill deliberately does not reuse the operator-facing restore path, which takes a safety dump and disposes the live connection pool; those behaviours are right for a real restore and wrong for an unattended background check.
+**The live database is never written to.** The scratch database name is generated from a fixed `spatiumddi_drill_` prefix plus the creation time and random hex — never from operator input — and is checked against the live database name before anything runs. The drill deliberately does not reuse the operator-facing restore path, which takes a safety dump and disposes the live connection pool; those behaviours are right for a real restore and wrong for an unattended background check.
 
 | Check | What a failure means |
 |---|---|
@@ -926,7 +951,7 @@ Two things a drill needs that a backup doesn't, both checked up front so a drill
 - **`CREATEDB` on the database role.** The scratch database has to be created. On Kubernetes and appliance installs the umbrella chart grants this via CloudNativePG's `managed.roles` (`postgresql.cnpg.appRoleCreateDb`, default `true`), which reconciles onto existing clusters as well as new ones — the role CNPG's `initdb` creates has no `CREATEDB` and superuser access is switched off, so without the grant drills cannot run at all. On docker-compose the default `POSTGRES_USER` is a superuser and nothing is needed; if you run SpatiumDDI as a restricted role, grant it with `ALTER ROLE <user> CREATEDB;`.
 - **Room for a second copy of the database.** The scratch database lands on the *same* Postgres instance, so a drill temporarily doubles the space the database occupies. Postgres offers no portable way to query the free space on its own data volume, so the risk is bounded from the other side: a drill refuses to run when the live database exceeds **20 GiB**. Raise `SPATIUM_DRILL_MAX_DB_BYTES` (bytes; `0` disables the guard) once you have confirmed the volume has room. Sizing this wrong is the one way a read-only verification job can cause a real outage — on the appliance's default 8Gi volume, a 6 GB install would fill it.
 
-Scratch databases are dropped when the drill finishes, whatever the verdict. If a worker is killed outright — pod eviction, OOM, node drain — the drop never runs, so the drill sweep also reaps any `spatiumddi_drill_*` database with no active connections on its next tick.
+Scratch databases are dropped when the drill finishes, whatever the verdict. If a worker is killed outright — pod eviction, OOM, node drain — the drop never runs, so the drill sweep also reaps any `spatiumddi_drill_*` database with no active connections on its next tick, once it is more than five minutes old (a drill's database is left alone while it is being set up).
 
 **`failed` and `error` mean different things.** `failed` is a verdict about the archive — a real finding. `error` means the drill could not run at all (destination unreachable, missing `CREATEDB`, database over the size ceiling) and says nothing about the backup. Only `failed` opens the `restore_drill_failed` alert; an `error` leaves whatever the previous verdict was standing, which is the honest reading — you know no more than you did before.
 
@@ -987,6 +1012,10 @@ NotificationRule
   cooldown_minutes: int   -- don't re-notify for same event within N minutes
   is_enabled: bool
 ```
+
+### Appliance certificate alerts
+
+The `k3s_api_cert_expiring` rule ("k3s certificate expiring", warning, 30 days, enabled) is created by the migration that added automatic k3s certificate renewal (#5368), only when no rule of that type exists; a deleted rule stays deleted. The appliance supervisor renews a k3s certificate automatically from 60 days out, one node at a time (see [Appliance → k3s certificate renewal](../deployment/APPLIANCE.md#k3s-certificate-renewal-5368)), so this alert means the renewal did not happen, and its message names the last failure the node reported. Supervisor mTLS certificates renew on the heartbeat inside 30 days and are covered by `secret_expiring`.
 
 ### Email Configuration
 
@@ -1748,6 +1777,7 @@ proactive: prove steady state and produce the auditor PDF.
   - `ot_device_crosses_purdue_boundary` — an OT device's Purdue level differs from the level its subnet is zoned for
   - `ot_zone_missing_purdue_level` — advisory; a subnet carrying OT devices but declaring no OT zone
   - `fragile_subnet_probed` — works *backwards* from the OT / DICOM / `bmc`-role registries: a subnet holding devices known to be probe-fragile that nobody marked do-not-probe
+  - `dhcp_single_system` — a subnet is answered by one DHCP system, not two uncoordinated ones (Kea + Windows, or either + a firewall mirroring leases); a failover pair counts as one (#4724)
   - `dicom_ae_default_title` — no DICOM AE is still on a vendor default title (`AE_TITLE`, `DICOM_SCP`, …)
   - `dicom_ae_title_convention` — AE Titles match an operator-supplied regex, so the estate's naming scheme is enforceable
   - `dicom_ae_outside_hipaa_scope` — AEs sit in subnets actually flagged `hipaa_scope`

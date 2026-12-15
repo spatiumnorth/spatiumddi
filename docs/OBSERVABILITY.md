@@ -700,6 +700,10 @@ operator review.
   `X-SpatiumDDI-Delivery: <outbox_id>`,
   `X-SpatiumDDI-Timestamp: <unix-seconds>`,
   `X-SpatiumDDI-Signature: sha256=<hex>`.
+- During a signing-secret rotation overlap (#4738) a delivery also carries
+  `X-SpatiumDDI-Signature-Next`: `X-SpatiumDDI-Signature` is still signed with
+  the old secret and `-Next` with the new one; accept either. See
+  [AUTH.md](features/AUTH.md#scheduled-rotation-of-tokens-and-webhook-secrets-issue-4738).
 - Receivers verify by recomputing the HMAC over `<ts>.<body>` and
   rejecting requests whose timestamp is outside their tolerance
   window (default 5 minutes is sensible).
@@ -840,6 +844,10 @@ are not reported.
 | `spatiumddi_dns_server_config_apply_ok` | same | as for DHCP | `dns_group` |
 | `spatiumddi_dns_queries_per_second` | `server_id, server, group, rcode` | 5-min average; `rcode` is `all`, `nxdomain` or `servfail` | `dns_group` |
 | `spatiumddi_dns_rpz_blocked_24h` | `group` | RPZ rewrites in the last 24 h, PASSTHRU excluded | `dns_group` + `server` |
+| `spatiumddi_appliance_disk_smart_available` | `appliance_id, appliance, disk` | 1 when the disk answers SMART, 0 when it hides it (VM disk, RAID volume) (#4731) | `appliance` |
+| `spatiumddi_appliance_disk_smart_passed` | same | 1 SMART PASSED, 0 FAILED; absent when the disk gives no verdict | `appliance` |
+| `spatiumddi_appliance_disk_percentage_used` / `_temperature_celsius` / `_power_on_seconds` | same | the stored reading (power-on time converted from hours to seconds); absent when the disk does not report it | `appliance` |
+| `spatiumddi_appliance_disk_reallocated_sectors` / `_pending_sectors` / `_media_errors` / `_available_spare_percent` | same | SATA sector counters, NVMe media errors and spare; absent when not reported | `appliance` |
 | `spatiumddi_alerts_open` | `severity` | unresolved alert events | `alert` |
 | `spatiumddi_business_metrics_truncated` | | 1 when a family in this scrape hit the cap | |
 
@@ -849,8 +857,8 @@ are not reported.
 pruned and resets on every api restart. Graph the series directly; `rate()`
 on them is wrong.
 
-**Cardinality:** one series per live subnet, scope, dynamic pool or server
-per family (three per DNS server for the query rate), capped at 10,000
+**Cardinality:** one series per live subnet, scope, dynamic pool, server or
+appliance disk per family (three per DNS server for the query rate), capped at 10,000
 series per family. There are never per-IP, per-lease or per-client labels.
 
 **Who sees what.** The labels carry subnet CIDRs and space, group, scope,
@@ -865,6 +873,14 @@ pool and server names, so:
   sections. A role scoped to one subnet or one DNS group is not type-wide.
   The process metrics stay readable by any valid token. A token bound to
   specific resources is refused at `/metrics`, as before.
+
+The disk series (#4731) come from the readings supervisors already report
+(`cluster_health["disk_health"]`, the source of the Fleet chip and the
+`appliance_disk_*` alerts). Only approved, un-revoked appliances with a
+reading under about 3 hours old are emitted, so a node that stops reporting
+or a disk that disappears leaves the scrape rather than holding its last
+value. Labels are the appliance hostname and device name; serial numbers and
+models are never labels. The InfluxDB push does not export them.
 
 Set `PROMETHEUS_BUSINESS_METRICS_ENABLED=false` to drop the business series
 altogether.
@@ -1327,6 +1343,7 @@ threat-analytics rules.
 | `dns_pool_health_stale` | An enabled DNS pool with at least one enabled member whose health verdict (`last_check_at`) is older than 3 x the pool's check interval (floor 30 s, the health-check task's own cadence) (#2312). Pools **fail open**: a member last seen healthy is still rendered, so a stopped dispatcher leaves a member that died since in the answer set. Subject is `dns_pool`, one event per pool. **Warning**. Auto-resolves when the pool is checked again. Every alert rule is evaluated by the Celery worker, so a stopped worker stops the health checks AND this alert; a stopped worker is reported by the platform health components `celery-workers` / `celery-beat` instead. Seeded **enabled**. |
 | `dns_secondary_transfer_failed` | A secondary server's own agent reports a zone it receives by transfer whose refresh attempts have been missed `threshold_percent` times in a row (default 3), estimated from its SOA refresh / retry timers, or whose copy has expired (#4732). rndc names no failure reason, so none is shown. Subject is `dns_secondary_zone`, one event per server and zone (`<server id>:<zone id>`). **Warning**; **critical** once expired. Not evaluated for a trashed zone, a paused / maintenance / removing server, or a report older than 30 minutes. Seeded **disabled** ([`DNS.md` §24](features/DNS.md#24-secondary-zone-health-issue-4732)). |
 | `dns_secondary_zone_stale` | A secondary zone with no successful refresh within `threshold_percent` x the SOA refresh (default 3), or whose copy expires within `threshold_days` (default 1) (#4732). Same subject, scope and reporting path as `dns_secondary_transfer_failed`. **Warning**; **critical** when expiring or expired. Seeded **disabled**. |
+| `dns_delegation_unhealthy` | A zone whose parent's delegation (NS set, glue, DS) no longer matches what the zone serves, or a parent nameserver is lame (#4736), from the stored result of the scheduled delegation check (off until `dns_delegation_check_enabled`). One event per zone. **Critical** for an error finding, **warning** for a lone warning (a single-NS delegation, a DS not yet published). Seeded **disabled**. |
 | `dnssec_multi_signer` | A DNSSEC-signed zone whose server group has more than one agent DNS server (BIND9 / PowerDNS / Technitium — **disabled servers count**, since a disabled agent still receives and serves the bundle) (#1762). Each server signs with keys it generated, so the zone is served with several DNSKEY sets against the one DS published at the parent, and validating resolvers SERVFAIL on whichever server it does not match. Signing and every operator server-add are refused on such a group; this rule covers what cannot be refused — zones signed before the rule, and an agent that auto-registered (`AGENT_GROUP`) into a signed group. Subject is `dns_zone`. **Critical**. Auto-resolves when the zone is unsigned or the group is back to one server. Seeded **enabled**. |
 | `backup_failed` | The last finished run of an enabled backup target with a schedule failed (#1262). Subject is the **backup target**. Auto-resolves when its next run succeeds. A run in progress neither opens nor resolves it, so a target failing every night holds one event. The message leaves out the run's error text, because driver errors can name hosts, paths or buckets and alert payloads leave the install; the error is on the Backup page and in the audit log. Manual-only and disabled targets are not watched. Severity **warning**. Seeded **enabled**. |
 | `backup_stale` | An enabled backup target with a schedule has had no successful run within N scheduled runs plus one hour (#1262). N is `threshold_percent`, used as a count, default 2. Counted from the last success (`last_run_at` when the last run succeeded, otherwise the newest `backup_target_run_success` audit row), but never from before the schedule was set or changed, so a new schedule gets its first run first. Catches backups that stopped running at all: worker or beat down, or a run left `in_progress` by a dead process, which the sweep then skips for good. A run in progress for less than two hours holds the event; an older one counts as no run. Severity **critical**. Seeded **enabled**. Same decision as the `get_backup_health` copilot tool. |

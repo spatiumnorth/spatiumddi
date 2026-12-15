@@ -38,6 +38,8 @@ function humanizeError(code: string | null): string {
     }
     return `OIDC login rejected (${reason}).`;
   }
+  if (code === "oidc_clock_skew")
+    return "OIDC sign-in refused: the identity provider's token time window does not match this server's clock. Check NTP on the SpatiumDDI host and on the identity provider.";
   if (code === "oidc_exchange_failed")
     return "OIDC token exchange failed. Check provider configuration.";
   if (

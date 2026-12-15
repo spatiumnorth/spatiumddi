@@ -879,6 +879,57 @@ list without leaking entropy to an observer.
 The raw value is returned exactly once from `POST /api/v1/api-tokens`
 and never again — losing it means creating a new token.
 
+### Scheduled rotation of tokens and webhook secrets (issue #4738)
+
+Every API token and every webhook subscription can carry a **rotation
+policy**: rotate every *N* days (1-3650), with an **overlap window** of 1-90
+days (default 7). Rotation is **off** until you set one (Administration →
+API Tokens / Webhooks → Rotation). The rule throughout is that a rotation
+never strands a consumer: the old value keeps working through the overlap
+while the new one is handed over.
+
+**API tokens.** When a token's age reaches `rotation_days`, a Celery beat
+sweep (every 5 minutes, skipped during maintenance mode, idempotent, rows
+claimed `FOR UPDATE SKIP LOCKED`) issues a successor with the same owner,
+scopes, resource grants and policy, and moves the old token's `expires_at`
+to the end of the overlap. Both authenticate until then, then the old one
+lapses through the normal expiry check. A scheduled rotation has nobody to
+hand the new value to, so it is held Fernet-encrypted on the old token and
+the owner collects it **once** (`POST /api-tokens/{id}/successor/reveal`,
+needs the owner's step-up). An uncollected value is wiped when the old token
+expires. The token list shows `successor_pickup_pending`, and the
+`secret_expiring` alert keeps firing for a rotated token until its successor
+is collected. **Rotate now** (`POST /api-tokens/{id}/rotate`, step-up)
+returns the successor immediately. The policy is `PUT
+/api-tokens/{id}/rotation-policy`.
+
+**Webhook signing secrets.** A rotation moves the current secret to
+`previous_secret_encrypted` for the overlap. While it is open, every delivery
+carries `X-SpatiumDDI-Signature` signed with the **old** secret (so a receiver
+that has not switched keeps verifying) and `X-SpatiumDDI-Signature-Next`
+signed with the **new** one. A receiver accepts a delivery when either header
+verifies against a secret it holds. When the window closes the sweep drops the
+old secret, `X-SpatiumDDI-Signature` carries the new signature, and `-Next`
+disappears. A scheduled rotation flags `secret_reveal_pending`; the new secret
+is read once with `POST /webhooks/{id}/secret/reveal`, and a `secret_expiring`
+alert fires while it is uncollected as the overlap runs out. **Rotate now** is
+`POST /webhooks/{id}/rotate-secret`; the policy is `PUT
+/webhooks/{id}/rotation-policy`. A subscription with no secret, or a disabled
+one, is not rotated by schedule.
+
+Every step is audited (`rotate`, `reveal`, policy `update`; the sweep writes
+as the system actor) with prefixes, ids and dates only, never a secret value.
+The Copilot's `find_rotation_policies` tool lists the policies, with no
+secret material.
+
+**Agent pre-shared keys are not rotated yet.** An agent learns a PSK out of
+band (an env var or the appliance's key flow) and uses it only to bootstrap a
+JWT. There is no authenticated channel today through which the control plane
+could give a running agent a new PSK, so a rotation could only strand agents
+that restart before an operator redeploys the new key. Until that channel
+exists, rotate a PSK by hand: set the new key on the control plane and
+redeploy the agents.
+
 ### Device enrolment QR code (issue #906)
 
 The only way to get a token onto a phone used to be typing or pasting
@@ -981,6 +1032,34 @@ operators have to opt into long-lived bearers. The backend accepts
 both `expires_in_days` (UX-friendly) and `expires_at` (ISO timestamp,
 for automation). Expired tokens 401 with a distinct detail message
 so clients can detect "refresh me" vs "reconfigure me".
+
+## Tenants and tenant users (#4263)
+
+A managed-service provider runs one console for several customers. A **tenant** is the
+boundary: it owns IP spaces, and each customer's users sign in to the same console and
+work only in their own.
+
+1. **Settings → Features → Tenants** turns on the management page (it is also on
+   wherever a tenant already exists). Administration → Tenants then creates tenants and
+   puts IP spaces into them. A space belongs to at most one tenant and takes its blocks,
+   subnets and addresses with it, so moving a block between spaces moves its tenant too.
+2. **Bind a group.** In Administration → Groups, pick the group's tenant (superadmin
+   only). Its members become tenant users, and the roles the group carries apply *inside*
+   the tenant: an `IPAM Editor` edits that tenant's IPAM and sees nothing else. A group
+   with a `*` / `*` role cannot be bound.
+3. **Pin a token** (optional): an API token created with a `tenant_id` sees that tenant
+   only; for a tenant user it can only narrow, never widen.
+
+Group names, like IP space names, are unique per tenant, so two customers can both have
+an `Admins` group and a `Corporate` space. Names outside any tenant stay unique install
+wide.
+
+A tenant user sees the IPAM surface (and the console hides navigation they have no use
+for); every route that has not been made tenant-aware answers `403`. See
+[PERMISSIONS.md](../PERMISSIONS.md#tenant-users-4263) for how tenant and role combine and
+what is deliberately out of scope in phase 1: DNS zones and records, DHCP scopes and leases,
+audit history, alerts, dashboards and reports per tenant, a Tenant Admin role, per-tenant
+quotas and webhooks, and rules for server groups shared between tenants.
 
 ## Open items
 

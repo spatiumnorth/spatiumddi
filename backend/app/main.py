@@ -725,6 +725,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await seed_dns_secondary_alert_rules()
     except Exception as exc:  # noqa: BLE001
         logger.debug("dns_secondary_alert_rules_seed_skipped", reason=str(exc))
+    # Delegation health alert rule — DISABLED by default (issue #4736). Idempotent.
+    try:
+        from app.services.alerts import seed_dns_delegation_alert_rule  # noqa: PLC0415
+
+        await seed_dns_delegation_alert_rule()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("dns_delegation_alert_rule_seed_skipped", reason=str(exc))
     # The ``log_forward_dropping`` rule (#4545) is NOT seeded here either: it is
     # inserted once by migration e5a2c8d4f7b1, so deleting it is final.
     # The ``secret_expiring`` rule (#2138) is NOT seeded here: it is inserted
@@ -931,6 +938,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await seed_backup_alert_rules()
     except Exception as exc:  # noqa: BLE001
         logger.debug("backup_alert_rules_seed_skipped", reason=str(exc))
+    try:
+        from app.services.alerts import (  # noqa: PLC0415
+            seed_change_request_pending_alert_rule,
+        )
+
+        await seed_change_request_pending_alert_rule()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("change_request_pending_alert_rule_seed_skipped", reason=str(exc))
     try:
         from app.services.alerts import seed_dns_tunneling_alert_rule  # noqa: PLC0415
 

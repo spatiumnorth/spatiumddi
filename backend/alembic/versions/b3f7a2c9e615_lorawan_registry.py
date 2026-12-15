@@ -27,7 +27,7 @@ defers that pending a scale review. No root or session keys are ever
 stored; see ``app.models.lorawan`` for the full specification citation.
 
 Revision ID: b3f7a2c9e615
-Revises: d5b2f8a1c3e7
+Revises: a4c8e17b92d6
 Create Date: 2026-12-10
 """
 
@@ -39,7 +39,7 @@ from sqlalchemy.dialects import postgresql
 from alembic import op
 
 revision: str = "b3f7a2c9e615"
-down_revision: str | None = "d5b2f8a1c3e7"
+down_revision: str | None = "a4c8e17b92d6"
 branch_labels: str | None = None
 depends_on: str | None = None
 

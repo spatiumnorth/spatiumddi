@@ -1062,7 +1062,7 @@ export function CertificatesPage() {
                   >
                     <button
                       type="button"
-                      title="Probe now"
+                      title="Connects to this target over TLS now and reads its certificate, instead of waiting for the next scheduled check."
                       aria-label="Probe now"
                       disabled={probeNow.isPending}
                       onClick={() => probeNow.mutate(t.id)}

@@ -15,8 +15,10 @@ Requires=etc.mount
 Type=oneshot
 # GHSA-h2j9-qrg7-grfw — act only on a trigger written by root, the
 # supervisor or the api; anything else is renamed aside and the unit
-# skips cleanly. See spatiumddi-trigger-guard.
-ExecCondition=/usr/local/bin/spatiumddi-trigger-guard /var/lib/spatiumddi/release-state/ssh-config-pending
+# skips cleanly. See spatiumddi-trigger-guard. The supervisor's install-keys
+# acknowledgement (#5486) is a trigger too: with only the config trigger named
+# here, a run woken by the ack alone was skipped and the sidecar stayed.
+ExecCondition=/usr/local/bin/spatiumddi-trigger-guard /var/lib/spatiumddi/release-state/ssh-config-pending /var/lib/spatiumddi/release-state/ssh-install-keys-ack
 ExecStart=/usr/local/bin/spatiumddi-ssh-reload
 # No Install section — only invoked by the matching .path unit, never
 # directly enabled at boot.

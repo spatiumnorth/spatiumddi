@@ -1564,6 +1564,51 @@ MAC-to-port mapping is a later step.
 (empty for a server whose agent does not run the watch, which is not the same
 as "no flood").
 
+## 4f. A subnet answered by two DHCP systems (#4724)
+
+Two independent DHCP systems on one subnet both answer a DISCOVER, so a client
+gets two offers with different options and the fault looks intermittent. The
+pool-overlap guard (#844) only sees SpatiumDDI's own scopes and the Windows
+failover verdict (#1110) only sees one group's members; this compares every
+*system* known to serve a subnet:
+
+- a SpatiumDDI server group with an active scope on it (its dynamic pools are
+  the ranges);
+- a Windows group that reports the scope but holds no `DHCPScope` for it;
+- a firewall mirroring DHCP leases onto the subnet (OPNsense, FortiGate,
+  PAN-OS). The mirrors store leases, not pool ranges, so the firewall's range
+  is inferred from the leased addresses; Meraki (reservations only) and UniFi
+  (range kept only as description text) are not read. Only an enabled target
+  with lease mirroring on and a sync within the last 5 intervals (at least an
+  hour) counts, and expired / declined leases are ignored, so a paused or
+  decommissioned firewall's leftover rows never warn. A firewall that only
+  relays DHCP records no leases and is never a side. A single lease is a range
+  of one address: it warns (prefix overlap), and fails only if it sits inside
+  the other system's pool.
+
+A failover pair is one system: Kea HA (one group), Windows members of one group,
+or two Windows groups whose servers a failover relationship covering the scope
+names as partners. A Kea and a Windows member inside one group is #1110's
+`uncoordinated` verdict, not reported here.
+
+`range_overlap` means the systems can hand out the same address; `prefix_overlap`
+means disjoint or unknown ranges on one prefix. Disjoint pools still warn: they
+do not stop both systems answering, and only relay separation (which
+SpatiumDDI does not model) would. Nothing is probed: it reads stored scopes,
+Windows observations (fresh ones only) and mirrored leases. Expect it to flag a
+cutover (#756) while both systems run.
+
+Surfaces: a banner on the IPAM subnet view; `GET /dhcp/dual-served-subnets`
+(`severity`, `limit`, `offset`) and `GET /dhcp/subnets/{id}/dual-served`, both
+permissioned on `subnet` read and narrowed to the subnets the caller may read;
+the MCP read tool `find_dhcp_dual_served_subnets`; and the built-in conformity
+policy "Subnets are answered by one DHCP system" (check `dhcp_single_system`,
+off until enabled). It is a conformity check rather than an alert rule because
+the finding is a standing property of one subnet's configuration that needs a
+per-subnet pass/fail history and a PDF line, which is what that framework
+holds; a `fail` (range overlap) already raises through its conformity alert,
+a `warn` (prefix overlap) shows in the report only.
+
 ## 5. DHCP Lease Tracking
 
 Leases are **read-only** in SpatiumDDI — they are pulled from the DHCP server, not managed directly.
@@ -1974,6 +2019,7 @@ When two DHCP server containers serve the same pool, they must not hand the same
 ### Data model
 
 - HA config fields live on `DHCPServerGroup`: `mode`, `heartbeat_delay_ms`, `max_response_delay_ms`, `max_ack_delay_ms`, `max_unacked_clients`, `auto_failover`.
+- **Scope changes do not reload Kea (#3790).** Creating, deleting, restoring or editing a scope's pools and reservations on a `hot-standby` pair (or a standalone Kea) is applied in memory through Kea's `subnet_cmds` / `host_cmds` hooks, so the HA state does not move. The two members take a change one after the other (an added subnet reaches the standby first, a deleted one the primary first), so a scope change appears on the primary a poll or two later than on the standby. Any other change still reloads, as does a load-balancing group; see [DHCP_DRIVERS.md](../drivers/DHCP_DRIVERS.md#ha-coordination).
 - **`heartbeat_delay_ms` defaults to 2000** (it was 10000, #3779). Every Kea `config-reload` restarts the HA hook's state machine, and each transition is paced by the heartbeat: measured on a live Kea 3.0.3 pair, a joint reload takes about 4 s out of hot-standby at 2 s and about 21 s at 10 s. The cost is a little more traffic between the members (one small HTTPS request every 2 s, answered by the HA hook's dedicated listener threads rather than the packet workers). Failover does not get more eager: Kea declares communication interrupted only after `max_response_delay_ms` (60000) without any successful exchange with the partner, so a busy member missing a heartbeat or two does not leave hot-standby. Keep `max_response_delay_ms` several times larger than the heartbeat if you tune either. On upgrade, migration `ede3bcd2aff4` moves groups still at exactly 10000 to 2000 (a deliberate 10000 cannot be told apart from the old default); any other value is kept. The agent also reloads only the daemon (dhcp4 / dhcp6) whose document changed, so a v6-only scope change no longer resets v4 HA.
 - Each `DHCPServer` has its own `ha_peer_url` — the listener endpoint the partner calls for heartbeats + lease updates. Empty string for standalone servers.
 - A group with **one Kea member** is standalone; HA fields are ignored. A group whose `mode` is `hot-standby` or `load-balancing` with **two Kea members + non-empty `ha_peer_url` on both** renders HA into their configs. A `standalone` group never does, whatever URLs its members carry (#2969): Kea refuses `"mode": "standalone"` and would reject the whole config. The HA listener firewall rule and the `kea_ha_version_skew` pre-flight follow the same rule. A standalone group with two or more Kea members and an active scope has every member serving that scope uncoordinated, and raises the `dhcp_scope_uncoordinated` alert naming the group. A third or later Kea member renders as a `backup` peer (#332): it takes no part in the heartbeat but receives lease updates. **Only members with a URL take part (#3151):** HA renders between the Kea members that have a non-empty `ha_peer_url`, once there are at least two of them. A Kea member without one, in a group where two or more others have one, is **sidelined**: it gets no HA hook and serves none of the group's scopes (no pools, reservations or router advertisements), because serving the group's pools beside a running pair with no lease sync would hand one address to two clients. So assigning a third node to a working pair's group leaves the pair as it was, and the third node serves nothing until you give it a URL (it then joins as a `backup`, or by server order as a partner — see the autofill note below) or move it out. The group API lists it in `ha_sidelined_members` and the group page says "More than two Kea members", naming it. With fewer than two URLs, HA does not render and every member serves the scopes, as before; so if a pair member later leaves a group whose third member has no URL, the remaining two serve uncoordinated until the URL is set (the page then shows "HA is not running").

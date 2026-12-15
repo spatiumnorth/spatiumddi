@@ -76,6 +76,7 @@ SECTIONS: tuple[Section, ...] = (
             "pointing at users that don't exist in the destination."
         ),
         tables=(
+            "tenant",
             "user",
             "group",
             "role",
@@ -131,6 +132,8 @@ SECTIONS: tuple[Section, ...] = (
             # columns survive a cross-install restore but whose row does
             # not is the same silent failure from the other direction.
             "influxdb_target",
+            # #4494 — scheduled report email; operator config.
+            "report_schedule",
         ),
     ),
     Section(
@@ -262,6 +265,8 @@ SECTIONS: tuple[Section, ...] = (
             # #4732 — a secondary's own refresh / expiry state per zone;
             # FKs into dns_server + dns_zone, so it restores with them.
             "dns_secondary_zone_state",
+            # #4736 — the latest delegation health result per zone; FK into dns_zone.
+            "dns_delegation_check",
             # #2654 — each agent's last ingest report per dynamic zone; FKs
             # into dns_server + dns_zone, so it restores with them.
             "dns_ingest_snapshot",
@@ -279,6 +284,8 @@ SECTIONS: tuple[Section, ...] = (
             "dns_blocklist_exception",
             "dns_blocklist_group_assoc",
             "dns_blocklist_view_assoc",
+            "dns_content_filter_catalog",
+            "dns_content_filter_selection",
             "dns_pool",
             "dns_pool_member",
             "dns_tsig_key",
@@ -412,7 +419,7 @@ SECTIONS: tuple[Section, ...] = (
             "Self-managed via daily prune; safe to skip on a "
             "diagnostic-snapshot backup."
         ),
-        tables=("internal_error",),
+        tables=("internal_error", "internal_error_occurrence"),
         volatile=True,
     ),
     Section(

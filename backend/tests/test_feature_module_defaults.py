@@ -80,6 +80,7 @@ EXPECTED_DEFAULTS: dict[str, bool] = {
     "tools.wake_scheduler": False,
     # ── DNS ─────────────────────────────────────────────────────────
     "dns.import": True,
+    "dns.content_filtering": False,
     "dns.dynamic_update_acl": True,
     # ── DHCP ────────────────────────────────────────────────────────
     "dhcp.import": True,
@@ -94,6 +95,7 @@ EXPECTED_DEFAULTS: dict[str, bool] = {
     # data, so an upgraded install that uses NAT keeps it. This file pins
     # the fresh-install value; ``test_feature_module_nat_2100.py`` pins the rest.
     "ipam.nat": False,
+    "ipam.tenants": False,
     # ── Integrations ────────────────────────────────────────────────
     "integrations.kubernetes": False,
     "integrations.docker": False,

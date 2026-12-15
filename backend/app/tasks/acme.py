@@ -206,6 +206,7 @@ async def _renew() -> str:
             order = ACMEOrder(
                 account_id=account.id,
                 domains=domains,
+                directory_url=account.directory_url,  # #5361
                 challenge_type=challenge_type,
                 dns_provider=dns_provider,
                 status="pending",
