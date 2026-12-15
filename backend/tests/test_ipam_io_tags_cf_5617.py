@@ -186,3 +186,27 @@ async def test_bad_subnet_tags_cell_is_a_preview_error(db_session: AsyncSession)
     )
     assert result.created_subnets == 2
     assert result.errors == ["10.9.2.0/24: tags must be a JSON object"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["csv", "xlsx"])
+async def test_address_custom_field_named_network_stays_an_address_file(
+    db_session: AsyncSession, fmt: str
+) -> None:
+    """A ``network`` column makes the CSV reader take the file for subnets, so an
+    address custom field of that name must be prefixed too."""
+    _, src = await _tree(db_session, f"CfNet-{fmt}")
+    addr = (
+        await db_session.execute(select(IPAddress).where(IPAddress.subnet_id == src.id))
+    ).scalar_one()
+    addr.custom_fields = {"network": "lan", "cf:odd": "y", "Vlan": "7"}
+    await db_session.flush()
+    data, _, _ = await export_subtree(
+        db_session, subnet_id=src.id, format=fmt, include_addresses=True
+    )
+    parsed = parse_payload(data, f"rt.{fmt}", None)
+    assert not parsed.duplicate_headers
+    assert len(parsed.addresses) == 1
+    if fmt == "csv":
+        assert not parsed.subnets
+    assert parsed.addresses[0]["custom_fields"] == {"network": "lan", "cf:odd": "y", "Vlan": "7"}
