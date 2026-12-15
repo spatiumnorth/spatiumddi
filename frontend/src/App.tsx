@@ -22,6 +22,7 @@ import { StaleIPReportPage } from "@/pages/ipam/StaleIPReportPage";
 import { DNSSECPoliciesPage } from "@/pages/dns/DNSSECPoliciesPage";
 import { DNSPage } from "@/pages/dns/DNSPage";
 import { DNSPoolsPage } from "@/pages/dns/DNSPoolsPage";
+import { DelegationHealthPage } from "@/pages/dns/DelegationHealthPage";
 import { VLANsPage } from "@/pages/vlans/VLANsPage";
 import { VRFsPage } from "@/pages/vrfs/VRFsPage";
 import { VRFDetailPage } from "@/pages/vrfs/VRFDetailPage";
@@ -184,6 +185,10 @@ export default function App() {
         <Route path="ipam/plans/:id" element={<SubnetPlannerEditorPage />} />
         <Route path="dns" element={<DNSPage />} />
         <Route path="dns/pools" element={<DNSPoolsPage />} />
+        <Route
+          path="dns/delegation-health"
+          element={<DelegationHealthPage />}
+        />
         <Route path="dns/dnssec-policies" element={<DNSSECPoliciesPage />} />
         {/* Network section — Devices / VLANs / VRFs / ASNs. The old top-
             level /network and /vlans paths redirect here so existing

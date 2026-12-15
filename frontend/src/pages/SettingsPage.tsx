@@ -133,6 +133,7 @@ type SectionId =
   | "dns-auto-sync"
   | "reverse-dns"
   | "dns-pull-from-server"
+  | "dns-delegation"
   | "dns-tld-registry"
   | "icons"
   | "dhcp"
@@ -237,6 +238,10 @@ const SECTION_FIELDS: Record<SectionId, (keyof PlatformSettings)[]> = {
   "dns-pull-from-server": [
     "dns_pull_from_server_enabled",
     "dns_pull_from_server_interval_minutes",
+  ],
+  "dns-delegation": [
+    "dns_delegation_check_enabled",
+    "dns_delegation_public_lookup_enabled",
   ],
   // Managed through the dedicated TldRegistrySection component — the list
   // is its own singleton row with its own refresh endpoint, not a
@@ -1205,6 +1210,24 @@ const SECTIONS: SectionDef[] = [
       "auto",
       "populate",
       "rdns",
+    ],
+  },
+  {
+    id: "dns-delegation",
+    title: "Delegation health",
+    group: "DNS",
+    module: "core.dns",
+    description:
+      "Re-checks every six hours that what a zone's parent publishes (NS, glue, DS) still matches what the zone serves, and that each parent nameserver answers for it. Looking up a public zone's parent in the public DNS is a separate, off-by-default opt-in.",
+    keywords: [
+      "dns",
+      "delegation",
+      "lame",
+      "glue",
+      "ns",
+      "ds",
+      "parent",
+      "health",
     ],
   },
   {
@@ -2222,6 +2245,33 @@ export function SettingsPage() {
                       </span>
                     )}
                   </div>
+                </Field>
+              </>
+            )}
+
+            {activeId === "dns-delegation" && (
+              <>
+                <Field
+                  label="Scheduled delegation checks"
+                  description="Every six hours, compare each primary zone's delegation with its parent. A zone whose parent is in the same server group is compared against that group's records and its nameservers are probed; nothing leaves your install."
+                >
+                  <Toggle
+                    checked={!!values.dns_delegation_check_enabled}
+                    onChange={(v) => set("dns_delegation_check_enabled", v)}
+                    disabled={!canEdit("dns_delegation_check_enabled")}
+                  />
+                </Field>
+                <Field
+                  label="Look up public parents in the public DNS"
+                  description="For a zone with a public name and no parent in its group, ask a recursive resolver and then the parent's nameservers for the delegation. This sends the names of your public zones to the public DNS. Off by default; applies to the scheduled checks and to Check now."
+                >
+                  <Toggle
+                    checked={!!values.dns_delegation_public_lookup_enabled}
+                    onChange={(v) =>
+                      set("dns_delegation_public_lookup_enabled", v)
+                    }
+                    disabled={!canEdit("dns_delegation_public_lookup_enabled")}
+                  />
                 </Field>
               </>
             )}
