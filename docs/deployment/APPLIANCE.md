@@ -3745,11 +3745,21 @@ refuses `external: true` in every combination, so its helm job would fail
 on every try and the control-plane VIP would stay dead. So once a switch
 to a release older than 1.1.0 is accepted (the rollback, or Fleet's set
 next boot / set default), 1.1.0's supervisor writes `external: false` and
-stops writing `true` until the node reboots. **The VIP is not announced
-between the switch and the reboot**, and 1.0.3's own supervisor turns BGP
-mode back on once it is up. The manual way round, which also works on a build
+stops writing `true` until the node reboots. Between the switch and the
+reboot the chart runs MetalLB's own BGP speaker, which takes over the
+session within a few seconds, so **an IPv4 VIP stays announced; an IPv6 VIP
+is not announced** in that window, because MetalLB's own speaker does not
+advertise IPv6 prefixes. 1.0.3's own supervisor turns BGP mode back on once
+it is up. The manual way round, which also works on a build
 without this hold: turn BGP mode off in Settings while still on 1.1.0, let
 MetalLB settle, switch and reboot, then turn BGP mode on again.
+
+Two other ways back to 1.0.3 have no such hold in 1.1.0 (#5708): Fleet's
+"Schedule OS upgrade" with an older image, and an upgrade trial that is not
+committed and reverts on the next reboot. With BGP mode on, either can boot
+1.0.3 into the dead-VIP state above. Use the manual way round before
+scheduling an older image. After an unplanned revert, booting 1.1.0 again
+brings the VIP back.
 
 **Agent keys across a rollback (#5111).** A release before 1.0.2 does not
 render the DNS and DHCP agent-key Secrets. They now carry
