@@ -46,6 +46,7 @@ import {
 } from "./_shared";
 import { DeviceFormModal } from "./DeviceFormModal";
 import { FormError } from "@/components/ui/form-error";
+import { nextRunLabel } from "@/lib/tls-cert-state";
 
 type Tab = "overview" | "interfaces" | "arp" | "fdb" | "neighbours";
 
@@ -397,7 +398,11 @@ function OverviewTab({
         />
         <Detail
           label="Next poll"
-          value={device.next_poll_at ? humanTime(device.next_poll_at) : "—"}
+          value={nextRunLabel(
+            device.is_active,
+            (iso) => (iso ? humanTime(iso) : "—"),
+            device.next_poll_at,
+          )}
         />
         <Detail
           label="Counts (last poll)"
