@@ -317,3 +317,40 @@ async def test_export_all_zones_keeps_split_horizon_copies(
     assert "internal/split.test.zone" in names
     assert "external/split.test.zone" in names
     assert "example.com.zone" in names
+
+
+@pytest.mark.asyncio
+async def test_export_all_zones_view_names_stay_one_safe_segment(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#5663: a hostile / colliding view name cannot escape or merge directories."""
+    from app.models.dns import DNSView
+
+    headers = await _admin_auth(db_session)
+    group, _plain = await _make_zone(db_session)
+    for view_name in ("..", "a/b", "a_b"):
+        view = DNSView(group_id=group.id, name=view_name)
+        db_session.add(view)
+        await db_session.flush()
+        db_session.add(
+            DNSZone(
+                group_id=group.id,
+                view_id=view.id,
+                name="split.test.",
+                zone_type="primary",
+                kind="forward",
+                primary_ns="ns1.example.com.",
+                admin_email="hostmaster.example.com.",
+                last_serial=1,
+            )
+        )
+    await db_session.flush()
+
+    resp = await client.get(f"/api/v1/dns/groups/{group.id}/zones/export", headers=headers)
+    assert resp.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(resp.content)) as zf:
+        names = zf.namelist()
+    split = [n for n in names if n.endswith("split.test.zone")]
+    assert len(split) == 3 and len(set(split)) == 3
+    for n in split:
+        assert n.count("/") == 1 and n.split("/")[0] not in ("", ".", "..")

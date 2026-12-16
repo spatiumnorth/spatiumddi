@@ -7155,7 +7155,16 @@ async def export_all_zones(
     view_names: dict[uuid.UUID, str] = {}
     if view_ids:
         vres = await db.execute(select(DNSView.id, DNSView.name).where(DNSView.id.in_(view_ids)))
-        view_names = {vid: vname for vid, vname in vres.all()}
+        raw = {vid: vname for vid, vname in vres.all()}
+        # A view name is free text: keep it a single, non-traversing path
+        # segment, and keep two names that sanitize alike apart by id.
+        seen: set[str] = set()
+        for vid, vname in sorted(raw.items(), key=lambda kv: str(kv[0])):
+            seg = vname.replace("/", "_").replace("\\", "_").strip()
+            if seg in ("", ".", "..") or seg in seen:
+                seg = f"{seg or 'view'}-{vid}"
+            seen.add(seg)
+            view_names[vid] = seg
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -7164,7 +7173,7 @@ async def export_all_zones(
             text = await write_zone_file_served(db, zone, records)
             entry = zone.name.rstrip(".") + ".zone"
             if zone.view_id is not None and zone.view_id in view_names:
-                entry = view_names[zone.view_id].replace("/", "_") + "/" + entry
+                entry = view_names[zone.view_id] + "/" + entry
             zf.writestr(entry, text)
     buf.seek(0)
 
