@@ -1,0 +1,3 @@
+### Added
+
+- **DNS views can refuse answers that map a name to a private address (#4728).** A view takes `deny_answer_private`, an optional address list (empty means RFC 1918, CGNAT, loopback, link-local and IPv6 ULA) and a list of allowed domains, rendered by the BIND9 agent as `deny-answer-addresses … except-from …` inside the `view {}` block. It filters answers fetched from other servers (DNS rebinding), never the view's own zones, and is off by default so existing configs are unchanged. The view editor has a Rebinding protection section, and `list_dns_views` returns the fields. BIND9 groups only: a group that also holds another driver refuses it. A log-only mode, a hit log and a group-level default are not built yet.
