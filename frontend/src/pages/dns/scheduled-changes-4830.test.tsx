@@ -50,6 +50,9 @@ const base: ScheduleForm = {
   recordType: "A",
   value: "192.0.2.1",
   ttl: "",
+  priority: "",
+  weight: "",
+  port: "",
 };
 
 describe("schedule form validation", () => {
@@ -87,6 +90,59 @@ describe("schedule form validation", () => {
       action: "delete",
       scheduled_at: iso,
       record_id: "r1",
+    });
+  });
+});
+
+describe("MX / SRV structured fields (#5683)", () => {
+  it("sends priority for an MX and all three for an SRV", () => {
+    const mx = {
+      ...base,
+      recordType: "mx",
+      value: "mail.example.",
+      priority: "20",
+    };
+    expect(validateSchedule(mx)).toBeNull();
+    expect(buildScheduleBody(mx, null)).toMatchObject({
+      record: { record_type: "MX", priority: 20 },
+    });
+    const srv = {
+      ...base,
+      recordType: "SRV",
+      value: "sip.example.",
+      priority: "1",
+      weight: "5",
+      port: "5060",
+    };
+    expect(validateSchedule(srv)).toBeNull();
+    expect(buildScheduleBody(srv, null)).toMatchObject({
+      record: { priority: 1, weight: 5, port: 5060 },
+    });
+    expect(validateSchedule({ ...srv, port: "" })).toMatch(
+      /SRV records require/,
+    );
+    expect(validateSchedule({ ...mx, priority: "x" })).toMatch(/Priority/);
+  });
+
+  it("drops struct fields a type does not use", () => {
+    const body = buildScheduleBody(
+      { ...base, priority: "5", port: "80" },
+      null,
+    );
+    expect(body.record).not.toHaveProperty("priority");
+    expect(body.record).not.toHaveProperty("port");
+  });
+
+  it("updates only a changed priority", () => {
+    const rec = { id: "r1", record_type: "MX", priority: 10 } as never;
+    const f = { ...base, kind: "update" as const, value: "", priority: "10" };
+    expect(validateSchedule(f, new Date(), rec)).toMatch(
+      /Change the value or the TTL/,
+    );
+    const g = { ...f, priority: "30" };
+    expect(validateSchedule(g, new Date(), rec)).toBeNull();
+    expect(buildScheduleBody(g, rec)).toMatchObject({
+      changes: { priority: 30 },
     });
   });
 });

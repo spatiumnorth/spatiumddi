@@ -14,6 +14,7 @@ import {
 import { countNoun } from "@/lib/count-noun";
 import {
   buildScheduleBody,
+  structFields,
   validateSchedule,
   type ScheduleForm,
   type ScheduleKind,
@@ -46,6 +47,9 @@ export function ScheduleChangeModal({
     recordType: "A",
     value: "",
     ttl: "",
+    priority: record?.priority != null ? String(record.priority) : "",
+    weight: record?.weight != null ? String(record.weight) : "",
+    port: record?.port != null ? String(record.port) : "",
   });
   const [error, setError] = useState<string | null>(null);
   const mut = useMutation({
@@ -64,11 +68,14 @@ export function ScheduleChangeModal({
   });
   const set = (patch: Partial<ScheduleForm>) =>
     setF((p) => ({ ...p, ...patch }));
+  const { usesPriority, isSrv } = structFields(
+    record ? record.record_type : f.recordType,
+  );
   const kinds: ScheduleKind[] = record ? ["update", "delete"] : ["create"];
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
-    const bad = validateSchedule(f);
+    const bad = validateSchedule(f, new Date(), record);
     setError(bad);
     if (!bad) mut.mutate();
   };
@@ -143,6 +150,36 @@ export function ScheduleChangeModal({
                 onChange={(e) => set({ value: e.target.value })}
               />
             </Field>
+            {usesPriority && (
+              <Field label="Priority">
+                <input
+                  className="w-full rounded-md border bg-background px-3 py-1.5 text-sm"
+                  inputMode="numeric"
+                  value={f.priority}
+                  onChange={(e) => set({ priority: e.target.value })}
+                />
+              </Field>
+            )}
+            {isSrv && (
+              <>
+                <Field label="Weight">
+                  <input
+                    className="w-full rounded-md border bg-background px-3 py-1.5 text-sm"
+                    inputMode="numeric"
+                    value={f.weight}
+                    onChange={(e) => set({ weight: e.target.value })}
+                  />
+                </Field>
+                <Field label="Port">
+                  <input
+                    className="w-full rounded-md border bg-background px-3 py-1.5 text-sm"
+                    inputMode="numeric"
+                    value={f.port}
+                    onChange={(e) => set({ port: e.target.value })}
+                  />
+                </Field>
+              </>
+            )}
             <Field label="TTL (seconds)">
               <input
                 className="w-full rounded-md border bg-background px-3 py-1.5 text-sm"
