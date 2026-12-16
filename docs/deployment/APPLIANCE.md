@@ -594,11 +594,10 @@ the reference topologies are in
   could lower the block. Lower `number`, switch to *preferred*, or turn
   synchronous replication off, first. *Preferred* is not refused: the
   block is lowered (`number` reduced, or removed when one member stays) on the
-  `Cluster`, as its own patch, **before the primary can move off a leaving
-  member**. That move is triggered by the leaving member's own supervisor
-  firing its leave (its k3s stops, and CloudNativePG fails over from it within
-  seconds), so each leaving supervisor lowers the block itself, through its
-  own apiserver, and holds its leave until that succeeds, for at most 90 s (a
+  `Cluster`, as its own patch, **before a leaving member's k3s stops**, so each
+  leaving supervisor lowers the block itself, through its own apiserver, and
+  holds its leave until that succeeds. It then holds it until the primary runs
+  on a node that stays (#5582, below). Both waits together end after about 90 s (a
   refusing webhook cannot wedge a demote: the leave then goes ahead and the
   seed's own lowering stays the fallback). The seed supervisor does the same
   patch on the heartbeat that carries the demote's target, and the demote
@@ -878,6 +877,19 @@ What a demote to any size can interrupt is the database's move. A demoted node
 is cordoned first, and CloudNativePG then moves the primary off it. Sign-in and
 the API stop for up to about 20 seconds while it does; they do not when the
 primary already runs on a node that stays. The demote dialog says so.
+
+Every demoted node waits for that move before it leaves (#5582), the ones
+without the primary too: CloudNativePG's operator does the move, it may run on
+any of them, and it asks every instance before it points the `-rw` Service at
+the new primary. The node's supervisor looks once a second and starts the leave
+when the `Cluster` names a primary on a node that stays and its pod carries the
+role label that Service follows. It only reads, and after about 90 seconds it
+leaves anyway (two minutes at the latest: it looks only while a heartbeat runs),
+so a primary that cannot move does not wedge a demote. Sign-in then stops until
+CloudNativePG has promoted an instance on a node that stays.
+`supervisor.heartbeat.primary_leave_held` and `primary_leave_unheld` in the
+supervisor's log say why and for how long. A database without replicas has
+nothing to wait for.
 
 A promote stamps a fresh transition id and time on the row, and the heartbeat
 hands the node the id and the promote's age (#1903). The node's join sidecar can
