@@ -121,11 +121,11 @@ const settle = () =>
     await new Promise((r) => setTimeout(r, 50));
   });
 
-async function open() {
+async function open(superadmin = false) {
   answers.authApi = {
     myPermissions: () =>
       Promise.resolve({
-        is_superadmin: false,
+        is_superadmin: superadmin,
         grants: [
           ["read", "*"],
           ["write", "dns_record"],
@@ -171,6 +171,24 @@ describe("group Records tab, a pool row (#4798)", { timeout: 30_000 }, () => {
       expect(b.disabled).toBe(true);
       expect(b.title).toMatch(/Managed by a DNS pool/);
     }
+  });
+
+  it("names who manages the pool by the viewer's role (#5610)", async () => {
+    await open();
+    const edit = () =>
+      rowOf("192.0.2.50").querySelector(
+        '[data-testid="rec-edit-reason"]',
+      ) as HTMLElement;
+    expect(edit().title).toMatch(/a superadmin manages the pool/);
+    expect(edit().title).not.toMatch(/edit the pool or its members/);
+  });
+
+  it("still tells a superadmin to edit the pool (#5610)", async () => {
+    await open(true);
+    const edit = rowOf("192.0.2.50").querySelector(
+      '[data-testid="rec-edit-reason"]',
+    ) as HTMLElement;
+    expect(edit.title).toMatch(/edit the pool or its members/);
   });
 
   it("keeps a plain row's buttons", async () => {

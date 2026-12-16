@@ -3889,8 +3889,13 @@ type RecordModalProps = {
 
 /** A record a DNS pool's health-check pipeline renders: the record API
  * refuses to edit or delete it (422), so no list offers either (#4391, #4798). */
-const POOL_MANAGED_REASON =
-  "Managed by a DNS pool — edit the pool or its members on the Pools tab";
+function poolManagedReason(isSuperadmin: boolean): string {
+  // Every pool write takes a superadmin (dns/pool_router.py), so only one
+  // is told to edit the pool; anyone else is told who may (#5610).
+  return isSuperadmin
+    ? "Managed by a DNS pool — edit the pool or its members on the Pools tab"
+    : "Managed by a DNS pool — a superadmin manages the pool on the Pools tab";
+}
 function isPoolManagedRecord(r: { pool_member_id?: string | null }): boolean {
   return !!r.pool_member_id;
 }
@@ -11735,14 +11740,14 @@ export function RecordsTab({
                           const editTitle =
                             editGate.title ??
                             (isPoolManagedRecord(rec)
-                              ? POOL_MANAGED_REASON
+                              ? poolManagedReason(isSuperadmin)
                               : rec.auto_generated
                                 ? "Auto-managed — edit the source IP/lease"
                                 : "Edit");
                           const delTitle =
                             delGate.title ??
                             (isPoolManagedRecord(rec)
-                              ? POOL_MANAGED_REASON
+                              ? poolManagedReason(isSuperadmin)
                               : rec.auto_generated
                                 ? "Auto-managed — delete the source IP/lease"
                                 : "Delete");
