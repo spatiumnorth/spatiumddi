@@ -24,11 +24,8 @@ from fastapi import HTTPException, status
 
 from app.services.csv_text import CSVReadError, read_csv_table
 from app.services.ipam_io.export import (
-    _COLUMN_ALIASES,
-    ADDRESS_COLUMNS,
     ADDRESS_COMPUTED_COLUMNS,
     CUSTOM_FIELD_PREFIX,
-    SUBNET_COLUMNS,
     SUBNET_COMPUTED_COLUMNS,
     unescape_cell,
 )
@@ -155,31 +152,56 @@ def _is_prefixed_custom_field(key: str) -> bool:
     )
 
 
-def _header_identity(header: str) -> str:
+_SUBNET_HEADER_ALIASES = {
+    "vlan": "vlan_id",
+    "vlan id": "vlan_id",
+    "vxlan": "vxlan_id",
+    "vxlan id": "vxlan_id",
+    "custom_fields": "custom_fields",
+    "customfields": "custom_fields",
+}
+_ADDRESS_HEADER_ALIASES = {
+    "ip": "address",
+    "ip_address": "address",
+    "mac": "mac_address",
+    "custom_fields": "custom_fields",
+    "customfields": "custom_fields",
+}
+
+
+def _header_identity(header: str, addresses: bool) -> str:
     """The key the importer stores ``header``'s cells under (#5711).
 
-    A ``cf:<name>`` header stores the custom field ``<name>`` verbatim; a header
-    that reads as a built-in column (any case / spacing) is that column; any
-    other header becomes a custom field under its own text, so ``Cost Center``
-    and ``cost_center`` are two fields, not one column named twice."""
+    ``addresses`` says which table the file holds: a built-in column is one of
+    THAT table's (``hostname`` is built in on an address sheet, a custom field
+    on a subnet sheet), mirroring ``_row_to_subnet`` / ``_row_to_address``. A
+    ``cf:<name>`` header stores the custom field ``<name>`` verbatim, the same
+    key as a bare ``<name>`` header, so the two share an identity; any other
+    header becomes a custom field under its own text, so ``Cost Center`` and
+    ``cost_center`` are two fields, not one column named twice."""
     h = header.strip()
     if _is_prefixed_custom_field(h):
-        return "cf:" + h[len(CUSTOM_FIELD_PREFIX) :].strip()
-    norm = _norm_header(h)
-    if (
-        norm in _KNOWN_SUBNET_COLUMNS
-        or norm in _KNOWN_ADDRESS_COLUMNS
-        or norm in SUBNET_COLUMNS
-        or norm in ADDRESS_COLUMNS
-        or norm in _COLUMN_ALIASES
-        or norm in SUBNET_COMPUTED_COLUMNS
-        or norm in ADDRESS_COMPUTED_COLUMNS
-    ):
-        return norm
+        return "custom:" + h[len(CUSTOM_FIELD_PREFIX) :].strip()
+    if addresses:
+        norm = _norm_header(h)
+        if norm in ADDRESS_COMPUTED_COLUMNS:
+            return norm
+        if norm in _ADDRESS_HEADER_ALIASES:
+            return _ADDRESS_HEADER_ALIASES[norm]
+        if norm in _KNOWN_ADDRESS_COLUMNS:
+            return norm
+    else:
+        low = h.lower()
+        if _norm_header(h) in SUBNET_COMPUTED_COLUMNS:
+            return _norm_header(h)
+        if low in _SUBNET_HEADER_ALIASES:
+            return _SUBNET_HEADER_ALIASES[low]
+        if low in _KNOWN_SUBNET_COLUMNS:
+            return low
     return "custom:" + h
 
 
-def _duplicate_headers(headers: list[str], where: str) -> list[str]:
+def _duplicate_headers(headers: list[str], where: str, addresses: bool) -> list[str]:
     """A message for each header that the importer would store under the same
     key as an earlier one in ``headers`` (#5617, #5711)."""
     first: dict[str, str] = {}
@@ -188,17 +210,23 @@ def _duplicate_headers(headers: list[str], where: str) -> list[str]:
     for h in headers:
         if not h or not h.strip():
             continue
-        ident = _header_identity(h)
+        ident = _header_identity(h, addresses)
         if ident not in first:
             first[ident] = h.strip()
         elif ident not in reported:
             reported.add(ident)
-            out.append(
+            msg = (
                 f"{where}: column '{first[ident]}' appears more than once; the importer "
-                "cannot tell which one to read. Rename or remove one of them "
-                f"(a custom field that shares a built-in column's name is written "
-                f"as '{CUSTOM_FIELD_PREFIX}<name>', e.g. '{CUSTOM_FIELD_PREFIX}tags')"
+                "cannot tell which one to read. Rename or remove one of them"
             )
+            # The cf: hint only cures a collision with a built-in column; for two
+            # spellings of one custom field it would point at another duplicate.
+            if not ident.startswith("custom:"):
+                msg += (
+                    f" (a custom field that shares a built-in column's name is written "
+                    f"as '{CUSTOM_FIELD_PREFIX}<name>', e.g. '{CUSTOM_FIELD_PREFIX}tags')"
+                )
+            out.append(msg)
     return out
 
 
@@ -321,7 +349,7 @@ def parse_csv(data: bytes) -> ParsedPayload:
         ) from exc
     payload = ParsedPayload()
     is_addresses = _csv_is_address_payload(table.fieldnames)
-    payload.duplicate_headers = _duplicate_headers(table.fieldnames, "CSV header")
+    payload.duplicate_headers = _duplicate_headers(table.fieldnames, "CSV header", is_addresses)
     for row in table.rows:
         if not any((v or "").strip() for v in row.values() if isinstance(v, str)):
             continue
@@ -428,7 +456,9 @@ def parse_xlsx(data: bytes) -> ParsedPayload:
 
     payload = ParsedPayload()
 
-    def _sheet_rows(sheet_name: str, *, track: bool = True) -> list[dict[str, Any]]:
+    def _sheet_rows(
+        sheet_name: str, addresses: bool, *, track: bool = True
+    ) -> list[dict[str, Any]]:
         if sheet_name not in wb.sheetnames:
             return []
         ws = wb[sheet_name]
@@ -440,7 +470,7 @@ def parse_xlsx(data: bytes) -> ParsedPayload:
         headers = [str(h).strip() if h is not None else "" for h in header]
         if track:
             payload.duplicate_headers.extend(
-                _duplicate_headers(headers, f"sheet '{sheet_name}' header")
+                _duplicate_headers(headers, f"sheet '{sheet_name}' header", addresses)
             )
         out: list[dict[str, Any]] = []
         for n, raw in enumerate(rows, 1):
@@ -462,7 +492,7 @@ def parse_xlsx(data: bytes) -> ParsedPayload:
     # workbook with both sheets is our own exporter's output and all
     # sheets are loaded.
     if "subnets" in wb.sheetnames:
-        for row in _sheet_rows("subnets"):
+        for row in _sheet_rows("subnets", False):
             if not row.get("network") and not row.get("Network"):
                 continue
             payload.subnets.append(_row_to_subnet(row, payload.skipped_columns))
@@ -477,7 +507,7 @@ def parse_xlsx(data: bytes) -> ParsedPayload:
         is_addresses = bool(set(_ADDRESS_COLUMN_KEYS) & headers_norm) and (
             "network" not in headers_norm
         )
-        for row in _sheet_rows(first_sheet):
+        for row in _sheet_rows(first_sheet, is_addresses):
             if is_addresses:
                 if not _row_has_address(row):
                     continue
@@ -488,13 +518,13 @@ def parse_xlsx(data: bytes) -> ParsedPayload:
                 payload.subnets.append(_row_to_subnet(row, payload.skipped_columns))
 
     if "addresses" in wb.sheetnames:
-        for row in _sheet_rows("addresses"):
+        for row in _sheet_rows("addresses", True):
             if not _row_has_address(row):
                 continue
             payload.addresses.append(_row_to_address(row, payload.skipped_columns))
 
     for key in ("spaces", "blocks"):
-        for row in _sheet_rows(key, track=False):
+        for row in _sheet_rows(key, False, track=False):
             getattr(payload, key).append(dict(row))
 
     wb.close()
