@@ -340,7 +340,7 @@
       "pinned_in": [
         { "path": "docker-compose.yml", "match": "image: redis:{version}", "count": 1 },
         { "path": "docker-compose.dev.yml", "match": "image: redis:{version}", "count": 1 },
-        { "path": ".github/workflows/ci.yml", "match": "image: redis:{version}", "count": 1 },
+        { "path": ".github/workflows/ci.yml", "match": "image: mirror.gcr.io/library/redis:{version}", "count": 1 },
         { "path": "charts/spatiumddi/templates/redis.yaml", "match": "redis:{version}", "count": 1 },
         { "path": "appliance/README.md", "match": "redis:{version}", "count": 1 },
         { "path": "docs/deployment/APPLIANCE.md", "match": "redis:{version}", "count": 1 },
@@ -363,7 +363,7 @@
       "pinned_in": [
         { "path": "docker-compose.yml", "match": "image: postgres:{version}", "count": 1 },
         { "path": "docker-compose.dev.yml", "match": "image: postgres:{version}", "count": 1 },
-        { "path": ".github/workflows/ci.yml", "match": "image: postgres:{version}", "count": 1 },
+        { "path": ".github/workflows/ci.yml", "match": "image: mirror.gcr.io/library/postgres:{version}", "count": 1 },
         { "path": "charts/spatiumddi/values.yaml", "match": "tag: \"{version}\"", "count": 1 },
         { "path": "charts/spatiumddi/values.yaml", "match": "postgres:{version}", "count": 2 },
         { "path": "charts/spatiumddi/templates/postgres.yaml", "match": "postgres:{version}", "count": 1 },
