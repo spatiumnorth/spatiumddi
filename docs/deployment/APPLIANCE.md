@@ -443,12 +443,18 @@ that is a function of the **registered node count**:
 
 | Nodes | Target |
 |---|---|
-| 1 | Stock: 1 replica, no fast-evict toleration, no anti-affinity — both buy nothing with one node, and a 20 s toleration would evict the only DNS pod with nowhere to put it |
+| 1 | Stock: 1 replica, no fast-evict toleration, no anti-affinity — both buy nothing with one node, and a 20 s toleration would evict the only DNS pod with nowhere to put it. After a demote to one node: 1 replica, the rest as below (#5582) |
 | ≥2 | One replica per node, k3s's own tolerations, and **required** (not preferred) pod anti-affinity; the kube-dns Service gets `trafficDistribution: PreferSameNode` |
 
 Required anti-affinity is deliberate and #633 has the evidence: *preferred*
 parked both replicas on the seed, and Kubernetes never rebalances running
 pods, so the "HA" DNS died with the seed anyway.
+
+A demote to one node changes only the replica count (#5582). Putting the stock
+template back would replace the one CoreDNS pod the last node has, and nothing
+on the node could resolve a name until the new one was up. The anti-affinity
+costs a lone pod nothing. A rollout that is stuck half way on one node (#750)
+still goes back to stock.
 
 One replica per node, with node-local routing, is #1718. Until a lost node
 reads NotReady (about 40 s), its CoreDNS pod stays a ready kube-dns endpoint.

@@ -501,3 +501,180 @@ def test_count_nodes_ignores_cordoned_and_notready_for_schedulable(monkeypatch) 
     )
 
     assert k8s_api.count_nodes() == (3, 1, None)
+
+
+# ── A demote to one node: the surviving DNS pod stays (#5582) ───────────────
+
+def _settled(
+    replicas: int,
+    *,
+    ready: int = 1,
+    updated: int | None = None,
+    total: int | None = None,
+    generation: int = 7,
+    observed: int | None = None,
+    tolerations: list | None = None,
+    affinity: dict | None = None,
+) -> str:
+    """A Deployment as the apiserver returns it, status included: the HA
+    template, ``total`` pods of which ``updated`` run it and ``ready`` answer."""
+    dep = json.loads(_deploy(
+        replicas,
+        _STOCK_TOLERATIONS if tolerations is None else tolerations,
+        _REQUIRED_SPREAD if affinity is None else affinity,
+    ))
+    total = replicas if total is None else total
+    dep["metadata"] = {"generation": generation}
+    dep["status"] = {
+        "observedGeneration": generation if observed is None else observed,
+        "replicas": total,
+        "updatedReplicas": total if updated is None else updated,
+        "readyReplicas": ready,
+        "unavailableReplicas": total - ready,
+    }
+    return json.dumps(dep)
+
+
+def _reconcile(monkeypatch, deployment: str, nodes: int = 1) -> tuple[_Recorder, tuple]:
+    rec = _Recorder(200, deployment, nodes=nodes)
+    monkeypatch.setattr(k8s_api, "_request", rec)
+    return rec, k8s_api.ensure_coredns_ha()
+
+
+@pytest.mark.parametrize("replicas", [2, 3, 5])
+def test_a_demote_to_one_node_scales_dns_and_keeps_its_pod(monkeypatch, replicas) -> None:
+    """The last node's CoreDNS pod is the only one that answers. Putting the
+    stock template back replaced it, and nothing on the node resolved a name
+    until its successor was up. Only the replica count may change."""
+    live = _settled(replicas)
+    rec, result = _reconcile(monkeypatch, live)
+
+    assert result == (True, None)
+    assert rec.patch_body["spec"]["replicas"] == 1
+    before = json.loads(live)["spec"]["template"]["spec"]
+    after = json.loads(_apply(live, rec.patch_body))["spec"]["template"]["spec"]
+    assert after == before
+
+
+@pytest.mark.parametrize(("replicas", "ready"), [(3, 3), (3, 2), (2, 2)])
+def test_dns_is_not_scaled_down_over_the_pods_of_a_node_just_deleted(
+    monkeypatch, replicas, ready
+) -> None:
+    """A deleted node's pods read ready until Kubernetes collects them, and a
+    scale-down may keep one of those and delete the only one that answers. Wait
+    until no more of them read ready than there are nodes, then scale."""
+    rec, result = _reconcile(monkeypatch, _settled(replicas, ready=ready))
+
+    assert result == (False, None)
+    assert not rec.patched
+
+    rec, result = _reconcile(monkeypatch, _settled(replicas, ready=1))
+
+    assert result == (True, None)
+    assert rec.patch_body["spec"]["replicas"] == 1
+
+
+@pytest.mark.parametrize("ready", [1, 0])
+def test_the_heartbeats_after_the_demote_write_nothing(monkeypatch, ready) -> None:
+    """One pod, of the current template. It need not be ready: the node may be
+    booting, and replacing the pod then would only start it again."""
+    rec, result = _reconcile(monkeypatch, _settled(1, ready=ready))
+
+    assert result == (False, None)
+    assert not rec.patched
+
+
+def test_the_one_node_shape_is_converged_before_its_pod_exists(monkeypatch) -> None:
+    rec, result = _reconcile(monkeypatch, _settled(1, ready=0, total=0))
+
+    assert result == (False, None)
+    assert not rec.patched
+
+
+def test_promoting_again_only_scales(monkeypatch) -> None:
+    live = _settled(1)
+    rec, result = _reconcile(monkeypatch, live, nodes=3)
+
+    assert result == (True, None)
+    assert rec.patch_body["spec"]["replicas"] == 3
+    before = json.loads(live)["spec"]["template"]["spec"]
+    assert json.loads(_apply(live, rec.patch_body))["spec"]["template"]["spec"] == before
+
+
+@pytest.mark.parametrize(
+    "stuck",
+    [
+        # #750 — the rollout that cannot finish: one pod of the old template
+        # holds the node, the pods of the new one cannot be scheduled.
+        {"replicas": 2, "total": 3, "updated": 2, "ready": 1},
+        {"replicas": 2, "total": 3, "updated": 1, "ready": 1},
+        {"replicas": 1, "total": 2, "updated": 1, "ready": 1},
+        # A rollout the controller has not started on.
+        {"replicas": 3, "observed": 6},
+        {"replicas": 1, "observed": 6},
+        # Nothing answers, so there is no pod to keep.
+        {"replicas": 3, "ready": 0},
+    ],
+)
+def test_one_node_still_heals_a_rollout_that_has_not_settled(monkeypatch, stuck) -> None:
+    rec, result = _reconcile(monkeypatch, _settled(**stuck))
+
+    assert result == (True, None)
+    assert rec.patch_body["spec"]["replicas"] == 1
+    assert rec.patch_body["spec"]["template"]["spec"]["affinity"] is None
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        {"affinity": _PREFERRED_SPREAD},
+        {"tolerations": _STOCK_TOLERATIONS + _FAST_TOLERATIONS},
+        {"tolerations": _STOCK_TOLERATIONS + _FAST_TOLERATIONS[:1]},
+    ],
+)
+@pytest.mark.parametrize("replicas", [1, 3])
+def test_one_node_still_replaces_an_earlier_builds_template(
+    monkeypatch, replicas, shape
+) -> None:
+    """Only the template this build sends is kept, however settled it is."""
+    rec, result = _reconcile(monkeypatch, _settled(replicas, **shape))
+
+    assert result == (True, None)
+    tmpl = rec.patch_body["spec"]["template"]["spec"]
+    assert tmpl["affinity"] is None
+    assert tmpl["tolerations"] == _STOCK_TOLERATIONS
+
+
+def test_a_sibling_affinity_is_kept_with_the_spread(monkeypatch) -> None:
+    mixed = {
+        "nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {}},
+        **_REQUIRED_SPREAD,
+    }
+    live = _settled(3, affinity=mixed)
+    rec, result = _reconcile(monkeypatch, live)
+
+    assert result == (True, None)
+    after = json.loads(_apply(live, rec.patch_body))["spec"]["template"]["spec"]
+    assert after["affinity"] == mixed
+
+
+@pytest.mark.parametrize("status", [None, {}, [], {"replicas": "three"}])
+def test_an_unreadable_status_is_not_a_settled_one(monkeypatch, status) -> None:
+    dep = json.loads(_settled(3))
+    dep["status"] = status
+    rec, result = _reconcile(monkeypatch, json.dumps(dep))
+
+    assert result == (True, None)
+    assert rec.patch_body["spec"]["template"]["spec"]["affinity"] is None
+
+
+def test_the_kept_shape_reaches_a_fixed_point(monkeypatch) -> None:
+    live = _settled(3)
+    rec, _ = _reconcile(monkeypatch, live)
+    dep = json.loads(_apply(live, rec.patch_body))
+    dep["status"].update(replicas=1, updatedReplicas=1, readyReplicas=1, unavailableReplicas=0)
+
+    again, result = _reconcile(monkeypatch, json.dumps(dep))
+
+    assert result == (False, None)
+    assert not again.patched
