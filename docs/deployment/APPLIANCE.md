@@ -3759,7 +3759,10 @@ Two other ways back to 1.0.3 have no such hold in 1.1.0 (#5708): Fleet's
 committed and reverts on the next reboot. With BGP mode on, either can boot
 1.0.3 into the dead-VIP state above. Use the manual way round before
 scheduling an older image. After an unplanned revert, booting 1.1.0 again
-brings the VIP back.
+brings the VIP back. That boot is a trial boot too, so if whatever kept the
+first trial from committing is still there, the next reboot goes back to
+1.0.3 again: once 1.1.0 is up and healthy, **Approve trial** in Fleet keeps
+the slot.
 
 **Agent keys across a rollback (#5111).** A release before 1.0.2 does not
 render the DNS and DHCP agent-key Secrets. They now carry
