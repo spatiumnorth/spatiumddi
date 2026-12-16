@@ -4,8 +4,19 @@ duplicate-header check must not read them as one column named twice."""
 from __future__ import annotations
 
 import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.services.ipam_io import parse_payload
+from app.core.security import hash_password
+from app.models.auth import User
+from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
+from app.services.ipam_io import (
+    commit_address_import,
+    commit_import,
+    export_subtree,
+    parse_payload,
+)
+from app.services.ipam_io.importer import preview_address_import, preview_import
 
 
 def test_distinct_custom_field_names_are_not_duplicate_headers() -> None:
@@ -101,3 +112,126 @@ def test_bare_and_prefixed_custom_field_are_one_column() -> None:
         None,
     )
     assert len(x.duplicate_headers) == 1
+
+
+@pytest.mark.parametrize(
+    ("sheet", "headers", "row"),
+    [
+        ("Sheet1", ["network", "Hostname", "hostname"], ["10.9.5.0/24", "1", "2"]),
+        ("Addresses", ["address", "Name", "name"], ["10.9.5.9", "1", "2"]),
+        ("SUBNETS", ["network", "Subnet", "subnet"], ["10.9.5.0/24", "1", "2"]),
+    ],
+)
+def test_single_sheet_workbook_sniffs_the_table_for_the_header_check(
+    sheet: str, headers: list[str], row: list[str]
+) -> None:
+    """A workbook whose one sheet is not named ``subnets`` / ``addresses`` (any
+    other case included) is sniffed, and the header check follows the sniff."""
+    x = parse_payload(_xlsx(sheet, headers, row), "w.xlsx", None)
+    assert not x.duplicate_headers
+    rows = x.subnets or x.addresses
+    assert rows[0]["custom_fields"] == {headers[1]: "1", headers[2]: "2"}
+
+
+@pytest.mark.parametrize(
+    "csv",
+    [
+        # A subnet ``custom_fields`` cell is text, so the coercer stores it as a
+        # custom field: its cf: spelling is the same field.
+        b"network,custom_fields,cf:custom_fields\n10.9.5.0/24,a,b\n",
+        # The coercer unescapes a header, so ``'=x`` is the field ``=x``.
+        b"network,'=x,cf:=x\n10.9.5.0/24,a,b\n",
+        b"address,'=x,cf:=x\n10.9.5.9,a,b\n",
+    ],
+    ids=["subnet-custom_fields", "subnet-escaped", "address-escaped"],
+)
+def test_headers_the_coercer_stores_under_one_key_are_refused(csv: bytes) -> None:
+    parsed = parse_payload(csv, "x.csv", "text/csv")
+    assert len(parsed.duplicate_headers) == 1
+
+
+def test_subnet_custom_fields_spellings_are_two_fields() -> None:
+    parsed = parse_payload(
+        b"network,CustomFields,custom_fields\n10.9.5.0/24,a,b\n", "s.csv", "text/csv"
+    )
+    assert not parsed.duplicate_headers
+    assert parsed.subnets[0]["custom_fields"] == {"CustomFields": "a", "custom_fields": "b"}
+
+
+async def _roundtrip_tree(db_session: AsyncSession, label: str) -> tuple[IPSpace, Subnet]:
+    space = IPSpace(name=f"Rt5711-{label}", description="")
+    db_session.add(space)
+    await db_session.flush()
+    block = IPBlock(space_id=space.id, network="10.0.0.0/8", name="b")
+    db_session.add(block)
+    await db_session.flush()
+    subnet = Subnet(
+        space_id=space.id,
+        block_id=block.id,
+        network="10.57.1.0/24",
+        name="n",
+        total_ips=254,
+        custom_fields={"Hostname": "H", "hostname": "h"},
+    )
+    db_session.add(subnet)
+    await db_session.flush()
+    db_session.add(
+        IPAddress(
+            subnet_id=subnet.id,
+            address="10.57.1.5",
+            status="allocated",
+            hostname="host",
+            custom_fields={"Name": "N", "name": "n"},
+        )
+    )
+    await db_session.flush()
+    return space, subnet
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fmt", ["csv", "xlsx"])
+async def test_export_round_trip_with_case_twin_custom_fields(
+    db_session: AsyncSession, fmt: str
+) -> None:
+    """The app's own export of a subnet with ``Hostname`` + ``hostname`` and an
+    address with ``Name`` + ``name`` imports back with every value."""
+    space, src = await _roundtrip_tree(db_session, fmt)
+    user = User(
+        username=f"rt5711{fmt}",
+        email=f"rt5711{fmt}@example.com",
+        display_name="rt",
+        hashed_password=hash_password("x" * 10),
+        is_superadmin=True,
+    )
+    db_session.add(user)
+    await db_session.flush()
+
+    data, _, _ = await export_subtree(db_session, space_id=space.id, format=fmt)
+    parsed = parse_payload(data, f"rt.{fmt}", None)
+    assert not parsed.duplicate_headers
+    dst = IPSpace(name=f"Rt5711Dst-{fmt}", description="")
+    db_session.add(dst)
+    await db_session.flush()
+    preview = await preview_import(db_session, parsed, space_id=dst.id, strategy="fail")
+    assert not preview.errors
+    result = await commit_import(
+        db_session, parsed, current_user=user, space_id=dst.id, strategy="fail"
+    )
+    assert not result.errors and result.created_subnets == 1
+    row = (await db_session.execute(select(Subnet).where(Subnet.space_id == dst.id))).scalar_one()
+    assert row.custom_fields == {"Hostname": "H", "hostname": "h"}
+
+    data, _, _ = await export_subtree(
+        db_session, subnet_id=src.id, format=fmt, include_addresses=True
+    )
+    parsed = parse_payload(data, f"rt.{fmt}", None)
+    assert not parsed.duplicate_headers
+    ap = await preview_address_import(db_session, parsed, subnet_id=row.id, strategy="skip")
+    assert not ap.errors
+    await commit_address_import(db_session, parsed, current_user=user, subnet_id=row.id)
+    addr = (
+        await db_session.execute(
+            select(IPAddress).where(IPAddress.subnet_id == row.id, IPAddress.address == "10.57.1.5")
+        )
+    ).scalar_one()
+    assert addr.custom_fields == {"Name": "N", "name": "n"}

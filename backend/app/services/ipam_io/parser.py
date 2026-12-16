@@ -157,8 +157,6 @@ _SUBNET_HEADER_ALIASES = {
     "vlan id": "vlan_id",
     "vxlan": "vxlan_id",
     "vxlan id": "vxlan_id",
-    "custom_fields": "custom_fields",
-    "customfields": "custom_fields",
 }
 _ADDRESS_HEADER_ALIASES = {
     "ip": "address",
@@ -178,8 +176,12 @@ def _header_identity(header: str, addresses: bool) -> str:
     ``cf:<name>`` header stores the custom field ``<name>`` verbatim, the same
     key as a bare ``<name>`` header, so the two share an identity; any other
     header becomes a custom field under its own text, so ``Cost Center`` and
-    ``cost_center`` are two fields, not one column named twice."""
-    h = header.strip()
+    ``cost_center`` are two fields, not one column named twice. The header is
+    unescaped as the coercers do, so ``'=x`` and ``cf:=x`` are one field. On a
+    subnet sheet ``custom_fields`` is such a field too: the subnet coercer
+    passes it through only when the cell is a dict, which a CSV / XLSX cell
+    never is (an address sheet drops that column instead)."""
+    h = unescape_cell(header.strip())
     if _is_prefixed_custom_field(h):
         return "custom:" + h[len(CUSTOM_FIELD_PREFIX) :].strip()
     if addresses:
