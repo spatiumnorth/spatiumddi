@@ -60,4 +60,40 @@ describe("Add backup target with unreadable kinds (#5665)", () => {
       true,
     );
   });
+
+  it("says so in Edit too, where no destination setting can be drawn", async () => {
+    list.mockResolvedValue([
+      {
+        id: "t-1",
+        name: "ftp-1",
+        description: "",
+        kind: "ftp",
+        enabled: true,
+        config: {},
+        passphrase_set: true,
+        passphrase_hint: "",
+        schedule_cron: null,
+        retention_keep_last_n: null,
+        retention_keep_days: null,
+        write_only: false,
+        last_run_status: "never",
+        last_run_at: null,
+        last_run_filename: null,
+      } as unknown as BackupTarget,
+    ]);
+    listKinds.mockRejectedValue(new Error("kinds boom"));
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <BackupTargetsSection />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByTitle("Edit"));
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toMatch(/kinds boom/);
+    expect(alert.textContent).toMatch(/settings cannot be shown/);
+  });
 });

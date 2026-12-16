@@ -1261,13 +1261,16 @@ function TargetFormModal({
                   </option>
                 ))}
               </select>
-              {kindsQ.isError && (
-                <p role="alert" className="mt-1 text-xs text-destructive">
-                  Could not load the destination kinds:{" "}
-                  {formatApiError(kindsQ.error, "request failed")}
-                </p>
-              )}
             </Field>
+          )}
+          {kindsQ.isError && (
+            <p role="alert" className="text-xs text-destructive">
+              Could not load the destination kinds:{" "}
+              {formatApiError(kindsQ.error, "request failed")}
+              {mode === "edit"
+                ? " The destination settings cannot be shown."
+                : ""}
+            </p>
           )}
 
           {kindMeta?.config_fields.map((f) => {
