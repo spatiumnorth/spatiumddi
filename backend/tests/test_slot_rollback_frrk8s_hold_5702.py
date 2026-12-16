@@ -130,3 +130,24 @@ async def test_a_rollback_onto_the_running_slot_clears_the_hold(
     )
     assert r.status_code == 202, r.text
     assert holds == [False]
+
+
+@pytest.mark.asyncio
+async def test_a_new_apply_clears_a_hold_left_by_an_unrebooted_rollback(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    holds: list[bool] = []
+    monkeypatch.setattr(slot_api, "set_frrk8s_hold", holds.append)
+    monkeypatch.setattr(slot_api, "is_apply_in_flight", lambda: False)
+    monkeypatch.setattr(slot_api, "schedule_apply", lambda *a, **k: None)
+    headers = await _superadmin(db_session)
+    await db_session.commit()
+    r = await client.post(
+        "/api/v1/appliance/slot-upgrade/apply",
+        json={"image_url": "https://example.com/slot.raw.xz"},
+        headers=headers,
+    )
+    assert r.status_code == 202, r.text
+    assert holds == [False]

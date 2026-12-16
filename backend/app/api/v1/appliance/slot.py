@@ -148,6 +148,9 @@ async def apply(
         schedule_apply(body.image_url, body.checksum_url)
     except (RuntimeError, ValueError) as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc))
+    # #5702 — the apply re-arms next boot onto the freshly written slot, so a
+    # rollback hold left by an earlier, unrebooted switch no longer applies.
+    set_frrk8s_hold(False)
 
     db.add(
         AuditLog(
