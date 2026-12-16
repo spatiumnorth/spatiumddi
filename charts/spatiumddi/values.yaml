@@ -566,6 +566,22 @@ slotImageMirror:
 # ── Frontend (nginx + Vite build) ────────────────────────────────────────────
 frontend:
   replicas: 2
+  # #5722: stopping a web pod while other replicas serve (replicas > 1). The
+  # pod's preStop hook marks it draining (``/nginx-health`` answers 503), the
+  # readiness probe fails within ~4 s, the pod leaves the Service and MetalLB
+  # stops announcing the VIP from its node, while nginx keeps serving for
+  # ``preStopSleepSeconds``; only then is nginx told to stop. The sleep counts
+  # against the pod's default 30 s grace period, which still bounds a stop
+  # exactly as before: keep the sleep at most 20 so nginx keeps 10 s for its
+  # open connections. ``minReadySeconds`` holds a roll on each new pod until
+  # its node is announced again. Sized for MetalLB BGP through frr-k8s, whose
+  # route changes reach the router 4 to 8 s after the Service changes; L2 mode
+  # needs far less. One replica drains 0 s and has no ``minReadySeconds`` (no
+  # other pod could take its traffic). The length reaches the pod through the
+  # frontend-drain ConfigMap, never the pod template, so a promotion does not
+  # roll the seed's pod (#2450).
+  preStopSleepSeconds: 20
+  minReadySeconds: 15
   # #1250 — PodDisruptionBudget so a node drain cannot evict every frontend pod at
   # once. ``maxUnavailable`` (never ``minAvailable``: that blocks drains on a
   # one-pod workload, #3204); rendered only while more than one pod can run.
