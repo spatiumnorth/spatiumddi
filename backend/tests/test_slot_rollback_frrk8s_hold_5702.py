@@ -9,7 +9,10 @@ supervisor to hold ``external`` false until the reboot.
 
 from __future__ import annotations
 
+import hashlib
+import os
 import types
+import uuid
 from pathlib import Path
 
 import pytest
@@ -18,7 +21,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.appliance import slot as slot_api
 from app.api.v1.appliance.supervisor import _frrk8s_external_hold
+from app.models.appliance import APPLIANCE_STATE_APPROVED, Appliance
 from app.services.appliance import slot as slot_service
+from app.services.appliance.ca import generate_session_token
 from tests.test_schema_rollback import (  # noqa: F401
     OLD_RELEASE,
     _alembic_version,
@@ -77,6 +82,7 @@ def _row(**kw: object) -> types.SimpleNamespace:
         "slot_b_version": "1.1.0",
         "desired_default_slot": None,
         "desired_next_boot_slot": None,
+        "frrk8s_hold_boot_id": None,
     }
     base.update(kw)
     return types.SimpleNamespace(**base)
@@ -151,3 +157,89 @@ async def test_a_new_apply_clears_a_hold_left_by_an_unrebooted_rollback(
     )
     assert r.status_code == 202, r.text
     assert holds == [False]
+
+
+# --- Fleet "Set as default" clears its desired slot BEFORE the reboot ------
+
+
+async def _fleet_node(db: AsyncSession, **kw: object) -> tuple[Appliance, str]:
+    token, token_hash = generate_session_token()
+    der = os.urandom(32)
+    row = Appliance(
+        id=uuid.uuid4(),
+        hostname="n1",
+        public_key_der=der,
+        public_key_fingerprint=hashlib.sha256(der).hexdigest(),
+        state=APPLIANCE_STATE_APPROVED,
+        deployment_kind="appliance",
+        session_token_hash=token_hash,
+        **kw,
+    )
+    db.add(row)
+    await db.commit()
+    return row, token
+
+
+async def _beat(
+    client: AsyncClient, row: Appliance, token: str, boot: str, current: str, durable: str
+) -> dict:
+    r = await client.post(
+        "/api/v1/appliance/supervisor/heartbeat",
+        json={
+            "appliance_id": str(row.id),
+            "session_token": token,
+            "boot_id": boot,
+            "current_slot": current,
+            "durable_default": durable,
+            "slot_a_version": "1.0.3",
+            "slot_b_version": "1.1.0",
+        },
+    )
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+@pytest.mark.asyncio
+async def test_set_default_to_an_older_slot_holds_until_the_reboot(
+    client: AsyncClient, db_session: AsyncSession, _hold_files: Path  # noqa: F811
+) -> None:
+    row, token = await _fleet_node(
+        db_session,
+        current_slot="slot_b",
+        durable_default="slot_b",
+        slot_a_version="1.0.3",
+        slot_b_version="1.1.0",
+        desired_default_slot="slot_a",
+    )
+    # The supervisor ran grub-set-default and reports it, still on boot b1.
+    body = await _beat(client, row, token, "b1", "slot_b", "slot_a")
+    assert body["desired_default_slot"] is None  # cleared before the reboot...
+    assert body["metallb_hold_frrk8s_external"] is True  # ...the hold is not
+    body = await _beat(client, row, token, "b1", "slot_b", "slot_a")
+    assert body["metallb_hold_frrk8s_external"] is True
+    # The reboot into 1.0.3 retires it.
+    body = await _beat(client, row, token, "b2", "slot_a", "slot_a")
+    assert body["metallb_hold_frrk8s_external"] is False
+
+
+@pytest.mark.asyncio
+async def test_an_upgrade_trial_boot_does_not_hold(
+    client: AsyncClient, db_session: AsyncSession, _hold_files: Path  # noqa: F811
+) -> None:
+    """Running 1.1.0 on trial, durable default still the 1.0.3 slot."""
+    row, token = await _fleet_node(db_session, current_slot="slot_b", durable_default="slot_a")
+    body = await _beat(client, row, token, "b1", "slot_b", "slot_a")
+    assert body["metallb_hold_frrk8s_external"] is False
+
+
+@pytest.mark.asyncio
+async def test_pointing_the_default_back_at_the_running_slot_drops_the_hold(
+    client: AsyncClient, db_session: AsyncSession, _hold_files: Path  # noqa: F811
+) -> None:
+    row, token = await _fleet_node(
+        db_session, current_slot="slot_b", durable_default="slot_b", desired_default_slot="slot_a"
+    )
+    await _beat(client, row, token, "b1", "slot_b", "slot_a")
+    # Operator changes their mind; grub-set-default back lands on the running slot.
+    body = await _beat(client, row, token, "b1", "slot_b", "slot_b")
+    assert body["metallb_hold_frrk8s_external"] is False

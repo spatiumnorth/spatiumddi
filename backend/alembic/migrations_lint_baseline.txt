@@ -971,3 +971,4 @@ backend/alembic/versions/fe6715916c27_add_dhcp_default_options_to_platform_.py:d
 backend/alembic/versions/fe6715916c27_add_dhcp_default_options_to_platform_.py:drop_column:54
 backend/alembic/versions/ff32b91acad8_zone_soa_timers_served_defaults.py:drop_column:163
 backend/alembic/versions/ff32b91acad8_zone_soa_timers_served_defaults.py:drop_column:164
+backend/alembic/versions/e7b3d51c9a42_appliance_frrk8s_hold_boot_id.py:drop_column:34
