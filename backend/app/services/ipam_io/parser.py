@@ -24,8 +24,11 @@ from fastapi import HTTPException, status
 
 from app.services.csv_text import CSVReadError, read_csv_table
 from app.services.ipam_io.export import (
+    _COLUMN_ALIASES,
+    ADDRESS_COLUMNS,
     ADDRESS_COMPUTED_COLUMNS,
     CUSTOM_FIELD_PREFIX,
+    SUBNET_COLUMNS,
     SUBNET_COMPUTED_COLUMNS,
     unescape_cell,
 )
@@ -152,29 +155,49 @@ def _is_prefixed_custom_field(key: str) -> bool:
     )
 
 
+def _header_identity(header: str) -> str:
+    """The key the importer stores ``header``'s cells under (#5711).
+
+    A ``cf:<name>`` header stores the custom field ``<name>`` verbatim; a header
+    that reads as a built-in column (any case / spacing) is that column; any
+    other header becomes a custom field under its own text, so ``Cost Center``
+    and ``cost_center`` are two fields, not one column named twice."""
+    h = header.strip()
+    if _is_prefixed_custom_field(h):
+        return "cf:" + h[len(CUSTOM_FIELD_PREFIX) :].strip()
+    norm = _norm_header(h)
+    if (
+        norm in _KNOWN_SUBNET_COLUMNS
+        or norm in _KNOWN_ADDRESS_COLUMNS
+        or norm in SUBNET_COLUMNS
+        or norm in ADDRESS_COLUMNS
+        or norm in _COLUMN_ALIASES
+        or norm in SUBNET_COMPUTED_COLUMNS
+        or norm in ADDRESS_COMPUTED_COLUMNS
+    ):
+        return norm
+    return "custom:" + h
+
+
 def _duplicate_headers(headers: list[str], where: str) -> list[str]:
-    """A message for each header (compared as the importer reads it) that
-    appears more than once in ``headers`` (#5617)."""
+    """A message for each header that the importer would store under the same
+    key as an earlier one in ``headers`` (#5617, #5711)."""
     first: dict[str, str] = {}
     reported: set[str] = set()
     out: list[str] = []
     for h in headers:
         if not h or not h.strip():
             continue
-        norm = _norm_header(h)
-        if norm not in first:
-            first[norm] = h.strip()
-        elif norm not in reported:
-            reported.add(norm)
+        ident = _header_identity(h)
+        if ident not in first:
+            first[ident] = h.strip()
+        elif ident not in reported:
+            reported.add(ident)
             out.append(
-                f"{where}: column '{first[norm]}' appears more than once; the importer "
-                "cannot tell which one to read. Rename or remove one of them"
-                + (
-                    f" (a custom field named '{norm}' is exported as "
-                    f"'{CUSTOM_FIELD_PREFIX}{norm}')"
-                    if norm in ("tags", "status")
-                    else ""
-                )
+                f"{where}: column '{first[ident]}' appears more than once; the importer "
+                "cannot tell which one to read. Rename or remove one of them "
+                f"(a custom field that shares a built-in column's name is written "
+                f"as '{CUSTOM_FIELD_PREFIX}<name>', e.g. '{CUSTOM_FIELD_PREFIX}tags')"
             )
     return out
 
