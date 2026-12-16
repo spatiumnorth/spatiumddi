@@ -3738,6 +3738,19 @@ the `wait-for-migrate` init container of api, worker and beat keeps
 waiting while it is held, even if the schema already reads their head.
 Pods of a release older than 1.0.1 do not have that check.
 
+**MetalLB in BGP mode across a rollback to 1.0.3 (#5702).** 1.1.0 writes
+`metallb.frrk8s.external` into the MetalLB values; 1.0.3's supervisor
+does not know the key and cannot delete it, and 1.0.3's MetalLB chart
+refuses `external: true` in every combination, so its helm job would fail
+on every try and the control-plane VIP would stay dead. So once a switch
+to a release older than 1.1.0 is accepted (the rollback, or Fleet's set
+next boot / set default), 1.1.0's supervisor writes `external: false` and
+stops writing `true` until the node reboots. **The VIP is not announced
+between the switch and the reboot**, and 1.0.3's own supervisor turns BGP
+mode back on once it is up. The manual way round, which also works on a build
+without this hold: turn BGP mode off in Settings while still on 1.1.0, let
+MetalLB settle, switch and reboot, then turn BGP mode on again.
+
 **Agent keys across a rollback (#5111).** A release before 1.0.2 does not
 render the DNS and DHCP agent-key Secrets. They now carry
 `helm.sh/resource-policy: keep`, so a boot into such a release leaves them in

@@ -3194,6 +3194,7 @@ def apply_metallb_overrides(
     bgp_enabled: bool = False,
     bgp_peers: list[dict] | None = None,
     bgp_advertisements: list[dict] | None = None,
+    hold_frrk8s_external: bool = False,
 ) -> tuple[bool, str | None]:
     """Durably set the MetalLB overrides (L2 pool + BGP mode) on the
     spatium-metallb HelmChartConfig (#272 / #566).
@@ -3220,6 +3221,15 @@ def apply_metallb_overrides(
     ``speaker.frr.enabled`` is NEVER written here — it stays the chart's
     baked ``false`` (mutually exclusive with frrk8s.external; the metallb
     chart's own template hard-``fail``s if both are true).
+
+    ``hold_frrk8s_external`` (#5702): a switch to a release older than the
+    ``external`` key was accepted and the node has not rebooted yet. That
+    release's supervisor only writes ``frrk8s.enabled`` and cannot delete a
+    key, and its MetalLB chart refuses ``external: true`` in every
+    combination, so ``external`` is written ``false`` whatever ``bgp_enabled``
+    says. The VIP stops being announced from here until the reboot (the older
+    release's own supervisor turns BGP back on); the alternative is a
+    MetalLB that never installs on the old slot.
 
     Every key is written explicitly in both states (``enabled: false``,
     empty lists) because the write MERGES into the live document (#2024)
@@ -3253,7 +3263,10 @@ def apply_metallb_overrides(
         "metallb": {
             "enabled": bool(metallb_enabled),
             "ipPool": {"addresses": pool},
-            "frrk8s": {"enabled": False, "external": bool(bgp_enabled)},
+            "frrk8s": {
+                "enabled": False,
+                "external": bool(bgp_enabled) and not hold_frrk8s_external,
+            },
             "bgp": {
                 "enabled": bool(bgp_enabled),
                 "peers": [_peer(p) for p in (bgp_peers or [])],
