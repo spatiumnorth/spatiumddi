@@ -179,10 +179,16 @@ describe("group Records tab, a pool row (#4798)", { timeout: 30_000 }, () => {
       rowOf("192.0.2.50").querySelector(
         '[data-testid="rec-edit-reason"]',
       ) as HTMLElement;
-    expect(edit().title).toMatch(
-      /A superadmin manages the pool|a superadmin manages the pool/,
-    );
+    expect(edit().title).toMatch(/a superadmin manages the pool/);
     expect(edit().title).not.toMatch(/edit the pool or its members/);
+  });
+
+  it("still tells a superadmin to edit the pool (#5610)", async () => {
+    await open(true);
+    const edit = rowOf("192.0.2.50").querySelector(
+      '[data-testid="rec-edit-reason"]',
+    ) as HTMLElement;
+    expect(edit.title).toMatch(/edit the pool or its members/);
   });
 
   it("keeps a plain row's buttons", async () => {
