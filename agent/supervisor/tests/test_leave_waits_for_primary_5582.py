@@ -306,7 +306,15 @@ def leaver(seed, monkeypatch: pytest.MonkeyPatch):  # noqa: F811
     clock = Clock()
     gate = hb._LeavePrimaryGate(clock=clock, sleep=clock.sleep)
     monkeypatch.setattr(hb, "_leave_primary_gate", gate)
-    monkeypatch.setattr(hb, "_leave_sync_gate", hb._LeaveSyncGate())
+    # One clock for both gates, as in the product: the tick hands the start of the
+    # synchronous gate's wait to the other one. The machine's own clock is no match
+    # for ``clock``: it counts from the boot, so it reads two minutes on a CI runner.
+    sync_gate = hb._LeaveSyncGate()
+    sync_hold = sync_gate.hold
+    monkeypatch.setattr(
+        sync_gate, "hold", lambda body, log_: sync_hold(body, log_, now=clock())
+    )
+    monkeypatch.setattr(hb, "_leave_sync_gate", sync_gate)
     seed.answer.update(
         desired_cluster_role="none",
         control_plane_size=3,
@@ -367,7 +375,7 @@ def test_a_leave_under_way_asks_nothing(leaver) -> None:
 
 def test_a_settled_demote_forgets_the_wait(leaver) -> None:
     assert leaver.tick() is True
-    assert leaver.gate.since is not None
+    assert leaver.gate.since == 1000.0  # from the synchronous gate, on the same clock
     leaver.answer["desired_cluster_role"] = None
     assert leaver.tick() is True
     assert leaver.gate.since is None
