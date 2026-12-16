@@ -10650,12 +10650,18 @@ export function OptionsTab({ groupId }: { groupId: string }) {
         )}
         {certs && certs.length === 0 && (
           <p className="text-xs text-muted-foreground">
-            The certificate store is empty. Add a certificate on the
-            Certificates page: upload one
-            {acmeOn
-              ? ", generate a CSR, or issue one from Let's Encrypt"
-              : " or generate a CSR"}
-            .
+            The certificate store is empty.{" "}
+            {canManageCerts ? (
+              <>
+                Add a certificate on the Certificates page: upload one
+                {acmeOn
+                  ? ", generate a CSR, or issue one from Let's Encrypt"
+                  : " or generate a CSR"}
+                .
+              </>
+            ) : (
+              "A user with write permission on the TLS certificate store can add one."
+            )}
           </p>
         )}
         <p className="text-xs text-muted-foreground">
