@@ -217,9 +217,15 @@ def _duplicate_headers(headers: list[str], where: str, addresses: bool) -> list[
             first[ident] = h.strip()
         elif ident not in reported:
             reported.add(ident)
+            # Name both spellings when they differ: "VLAN" beside "VLAN ID" holds
+            # "VLAN" only once, so naming the first alone says nothing useful.
+            if h.strip() == first[ident]:
+                what = f"column '{first[ident]}' appears more than once"
+            else:
+                what = f"columns '{first[ident]}' and '{h.strip()}' are read as the same column"
             msg = (
-                f"{where}: column '{first[ident]}' appears more than once; the importer "
-                "cannot tell which one to read. Rename or remove one of them"
+                f"{where}: {what}; the importer cannot tell which one to read. "
+                "Rename or remove one of them"
             )
             # The cf: hint only cures a collision with a built-in column; for two
             # spellings of one custom field it would point at another duplicate.

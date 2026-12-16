@@ -235,3 +235,34 @@ async def test_export_round_trip_with_case_twin_custom_fields(
         )
     ).scalar_one()
     assert addr.custom_fields == {"Name": "N", "name": "n"}
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        (
+            ["network", "VLAN", "VLAN ID"],
+            "columns 'VLAN' and 'VLAN ID' are read as the same column",
+        ),
+        (
+            ["network", "Owner", "cf:Owner"],
+            "columns 'Owner' and 'cf:Owner' are read as the same column",
+        ),
+        (["network", "tags", "tags"], "column 'tags' appears more than once"),
+    ],
+)
+def test_duplicate_header_message_names_both_spellings(headers: list[str], expected: str) -> None:
+    """A collision of two different spellings names both of them (#5711)."""
+    from app.services.ipam_io.parser import _duplicate_headers
+
+    msgs = _duplicate_headers(headers, "CSV header", False)
+    assert len(msgs) == 1
+    assert expected in msgs[0]
+
+
+def test_duplicate_header_message_names_both_on_addresses() -> None:
+    from app.services.ipam_io.parser import _duplicate_headers
+
+    msgs = _duplicate_headers(["IP", "IP Address"], "CSV header", True)
+    assert len(msgs) == 1
+    assert "columns 'IP' and 'IP Address' are read as the same column" in msgs[0]
