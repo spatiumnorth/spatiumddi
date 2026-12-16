@@ -245,6 +245,10 @@ const STANDING_STATE: Record<string, { names: string[]; why: string }> = {
     names: ["query.data?.error"],
     why: "the inventory fetch's own failure, drawn on load rather than after an action",
   },
+  "pages/admin/ChangeRequestsPage.tsx": {
+    names: ["isPending && otherRefusal && !scopeChanged"],
+    why: "a pending row's own re-read finding its change can no longer run (#5657), one per table row, read on load; the Approve dialog announces it with role=alert",
+  },
   "pages/RequestsPage.tsx": {
     names: ["r.error"],
     why: "a failed request's stored reason, one per table row",
