@@ -126,6 +126,35 @@ class ImportResult:
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
 
+def _refuse_duplicate_headers(payload: ParsedPayload) -> None:
+    """422 a file whose header names a column twice (#5617): the second silently
+    won, so the commit would write something the file does not say. The previews
+    report the same text as an error row."""
+    if payload.duplicate_headers:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="; ".join(payload.duplicate_headers),
+        )
+
+
+def _duplicate_header_errors(payload: ParsedPayload, kind: str) -> list[DiffRow]:
+    return [
+        DiffRow(kind=kind, action="error", network="", reason=msg)
+        for msg in payload.duplicate_headers
+    ]
+
+
+def _subnet_tags(row: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+    """A subnet row's tags as a dict, or the row error for a cell that is not a
+    JSON object. The one check the preview and the commit share (#5616)."""
+    tags = row.get("tags")
+    if tags is None:
+        return {}, None
+    if not isinstance(tags, dict):
+        return {}, "tags must be a JSON object"
+    return tags, None
+
+
 def _canon_network(value: str) -> str:
     return str(ipaddress.ip_network(value, strict=False))
 
@@ -314,6 +343,7 @@ async def preview_import(
     space = await _resolve_space(db, space_id, space_name)
     preview = ImportPreview(space_id=str(space.id), space_name=space.name)
     preview.skipped_columns = sorted(payload.skipped_columns)
+    preview.errors.extend(_duplicate_header_errors(payload, "subnet"))
 
     existing_subnets = await _load_existing_subnets(db, space.id)
     existing_blocks = await _load_existing_blocks(db, space.id)
@@ -374,6 +404,18 @@ async def preview_import(
             preview.errors.append(
                 DiffRow(
                     kind="subnet", action="error", network=canonical, reason=gw_error, details=row
+                )
+            )
+            continue
+        _tags, tags_error = _subnet_tags(row)
+        if tags_error is not None:
+            preview.errors.append(
+                DiffRow(
+                    kind="subnet",
+                    action="error",
+                    network=canonical,
+                    reason=tags_error,
+                    details=row,
                 )
             )
             continue
@@ -515,6 +557,7 @@ async def commit_import(
     """Apply the import. All changes happen inside the caller's transaction —
     the caller (the route handler) owns the commit.
     """
+    _refuse_duplicate_headers(payload)
     await _coerce_multi_select_cells(db, payload)
     space = await _resolve_space(db, space_id, space_name)
     result_obj = ImportResult(space_id=str(space.id))
@@ -585,11 +628,9 @@ async def commit_import(
             result_obj.errors.append(gw_error)
             continue
         custom_fields = row.get("custom_fields") or {}
-        tags = row.get("tags")
-        if tags is None:
-            tags = {}
-        elif not isinstance(tags, dict):
-            result_obj.errors.append(f"{raw_network}: tags must be a JSON object")
+        tags, tags_error = _subnet_tags(row)
+        if tags_error is not None:
+            result_obj.errors.append(f"{raw_network}: {tags_error}")
             continue
 
         existing = existing_subnets.get(canonical)
@@ -965,6 +1006,7 @@ async def preview_address_import(
     subnet = await _load_subnet(db, subnet_id)
     preview = ImportPreview(space_id=str(subnet.id), space_name=str(subnet.network))
     preview.skipped_columns = sorted(payload.skipped_columns)
+    preview.errors.extend(_duplicate_header_errors(payload, "address"))
 
     # #5376 — the REST address create refuses a multicast subnet; the import
     # applies the same rule (reused, not copied) and reports every row as an
@@ -1238,6 +1280,7 @@ async def commit_address_import(
     from app.services.dhcp.static_ipam import sync_static_for_ipam_row
     from app.services.dns.sync_check import address_own_forward_zone_id
 
+    _refuse_duplicate_headers(payload)
     await _coerce_multi_select_cells(db, payload)
     subnet = await _load_subnet(db, subnet_id)
     # #5376 — same refusal as POST /ipam/addresses: a multicast subnet holds
