@@ -1598,6 +1598,58 @@ export interface TemplateReapplyAllResponse {
   skipped: { target_id: string; network: string; reason: string }[];
 }
 
+/** One row of a host's footprint (#4493): what IPAM, DNS and DHCP hold for it. */
+export interface HostFootprintItem {
+  kind: "ip_address" | "dns_record" | "dhcp_static" | "dhcp_mac_block";
+  id: string;
+  label: string;
+  detail: string;
+  /** Why the row is listed ("same MAC", "CNAME pointing at the host", ...). */
+  relation: string;
+  /** Echo back on commit; the commit refuses a row that moved since. */
+  version: string;
+  /** The address row whose delete removes this one too, else null. */
+  implicit_with: string | null;
+  selectable: boolean;
+  refusal: string | null;
+  refusal_kind: "locked" | "permission" | null;
+  /** False for reservations and MAC blocks, which their delete routes remove outright. */
+  recoverable: boolean;
+  context: Record<string, string>;
+  /** Ticked at first. False for rows the shared-MAC / name expansion or a pointing record pulled in. */
+  default_selected: boolean;
+  /** Why the row is not ticked by default; shown beside it. */
+  warning: string | null;
+}
+
+export interface HostFootprint {
+  items: HostFootprintItem[];
+  truncated: boolean;
+  note: string | null;
+}
+
+export interface HostFootprintAnchor {
+  address_id?: string;
+  ip?: string;
+  mac?: string;
+  hostname?: string;
+}
+
+export interface DecommissionHostResult {
+  kind: string;
+  id: string;
+  label: string;
+  status: "deleted" | "removed_with_address" | "remains" | "failed";
+  detail: string;
+}
+
+export interface DecommissionHostResponse {
+  correlation_id: string | null;
+  deleted: number;
+  failed: number;
+  results: DecommissionHostResult[];
+}
+
 export const ipamApi = {
   listSpaces: () => api.get<IPSpace[]>("/ipam/spaces").then((r) => r.data),
   getSpace: (id: string) =>
@@ -2073,6 +2125,22 @@ export const ipamApi = {
     api.delete(`/ipam/addresses/${id}`, {
       params: permanent ? { permanent: true } : undefined,
     }),
+  /** Decommission host (#4493) — read-only preview of everything tied to the host. */
+  hostFootprint: (anchor: HostFootprintAnchor) =>
+    api
+      .get<HostFootprint>("/ipam/host-footprint", { params: anchor })
+      .then((r) => r.data),
+  /** Remove the ticked footprint rows through the normal delete paths. */
+  decommissionHost: (
+    anchor: HostFootprintAnchor,
+    items: { kind: string; id: string; version: string }[],
+  ) =>
+    api
+      .post<DecommissionHostResponse>("/ipam/host-footprint/decommission", {
+        ...anchor,
+        items,
+      })
+      .then((r) => r.data),
   /** Operator-triggered "Re-profile now" — bypasses the subnet's
    *  refresh-window dedupe but still respects the per-subnet
    *  concurrency cap (returns 429 when full). */
