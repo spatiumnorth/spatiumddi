@@ -1248,11 +1248,12 @@ function TargetFormModal({
             <Field label="Destination kind" required>
               <select
                 value={kind}
+                disabled={kindsQ.isError}
                 onChange={(e) => {
                   setKind(e.target.value);
                   setConfig({});
                 }}
-                className="w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
+                className="w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50"
               >
                 {(kindsQ.data ?? []).map((k) => (
                   <option key={k.kind} value={k.kind}>
@@ -1260,6 +1261,12 @@ function TargetFormModal({
                   </option>
                 ))}
               </select>
+              {kindsQ.isError && (
+                <p role="alert" className="mt-1 text-xs text-destructive">
+                  Could not load the destination kinds:{" "}
+                  {formatApiError(kindsQ.error, "request failed")}
+                </p>
+              )}
             </Field>
           )}
 
@@ -1519,7 +1526,11 @@ function TargetFormModal({
             </button>
             <button
               type="submit"
-              disabled={saveMut.isPending || missingSecret}
+              disabled={
+                saveMut.isPending ||
+                missingSecret ||
+                (mode === "create" && kindsQ.isError)
+              }
               className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
             >
               {saveMut.isPending
