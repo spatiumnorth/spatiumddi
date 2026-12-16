@@ -243,3 +243,48 @@ async def test_pointing_the_default_back_at_the_running_slot_drops_the_hold(
     # Operator changes their mind; grub-set-default back lands on the running slot.
     body = await _beat(client, row, token, "b1", "slot_b", "slot_b")
     assert body["metallb_hold_frrk8s_external"] is False
+
+
+@pytest.mark.asyncio
+async def test_committing_an_upgrade_trial_does_not_hold(
+    client: AsyncClient, db_session: AsyncSession, _hold_files: Path  # noqa: F811
+) -> None:
+    """Commit = set-default to the slot already running: nothing to hold."""
+    row, token = await _fleet_node(
+        db_session,
+        current_slot="slot_b",
+        durable_default="slot_a",
+        desired_default_slot="slot_b",
+    )
+    body = await _beat(client, row, token, "b1", "slot_b", "slot_b")
+    assert body["desired_default_slot"] is None
+    assert body["metallb_hold_frrk8s_external"] is False
+    await db_session.refresh(row)
+    assert row.frrk8s_hold_boot_id is None
+
+
+@pytest.mark.asyncio
+async def test_a_heartbeat_without_a_boot_id_never_arms_the_hold(
+    client: AsyncClient, db_session: AsyncSession, _hold_files: Path  # noqa: F811
+) -> None:
+    row, token = await _fleet_node(
+        db_session,
+        current_slot="slot_b",
+        durable_default="slot_b",
+        slot_a_version="1.0.3",
+        slot_b_version="1.1.0",
+        desired_default_slot="slot_a",
+    )
+    r = await client.post(
+        "/api/v1/appliance/supervisor/heartbeat",
+        json={
+            "appliance_id": str(row.id),
+            "session_token": token,
+            "current_slot": "slot_b",
+            "durable_default": "slot_a",
+        },
+    )
+    assert r.status_code == 200, r.text
+    await db_session.refresh(row)
+    assert row.frrk8s_hold_boot_id is None  # no boot to key it to; never stuck on
+    assert row.desired_default_slot is None
