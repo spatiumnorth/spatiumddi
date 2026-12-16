@@ -6943,8 +6943,17 @@ export interface DNSScheduledChangeCreate {
     record_type: string;
     value: string;
     ttl?: number | null;
+    priority?: number;
+    weight?: number;
+    port?: number;
   };
-  changes?: { value?: string; ttl?: number | null };
+  changes?: {
+    value?: string;
+    ttl?: number | null;
+    priority?: number;
+    weight?: number;
+    port?: number;
+  };
 }
 
 export interface DNSRecord {
