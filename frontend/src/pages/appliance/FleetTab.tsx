@@ -568,7 +568,7 @@ function PromotionProgressModal({
   );
 }
 
-function ClusterMembershipModal({
+export function ClusterMembershipModal({
   rows,
   onClose,
 }: {
@@ -784,6 +784,14 @@ function ClusterMembershipModal({
                 Remaining members: {resultingDemote}
                 {demoteEven &&
                   " — even; select one more (or fewer) to make it odd"}
+              </p>
+            )}
+            {/* #5582 — the one interruption a demote brings. */}
+            {demoteSel.size > 0 && (
+              <p className="text-xs text-muted-foreground">
+                Sign-in and the API can stop for up to about 20 seconds: if the
+                database’s primary runs on a node you demote, it moves to one
+                that stays.
               </p>
             )}
             {demote.error && (
