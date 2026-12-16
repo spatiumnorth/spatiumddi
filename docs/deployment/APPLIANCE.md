@@ -121,8 +121,11 @@ not the operator's:
   worker processes); `max_connections` stays at the appliance floor of 200
   until that passes it, then follows it. One node of 8 GiB or more keeps the share
   above; a three-node cluster on a 12 GiB seed gets 3019Mi, a nine-node one
-  4507Mi. A promote or demote that moves the limit is one CloudNativePG
-  rolling restart.
+  4507Mi. A promote that raises the limit is one CloudNativePG rolling
+  restart. A demote keeps the limit and the `max_connections` it finds
+  (#5582): a limit is a ceiling, not a reservation, the larger one holds
+  every connection fewer nodes can open, and lowering it would restart the
+  one database a demote to one node leaves.
   These limits are keys the supervisor **owns**, so a different value written
   into that HelmChartConfig by hand is put back on the next heartbeat; there
   is no supported per-install override for them today (see "Who owns which

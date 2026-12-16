@@ -2830,6 +2830,55 @@ def control_plane_resources(
     return out
 
 
+#: #5582 — how far past the current size ``_postgres_across_shrink`` looks for
+#: the control plane the live Postgres limit was sized for.
+_SHRINK_LOOKBACK_NODES = 32
+
+
+def _postgres_across_shrink(
+    sized: dict[str, Any], mem_total_mib: int | None, cp_size: int, current_doc: dict
+) -> dict[str, Any]:
+    """PURE (#5582): ``sized``, the ``postgresql`` block of
+    ``control_plane_resources``, with the memory limit and ``max_connections``
+    that are live in ``current_doc`` kept when they are exactly what this
+    release sizes for a LARGER control plane on the same RAM.
+
+    The limit holds the connections ``cp_size`` nodes can open (#2156), so it
+    fell with the node count, and CloudNativePG restarts an instance to change
+    its limit. After a demote to one node there is one instance left to
+    restart: the database went away for the length of the restart, the api with
+    it, and nothing had been gained, because a limit is a ceiling and not a
+    reservation. The larger limit also holds every connection the smaller
+    control plane can open, and a later promote back finds it in place.
+
+    The two are kept as the pair one size gives, so whatever else is live (a
+    RAM change, #1585; a release that sizes differently; a hand edit of a key
+    the supervisor owns) is replaced by ``sized`` as before. ``shared_buffers``
+    and the memory request do not depend on the node count."""
+
+    def live(*keys: str) -> Any:
+        node: Any = current_doc
+        for key in keys:
+            node = node.get(key) if isinstance(node, dict) else None
+        return node
+
+    if not mem_total_mib or mem_total_mib <= 0:
+        return sized
+    limit = live("postgresql", "resources", "limits", "memory")
+    connections = live("postgresql", "cnpg", "parameters", "max_connections")
+    for size in range(cp_size + 1, cp_size + 1 + _SHRINK_LOOKBACK_NODES):
+        larger = control_plane_sizing(mem_total_mib, size)
+        if (limit, connections) == (f"{larger['postgres']}Mi", str(larger["max_connections"])):
+            return _deep_merge(
+                sized,
+                {
+                    "resources": {"limits": {"memory": limit}},
+                    "cnpg": {"parameters": {"max_connections": connections}},
+                },
+            )
+    return sized
+
+
 def node_memory_mib() -> int | None:
     """MemTotal from /proc/meminfo in MiB; ``None`` when unreadable."""
     try:
@@ -3115,13 +3164,15 @@ def apply_control_plane_overrides(
     it; the #1005 guard in ``_merge_owned_overrides`` keeps every later
     heartbeat quiet.
 
-    #2156 — the Postgres limit follows ``cp_size``, so a promote or demote
-    that moves it is also one CloudNativePG rolling restart (replicas first,
+    #2156 — the Postgres limit grows with ``cp_size``, so a promote that
+    raises it is also one CloudNativePG rolling restart (replicas first,
     then, with two or more instances, a switchover to an updated replica, so
     the primary moves to another node: the chart sets
     ``primaryUpdateMethod: switchover``, #2831; a single instance is still
     restarted in place), and a promote past four nodes is one api rollout
-    for the smaller pool.
+    for the smaller pool. #5582 — a demote keeps the limit it finds (see
+    ``_postgres_across_shrink``): lowering it bought nothing and restarted
+    the one instance a demote to one node leaves.
 
     #1313 — CNPG instances are ``cnpg_instances`` when given: the count
     ``patch_cnpg_instances`` left on the Cluster this tick
@@ -3237,7 +3288,10 @@ def apply_control_plane_overrides(
                         current_doc,
                     )
                 },
-                sized.get("postgresql", {}),
+                # #5582 — a render for fewer nodes does not lower the limit.
+                _postgres_across_shrink(
+                    sized.get("postgresql", {}), mem_total_mib, cp_size, current_doc
+                ),
             ),
             # ``kind`` is stated, not assumed: ``sentinel.replicas`` is only
             # read by the chart under ``kind: sentinel``, and firstboot is the
