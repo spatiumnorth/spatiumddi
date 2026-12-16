@@ -2397,6 +2397,7 @@ def heartbeat_once(
             bgp_enabled=ml_bgp_enabled,
             bgp_peers=list(ml_bgp_peers),
             bgp_advertisements=list(ml_bgp_advertisements),
+            hold_frrk8s_external=bool(body_out.get("metallb_hold_frrk8s_external")),
         )
         if bs_changed:
             log.info(
