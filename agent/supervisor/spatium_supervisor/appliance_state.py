@@ -1013,6 +1013,16 @@ _CLUSTER_JOIN_TRANSITION = Path(
 # arriving with no desired-state set is already a no-op there. Only a stale
 # ``failed`` can clear the desired-state of the operator's NEXT promote.
 _CLUSTER_JOIN_CONSUMABLE_STATES = frozenset({"failed"})
+# #5632: how the host runner's reason starts when it REFUSES a leave
+# (spatium-cluster-join do_leave, the "not wiping" branch). Nothing was wiped
+# and k3s runs on with its join drop-in, so the node is still a server of the
+# shared cluster. It is the one ``failed`` that still means "member": a failed
+# join never made the node one, and "leave failed; k3s not Ready" is a node
+# that was wiped. Must stay the start of that runner's text, which
+# tests/test_refused_leave_stays_a_member_5632.py reads from the script. Every
+# build that refuses a leave (#1541) writes it, so a node refused before its
+# supervisor knew this is read right once it does.
+_CLUSTER_LEAVE_REFUSED_PREFIX = "leave refused: "
 _K3S_JOIN_TOKEN_SIDECAR = Path("/var/lib/spatiumddi-host/release-state/k3s-join-token")
 
 # #272 Phase 9b — guided etcd restore. Same trigger-file + confirm-marker
@@ -3060,8 +3070,11 @@ def read_cluster_join_state() -> tuple[str | None, str | None]:
     a fresh mtime and reports normally.
 
     NOTE: this is not a reporting-only accessor. ``ready`` is also the local
-    source of truth for control-plane membership (reconcile_node_labels +
-    _is_control_plane_member), which is why it is never retired.
+    source of truth for control-plane membership
+    (:func:`is_control_plane_member`), which is why it is never retired. The
+    other state that means "member", a refused leave's ``failed``, is retired
+    here like any ``failed``: :func:`cluster_leave_refused` reads it past this
+    filter.
     """
     if detect_deployment_kind() != "appliance":
         return None, None
@@ -3077,6 +3090,25 @@ def read_cluster_join_state() -> tuple[str | None, str | None]:
         if consumed == _consumed_identity(state, mtime_ns):
             return None, None
     return state, reason
+
+
+def cluster_leave_refused() -> bool:
+    """True while the host runner's last word is that it refused this node's
+    leave (#5632): nothing was wiped, k3s runs on as a server of the shared
+    cluster, and the node is still a control-plane member.
+
+    Reads the sidecar itself, not :func:`read_cluster_join_state`, which hides
+    a ``failed`` once the control plane has consumed it. That is the heartbeat
+    after the refusal, and the node stays a member long after it: until the
+    runner writes again, which it does at the top of the next leave or join.
+    """
+    if detect_deployment_kind() != "appliance":
+        return False
+    sidecar = _read_cluster_join_sidecar()
+    if sidecar is None:
+        return False
+    state, reason, _mtime_ns = sidecar
+    return state == "failed" and (reason or "").startswith(_CLUSTER_LEAVE_REFUSED_PREFIX)
 
 
 def maybe_fire_cluster_restore(desired_restore_snapshot: str | None) -> bool:
@@ -5317,16 +5349,19 @@ def read_node_ip() -> str | None:
 def is_control_plane_member() -> bool:
     """True when this node is part of the control-plane k3s cluster: installed
     as a control-plane seed, or an appliance promoted into it whose join the
-    host runner has reported ready.
+    host runner has reported ready and which has not left since. A leave the
+    runner refused did not happen (#5632), so it ends nothing.
 
     The one definition, shared by the heartbeat (which switches to the
-    in-cluster api Service on a member) and the role chart values (whose agents
-    must switch with it, #1281), so the two cannot disagree about a node.
+    in-cluster api Service on a member), the role chart values (whose agents
+    must switch with it, #1281) and the node's ``control-plane`` role label
+    (``service_lifecycle.desired_role_set``), so they cannot disagree about a
+    node.
     """
     if detect_appliance_variant() == "control-plane":
         return True
     join_state, _ = read_cluster_join_state()
-    return join_state == "ready"
+    return join_state == "ready" or cluster_leave_refused()
 
 
 # ── Issue #285 Phase 1 — fleet-firewall prerequisites ────────────────

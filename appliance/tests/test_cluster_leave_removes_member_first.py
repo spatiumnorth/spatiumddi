@@ -67,7 +67,9 @@ def test_unconfirmed_removal_restarts_k3s_and_never_wipes(tmp_path: Path) -> Non
     assert rc == 1
     assert "wipe" not in calls
     assert "systemctl start k3s" in calls
-    assert state.startswith("failed")
+    # The node is still a member, and the supervisor knows it by these words
+    # (#5632, appliance_state._CLUSTER_LEAVE_REFUSED_PREFIX).
+    assert state.startswith("failed\tleave refused: ")
     assert not (tmp_path / "release-state" / "cluster-leave-pending").exists()
 
 
