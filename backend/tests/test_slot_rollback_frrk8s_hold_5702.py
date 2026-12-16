@@ -288,3 +288,53 @@ async def test_a_heartbeat_without_a_boot_id_never_arms_the_hold(
     await db_session.refresh(row)
     assert row.frrk8s_hold_boot_id is None  # no boot to key it to; never stuck on
     assert row.desired_default_slot is None
+
+
+# --- The two holds cross: each route retires the other's -------------------
+
+
+@pytest.mark.asyncio
+async def test_set_default_back_onto_the_running_slot_clears_a_rollback_hold(
+    client: AsyncClient, db_session: AsyncSession, _hold_files: Path  # noqa: F811
+) -> None:
+    """A rollback arms the marker file; "Set as default" back must drop it."""
+    from tests.test_schema_rollback import _appliance
+
+    slot_service.set_frrk8s_hold(True)
+    assert slot_service.frrk8s_hold_active() is True
+    headers = await _superadmin(db_session)
+    row = await _appliance(db_session, control_plane=True)
+    await db_session.commit()
+    r = await client.post(
+        f"/api/v1/appliance/appliances/{row.id}/set-default-slot",
+        json={"slot": "slot_b"},
+        headers=headers,
+    )
+    assert r.status_code == 200, r.text
+    assert slot_service.frrk8s_hold_active() is False
+    await db_session.refresh(row)
+    assert _frrk8s_external_hold(row) is False
+
+
+@pytest.mark.asyncio
+async def test_a_new_apply_clears_a_hold_left_by_a_fleet_set_default(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    _hold_files: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(slot_api, "is_apply_in_flight", lambda: False)
+    monkeypatch.setattr(slot_api, "schedule_apply", lambda *a, **k: None)
+    row, _token = await _fleet_node(
+        db_session, current_slot="slot_b", durable_default="slot_a", frrk8s_hold_boot_id="b1"
+    )
+    headers = await _superadmin(db_session)
+    await db_session.commit()
+    r = await client.post(
+        "/api/v1/appliance/slot-upgrade/apply",
+        json={"image_url": "https://example.com/slot.raw.xz"},
+        headers=headers,
+    )
+    assert r.status_code == 202, r.text
+    await db_session.refresh(row)
+    assert row.frrk8s_hold_boot_id is None

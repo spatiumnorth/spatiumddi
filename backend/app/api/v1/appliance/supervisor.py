@@ -183,7 +183,11 @@ from app.services.appliance.removable import (
     report as removable_report,
 )
 from app.services.appliance.resolver import resolver_bundle
-from app.services.appliance.slot import frrk8s_hold_active, release_lacks_frrk8s_external
+from app.services.appliance.slot import (
+    frrk8s_hold_active,
+    release_lacks_frrk8s_external,
+    set_frrk8s_hold,
+)
 from app.services.appliance.slot_image_target import (
     SlotImageResolutionError,
     new_refire_nonce,
@@ -8602,8 +8606,11 @@ async def schedule_appliance_set_default_slot(
     schema_check = await _schema_check_for_slot(db, row, body)
     row.desired_default_slot = body.slot
     # #5702 — pointing the default somewhere else retires a hold left by an
-    # earlier, unrebooted switch; the heartbeat re-arms it if this one needs it.
+    # earlier, unrebooted switch, whether the column one left by a set-default
+    # or the marker file left by ``slot-upgrade/rollback``; the heartbeat
+    # re-arms the column if this one needs it.
     row.frrk8s_hold_boot_id = None
+    set_frrk8s_hold(False)
     db.add(
         AuditLog(
             user_id=current_user.id,

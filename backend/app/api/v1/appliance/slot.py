@@ -15,10 +15,12 @@ from typing import Literal
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
+from sqlalchemy import update
 
 from app.api.deps import DB, CurrentUser
 from app.config import settings
 from app.core.permissions import require_permission
+from app.models.appliance import Appliance
 from app.models.audit import AuditLog
 from app.services.appliance.cluster_guard import reject_if_clustered
 from app.services.appliance.slot import (
@@ -149,8 +151,11 @@ async def apply(
     except (RuntimeError, ValueError) as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc))
     # #5702 — the apply re-arms next boot onto the freshly written slot, so a
-    # rollback hold left by an earlier, unrebooted switch no longer applies.
+    # rollback hold left by an earlier, unrebooted switch no longer applies,
+    # nor one a Fleet set-default left on the row (the apply route refuses a
+    # cluster, so this is the one local appliance row).
     set_frrk8s_hold(False)
+    await db.execute(update(Appliance).values(frrk8s_hold_boot_id=None))
 
     db.add(
         AuditLog(
