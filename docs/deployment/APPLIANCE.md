@@ -866,7 +866,18 @@ count (a dead-node Replace, by contrast, holds the old size until the
 replacement is promoted), and re-creates the slot-image mirror's volume on
 a live node if the removed node held it. On a one-node control plane the
 api and worker roll out by retiring the old pod first, so each rollout there
-costs a brief api outage.
+costs a brief api outage. The scale-down to one node itself does not (#5582):
+the last node's api pod serves until the one that replaces it is ready, and
+its CoreDNS and Postgres pods stay as they are. A request or two can still fail
+in the second the old api pod stops. The new one needs 544 MiB of free memory
+requests on that node. Without them it stays `Pending` and the old one serves
+on, and a later change to the api's own settings waits with it, until there is
+room or the next upgrade replaces both.
+
+What a demote to any size can interrupt is the database's move. A demoted node
+is cordoned first, and CloudNativePG then moves the primary off it. Sign-in and
+the API stop for up to about 20 seconds while it does; they do not when the
+primary already runs on a node that stays. The demote dialog says so.
 
 A promote stamps a fresh transition id and time on the row, and the heartbeat
 hands the node the id and the promote's age (#1903). The node's join sidecar can
