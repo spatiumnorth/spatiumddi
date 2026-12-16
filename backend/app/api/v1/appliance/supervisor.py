@@ -183,6 +183,7 @@ from app.services.appliance.removable import (
     report as removable_report,
 )
 from app.services.appliance.resolver import resolver_bundle
+from app.services.appliance.slot import frrk8s_hold_active, release_lacks_frrk8s_external
 from app.services.appliance.slot_image_target import (
     SlotImageResolutionError,
     new_refire_nonce,
@@ -2320,6 +2321,11 @@ class SupervisorHeartbeatResponse(BaseModel):
     desired_metallb_bgp_enabled: bool = False
     desired_metallb_bgp_peers: list[dict] = Field(default_factory=list)
     desired_metallb_bgp_advertisements: list[dict] = Field(default_factory=list)
+    # #5702 — a switch to a release that predates ``frrk8s.external`` has
+    # been accepted and the node has not rebooted yet. The seed then writes
+    # ``metallb.frrk8s.external: false`` whatever BGP mode says, because the
+    # older release can neither remove the key nor accept ``true``.
+    metallb_hold_frrk8s_external: bool = False
     # #1261 — opt-in synchronous Postgres replication. Acted on only by the
     # seed: it renders ``postgresql.cnpg.synchronous`` on the spatium-control
     # HelmChartConfig. ``{}`` / ``enabled: false`` = asynchronous. A
@@ -4183,6 +4189,7 @@ async def _supervisor_heartbeat(
         desired_metallb_bgp_enabled=metallb_bgp_enabled,
         desired_metallb_bgp_peers=metallb_bgp_peers,
         desired_metallb_bgp_advertisements=metallb_bgp_advertisements,
+        metallb_hold_frrk8s_external=_frrk8s_external_hold(row),
         desired_postgres_synchronous=(dict(cfg_row.postgres_synchronous or {}) if cfg_row else {}),
         evict_node_names=evict_names,
         replace_node_names=replace_names,
@@ -8520,6 +8527,21 @@ async def schedule_appliance_set_next_boot(
     # is picked up in ~0 s instead of waiting for the next heartbeat.
     await publish_wake(appliance_channel(row.id))
     return _row_to_schema(row)
+
+
+def _frrk8s_external_hold(row: Appliance) -> bool:
+    """#5702 — has a switch to a release without ``frrk8s.external`` been
+    accepted for this node and not yet rebooted into? Covers the single-node
+    rollback (marker the route left) and the per-appliance Boot once /
+    set-default intents."""
+    if frrk8s_hold_active():
+        return True
+    for slot in (row.desired_default_slot, row.desired_next_boot_slot):
+        if slot and slot != row.current_slot:
+            version = row.slot_a_version if slot == "slot_a" else row.slot_b_version
+            if release_lacks_frrk8s_external(version):
+                return True
+    return False
 
 
 @router.post(

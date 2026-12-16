@@ -26,8 +26,10 @@ from app.services.appliance.slot import (
     can_rollback,
     get_slot_status,
     is_apply_in_flight,
+    release_lacks_frrk8s_external,
     schedule_apply,
     schedule_rollback,
+    set_frrk8s_hold,
 )
 from app.services.upgrades.schema_rollback import (
     SchemaRollbackCheck,
@@ -255,7 +257,9 @@ async def rollback(
         "slot_b" if slots.current_slot == "slot_a" else "slot_a" if slots.current_slot else None
     )
     schema_check: SchemaRollbackCheck | None = None
+    target_version: str | None = None
     if target is not None and target != slots.current_slot:
+        target_version = slots.slot_a_version if target == "slot_a" else slots.slot_b_version
         check = await check_release_can_run(
             db, slots.slot_a_version if target == "slot_a" else slots.slot_b_version
         )
@@ -266,6 +270,10 @@ async def rollback(
         schedule_rollback(body.target_slot)
     except (RuntimeError, ValueError) as exc:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc))
+    # #5702 — the release being switched to may not know MetalLB's
+    # ``frrk8s.external``; the supervisor then writes it false until the
+    # reboot, so the older chart is not handed a value it refuses.
+    set_frrk8s_hold(release_lacks_frrk8s_external(target_version))
 
     db.add(
         AuditLog(
