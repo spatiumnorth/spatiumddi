@@ -142,6 +142,18 @@ browser that drives the promotion was on it. With the term in place at one
 replica the promotion is a scale-up: the seed's pod keeps serving and the new
 pods start on the new nodes. (A demote is the same scale, the other way.)
 
+``onePerNode`` (optional, the api's) makes the ``hard`` term select only pods
+that carry the ``spatiumddi.onePerNodeLabel`` label, which the api's pods do
+above one replica (#5582). Required anti-affinity is symmetric: a running
+pod's term keeps every pod it selects off its node, whatever the new pod's own
+spec says. The component-wide term therefore made the one api pod that a
+demote to one node leaves keep its own replacement off the only node, so it
+had to stop first. With the label in the term the pods of a several-node api
+still keep to one per node, through every rollout among several nodes, and the
+one-node render's pod, which has neither the label nor a term, may start
+beside the last of them. It has no term for the reason #3780 gives below: an
+older chart that is rolled back to stops its one pod first when it finds one.
+
 #590 — api/worker/frontend previously defaulted to no affinity at all,
 so a 3-node cluster could (and did) land 3 of 4 api pods on the seed.
 Losing that node meant no ready api pod anywhere, and rescheduling off
@@ -187,7 +199,8 @@ the only node, where it is refused ("didn't satisfy existing pods
 anti-affinity rules"), ``maxUnavailable: 0`` forbids retiring the old pod
 first, and the rollout wedges for good with the old 3-node pods serving
 (observed on the #1659 walk). The chart cannot see the previous render
-offline, so ``hard`` at one replica retires first unconditionally.
+offline, so ``hard`` at one replica retires first, except in the two cases
+below.
 
 The cost: a one-node control plane takes a brief api / worker outage on
 every rollout, the time a fresh pod takes to become ready. A one-node
@@ -218,20 +231,39 @@ the helper surges first when the live ReplicaSets (``lookup``) say:
     render of the same release while the newer pod exists (the template
     already carries the older tag by then), and stops being true once the
     older pod is ready and the newer ReplicaSet scaled to 0; and
-  * no ReplicaSet of it with pods carries a required anti-affinity term,
-    so the #1541 wedge (a surviving 3-node pod) still retires first.
+  * no ReplicaSet of it with pods carries a required anti-affinity term
+    that keeps this render's pod off its node, so the #1541 wedge (a
+    surviving 3-node pod) still retires first.
+
+#5582 — and on a DEMOTE from several nodes to one, for the api. Its one pod
+left is the several-node render's, and a component that passes ``onePerNode``
+to spatiumddi.podAntiAffinity no longer has that pod keep the new one off the
+node. Retiring it first stopped sign-in and the API for the minute the new pod
+took to start, right after the demote. So the helper also surges first when
+the live ReplicaSets say:
+
+  * a pod of this Deployment carries the one-per-node term and runs this
+    render's own image tag: the only change is the node count; and
+  * as above, no pod of it carries a term that would keep the new one off.
+
+It stays true on every later render until the new pod is ready and the old
+ReplicaSet scaled to 0. The second pod needs room on the node for as long as
+both run. Where there is none it stays Pending and the old one keeps serving,
+and the next upgrade, whose tag is another, retires first and clears it. The
+worker does not ask for this: it answers no request, and a second one would
+need its room at the same moment.
 
 Anything it cannot read (``helm template``, a tag that is not a 1.x+ SemVer
-release, a CalVer or nightly build, an image pinned by digest, no live
-Deployment) retires first, as
-before. An ordinary upgrade is never a rollback, so it keeps #1659's
-strategy, and ``replicas > 1`` is untouched. ``replicaSets`` replaces the
-lookup with a given list (the chart tests, which have no cluster).
+release for the rollback, an image pinned by digest, no live Deployment)
+retires first, as before. An ordinary upgrade is never a rollback, nor an
+ordinary render on one node a demote, so they keep #1659's strategy, and
+``replicas > 1`` is untouched. ``replicaSets`` replaces the lookup with a
+given list (the chart tests, which have no cluster).
 */}}
 {{- define "spatiumddi.deploymentStrategy" -}}
 {{- $mode := default "soft" .mode -}}
 {{- $keepServing := and (eq $mode "hard") (eq (int .replicas) 1) .root
-      (eq (include "spatiumddi.newerReleaseServing" .) "true") -}}
+      (eq (include "spatiumddi.oldPodKeepsServing" .) "true") -}}
 strategy:
   type: RollingUpdate
   rollingUpdate:
@@ -245,46 +277,74 @@ strategy:
 {{- end -}}
 
 {{/*
-"true" when this render rolls ``deployment`` back from a newer release that
-still serves (#3780; see spatiumddi.deploymentStrategy). Only 1.x and later
-SemVer tags count: a CalVer tag (YYYY.MM.DD-N), a nightly (0.0.0-...), "dev"
-or "latest" is an unknown version, never an older one (core/versions.py).
+"true" when the pod this render replaces must serve until its successor is
+ready (see spatiumddi.deploymentStrategy): the render rolls ``deployment``
+back from a newer release that still serves (#3780), or demotes it from
+several nodes to one (#5582). For the rollback only 1.x and later SemVer tags
+count: a CalVer tag (YYYY.MM.DD-N), a nightly (0.0.0-...), "dev" or "latest"
+is an unknown version, never an older one (core/versions.py). A demote
+compares the tags for equality, which every tag answers.
 */}}
-{{- define "spatiumddi.newerReleaseServing" -}}
+{{- define "spatiumddi.oldPodKeepsServing" -}}
 {{- $root := .root -}}
 {{- $release := `^[1-9][0-9]{0,2}\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$` -}}
 {{- $ours := toString ($root.Values.image.tag | default $root.Chart.AppVersion) -}}
+{{- $oursIsRelease := regexMatch $release $ours -}}
+{{- $oursOnTheImage := printf "%s%s" $ours ($root.Values.image.tagSuffix | default "") -}}
+{{- $onePerNode := include "spatiumddi.onePerNodeLabel" $root -}}
 {{- $newer := false -}}
+{{- $demoted := false -}}
 {{- $blocked := false -}}
-{{- if regexMatch $release $ours -}}
-  {{- $items := .replicaSets -}}
-  {{- if not (hasKey . "replicaSets") -}}
-    {{- $items = get (default (dict) (lookup "apps/v1" "ReplicaSet" $root.Release.Namespace "")) "items" -}}
-  {{- end -}}
-  {{- range $rs := (default (list) $items) -}}
-    {{- $owned := false -}}
-    {{- range $ref := (default (list) (dig "metadata" "ownerReferences" (list) $rs)) -}}
-      {{- if and (eq (toString $ref.kind) "Deployment") (eq (toString $ref.name) (toString $.deployment)) -}}
-        {{- $owned = true -}}
-      {{- end -}}
+{{- $items := .replicaSets -}}
+{{- if not (hasKey . "replicaSets") -}}
+  {{- $items = get (default (dict) (lookup "apps/v1" "ReplicaSet" $root.Release.Namespace "")) "items" -}}
+{{- end -}}
+{{- range $rs := (default (list) $items) -}}
+  {{- $owned := false -}}
+  {{- range $ref := (default (list) (dig "metadata" "ownerReferences" (list) $rs)) -}}
+    {{- if and (eq (toString $ref.kind) "Deployment") (eq (toString $ref.name) (toString $.deployment)) -}}
+      {{- $owned = true -}}
     {{- end -}}
-    {{- if and $owned (gt (int (dig "status" "replicas" 0 $rs)) 0) -}}
-      {{- $podSpec := dig "spec" "template" "spec" (dict) $rs -}}
-      {{- if dig "affinity" "podAntiAffinity" "requiredDuringSchedulingIgnoredDuringExecution" (list) $podSpec -}}
+  {{- end -}}
+  {{- if and $owned (gt (int (dig "status" "replicas" 0 $rs)) 0) -}}
+    {{- $podSpec := dig "spec" "template" "spec" (dict) $rs -}}
+    {{- $severalNodes := false -}}
+    {{- range $term := (default (list) (dig "affinity" "podAntiAffinity" "requiredDuringSchedulingIgnoredDuringExecution" (list) $podSpec)) -}}
+      {{- if hasKey (dig "labelSelector" "matchLabels" (dict) $term) $onePerNode -}}
+        {{- $severalNodes = true -}}
+      {{- else -}}
         {{- $blocked = true -}}
       {{- end -}}
-      {{- range $c := (default (list) $podSpec.containers) -}}
-        {{- if eq (toString $c.name) (toString $.container) -}}
-          {{- $tag := last (splitList ":" (last (splitList "/" (toString $c.image)))) -}}
-          {{- if and (regexMatch $release $tag) (gt ((semver $tag).Compare (semver $ours)) 0) -}}
-            {{- $newer = true -}}
-          {{- end -}}
+    {{- end -}}
+    {{- range $c := (default (list) $podSpec.containers) -}}
+      {{- if eq (toString $c.name) (toString $.container) -}}
+        {{- $tag := last (splitList ":" (last (splitList "/" (toString $c.image)))) -}}
+        {{- if and $oursIsRelease (regexMatch $release $tag) (gt ((semver $tag).Compare (semver $ours)) 0) -}}
+          {{- $newer = true -}}
+        {{- end -}}
+        {{- if and $severalNodes (eq $tag $oursOnTheImage) -}}
+          {{- $demoted = true -}}
         {{- end -}}
       {{- end -}}
     {{- end -}}
   {{- end -}}
 {{- end -}}
-{{- if and $newer (not $blocked) }}true{{ end -}}
+{{- if and (or $newer $demoted) (not $blocked) }}true{{ end -}}
+{{- end -}}
+
+{{/*
+The label of the pods that keep to one per node among themselves (#5582; see
+``onePerNode`` at spatiumddi.podAntiAffinity). spatiumddi.onePerNodePodLabels
+puts it on a pod template, in the renders whose term names it.
+*/}}
+{{- define "spatiumddi.onePerNodeLabel" -}}
+spatiumddi.org/one-per-node
+{{- end -}}
+
+{{- define "spatiumddi.onePerNodePodLabels" -}}
+{{- if and (eq (default "soft" .mode) "hard") (gt (int .replicas) 1) -}}
+{{ include "spatiumddi.onePerNodeLabel" . }}: "true"
+{{- end -}}
 {{- end -}}
 
 {{- define "spatiumddi.podAntiAffinity" -}}
@@ -292,7 +352,11 @@ or "latest" is an unknown version, never an older one (core/versions.py).
 {{- $affinity := deepCopy (default (dict) .override) -}}
 {{- $spread := or (gt (int .replicas) 1) (get . "hostNetwork") -}}
 {{- if and $spread (ne $mode "none") (not (hasKey $affinity "podAntiAffinity")) -}}
-  {{- $selector := dict "matchLabels" (include "spatiumddi.componentSelectorLabels" . | fromYaml) -}}
+  {{- $labels := include "spatiumddi.componentSelectorLabels" . | fromYaml -}}
+  {{- if get . "onePerNode" -}}
+    {{- $labels = merge $labels (include "spatiumddi.onePerNodePodLabels" . | fromYaml) -}}
+  {{- end -}}
+  {{- $selector := dict "matchLabels" $labels -}}
   {{- $term := dict "labelSelector" $selector "topologyKey" "kubernetes.io/hostname" -}}
   {{- if eq $mode "hard" -}}
     {{- $_ := set $affinity "podAntiAffinity" (dict "requiredDuringSchedulingIgnoredDuringExecution" (list $term)) -}}

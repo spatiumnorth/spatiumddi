@@ -64,7 +64,13 @@
 #                      and a scratch-chart pass over the helper itself: a
 #                      ROLLBACK at one replica surges first, so the newer
 #                      release keeps serving (#3780; ``lookup`` decides it,
-#                      which ``helm template`` cannot answer).
+#                      which ``helm template`` cannot answer), and so does the
+#                      render that demotes the api to one node (#5582).
+#   demote-placement — dedicated pass over the appliance renders at one replica
+#                      and at three, with a negative control: the api pod a
+#                      demote leaves behind must not keep its successor off the
+#                      only node, while the several-node pods still keep to one
+#                      per node (#5582).
 #   hpa-replicas     — every render, plus --require passes, a control and
 #                      negative controls: a workload an autoscaler scales
 #                      renders no ``spec.replicas`` (#3111), while the
@@ -568,7 +574,9 @@ done
 # renders above therefore retire first, and must). So the helper is rendered
 # here in a scratch chart against given ReplicaSets, one Deployment per case,
 # and each case's strategy is checked against the expected one.
-echo "── rollback keeps the newer release serving at one replica (umbrella helpers, #3780)"
+# #5582 — so does a demote from several nodes to one: the live pod's term names
+# the one-per-node label, which the one-node pod does not carry.
+echo "── a rollback and a demote keep the old pod serving at one replica (umbrella helpers, #3780, #5582)"
 RB_CHART="$OUT/rollback-strategy-chart"
 rm -rf "$RB_CHART"
 mkdir -p "$RB_CHART/templates"
@@ -589,7 +597,7 @@ metadata:
   labels:
     expect: {{ $c.expect }}
 spec:
-  {{- $root := dict "Values" (dict "image" (dict "tag" $c.ours)) "Chart" $.Chart "Release" $.Release }}
+  {{- $root := dict "Values" (dict "image" (dict "tag" $c.ours "tagSuffix" (default "" $c.suffix))) "Chart" $.Chart "Release" $.Release }}
   {{- include "spatiumddi.deploymentStrategy" (dict "mode" (default "hard" $c.mode) "replicas" (default 1 $c.replicas) "root" $root "deployment" "x-api" "container" "api" "replicaSets" (default (list) $c.rs)) | nindent 2 }}
 {{- end }}
 EOF
@@ -751,6 +759,83 @@ cases:
     rs:
       - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 1, readyReplicas: 1},
          spec: {template: {spec: {containers: [{name: api, image: "o/spatiumddi-api:1.0.0-rc.1"}]}}}}
+  # #5582 — the several-node render's pod, as a demote to one node finds it.
+  - name: demote-keeps-the-old-pod
+    expect: surge
+    ours: 1.2.0
+    rs:
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 3, readyReplicas: 1},
+         spec: {template: {spec: {affinity: &one_per_node {podAntiAffinity: {requiredDuringSchedulingIgnoredDuringExecution: [
+                                    {topologyKey: kubernetes.io/hostname, labelSelector: {matchLabels: {app.kubernetes.io/component: api, spatiumddi.org/one-per-node: "true"}}}]}},
+                                  containers: [{name: api, image: "o/spatiumddi-api:1.2.0"}]}}}}
+  - name: demote-of-a-nightly-build
+    expect: surge
+    ours: 0.0.0-nightly-20261216
+    rs:
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 1, readyReplicas: 1},
+         spec: {template: {spec: {affinity: *one_per_node, containers: [{name: api, image: "reg:5000/o/spatiumddi-api:0.0.0-nightly-20261216"}]}}}}
+  - name: demote-of-a-suffixed-image
+    expect: surge
+    ours: 1.2.0
+    suffix: -ubi
+    rs:
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 1, readyReplicas: 1},
+         spec: {template: {spec: {affinity: *one_per_node, containers: [{name: api, image: "o/spatiumddi-api:1.2.0-ubi"}]}}}}
+  - name: demote-later-render-new-pod-not-ready
+    expect: surge
+    ours: 1.2.0
+    rs:
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 1},
+         spec: {template: {spec: {containers: [{name: api, image: "o/spatiumddi-api:1.2.0"}]}}}}
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 1, readyReplicas: 1},
+         spec: {template: {spec: {affinity: *one_per_node, containers: [{name: api, image: "o/spatiumddi-api:1.2.0"}]}}}}
+  - name: demote-complete-one-node-pod-serving
+    expect: retire
+    ours: 1.2.0
+    rs:
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 1, readyReplicas: 1},
+         spec: {template: {spec: {containers: [{name: api, image: "o/spatiumddi-api:1.2.0"}]}}}}
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 0},
+         spec: {template: {spec: {affinity: *one_per_node, containers: [{name: api, image: "o/spatiumddi-api:1.2.0"}]}}}}
+  # A second pod needs room on the node. An upgrade must not wait for it, so it
+  # retires first over a demote that never got that room.
+  - name: upgrade-over-a-demote-that-never-finished
+    expect: retire
+    ours: 1.2.1
+    rs:
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 1, readyReplicas: 1},
+         spec: {template: {spec: {affinity: *one_per_node, containers: [{name: api, image: "o/spatiumddi-api:1.2.0"}]}}}}
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 1},
+         spec: {template: {spec: {containers: [{name: api, image: "o/spatiumddi-api:1.2.0"}]}}}}
+  - name: demote-while-an-older-charts-pod-is-left
+    expect: retire
+    ours: 1.2.0
+    rs:
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 1, readyReplicas: 1},
+         spec: {template: {spec: {affinity: *one_per_node, containers: [{name: api, image: "o/spatiumddi-api:1.2.0"}]}}}}
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 1, readyReplicas: 1},
+         spec: {template: {spec: {affinity: {podAntiAffinity: {requiredDuringSchedulingIgnoredDuringExecution: [
+                                    {topologyKey: kubernetes.io/hostname, labelSelector: {matchLabels: {app.kubernetes.io/component: api}}}]}},
+                                  containers: [{name: api, image: "o/spatiumddi-api:1.2.0"}]}}}}
+  - name: several-nodes-still-retire-first
+    expect: retire
+    ours: 1.2.0
+    replicas: 3
+    rs:
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 3, readyReplicas: 3},
+         spec: {template: {spec: {affinity: *one_per_node, containers: [{name: api, image: "o/spatiumddi-api:1.2.0"}]}}}}
+  - name: several-node-pod-of-another-deployment
+    expect: retire
+    ours: 1.2.0
+    rs:
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-worker}]}, status: {replicas: 1, readyReplicas: 1},
+         spec: {template: {spec: {affinity: *one_per_node, containers: [{name: api, image: "o/spatiumddi-api:1.2.0"}]}}}}
+  - name: rollback-over-a-newer-several-node-pod
+    expect: surge
+    ours: 1.2.0
+    rs:
+      - {metadata: {ownerReferences: [{kind: Deployment, name: x-api}]}, status: {replicas: 1, readyReplicas: 1},
+         spec: {template: {spec: {affinity: *one_per_node, containers: [{name: api, image: "o/spatiumddi-api:1.2.1"}]}}}}
   - name: empty-lookup-hard-retires
     expect: retire
     ours: 1.0.0
@@ -781,7 +866,7 @@ for doc in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")):
 if seen == 0:
     print("   FAIL: the #3780 case render produced no Deployment", file=sys.stderr)
     bad += 1
-print(f"   {seen - bad}/{seen} rollback-strategy cases hold")
+print(f"   {seen - bad}/{seen} rollback and demote strategy cases hold")
 sys.exit(1 if bad else 0)
 EOF
 else
@@ -1012,6 +1097,25 @@ PYEOF
     failures=$((failures + 1))
 else
     echo "   ok: a frontend template that differs refused"
+fi
+# #5582 — a demote to one node replaces the several-node api pod that is left
+# with the one-node render's, on the one node there is. The old pod can serve
+# until the new one is ready only if its required term does not select it.
+echo "── the api pod a demote leaves lets its successor in (umbrella, #5582)"
+python3 "$ROOT/.github/scripts/chart-demote-placement.py" --component api \
+    "$OUT/umbrella-appliance-promote-1.yaml" "$OUT/umbrella-appliance-promote-3.yaml" \
+    || failures=$((failures + 1))
+# Negative control: the worker keeps the component-wide term (its rollout
+# retires first), which does select the one-node pod, so the guard must refuse
+# it, or it could be passing on renders it cannot read.
+echo "── negative control: a term that selects the one-node pod must fail"
+if python3 "$ROOT/.github/scripts/chart-demote-placement.py" --component worker \
+    "$OUT/umbrella-appliance-promote-1.yaml" "$OUT/umbrella-appliance-promote-3.yaml" \
+    >/dev/null 2>&1; then
+    echo "   FAIL: chart-demote-placement.py passed a term that selects the one-node pod" >&2
+    failures=$((failures + 1))
+else
+    echo "   ok: a term that selects the one-node pod refused"
 fi
 # #1826 — the appliance's shared env, as firstboot writes it. Rendered with
 # the mirror on so its URL / secret are in the set too.
