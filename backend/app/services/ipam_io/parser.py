@@ -25,6 +25,7 @@ from fastapi import HTTPException, status
 from app.services.csv_text import CSVReadError, read_csv_table
 from app.services.ipam_io.export import (
     ADDRESS_COMPUTED_COLUMNS,
+    CUSTOM_FIELD_PREFIX,
     SUBNET_COMPUTED_COLUMNS,
     unescape_cell,
 )
@@ -40,6 +41,11 @@ class ParsedPayload:
     addresses: list[dict[str, Any]] = field(default_factory=list)
     # Exporter-computed columns seen and ignored (#4289), for a preview note.
     skipped_columns: set[str] = field(default_factory=set)
+    # One message per header that names the same column twice in a CSV / XLSX
+    # table (#5617). Each cell lands under one key, so the second would
+    # silently overwrite the first; the preview names it and the commit
+    # refuses the file.
+    duplicate_headers: list[str] = field(default_factory=list)
 
 
 _KNOWN_SUBNET_COLUMNS = {
@@ -108,7 +114,11 @@ def _row_to_subnet(
         # ``'-x`` is the operator's own text (#4448).
         if unescape:
             value = unescape_cell(value)
-        if _norm_header(key) in SUBNET_COMPUTED_COLUMNS:
+        if _is_prefixed_custom_field(key):
+            # The exporter's name for a custom field that shares a built-in
+            # column's name (#5617).
+            custom[key[len(CUSTOM_FIELD_PREFIX) :].strip()] = value
+        elif _norm_header(key) in SUBNET_COMPUTED_COLUMNS:
             if skipped is not None:
                 skipped.add(_norm_header(key))
         elif norm == "tags":
@@ -132,6 +142,40 @@ def _row_to_subnet(
         out["vlan_id"] = _coerce_int(out["vlan_id"])
     if "vxlan_id" in out:
         out["vxlan_id"] = _coerce_int(out["vxlan_id"])
+    return out
+
+
+def _is_prefixed_custom_field(key: str) -> bool:
+    """``cf:<name>``: a custom field column the exporter prefixed (#5617)."""
+    return key[: len(CUSTOM_FIELD_PREFIX)].lower() == CUSTOM_FIELD_PREFIX and bool(
+        key[len(CUSTOM_FIELD_PREFIX) :].strip()
+    )
+
+
+def _duplicate_headers(headers: list[str], where: str) -> list[str]:
+    """A message for each header (compared as the importer reads it) that
+    appears more than once in ``headers`` (#5617)."""
+    first: dict[str, str] = {}
+    reported: set[str] = set()
+    out: list[str] = []
+    for h in headers:
+        if not h or not h.strip():
+            continue
+        norm = _norm_header(h)
+        if norm not in first:
+            first[norm] = h.strip()
+        elif norm not in reported:
+            reported.add(norm)
+            out.append(
+                f"{where}: column '{first[norm]}' appears more than once; the importer "
+                "cannot tell which one to read. Rename or remove one of them"
+                + (
+                    f" (a custom field named '{norm}' is exported as "
+                    f"'{CUSTOM_FIELD_PREFIX}{norm}')"
+                    if norm in ("tags", "status")
+                    else ""
+                )
+            )
     return out
 
 
@@ -201,7 +245,9 @@ def _row_to_address(
         # ``'-x`` is the operator's own text (#4448).
         if unescape:
             value = unescape_cell(value)
-        if norm in ADDRESS_COMPUTED_COLUMNS:
+        if _is_prefixed_custom_field(key):
+            custom[key[len(CUSTOM_FIELD_PREFIX) :].strip()] = value
+        elif norm in ADDRESS_COMPUTED_COLUMNS:
             if skipped is not None:
                 skipped.add(norm)
         elif norm in ("ip", "ip_address"):
@@ -252,6 +298,7 @@ def parse_csv(data: bytes) -> ParsedPayload:
         ) from exc
     payload = ParsedPayload()
     is_addresses = _csv_is_address_payload(table.fieldnames)
+    payload.duplicate_headers = _duplicate_headers(table.fieldnames, "CSV header")
     for row in table.rows:
         if not any((v or "").strip() for v in row.values() if isinstance(v, str)):
             continue
@@ -358,7 +405,7 @@ def parse_xlsx(data: bytes) -> ParsedPayload:
 
     payload = ParsedPayload()
 
-    def _sheet_rows(sheet_name: str) -> list[dict[str, Any]]:
+    def _sheet_rows(sheet_name: str, *, track: bool = True) -> list[dict[str, Any]]:
         if sheet_name not in wb.sheetnames:
             return []
         ws = wb[sheet_name]
@@ -368,6 +415,10 @@ def parse_xlsx(data: bytes) -> ParsedPayload:
         except StopIteration:
             return []
         headers = [str(h).strip() if h is not None else "" for h in header]
+        if track:
+            payload.duplicate_headers.extend(
+                _duplicate_headers(headers, f"sheet '{sheet_name}' header")
+            )
         out: list[dict[str, Any]] = []
         for n, raw in enumerate(rows, 1):
             if n > MAX_SHEET_ROWS:
@@ -420,7 +471,7 @@ def parse_xlsx(data: bytes) -> ParsedPayload:
             payload.addresses.append(_row_to_address(row, payload.skipped_columns))
 
     for key in ("spaces", "blocks"):
-        for row in _sheet_rows(key):
+        for row in _sheet_rows(key, track=False):
             getattr(payload, key).append(dict(row))
 
     wb.close()
