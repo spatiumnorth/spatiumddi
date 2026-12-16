@@ -492,6 +492,7 @@ Every open issue is on the public org project **[SpatiumDDI](https://github.com/
 | Where it was found | label | `source:qa` (the ddi-pg proving ground) · `source:academy` (building the Academy course) · `source:community` |
 | State | project field **Status** | Triage → Backlog or Todo → In progress → In review → Done. The project's workflows move most of these |
 | Kind and area | issue type and `area:*` / `theme:*` labels | the existing taxonomy |
+| Size of the fix | label `effort:*` (bugs and tasks) | `effort:xs` one file, fix named or obvious · `effort:s` a few files in one area plus a test · `effort:m` backend and frontend, several modules, a migration or a design choice · `effort:l` appliance / HA / upgrade path / agent wire format, needs a walk or a rig, or the root cause is unknown. An estimate made at triage from the issue's text; pick the larger when in doubt |
 
 **PR milestones are automatic.** `.github/workflows/pr-milestone.yml` gives a PR the milestone its closing issues share, and at merge falls back to the next release (the lowest-versioned open milestone); it never changes one already set. A PR whose issues disagree, or one stacked on another branch (GitHub does not link its `Fixes #N`), gets the fallback.
 
