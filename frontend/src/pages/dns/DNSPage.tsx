@@ -11158,9 +11158,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
             placeholder="localhost, localnets"
           />
           <p className="text-xs text-muted-foreground">
-            Who may read answers out of the resolver cache (BIND9). The default
-            is localhost and localnets; allow-recursion above is what decides
-            who may ask for recursion.
+            Who may read answers out of the resolver cache (BIND9). Left at the
+            default (localhost, localnets) nothing is written and BIND applies
+            the allow-recursion list above to the cache; only a different list
+            here is written and replaces it.
           </p>
         </Field>
         <Field label="blackhole (comma-separated CIDRs / ACL names)">
