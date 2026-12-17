@@ -2877,8 +2877,9 @@ function DnssecCard({
             ) : (
               <>
                 Zone is <span className="font-medium">unsigned</span>. Sign to
-                generate KSK + ZSK and publish DS records to the parent
-                registrar. BIND9 (inline-signing) + PowerDNS.
+                generate the signing keys (a single CSK on BIND&rsquo;s default
+                policy, a KSK + ZSK pair on a custom one) and publish DS records
+                to the parent registrar. BIND9 (inline-signing) + PowerDNS.
               </>
             )}
           </div>
