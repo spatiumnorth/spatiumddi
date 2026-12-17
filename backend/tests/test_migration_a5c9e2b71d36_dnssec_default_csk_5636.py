@@ -91,6 +91,7 @@ async def test_downgrade_restores_the_seed(conn: AsyncConnection) -> None:
     await _seed(conn)
     before = (await _rows(conn))["default"]
     await conn.run_sync(lambda c: _run(c, "upgrade"))
+    assert (await _rows(conn))["default"] != before  # the upgrade really moved it
     await conn.run_sync(lambda c: _run(c, "downgrade"))
     rows = await _rows(conn)
     assert rows["default"] == before
