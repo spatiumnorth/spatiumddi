@@ -159,16 +159,29 @@ describe("DHCPSubnetPanel write controls (#1155)", () => {
     );
     expect(button(/Add Pool/).disabled).toBe(true);
     // The icon buttons carry the reason as their tooltip while denied (and
-    // keep their action as the name, #3395): edit + delete scope and pool.
+    // keep their action as the name, #3395): edit + delete scope and pool,
+    // and Suggest a range (#5767).
     const denied = screen
       .getAllByTitle(
         /^Requires (write|delete) permission on DHCP (scopes|pools)$/,
       )
       .filter((el) => el.hasAttribute("aria-label")) as HTMLButtonElement[];
-    expect(denied).toHaveLength(4);
+    expect(denied).toHaveLength(5);
     expect(denied.every((b) => b.disabled)).toBe(true);
     const toggle = screen.getByRole("checkbox", { name: /Enabled/ });
     expect((toggle as HTMLInputElement).disabled).toBe(true);
+  });
+
+  it("disables Suggest a range for a Viewer, as Edit pool is (#5767)", async () => {
+    await openPanel(grants(["read", "*"]));
+    const b = button("Suggest a range");
+    expect(b.disabled).toBe(true);
+    expect(b.title).toBe("Requires write permission on DHCP pools");
+  });
+
+  it("leaves Suggest a range open to a user who may write pools (#5767)", async () => {
+    await openPanel(grants(["read", "*"], ["write", "dhcp_pool"]));
+    expect(button("Suggest a range").disabled).toBe(false);
   });
 
   it("offers an operator who may write but not delete exactly the writes", async () => {
