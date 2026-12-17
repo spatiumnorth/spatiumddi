@@ -235,6 +235,25 @@ function DecisionModal({
     },
   });
 
+  // What approving does NOW (#5657): the single GET re-runs the preview, so a
+  // row whose target is gone reads as refused, with the reason. Hold Approve
+  // until it answers; Reject stays (as the Requests dialog does, #5141).
+  const recheck = useQuery({
+    queryKey: ["change-request-recheck", cr.id],
+    queryFn: () => changeRequestsApi.get(cr.id),
+    enabled: mode === "approve" && cr.state === "pending",
+    staleTime: 0,
+    gcTime: 0,
+  });
+  const rechecking = mode === "approve" && recheck.isLoading;
+  const refusal =
+    mode === "approve" &&
+    recheck.data &&
+    recheck.data.state === "pending" &&
+    !recheck.data.can_approve
+      ? (recheck.data.approve_blocked_reason ?? "You cannot approve this")
+      : null;
+
   const title =
     mode === "approve" ? "Approve change request" : "Reject change request";
 
@@ -299,6 +318,21 @@ function DecisionModal({
           </label>
         )}
 
+        {rechecking && (
+          <p className="text-xs text-muted-foreground">
+            Checking what approving does now…
+          </p>
+        )}
+        {refusal && (
+          <p
+            role="alert"
+            className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1.5 text-xs text-rose-600 dark:text-rose-400"
+          >
+            This can no longer be approved: {plainText(refusal)} Reject it; the
+            requester can cancel it and submit it again.
+          </p>
+        )}
+
         {error && <FormError>{error}</FormError>}
 
         <div className="flex justify-end gap-2">
@@ -308,7 +342,13 @@ function DecisionModal({
           <HeaderButton
             variant={mode === "approve" ? "primary" : "destructive"}
             icon={mode === "approve" ? Check : ThumbsDown}
-            disabled={!confirmed || mutation.isPending || failed}
+            disabled={
+              !confirmed ||
+              mutation.isPending ||
+              failed ||
+              rechecking ||
+              refusal !== null
+            }
             onClick={() => {
               setError(null);
               mutation.mutate();
@@ -358,6 +398,13 @@ function RequestRow({
   });
   const checking = needsDriftCheck && drift.isPending;
   const driftReason = drift.data?.approve_blocked_reason ?? "";
+  // Any other refusal the row's own read reports (#5657): the target is gone.
+  const otherRefusal =
+    drift.data && !drift.data.can_approve && drift.data.state === "pending"
+      ? driftReason.startsWith(SCOPE_CHANGED_PREFIX)
+        ? ""
+        : driftReason || "You cannot approve this"
+      : "";
   const scopeChanged =
     scopeChangedHere ||
     (cr.approve_blocked_reason ?? "").startsWith(SCOPE_CHANGED_PREFIX) ||
@@ -376,6 +423,12 @@ function RequestRow({
         {cr.error && (
           <div className="mt-1 text-[11px] text-destructive break-words">
             {cr.error}
+          </div>
+        )}
+        {isPending && otherRefusal && !scopeChanged && (
+          <div className="mt-1 text-[11px] text-destructive break-words">
+            {plainText(otherRefusal)} Reject it; the requester can cancel it and
+            submit it again.
           </div>
         )}
         {isPending && scopeChanged && (
@@ -414,16 +467,23 @@ function RequestRow({
                 <HeaderButton
                   variant="primary"
                   icon={Check}
-                  disabled={!cr.can_approve || scopeChanged || checking}
+                  disabled={
+                    !cr.can_approve ||
+                    scopeChanged ||
+                    checking ||
+                    otherRefusal !== ""
+                  }
                   title={
                     scopeChanged
                       ? SCOPE_CHANGED_NOTE
-                      : checking
-                        ? "Checking whether the change's scope still matches…"
-                        : cr.can_approve
-                          ? undefined
-                          : (cr.approve_blocked_reason ??
-                            "You cannot approve this")
+                      : otherRefusal
+                        ? otherRefusal
+                        : checking
+                          ? "Checking whether the change's scope still matches…"
+                          : cr.can_approve
+                            ? undefined
+                            : (cr.approve_blocked_reason ??
+                              "You cannot approve this")
                   }
                   onClick={() => onDecide(cr, "approve")}
                 >
