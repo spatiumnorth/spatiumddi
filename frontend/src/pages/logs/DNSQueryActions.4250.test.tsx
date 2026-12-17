@@ -330,6 +330,20 @@ describe("Block domain", () => {
 });
 
 describe("Allow domain", () => {
+  it("draws no Blocked by line and offers no Allow for a driver that renders no lists (#5778)", async () => {
+    api.match.mockResolvedValue({
+      ...none,
+      effective: "blocked",
+      matches: [hit()],
+    });
+    show(row(), source({ driver: "powerdns" }));
+    await waitFor(() => expect(api.match).toHaveBeenCalled());
+    await new Promise((r) => setTimeout(r, 50));
+    expect(screen.getByRole("button", { name: /Block domain…/ })).toBeTruthy();
+    expect(screen.queryByTestId("blocked-by")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Allow domain…/ })).toBeNull();
+  });
+
   it("replaces Block for a blocked name, says by which list, and adds an exception", async () => {
     api.match.mockResolvedValue({
       ...none,

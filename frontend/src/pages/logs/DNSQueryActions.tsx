@@ -60,7 +60,7 @@ export function BlockedByLine({ triage }: { triage: Triage }) {
       </span>
     );
   }
-  if (!match) return null;
+  if (!match || !triage.rendersLists) return null;
   const live = match.matches.filter((m) => m.applies_here);
   const hit = live.find((m) => !m.excepted);
   if (match.effective === "blocked" && hit) {
