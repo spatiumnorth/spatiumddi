@@ -30,10 +30,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.drivers.dns import blocklist_capable
 from app.models.dns import (
     DNSBlockList,
     DNSBlockListEntry,
     DNSBlockListException,
+    DNSServer,
 )
 
 __all__ = ["BlocklistMatch", "ExceptionMatch", "MatchResult", "match_domain", "normalize_domain"]
@@ -137,10 +139,20 @@ async def match_domain(
         )
     ).all()
 
+    # A group none of whose servers renders blocking lists (PowerDNS, Windows,
+    # agentless Technitium, cloud) or that has no server blocks nothing, the
+    # same rule as a list's ``unapplied_warning`` (#5778).
+    group_renders = False
+    if group_id is not None:
+        drivers = (
+            await db.execute(select(DNSServer.driver).where(DNSServer.group_id == group_id))
+        ).scalars()
+        group_renders = any(blocklist_capable(d) for d in drivers)
+
     def applies(bl: DNSBlockList) -> bool:
         if not bl.enabled:
             return False
-        if group_id is not None and any(g.id == group_id for g in bl.server_groups):
+        if group_renders and any(g.id == group_id for g in bl.server_groups):
             return True
         return view_id is not None and any(v.id == view_id for v in bl.views)
 
