@@ -3953,6 +3953,9 @@ export function DHCPPage() {
         )}
         {selection?.type === "server" && effectiveServer && (
           <ServerDetailView
+            // One view per server: its tab is read once at mount, and a
+            // tab the next server does not draw would leave none current (#5647).
+            key={effectiveServer.id}
             server={effectiveServer}
             group={liveGroup}
             onEdit={() => setEditServer(effectiveServer)}
