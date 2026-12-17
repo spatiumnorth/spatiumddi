@@ -397,6 +397,9 @@ function RequestRow({
     gcTime: 0,
   });
   const checking = needsDriftCheck && drift.isPending;
+  // The check itself failed (a 5xx, a dropped connection): say so and hold
+  // Approve rather than offer it as if the scope still matched (#5642).
+  const checkFailed = needsDriftCheck && drift.isError;
   const driftReason = drift.data?.approve_blocked_reason ?? "";
   // Any other refusal the row's own read reports (#5657): the target is gone.
   const otherRefusal =
@@ -429,6 +432,22 @@ function RequestRow({
           <div className="mt-1 text-[11px] text-destructive break-words">
             {plainText(otherRefusal)} Reject it; the requester can cancel it and
             submit it again.
+          </div>
+        )}
+        {isPending && checkFailed && (
+          <div
+            role="alert"
+            className="mt-1 text-[11px] text-destructive break-words"
+          >
+            Couldn't check whether the change's scope still matches, so Approve
+            is held.{" "}
+            <button
+              type="button"
+              className="underline"
+              onClick={() => void drift.refetch()}
+            >
+              Retry
+            </button>
           </div>
         )}
         {isPending && scopeChanged && (
@@ -471,6 +490,7 @@ function RequestRow({
                     !cr.can_approve ||
                     scopeChanged ||
                     checking ||
+                    checkFailed ||
                     otherRefusal !== ""
                   }
                   title={
@@ -480,10 +500,12 @@ function RequestRow({
                         ? otherRefusal
                         : checking
                           ? "Checking whether the change's scope still matches…"
-                          : cr.can_approve
-                            ? undefined
-                            : (cr.approve_blocked_reason ??
-                              "You cannot approve this")
+                          : checkFailed
+                            ? "Couldn't check whether the change's scope still matches"
+                            : cr.can_approve
+                              ? undefined
+                              : (cr.approve_blocked_reason ??
+                                "You cannot approve this")
                   }
                   onClick={() => onDecide(cr, "approve")}
                 >
