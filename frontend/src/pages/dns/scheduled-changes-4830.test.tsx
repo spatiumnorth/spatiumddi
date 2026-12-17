@@ -230,4 +230,33 @@ describe("scheduled changes list", () => {
       screen.queryByRole("button", { name: "Schedule change" }),
     ).toBeNull();
   });
+
+  it.each([
+    [
+      false,
+      "No changes scheduled. Scheduling a change needs write permission on DNS records.",
+    ],
+    [
+      true,
+      "No changes scheduled. Use a record's menu to schedule an update or deactivation, or Schedule change to activate a new record.",
+    ],
+  ])(
+    "words the empty line by the write gate (#5769), write=%s",
+    async (w, want) => {
+      list.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 100 });
+      render(
+        wrap(
+          <ScheduledChangesPanel
+            groupId="g"
+            zoneId="z"
+            canWrite={w}
+            onSchedule={() => {}}
+          />,
+        ),
+      );
+      await screen.findByText(/No changes scheduled\./);
+      expect(document.body.textContent).toContain(want);
+      if (!w) expect(document.body.textContent).not.toContain("record's menu");
+    },
+  );
 });

@@ -277,8 +277,10 @@ export function ScheduledChangesPanel({
       )}
       {data && items.length === 0 && (
         <p className="px-5 pb-3 text-sm text-muted-foreground">
-          No changes scheduled. Use a record's menu to schedule an update or
-          deactivation, or Schedule change to activate a new record.
+          No changes scheduled.{" "}
+          {canWrite
+            ? "Use a record's menu to schedule an update or deactivation, or Schedule change to activate a new record."
+            : "Scheduling a change needs write permission on DNS records."}
         </p>
       )}
       {items.length > 0 && (
