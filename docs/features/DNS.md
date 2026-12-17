@@ -720,8 +720,11 @@ stores only the *public* state it reports back (DS rrset + per-key status),
 so there is no private-key custody.
 
 - **Policies** are managed at **DNS → DNSSEC Policies** (`/dns/dnssec-policies`).
-  A built-in `default` policy (ECDSAP256SHA256, NSEC, unlimited KSK +
-  90-day auto-rolled ZSK) is seeded and read-only.
+  A built-in `default` policy is seeded and read-only. It is BIND's own
+  `default`: ECDSAP256SHA256, NSEC, one combined signing key (CSK) with an
+  unlimited lifetime — no separate KSK / ZSK and no rollover. (The stored
+  0 / 90-day lifetime columns on that row are never sent to BIND; the page
+  draws it as "CSK, unlimited".)
 - **Sign a zone** from its DNSSEC card (`POST .../dnssec/sign` with an
   optional `policy_id` — null ⇒ `default`). Signing is **config-driven**:
   flipping `dnssec_enabled` (+ policy) reshapes the agent ConfigBundle, the
