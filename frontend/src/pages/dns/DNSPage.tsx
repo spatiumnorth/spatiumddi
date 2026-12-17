@@ -10328,12 +10328,14 @@ export function OptionsTab({ groupId }: { groupId: string }) {
         {dnssecYesLocked && (
           <p className="text-xs text-muted-foreground">
             &quot;yes&quot; needs a trust anchor first: BIND 9.20 will not load
-            it without one. Add an anchor below, or use &quot;auto&quot;
-            (BIND&apos;s built-in root key). A root (&quot;.&quot;) anchor must
-            be initial-key (is_initial_key: true, the default): a static root
-            anchor is refused, because BIND will not load it beside
-            &quot;auto&quot; and it stops validating at the next root key
-            rollover.
+            it without one.{" "}
+            {isSuperadmin
+              ? 'Add an anchor below, or use "auto" (BIND\'s built-in root key).'
+              : 'Adding one, or switching to "auto" (BIND\'s built-in root key), needs a superadmin.'}{" "}
+            A root (&quot;.&quot;) anchor must be initial-key (is_initial_key:
+            true, the default): a static root anchor is refused, because BIND
+            will not load it beside &quot;auto&quot; and it stops validating at
+            the next root key rollover.
           </p>
         )}
         <TrustAnchorEditor
