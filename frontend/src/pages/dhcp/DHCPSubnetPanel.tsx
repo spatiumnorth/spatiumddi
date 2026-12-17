@@ -154,6 +154,10 @@ function PoolRow({ pool, scope }: { pool: DHCPPool; scope: DHCPScope }) {
             className="rounded p-1 text-muted-foreground hover:text-foreground disabled:opacity-40"
             title="Suggest a range to extend or add to this pool"
             aria-label="Suggest a range"
+            {...permissionGate(
+              perms.can("write", "dhcp_pool"),
+              NEEDS_POOL_WRITE,
+            )}
           >
             <Lightbulb className="h-3.5 w-3.5" />
           </button>
