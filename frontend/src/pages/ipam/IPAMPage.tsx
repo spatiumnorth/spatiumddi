@@ -5086,6 +5086,8 @@ function ReconciliationModal({
 const NEEDS_SPACE_WRITE = "Requires write permission on IP spaces";
 const NEEDS_BLOCK_WRITE = "Requires write permission on IP blocks";
 const NEEDS_SUBNET_WRITE = "Requires write permission on subnets";
+const NEEDS_ADDRESS_READ_TO_EDIT =
+  "Opening an address's edit form needs read permission on IP addresses";
 const NEEDS_ADDRESS_WRITE =
   "Requires write permission on this subnet or on an address set in it";
 // A scan is started with write and watched with read: a role holding only
@@ -5659,6 +5661,19 @@ export function SubnetDetail({
   const subnetTypeWritable = perms.can("write", "subnet");
   const permitsWriteIp = (address: string): boolean =>
     subnetWritable || ipInWritableSet(address);
+
+  // The Edit dialog starts with a read of the address by id, which the server
+  // answers to a type-level ``ip_address`` read, or to a read scoped to this
+  // one subnet when the caller has no type-level subnet read (#5206, #3058).
+  // A type-level subnet read alone lists the rows but cannot open one (#5700),
+  // so the controls that open the dialog say which grant is missing instead.
+  const canReadAddressById =
+    perms.can("read", "ip_address") ||
+    (!perms.can("read", "subnet") && perms.can("read", "subnet", subnet.id));
+  const editFormGate = permissionGate(
+    canReadAddressById,
+    NEEDS_ADDRESS_READ_TO_EDIT,
+  );
 
   // The same for removing the row: delete on this subnet (type-level or
   // scoped to it, #5338), or a delete grant on an address set that contains
@@ -7851,6 +7866,7 @@ export function SubnetDetail({
                                         className="rounded p-1 text-muted-foreground hover:text-foreground"
                                         title={`Edit ${addr.address}`}
                                         aria-label={`Edit ${addr.address}`}
+                                        {...editFormGate}
                                       >
                                         <Pencil className="h-3.5 w-3.5" />
                                       </button>
@@ -7905,6 +7921,7 @@ export function SubnetDetail({
                                 <ContextMenuSeparator />
                                 <ContextMenuItem
                                   onSelect={() => setEditingAddress(addr)}
+                                  {...editFormGate}
                                 >
                                   Edit…
                                 </ContextMenuItem>
@@ -8130,6 +8147,7 @@ export function SubnetDetail({
               isReadOnly(viewingAddress.status)
             ) && permitsWriteIp(viewingAddress.address)
           }
+          editFormGate={editFormGate}
           onClose={() => setViewingAddress(null)}
           onEdit={() => {
             const a = viewingAddress;
