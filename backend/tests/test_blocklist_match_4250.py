@@ -323,3 +323,23 @@ async def test_find_blocklist_matches_tool_agrees_5778(db_session: AsyncSession)
     args = FindBlocklistMatchesArgs(domain="www.blocked.example.test", group_id=str(g.id))
     out = await find_blocklist_matches(db_session, None, args)  # type: ignore[arg-type]
     assert out["effective"] == "none"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("driver", "applies"), [("powerdns", False), ("bind9", True)])
+async def test_view_of_group_that_renders_no_blocklist_blocks_nothing_5778(
+    client: AsyncClient, db_session: AsyncSession, driver: str, applies: bool
+) -> None:
+    h = await _su(db_session)
+    g = await _group_with(db_session, driver)
+    view = DNSView(group_id=g.id, name="v5778")
+    db_session.add(view)
+    await db_session.flush()
+    bl = await _list(db_session, "v5778", view=view)
+    db_session.add(_entry(bl, "blocked.example.test", wildcard=True))
+    await db_session.commit()
+
+    body = await _get(client, h, domain="www.blocked.example.test", view_id=str(view.id))
+    assert body["effective"] == ("blocked" if applies else "none")
+    [m] = body["matches"]
+    assert m["applies_here"] is applies
