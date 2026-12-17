@@ -7,7 +7,7 @@
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 const perms = { is_superadmin: false };
@@ -46,14 +46,31 @@ async function renderPage() {
 describe("Tenants page New Tenant (#5768)", () => {
   it("is disabled, with the reason, for a user who is not a superadmin", async () => {
     perms.is_superadmin = false;
-    const b = await renderPage();
+    await renderPage();
+    // Wait for the permissions query, not a fixed number of ticks: two acts
+    // were not enough on a loaded CI runner.
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: /New Tenant/ }).title).toBe(
+        "Requires superadmin",
+      ),
+    );
+    const b = screen.getByRole("button", {
+      name: /New Tenant/,
+    }) as HTMLButtonElement;
     expect(b.disabled).toBe(true);
-    expect(b.title).toBe("Requires superadmin");
   });
 
   it("is enabled for a superadmin", async () => {
     perms.is_superadmin = true;
-    const b = await renderPage();
-    expect(b.disabled).toBe(false);
+    await renderPage();
+    await waitFor(() =>
+      expect(
+        (
+          screen.getByRole("button", {
+            name: /New Tenant/,
+          }) as HTMLButtonElement
+        ).disabled,
+      ).toBe(false),
+    );
   });
 });
