@@ -227,3 +227,19 @@ def test_the_charts_frontend_has_no_cpu_limit_and_keeps_its_request() -> None:
     assert "cpu" not in (resources.get("limits") or {}), resources
     assert resources["requests"]["cpu"] == "50m", resources
     assert resources["limits"]["memory"] == "128Mi", resources
+
+
+def test_the_raw_manifests_frontend_has_no_cpu_limit() -> None:
+    """#5807: k8s/base keeps step with the chart (docs/DEVELOPMENT.md)."""
+    path = VALUES.parent.parent.parent / "k8s" / "base" / "frontend.yaml"
+    deploy = next(
+        d
+        for d in yaml.safe_load_all(path.read_text(encoding="utf-8"))
+        if isinstance(d, dict) and d.get("kind") == "Deployment"
+    )
+    (container,) = [
+        c for c in deploy["spec"]["template"]["spec"]["containers"] if c["name"] == "frontend"
+    ]
+    resources = container["resources"]
+    assert "cpu" not in (resources.get("limits") or {}), resources
+    assert resources["requests"]["cpu"] == "50m", resources
