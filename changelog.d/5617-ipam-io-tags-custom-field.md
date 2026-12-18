@@ -1,3 +1,0 @@
-### Fixed
-
-- IPAM export and import ([#5617](https://github.com/spatiumnorth/spatiumddi/issues/5617), [#5616](https://github.com/spatiumnorth/spatiumddi/issues/5616)): a custom field named like a built-in column, such as `tags`, no longer overwrites that column in the CSV and XLSX exports (it is written as `cf:tags`, and the import reads that back as the custom field), so a round trip keeps both the real tags and the custom field. A file whose header names a column twice is now named in the import preview and refused at commit instead of silently reading the last one. A subnets file whose tags cell is not a JSON object is reported in the preview, as the address import already did, instead of only at commit.
