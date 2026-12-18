@@ -42,7 +42,7 @@ Default login: **`admin` / `admin`** (forced password change on first login).
 ## Prerequisites
 
 - Kubernetes 1.31+
-- Helm 3.8+ (needed for OCI)
+- Helm 3.8+ (needed for OCI). CI and the appliance use Helm 4, which is the tested version
 - A StorageClass supporting `ReadWriteOnce` (Postgres, Redis, and
   agent state all use PVCs)
 - Ingress controller or LoadBalancer for external access (optional)

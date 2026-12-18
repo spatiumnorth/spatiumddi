@@ -247,6 +247,11 @@ docker-compose.dev.yml
 # table mirrors the backend's, so editing that table must run it.
 frontend/src/lib/hostTimezones.ts
 
+# test_alembic_heads_script.py loads the forward-merge workflow's Alembic
+# head check (release-forward-merge.yml), which decides whether a merge of one
+# release branch into the next left two migration heads.
+.github/scripts/alembic_heads.py
+
 # test_grafana_dashboards.py (#4739) validates the shipped Grafana dashboard
 # JSON against the metric names backend/app registers, so editing one must run it.
 charts/spatiumddi/dashboards/

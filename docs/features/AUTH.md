@@ -136,7 +136,7 @@ unknown name, whose time also includes the round trips to the providers.
   user, as does the `list_users` copilot tool. No copilot tool revokes: that
   is a broad-blast-radius credential write. `backend/app/services/api_token_revocation.py`.
 - `admin` / `admin` is seeded on first start with `force_password_change=True`.
-  Reset the password from the CLI with the one-liner in the README.
+  Reset the password from the CLI with the one-liner in [Resetting the admin password](../TROUBLESHOOTING.md#resetting-the-admin-password).
 
 ### Sign-in throttles
 

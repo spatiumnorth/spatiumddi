@@ -130,9 +130,9 @@ its PSK for a rotating JWT, then long-polls forever. See
 > and onboard them with an **8-digit pairing code** from `/appliance →
 > Fleet → Pairing codes` — no hex key to copy. The agent's supervisor registers, the
 > operator approves it on `/appliance → Fleet`, and roles are assigned
-> from the UI. See the README's
-> ["Joining DNS / DHCP agents"](https://github.com/spatiumnorth/spatiumddi/blob/main/README.md#joining-dns--dhcp-agents)
-> section + [`APPLIANCE.md`](APPLIANCE.md).
+> from the UI. See
+> [Add DNS / DHCP nodes](APPLIANCE_INSTALL.md#5-add-dns--dhcp-nodes)
+> + [`APPLIANCE.md`](APPLIANCE.md).
 
 ---
 

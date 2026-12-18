@@ -2,7 +2,7 @@
 
 > **There are no Ansible playbooks and no systemd-native / `.deb` / `.rpm`
 > package install path in this repo today.** A "Bare metal / VM (Ansible)"
-> option appears as **📋 Planned** in the [README deployment table](https://github.com/spatiumnorth/spatiumddi/blob/main/README.md#deployment-options),
+> option is **planned**, as the [README deployment table](https://github.com/spatiumnorth/spatiumddi/blob/main/README.md#deployment-options) says,
 > but it is not implemented — do not expect playbooks under `ansible/` or
 > `playbooks/` (there are none). The single `GET /api/v1/ansible/inventory`
 > endpoint in the codebase is an Ansible **dynamic-inventory** source for

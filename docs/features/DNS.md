@@ -3990,3 +3990,37 @@ A zone in the Trash, a paused server, a server in maintenance or being removed,
 and a report older than 30 minutes are never evaluated (a silent agent is
 `server_unreachable`'s). Restoring the zone resumes evaluation; purging it
 deletes its rows and closes its alerts.
+
+## 25. Query-log detections — DNS threat analytics (#699)
+
+Four independent detections run over the query log SpatiumDDI already
+collects (§21 and [OBSERVABILITY.md](../OBSERVABILITY.md), the agent log viewer).
+There is no extra capture and no response inspection: the BIND9 query log
+records the question, never the answer. The module is
+`security.dns_threat`; its REST surface lives under `/api/v1/dns-threat/`.
+
+| Detection | What it looks for |
+|---|---|
+| **Tunneling** (iodine / dnscat2 / dnsteal) | Long, high-entropy labels, many unique subdomains under one parent domain, and an elevated TXT / NULL / CNAME ratio. |
+| **DGA** | A *crop* of implausible registrable names. Structurally the inverse of tunneling (many different parents, not many children under one), so it scores separately. |
+| **C2 beaconing** | Inter-arrival regularity. A callback on a timer barely varies, which almost nothing human-driven does. It catches a beacon using one short, ordinary name that scores zero on content. |
+| **RPZ hit attribution** | A single blocked lookup is not a problem, but a host generating thousands of them is an infected machine announcing itself. Per-hit rows are in §21.4. |
+
+Surfaces:
+
+- A **Threat** tab on the Logs page, and a card on the Security dashboard,
+  both deep-linked to the client IP.
+- An alert rule that fires from the detections (see
+  [OBSERVABILITY.md §9.1](../OBSERVABILITY.md#91-in-app-alerts-framework-native)).
+
+Two things to know before turning it on:
+
+- **It is default-off, because it reads the names clients look up.** The
+  module is enabled per install under Features & Integrations (`/admin/features`), in line with
+  the [privacy statement](../PRIVACY.md).
+- **It needs query logging on at least one DNS group.** With no query log
+  there is nothing to score.
+
+Reading the detections needs the `read` action on `server` (see
+[PERMISSIONS.md](../PERMISSIONS.md)); the delegated DNS Editor role does
+not hold it.
