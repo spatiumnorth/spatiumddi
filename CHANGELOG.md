@@ -44,8 +44,7 @@ database migrations.
 
 - **Take a Full backup before upgrading** and copy the archive off
   the appliance, as for every release.
-- **This release adds Alembic migrations over 1.0.3** (see
-  Migrations), so the upgrade's migrate step has work to do, and a
+- **This release adds 26 Alembic migrations over 1.0.3**, so the upgrade's migrate step has work to do, and a
   rollback to 1.0.x needs the pre-upgrade snapshot put-back
   described in "Rolling back" in `docs/deployment/APPLIANCE.md`.
 
