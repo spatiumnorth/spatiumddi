@@ -4856,6 +4856,8 @@ export interface AuthProvider {
   auto_create_users: boolean;
   auto_update_users: boolean;
   mapping_count: number;
+  // Live API tokens of the provider's accounts (list only, #5809).
+  api_token_count?: number | null;
   created_at: string;
   modified_at: string;
 }
@@ -5063,7 +5065,10 @@ export const authProvidersApi = {
     api.post<AuthProvider>("/auth-providers", body).then((r) => r.data),
   update: (id: string, body: AuthProviderUpdate) =>
     api.put<AuthProvider>(`/auth-providers/${id}`, body).then((r) => r.data),
-  delete: (id: string) => api.delete(`/auth-providers/${id}`),
+  delete: (id: string, revokeApiTokens = false) =>
+    api.delete(`/auth-providers/${id}`, {
+      params: revokeApiTokens ? { revoke_api_tokens: true } : undefined,
+    }),
   // #1355 — a POST carrying the step-up, like every other secret reveal.
   revealSecrets: (id: string, password: string, totpCode: string) =>
     api
