@@ -2629,7 +2629,18 @@ async def page_pending_ops(
         return [], 0
     full = len(ops_to_dispatch) == batch
     if full:
-        ops_to_dispatch.extend(await _page_tail_of_change(db, conds, ops_to_dispatch, batch))
+        tail = await _page_tail_of_change(db, conds, ops_to_dispatch, batch)
+        if len(ops_to_dispatch) + len(tail) > room:
+            # #5608 — the tail would carry the page past the in-flight cap.
+            # Hold back the whole transaction the page was cut in, so no
+            # change is split; it ships once acks free room. A page that is
+            # one transaction cannot shrink: it ships whole, the only way a
+            # change larger than the room still makes progress.
+            last_at = ops_to_dispatch[-1].created_at
+            held = [op for op in ops_to_dispatch if op.created_at != last_at]
+            if held:
+                ops_to_dispatch, tail = held, []
+        ops_to_dispatch.extend(tail)
     remaining = 0
     if full:
         remaining = int((await db.execute(select(func.count()).where(*conds))).scalar_one()) - len(
