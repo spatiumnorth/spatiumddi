@@ -109,7 +109,18 @@ export function plainAmberBlockingBoxes(source: string): string[] {
     // Up to the box's own end: the next amber box or the function's close.
     const end = rest.search(/\n\}\n|border-amber-\d+/);
     const inner = end < 0 ? rest : rest.slice(0, end);
-    if (!/\bblockedBy\w*\s*&&/.test(inner)) continue;
+    // A box drawn under a `{...Conflict && (` condition, or the root of a
+    // `...Warning|Conflict...` component, answers a press and changes
+    // what the next press does (#5646): "Adopt existing & save", "Allocate
+    // anyway", "Reload".
+    const before = source.slice(0, m.index);
+    const fn = before.slice(before.lastIndexOf("\nfunction"));
+    const armsNextPress =
+      /\{\s*\w*[cC]onflict\s*&&\s*\(?\s*$/.test(before) ||
+      /^\nfunction\s+\w*(?:Warning|Conflict)\w*\s*\([^]*?\{\s*return\s*\(\s*$/.test(
+        fn,
+      );
+    if (!armsNextPress && !/\bblockedBy\w*\s*&&/.test(inner)) continue;
     out.push(`line ${source.slice(0, m.index).split("\n").length}`);
   }
   return out;
@@ -203,7 +214,7 @@ export function plainPassingChips(source: string): string[] {
 // tinted red (`border-X/n bg-X/n`) opened right after an error-ish `cond &&`
 // needs a role, in any file; so does a red `<ul>` list of refusals.
 const RED_BOX_OPENING =
-  /\{(?<cond>[^{}\n]*?(?:[eE]rr|[fF]ail|[rR]efus)[^{}\n]*?)\s*&&\s*\(?\s*<(?<tag>div|p|section|aside)\b(?<attrs>[^<>]*?\bclassName="(?<cls>[^"]*)"[^<>]*)>/g;
+  /\{(?<cond>[^{}\n]*?(?:[eE]rr|[fF]ail|[rR]efus|!\w[\w.]*\.ok\b)[^{}\n]*?)\s*(?:&&|\?)\s*\(?\s*<(?<tag>div|p|section|aside)\b(?<attrs>[^<>]*?\bclassName="(?<cls>[^"]*)"[^<>]*)>/g;
 const RED_LIST_OPENING =
   /\{(?<cond>[^{}\n]*?(?:[eE]rr|[fF]ail|[rR]efus)[^{}\n]*?)\s*&&\s*\(?\s*<ul\b(?<attrs>[^<>]*?\bclassName="(?<cls>[^"]*)"[^<>]*)>/g;
 
@@ -366,6 +377,24 @@ describe("dialog refusals are announced (#3821)", () => {
     ).toEqual([]);
     const note = `function XModal(){ return <Modal><div className="rounded border border-amber-300 bg-amber-50 p-3">{w}</div></Modal>; }`;
     expect(plainAmberBlockingBoxes(note)).toEqual([]);
+  });
+
+  it("detects an amber box that arms the next press, and a rose box under an `.ok` check (#5646)", () => {
+    const conflict = `function XModal(){ return <Modal>{conflict && (<div className="rounded border border-amber-300 bg-amber-50 p-3">Reload</div>)}</Modal>; }`;
+    expect(plainAmberBlockingBoxes(conflict)).toEqual(["line 1"]);
+    expect(
+      plainAmberBlockingBoxes(conflict.replace("<div ", '<div role="alert" ')),
+    ).toEqual([]);
+    const banner = `\nfunction CollisionWarningBanner({ w }) {\n  return (\n    <div className="rounded-md border border-amber-500/60 bg-amber-500/10 p-2">{w}</div>\n  );\n}\n`;
+    expect(plainAmberBlockingBoxes(banner + "Modal")).toEqual(["line 4"]);
+    expect(
+      plainAmberBlockingBoxes(banner.replace("<div ", '<div role="alert" ')),
+    ).toEqual([]);
+    const rose = `function XModal(){ return <Modal>{answered && !answered.ok ? (<p className="rounded border border-rose-500/30 bg-rose-500/10 text-rose-600">x</p>) : null}</Modal>; }`;
+    expect(plainRedTintedBoxes(rose)).toEqual(["answered && !answered.ok"]);
+    expect(
+      plainRedTintedBoxes(rose.replace("<p ", '<p role="alert" ')),
+    ).toEqual([]);
   });
 
   it("detects a red chip without a role (#4966)", () => {

@@ -713,7 +713,10 @@ function DecisionModal({
           </p>
         ) : null}
         {answered?.changed ? (
-          <p className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-700 dark:text-amber-300">
+          <p
+            role="status"
+            className="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-xs text-amber-700 dark:text-amber-300"
+          >
             This request changed since it was submitted. Approving does what is
             shown above, not what the requester first read:{" "}
             <span className="break-words">
@@ -722,7 +725,10 @@ function DecisionModal({
           </p>
         ) : null}
         {answered && !answered.ok ? (
-          <p className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1.5 text-xs text-rose-600 dark:text-rose-400">
+          <p
+            role="alert"
+            className="rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1.5 text-xs text-rose-600 dark:text-rose-400"
+          >
             This can no longer be provisioned as requested:{" "}
             {plainText(answered.detail ?? "it was refused")} Approving will mark
             the request failed.
