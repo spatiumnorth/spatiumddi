@@ -48,7 +48,7 @@ from app.core.agent_wake import (
     dns_group_channel,
     dns_server_channel,
 )
-from app.drivers.dns import get_driver
+from app.drivers.dns import get_driver, is_agentless
 from app.models.dns import (
     DNSIngestSnapshot,
     DNSRecord,
@@ -308,7 +308,9 @@ def record_type_refusal(drivers: Iterable[str], record_types: Iterable[str]) -> 
     """Why a group whose servers run *drivers* cannot serve *record_types*, or
     None (#5827). A group with no servers passes: a server joining later is
     checked by :func:`ensure_group_record_types_compatible`."""
-    ds = {d for d in drivers if d}
+    # Agentless targets (Windows / Technitium API / cloud) are checked at the
+    # commit, per server, and leave the rows out with a warning; keep that.
+    ds = {d for d in drivers if d and not is_agentless(d)}
     if not ds:
         return None
     parts: list[str] = []
@@ -335,6 +337,7 @@ async def zone_record_types(db: AsyncSession, zone_id: uuid.UUID) -> list[str]:
         select(DNSRecord.record_type)
         .where(
             DNSRecord.zone_id == zone_id,
+            DNSRecord.deleted_at.is_(None),
             DNSRecord.record_type.in_(sorted(DRIVER_GATED_RECORD_TYPES)),
         )
         .distinct()
@@ -354,6 +357,7 @@ async def ensure_group_record_types_compatible(
         .where(
             DNSZone.group_id == group.id,
             DNSZone.deleted_at.is_(None),
+            DNSRecord.deleted_at.is_(None),
             DNSRecord.record_type.in_(sorted(DRIVER_GATED_RECORD_TYPES)),
         )
         .distinct()

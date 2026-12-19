@@ -3314,6 +3314,7 @@ async def update_server(
             await ensure_group_powerdns_compatible(db, group, body.driver)  # #4570
             await ensure_group_dnssec_policy_compatible(db, group, body.driver)
             await ensure_group_views_compatible(db, group, body.driver)
+            await ensure_group_record_types_compatible(db, group, body.driver)  # #5827
         except ServerMoveError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     # #5336 — an agent-managed server's roles are what its agent registered

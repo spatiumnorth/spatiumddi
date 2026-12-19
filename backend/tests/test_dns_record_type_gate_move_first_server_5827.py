@@ -7,6 +7,7 @@ import uuid
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import create_access_token, hash_password
@@ -138,3 +139,61 @@ async def test_first_bind9_server_refused_when_group_holds_alias(
         headers=_h(token),
     )
     assert ok.status_code == 201, ok.text
+
+
+@pytest.mark.asyncio
+async def test_agentless_target_still_only_warns(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A Windows / cloud target keeps its old behaviour: no hard refusal here."""
+    token = await _token(db_session)
+    src = await _group(db_session, None)
+    dst = await _group(db_session, "windows_dns")
+    zone = await _zone_with(db_session, src, "ALIAS")
+    prev = await client.post(
+        f"/api/v1/dns/groups/{src.id}/zones/{zone.id}/move/preview",
+        json={"target_group_id": str(dst.id)},
+        headers=_h(token),
+    )
+    assert prev.status_code == 200, prev.text
+    assert prev.json()["record_type_refusal"] is None
+
+
+@pytest.mark.asyncio
+async def test_trashed_record_does_not_block(client: AsyncClient, db_session: AsyncSession) -> None:
+    from datetime import UTC, datetime
+
+    token = await _token(db_session)
+    src = await _group(db_session, None)
+    dst = await _group(db_session, "bind9")
+    zone = await _zone_with(db_session, src, "ALIAS")
+    rec = (
+        await db_session.execute(select(DNSRecord).where(DNSRecord.zone_id == zone.id))
+    ).scalar_one()
+    rec.deleted_at = datetime.now(UTC)
+    await db_session.flush()
+    prev = await client.post(
+        f"/api/v1/dns/groups/{src.id}/zones/{zone.id}/move/preview",
+        json={"target_group_id": str(dst.id)},
+        headers=_h(token),
+    )
+    assert prev.json()["record_type_refusal"] is None
+
+
+@pytest.mark.asyncio
+async def test_driver_change_in_place_refused_when_group_holds_alias(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    token = await _token(db_session)
+    grp = await _group(db_session, "powerdns")
+    await _zone_with(db_session, grp, "ALIAS")
+    srv = (
+        await db_session.execute(select(DNSServer).where(DNSServer.group_id == grp.id))
+    ).scalar_one()
+    resp = await client.put(
+        f"/api/v1/dns/groups/{grp.id}/servers/{srv.id}",
+        json={"driver": "bind9"},
+        headers=_h(token),
+    )
+    assert resp.status_code == 422, resp.text
+    assert "ALIAS" in resp.text
