@@ -14,8 +14,8 @@ container streams.
 > **What is *not* bundled.** Several pieces below are **design intent,
 > not shipped code** and are flagged inline as planned: a centralized
 > log store + collector (Loki / Grafana / Vector / Promtail — § 2), a
-> generic control-plane log-explorer API (§ 3), the IPAM / DHCP / DNS /
-> Celery / Database Prometheus metric families (§ 6). The Grafana dashboard
+> generic control-plane log-explorer API (§ 3), and the metric families § 6
+> still lists as planned (zone, record, address and subnet counts, sync times). The Grafana dashboard
 > bundle (§ 8) ships, limited to the metrics that exist. No Loki / Grafana /
 > Vector / Promtail service ships in any `docker-compose*.yml` or in `charts/`.
 
@@ -718,7 +718,7 @@ is `alert.resolved` (including a rule being disabled, which closes its
 open events). They use the same outbox, retry, dead-letter and
 HMAC + timestamp signing as every other type, and are subscribed to by
 name like any other type. The existing alert-forwarding targets
-(Alerts → Forwarding: syslog / webhook / SMTP) are unchanged. There is no
+(Settings → Audit Event Forwarding: syslog / webhook / SMTP) are unchanged. There is no
 new outbound host: deliveries go only to the subscription URLs an
 operator configured.
 
@@ -736,7 +736,7 @@ re-typing one does):
 | `subject_type`, `subject_id`, `subject_display` | What fired |
 | `message` | The alert message |
 | `fired_at`, `resolved_at` | `resolved_at` is `null` on `alert.fired` |
-| `url` | Link to the Alerts page: the External URL (Settings → Platform) plus `/admin/alerts`, or just `/admin/alerts` when no External URL is set |
+| `url` | Link to the Alerts page: the External URL (Settings → Application → Branding & URL) plus `/admin/alerts`, or just `/admin/alerts` when no External URL is set |
 
 Subscriptions filter by event type only; filter on `severity` /
 `rule_type` in the receiver. Some one-shot "something changed" rules open
@@ -1229,12 +1229,12 @@ them): `spatiumddi_api_requests_total`,
 > **What the dashboards do not show yet.** Login and API-token use:
 > `spatiumddi_auth_login_total` and `spatiumddi_auth_token_usage_total` are
 > registered but nothing increments them, so no panel is built on them. Subnet utilisation, DHCP pool
-> utilisation, lease counts, zone and record counts and per-server
-> status need the IPAM / DHCP / DNS metric families listed in § 6 as
-> planned ([#2146](https://github.com/spatiumnorth/spatiumddi/issues/2146)).
-> Until `/metrics` emits them the dashboards stay on API, agent-delivery
-> and log-forwarding signals, and there are no server / group / scope
-> variables because no emitted metric carries those labels.
+> utilisation, lease counts and per-server up state are emitted on
+> `/metrics` (§ 6, [#2146](https://github.com/spatiumnorth/spatiumddi/issues/2146))
+> with `subnet`, `space`, `server`, `group` and `scope` labels, but none of
+> the four bundled dashboards uses them yet, so they stay on API,
+> agent-delivery and log-forwarding signals and have no server / group /
+> scope variables. Zone and record counts are not emitted at all (§ 6, planned).
 > `backend/tests/test_grafana_dashboards.py` fails if a dashboard queries
 > a metric `backend/app` does not register, so a panel cannot be added
 > ahead of its metric. The in-product Dashboard tabs (see the Overview)
@@ -1485,8 +1485,11 @@ See [`docs/deployment/DNS_AGENT.md`](deployment/DNS_AGENT.md) §4 for the full p
 
 ### Metrics
 
-The control plane emits no per-agent Prometheus series yet (no agent-up,
-config-lag, zone-serial, failed-op or token-rotation metric). The same facts
+The control plane emits a per-server up series
+(`spatiumddi_dns_server_up`, `spatiumddi_dhcp_server_up`) and a config-apply
+series (`spatiumddi_*_server_config_apply_ok`), both labelled
+`server_id, server, group` (§ 6), but no config-lag, zone-serial, failed-op
+or token-rotation metric. The same facts
 are on the server row in the console and in the API: heartbeat age and
 status, the applied config etag and apply status, per-server zone serials
 (`DNSServerZoneState`) and queued record ops. Agents are egress-only and do

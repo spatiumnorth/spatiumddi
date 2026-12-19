@@ -658,7 +658,7 @@ DNSServerOptions.forward_policy: enum(
 )
 ```
 
-- **BIND9:** `forwarders { 1.1.1.1; 8.8.8.8; }; forward first|only;` in `options {}` (group-level; per-view forwarders are not implemented, see #3523)
+- **BIND9:** `forwarders { 1.1.1.1; 8.8.8.8; }; forward first|only;` in `options {}` (group-level; a view can override them with its own forwarders, BIND9 only, see #3523)
 - Per-zone forward overrides (stub/forward zone type) take precedence over global forwarders
 
 ### 3.2 Recursion
@@ -930,7 +930,7 @@ View override  (per-view recursion, allow-query, allow-query-cache)
 Server default (DNSServerOptions — applies to all views/zones on that server)
 ```
 
-Forwarders are **group-level only**: a view has no forwarder fields and the only view-level options the agent renders are `match-clients`, `match-destinations`, recursion, `allow-query` and `allow-query-cache`, so every view inherits the group's `forwarders`. Per-view forwarders are tracked in [#3523](https://github.com/spatiumnorth/spatiumddi/issues/3523).
+Forwarders are set on the group and, optionally, per view: a view takes its own `forwarders`, `forward_policy`, `forward_transport` and `forward_tls_hostname`, and the BIND9 agent renders them inside that view's `view {}` block. A view that sets none inherits the group's `forwarders`. See "A view can have its own default forwarders" ([#3523](https://github.com/spatiumnorth/spatiumddi/issues/3523)).
 
 The driver is responsible for generating the correct BIND9 config that reflects this layered precedence. Service-layer code must not hard-code driver specifics.
 
@@ -3538,7 +3538,7 @@ falls back to plain transfers rather than to none. **Read before enabling:**
 BIND applies the list to the TLS transport only, so transfers over plain TCP
 stop matching it, including the control plane's own drift and ingest reads.
 Enable it when every consumer of the group's zones speaks XoT. Default off;
-Settings → DNS → group options → Encrypted transports.
+On the DNS page, in the server group's Options tab, in the Encrypted transports (DoT / DoH) card (shown while DNS over TLS is on).
 
 ### 20.5 Verifying
 

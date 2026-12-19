@@ -57,8 +57,9 @@ zone or DHCP scope.
   `POST /{id}/convert`. Permissions are `read` / `write` on `subnet`; every
   mutation is audited. The copilot has `find_subnet_holds`,
   `count_subnet_holds` and `propose_subnet_hold`.
-- **Alert.** The `subnet_hold_expiring` rule (Settings → Alerts, threshold in
-  days, default 30) fires per active hold whose `expires_at` is inside the
+- **Alert.** The `subnet_hold_expiring` rule (a rule you add under Administration →
+  Notifications → Alerts, threshold in days, default 30; none exists until you
+  add one) fires per active hold whose `expires_at` is inside the
   window, escalating as it nears; a hold already past its expiry is critical.
   It resolves when the hold is released, converted or extended.
 
