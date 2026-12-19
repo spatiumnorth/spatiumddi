@@ -465,30 +465,27 @@ async def test_fresh_process_on_a_newer_schema_stays_unready(
 
 
 @pytest.mark.asyncio
-async def test_a_probe_that_fails_on_redis_does_not_latch(
+async def test_a_redis_outage_does_not_stop_a_pod_latching(
     client: AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Only a probe that answers 200 with the schema at head means the pod
-    has been Ready at its own head. One that found the schema at head but
-    failed on Redis answered 503, so a newer schema afterwards is refused."""
+    """Redis down is degraded, not unready (#5634): the probe answers 200
+    with the schema at head, so the pod has been Ready at its own head and a
+    newer schema afterwards is still served."""
     from app.core import redis_client  # noqa: PLC0415
 
-    expected, _ = schema_module.expected_alembic_head()
     monkeypatch.setattr(redis_client, "make_async_redis", lambda *_a, **_k: _RedisDown())
     response = await client.get("/health/ready")
     body = response.json()
-    assert response.status_code == 503, body
+    assert response.status_code == 200, body
+    assert body["status"] == "degraded"
     assert body["checks"]["schema"] == "ok"
     assert body["checks"]["redis"].startswith("error: ")
 
-    monkeypatch.setattr(redis_client, "make_async_redis", lambda *_a, **_k: _RedisUp())
     await _stamp(NEWER)
     response = await client.get("/health/ready")
 
-    assert response.status_code == 503, response.json()
-    assert response.json()["checks"]["schema"] == (
-        f"error: schema at {NEWER}, image expects {expected}"
-    )
+    assert response.status_code == 200, response.json()
+    assert response.json()["checks"]["schema"].startswith("ok: ")
 
 
 @pytest.mark.asyncio
