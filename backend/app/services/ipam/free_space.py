@@ -49,6 +49,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.ipam import IPBlock, Subnet
+from app.services.ipam.holds import active_hold_networks
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -160,7 +161,7 @@ def _block_matches_family(block: IPBlock, address_family: int) -> bool:
 async def _direct_child_cidrs(
     db: AsyncSession, block: IPBlock
 ) -> tuple[list[IPNetwork], dict[str, Subnet]]:
-    """Return the (direct child blocks ∪ direct child subnets) CIDR list
+    """Return the (direct child blocks ∪ direct child subnets ∪ active holds) CIDR list
     and a dict keyed by canonical CIDR string mapping to the Subnet row
     when the CIDR corresponds to an existing subnet (used for the
     ``min_free_addresses`` opt-in).
@@ -189,6 +190,13 @@ async def _direct_child_cidrs(
             continue
         occupants.append(net)
         subnet_by_cidr[str(net)] = cs
+
+    # A CIDR held for a future project (#4492) is not free: create_subnet
+    # refuses it, so Find Free must not offer it (#5696).
+    occupants += [
+        ipaddress.ip_network(n, strict=False)
+        for n in await active_hold_networks(db, block.space_id, str(block.network))
+    ]
 
     return occupants, subnet_by_cidr
 
