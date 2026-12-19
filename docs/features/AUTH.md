@@ -435,7 +435,7 @@ provider clears its accounts' identifiers as well as their provider, so a
 new provider of the same type issuing the same `sub` / DN never adopts one
 — they wait for an administrator's link. Deleting a provider also revokes
 those accounts' sessions, takes the same opt-in `revoke_api_tokens` (query
-parameter) for their API tokens, which otherwise keep working, and is refused (`409`) for the administrator whose
+parameter) for their API tokens, which otherwise keep working (the `204` carries `X-API-Tokens-Revoked` / `X-API-Tokens-Live` headers), and is refused (`409`) for the administrator whose
 own account signs in through it. A local account cannot be linked: it has a password, and linking it
 would hand it to whoever holds the same username at the provider. The
 upgrade attributes existing accounts where it can prove the provider (a

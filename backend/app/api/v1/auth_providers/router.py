@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import structlog
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Response, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import selectinload
@@ -348,12 +348,17 @@ async def update_provider(
 
 @router.delete("/{provider_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_provider(
-    provider_id: uuid.UUID, db: DB, user: SuperAdmin, revoke_api_tokens: bool = False
+    provider_id: uuid.UUID,
+    db: DB,
+    user: SuperAdmin,
+    response: Response,
+    revoke_api_tokens: bool = False,
 ) -> None:
     """Delete a provider; its accounts are unlinked and their sessions revoked.
 
     API tokens are not sessions and survive unless ``revoke_api_tokens`` is
-    set (#5809, as for #1359's paths); the audit row counts them either way.
+    set (#5809, as for #1359's paths); the audit row counts them either way, and
+    the 204's ``X-API-Tokens-Revoked`` / ``X-API-Tokens-Live`` headers report them.
     """
     provider = await _get_provider_or_404(db, provider_id)
     if user.auth_provider_id == provider.id:
@@ -420,6 +425,8 @@ async def delete_provider(
     )
     await db.delete(provider)
     await db.commit()
+    response.headers["X-API-Tokens-Revoked"] = str(tokens_revoked)
+    response.headers["X-API-Tokens-Live"] = str(tokens_live)
     if provider.type == "oidc":
         oidc_invalidate_caches(str(provider_id))
     logger.info("auth_provider_deleted", id=str(provider_id))

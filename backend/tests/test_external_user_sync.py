@@ -666,6 +666,8 @@ async def test_deleting_a_provider_leaves_api_tokens_unless_asked_5809(
 
     resp = await client.delete(f"/api/v1/auth-providers/{idp.id}", headers=headers)
     assert resp.status_code == 204, resp.text
+    assert resp.headers["X-API-Tokens-Live"] == "1"
+    assert resp.headers["X-API-Tokens-Revoked"] == "0"
     await db_session.refresh(tok)
     assert tok.is_active is True
     row = (
@@ -693,6 +695,8 @@ async def test_deleting_a_provider_can_revoke_its_accounts_api_tokens_5809(
         f"/api/v1/auth-providers/{idp.id}?revoke_api_tokens=true", headers=headers
     )
     assert resp.status_code == 204, resp.text
+    assert resp.headers["X-API-Tokens-Revoked"] == "1"
+    assert resp.headers["X-API-Tokens-Live"] == "0"
     await db_session.refresh(tok)
     assert tok.is_active is False
     row = (
