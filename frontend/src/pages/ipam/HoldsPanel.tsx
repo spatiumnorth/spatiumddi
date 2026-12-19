@@ -11,12 +11,14 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Modal } from "@/components/ui/modal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { FormError } from "@/components/ui/form-error";
+import { FreshEdit } from "@/components/FreshEdit";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import {
   formatApiError,
   subnetHoldsApi,
   type IPBlock,
   type SubnetHold,
+  type SubnetHoldUpdate,
 } from "@/lib/api";
 import { fromLocalInputValue, toLocalInputValue } from "@/lib/localTime";
 
@@ -127,11 +129,21 @@ export function HoldsPanel({ block }: { block: IPBlock }) {
         <HoldFormModal block={block} onClose={() => setDialog(null)} />
       )}
       {dialog?.kind === "edit" && (
-        <HoldFormModal
-          block={block}
-          hold={dialog.hold}
+        // Read the hold when the dialog opens, not the panel's copy (#5697).
+        <FreshEdit
+          row={dialog.hold}
+          queryKeys={[["subnet-holds"]]}
+          title="Edit hold"
           onClose={() => setDialog(null)}
-        />
+        >
+          {(fresh) => (
+            <HoldFormModal
+              block={block}
+              hold={fresh}
+              onClose={() => setDialog(null)}
+            />
+          )}
+        </FreshEdit>
       )}
       {dialog?.kind === "convert" && (
         <ConvertHoldModal hold={dialog.hold} onClose={() => setDialog(null)} />
@@ -170,10 +182,18 @@ function HoldFormModal({
     mutationFn: () => {
       const iso = fromLocalInputValue(expires);
       if (hold) {
-        return subnetHoldsApi.update(hold.id, {
-          reason,
-          ...(iso ? { expires_at: iso } : { clear_expiry: true }),
-        });
+        // Send only what the person changed (#5697): the other field may have
+        // been changed by another client since the dialog opened, and an
+        // expired hold's old expiry is refused as "in the past".
+        const body: SubnetHoldUpdate = {};
+        if (reason !== hold.reason) body.reason = reason;
+        if (expires !== toLocalInputValue(hold.expires_at))
+          Object.assign(
+            body,
+            iso ? { expires_at: iso } : { clear_expiry: true },
+          );
+        if (Object.keys(body).length === 0) return Promise.resolve(hold);
+        return subnetHoldsApi.update(hold.id, body);
       }
       return subnetHoldsApi.create({
         space_id: block.space_id,
