@@ -648,6 +648,82 @@ export function FeaturesPage() {
 // its dashboard tab, its REST surface and its background jobs at once.
 const CORE_SUBSYSTEM_IDS = new Set(["core.dns", "core.dhcp"]);
 
+// What still runs while a module is off (#5666). The generic text promises
+// the jobs stop, the alerts resolve and the records stay untouched; for these
+// modules a job or endpoint is deliberately exempt from the module gate
+// (`UNGATED_BEAT_TASKS`, `_MODULE_EXEMPT_RULE_TYPES`, the ungated poll
+// route). `changesData` marks the ones that add, change or delete the
+// module's own rows, which the "untouched" sentence must not claim.
+const KEEPS_RUNNING: Record<string, { items: string[]; changesData: boolean }> =
+  {
+    "security.certificates": {
+      changesData: false,
+      items: [
+        "Certificate auto-renewal keeps running, because stopping it would let the live UI certificate expire. For a manual DNS-01 certificate it can still raise a manual-renewal alert, and that alert is not resolved while the feature is off.",
+      ],
+    },
+    "governance.approvals": {
+      changesData: true,
+      items: [
+        "Pending change requests keep expiring on schedule, so their status changes while the feature is off.",
+      ],
+    },
+    "governance.requests": {
+      changesData: true,
+      items: [
+        "Pending requests keep expiring on schedule, so their status changes while the feature is off.",
+      ],
+    },
+    "network.device": {
+      changesData: true,
+      items: [
+        "Old ARP entries are still deleted once they pass the retention window (30 days by default).",
+      ],
+    },
+    "security.tls_certs": {
+      changesData: true,
+      items: [
+        "Old probe results are still pruned by the retention rule, so they are not there when you turn the feature back on.",
+      ],
+    },
+    "network.e911": {
+      changesData: true,
+      items: [
+        "The resolution log is still pruned by its retention rule, so older entries are gone when you turn the feature back on.",
+      ],
+    },
+    "tools.pcap": {
+      changesData: true,
+      items: [
+        "Old captures are still pruned by the retention rule, so they are not there when you turn the feature back on.",
+      ],
+    },
+    "network.multicast": {
+      changesData: true,
+      items: [
+        "Stale IGMP memberships are still pruned by the retention rule, so they are not there when you turn the feature back on.",
+      ],
+    },
+    "ipam.nat": {
+      changesData: true,
+      items: [
+        "The PAN-OS, Fortinet and Meraki mirrors keep adding, changing and deleting NAT mappings, so turning the feature back on shows what the mirrors recorded meanwhile, not what you left.",
+      ],
+    },
+    "security.firewall_feeds": {
+      changesData: true,
+      items: [
+        "The poll endpoint your firewalls call stays up: an enabled feed keeps answering them with its block list and records each poll. The admin API behind the feeds page answers 404, so you cannot disable a feed or rotate its token until you turn the feature back on.",
+      ],
+    },
+    "appliance.firewall": {
+      changesData: false,
+      items: [
+        "The Firewall apply stalled alert rule is not tied to this feature: if you turned it on, it keeps evaluating while enforcement is on, and an open alert is not resolved.",
+      ],
+    },
+  };
+
 /**
  * What disabling a module actually does, written out for the operator.
  *
@@ -666,14 +742,28 @@ function DisableModuleMessage({
   dependents: FeatureModuleEntry[];
 }) {
   const isCore = CORE_SUBSYSTEM_IDS.has(module.id);
+  const keeps = KEEPS_RUNNING[module.id];
   return (
     <div className="space-y-3 text-sm">
-      <p>
-        <span className="font-medium text-foreground">No data is deleted.</span>{" "}
-        Disabling a feature hides it — it does not remove anything. Every record
-        it manages stays in the database untouched, and turning the feature back
-        on restores the surface exactly as it was.
-      </p>
+      {keeps?.changesData ? (
+        <p>
+          <span className="font-medium text-foreground">
+            Turning this off does not delete anything itself.
+          </span>{" "}
+          Disabling a feature hides it, and its records stay in the database —
+          but something still changes them while it is off (see below), so they
+          may not be as you left them when you turn it back on.
+        </p>
+      ) : (
+        <p>
+          <span className="font-medium text-foreground">
+            No data is deleted.
+          </span>{" "}
+          Disabling a feature hides it — it does not remove anything. Every
+          record it manages stays in the database untouched, and turning the
+          feature back on restores the surface exactly as it was.
+        </p>
+      )}
       <div>
         <p className="font-medium text-foreground">While it is off:</p>
         <ul className="mt-1 list-disc space-y-0.5 pl-5 text-muted-foreground">
@@ -683,12 +773,25 @@ function DisableModuleMessage({
             scripts and integrations calling them will fail
           </li>
           <li>
-            its scheduled background jobs stop, and its alert rules stop
-            evaluating — any alert of its that is currently open is resolved
+            {keeps
+              ? "its scheduled background jobs stop and its alert rules stop evaluating, with the exception below — any other alert of its that is currently open is resolved"
+              : "its scheduled background jobs stop, and its alert rules stop evaluating — any alert of its that is currently open is resolved"}
           </li>
           <li>its Operator Copilot tools disappear from the tool list</li>
         </ul>
       </div>
+      {keeps && (
+        <div>
+          <p className="font-medium text-foreground">
+            What keeps running anyway:
+          </p>
+          <ul className="mt-1 list-disc space-y-0.5 pl-5 text-muted-foreground">
+            {keeps.items.map((t) => (
+              <li key={t}>{t}</li>
+            ))}
+          </ul>
+        </div>
+      )}
       {isCore && (
         <div>
           <p className="font-medium text-foreground">
