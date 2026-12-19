@@ -2100,6 +2100,29 @@ def _compact_journal_line(line: str) -> str:
     return f"{date} {ts}  {unit}  {rest}"
 
 
+def _terminate_and_reap(proc: "subprocess.Popen | None") -> None:
+    """SIGTERM a tail child and wait for it (kill after 2 s). A child nobody
+    waits on is a zombie for as long as this process lives, and F1 execs
+    agetty in place, which never reaps children it did not start (#5622)."""
+    if proc is None:
+        return
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except (ProcessLookupError, OSError):
+            pass  # exited between poll() and terminate()
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except (ProcessLookupError, OSError, subprocess.TimeoutExpired):
+            pass  # unkillable (D state): nothing more we can do
+    except OSError:
+        pass
+
+
 class AppLogTail(threading.Thread):
     """Tail the SpatiumDDI app pods (api / worker / beat / frontend) into
     the SAME deque as JournalTail, so the live-log pane shows real platform
@@ -2263,11 +2286,9 @@ class AppLogTail(threading.Thread):
 
     def stop(self) -> None:
         self._stop.set()
-        if self._proc and self._proc.poll() is None:
-            try:
-                self._proc.terminate()
-            except (ProcessLookupError, OSError):
-                pass
+        # Reap it: the caller may exec agetty next (F1), which never waits
+        # on children it did not start, leaving kubectl a zombie (#5622).
+        _terminate_and_reap(self._proc)  # run() may clear it under us
 
     def run(self) -> None:
         env = {**os.environ, "KUBECONFIG": "/etc/rancher/k3s/k3s.yaml"}
@@ -2410,14 +2431,8 @@ class JournalTail(threading.Thread):
 
     def stop(self) -> None:
         self._stop.set()
-        if self._proc and self._proc.poll() is None:
-            try:
-                self._proc.terminate()
-            except (ProcessLookupError, OSError):
-                # Race with natural exit — journalctl already terminated
-                # between our poll() check and the terminate() call.
-                # Nothing to clean up.
-                pass
+        # Same zombie shape as AppLogTail (#5622): reap journalctl too.
+        _terminate_and_reap(self._proc)
 
     def run(self) -> None:
         while not self._stop.is_set():
@@ -6717,6 +6732,7 @@ def main() -> int:
                                     # login prompt doesn't render behind the
                                     # frozen dashboard frame (serial/IPMI SoL).
                                     app_tail.stop()
+                                    tail.stop()  # journalctl: same zombie shape (#5622)
                                     _prepare_tty_for_subprocess(args.tty)
                                     do_login(args.tty)  # noreturn
                                 elif action == "reboot":
