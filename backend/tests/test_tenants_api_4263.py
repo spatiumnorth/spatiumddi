@@ -366,3 +366,40 @@ async def test_trashed_space_is_listed_named_and_removable(client: AsyncClient, 
     assert r.status_code == 204, r.text
     r = await get(client, db_session, f"/api/v1/tenants/{a.tenant.id}", admin)
     assert r.json()["space_count"] == 0
+
+
+async def test_trashed_space_unassigned_then_restored_has_no_tenant(
+    client: AsyncClient, db_session, admin
+):
+    """#5816: Remove on a trashed space writes its audit row; once the tenant is
+    gone the space still restores from the Trash, as an install-wide space, and
+    the tenant's space list never leaks the space's subnets or blocks."""
+    a = await make_side(db_session, "Acme")
+    reset_scope(db_session)
+    sid, tid, name = a.space.id, a.tenant.id, a.space.name
+    r = await send(client, db_session, "DELETE", f"/api/v1/ipam/spaces/{sid}", admin)
+    assert r.status_code == 204, r.text
+    r = await get(client, db_session, f"/api/v1/tenants/{tid}/spaces", admin)
+    # exactly the space: its cascade-trashed blocks / subnets are not listed
+    assert r.json() == [{"id": str(sid), "name": name, "in_trash": True}]
+    r = await send(client, db_session, "DELETE", f"/api/v1/tenants/{tid}/spaces/{sid}", admin)
+    assert r.status_code == 204, r.text
+    audited = (
+        await db_session.execute(
+            select(AuditLog.action, AuditLog.new_value).where(
+                AuditLog.resource_type == "ip_space", AuditLog.resource_id == str(sid)
+            )
+        )
+    ).all()
+    assert any(act == "update" and nv == {"tenant_id": ""} for act, nv in audited)
+    # make_side binds a group to the tenant; drop it so only the space was pinning it
+    for g in (await db_session.execute(select(Group).where(Group.tenant_id == tid))).scalars():
+        await db_session.delete(g)
+    await db_session.commit()
+    r = await send(client, db_session, "DELETE", f"/api/v1/tenants/{tid}", admin)
+    assert r.status_code == 204, r.text
+    r = await send(client, db_session, "POST", f"/api/v1/admin/trash/ip_space/{sid}/restore", admin)
+    assert r.status_code == 200, r.text
+    reset_scope(db_session)
+    row = (await db_session.execute(select(IPSpace).where(IPSpace.id == sid))).scalar_one()
+    assert row.deleted_at is None and row.tenant_id is None
