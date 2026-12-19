@@ -36,7 +36,7 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dns_names import host_in_zone_error, publishable_host_owner_error
-from app.models.dns import DNSRecord, DNSServerGroup, DNSZone
+from app.models.dns import DNSRecord, DNSServerGroup, DNSView, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.services.dns.record_identity import ptr_target_key, zone_target_readings
 from app.services.integration_ownership import dns_record_owned_elsewhere
@@ -111,6 +111,10 @@ class DriftReport:
     # runs a cloud driver that has not opted in to auto-created reverse
     # zones: its PTRs are skipped, and this says why. None otherwise.
     reverse_zone_skipped_reason: str | None = None
+    # #5661 — set when addresses sit in a forward zone served in every view
+    # while their reverse zone is pinned to one view: the PTR answers there
+    # only, and the other views get none. None otherwise.
+    reverse_view_gap: str | None = None
 
 
 # ── Effective DNS resolution (duplicated minimally to avoid a router import) ─
@@ -1107,6 +1111,10 @@ async def compute_subnet_dns_drift(
         ).all():
             ptr_zone_names[zid] = zname
 
+    # #5661 — reverse zones (name -> view id) holding the PTR of an address
+    # whose forward zone is served in every view; see ``reverse_view_gap``.
+    view_gap: dict[str, uuid.UUID] = {}
+
     # Walk each live IP and classify.
     for ip in ips:
         # #2104 — the address's own zone, else the subnet's (see above). A
@@ -1372,6 +1380,9 @@ async def compute_subnet_dns_drift(
             except ValueError:
                 continue
 
+            if ip_zone.view_id is None and rz.view_id is not None:
+                view_gap.setdefault(rz.name, rz.view_id)
+
             if exp_label.lower() in await _cname_names(rz.id):
                 # #4796 — a CNAME at the label (RFC 2317) holds no PTR, and
                 # ``_sync_dns_record`` writes none and retracts any it finds
@@ -1436,6 +1447,25 @@ async def compute_subnet_dns_drift(
                         ip_id=ip.id,
                     )
                 )
+
+    if view_gap:
+        view_names = {
+            vid: vname
+            for vid, vname in (
+                await db.execute(
+                    select(DNSView.id, DNSView.name).where(DNSView.id.in_(view_gap.values()))
+                )
+            ).all()
+        }
+        pinned = ", ".join(
+            f"{name} (view {view_names.get(vid, vid)})" for name, vid in sorted(view_gap.items())
+        )
+        report.reverse_view_gap = (
+            "Some addresses are in a forward zone served in every view, but their "
+            f"reverse zone is pinned to one view: {pinned}. Their PTR records answer "
+            "in that view only, so the other views serve the names with no reverse. "
+            "Set the reverse zone's view to none (Edit Zone) to serve it in every view."
+        )
 
     report.missing = await _drop_operator_held(db, report.missing)
     return report

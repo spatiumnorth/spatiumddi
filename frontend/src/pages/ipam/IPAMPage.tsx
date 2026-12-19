@@ -8546,6 +8546,11 @@ export function DnsSyncModal({
                       {data.reverse_zone_skipped_reason}
                     </p>
                   )}
+                  {data.reverse_view_gap && (
+                    <p className="mt-1 rounded border border-amber-500/40 bg-amber-500/10 p-2 text-amber-700 dark:text-amber-400">
+                      {data.reverse_view_gap}
+                    </p>
+                  )}
                 </div>
               )}
 
