@@ -1295,14 +1295,26 @@ async def candidate_scopes_for_ipam_row(db: AsyncSession, row: IPAddress) -> lis
     return list(res.scalars().all())
 
 
-async def _linked_static_for_row(db: AsyncSession, row: IPAddress) -> DHCPStaticAssignment | None:
-    """The live reservation linked to ``row``, by either back-link direction."""
+async def _linked_static_for_row(
+    db: AsyncSession, row: IPAddress, *, include_deleted: bool = False
+) -> DHCPStaticAssignment | None:
+    """The reservation linked to ``row``, by either back-link direction.
+
+    Live only, unless ``include_deleted``: a scope's delete keeps an address
+    something hangs off (#4870), so the address can outlive its reservation's
+    stay in the Trash and be edited while the reservation sits there (#5651).
+    """
     conds = [DHCPStaticAssignment.ip_address_id == row.id]
     linked_id = _parse_uuid(row.static_assignment_id)
     if linked_id is not None:
         conds.append(DHCPStaticAssignment.id == linked_id)
-    res = await db.execute(select(DHCPStaticAssignment).where(or_(*conds)))
-    return res.scalars().first()
+    stmt = select(DHCPStaticAssignment).where(or_(*conds))
+    if include_deleted:
+        stmt = stmt.execution_options(include_deleted=True)
+    res = await db.execute(stmt)
+    # A live reservation wins over a trashed one.
+    found = res.scalars().all()
+    return next((st for st in found if st.deleted_at is None), found[0] if found else None)
 
 
 def _identity_label(st: DHCPStaticAssignment) -> str:
@@ -1513,6 +1525,83 @@ async def new_reservation_refusal(
     return None
 
 
+async def _sync_trashed_static(
+    db: AsyncSession,
+    row: IPAddress,
+    linked: DHCPStaticAssignment,
+    is_reservation: bool,
+    acting_user: User | None,
+) -> IPAMStaticSync:
+    """Carry an IPAM edit to the reservation of ``row`` that sits in the Trash (#5651).
+
+    A scope's delete keeps an address something hangs off, so the row stays live
+    and linked to a reservation that went to the Trash with the scope. The scope's
+    Restore copies the reservation back over the row, so an edit that did not reach
+    it was undone, unannounced. Nothing is rendered or pushed for a trashed
+    reservation: only its stored values (or its existence) change.
+    """
+    scope = (
+        await db.execute(
+            select(DHCPScope)
+            .where(DHCPScope.id == linked.scope_id)
+            .execution_options(include_deleted=True)
+        )
+    ).scalar_one_or_none()
+    if not is_reservation:
+        perm_warning = _dhcp_permission_warning(acting_user, "delete", row, verb="removed")
+        if perm_warning is not None:
+            return IPAMStaticSync(static=linked, scope=scope, warning=perm_warning)
+        row.static_assignment_id = None
+        deleted_id, deleted_mac, deleted_ip = (
+            linked.id,
+            _identity_label(linked),
+            str(linked.ip_address),
+        )
+        await db.delete(linked)
+        await db.flush()
+        _audit_static_change(
+            db, acting_user, "delete", static_id=deleted_id, mac=deleted_mac, ip=deleted_ip
+        )
+        return IPAMStaticSync(static=None, scope=scope, action="delete")
+    try:
+        mac, duid = _row_identity(row)
+    except ValueError:
+        return IPAMStaticSync(
+            warning=f"Invalid MAC address {row.mac_address!r} or DUID {row.duid!r}"
+        )
+    if scope is not None:
+        try:
+            mac, duid = resolve_static_identity(scope, mac, duid)
+        except HTTPException as exc:
+            return IPAMStaticSync(static=linked, scope=scope, warning=str(exc.detail))
+    hostname = (row.hostname or "").strip()
+    description = row.description or linked.description or ""
+    old = (linked.mac_address, linked.duid, linked.hostname or "", linked.description or "")
+    if old == (mac, duid, hostname, description):
+        return IPAMStaticSync(static=linked, scope=scope)
+    perm_warning = _dhcp_permission_warning(acting_user, "write", row, verb="updated")
+    if perm_warning is not None:
+        return IPAMStaticSync(static=linked, scope=scope, warning=perm_warning)
+    prev_mac = str(linked.mac_address) if linked.mac_address else None
+    prev_hostname = linked.hostname or ""
+    linked.mac_address = mac
+    linked.duid = duid
+    linked.hostname = hostname
+    linked.description = description
+    await db.flush()
+    _audit_static_change(
+        db,
+        acting_user,
+        "update",
+        static_id=linked.id,
+        mac=_identity_label(linked),
+        ip=str(linked.ip_address),
+        changed_fields=["mac_address", "duid", "hostname", "description"],
+        old_value={"mac_address": prev_mac, "hostname": prev_hostname, "in_trash": True},
+    )
+    return IPAMStaticSync(static=linked, scope=scope, action="update")
+
+
 async def sync_static_for_ipam_row(
     db: AsyncSession,
     row: IPAddress,
@@ -1556,8 +1645,11 @@ async def sync_static_for_ipam_row(
     elif acting_user is not None and created_by_user_id is None:
         created_by_user_id = acting_user.id
 
-    linked = await _linked_static_for_row(db, row)
+    linked = await _linked_static_for_row(db, row, include_deleted=True)
     is_reservation = row.status == "static_dhcp" and bool(row.mac_address or row.duid)
+
+    if linked is not None and linked.deleted_at is not None:
+        return await _sync_trashed_static(db, row, linked, is_reservation, acting_user)
 
     if not is_reservation:
         if linked is None:
