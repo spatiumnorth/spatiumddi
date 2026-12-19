@@ -42,7 +42,18 @@ export function ReprovisionLeaseModal({
     target_ip?: string;
     hostname?: string;
   }>({});
+  // The field values the shown preview was made from: the opening preview
+  // ran with an empty target and the lease's own name.
+  const [previewed, setPreviewed] = useState({
+    target: "",
+    host: (lease.hostname ?? "").trim(),
+  });
   const [done, setDone] = useState(false);
+  // Commit sends the preview's target and name, so it is only offered while
+  // the fields still match that preview (#5687).
+  const stale =
+    targetInput.trim() !== previewed.target ||
+    hostInput.trim() !== previewed.host;
 
   const preview = useQuery({
     queryKey: ["dhcp-reprovision-preview", lease.id, applied],
@@ -65,11 +76,13 @@ export function ReprovisionLeaseModal({
     },
   });
 
-  const refresh = () =>
+  const refresh = () => {
+    setPreviewed({ target: targetInput.trim(), host: hostInput.trim() });
     setApplied({
       ...(targetInput.trim() ? { target_ip: targetInput.trim() } : {}),
       ...(hostInput.trim() ? { hostname: hostInput.trim() } : {}),
     });
+  };
 
   return (
     <Modal title="Re-provision to static address" onClose={onClose} wide>
@@ -104,6 +117,12 @@ export function ReprovisionLeaseModal({
           Preview
         </button>
 
+        {stale && !preview.isFetching && (
+          <div role="note" className="text-xs text-amber-600">
+            The fields changed since the preview below. Press Preview to plan
+            with them before re-provisioning.
+          </div>
+        )}
         {preview.isFetching && (
           <div className="text-xs text-muted-foreground">Loading preview…</div>
         )}
@@ -162,7 +181,9 @@ export function ReprovisionLeaseModal({
             <button
               type="button"
               className="rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground disabled:opacity-50"
-              disabled={!plan || preview.isFetching || commit.isPending}
+              disabled={
+                !plan || stale || preview.isFetching || commit.isPending
+              }
               onClick={() => commit.mutate()}
             >
               Re-provision
