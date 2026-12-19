@@ -8478,7 +8478,10 @@ export function DnsSyncModal({
 
         <div className="flex-1 overflow-auto px-5 py-4 space-y-5">
           {backfillResult && backfillResult.created.length > 0 && (
-            <div className="rounded-md border border-blue-500/40 bg-blue-500/10 px-3 py-2 text-xs">
+            <div
+              role="status"
+              className="rounded-md border border-blue-500/40 bg-blue-500/10 px-3 py-2 text-xs"
+            >
               Backfill created {backfillResult.created.length} reverse zone
               {backfillResult.created.length === 1 ? "" : "s"}:{" "}
               <span className="font-mono">
