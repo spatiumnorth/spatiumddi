@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { isAxiosError } from "axios";
@@ -28,6 +28,12 @@ export function ChangePasswordPage() {
   // Set after a successful change that left live API tokens: the page then
   // says so instead of navigating away.
   const [tokensLeft, setTokensLeft] = useState<number | null>(null);
+  // The submit that held focus goes with the form, which would leave focus on
+  // the page body; the result step's heading takes it instead (#5811).
+  const doneHeading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (tokensLeft !== null) doneHeading.current?.focus();
+  }, [tokensLeft]);
   const [revokeError, setRevokeError] = useState("");
 
   const { data: policy } = useQuery({
@@ -117,7 +123,11 @@ export function ChangePasswordPage() {
     return (
       <div className="flex min-h-screen items-center justify-center bg-background">
         <div className="w-full max-w-sm space-y-4 rounded-lg border bg-card p-8 shadow-sm">
-          <h1 className="text-2xl font-bold tracking-tight">
+          <h1
+            ref={doneHeading}
+            tabIndex={-1}
+            className="text-2xl font-bold tracking-tight outline-none"
+          >
             Password changed
           </h1>
           <p role="status" className="text-sm text-muted-foreground">
