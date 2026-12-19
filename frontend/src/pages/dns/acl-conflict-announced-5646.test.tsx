@@ -4,7 +4,7 @@
  * #5646: the 409 "Someone changed this ACL" notice is announced when the save
  * is refused: an alert inserted by the refusal, holding the Reload button.
  */
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
