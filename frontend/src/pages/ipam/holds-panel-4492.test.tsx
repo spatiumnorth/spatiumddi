@@ -143,6 +143,39 @@ describe("HoldsPanel", () => {
     );
   });
 
+  it("an untouched dialog on an expiry with seconds sends nothing", async () => {
+    api.list.mockResolvedValue([hold({ expires_at: "2030-01-01T12:00:37Z" })]);
+    api.update.mockResolvedValue(hold());
+    mount();
+    fireEvent.click(await screen.findByText("Edit"));
+    await screen.findByLabelText(/Reason/);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByLabelText(/Reason/)).toBeNull());
+    expect(api.update).not.toHaveBeenCalled();
+  });
+
+  it("says so, and does not open, when the hold is gone at open", async () => {
+    api.list
+      .mockResolvedValueOnce([hold()])
+      .mockResolvedValue([hold({ id: "other" })]);
+    mount();
+    fireEvent.click(await screen.findByText("Edit"));
+    expect(await screen.findByText(/may have been deleted/)).toBeTruthy();
+    expect(screen.queryByLabelText(/Reason/)).toBeNull();
+    expect(api.update).not.toHaveBeenCalled();
+  });
+
+  it("says so, and does not open, when the read fails", async () => {
+    api.list
+      .mockResolvedValueOnce([hold()])
+      .mockRejectedValue(new Error("network down"));
+    mount();
+    fireEvent.click(await screen.findByText("Edit"));
+    await waitFor(() => expect(screen.queryByLabelText(/Reason/)).toBeNull());
+    expect(await screen.findByText(/Retry/i)).toBeTruthy();
+    expect(api.update).not.toHaveBeenCalled();
+  });
+
   it("an expiry-only Save keeps the reason another client changed", async () => {
     api.list
       .mockResolvedValueOnce([hold()])
