@@ -464,12 +464,12 @@ async def test_kea_commit_skip_then_overwrite(
 
 
 @pytest.mark.asyncio
-async def test_kea_commit_soft_deleted_scope_overwrite(
+async def test_kea_commit_soft_deleted_scope_overwrite_refused(
     db_session: AsyncSession, client: AsyncClient
 ) -> None:
-    """A soft-deleted scope still holds the (group, subnet) unique slot.
-    The importer must flag it as a conflict (in Trash) and let overwrite
-    hard-delete + recreate — not blow up on an IntegrityError."""
+    """A soft-deleted scope is flagged in the preview, and Overwrite on it is
+    refused: it would purge the Trash entry and its reservations' addresses for
+    good (#5815). Skip still works, and nothing is deleted."""
     from datetime import UTC, datetime
 
     _, token = await _make_admin(db_session)
@@ -485,6 +485,7 @@ async def test_kea_commit_soft_deleted_scope_overwrite(
     )
     db_session.add(trashed)
     await db_session.commit()
+    trashed_id = trashed.id
 
     preview = (await _kea_preview(client, token, str(group.id))).json()
     conflict = preview["conflicts"][0]
@@ -501,22 +502,20 @@ async def test_kea_commit_soft_deleted_scope_overwrite(
         },
     )
     assert resp.status_code == 200, resp.text
-    assert resp.json()["total_scopes_overwrote"] == 1
-    # exactly one live scope on the subnet, and the trashed one is purged
-    live = (
-        (
-            await db_session.execute(
-                select(DHCPScope).where(
-                    DHCPScope.subnet_id == subnet.id, DHCPScope.deleted_at.is_(None)
-                )
-            )
+    body = resp.json()
+    assert body["total_scopes_overwrote"] == 0
+    assert body["total_scopes_failed"] == 1
+    assert "Trash" in str(body)
+    # the trashed scope is still there, still trashed
+    still = (
+        await db_session.execute(
+            select(DHCPScope)
+            .where(DHCPScope.id == trashed_id)
+            .execution_options(include_deleted=True)
         )
-        .unique()
-        .scalars()
-        .all()
-    )
-    assert len(live) == 1
-    assert live[0].import_source == "kea"
+    ).scalar_one_or_none()
+    assert still is not None
+    assert still.deleted_at is not None
 
 
 @pytest.mark.asyncio

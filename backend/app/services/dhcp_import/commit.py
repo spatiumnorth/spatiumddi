@@ -327,8 +327,8 @@ async def _existing_scope(
     ``include_deleted=True`` bypasses the global soft-delete filter so
     the importer also catches a *soft-deleted* scope — it still occupies
     the ``uq_dhcp_scope_group_subnet`` unique slot, so a blind create
-    would raise IntegrityError. Surfacing it lets the operator overwrite
-    (which hard-deletes the trashed row + recreates)."""
+    would raise IntegrityError. Surfacing it lets the commit refuse an
+    overwrite of it (#5815) instead of purging the Trash entry."""
     stmt = select(DHCPScope).where(
         DHCPScope.group_id == group_id,
         DHCPScope.subnet_id == subnet_id,
@@ -542,9 +542,22 @@ async def _commit_one_scope(
                 subnet_id=str(subnet.id),
                 subnet_created=subnet_created,
             )
-        # overwrite — hard-delete the existing scope (cascades pools +
-        # statics, and purges it from Trash if it was soft-deleted),
-        # freeing the unique slot before the recreate flush.
+        if existing.deleted_at is not None:
+            # A trashed scope is still restorable, and its reservations kept
+            # their IPAM addresses; overwrite would purge both for good (#5815).
+            return CommitScopeResult(
+                subnet_cidr=cidr,
+                action_taken="failed",
+                subnet_id=str(subnet.id),
+                subnet_created=subnet_created,
+                error=(
+                    f"The scope for {cidr} is in the Trash. Overwrite would delete it, its "
+                    "pools, its reservations and their IP addresses for good. Restore it "
+                    "from Trash (or empty it there) and re-run, or choose skip."
+                ),
+            )
+        # overwrite — hard-delete the existing (live) scope (cascades pools +
+        # statics), freeing the unique slot before the recreate flush.
         #
         # The reservations go via FK CASCADE, which runs no Python, so their
         # IPAM mirrors have to be removed here or the addresses are stranded at
