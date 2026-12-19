@@ -3572,7 +3572,7 @@ function deleteGroupDescription(
     held.length > 0
       ? ` The group's own configuration is deleted with it, none of it into Trash: ${held.join(", ")}.`
       : "";
-  return `Permanently delete group "${name}"? Scopes of this group already in Trash are deleted with it, with their pools and reservations, and can no longer be restored.${config} Its rogue-DHCP responder and router-advertisement records and allowlists go too. None of this can be restored.`;
+  return `Permanently delete group "${name}"? Scopes of this group already in Trash are deleted with it, with their pools and static assignments, and so are the addresses their reservations kept through the Trash, with their DNS aliases and the DNS records published for them, their OT devices, BACnet/IP devices and multicast memberships (their DICOM AEs are unlinked); they can no longer be restored. A scope cannot be purged while an E911 location binding names one of those addresses: remove the binding first.${config} Its rogue-DHCP responder and router-advertisement records and allowlists go too. None of this can be restored.`;
 }
 
 /** Delete Server Group (#1399). The server refuses a group that still holds
