@@ -168,6 +168,7 @@ from app.services.ipam.zone_binding import (
     stored_uuid_list,
     stored_zone_uuid,
 )
+from app.services.ipam_io.export import sanitize_cell
 from app.services.oui import bulk_lookup_vendors, is_voip_phone_vendor, normalize_mac_key
 from app.services.search.providers import IP_MAC_NORMALIZED_SQL
 from app.services.search.ranking import escape_like, like_pattern
@@ -11403,9 +11404,9 @@ _TIMELINE_EXPORT_CONTENT: dict[int | str, dict[str, Any]] = {
 
 
 def _csv_cell(value: Any) -> str:
-    text_value = "" if value is None else str(value)
-    # Neutralise spreadsheet formulas in operator-controlled text.
-    return "'" + text_value if text_value[:1] in ("=", "+", "-", "@", "\t", "\r") else text_value
+    # Neutralise spreadsheet formulas in operator-controlled text with the one
+    # shared rule (ipam_io.export.sanitize_cell), as every other CSV export does.
+    return "" if value is None else str(sanitize_cell(str(value)))
 
 
 @router.get(
@@ -11443,8 +11444,8 @@ async def export_address_timeline(
         writer.writerow(
             [
                 _csv_cell(e.ts.isoformat()),
-                e.source,
-                e.kind,
+                _csv_cell(e.source),
+                _csv_cell(e.kind),
                 _csv_cell(e.title),
                 _csv_cell(e.actor),
                 _csv_cell(json.dumps(e.detail, default=str)),
