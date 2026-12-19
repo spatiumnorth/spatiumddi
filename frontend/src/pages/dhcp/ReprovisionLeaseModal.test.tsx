@@ -113,6 +113,30 @@ describe("ReprovisionAddressModal", () => {
     expect(previewReprovision).toHaveBeenCalledWith("l1", {});
   });
 
+  it("opens the row's own lease, not another space's at the same address", async () => {
+    findLeasesByIp.mockResolvedValue({
+      items: [
+        { ...lease, id: "other", state: "active" },
+        { ...lease, id: "l1", state: "active" },
+      ],
+    });
+    previewReprovision.mockClear();
+    wrap(
+      <ReprovisionAddressModal
+        ip="10.0.0.20"
+        mac="aa:bb:cc:dd:ee:ff"
+        leaseId="l1"
+        onClose={() => {}}
+      />,
+    );
+    await screen.findByText("10.0.0.5");
+    expect(findLeasesByIp).toHaveBeenLastCalledWith(
+      "10.0.0.20",
+      "aa:bb:cc:dd:ee:ff",
+    );
+    expect(previewReprovision).toHaveBeenCalledWith("l1", {});
+  });
+
   it("says so when no lease holds the address", async () => {
     findLeasesByIp.mockResolvedValue({ items: [] });
     wrap(<ReprovisionAddressModal ip="10.0.0.20" onClose={() => {}} />);

@@ -10472,9 +10472,13 @@ export const dhcpApi = {
   deleteLease: (serverId: string, leaseId: string) =>
     api.delete(`/dhcp/servers/${serverId}/leases/${leaseId}`),
   // Fleet-wide exact-IP lease lookup (the IPAM row → lease hop, #1287).
-  findLeasesByIp: (ip: string) =>
+  // ``mac`` narrows it to the row's own device: two IP spaces can hold one
+  // range with an active lease at the same address in each (#5688).
+  findLeasesByIp: (ip: string, mac?: string | null) =>
     api
-      .get<Page<DHCPLease>>("/dhcp/leases", { params: { ip, page_size: 20 } })
+      .get<Page<DHCPLease>>("/dhcp/leases", {
+        params: { ip, page_size: 20, ...(mac ? { mac } : {}) },
+      })
       .then((r) => r.data),
   // Re-provision a dynamic lease onto a static address (#1287). Preview is
   // read-only; commit re-validates everything and is SuperAdmin-only.

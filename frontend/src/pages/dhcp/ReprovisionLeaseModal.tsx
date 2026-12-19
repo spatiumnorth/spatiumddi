@@ -178,17 +178,27 @@ export function ReprovisionLeaseModal({
  *  then open the same modal. */
 export function ReprovisionAddressModal({
   ip,
+  mac,
+  leaseId,
   onClose,
 }: {
   ip: string;
+  /** The row's own MAC and mirrored lease id: another IP space can hold the
+   *  same address with its own active lease (#5688). */
+  mac?: string | null;
+  leaseId?: string | null;
   onClose: () => void;
 }) {
   const q = useQuery({
-    queryKey: ["dhcp-lease-by-ip", ip],
-    queryFn: () => dhcpApi.findLeasesByIp(ip),
+    queryKey: ["dhcp-lease-by-ip", ip, mac ?? null],
+    queryFn: () => dhcpApi.findLeasesByIp(ip, mac),
     retry: false,
   });
-  const lease = q.data?.items.find((l) => l.state === "active") ?? null;
+  const active = q.data?.items.filter((l) => l.state === "active") ?? [];
+  const lease =
+    (leaseId ? active.find((l) => l.id === leaseId) : undefined) ??
+    active[0] ??
+    null;
   if (lease) return <ReprovisionLeaseModal lease={lease} onClose={onClose} />;
   return (
     <Modal title="Re-provision to static address" onClose={onClose}>
