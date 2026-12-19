@@ -142,3 +142,35 @@ async def test_aaaa_in_another_spelling_is_in_sync_and_apply_adds_no_twin(
     assert resp.status_code == 200, resp.text
     rows = await _forward_records(db_session, e, "pv2")
     assert [r.value for r in rows] == ["2001:DB8:0:1:0:0:0:10"]
+
+
+@pytest.mark.asyncio
+async def test_linked_record_with_a_stale_value_still_reads_as_missing(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    # The address was renumbered after Populate linked it: the record no longer
+    # says what IPAM expects, so it must not hide the drift.
+    h = await _admin_headers(db_session)
+    e = await _env(db_session)
+    sid = await _subnet(client, h, e, e["k"], "10.0.0.0/24")
+    await _linked(db_session, e, sid, "10.0.0.11", "pv4", "A", "10.0.0.99", view_id=e["va"])
+
+    missing = await _missing_fwd(client, h, sid)
+    assert [(m["expected_name"], m["expected_value"]) for m in missing] == [("pv4", "10.0.0.11")]
+
+
+@pytest.mark.asyncio
+async def test_trashed_linked_record_does_not_count(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    from datetime import UTC, datetime
+
+    h = await _admin_headers(db_session)
+    e = await _env(db_session)
+    sid = await _subnet(client, h, e, e["k"], "10.0.0.0/24")
+    rec = await _linked(db_session, e, sid, "10.0.0.12", "pv5", "A", "10.0.0.12", view_id=e["va"])
+    rec.deleted_at = datetime.now(UTC)
+    await db_session.commit()
+
+    missing = await _missing_fwd(client, h, sid)
+    assert [m["expected_name"] for m in missing] == ["pv5"]
