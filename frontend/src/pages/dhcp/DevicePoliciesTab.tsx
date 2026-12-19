@@ -266,6 +266,11 @@ type DevicePolicyModalProps = {
 
 // Edit reads the policy fresh on open and Save sends only what changed
 // (#3379): the clicked row comes from a list loaded earlier.
+// Passive fingerprinting has no console switch: it is the DHCP agent's
+// environment (docs/features/DHCP.md, "Passive DHCP Fingerprinting").
+const FINGERPRINT_HOWTO =
+  "It is turned on outside the console: set DHCP_FINGERPRINT_ENABLED=1 (and add the NET_RAW capability) in the DHCP agent's environment, then restart the agent. See Passive DHCP Fingerprinting in the DHCP docs.";
+
 export function DevicePolicyModal(props: DevicePolicyModalProps) {
   const fresh = useFreshRow(props.policy, () =>
     dhcpApi
@@ -479,8 +484,10 @@ function DevicePolicyForm({
               ? "Couldn't read the observed device classes, so the list below is not the network's."
               : obs && obs.total_devices === 0
                 ? override.trim()
-                  ? "No fingerprints collected yet — device classes have nothing to match until passive fingerprinting is enabled. The manual match expression below applies regardless."
-                  : "No fingerprints collected yet — enable passive fingerprinting first, or this policy will match nothing."
+                  ? "No fingerprints collected yet — device classes have nothing to match until passive fingerprinting is enabled. The manual match expression below applies regardless. " +
+                    FINGERPRINT_HOWTO
+                  : "No fingerprints collected yet — enable passive fingerprinting first, or this policy will match nothing. " +
+                    FINGERPRINT_HOWTO
                 : "Classes fingerbank has returned on this network, with device counts."
           }
         >
