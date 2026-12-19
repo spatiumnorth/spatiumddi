@@ -71,7 +71,9 @@ from app.services.dns.record_ops import (
 from app.services.dns.server_move import (
     classless_zone_refusal,
     powerdns_zone_type_refusal,
+    record_type_refusal,
     views_refusal,
+    zone_record_types,
 )
 from app.services.dns.sync_check import bound_dns_groups
 from app.services.dns.technitium_options import allow_query_problem, allow_transfer_problem
@@ -248,6 +250,9 @@ class ZoneMovePlan:
     #: servers cannot serve views (one that held views before they were
     #: refused there). Refused, never waived.
     views_refusal: str | None = None
+    #: #5827 — the zone holds records (ALIAS, LUA, LOC, …) the target's driver
+    #: cannot serve. Refused, never waived.
+    record_type_refusal: str | None = None
     #: #5427 — live subnets bound to this zone (it is their effective or stored
     #: forward zone): their reverse zones and PTRs would stay in the old group
     #: and the next address would make a second reverse zone in the new one.
@@ -877,6 +882,11 @@ async def assemble_move_plan(
                 f"zone would stay scoped to it there. {unservable}"
             )
 
+    # ── Records the target's driver cannot serve (#5827, a refusal) ──
+    msg = record_type_refusal(plan.target_drivers, await zone_record_types(db, zone.id))
+    if msg:
+        plan.record_type_refusal = f"Group {target_group.name!r}: {msg}"
+
     # ── Subnets bound to the zone (#5427, a refusal) ──
     bound = await _bound_subnets(db, zone)
     if bound:
@@ -1220,6 +1230,8 @@ async def commit_move(
         # a server that ignores the config. Derived in the plan so the
         # preview shows the same refusal.
         raise ZoneMoveError(plan.technitium_api_refusal, status_code=422)
+    if plan.record_type_refusal:
+        raise ZoneMoveError(plan.record_type_refusal, status_code=422)
     if plan.bound_subnets_refusal:
         raise ZoneMoveError(plan.bound_subnets_refusal, status_code=422)
     if plan.dnssec_signed and plan.dnssec_target_signers > 1:
