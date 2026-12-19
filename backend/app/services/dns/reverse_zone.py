@@ -793,8 +793,9 @@ async def surviving_sharer(
     *,
     exclude_ids: frozenset[uuid.UUID] = frozenset(),
 ) -> uuid.UUID | None:
-    """The id of another live subnet whose addresses fall inside the network
-    ``zone`` covers, or that is wider than it (a /23 under a /24 zone, #5669) — a /25 beside the one being deleted in an aggregated /24
+    """The id of another live subnet whose network overlaps the one ``zone``
+    covers (inside it, or wider than it: a /23 under a /24 zone, #5669) — a
+    /25 beside the one being deleted in an aggregated /24
     zone and that the zone can be handed to (:func:`_would_resolve_to_zone`:
     same DNS group and view, never an overlapping subnet of another IP space)
     — or ``None``. Such a zone must outlive the subnet: it is re-linked

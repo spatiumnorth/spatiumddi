@@ -432,23 +432,27 @@ async def _split_reverse_zone_links(
     still lives in must stay linked to that sibling (#5669). A zone no child
     overlaps stays with the generic rule (the first child)."""
     zones = (
-        (
-            await db.execute(
-                select(DNSZone)
-                .where(DNSZone.linked_subnet_id == parent_id)
-                .execution_options(include_deleted=True)
-            )
+        await db.execute(
+            select(DNSZone.id, DNSZone.name)
+            .where(DNSZone.linked_subnet_id == parent_id)
+            .execution_options(include_deleted=True)
         )
-        .scalars()
-        .all()
-    )
-    for zone in zones:
-        covered = reverse_zone_network(zone.name)
+    ).all()
+    for zone_id, zone_name in zones:
+        covered = reverse_zone_network(zone_name)
         if covered is None:
             continue
         for net, child in zip(child_nets, children, strict=True):
             if net.version == covered.version and net.overlaps(covered):
-                zone.linked_subnet_id = child.id
+                # A set-based UPDATE like _repoint_links, not an ORM write: the
+                # audit-chain lock is already held here, and a zone row flushed
+                # after it is the #3503 lock-order violation.
+                await db.execute(
+                    update(DNSZone)
+                    .where(DNSZone.id == zone_id)
+                    .values(linked_subnet_id=child.id)
+                    .execution_options(synchronize_session=False, include_deleted=True)
+                )
                 break
 
 
