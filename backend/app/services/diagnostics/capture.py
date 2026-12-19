@@ -17,8 +17,8 @@ Both share:
   ``password|secret|token|key`` (case-insensitive). Bodies > 4 KB are
   replaced with ``<truncated: N bytes>``. The whole ``context_json``
   blob is capped at 16 KB.
-* :func:`_compute_fingerprint` — sha256(exception_class + top-2
-  frames). Used to dedupe noisy crashes — repeated occurrences of
+* :func:`_compute_fingerprint` — sha256(exception_class + the two
+  innermost app frames). Used to dedupe noisy crashes — repeated occurrences of
   the same fingerprint within the suppression window bump
   ``occurrence_count`` instead of inserting a new row.
 """
@@ -157,19 +157,28 @@ def _sanitise_context(context: dict[str, Any] | None) -> dict[str, Any]:
     return cleaned
 
 
-def _compute_fingerprint(exception_class: str, traceback_str: str) -> str:
-    """Hash exception class + top-2 frames into a 64-char sha256 hex.
+_FRAME_RE = re.compile(r'^[|\s]*(File "([^"]*)".*)$')
+_THIRD_PARTY_PATH_RE = re.compile(r"/(site-packages|dist-packages|lib/python3[^/]*)/")
 
-    Top frames are the most stable identifier of "same crash" across
-    runs — file/line numbers in the deepest frame change with code
-    edits, but the entry point + first hop usually holds steady. Two
-    frames is enough signal to disambiguate without making the
-    fingerprint too volatile to dedup against.
+
+def _compute_fingerprint(exception_class: str, traceback_str: str) -> str:
+    """Hash exception class + the two innermost app frames into a sha256 hex.
+
+    The outermost frames are the ASGI middleware (API) or Celery's tracer
+    (worker), identical for every crash, so hashing them folded every
+    exception of one class onto one row (#5649). The innermost frames
+    under the app's own code say where it was raised. Frames in
+    site-packages / the stdlib are skipped; when a traceback has none of
+    the app's own frames, the two innermost frames of any kind are used.
     """
-    frames = [
-        line.strip() for line in traceback_str.splitlines() if line.strip().startswith("File ")
-    ][:2]
-    payload = exception_class + "\n" + "\n".join(frames)
+    frames: list[tuple[str, str]] = []
+    for line in traceback_str.splitlines():
+        m = _FRAME_RE.match(line)
+        if m:
+            frames.append((m.group(1).strip(), m.group(2)))
+    own = [text for text, path in frames if not _THIRD_PARTY_PATH_RE.search(path)]
+    chosen = own[-2:] if own else [text for text, _ in frames[-2:]]
+    payload = exception_class + "\n" + "\n".join(chosen)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
