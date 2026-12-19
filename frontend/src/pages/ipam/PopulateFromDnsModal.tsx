@@ -11,6 +11,7 @@ import {
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { permissionGate } from "@/hooks/usePermissions";
+import { ListReadError } from "@/components/ui/list-read-error";
 import {
   MODAL_BACKDROP_CLS,
   useModalDialog,
@@ -129,6 +130,11 @@ function PopulateFromDnsModal({
                   Source zones (none ticked = every forward zone you can read)
                 </legend>
                 <div className="max-h-32 overflow-auto rounded border p-2">
+                  {zonesQ.isError && (
+                    <p role="alert" className="text-xs">
+                      <ListReadError error={zonesQ.error} what="the zones" />
+                    </p>
+                  )}
                   {(zonesQ.data ?? []).map((z) => (
                     <label
                       key={z.id}

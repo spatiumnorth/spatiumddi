@@ -161,3 +161,13 @@ describe("HoldsPanel", () => {
     expect((edit as HTMLButtonElement).disabled).toBe(true);
   });
 });
+
+describe("HoldsPanel, a failed read (#5654)", () => {
+  it("says the holds could not be read, not that none are held", async () => {
+    api.list.mockRejectedValue(new Error("Network Error"));
+    mount();
+    expect(await screen.findByText(/Couldn't load the holds/)).toBeTruthy();
+    expect(screen.queryByText(/No CIDR in this block is held/)).toBeNull();
+    expect(screen.queryByText(/Holds \(0\)/)).toBeNull();
+  });
+});

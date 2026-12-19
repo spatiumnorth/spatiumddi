@@ -19,6 +19,7 @@ import {
   type SubnetHold,
 } from "@/lib/api";
 import { fromLocalInputValue, toLocalInputValue } from "@/lib/localTime";
+import { ListReadError } from "@/components/ui/list-read-error";
 
 const INPUT_CLS =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-60";
@@ -40,6 +41,13 @@ export function HoldsPanel({ block }: { block: IPBlock }) {
   const perms = usePermissions();
   const canWrite = perms.can("write", "subnet");
   const [dialog, setDialog] = useState<Dialog | null>(null);
+  // A read that failed is not "no holds" (#5654): say so, never the empty state.
+  // Second observer of the holds read below, only to see its error.
+  const { data: readData, error: readError } = useQuery({
+    queryKey: ["subnet-holds", block.space_id],
+    enabled: false,
+  });
+  const unread = !!readError && readData === undefined;
 
   const { data: holds = [] } = useQuery({
     queryKey: ["subnet-holds", block.space_id],
@@ -54,7 +62,7 @@ export function HoldsPanel({ block }: { block: IPBlock }) {
     <div className="border-t px-6 py-3" data-testid="holds-panel">
       <div className="mb-2 flex items-center gap-3">
         <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-          Holds ({mine.length})
+          Holds{unread ? "" : ` (${mine.length})`}
         </h3>
         <button
           type="button"
@@ -65,7 +73,11 @@ export function HoldsPanel({ block }: { block: IPBlock }) {
           + Hold a CIDR
         </button>
       </div>
-      {mine.length === 0 ? (
+      {unread ? (
+        <p role="alert" className="text-xs">
+          <ListReadError error={readError} what="the holds" />
+        </p>
+      ) : mine.length === 0 ? (
         <p className="text-xs text-muted-foreground">
           No CIDR in this block is held for a future project.
         </p>
