@@ -12250,6 +12250,16 @@ async def _validate_scheduled_update(
         await _check_driver_refusals(
             [(record.record_type, payload.get("value"), payload.get("ttl"))], group_id, db
         )
+    if {"priority", "weight", "port"} & set(payload):
+        # #5762 — the same per-type check the immediate edit runs, on the
+        # merged fields. Only when one is named, so an unrelated change does
+        # not re-judge a row that predates the rule. The payload stays as sent.
+        _normalize_record_struct_fields(
+            record.record_type,
+            payload.get("priority", record.priority),
+            payload.get("weight", record.weight),
+            payload.get("port", record.port),
+        )
     if "value" in payload:
         _validate_address_record_value(
             record.record_type,

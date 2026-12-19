@@ -236,6 +236,43 @@ async def test_bad_input_is_a_422_and_unknown_ids_a_404(
     assert (await _audit_actions(db_session, "dns_scheduled_change")) == []
 
 
+async def test_a_scheduled_edit_of_priority_weight_port_is_checked_now(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#5762 — the per-type rules of an immediate edit apply at schedule time."""
+    user = await _user(db_session)
+    zone = await _zone(db_session)
+    a_rec = await _rec(db_session, zone)
+    srv = DNSRecord(
+        zone_id=zone.id,
+        name="_sip._tcp",
+        fqdn=f"_sip._tcp.{zone.name}",
+        record_type="SRV",
+        value="sip.example.com.",
+        ttl=300,
+        priority=10,
+        weight=5,
+        port=5060,
+    )
+    db_session.add(srv)
+    await db_session.commit()
+
+    for rec, changes in (
+        (srv, {"port": 70000}),
+        (srv, {"priority": -1}),
+        (srv, {"weight": None}),
+        (a_rec, {"priority": 5}),
+    ):
+        resp = await _schedule(
+            client, zone, user, action="update", record_id=str(rec.id), changes=changes
+        )
+        assert resp.status_code == 422, (changes, resp.text)
+    resp = await _schedule(
+        client, zone, user, action="update", record_id=str(srv.id), changes={"port": 5061}
+    )
+    assert resp.status_code == 201, resp.text
+
+
 async def test_permissions_are_refused_not_500(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
