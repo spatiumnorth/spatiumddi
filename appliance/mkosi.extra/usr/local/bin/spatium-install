@@ -675,11 +675,14 @@ preflight() {
 
     local title="Pre-flight check"
     [ "$warn_count" -gt 0 ] && title="Pre-flight check — $warn_count thing(s) to look at"
+    local pf_body="$body\nContinue?"
+    pf_body="$(_whiptail_scroll_hint "$pf_body" 76)$pf_body"
+    # shellcheck disable=SC2046  # the flag must vanish, not become ""
     whiptail --backtitle "$BACKTITLE" --title "$title" \
         --no-button "Back" \
-        $(_whiptail_scroll_flag "$body\nContinue?" 76) \
-        --yesno "$body\nContinue?" \
-        "$(_whiptail_height "$body\nContinue?" 76)" 76 \
+        $(_whiptail_scroll_flag "$pf_body" 76) \
+        --yesno "$pf_body" \
+        "$(_whiptail_height "$pf_body" 76)" 76 \
         || return 1
     log "Pre-flight: cpus=$cpus ram=${ram_gb}G disks=$disk_count nics_up=$nic_up warnings=$warn_count"
 }
@@ -4021,6 +4024,18 @@ _whiptail_scroll_flag() {
     return 0
 }
 
+# Prints a first-line hint (with its trailing blank line) when $1 overflows
+# the box, empty otherwise (#5717). Where --scrolltext is passed the cursor
+# sits in the text, so Enter does nothing until Tab; the hint goes at the
+# TOP because the bottom is what scrolls out of view. Callers prepend it to
+# their body and then size the box from the result.
+_whiptail_scroll_hint() {
+    if [ -n "$(_whiptail_scroll_flag "$1" "$2")" ]; then
+        printf '%s' 'Long text: if Enter does nothing, press Tab, then Enter.\n\n'
+    fi
+    return 0
+}
+
 # Usable columns for a dialog, clamped to the terminal.
 #
 # Companion to _whiptail_height. The appliance console is ~128 cols under
@@ -4253,6 +4268,8 @@ confirm() {
     # again — on a serial console the slowest interaction in the wizard,
     # reached precisely when the operator has spotted something wrong on
     # the last screen before a wipe.
+    s="$(_whiptail_scroll_hint "$s" 76)$s"
+    # shellcheck disable=SC2046  # the flag must vanish, not become ""
     whiptail --backtitle "$BACKTITLE" --title "Review" \
         --cancel-button "Back" \
         --yes-button "Continue" --no-button "Back" \
@@ -7182,6 +7199,8 @@ $done_body"
     # deliverable), the answers-file path, and "Press OK to reboot" — and
     # they vanish on exactly the failure path that needs them.
     # Only when it overflows (#5717): --scrolltext leaves no button focused.
+    done_body="$(_whiptail_scroll_hint "$done_body" 76)$done_body"
+    # shellcheck disable=SC2046  # the flag must vanish, not become ""
     whiptail --backtitle "$BACKTITLE" --title "Done" \
         $(_whiptail_scroll_flag "$done_body" 76) \
         --msgbox "$done_body" "$(_whiptail_height "$done_body" 76)" 76 || true

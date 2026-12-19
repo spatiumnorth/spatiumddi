@@ -60,3 +60,43 @@ def test_preflight_back_button_is_no_button() -> None:
     block = SRC[i : i + 600]
     assert '--no-button "Back"' in block
     assert "--cancel-button" not in block
+
+
+def _hint(body: str) -> str:
+    script = (
+        extract_fn("_whiptail_height")
+        + "\n"
+        + extract_fn("_whiptail_scroll_flag")
+        + "\n"
+        + extract_fn("_whiptail_scroll_hint")
+        + '\n_whiptail_scroll_hint "$1" 76\n'
+    )
+    r = subprocess.run(
+        ["bash", "-c", script, "x", body],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        check=True,
+    )
+    return r.stdout
+
+
+def test_boundary_just_fits_vs_just_overflows() -> None:
+    # No tty: 24-row terminal, box capped at 23 = rows + 6 -> 17 rows fit.
+    assert _flag("x\\n" * 16 + "x") == ""
+    assert _flag("x\\n" * 17 + "x") == "--scrolltext"
+
+
+def test_wrapped_long_line_counts() -> None:
+    # 16 logical lines would fit, but one wraps to 3 rows at width 72.
+    body = "x\\n" * 15 + "y" * 150
+    assert _flag(body) == "--scrolltext"
+
+
+def test_hint_only_when_scrolling_and_at_top() -> None:
+    assert _hint("CPUs: 4\\nContinue?") == ""
+    assert "press Tab, then Enter" in _hint("line\\n" * 60)
+
+
+def test_screens_prepend_hint() -> None:
+    assert SRC.count("_whiptail_scroll_hint") >= 4  # definition + 3 screens
