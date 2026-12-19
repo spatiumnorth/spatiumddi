@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import httpx
 import pytest
+from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.crypto import encrypt_str
@@ -80,3 +81,56 @@ async def test_legacy_order_is_pinned_on_first_run(db_session: AsyncSession) -> 
 def test_same_directory_ignores_spelling() -> None:
     assert same_directory("HTTPS://CA.example:443/dir/", "https://ca.example/dir")
     assert not same_directory(_TEST_CA, _STAGING)
+
+
+class _RepointedMidRegistration:
+    """Registers at the CA, and the account is re-pointed while it does."""
+
+    db: AsyncSession
+    account_id: object
+
+    def __init__(self, *a: object, **kw: object) -> None:
+        pass
+
+    async def __aenter__(self) -> _RepointedMidRegistration:
+        return self
+
+    async def __aexit__(self, *a: object) -> None:
+        return None
+
+    async def ensure_account(self, email: str | None = None) -> str:
+        await self.db.execute(
+            update(ACMEClientAccount)
+            .where(ACMEClientAccount.id == self.account_id)
+            .values(directory_url=_STAGING, account_url=None)
+            # The real PUT runs in another session: leave this run's stale
+            # copy of the row alone.
+            .execution_options(synchronize_session=False)
+        )
+        await self.db.commit()
+        return "https://test-ca.example.test/acct/1"
+
+    async def get_order(self, *a: object, **kw: object) -> dict:
+        raise httpx.ConnectError("stop", request=httpx.Request("GET", _TEST_CA))
+
+    async def new_order(self, *a: object, **kw: object) -> dict:
+        raise httpx.ConnectError("stop", request=httpx.Request("GET", _TEST_CA))
+
+
+@pytest.mark.asyncio
+async def test_account_url_not_written_back_after_repoint_5612(db_session: AsyncSession) -> None:
+    order = await _seed(db_session, order_dir=_TEST_CA, account_dir=_TEST_CA)
+    aid = order.account_id
+    _RepointedMidRegistration.db = db_session
+    _RepointedMidRegistration.account_id = aid
+    with patch.object(orchestrator, "ACMEClient", _RepointedMidRegistration):
+        try:
+            await orchestrator.run_order(db_session, order.id)
+        except httpx.HTTPError:
+            pass  # the stub stops the run after registration; only the account row matters
+    await db_session.rollback()
+    db_session.expire_all()
+    row = await db_session.get(ACMEClientAccount, aid)
+    assert row is not None
+    assert row.directory_url == _STAGING
+    assert row.account_url is None

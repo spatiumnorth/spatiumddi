@@ -157,7 +157,21 @@ async def run_order(
             # 1. account
             account_url = await client.ensure_account(email=account.email)
             if account_url != account.account_url:
-                account.account_url = account_url
+                # #5612 — compare-and-set on the directory this run registered
+                # at: a PUT that re-pointed the account while we talked to the
+                # CA cleared the URL, and writing the old CA's URL back would
+                # sign the new CA's orders with a foreign account. The row is
+                # not touched through the ORM object, whose stale state a later
+                # flush would otherwise write. A lost race discards the URL and
+                # the new CA registers its own account on the next order.
+                await db.execute(
+                    update(ACMEClientAccount)
+                    .where(
+                        ACMEClientAccount.id == account.id,
+                        ACMEClientAccount.directory_url == account.directory_url,
+                    )
+                    .values(account_url=account_url)
+                )
                 await db.commit()
 
             # 2. order — reuse a still-usable persisted order on a retry

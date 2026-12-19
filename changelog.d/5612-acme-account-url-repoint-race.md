@@ -1,0 +1,3 @@
+### Fixed
+
+- ACME: an account re-pointed to another CA while its first order was registering no longer keeps the old CA's account URL, so later orders and renewals at the new CA register their own account instead of being signed with a foreign one.
