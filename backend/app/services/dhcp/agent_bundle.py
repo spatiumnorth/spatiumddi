@@ -71,7 +71,7 @@ RENDERED_BY_API = "api"
 # from an older revision reads as stale and is re-rendered, so an upgrade never
 # serves the previous renderer's bytes. Compared with ``>=``: an older process
 # never replaces a newer render during a rolling upgrade.
-RENDERER_REVISION = 1
+RENDERER_REVISION = 2
 
 
 def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
@@ -320,6 +320,10 @@ def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
         # #3790 — incremental subnet apply permission + the HA ordering input.
         # Absent = reload everything.
         **({"incremental": bundle.incremental} if bundle.incremental else {}),
+        # #5704 — always sent: False tells an agent whose watch the control
+        # plane started to stop it; an absent key (older control plane) leaves
+        # the agent on its environment default.
+        "discover_watch": bundle.discover_watch,
     }
 
 

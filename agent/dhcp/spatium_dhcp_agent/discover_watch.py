@@ -7,10 +7,14 @@ shipped to ``POST /api/v1/dhcp/agents/discover-rates``; the control plane
 decides what is a flood (the ``dhcp_discover_flood`` alert), so thresholds are
 tuned in one place and never baked into an agent.
 
-Disabled by default -- operators opt in with ``DHCP_DISCOVER_WATCH_ENABLED=1``
--- for the same reasons as the fingerprint sniffer: the container needs
-``CAP_NET_RAW`` for the BPF socket, scapy is a heavy import, and watching every
-DHCP transaction is privacy-sensitive in BYOD / guest-Wi-Fi shops.
+Off by default, for the same reasons as the fingerprint sniffer: the container
+needs ``CAP_NET_RAW`` for the BPF socket, scapy is a heavy import, and watching
+every DHCP transaction is privacy-sensitive in BYOD / guest-Wi-Fi shops. The
+control plane turns it on (``discover_watch`` in the config bundle, true while
+an enabled ``dhcp_discover_flood`` alert rule exists, #5704) and
+:class:`DiscoverWatchController` starts and stops it at runtime, no Kea restart.
+``DHCP_DISCOVER_WATCH_ENABLED`` overrides the bundle: ``1`` forces it on, ``0``
+forces it off, unset or empty follows the bundle.
 
 **Wire compatibility.** The stream is new and optional. An older agent never
 posts it and the control plane's table stays empty, so the rule has nothing to
@@ -210,6 +214,10 @@ class DiscoverWatchShipper:
             _env_int("DHCP_DISCOVER_WATCH_RELAY_FLOOR", DEFAULT_RELAY_FLOOR),
         )
         self._sniffer: Any = None
+        #: Set by ``run``: the sniffer opened / could not open. Read by the
+        #: controller for the heartbeat's ``discover_watch`` report.
+        self.sniffing = False
+        self.sniffer_failed = False
         self._lock = threading.Lock()
         self._window_started = time.monotonic()
         self._shipper = Shipper(
@@ -261,6 +269,7 @@ class DiscoverWatchShipper:
             self._sniffer = None
             return False
         log.info("discover_watch_sniffer_started", iface=self.iface)
+        self.sniffing = True
         return True
 
     def _cp_client(self) -> httpx.Client:
@@ -285,6 +294,7 @@ class DiscoverWatchShipper:
     def run(self) -> None:
         log.info("discover_watch_starting", iface=self.iface)
         if not self._start_sniffer():
+            self.sniffer_failed = True
             log.warning("discover_watch_disabled_no_sniffer")
             while not self._stop.is_set():
                 self._stop.wait(timeout=30.0)
@@ -300,7 +310,124 @@ class DiscoverWatchShipper:
                 self._sniffer.stop()
             except Exception as exc:  # noqa: BLE001
                 log.debug("discover_watch_sniffer_stop_failed", error=str(exc))
+        self.sniffing = False
         log.info("discover_watch_stopped")
 
 
-__all__ = ["DiscoverWatchShipper", "DiscoverWindow", "parse_discover"]
+ENV_VAR = "DHCP_DISCOVER_WATCH_ENABLED"
+
+
+def env_override() -> bool | None:
+    """``True`` / ``False`` when the environment forces the watch, else ``None``.
+
+    Unset and empty both mean "follow the bundle": the compose files pass the
+    variable as ``${VAR:-}``, which is empty when the operator set nothing.
+    """
+    raw = os.environ.get(ENV_VAR, "").strip()
+    if not raw:
+        return None
+    return raw == "1"
+
+
+def bundle_flag(bundle: Any) -> bool | None:
+    """The bundle's ``discover_watch``; ``None`` when absent (an older control plane)."""
+    if not isinstance(bundle, dict):
+        return None
+    inner = bundle.get("bundle")
+    if not isinstance(inner, dict):
+        inner = bundle
+    flag = inner.get("discover_watch")
+    return flag if isinstance(flag, bool) else None
+
+
+class DiscoverWatchController:
+    """Starts and stops the DISCOVER watch from the config bundle (#5704).
+
+    :meth:`apply` is called with every bundle the agent loads, the cached one
+    at boot included, so a restart offline restores the last state. It is
+    idempotent and cheap; a watch whose sniffer failed to open is retried on
+    the next call.
+    """
+
+    def __init__(
+        self, cfg: AgentConfig, token_ref: list[str], spools: Any | None = None
+    ) -> None:
+        self.cfg = cfg
+        self.token_ref = token_ref
+        # The SpoolManager; the ``discover_rates`` stream is fetched when the
+        # watch first starts, so an agent that never runs it opens nothing.
+        self.spools = spools
+        self._lock = threading.Lock()
+        self._flag: bool | None = None
+        #: True once a bundle (cached or polled) has been applied.
+        self.seen_bundle = False
+        self._shipper: DiscoverWatchShipper | None = None
+        self._thread: threading.Thread | None = None
+
+    def on_bundle(self, bundle: Any) -> None:
+        """The SyncLoop's hook: follow the ``discover_watch`` flag of ``bundle``."""
+        self.seen_bundle = True
+        self.apply(bundle_flag(bundle))
+
+    def wanted(self, flag: bool | None) -> bool:
+        override = env_override()
+        if override is not None:
+            return override
+        return bool(flag)
+
+    def apply(self, flag: bool | None) -> None:
+        with self._lock:
+            self._flag = flag
+            want = self.wanted(flag)
+            if want and self._shipper is not None and self._shipper.sniffer_failed:
+                self._stop_locked()
+            if want and self._shipper is None:
+                self._shipper = DiscoverWatchShipper(
+                    self.cfg,
+                    self.token_ref,
+                    spool=(
+                        self.spools.get("discover_rates")
+                        if self.spools is not None
+                        else None
+                    ),
+                )
+                self._thread = threading.Thread(
+                    target=self._shipper.run, name="discover-watch", daemon=True
+                )
+                self._thread.start()
+                log.info("dhcp_discover_watch_enabled", override=env_override())
+            elif not want and self._shipper is not None:
+                self._stop_locked()
+                log.info("dhcp_discover_watch_disabled", override=env_override())
+
+    def _stop_locked(self) -> None:
+        if self._shipper is not None:
+            self._shipper.stop()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+        self._shipper = None
+        self._thread = None
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stop_locked()
+
+    def state(self) -> str:
+        """``running`` | ``off`` | ``failed``, for the heartbeat."""
+        with self._lock:
+            if not self.wanted(self._flag):
+                return "off"
+            shipper = self._shipper
+            if shipper is not None and shipper.sniffing:
+                return "running"
+            return "failed" if shipper is None or shipper.sniffer_failed else "off"
+
+
+__all__ = [
+    "DiscoverWatchController",
+    "DiscoverWatchShipper",
+    "DiscoverWindow",
+    "bundle_flag",
+    "env_override",
+    "parse_discover",
+]

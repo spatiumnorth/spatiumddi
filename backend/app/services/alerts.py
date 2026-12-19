@@ -7716,10 +7716,11 @@ async def seed_dhcp_discover_flood_alert_rule() -> None:
 
     Off for two reasons that are not the "optional subsystem" one. The threshold
     is a fact about the site, and a default that is right for an office is
-    noise on a conference network. And the rule reads nothing until the DHCP
-    agent runs the DISCOVER watch (``DHCP_DISCOVER_WATCH_ENABLED=1``, which
-    needs ``CAP_NET_RAW`` like the other sniffers), so enabling it on an
-    install that does not is silent rather than wrong.
+    noise on a conference network. And the rule reads nothing until a DHCP
+    agent runs the DISCOVER watch, which watching every DHCP transaction makes
+    an opt-in; enabling the rule is that opt-in (#5704: the bundle carries it
+    to the Kea agents), and the watch needs ``CAP_NET_RAW`` like the other
+    sniffers.
 
     Keyed on ``name``; an operator who enables, edits or renames it is never
     overridden.
@@ -7742,9 +7743,9 @@ async def seed_dhcp_discover_flood_alert_rule() -> None:
                     "DISCOVERs for many distinct MACs in a window -- the shapes of a "
                     "misbehaving device and of a MAC-rotating flood, both of which "
                     "drain a pool long before the pool-utilisation alerts fire. "
-                    "Needs the DHCP agent's DISCOVER watch "
-                    "(DHCP_DISCOVER_WATCH_ENABLED=1); a server whose agent does not "
-                    "run it has nothing to report and is never alarmed on. "
+                    "Enabling it starts the Kea agents' DISCOVER watch; a server "
+                    "whose agent does not run it (a Windows DHCP server cannot) has "
+                    "nothing to report and is never alarmed on. "
                     "Auto-resolves once the source stops."
                 ),
                 rule_type=RULE_TYPE_DHCP_DISCOVER_FLOOD,

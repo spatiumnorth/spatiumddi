@@ -51,6 +51,7 @@ from app.models.dhcp import (
 )
 from app.models.dhcp_device_policy import DHCPDevicePolicy
 from app.models.ipam import Subnet
+from app.services.dhcp import discover_rates
 from app.services.dhcp.class_refs import dangling_changed, dangling_restrictions
 from app.services.dhcp.device_policy import (
     compile_device_policy,
@@ -511,6 +512,8 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
         ra_configs=tuple(ra_configs),
         radvd_conf=radvd_conf,
         incremental=_incremental_block(server, group, failover),
+        # #5704 — the alert rule is the switch; agentless drivers cannot watch.
+        discover_watch=server.driver == "kea" and await discover_rates.watch_wanted(db),
     )
     bundle.etag = bundle.compute_etag()
     return bundle

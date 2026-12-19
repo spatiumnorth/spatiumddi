@@ -21,6 +21,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import delete, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import DB, CurrentUser, SuperAdmin
 from app.core.permissions import require_permission
@@ -280,8 +281,37 @@ class AlertRuleResponse(BaseModel):
     notify_smtp: bool
     created_at: datetime
     modified_at: datetime
+    # #5704 — only on ``dhcp_discover_flood`` rules: whether any Kea agent runs
+    # the DISCOVER watch the rule reads. ``warning`` is set when none does.
+    discover_watch: dict[str, Any] | None = None
 
     model_config = {"from_attributes": True}
+
+
+async def _with_watch(db: AsyncSession, rules: list[AlertRule]) -> list[AlertRuleResponse]:
+    """Responses for ``rules``, the DISCOVER-flood rule carrying its watch status."""
+    from app.services.dhcp import discover_rates  # noqa: PLC0415
+
+    out = [AlertRuleResponse.model_validate(r) for r in rules]
+    if any(r.rule_type == discover_rates.FLOOD_RULE_TYPE for r in rules):
+        status_ = await discover_rates.watch_status(db)
+        for r, resp in zip(rules, out, strict=True):
+            if r.rule_type == discover_rates.FLOOD_RULE_TYPE:
+                resp.discover_watch = status_
+    return out
+
+
+async def _mark_watch_changed(db: AsyncSession, rule_type: str) -> None:
+    """A DISCOVER-flood rule changed: re-render every DHCP bundle (#5704).
+
+    The bundle carries ``discover_watch`` from the rule's existence, so the
+    ETag shifts and the render task wakes the agents' long-poll. Needed for
+    the delete as well, which is a Core statement the ORM listener cannot see.
+    """
+    from app.services.dhcp import agent_bundle, discover_rates  # noqa: PLC0415
+
+    if rule_type == discover_rates.FLOOD_RULE_TYPE:
+        await agent_bundle.mark_bundles_dirty(db)
 
 
 class AlertEventResponse(BaseModel):
@@ -318,9 +348,9 @@ class EvaluateResponse(BaseModel):
     response_model=list[AlertRuleResponse],
     dependencies=[Depends(require_permission("read", "alert"))],
 )
-async def list_rules(db: DB, current_user: CurrentUser) -> list[AlertRule]:
+async def list_rules(db: DB, current_user: CurrentUser) -> list[AlertRuleResponse]:
     res = await db.execute(select(AlertRule).order_by(AlertRule.name))
-    return list(res.scalars().all())
+    return await _with_watch(db, list(res.scalars().all()))
 
 
 @router.get(
@@ -350,7 +380,7 @@ async def list_rule_types(db: DB, current_user: CurrentUser) -> list[RuleTypeSpe
 
 
 @router.post("/rules", response_model=AlertRuleResponse, status_code=status.HTTP_201_CREATED)
-async def create_rule(body: AlertRuleCreate, db: DB, current_user: SuperAdmin) -> AlertRule:
+async def create_rule(body: AlertRuleCreate, db: DB, current_user: SuperAdmin) -> AlertRuleResponse:
     rule = AlertRule(**body.model_dump())
     db.add(rule)
     await db.flush()  # column-default id must exist before the audit row reads it (#2006)
@@ -370,9 +400,10 @@ async def create_rule(body: AlertRuleCreate, db: DB, current_user: SuperAdmin) -
             },
         )
     )
+    await _mark_watch_changed(db, rule.rule_type)
     await db.commit()
     await db.refresh(rule)
-    return rule
+    return (await _with_watch(db, [rule]))[0]
 
 
 @router.get(
@@ -380,17 +411,17 @@ async def create_rule(body: AlertRuleCreate, db: DB, current_user: SuperAdmin) -
     response_model=AlertRuleResponse,
     dependencies=[Depends(require_permission("read", "alert"))],
 )
-async def get_rule(rule_id: uuid.UUID, db: DB, current_user: CurrentUser) -> AlertRule:
+async def get_rule(rule_id: uuid.UUID, db: DB, current_user: CurrentUser) -> AlertRuleResponse:
     rule = await db.get(AlertRule, rule_id)
     if rule is None:
         raise HTTPException(status_code=404, detail="Rule not found")
-    return rule
+    return (await _with_watch(db, [rule]))[0]
 
 
 @router.patch("/rules/{rule_id}", response_model=AlertRuleResponse)
 async def update_rule(
     rule_id: uuid.UUID, body: AlertRuleUpdate, db: DB, current_user: SuperAdmin
-) -> AlertRule:
+) -> AlertRuleResponse:
     rule = await db.get(AlertRule, rule_id)
     if rule is None:
         raise HTTPException(status_code=404, detail="Rule not found")
@@ -468,9 +499,11 @@ async def update_rule(
                 new_value=changed,
             )
         )
+    if changed:
+        await _mark_watch_changed(db, rule.rule_type)
     await db.commit()
     await db.refresh(rule)
-    return rule
+    return (await _with_watch(db, [rule]))[0]
 
 
 @router.delete("/rules/{rule_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -491,6 +524,7 @@ async def delete_rule(rule_id: uuid.UUID, db: DB, current_user: SuperAdmin) -> N
         )
     )
     await db.execute(delete(AlertRule).where(AlertRule.id == rule_id))
+    await _mark_watch_changed(db, rule.rule_type)
     await db.commit()
 
 

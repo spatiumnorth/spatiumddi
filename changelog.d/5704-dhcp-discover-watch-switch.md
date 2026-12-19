@@ -1,0 +1,3 @@
+### Fixed
+
+- Enabling the DHCP DISCOVER flood alert rule now starts the Kea agents' DISCOVER watch, which nothing in the product turned on before (the appliance had no setting, and Docker Compose did not pass the variable to the Kea container), so an enabled rule never fired. The control plane sends the switch in the DHCP config bundle, the agents report whether the watch is running, and the rule's row and Edit dialog on the Alerts page say when no agent is watching (a Windows DHCP server cannot be). `DHCP_DISCOVER_WATCH_ENABLED=1` or `=0` on an agent still overrides it, and the Compose files now pass it, `DHCP_FINGERPRINT_ENABLED` and `DHCP_RA_SNIFFER_ENABLED` to the Kea containers (#5704).
