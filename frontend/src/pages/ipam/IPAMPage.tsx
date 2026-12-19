@@ -3801,7 +3801,10 @@ function CollisionWarningBanner({
   warnings: CollisionWarning[];
 }) {
   return (
-    <div className="rounded-md border border-amber-500/60 bg-amber-500/10 p-2 text-xs">
+    <div
+      role="alert"
+      className="rounded-md border border-amber-500/60 bg-amber-500/10 p-2 text-xs"
+    >
       <p className="mb-1 font-medium text-amber-700 dark:text-amber-400">
         Heads up — this assignment conflicts with existing IPs:
       </p>
