@@ -49,7 +49,7 @@ carries the fixes listed below, and has no database migration.
 
 - Base images refreshed: the frontend runtime moves to nginx 1.31.10-alpine, and the Red Hat UBI 9.9 images (`ubi9/ubi` and `ubi9/ubi-minimal`) move to their latest digests in the backend, frontend, BIND9 and Kea UBI variants. (#5085)
 
-- The Integrations tab of Settings → Features & Integrations, and the Dashboard's Integrations tab, now list integrations alphabetically, as the sidebar already does ([#5076](https://github.com/spatiumnorth/spatiumddi/issues/5076)).
+- The Integrations tab of Features & Integrations (the sidebar page), and the Dashboard's Integrations tab, now list integrations alphabetically, as the sidebar already does ([#5076](https://github.com/spatiumnorth/spatiumddi/issues/5076)).
 
 - The TLS certificate store is now a top-level **Certificates** page in the left menu (Administration → Identity, next to Auth Providers), the same on Docker Compose, Kubernetes and the appliance. The DNS server group's certificate picker links to it, Appliance → Fleet keeps a Web UI certificate card, and the old Fleet link redirects.
 - Messages that pointed at the old place now name Administration → Certificates: the refusal when DoT / DoH / DoQ is enabled without a certificate, the Let's Encrypt expiry alert, the Certificates (ACME) feature description and the copilot's certificate tool. Opening the page without read access to the store says so instead of showing an empty list.
