@@ -10,6 +10,7 @@ import {
   type PopulateFromDnsPreview,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { useZoneLabeler } from "@/hooks/useZoneLabeler";
 import { permissionGate } from "@/hooks/usePermissions";
 import { ListReadError } from "@/components/ui/list-read-error";
 import {
@@ -62,6 +63,8 @@ function PopulateFromDnsModal({
         .filter((z) => z.kind === "forward");
     },
   });
+
+  const zoneLabel = useZoneLabeler(zonesQ.data ?? []);
 
   const body = (): PopulateFromDnsBody => ({
     ...scope,
@@ -116,7 +119,10 @@ function PopulateFromDnsModal({
         </div>
         <div className="flex-1 space-y-3 overflow-auto p-4 text-sm">
           {done ? (
-            <div className="flex items-start gap-2 text-green-700 dark:text-green-400">
+            <div
+              role="status"
+              className="flex items-start gap-2 text-green-700 dark:text-green-400"
+            >
               <CheckCircle2 className="mt-0.5 h-4 w-4" />
               <span>
                 Created {done.created}, linked {done.linked}, updated{" "}
@@ -159,7 +165,7 @@ function PopulateFromDnsModal({
                           );
                         }}
                       />
-                      <span className="font-mono">{z.name}</span>
+                      <span className="font-mono">{zoneLabel(z)}</span>
                     </label>
                   ))}
                 </div>

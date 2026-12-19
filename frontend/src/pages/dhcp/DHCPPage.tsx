@@ -3416,7 +3416,10 @@ function ServerDetailView({
           </div>
         )}
         {adoptConflict && (
-          <div className="mt-3 flex items-center justify-between gap-2 rounded border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+          <div
+            role="alert"
+            className="mt-3 flex items-center justify-between gap-2 rounded border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+          >
             <span>{adoptConflict}</span>
             <div className="flex flex-shrink-0 gap-1.5">
               <button
@@ -3441,7 +3444,10 @@ function ServerDetailView({
           </div>
         )}
         {syncBanner && (
-          <div className="mt-3 flex items-center justify-between gap-2 rounded border bg-muted/40 px-3 py-1.5 text-xs">
+          <div
+            role="status"
+            className="mt-3 flex items-center justify-between gap-2 rounded border bg-muted/40 px-3 py-1.5 text-xs"
+          >
             <span className="truncate">{syncBanner}</span>
             <button
               type="button"

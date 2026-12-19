@@ -1153,7 +1153,10 @@ function Pager({
 function TestResultBanner({ result }: { result: NetworkTestConnectionResult }) {
   if (result.success) {
     return (
-      <div className="flex items-start gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+      <div
+        role="status"
+        className="flex items-start gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+      >
         <CheckCircle2 className="mt-0.5 h-4 w-4 flex-shrink-0" />
         <div className="space-y-0.5">
           <div className="font-medium">Reachable in {result.elapsed_ms} ms</div>

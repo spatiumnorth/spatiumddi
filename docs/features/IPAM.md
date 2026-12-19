@@ -51,14 +51,15 @@ zone or DHCP scope.
 - **Convert.** `POST /api/v1/ipam/holds/{id}/convert` ends the hold and runs
   the normal subnet create, so templates, gateway, placeholders and
   inheritance apply. If create refuses, the hold stays active.
-- **UI.** The block detail view has a **Holds** panel listing the block's
-  active holds with Edit, Convert to subnet and Release (confirmed) actions.
+- **UI.** The block detail view has a **Holds** panel listing every active hold that
+  overlaps the block (including ones made on another block) with Edit, Convert to subnet and Release (confirmed) actions.
 - **API.** `GET/POST /api/v1/ipam/holds`, `GET/PUT /{id}`, `POST /{id}/release`,
   `POST /{id}/convert`. Permissions are `read` / `write` on `subnet`; every
   mutation is audited. The copilot has `find_subnet_holds`,
   `count_subnet_holds` and `propose_subnet_hold`.
-- **Alert.** The `subnet_hold_expiring` rule (Settings → Alerts, threshold in
-  days, default 30) fires per active hold whose `expires_at` is inside the
+- **Alert.** The `subnet_hold_expiring` rule (a rule you add under Administration →
+  Notifications → Alerts, threshold in days, default 30; none exists until you
+  add one) fires per active hold whose `expires_at` is inside the
   window, escalating as it nears; a hold already past its expiry is critical.
   It resolves when the hold is released, converted or extended.
 

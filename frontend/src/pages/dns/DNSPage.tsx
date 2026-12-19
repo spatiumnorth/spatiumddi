@@ -3453,7 +3453,11 @@ function ZoneModalForm({
           const r = zones.find((x) => x.id === zone.id);
           return r && zoneWas(r);
         }),
-      { forwarders: "Forwarders", masters: "Masters" },
+      {
+        forwarders: "Forwarders",
+        masters: "Masters",
+        master_options: "Primary TSIG keys and TLS hostnames",
+      },
     ).then((msg) => (msg ? setError(msg) : mut.mutate(diff)));
   }
 
@@ -8165,6 +8169,7 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
           return r && viewWas(r);
         }),
       {
+        forwarders: "Forwarders",
         match_clients: "Match clients",
         match_destinations: "Match destinations",
       },
@@ -15953,6 +15958,9 @@ export function DNSPage() {
         )}
         {selection?.type === "zone" && (
           <ZoneDetailView
+            // #5814 — per-zone state (the record tick-boxes above all) must
+            // not follow the operator to another zone's records.
+            key={selection.zone.id}
             group={liveGroup ?? selection.group}
             zone={liveZone ?? selection.zone}
             highlightRecordId={pendingHighlightRecord}

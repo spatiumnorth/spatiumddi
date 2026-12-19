@@ -3801,7 +3801,10 @@ function CollisionWarningBanner({
   warnings: CollisionWarning[];
 }) {
   return (
-    <div className="rounded-md border border-amber-500/60 bg-amber-500/10 p-2 text-xs">
+    <div
+      role="alert"
+      className="rounded-md border border-amber-500/60 bg-amber-500/10 p-2 text-xs"
+    >
       <p className="mb-1 font-medium text-amber-700 dark:text-amber-400">
         Heads up — this assignment conflicts with existing IPs:
       </p>
@@ -5749,7 +5752,9 @@ export function SubnetDetail({
   const [editingAddress, setEditingAddress] = useState<IPAddress | null>(null);
   const [viewingAddress, setViewingAddress] = useState<IPAddress | null>(null);
   // #1287 — re-provision a lease-mirror row onto a static address.
-  const [reprovisionIp, setReprovisionIp] = useState<string | null>(null);
+  const [reprovisionAddr, setReprovisionAddr] = useState<IPAddress | null>(
+    null,
+  );
   const [scanFromDetail, setScanFromDetail] = useState<IPAddress | null>(null);
   const [showFilters, setShowFilters] = useState(false);
   // Per-user sticky toggle to hide the protocol-padding rows (network /
@@ -7970,9 +7975,7 @@ export function SubnetDetail({
                                 </ContextMenuItem>
                                 {perms.isSuperadmin && (
                                   <ContextMenuItem
-                                    onSelect={() =>
-                                      setReprovisionIp(addr.address)
-                                    }
+                                    onSelect={() => setReprovisionAddr(addr)}
                                   >
                                     Re-provision to static…
                                   </ContextMenuItem>
@@ -8126,10 +8129,12 @@ export function SubnetDetail({
           onClose={() => setEditingAddress(null)}
         />
       )}
-      {reprovisionIp && (
+      {reprovisionAddr && (
         <ReprovisionAddressModal
-          ip={reprovisionIp}
-          onClose={() => setReprovisionIp(null)}
+          ip={reprovisionAddr.address}
+          mac={reprovisionAddr.mac_address}
+          leaseId={reprovisionAddr.dhcp_lease_id}
+          onClose={() => setReprovisionAddr(null)}
         />
       )}
       {viewingAddress && (
@@ -8476,7 +8481,10 @@ export function DnsSyncModal({
 
         <div className="flex-1 overflow-auto px-5 py-4 space-y-5">
           {backfillResult && backfillResult.created.length > 0 && (
-            <div className="rounded-md border border-blue-500/40 bg-blue-500/10 px-3 py-2 text-xs">
+            <div
+              role="status"
+              className="rounded-md border border-blue-500/40 bg-blue-500/10 px-3 py-2 text-xs"
+            >
               Backfill created {backfillResult.created.length} reverse zone
               {backfillResult.created.length === 1 ? "" : "s"}:{" "}
               <span className="font-mono">

@@ -61,6 +61,8 @@ export type TriageDone =
       listId: string;
       listName: string;
       entry: DNSBlockListEntry;
+      // Lists whose exception keeps the name resolving (#5684).
+      exceptedBy?: string[];
     }
   | {
       kind: "excepted";

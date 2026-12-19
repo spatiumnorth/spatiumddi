@@ -1008,7 +1008,7 @@ A managed-service provider runs one console for several customers. A **tenant** 
 boundary: it owns IP spaces, and each customer's users sign in to the same console and
 work only in their own.
 
-1. **Settings → Features → Tenants** turns on the management page (it is also on
+1. **Features & Integrations → Features → Tenants** (sidebar footer) turns on the management page (it is also on
    wherever a tenant already exists). Administration → Tenants then creates tenants and
    puts IP spaces into them. A space belongs to at most one tenant and takes its blocks,
    subnets and addresses with it, so moving a block between spaces moves its tenant too.
