@@ -1133,7 +1133,15 @@ All services expose:
 **`GET /health/ready`** — Readiness probe
 - Checks: DB connectivity, the schema at the head the image expects, Redis connectivity
 - Returns `200 {"status": "ok", "checks": {...}}` if ready to serve traffic
-- Returns `503` with failed check details if not ready
+- Returns `503` with failed check details if the database or the schema
+  check fails
+- **Redis is reported, not gated (#5634).** An unreachable Redis answers
+  `200 {"status": "degraded", "checks": {"redis": "error: …", …}}`: the api
+  serves without it (agent long-poll falls back to its 2 s database poll,
+  login throttles fail open), so a Redis outage no longer takes every api pod
+  out of the Service at once. Step-up, MFA enrolment proof and the E911
+  throttle fail closed and refuse until Redis returns. Anything that reads
+  `status` as readiness should read the HTTP code, not `status == "ok"`.
 - A schema a newer release migrated (the mixed-version window of a rolling
   upgrade) keeps a pod that has already been ready at its own head in service
   while every table and column its models map is present (read once per
