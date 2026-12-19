@@ -269,6 +269,7 @@ from app.services.dns.server_move import (
     lock_server_row,
     move_server_to_group,
     powerdns_zone_type_refusal,
+    record_type_refusal,
     views_refusal,
     views_unsupported_message,
 )
@@ -933,6 +934,31 @@ async def _scope_warnings_by_group(
     One query for every group, like :func:`_drivers_by_group`.
     """
     out = await technitium_api_scope.scope_warnings_by_group(db, group_ids)
+    # #5904 — ALIAS / LUA records (#5827) held by a group whose agent-managed
+    # servers cannot serve them: refused at every door now, but an agent that
+    # registers with another engine lands here, and this is where it shows.
+    typed = [gid for gid in group_ids if drivers.get(gid)]
+    if typed:
+        rt_rows = (
+            await db.execute(
+                select(DNSZone.group_id, DNSRecord.record_type)
+                .join(DNSRecord, DNSRecord.zone_id == DNSZone.id)
+                .where(
+                    DNSZone.group_id.in_(typed),
+                    DNSZone.deleted_at.is_(None),
+                    DNSRecord.deleted_at.is_(None),
+                    DNSRecord.record_type.in_(sorted(DRIVER_GATED_RECORD_TYPES)),
+                )
+                .distinct()
+            )
+        ).all()
+        held: dict[uuid.UUID, list[str]] = {}
+        for gid, rtype in rt_rows:
+            held.setdefault(gid, []).append(rtype)
+        for gid, rtypes in held.items():
+            rt_msg = record_type_refusal(drivers.get(gid) or [], rtypes)
+            if rt_msg:
+                out.setdefault(gid, []).append(rt_msg[0].upper() + rt_msg[1:])
     unable = [gid for gid in group_ids if views_refusal(drivers.get(gid) or [])]
     if not unable:
         return out

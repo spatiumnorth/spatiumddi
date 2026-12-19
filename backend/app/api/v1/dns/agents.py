@@ -784,7 +784,9 @@ async def agent_register(
                         "group": group.name,
                         "warning": record_type_problem,
                     },
-                    result="warning",
+                    # Not a new result value: the audit filter, UI and
+                    # forwarding severity know only the existing ones.
+                    result="success",
                 )
             )
 

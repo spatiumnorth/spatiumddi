@@ -167,4 +167,70 @@ async def test_register_with_bind9_does_not_refuse_but_audits(
         .scalars()
         .all()
     )
-    assert len(rows) == 1 and "ALIAS" in rows[0].new_value["warning"]
+    assert (
+        len(rows) == 1 and rows[0].result == "success" and "ALIAS" in rows[0].new_value["warning"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_refusal_leaves_roles_unchanged_and_multi_engine_refused(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _superadmin(db_session)
+    a, _g = await _setup(db_session, "ALIAS")
+    r = await client.put(
+        f"/api/v1/appliance/appliances/{a.id}/roles",
+        json={"roles": ["dns-powerdns", "dns-bind9"]},
+        headers=h,
+    )
+    assert r.status_code == 422, r.text
+    await db_session.refresh(a)
+    assert a.assigned_roles == ["dns-powerdns"]
+
+
+@pytest.mark.asyncio
+async def test_trashed_records_and_role_removal_not_refused(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    from datetime import UTC, datetime
+
+    h = await _superadmin(db_session)
+    a, g = await _setup(db_session, "ALIAS")
+    rec = (await db_session.execute(select(DNSRecord))).scalars().first()
+    assert rec is not None
+    # Role removal: no DNS engine left, nothing to check.
+    r = await client.put(
+        f"/api/v1/appliance/appliances/{a.id}/roles", json={"roles": []}, headers=h
+    )
+    assert r.status_code == 200, r.text
+    rec.deleted_at = datetime.now(UTC)
+    await db_session.commit()
+    r = await client.put(
+        f"/api/v1/appliance/appliances/{a.id}/roles",
+        json={"roles": ["dns-bind9"], "dns_group_id": str(g.id)},
+        headers=h,
+    )
+    assert r.status_code == 200, r.text
+
+
+@pytest.mark.asyncio
+async def test_group_scope_warnings_show_unservable_records(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _superadmin(db_session)
+    _a, g = await _setup(db_session, "ALIAS")
+    db_session.add(
+        DNSServer(
+            group_id=g.id,
+            name="ns-w",
+            driver="bind9",
+            host="192.0.2.8",
+            port=53,
+            roles=["authoritative"],
+            status="active",
+        )
+    )
+    await db_session.commit()
+    r = await client.get(f"/api/v1/dns/groups/{g.id}", headers=h)
+    assert r.status_code == 200, r.text
+    assert any("ALIAS" in w for w in r.json()["scope_warnings"]), r.json()
