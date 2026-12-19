@@ -8826,6 +8826,7 @@ export function OrphansModal({
             <div className="flex items-center gap-3 border-b px-3 py-2 bg-muted/30 text-xs">
               <input
                 type="checkbox"
+                aria-label="Select all orphans"
                 checked={selected.size === orphans.length}
                 onChange={toggleAll}
               />
