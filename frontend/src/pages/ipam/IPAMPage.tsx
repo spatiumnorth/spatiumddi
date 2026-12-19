@@ -9192,6 +9192,9 @@ function EditSubnetModalForm({
     },
   });
   const hasAutoAddresses = autoAddressProbe ?? true;
+  // A multicast subnet takes no network / broadcast rows (#5833); the box
+  // stays usable only to remove stray ones.
+  const noBoundaryRows = subnet.kind === "multicast" && !hasAutoAddresses;
   const [autoAddresses, setAutoAddresses] = useState<boolean | null>(null);
   // Use detected value as the default; allow override
   const effectiveAutoAddresses =
@@ -9634,6 +9637,7 @@ function EditSubnetModalForm({
               type="checkbox"
               className="mt-0.5 h-4 w-4 rounded"
               checked={effectiveAutoAddresses}
+              disabled={noBoundaryRows}
               onChange={(e) => setAutoAddresses(e.target.checked)}
             />
             <div>
@@ -9641,9 +9645,11 @@ function EditSubnetModalForm({
                 Network / Broadcast records
               </span>
               <p className="text-xs text-muted-foreground">
-                {effectiveAutoAddresses
-                  ? "Network and broadcast addresses are present. Uncheck to remove them (e.g. for loopbacks or P2P links)."
-                  : "Network and broadcast addresses are not present. Check to add them."}
+                {noBoundaryRows
+                  ? "A multicast subnet holds group addresses, not endpoints, so it has no network or broadcast records."
+                  : effectiveAutoAddresses
+                    ? "Network and broadcast addresses are present. Uncheck to remove them (e.g. for loopbacks or P2P links)."
+                    : "Network and broadcast addresses are not present. Check to add them."}
               </p>
             </div>
           </label>
