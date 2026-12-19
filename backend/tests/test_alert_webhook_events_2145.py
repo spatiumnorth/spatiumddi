@@ -229,3 +229,32 @@ async def test_disabling_a_rule_over_rest_publishes_resolved(
     rows = await _outbox(db_session)
     assert [x.event_type for x in rows] == ["alert.resolved"]
     assert rows[0].payload["event_id"] == str(ev.id)
+
+
+async def test_deleting_a_rule_publishes_resolved_for_open_alerts_5822(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    from app.core.security import create_access_token, hash_password
+    from app.models.auth import User
+
+    admin = User(
+        username=f"al-{uuid.uuid4().hex[:8]}",
+        email=f"{uuid.uuid4().hex[:8]}@example.test",
+        display_name="Alert Admin",
+        hashed_password=hash_password("x"),
+        is_superadmin=True,
+    )
+    db_session.add(admin)
+    await db_session.commit()
+    hdr = {"Authorization": f"Bearer {create_access_token(str(admin.id))}"}
+    await _sub(db_session, ["alert.resolved"])
+    rule = await _rule(db_session)
+    ev = await _fire(db_session, rule)
+    rule_id = rule.id
+
+    r = await client.delete(f"/api/v1/alerts/rules/{rule_id}", headers=hdr)
+    assert r.status_code == 204, r.text
+    rows = await _outbox(db_session)
+    assert [x.event_type for x in rows] == ["alert.resolved"]
+    assert rows[0].payload["event_id"] == str(ev.id)
+    assert await db_session.get(AlertRule, rule_id) is None

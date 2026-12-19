@@ -479,6 +479,27 @@ async def delete_rule(rule_id: uuid.UUID, db: DB, current_user: SuperAdmin) -> N
     if rule is None:
         raise HTTPException(status_code=404, detail="Rule not found")
     name = rule.name
+    # #5822 — the alert_event FK cascades, so a bulk DELETE would drop an
+    # open alert without it ever resolving: a webhook subscriber sent
+    # ``alert.fired`` would never get ``alert.resolved``. Close them row by
+    # row first (the ORM flush publishes the event, as in the disable
+    # branch of ``update_rule``) and commit before the rule goes.
+    open_events = (
+        (
+            await db.execute(
+                select(AlertEvent).where(
+                    AlertEvent.rule_id == rule.id, AlertEvent.resolved_at.is_(None)
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if open_events:
+        closed_at = datetime.now(UTC)
+        for open_event in open_events:
+            open_event.resolved_at = closed_at
+        await db.commit()
     db.add(
         AuditLog(
             action="delete",
