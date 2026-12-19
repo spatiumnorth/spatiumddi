@@ -168,22 +168,23 @@ const change = (over: Partial<DNSScheduledChange>): DNSScheduledChange => ({
 
 describe("scheduled changes list", () => {
   it("shows every state and cancels only a pending one", async () => {
-    list.mockResolvedValue({
-      items: [
-        change({ id: "p", state: "pending", record_label: "a.example. A" }),
-        change({ id: "d", state: "executed", record_label: "b.example. A" }),
-        change({
-          id: "f",
-          state: "failed",
-          record_label: "c.example. A",
-          result_message: "Refused: twin",
-        }),
-        change({ id: "x", state: "cancelled", record_label: "d.example. A" }),
-      ],
-      total: 4,
-      page: 1,
-      page_size: 100,
-    });
+    const all = [
+      change({ id: "p", state: "pending", record_label: "a.example. A" }),
+      change({ id: "d", state: "executed", record_label: "b.example. A" }),
+      change({
+        id: "f",
+        state: "failed",
+        record_label: "c.example. A",
+        result_message: "Refused: twin",
+      }),
+      change({ id: "x", state: "cancelled", record_label: "d.example. A" }),
+    ];
+    list.mockImplementation(
+      async (_g: string, _z: string, p: { state?: string }) => {
+        const items = p.state === "pending" ? all.slice(0, 1) : all;
+        return { items, total: items.length, page: 1, page_size: 100 };
+      },
+    );
     cancel.mockResolvedValue({});
     render(
       wrap(
@@ -205,6 +206,47 @@ describe("scheduled changes list", () => {
       await screen.findByRole("button", { name: "Cancel change" }),
     );
     await waitFor(() => expect(cancel).toHaveBeenCalledWith("g", "z", "p"));
+  });
+
+  it("lists a pending change behind a long history of finished ones (#5699)", async () => {
+    const finished = Array.from({ length: 100 }, (_, i) =>
+      change({
+        id: `c${i}`,
+        state: "cancelled",
+        record_label: `old${i}.example. A`,
+      }),
+    );
+    const late = change({
+      id: "late",
+      state: "pending",
+      record_label: "late.example. A",
+    });
+    list.mockImplementation(
+      async (_g: string, _z: string, p: { state?: string }) =>
+        p.state === "pending"
+          ? { items: [late], total: 1, page: 1, page_size: 1000 }
+          : { items: finished, total: 111, page: 1, page_size: 100 },
+    );
+    render(
+      wrap(
+        <ScheduledChangesPanel
+          groupId="g"
+          zoneId="z"
+          canWrite
+          onSchedule={() => {}}
+        />,
+      ),
+    );
+    expect(await screen.findByText("late.example. A")).toBeTruthy();
+    expect(screen.getByText("1 pending change")).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "Cancel" })).toHaveLength(1);
+    // The finished ones are asked for latest first, and the rest is one click away.
+    expect(list).toHaveBeenCalledWith(
+      "g",
+      "z",
+      expect.objectContaining({ newest_first: true }),
+    );
+    expect(screen.getByRole("button", { name: "Show more" })).toBeTruthy();
   });
 
   it("hides the actions from a reader", async () => {

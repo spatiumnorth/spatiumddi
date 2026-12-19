@@ -1038,7 +1038,7 @@ fields to change.
 - **API**: `POST/GET /dns/groups/{g}/zones/{z}/scheduled-changes`, `GET`/`PUT`
   `…/{id}`, `POST …/{id}/cancel`. `scheduled_at` needs a UTC offset (`Z` is
   fine) and is stored and returned in UTC; a time in the past, or more than 366
-  days ahead, is a 422. The list filters on `state`, `action` and `record_id`.
+  days ahead, is a 422. The list filters on `state`, `action` and `record_id`, and `newest_first=true` reverses its soonest-first order.
   The record's content is validated when it is scheduled (type, value, driver
   rules), so a bad payload fails now and not at 02:00.
 - **Execution**: a beat task (every 30 s, gated on `core.dns`) claims each due

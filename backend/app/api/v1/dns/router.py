@@ -12387,11 +12387,12 @@ async def list_scheduled_changes(
     ),
     action: str | None = Query(None, description="create | update | delete"),
     record_id: uuid.UUID | None = Query(None, description="changes aimed at one record"),
+    newest_first: bool = Query(False, description="latest scheduled time first (default: soonest)"),
     page: int = Query(1, ge=1, le=MAX_PAGE),
     page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
 ) -> Page[ScheduledChangeResponse]:
-    """A zone's scheduled changes, soonest first: pending, running and finished
-    alike; filter by ``state``."""
+    """A zone's scheduled changes, soonest first (``newest_first`` reverses it):
+    pending, running and finished alike; filter by ``state``."""
     await _require_zone(group_id, zone_id, db, current_user)
     if state is not None and state not in SCHEDULED_CHANGE_STATES:
         raise HTTPException(
@@ -12408,7 +12409,8 @@ async def list_scheduled_changes(
         stmt = stmt.where(DNSScheduledChange.action == action)
     if record_id:
         stmt = stmt.where(DNSScheduledChange.record_id == record_id)
-    stmt = stmt.order_by(DNSScheduledChange.scheduled_at)
+    order = DNSScheduledChange.scheduled_at
+    stmt = stmt.order_by(order.desc() if newest_first else order)
     rows, total = await paginate(db, stmt, page=page, page_size=page_size)
     return Page[ScheduledChangeResponse](
         items=[ScheduledChangeResponse.model_validate(r) for r in rows],

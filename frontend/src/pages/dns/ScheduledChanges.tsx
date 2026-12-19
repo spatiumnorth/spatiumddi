@@ -232,12 +232,31 @@ export function ScheduledChangesPanel({
 }) {
   const qc = useQueryClient();
   const [toCancel, setToCancel] = useState<DNSScheduledChange | null>(null);
-  const { data, isError, error } = useQuery({
-    queryKey: ["dns-scheduled-changes", zoneId],
+  const [limit, setLimit] = useState(100);
+  // What is still to come comes first and from its own query, so a long
+  // history of finished changes cannot push a pending one off the panel (#5699).
+  const pendingQ = useQuery({
+    queryKey: ["dns-scheduled-changes", zoneId, "pending"],
     queryFn: () =>
-      dnsApi.listScheduledChanges(groupId, zoneId, { page_size: 100 }),
+      dnsApi.listScheduledChanges(groupId, zoneId, {
+        state: "pending",
+        page_size: 1000,
+      }),
     refetchInterval: 30_000,
   });
+  // The rest, latest first; the pending rows in it are dropped below.
+  const recentQ = useQuery({
+    queryKey: ["dns-scheduled-changes", zoneId, "recent", limit],
+    queryFn: () =>
+      dnsApi.listScheduledChanges(groupId, zoneId, {
+        newest_first: true,
+        page_size: limit,
+      }),
+    refetchInterval: 30_000,
+  });
+  const data = pendingQ.data && recentQ.data ? recentQ.data : undefined;
+  const isError = pendingQ.isError || recentQ.isError;
+  const error = pendingQ.error ?? recentQ.error;
   const cancel = useMutation({
     mutationFn: (c: DNSScheduledChange) =>
       dnsApi.cancelScheduledChange(groupId, zoneId, c.id),
@@ -246,8 +265,18 @@ export function ScheduledChangesPanel({
       setToCancel(null);
     },
   });
-  const items = data?.items ?? [];
-  const pending = items.filter((c) => c.state === "pending").length;
+  const pendingItems = (pendingQ.data?.items ?? []).filter(
+    (c) => c.state === "pending",
+  );
+  const finishedItems = (recentQ.data?.items ?? []).filter(
+    (c) => c.state !== "pending",
+  );
+  const items = [...pendingItems, ...finishedItems];
+  const pending = pendingQ.data?.total ?? pendingItems.length;
+  const finishedTotal = Math.max(
+    0,
+    (recentQ.data?.total ?? 0) - (pendingQ.data?.total ?? 0),
+  );
 
   return (
     <section className="rounded-lg border" aria-label="Scheduled changes">
@@ -325,6 +354,21 @@ export function ScheduledChangesPanel({
             ))}
           </tbody>
         </table>
+      )}
+      {finishedItems.length < finishedTotal && (
+        <div className="flex items-center gap-3 border-t px-5 py-2 text-xs text-muted-foreground">
+          <span>
+            Showing the latest {finishedItems.length} of {finishedTotal}{" "}
+            finished changes.
+          </span>
+          <button
+            type="button"
+            onClick={() => setLimit((l) => l + 100)}
+            className="text-primary hover:underline"
+          >
+            Show more
+          </button>
+        </div>
       )}
       <ConfirmModal
         open={toCancel !== null}
