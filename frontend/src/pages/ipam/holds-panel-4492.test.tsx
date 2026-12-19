@@ -113,16 +113,97 @@ describe("HoldsPanel", () => {
   });
 
   it("edits a hold and clears its expiry when the date is emptied", async () => {
-    api.list.mockResolvedValue([hold()]);
+    const exp = "2030-01-01T12:00:00Z";
+    api.list.mockResolvedValue([hold({ expires_at: exp })]);
     api.update.mockResolvedValue(hold());
     mount();
     fireEvent.click(await screen.findByText("Edit"));
+    const box = (await screen.findByLabelText(/Expires/)) as HTMLInputElement;
+    fireEvent.change(box, { target: { value: "" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() =>
-      expect(api.update).toHaveBeenCalledWith("h1", {
-        reason: "Project Falcon",
-        clear_expiry: true,
-      }),
+      expect(api.update).toHaveBeenCalledWith("h1", { clear_expiry: true }),
+    );
+  });
+
+  // #5697: the Save sends what the person changed, against the hold read when
+  // the dialog opened, so it cannot put back another client's change.
+  it("a reason-only Save keeps the expiry another client moved", async () => {
+    api.list
+      .mockResolvedValueOnce([hold({ expires_at: "2026-12-25T12:00:00Z" })])
+      .mockResolvedValue([hold({ expires_at: "2027-03-15T12:00:00Z" })]);
+    api.update.mockResolvedValue(hold());
+    mount();
+    fireEvent.click(await screen.findByText("Edit"));
+    const reason = (await screen.findByLabelText(/Reason/)) as HTMLInputElement;
+    fireEvent.change(reason, { target: { value: "Falcon 2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(api.update).toHaveBeenCalledWith("h1", { reason: "Falcon 2" }),
+    );
+  });
+
+  it("an untouched dialog on an expiry with seconds sends nothing", async () => {
+    api.list.mockResolvedValue([hold({ expires_at: "2030-01-01T12:00:37Z" })]);
+    api.update.mockResolvedValue(hold());
+    mount();
+    fireEvent.click(await screen.findByText("Edit"));
+    await screen.findByLabelText(/Reason/);
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByLabelText(/Reason/)).toBeNull());
+    expect(api.update).not.toHaveBeenCalled();
+  });
+
+  it("says so, and does not open, when the hold is gone at open", async () => {
+    api.list
+      .mockResolvedValueOnce([hold()])
+      .mockResolvedValue([hold({ id: "other" })]);
+    mount();
+    fireEvent.click(await screen.findByText("Edit"));
+    expect(await screen.findByText(/may have been deleted/)).toBeTruthy();
+    expect(screen.queryByLabelText(/Reason/)).toBeNull();
+    expect(api.update).not.toHaveBeenCalled();
+  });
+
+  it("says so, and does not open, when the read fails", async () => {
+    api.list
+      .mockResolvedValueOnce([hold()])
+      .mockRejectedValue(new Error("network down"));
+    mount();
+    fireEvent.click(await screen.findByText("Edit"));
+    await waitFor(() => expect(screen.queryByLabelText(/Reason/)).toBeNull());
+    expect(await screen.findByText(/Retry/i)).toBeTruthy();
+    expect(api.update).not.toHaveBeenCalled();
+  });
+
+  it("an expiry-only Save keeps the reason another client changed", async () => {
+    api.list
+      .mockResolvedValueOnce([hold()])
+      .mockResolvedValue([hold({ reason: "Renamed elsewhere" })]);
+    api.update.mockResolvedValue(hold());
+    mount();
+    fireEvent.click(await screen.findByText("Edit"));
+    const box = (await screen.findByLabelText(/Expires/)) as HTMLInputElement;
+    fireEvent.change(box, { target: { value: "2030-05-05T10:00" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(api.update).toHaveBeenCalled());
+    const body = api.update.mock.calls[0][1];
+    expect(body).not.toHaveProperty("reason");
+    expect(body.expires_at).toBeTruthy();
+  });
+
+  it("a reason-only Save on an expired hold sends no expiry", async () => {
+    api.list.mockResolvedValue([
+      hold({ expired: true, expires_at: "2020-01-01T00:00:00Z" }),
+    ]);
+    api.update.mockResolvedValue(hold());
+    mount();
+    fireEvent.click(await screen.findByText("Edit"));
+    const reason = (await screen.findByLabelText(/Reason/)) as HTMLInputElement;
+    fireEvent.change(reason, { target: { value: "Still wanted" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(api.update).toHaveBeenCalledWith("h1", { reason: "Still wanted" }),
     );
   });
 
