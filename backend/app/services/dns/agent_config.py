@@ -2633,13 +2633,18 @@ async def page_pending_ops(
         if len(ops_to_dispatch) + len(tail) > room:
             # #5608 — the tail would carry the page past the in-flight cap.
             # Hold back the whole transaction the page was cut in, so no
-            # change is split; it ships once acks free room. A page that is
-            # one transaction cannot shrink: it ships whole, the only way a
-            # change larger than the room still makes progress.
+            # change is split; it ships once acks free room.
             last_at = ops_to_dispatch[-1].created_at
             held = [op for op in ops_to_dispatch if op.created_at != last_at]
             if held:
                 ops_to_dispatch, tail = held, []
+            elif in_flight:
+                # The page is one change, larger than the room. Wait for the
+                # acks (they wake this poll); nothing ships behind it, so
+                # in-flight only falls, and once it is empty the change
+                # ships whole — the only way one larger than the cap makes
+                # progress.
+                return [], 0
         ops_to_dispatch.extend(tail)
     remaining = 0
     if full:

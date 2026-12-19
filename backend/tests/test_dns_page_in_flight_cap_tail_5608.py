@@ -84,3 +84,55 @@ async def test_a_tail_that_fits_the_room_still_rides_with_the_page(
 
     # Page of 5 cuts change two; its 3-op tail fits the 8 of room.
     assert len(page) == 8
+
+
+async def test_a_lone_change_larger_than_the_room_waits_while_ops_are_in_flight(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No livelock and no overshoot: with ops in flight the oversized change
+    waits for their acks (nothing ships behind it, so in-flight only falls),
+    then ships whole."""
+    monkeypatch.setattr(settings, "dns_agent_ops_batch", 5)
+    monkeypatch.setattr(settings, "dns_agent_max_in_flight", 5)
+    servers, zone = await _group(db_session, servers=1)
+    await _two_changes(db_session, zone, 2, 8)
+    first = await page_pending_ops(db_session, servers[0])
+    # Room 5 and the first change is 2 ops: it ships, the 8-op change is held.
+    assert [p["record"]["name"] for p in first[0]] == ["host0", "host1"]
+
+    page, remaining = await page_pending_ops(db_session, servers[0])
+    assert page == []
+
+    for op_id in [p["op_id"] for p in first[0]]:
+        row = await db_session.get(DNSRecordOp, op_id)
+        assert row is not None
+        row.state = "acked"
+    await db_session.flush()
+    page, remaining = await page_pending_ops(db_session, servers[0])
+    assert len(page) == 8
+    assert remaining == 0
+
+
+async def test_ops_without_a_serial_are_single_op_changes(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "dns_agent_ops_batch", 5)
+    monkeypatch.setattr(settings, "dns_agent_max_in_flight", 5)
+    servers, zone = await _group(db_session, servers=1)
+    ops = [{"op": "create", "record": _record(i), "target_serial": None} for i in range(4)]
+    await enqueue_record_ops_batch(db_session, zone, ops)
+    later = await enqueue_record_ops_batch(
+        db_session,
+        zone,
+        [{"op": "create", "record": _record(i), "target_serial": None} for i in range(4, 8)],
+    )
+    for row in later:
+        assert row is not None
+        row.created_at = row.created_at + timedelta(seconds=1)
+    await db_session.flush()
+
+    page, remaining = await page_pending_ops(db_session, servers[0])
+
+    # No tail to add, so the page is simply the cap, in order.
+    assert [p["record"]["name"] for p in page] == [f"host{i}" for i in range(5)]
+    assert remaining == 3
