@@ -100,3 +100,40 @@ async def test_bad_status_is_a_row_error(db_session: AsyncSession) -> None:
         db_session, _payload(rows), current_user=user, space_id=space.id, strategy="fail"
     )
     assert res.created_subnets == 0 and res.errors
+
+
+@pytest.mark.asyncio
+async def test_overwrite_domain_change_wakes_dhcp_groups(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The DHCP bundle reads the domain name, so a changed one wakes the groups
+    serving the subnet, as Edit Subnet does; an unchanged one does not."""
+    from app.core import agent_wake
+    from app.services.ipam_io import importer
+
+    async def fake_channels(_db: object, _ids: object) -> list[str]:
+        return ["dhcp:group:g1"]
+
+    published: list[tuple[str, ...]] = []
+
+    async def fake_publish(*channels: str) -> None:
+        published.append(tuple(sorted(channels)))
+
+    monkeypatch.setattr(importer, "dhcp_group_channels_for_subnets", fake_channels)
+    monkeypatch.setattr(agent_wake, "publish_wake", fake_publish)
+    space, user = await _setup(db_session, "SD4")
+    row = {"network": "10.5.0.0/24", "domain_name": "a.example"}
+    await commit_import(
+        db_session, _payload([row]), current_user=user, space_id=space.id, strategy="fail"
+    )
+    for domain, expect in (("a.example", []), ("b.example", [("dhcp:group:g1",)])):
+        published.clear()
+        async with agent_wake.collecting_wakes():
+            await commit_import(
+                db_session,
+                _payload([{**row, "domain_name": domain}]),
+                current_user=user,
+                space_id=space.id,
+                strategy="overwrite",
+            )
+        assert published == expect

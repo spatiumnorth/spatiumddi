@@ -33,6 +33,7 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.agent_wake import collect_wake
 from app.core.dns_names import validate_fqdn, validate_hostname
 from app.models.audit import AuditLog
 from app.models.ipam import (
@@ -43,6 +44,7 @@ from app.models.ipam import (
     IPSpace,
     Subnet,
 )
+from app.services.dhcp.agent_wake_targets import dhcp_group_channels_for_subnets
 from app.services.dhcp.normalize import canonical_duid
 from app.services.icons import validate_icon
 from app.services.ipam.address_create_rules import (
@@ -710,6 +712,10 @@ async def commit_import(
                 if subnet_status is not None:
                     existing.status = subnet_status
                 if domain_name is not None:
+                    if domain_name != existing.domain_name:
+                        # The DHCP bundle reads the domain name (DNSSL / option 15);
+                        # Edit Subnet wakes the serving groups, so the import does.
+                        collect_wake(*await dhcp_group_channels_for_subnets(db, [existing.id]))
                     existing.domain_name = domain_name
                 existing.description = description or existing.description
                 if vlan_id is not None:
