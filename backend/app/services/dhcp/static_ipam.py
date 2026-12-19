@@ -1574,6 +1574,15 @@ async def _sync_trashed_static(
             mac, duid = resolve_static_identity(scope, mac, duid)
         except HTTPException as exc:
             return IPAMStaticSync(static=linked, scope=scope, warning=str(exc.detail))
+        # The scope's Restore refuses a MAC a live reservation of the group now
+        # holds (#617); say so here, as the live path does, rather than there.
+        clash = await _static_mac_clash(db, scope, mac, exclude_id=linked.id) if mac else None
+        if clash is not None:
+            return IPAMStaticSync(
+                static=linked,
+                scope=scope,
+                warning=f"MAC {mac} is already reserved in this DHCP group (scope {clash.scope_id})",
+            )
     hostname = (row.hostname or "").strip()
     description = row.description or linked.description or ""
     old = (linked.mac_address, linked.duid, linked.hostname or "", linked.description or "")
