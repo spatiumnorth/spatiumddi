@@ -419,6 +419,7 @@ function PhoneProfileEditorForm({
             updated = await dhcpApi.setPhoneProfileScopes(
               profile.id,
               mergedIds,
+              storedIds,
             );
         }
         return updated;
