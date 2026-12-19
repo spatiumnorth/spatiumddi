@@ -55,6 +55,10 @@ to a password-change form (`backend/app/main.py` → `_seed_default_admin`).
 To run the DNS and/or DHCP service containers alongside the control
 plane, enable the matching Compose profiles:
 
+Set `DNS_AGENT_KEY` and `DHCP_AGENT_KEY` in `.env` first (`openssl rand -hex 32`
+for each); while a key is empty the API refuses that agent's registration with a
+503.
+
 ```bash
 COMPOSE_PROFILES=dns,dhcp make up
 ```

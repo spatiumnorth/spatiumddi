@@ -758,8 +758,8 @@ the reference topologies are in
   chart + images + CRDs — because v0.16.0 regressed the speaker's
   ServiceL2Status reconciler into an apiserver-flooding loop, metallb#3063).
   Provides the control-plane VIP, the DNS VIP and the DHCP relay VIP.
-  BGP mode (#566 D1) is opt-in: configuring a BGP peer under Fleet →
-  Network & Host makes the seed supervisor enable `bgp` and frr-k8s.
+  BGP mode (#566 D1) is opt-in: configuring a BGP peer under Network &
+  Host → MetalLB makes the seed supervisor enable `bgp` and frr-k8s.
 - **One TLS cert, cluster-wide**, in the `spatium-appliance-tls` Secret,
   mounted by every frontend replica. The self-signed default is the one
   firstboot wrote — the api's startup bootstrap adopts it rather than

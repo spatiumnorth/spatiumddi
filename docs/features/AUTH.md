@@ -135,7 +135,7 @@ unknown name, whose time also includes the round trips to the providers.
   `revoke_api_tokens`. `GET /users` carries `api_token_count` per
   user, as does the `list_users` copilot tool. No copilot tool revokes: that
   is a broad-blast-radius credential write. `backend/app/services/api_token_revocation.py`.
-- `admin` / `admin` is seeded on first start with `force_password_change=True`.
+- The `admin` account is seeded on first start: `admin` / `admin` with `force_password_change=True` on Compose and Helm, the installer's web UI password with no forced change on an appliance, and `admin` / `admin` with no forced change on the Codespaces demo.
   Reset the password from the CLI with the one-liner in [Resetting the admin password](../TROUBLESHOOTING.md#resetting-the-admin-password).
 
 ### Sign-in throttles

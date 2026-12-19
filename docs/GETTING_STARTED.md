@@ -357,7 +357,7 @@ Both are off by default and additive-only.
 
 ### All-SpatiumDDI (fresh greenfield)
 
-1. Compose profiles on: `COMPOSE_PROFILES=dns,dhcp`
+1. Set `DNS_AGENT_KEY` and `DHCP_AGENT_KEY` in `.env` (`openssl rand -hex 32` for each), then turn the Compose profiles on: `COMPOSE_PROFILES=dns,dhcp`
 2. Add the auto-registered `dns-bind9` and `dhcp-kea` containers to groups.
 3. Create zones, then spaces/blocks/subnets, then scopes, then allocate.
 

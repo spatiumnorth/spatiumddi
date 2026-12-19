@@ -387,8 +387,9 @@ factor at `POST /api/v1/auth/login/mfa`:
 
 The access token's default lifetime is **15 minutes**
 (`ACCESS_TOKEN_EXPIRE_MINUTES`); the refresh token's is **7 days**
-(`REFRESH_TOKEN_EXPIRE_DAYS`). The default credentials on a fresh
-install are `admin` / `admin` with `force_password_change=true` — the
+(`REFRESH_TOKEN_EXPIRE_DAYS`). A fresh Compose or Helm install starts
+on `admin` / `admin` with `force_password_change=true`; an appliance starts on
+the web UI password chosen in its installer, with no forced change — the
 API bars a forced-change account from every endpoint except the
 password-recovery allowlist (`/auth/change-password`, `/auth/logout`,
 `/auth/me`, `/auth/password-policy`) until the password is rotated.
