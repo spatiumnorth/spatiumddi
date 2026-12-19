@@ -157,14 +157,14 @@ async def test_view_move_leaves_a_sibling_subnet_in_another_view_alone_5468(
 
 
 @pytest.mark.asyncio
-async def test_address_in_a_zone_of_no_view_gets_no_ptr_in_one_view_only_5661(
+async def test_no_view_address_zone_over_a_one_view_reverse_zone_is_flagged_5661(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
     """The subnet's reverse zone is pinned to view A (its forward zone is). An
-    address put in an additional zone of NO view is served in every view, so a
-    PTR in A's zone alone would leave B with the name and no reverse. No PTR is
-    written and no zone of no view is made beside A's (BIND would see the name
-    twice in A)."""
+    address put in an additional zone of NO view is served in every view, but
+    its PTR is in A's zone only. View A keeps its PTR, nothing is made beside
+    A's zone (BIND would see the name twice in A), and the subnet's DNS Sync
+    preview says the other views get none."""
     headers = await _admin_headers(db_session)
     grp, (inside, _) = await _group(db_session, views=True)
     pinned = _zone(grp.id, "a.test.", "forward", inside.id)
@@ -174,7 +174,7 @@ async def test_address_in_a_zone_of_no_view_gets_no_ptr_in_one_view_only_5661(
     space, block = await _space_block(db_session, "10.0.0.0/16")
     block.dns_additional_zone_ids = [str(shared.id)]
     await db_session.commit()
-    shared_id, inside_id = shared.id, inside.id
+    shared_id, inside_id, inside_name = shared.id, inside.id, inside.name
 
     sid = await _mk_subnet(
         client,
@@ -185,7 +185,8 @@ async def test_address_in_a_zone_of_no_view_gets_no_ptr_in_one_view_only_5661(
         dns_group_id=str(grp.id),
         dns_zone_id=str(pinned.id),
     )
-    assert [z.view_id for z in await _zones(db_session, "60.0.10.in-addr.arpa.")] == [inside_id]
+    resp = await client.get(f"/api/v1/ipam/subnets/{sid}/dns-sync/preview", headers=headers)
+    assert resp.json()["reverse_view_gap"] is None  # no address yet
 
     resp = await client.post(
         f"/api/v1/ipam/subnets/{sid}/addresses",
@@ -202,4 +203,8 @@ async def test_address_in_a_zone_of_no_view_gets_no_ptr_in_one_view_only_5661(
         .scalars()
         .all()
     )
-    assert [r for r in ptrs if r.value == "h20.all.test."] == []
+    assert [r.zone_id for r in ptrs if r.value == "h20.all.test."] == [zones[0].id]
+
+    resp = await client.get(f"/api/v1/ipam/subnets/{sid}/dns-sync/preview", headers=headers)
+    gap = resp.json()["reverse_view_gap"]
+    assert gap and "60.0.10.in-addr.arpa." in gap and f"view {inside_name}" in gap

@@ -206,9 +206,7 @@ async def _live_reverse_zones(
     a reverse zone of that view or of none (#4797), so a zone of the name pinned
     to ANOTHER view of the group is not the subnet's: it neither stands in for
     it nor is it returned, and the one made later is pinned to the forward
-    zone's view (the (group, view, name) key lets both exist). A forward zone of
-    NO view is served in every view, so a zone pinned to one view is not its
-    subnet's either (#5661; see :func:`_pinned_only_names`). A same-view zone
+    zone's view (the (group, view, name) key lets both exist). A same-view zone
     beats an unpinned one of the name; never row order."""
     found = [
         z
@@ -221,42 +219,13 @@ async def _live_reverse_zones(
             .scalars()
             .all()
         )
-        if _serves_view(z, view_id)
+        if view_id is None or z.view_id is None or z.view_id == view_id
     ]
     found.sort(key=lambda z: z.view_id != view_id)
     by_name: dict[str, DNSZone] = {}
     for z in found:
         by_name.setdefault(z.name, z)
     return list(by_name.values())
-
-
-async def _pinned_only_names(
-    db: AsyncSession,
-    group: DNSServerGroup,
-    names: list[str],
-    found: list[DNSZone],
-    view_id: uuid.UUID | None,
-) -> set[str]:
-    """Names of ``names`` that a forward zone of no view cannot get a reverse
-    zone for (#5661): the group holds the name only in zones pinned to one view.
-    A zone of no view made beside it would render the name twice into that view
-    (BIND refuses the view and the agent declines the group's whole config,
-    ``view_collisions``), and another view-pinned one per view cannot take one
-    PTR. So nothing is made, and the address gets no PTR rather than a PTR that
-    only that one view serves. Empty for a forward zone pinned to a view."""
-    if view_id is not None:
-        return set()
-    have = {z.name for z in found}
-    rows = (
-        await db.execute(
-            select(DNSZone.name).where(
-                DNSZone.group_id == group.id,
-                DNSZone.name.in_(names),
-                DNSZone.view_id.is_not(None),
-            )
-        )
-    ).scalars()
-    return {n for n in rows if n not in have}
 
 
 def _serves_view(z: DNSZone, view_id: uuid.UUID | None) -> bool:
@@ -340,9 +309,8 @@ async def plan_reverse_zones(
     view_id = await _forward_view_id(db, subnet, None, group.id)
     by_name = {z.name: z for z in await _live_reverse_zones(db, group, names, view_id)}
     covered = await _covering_reverse_zones(db, group, subnet, names, view_id)
-    pinned = await _pinned_only_names(db, group, names, list(by_name.values()), view_id)
     existing = [n for n in names if n in by_name and ipam_authors_zone(by_name[n])]
-    missing = [n for n in names if n not in by_name and n not in covered and n not in pinned]
+    missing = [n for n in names if n not in by_name and n not in covered]
     if missing and await cloud_reverse_optout_driver(db, group) is not None:
         missing = []
     return existing, missing
@@ -458,17 +426,7 @@ async def ensure_reverse_zones_for_subnet(
                 covering_zone=covered[name].name,
                 zone_type=covered[name].zone_type,
             )
-    pinned = await _pinned_only_names(db, group, names, found, view_id)
-    for name in pinned:
-        logger.warning(
-            "reverse_zone_pinned_to_one_view",
-            subnet_id=str(subnet.id),
-            name=name,
-            note="the forward zone is served in every view but the group's "
-            "only zone of this name is pinned to one view; no reverse zone is "
-            "made beside it and the other views get no PTR (#5661)",
-        )
-    names = [n for n in names if (n in by_name or n not in covered) and n not in pinned]
+    names = [n for n in names if n in by_name or n not in covered]
     if found and any(n not in by_name for n in names):
         # #3503 — a zone created below is audited, and that audit row's flush
         # takes the audit-chain lock. The caller's PTR may then go into one of

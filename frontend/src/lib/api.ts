@@ -629,6 +629,9 @@ export interface DnsSyncPreview {
    * cloud driver that has not opted in to auto-created reverse zones (its
    * PTRs are skipped). Null otherwise. */
   reverse_zone_skipped_reason?: string | null;
+  /** #5661 — a reverse zone pinned to one view holds the PTRs of addresses
+   * whose forward zone is served in every view; the other views get none. */
+  reverse_view_gap?: string | null;
   missing: DnsSyncMissing[];
   mismatched: DnsSyncMismatch[];
   stale: DnsSyncStale[];
