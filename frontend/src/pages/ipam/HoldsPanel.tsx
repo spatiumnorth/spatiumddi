@@ -18,6 +18,7 @@ import {
   type IPBlock,
   type SubnetHold,
 } from "@/lib/api";
+import { cidrContains } from "@/lib/cidr";
 import { fromLocalInputValue, toLocalInputValue } from "@/lib/localTime";
 
 const INPUT_CLS =
@@ -46,7 +47,13 @@ export function HoldsPanel({ block }: { block: IPBlock }) {
     queryFn: () =>
       subnetHoldsApi.list({ space_id: block.space_id, status: "active" }),
   });
-  const mine = holds.filter((h) => h.block_id === block.id);
+  // Every active hold that overlaps the block, whichever block it was made on
+  // (#5695): the create refusal goes by overlap, so the panel must too.
+  const mine = holds.filter(
+    (h) =>
+      cidrContains(block.network, h.network) ||
+      cidrContains(h.network, block.network),
+  );
   // Nothing to show and nothing the caller can add: stay out of the way.
   if (mine.length === 0 && !canWrite) return null;
 
@@ -82,7 +89,14 @@ export function HoldsPanel({ block }: { block: IPBlock }) {
           <tbody>
             {mine.map((h) => (
               <tr key={h.id} className="border-t">
-                <td className="py-1 pr-3 font-mono">{h.network}</td>
+                <td className="py-1 pr-3 font-mono">
+                  {h.network}
+                  {h.block_id !== block.id && (
+                    <span className="ml-2 font-sans text-[10px] text-muted-foreground">
+                      made on another block
+                    </span>
+                  )}
+                </td>
                 <td className="py-1 pr-3">{h.reason}</td>
                 <td className="py-1 pr-3">
                   {formatExpiry(h.expires_at)}
@@ -175,6 +189,10 @@ function HoldFormModal({
           ...(iso ? { expires_at: iso } : { clear_expiry: true }),
         });
       }
+      if (!cidrContains(block.network, network.trim()))
+        return Promise.reject(
+          new Error(`${network.trim()} is not inside ${block.network}`),
+        );
       return subnetHoldsApi.create({
         space_id: block.space_id,
         network: network.trim(),
@@ -186,7 +204,12 @@ function HoldFormModal({
       refresh();
       onClose();
     },
-    onError: (e) => setError(formatApiError(e, "Could not save the hold")),
+    onError: (e) =>
+      setError(
+        e instanceof Error && !("response" in e)
+          ? e.message
+          : formatApiError(e, "Could not save the hold"),
+      ),
   });
 
   return (
