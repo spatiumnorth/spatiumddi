@@ -108,14 +108,95 @@ describe("ReprovisionAddressModal", () => {
     findLeasesByIp.mockResolvedValue({
       items: [{ ...lease, state: "active" }],
     });
-    wrap(<ReprovisionAddressModal ip="10.0.0.20" onClose={() => {}} />);
+    wrap(
+      <ReprovisionAddressModal
+        ip="10.0.0.20"
+        mac="aa:bb:cc:dd:ee:ff"
+        onClose={() => {}}
+      />,
+    );
     await screen.findByText("10.0.0.5");
+    expect(previewReprovision).toHaveBeenCalledWith("l1", {});
+  });
+
+  it("opens the row's own lease, not another space's at the same address", async () => {
+    findLeasesByIp.mockResolvedValue({
+      items: [
+        { ...lease, id: "other", state: "active" },
+        { ...lease, id: "l1", state: "active" },
+      ],
+    });
+    previewReprovision.mockClear();
+    wrap(
+      <ReprovisionAddressModal
+        ip="10.0.0.20"
+        mac="aa:bb:cc:dd:ee:ff"
+        leaseId="l1"
+        onClose={() => {}}
+      />,
+    );
+    await screen.findByText("10.0.0.5");
+    expect(findLeasesByIp).toHaveBeenLastCalledWith(
+      "10.0.0.20",
+      "aa:bb:cc:dd:ee:ff",
+    );
     expect(previewReprovision).toHaveBeenCalledWith("l1", {});
   });
 
   it("says so when no lease holds the address", async () => {
     findLeasesByIp.mockResolvedValue({ items: [] });
-    wrap(<ReprovisionAddressModal ip="10.0.0.20" onClose={() => {}} />);
+    wrap(
+      <ReprovisionAddressModal
+        ip="10.0.0.20"
+        mac="aa:bb:cc:dd:ee:ff"
+        onClose={() => {}}
+      />,
+    );
     await screen.findByText(/No active DHCP lease found/);
+  });
+
+  it("refuses without querying when the row has no MAC or lease id", async () => {
+    findLeasesByIp.mockClear();
+    previewReprovision.mockClear();
+    wrap(<ReprovisionAddressModal ip="10.0.0.20" onClose={() => {}} />);
+    await screen.findByText(/cannot be told apart/);
+    expect(findLeasesByIp).not.toHaveBeenCalled();
+    expect(previewReprovision).not.toHaveBeenCalled();
+  });
+
+  it("refuses when the row's lease id is not among the matches", async () => {
+    findLeasesByIp.mockResolvedValue({
+      items: [{ ...lease, id: "other", state: "active" }],
+    });
+    previewReprovision.mockClear();
+    wrap(
+      <ReprovisionAddressModal
+        ip="10.0.0.20"
+        mac="aa:bb:cc:dd:ee:ff"
+        leaseId="l1"
+        onClose={() => {}}
+      />,
+    );
+    await screen.findByText(/No active DHCP lease found/);
+    expect(previewReprovision).not.toHaveBeenCalled();
+  });
+
+  it("refuses an ambiguous MAC-only match", async () => {
+    findLeasesByIp.mockResolvedValue({
+      items: [
+        { ...lease, id: "a", state: "active" },
+        { ...lease, id: "b", state: "active" },
+      ],
+    });
+    previewReprovision.mockClear();
+    wrap(
+      <ReprovisionAddressModal
+        ip="10.0.0.20"
+        mac="aa:bb:cc:dd:ee:ff"
+        onClose={() => {}}
+      />,
+    );
+    await screen.findByText(/More than one active lease/);
+    expect(previewReprovision).not.toHaveBeenCalled();
   });
 });

@@ -5749,7 +5749,9 @@ export function SubnetDetail({
   const [editingAddress, setEditingAddress] = useState<IPAddress | null>(null);
   const [viewingAddress, setViewingAddress] = useState<IPAddress | null>(null);
   // #1287 — re-provision a lease-mirror row onto a static address.
-  const [reprovisionIp, setReprovisionIp] = useState<string | null>(null);
+  const [reprovisionAddr, setReprovisionAddr] = useState<IPAddress | null>(
+    null,
+  );
   const [scanFromDetail, setScanFromDetail] = useState<IPAddress | null>(null);
   const [showFilters, setShowFilters] = useState(false);
   // Per-user sticky toggle to hide the protocol-padding rows (network /
@@ -7970,9 +7972,7 @@ export function SubnetDetail({
                                 </ContextMenuItem>
                                 {perms.isSuperadmin && (
                                   <ContextMenuItem
-                                    onSelect={() =>
-                                      setReprovisionIp(addr.address)
-                                    }
+                                    onSelect={() => setReprovisionAddr(addr)}
                                   >
                                     Re-provision to static…
                                   </ContextMenuItem>
@@ -8126,10 +8126,12 @@ export function SubnetDetail({
           onClose={() => setEditingAddress(null)}
         />
       )}
-      {reprovisionIp && (
+      {reprovisionAddr && (
         <ReprovisionAddressModal
-          ip={reprovisionIp}
-          onClose={() => setReprovisionIp(null)}
+          ip={reprovisionAddr.address}
+          mac={reprovisionAddr.mac_address}
+          leaseId={reprovisionAddr.dhcp_lease_id}
+          onClose={() => setReprovisionAddr(null)}
         />
       )}
       {viewingAddress && (
