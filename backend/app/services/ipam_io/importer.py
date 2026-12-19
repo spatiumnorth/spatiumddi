@@ -33,7 +33,8 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.dns_names import validate_hostname
+from app.core.agent_wake import collect_wake
+from app.core.dns_names import validate_fqdn, validate_hostname
 from app.models.audit import AuditLog
 from app.models.ipam import (
     IP_STATUSES,
@@ -43,6 +44,7 @@ from app.models.ipam import (
     IPSpace,
     Subnet,
 )
+from app.services.dhcp.agent_wake_targets import dhcp_group_channels_for_subnets
 from app.services.dhcp.normalize import canonical_duid
 from app.services.icons import validate_icon
 from app.services.ipam.address_create_rules import (
@@ -153,6 +155,32 @@ def _subnet_tags(row: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
     if not isinstance(tags, dict):
         return {}, "tags must be a JSON object"
     return tags, None
+
+
+# The statuses Subnet create / edit accept over REST (#5832).
+_VALID_SUBNET_STATUSES = frozenset({"active", "deprecated", "reserved", "quarantine"})
+
+
+def _subnet_status_domain(row: dict[str, Any]) -> tuple[str | None, str | None, str | None]:
+    """A subnet row's ``(status, domain_name, error)``. A blank or missing cell is
+    ``None`` (keep the default / current value); both are validated as the API
+    does. The one check the preview and the commit share (#5832)."""
+    raw_status = row.get("status")
+    status_val = str(raw_status).strip().lower() if raw_status not in (None, "") else None
+    if status_val is not None and status_val not in _VALID_SUBNET_STATUSES:
+        return (
+            None,
+            None,
+            f"status must be one of: {', '.join(sorted(_VALID_SUBNET_STATUSES))}",
+        )
+    raw_domain = row.get("domain_name")
+    domain = str(raw_domain).strip() if raw_domain not in (None, "") else None
+    if domain:
+        try:
+            domain = validate_fqdn(domain, field="domain_name")
+        except ValueError as exc:
+            return None, None, str(exc)
+    return status_val, domain or None, None
 
 
 def _canon_network(value: str) -> str:
@@ -420,6 +448,19 @@ async def preview_import(
             )
             continue
 
+        _status, _domain, sd_error = _subnet_status_domain(row)
+        if sd_error is not None:
+            preview.errors.append(
+                DiffRow(
+                    kind="subnet",
+                    action="error",
+                    network=canonical,
+                    reason=sd_error,
+                    details=row,
+                )
+            )
+            continue
+
         # Parent block detection
         parent = _find_parent_block(subnet_net, existing_blocks)
         parent_network = str(parent.network) if parent else None
@@ -476,6 +517,8 @@ async def preview_import(
             "vlan_id": existing.vlan_id,
             "vxlan_id": existing.vxlan_id,
             "gateway": str(existing.gateway) if existing.gateway else None,
+            "status": existing.status,
+            "domain_name": existing.domain_name,
         }
         diff_details = {"old": old_snapshot, "new": {**row, "network": canonical}}
         if strategy == "overwrite":
@@ -633,6 +676,11 @@ async def commit_import(
             result_obj.errors.append(f"{raw_network}: {tags_error}")
             continue
 
+        subnet_status, domain_name, sd_error = _subnet_status_domain(row)
+        if sd_error is not None:
+            result_obj.errors.append(f"{raw_network}: {sd_error}")
+            continue
+
         existing = existing_subnets.get(canonical)
         if existing is not None:
             if strategy == "skip":
@@ -657,8 +705,18 @@ async def commit_import(
                     "vlan_id": existing.vlan_id,
                     "vxlan_id": existing.vxlan_id,
                     "gateway": str(existing.gateway) if existing.gateway else None,
+                    "status": existing.status,
+                    "domain_name": existing.domain_name,
                 }
                 existing.name = name or existing.name
+                if subnet_status is not None:
+                    existing.status = subnet_status
+                if domain_name is not None:
+                    if domain_name != existing.domain_name:
+                        # The DHCP bundle reads the domain name (DNSSL / option 15);
+                        # Edit Subnet wakes the serving groups, so the import does.
+                        collect_wake(*await dhcp_group_channels_for_subnets(db, [existing.id]))
+                    existing.domain_name = domain_name
                 existing.description = description or existing.description
                 if vlan_id is not None:
                     existing.vlan_id = vlan_id
@@ -698,6 +756,8 @@ async def commit_import(
                             "vlan_id": existing.vlan_id,
                             "vxlan_id": existing.vxlan_id,
                             "gateway": gateway,
+                            "status": existing.status,
+                            "domain_name": existing.domain_name,
                             "import": True,
                         },
                         result="success",
@@ -775,7 +835,8 @@ async def commit_import(
             vlan_id=vlan_id,
             vxlan_id=vxlan_id,
             gateway=gateway,
-            status="active",
+            status=subnet_status or "active",
+            domain_name=domain_name,
             kind=subnet_kind,
             total_ips=total,
             allocated_ips=0,
@@ -811,6 +872,8 @@ async def commit_import(
                     "description": description,
                     "vlan_id": vlan_id,
                     "gateway": gateway,
+                    "status": subnet.status,
+                    "domain_name": domain_name,
                     "import": True,
                 },
             )
