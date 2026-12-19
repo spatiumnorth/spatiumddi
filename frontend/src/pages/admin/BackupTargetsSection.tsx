@@ -80,6 +80,9 @@ const BACKUP_DESTINATION_KEYS = [
 const TRANSPORT_REASK_HINT =
   "Re-enter the credential: the connection settings changed to a less protected transport.";
 const TRANSPORT_REASK_PLACEHOLDER = "re-enter for the changed transport";
+const HOSTKEYS_REASK_HINT =
+  "Re-enter the credential: the trusted host keys (known_hosts) changed.";
+const HOSTKEYS_REASK_PLACEHOLDER = "re-enter for the changed host keys";
 
 const cfgText = (
   c: Record<string, unknown> | undefined,
@@ -112,16 +115,33 @@ function transportLevel(
 
 // A weaker transport, or other trusted host keys, ask for the stored
 // credential again exactly as a new host does (the API refuses otherwise).
+function isWeaker(
+  kind: string,
+  edited: Record<string, unknown>,
+  stored: Record<string, unknown> | undefined,
+): boolean {
+  return transportLevel(kind, edited) < transportLevel(kind, stored);
+}
+
+function hostKeysChanged(
+  kind: string,
+  edited: Record<string, unknown>,
+  stored: Record<string, unknown> | undefined,
+): boolean {
+  return (
+    (kind === "scp" || kind === "git") &&
+    String(edited.known_hosts ?? "") !== String(stored?.known_hosts ?? "")
+  );
+}
+
 function transportReask(
   kind: string,
   edited: Record<string, unknown>,
   stored: Record<string, unknown> | undefined,
 ): string {
-  const weaker = transportLevel(kind, edited) < transportLevel(kind, stored);
-  const keys =
-    (kind === "scp" || kind === "git") &&
-    String(edited.known_hosts ?? "") !== String(stored?.known_hosts ?? "");
-  return weaker || keys ? "changed" : "";
+  return isWeaker(kind, edited, stored) || hostKeysChanged(kind, edited, stored)
+    ? "changed"
+    : "";
 }
 
 // Settings the API reads as numbers (#3946). The form holds every value as
@@ -1072,10 +1092,21 @@ function TargetFormModal({
     !destKeys.some(
       (k) => String(config[k] ?? "") !== String(existing?.config?.[k] ?? ""),
     );
-  const askHint = transportOnly ? TRANSPORT_REASK_HINT : reask.hint;
-  const askPlaceholder = transportOnly
-    ? TRANSPORT_REASK_PLACEHOLDER
-    : reask.placeholder;
+  // Only changed host keys (not a weaker transport) get their own reason.
+  const hostKeysOnly =
+    transportOnly &&
+    !isWeaker(kind, config, existing?.config) &&
+    hostKeysChanged(kind, config, existing?.config);
+  const askHint = hostKeysOnly
+    ? HOSTKEYS_REASK_HINT
+    : transportOnly
+      ? TRANSPORT_REASK_HINT
+      : reask.hint;
+  const askPlaceholder = hostKeysOnly
+    ? HOSTKEYS_REASK_PLACEHOLDER
+    : transportOnly
+      ? TRANSPORT_REASK_PLACEHOLDER
+      : reask.placeholder;
   // A stored secret of another auth mode than the one being entered is taken
   // away on save (#5151: an Azure connection string left for an account key),
   // so it is not asked for; the API drops it the same way.

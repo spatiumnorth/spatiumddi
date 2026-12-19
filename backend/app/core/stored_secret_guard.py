@@ -84,6 +84,7 @@ def require_secret_with_destination_change(
     secrets: Mapping[str, Any],
     replaced: Iterable[str] = (),
     transport: Iterable[str] = (),
+    trust: Iterable[str] = (),
     blank_keeps: Iterable[str] = (),
 ) -> None:
     """422 when a destination field changes and a stored credential is kept.
@@ -104,6 +105,11 @@ def require_secret_with_destination_change(
     credential travels (not where it goes); the refusal then says the
     transport changed rather than the destination.
 
+    ``trust`` names destination fields that decide which host keys or
+    certificates are trusted (a replaced ``known_hosts``); the refusal then
+    says the trusted host keys changed, which is true whether the new value is
+    stricter or looser.
+
     ``blank_keeps`` names the credential fields whose handler reads ``""`` as
     "keep the stored value" (the common integration convention) rather than
     "clear it". For those a blank is not a re-entry, so it does not satisfy the
@@ -118,6 +124,14 @@ def require_secret_with_destination_change(
         if sent == "" and name in keeps_blank:
             sent = None
         if _present(stored) and sent is None:
+            if moved[0] in set(trust):
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"{moved[0]} changed (the trusted host keys are different): "
+                        f"re-enter {name} in the same request"
+                    ),
+                )
             if moved[0] in set(transport):
                 raise HTTPException(
                     status_code=422,
