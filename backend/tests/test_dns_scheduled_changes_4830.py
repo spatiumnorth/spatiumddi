@@ -254,10 +254,22 @@ async def test_a_scheduled_edit_of_priority_weight_port_is_checked_now(
         weight=5,
         port=5060,
     )
-    db_session.add(srv)
+    mx = DNSRecord(
+        zone_id=zone.id,
+        name="@",
+        fqdn=zone.name,
+        record_type="MX",
+        value="mail.example.com.",
+        ttl=300,
+        priority=10,
+    )
+    db_session.add_all([srv, mx])
     await db_session.commit()
 
     for rec, changes in (
+        (mx, {"priority": 70000}),
+        (mx, {"priority": -1}),
+        (mx, {"port": 25}),
         (srv, {"port": 70000}),
         (srv, {"priority": -1}),
         (srv, {"weight": None}),
@@ -271,6 +283,12 @@ async def test_a_scheduled_edit_of_priority_weight_port_is_checked_now(
         client, zone, user, action="update", record_id=str(srv.id), changes={"port": 5061}
     )
     assert resp.status_code == 201, resp.text
+    # Changing a pending edit goes through the same check.
+    url = f"{_base(zone)}/{resp.json()['id']}"
+    bad = await client.put(url, headers=_hdr(user), json={"changes": {"port": 70000}})
+    assert bad.status_code == 422, bad.text
+    ok = await client.put(url, headers=_hdr(user), json={"changes": {"port": 5062}})
+    assert ok.status_code == 200 and ok.json()["payload"] == {"port": 5062}, ok.text
 
 
 async def test_permissions_are_refused_not_500(
