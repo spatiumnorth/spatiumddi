@@ -482,8 +482,10 @@ async def delete_rule(rule_id: uuid.UUID, db: DB, current_user: SuperAdmin) -> N
     # #5822 — the alert_event FK cascades, so a bulk DELETE would drop an
     # open alert without it ever resolving: a webhook subscriber sent
     # ``alert.fired`` would never get ``alert.resolved``. Close them row by
-    # row first (the ORM flush publishes the event, as in the disable
-    # branch of ``update_rule``) and commit before the rule goes.
+    # row first (the ORM flush queues the event, as in the disable branch of
+    # ``update_rule``); the publisher dispatches after the commit, so the
+    # resolve and the delete share ONE transaction -- a failed delete leaves
+    # nothing resolved and nothing published.
     open_events = (
         (
             await db.execute(
@@ -499,7 +501,7 @@ async def delete_rule(rule_id: uuid.UUID, db: DB, current_user: SuperAdmin) -> N
         closed_at = datetime.now(UTC)
         for open_event in open_events:
             open_event.resolved_at = closed_at
-        await db.commit()
+        await db.flush()
     db.add(
         AuditLog(
             action="delete",
