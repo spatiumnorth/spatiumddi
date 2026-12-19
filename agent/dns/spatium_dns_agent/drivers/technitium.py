@@ -67,6 +67,7 @@ import secrets
 import shlex
 import shutil
 import subprocess
+import threading
 import time
 from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
@@ -553,11 +554,12 @@ _BLOCKING_TYPES = frozenset({"NxDomain", "AnyAddress", "CustomAddress"})
 _BLOCKING_IMPORT_CHUNK = 5000
 
 # Concurrent ``{kind}/delete`` calls in flight while removing stale names
-# (#5602). The API takes one ``domain`` per delete (no bulk form), and each
-# costs ~45 ms of round-trip on a loaded daemon, so 10k removals took 7+
-# minutes serially; a bounded pool over one shared HTTP client overlaps the
-# waiting without hammering the daemon.
-_BLOCKING_DELETE_WORKERS = 16
+# (#5602). The API takes one ``domain`` per delete (no bulk form). Measured on
+# Technitium 15.6.2: most of the serial cost was a new HTTP client per call
+# (10k names 91 s -> 10 s with one shared client alone). The daemon largely
+# serialises deletes itself, so more workers add little: 200k names took 172 s
+# with 4 workers and 257 s with 16. Four keeps most of the gain.
+_BLOCKING_DELETE_WORKERS = 4
 
 # Neutral block_mode → Technitium blocking type. ``sinkhole`` / ``redirect``
 # both answer with an operator-chosen address, which is CustomAddress;
@@ -3742,6 +3744,10 @@ class TechnitiumDriver(DriverBase):
     # ── Blocklists (issue #744) ─────────────────────────────────────────
 
     _shared_client: httpx.Client | None = None
+    # Serialises ``_reprovision_token``: with concurrent deletes (#5602) every
+    # worker can hit ``invalid-token`` at once, and the read-compare-mint
+    # sequence must run one at a time or each would mint its own token.
+    _token_lock = threading.Lock()
 
     def _apply_blocking(self, token: str, blocking: dict[str, Any]) -> None:
         """Converge Technitium's blocked / allowed domain sets.
@@ -3761,12 +3767,12 @@ class TechnitiumDriver(DriverBase):
         go in first (``import`` takes a comma-separated list and saves once
         per call, so a 16k-entry list is a handful of calls, not ~30
         minutes of ``add``), then the stale ones are removed with
-        ``delete``, 16 at a time over one HTTP client (#5602; Technitium has no
+        ``delete``, a few at a time over one HTTP client (#5602; Technitium has no
         bulk delete). The set is never flushed: that emptied it for the whole
         import, so blocked names resolved until the last chunk landed
         (#5597). A removal is one call per name, which is the price of never
-        opening a window; serially it measured ~45 ms per name on a large set
-        (#5602), hence the concurrency.
+        opening a window; serially a new client per call cost ~9 ms a name, so the
+        deletes share one client (#5602).
         A failed import skips the removals, so a partial apply never leaves
         the set smaller than before. An unreadable live set (an error
         answer) is imported over, not trusted, and nothing is deleted.
@@ -5943,15 +5949,16 @@ class TechnitiumDriver(DriverBase):
         its own replacement and orphan the rest server-side
         (``createToken`` is not idempotent on ``tokenName``).
         """
-        path = self._api_token_path()
-        try:
-            current = path.read_text().strip() if path.exists() else None
-        except OSError:
-            current = None
-        if current is not None and current != stale:
-            return current
-        path.unlink(missing_ok=True)
-        return self._create_api_token()
+        with self._token_lock:
+            path = self._api_token_path()
+            try:
+                current = path.read_text().strip() if path.exists() else None
+            except OSError:
+                current = None
+            if current is not None and current != stale:
+                return current
+            path.unlink(missing_ok=True)
+            return self._create_api_token()
 
     @staticmethod
     def _auth_header(token: str) -> dict[str, str]:
