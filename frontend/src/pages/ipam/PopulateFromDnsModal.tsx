@@ -10,6 +10,7 @@ import {
   type PopulateFromDnsPreview,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { useZoneLabeler } from "@/hooks/useZoneLabeler";
 import { permissionGate } from "@/hooks/usePermissions";
 import {
   MODAL_BACKDROP_CLS,
@@ -54,6 +55,8 @@ function PopulateFromDnsModal({
       return lists.flat().filter((z) => z.kind === "forward");
     },
   });
+
+  const zoneLabel = useZoneLabeler(zonesQ.data ?? []);
 
   const body = (): PopulateFromDnsBody => ({
     ...scope,
@@ -146,7 +149,7 @@ function PopulateFromDnsModal({
                           );
                         }}
                       />
-                      <span className="font-mono">{z.name}</span>
+                      <span className="font-mono">{zoneLabel(z)}</span>
                     </label>
                   ))}
                 </div>
