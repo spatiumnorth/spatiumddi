@@ -15953,6 +15953,9 @@ export function DNSPage() {
         )}
         {selection?.type === "zone" && (
           <ZoneDetailView
+            // #5814 — per-zone state (the record tick-boxes above all) must
+            // not follow the operator to another zone's records.
+            key={selection.zone.id}
             group={liveGroup ?? selection.group}
             zone={liveZone ?? selection.zone}
             highlightRecordId={pendingHighlightRecord}
