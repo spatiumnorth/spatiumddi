@@ -1071,6 +1071,8 @@ async def _preview_delete_space(
 
     if args.permanent:
         detail = await _space_not_empty_detail(db, args.space_id, space.name)
+        if detail is None:
+            detail = await _space_holders_detail(db, args.space_id, space.name)  # #5817
         if detail is not None:
             return PreviewResult(ok=False, detail=detail)
         return PreviewResult(
@@ -1111,6 +1113,9 @@ async def _apply_delete_space(
     if args.permanent:
         ensure_superadmin_step(user, "A permanent space delete")
         detail = await _space_not_empty_detail(db, args.space_id, space.name)
+        if detail is None:
+            # The RESTRICT foreign key would otherwise surface as a 500 (#5817).
+            detail = await _space_holders_detail(db, args.space_id, space.name)
         if detail is not None:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
 
