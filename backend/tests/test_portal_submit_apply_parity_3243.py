@@ -404,6 +404,63 @@ async def test_static_dhcp_by_duid_without_a_scope_refused_at_submit_and_apply(
     )
 
 
+async def _v6_scope(db: AsyncSession) -> tuple[DHCPScope, Subnet]:
+    scope4, v4, _ = await _estate(db)
+    block = IPBlock(space_id=v4.space_id, network="2001:db8::/32", name="v6")
+    db.add(block)
+    await db.flush()
+    subnet = Subnet(space_id=v4.space_id, block_id=block.id, network="2001:db8:1::/64", name="v6")
+    db.add(subnet)
+    await db.flush()
+    scope = DHCPScope(
+        group_id=scope4.group_id, subnet_id=subnet.id, name="sc6", address_family="ipv6"
+    )
+    db.add(scope)
+    await db.flush()
+    return scope, subnet
+
+
+@pytest.mark.asyncio
+async def test_static_dhcp_by_duid_duplicate_and_two_scopes_refused(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#5823: the duplicate-reservation and multi-scope refusals fire for a DUID."""
+    from app.models.dhcp import DHCPServerGroup, DHCPStaticAssignment
+    from app.services.ai import operations
+
+    tok = await _requester(db_session)
+    scope, subnet = await _v6_scope(db_session)
+    duid = "00:03:00:01:02:00:5e:00:00:22"
+    db_session.add(DHCPStaticAssignment(scope_id=scope.id, ip_address="2001:db8:1::77", duid=duid))
+    await db_session.flush()
+    args = {
+        "subnet_id": str(subnet.id),
+        "address": "2001:db8:1::10",
+        "status": "static_dhcp",
+        "duid": duid,
+    }
+    resp = await _submit(client, tok, "ip_address", args)
+    assert resp.status_code == 422, resp.text
+    assert "already" in resp.text
+    assert "2001:db8:1::77" not in resp.text
+    admin, _ = await _user(db_session, name="adm5823b", superadmin=True)
+    op = operations.get_operation("create_ip_address")
+    with pytest.raises(ValueError, match="already"):
+        await op.apply(db_session, admin, op.args_model(**args))
+
+    group2 = DHCPServerGroup(name=f"g2-{uuid.uuid4().hex[:6]}")
+    db_session.add(group2)
+    await db_session.flush()
+    db_session.add(
+        DHCPScope(group_id=group2.id, subnet_id=subnet.id, name="sc6b", address_family="ipv6")
+    )
+    await db_session.flush()
+    other = {**args, "duid": "00:03:00:01:02:00:5e:00:00:33"}
+    resp = await _submit(client, tok, "ip_address", other)
+    assert resp.status_code == 422, resp.text
+    assert "2 DHCP scopes" in resp.text
+
+
 # ── #3250, the rest of the sync's refusals ─────────────────────────────
 
 
