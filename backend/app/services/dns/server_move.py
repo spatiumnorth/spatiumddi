@@ -258,21 +258,28 @@ def views_unsupported_message(view_names: Sequence[str], drivers: Iterable[str])
     )
 
 
+async def group_views_refusal(db: AsyncSession, group: DNSServerGroup, driver: str) -> str | None:
+    """Why a ``driver`` server cannot run in *group* (it has views that driver
+    cannot serve), or None (#4565)."""
+    if not views_unsupported_drivers({driver}):
+        return None
+    names = await group_view_names(db, group.id)
+    if not names:
+        return None
+    shown = ", ".join(names[:5]) + (", and more" if len(names) > 5 else "")
+    return (
+        f"Group {group.name!r} has views ({shown}). {views_refusal({driver})} "
+        "Remove the views first, or put this server in a group without views."
+    )
+
+
 async def ensure_group_views_compatible(
     db: AsyncSession, group: DNSServerGroup, driver: str
 ) -> None:
     """Refuse (422) putting a ``driver`` server into a group that has views
     when that driver cannot serve them (#4565)."""
-    if not views_unsupported_drivers({driver}):
-        return
-    names = await group_view_names(db, group.id)
-    if names:
-        shown = ", ".join(names[:5]) + (", and more" if len(names) > 5 else "")
-        raise ServerMoveError(
-            f"Group {group.name!r} has views ({shown}). {views_refusal({driver})} "
-            "Remove the views first, or put this server in a group without views.",
-            status_code=422,
-        )
+    if message := await group_views_refusal(db, group, driver):
+        raise ServerMoveError(message, status_code=422)
 
 
 # #4570 — PowerDNS Authoritative has no forward-zone type (the agent logs and
