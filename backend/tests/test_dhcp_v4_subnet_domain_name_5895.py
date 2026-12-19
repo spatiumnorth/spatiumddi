@@ -89,3 +89,36 @@ async def test_an_invalid_subnet_domain_is_not_sent(db_session: AsyncSession) ->
     srv, _ = await _v4_scope(db_session, domain='x";}\n')
     (scope,) = (await build_config_bundle(db_session, srv)).scopes
     assert "domain-name" not in scope.options
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "own",
+    [
+        {"domain_name": "lab.example.net"},
+        {"opt-15": "lab.example.net"},
+        {"code:15": "lab.example.net"},
+        {"option_data": [{"code": 15, "data": "lab.example.net"}]},
+        {"option_data": [{"name": "domain-name", "data": "lab.example.net"}]},
+    ],
+    ids=["snake", "opt-15", "code-15", "raw-code", "raw-name"],
+)
+async def test_any_spelling_of_option_15_on_the_scope_is_not_duplicated(
+    db_session: AsyncSession, own: dict[str, Any]
+) -> None:
+    srv, _ = await _v4_scope(db_session, domain="corp.example.com", options=dict(own))
+    (scope,) = (await build_config_bundle(db_session, srv)).scopes
+    assert scope.options == own
+
+
+@pytest.mark.asyncio
+async def test_an_unrelated_option_data_entry_does_not_block_the_default(
+    db_session: AsyncSession,
+) -> None:
+    srv, _ = await _v4_scope(
+        db_session,
+        domain="corp.example.com",
+        options={"option_data": [{"code": 66, "data": "tftp.example.com"}]},
+    )
+    (scope,) = (await build_config_bundle(db_session, srv)).scopes
+    assert scope.options["domain-name"] == "corp.example.com"

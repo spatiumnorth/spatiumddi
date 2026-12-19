@@ -60,6 +60,7 @@ from app.services.dhcp.ha_members import kea_ha_members
 from app.services.dhcp.ha_peer_auth import current_peer_credential
 from app.services.dhcp.option_validation import (
     canonical_domain_options,
+    option_key_code,
     options_for_family,
     phone_options_loadable,
     relay_info_retention,
@@ -859,6 +860,30 @@ def _with_v6_domain_search(
     return {**options, "domain-search": search}
 
 
+def _scope_sets_option_15(options: dict[str, Any]) -> bool:
+    """True when a scope already carries a non-empty option 15, in any
+    spelling the renderers accept: ``domain-name`` / ``domain_name``, a raw
+    ``code:15`` / ``opt-15`` key, or a ``{"code": 15}`` / ``{"name":
+    "domain-name"}`` entry in the raw ``option_data`` list. Injecting a second
+    copy next to one of these would hand Kea a duplicate option-data entry.
+    """
+    for key, val in options.items():
+        if key == "option_data":
+            continue
+        if val in (None, "", []):
+            continue
+        if key in ("domain-name", "domain_name") or option_key_code(key) == 15:
+            return True
+    raw = options.get("option_data")
+    if isinstance(raw, list):
+        for entry in raw:
+            if isinstance(entry, dict) and (
+                entry.get("code") == 15 or entry.get("name") == "domain-name"
+            ):
+                return True
+    return False
+
+
 def _with_v4_domain_name(
     options: dict[str, Any],
     subnet: Subnet,
@@ -877,7 +902,7 @@ def _with_v4_domain_name(
     """
     if address_family == "ipv6":
         return options
-    if any(options.get(k) for k in ("domain-name", "domain_name", "opt-15")):
+    if _scope_sets_option_15(options):
         return options
     domain = (getattr(subnet, "domain_name", None) or "").strip()
     if not domain:
