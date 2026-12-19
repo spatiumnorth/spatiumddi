@@ -61,6 +61,15 @@ database migrations.
   fixed addresses still count as live when their subnet is in the
   Trash (#5802), and renaming a target to an empty name gives a 500
   error (#5803).
+- **Sync DNS can publish a view's record in every view after
+  Populate IPAM from DNS (#5826).** When Populate links an address
+  to a record that is scoped to one DNS view, in a zone that has no
+  view of its own, the subnet's Sync DNS then lists that record as
+  missing, and applying it adds a copy with no view, which every
+  view serving the zone then answers with. An AAAA record written in
+  a different spelling is listed as missing the same way. Until the
+  fix, do not apply Sync DNS's missing records for addresses Populate
+  linked to view-scoped records. Fix planned for 1.1.1.
 
 ### Added
 
