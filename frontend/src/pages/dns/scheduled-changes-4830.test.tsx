@@ -122,6 +122,8 @@ describe("MX / SRV structured fields (#5683)", () => {
       /SRV records require/,
     );
     expect(validateSchedule({ ...mx, priority: "x" })).toMatch(/Priority/);
+    expect(validateSchedule({ ...mx, priority: "70000" })).toMatch(/65535/);
+    expect(validateSchedule({ ...srv, port: "70000" })).toMatch(/Port.*65535/);
   });
 
   it("drops struct fields a type does not use", () => {
