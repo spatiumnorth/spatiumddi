@@ -117,6 +117,22 @@ describe("HoldsPanel", () => {
     expect(api.create).not.toHaveBeenCalled();
   });
 
+  it("pages through a space with more holds than one page (#5695)", async () => {
+    const first = Array.from({ length: 1000 }, (_, i) =>
+      hold({
+        id: `p${i}`,
+        network: `10.1.${Math.floor(i / 256)}.${i % 256}/32`,
+      }),
+    );
+    api.list
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce([hold({ id: "late", network: "10.0.8.0/22" })]);
+    mount();
+    expect(await screen.findByText("10.0.8.0/22")).toBeTruthy();
+    expect(api.list).toHaveBeenCalledTimes(2);
+    expect(api.list.mock.calls[1][0]).toMatchObject({ offset: 1000 });
+  });
+
   it("creates a hold", async () => {
     api.list.mockResolvedValue([]);
     api.create.mockResolvedValue(hold());

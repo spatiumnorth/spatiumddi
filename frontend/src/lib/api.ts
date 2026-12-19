@@ -23855,6 +23855,8 @@ export const subnetHoldsApi = {
     status?: string;
     expired?: boolean;
     expiring_within_days?: number;
+    limit?: number;
+    offset?: number;
   }) => api.get<SubnetHold[]>("/ipam/holds", { params }).then((r) => r.data),
   create: (data: SubnetHoldCreate) =>
     api.post<SubnetHold>("/ipam/holds", data).then((r) => r.data),

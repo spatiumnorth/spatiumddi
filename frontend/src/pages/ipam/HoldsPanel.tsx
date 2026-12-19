@@ -44,8 +44,22 @@ export function HoldsPanel({ block }: { block: IPBlock }) {
 
   const { data: holds = [] } = useQuery({
     queryKey: ["subnet-holds", block.space_id],
-    queryFn: () =>
-      subnetHoldsApi.list({ space_id: block.space_id, status: "active" }),
+    // The API answers one page; the overlap filter below needs every active
+    // hold of the space, so page through (#5695).
+    queryFn: async () => {
+      const PAGE = 1000;
+      const all: SubnetHold[] = [];
+      for (let offset = 0; ; offset += PAGE) {
+        const page = await subnetHoldsApi.list({
+          space_id: block.space_id,
+          status: "active",
+          limit: PAGE,
+          offset,
+        });
+        all.push(...page);
+        if (page.length < PAGE) return all;
+      }
+    },
   });
   // Every active hold that overlaps the block, whichever block it was made on
   // (#5695): the create refusal goes by overlap, so the panel must too.
