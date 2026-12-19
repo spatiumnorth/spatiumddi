@@ -157,8 +157,19 @@ class Reading:
         return self.rate.discovers * 60.0 / max(1, self.rate.window_seconds)
 
 
+def _same_addr(raw: object, addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    try:
+        return ipaddress.ip_address(str(raw).strip()) == addr
+    except ValueError:
+        return False
+
+
 async def resolve_scope(db: AsyncSession, server: DHCPServer, giaddr: str | None) -> ScopeMatch:
-    """The scope of ``server``'s group whose subnet holds ``giaddr``.
+    """The scope of ``server``'s group that serves ``giaddr``.
+
+    A scope that lists the address in its relay agents (``relay_addresses``,
+    which Kea serves by) wins over one whose subnet merely holds it; that
+    list is how a relay outside the subnet's network reaches the scope.
 
     Trashed rows are looked at on purpose (``include_deleted``): a relay that
     falls only inside a scope in the Trash must come back ``inert``, not
@@ -183,16 +194,21 @@ async def resolve_scope(db: AsyncSession, server: DHCPServer, giaddr: str | None
     ).all()
     best: tuple[int, DHCPScope, Subnet] | None = None
     for scope, subnet in rows:
-        try:
-            net = ipaddress.ip_network(str(subnet.network), strict=False)
-        except ValueError:
-            continue
-        if addr.version != net.version or addr not in net:
-            continue
-        # A live scope beats a trashed one over the same range; then the more
+        listed = any(_same_addr(r, addr) for r in scope.relay_addresses or [])
+        prefixlen = 0
+        if not listed:
+            try:
+                net = ipaddress.ip_network(str(subnet.network), strict=False)
+            except ValueError:
+                continue
+            if addr.version != net.version or addr not in net:
+                continue
+            prefixlen = net.prefixlen
+        # A live scope beats a trashed one over the same range; a scope that
+        # lists the relay beats one that only contains it; then the more
         # specific network wins.
         live = scope.deleted_at is None and subnet.deleted_at is None
-        key = (1 if live else 0) * 1000 + net.prefixlen
+        key = ((1 if live else 0) * 2 + (1 if listed else 0)) * 1000 + prefixlen
         if best is None or key > best[0]:
             best = (key, scope, subnet)
     if best is None:

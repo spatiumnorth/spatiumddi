@@ -1551,8 +1551,9 @@ site):
   *distinct* MACs in a window, the shape of a MAC-rotating flood.
 
 The alert names the MAC or relay, the rate, and the subnet / scope the relay
-address falls in (a direct broadcast, or a relay outside every scope, is
-reported against the server). It auto-resolves when the source stops or falls
+address falls in, or the scope that lists it under Relay agents (giaddr) (a
+direct broadcast, or a relay no scope holds or lists, is reported against the
+server). It auto-resolves when the source stops or falls
 under the threshold. A reading that resolves to a scope in the **Trash**, or to
 one with no live dynamic pool, is ignored: there is nothing there to exhaust.
 Restoring the scope brings the alert back on the next window; deleting a server
