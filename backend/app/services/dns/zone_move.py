@@ -1121,8 +1121,8 @@ def _fill_warnings(plan: ZoneMovePlan) -> None:
 
     if plan.key_names_lost:
         plan.warnings.append(
-            f"The zone's address-match lists or per-primary options name TSIG key(s) that do not exist in the target "
-            f"group ({', '.join(plan.key_names_lost)}). A key is defined per group, so the "
+            f"The zone's address-match lists or per-primary options name TSIG key(s) that do "
+            f"not exist in the target group ({', '.join(plan.key_names_lost)}). A key is defined per group, so the "
             f"target's named.conf would carry an undefined symbol — BIND rejects the file "
             f"whole, which stops the WHOLE target group converging, not just this zone. "
             f"Create keys with the same names in the target first."

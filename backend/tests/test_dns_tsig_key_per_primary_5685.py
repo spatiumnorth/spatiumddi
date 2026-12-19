@@ -98,3 +98,40 @@ async def test_move_preview_names_a_per_primary_key_the_target_lacks(
     r = await _preview(client, token, zone, target)
     assert r.status_code == 200, r.text
     assert r.json()["key_names_lost"] == [KEY]
+
+
+@pytest.mark.asyncio
+async def test_trashed_secondary_blocks_delete_and_restore_refused_once_key_is_gone(
+    client: AsyncClient, db_session
+):
+    hdr = await _admin(db_session)
+    group, key = await _group_with_key(db_session)
+    zone = await _secondary(db_session, group)
+    await db_session.commit()
+    r = await client.delete(f"/api/v1/dns/groups/{group.id}/zones/{zone.id}", headers=hdr)
+    assert r.status_code == 204, r.text
+    r = await client.delete(f"/api/v1/dns/groups/{group.id}/tsig-keys/{key.id}", headers=hdr)
+    assert r.status_code == 409, r.text
+    msg = r.json()["detail"]["message"]
+    assert "in the Trash" in msg and "Administration > Trash" in msg
+    # The key goes by a path the guard does not cover; the restore must refuse.
+    await db_session.delete(key)
+    await db_session.commit()
+    r = await client.post(f"/api/v1/admin/trash/dns_zone/{zone.id}/restore", headers=hdr)
+    assert r.status_code == 409, r.text
+    assert f"TSIG key '{KEY}'" in r.text and "no longer defines" in r.text
+
+
+def test_zone_master_key_names_tolerates_odd_shapes():
+    from app.services.dns.tsig import zone_master_key_names
+
+    assert zone_master_key_names(None) == []
+    assert zone_master_key_names("x") == []
+    assert zone_master_key_names(
+        {
+            "192.0.2.1": {"tls_hostname": "a"},
+            "2001:db8::1": {"tsig_key": "k6"},
+            "192.0.2.2": "junk",
+            "192.0.2.3": {"tsig_key": None},
+        }
+    ) == ["k6"]
