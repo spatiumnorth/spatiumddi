@@ -70,3 +70,24 @@ async def hold_conflicts(
         + "; release or convert the hold first"
         for r in rows
     ]
+
+
+async def active_hold_networks(
+    db: AsyncSession,
+    space_id: uuid.UUID,
+    within: str,
+) -> list[str]:
+    """CIDRs of the active holds in the space that overlap ``within``.
+
+    For the free-space walks (the block's available-subnets list, the portal
+    request preview), which count a hold as occupied so they never offer or
+    announce a CIDR that create_subnet would refuse (#5824).
+    """
+    rows = await db.execute(
+        text(
+            "SELECT network FROM subnet_hold WHERE space_id = CAST(:space_id AS uuid) "
+            "AND status = 'active' AND network && CAST(:block AS cidr)"
+        ),
+        {"space_id": str(space_id), "block": within},
+    )
+    return [str(n) for (n,) in rows.all()]
