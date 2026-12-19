@@ -216,6 +216,7 @@ import {
   ExportButton,
   SubnetImportExportButton,
 } from "./ImportExportModals";
+import { AddressTimelineModal } from "./AddressTimelineModal";
 import { PopulateFromDnsButton } from "./PopulateFromDnsModal";
 import { ResizeBlockModal, ResizeSubnetModal } from "./ResizeModals";
 import { HoldsPanel } from "./HoldsPanel";
@@ -10300,6 +10301,7 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   const [dnsZoneTouched, setDnsZoneTouched] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showMacHistory, setShowMacHistory] = useState(false);
+  const [showTimeline, setShowTimeline] = useState(false);
   const [pendingWarnings, setPendingWarnings] = useState<
     CollisionWarning[] | null
   >(null);
@@ -10921,8 +10923,8 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
             <div />
           )}
         </div>
-        {address.mac_address ? (
-          <div className="-mt-1 mb-1">
+        <div className="-mt-1 mb-1 flex gap-2">
+          {address.mac_address ? (
             <button
               type="button"
               onClick={() => setShowMacHistory(true)}
@@ -10930,8 +10932,15 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
             >
               MAC history…
             </button>
-          </div>
-        ) : null}
+          ) : null}
+          <button
+            type="button"
+            onClick={() => setShowTimeline(true)}
+            className="rounded-md border px-2 py-1 text-xs text-muted-foreground hover:bg-muted"
+          >
+            Timeline…
+          </button>
+        </div>
 
         {dnsOn && (
           <Field label="DNS Aliases">
@@ -11063,6 +11072,12 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
         <MacHistoryModal
           address={address}
           onClose={() => setShowMacHistory(false)}
+        />
+      )}
+      {showTimeline && (
+        <AddressTimelineModal
+          address={address}
+          onClose={() => setShowTimeline(false)}
         />
       )}
     </Modal>
