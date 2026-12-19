@@ -188,6 +188,7 @@ function useRefreshHolds() {
   return () => {
     qc.invalidateQueries({ queryKey: ["subnet-holds"] });
     qc.invalidateQueries({ queryKey: ["subnets"] });
+    qc.invalidateQueries({ queryKey: ["block-free-space"] });
   };
 }
 

@@ -102,3 +102,46 @@ async def test_plan_allocation_avoids_held_range(
     assert all(
         not c.startswith(("10.60.0.", "10.60.1.", "10.60.2.", "10.60.3.")) for c in remaining
     )
+
+
+async def test_block_free_space_leaves_out_held_range(
+    client: AsyncClient, db_session: AsyncSession, auth_headers: dict
+) -> None:
+    """The band's free ranges are clickable into Create Subnet, so a held
+    range must not be one."""
+    _, block = await _held_block(db_session)
+    r = await client.get(f"/api/v1/ipam/blocks/{block.id}/free-space", headers=auth_headers)
+    assert r.status_code == 200, r.text
+    assert [x["network"] for x in r.json()] == ["10.60.4.0/22", "10.60.8.0/21"]
+
+
+async def test_block_free_space_ignores_released_hold(
+    client: AsyncClient, db_session: AsyncSession, auth_headers: dict
+) -> None:
+    _, block = await _held_block(db_session, status="released")
+    r = await client.get(f"/api/v1/ipam/blocks/{block.id}/free-space", headers=auth_headers)
+    assert [x["network"] for x in r.json()] == ["10.60.0.0/20"]
+
+
+async def test_hold_larger_than_block_and_other_space(
+    client: AsyncClient, db_session: AsyncSession, auth_headers: dict
+) -> None:
+    space, block = await _held_block(db_session)
+    other = IPSpace(name=f"sp-{uuid.uuid4().hex[:6]}")
+    db_session.add(other)
+    await db_session.flush()
+    other_block = IPBlock(space_id=other.id, network="10.60.0.0/20", name="o")
+    db_session.add(other_block)
+    # A /16 hold covers the whole block in `space`, but not the same CIDR in `other`.
+    db_session.add(SubnetHold(space_id=space.id, block_id=block.id, network="10.60.0.0/16"))
+    await db_session.commit()
+    r = await client.get(f"/api/v1/ipam/blocks/{block.id}/free-space", headers=auth_headers)
+    assert r.json() == []
+    r = await client.get(f"/api/v1/ipam/blocks/{other_block.id}/free-space", headers=auth_headers)
+    assert [x["network"] for x in r.json()] == ["10.60.0.0/20"]
+    r = await client.post(
+        f"/api/v1/ipam/spaces/{space.id}/find-free",
+        json={"prefix_length": 24, "count": 1},
+        headers=auth_headers,
+    )
+    assert r.json()["candidates"] == []
