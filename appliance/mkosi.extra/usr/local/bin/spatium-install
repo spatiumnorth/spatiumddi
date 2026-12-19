@@ -676,9 +676,9 @@ preflight() {
     local title="Pre-flight check"
     [ "$warn_count" -gt 0 ] && title="Pre-flight check — $warn_count thing(s) to look at"
     whiptail --backtitle "$BACKTITLE" --title "$title" \
-        --cancel-button "Back" \
+        --no-button "Back" \
+        $(_whiptail_scroll_flag "$body\nContinue?" 76) \
         --yesno "$body\nContinue?" \
-        --scrolltext \
         "$(_whiptail_height "$body\nContinue?" 76)" 76 \
         || return 1
     log "Pre-flight: cpus=$cpus ram=${ram_gb}G disks=$disk_count nics_up=$nic_up warnings=$warn_count"
@@ -4006,6 +4006,21 @@ _whiptail_height() {
     printf '%s' "$h"
 }
 
+# Prints --scrolltext only when $1 does not fit the box _whiptail_height
+# gives it (#5717). whiptail puts the cursor in the text, not on a button,
+# whenever --scrolltext is passed, even if everything fits, so Enter does
+# nothing until Tab; only pay that when the text really needs scrolling.
+_whiptail_scroll_flag() {
+    local body="$1" width="$2" rows h
+    rows=$(printf '%b\n' "$body" | fold -s -w "$((width - 4))" | wc -l | tr -d ' ')
+    case "$rows" in ''|*[!0-9]*) rows=20 ;; esac
+    h=$(_whiptail_height "$body" "$width")
+    if [ "$h" -lt "$((rows + 6))" ]; then
+        printf '%s' "--scrolltext"
+    fi
+    return 0
+}
+
 # Usable columns for a dialog, clamped to the terminal.
 #
 # Companion to _whiptail_height. The appliance console is ~128 cols under
@@ -4241,7 +4256,7 @@ confirm() {
     whiptail --backtitle "$BACKTITLE" --title "Review" \
         --cancel-button "Back" \
         --yes-button "Continue" --no-button "Back" \
-        --scrolltext \
+        $(_whiptail_scroll_flag "$s" 76) \
         --yesno "$s" "$(_whiptail_height "$s" 76)" 76 \
         || return 1
 
@@ -7166,8 +7181,9 @@ $done_body"
     # are the last three — the install-log path (#995 item 1's entire
     # deliverable), the answers-file path, and "Press OK to reboot" — and
     # they vanish on exactly the failure path that needs them.
+    # Only when it overflows (#5717): --scrolltext leaves no button focused.
     whiptail --backtitle "$BACKTITLE" --title "Done" \
-        --scrolltext \
+        $(_whiptail_scroll_flag "$done_body" 76) \
         --msgbox "$done_body" "$(_whiptail_height "$done_body" 76)" 76 || true
     else
         log "Fully unattended: install complete on $TARGET_DISK — skipping the interactive Done prompt and rebooting straight into the installed system."
