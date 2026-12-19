@@ -118,6 +118,19 @@ export async function refetchRow<T extends { id: string }>(
   return undefined;
 }
 
+/** JSON with object keys sorted (arrays keep their order, which is meaningful). */
+function stable(v: unknown): string {
+  return JSON.stringify(v, (_k, x) =>
+    x && typeof x === "object" && !Array.isArray(x)
+      ? Object.fromEntries(
+          Object.entries(x as Record<string, unknown>).sort(([a], [b]) =>
+            a < b ? -1 : a > b ? 1 : 0,
+          ),
+        )
+      : x,
+  );
+}
+
 /**
  * Refuse a Save that would put back another client's change to a list or map
  * (#5179, #5686).
@@ -160,7 +173,7 @@ export async function listsMovedMessage(
   }
   if (!current) return "It was not found, and may have been deleted.";
   const moved = keys.filter(
-    (k) => JSON.stringify(current![k] ?? null) !== JSON.stringify(was[k]),
+    (k) => stable(current![k] ?? null) !== stable(was[k]),
   );
   if (moved.length === 0) return null;
   const names = moved.map((k) => labels[k] ?? k).join(", ");

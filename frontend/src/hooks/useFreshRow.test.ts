@@ -42,4 +42,33 @@ describe("listsMovedMessage", () => {
       ),
     ).toMatch(/Forwarders changed/);
   });
+
+  it("does not refuse an untouched map whose keys come back in another order", async () => {
+    const was = {
+      master_options: { a: { tsig_key: "k", tls_hostname: "h" }, b: {} },
+    };
+    const now = async () => ({
+      master_options: { b: {}, a: { tls_hostname: "h", tsig_key: "k" } },
+    });
+    expect(
+      await listsMovedMessage(was, { master_options: { b: {} } }, now, labels),
+    ).toBeNull();
+  });
+
+  it("does not refuse an empty map re-read as the same empty map, or a null field still null", async () => {
+    expect(
+      await listsMovedMessage(
+        { master_options: {}, forwarders: null },
+        { master_options: { x: {} }, forwarders: ["8.8.8.8"] },
+        async () => ({ master_options: {}, forwarders: null }),
+        labels,
+      ),
+    ).toBeNull();
+  });
+
+  it("ignores a changed map the Save does not send", async () => {
+    const was = { master_options: {}, name: "a" };
+    const now = async () => ({ master_options: { x: {} }, name: "a" });
+    expect(await listsMovedMessage(was, { name: "b" }, now, labels)).toBeNull();
+  });
 });
