@@ -1534,7 +1534,10 @@ posture as the fingerprint sniffer; optional `DHCP_DISCOVER_WATCH_IFACE`,
 `DHCP_DISCOVER_WATCH_CLIENT_FLOOR` default 5, `DHCP_DISCOVER_WATCH_RELAY_FLOOR`
 default 10). Each 60 s window it counts DISCOVERs per client MAC and distinct
 MACs per relay (`giaddr`), and posts only the sources above a floor to
-`POST /api/v1/dhcp/agents/discover-rates`. The stream is new and optional:
+`POST /api/v1/dhcp/agents/discover-rates`. A DISCOVER is counted whatever UDP
+source port it came from, so a relay that forwards from a port other than 67 or
+68 (RFC 8357) is counted too; clients are keyed on the packet's `chaddr`, never
+on the relay's Ethernet address. The stream is new and optional:
 an older agent never sends it, the table stays empty and the rule has nothing to
 fire on; an older control plane answers 404 and the batch waits in the
 `discover_rates` spool (entries older than 15 minutes are dropped, a window that
