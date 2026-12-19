@@ -40,7 +40,6 @@ _WEAKENING = [
     ("ftp", _FTP, {"verify_tls": "false"}),
     ("ftp", _FTP, {"mode": "ftp", "verify_tls": "false"}),
     ("scp", _SCP, {"host_key_check": "insecure_skip"}),
-    ("scp", _SCP, {"known_hosts": "other ssh-ed25519 BBBB"}),
     ("webdav", _HTTPS, {"verify_tls": "false"}),
     ("https_put", _PUT, {"verify_tls": "false"}),
 ]
@@ -79,6 +78,36 @@ async def test_weaker_transport_without_credential_is_refused(
     await db_session.refresh(t)
     for k in edit:
         assert t.config.get(k) == stored[k]
+
+
+_KEYS_CHANGED = [
+    ("scp", _SCP, {"known_hosts": "other ssh-ed25519 BBBB"}),
+    ("scp", {**_SCP, "host_key_check": "insecure_skip"}, {"known_hosts": "k ssh-ed25519 B"}),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,stored,edit", _KEYS_CHANGED)
+async def test_replaced_known_hosts_is_refused_with_its_own_reason(
+    kind, stored, edit, client: AsyncClient, db_session: AsyncSession
+):
+    t, headers, res = await _patch(client, db_session, kind, stored, edit)
+    assert res.status_code == 422, res.text
+    detail = res.json()["detail"]
+    assert "trusted host keys" in detail
+    assert "less protected" not in detail
+    assert "re-enter" in detail
+    await db_session.refresh(t)
+    assert t.config.get("known_hosts") == stored["known_hosts"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind,stored,edit", _KEYS_CHANGED)
+async def test_replaced_known_hosts_with_credential_is_saved(
+    kind, stored, edit, client: AsyncClient, db_session: AsyncSession
+):
+    _, _, res = await _patch(client, db_session, kind, stored, {**edit, "password": "new-pw"})
+    assert res.status_code == 200, res.text
 
 
 @pytest.mark.asyncio

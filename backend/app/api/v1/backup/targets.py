@@ -562,6 +562,7 @@ def _require_secrets_with_new_destination(
     secrets = [name for name in secret_field_names(driver) if merged.get(name)]
     weakened = _weakened_transport_keys(driver.kind, stored, incoming)
     keys = (*_DESTINATION_KEYS, *weakened)
+    trust_keys = _TRUST_KEYS.get(driver.kind, ())
     supplied: dict[str, Any] = {k: incoming[k] for k in keys if k in incoming}
     for name in secrets:
         if name not in incoming:
@@ -581,7 +582,8 @@ def _require_secrets_with_new_destination(
         supplied,
         destination=keys,
         secrets={name: stored.get(name) for name in secrets},
-        transport=weakened,
+        transport=[k for k in weakened if k not in trust_keys],
+        trust=[k for k in weakened if k in trust_keys],
     )
 
 
