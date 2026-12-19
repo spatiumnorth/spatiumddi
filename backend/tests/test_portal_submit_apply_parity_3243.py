@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.change_request import ChangeRequest
 from app.models.dhcp import DHCPPool, DHCPScope
 from app.models.dns import DNSRecord, DNSServerGroup, DNSZone
-from app.models.ipam import CustomFieldDefinition, IPAddress, Subnet
+from app.models.ipam import CustomFieldDefinition, IPAddress, IPBlock, Subnet
 from tests.test_portal_dhcp_static_ipam_mirror_2901 import _estate
 from tests.test_portal_submit_refusals_2903 import _requester, _submit
 from tests.test_self_service_requests import _user
@@ -358,6 +358,44 @@ async def test_static_dhcp_without_a_scope_refused_at_submit_and_apply(
     with pytest.raises(ValueError, match="No DHCP scope"):
         await op.apply(db_session, admin, op.args_model(**args))
     assert await db_session.scalar(select(func.count()).select_from(DHCPScope)) == 0
+    assert (
+        await db_session.scalar(
+            select(func.count()).select_from(IPAddress).where(IPAddress.subnet_id == subnet.id)
+        )
+        == 0
+    )
+
+
+@pytest.mark.asyncio
+async def test_static_dhcp_by_duid_without_a_scope_refused_at_submit_and_apply(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#5823: a DUID-keyed IPv6 request meets the same pre-flight as a MAC one."""
+    from app.services.ai import operations
+
+    tok = await _requester(db_session)
+    _, v4, _ = await _estate(db_session)
+    block = IPBlock(space_id=v4.space_id, network="2001:db8::/32", name="v6")
+    db_session.add(block)
+    await db_session.flush()
+    subnet = Subnet(space_id=v4.space_id, block_id=block.id, network="2001:db8:1::/64", name="v6")
+    db_session.add(subnet)
+    await db_session.flush()
+    args = {
+        "subnet_id": str(subnet.id),
+        "address": "2001:db8:1::10",
+        "status": "static_dhcp",
+        "duid": "00:03:00:01:02:00:5e:00:00:11",
+        "hostname": "web01",
+    }
+    resp = await _submit(client, tok, "ip_address", args)
+    assert resp.status_code == 422, resp.text
+    assert "No DHCP scope" in resp.text
+    assert await _rows(db_session) == 0
+    admin, _ = await _user(db_session, name="adm5823", superadmin=True)
+    op = operations.get_operation("create_ip_address")
+    with pytest.raises(ValueError, match="No DHCP scope"):
+        await op.apply(db_session, admin, op.args_model(**args))
     assert (
         await db_session.scalar(
             select(func.count()).select_from(IPAddress).where(IPAddress.subnet_id == subnet.id)
