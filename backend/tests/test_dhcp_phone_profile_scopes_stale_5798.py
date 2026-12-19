@@ -55,3 +55,31 @@ async def test_matching_expected_list_applies_and_omitted_stays_unconditional(
     r = await client.put(url, headers=h, json={"scope_ids": [str(b.id)]})
     assert r.status_code == 200, r.text
     assert r.json()["scope_ids"] == [str(b.id)]
+
+
+async def test_put_locks_the_profile_row_before_comparing(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """Two PUTs with one expected list must serialize (SELECT ... FOR UPDATE)."""
+    from sqlalchemy import event
+
+    h, prof, a, b = await _setup(db_session)
+    seen: list[str] = []
+
+    def spy(conn, cursor, statement, *args):  # type: ignore[no-untyped-def]
+        if "FOR UPDATE" in statement and "dhcp_phone_profile" in statement:
+            seen.append(statement)
+
+    bind = db_session.get_bind()
+    target = getattr(bind, "sync_engine", bind)
+    event.listen(target, "before_cursor_execute", spy)
+    try:
+        r = await client.put(
+            f"/api/v1/dhcp/phone-profiles/{prof.id}/scopes",
+            headers=h,
+            json={"scope_ids": [str(a.id), str(b.id)], "expected_scope_ids": [str(a.id)]},
+        )
+    finally:
+        event.remove(target, "before_cursor_execute", spy)
+    assert r.status_code == 200, r.text
+    assert seen, "the profile row was not locked FOR UPDATE"

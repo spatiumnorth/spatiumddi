@@ -495,7 +495,9 @@ async def replace_scope_attachments(
     ``expected_scope_ids`` (#5798), when sent, must equal the live attachments
     or the write is refused with 409; a client sending none replaces as before.
     """
-    prof = await db.get(DHCPPhoneProfile, profile_id)
+    # Row lock (#5798): two PUTs carrying the same expected list serialize
+    # here, so the second one reads the first one's commit and is refused.
+    prof = await db.get(DHCPPhoneProfile, profile_id, with_for_update=True)
     if prof is None:
         raise HTTPException(status_code=404, detail="Phone profile not found")
 
