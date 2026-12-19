@@ -27,7 +27,7 @@ from typing import Any
 CONSOLE = (
     Path(__file__).resolve().parents[1] / "mkosi.extra/usr/local/bin/spatium-console"
 )
-_FUNCS = {"_sanitize_console_text"}
+_FUNCS = {"_sanitize_console_text", "_terminate_and_reap"}
 _CLASSES = {"JournalTail", "AppLogTail"}
 _ASSIGNS = {"_ANSI_RE", "_CTRL_RE"}
 
@@ -179,3 +179,18 @@ def test_stop_kills_a_child_that_ignores_sigterm_5622():
     tail.stop()
     assert child.returncode is not None
     child.stdout.close()
+
+
+def test_journal_tail_stop_reaps_the_child_too_5622():
+    ns = _console()
+    tail = ns["JournalTail"](["x"])
+    child = subprocess.Popen(["sleep", "60"])
+    tail._proc = child
+    tail.stop()
+    assert child.returncode is not None
+    try:
+        os.waitpid(child.pid, os.WNOHANG)
+    except ChildProcessError:
+        pass
+    else:
+        raise AssertionError("journalctl stand-in was still waitable (zombie)")
