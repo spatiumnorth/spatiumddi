@@ -55,6 +55,24 @@ router = APIRouter(
 # ── Pydantic schemas ─────────────────────────────────────────────────
 
 
+def _clean_api_server_url(v: str) -> str:
+    v = v.strip().rstrip("/")
+    if not (v.startswith("https://") or v.startswith("http://")):
+        raise ValueError("api_server_url must start with http(s)://")
+    return v
+
+
+def _clean_cidr_or_empty(v: str) -> str:
+    v = v.strip()
+    if not v:
+        return v
+    try:
+        ipaddress.ip_network(v, strict=False)
+    except ValueError as exc:
+        raise ValueError(f"invalid CIDR: {exc}") from exc
+    return v
+
+
 class ClusterBase(BaseModel):
     name: str
     description: str = ""
@@ -71,22 +89,12 @@ class ClusterBase(BaseModel):
     @field_validator("api_server_url")
     @classmethod
     def _must_be_https(cls, v: str) -> str:
-        v = v.strip().rstrip("/")
-        if not (v.startswith("https://") or v.startswith("http://")):
-            raise ValueError("api_server_url must start with http(s)://")
-        return v
+        return _clean_api_server_url(v)
 
     @field_validator("pod_cidr", "service_cidr")
     @classmethod
     def _valid_cidr_or_empty(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            return v
-        try:
-            ipaddress.ip_network(v, strict=False)
-        except ValueError as exc:
-            raise ValueError(f"invalid CIDR: {exc}") from exc
-        return v
+        return _clean_cidr_or_empty(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod
@@ -123,6 +131,16 @@ class ClusterUpdate(BaseModel):
     service_cidr: str | None = None
     sync_interval_seconds: int | None = None
     mirror_pods: bool | None = None
+
+    @field_validator("api_server_url")
+    @classmethod
+    def _must_be_https_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_api_server_url(v)
+
+    @field_validator("pod_cidr", "service_cidr")
+    @classmethod
+    def _valid_cidr_or_empty_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_cidr_or_empty(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod

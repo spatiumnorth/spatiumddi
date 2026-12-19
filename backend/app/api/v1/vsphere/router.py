@@ -58,6 +58,13 @@ def _check_port(v: int) -> int:
     return v
 
 
+def _check_username(v: str) -> str:
+    v = v.strip()
+    if not v:
+        raise ValueError("username is required (e.g. svc-spatium@vsphere.local)")
+    return v
+
+
 def _check_interval(v: int) -> int:
     if v < 30:
         raise ValueError("sync_interval_seconds must be >= 30")
@@ -91,10 +98,7 @@ class TargetBase(BaseModel):
     @field_validator("username")
     @classmethod
     def _valid_username(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("username is required (e.g. svc-spatium@vsphere.local)")
-        return v
+        return _check_username(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod
@@ -138,6 +142,11 @@ class TargetUpdate(BaseModel):
     @classmethod
     def _valid_port(cls, v: int | None) -> int | None:
         return None if v is None else _check_port(v)
+
+    @field_validator("username")
+    @classmethod
+    def _valid_username(cls, v: str | None) -> str | None:
+        return None if v is None else _check_username(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod

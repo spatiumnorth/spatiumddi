@@ -48,6 +48,24 @@ router = APIRouter(
 # ── Pydantic schemas ─────────────────────────────────────────────────
 
 
+def _clean_tailnet(v: str) -> str:
+    v = v.strip()
+    if not v:
+        raise ValueError("tailnet is required (use '-' for the PAT's default tailnet)")
+    return v
+
+
+def _clean_cidr(v: str) -> str:
+    v = v.strip()
+    if not v:
+        raise ValueError("CIDR is required")
+    try:
+        ipaddress.ip_network(v, strict=False)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"invalid CIDR: {exc}") from exc
+    return v
+
+
 class TenantBase(BaseModel):
     name: str
     description: str = ""
@@ -63,22 +81,12 @@ class TenantBase(BaseModel):
     @field_validator("tailnet")
     @classmethod
     def _strip_tailnet(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("tailnet is required (use '-' for the PAT's default tailnet)")
-        return v
+        return _clean_tailnet(v)
 
     @field_validator("cgnat_cidr", "ipv6_cidr")
     @classmethod
     def _valid_cidr(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("CIDR is required")
-        try:
-            ipaddress.ip_network(v, strict=False)
-        except (ValueError, TypeError) as exc:
-            raise ValueError(f"invalid CIDR: {exc}") from exc
-        return v
+        return _clean_cidr(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod
@@ -122,6 +130,16 @@ class TenantUpdate(BaseModel):
     ipv6_cidr: str | None = None
     skip_expired: bool | None = None
     sync_interval_seconds: int | None = None
+
+    @field_validator("tailnet")
+    @classmethod
+    def _strip_tailnet_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_tailnet(v)
+
+    @field_validator("cgnat_cidr", "ipv6_cidr")
+    @classmethod
+    def _valid_cidr_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_cidr(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod

@@ -44,6 +44,32 @@ router = APIRouter(
 # ── Pydantic schemas ─────────────────────────────────────────────────
 
 
+def _clean_host(v: str) -> str:
+    v = v.strip()
+    if not v:
+        raise ValueError("host is required")
+    # Strip any scheme + trailing slash the operator may have
+    # pasted — we always use https and the fixed /api2/json path.
+    if "://" in v:
+        v = v.split("://", 1)[1]
+    return v.rstrip("/")
+
+
+def _check_port(v: int) -> int:
+    if v < 1 or v > 65535:
+        raise ValueError("port must be in 1..65535")
+    return v
+
+
+def _clean_token_id(v: str) -> str:
+    v = v.strip()
+    if not v:
+        raise ValueError("token_id is required (e.g. root@pam!spatiumddi)")
+    if "@" not in v or "!" not in v:
+        raise ValueError("token_id must be 'user@realm!tokenid' (e.g. root@pam!spatiumddi)")
+    return v
+
+
 class NodeBase(BaseModel):
     name: str
     description: str = ""
@@ -64,31 +90,17 @@ class NodeBase(BaseModel):
     @field_validator("host")
     @classmethod
     def _strip_host(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("host is required")
-        # Strip any scheme + trailing slash the operator may have
-        # pasted — we always use https and the fixed /api2/json path.
-        if "://" in v:
-            v = v.split("://", 1)[1]
-        return v.rstrip("/")
+        return _clean_host(v)
 
     @field_validator("port")
     @classmethod
     def _valid_port(cls, v: int) -> int:
-        if v < 1 or v > 65535:
-            raise ValueError("port must be in 1..65535")
-        return v
+        return _check_port(v)
 
     @field_validator("token_id")
     @classmethod
     def _valid_token_id(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("token_id is required (e.g. root@pam!spatiumddi)")
-        if "@" not in v or "!" not in v:
-            raise ValueError("token_id must be 'user@realm!tokenid' (e.g. root@pam!spatiumddi)")
-        return v
+        return _clean_token_id(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod
@@ -134,6 +146,21 @@ class NodeUpdate(BaseModel):
     include_stopped: bool | None = None
     infer_vnet_subnets: bool | None = None
     sync_interval_seconds: int | None = None
+
+    @field_validator("host")
+    @classmethod
+    def _strip_host_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_host(v)
+
+    @field_validator("port")
+    @classmethod
+    def _valid_port_update(cls, v: int | None) -> int | None:
+        return None if v is None else _check_port(v)
+
+    @field_validator("token_id")
+    @classmethod
+    def _valid_token_id_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_token_id(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod

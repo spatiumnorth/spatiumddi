@@ -61,6 +61,13 @@ _REQUIRED_CONFIG_LISTS: dict[str, str] = {
 # ── Pydantic schemas ─────────────────────────────────────────────────
 
 
+def _clean_name(v: str) -> str:
+    v = v.strip()
+    if not v:
+        raise ValueError("name is required")
+    return v
+
+
 class EndpointBase(BaseModel):
     name: str
     description: str = ""
@@ -77,10 +84,7 @@ class EndpointBase(BaseModel):
     @field_validator("name")
     @classmethod
     def _strip_name(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("name is required")
-        return v
+        return _clean_name(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod
@@ -126,6 +130,11 @@ class EndpointUpdate(BaseModel):
     mirror_load_balancers: bool | None = None
     mirror_stopped_instances: bool | None = None
     sync_interval_seconds: int | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _strip_name_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_name(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod

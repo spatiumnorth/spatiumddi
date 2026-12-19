@@ -50,6 +50,20 @@ router = APIRouter(
 _CONNECTION_TYPES = {"unix", "tcp"}
 
 
+def _clean_connection_type(v: str) -> str:
+    v = v.strip().lower()
+    if v not in _CONNECTION_TYPES:
+        raise ValueError(f"connection_type must be one of {sorted(_CONNECTION_TYPES)}")
+    return v
+
+
+def _clean_endpoint(v: str) -> str:
+    v = v.strip()
+    if not v:
+        raise ValueError("endpoint is required")
+    return v
+
+
 class HostBase(BaseModel):
     name: str
     description: str = ""
@@ -68,18 +82,12 @@ class HostBase(BaseModel):
     @field_validator("connection_type")
     @classmethod
     def _valid_conn(cls, v: str) -> str:
-        v = v.strip().lower()
-        if v not in _CONNECTION_TYPES:
-            raise ValueError(f"connection_type must be one of {sorted(_CONNECTION_TYPES)}")
-        return v
+        return _clean_connection_type(v)
 
     @field_validator("endpoint")
     @classmethod
     def _strip_endpoint(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("endpoint is required")
-        return v
+        return _clean_endpoint(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod
@@ -115,6 +123,16 @@ class HostUpdate(BaseModel):
     include_default_networks: bool | None = None
     include_stopped_containers: bool | None = None
     sync_interval_seconds: int | None = None
+
+    @field_validator("connection_type")
+    @classmethod
+    def _valid_conn_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_connection_type(v)
+
+    @field_validator("endpoint")
+    @classmethod
+    def _strip_endpoint_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_endpoint(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod
