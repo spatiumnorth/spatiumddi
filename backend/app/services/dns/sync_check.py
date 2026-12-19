@@ -488,7 +488,9 @@ def reverse_owner_zone(
     and the PTR belongs in the forward zone's view, never another's. Only a
     zone pinned to that view, or to none, is a candidate; when the view has no
     reverse zone the result is ``None`` (no PTR) even if another view has one.
-    ``None`` (a forward zone pinned to no view, or none) leaves every view in.
+    ``None`` (a forward zone pinned to no view, or none) is served in every
+    view, so only a reverse zone of no view takes its PTR: one pinned to a
+    single view would leave the others without it (#5661).
     """
     rev_pointer = ip_addr.reverse_pointer + "."
 
@@ -499,7 +501,7 @@ def reverse_owner_zone(
     best: DNSZone | None = None
     for c in candidates:
         z = c.zone
-        if view_id is not None and z.view_id is not None and z.view_id != view_id:
+        if z.view_id is not None and z.view_id != view_id:
             continue
         own = z.linked_subnet_id == subnet.id and z.kind == "reverse"
         if not (own or c.in_group) or not covers(z):
