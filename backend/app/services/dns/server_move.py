@@ -345,12 +345,12 @@ async def zone_record_types(db: AsyncSession, zone_id: uuid.UUID) -> list[str]:
     return sorted(rows.scalars().all())
 
 
-async def ensure_group_record_types_compatible(
+async def group_record_types_refusal(
     db: AsyncSession, group: DNSServerGroup, driver: str
-) -> None:
-    """Refuse (422) putting a ``driver`` server into a group that holds records
-    of a type that driver cannot serve (#5827). A group with no server accepts
-    any type, so this is the only point such a record meets its driver."""
+) -> str | None:
+    """Why a ``driver`` server cannot join (or become the engine of a server in)
+    ``group`` because of the driver-gated record types it holds, or None
+    (#5827). Names the group; the wording every door shares."""
     rows = await db.execute(
         select(DNSRecord.record_type)
         .join(DNSZone, DNSZone.id == DNSRecord.zone_id)
@@ -363,8 +363,18 @@ async def ensure_group_record_types_compatible(
         .distinct()
     )
     msg = record_type_refusal({driver}, rows.scalars().all())
+    return f"Group {group.name!r}: {msg}" if msg else None
+
+
+async def ensure_group_record_types_compatible(
+    db: AsyncSession, group: DNSServerGroup, driver: str
+) -> None:
+    """Refuse (422) putting a ``driver`` server into a group that holds records
+    of a type that driver cannot serve (#5827). A group with no server accepts
+    any type, so this is the only point such a record meets its driver."""
+    msg = await group_record_types_refusal(db, group, driver)
     if msg:
-        raise ServerMoveError(f"Group {group.name!r}: {msg}", status_code=422)
+        raise ServerMoveError(msg, status_code=422)
 
 
 # #4570 — PowerDNS Authoritative has no forward-zone type (the agent logs and
