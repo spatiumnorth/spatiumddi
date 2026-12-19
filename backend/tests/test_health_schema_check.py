@@ -448,6 +448,27 @@ async def test_a_test_starts_as_a_fresh_api_process(client: AsyncClient, redis_u
 
 
 @pytest.mark.asyncio
+async def test_redis_down_never_masks_a_schema_failure(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch, fresh_api_process: None
+) -> None:
+    """Degraded-on-Redis (#5634) must not leak into the schema gate: with
+    Redis down AND a schema the image does not know, a never-ready process
+    still answers 503, and it does not latch off the degraded probe."""
+    from app.core import redis_client  # noqa: PLC0415
+
+    expected, _ = schema_module.expected_alembic_head()
+    monkeypatch.setattr(redis_client, "make_async_redis", lambda *_a, **_k: _RedisDown())
+    await _stamp(NEWER)
+
+    response = await client.get("/health/ready")
+
+    assert response.status_code == 503, response.json()
+    body = response.json()
+    assert body["checks"]["schema"] == f"error: schema at {NEWER}, image expects {expected}"
+    assert body["checks"]["redis"].startswith("error: ")
+
+
+@pytest.mark.asyncio
 async def test_fresh_process_on_a_newer_schema_stays_unready(
     client: AsyncClient, redis_up: None, fresh_api_process: None
 ) -> None:

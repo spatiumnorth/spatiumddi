@@ -2857,7 +2857,7 @@ def overall_verdict(
     # fetch failed → skip, don't false-DEGRADED). Distinct from the auth-gated
     # /health/platform (celery) which the console can't read.
     if state.api_ready and state.api_ready.get("status") != "ok":
-        return ("DEGRADED", "api: db/redis down")
+        return ("DEGRADED", "api: redis down")
     # INC 9 — MetalLB speaker down with a VIP assigned → the VIP may be
     # unreachable (multi-node only; single-node has no VIP / no MetalLB).
     if state.vip:
