@@ -640,7 +640,7 @@ function GroupDetailView({
 
       {isKea && (
         <div className="border-b px-6 bg-card">
-          <div className="flex gap-1" {...tabListProps("Server sections")}>
+          <div className="flex gap-1" {...tabListProps("Group sections")}>
             <TabButton
               active={tab === "servers"}
               onClick={() => setTab("servers")}
@@ -3458,7 +3458,7 @@ function ServerDetailView({
       </div>
 
       <div className="border-b px-6 bg-card">
-        <div className="flex gap-1" {...tabListProps("Group sections")}>
+        <div className="flex gap-1" {...tabListProps("Server sections")}>
           {!groupOwnsConfig && (
             <>
               <TabButton
