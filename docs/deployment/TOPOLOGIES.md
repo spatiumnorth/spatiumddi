@@ -66,7 +66,9 @@ config locally — non-negotiable #5 in `CLAUDE.md`.
 Everything in one Docker Compose stack, and what most homelab installs
 run. `make up` alone starts only the control plane; the DNS and DHCP
 services are behind Compose profiles, so bring this whole picture up
-with `COMPOSE_PROFILES=dns,dhcp make up`.
+with `COMPOSE_PROFILES=dns,dhcp make up`, after setting `DNS_AGENT_KEY` and
+`DHCP_AGENT_KEY` in `.env` (`openssl rand -hex 32` for each): without them the
+DNS and DHCP servers cannot register.
 
 <p align="center">
   <img src="../assets/topologies/topology-1-single-vm.svg" alt="Topology 1 — Single VM" width="900"/>
