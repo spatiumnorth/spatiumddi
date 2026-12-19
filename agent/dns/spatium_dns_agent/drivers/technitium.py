@@ -69,6 +69,7 @@ import shutil
 import subprocess
 import time
 from collections.abc import Collection
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -550,6 +551,13 @@ _BLOCKING_TYPES = frozenset({"NxDomain", "AnyAddress", "CustomAddress"})
 # single form body around 100-200 KB. ``blocked/add`` rewrote the file on
 # EVERY call, which is what made a 16k-entry list take ~30 minutes.
 _BLOCKING_IMPORT_CHUNK = 5000
+
+# Concurrent ``{kind}/delete`` calls in flight while removing stale names
+# (#5602). The API takes one ``domain`` per delete (no bulk form), and each
+# costs ~45 ms of round-trip on a loaded daemon, so 10k removals took 7+
+# minutes serially; a bounded pool over one shared HTTP client overlaps the
+# waiting without hammering the daemon.
+_BLOCKING_DELETE_WORKERS = 16
 
 # Neutral block_mode → Technitium blocking type. ``sinkhole`` / ``redirect``
 # both answer with an operator-chosen address, which is CustomAddress;
@@ -3733,6 +3741,8 @@ class TechnitiumDriver(DriverBase):
 
     # ── Blocklists (issue #744) ─────────────────────────────────────────
 
+    _shared_client: httpx.Client | None = None
+
     def _apply_blocking(self, token: str, blocking: dict[str, Any]) -> None:
         """Converge Technitium's blocked / allowed domain sets.
 
@@ -3751,11 +3761,12 @@ class TechnitiumDriver(DriverBase):
         go in first (``import`` takes a comma-separated list and saves once
         per call, so a 16k-entry list is a handful of calls, not ~30
         minutes of ``add``), then the stale ones are removed with
-        ``delete``. The set is never flushed: that emptied it for the whole
+        ``delete``, 16 at a time over one HTTP client (#5602; Technitium has no
+        bulk delete). The set is never flushed: that emptied it for the whole
         import, so blocked names resolved until the last chunk landed
         (#5597). A removal is one call per name, which is the price of never
-        opening a window; measured on Technitium 15.6.2 it is ~1 ms per name
-        (1,000 deletes from a 20,000-name set took ~1 s).
+        opening a window; serially it measured ~45 ms per name on a large set
+        (#5602), hence the concurrency.
         A failed import skips the removals, so a partial apply never leaves
         the set smaller than before. An unreadable live set (an error
         answer) is imported over, not trusted, and nothing is deleted.
@@ -3834,10 +3845,7 @@ class TechnitiumDriver(DriverBase):
                 continue
             failed_deletes: list[str] = []
             first_delete_error = ""
-            for name in to_remove:
-                deleted = self._call(
-                    token, "POST", f"{kind}/delete", {"domain": name}
-                ).json()
+            for name, deleted in self._delete_domains(token, kind, to_remove):
                 if deleted.get("status") != "ok":
                     log.error(
                         f"technitium_{kind}_delete_failed",
@@ -3862,6 +3870,40 @@ class TechnitiumDriver(DriverBase):
             allowed=len(blocking.get("allowed") or []),
             unchanged=unchanged,
         )
+
+    def _delete_domains(
+        self, token: str, kind: str, names: list[str]
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """``{kind}/delete`` every name, ``_BLOCKING_DELETE_WORKERS`` at a time.
+
+        Results come back in ``names`` order, so the failure note's "first"
+        name is deterministic. All calls share one HTTP client (a pool of
+        keep-alive connections instead of a new connection per name). A
+        transport error or an auth failure raises, as the serial loop did,
+        and abandons the names not yet started.
+        """
+        if not names:
+            return []
+        path = f"{kind}/delete"
+        with httpx.Client(
+            timeout=_API_TIMEOUT,
+            limits=httpx.Limits(max_connections=_BLOCKING_DELETE_WORKERS),
+        ) as client:
+            self._shared_client = client
+            try:
+                with ThreadPoolExecutor(max_workers=_BLOCKING_DELETE_WORKERS) as pool:
+                    futures = [
+                        pool.submit(self._call, token, "POST", path, {"domain": n})
+                        for n in names
+                    ]
+                    try:
+                        return [(n, f.result().json()) for n, f in zip(names, futures)]
+                    except Exception:
+                        for f in futures:
+                            f.cancel()
+                        raise
+            finally:
+                self._shared_client = None
 
     def _export_domains(self, token: str, kind: str) -> set[str] | None:
         """The live blocked / allowed set as a flat set, or None if unreadable.
@@ -5866,11 +5908,24 @@ class TechnitiumDriver(DriverBase):
     def _request(
         self, token: str, method: str, path: str, params: dict[str, Any]
     ) -> httpx.Response:
+        shared = self._shared_client
+        if shared is not None:
+            return self._send(shared, token, method, path, params)
         with httpx.Client(timeout=_API_TIMEOUT) as client:
-            headers = self._auth_header(token)
-            if method == "GET":
-                return client.get(f"{_API_BASE}/{path}", params=params, headers=headers)
-            return client.post(f"{_API_BASE}/{path}", data=params, headers=headers)
+            return self._send(client, token, method, path, params)
+
+    def _send(
+        self,
+        client: httpx.Client,
+        token: str,
+        method: str,
+        path: str,
+        params: dict[str, Any],
+    ) -> httpx.Response:
+        headers = self._auth_header(token)
+        if method == "GET":
+            return client.get(f"{_API_BASE}/{path}", params=params, headers=headers)
+        return client.post(f"{_API_BASE}/{path}", data=params, headers=headers)
 
     @staticmethod
     def _is_invalid_token(resp: httpx.Response) -> bool:
