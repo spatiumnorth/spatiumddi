@@ -123,3 +123,33 @@ async def test_update_checks_redirect_against_stored_row(
         f"{url}/{red['id']}", headers=h, json={"entry_type": "block", "target": None}
     )
     assert r.status_code == 200, r.text
+
+
+def test_catalog_template_targets_pass_the_check() -> None:
+    """SafeSearch / family-filter rewrites are redirects: the shipped targets must stay valid."""
+    from app.api.v1.dns.blocklist_router import _check_redirect_target
+    from app.services.dns.blocklist_templates import all_templates, template_entries
+
+    seen = 0
+    for tpl in all_templates():
+        for e in template_entries(tpl, None):
+            assert _check_redirect_target(e.entry_type, e.target) == e.target.strip()
+            seen += 1
+    assert seen > 0
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["192.0.2.33", "2001:db8::1", "forcesafesearch.google.com", "a.b.", "x y", "a..b", " ", "."],
+)
+def test_check_matches_what_the_renderer_serves(target: str) -> None:
+    """Accepted iff the control-plane renderer would emit rdata for it (the agent's rule)."""
+    from app.api.v1.dns.blocklist_router import _check_redirect_target
+    from app.drivers.dns.bind9 import _redirect_rdata
+
+    try:
+        _check_redirect_target("redirect", target)
+        accepted = True
+    except ValueError:
+        accepted = False
+    assert accepted == (_redirect_rdata(target) is not None)
