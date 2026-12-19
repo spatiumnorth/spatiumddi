@@ -659,7 +659,7 @@ const KEEPS_RUNNING: Record<string, { items: string[]; changesData: boolean }> =
     "security.certificates": {
       changesData: false,
       items: [
-        "Certificate auto-renewal keeps running, because stopping it would let the live UI certificate expire. For a manual DNS-01 certificate it can still raise a manual-renewal alert, and that alert is not resolved while the feature is off.",
+        "Certificate auto-renewal keeps running, because stopping it would let the live UI certificate expire. For a manual DNS-01 certificate it can still raise a manual-renewal alert, and that alert is not resolved while the feature is off. Stale ACME challenge TXT records older than 24 hours are also still swept from DNS.",
       ],
     },
     "governance.approvals": {

@@ -51,9 +51,28 @@ function mod(id: string, label: string): FeatureModuleEntry {
   };
 }
 
+// Every KEEPS_RUNNING entry: id, a phrase from its line, and whether it
+// changes the module's own rows (which drops the "untouched" promise).
+const KEEPS: [string, RegExp, boolean][] = [
+  ["security.certificates", /auto-renewal keeps running/, false],
+  ["governance.approvals", /Pending change requests keep expiring/, true],
+  ["governance.requests", /Pending requests keep expiring/, true],
+  ["network.device", /Old ARP entries are still deleted/, true],
+  ["security.tls_certs", /Old probe results are still pruned/, true],
+  ["network.e911", /resolution log is still pruned/, true],
+  ["tools.pcap", /Old captures are still pruned/, true],
+  ["network.multicast", /Stale IGMP memberships are still pruned/, true],
+  ["ipam.nat", /mirrors keep adding, changing and deleting NAT/, true],
+  [
+    "security.firewall_feeds",
+    /poll endpoint your firewalls call stays up/,
+    true,
+  ],
+  ["appliance.firewall", /apply stalled alert rule is not tied/, false],
+];
+
 const CATALOG = [
-  mod("network.device", "Network devices"),
-  mod("security.certificates", "Certificates"),
+  ...KEEPS.map(([id]) => mod(id, `Feature ${id}`)),
   mod("reports.top_n", "Top-N reports"),
 ];
 
@@ -81,20 +100,16 @@ afterEach(() => {
 });
 
 describe("Turn off dialog, what keeps running (#5666)", () => {
-  it("retention feature: names the pruning, drops 'untouched'", async () => {
-    const d = await open("Network devices");
+  it.each(KEEPS)("%s names what keeps running", async (id, phrase, changes) => {
+    const d = await open(`Feature ${id}`);
     expect(within(d).getByText(/What keeps running anyway/)).toBeTruthy();
-    expect(
-      within(d).getByText(/Old ARP entries are still deleted/),
-    ).toBeTruthy();
-    expect(d.textContent).not.toMatch(/untouched/);
-    expect(d.textContent).not.toMatch(/exactly as it was/);
-  });
-
-  it("certificates: names renewal and its alert, keeps the data promise", async () => {
-    const d = await open("Certificates");
-    expect(within(d).getByText(/auto-renewal keeps running/)).toBeTruthy();
-    expect(d.textContent).toMatch(/untouched/);
+    expect(within(d).getByText(phrase)).toBeTruthy();
+    if (changes) {
+      expect(d.textContent).not.toMatch(/untouched/);
+      expect(d.textContent).not.toMatch(/exactly as it was/);
+    } else {
+      expect(d.textContent).toMatch(/untouched/);
+    }
   });
 
   it("an ordinary feature gets the generic text only", async () => {
