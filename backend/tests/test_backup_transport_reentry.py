@@ -80,8 +80,16 @@ async def test_weaker_transport_without_credential_is_refused(
         assert t.config.get(k) == stored[k]
 
 
+_GIT_SSH = {
+    "url": "ssh://git@h/backups.git",
+    "branch": "main",
+    "ssh_private_key": _enc("-----BEGIN KEY-----\nabc\n-----END KEY-----"),
+    "known_hosts": "h ssh-ed25519 AAAA",
+}
+
 _KEYS_CHANGED = [
     ("scp", _SCP, {"known_hosts": "other ssh-ed25519 BBBB"}),
+    ("git", _GIT_SSH, {"known_hosts": "h ssh-ed25519 BBBB"}),
     ("scp", {**_SCP, "host_key_check": "insecure_skip"}, {"known_hosts": "k ssh-ed25519 B"}),
 ]
 
@@ -97,8 +105,21 @@ async def test_replaced_known_hosts_is_refused_with_its_own_reason(
     assert "trusted host keys" in detail
     assert "less protected" not in detail
     assert "re-enter" in detail
+    assert ("ssh_private_key" if kind == "git" else "password") in detail
     await db_session.refresh(t)
     assert t.config.get("known_hosts") == stored["known_hosts"]
+
+
+@pytest.mark.asyncio
+async def test_weaker_transport_and_changed_keys_still_say_weaker(
+    client: AsyncClient, db_session: AsyncSession
+):
+    edit = {"host_key_check": "insecure_skip", "known_hosts": "k ssh-ed25519 B"}
+    t, _, res = await _patch(client, db_session, "scp", _SCP, edit)
+    assert res.status_code == 422, res.text
+    assert "less protected transport" in res.json()["detail"]
+    await db_session.refresh(t)
+    assert t.config.get("known_hosts") == _SCP["known_hosts"]
 
 
 @pytest.mark.asyncio
@@ -106,7 +127,8 @@ async def test_replaced_known_hosts_is_refused_with_its_own_reason(
 async def test_replaced_known_hosts_with_credential_is_saved(
     kind, stored, edit, client: AsyncClient, db_session: AsyncSession
 ):
-    _, _, res = await _patch(client, db_session, kind, stored, {**edit, "password": "new-pw"})
+    secret = "ssh_private_key" if kind == "git" else "password"
+    _, _, res = await _patch(client, db_session, kind, stored, {**edit, secret: "new-secret"})
     assert res.status_code == 200, res.text
 
 
