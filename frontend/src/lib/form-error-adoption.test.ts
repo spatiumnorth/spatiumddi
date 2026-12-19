@@ -214,7 +214,7 @@ export function plainPassingChips(source: string): string[] {
 // tinted red (`border-X/n bg-X/n`) opened right after an error-ish `cond &&`
 // needs a role, in any file; so does a red `<ul>` list of refusals.
 const RED_BOX_OPENING =
-  /\{(?<cond>[^{}\n]*?(?:[eE]rr|[fF]ail|[rR]efus|!\w[\w.]*\.ok\b)[^{}\n]*?)\s*&&\s*\(?\s*<(?<tag>div|p|section|aside)\b(?<attrs>[^<>]*?\bclassName="(?<cls>[^"]*)"[^<>]*)>/g;
+  /\{(?<cond>[^{}\n]*?(?:[eE]rr|[fF]ail|[rR]efus|!\w[\w.]*\.ok\b)[^{}\n]*?)\s*(?:&&|\?)\s*\(?\s*<(?<tag>div|p|section|aside)\b(?<attrs>[^<>]*?\bclassName="(?<cls>[^"]*)"[^<>]*)>/g;
 const RED_LIST_OPENING =
   /\{(?<cond>[^{}\n]*?(?:[eE]rr|[fF]ail|[rR]efus)[^{}\n]*?)\s*&&\s*\(?\s*<ul\b(?<attrs>[^<>]*?\bclassName="(?<cls>[^"]*)"[^<>]*)>/g;
 
@@ -391,7 +391,7 @@ describe("dialog refusals are announced (#3821)", () => {
       plainAmberBlockingBoxes(banner.replace("<div ", '<div role="alert" ')),
     ).toEqual([]);
     const rose = `function XModal(){ return <Modal>{answered && !answered.ok ? (<p className="rounded border border-rose-500/30 bg-rose-500/10 text-rose-600">x</p>) : null}</Modal>; }`;
-    expect(plainRedTintedBoxes(rose)).toEqual(["answered && !answered.ok ?"]);
+    expect(plainRedTintedBoxes(rose)).toEqual(["answered && !answered.ok"]);
     expect(
       plainRedTintedBoxes(rose.replace("<p ", '<p role="alert" ')),
     ).toEqual([]);
