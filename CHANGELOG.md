@@ -65,30 +65,40 @@ database migrations.
 ### Added
 
 - IP addresses and DNS records can carry an optional built-in icon (Material Design Icons), picked in the edit forms and in bulk edit, drawn first in the address table, the DNS record list and the IP detail header, with a per-user column toggle. With no explicit icon the server resolves one from the device class or IP role (addresses) or from the linked address (records); the shipped mapping is editable in Settings -> Icons. The API takes `icon` on the existing create, update and bulk-edit calls, returns `effective_icon` and `icon_source`, serves the names at `GET /api/v1/icons/catalog` and the mappings at `/api/v1/icons/defaults`, and the explicit icon round-trips through IPAM export and import. Copilot gains `find_icons` and `propose_set_icon`. (#5022)
+  <!-- screenshot: ipam-address-icons -->
 
 - DNS record changes can be scheduled: a record create (activate), update or delete (deactivate) held until a set UTC time, via `/dns/groups/{g}/zones/{z}/scheduled-changes` (list, edit, cancel). A beat task runs each due change once, through the normal record path and as the user who scheduled it, and audits both the scheduling and the result. A change fails rather than overwrite a record edited since it was scheduled, and moving its zone or record to the Trash cancels it for good. The Copilot gains `find_scheduled_dns_changes`. (#4830)
+  <!-- screenshot: dns-zone-scheduled-changes -->
 
 - A read-only VMware vSphere integration (off by default, enable the `integrations.vsphere` module) mirrors powered-on VM guest addresses (read through VMware Tools) and ESXi hosts named by IP from vCenter 7.0 Update 2 or later into IPAM, over the vSphere Automation REST API. It fills subnets you already have, keeps a VM's rows while its VMware Tools is not running, deletes nothing after an incomplete read, and appears on both dashboard surfaces; the migration is `a7d3f9c1e268` (#4740)
+  <!-- screenshot: vsphere -->
 
 - Importable Grafana dashboards for SpatiumDDI: an Overview, plus DNS, DHCP and IPAM views, built on the Prometheus metrics `/metrics` exposes today and using a data-source variable so they import against any Prometheus. The Helm chart can render them as ConfigMaps for the Grafana sidecar (`grafanaDashboards.enabled`, default off) (#4739).
 
 - DHCP: a `dhcp_discover_flood` alert rule names a client MAC that sends DHCPDISCOVERs at a rate no real client does, or a relay forwarding DISCOVERs for many distinct MACs in a window, with the subnet and rate, while the pool still has free addresses. It reads per-source counts from a new opt-in DISCOVER watch on the DHCP agent (`DHCP_DISCOVER_WATCH_ENABLED=1`); older agents keep working and the rule simply has no data for them. The rule is seeded disabled, and the readings are also available at `GET /dhcp/servers/{id}/discover-sources` and through the `find_dhcp_discover_sources` copilot tool. (#4737)
+  <!-- screenshot: alerts -->
 
 - One-shot phpIPAM importer. `POST /api/v1/ipam/import/phpipam/{test-connection,preview,commit}` reads a live phpIPAM instance through its REST API (app code, or user and password; TLS verified unless you opt out) and builds native rows: sections to spaces (a section whose subnets sit in several VRFs is split per VRF), VRFs, nested subnets to blocks and subnets, addresses with hostname, MAC, owner and state, VLANs, and custom fields as typed definitions. The preview writes nothing and lists conflicts and everything that will not map; commit is idempotent, defaults every conflict to skip, audits each row, stamps `import_source=phpipam`, and never writes into the Trash. Credentials are used for the one request and never stored. Behind the new default-on `ipam.import.phpipam` module, with Copilot preview and propose tools. (#4734)
 
 - Per-secondary DNS zone health. A BIND9 agent now reports, for each secondary or stub zone it holds, when the copy expires and is next due a refresh, and the SOA timers it runs on. A new Secondary health list on the server detail Zones tab, two read endpoints and a `find_dns_secondary_health` Copilot tool show whether each secondary is in sync, lagging, stale, failing or expiring, and two alert rules, `dns_secondary_transfer_failed` and `dns_secondary_zone_stale` (off by default), name the failing server and zone. Missed refreshes are estimated from the secondary's own timers, since BIND reports no transfer error. (#4732)
+  <!-- screenshot: none — the secondary health list needs a BIND9 agent reporting its secondary zones -->
 
 - The Fleet view now shows per-disk SMART health and wear for each appliance: a disk-health chip on every node and a table in the node drilldown with the disk model and serial, SMART status, temperature, percentage of rated life used, reallocated and pending sectors, media errors and power-on hours. A host timer reads it hourly with `smartctl` (smartmontools is now in the appliance image) and the supervisor reports it; nothing leaves the node. Disks that hide SMART, such as a VM's virtual disk, show "not available" rather than healthy. Two new alert rules, **Appliance disk SMART failing** and **Appliance disk wear high** (default 90%), ship disabled, and the Copilot gains `find_appliance_disk_health`. (#4731)
+  <!-- screenshot: none — the node drilldown needs a paired appliance reporting SMART data -->
 
 - Per-disk SMART and wear readings from appliances are now exported on `/metrics` as `spatiumddi_appliance_disk_*` gauges (SMART verdict, percentage used, temperature, power-on time, sector and media-error counts, spare capacity), readable with the `appliance` read permission; stale readings and revoked nodes drop out of the scrape (#4731).
 
 - Commercial DDI live mirror: a read-only, periodically refreshed copy of an Infoblox estate (networks, ranges, fixed addresses, host / A / PTR records, zones, views) kept in its own store, with a cutover-rehearsal view of what an import would create and what differs, source management with test connection, Copilot read tools and Integrations dashboard panels. Behind the new `migration.ddi_mirror` module (off by default); nothing is written to the source or to live IPAM / DNS / DHCP. BlueCat and EfficientIP are not supported yet. (#4729)
+  <!-- screenshot: ddi-mirror -->
 
 - IPAM: a CIDR can be held for a future project with a reason, owner and expiry date (`/api/v1/ipam/holds`, a Holds panel on the block view, and `find_subnet_holds` / `propose_subnet_hold` for the copilot). A hold creates no subnet, placeholder addresses, reverse zone or DHCP scope. Subnet create, restore, allocate-next, resize, split and merge refuse held space, and a new `subnet_hold_expiring` alert rule fires as a hold nears its expiry. An expired hold keeps holding until it is released or converted to a subnet.
+  <!-- screenshot: ipam-block-holds -->
 
 - DHCP option 43 vendor presets: in a phone profile, "Add vendor preset..." takes a vendor (UniFi, Cisco WLC, Ruckus SmartZone / ZoneDirector) and the controller address(es), previews the encoded option 43 hex, and fills the option row and the option 60 match, instead of hand-encoding a raw `code:43` row. Also available over REST and to the Copilot (`find_dhcp_vendor_presets`). (#4490)
+  <!-- screenshot: dhcp-vendor-presets -->
 
 - A nearly-full DHCP pool can now suggest free ranges to extend it or add beside it: `GET /dhcp/pools/{id}/expansion-suggestions` (and a lightbulb button on the pool row, and the `find_dhcp_pool_expansion` copilot tool) lists the ranges touching the pool first, then the largest other free runs, leaving out IPAM-allocated addresses, reservations, leases, other pools and the gateway, and flags addresses discovery has seen answering. It changes nothing; choosing a range opens the pool dialog pre-filled. IPv4 only. (#4489)
+  <!-- screenshot: ipam-pool-expansion -->
 
 - **Appliance: manage additional network interfaces (#4428).** From
   Appliance, Fleet, the node, Network interfaces, and from the API:
@@ -101,6 +111,7 @@ database migrations.
   the node itself and reported as `reverted`. The copilot gains
   `find_appliance_network_interfaces` (on) and
   `propose_appliance_network_interfaces` (off by default).
+  <!-- screenshot: none — the Network interfaces section of a paired appliance's drilldown; the demo has no appliance -->
 
 - **Appliance network interfaces: reboots, busy runs, unchanged
   interfaces and DHCP sockets (#4428).** A reboot inside the confirm
@@ -117,10 +128,13 @@ database migrations.
   sockets when they change, so a scope on an interface or VLAN added or
   re-addressed after Kea last loaded its configuration starts answering
   without another DHCP change.
+  <!-- screenshot: none — behaviour of the same section, no new screen -->
 
 - Multi-tenancy phase 1: a tenant owns IP spaces, and groups bound to it confine their members to those spaces on every IPAM page, search, export and Copilot tool. Other tenants' rows are simply absent (a guessed id reads not found), routes that are not tenant-aware are refused to tenant users, and an install with no tenants behaves as before. Administration gains a Tenants page; API tokens can be pinned to a tenant. (#4263)
+  <!-- screenshot: tenants -->
 
 - Logs → DNS Queries now shows how a query was answered. The details modal has an "Answered by" row and the filter bar an "Answered by" filter (authoritative, cache, forwarded, recursion, not reported). PowerDNS Authoritative reports it per query (packet-cache hit, or an answer from its own zones: a non-empty answer on 4.9, a packet-cache miss on 5.0). The CSV and JSON Lines exports carry `answer_source` and `answer_upstream` columns. BIND9's query log carries no such signal, so its rows read "not reported" rather than a guess; upstream attribution for forwarded queries needs dnstap (#3580).
+  <!-- screenshot: logs-dns-query-filters -->
 
 - **DNS query details: block or allow the name, and see who asked
   (#4250).** The details modal on Logs → DNS Queries gains **Block
@@ -140,6 +154,7 @@ database migrations.
   `find_blocklist_matches` Copilot tool) answers "which lists cover this
   name, and is it blocked here?"; it is also the missing "Test a domain"
   lookup.
+  <!-- screenshot: none — the actions live in the details of a DNS query row; the demo has no query rows (they come from a live agent) -->
 
 - Helm chart: a DNS agent entry in `dnsAgents.servers[]` takes `replicas: N` to run N agents from one StatefulSet, each registering as its own server, rolled one at a time. New per-entry knobs `requiredAntiAffinity`, `topologySpreadConstraints`, `podDisruptionBudget` and `groupLabel` (also on DHCP entries, which stay at one replica because Kea HA needs exactly two explicit peers). `replicas` defaults to 1 and renders exactly what earlier releases did.
 
@@ -154,22 +169,29 @@ database migrations.
   and a note on the page when capped), has spreadsheet-formula cells
   quoted, and each export writes an audit row recording the filter. The
   copilot's `find_dns_queries` tool also takes a `view`.
+  <!-- screenshot: logs-dns-query-filters -->
 
 - The Helm chart now carries Artifact Hub metadata (license, links, image list generated from `.github/images.json`, prerelease flag, release-notes link), and the release workflow pushes `artifacthub-repo.yml` to the chart's OCI repository once a maintainer has registered it. README and the Kubernetes guide gain an Artifact Hub badge.
 
 - E911: the lookup trail (who asked where a device is, and what they were told) can now be read. `GET /api/v1/e911/resolution-log` (filterable by identity, time, caller, outcome and ERL, paginated) and a CSV export, a **Trail** tab on the E911 page, and default-off `find_e911_resolutions` / `count_e911_resolutions` copilot tools. It sits behind a new `e911_resolution_log` permission that no builtin role holds (a superadmin, or a grant naming `e911_resolution_log` itself, reads it; a wildcard `read *` such as the Viewer role does not, since the trail is per-call location history), separate from `e911_location`, and every read is written to the audit log.
+  <!-- screenshot: e911 -->
 
 - DNS group Options tab now edits `also-notify`, `allow-notify`, `allow-query-cache` and `blackhole`, and has a trust-anchor editor (add / delete) next to the DNSSEC validation mode; fields a PowerDNS or Technitium group cannot apply are disabled with the reason.
+  <!-- screenshot: dns-group-options -->
 
 - BIND9 secondary and stub zones can now name a TSIG key and a TLS hostname per primary (`master_options`, rendered `primaries { ip port 853 key "k" tls … }`), so SpatiumDDI can be a secondary of a primary that requires TSIG (a Windows DC, an Infoblox grid) or serves zone transfers over TLS (XoT). A group option, `allow_transfer_tls_only`, renders `allow-transfer transport tls` to serve transfers over TLS through the DoT listener. Both are default-off, BIND9 only, optional on the wire so older agents keep rendering plain transfers, and exposed in the zone and group-options dialogs and the Copilot's zone and encrypted-transport reads. (#3568)
+  <!-- screenshot: dns-zone-secondary-primaries -->
 
 - DNS server groups gain BIND9 `recursive-clients` and serve-stale (`stale-answer-enable`, `stale-answer-ttl`, `max-stale-ttl`) options, editable on the group Options tab and through the API and the copilot's settings read tool; PowerDNS and Technitium groups refuse them (#3567).
+  <!-- screenshot: dns-group-options-serve-stale -->
 
 - **DNS views can have their own default forwarders (#3523).** A view now takes `forwarders`, a `forward` policy and, for DNS over TLS, a certificate name, rendered inside its `view {}` block so the clients it matches resolve through their own upstream (a guest VLAN through a filtering resolver, staff through the internal one). A view that sets none keeps the group's, so existing configs are unchanged. The view editor has a Forwarders section with the resolver presets; the same checks as the group's apply (one certificate name per forwarder set, no encrypted-only upstream over plain DNS). BIND9 groups only: a group that also holds PowerDNS, Technitium or Windows DNS refuses it.
+  <!-- screenshot: dns-view-forwarders -->
 
 - The appliance installer can put `/var` on a separate disk: the OS disk keeps the boot partition, STATE and both A/B slots, and a second disk of at least 20 GiB holds `/var`; the OS disk then needs only 20 GiB instead of 32 (opt-in; picker question and `var_disk:` preseed key, refused with a RAID1 mirror, the OS disk, an undersized or in-use disk). "Keep /var and STATE" works on a split install. (#3311)
 
 - Backup destination: a git repository. Each run commits the archive under its timestamped name and pushes it, over an HTTPS token or an SSH deploy key with a pinned host key; Test connection pushes to a scratch branch (an empty commit on the real branch for a brand-new empty repository), retention removes old archives in a new commit, and a failed push fails the run with a scrubbed error (#3211)
+  <!-- screenshot: backup -->
 
 - **Populate IPAM from existing DNS records (#2251).** A "Populate
   from DNS" button on a space, block or subnet previews and then
@@ -183,8 +205,10 @@ database migrations.
   `preview_populate_ipam_from_dns` and an approval-gated
   `propose_populate_ipam_from_dns`. The Windows Path B pull now keeps
   the record's aging timestamp (dynamic vs static).
+  <!-- screenshot: ipam-populate-from-dns -->
 
 - A record template can be applied to a zone that already exists: Data > Apply template on the zone page (or `POST .../zones/{id}/apply-template/preview` and `.../apply-template`). The preview classifies every record as add, already present, conflict (a CNAME clash, or a second SPF / DMARC / MTA-STS / TLS-RPT record at a name that has one) or unsupported by the group's DNS servers, and writes nothing; apply writes only the new records through the normal record path, as one audited operation, and applying again adds nothing twice. It needs write on DNS records. The catalog gains CAA, MTA-STS and TLS-RPT templates, each with a version and an RFC source, and the Copilot gets read-only `find_zone_templates` and `preview_zone_template` tools. (#2183)
+  <!-- screenshot: dns-zone-apply-template -->
 
 - `POST /api/v1/presence` looks up device presence for up to 500 MAC addresses at once, in any common format. Each MAC reports whether it is present (an active lease plus recent activity within a configurable window), its lease IP, hostname and expiry, the freshest activity signal, a randomized-MAC flag, and how stale polled Windows DHCP data can be. Results only cover subnets the caller may read, and anything in the Trash is never reported. The Operator Copilot has the same lookup as `find_device_presence`. (#2147)
 
@@ -214,10 +238,12 @@ database migrations.
   A deleted lease's memfile record (`valid_lifetime` 0) is shipped
   flagged `deleted`: it never re-creates the lease and never rewrites
   a listed lease's start or end time.
+  <!-- screenshot: none — a lease-row action; the demo has no leases (they come from a live Kea agent) -->
 
 - Release container images (including the `-ubi` variants) and the Helm chart are now signed keylessly with cosign, each image also carries a signed SPDX SBOM and a build-provenance attestation, and signing happens before `:latest` moves. The new "Verifying a release" page gives the exact `cosign verify` and `gh attestation verify` commands. The appliance ISO and slot image are not covered yet. (#1251)
 
 - Capacity forecasting: each subnet's utilization history now projects when it will be full. A "full in N d" caption sits beside the utilization bar in the subnet tables, the Trend tab states the projected date, `GET /api/v1/ipam/subnets/capacity-forecast` returns the forecasts, a new `subnet_capacity_forecast` alert rule fires when a subnet will fill within a set number of days, and the Copilot gets a `find_subnet_forecasts` tool. No forecast is shown for a flat or falling trend, under 14 days of history, or a prefix excluded from utilization. (#43)
+  <!-- screenshot: ipam-capacity-forecast -->
 
 ### Changed
 

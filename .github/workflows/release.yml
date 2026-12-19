@@ -1011,7 +1011,12 @@ jobs:
             # the release is created only after every image is built and
             # scanned. Notes over the formatter's limit come out condensed:
             # each entry cut to its headline, linking the full text.
+            #
+            # A bullet's "Screenshot: <id>" marker becomes an image from
+            # docs/assets/screenshots/releases/ in this tag's tree (#5623);
+            # a missing PNG is a ::warning::, never a failed release.
             NOTES=$(printf '%s\n' "$NOTES" | python3 scripts/format_release_notes.py \
+              --screenshots-tag "$VERSION" --repo "$GITHUB_REPOSITORY" \
               --full-notes-url "https://github.com/${GITHUB_REPOSITORY}/blob/${VERSION}/CHANGELOG.md")
           fi
 
