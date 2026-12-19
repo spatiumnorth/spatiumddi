@@ -8,12 +8,14 @@ a 409 "Template name conflict" for a name that conflicted with nothing).
 
 from __future__ import annotations
 
+import importlib
 import uuid
 from collections.abc import Awaitable, Callable
 from decimal import Decimal
 
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.crypto import encrypt_str
@@ -257,3 +259,106 @@ async def test_template_edit_still_conflicts_on_a_duplicate_name(
     await db_session.commit()
     r = await client.put(url, json={"name": "taken"}, headers=h)
     assert r.status_code == 409, r.text
+
+
+# case id -> (update schema, ORM model). Used to derive, not hand-list, every
+# body field that lands on a NOT NULL column.
+def _mod(name: str):  # type: ignore[no-untyped-def]
+    return importlib.import_module(f"app.api.v1.{name}")
+
+
+fw_router = _mod("appliance.firewall")
+app_router = _mod("applications.router")
+conformity_router = _mod("conformity.router")
+mac_router = _mod("dhcp.mac_blocks")
+dnsbl_router = _mod("dnsbl.router")
+feeds_router = _mod("firewall_feeds.router")
+templates_router = _mod("ipam.templates_router")
+lg_schemas = _mod("looking_glass.schemas")
+mc_router = _mod("multicast.router")
+ot_router = _mod("ot.router")
+
+SCHEMAS: dict[str, tuple[type, type]] = {
+    "conformity": (conformity_router.PolicyUpdate, ConformityPolicy),
+    "fw-policy": (fw_router.PolicyUpdate, FirewallPolicy),
+    "fw-alias": (fw_router.AliasUpdate, FirewallAlias),
+    "application": (app_router.ApplicationUpdate, ApplicationCategory),
+    "mac-block": (mac_router.MACBlockUpdate, DHCPMACBlock),
+    "dnsbl-list": (dnsbl_router.DNSBLListUpdate, DNSBLList),
+    "dnsbl-settings": (dnsbl_router.DNSBLSettingsUpdate, PlatformSettings),
+    "feed": (feeds_router.FeedUpdate, FirewallFeed),
+    "mc-domain": (mc_router.MulticastDomainUpdate, MulticastDomain),
+    "mc-group": (mc_router.MulticastGroupUpdate, MulticastGroup),
+    "ot-zone": (ot_router.OTZoneUpdate, OTZone),
+    "ot-device": (ot_router.OTDeviceUpdate, OTDevice),
+    "template": (templates_router.IPAMTemplateUpdate, IPAMTemplate),
+    "collector": (lg_schemas.CollectorUpdate, LookingGlassCollector),
+}
+# NOT NULL columns whose null is deliberately "leave it" (kept from before #5741).
+LEAVE_IT = {("mac-block", "reason")}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", CASES, ids=[c[0] for c in CASES])
+async def test_every_not_null_body_field_is_refused(
+    case: tuple[str, Maker, str, list[str]],
+    client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    cid, make, method, _ = case
+    schema, model = SCHEMAS[cid]
+    cols = {c.key: c for c in sa_inspect(model).columns}
+    fields = sorted(
+        f
+        for f in schema.model_fields  # type: ignore[attr-defined]
+        if f in cols and not cols[f].nullable and (cid, f) not in LEAVE_IT
+    )
+    assert fields
+    h = await _headers(db_session)
+    url = await make(db_session)
+    await db_session.commit()
+    for field in fields:
+        r = await client.request(method, url, json={field: None}, headers=h)
+        assert r.status_code == 422, (field, r.status_code, r.text)
+        assert field in r.json()["detail"], (field, r.text)
+
+
+@pytest.mark.asyncio
+async def test_template_edit_unknown_server_group_is_not_a_name_conflict(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _headers(db_session)
+    url = await _template(db_session)
+    await db_session.commit()
+    for field in ("dns_group_id", "dhcp_group_id"):
+        r = await client.put(url, json={field: str(uuid.uuid4())}, headers=h)
+        assert r.status_code == 422, (field, r.status_code, r.text)
+        assert field in r.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_mac_block_audit_row_carries_resolved_changes(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    from sqlalchemy import select
+
+    from app.models.audit import AuditLog
+
+    h = await _headers(db_session)
+    url = await _mac_block(db_session)
+    await db_session.commit()
+    r = await client.put(url, json={"reason": None, "description": "x"}, headers=h)
+    assert r.status_code == 200, r.text
+    row = (
+        (
+            await db_session.execute(
+                select(AuditLog)
+                .where(AuditLog.resource_type == "dhcp_mac_block", AuditLog.action == "update")
+                .order_by(AuditLog.timestamp.desc())
+            )
+        )
+        .scalars()
+        .first()
+    )
+    assert row is not None
+    assert row.new_value == {"description": "x"}

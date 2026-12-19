@@ -286,7 +286,8 @@ async def update_mac_block(
         resource_id=str(block.id),
         resource_display=str(block.mac_address),
         changed_fields=changed_keys(before, changes),
-        new_value=body.model_dump(mode="json", exclude_unset=True),
+        # The resolved changes, not the raw body: a null ``reason`` is dropped.
+        new_value=body.model_dump(mode="json", exclude_unset=True, include=set(changes)),
     )
     collect_wake(dhcp_group_channel(block.group_id))
     await db.commit()
