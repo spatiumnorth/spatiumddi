@@ -26,6 +26,7 @@ from app.core.celery_dispatch import dispatch
 from app.core.crypto import decrypt_dict, encrypt_dict
 from app.core.demo_mode import forbid_in_demo_mode
 from app.core.permissions import require_resource_permission
+from app.core.update_null_guard import no_null_required
 from app.models.audit import AuditLog
 from app.models.cloud import CloudEndpoint
 from app.models.dns import DNSServerGroup
@@ -130,6 +131,8 @@ class EndpointUpdate(BaseModel):
     mirror_load_balancers: bool | None = None
     mirror_stopped_instances: bool | None = None
     sync_interval_seconds: int | None = None
+
+    _no_null = no_null_required(CloudEndpoint)
 
     @field_validator("name")
     @classmethod

@@ -32,6 +32,7 @@ from app.core.stored_secret_guard import (
     require_secret_for_changed_connection,
     require_secret_with_destination_change,
 )
+from app.core.update_null_guard import no_null_required
 from app.models.audit import AuditLog
 from app.models.dns import DNSServerGroup
 from app.models.docker import DockerHost
@@ -123,6 +124,8 @@ class HostUpdate(BaseModel):
     include_default_networks: bool | None = None
     include_stopped_containers: bool | None = None
     sync_interval_seconds: int | None = None
+
+    _no_null = no_null_required(DockerHost)
 
     @field_validator("connection_type")
     @classmethod

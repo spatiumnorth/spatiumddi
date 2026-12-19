@@ -24,6 +24,7 @@ from app.core.demo_mode import forbid_in_demo_mode
 from app.core.exc_text import describe_exc
 from app.core.header_credentials import header_secret
 from app.core.permissions import require_resource_permission
+from app.core.update_null_guard import no_null_required
 from app.models.audit import AuditLog
 from app.models.dns import DNSServerGroup
 from app.models.ipam import IPSpace
@@ -130,6 +131,8 @@ class TenantUpdate(BaseModel):
     ipv6_cidr: str | None = None
     skip_expired: bool | None = None
     sync_interval_seconds: int | None = None
+
+    _no_null = no_null_required(TailscaleTenant)
 
     @field_validator("tailnet")
     @classmethod

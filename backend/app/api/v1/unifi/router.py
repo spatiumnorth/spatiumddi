@@ -39,6 +39,7 @@ from app.core.stored_secret_guard import (
     require_secret_for_changed_connection,
     require_secret_with_destination_change,
 )
+from app.core.update_null_guard import no_null_required
 from app.models.audit import AuditLog
 from app.models.dns import DNSServerGroup
 from app.models.ipam import IPAddress, IPSpace, Subnet
@@ -176,6 +177,8 @@ class ControllerUpdate(BaseModel):
     include_wireless: bool | None = None
     include_vpn: bool | None = None
     sync_interval_seconds: int | None = None
+
+    _no_null = no_null_required(UnifiController)
 
     @field_validator("mode")
     @classmethod
