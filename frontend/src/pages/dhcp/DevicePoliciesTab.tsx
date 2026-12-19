@@ -264,13 +264,14 @@ type DevicePolicyModalProps = {
   onClose: () => void;
 };
 
-// Edit reads the policy fresh on open and Save sends only what changed
-// (#3379): the clicked row comes from a list loaded earlier.
 // Passive fingerprinting has no console switch: it is the DHCP agent's
 // environment (docs/features/DHCP.md, "Passive DHCP Fingerprinting").
+// The Helm charts and the appliance already grant NET_RAW to the Kea pod.
 const FINGERPRINT_HOWTO =
-  "It is turned on outside the console: set DHCP_FINGERPRINT_ENABLED=1 (and add the NET_RAW capability) in the DHCP agent's environment, then restart the agent. See Passive DHCP Fingerprinting in the DHCP docs.";
+  "It is turned on outside the console: set DHCP_FINGERPRINT_ENABLED=1 in the DHCP agent's environment (the container also needs the NET_RAW capability, which the Kea pods of the Helm charts and the appliance already have), then restart the agent. See Passive DHCP Fingerprinting in the DHCP docs.";
 
+// Edit reads the policy fresh on open and Save sends only what changed
+// (#3379): the clicked row comes from a list loaded earlier.
 export function DevicePolicyModal(props: DevicePolicyModalProps) {
   const fresh = useFreshRow(props.policy, () =>
     dhcpApi
