@@ -64,6 +64,7 @@ from app.models.ot import OTZone
 from app.models.overlay import OverlaySite
 from app.models.time_bound_grant import TimeBoundGrant
 from app.models.wol_schedule import WolSchedule
+from app.services.dns.sync_check import reverse_zone_network
 
 # (label, model, column) for every SET NULL link we re-point.
 LINKS: tuple[tuple[str, Any, str], ...] = (
@@ -332,8 +333,8 @@ def split_warnings(dep: Dependents, child_nets: list[Any]) -> list[str]:
     if dep.links:
         what = ", ".join(f"{n} {k}" for k, n in sorted(dep.links.items()))
         out.append(
-            f"Links to the parent ({what}) are re-pointed to the first child; "
-            "review them afterwards."
+            f"Links to the parent ({what}) are re-pointed to the first child "
+            "(an auto reverse zone goes to the child it covers); review them afterwards."
         )
     return out
 
@@ -413,12 +414,42 @@ async def carry_for_split(
         att.resource_id = children[0].id
     _retarget_wol(dep, {str(parent_id): [str(c.id) for c in children]})
     await db.flush()
+    await _split_reverse_zone_links(db, parent_id, child_nets, children)
     await _repoint_links(db, [parent_id], children[0].id)
     # Delegations follow: a copy covers part of the original's range, and each
     # child part of the parent's, so the holder keeps what they had.
     await grant_also_to(db, "address_set", set_copies)
     await grant_also_to(db, "subnet", {str(parent_id): [str(c.id) for c in children]})
     return len(dep.service_attachments), len(dep.wol_schedules)
+
+
+async def _split_reverse_zone_links(
+    db: AsyncSession, parent_id: uuid.UUID, child_nets: list[Any], children: list[Any]
+) -> None:
+    """Hand each reverse zone linked to the parent to the child whose network
+    overlaps the zone (its name says which), not all to the first child: a
+    child delete retires the zones linked to it, and a zone a live sibling
+    still lives in must stay linked to that sibling (#5669). A zone no child
+    overlaps stays with the generic rule (the first child)."""
+    zones = (
+        (
+            await db.execute(
+                select(DNSZone)
+                .where(DNSZone.linked_subnet_id == parent_id)
+                .execution_options(include_deleted=True)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for zone in zones:
+        covered = reverse_zone_network(zone.name)
+        if covered is None:
+            continue
+        for net, child in zip(child_nets, children, strict=True):
+            if net.version == covered.version and net.overlaps(covered):
+                zone.linked_subnet_id = child.id
+                break
 
 
 async def _repoint_links(db: AsyncSession, old_ids: list[uuid.UUID], new_id: uuid.UUID) -> None:
