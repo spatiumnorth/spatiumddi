@@ -480,7 +480,10 @@ function ProviderLink({ user }: { user: AppUser }) {
         </button>
       </div>
       {link.isSuccess && (
-        <p className="text-xs text-emerald-700 dark:text-emerald-300">
+        <p
+          role="status"
+          className="text-xs text-emerald-700 dark:text-emerald-300"
+        >
           Linked. The next sign-in as {user.username} claims the account.
           {(link.data?.api_token_count ?? 0) > 0 &&
             ` ${link.data?.api_token_count} API token(s) are still active.`}
@@ -545,7 +548,7 @@ function ResetPasswordModal({
     return (
       <Modal title={`Reset password — ${user.username}`} onClose={onClose}>
         <div className="space-y-3">
-          <p className="text-sm">
+          <p role="status" className="text-sm">
             Password reset; the user's sessions were ended.{" "}
             <strong>
               {outcome.api_token_count} API token

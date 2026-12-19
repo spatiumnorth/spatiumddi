@@ -266,7 +266,7 @@ export function DDIMirrorPage() {
                           </button>
                           {tr && (
                             <div
-                              role={tr.ok ? undefined : "alert"}
+                              role={tr.ok ? "status" : "alert"}
                               className={`mt-1 max-w-xs truncate text-[11px] ${
                                 tr.ok
                                   ? "text-emerald-600 dark:text-emerald-400"
@@ -1058,7 +1058,7 @@ function TargetModal({
           </button>
           {testResult && (
             <span
-              role={testResult.ok ? undefined : "alert"}
+              role={testResult.ok ? "status" : "alert"}
               className={`text-xs ${
                 testResult.ok
                   ? "text-emerald-600 dark:text-emerald-400"

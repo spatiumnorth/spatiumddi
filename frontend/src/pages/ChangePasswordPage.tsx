@@ -120,7 +120,7 @@ export function ChangePasswordPage() {
           <h1 className="text-2xl font-bold tracking-tight">
             Password changed
           </h1>
-          <p className="text-sm text-muted-foreground">
+          <p role="status" className="text-sm text-muted-foreground">
             Your other sessions were signed out. {tokensLeft} API token
             {tokensLeft === 1 ? " is" : "s are"} still active: a password change
             does not revoke them. If you changed your password because of a
