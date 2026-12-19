@@ -118,8 +118,22 @@ export async function refetchRow<T extends { id: string }>(
   return undefined;
 }
 
+/** JSON with object keys sorted (arrays keep their order, which is meaningful). */
+function stable(v: unknown): string {
+  return JSON.stringify(v, (_k, x) =>
+    x && typeof x === "object" && !Array.isArray(x)
+      ? Object.fromEntries(
+          Object.entries(x as Record<string, unknown>).sort(([a], [b]) =>
+            a < b ? -1 : a > b ? 1 : 0,
+          ),
+        )
+      : x,
+  );
+}
+
 /**
- * Refuse a Save that would put back another client's change to a list (#5179).
+ * Refuse a Save that would put back another client's change to a list or map
+ * (#5179, #5686).
  *
  * `changedFields` sends a changed list whole, and the API stores it as sent, so
  * when another client changed a different entry of the same list after the
@@ -142,7 +156,14 @@ export async function listsMovedMessage(
   labels: Record<string, string>,
   reopen = "Close this dialog and open it again to see the current list, then make your change.",
 ): Promise<string | null> {
-  const keys = Object.keys(diff).filter((k) => Array.isArray(was[k]));
+  // A list, a map (master_options, #5686), or a field named in `labels` that
+  // was empty (null) at open: another client may have filled it since.
+  const keys = Object.keys(diff).filter(
+    (k) =>
+      Array.isArray(was[k]) ||
+      (typeof was[k] === "object" && was[k] !== null) ||
+      (was[k] == null && k in labels),
+  );
   if (keys.length === 0) return null;
   let current: Record<string, unknown> | undefined;
   try {
@@ -152,7 +173,7 @@ export async function listsMovedMessage(
   }
   if (!current) return "It was not found, and may have been deleted.";
   const moved = keys.filter(
-    (k) => JSON.stringify(current![k] ?? null) !== JSON.stringify(was[k]),
+    (k) => stable(current![k] ?? null) !== stable(was[k]),
   );
   if (moved.length === 0) return null;
   const names = moved.map((k) => labels[k] ?? k).join(", ");
