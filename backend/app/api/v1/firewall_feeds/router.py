@@ -28,6 +28,7 @@ from app.core.crypto import encrypt_str
 from app.core.demo_mode import forbid_in_demo_mode
 from app.core.permissions import require_resource_permission
 from app.core.request_meta import get_trusted_client_ip
+from app.core.update_nulls import resolve_update_changes
 from app.models.audit import AuditLog
 from app.models.firewall_feed import FIREWALL_FEED_KINDS, FirewallFeed
 from app.services.firewall_feeds.service import (
@@ -182,7 +183,7 @@ async def update_feed(
     f = await db.get(FirewallFeed, feed_id)
     if f is None:
         raise HTTPException(status_code=404, detail="Firewall feed not found")
-    changes = body.model_dump(exclude_unset=True)
+    changes = resolve_update_changes(body, non_nullable={"name", "description", "enabled"})
     for k, v in changes.items():
         setattr(f, k, v)
     _audit(db, user=user, action="firewall_feed_update", feed_id=f.id, feed_name=f.name)
