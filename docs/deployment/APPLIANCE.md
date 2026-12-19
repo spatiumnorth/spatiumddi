@@ -314,7 +314,7 @@ Which profile depends on how the box was installed:
 | `network_mode=dhcp` **with** a pinned interface | `10-spatium-dhcp.nmconnection` | regenerated at the next boot |
 | `network_mode=dhcp`, no pinned interface | none | survives — it is NetworkManager's own auto profile |
 
-A *separate* profile you add — a VLAN, a bond, a bridge — is never deleted,
+Additional interfaces (a second NIC, a VLAN, static routes) are managed from the Fleet UI instead — see [Additional network interfaces](#additional-network-interfaces--issue-4428). A *separate* profile you add by hand — a bond, a bridge — is never deleted,
 since etc-render only rewrites its own two files. But it does not win
 either: both managed keyfiles carry `autoconnect-priority=100` and a fresh
 nmtui profile defaults to `0`, so re-pointing the appliance's primary
@@ -650,8 +650,53 @@ the reference topologies are in
 - **PostgreSQL HA = CloudNativePG.** The operator-managed `Cluster` CR
   is the permanent appliance default (`postgresql.kind=cnpg`); instances
   scale with the committed member count (1 → 3/5/7, primary + streaming
-  replicas + automatic failover). Replication is asynchronous, so a
-  failover can lose the last few commits (RPO > 0). The CNPG **operator** pod itself is
+  replicas + automatic failover). Replication is asynchronous by default, so a
+  failover can lose the last few commits (RPO > 0). **Appliance → Cluster →
+  Database** opts in to synchronous replication (#1261, superadmin; needs at
+  least 2 control-plane members): `number` replicas must confirm each commit,
+  so a failover loses nothing. With durability *required* the database stops
+  accepting writes while fewer than `number` synchronous replicas are
+  available; *preferred* falls back to asynchronous instead. The seed
+  supervisor renders it as `postgresql.cnpg.synchronous`; if the cluster
+  later shrinks, `number` is lowered to fit and the block turns off below 2
+  members, so a demote or dead-node replace never fails the chart render.
+  With *required* durability, a demote that would leave fewer than `number + 1`
+  members is refused (422): every commit would wait on a standby that is gone,
+  sign-in and the supervisor's own heartbeat included, before the supervisor
+  could lower the block. Lower `number`, switch to *preferred*, or turn
+  synchronous replication off, first. *Preferred* is not refused: the
+  block is lowered (`number` reduced, or removed when one member stays) on the
+  `Cluster`, as its own patch, **before the primary can move off a leaving
+  member**. That move is triggered by the leaving member's own supervisor
+  firing its leave (its k3s stops, and CloudNativePG fails over from it within
+  seconds), so each leaving supervisor lowers the block itself, through its
+  own apiserver, and holds its leave until that succeeds, for at most 90 s (a
+  refusing webhook cannot wedge a demote: the leave then goes ahead and the
+  seed's own lowering stays the fallback). The seed supervisor does the same
+  patch on the heartbeat that carries the demote's target, and the demote
+  wakes the seed's and the leavers' heartbeat long-poll at once, so none of it
+  waits for the ~30 s heartbeat interval. A heartbeat that arrives after the
+  demote committed (a node is between two heartbeats for a few seconds of every
+  beat, and a wake reaches only a held one) is answered at once, not held: the
+  control plane compares the node's desired cluster role with the join state it
+  reports, and the seed's last answer with when the demote was stamped, and
+  re-reads the row after subscribing to the wake before it waits. Nothing changes with the setting off
+  or when the block already fits the target (3 → 2 with one replica). Otherwise the primary would keep naming standbys that
+  no longer stream, and CloudNativePG keeps counting them ready, so commits
+  would wait on them until the scale-down. The later shrink patch repeats the
+  lowering, which CloudNativePG's webhook requires. The patch goes to
+  *this node's own* apiserver (`HOST_IP:6443`, the supervisor pod's
+  `status.hostIP`; the `kubernetes` Service is only the fallback, as it also
+  balances onto the leaving members, whose k3s is going down just then) and is
+  retried within the same heartbeat (4 tries over about 15 s) on a refused
+  connection, a TLS failure or a 5xx (a 4xx answer, such as a webhook refusal,
+  is not retried), so it does not wait for a heartbeat that the blocked commits
+  would 503. A local apiserver that fails at connection level is skipped for
+  60 s, so a dead port costs one timeout, not one per call. An install already stuck (sign-in answers 503, the heartbeat 503s)
+  recovers by removing the block from the `Cluster` on the seed:
+  `k3s kubectl -n spatium patch clusters.postgresql.cnpg.io <cluster> --type=json
+  -p '[{"op":"remove","path":"/spec/postgresql/synchronous"}]'`. The waiting
+  commits go through at once and the supervisor finishes the shrink. The CNPG **operator** pod itself is
   pinned to a small Burstable footprint (`cnpg.resources`: 50m/128Mi
   requests, 500m/512Mi limits) so it isn't the first thing kubelet OOM-
   kills when the all-in-one control node gets tight — an unbounded
@@ -709,7 +754,7 @@ the reference topologies are in
   sidecar; app / worker / beat resolve the master via a `sentinel://`
   URL. `sentinel.replicas` scales with the member count.
 - **MetalLB, v0.15.3, L2 mode by default** (air-gap baked: controller +
-  speaker, `frrk8s.enabled=false` until BGP is configured; pinned to the full v0.15.3 release —
+  speaker, `frrk8s.external=false` until BGP is configured; pinned to the full v0.15.3 release —
   chart + images + CRDs — because v0.16.0 regressed the speaker's
   ServiceL2Status reconciler into an apiserver-flooding loop, metallb#3063).
   Provides the control-plane VIP, the DNS VIP and the DHCP relay VIP.
@@ -809,7 +854,7 @@ state on its heartbeat:
   | HelmChartConfig | Supervisor-owned keys (source) |
   |---|---|
   | `spatium-control` | `api` / `frontend` / `worker`: `replicas`, `podAntiAffinity`, `tolerations` (committed control-plane size); `api.service.trafficDistribution` (`PreferSameNode` at every size, #1805); `api.service.nodeLocal` (`true` at every size, #3645); `api.resources.limits.memory`, `worker.resources.limits.memory`, `worker.concurrency` (node RAM); `api.resources.limits.cpu`, `postgresql.resources.limits.cpu` (node CPU count, #2240); `frontend.controlPlaneVIP`, `frontend.loadBalancerSourceRanges` (MetalLB settings, Web UI source CIDRs); `slotImageMirror.enabled`; `postgresql.cnpg.instances`, `postgresql.cnpg.parameters.shared_buffers`, `postgresql.cnpg.parameters.max_connections` (connection budget, #2156), `postgresql.resources.requests.memory` + `.limits.memory` (size, node RAM, and the connection budget of the control-plane size, #2156); `api.databasePool.size` / `.maxOverflow` (control-plane size, #2156); `redis.kind`, `redis.sentinel.replicas` |
-  | `spatium-metallb` | `metallb.enabled`, `metallb.ipPool.addresses`, `metallb.frrk8s.enabled`, `metallb.bgp.enabled` / `.peers` / `.advertisements` (Network & Host → MetalLB) |
+  | `spatium-metallb` | `metallb.enabled`, `metallb.ipPool.addresses`, `metallb.frrk8s.external`, `metallb.bgp.enabled` / `.peers` / `.advertisements` (Network & Host → MetalLB) |
   | `spatiumddi-appliance` | `dns.useMetalLBVIP`, `dns.vip`, `dhcpKea.relayVIP` (MetalLB → Advanced) |
 
   `image.tag` on `spatium-control` is written by the backend's chart bump,
@@ -928,14 +973,16 @@ client-side.
 
 **Heartbeat targets.** A supervisor that is itself a control-plane
 cluster member heartbeats the **node-local api Service**
-(`spatium-control-spatiumddi-api-local.spatium.svc.cluster.local:8000`, #3645:
-only ever the api pod on its own node) rather than the seed node's IP it was
+(`spatium-control-spatiumddi-api-local.spatium.svc.cluster.local`, port 8443 over
+TLS since #4430, 8000 over http before; #3645: only ever the api pod on its own
+node) rather than the seed node's IP it was
 installed/promoted against. With no ready api pod on its node it falls back to
 its configured `CONTROL_PLANE_URL` over https (pinned certificate), so losing
 a node's api pod never strands a member's control plane and no plain http
 crosses the node LAN. The seed has no `CONTROL_PLANE_URL` (firstboot writes it
 empty on a control-plane install), so it falls back to the cluster-wide api
-Service, as before #3645: a path through another node's api pod beats none.
+Service (also on 8443, over TLS), as before #3645: a path through another
+node's api pod beats none.
 Off-cluster DNS/DHCP
 agents have no in-cluster DNS to resolve that name, so they keep using
 their configured `CONTROL_PLANE_URL` — which should be the **VIP** on an
@@ -962,8 +1009,8 @@ a 4 s connect timeout, and after the first failed attempt the same heartbeat is
 re-sent to its `CONTROL_PLANE_URL` over https against the pinned certificate
 (`cp_tls`; the seed uses the cluster Service). It tries the local Service again
 once 60 s have passed, on its next heartbeat, and goes back to it when that
-lands. Plain http is therefore only ever node-local, except for the seed's
-fallback. The frontend's `/api` proxy is deliberately not on the
+lands. Plain http is therefore only ever node-local (and, since #4430, only
+inside the rolling-upgrade window below). The frontend's `/api` proxy is deliberately not on the
 node-local Service: the node-local path has no fallback there, so it would turn
 an api pod rolling on a node into a UI outage on that node. It keeps the
 cluster Service (`PreferSameNode`, #1805, so it uses the local pod while one is
@@ -972,6 +1019,40 @@ the role agents, the worker and beat still reach the api over the
 cluster-wide Service, and the Postgres and Redis traffic is unencrypted too.
 On a network where the node LAN is not trusted, put a WireGuard-capable CNI
 under the cluster instead of relying on this alone.
+
+**TLS on the supervisor-to-api hop (#4430).** The api pod carries a second
+container, `tls-proxy` (the frontend's nginx image, so nothing new is
+shipped), that serves **the web UI certificate** on port 8443 and proxies to
+the api over the pod's own loopback (`api.tlsListener`, on for every
+appliance; both api Services gain an `https` port). It is the same
+`spatium-appliance-tls` Secret every node's frontend serves, so there is no
+second CA and no second rotation: a self-signed re-mint, an upload or an ACME
+renewal reaches the sidecar through the Secret (it reloads on the change, as
+the frontend does, #1173) and reaches supervisors through the signed pin set
+they already follow (`cp_tls`). A control-plane member's supervisor sends its
+heartbeat to `https://...-api-local...:8443`, verified against the pinned
+certificate, never with verification off. A member already holds that pin
+from registering over https; the seed has none, so its first TLS handshake
+fails verification and it adopts the certificate only if the appliance CA
+vouches for it. The api records the supervisor's own address (the sidecar
+passes it in `X-Forwarded-For`, which the api believes from a loopback peer
+only). The http port 8000 stays for the frontend, the worker, the role agents
+and older supervisors.
+
+**Upgrade window.** There is no flag day. An old supervisor keeps using http
+8000, which the new api still serves. A new supervisor whose node-local api
+pod has no TLS listener yet (a pod from before this change, mid rolling
+upgrade) has its TLS attempt fail to connect; it re-sends the same heartbeat
+over node-local http in that call, and stays on http for 5 minutes before
+asking again (log `supervisor.control_plane.api_tls_unavailable`). The first
+heartbeat that succeeds over TLS writes `tls/api-tls-seen` under the
+supervisor's state directory and ends the window for that node for good: after
+that a failing TLS attempt falls back to the pinned https `CONTROL_PLANE_URL`
+(or, on the seed, the cluster Service on 8443), never to plain http, and a
+certificate that does not verify is never retried over http. The cluster is
+done when every node's supervisor logs `supervisor.control_plane.api_tls_active`.
+Still plain http, and tracked in #4019: the frontend's `/api` proxy, the
+worker, beat and the role agents.
 
 ### Guided etcd restore (Phase 9b)
 
@@ -1198,8 +1279,8 @@ Kubernetes 1.36 adds an alpha `SeccompDefault` kubelet gate that would do
 this cluster-wide; it is alpha, so the charts do it instead.
 
 One workload cannot have it at all: **frr-k8s**, the BGP-mode routing
-daemon, comes from a vendored subchart (`frr-k8s` 0.0.21) that exposes no
-pod-`securityContext` knob, so no values override can supply a profile. It is
+daemon, comes from the chart's own `frr-k8s` dependency (0.0.27), whose chart
+exposes no pod-`securityContext` knob, so no values override can supply a profile. It is
 exempted by name in the render check rather than the chart being skipped —
 which is how its missing PriorityClass and BestEffort QoS survived #965
 unnoticed. Revisit on a chart bump.
@@ -1728,7 +1809,7 @@ The fix:
   - **Frontend / core** (was `control-only`): control plane only.
   - **Application**: supervisor only; pairs against a remote control plane.
 - **Pairing codes** are kind-agnostic (no more `deployment_kind` field) with two flavours: ephemeral (single-use, short expiry) and persistent (multi-claim, optional max_claims, disable/enable, password-gated reveal).
-- **Ed25519 identity + mTLS**. The supervisor generates an Ed25519 keypair on first boot, submits the pubkey when claiming a pairing code, and gets an X.509 cert signed by the control plane's internal CA on admin approval. Cert lifetime is 90 days; the supervisor auto-renews. Every request the supervisor makes with the cert carries an Ed25519 signature over the method, the path and query string, a SHA-256 of the body, a nonce and a timestamp (±300 s), and the control plane accepts each signature once (recorded in Redis; if Redis is unreachable the check is skipped with a warning rather than stopping the fleet's heartbeats). Supervisors older than #3631 sign only the method, path and timestamp; that form is accepted while `APPLIANCE_LEGACY_SIGNATURE_ALLOWED` is true (the default) and logged per appliance as `appliance_cert_auth_legacy_signature`, so set it to `false` once those lines stop. Every heartbeat answer carries `X-Appliance-Signature-Versions: 2`; a supervisor that gets an answer without it (an older control plane, e.g. between a node's slot upgrade and the application roll) signs the older form until one carries it, and never falls back again in that process once it has. The heartbeat still accepts the session token as a fallback when the cert does not validate. Registration is signed too: the request carries the registering key's Ed25519 signature over a fresh timestamp and nonce, and re-registering an existing appliance (which returns a new session token) needs it. A supervisor that has reported it signs registrations is refused when it sends one unsigned. `APPLIANCE_UNSIGNED_REGISTER_ALLOWED` (separate from `APPLIANCE_LEGACY_SIGNATURE_ALLOWED`, which covers heartbeats only) decides the rest: with `legacy` (the default in 1.0.1) an unsigned re-registration is accepted only for an appliance whose last reported supervisor version is older than 1.0.1 (or was never reported), is recorded in the audit log as `appliance.supervisor_register_unsigned` and counts against the registration attempt budget; with `never` it is always refused. The default becomes `never` in 1.1.0. A refused supervisor is told to upgrade, or to have its Fleet row deleted and be paired again. On a multi-node control plane the supervisor-to-api hop inside the cluster is plain HTTP (it is not given TLS in this release); the join token is the only secret answered on it, and is sealed to a one-off key, but the request bodies a supervisor sends (heartbeat state, kubeconfig, join token it reports) are not encrypted on that hop.
+- **Ed25519 identity + mTLS**. The supervisor generates an Ed25519 keypair on first boot, submits the pubkey when claiming a pairing code, and gets an X.509 cert signed by the control plane's internal CA on admin approval. Cert lifetime is 90 days; the supervisor auto-renews. Every request the supervisor makes with the cert carries an Ed25519 signature over the method, the path and query string, a SHA-256 of the body, a nonce and a timestamp (±300 s), and the control plane accepts each signature once (recorded in Redis; if Redis is unreachable the check is skipped with a warning rather than stopping the fleet's heartbeats). Supervisors older than #3631 sign only the method, path and timestamp; that form is accepted while `APPLIANCE_LEGACY_SIGNATURE_ALLOWED` is true (the default) and logged per appliance as `appliance_cert_auth_legacy_signature`, so set it to `false` once those lines stop. Every heartbeat answer carries `X-Appliance-Signature-Versions: 2`; a supervisor that gets an answer without it (an older control plane, e.g. between a node's slot upgrade and the application roll) signs the older form until one carries it, and never falls back again in that process once it has. The heartbeat still accepts the session token as a fallback when the cert does not validate. Registration is signed too: the request carries the registering key's Ed25519 signature over a fresh timestamp and nonce, and re-registering an existing appliance (which returns a new session token) needs it. A supervisor that has reported it signs registrations is refused when it sends one unsigned. `APPLIANCE_UNSIGNED_REGISTER_ALLOWED` (separate from `APPLIANCE_LEGACY_SIGNATURE_ALLOWED`, which covers heartbeats only) decides the rest: with `legacy` (the default in 1.0.x) an unsigned re-registration is accepted only for an appliance whose last reported supervisor version is older than 1.0.1 (or was never reported), is recorded in the audit log as `appliance.supervisor_register_unsigned` and counts against the registration attempt budget; with `never` (the default from 1.1.0) it is always refused. Before moving the control plane to 1.1.0, upgrade every appliance still on a supervisor older than 1.0.1, or set `legacy` for the upgrade window. A refused supervisor is told to upgrade, or to have its Fleet row deleted and be paired again. The supervisor-to-api hop inside the cluster is TLS too (#4430, see **Node-local api traffic**): the api pod serves the web UI certificate on 8443 and the supervisor verifies it against the certificate it pins. The one remaining plain-http case is the rolling-upgrade window described there.
 - **Per-role nftables firewall**. The supervisor renders `/etc/nftables.d/spatium-role.nft` every heartbeat with always-open management rules (tcp/22, icmp echo, loopback) + per-role service ports (udp+tcp/53 for DNS; udp/67-68, plus udp/547 for DHCPv6, for DHCP; the Kea HA listener, scoped to the other HA members, when the DHCP group is an HA pair; tcp/179 for Looking Glass) + an operator-pasted override fragment. `nft -c -f` dry-run before live-swap rejects syntax errors without putting the firewall in a half-rendered state.
 - **Baked-in container images**. Every container image needed for any install role is baked in at release time as `/var/lib/rancher/k3s/agent/images/*.tar.zst`, which k3s imports into its containerd store at start; no boot ever reaches out to ghcr.io. Air-gapped installs are first-class.
 - **A/B slot upgrades and container upgrades are one unit**. A slot upgrade is also a container upgrade — operators can't get out of sync between OS and container versions.
@@ -1741,7 +1822,22 @@ The fix:
 - **Role assignment** — pick a subset of `dns-bind9` / `dns-powerdns` / `dns-technitium` / `dhcp` / `observer`. DNS engines are mutually exclusive; chips for capabilities the supervisor doesn't advertise dim with a tooltip. DNS / DHCP group dropdowns appear conditionally on the selection.
 - **Firewall preview + operator override** — live preview of the role-driven profile (idle / dns-only / dhcp-only / dns-and-dhcp), always-open + per-role port summary, raw-nft textarea for operator overrides.
 - **OS & lifecycle** — installed appliance version, running + durable-default slots (with trial-boot chip), last upgrade state, Schedule OS upgrade form, Cancel pending upgrade (only until the host starts the apply: once the host reports it applying or staged it is refused with a 409, and a cancel sent before the host reported is confirmed by its next heartbeat, which records `appliance.upgrade_cancel_lost` and shows the running upgrade if the host had already started, #2021), Reboot host (with a double-confirm modal requiring an "I understand this will go offline" checkbox).
-- **Certificate** — serial, issued/expires timestamps. Re-key + Delete actions on the modal footer.
+- **Certificate** — serial, issued/expires timestamps for the supervisor certificate, and the node's **k3s API certificate** expiry beside it (also shown in the table's Cert column), with an in-progress renewal and the last failed attempt. Re-key + Delete actions on the modal footer.
+
+### k3s certificate renewal (#5368)
+
+k3s issues its client and server certificates for one year and renews them only when it starts, and nothing else restarts k3s on a node that is left alone: a quiet DNS or DHCP appliance that is neither rebooted nor slot-upgraded for a year would run into expired certificates. The appliance renews them itself.
+
+- Each supervisor reports **its own node's** k3s certificate expiry on the heartbeat: the earliest expiry among the node-local leaf certificates that only a k3s start renews (the kube-apiserver serving certificate on 6444, the client certificates under `server/tls`, the kubelet's under `agent`, and on a control-plane member etcd's), which expire one year after that node was installed or joined, and when they do the node goes NotReady and etcd refuses it. It is **not** the certificate served on port 6443: that is one certificate for the whole cluster (k3s keeps it in the `kube-system/k3s-serving` secret and every server serves it), and k3s renews it by itself while running, within 120 days of expiry, so it reads the same on every member, moves when another member restarts, and jumps a year ahead before any grant is due. The supervisor runs unprivileged and cannot read k3s's `server/tls`, so a root host helper, `spatiumddi-k3s-cert-expiry` (a systemd timer: 3 minutes after boot and every 6 hours, again right after every renewal, and after every k3s start, once at once and once 2 minutes later, so a member that has just joined shows its new date straight away), computes the earliest date with `openssl` and writes it, with the name of the certificate that is earliest, to `release-state/k3s-cert-expiry.json`, which the supervisor reads. Exactly the certificates `k3s certificate rotate` deletes and the next start regenerates are read (the CA certificates, which last ten years, and the shared 6443 certificate are not), so the date always moves when a renewal works. If the file is missing or unreadable nothing is reported and nothing is granted; there is no fallback to port 6443. Once the date is within **60 days** the control plane hands that node a renewal grant on the heartbeat response, each member on its own date.
+- The supervisor then asks the host (`spatiumddi-k3s-cert-rotate`, a root runner triggered like the other host runners) to stop `k3s.service`, run `k3s certificate rotate`, and start it again. k3s is always started again, even if the rotation failed.
+- **What the restart costs.** It is the same k3s restart a reboot does, without the reboot. `k3s.service` runs with `KillMode=process`, so the pods (DNS, DHCP, and on a control-plane node the api, worker and Postgres) keep running and serving while k3s is down. What stops for that minute or two is the node's Kubernetes API and kubelet: the node may read `NotReady`, nothing is scheduled or restarted on it, and on a single-node control plane Fleet actions that need the cluster wait until it is back.
+- **One node at a time.** The control plane holds at most one open grant across the fleet. The next node is granted only after the previous one reports a renewed certificate, or its grant times out (30 minutes). No grant is handed out while a rolling OS upgrade is running, nor to a node with a reboot, an OS upgrade (other than a failed one), an etcd snapshot restore or a cluster join / leave under way: each of those restarts k3s anyway.
+- **Control-plane members.** A member of a multi-node control plane is granted only while every other member has heartbeated in the last 5 minutes and has no reboot, upgrade or join under way, and no sooner than 10 minutes after another member's attempt ended, so the cluster never has a second etcd member down for this. A two-member control plane has no quorum to spare: its etcd is unavailable while either member's k3s is stopped, as it is during a reboot of either.
+- Only a supervisor that advertises the `k3s_cert_rotate` capability is granted, which is an appliance supervisor that ships the runner. A Docker or Kubernetes install's supervisor does not run k3s for itself and is never asked.
+- **Failure.** A failed or timed-out attempt is recorded on the node (Fleet shows the reason), audited as `appliance.k3s_cert_rotation_failed`, and retried no sooner than 6 hours later, so a node that cannot rotate is not restarted in a loop. Starting and finishing a renewal are audited as `appliance.k3s_cert_rotation_started` and `appliance.k3s_cert_rotated`.
+- The `k3s_api_cert_expiring` alert rule ("k3s certificate expiring", warning, 30 days) is created by default. It fires only when the renewal did not happen in the 30 days after it opened, and its message carries the last failure.
+
+Every appliance runs `k3s server` (an application appliance is its own single-node cluster, and a control-plane member joins as a server), so there is no agent-only k3s node whose kubelet certificates this would miss. A node that is rebooted or slot-upgraded renews as part of the restart, as before.
 
 ### Operator Copilot tools (#170 Wave D2)
 
@@ -1806,7 +1902,7 @@ The in-process watchdog is the one layer the appliance ships; the external host-
 
 Cache invalidates on `apply_role_assignment` running (state just changed → re-probe next heartbeat rather than wait 5 min).
 
-**No external watchdog ships.** An earlier design had a host-side script and a systemd timer restart the supervisor container, but the appliance carries neither: its systemd timers are chrony-status, firewall-revert, helm-stuck-recover, image-prune and webui-selfcheck, and the image has no Docker for such a unit to require. The supervisor runs as a pod of a k3s DaemonSet, so a crashed process is restarted by the kubelet. What remains of the idea:
+**No external watchdog ships.** An earlier design had a host-side script and a systemd timer restart the supervisor container, but the appliance carries neither: its systemd timers are chrony-status, firewall-revert, helm-stuck-recover, image-prune, netif-tick, smart-collect and webui-selfcheck, and the image has no Docker for such a unit to require. The supervisor runs as a pod of a k3s DaemonSet, so a crashed process is restarted by the kubelet. What remains of the idea:
 
 - The supervisor stamps `/var/persist/spatium-supervisor/last-loop-at` at the top of every heartbeat-loop iteration.
 - The physical console reads that file for its `Watchdog` line: green `Loop ticking`, yellow `Loop stale`. It also shows a red `Restart cap hit` when `/var/lib/spatiumddi/release-state/supervisor-watchdog-alert` exists, but nothing on the appliance writes that file, so you should not see it.
@@ -2019,6 +2115,118 @@ by somebody else, and refuse to re-mount it.
 routed: on an N-node control plane a run lands on the right node roughly 1 in N
 times, and the others refuse naming the node the disk is on. Routing is a
 tracked follow-up; on a cluster prefer `nfs` / `s3` / `smb`.
+
+### Additional network interfaces — issue #4428
+
+The install configures **one** connection: the primary interface (the
+[reconfiguration notes above](#reconfiguring-the-network-after-install) cover it).
+Anything else a deployment needs is now managed from **Appliance → Fleet → the
+node → Network interfaces**, or the API:
+
+- static IPv4 / IPv6 addresses on a physical port;
+- **802.1Q VLAN sub-interfaces** (on a port, a bond or a bridge);
+- **static routes**, for example back to a DHCP relay's `giaddr` subnet;
+- MTU, and whether the link is up.
+
+The reason it exists: Kea on the appliance runs with `hostNetwork`, so it answers
+broadcasts on **every** interface the node has. Serving DHCP or DNS on another
+VLAN needs that interface to exist with an address and the route back to the
+relay, which used to mean `nmcli` by hand. Note that the per-appliance
+[fleet firewall](#fleet-firewall--declarative-per-role-policy-285) is not scoped
+by interface: its rules are by port and source CIDR, and apply to every
+interface the node has, so a new interface inherits exactly the policy the
+primary one has — open the ports a relay needs through a firewall policy, not
+here.
+
+**How it is applied.** Same desired-state path as the other host planes, rendered
+from the **appliance row** (`appliance.desired_network_interfaces`, migration
+`f4a7d2c81e59`) because a NIC exists on one box: the REST call validates and
+audits, the heartbeat carries `netif_settings`, the supervisor writes
+`release-state/netif-config-pending`, and `spatiumddi-netif-reload.path` runs the
+host runner, which renders one NetworkManager keyfile per interface
+(`/etc/NetworkManager/system-connections/20-spatium-netif-<name>.nmconnection`,
+which persists across slot upgrades with the rest of `/etc`) and brings it up.
+Every profile is `never-default`: an additional interface can never become the
+node's way out. The primary profile (`10-spatium-static` / `10-spatium-dhcp`) is
+never touched, and the console's F4 / `spatium-network-adopt` do not report these
+files as stray nmtui edits.
+
+**It cannot cut the node off — three layers.**
+
+1. *The primary interface cannot be managed.* It is identified from three
+   independent signals (the interface STATE configured, the interface carrying the
+   default route, the interface carrying the node's k3s address) plus whatever it
+   is stacked on or made of (a bond's members, a VLAN's parent). The host runner
+   re-checks this itself and refuses regardless of what the control plane said,
+   and also refuses an address or route that overlaps a network the host already
+   uses (the management network, another unmanaged interface).
+2. *Nothing may overlap, shadow or hijack.* A 422 (with the reason) for: an address
+   overlapping another interface's subnet, the pod CIDR or the service CIDR; two
+   interfaces in one subnet; a VLAN on a parent that does not exist; a route
+   touching the node's own or a cluster peer's address, the control-plane virtual
+   address, the pod / service CIDR (the k3s defaults when the cluster has not
+   reported its own), any part of the management network (a more specific route
+   to the gateway or a peer included) or another connected subnet; a gateway that is not inside one of the
+   interface's own subnets; an MTU above the VLAN parent's; and **any default
+   route** — refused outright rather than reasoned about; add the specific networks
+   instead.
+3. *A rollback on the node itself.* After an apply the host keeps the previous
+   profiles and arms a deadline (`revert_seconds`, 180 s). The supervisor confirms
+   once a heartbeat that was **sent after** the deadline was armed round-trips with
+   the applied hash — the one answering at that moment left over the old network
+   and proves nothing — and the host keeps the change only if the default routes
+   and the primary's address it had before are still there, because the control
+   plane can be on this very node. No confirm by the deadline (a heartbeat that
+   cannot get through never reaches the confirm) and the previous profiles are
+   restored, the state is **`reverted`**, and the UI says the configuration shown
+   is *not* what the node is running. The deadline lives on `/var` and records the
+   boot that armed it, so a reboot inside the window reverts too: a confirm from
+   a later boot does not count, and the first tick after boot restores the
+   previous profiles (status `reverted`, "The node rebooted before the change was
+   confirmed, so the previous network configuration was restored."). A rolled-back hash is recorded as settled so it
+   is not re-applied every backoff window; edit the config to try again. If the
+   snapshot cannot be taken the change is refused (`failed`, nothing installed); if
+   the previous profiles cannot be restored the deadline stays armed and the next
+   30 s tick tries again. A clock that stepped back (boot before NTP) re-arms a
+   fresh window instead of leaving the net open for hours.
+
+A change saved while the runner is busy is not lost: a run that finds the lock
+held waits for it (up to 60 s), and the 30 s tick applies a trigger it finds
+waiting, including at boot. Only profiles whose keyfile changed, or that are not
+active, are brought up again, so an unchanged interface does not drop a packet
+when another one is edited. The DHCP agent also watches the addresses on the
+interfaces Kea serves and asks Kea to re-open its sockets when they change, so a
+scope on an interface or VLAN added after Kea last loaded its configuration
+starts answering without another DHCP change.
+
+A node that has not reported its interface inventory (offline, or an older
+supervisor) is **unknown**, never "no interfaces": a write is a `409` rather than
+being validated against nothing. Removing configuration (`interfaces: []`) needs
+no inventory.
+
+**Interface states.** `active`; `inactive` (applied, link down — usually no cable;
+NetworkManager raises it when a carrier arrives); `confirming` (applied, waiting
+for the control plane to be reachable); `pending` (not applied yet); `reverted`;
+`failed`; `unreported`.
+
+**API** (`/api/v1/appliance/appliances/{id}/network-interfaces`): `GET` (needs
+`read` on `appliance`) joins desired with the node's reported NICs and says why a
+NIC cannot be managed; `POST …/validate` dry-runs every check; `PUT` replaces the
+whole set (needs `admin` on `appliance`; audit action `appliance.network.update`);
+`DELETE …/{name}` removes one (`appliance.network.remove`). A revoked appliance is
+a 409. The runner logs to `/var/log/spatiumddi/netif-reload.log`, and a stuck
+apply shows as **Network interfaces** under the Fleet drilldown's host-config
+health.
+
+**Copilot.** `find_appliance_network_interfaces` (read, on by default) reports
+desired vs. actual, including `reverted`. `propose_appliance_network_interfaces`
+runs the same validation and returns a proposal for a human to apply; it never
+writes, and ships **off** (non-negotiable #13: it edits host networking).
+
+**Not in this phase:** DHCP-addressed extra interfaces, bonds and bridges,
+default routes through a second gateway (policy routing), and per-interface
+firewall scoping. Each needs a model for which interface owns the default path,
+which this feature deliberately does not have.
 
 ### Misc
 
@@ -2548,6 +2756,33 @@ trigger: release tag push (CalVer up to the bridge, SemVer from 1.0.0)
 >   "the ESP has no bootloader" before rebooting is far better off than
 >   one who reboots into a grub prompt.
 
+### Disk health — SMART and wear (#4731)
+
+A node on a single disk has no RAID to absorb a failure, and a disk that is
+about to fail says so well beforehand. `spatiumddi-smart-collect.timer` runs
+`smartctl --json -a` (smartmontools ships in the image) against every
+physical disk two minutes after boot and then hourly, at idle I/O priority
+(`-n standby` leaves a spun-down disk asleep), and writes the result to
+`release-state/disk-smart.json`. The supervisor reduces it into
+`cluster_health["disk_health"]` on its heartbeat; the field is optional, so
+an older supervisor or control plane simply never sees it. Nothing leaves the
+node.
+
+| Surface | What you see |
+|---|---|
+| Fleet row | A chip beside the cluster chip: `disk: ok`, `disk: attention`, `disk: failing`, or `disk: n/a`. No chip on a node that has not reported. |
+| Fleet drilldown | A **Disk health** block: the findings, then a per-disk table (model / serial, SMART status, temperature, percentage used, reallocated / pending sectors, media errors, power-on hours). |
+| Alerts | `appliance_disk_smart_failing` (SMART overall-health failed, pending or reallocated sectors, media errors, exhausted NVMe spare) and `appliance_disk_wear_high` (percentage of rated life used, threshold default 90%, critical at 100%). Both are seeded **disabled**. |
+| Copilot | `find_appliance_disk_health` (read-only, superadmin). |
+
+**A disk that hides SMART is "not available", never healthy.** A VM's
+virtual disk and a RAID controller's volume give smartctl nothing to report;
+the chip reads `disk: n/a` and the table says "not available". A reading
+older than about three hours (the timer stopped) is treated as no reading,
+and an open alert is held rather than resolved. The reallocated-sector alert
+fires while the count is above zero; it does not track growth between
+readings.
+
 ### Storage redundancy monitoring (#999 Part A)
 
 Every appliance now reports the state of its **software RAID (md)
@@ -2773,6 +3008,74 @@ stopped or times out (SIGTERM). Finally, an image whose root filesystem
 carries no `mdadm` (anything built before #999 added it) is refused
 before GRUB is pointed at it: its initrd could not assemble the array,
 and the node would stop in the initramfs.
+
+### Putting /var on a separate disk (#3311)
+
+`/var` is the part of the appliance that grows: the k3s image store,
+PostgreSQL, Redis, logs, backups and slot images. The installer can keep
+the operating system on one disk and put `/var` on a second one, so a
+small fast OS disk can sit beside a large data disk. It is **opt-in**:
+the default stays one disk. Offered in the picker after the target disk
+(and after the RAID1 question) whenever a second eligible disk of at
+least 20 GiB exists; `var_disk:` preseeds it. An OS disk of 20 to 32 GiB
+is too small on its own, so for one of those the data disk is required
+rather than offered.
+
+| Layout | OS disk | Second disk |
+|---|---|---|
+| One disk (default) | `bios_boot` p1 (x86-64 only), `ESP` p2 512 MiB, `state` p3 256 MiB, `root_A` p4 8 GiB, `root_B` p5 8 GiB, `var` p6 the rest | none |
+| RAID1 mirror (`mirror_disk:`) | the same six partitions, `state` / `root_A` / `root_B` / `var` as md arrays across both disks | identical table; its own ESP (`ESP2`) |
+| Split (`var_disk:`) | p1 to p5 as above, **no p6**; the rest of the disk is left unallocated | `var` p1, the whole disk, GPT type Linux /var |
+
+On a split install `/var` is still mounted by `LABEL=var`, the same
+image-baseline `fstab` line every layout uses, so nothing about the A/B
+slot switch, `spatium-grub-render` or a rollback changes: slots are found
+by GPT name on the OS disk, and `/var` is found by label wherever it is.
+The second disk's filesystem is formatted with the label `var`; the
+first-boot and slot-upgrade code already reach it only through `/var`.
+
+**Refusals** (each stops the install before anything is written):
+
+- The data disk is the OS disk, by any name (a multipath LUN can wear two).
+- The data disk is smaller than 20 GiB.
+- The OS disk is smaller than 20 GiB. On a split install it carries only
+  the fixed partitions (1 MiB BIOS boot, 512 MiB ESP, 256 MiB STATE and two
+  8 GiB slots, about 16.8 GiB in all), so its floor drops from 32 GiB to
+  20 GiB. A disk between 20 and 32 GiB is accepted only together with a
+  data disk: the picker then asks for the data disk instead of offering it,
+  and an answer file needs `var_disk:`. On its own it is refused as before.
+
+**Sizing a control plane.** The control-plane sizing warning (the picker
+screen and the unattended log line) looks at the disk `/var` is on. On a
+split install that is the data disk, compared with 24 GiB, the `/var` a
+40 GiB single disk leaves; the OS disk is not judged by it.
+- The data disk is the live install medium, or is a member of someone
+  else's md array, or is one path of a multipath device. These are the
+  same hazard checks the OS disk gets.
+- `var_disk` together with `mirror_disk`. A mirrored data disk is not
+  supported in this pass; use one or the other.
+- A preseeded `var_disk` that does not exist or cannot be used. It is
+  never downgraded to a single-disk install, because that would put
+  `/var` on the OS disk the operator meant to keep it off.
+
+**If the data disk is missing at boot** the appliance does not boot
+normally: `/var` is never replaced silently by a directory on the OS
+disk. Reattach the disk, or reinstall.
+
+**Reinstall with Keep /var and STATE.** The reinstall offer works on a
+split install. The installer finds the data disk from the OS disk: the
+one other disk that carries a partition labelled `var` and nothing else.
+If two disks claim to be `/var`, or `var` shares its disk with other
+partitions, the offer is withheld and the full install is the only
+option. The data disk is never wiped on this path, and a split install
+can only be reinstalled as a split install (to move `/var` back to a
+single disk, take the full install). Moving `/var` to a new disk on an
+appliance that is already installed is not covered: that is a migration
+tool and a separate follow-up.
+
+The answer file the installer exports records `var_disk:`, and STATE
+carries `var_disk_by_id`. The console Disks row lists `/var` by its own
+mount, so a split install shows both disks without a change.
 
 ### Installing onto a multipath SAN LUN (#999 Part C3)
 
@@ -3515,6 +3818,32 @@ restore also holds an install-wide lock for its whole replay and migrate;
 the `wait-for-migrate` init container of api, worker and beat keeps
 waiting while it is held, even if the schema already reads their head.
 Pods of a release older than 1.0.1 do not have that check.
+
+**MetalLB in BGP mode across a rollback to 1.0.3 (#5702).** 1.1.0 writes
+`metallb.frrk8s.external` into the MetalLB values; 1.0.3's supervisor
+does not know the key and cannot delete it, and 1.0.3's MetalLB chart
+refuses `external: true` in every combination, so its helm job would fail
+on every try and the control-plane VIP would stay dead. So once a switch
+to a release older than 1.1.0 is accepted (the rollback, or Fleet's set
+next boot / set default), 1.1.0's supervisor writes `external: false` and
+stops writing `true` until the node reboots. Between the switch and the
+reboot the chart runs MetalLB's own BGP speaker, which takes over the
+session within a few seconds, so **an IPv4 VIP stays announced; an IPv6 VIP
+is not announced** in that window, because MetalLB's own speaker does not
+advertise IPv6 prefixes. 1.0.3's own supervisor turns BGP mode back on once
+it is up. The manual way round, which also works on a build
+without this hold: turn BGP mode off in Settings while still on 1.1.0, let
+MetalLB settle, switch and reboot, then turn BGP mode on again.
+
+Two other ways back to 1.0.3 have no such hold in 1.1.0 (#5708): Fleet's
+"Schedule OS upgrade" with an older image, and an upgrade trial that is not
+committed and reverts on the next reboot. With BGP mode on, either can boot
+1.0.3 into the dead-VIP state above. Use the manual way round before
+scheduling an older image. After an unplanned revert, booting 1.1.0 again
+brings the VIP back. That boot is a trial boot too, so if whatever kept the
+first trial from committing is still there, the next reboot goes back to
+1.0.3 again: once 1.1.0 is up and healthy, **Approve trial** in Fleet keeps
+the slot.
 
 **Agent keys across a rollback (#5111).** A release before 1.0.2 does not
 render the DNS and DHCP agent-key Secrets. They now carry
@@ -4349,6 +4678,42 @@ minor (the target is a release tag; the k3s it bakes is not known until
 the image boots). Read the release notes.
 
 Same-minor bumps are unaffected — revert the slot and you are done.
+
+**Applying from a USB stick (no browser upload, #4727).** The same two
+files can travel on a stick and be imported on the appliance itself:
+
+1. Copy the versioned `spatiumddi-appliance-slot-<version>-<arch>.raw.xz`
+   and its `.sha256` to the top level of the stick, or into a
+   `spatiumddi-upgrade/` directory on it. Format the stick ext4 or exFAT
+   (the removable-storage plane does not mount FAT32).
+2. Plug it into the node you are signed in to, then mount it under Fleet →
+   the appliance → Removable storage (the backup-disk mount, #989). The host
+   mounts it `noexec,nosuid,nodev`; SpatiumDDI only reads from it.
+3. Fleet → Upgrade images → **From USB…** lists what is on the mounted
+   disks (`GET /api/v1/appliance/upgrade-images/media`) and **Import** stores
+   the image (`POST …/import-from-media`) through the same verified store as
+   an upload: size cap, fleet-architecture check, free-space check, and the
+   sha256 from the sidecar compared to the bytes as they are stored. Then
+   schedule it as usual (Schedule OS upgrade, or Rolling Upgrade with source
+   "Uploaded"); the host runner, the architecture gate (#1026), the
+   version-direction checks and the A/B rollback are unchanged.
+
+What it refuses, each with a message: a directory that is not a live mount,
+a symlink or non-regular file, a name that is not a versioned release asset
+name, a version that is not a release version, a file over the 4 GiB limit,
+a missing, unreadable or wrong-file `.sha256`, and an architecture no
+approved node runs. **Release slot images are not signed**: the release
+publishes only the `.sha256` sidecar, so that is the sole check; compare it
+with the one on the release page (over a channel you trust) before you
+carry the stick in. Nothing is removed from the stick, and the staged copy
+on the appliance is cleaned up by the usual upgrade-image retention.
+
+On a multi-node cluster, a removable disk is per node: import on the node the
+stick is in. The image mirror then serves it to every node, and the rolling
+upgrade applies it per node as for any uploaded image. Not covered yet: a
+console (TUI) screen that does the import, and verifying a release signature
+(none is published). The host runner still accepts a local path directly:
+`spatium-upgrade-slot apply /path/to/image.raw.xz --expected-sha256 <hex>`.
 
 **Air-gap operator workflow (TL;DR):**
 

@@ -137,7 +137,7 @@ describe("AppliancePage asks /appliance/info only of a caller who may read it (#
     expect(screen.getByText("Web UI Certificate")).toBeTruthy();
     expect(mocks.getInfo).not.toHaveBeenCalled();
     // Host tabs stay hidden: everything inside them would be refused.
-    expect(screen.queryByRole("button", { name: /Cluster/ })).toBeNull();
+    expect(screen.queryByRole("tab", { name: /Cluster/ })).toBeNull();
   });
 
   it("still asks an appliance reader, and shows what the answer carries", async () => {
@@ -152,7 +152,7 @@ describe("AppliancePage asks /appliance/info only of a caller who may read it (#
     await waitFor(() => expect(mocks.getInfo).toHaveBeenCalledTimes(1));
     expect(await screen.findByText("v2026.11.03-1")).toBeTruthy();
     expect(screen.getByText("ddi-node-1")).toBeTruthy();
-    expect(await screen.findByRole("button", { name: /Cluster/ })).toBeTruthy();
+    expect(await screen.findByRole("tab", { name: /Cluster/ })).toBeTruthy();
     await screen.findByText("served-cert");
   });
 
@@ -164,6 +164,6 @@ describe("AppliancePage asks /appliance/info only of a caller who may read it (#
     await screen.findByText("served-cert");
     expect(screen.getByText("Web UI Certificate")).toBeTruthy();
     expect(screen.queryByText("docker/k8s")).toBeNull();
-    expect(screen.queryByRole("button", { name: /Cluster/ })).toBeNull();
+    expect(screen.queryByRole("tab", { name: /Cluster/ })).toBeNull();
   });
 });

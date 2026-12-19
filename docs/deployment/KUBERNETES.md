@@ -11,6 +11,11 @@
 > HA prototypes). Read those for the exhaustive option tables — this page
 > avoids duplicating them.
 
+> The chart is published as an OCI artifact at
+> `oci://ghcr.io/spatiumnorth/charts/spatiumddi` and listed on
+> [Artifact Hub](https://artifacthub.io/packages/search?repo=spatiumddi)
+> [![Artifact Hub](https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/spatiumddi)](https://artifacthub.io/packages/search?repo=spatiumddi).
+
 > **Picking a deployment shape?** See
 > [`TOPOLOGIES.md`](TOPOLOGIES.md) for reference production topologies with
 > sizing notes (single VM through HA cloud + on-prem hybrid). For the
@@ -978,6 +983,58 @@ lease on the group's Leases tab under DHCP. Packet logging is on by default
 
 ---
 
+### Several agents from one entry (`replicas`, #4175)
+
+A DNS entry can run N agents instead of listing N entries:
+
+```yaml
+dnsAgents:
+  servers:
+    - name: ns
+      group: internal-resolvers
+      replicas: 3
+      requiredAntiAffinity: true            # one per node, hard rule
+      podDisruptionBudget: { enabled: true } # maxUnavailable: 1
+      service: { type: LoadBalancer }
+```
+
+- **Identity.** Each replica is a pod of the entry's StatefulSet and registers as
+  its own server in the group, named after the pod (`ns-0`, `ns-1`, `ns-2`,
+  prefixed by flavor in the object names). Each has its own `agent-state` and
+  `dns-state` volumes, so it keeps serving from its cached config if the control
+  plane is unreachable. Scaling down leaves the removed pods' server rows and
+  PVCs behind; delete them yourself.
+- **Rolling.** The StatefulSet's `OrderedReady` RollingUpdate restarts one agent
+  at a time and waits for Ready, so a `helm upgrade` or Argo sync never takes
+  every agent down at once.
+- **Placement.** `requiredAntiAffinity: true` adds a required one-per-node rule
+  scoped to this entry (the chart's built-in rule is only preferred, and a
+  `podAntiAffinity` of your own replaces it). `topologySpreadConstraints` is
+  per entry; a constraint without a `labelSelector` is scoped to the entry.
+  Without a required rule or a constraint two replicas can share a node. The
+  shared `component=dns-agent` label spans **every** entry, so a constraint
+  you write with your own selector on that label counts agents across all
+  entries.
+- **PodDisruptionBudget.** `podDisruptionBudget.enabled` renders one per entry
+  when `replicas > 1` (`maxUnavailable`, default 1, or `minAvailable`). Its
+  selector is the entry's own pods, so budgets of different entries never
+  overlap.
+- **Group label.** `groupLabel: true` puts `spatiumddi.org/agent-group: <group>`
+  on the pods so a Service of your own can select one group's agents.
+- **Services.** The per-entry Service selects all replicas. With
+  `externalTrafficPolicy: Local` (the default for LoadBalancer) MetalLB BGP mode
+  announces the address from every node with a ready pod, L2 mode from one of
+  them; the "announced from the pod's node" assumption only holds at
+  `replicas: 1`.
+- **DHCP stays at 1.** `dhcpAgents.servers[].replicas` above 1 fails the render:
+  Kea HA needs exactly two peers that know each other's URLs. Declare two
+  entries and configure HA in the DHCP server group. The placement knobs
+  (`requiredAntiAffinity`, `topologySpreadConstraints`, `groupLabel`) apply to
+  DHCP too.
+- `replicas: 1` (the default) renders the same objects as before.
+- Storage must let a pod's volume follow it to another node (RWX or replicated
+  storage such as Longhorn) if you want pods to move after a node loss.
+
 ## 4. Migrations
 
 `migrate.enabled` (default `true`) renders a **regular Job** named per Helm
@@ -1139,6 +1196,34 @@ Verified on k3s with the default (`false`): the worker's bounding set carries
 do only what an unprivileged process can, a TCP connect scan with no OS
 detection.
 
+### Container security contexts and disruption budgets
+
+Container-level hardening ([#1250](https://github.com/spatiumnorth/spatiumddi/issues/1250)),
+on top of the pod-level `seccompProfile: RuntimeDefault`:
+
+| Workload | Container context |
+|---|---|
+| beat, migrate Job | `runAsNonRoot`, `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]` |
+| api, worker | `runAsNonRoot`, uid/gid 1000, and the capability set narrowed to the runtime default's `NET_RAW` + `NET_BIND_SERVICE` by dropping the others by name |
+| frontend | unchanged: stock nginx starts as root and drops privileges itself |
+| Kea and BIND9 agents | unchanged: their entrypoints start as root, `chown`, then drop with `su-exec` / `setpriv` |
+
+The api and worker deliberately do **not** use `drop: ["ALL"]` or
+`allowPrivilegeEscalation: false`. The image's nmap and tcpdump carry file
+capabilities: `no_new_privs` makes the kernel ignore them, and a bounding set
+without `NET_RAW` + `NET_BIND_SERVICE` makes it refuse to exec nmap. The
+narrowed set adds nothing, so Pod Security `baseline` still admits the pods
+(the opt-in `worker.netRawCapability` is the one exception, see above). On
+OpenShift the uid is left to the restricted SCC (it refuses a pinned one) and
+the api and worker keep the SCC's own context.
+
+Each of the api, worker and frontend gets a PodDisruptionBudget with
+`maxUnavailable: 1` (`<workload>.podDisruptionBudget.enabled` /
+`.maxUnavailable`). It is rendered only while the workload can run more than
+one pod, and is never `minAvailable`: a `minAvailable: 1` budget on a single pod
+allows no disruptions and blocks every drain (the lesson of #3204). Beat is a
+singleton and has none. The plain `k8s/base/pdb.yaml` carries the same three.
+
 ### Pod Security levels
 
 The [Pod Security Standards](https://kubernetes.io/docs/concepts/security/pod-security-standards/)
@@ -1175,12 +1260,38 @@ Set `postgresql.kind: cnpg` to render a CloudNativePG `Cluster` CR (a
 primary + streaming replicas with automatic failover) instead of the
 single-node StatefulSet.
 
-Replication is **asynchronous**: the `Cluster` sets no
+Replication is **asynchronous by default**: the `Cluster` sets no
 `postgresql.synchronous`, so a commit returns before a replica has it, and a
 failover can lose the last few commits (RPO > 0). That trades a small window
-of possible loss for write latency that does not depend on a replica. If you
-need zero data loss on failover, configure synchronous replication on the
-`Cluster` yourself and accept the latency.
+of possible loss for write latency that does not depend on a replica.
+
+For zero data loss on failover, opt in to synchronous replication with
+`postgresql.cnpg.synchronous.enabled: true` (it renders the `Cluster`'s
+`spec.postgresql.synchronous`; CNPG operator 1.25 or later, and the render
+fails with fewer than two instances). The trade-off is availability:
+
+- `dataDurability: required` (the default): every commit waits for `number`
+  replicas, and **writes block** while fewer than that many sync replicas are
+  available (for example a replica node is down and `number` equals the
+  replica count). Nothing is lost, but the API cannot write until a replica
+  returns or you turn the setting off.
+- `dataDurability: preferred`: the cluster drops to asynchronous replication
+  when no sync replica is available instead of blocking, so durability is not
+  guaranteed during that window.
+
+Every commit also pays a replica round-trip in either mode. `method` is `any`
+(quorum; default) or `first` (priority order); `number` is 1 to
+`instances - 1`.
+
+```yaml
+postgresql:
+  cnpg:
+    synchronous:
+      enabled: true
+      method: any
+      number: 1
+      dataDurability: required   # or preferred
+```
 
 ```yaml
 postgresql:

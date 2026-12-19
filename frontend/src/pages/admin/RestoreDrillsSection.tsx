@@ -22,7 +22,7 @@ import {
 } from "@/lib/api";
 import { Modal } from "@/components/ui/modal";
 import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
-import { isRefused } from "@/lib/refusal";
+import { isRefused, listReadErrorMessage } from "@/lib/refusal";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, refetchRow, useFreshRow } from "@/hooks/useFreshRow";
 
@@ -231,6 +231,14 @@ export function RestoreDrillsSection() {
           </button>
         </div>
 
+        {readinessQ.isError && (
+          <p role="alert" className="px-4 pt-3 text-xs">
+            <ListReadError
+              error={readinessQ.error}
+              what="the restore-drill readiness"
+            />
+          </p>
+        )}
         {targetsQ.isLoading ? (
           <div className="px-4 py-6 text-sm text-muted-foreground">
             Loading targets&hellip;
@@ -299,6 +307,18 @@ export function RestoreDrillsSection() {
                         {readinessQ.isLoading ? (
                           <span className="text-muted-foreground">
                             &hellip;
+                          </span>
+                        ) : readinessQ.isError && !readiness ? (
+                          // A failed read says nothing about the target:
+                          // "never" would claim it was never proven.
+                          <span
+                            className="text-destructive"
+                            title={listReadErrorMessage(
+                              readinessQ.error,
+                              "the drill readiness",
+                            )}
+                          >
+                            unknown
                           </span>
                         ) : readiness?.undrillable_reason ? (
                           // Say WHY, and never show a bare timestamp: a

@@ -16,7 +16,7 @@ build, test, and ship changes.
 - **Docker Engine 25+** and **Docker Compose v2.20+** — the backend, its
   tests, and the linters all run inside containers, so you don't need a
   local Python toolchain to contribute backend code.
-- **Node 20+** (CI builds the frontend on **Node 22**) — only needed for
+- **Node 20+** (CI and the frontend image build on **Node 24 LTS**) — only needed for
   the frontend dev loop and the frontend lint/build jobs, which run on
   the host.
 - **Python 3.12** is the pinned interpreter version (`backend/pyproject.toml`
@@ -455,8 +455,8 @@ triggered on push to `main` and on every pull request:
 |---|---|
 | **Backend — Lint & Type Check** (`backend-lint`) | `pip install -c requirements.txt -e ".[dev]"` on Python 3.12 (the pinned set, #3693), then `ruff check`, `black --check`, `mypy app`, **plus the migration-shape linter** (`python3 scripts/lint_migrations.py` — see §8), the **version-pin manifest linter** (`python3 scripts/lint_versions.py` — see §9) and the **workflow shell-status linter** (`python3 scripts/lint_workflow_shell.py` — see §10). |
 | **Backend — Tests** (`backend-test`) | A required-check aggregator over **twelve** parallel `backend-test-shard` jobs. Each shard spins up `postgres:16-alpine` + `redis:8.10.2-alpine` services, runs `alembic upgrade head`, then `pytest -n auto --splits 12 --group N --store-durations --clean-durations` (pytest-split selects the shard's slice, **balanced by duration** from the committed `backend/.test_durations` — see §Shard balancing; `-n auto` parallelizes it across the runner's vCPUs, each xdist worker on its own `spatiumddi_test_gw<N>` DB). On a PR the `changes` job may first narrow the run to the test files the diff can affect (#1020 — see §Test-impact selection). The aggregator passes only if all twelve shards pass; on a full run it also merges the shards' measured durations into a `test-durations` artifact, and on a full `main` run (a push that ran the shards, the daily schedule or a dispatch) it builds the `test-impact-map` artifact from the shards' coverage contexts. A push to `main` whose tree a green full PR run already tested skips the shards (#2429 — see §Skipping the shards on a push to main). Coverage is otherwise **not** collected here (#1019). |
-| **Frontend — Lint & Type Check** (`frontend-lint`) | Node 22, `npm install`, then `npm run lint`, `npm run format:check`, `npm run typecheck`, `npm test`. |
-| **Frontend — Build** (`frontend-build`) | Node 22, `npm install`, `npm run build`. |
+| **Frontend — Lint & Type Check** (`frontend-lint`) | Node 24, `npm install`, then `npm run lint`, `npm run format:check`, `npm run typecheck`, `npm test`. |
+| **Frontend — Build** (`frontend-build`) | Node 24, `npm install`, `npm run build`. |
 | **Charts — Lint & Template** (`charts-lint`) | Helm v4.3.1 + a checksum-pinned kubeconform. `helm lint --strict` all three charts at defaults and with every role / feature toggle on, `helm template` 14 value sets (umbrella: defaults, all-on, external DB + Redis, the CNPG + Sentinel HA shape, and two pod-posture shapes; appliance: defaults, all-on, the single-node full-stack shape, and the two release-bootstrap / release-supervisor shapes; metallb: defaults, all-on, BGP mode), `kubeconform -strict` against the Kubernetes 1.36 + CRD-catalog schemas (kept at the version the appliance's k3s serves — it was five minors behind until #974), and `.github/scripts/chart-no-besteffort.py` on every render (#965 — no serving container may lack CPU + memory requests or limits; init containers are exempt, they finish before the pod serves) plus `chart-toggle-coverage.py`, which fails if a template is gated on a values key none of the value sets flips, and `chart-webhooks-fail-open.py` on the MetalLB render (#1103 — its validating webhooks must be `failurePolicy: Ignore`, or the pool CRs in the same install are refused while the controller serving the webhook starts; `helm lint` and `helm template` pass either way). Rendered manifests are uploaded as the `rendered-charts` artifact. Until #966 nothing on a PR parsed the appliance chart at all; it was first read by helm during the release. `make charts-lint` runs the same script in a helm container. |
 | **Perf — Tests** (`perf-test`) | Python 3.12 + pytest, `python -m pytest perf`. Hermetic (fake sockets, no network, no appliance). Tests only — `perf/` is outside the Backend Lint scope and carries pre-existing ruff/black drift (#968). `make perf-test` reproduces it. |
 
@@ -704,6 +704,33 @@ python3 scripts/lint_migrations.py              # what CI runs (exit 1 on non-ba
 python3 scripts/lint_migrations.py --show       # every finding, baselined or not
 ```
 
+#### Safe DDL on large tables, and migration timeouts (#1253)
+
+`alembic/env.py` bounds how long an `upgrade` can wait or run
+(`app/core/migrate_guard.py`; `alembic current` / `stamp` / `downgrade` are
+untouched). All knobs are environment variables on the migrate command:
+
+| Variable | Default | Effect |
+|---|---|---|
+| `MIGRATION_LOCK_TIMEOUT_SECONDS` | `30` | `lock_timeout` for the session (#3932); a timed-out wait is retried, logging the blocking pids. `0` leaves the server default. |
+| `MIGRATION_LOCK_RETRIES` | unlimited | Bound the retries of a revision stuck behind a lock. |
+| `MIGRATION_STALE_IDLE_TXN_SECONDS` | `300` | Only abandoned `idle in transaction` sessions that block the migration are ended; `0` disables. |
+| `MIGRATION_STATEMENT_TIMEOUT_SECONDS` | `0` (off) | `statement_timeout` for the session. Off by default because some data migrations legitimately run for minutes; set it to give an upgrade a ceiling. A revision can override it for itself with `SET LOCAL statement_timeout`. |
+
+The lock timeout covers DDL lock acquisition; it does not limit how long
+a statement then runs, which is what the statement timeout is for.
+
+Write DDL on a table that grows without bound the safe way: build indexes
+with `postgresql_concurrently=True` inside
+`with op.get_context().autocommit_block():`, and add a foreign key or
+check constraint with `postgresql_not_valid=True`, then `VALIDATE
+CONSTRAINT` (which takes only a weak lock) in the same or a later revision.
+Batch any table-wide `UPDATE`. The linter enforces the first two for the
+tables in `LARGE_TABLES` in `scripts/lint_migrations.py` (rules
+`create_index_blocking`, `add_constraint_validating`); a table created in the
+same migration is empty and exempt. Add a table to that list when it gets
+one row per lease, query or event. Existing findings are in the baseline.
+
 ---
 
 ## 9. Version Pins — `versions.json`
@@ -909,6 +936,53 @@ run. It does not run on every push on purpose: each run that moves a source
 restarts the full CI on its forward PR. Only a bot-authored `forward/*` PR with
 the `forward-merge` label is ever merged, and no release branch is
 force-pushed.
+
+A human steps in only when a stop label appears; fix it on the
+`forward/...` branch (check it out, push to it), then remove the label and the
+workflow carries on:
+
+- `forward-merge:conflict` — the merge conflicted. The conflicted tree is
+  committed on the forward branch and the comment lists the files. Resolve
+  them, commit, push.
+- `forward-merge:alembic-heads` — the merged tree has two Alembic heads.
+  Re-point the `down_revision` of the first migration the incoming side added
+  at the other side's head (see *Alembic heads* above), push.
+- A failed required check is not labelled; the PR just waits. Fix the cause on
+  the branch (or on the source branch) and the checks re-run.
+
+One-time setup (until it is done, PRs are opened but an admin merges them, and
+CI does not start on them by itself, because a push made with the default
+`GITHUB_TOKEN` starts no workflow):
+
+1. Create a GitHub App with repository permissions **Contents: read & write**
+   and **Pull requests: read & write** (plus Metadata: read, which is implied).
+2. Install it on this repository only.
+3. Store its App ID and a generated private key as the repository secrets
+   `FORWARD_MERGE_APP_ID` and `FORWARD_MERGE_APP_KEY`.
+4. Add the App to the bypass list of the `release-merge-queue` and
+   `protect-release` rulesets, **for pull requests only**. The queue squashes
+   everything, and only a bypass actor can merge a PR with a merge commit.
+5. Merge the workflow into `main`, then sync it into `release/1.0.1` (the
+   cascade carries it from there); the schedule, which runs from `main`,
+   covers the branches that do not have it yet.
+
+### Forward merges
+
+`release-forward-merge.yml` cascades the release branches into each other so
+nobody has to remember to. The order lives in one file,
+[`.github/release-chain.json`](https://github.com/spatiumnorth/spatiumddi/blob/main/.github/release-chain.json)
+(today `release/1.0.1`, `release/1.0.2`, `release/1.1.0`, `release/1.2.0`);
+add a new release branch there. `main` into the first branch is not part of
+it, that sync stays a manual `syncrel` step.
+
+A push to a branch in the chain (or the 15-minute schedule, or *Run workflow*
+with a `from` branch) opens a PR from `forward/<source>-to-<target>` into the
+next branch, labelled `forward-merge`, carrying the source merged in with a
+signed-off **merge commit**. Once every status check the target's ruleset
+requires has passed, the workflow merges it with a merge commit (never a
+squash, so the target keeps the source's history). That merge pushes the
+target, which starts the next hop. Only a bot-authored `forward/*` PR with the
+`forward-merge` label is ever merged, and no release branch is force-pushed.
 
 A human steps in only when a stop label appears; fix it on the
 `forward/...` branch (check it out, push to it), then remove the label and the

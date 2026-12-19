@@ -1,3 +1,4 @@
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -55,11 +56,10 @@ const inputCls =
 export function StaleIPReportPage() {
   const qc = useQueryClient();
   const perms = usePermissions();
-  const deprecateGate = permissionGate(
+  const canWriteAddresses =
     perms.can("write", "subnet") ||
-      perms.hasAnyGrantFor("write", "address_set"),
-    DEPRECATE_DENIED,
-  );
+    perms.hasAnyGrantFor("write", "address_set");
+  const deprecateGate = permissionGate(canWriteAddresses, DEPRECATE_DENIED);
   const [staleDays, setStaleDays] = useState(90);
   const [includeNeverSeen, setIncludeNeverSeen] = useState(false);
   const [spaceId, setSpaceId] = useState<string>("");
@@ -163,8 +163,10 @@ export function StaleIPReportPage() {
             Allocated IPs nothing has seen on the wire in {staleDays}+ days,
             drawn from the discovery last-seen signal. Deprecate marks an
             address for review; it still counts as allocated and is not offered
-            by Next available. Delete the row to free the address. Deprecating
-            is reversible from the normal IP edit path.
+            by Next available.{" "}
+            {canWriteAddresses
+              ? "Delete the row to free the address. Deprecating is reversible from the normal IP edit path."
+              : "A user with write permission on the subnet can delete the row to free the address, and can reverse a deprecation from the normal IP edit path."}
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-2">
@@ -210,7 +212,10 @@ export function StaleIPReportPage() {
           <button
             type="button"
             className="ml-3 shrink-0 text-muted-foreground hover:text-foreground"
-            onClick={() => setLastResult(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setLastResult(null);
+            }}
             aria-label="Dismiss"
           >
             ✕

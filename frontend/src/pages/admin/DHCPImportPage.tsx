@@ -1,4 +1,5 @@
 import { pluralize } from "@/lib/count-noun";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import {
@@ -129,11 +130,15 @@ export function DHCPImportPage() {
       </div>
 
       <div className="border-b">
-        <div className="flex flex-wrap gap-1 px-4">
+        <div
+          className="flex flex-wrap gap-1 px-4"
+          {...tabListProps("Import source")}
+        >
           {TABS.map((t) => (
             <button
               key={t.id}
               type="button"
+              {...tabButtonProps(tab === t.id)}
               onClick={() => setTab(t.id)}
               className={cn(
                 "-mb-px flex items-center gap-2 border-b-2 px-3 py-2 text-sm transition-colors",

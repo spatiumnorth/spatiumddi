@@ -371,6 +371,19 @@ re-sending the whole body. An agent of an older release never short-circuits
 on an unchanged ETag (it saves, compares `structural_etag`, drains the ops);
 one of this release does, as below.
 
+*Acknowledgements keep pace ([#5366](https://github.com/spatiumnorth/spatiumddi/issues/5366), [#5367](https://github.com/spatiumnorth/spatiumddi/issues/5367)).*
+Acks ride the heartbeat, so a fast agent can apply ops faster than it can
+acknowledge them. The control plane therefore ships no more than
+`DNS_AGENT_MAX_IN_FLIGHT` (20,000) unacknowledged ops per server and wakes the
+poll when a heartbeat's acks free room. A heartbeat resets at most 2,000
+ops that were never acknowledged for 5 minutes; the rest follow on the next
+one. The agent sends a heartbeat early once 1,000 acks are queued, queues an
+op's ack once, gives a heartbeat that carries acks 45 s, and halves its ack
+batch (down to 250) after a timeout, since the control plane commits a
+heartbeat the agent gave up on. A resent ack is a no-op. No wire format
+changed: an older agent only drains at its own ack rate, and an older control
+plane simply ships without the cap.
+
 *Draining a long queue ([#5025](https://github.com/spatiumnorth/spatiumddi/issues/5025)).*
 Re-sending, re-parsing and re-saving the body for every 5,000-op page was most
 of the time a bulk load took to drain (250 MB per page at 1M devices, and the
@@ -731,10 +744,10 @@ before (and every in-memory buffer was lost on an agent restart besides).
 | | |
 |---|---|
 | Location | `<state dir>/spool/<stream>/` — `/var/lib/spatium-dns-agent/spool/` by default. One file per batch, written tmp + fsync + rename, so a crash leaves a batch whole or absent. Survives agent restarts. |
-| Streams | DNS: `query_log`, `metrics`. (DHCP: `dhcp_log`, `lease_events`, `metrics`, `mac_sightings`, `fingerprints`, `ra_observations` — see [`DHCP.md`](../features/DHCP.md).) |
+| Streams | DNS: `query_log`, `metrics`. (DHCP: `dhcp_log`, `lease_events`, `metrics`, `mac_sightings`, `fingerprints`, `ra_observations`, `discover_rates` — see [`DHCP.md`](../features/DHCP.md).) |
 | `AGENT_SPOOL_ENABLED` | Default `true`. `false` restores the pre-#1077 drop behaviour — kept for the negative control in tests, not as a tuning knob. |
 | `AGENT_SPOOL_MAX_BYTES` | Default `268435456` (256 MiB), shared across the agent's streams by fixed weights. At the cap the **oldest** batches are trimmed and counted. Keep it well under the agent state volume (the Helm chart's `storage.agentState` defaults to 1 Gi, and PowerDNS also keeps `pdns.log` in that directory). |
-| `AGENT_SPOOL_LOG_MAX_AGE_HOURS` | Default `24`, matching the control plane's query-log retention. Log batches spooled longer ago than this are dropped at drain time (counted as *expired*) rather than shipped into a table the nightly prune would empty. Metrics are not age-limited. |
+| `AGENT_SPOOL_LOG_MAX_AGE_HOURS` | Default `24`, matching the control plane's query-log retention. Log batches spooled longer ago than this are dropped at drain time (counted as *expired*) rather than shipped into a table the hourly log prune would empty. Metrics are not age-limited. |
 
 **Ordering.** A live batch never overtakes the backlog: while anything is
 spooled, new batches queue behind it. Drain stops at the first failure so a
@@ -747,7 +760,7 @@ the batch in flight when the control plane went away — committed, but its
 response lost — is answered `{"status": "ok", "duplicate": true}` on replay
 and inserts nothing. This matters most for metrics, which accumulate per
 bucket: an undeduplicated replay would double a minute of traffic. Receipts
-are kept 35 days (pruned by the nightly log sweep). A body without `batch_id`
+are kept 35 days (pruned by the hourly log sweep). A body without `batch_id`
 (a pre-#1077 agent) is ingested exactly as before. A 4xx that is not about
 auth or rate-limiting is a verdict on the batch, so that one batch is dropped
 rather than jamming everything queued behind it. A batch that keeps drawing a
@@ -1132,7 +1145,10 @@ service-container runs as a per-role-labelled `DaemonSet` instead.
   `AGENT_ROLES`); it does **not** wire up DNS-level replication.
 - **Not a Deployment**, because each server keeps per-replica
   persistent state (zone files, TSIG, agent identity) — replicas are
-  not fungible.
+  not fungible. An entry may still set `replicas: N` (#4175): each pod of
+  its StatefulSet registers as its own server (the pod name is the
+  identity, its PVCs hold its cached config); see
+  [`KUBERNETES.md`](KUBERNETES.md#3-managed-dns--dhcp-agents).
 - **Not a DaemonSet** in the umbrella chart, because placement is
   explicit (the appliance chart *does* use a DaemonSet, gated on a
   per-role node label).

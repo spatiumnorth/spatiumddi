@@ -173,7 +173,7 @@ describe("refused actions say so (#2522)", () => {
       "/network/overlays/o1",
       "/network/overlays/:id",
     );
-    fireEvent.click(await screen.findByRole("button", { name: /^Sites/ }));
+    fireEvent.click(await screen.findByRole("tab", { name: /^Sites/ }));
     fireEvent.click(await screen.findByTitle("Detach"));
     const detach = await screen.findAllByRole("button", { name: "Detach" });
     fireEvent.click(detach[detach.length - 1]);

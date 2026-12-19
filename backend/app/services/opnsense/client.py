@@ -273,6 +273,19 @@ def _network_cidr(address: str, prefix: Any) -> str | None:
         return None
 
 
+def _split_ipaddr(raw: str) -> tuple[str, str | None]:
+    """Split an ``ipaddr`` value into ``(bare_address, prefix)``.
+
+    ``"10.251.0.1/24"`` -> ``("10.251.0.1", "24")``; a value with no
+    ``/`` returns ``(value, None)``.
+    """
+    raw = raw.strip()
+    if "/" not in raw:
+        return raw, None
+    addr, _, prefix = raw.partition("/")
+    return addr.strip(), prefix.strip()
+
+
 def _truthy(value: Any) -> bool:
     """OPNsense mixes booleans, ``"1"``/``"0"`` and ``"yes"``/``"no"``
     for the same field across endpoints. Treat all three uniformly.
@@ -287,7 +300,10 @@ def _addresses_from_arrays(cfg: dict[str, Any]) -> tuple[list[tuple[str, str]], 
 
     Both ``interfaces/overview/export`` and the ``getInterfaceConfig``
     passthrough carry addresses the same way — ``ipv4`` / ``ipv6`` lists
-    of ``{"ipaddr": "10.0.0.1", "subnetbits": 24}``. Only the first
+    of ``{"ipaddr": "10.0.0.1", "subnetbits": 24}`` — or, on OPNsense
+    26.7, ``{"ipaddr": "10.0.0.1/24"}`` with the prefix inside ``ipaddr``
+    and no ``subnetbits`` (#5678); the returned address is always the
+    bare host address. Only the first
     usable entry per family is returned: on OPNsense the first is the
     primary and the rest are VIPs / secondaries, which would otherwise
     mirror as extra subnets nobody asked for.
@@ -310,7 +326,11 @@ def _addresses_from_arrays(cfg: dict[str, Any]) -> tuple[list[tuple[str, str]], 
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
-            addr = str(entry.get("ipaddr") or "").strip()
+            # OPNsense 26.7 carries the prefix inside ipaddr
+            # ("10.251.0.1/24", no subnetbits); older firmwares send
+            # a bare address plus subnetbits. Either way ``addr`` is
+            # the bare host address from here on.
+            addr, embedded_prefix = _split_ipaddr(str(entry.get("ipaddr") or ""))
             if not addr:
                 continue
             if not _is_mirrorable_address(addr):
@@ -319,7 +339,11 @@ def _addresses_from_arrays(cfg: dict[str, Any]) -> tuple[list[tuple[str, str]], 
             # LAN — mirroring it would invent a subnet that isn't one.
             if _truthy(entry.get("tunnel")):
                 continue
+            # An explicit, usable subnetbits wins over an embedded
+            # prefix, so the old shape behaves exactly as before.
             cidr = _network_cidr(addr, entry.get("subnetbits"))
+            if cidr is None and embedded_prefix is not None:
+                cidr = _network_cidr(addr, embedded_prefix)
             if cidr is None:
                 continue
             out.append((addr, cidr))
@@ -604,7 +628,8 @@ class OPNsenseClient:
         logical name) when the overview endpoint is absent.
 
         Both shapes carry addresses as ``ipv4[]`` / ``ipv6[]`` arrays of
-        ``{ipaddr, subnetbits}``. The first entry is treated as the
+        ``{ipaddr, subnetbits}`` (26.7: ``ipaddr`` alone, as
+        ``addr/prefix``). The first entry is treated as the
         primary address; secondaries / VIPs are ignored for now.
 
         Raises rather than returning ``[]`` when a non-empty payload
@@ -647,7 +672,10 @@ class OPNsenseClient:
         """VLAN definitions. Empty list on 404 / 403 / no VLANs.
 
         The ``vlan_settings/get`` shape is
-        ``{"vlan": {"vlan": {"<uuid>": {if, tag, descr, ...}}}}``.
+        ``{"vlan": {"vlan": {"<uuid>": {if, tag, descr, ...}}}}``. With no
+        VLANs defined, older releases send ``{}`` for the inner value and
+        26.7 sends ``[]``; both mean zero VLANs, and a list of row dicts is
+        read like the dict's values (#5575).
         """
         try:
             data = await self._get("/api/interfaces/vlan_settings/get")
@@ -655,19 +683,19 @@ class OPNsenseClient:
             logger.debug("opnsense_vlans_unavailable", error=str(exc))
             return []
         # #430 — distinguish a legitimately-empty VLAN set (envelope present,
-        # inner {}) from a degraded read (envelope absent). Returning [] on a
+        # inner {} or []) from a degraded read (envelope absent). Returning [] on a
         # degraded read would absence-delete VLAN-derived subnets. The 404 /
         # plugin-absent case is already handled by the except above.
         outer = data.get("vlan") if isinstance(data, dict) else None
         inner = outer.get("vlan") if isinstance(outer, dict) else None
-        if not isinstance(inner, dict):
+        if not isinstance(inner, (dict, list)):
             raise OPNsenseClientError(
                 "vlan_settings/get missing the vlan.vlan envelope — treating "
                 "as a degraded read, not zero VLANs"
             )
-        rows: dict[str, Any] = inner
+        rows = list(inner.values()) if isinstance(inner, dict) else inner
         out: list[_OPNVlan] = []
-        for _uuid, row in rows.items():
+        for row in rows:
             if not isinstance(row, dict):
                 continue
             device = str(row.get("vlanif") or row.get("device") or "")

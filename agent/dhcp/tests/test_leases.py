@@ -115,3 +115,18 @@ def test_lease_client_waits_out_a_slow_batch_but_not_a_dead_connect() -> None:
     with w._client() as client:
         assert client.timeout.read == 60.0
         assert client.timeout.connect == 5.0
+
+
+def test_deletion_row_is_flagged_and_carries_no_times() -> None:
+    # #1287: lease4-del appends the lease with valid_lifetime 0 and expire =
+    # the lease's START. It must be flagged so the server neither re-creates
+    # the lease nor treats that start as an end.
+    row = _row()
+    row[3] = "0"
+    ev = _parse_row(row)
+    assert ev is not None
+    assert ev["deleted"] is True
+    assert ev["state"] == "expired"
+    assert ev["starts_at"] is None and ev["ends_at"] is None and ev["expires_at"] is None
+    live = _parse_row(_row())
+    assert live is not None and live["deleted"] is False

@@ -1,3 +1,4 @@
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { copyOrAlert } from "@/lib/clipboard";
 import { useMemo, useState } from "react";
 import { Field } from "@/components/ui/field";
@@ -219,7 +220,10 @@ export function BlockSyncPage() {
           <span>{pageNotice}</span>
           <button
             type="button"
-            onClick={() => setPageNotice(null)}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              setPageNotice(null);
+            }}
             className="text-emerald-700/70 hover:text-emerald-700 dark:text-emerald-400/70"
           >
             Dismiss

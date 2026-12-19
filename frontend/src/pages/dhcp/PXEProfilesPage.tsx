@@ -11,6 +11,7 @@
  * client-classes.
  */
 
+import { ListEmpty } from "@/components/ui/list-read-error";
 import {
   Children,
   cloneElement,
@@ -55,7 +56,11 @@ export function PXEProfilesPage() {
   const [creating, setCreating] = useState(false);
   const [deleting, setDeleting] = useState<PXEProfile | null>(null);
 
-  const { data: profiles = [], isLoading } = useQuery({
+  const {
+    data: profiles = [],
+    isLoading,
+    error: profilesError,
+  } = useQuery({
     queryKey: ["dhcp-pxe-profiles", groupId],
     queryFn: () => dhcpApi.listPxeProfiles(groupId),
     enabled: !!groupId,
@@ -124,7 +129,9 @@ export function PXEProfilesPage() {
         ) : profiles.length === 0 ? (
           <div className="rounded-lg border bg-card p-8 text-center">
             <p className="text-sm text-muted-foreground">
-              No PXE profiles yet for this group.
+              <ListEmpty error={profilesError} what="the PXE profiles">
+                No PXE profiles yet for this group.
+              </ListEmpty>
             </p>
           </div>
         ) : (

@@ -732,6 +732,7 @@ export function MergeSubnetModal({
                   <td className="px-2 py-1.5">
                     <input
                       type="checkbox"
+                      aria-label={`Merge with ${s.network}${s.name ? ` (${s.name})` : ""}`}
                       checked={picked.has(s.id)}
                       onChange={() => togglePicked(s.id)}
                     />

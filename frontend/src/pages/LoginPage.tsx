@@ -8,6 +8,7 @@ import {
 } from "@/lib/restoreInFlight";
 import { KeyRound, ShieldCheck } from "lucide-react";
 
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { BrandLogo } from "@/components/BrandLogo";
 import { EnvironmentBanner } from "@/components/layout/EnvironmentBanner";
 import {
@@ -80,6 +81,11 @@ function humanizeError(code: string | null): string {
 type Step =
   | { kind: "password" }
   | { kind: "mfa"; challengeToken: string; forcePasswordChange: boolean };
+
+/** The first field of whichever form is drawn: username on the password
+ *  step, the code or recovery-code field on the MFA step (#5408). */
+const focusFirstField = () =>
+  document.querySelector<HTMLElement>("#username, #mfa-code, #recovery-code");
 
 export function LoginPage() {
   const { login, completeMfa } = useAuth();
@@ -276,7 +282,12 @@ export function LoginPage() {
             >
               <span>{error}</span>
               <button
-                onClick={dismissErrorBanner}
+                onClick={(e) => {
+                  // The box takes this button with it; keep focus on the
+                  // form's first field instead of the page body (#5408).
+                  handOffFocusOnRemove(e.currentTarget, focusFirstField);
+                  dismissErrorBanner();
+                }}
                 aria-label="Dismiss error"
                 className="font-semibold hover:underline"
                 type="button"
@@ -403,7 +414,10 @@ export function LoginPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => {
+                  onClick={(e) => {
+                    // Sign out takes the MFA form, itself included, away;
+                    // focus goes to the username field that replaces it.
+                    handOffFocusOnRemove(e.currentTarget, focusFirstField);
                     setStep({ kind: "password" });
                     setError("");
                     setPassword("");

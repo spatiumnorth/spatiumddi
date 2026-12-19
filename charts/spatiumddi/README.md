@@ -339,6 +339,7 @@ them:
 | Key | Default | Description |
 |-----|---------|-------------|
 | `api.replicas` | `2` | The api's count while `api.autoscaling.enabled` is `false`. With the autoscaler on (the default) the chart renders no count and the HPA alone sets it (#3111) |
+| `api.podDisruptionBudget.enabled` / `.maxUnavailable` (and `worker.…`, `frontend.…`) | `true` / `1` | #1250 — a PDB per replicated workload, so a drain cannot evict every pod at once. `maxUnavailable`, never `minAvailable`, so a drain always progresses; rendered only while the workload can run more than one pod (the api counts its `autoscaling.minReplicas`). Beat is a singleton and has none |
 | `api.service.type` | `ClusterIP` |  |
 | `api.service.port` | `8000` |  |
 | `api.service.trafficDistribution` | `""` | #1805 — `""` renders no field (kube-proxy spreads every caller over every api pod). `PreferSameNode` keeps each node's in-cluster callers (the supervisor, the DNS/DHCP agents, the frontend's `/api` proxy) on the api pod on their own node while it is ready, so a lost node's api pod cannot hold their requests. The appliance sets it (firstboot's `spatium-control` values and the supervisor's HelmChartConfig), where every control-plane node runs one api pod. Elsewhere it pins a node's callers to the one api pod on that node, which can leave the others idle and the HPA reacting late. Rendered on Kubernetes 1.34+ |
@@ -385,11 +386,16 @@ subcharts verbatim — any option those charts accept works here. See:
 | `dnsAgents.enabled` | `false` |  |
 | `dnsAgents.image.repository` | `ghcr.io/spatiumnorth/dns-bind9` | Default image (BIND9 flavor) |
 | `dnsAgents.flavors.powerdns.repository` | `ghcr.io/spatiumnorth/dns-powerdns` | Per-flavor image override (issue #127) |
+| `dnsAgents.readinessProbe` / `livenessProbe` / `startupProbe` | exec `spatium-dns-ready ready` / tcp :53 / exec `spatium-dns-ready startup` | #5596: startup (strict) and readiness (lenient: any reply but SERVFAIL / REFUSED, so a runtime RPZ reload does not flip it) need the agent's `.ready` marker (this boot's first apply; BIND9 also waits for the RPZ policy zones) AND a correct reply from the daemon. Each takes `periodSeconds` / `failureThreshold` / `timeoutSeconds` (liveness also `initialDelaySeconds`), per server under `servers[].<probe>` |
+| `dnsAgents.preStopSleepSeconds` | `25` | #5596: sleep before SIGTERM while Service endpoint removal propagates; `0` disables. Sized for MetalLB BGP (route withdrawal measured at about 20 s): slower BGP convergence needs more, L2 mode far less. Per server: `servers[].preStopSleepSeconds` |
+| `dnsAgents.terminationGracePeriodSeconds` | `60` | #5596: hard cap on shutdown. On SIGTERM the agent exits at once without stopping the daemon, which keeps answering until the container is torn down. Per server too |
+| `dnsAgents.minReadySeconds` | `15` | #5596: a rolling update holds on each new pod this long before replacing the next. Per server too |
+| `dnsAgents.servers[].resources` (CPU) | requests 100m, limit 500m | #5596: with a large RPZ a low CPU limit stalls named during RPZ updates (300m: freezes of 4-27 s; 1 CPU: none). Give DNS agents at least 1 CPU, or no CPU limit |
 | `dnsAgents.flavors.technitium.repository` | `ghcr.io/spatiumnorth/dns-technitium` | Per-flavor image override |
 | `dnsAgents.agentKey.existingSecret` | `""` | Carries `DNS_AGENT_KEY` (shared between flavors). Unset (and no `value`) = the chart generates `<fullname>-agent-keys` once and keeps it across upgrades (#4648); the api and worker always get the key, so appliance agent nodes can join with no in-cluster agents |
 | `dnsAgents.prefixWithFullname` | `false` | #3209 — name the StatefulSet and Services `<fullname>-dns-<flavor>-<name>` instead of `dns-<flavor>-<name>`. Flipping it on a live install recreates the StatefulSet with new PVCs; see [upgrade note](#agent-object-names-3209) |
 | `dnsAgents.storageClass` | `""` | #3206 — StorageClass of both claims (`agent-state`, `dns-state`); unset = cluster default. Per server: `servers[].storageClass`. Setting it on an existing install needs a one-off step: [see below](#adopting-storageclass-on-an-existing-install) |
-| `dnsAgents.servers` | `[]` | One entry → one StatefulSet + Services. `flavor: bind9` (default), `powerdns`, or `technitium` |
+| `dnsAgents.servers` | `[]` | One entry → one StatefulSet + Services. `flavor: bind9` (default), `powerdns`, or `technitium`. `replicas: N` (#4175, default 1) runs N agents from the entry, each registering as its own server; with `requiredAntiAffinity`, `topologySpreadConstraints`, `podDisruptionBudget` (replicas > 1 only) and `groupLabel`. See `docs/deployment/KUBERNETES.md` section 3. DHCP entries accept `replicas: 1` only |
 | `dhcpAgents.enabled` | `false` |  |
 | `dhcpAgents.image.repository` | `ghcr.io/spatiumnorth/dhcp-kea` |  |
 | `dhcpAgents.agentKey.existingSecret` | `""` | Carries `SPATIUM_AGENT_KEY`; unset = chart-generated, as for `dnsAgents.agentKey.existingSecret` (#4648) |

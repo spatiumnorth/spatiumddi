@@ -23,6 +23,593 @@ the formatter handles the rest.
 
 ---
 
+## 1.1.0 — 2026-12-18
+
+SpatiumDDI 1.1.0, the first minor release on 1.0. It adds tenants
+that own IP spaces and confine their users to them (off by default),
+per-subnet capacity forecasting, IPAM holds for future projects,
+scheduled DNS record changes, and icons for addresses and records.
+New integrations and importers: a read-only VMware vSphere mirror, a
+phpIPAM importer, and a read-only live mirror of an Infoblox estate
+for cutover rehearsal (the importer is on by default, the
+others are off). On the appliance it adds management of extra
+network interfaces, per-disk SMART health, and TLS for the
+supervisor's control-plane traffic. DNS gains more BIND9 options, per-secondary
+zone health and DNS view forwarders; DHCP gains Kea 3.2, option 43
+vendor presets and a DISCOVER flood alert. It also carries a large
+number of fixes and accessibility changes, listed below, and adds
+database migrations.
+
+### Upgrading
+
+- **Take a Full backup before upgrading** and copy the archive off
+  the appliance, as for every release.
+- **This release adds 26 Alembic migrations over 1.0.3**, so the upgrade's migrate step has work to do, and a
+  rollback to 1.0.x needs the pre-upgrade snapshot put-back
+  described in "Rolling back" in `docs/deployment/APPLIANCE.md`.
+
+### Known issues
+
+- **A long Infoblox mirror pull can be started a second time
+  (#5800).** With the DDI mirror module on (it is off by default), a
+  pull that runs longer than 30 s can be restarted by the next
+  sweep, and the duplicate pulls can delay other worker jobs by up
+  to 46 s on a small appliance. Nothing is lost, and DNS and DHCP
+  keep serving. Fixed in 1.1.1.
+- Smaller DDI mirror issues, also fixed in 1.1.1: disabled
+  Infoblox host and PTR records are mirrored as enabled (#5801),
+  fixed addresses still count as live when their subnet is in the
+  Trash (#5802), and renaming a target to an empty name gives a 500
+  error (#5803).
+- **Sync DNS can publish a view's record in every view after
+  Populate IPAM from DNS (#5826).** When Populate links an address
+  to a record that is scoped to one DNS view, in a zone that has no
+  view of its own, the subnet's Sync DNS then lists that record as
+  missing, and applying it adds a copy with no view, which every
+  view serving the zone then answers with. An AAAA record written in
+  a different spelling is listed as missing the same way. Until the
+  fix, do not apply Sync DNS's missing records for addresses Populate
+  linked to view-scoped records. Fix planned for 1.1.1.
+
+### Added
+
+- IP addresses and DNS records can carry an optional built-in icon (Material Design Icons), picked in the edit forms and in bulk edit, drawn first in the address table, the DNS record list and the IP detail header, with a per-user column toggle. With no explicit icon the server resolves one from the device class or IP role (addresses) or from the linked address (records); the shipped mapping is editable in Settings -> Icons. The API takes `icon` on the existing create, update and bulk-edit calls, returns `effective_icon` and `icon_source`, serves the names at `GET /api/v1/icons/catalog` and the mappings at `/api/v1/icons/defaults`, and the explicit icon round-trips through IPAM export and import. Copilot gains `find_icons` and `propose_set_icon`. (#5022)
+
+- DNS record changes can be scheduled: a record create (activate), update or delete (deactivate) held until a set UTC time, via `/dns/groups/{g}/zones/{z}/scheduled-changes` (list, edit, cancel). A beat task runs each due change once, through the normal record path and as the user who scheduled it, and audits both the scheduling and the result. A change fails rather than overwrite a record edited since it was scheduled, and moving its zone or record to the Trash cancels it for good. The Copilot gains `find_scheduled_dns_changes`. (#4830)
+
+- A read-only VMware vSphere integration (off by default, enable the `integrations.vsphere` module) mirrors powered-on VM guest addresses (read through VMware Tools) and ESXi hosts named by IP from vCenter 7.0 Update 2 or later into IPAM, over the vSphere Automation REST API. It fills subnets you already have, keeps a VM's rows while its VMware Tools is not running, deletes nothing after an incomplete read, and appears on both dashboard surfaces; the migration is `a7d3f9c1e268` (#4740)
+
+- Importable Grafana dashboards for SpatiumDDI: an Overview, plus DNS, DHCP and IPAM views, built on the Prometheus metrics `/metrics` exposes today and using a data-source variable so they import against any Prometheus. The Helm chart can render them as ConfigMaps for the Grafana sidecar (`grafanaDashboards.enabled`, default off) (#4739).
+
+- DHCP: a `dhcp_discover_flood` alert rule names a client MAC that sends DHCPDISCOVERs at a rate no real client does, or a relay forwarding DISCOVERs for many distinct MACs in a window, with the subnet and rate, while the pool still has free addresses. It reads per-source counts from a new opt-in DISCOVER watch on the DHCP agent (`DHCP_DISCOVER_WATCH_ENABLED=1`); older agents keep working and the rule simply has no data for them. The rule is seeded disabled, and the readings are also available at `GET /dhcp/servers/{id}/discover-sources` and through the `find_dhcp_discover_sources` copilot tool. (#4737)
+
+- One-shot phpIPAM importer. `POST /api/v1/ipam/import/phpipam/{test-connection,preview,commit}` reads a live phpIPAM instance through its REST API (app code, or user and password; TLS verified unless you opt out) and builds native rows: sections to spaces (a section whose subnets sit in several VRFs is split per VRF), VRFs, nested subnets to blocks and subnets, addresses with hostname, MAC, owner and state, VLANs, and custom fields as typed definitions. The preview writes nothing and lists conflicts and everything that will not map; commit is idempotent, defaults every conflict to skip, audits each row, stamps `import_source=phpipam`, and never writes into the Trash. Credentials are used for the one request and never stored. Behind the new default-on `ipam.import.phpipam` module, with Copilot preview and propose tools. (#4734)
+
+- Per-secondary DNS zone health. A BIND9 agent now reports, for each secondary or stub zone it holds, when the copy expires and is next due a refresh, and the SOA timers it runs on. A new Secondary health list on the server detail Zones tab, two read endpoints and a `find_dns_secondary_health` Copilot tool show whether each secondary is in sync, lagging, stale, failing or expiring, and two alert rules, `dns_secondary_transfer_failed` and `dns_secondary_zone_stale` (off by default), name the failing server and zone. Missed refreshes are estimated from the secondary's own timers, since BIND reports no transfer error. (#4732)
+
+- The Fleet view now shows per-disk SMART health and wear for each appliance: a disk-health chip on every node and a table in the node drilldown with the disk model and serial, SMART status, temperature, percentage of rated life used, reallocated and pending sectors, media errors and power-on hours. A host timer reads it hourly with `smartctl` (smartmontools is now in the appliance image) and the supervisor reports it; nothing leaves the node. Disks that hide SMART, such as a VM's virtual disk, show "not available" rather than healthy. Two new alert rules, **Appliance disk SMART failing** and **Appliance disk wear high** (default 90%), ship disabled, and the Copilot gains `find_appliance_disk_health`. (#4731)
+
+- Per-disk SMART and wear readings from appliances are now exported on `/metrics` as `spatiumddi_appliance_disk_*` gauges (SMART verdict, percentage used, temperature, power-on time, sector and media-error counts, spare capacity), readable with the `appliance` read permission; stale readings and revoked nodes drop out of the scrape (#4731).
+
+- Commercial DDI live mirror: a read-only, periodically refreshed copy of an Infoblox estate (networks, ranges, fixed addresses, host / A / PTR records, zones, views) kept in its own store, with a cutover-rehearsal view of what an import would create and what differs, source management with test connection, Copilot read tools and Integrations dashboard panels. Behind the new `migration.ddi_mirror` module (off by default); nothing is written to the source or to live IPAM / DNS / DHCP. BlueCat and EfficientIP are not supported yet. (#4729)
+
+- IPAM: a CIDR can be held for a future project with a reason, owner and expiry date (`/api/v1/ipam/holds`, a Holds panel on the block view, and `find_subnet_holds` / `propose_subnet_hold` for the copilot). A hold creates no subnet, placeholder addresses, reverse zone or DHCP scope. Subnet create, restore, allocate-next, resize, split and merge refuse held space, and a new `subnet_hold_expiring` alert rule fires as a hold nears its expiry. An expired hold keeps holding until it is released or converted to a subnet.
+
+- DHCP option 43 vendor presets: in a phone profile, "Add vendor preset..." takes a vendor (UniFi, Cisco WLC, Ruckus SmartZone / ZoneDirector) and the controller address(es), previews the encoded option 43 hex, and fills the option row and the option 60 match, instead of hand-encoding a raw `code:43` row. Also available over REST and to the Copilot (`find_dhcp_vendor_presets`). (#4490)
+
+- A nearly-full DHCP pool can now suggest free ranges to extend it or add beside it: `GET /dhcp/pools/{id}/expansion-suggestions` (and a lightbulb button on the pool row, and the `find_dhcp_pool_expansion` copilot tool) lists the ranges touching the pool first, then the largest other free runs, leaving out IPAM-allocated addresses, reservations, leases, other pools and the gateway, and flags addresses discovery has seen answering. It changes nothing; choosing a range opens the pool dialog pre-filled. IPv4 only. (#4489)
+
+- **Appliance: manage additional network interfaces (#4428).** From
+  Appliance, Fleet, the node, Network interfaces, and from the API:
+  static IPv4 / IPv6 addresses, 802.1Q VLAN sub-interfaces, static
+  routes (for example back to a DHCP relay's subnet), MTU and link
+  up/down. A change that could cut the node off (the primary interface,
+  overlapping subnets, a route covering the cluster's own addresses, a
+  default route) is refused with the reason. An applied change that
+  leaves the node unable to reach the control plane is rolled back by
+  the node itself and reported as `reverted`. The copilot gains
+  `find_appliance_network_interfaces` (on) and
+  `propose_appliance_network_interfaces` (off by default).
+
+- **Appliance network interfaces: reboots, busy runs, unchanged
+  interfaces and DHCP sockets (#4428).** A reboot inside the confirm
+  window now always reverts the change: the window remembers which boot
+  armed it, a confirmation from a later boot does not count, and the node
+  reports `reverted` with the reason. A change saved while another run
+  holds the node's lock is no longer left waiting: the run waits for the
+  lock, and the node's periodic check applies anything still waiting,
+  including right after boot. Applying a change only brings up the
+  interfaces whose configuration changed (or that are down), so the
+  others no longer drop a packet. The overall apply state reads `pending`
+  while the current set has not been applied. The DHCP agent now watches
+  the addresses on the interfaces Kea serves and has Kea re-open its
+  sockets when they change, so a scope on an interface or VLAN added or
+  re-addressed after Kea last loaded its configuration starts answering
+  without another DHCP change.
+
+- Multi-tenancy phase 1: a tenant owns IP spaces, and groups bound to it confine their members to those spaces on every IPAM page, search, export and Copilot tool. Other tenants' rows are simply absent (a guessed id reads not found), routes that are not tenant-aware are refused to tenant users, and an install with no tenants behaves as before. Administration gains a Tenants page; API tokens can be pinned to a tenant. (#4263)
+
+- Logs → DNS Queries now shows how a query was answered. The details modal has an "Answered by" row and the filter bar an "Answered by" filter (authoritative, cache, forwarded, recursion, not reported). PowerDNS Authoritative reports it per query (packet-cache hit, or an answer from its own zones: a non-empty answer on 4.9, a packet-cache miss on 5.0). The CSV and JSON Lines exports carry `answer_source` and `answer_upstream` columns. BIND9's query log carries no such signal, so its rows read "not reported" rather than a guess; upstream attribution for forwarded queries needs dnstap (#3580).
+
+- **DNS query details: block or allow the name, and see who asked
+  (#4250).** The details modal on Logs → DNS Queries gains **Block
+  domain…** (an exact or wildcard entry for the name or a parent, on a
+  manual blocking list that applies to the row's server group or view,
+  with an Undo) and, when the name is already blocked, **Allow
+  domain…** (an exception, or removing a hand-made exact entry, with an
+  Undo). A "Blocked by" line names the list and entry. A Client panel
+  shows the IPAM address and the active DHCP lease for the client, each
+  only if you may read it. A **More** menu opens the zone that serves the
+  name, opens dig or whois on the Tools page with the form filled in
+  (never run for you), and copies the qname, the client address or a link
+  to the filter. Ask AI is in the footer. **Block client** is listed but
+  disabled with the reason: nothing at the DNS level blocks one client
+  yet. Each disabled control says which permission or condition is
+  missing. New `GET /dns/blocklists/match` (and the
+  `find_blocklist_matches` Copilot tool) answers "which lists cover this
+  name, and is it blocked here?"; it is also the missing "Test a domain"
+  lookup.
+
+- Helm chart: a DNS agent entry in `dnsAgents.servers[]` takes `replicas: N` to run N agents from one StatefulSet, each registering as its own server, rolled one at a time. New per-entry knobs `requiredAntiAffinity`, `topologySpreadConstraints`, `podDisruptionBudget` and `groupLabel` (also on DHCP entries, which stay at one replica because Kea HA needs exactly two explicit peers). `replicas` defaults to 1 and renders exactly what earlier releases did.
+
+- **Logs → DNS Queries: a View filter and an export (#4170, #4171).**
+  The filter bar gains a View select listing the server group's
+  configured views (including ones with no traffic yet), and a chip
+  naming the active view whether it came from the select or the "By
+  view" card. A new Export CSV / Export JSONL control downloads exactly
+  the rows the current filters select, through
+  `GET /api/v1/logs/dns-queries/export.csv` and `.jsonl`. The file is
+  streamed, capped at 100,000 newest rows (`X-Export-Truncated: true`
+  and a note on the page when capped), has spreadsheet-formula cells
+  quoted, and each export writes an audit row recording the filter. The
+  copilot's `find_dns_queries` tool also takes a `view`.
+
+- The Helm chart now carries Artifact Hub metadata (license, links, image list generated from `.github/images.json`, prerelease flag, release-notes link), and the release workflow pushes `artifacthub-repo.yml` to the chart's OCI repository once a maintainer has registered it. README and the Kubernetes guide gain an Artifact Hub badge.
+
+- E911: the lookup trail (who asked where a device is, and what they were told) can now be read. `GET /api/v1/e911/resolution-log` (filterable by identity, time, caller, outcome and ERL, paginated) and a CSV export, a **Trail** tab on the E911 page, and default-off `find_e911_resolutions` / `count_e911_resolutions` copilot tools. It sits behind a new `e911_resolution_log` permission that no builtin role holds (a superadmin, or a grant naming `e911_resolution_log` itself, reads it; a wildcard `read *` such as the Viewer role does not, since the trail is per-call location history), separate from `e911_location`, and every read is written to the audit log.
+
+- DNS group Options tab now edits `also-notify`, `allow-notify`, `allow-query-cache` and `blackhole`, and has a trust-anchor editor (add / delete) next to the DNSSEC validation mode; fields a PowerDNS or Technitium group cannot apply are disabled with the reason.
+
+- BIND9 secondary and stub zones can now name a TSIG key and a TLS hostname per primary (`master_options`, rendered `primaries { ip port 853 key "k" tls … }`), so SpatiumDDI can be a secondary of a primary that requires TSIG (a Windows DC, an Infoblox grid) or serves zone transfers over TLS (XoT). A group option, `allow_transfer_tls_only`, renders `allow-transfer transport tls` to serve transfers over TLS through the DoT listener. Both are default-off, BIND9 only, optional on the wire so older agents keep rendering plain transfers, and exposed in the zone and group-options dialogs and the Copilot's zone and encrypted-transport reads. (#3568)
+
+- DNS server groups gain BIND9 `recursive-clients` and serve-stale (`stale-answer-enable`, `stale-answer-ttl`, `max-stale-ttl`) options, editable on the group Options tab and through the API and the copilot's settings read tool; PowerDNS and Technitium groups refuse them (#3567).
+
+- **DNS views can have their own default forwarders (#3523).** A view now takes `forwarders`, a `forward` policy and, for DNS over TLS, a certificate name, rendered inside its `view {}` block so the clients it matches resolve through their own upstream (a guest VLAN through a filtering resolver, staff through the internal one). A view that sets none keeps the group's, so existing configs are unchanged. The view editor has a Forwarders section with the resolver presets; the same checks as the group's apply (one certificate name per forwarder set, no encrypted-only upstream over plain DNS). BIND9 groups only: a group that also holds PowerDNS, Technitium or Windows DNS refuses it.
+
+- The appliance installer can put `/var` on a separate disk: the OS disk keeps the boot partition, STATE and both A/B slots, and a second disk of at least 20 GiB holds `/var`; the OS disk then needs only 20 GiB instead of 32 (opt-in; picker question and `var_disk:` preseed key, refused with a RAID1 mirror, the OS disk, an undersized or in-use disk). "Keep /var and STATE" works on a split install. (#3311)
+
+- Backup destination: a git repository. Each run commits the archive under its timestamped name and pushes it, over an HTTPS token or an SSH deploy key with a pinned host key; Test connection pushes to a scratch branch (an empty commit on the real branch for a brand-new empty repository), retention removes old archives in a new commit, and a failed push fails the run with a scrubbed error (#3211)
+
+- **Populate IPAM from existing DNS records (#2251).** A "Populate
+  from DNS" button on a space, block or subnet previews and then
+  creates IPAM addresses from A / AAAA records already in DNS, and
+  links each to its record, so adopting a Windows DNS estate no longer
+  starts with an empty IPAM. It writes no DNS: nothing is created,
+  changed or re-published, and the next Sync DNS reads the pair as in
+  sync. Conflicts are shown and never overwritten, DDNS-registered
+  records are skipped unless you choose otherwise, and a re-run is a
+  no-op. REST `POST /ipam/import/dns/{preview,commit}`; MCP
+  `preview_populate_ipam_from_dns` and an approval-gated
+  `propose_populate_ipam_from_dns`. The Windows Path B pull now keeps
+  the record's aging timestamp (dynamic vs static).
+
+- A record template can be applied to a zone that already exists: Data > Apply template on the zone page (or `POST .../zones/{id}/apply-template/preview` and `.../apply-template`). The preview classifies every record as add, already present, conflict (a CNAME clash, or a second SPF / DMARC / MTA-STS / TLS-RPT record at a name that has one) or unsupported by the group's DNS servers, and writes nothing; apply writes only the new records through the normal record path, as one audited operation, and applying again adds nothing twice. It needs write on DNS records. The catalog gains CAA, MTA-STS and TLS-RPT templates, each with a version and an RFC source, and the Copilot gets read-only `find_zone_templates` and `preview_zone_template` tools. (#2183)
+
+- `POST /api/v1/presence` looks up device presence for up to 500 MAC addresses at once, in any common format. Each MAC reports whether it is present (an active lease plus recent activity within a configurable window), its lease IP, hostname and expiry, the freshest activity signal, a randomized-MAC flag, and how stale polled Windows DHCP data can be. Results only cover subnets the caller may read, and anything in the Trash is never reported. The Operator Copilot has the same lookup as `find_device_presence`. (#2147)
+
+- `/metrics` now carries DNS, DHCP and IPAM business series: per-subnet allocated, total and utilization percent; per-DHCP-scope active leases (distinct addresses, so a Kea HA pair counts once) and enabled state; dynamic-pool occupancy; DNS and DHCP server up and config-apply state; the DNS query rate and RPZ blocks; DHCP socket drops; and open alerts by severity. Subnet and scope numbers come from the same collectors as the InfluxDB export. They are cached for 15 s, capped at 10,000 series per family, and served only on an authenticated scrape: the scrape token reads all of them, an API token only the families its owner may read through the API. They are omitted when `PROMETHEUS_METRICS_REQUIRE_AUTH=false`, and `PROMETHEUS_BUSINESS_METRICS_ENABLED=false` turns them off.
+
+- **Webhooks publish `alert.fired` and `alert.resolved` (#2145).**
+  Alert transitions are now typed, HMAC-signed webhook events with a
+  versioned JSON body (rule, severity, subject, fired / resolved
+  timestamps, a link to the Alerts page, and the alert event id to
+  dedupe on). They go through the same outbox, retry and dead-letter
+  path as other event types and are selectable per subscription.
+  Alert forwarding is unchanged.
+
+- `GET /api/v1/summary`: one read-only snapshot of platform health, IPAM, DNS, DHCP, alerts and new-device counts for external pollers such as Home Assistant, in a constant number of queries. A section the caller may not read comes back `null` with the reason in `withheld`, and a token bound to specific subnets or zones gets no whole-estate counts. The same data is the `get_platform_summary` Copilot tool.
+
+- **Re-provision a dynamic lease to a static address (#1287).** A
+  device that took a dynamic lease can be moved to a permanent
+  reservation in the scope's static range from the DHCP lease list
+  or a lease-mirror IPAM row: the preview picks the first free
+  address in the scope's reserved pools (or outside every dynamic
+  pool), lists the DNS and IPAM changes, and the commit creates the
+  reservation with A + PTR under the new name. A live old lease is
+  left for the server to NAK at renewal; a dead one is removed with a
+  Kea `lease4_del`. REST endpoints plus copilot preview / propose
+  tools; Kea and IPv4 only for now.
+  Based on the work of stefanriegel in #1649.
+  A deleted lease's memfile record (`valid_lifetime` 0) is shipped
+  flagged `deleted`: it never re-creates the lease and never rewrites
+  a listed lease's start or end time.
+
+- Release container images (including the `-ubi` variants) and the Helm chart are now signed keylessly with cosign, each image also carries a signed SPDX SBOM and a build-provenance attestation, and signing happens before `:latest` moves. The new "Verifying a release" page gives the exact `cosign verify` and `gh attestation verify` commands. The appliance ISO and slot image are not covered yet. (#1251)
+
+- Capacity forecasting: each subnet's utilization history now projects when it will be full. A "full in N d" caption sits beside the utilization bar in the subnet tables, the Trend tab states the projected date, `GET /api/v1/ipam/subnets/capacity-forecast` returns the forecasts, a new `subnet_capacity_forecast` alert rule fires when a subnet will fill within a set number of days, and the Copilot gets a `find_subnet_forecasts` tool. No forecast is shown for a flat or falling trend, under 14 days of history, or a prefix excluded from utilization. (#43)
+
+### Changed
+
+- The web frontend image and the appliance's agent landing page now run nginx 1.31.11 (was 1.31.10), the release that carries nginx.org's fixes published on 15 December 2026 (#5659).
+
+- **Docs: eight passages now match what 1.0.2 does.** The README, appliance install guide and Getting Started describe each sign-in path as it is (appliance: the installer's web UI password, no forced change; Compose and Helm: `admin` / `admin` with a forced change; Codespaces demo: `admin` / `admin`), the Compose quick start sets `DHCP_AGENT_KEY` with `DNS_AGENT_KEY`, the README's Network & Host list names what the tab shows and points to Fleet and Firewall, its tag-filter and typeahead notes exclude customers, sites, providers and pools, its error-viewer note describes the 24-hour Suppress, the supervisor watchdog section drops the host script and timer the appliance does not ship, and the ACME.md DNS-01 notes say an enabled server (not a primary flag) is needed and that a subdomain mismatch is a 400 (#5528).
+
+- Docs: `IPAM.md`, `INTEGRATIONS.md` and `REVERSE_PROXY.md` now match the shipped behaviour for space and block delete (soft by default), overlap answers (`409`), the IPv6 next-IP preview and an explicit `sequential` strategy, range-import formats, the new-device-watch module id, the multicast table name, the Kubernetes ClusterRole and the AI chat timeout (#5386).
+
+- Backend Python dependencies refreshed: httpx 0.29.0, openai 3.60.0, anthropic 2.14.0, boto3 and botocore 1.44.12, azure-mgmt-network 33.2.0, reportlab 5.1.2, pyotp 2.12.2, and the types-paramiko and types-croniter stubs. `packaging` stays at 26.3 because kombu pins it. (#5109)
+
+- Frontend build tooling refreshed: vite 8.4.0 and @types/node 22.20.7. (#5104)
+
+- On a multi-node appliance control plane, the supervisor's heartbeat to the api now uses TLS. The api pod gains a `tls-proxy` sidecar that serves the web UI certificate on port 8443 (`api.tlsListener`, on for every appliance), and the supervisor verifies it against the certificate it already pins; rotation follows the existing signed pin set, with no new CA. There is no flag day: older supervisors keep using http on 8000, and a new supervisor whose node-local api pod has not been upgraded yet stays on node-local http until its first TLS heartbeat succeeds, after which it never downgrades. See "Node-local api traffic" in `docs/deployment/APPLIANCE.md`. The frontend's `/api` proxy, the worker, beat and the role agents are not covered yet (#4019). (#4430)
+
+- `APPLIANCE_UNSIGNED_REGISTER_ALLOWED` now defaults to `never`: an existing appliance must register with a signature from its own key, and an unsigned re-registration is refused even from a supervisor older than 1.0.1. Before the control plane moves to 1.1.0, upgrade every appliance still on a supervisor older than 1.0.1 to 1.0.1 or later, or delete its Fleet row and pair it again, or set `APPLIANCE_UNSIGNED_REGISTER_ALLOWED=legacy` for the upgrade window (#4352).
+
+- Documented blocklist memory for the other DNS drivers: PowerDNS (Authoritative) applies no blocklists, so there is nothing to size, and Technitium costs about 1.9 kB per blocked name with no per-view multiplier, measured on 15.6.2 with the same lists as the BIND9 figures. The memory warning stays BIND9-only. (#4277)
+
+- The frontend build image and CI now use Node 24 LTS (`node:24.22.2-alpine`, `setup-node` 24.22.2) instead of Node 22; Node 22 leaves maintenance in April 2027 (#2236).
+
+- Frontend lint toolchain moved to ESLint 10 (with `@eslint/js` 10, `eslint-plugin-react-hooks` 7, `eslint-plugin-react-refresh` 0.5 and `globals` 17); the new React-Compiler-oriented hooks rules are switched off pending a component-restructuring pass, and two swallowed-error rethrows now keep their cause (#2233)
+
+- **PodDisruptionBudgets and container security contexts (#1250).** The
+  Helm chart and `k8s/base/` now give the api, worker and frontend a
+  PodDisruptionBudget (`maxUnavailable: 1`, rendered only while more than
+  one pod can run, so it never blocks a drain). Beat and the migrate Job
+  run non-root with no privilege escalation and every capability
+  dropped; the api and worker run non-root with the capability set
+  narrowed to `NET_RAW` and `NET_BIND_SERVICE`, keeping nmap and tcpdump
+  working and Pod Security `baseline` admitting the pods. The frontend,
+  Kea and BIND9 are unchanged. OpenShift's uid assignment is untouched.
+
+- The DHCP config bundle is now built once in the worker and stored, and the agent long-poll serves the stored bundle instead of rebuilding it on the API for every agent on every wake. The agent wire format and ETags are unchanged. A bundle is re-rendered when its inputs change and at least every 15 seconds; if the worker has not produced one within five seconds, the poll builds it inline as before. (#1111)
+
+### Fixed
+
+- A mirrored appliance that has had a slot upgrade boots from its second disk again when the first is gone. The slot image's `/etc/fstab` lacked the `nofail` the installer puts on the `/boot/efi` line, so after an upgrade every start without the first disk waited 90 seconds and then entered emergency mode, sometimes for good. An appliance gets the fix with the next image it upgrades to; nothing on disk needs repairing (#5712).
+
+- Appliance: rolling back from 1.1.0 to 1.0.3 with MetalLB in BGP mode no longer leaves the control-plane VIP dead. Once a switch to a release that predates `frrk8s.external` is accepted (the slot rollback, or a Boot once / default-slot change in Fleet, held until the node actually reboots even after the slot change has landed in grub), the supervisor writes `external: false` into the MetalLB values and stops re-writing `true` until the reboot, so the older chart installs. Between the switch and the reboot MetalLB's own BGP speaker keeps an IPv4 VIP announced; an IPv6 VIP is not announced in that window (#5702). Two other ways back, Fleet's "Schedule OS upgrade" with an older image and an upgrade trial that reverts on its own, have no hold yet: use the manual way round in the appliance manual's rollback section (#5708).
+
+- DNS scheduled changes: of several changes scheduled for one record only the first ran, because the earlier scheduled change counted as an edit to the record and the later ones failed. They now run in order, each picking up from the record the one before left; an edit by a person in between still stops them (#5680).
+
+- OPNsense 26.7 interfaces now mirror: that release reports addresses as `"ipaddr": "10.251.0.1/24"` with no `subnetbits`, which the mirror used to drop, so no interface or subnet was ever created. The prefix is now read from `ipaddr` (IPv4 and IPv6) and the bare host address is recorded; an explicit `subnetbits` still takes precedence (#5678).
+
+- The IPAM address list now shows a hostname in the case it was typed, followed by its zone (`WEB01.example.com`), as the Edit dialog does. It used to show the address's lower-cased DNS name; DNS records stay lower-cased. ([#5675](https://github.com/spatiumnorth/spatiumddi/issues/5675))
+
+- Appliances on the hardened firewall base no longer report the legacy LAN-wide k3s rule (the detector matched the removed rule's text inside a `#` comment), so enabling firewall enforcement no longer needs the override and the conformity check stops failing hardened nodes (#5645).
+
+- A permanent subnet delete (and a subnet resize, split or merge) no longer queues a DHCP `apply_config` op on top of the config change; the Kea agent used to re-write and re-apply the unchanged config about once a second until the op was acked at its next periodic report, up to 23 s (#5627).
+
+- BIND9: a server group with recursion turned off now renders `recursion no;` in every view, including the views synthesized for geo steering and the match-any catch-all. Previously only the options block was switched off, and a view that kept its own recursion flag on answered recursive queries for any client allowed to query it. The agent applies the same rule to a bundle from an older control plane. Groups with recursion on render as before.
+
+- IPAM export and import ([#5617](https://github.com/spatiumnorth/spatiumddi/issues/5617), [#5616](https://github.com/spatiumnorth/spatiumddi/issues/5616)): a custom field named like a built-in column, such as `tags`, no longer overwrites that column in the CSV and XLSX exports (it is written as `cf:tags`, and the import reads that back as the custom field), so a round trip keeps both the real tags and the custom field. A file whose header names a column twice is now named in the import preview and refused at commit instead of silently reading the last one. A subnets file whose tags cell is not a JSON object is reported in the preview, as the address import already did, instead of only at commit.
+
+- A forced permanent delete of a subnet now writes a `delete dhcp_scope` audit row for every live DHCP scope it takes with it, naming the scope, its subnet and how many pools, reservations and leases went too, and wakes the scopes' DHCP groups so their agents converge at once. Before, only the subnet's own row was written ([#5614](https://github.com/spatiumnorth/spatiumddi/issues/5614)).
+
+- A Technitium server's blocked and allowed sets are no longer flushed and re-imported on every change, which let blocked names resolve until the last import chunk landed. The agent now imports the new names first and then deletes the stale ones, so the set is never emptied; an unchanged set still makes no calls, and a failed import leaves the previous names in place. (#5597)
+
+- DNS agent pods are no longer Ready while the daemon still fails queries. The agent clears its `.ready` marker at every start and stamps it only after that boot's first successful apply; for BIND9 it also waits until a recursive query for a built-in `health.spatium.invalid` zone answers, which happens only once the blocklist (RPZ) zones have loaded. A new `spatium-dns-ready` script in every DNS agent image requires the marker and a correct reply, read from dig's status line. It has two modes: `startup` (strict; used by the charts' startup probes) and `ready` (lenient, any reply but SERVFAIL or REFUSED; used by the readiness probes and the image HEALTHCHECKs, so a runtime blocklist reload does not flip a Ready pod). An NXDOMAIN for the health name counts as serving. With BIND9 views, the agent mints one TSIG key per view (`spatium-health-<n>`, under `<state>/health-keys/`) that selects exactly that view, so match-clients that exclude loopback cannot hide a view: the startup check and the agent's serving wait ask every view, and the readiness check asks the first. If the first serving check times out, the agent keeps retrying it every second, so a pod serving from its cache with the control plane down still becomes Ready. The probe's own queries are kept out of the query log. On SIGTERM the agent now exits at once (finishing only an apply already in progress, so the fallback cache is never half-written) and leaves the DNS daemon running: the daemon stops answering within a fraction of a second of a stop request, but the pod stays the Service endpoint until the container exits, so stopping it lost queries on every restart (zones are re-rendered from the bundle and DDNS journals survive the container teardown). With a large blocklist, give DNS agents at least 1 CPU or no CPU limit: a 300m limit stalled named for 4-27 s during blocklist updates. New chart values: `dnsAgents.readinessProbe`, `dnsAgents.livenessProbe`, `dnsAgents.preStopSleepSeconds` (25, 0 disables; sized for MetalLB BGP), `dnsAgents.terminationGracePeriodSeconds` (60) and `dnsAgents.minReadySeconds` (15), each overridable per server, and the matching `dns.*` keys in the appliance chart. ([#5596](https://github.com/spatiumnorth/spatiumddi/issues/5596)) The chart's exec probes fall back to the previous `.ready` marker plus a `dig` check when `spatium-dns-ready` is missing, so a pod on an agent image older than the chart (a pinned image tag, a mixed rollout) still becomes Ready.
+
+- Demoting both non-seed members of a three-member control plane at once no longer risks the control plane losing etcd quorum for about 90 seconds. When the two members' etcd removals collided and one was dropped, the leaving node stopped k3s while its etcd member still voted; it now proposes the removal again, for up to 60 seconds with k3s still running, and only then stops k3s and lets the survivor confirm. (#5594)
+
+- The appliance supervisor now re-reads its rotated service-account token. It read the token once at start, so after the kubelet rotated the projected file every Kubernetes API call returned 401 until the supervisor pod restarted. The token is re-read at least every 60 seconds, and a 401 triggers one immediate re-read and a single retry (#5587).
+
+- The DHCP agent reloads Kea only when an IPv4 address on a served interface changes. A pod veth (no IPv4 address) appearing or disappearing with Kea's interfaces set to `*` no longer triggers a config reload, which restarted HA on hot-standby pairs and paused DHCP for a few seconds per pod start or stop (#5585). A second IPv4 address added to or removed from a served NIC is noticed and reloads Kea, so it gets (or loses) its socket (#5072).
+
+- A restore drill's scratch database could be dropped by the orphan reaper on another worker in the moment between its creation and the drill connecting to it, failing the drill; scratch databases now carry their creation time and are left alone for five minutes.
+
+- **A demoted node leaves only after the database's primary has moved
+  (#5582).** A demote wakes the leaving nodes, so they stopped their k3s
+  within a second, while CloudNativePG was still moving the primary off them.
+  Sign-in then stayed away for one and a half to two minutes. Every leaving
+  node now waits until the primary runs on a node that stays. If it cannot
+  move, the node leaves anyway after about 90 seconds.
+
+- The OPNsense integration no longer fails the whole sync on OPNsense 26.7 when the firewall has no VLANs. 26.7 reports an empty VLAN set as an empty list rather than an empty object, which was mistaken for a degraded read (#5575).
+
+- Appliance firewall: once a refused `firewall_extra` line was removed, the node kept reporting `error:dry-run-post` forever, because the restored drop-in already matched the applied hash and nothing re-applied it. The supervisor now re-applies once when the hash matches but the runner's last status is not `ok`, with enforcement on or off, and does not retry a failing apply in a loop. (#5533)
+
+- Editing a customer, provider, circuit, ASN, alert rule, conformity policy or site now refuses an over-long text value with a 422 naming the field, as creating one does, instead of the nameless "A supplied value cannot be stored as sent."; a site save reports "A sibling site with this code already exists" only for a real code clash (#5527).
+
+- Editing a DHCP pool through the API now holds `pool_type` to the same rule as creating one: a type outside dynamic / excluded / reserved / pd is refused with a 422 naming the field, and the wrong case ("Dynamic") is accepted as the type it names on both. Before, the edit stored it and the pool silently left the Kea config (or was pushed to Windows as an exclusion, or dropped on a FortiGate). A migration folds already-stored mis-cased or empty types back, and Windows refuses to push a pool of an unknown type (#5526).
+
+- DNS query details: the Client panel no longer says "Not in IPAM" to a user without read on subnets (the address search hides those subnets), and the Block dialog reads "Clients served by the whole group <name>" (#5524)
+
+- The audit log no longer shows `revoked_session_id` as `[redacted]` on `session.refresh_reuse_detected` and `session.revoke` rows: a session id (a UUID) is an identifier, not a credential, so it is shown; tokens, cookies and any non-UUID value under a `*session_id` key stay redacted (#5522).
+
+- Populate from DNS: the "outside every subnet" figure now counts records like the rest of the counts line, instead of the networks they were grouped into, and the API's `outside_total` agrees (#5521).
+
+- OIDC sign-in no longer fails with "The token is not yet valid" when the appliance's clock trails the identity provider's by a few seconds; the ID token's `iat` / `nbf` / `exp` checks now allow 60 s of clock skew (#5519).
+
+- An expired DHCP lease keeps the host name it was last seen with, instead of losing it when Kea reclaims the lease with an empty host name (#5510).
+
+- `frontend/package-lock.json` was out of step with `package.json` since the npm refresh in #5448 (`npm ci` on node 22 failed with `Missing: picomatch@4.0.7`), and CI's lockfile guard stayed green because it ran under npm 11, which tolerates that skew; the lock is repaired and the guard now runs under npm 10 (#5505)
+
+- Restoring a DHCP scope from Trash while the group already has a live scope on the same subnet now names that scope (its name, or its id, and the subnet) instead of a generic refusal (#5504).
+
+- Appliance: the install-time admin SSH key now reaches Settings, where it can be seen and removed. The host runner leaves the captured key group-readable for the supervisor, the supervisor acknowledges the import with a marker the runner consumes (it cannot delete the root-owned file itself), so a key removed in Settings is not imported again; unreadable-file and acknowledgement failures are logged, and the import's audit entry shows the key fingerprint.
+
+- The SSH key chosen at install time is no longer dropped the first time the appliance SSH settings are saved: the host hands the install-time keys to the control plane, which adds them to the SSH settings once (audited), and a key later removed from the settings stays removed.
+
+- The appliance `firewall_extra` check now rejects what `nft` refuses (ports outside 1-65535, invalid or hostname addresses, wrong address family, unbalanced braces or quotes) and checks text after a `comment "..."` value instead of ignoring it. The port-22 guard also covers `reject`, port ranges and sets that include 22, and the name `ssh`. A named set (`@name`) is refused too: nothing can declare one where these lines go, so nft refused the whole drop-in. A stored line `nft` refuses is left out of the rendered firewall instead of failing the apply on every heartbeat. ([#5478](https://github.com/spatiumnorth/spatiumddi/issues/5478))
+
+- Appliance firewall: fleet and appliance rules with protocol `icmp` / `icmpv6`, or `tcp` / `udp` with no ports, rendered text `nft` refuses, so every node the rule reached failed its firewall reload. They now render as `meta l4proto …` matches, the API refuses ports on icmp rules (and an address family the protocol can never match) with a 422, and the rule editor disables the ports box and the mismatched family for icmp.
+
+- The appliance firewall runner now keeps the previous role drop-in when a new rendered body is refused by the `nft` dry-run, instead of deleting it. A bad overlay rule or `firewall_extra` line is reported as a failed apply and the working rules stay in place across the next reboot or reload.
+
+- The Edit Zone dialog's DNSSEC card no longer pushes the "Sign zone" button past the dialog edge or squeezes its label: the card header now wraps and the buttons keep their label on one line (#5475).
+
+- Copy IP / Copy FQDN / Copy MAC (and the DNS record and zone menu Copy items) now copy on a console served over plain HTTP: the clipboard fallback mounts inside the open menu so focus stays on it, reports failure when it can't take focus, and the menu items tell the operator when a copy failed (#5471).
+
+- The dashboard Integrations panel no longer puts every enabled integration in one row; it caps at three columns (two on medium screens) and wraps, so headings, "view all" links and target rows stay readable (#5467).
+
+- **Technitium (agent-managed): a zone refused because a same-named zone was made by hand on the daemon is now created once that zone is deleted.** The refusal says to delete it in the Technitium console, but the delete changes nothing in the bundle, so SpatiumDDI's zone stayed uncreated until an unrelated change reached the group. The agent now notices the zone is gone and re-applies (#5460).
+
+- **Integrations dashboard lists an ordinary failed sync (#5437).**
+  "Recent reconciler errors" read only audit error rows, which a
+  sync that fails and returns never writes, so only crashes and the
+  DDI mirror appeared. It now also lists each enabled target of an
+  enabled integration whose last sync failed, once per target.
+
+- An HTTPS PUT backup destination's expanded archive list no longer says "No archives at this destination yet." after runs have written archives there; the archives route answers 409 for a kind that cannot list, and the row says SpatiumDDI cannot list the receiver and names the last archive it wrote. (#5435)
+
+- Moving an HTTPS PUT backup destination to a new Receiver URL (or a weaker transport) with Authentication `none` no longer holds Save for a credential the API drops anyway; the dialog now skips the re-ask, as the API already does.
+
+- Restoring an Exclude-secrets backup, from a file or from a backup destination, now warns before Apply that nobody can sign in afterwards (local passwords, sessions and API tokens are cleared) and requires an acknowledgement; the manifest preview returns a `secrets_excluded` flag, and the archive README and the Exclude secrets help text say the same.
+
+- PowerDNS: a LOC record whose size and precisions are the defaults (such as `37 23 30.900 N 121 59 19.000 W 7m`) is now served; the agent always sends all three values in the form PowerDNS accepts (#5432).
+
+- DNS: Edit Blocking List saves the list and its Applies to scope in one request (`PUT /api/v1/dns/blocklists/{id}/edit`), so a refused scope, such as a view another client deleted, no longer leaves the list's other changes stored. The separate list and assignments routes are unchanged.
+
+- A DNS pool created or edited through the API with a TCP health check and no target port is now refused with a 422, the same rule the Edit pool dialog applies; before, the pool was accepted and could never pass a check, so it never served its name. A health-check port outside 1-65535 is refused too (#5429).
+
+- New DNS Pool's zone picker and a new API token's "DNS zone to bind" now tell apart two zones of one name in two views of a group, labelling them "name (group / view)" as IPAM's zone selects do. (#5428)
+
+- Move zone to another server group now refuses (and the preview says so, naming the subnets) while IPAM subnets are bound to the zone, instead of leaving their reverse zones and PTRs in the old group and letting the next address create a duplicate reverse zone in the new one (#5427).
+
+- The Looking Glass route re-resolve sweep no longer loads every active route into memory at once: it walks them in bounded keyset batches and commits per batch, so a full-table peer (600k+ routes) no longer OOM-kills the shared worker container every five minutes. ([#5426](https://github.com/spatiumnorth/spatiumddi/issues/5426))
+
+- Conformity: built-in policies can now actually be cloned. A new `POST /conformity/policies/{id}/clone` and a Clone button on each policy row make an editable, disabled copy and open it for editing; the "clone first" advice in the Edit dialog and the API refusals no longer points at a control that did not exist.
+
+- Trash: a scope's Restore refused over a reservation MAC a live scope took meanwhile now names that scope and its reserved address, and a record's Restore refused over an identical record made meanwhile names the twin's value and id, each saying what to delete before restoring.
+
+- Restoring an IP address's DNS alias from the Trash is now refused with a 409 naming the record that took its name meanwhile, the same rule Add alias, Allocate IP and Next available apply, instead of bringing back a second record at the name without a word.
+
+- Retagging a VLAN now also updates the tag on subnets of that VLAN sitting in the Trash, so a restored subnet no longer comes back with the VLAN's old tag (#5416).
+
+- **More choices tell which option is chosen to a screen reader (#5410).**
+  New Subnet's Manual CIDR / Find by size, the Looking Glass Ping /
+  Traceroute tool, the block Allocation map's Band / Treemap, the Sites
+  Table / Tree view, the cluster Top pods CPU / Memory switch, the Overview
+  chart window (1h to 7d), and the filter chips on Network devices, ASNs and
+  Custom fields now report the chosen option (`aria-pressed`) instead of
+  showing it by colour alone.
+
+- The dashboard's Overview tab strip, DNS configuration import's source tabs and the IPAM template editor's sections are now tablists whose shown tab carries `aria-selected`, so a screen reader announces which tab is shown instead of nine identical buttons told apart only by colour (#5409).
+
+- On the sign-in page, keyboard focus no longer falls to the page body when a control removes itself: "Dismiss error" moves focus to the current form's first field (username, authenticator code or recovery code), and leaving the two-factor step through Sign out moves it to the username field (#5408).
+
+- Administration, AI providers: a refused Delete provider now says why in an announced error line ("it was not found, and may have been deleted" for a provider already gone, the server's reason otherwise), and the list is read again so a row that is already gone disappears (#5407).
+
+- The IPAM space tree, the Sites tree and the Subnet planner announced "press the space bar to pick up" on their draggable rows, but only a mouse could do it. The space bar and arrow keys now pick up, move and drop a row, and the screen-reader announcements name the subnet, block or site (for example "subnet 10.0.0.0/24 is over block 10.0.0.0/16") instead of internal ids. (#5406)
+
+- The IP space header no longer shows a user who cannot read VRFs the space's old freeform VRF name, RD and route targets as if they were its current VRF: a space linked to a VRF reads "VRF: linked, not shown", and a linked VRF with no RD shows no RD (#5398).
+
+- **DNS Blocklists sweep interval field was named after the master
+  switch (#5397).** The switch row's label pointed at the interval
+  input, so assistive tech announced the field with the switch's
+  words. Each control is now labelled by its own text.
+  The Copilot provider form's system-prompt override had the same
+  shape: its label wrapped the "Reset to default" button, so the
+  textarea's name included the button's words.
+
+- Wake Schedules no longer shows a "Next run" time for a disabled schedule: the schedule API, the saved-schedule target preview and the Copilot's Wake-on-LAN tools and proposals now return `next_run_at` as null while a schedule is disabled, the Copilot preview reports `would_fire: false` for it, and the table and detail view show "—" (#5395).
+
+- Blocking lists: the Allow-list caption, the stale-feed chip and the `dns_blocklist_feed_stale` alert no longer promise protection for a disabled list, a list applied to no group or view, or a feed that never refreshed, and a list applied only to a server group with no server now shows the "no server renders a blocklist" warning (#5394).
+
+- **Counts no longer run into the next word (#5393).** Conformity
+  framework cards read "0/6 policies enabled" again, and a DNS server's
+  Stats tab reads "1,234 queries in window.", where the noun had been
+  drawn against the word after it.
+- **The DNS server Stats and Logs tabs no longer state a fixed 24 h
+  query-log retention (#5393).** The retention is the
+  `log_retention_hours` setting (1 to 168 hours), so both lines now
+  point at Settings → Data Retention instead.
+
+- **Seven console notes no longer tell a read-only user to use a control
+  they are not offered (#5391).** The DNS Encrypted transports
+  certificate pointer, the FortiGate page's block-list feed note, the
+  Stale IPs intro, an address's Device profile and Reputation empty
+  lines, the "GitHub unreachable" release-check note and the appliance
+  Firewall logs note each said to upload a certificate, create a feed,
+  delete a row, run a scan, enable lists, turn the check off or turn on
+  enforcement. Each now keeps the instruction for a user who may follow
+  it and otherwise says who may (write permission on the certificate
+  store, a superadmin, write permission on the subnet, the address or
+  DNS blocklists, admin permission on the appliance). The Device
+  profile line no longer offers an ad-hoc scan on a network, broadcast,
+  orphan or lease-mirrored address, where the dialog draws no button
+  for anyone.
+
+- **Edit Custom Field no longer puts back a select field's choice another client added or removed while the dialog was open.** The Save re-reads the field and applies only the choices you added or removed onto what is stored, keeping the stored order. A Save that only reordered the choices is refused, with words, when someone else changed them meanwhile (#5390).
+
+- Edit IP Space, Edit IP Block and Edit Subnet no longer put back another client's change to the Additional Zones list when your Save added or removed a different zone: the Save re-reads the row and applies only the zones you added or removed onto the list stored now. If another client switched the DNS settings to inherited in the meantime, the Save says so and sends nothing (#5389).
+
+- **Edit Device Policy keeps a DHCP option or a device class another client changed while the dialog was open** ([#5388](https://github.com/spatiumnorth/spatiumddi/issues/5388)): the Save re-reads the policy and applies only the options and classes you changed onto what is stored now, instead of sending the whole map and list read at open. An option both of you changed refuses the Save with a message naming it.
+
+- DNS: Edit pool no longer puts back another client's change to a member's serving scope CIDRs or to the pool's expected status codes. The Save re-reads the pool and applies only the entries you added or removed onto what is stored now, and says so when the pool or the member is gone.
+
+- Settings → Data Retention and the docs no longer call the query / activity log and deleted-appliance prunes "nightly": both run hourly; the other windows are pruned daily (#5385).
+
+- Editing an integration target through the API (Docker, Kubernetes, Proxmox, Tailscale, UniFi, OPNsense, PAN-OS, FortiGate, Meraki, Cloud) is now held to the same minimum sync interval as creating one (30 s, Cloud 60 s); a lower value is refused with a 422 instead of being stored and swept on every beat tick (#5384).
+
+- Auth Providers: with no internal group, the Group mappings section no longer says Group CRUD "ships with Wave C" and to insert rows into the database; it links to the Groups page for users who can manage groups and tells everyone else to ask an administrator. (#5383)
+
+- Certificates: on an appliance, the active certificate's disabled Delete now tells a reader who may not delete from the store that it needs delete permission, instead of pointing them at an Activate step they may not take (#5382).
+
+- The IPAM export now carries the tags of blocks, subnets and addresses (JSON objects in JSON; a JSON `tags` cell in CSV and XLSX), and the subnet and address imports read them back, so a round trip no longer drops every tag. Files without a `tags` column import as before; a `tags` cell that is not a JSON object is reported as a row error.
+
+- **IPAM tree "Clear the filter" keeps keyboard focus (#5380).**
+  Pressing it under "Nothing in the tree matches" emptied the filter
+  and removed the button, leaving focus on the page body. Focus now
+  moves to the filter box, as the box's own clear button does.
+
+- IPAM Bulk allocate's "Created N IPs." and Sync DNS's "Applied: ..." outcome lines are now announced to screen readers (`role="status"`) (#5379).
+
+- **Merge subnet sibling checkboxes now have an accessible name
+  (#5378).** Each checkbox in the Merge dialog is announced as
+  "Merge with <CIDR>" (plus the subnet name), so a screen reader
+  user can tell which sibling it picks.
+
+- The Subnet planner editor now says when its plan cannot be read (not found for a deleted plan), with Try again and Back to plans, instead of an endless spinner (#5377)
+
+- The IPAM address import no longer writes endpoint rows into a multicast subnet: the preview reports every row as an error and the commit refuses with the same 422 as Allocate IP (#5376).
+
+- Edit IPAM Template no longer puts back another client's change to a tag or custom field when the Save changed a different one. Save re-reads the template and applies only the keys you changed; a key you and someone else both changed refuses the Save with a message instead of overwriting.
+
+- IPAM Split and Merge now re-point a Wake-on-LAN schedule that targets the subnet (every child for a split, the merged subnet for a merge) and say so in the preview and the audit summary, instead of leaving it naming a deleted subnet and waking nothing.
+
+- A reader without write permission on the TLS certificate store is again told who may replace the appliance's first-boot certificate, instead of being told to upload, sign or issue one themselves. The reword now matches the start of the note, so it survives later changes to the wording that follows.
+
+- With the Certificates (ACME / Let's Encrypt) module off, the Certificates page no longer shows "or a Let's Encrypt cert" in the first-boot certificate's note, since the page offers no such action. (#5372)
+
+- A permanent subnet delete no longer deadlocks with a Sync DNS Apply on the same subnet (HTTP 500 on the Apply): the delete now locks the subnet's address and zone rows before it takes the audit-chain lock, the order every other writer uses (#5370).
+
+- The "DNS record change not applied" alert rule no longer loads every failed record op of the last 24 hours on each 60-second alert pass. It now counts and groups them in the database, so a flood of failed ops no longer slows every alert or loads the database; the alert's subjects and message are unchanged. (#5369)
+
+- Appliance: k3s's one-year certificates are now renewed automatically. A node whose reported k3s certificate expires within 60 days is told, on its heartbeat, to stop k3s, run `k3s certificate rotate` and start it again, one node at a time across the fleet (a control-plane member only while the other members are up and settled, and no node while it is rebooting, upgrading or joining), with a 6-hour back-off and the failure shown on Fleet after a failed attempt. Previously a node that was never restarted ran into expired certificates, and nothing warned about it because the `k3s_api_cert_expiring` alert rule was not created by default. The rule is now created by default (warning, 30 days) and its message describes the automatic renewal, and Fleet shows each node's k3s certificate expiry next to the supervisor certificate's. Adds migration `e6b1d8a47c25`. The expiry a node reports is the earliest of its own k3s certificates that only a k3s start renews (computed by a root host helper, `spatiumddi-k3s-cert-expiry`, because the supervisor cannot read k3s's certificate directory), not the certificate on port 6443: that one is a single certificate shared by the whole cluster and renewed by k3s itself while it runs, so it hides the date at which a member's own certificates, and then the member, would expire. The helper also runs right after every k3s start (and again 2 minutes later), so a member that has just joined shows its new date at once. (#5368, #5584)
+
+- A DNS agent that applies record ops faster than it can acknowledge them no longer loops on ops the DNS server already serves, and a slow heartbeat no longer freezes acknowledgements. The control plane ships no more than 20,000 unacknowledged ops per server (`DNS_AGENT_MAX_IN_FLIGHT`) and wakes the next page when acks arrive; one heartbeat resets at most 2,000 unacknowledged ops; the agent acknowledges early once 1,000 acks are queued, queues each ack once, waits up to 45 s for a heartbeat that carries acks, and halves its ack batch after a timeout. A resent ack stays a no-op, and older agents and control planes keep working. (#5366, #5367)
+
+- Appliance console: the F3 pods picker now shows its "Pick (number=logs, Nd=restart, q=quit)" prompt on the console instead of sending it to the journal (#5365).
+
+- Appliance console: the Live log's control-plane tail no longer restarts `kubectl logs -f` every 2 seconds when the selector matches more than 12 log streams (a single finished migration pod was enough) or while k3s is down. It now allows 64 streams, backs off 2, 5, 10, 20, then 60 seconds after quick exits, and shows kubectl's reason once in the pane (#5364).
+
+- An ACME order now runs at the CA it was placed under: the order records its directory URL when requested, and if the ACME account is re-pointed at another CA before it runs, the order fails with a clear reason instead of registering and ordering at the new CA (#5361).
+
+- Turning a feature off now stops its alert rules and resolves its open alerts for every feature the Features page names, not only DNS, DHCP and router advertisements: TLS certificate monitoring, Circuits, Services, ASNs, BGP Looking Glass, Domains, Scheduled Wake-on-LAN, New device watch and DNSBL rule types no longer keep evaluating (and escalating) while their feature is off. (#5360)
+
+- A failed read no longer reads as an empty or never-proven install: Features & Integrations says the modules could not be read (no "0 of 0 enabled"), and Restore Drills no longer draws "never" in Last proven. Also, API Tokens, Sessions, Auth Providers (and its group mappings), Conformity (results, summary and the policy editor's check list), the OUI Vendor Lookup status, and about twenty more lists across DHCP, DNS, IPAM, VLANs, ASNs and the Meraki / PAN-OS / Fortinet mirrors now say the list could not be read instead of "No tokens yet", "No sessions match the current filter", "No providers configured" and the like (#5359).
+
+- A passing Test of an InfluxDB Export or Audit Event Forwarding target is now announced to screen readers as a polite status, including the UDP syslog answer "delivery cannot be confirmed". The chip used to be a plain span that vanished a few seconds later unheard. A guard test now flags any passing-Test chip drawn without a role. (#5358)
+
+- The schema-rollback refusal, Fleet's confirmation and the migrate step's hint no longer tell the operator to restore a pre-upgrade backup (which is refused after the rollback); they name the pre-upgrade snapshot's put-back with its filename and time, or, when none matches, say to boot the newer release again and restore there (#5357).
+
+- The Dashboard's Platform health card no longer turns into "Platform health failed to load" and stays that way until a page reload. When the sign-in token expired while the tab sat in the background, `/health/platform` answered with the signed-out reply and a 200, so the console never renewed its token, and the card broke on the reply's missing component list. `/health/platform` and `GET /api/v1/version` now answer an expired, invalid or revoked Bearer token with a 401, which the console answers by renewing the token and retrying, so the card, the maintenance and demo banners and the version shown in the sidebar stay correct. A request with no token still gets the signed-out reply, so uptime monitors are unaffected; a script that sends a stale token to either route now gets a 401 instead of the signed-out reply. A dashboard panel that fails to draw also tries again when its data changes.
+
+- A write grant on one subnet (or an API token scoped to it) now lets its holder edit and delete the addresses in that subnet, as it already lets them create one: `PUT` and `DELETE /ipam/addresses/{id}`, address aliases and the bulk edit / bulk delete routes admit the grant and check it against each address's subnet, and the console shows the row's Edit pencil, Delete and the bulk actions for it. Addresses in any other subnet stay refused, and an address the caller can neither read nor write answers as an unknown id does (404, or `not_found` in the bulk results) instead of a 403 naming it, also through an API token bound to the subnet (#5338).
+
+- DNS: **Sync with Servers** on a group, and the per-server `sync-from-server` call, now run as a background job instead of walking every zone inside one request and one transaction. They answer 202 with a job id at once; the job commits zone by zone, so records found missing are queued as they are found and no zone stays locked for the walk; progress and the end state are read from `GET /dns/groups/{id}/sync-jobs/{job_id}`, and the group dialog follows it. A second start while a sync of the group is running is refused with 409 naming the running job, instead of starting a second walk beside the first. **API change:** both endpoints now answer `202` with the job record instead of `200` with the sync result; the old response bodies (`SyncFromServerResponse` for `sync-from-server`, `GroupSyncWithServersResponse` for `sync-with-servers`) are gone, and a script that read them must poll the job and read its `result`. `GET /dns/groups/{id}/sync-job` returns the group's running job. On a group of 20,000 zones the old call answered 504 after 60 s and went on for hours, unseen. (#5337)
+
+- DNS server roles are now read-only for agent-managed servers (#5336). The Edit dialog shows the roles the agent reported with a hint instead of an editable field, and the server PUT answers 422 for a changed value (an unchanged one is still accepted); an edit used to be stored, change nothing the server did, and be set back at the next agent registration. Recursion stays on the group and its options. Agentless drivers keep editable roles.
+
+- IPAM and DHCP reservation hostnames keep the case you type (`Web-01` stays `Web-01`) instead of being lower-cased on save, and a Windows DHCP poll no longer lower-cases a reservation name it reads back. DNS names stay lowercase: the A / AAAA owner, FQDN, PTR target and CNAME alias target derived from a hostname are written in lowercase, a case-only rename sends no DNS update, and duplicate-name checks, DDNS matching and the drift check compare names case-insensitively. (#5335)
+
+- Renaming a DNS pool's record name now takes effect: the rendered records move to the new name (refused with 409 if another pool or a CNAME holds it) and the audit row records the old and new name. A record-type change in the same edit is refused with 422 instead of being dropped. A pool member's address must now match the pool's record type (IPv4 for A, IPv6 for AAAA), refused with 422 on pool create, member add and member update; a member saved earlier with the wrong family is no longer rendered, shows as unhealthy with the reason, and is flagged "wrong family · not served" on the pool card (#5332, #5333).
+
+- Dismissing a notice or clearing a selection that removes itself (the address-list errors, the IP-space move error, the DNS and DHCP "Resume failed" alerts, the DHCP sync banner, the Wake Schedules banner, the Block sync and New devices notices, the Features toggle error, the DNS Threat client chip, the overlay Simulate "Clear", the Stale IPs result banner, the DHCP adopt-conflict notice and the AI provider test result) now keeps keyboard focus in the page instead of dropping it to the page body. The IP-space move error hands focus back to the space's row in the tree rather than into the detail pane beside it. (#5320)
+
+- The DNS agent's pending-ops page no longer scans every op a server has ever applied: a partial index on pending ops lets it read only the queue, so large installs keep converging (#5317)
+
+- A BIND9 zone whose change still reached named in several updates (one change over about 60 KB, or a failed batch replayed one op at a time) is no longer left reading out of sync with nothing pending. The control plane takes the lowest serial the group's servers serve, once every one of them has reported the zone since the change and serves it ahead of the control plane's serial (forward only, never for an inline-signed zone, and not while any server in the group runs an older agent). A server left serving a later serial than the others is now shown as ahead on the group's Zone serials line, not behind. ([#5297](https://github.com/spatiumnorth/spatiumddi/issues/5297))
+
+- The DHCP image now ships Kea 3.2.1 (the Alpine image pins it from the Alpine 3.25 package branch, since Alpine 3.24 only carries 3.0.3; the Red Hat UBI image builds the same release from ISC's source tarball). Kea 3.0.x's raw socket also answered DHCP requests that arrived 802.1Q-tagged for a VLAN on the NIC, offering from the NIC's own subnet and replying untagged; Kea 3.2 ignores tagged frames on the NIC's raw socket, so a request for a VLAN is answered only on that VLAN's sub-interface. Earlier releases need the DHCP NIC on an access port rather than a trunk when serving direct clients in raw mode.
+
+- Per-secondary zone health now matches what BIND does when run live: zones with a short SOA refresh or retry no longer read as failing, a zone whose SOA expire is shorter than the alert window is no longer permanently expiring, a refresh that lands after the agent's last report no longer opens a short-lived transfer alert, and a copy BIND has dropped on expiry stays reported as expired instead of ageing out of the alert. (#4732)
+
+- A disk that reports a 0% available-spare threshold (an emulated NVMe, for one) is no longer flagged critical for "0% spare left" while its own health says passed.
+
+- Air-gapped appliances can now take an upgrade from a USB stick. Put the release's versioned slot image and its `.sha256` on a stick, mount it under Removable storage, and use Fleet, Upgrade images, From USB to import it without a browser upload. The image goes through the same verified store as an upload (size limit, architecture check, checksum), and anything that fails is refused with a reason. Release images are not signed, so the published checksum is the only integrity check. (#4727)
+
+- The Operator Copilot and MCP now have tools for a DNS server group's options and DNSSEC trust anchors: `find_dns_group_options` and `find_dns_trust_anchors` (on by default), and `propose_update_dns_group_options`, `propose_add_dns_trust_anchor` and `propose_delete_dns_trust_anchor` (off by default, superadmin-only, Apply required). They share the REST routes' per-driver refusals.
+
+- A tenant user whose roles can read none of the tenant IPAM pages (a DNS-only editor) no longer sees an empty IPAM heading in the sidebar; the section is left out, as the Network, Tools and Reports sections already are when empty (#4263).
+
+- Logs > DNS Queries: the analytics strip can now follow the client (address, prefix or CIDR), name, type, view and outcome filters. Turn on "Analytics follow filters" on the strip to see, for example, the busiest hosts and most-asked names for `192.0.2.0/24`; the header names the filters in use. It is off by default, so the strip still covers the whole window until you opt in. `POST /logs/dns-queries/analytics` accepts the same filters as `/logs/dns-queries`.
+
+- **A DHCPv6 reservation can be keyed on a DUID with no MAC, from IPAM
+  and from DHCP (#3900).** The reservation table required a MAC, so
+  an IPv6 `static_dhcp` address had no way to carry the DUID Kea
+  matches a DHCPv6 client on. A reservation on a v6 scope now takes a
+  DUID, a MAC or both, and an IPv6 IPAM address accepts a `duid` in
+  the Add / Edit address dialogs, the API, the CSV import and the
+  copilot tools, mirrored to the v6 scope's reservation. A v4
+  reservation still needs a MAC. The MAC uniqueness check is now per
+  address family, so one dual-stack host no longer 409s when it holds
+  a v4 and a v6 reservation under the same MAC. Migration
+  `f3a7c1d94e52` makes the reservation MAC nullable (a CHECK still
+  demands a MAC or a DUID) and adds `ip_address.duid`. On upgrade it
+  rewrites stored DUIDs in canonical form, keeps a DUID shared by two
+  reservations of one scope on the oldest only, and copies each linked
+  reservation's DUID to its IPAM address.
+
+- A scope create, delete, restore or pool / reservation edit on a Kea hot-standby pair (or a standalone Kea) no longer reloads Kea, so it causes no HA state change and no gap in service. The image now carries Kea's `subnet_cmds` and `host_cmds` hooks, the agent applies a subnet-only change through them and falls back to the full reload on any failure, and the control plane orders the two members so neither carries a subnet its partner lacks. Upgrading the agent image still reloads each member once (upgrade the standby first); load-balancing groups keep the full reload.
+
+- The four unused `gss_tsig_*` columns (`gss_tsig_enabled`, `gss_tsig_keytab_path`, `gss_tsig_realm`, `gss_tsig_principal`) are dropped from `dns_server_options`, finishing the removal begun in the release that took them out of the API. They were never rendered into `named.conf`, so no DNS behaviour changes. A selective restore of a backup taken before this release still loads (#3592).
+
+- The BIND9 catalog zone, which lists every zone in the group, is no longer transferable or queryable by anyone: it now carries the same grant as the group's zones (the group TSIG key plus the group's `allow_transfer`). An external secondary that pulled the catalog unsigned from an address not in `allow_transfer` is refused after the upgrade and keeps its last copy until it signs with the group key or the address is added. A group with catalog zones on and DNS views now shows a warning, since BIND9 publishes no catalog next to views (#3578).
+
+- Appliance BGP-mode MetalLB now runs frr-k8s v0.0.27 (with FRR 10.6.2) as its own chart dependency instead of the older frr-k8s 0.0.21 subchart bundled inside the held MetalLB 0.15.3 chart, which clears the scanner findings on that image. The kube-rbac-proxy sidecars and image are gone (frr-k8s serves its metrics over TLS itself), the frr-k8s CRD set now includes `FRRK8sConfiguration`, and BGP mode is switched on through `metallb.frrk8s.external` rather than `metallb.frrk8s.enabled`. BGP mode stays off by default; MetalLB itself stays on 0.15.3.
+- The frr-k8s status cleaner now replaces its pod before starting the new one (the chart is carried under `charts/spatiumddi-metallb/vendor/frr-k8s`), so `helm upgrade --wait` on a single node no longer hangs on a replacement pod that cannot bind the old pod's host port.
+
+- Frontend icon library lucide-react upgraded from 0.577 to 1.76 (#2235); the GitHub mark, which lucide 1.x no longer ships, is now an inline SVG component.
+
+- Frontend tests now run on Vitest 5 and jsdom 30 (previously Vitest 4.1 and jsdom 25). Development tooling only; nothing in the shipped UI changes. (#2234)
+
+- Technitium: the agent's TSIG key sync now preserves the `cluster-catalog.*` keys of a daemon with clustering initialised, so applies are no longer refused; clustering agent-managed nodes remains unsupported because cluster parameters replicate between peers. The blocklist sinkhole mapping reported in the same issue was already fixed in #2124.
+
+- Technitium docs and code comments no longer claim the internal zones are "RFC 1918 reverse stubs" (they are loopback, zero and broadcast zones) or that the agent and agentless record translations are identical; the token bootstrap section already documents the POST form (#1780).
+
+- **Record types Technitium can never serve are refused or reported, not accepted and lost** ([#1778](https://github.com/spatiumnorth/spatiumddi/issues/1778)). `LOC` is now refused with a 422 on any group whose servers are not BIND9 or PowerDNS (it returned 201 on Technitium, Windows and the hosted providers, then the op failed forever), and the record form no longer offers it there. `URI`, which SpatiumDDI does not model, is no longer advertised by either Technitium driver, is reported as skipped by the Technitium importer, and is no longer pulled into drift as a permanent "extra on server" (on the agent-managed Technitium too, whose drift reads the zone over AXFR: its pull now keeps only the types the driver models, as technitium_api's does, while BIND9 and PowerDNS drift still report every type the transfer carries).
+
+- The Technitium importer no longer offers Technitium's built-in internal zones (`localhost`, the loopback reverse zones), follows paginated zone lists, accepts an API URL ending in `/api`, and has a TLS-verification toggle for self-signed servers. The SOA mailbox is converted from Technitium's email form (`hostmaster@example.com`) to the domain form SpatiumDDI stores instead of being stored with an `@` that BIND9 rejects, and a plan naming a managed Technitium (API) server as its source is now accepted so the commit does not push records back to it.
+
+- On a Technitium group managed through the API (`technitium_api`), a zone's Primary NS, Admin Email, SOA timers, default TTL and apex name servers are now written to the server when the zone is created and whenever you change them, instead of staying at Technitium's own defaults. The zone's serial is raised to SpatiumDDI's when the server is behind it, for example after a zone is re-created, and the serial shown in the sync status is the one read back from each server, after every record change too. On the agent-managed Technitium driver the sync status likewise shows the serial the daemon serves, so a zone that was skipped or refused no longer reads as in sync, and a Technitium server counts as in sync once it is at or past the zone's serial.
+- A Technitium zone created through SpatiumDDI now ends at SpatiumDDI's serial instead of two above it, a zone with no Primary NS or Admin Email (an auto-created reverse zone) still gets its refresh, retry, expire, minimum and TTL, and a zone the agent refused because it was made on the daemon by hand is no longer reported at that zone's own serial.
+
+- A password change, an admin reset or linking an external account to its provider now reports how many live API tokens the account still holds (they survive it, as AUTH.md now says), accepts an opt-in `revoke_api_tokens` to revoke them, and a new "Revoke all API tokens" action (self: `POST /api-tokens/revoke-all`; admin: `POST /users/{id}/revoke-api-tokens`) revokes them without a password change (#1359).
+
+- CI: every third-party GitHub Action is now pinned to an immutable commit (with the release tag in a trailing comment) so a moved tag cannot change what CI runs, `build-appliance.yml` and `build-appliance-builder.yml` gain a read-only top-level token ceiling, a weekly OpenSSF Scorecard workflow publishes to the code scanning tab and the README badge, and `scripts/lint_action_pins.py` keeps the set from regrowing (#1334).
+
+- Helm chart: new opt-in `postgresql.cnpg.synchronous` values render CloudNativePG synchronous replication (`method`, `number`, `dataDurability`) for zero data loss on failover; default stays asynchronous, and the render fails with fewer than two instances.
+- Appliance: **Appliance → Cluster → Database** opts the multi-node control plane in to synchronous Postgres replication (superadmin; needs at least 2 control-plane members). Required durability blocks writes while too few synchronous replicas are available; preferred falls back to asynchronous. The supervisor lowers the replica count when the cluster shrinks instead of failing the chart render, lowers the Postgres synchronous block the moment a demote is accepted, before the primary can move off a leaving member (each leaving supervisor lowers it itself and holds its leave, for at most 90 s, until it has, and the demote wakes the seed and the leavers at once), so no commit waits on a departing standby (sent to the supervisor node's own API server and retried within the heartbeat, since the cluster's `kubernetes` Service also reaches the members that are leaving; and again in the shrink patch, so CloudNativePG accepts it), saving the setting is judged against the size an accepted demote is heading for, and, with required durability, a demote that would leave fewer than `number + 1` members is refused; the setting is also readable through the `find_postgres_synchronous` Copilot tool. A heartbeat that reaches the control plane after a demote has committed is answered at once instead of held for a wake published before it subscribed, so the seed and every leaver act within about a second wherever the demote lands in their beat. New migration `d4a8c27e91f3`.
+
+- The appliance build now verifies the downloaded k3s binary and airgap image tarball against the `sha256sum-<arch>.txt` file published with the k3s release, and fails the build on a mismatch instead of baking an unverified download into the image.
+
+- Celery tasks now audit the operator-visible state they change, with one summary `<system>` audit row per run: the DHCP lease expiry sweep (IPAM mirrors removed and DDNS revoked), blocklist feed refreshes that change a list's entries, and the revoked-appliance and spent-pairing-code prunes. A guard test fails when a task module writes rows without an audit path (#1257).
+
+- `GET /api/v1/ipam/subnets/{id}/addresses` no longer returns every row of a subnet in one response: a call with no `limit` is capped at 10,000 rows (and `limit` may not exceed that). A cut-short list says so with `X-Result-Truncated: true` and a `Warning` header, and `X-Total-Count` still carries the full count, so clients should page with `limit` / `offset`. The IPAM page now loads a subnet's addresses in pages, and the orphan, edit-subnet and bulk-edit dialogs ask only for the rows they need.
+
+- Added a partial index for the DHCP lease-expiry sweep (`state = 'active'` by `expires_at`) and a GiST index on the BGP Looking Glass route prefix, so the sweep and the route containment queries (hijack-coverage alert, reachability, prefix filter) stop scanning whole tables (#1255).
+
+- The log prune now deletes in committed 10 000-row chunks every hour instead of one 24-hourly statement, and delivered / dead event-outbox rows, applied / superseded / failed DNS record ops and acked / failed DHCP config ops are aged out (7 days, or 30 for failures) instead of accumulating forever.
+
+- **Migration safety (#1253).** `alembic upgrade` honours an opt-in `MIGRATION_STATEMENT_TIMEOUT_SECONDS` (off by default, since data migrations can legitimately run for minutes) alongside the existing lock timeout; the migration linter now flags a blocking `CREATE INDEX` or a validating `ADD CONSTRAINT` on large tables; and `audit_log.seq` declares its unique index on the model, so a database built without migrations has the constraint that guards the audit hash chain. See `docs/DEVELOPMENT.md` §8.
+
+- Refresh tokens: presenting an already-rotated refresh cookie after the 10-second grace window now revokes the live session of that rotation chain and writes a `session.refresh_reuse_detected` audit row, instead of a plain 401. Sessions also have an absolute lifetime (`SESSION_ABSOLUTE_MAX_DAYS`, default 30 days from sign-in, 0 disables) that refreshing no longer slides past.
+
+- The address, subnet and DNS record update schemas gain a documented `clear` list (`mac_address`; `gateway`; `ttl`, `priority`, `weight`, `port`), so a generated client, which cannot send an explicit `null`, can clear those fields; naming a field in `clear` while also giving it a value is a 422 (#1211).
+
+- Building a DNS agent bundle read every enabled blocklist's entries and exceptions with one database query per list; it now reads each with a single query across all of them, in the same order, so the bundle and its ETag are unchanged (#1109).
+
+- A DHCP client that leased from a pool restricted to a client class testing option 82 (`relay4[...]`) was refused (DHCPNAK) at every renewal, because the renewal goes straight to the server without the relay and so carries no option 82. A Kea group with such a class now renders `stash-agent-options` and `store-extended-info`, so Kea keeps each client's relay agent information on its lease and renewals keep matching the class, on an HA standby as well. Groups without such a class render exactly as before. After the upgrade, a client already holding a lease in such a pool gets one DHCPNAK at its next renewal, because its lease holds no relay information yet; it gets the same address back through the relay, and its renewals are acknowledged from then on. A CI step now loads a golden rendered Kea config with `kea-dhcp4 -t` in the built Kea image (`make kea-config-check` locally). (#54)
+
+- The IPAM confirm warning for a private address published into a public-facing DNS server group (#25), on address create, edit and Allocate next IP, now names the zone only to a user who can read that zone and the server group only to a user who can read that group; otherwise it says the address's DNS zone is served by a public-facing server group, and the `zone` / `group` fields are left out of the warning.
+
+### Security
+
+- The looking-glass image's GoBGP is built with Go 1.27.5 and `golang.org/x/net` 0.64.0. Both fix HIGH findings published since the last build (CVE-2026-97044, CVE-2026-97047, CVE-2026-97048, CVE-2026-97049 and CVE-2026-97053). Go links its standard library into `gobgpd`, so only a rebuild with the newer toolchain clears them (#5746).
+
+### Migrations
+
+- `f4a7d2c81e59` — #4428, adds `appliance.desired_network_interfaces`.
+
+- `d3568a7f1c42` — #3568, adds `dns_zone.master_options` and `dns_server_options.allow_transfer_tls_only`.
+
+- `d7a3c5e91f20` adds `recursive_clients`, `serve_stale_enabled`, `stale_answer_ttl` and `max_stale_ttl` to `dns_server_options` (#3567).
+
+- `c3d8a41f7b52` — #2251, adds the nullable `dns_record.dynamic` column.
+
+- `e7a3c91d5b28`: adds the `dhcp_agent_bundle` table and `dhcp_server.bundle_dirty_seq`. (#1111)
+
 ## 1.0.3 — 2026-12-11
 
 SpatiumDDI 1.0.3, the third patch release on 1.0. It is built from
@@ -53,10 +640,6 @@ carries the fixes listed below, and has no database migration.
 
 - The TLS certificate store is now a top-level **Certificates** page in the left menu (Administration → Identity, next to Auth Providers), the same on Docker Compose, Kubernetes and the appliance. The DNS server group's certificate picker links to it, Appliance → Fleet keeps a Web UI certificate card, and the old Fleet link redirects.
 - Messages that pointed at the old place now name Administration → Certificates: the refusal when DoT / DoH / DoQ is enabled without a certificate, the Let's Encrypt expiry alert, the Certificates (ACME) feature description and the copilot's certificate tool. Opening the page without read access to the store says so instead of showing an empty list.
-
-- The air-gap guide no longer describes the no-default-route fix as coming in 1.0.2 (it shipped there) and drops a pull-request note that was published as page text (#5386).
-
-- **Docs: eight passages now match what 1.0.2 does.** The README, appliance install guide and Getting Started describe each sign-in path as it is (appliance: the installer's web UI password, no forced change; Compose and Helm: `admin` / `admin` with a forced change; Codespaces demo: `admin` / `admin`), the Compose quick start sets `DHCP_AGENT_KEY` with `DNS_AGENT_KEY`, the Network & Host list names what the tab shows and points to Fleet and Firewall, the tag filter and typeahead notes exclude customers, sites, providers and pools, the error viewer's Suppress is the 24-hour button, DNS.md names Features & Integrations, the supervisor watchdog section drops the host script and timer the appliance does not ship, and the ACME.md DNS-01 notes say an enabled server (not a primary flag) is needed and that a subdomain mismatch is a 400 (#5528).
 
 ### Fixed
 
@@ -325,8 +908,6 @@ carries the fixes listed below, and has no database migration.
 - A subnet's address list, Clean Orphans, Allocate IP's Next available and New Subnet's Find by size now say so when their read fails, instead of drawing the subnet as having no addresses, no orphans, no free IP or no available subnets (#4985)
 
 - Error and refusal boxes on pages without a dialog (appliance settings sections, first-login Change Password and Setup wizard, Dashboard, Reports, Audit, Diagnostics, drift, ASN, multicast, Looking Glass, nmap) are now announced to screen readers, and the guard that watches for them has no exemptions left. (#4970)
-
-- **The nginx fixed-version check no longer refiles for an entry nothing fixes (#5119).** An old entry that upstream lists with no fixed release kept the check reporting every pin, because the live page omits the rating the check relied on to skip it. The check now skips any entry whose fixed list is "none" and prints each one it skipped.
 
 ### Security
 

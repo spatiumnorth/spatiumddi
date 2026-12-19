@@ -79,6 +79,7 @@ to their control channels, it does not link against them.
 | [Microsoft.Bcl.Cryptography](https://www.nuget.org/packages/Microsoft.Bcl.Cryptography) | 10.0.16 (nuget.org, sha512-pinned) | MIT | DNS agent image (Technitium) — replaces the 10.0.2 copy Technitium bundles (#5568) | `agent/dns/images/technitium/Dockerfile` |
 | [PowerDNS dnsdist](https://dnsdist.org/) | `>= 2.0.8-r0` (Alpine) | GPL v2 | DNS agent image | `agent/dns/images/dnsdist/Dockerfile` |
 | [ISC Kea DHCP](https://www.isc.org/kea/) | `3.2.1-r1` (Alpine v3.25 branch, pinned), v4 + v6 | MPL 2.0 | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
+| ISC Kea `subnet_cmds` and `host_cmds` hooks (#3790) | Alpine `kea-hook-subnet-cmds`, `kea-hook-host-cmds` (same source package and version as Kea, pinned `3.2.1-r1`) | MPL 2.0 | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
 | [radvd](https://radvd.litech.org/) | Alpine `radvd` | BSD-style | DHCP agent image | `agent/dhcp/images/kea/Dockerfile` |
 | [GoBGP](https://github.com/osrg/gobgp) | 4.10.0 (built from source) | Apache 2.0 | Looking Glass image | `agent/looking-glass/images/gobgp/Dockerfile` |
 | [BIND `dig` / `nsupdate`](https://www.isc.org/bind/) | `bind-tools` | MPL 2.0 | DNS + supervisor + API images | several Dockerfiles |
@@ -115,9 +116,8 @@ Notes worth carrying:
 | [Traefik](https://traefik.io/) | in k3s bundle, **disabled** | MIT | Appliance OS | `config.yaml` `disable:` list |
 | [metrics-server](https://github.com/kubernetes-sigs/metrics-server) | in k3s bundle, **disabled** | Apache 2.0 | Appliance OS | `config.yaml` `disable:` list |
 | [MetalLB](https://metallb.io/) | chart + images 0.15.3 | Apache 2.0 | Helm chart (opt-in) | `charts/spatiumddi-metallb/Chart.yaml` |
-| [FRRouting](https://frrouting.org/) | 10.4.5, via MetalLB frr-k8s | GPL v2 | Helm chart (opt-in) | `charts/spatiumddi-metallb` values |
-| [frr-k8s](https://github.com/metallb/frr-k8s) | v0.0.21, MetalLB's BGP backend | Apache 2.0 | Helm chart (opt-in) | `charts/spatiumddi-metallb` values |
-| [kube-rbac-proxy](https://github.com/brancz/kube-rbac-proxy) | v0.23.0, frr-k8s metrics sidecar | Apache 2.0 | Helm chart (opt-in) | `charts/spatiumddi-metallb` values |
+| [FRRouting](https://frrouting.org/) | 10.6.2, via MetalLB frr-k8s | GPL v2 | Helm chart (opt-in) | `charts/spatiumddi-metallb` values |
+| [frr-k8s](https://github.com/metallb/frr-k8s) | v0.0.27, MetalLB's BGP backend | Apache 2.0 | Helm chart (opt-in) | `charts/spatiumddi-metallb` values |
 | [CloudNativePG](https://cloudnative-pg.io/) | chart 0.29.1 (operator 1.30.1) | Apache 2.0 | Helm chart (opt-in) | `charts/spatiumddi-appliance/Chart.yaml` |
 | [Patroni](https://github.com/patroni/patroni) | `k8s/ha/` overlay | MIT | Compose HA overlay (non-functional, unsupported in 1.0, #1236) | `k8s/ha/` |
 | [HAProxy](https://www.haproxy.org/) | 3.4-alpine | GPL v2 (+ LGPL libs) | Compose Patroni overlay (non-functional, #1236) | `k8s/ha/` |
@@ -136,12 +136,15 @@ assume from their presence:
   only the images while keeping the newer chart crashloops on a health probe the
   older binary does not serve.
 - **FRRouting is GPL v2** and only enters the picture when an operator opts into
-  BGP-mode MetalLB. Both `bgp.enabled` and `frrk8s.enabled` default to false.
-  FRRouting and kube-rbac-proxy run newer images than the MetalLB 0.15.3 chart
-  ships with, to clear CRITICAL CVEs
-  ([#2239](https://github.com/spatiumnorth/spatiumddi/issues/2239)). frr-k8s
-  stays on the chart's own version, because from v0.0.23 its binary needs
-  templates the 0.15.3 chart does not have.
+  BGP-mode MetalLB. Both `bgp.enabled` and `metallb.frrk8s.external` default to
+  false. frr-k8s is the chart's own dependency
+  ([#2245](https://github.com/spatiumnorth/spatiumddi/issues/2245)), not the
+  0.0.21 subchart vendored in the MetalLB 0.15.3 chart, so it follows its own
+  releases; from v0.0.23 it serves metrics over native TLS and the
+  kube-rbac-proxy sidecar is gone. Its Helm chart (Apache 2.0) is carried in
+  `charts/spatiumddi-metallb/vendor/frr-k8s` with one marked change, a
+  retire-first rollout (`maxSurge: 0`) for the status cleaner, which upstream exposes no value
+  for; see `vendor/README.md` there.
 
 ## Data services
 
@@ -262,6 +265,7 @@ Runs in the **frontend image**. Authoritative list:
 | [axios](https://axios-http.com/) | MIT | HTTP client |
 | [Recharts](https://recharts.org/) | MIT | Charts |
 | [lucide-react](https://lucide.dev/) | ISC | Icons |
+| [Material Design Icons](https://pictogrammers.com/library/mdi/) (`@mdi/js` 7.4.47) | Pictogrammers Free License (icons Apache 2.0, code MIT) | Built-in device icons on IP addresses and DNS records (#5022): one SVG path per icon, rendered inline. Chosen over lucide for its hardware vocabulary (printer, cctv, access point, NAS, …); the full set loads only when the icon picker opens. Pinned exactly, because icon names are stored in the database. Brand-logo icons (deprecated in the set's metadata) are excluded |
 | [react-markdown](https://github.com/remarkjs/react-markdown) + remark-gfm | MIT | Copilot message rendering |
 | [dnd-kit](https://dndkit.com/) | MIT | Drag-and-drop |
 | clsx, tailwind-merge | MIT | Class composition |
@@ -293,6 +297,7 @@ The bootable image is Debian 13 (trixie), built with
 | [mdadm](https://git.kernel.org/pub/scm/utils/mdadm/mdadm.git/) | GPL v2 | Builds + manages the software-RAID1 mirror install (#999 Part C); also what makes an array creatable at all, since `/proc/mdstat` is a kernel interface but creating one needs the userspace tool |
 | [multipath-tools](https://github.com/opensvc/multipath-tools) (incl. kpartx) | LGPL v2.1 (library), GPL v2 (tools) | Presents a SAN LUN's paths as one `/dev/mapper/mpathX` device so it can be an install target with failover, and maps the partitions inside it (#999 Part C3) |
 | [lvm2](https://sourceware.org/lvm2/) | GPL v2 / LGPL v2.1 | Device-mapper userspace that multipath-tools depends on |
+| [smartmontools](https://www.smartmontools.org) | GPL v2 or later | `smartctl --json -a`, run hourly on the appliance host by `spatiumddi-smart-collect`, so the Fleet view can show each disk's SMART health, wear and temperature and the disk alert rules can fire before a disk fails (#4731). Local reads only |
 | [exfatprogs](https://github.com/exfatprogs/exfatprogs) | GPL v2 | `fsck.exfat` / `mkfs.exfat` for removable USB backup disks (#989 item 3). The kernel mounts exFAT with no userspace helper, but a disk yanked without ejecting can come back dirty and only `fsck.exfat` can say so — without it an operator's only recourse at the console is to reformat |
 | [rsync](https://rsync.samba.org/) | GPL v3 | Rootfs mirror to target disk |
 | [qemu-guest-agent](https://www.qemu.org/) / [open-vm-tools](https://github.com/vmware/open-vm-tools) | GPL v2 / GPL v2 + BSD | Hypervisor integration; both no-op off their platform |
@@ -322,6 +327,7 @@ sandboxed argv builder, never a shell string.
 | [PostgreSQL client 16](https://www.postgresql.org/) | PostgreSQL License | `pg_dump` / `pg_restore` for backup + restore |
 | [xmlsec1](https://www.aleksey.com/xmlsec/) (libxmlsec1-openssl) | MIT | SAML assertion signature verification |
 | [libnfs](https://github.com/sahlberg/libnfs) (libnfs14) | LGPL v2.1 | `nfs` backup destination ([#971](https://github.com/spatiumnorth/spatiumddi/issues/971)) |
+| [Git](https://git-scm.com/) (git) + [OpenSSH](https://www.openssh.com/) client (openssh-client) | GPL v2 / BSD-style | `git` backup destination ([#3211](https://github.com/spatiumnorth/spatiumddi/issues/3211)) — run as subprocesses, not linked |
 
 **libnfs is LGPL and dynamically linked, deliberately.** The `nfs` backup
 destination binds `libnfs.so.14` through `ctypes` at runtime — no compilation, no
@@ -382,8 +388,8 @@ page's whois / traceroute report the missing binary). Dropped from the UBI `dhcp
 | [Debian slim](https://www.debian.org/) | trixie / bookworm | DFSG (mixed) | Appliance builder, Technitium agent build stage |
 | [technitium/dns-server](https://hub.docker.com/r/technitium/dns-server) | 15.6.2 (digest-pinned; Ubuntu-based) | GPL v3 | Technitium agent image **runtime** — the one agent image that is not Alpine |
 | [python:3.12-slim](https://www.python.org/) | 3.12 | PSF + Debian | API image |
-| [node](https://nodejs.org/) | 22-alpine | MIT | Frontend build stage |
-| [nginx](https://nginx.org/) | 1.31.10-alpine | BSD 2-Clause | Frontend runtime |
+| [node](https://nodejs.org/) | 24.22.2-alpine | MIT | Frontend build stage |
+| [nginx](https://nginx.org/) | 1.31.11-alpine | BSD 2-Clause | Frontend runtime |
 | [ASP.NET Core runtime](https://dotnet.microsoft.com/) | 10.0 | MIT | Technitium agent image |
 | [tini](https://github.com/krallin/tini) | Alpine/Debian pkg | MIT | PID 1 in every agent image |
 | [jemalloc](https://jemalloc.net/) | Alpine pkg | BSD-2-Clause | Allocator linked into `named` in the BIND9 agent image (#4192) |
@@ -410,12 +416,15 @@ because CI gates depend on specific behaviour from several.
 | [Go](https://go.dev/) | BSD 3-Clause | Builds GoBGP from source in the Looking Glass image |
 | [skopeo](https://github.com/containers/skopeo) | Apache 2.0 | skopeo v1.20.0 in a container: registry-to-archive fallback in the appliance image bake (#2393) |
 | [Trivy](https://trivy.dev/) | Apache 2.0 | Image CVE gate (HIGH/CRITICAL, `--ignore-unfixed`). Trivy v0.70.0, installed in CI from the GitHub release archive by `.github/actions/install-trivy` (#3464) |
+| [cosign](https://github.com/sigstore/cosign) | Apache 2.0 | Keyless release signing and attestations (#1251). cosign v3.1.6, installed in CI by `.github/actions/sign-image` |
+| [Syft](https://github.com/anchore/syft) | Apache 2.0 | SPDX SBOM per release image (#1251). Syft v1.57.2, installed in CI by `.github/actions/sign-image` |
 | [pytest](https://pytest.org/) + pytest-asyncio / cov / xdist / split | MIT | Backend test suite |
 | [ruff](https://docs.astral.sh/ruff/) / [black](https://black.readthedocs.io/) / [mypy](https://mypy-lang.org/) | MIT | Backend lint + typecheck |
 | [ESLint](https://eslint.org/) / [Prettier](https://prettier.io/) / typescript-eslint | MIT | Frontend lint |
 | [Playwright](https://playwright.dev/) | Apache 2.0 | README/docs screenshot generation |
 | [Jekyll](https://jekyllrb.com/) + kramdown | MIT | This documentation site |
 | [Helm](https://helm.sh/) | Apache 2.0 | Chart packaging |
+| [ORAS](https://oras.land/) | Apache 2.0 | ORAS 1.3.0 in the release workflow: pushes the Artifact Hub repository metadata to the chart's OCI repository (#3858) |
 
 ## License obligations
 

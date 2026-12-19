@@ -29,3 +29,30 @@ def test_loc_sent_in_powerdns_form(value: str) -> None:
 
 def test_unparseable_loc_is_sent_as_typed() -> None:
     assert _record_content({"type": "LOC", "value": "garbage"}, "example.com") == "garbage"
+
+
+# #5432: dnspython's to_text() drops size / precisions when all three are the
+# defaults, and PowerDNS refuses the short form.
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (
+            "37 23 30.900 N 121 59 19.000 W 7m",
+            "37 23 30.900 N 121 59 19.000 W 7.00m 1.00m 10000.00m 10.00m",
+        ),
+        (
+            "37 23 30.900 N 121 59 19.000 W 7.00m 1m 10000m 10m",
+            "37 23 30.900 N 121 59 19.000 W 7.00m 1.00m 10000.00m 10.00m",
+        ),
+        (
+            "37 23 30.900 N 121 59 19.000 W 7m 5m 20000m 100m",
+            "37 23 30.900 N 121 59 19.000 W 7.00m 5.00m 20000.00m 100.00m",
+        ),
+        (
+            "37 23 30.900 N 121 59 19.000 W 7m 1m 10000m 1m",
+            "37 23 30.900 N 121 59 19.000 W 7.00m 1.00m 10000.00m 1.00m",
+        ),
+    ],
+)
+def test_loc_always_prints_size_and_precisions(value: str, expected: str) -> None:
+    assert _record_content({"type": "LOC", "value": value}, "example.com") == expected

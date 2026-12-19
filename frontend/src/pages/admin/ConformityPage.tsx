@@ -3,7 +3,7 @@ import { countNoun } from "@/lib/count-noun";
 import { useMemo, useState } from "react";
 import { Field } from "@/components/ui/field";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ListEmpty } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import {
   AlertTriangle,
   Check,
@@ -13,6 +13,7 @@ import {
   Pencil,
   Play,
   Plus,
+  Copy,
   PowerOff,
   ShieldCheck,
   Trash2,
@@ -117,6 +118,18 @@ export function ConformityPage() {
     },
   });
 
+  const cloneMut = useMutation({
+    mutationFn: (p: ConformityPolicy) => conformityApi.clonePolicy(p.id),
+    onSuccess: (copy) => {
+      qc.invalidateQueries({ queryKey: ["conformity-policies"] });
+      qc.invalidateQueries({ queryKey: ["conformity-summary"] });
+      setEditing(copy);
+    },
+    onError: (e: unknown) => {
+      alert(formatApiError(e, "Clone failed"));
+    },
+  });
+
   const exportPdfMut = useMutation({
     mutationFn: (framework: string | undefined) =>
       conformityApi.exportPdf(framework),
@@ -177,6 +190,7 @@ export function ConformityPage() {
         <SummaryRibbon
           summary={summary}
           loading={summaryQ.isLoading}
+          error={summaryQ.error}
           onExport={(fw) => exportPdfMut.mutate(fw)}
         />
 
@@ -310,6 +324,17 @@ export function ConformityPage() {
                         >
                           <Pencil className="h-4 w-4" />
                         </button>
+                        <button
+                          type="button"
+                          title="Clone"
+                          aria-label="Clone"
+                          onClick={() => cloneMut.mutate(p)}
+                          className="rounded p-1 hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+                          disabled={cloneMut.isPending}
+                          {...adminGate}
+                        >
+                          <Copy className="h-4 w-4" />
+                        </button>
                         {!p.is_builtin && (
                           <button
                             type="button"
@@ -376,6 +401,7 @@ export function ConformityPage() {
           <ResultsList
             results={resultsQ.data ?? []}
             loading={resultsQ.isLoading}
+            error={resultsQ.error}
             policies={policies}
           />
         </section>
@@ -385,6 +411,7 @@ export function ConformityPage() {
         <PolicyEditorModal
           existing={null}
           checks={checksQ.data ?? []}
+          checksError={checksQ.error}
           onClose={() => setCreating(false)}
         />
       )}
@@ -399,6 +426,7 @@ export function ConformityPage() {
             <PolicyEditorModal
               existing={fresh}
               checks={checksQ.data ?? []}
+              checksError={checksQ.error}
               onClose={() => setEditing(null)}
             />
           )}
@@ -413,12 +441,25 @@ export function ConformityPage() {
 function SummaryRibbon({
   summary,
   loading,
+  error,
   onExport,
 }: {
   summary: import("@/lib/api").ConformitySummary | undefined;
   loading: boolean;
+  /** The summary query's error: a failed read is not a spinner that never ends. */
+  error?: unknown;
   onExport: (framework: string) => void;
 }) {
+  if (!summary && !loading && error) {
+    return (
+      <div
+        role="alert"
+        className="rounded-lg border bg-card p-6 text-center text-xs"
+      >
+        <ListReadError error={error} what="the conformity summary" />
+      </div>
+    );
+  }
   if (loading || !summary) {
     return (
       <div className="rounded-lg border bg-card p-6 text-center">
@@ -526,8 +567,7 @@ function FrameworkCard({
           <p className="text-sm font-semibold">{framework.framework}</p>
           <p className="text-[11px] text-muted-foreground">
             {framework.policies_enabled}/
-            {countNoun(framework.policies_total, "policy", "policies")}
-            enabled
+            {countNoun(framework.policies_total, "policy", "policies")} enabled
           </p>
         </div>
         <button
@@ -561,10 +601,13 @@ function FrameworkCard({
 function ResultsList({
   results,
   loading,
+  error,
   policies,
 }: {
   results: ConformityResult[];
   loading: boolean;
+  /** The results query's error: a failed read is not "No results match". */
+  error?: unknown;
   policies: ConformityPolicy[];
 }) {
   const policyById = useMemo(
@@ -585,10 +628,12 @@ function ResultsList({
   if (results.length === 0) {
     return (
       <div className="rounded-lg border bg-card p-6 text-center text-xs text-muted-foreground">
-        No results match the current filter.{" "}
-        {canAdmin
-          ? "Re-evaluate a policy or relax the filter."
-          : "Relax the filter."}
+        <ListEmpty error={error} what="the conformity results">
+          No results match the current filter.{" "}
+          {canAdmin
+            ? "Re-evaluate a policy or relax the filter."
+            : "Relax the filter."}
+        </ListEmpty>
       </div>
     );
   }
@@ -723,10 +768,13 @@ const CLASSIFIABLE_TARGET_KINDS = [
 function PolicyEditorModal({
   existing,
   checks,
+  checksError,
   onClose,
 }: {
   existing: ConformityPolicy | null;
   checks: ConformityCheckCatalogEntry[];
+  /** The check catalog query's error: a failed read is not an empty list. */
+  checksError?: unknown;
   onClose: () => void;
 }) {
   const qc = useQueryClient();
@@ -840,7 +888,7 @@ function PolicyEditorModal({
         {isBuiltin && (
           <div className="rounded-md border border-amber-300/50 bg-amber-50 p-3 text-[11px] dark:bg-amber-900/20">
             Built-in policy. Identity (name / framework / target / check) is
-            locked — clone first to author a variant.
+            locked — use Clone on its row to make an editable copy.
           </div>
         )}
         <Field label="Name">
@@ -950,6 +998,11 @@ function PolicyEditorModal({
               </option>
             ))}
           </select>
+          {checks.length === 0 && !!checksError && (
+            <p role="alert" className="text-[11px]">
+              <ListReadError error={checksError} what="the check kinds" />
+            </p>
+          )}
           {checkInfo && (
             <p className="text-[11px] text-muted-foreground/80">
               Supports: {checkInfo.supports.join(", ")}

@@ -1,6 +1,10 @@
-import { armRemovalFocus } from "@/components/ui/focus-return";
+import {
+  armRemovalFocus,
+  handOffFocusOnRemove,
+} from "@/components/ui/focus-return";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { countNoun } from "@/lib/count-noun";
-import { ListReadError } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { ServerDeleteAgentNote } from "@/pages/serverDeleteAgentNote";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { humanTime } from "../network/_shared";
@@ -63,6 +67,7 @@ import { ServicesUsingButton } from "@/components/ServicesUsingButton";
 import { CreateServerGroupModal } from "./CreateServerGroupModal";
 import { CreateServerModal } from "./CreateServerModal";
 import { ServerDetailModal } from "./ServerDetailModal";
+import { ReprovisionLeaseModal } from "./ReprovisionLeaseModal";
 import { PauseServerModal } from "@/components/ui/pause-server-modal";
 import { ConfigApplyChip } from "@/components/ConfigApplyChip";
 import { DaemonStateChip } from "@/components/DaemonStateChip";
@@ -449,6 +454,7 @@ function TabButton({
 }) {
   return (
     <button
+      {...tabButtonProps(active)}
       onClick={onClick}
       className={cn(
         "px-3 py-2 text-xs font-medium border-b-2 -mb-px transition-colors",
@@ -506,7 +512,11 @@ function GroupDetailView({
   const [tab, setTab] = useSessionStateGroupTab(group.id);
   const { enabled: moduleEnabled } = useFeatureModules();
   const raEnabled = moduleEnabled("ipv6.router_advertisements");
-  const { data: servers = [], isFetching } = useQuery({
+  const {
+    data: servers = [],
+    isFetching,
+    error: groupServersError,
+  } = useQuery({
     queryKey: ["dhcp-servers", group.id],
     queryFn: () => dhcpApi.listServers(group.id),
     refetchInterval: 30_000,
@@ -630,7 +640,7 @@ function GroupDetailView({
 
       {isKea && (
         <div className="border-b px-6 bg-card">
-          <div className="flex gap-1">
+          <div className="flex gap-1" {...tabListProps("Server sections")}>
             <TabButton
               active={tab === "servers"}
               onClick={() => setTab("servers")}
@@ -704,6 +714,7 @@ function GroupDetailView({
         {(!isKea || tab === "servers") && (
           <>
             <GroupServersList
+              serversError={groupServersError}
               servers={servers}
               onAddServer={onAddServer}
               onSelectServer={onSelectServer}
@@ -752,7 +763,11 @@ export function RespondersTab({ groupId }: { groupId: string }) {
     usePermissions().can("write", "dhcp_server"),
     "Requires write permission on DHCP servers",
   );
-  const { data: responders = [], isFetching } = useQuery({
+  const {
+    data: responders = [],
+    isFetching,
+    error: respondersError,
+  } = useQuery({
     queryKey: ["dhcp-responders", groupId],
     queryFn: () => dhcpApi.listResponders(groupId),
   });
@@ -799,7 +814,13 @@ export function RespondersTab({ groupId }: { groupId: string }) {
                   colSpan={7}
                   className="p-6 text-center text-sm text-muted-foreground"
                 >
-                  {isFetching ? "Loading…" : "No responders observed."}
+                  {isFetching ? (
+                    "Loading…"
+                  ) : (
+                    <ListEmpty error={respondersError} what="the responders">
+                      No responders observed.
+                    </ListEmpty>
+                  )}
                 </td>
               </tr>
             )}
@@ -868,7 +889,11 @@ export function RouterAdvertisementsTab({ groupId }: { groupId: string }) {
     queryKey: ["ra-config", groupId],
     queryFn: () => dhcpApi.raConfigPreview(groupId),
   });
-  const { data: routers = [], isFetching } = useQuery({
+  const {
+    data: routers = [],
+    isFetching,
+    error: routersError,
+  } = useQuery({
     queryKey: ["ra-routers", groupId],
     queryFn: () => dhcpApi.listObservedRARouters(groupId),
   });
@@ -983,7 +1008,13 @@ export function RouterAdvertisementsTab({ groupId }: { groupId: string }) {
                     colSpan={7}
                     className="p-6 text-center text-sm text-muted-foreground"
                   >
-                    {isFetching ? "Loading…" : "No routers observed."}
+                    {isFetching ? (
+                      "Loading…"
+                    ) : (
+                      <ListEmpty error={routersError} what="the routers">
+                        No routers observed.
+                      </ListEmpty>
+                    )}
                   </td>
                 </tr>
               )}
@@ -1070,14 +1101,17 @@ const SERVER_STATUS_DOT_CLS: Record<string, string> = {
   disabled: "bg-muted-foreground/40",
 };
 
-function GroupServersList({
+export function GroupServersList({
   servers,
+  serversError,
   onAddServer,
   onSelectServer,
   onEditServer,
   onDeleteServer,
 }: {
   servers: DHCPServer[];
+  /** The server list query's error: a failed read is not "No servers." */
+  serversError?: unknown;
   onAddServer: () => void;
   onSelectServer: (s: DHCPServer) => void;
   onEditServer: (s: DHCPServer) => void;
@@ -1154,7 +1188,10 @@ function GroupServersList({
           </span>
           <button
             type="button"
-            onClick={() => resumeMut.reset()}
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
+              resumeMut.reset();
+            }}
             className="rounded border px-2 py-0.5 hover:bg-muted"
           >
             Dismiss
@@ -1182,9 +1219,11 @@ function GroupServersList({
 
       {servers.length === 0 ? (
         <p className="text-sm text-muted-foreground italic">
-          No servers.
-          {!superadminGate.disabled &&
-            " Add one manually or start a Kea agent container."}
+          <ListEmpty error={serversError} what="the servers">
+            No servers.
+            {!superadminGate.disabled &&
+              " Add one manually or start a Kea agent container."}
+          </ListEmpty>
         </p>
       ) : (
         <div className="space-y-2">
@@ -1942,7 +1981,7 @@ export function ServerPoolsOrStaticsTab({
     { key: "ip", dir: "asc" },
     (row, key) => {
       if (key === "scope") return row.scope?.name ?? "";
-      if (key === "mac") return row.item?.mac_address ?? "";
+      if (key === "mac") return row.item?.mac_address ?? row.item?.duid ?? "";
       if (key === "ip") return ipToInt(row.item?.ip_address);
       if (key === "hostname") return row.item?.hostname ?? "";
       return "";
@@ -2161,7 +2200,15 @@ export function ServerPoolsOrStaticsTab({
                         <tr className="border-b last:border-0">
                           <td className="px-3 py-2 text-xs">{scope.name}</td>
                           <td className="px-3 py-2 font-mono text-xs">
-                            {s.mac_address}
+                            {s.mac_address ?? (s.duid ? "" : "—")}
+                            {s.duid && (
+                              <div
+                                className="text-[11px] text-muted-foreground"
+                                title={`DHCPv6 DUID ${s.duid}`}
+                              >
+                                DUID {s.duid}
+                              </div>
+                            )}
                           </td>
                           <td className="px-3 py-2 font-mono text-xs">
                             {s.ip_address}
@@ -2198,9 +2245,11 @@ export function ServerPoolsOrStaticsTab({
                           Copy IP
                         </ContextMenuItem>
                         <ContextMenuItem
-                          onSelect={() => copyToClipboard(s.mac_address)}
+                          onSelect={() =>
+                            copyToClipboard(s.mac_address ?? s.duid ?? "")
+                          }
                         >
-                          Copy MAC
+                          {s.mac_address ? "Copy MAC" : "Copy DUID"}
                         </ContextMenuItem>
                         {s.hostname && (
                           <ContextMenuItem
@@ -2251,7 +2300,7 @@ export function ServerPoolsOrStaticsTab({
       {delStatic && (
         <DeleteConfirmModal
           title="Delete Static Assignment"
-          description={`Delete reservation ${delStatic.item.ip_address} (${delStatic.item.mac_address})?`}
+          description={`Delete reservation ${delStatic.item.ip_address} (${delStatic.item.mac_address ?? delStatic.item.duid})?`}
           onConfirm={() => delMut.mutate(delStatic)}
           onClose={() => {
             setDelStatic(null);
@@ -2275,7 +2324,7 @@ export function ClientClassesTab({ groupId }: { groupId: string }) {
   // the HTTP method's action (``delete`` for a delete).
   const dhcpGate = useDhcpGate();
   const qc = useQueryClient();
-  const { data: classes = [] } = useQuery({
+  const { data: classes = [], error: classesError } = useQuery({
     queryKey: ["dhcp-client-classes", groupId],
     queryFn: () =>
       groupId ? dhcpApi.listClientClasses(groupId) : Promise.resolve([]),
@@ -2312,7 +2361,9 @@ export function ClientClassesTab({ groupId }: { groupId: string }) {
       <div className="rounded-lg border">
         {classes.length === 0 ? (
           <p className="p-6 text-center text-sm text-muted-foreground">
-            No client classes defined.
+            <ListEmpty error={classesError} what="the client classes">
+              No client classes defined.
+            </ListEmpty>
           </p>
         ) : (
           <div className="overflow-x-auto">
@@ -2412,7 +2463,7 @@ export function OptionTemplatesTab({ groupId }: { groupId: string }) {
   // the HTTP method's action (``delete`` for a delete).
   const dhcpGate = useDhcpGate();
   const qc = useQueryClient();
-  const { data: templates = [] } = useQuery({
+  const { data: templates = [], error: templatesError } = useQuery({
     queryKey: ["dhcp-option-templates", groupId],
     queryFn: () =>
       groupId ? dhcpApi.listOptionTemplates(groupId) : Promise.resolve([]),
@@ -2454,7 +2505,9 @@ export function OptionTemplatesTab({ groupId }: { groupId: string }) {
       <div className="rounded-lg border">
         {templates.length === 0 ? (
           <p className="p-6 text-center text-sm text-muted-foreground">
-            No option templates defined.
+            <ListEmpty error={templatesError} what="the option templates">
+              No option templates defined.
+            </ListEmpty>
           </p>
         ) : (
           <div className="overflow-x-auto">
@@ -2563,6 +2616,7 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
   // offer it to superadmins. A still-live lease may be re-learned on the next
   // poll — this is for expired/stray leases; scope deletion handles the rest.
   const [del, setDel] = useState<DHCPLease | null>(null);
+  const [reprov, setReprov] = useState<DHCPLease | null>(null);
   const delMut = useMutation({
     mutationFn: (leaseId: string) => dhcpApi.deleteLease(server.id, leaseId),
     onSuccess: () => {
@@ -2841,6 +2895,14 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
                       Copy Hostname
                     </ContextMenuItem>
                   )}
+                  {isSuperadmin && l.mac_address && l.state === "active" && (
+                    <>
+                      <ContextMenuSeparator />
+                      <ContextMenuItem onSelect={() => setReprov(l)}>
+                        Re-provision to static…
+                      </ContextMenuItem>
+                    </>
+                  )}
                   {isSuperadmin && (
                     <>
                       <ContextMenuSeparator />
@@ -2871,6 +2933,9 @@ export function LeasesTab({ server }: { server: DHCPServer }) {
           onChange={setPage}
         />
       </div>
+      {reprov && (
+        <ReprovisionLeaseModal lease={reprov} onClose={() => setReprov(null)} />
+      )}
       {del && (
         <DeleteConfirmModal
           title="Delete Lease"
@@ -3364,7 +3429,10 @@ function ServerDetailView({
               </button>
               <button
                 type="button"
-                onClick={() => setAdoptConflict(null)}
+                onClick={(e) => {
+                  handOffFocusOnRemove(e.currentTarget);
+                  setAdoptConflict(null);
+                }}
                 className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-accent"
               >
                 dismiss
@@ -3377,7 +3445,10 @@ function ServerDetailView({
             <span className="truncate">{syncBanner}</span>
             <button
               type="button"
-              onClick={() => setSyncBanner(null)}
+              onClick={(e) => {
+                handOffFocusOnRemove(e.currentTarget);
+                setSyncBanner(null);
+              }}
               className="rounded border px-1.5 py-0.5 text-[10px] hover:bg-accent"
             >
               dismiss
@@ -3387,7 +3458,7 @@ function ServerDetailView({
       </div>
 
       <div className="border-b px-6 bg-card">
-        <div className="flex gap-1">
+        <div className="flex gap-1" {...tabListProps("Group sections")}>
           {!groupOwnsConfig && (
             <>
               <TabButton

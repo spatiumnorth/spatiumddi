@@ -31,6 +31,8 @@ on:
       - ".github/actions/install-trivy/**"
       - ".github/actions/preflight-check/**"
       - ".github/scripts/trivy-gate.sh"
+      # #54 — the script the Kea config check step below runs.
+      - "scripts/kea-config-check.sh"
   schedule:
     - cron: "23 5 * * 1"
   workflow_dispatch:
@@ -70,9 +72,9 @@ jobs:
             target: ""
             smoke: docker run --rm --user 123456:0 --entrypoint kea-dhcp4 "$IMG" -V
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       # Bust the package layer once a week, like the other image lanes: the
       # ``type=gha`` cache keys a layer on its RUN text, so a scan of a cached
@@ -82,7 +84,7 @@ jobs:
         run: echo "snapshot=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
 
       - name: Build (amd64, loaded locally)
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
@@ -104,11 +106,20 @@ jobs:
           IMG: ghcr.io/spatiumnorth/${{ matrix.image }}:pr-scan-ubi
         run: ${{ matrix.smoke }}
 
+      # #54 — the golden rendered Kea config through this image's kea-dhcp4 -t.
+      # The UBI image builds Kea from source at its own pin, so it can accept or
+      # refuse what the Alpine image does not. This lane runs on image changes
+      # and weekly, not on every agent render change; the Alpine lane
+      # (build-dhcp-images.yml) is the one that gates those.
+      - name: Kea config check (kea-dhcp4 -t on the golden render)
+        if: matrix.image == 'dhcp-kea'
+        run: bash scripts/kea-config-check.sh "ghcr.io/spatiumnorth/${{ matrix.image }}:pr-scan-ubi"
+
       - name: Install Trivy
         uses: ./.github/actions/install-trivy
 
       - name: Trivy scan
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           skip-setup-trivy: true
           image-ref: ghcr.io/spatiumnorth/${{ matrix.image }}:pr-scan-ubi
@@ -163,16 +174,16 @@ jobs:
             target: ""
             smoke: docker run --rm --user 123456:0 --entrypoint kea-dhcp4 "$IMG" -V
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Compute package snapshot key
         id: snap
         run: echo "snapshot=$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT"
 
       - name: Build (arm64, native, loaded locally)
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}

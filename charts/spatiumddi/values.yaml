@@ -165,6 +165,26 @@ applianceVersion: ""
 
 api:
   replicas: 2
+  # #4430 — a TLS listener in front of the api (a sidecar: the frontend's nginx
+  # image on :8443 serving ``secretName``, proxying to the api over the pod's
+  # loopback), added to both api Services as the ``https`` port. For the
+  # appliance supervisors' heartbeats, which verify it against the web-UI
+  # certificate they pin; off elsewhere, where no supervisor calls the api.
+  # The http port stays: the frontend, workers, role agents and older
+  # supervisors use it.
+  tlsListener:
+    enabled: false
+    port: 8443
+    secretName: spatium-appliance-tls
+    resources:
+      requests: { cpu: 20m, memory: 32Mi }
+      limits: { cpu: 500m, memory: 128Mi }
+  # #1250 — PodDisruptionBudget so a node drain cannot evict every api pod at
+  # once. ``maxUnavailable`` (never ``minAvailable``: that blocks drains on a
+  # one-pod workload, #3204); rendered only while more than one pod can run.
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
   priorityClassName:  # #983 — unset inherits ``global.priorityClassName``; "" means no class
   # #983 Phase 2 — user namespaces (Kubernetes 1.36 GA). UNSET by default.
   # REFUSED at render time while ``api.applianceHostMounts.enabled`` is on:
@@ -546,6 +566,12 @@ slotImageMirror:
 # ── Frontend (nginx + Vite build) ────────────────────────────────────────────
 frontend:
   replicas: 2
+  # #1250 — PodDisruptionBudget so a node drain cannot evict every frontend pod at
+  # once. ``maxUnavailable`` (never ``minAvailable``: that blocks drains on a
+  # one-pod workload, #3204); rendered only while more than one pod can run.
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
   priorityClassName:  # #983 — unset inherits ``global.priorityClassName``; "" means no class
   service:
     type: ClusterIP
@@ -654,6 +680,12 @@ frontend:
 # ── Worker (Celery queues: ipam, dns, dhcp, default, bundles) ─────────────────────────
 worker:
   replicas: 2
+  # #1250 — PodDisruptionBudget so a node drain cannot evict every worker pod at
+  # once. ``maxUnavailable`` (never ``minAvailable``: that blocks drains on a
+  # one-pod workload, #3204); rendered only while more than one pod can run.
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
   # #1754 — must exceed the worst-case warm shutdown (WORKER_TERMINATION_GRACE_S
   # in backend/app/celery_app.py); a lower value reopens the SIGKILL window.
   terminationGracePeriodSeconds: 90
@@ -802,6 +834,19 @@ migrate:
   tolerations:
   affinity:
 
+# ── Grafana dashboards (#4739) ───────────────────────────────────────────────
+# Renders the DNS / DHCP / IPAM / Overview dashboards under dashboards/ as
+# ConfigMaps for the Grafana sidecar (kube-prometheus-stack, grafana chart).
+# Default off: most installs have no Grafana sidecar. ``namespace`` must be one
+# the sidecar watches (kube-prometheus-stack: its own, or searchNamespace=ALL).
+grafanaDashboards:
+  enabled: false
+  namespace: ""          # default: the release namespace
+  label: grafana_dashboard
+  labelValue: "1"
+  annotations: {}
+    # grafana_folder: SpatiumDDI   # sidecar folder (needs sidecar.dashboards.folderAnnotation)
+
 # ── Ingress (for the frontend; API is routed through the frontend nginx) ─────
 ingress:
   enabled: false
@@ -946,6 +991,26 @@ postgresql:
     # clusters. CNPG enforces odd counts implicitly via its leader-
     # election layer.
     instances: 3
+    # #1261 — opt-in synchronous replication (CNPG ``spec.postgresql.
+    # synchronous``, operator 1.25+). Off (the default): replication is
+    # asynchronous, a commit returns before a replica has it, and a failover
+    # can lose the last few commits (RPO > 0). On: ``number`` replicas must
+    # confirm every commit before it returns (RPO 0), at the cost of write
+    # latency that now includes a replica round-trip.
+    #   method          any   = any ``number`` replicas (quorum; default)
+    #                   first = priority order (the first ``number``)
+    #   number          sync replicas per commit; 1 .. instances-1
+    #   dataDurability  required  = writes BLOCK while fewer than ``number``
+    #                             sync replicas are available (no data loss,
+    #                             less availability)
+    #                   preferred = degrade to async instead of blocking
+    #                             (availability over durability)
+    # Needs instances >= 2; the render fails otherwise.
+    synchronous:
+      enabled: false
+      method: any
+      number: 1
+      dataDurability: required
     # #2831: how CNPG updates the PRIMARY once a spec change has rolled the
     # replicas (a resources or parameter change, on an upgrade, a resize or
     # a promote). ``switchover`` promotes an already-updated replica first
@@ -1347,9 +1412,49 @@ dnsAgents:
   # measured with BIND 9.20, named-checkzone costs ~70 ms a zone, so 20,000
   # zones take ~23 minutes on a release without #2180's batched checks.
   # 10 s x 360 = 60 minutes. Per server: servers[].startupProbe.
+  #
+  # #5596 — the startup and readiness probes exec ``spatium-dns-ready`` (in
+  # every agent image): the agent's ``.ready`` marker, which it stamps only
+  # after THIS boot's first successful apply (for BIND9, once named also
+  # serves its RPZ policy zones), plus a correct answer from the daemon. The
+  # liveness probe stays tcp :53. The two exec probes run the same script in
+  # two modes: ``startup`` is strict (the first time the pod becomes Ready),
+  # ``readiness`` is lenient (any reply that is not SERVFAIL / REFUSED) so a
+  # runtime RPZ reload does not flip a Ready pod. All three take periodSeconds /
+  # failureThreshold / timeoutSeconds here, and per server under
+  # servers[].<probe> (deep-merged over these).
   startupProbe:
     periodSeconds: 10
     failureThreshold: 360
+    timeoutSeconds: 5
+  readinessProbe:
+    periodSeconds: 10
+    failureThreshold: 3
+    timeoutSeconds: 5
+  livenessProbe:
+    initialDelaySeconds: 30
+    periodSeconds: 30
+    failureThreshold: 3
+    timeoutSeconds: 1
+  # #5596 — shutdown and rollout pacing. A pod sleeps ``preStopSleepSeconds``
+  # (0 disables it) while Service endpoint removal propagates, then SIGTERM
+  # makes the agent exit at once WITHOUT stopping the daemon: named / pdns /
+  # dotnet stop answering within ~0.3 s of a stop request but the pod stays the
+  # endpoint until the container exits, so the daemon keeps answering until the
+  # container is torn down (zones are re-rendered, DDNS journals survive).
+  # ``terminationGracePeriodSeconds`` is the hard cap; ``minReadySeconds`` holds a rolling
+  # update on each new pod that long before it replaces the next. Each is
+  # overridable per server under servers[].
+  # Sized for MetalLB BGP: route withdrawal converged in about 20 s when measured,
+  # so 25 s covers it. A setup with slower BGP convergence (timers, many peers)
+  # needs more; L2 mode needs far less (a few seconds).
+  preStopSleepSeconds: 25
+  terminationGracePeriodSeconds: 60
+  minReadySeconds: 15
+  # #5596 — CPU: with a large RPZ (hundreds of thousands of entries) a low CPU
+  # limit stalls named during RPZ updates (measured at 300m: freezes of 4-27 s;
+  # at 1 CPU: none). Give DNS agents (servers[].resources) at least 1 CPU, or
+  # no CPU limit.
   # Agent Services default to ClusterIP (#3229): set servers[].service.type
   # to LoadBalancer (MetalLB / cloud LB) or NodePort to reach DNS from
   # clients. k3s's bundled servicelb breaks the node's own resolver on :53;
@@ -1360,6 +1465,29 @@ dnsAgents:
     #   role: primary            # primary | secondary
     #   group: internal-resolvers
     #   storage: { agentState: 1Gi, dnsState: 2Gi }
+    #   # #4175 — N agents from ONE entry. Each replica is a pod of the
+    #   # entry's StatefulSet: it registers as its own server (named after
+    #   # the pod, <entry>-0, <entry>-1, ...) in `group`, with its own PVCs
+    #   # holding its cached config, and the StatefulSet's OrderedReady
+    #   # RollingUpdate restarts them one at a time. Default 1 renders exactly
+    #   # what earlier releases did. Scaling DOWN leaves the removed pods'
+    #   # server rows and PVCs behind: delete them in the UI / with kubectl.
+    #   replicas: 3
+    #   # Hard one-per-node rule across THIS entry's replicas (the chart's own
+    #   # component-wide anti-affinity is only preferred). A replica that
+    #   # cannot find a free node stays Pending.
+    #   requiredAntiAffinity: true
+    #   # Spread the entry's replicas over a topology. A constraint with no
+    #   # labelSelector gets one scoped to this entry.
+    #   topologySpreadConstraints:
+    #     - { maxSkew: 1, topologyKey: topology.kubernetes.io/zone, whenUnsatisfiable: ScheduleAnyway }
+    #   # PodDisruptionBudget for the entry, rendered only when replicas > 1.
+    #   # maxUnavailable (default 1) or minAvailable; scoped to this entry's
+    #   # pods alone.
+    #   podDisruptionBudget: { enabled: true, maxUnavailable: 1 }
+    #   # Label the pods spatiumddi.org/agent-group=<group> so a Service of
+    #   # your own can select one group's agents across entries.
+    #   groupLabel: true
     #   # Optional placement. Agents only PREFER separate nodes; pin with
     #   # nodeSelector to keep one per node across drains.
     #   nodeSelector: { kubernetes.io/hostname: node-a }
@@ -1377,8 +1505,9 @@ dnsAgents:
     #   storageClass: fast-ssd   # overrides dnsAgents.storageClass
     #   service: { type: LoadBalancer }
     #   # LoadBalancer Services keep the client address by default
-    #   # (externalTrafficPolicy: Local — each server is a single-replica
-    #   # StatefulSet, so the announcing node is the pod's node anyway);
+    #   # (externalTrafficPolicy: Local — at replicas: 1 the announcing node is
+    #   # the pod's node; at replicas > 1 BGP announces from every node with a
+    #   # ready pod, L2 from one of them);
     #   # set externalTrafficPolicy: Cluster to opt out. The remaining
     #   # fields are rendered when set (#1548):
     #   # service:
@@ -1455,6 +1584,11 @@ dhcpAgents:
     #   group: default
     #   storage: { agentState: 1Gi, keaState: 2Gi }
     #   storageClass: fast-ssd   # overrides dhcpAgents.storageClass (#3206)
+    #   # #4175 — replicas is fixed at 1 for DHCP: setting it above 1 fails the
+    #   # render, because Kea HA needs exactly two peers that know each other's
+    #   # URLs. Declare two entries and configure HA in the DHCP server group.
+    #   # topologySpreadConstraints, requiredAntiAffinity and groupLabel work as
+    #   # on dnsAgents.servers.
     #   # Placement (#3206). ``affinity`` is merged with the chart's preferred
     #   # one-per-node anti-affinity; only your own podAntiAffinity replaces it.
     #   nodeSelector: { kubernetes.io/hostname: node-a }

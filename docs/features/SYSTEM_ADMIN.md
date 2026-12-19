@@ -367,11 +367,14 @@ tables nothing prunes are tracked in
 [#2274](https://github.com/spatiumnorth/spatiumddi/issues/2274).
 
 **Data retention** (Settings → Application → Data Retention, #2273).
-Each window below is read by a nightly prune task, which deletes
-anything older. All are superadmin-only to change, and every change is
+Each window below is read by a prune task, which deletes anything
+older. The query / activity log window and the deleted-appliances
+window are pruned hourly (log entries at five past the hour); every
+other window is pruned once a day, between 02:45 and 04:10 UTC. All are superadmin-only to change, and every change is
 written to the audit log (`resource_type=platform_settings`,
 `resource_id=retention`) with the old and new values. Shortening a
-window deletes the older data on the next nightly run.
+window deletes the older data on the next run of its prune task (within the hour for the log and
+deleted-appliance windows, within a day for the rest).
 
 | Setting | Data | Default | Range |
 |---|---|---|---|
@@ -381,9 +384,11 @@ window deletes the older data on the next nightly run.
 | `soft_delete_purge_days` | Trash (soft-deleted IPAM / DNS / DHCP rows) | 30 days | 0–365 days (0 = never purge) |
 | `pcap_retention_days` | Finished packet captures and their `.pcap` files | 7 days | 1–90 days |
 | `appliance_revoked_retention_days` | Deleted (revoked) Fleet appliance rows | 30 days | 0–365 days (0 = keep until permanently deleted) |
+
+Terminal queue rows are aged out by the same hourly sweep on fixed windows (#1254): delivered / applied / acked `event_outbox`, `dns_record_op` and `dhcp_config_op` rows after 7 days; dead / failed ones after 30 days.
 | `e911_resolution_log_retention_days` | The E911 location-lookup trail (`e911_resolution_log`, #3514) | 90 days | 7–3650 days |
 
-`log_retention_hours` is capped at a week because the prune is a single
+`log_retention_hours` is capped at a week because the hourly prune is a single
 `DELETE`, and a longer window makes that one transaction larger;
 [#2185](https://github.com/spatiumnorth/spatiumddi/issues/2185) replaces
 it with partition drops and raises the cap. The agent ingest endpoints
@@ -458,7 +463,7 @@ The passphrase is **not** the destination's auth credential — every destinatio
 
 #### Destination kinds
 
-All ten destination kinds register in the same driver registry; the UI's destination picker reflects on `GET /backup/targets/kinds` so adding a new kind requires no frontend changes.
+All eleven destination kinds register in the same driver registry; the UI's destination picker reflects on `GET /backup/targets/kinds` so adding a new kind requires no frontend changes.
 
 | Kind | Tier | Notes |
 |---|---|---|
@@ -472,6 +477,37 @@ All ten destination kinds register in the same driver registry; the UI's destina
 | `webdav` | 3 | WebDAV servers (Nextcloud, ownCloud, Apache `mod_dav`, IIS WebDAV, any RFC 4918 server) over `httpx` PUT / GET / PROPFIND / DELETE — no SDK dependency |
 | `nfs` | 2 | NFSv4 (default) / NFSv3 exports — a NAS (Synology / TrueNAS / QNAP) or a Linux file server. Speaks NFS in **userspace** via `libnfs`, so no kernel mount and no `CAP_SYS_ADMIN`; works identically on compose, Kubernetes and the appliance |
 | `https_put` | 3 | Any receiver that takes a `PUT` or `POST` — Artifactory / Nexus generic repositories, a presigned S3 URL, an internal receiver. **Write-only by construction**: no listing, no delete, no restore-from-destination, no drill |
+| `git` | 3 | A git repository you already run (Gitea, GitLab, GitHub, any server) — each run commits the archive as `<subdirectory>/<filename>` and pushes it, so the commit log is the backup history. HTTPS token **or** SSH deploy key; for SSH the host key is pinned to a `known_hosts` you supply and an unknown key is always refused. Restore-from-destination, drills and retention work. **The history only grows** — see below |
+
+**Git repository destination (#3211).** Create the repository first (private),
+then add a destination of kind `git`. For an `https://` URL set `token` (a
+token with write access; sent as a request header handed to git through its
+environment, never on a command line or in the clone, and stored Fernet-encrypted
+like every other credential). For an `ssh://` or `user@host:path` URL set
+`ssh_private_key` (a deploy key with write access and no passphrase) and
+`known_hosts`; the connection is made with `StrictHostKeyChecking=yes` against
+only the lines you supplied, so there is no way to trust an unknown key. `http://`,
+`file://` and other transports are refused. **Test connection** does a real
+push to a scratch branch and deletes it, so a read-only token fails there and
+not on the first nightly run (on a brand-new empty repository the probe is an
+empty commit on the real branch instead, because a host makes the first pushed
+branch the default and a default branch cannot be deleted). A failed push (rejected, denied, host over its size
+limit) fails the run and the message reaches `last_run_error` with the token and
+URL credentials scrubbed.
+
+Three properties differ from every other destination, and the form says so:
+
+* **The history only grows.** Archives are compressed, so git cannot delta them
+  and every run adds its full size to the repository permanently. Retention
+  removes old archives in a *new commit*, which frees nothing; reclaiming space
+  needs a history rewrite on the server, which SpatiumDDI never does.
+* **Pushed history cannot be recalled.** The archive holds the whole database; only its
+  `secrets.enc` is wrapped by the backup passphrase (every target has one). Use a private
+  repository, and treat a leak of the repository as a leak of every archive pushed to it.
+* **Size limit, no LFS.** An archive over `max_archive_mb` (default 95) is refused before
+  anything is pushed. GitHub rejects a file over 100 MB; Git LFS is not supported. Raise the
+  setting for a self-hosted server whose limit you control. TLS is always verified, so a
+  server with a private CA certificate must be reachable with the image's trust store.
 
 **Two export options decide whether NFS works at all.** SpatiumDDI's control
 plane runs as a non-root user with no `CAP_NET_BIND_SERVICE`, so it connects
@@ -871,7 +907,7 @@ Same-install restores return `{"same_install": true, ...counters all zero}`. The
 
 A backup you have never restored is a hypothesis. The **Restore Drills** tab turns it into a fact: on its own schedule, SpatiumDDI downloads a target's newest archive, replays it into a throwaway database, runs a fixed assertion set against the result, and drops the throwaway database again.
 
-**The live database is never written to.** The scratch database name is generated from a fixed `spatiumddi_drill_` prefix plus random hex — never from operator input — and is checked against the live database name before anything runs. The drill deliberately does not reuse the operator-facing restore path, which takes a safety dump and disposes the live connection pool; those behaviours are right for a real restore and wrong for an unattended background check.
+**The live database is never written to.** The scratch database name is generated from a fixed `spatiumddi_drill_` prefix plus the creation time and random hex — never from operator input — and is checked against the live database name before anything runs. The drill deliberately does not reuse the operator-facing restore path, which takes a safety dump and disposes the live connection pool; those behaviours are right for a real restore and wrong for an unattended background check.
 
 | Check | What a failure means |
 |---|---|
@@ -890,7 +926,7 @@ Two things a drill needs that a backup doesn't, both checked up front so a drill
 - **`CREATEDB` on the database role.** The scratch database has to be created. On Kubernetes and appliance installs the umbrella chart grants this via CloudNativePG's `managed.roles` (`postgresql.cnpg.appRoleCreateDb`, default `true`), which reconciles onto existing clusters as well as new ones — the role CNPG's `initdb` creates has no `CREATEDB` and superuser access is switched off, so without the grant drills cannot run at all. On docker-compose the default `POSTGRES_USER` is a superuser and nothing is needed; if you run SpatiumDDI as a restricted role, grant it with `ALTER ROLE <user> CREATEDB;`.
 - **Room for a second copy of the database.** The scratch database lands on the *same* Postgres instance, so a drill temporarily doubles the space the database occupies. Postgres offers no portable way to query the free space on its own data volume, so the risk is bounded from the other side: a drill refuses to run when the live database exceeds **20 GiB**. Raise `SPATIUM_DRILL_MAX_DB_BYTES` (bytes; `0` disables the guard) once you have confirmed the volume has room. Sizing this wrong is the one way a read-only verification job can cause a real outage — on the appliance's default 8Gi volume, a 6 GB install would fill it.
 
-Scratch databases are dropped when the drill finishes, whatever the verdict. If a worker is killed outright — pod eviction, OOM, node drain — the drop never runs, so the drill sweep also reaps any `spatiumddi_drill_*` database with no active connections on its next tick.
+Scratch databases are dropped when the drill finishes, whatever the verdict. If a worker is killed outright — pod eviction, OOM, node drain — the drop never runs, so the drill sweep also reaps any `spatiumddi_drill_*` database with no active connections on its next tick, once it is more than five minutes old (a drill's database is left alone while it is being set up).
 
 **`failed` and `error` mean different things.** `failed` is a verdict about the archive — a real finding. `error` means the drill could not run at all (destination unreachable, missing `CREATEDB`, database over the size ceiling) and says nothing about the backup. Only `failed` opens the `restore_drill_failed` alert; an `error` leaves whatever the previous verdict was standing, which is the honest reading — you know no more than you did before.
 
@@ -951,6 +987,10 @@ NotificationRule
   cooldown_minutes: int   -- don't re-notify for same event within N minutes
   is_enabled: bool
 ```
+
+### Appliance certificate alerts
+
+The `k3s_api_cert_expiring` rule ("k3s certificate expiring", warning, 30 days, enabled) is created by the migration that added automatic k3s certificate renewal (#5368), only when no rule of that type exists; a deleted rule stays deleted. The appliance supervisor renews a k3s certificate automatically from 60 days out, one node at a time (see [Appliance → k3s certificate renewal](../deployment/APPLIANCE.md#k3s-certificate-renewal-5368)), so this alert means the renewal did not happen, and its message names the last failure the node reported. Supervisor mTLS certificates renew on the heartbeat inside 30 days and are covered by `secret_expiring`.
 
 ### Email Configuration
 
@@ -1742,7 +1782,7 @@ accidental deletes are recoverable; the `Delete` button moves rows to a holding 
 full-system snapshot with passphrase-wrapped secrets and 10 destination kinds.
 
 - **Format** — single `.zip` archive carrying `manifest.json` (app version, schema head, hostname, dump format), `database.dump` (custom-format `pg_dump`), `secrets.enc` (PBKDF2-HMAC-SHA256 + AES-256-GCM envelope wrapping the install's `SECRET_KEY`), and `README.txt`. The operator passphrase NEVER lands on disk or in the API logs
-- **Ten destination kinds** — `local_volume` (filesystem path mounted as a docker / k8s volume), `s3` (AWS + S3-compatible: MinIO, Wasabi, Backblaze B2, Cloudflare R2 — via `endpoint_url`), `scp` (SFTP with password OR PEM private key, three host-key check modes), `azure_blob` (shared-key OR connection-string), `smb` (NTLM with optional domain + SMB3 encryption), `ftp` (plain ftp / ftps_explicit / ftps_implicit + passive/active + verify_tls toggle), `gcs` (service-account JSON key), `webdav` (Nextcloud / ownCloud / mod_dav / IIS WebDAV via PUT/GET/PROPFIND/DELETE — no SDK dep), `nfs` (an NFSv4 or v3 export, spoken in userspace — no kernel mount, so it works on the appliance too), `https_put` (PUT or POST to an HTTPS receiver — Artifactory / Nexus generic repositories, a presigned URL — with none / bearer / basic / header auth; write-only, so no listing, restore-from-destination or drill). Same `BackupDestination` ABC + module registry; the kind picker reflects on `GET /backup/targets/kinds` so adding a new driver requires no frontend changes
+- **Eleven destination kinds** — `local_volume` (filesystem path mounted as a docker / k8s volume), `s3` (AWS + S3-compatible: MinIO, Wasabi, Backblaze B2, Cloudflare R2 — via `endpoint_url`), `scp` (SFTP with password OR PEM private key, three host-key check modes), `azure_blob` (shared-key OR connection-string), `smb` (NTLM with optional domain + SMB3 encryption), `ftp` (plain ftp / ftps_explicit / ftps_implicit + passive/active + verify_tls toggle), `gcs` (service-account JSON key), `webdav` (Nextcloud / ownCloud / mod_dav / IIS WebDAV via PUT/GET/PROPFIND/DELETE — no SDK dep), `nfs` (an NFSv4 or v3 export, spoken in userspace — no kernel mount, so it works on the appliance too), `https_put` (PUT or POST to an HTTPS receiver — Artifactory / Nexus generic repositories, a presigned URL — with none / bearer / basic / header auth; write-only, so no listing, restore-from-destination or drill), `git` (a commit + push per run to a repository over an HTTPS token or an SSH deploy key with a pinned host key; #3211). Same `BackupDestination` ABC + module registry; the kind picker reflects on `GET /backup/targets/kinds` so adding a new driver requires no frontend changes
 - **Scheduled cron + retention** — 5-field UTC cron with friendly presets (hourly / 6h / 12h / daily 02:00 / 04:00 / weekly Sun 03:00 / monthly 1st 03:00) + custom; retention as `keep_last_n` OR `keep_for_days`; per-target last-run state surfaced inline; 60s beat sweep with `last_run_status='in_progress'` per-target mutex
 - **Selective restore** — operators tick which sections to restore (IPAM only / DNS only / etc.) on both upload-restore and restore-from-destination flows. 21-section catalog mapping all 142 schema tables; volatile sections (DHCP leases, DNS query log, DHCP activity log, nmap scan history, metric samples) skipped by default. TRUNCATE … RESTART IDENTITY CASCADE + `pg_restore --data-only --table=…` in one transaction, with the closure's foreign keys set aside and checked on the way back, so it needs no superuser (#1693); `platform_internal` (alembic_version + oui_vendor) always rides along
 - **Cross-install secret rewrap** — restoring onto an install with a different `SECRET_KEY` rewraps every Fernet-encrypted column (22 columns across 16 tables + the `backup_target.config` JSONB blob). Same-install restores short-circuit. Closes the manual `SECRET_KEY` copy step that Phase 1 needed

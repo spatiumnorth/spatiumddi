@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { Link, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -143,6 +144,7 @@ function TabButton({
 }) {
   return (
     <button
+      {...tabButtonProps(active)}
       onClick={onClick}
       className={cn(
         "border-b-2 px-4 pb-2.5 pt-2 text-sm font-medium transition-colors",
@@ -663,7 +665,10 @@ export function DomainDetailPage() {
 
         {/* Tabs */}
         <div>
-          <div className="flex gap-1 border-b">
+          <div
+            className="flex gap-1 border-b"
+            {...tabListProps("Domain sections")}
+          >
             <TabButton
               active={tab === "whois"}
               onClick={() => setTab("whois")}

@@ -38,7 +38,7 @@ import {
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal } from "@/components/ui/modal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
-import { ListReadError } from "@/components/ui/list-read-error";
+import { ListEmpty, ListReadError } from "@/components/ui/list-read-error";
 import { copyToClipboard } from "@/lib/clipboard";
 import { useSecretCloseGuard } from "@/hooks/useSecretCloseGuard";
 import {
@@ -533,7 +533,11 @@ function EditSubscription({
 
 function DeliveriesPanel({ subId }: { subId: string }) {
   const qc = useQueryClient();
-  const { data: rows = [], isFetching } = useQuery({
+  const {
+    data: rows = [],
+    isFetching,
+    error: rowsError,
+  } = useQuery({
     queryKey: ["webhook-deliveries", subId],
     queryFn: () => webhooksApi.listDeliveries(subId, 100),
     refetchInterval: 8_000,
@@ -556,8 +560,10 @@ function DeliveriesPanel({ subId }: { subId: string }) {
       </div>
       {rows.length === 0 ? (
         <p className="px-3 py-3 text-xs text-muted-foreground">
-          No deliveries yet. Trigger an audit-emitting action (allocate an IP,
-          create a zone, …) and watch the rows land within ~10 s.
+          <ListEmpty error={rowsError} what="the deliveries">
+            No deliveries yet. Trigger an audit-emitting action (allocate an IP,
+            create a zone, …) and watch the rows land within ~10 s.
+          </ListEmpty>
         </p>
       ) : (
         <table className="w-full text-xs">

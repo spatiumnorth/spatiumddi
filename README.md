@@ -17,6 +17,8 @@
   <a href="https://www.spatiumddi.com"><img src="https://img.shields.io/badge/docs-spatiumddi.com-informational" alt="Docs"/></a>
   <a href="docs/PRIVACY.md"><img src="https://img.shields.io/badge/telemetry-none-2ea44f" alt="Telemetry: none"/></a>
   <a href="https://catalog.redhat.com/en/software/container-stacks/detail/6af49e43879a2dda6c257559"><img src="https://img.shields.io/badge/Red%20Hat%20OpenShift-Partner%20Validated-EE0000?logo=redhatopenshift&logoColor=white" alt="Red Hat OpenShift: Partner Validated"/></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/spatiumnorth/spatiumddi"><img src="https://api.scorecard.dev/projects/github.com/spatiumnorth/spatiumddi/badge" alt="OpenSSF Scorecard"/></a>
+  <a href="https://artifacthub.io/packages/search?repo=spatiumddi"><img src="https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/spatiumddi" alt="Artifact Hub"/></a>
   <a href="https://discord.com/invite/ANJAnvg2Dd"><img src="https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white" alt="Discord"/></a>
 </p>
 
@@ -254,7 +256,7 @@ Full docs at **[www.spatiumddi.com](https://www.spatiumddi.com)**, republished o
 
 - **Start here**: [Getting Started](docs/GETTING_STARTED.md) · [Changelog](CHANGELOG.md) · [Troubleshooting](docs/TROUBLESHOOTING.md)
 - **Features**: [IPAM](docs/features/IPAM.md) · [DNS](docs/features/DNS.md) · [DHCP](docs/features/DHCP.md) · [Auth](docs/features/AUTH.md) · [Permissions](docs/PERMISSIONS.md) · [Integrations](docs/features/INTEGRATIONS.md) · [Migration](docs/features/MIGRATION.md) · [ACME](docs/features/ACME.md) · [Verticals](docs/features/VERTICALS.md) · [Looking Glass](docs/features/LOOKING_GLASS.md) · [E911](docs/features/E911.md) · [Copilot](docs/features/COPILOT.md) · [System Admin](docs/features/SYSTEM_ADMIN.md) · [Observability](docs/OBSERVABILITY.md)
-- **Deployment**: [Appliance install](docs/deployment/APPLIANCE_INSTALL.md) · [Appliance design](docs/deployment/APPLIANCE.md) · [Docker Compose](docs/deployment/DOCKER.md) · [Kubernetes](docs/deployment/KUBERNETES.md) · [Bare metal](docs/deployment/BAREMETAL.md) · [Topologies](docs/deployment/TOPOLOGIES.md) · [Sizing](docs/deployment/SIZING.md) · [Air gap](docs/deployment/AIRGAP.md) · [Reverse proxy](docs/deployment/REVERSE_PROXY.md) · [Windows setup](docs/deployment/WINDOWS.md)
+- **Deployment**: [Appliance install](docs/deployment/APPLIANCE_INSTALL.md) · [Appliance design](docs/deployment/APPLIANCE.md) · [Docker Compose](docs/deployment/DOCKER.md) · [Kubernetes](docs/deployment/KUBERNETES.md) · [Bare metal](docs/deployment/BAREMETAL.md) · [Topologies](docs/deployment/TOPOLOGIES.md) · [Sizing](docs/deployment/SIZING.md) · [Air gap](docs/deployment/AIRGAP.md) · [Verifying a release](docs/deployment/RELEASE_VERIFICATION.md) · [Reverse proxy](docs/deployment/REVERSE_PROXY.md) · [Windows setup](docs/deployment/WINDOWS.md)
 - **Internals**: [Architecture](docs/ARCHITECTURE.md) · [Data model](docs/DATA_MODEL.md) · [REST API](docs/API.md) · [DNS drivers](docs/drivers/DNS_DRIVERS.md) · [DHCP drivers](docs/drivers/DHCP_DRIVERS.md) · [DNS agent](docs/deployment/DNS_AGENT.md) · [Development guide](docs/DEVELOPMENT.md)
 - **Reference**: [Privacy](docs/PRIVACY.md) · [Third-party components](docs/THIRD_PARTY.md) · [NOTICE](NOTICE)
 

@@ -408,7 +408,7 @@ describe("an overlay's tabs (#2518)", () => {
       "/network/overlays/:id",
     );
     await screen.findByText("wan-viewer");
-    fireEvent.click(byName(tab));
+    fireEvent.click(screen.getByRole("tab", { name: tab }));
     await settled();
   }
 

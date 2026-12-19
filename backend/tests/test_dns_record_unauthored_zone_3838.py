@@ -135,7 +135,7 @@ async def test_pool_create_refused_on_secondary(
     r = await client.post(
         f"/api/v1/dns/groups/{zone.group_id}/zones/{zone.id}/pools",
         headers=headers,
-        json={"name": "p", "record_name": "web", "record_type": "A"},
+        json={"name": "p", "record_name": "web", "record_type": "A", "hc_type": "none"},
     )
     assert r.status_code == 422, r.text
     assert "secondary" in r.json()["detail"]

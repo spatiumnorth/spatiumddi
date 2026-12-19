@@ -1,3 +1,5 @@
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
 import { useMemo, useState } from "react";
@@ -182,11 +184,15 @@ export function OverlayDetailPage() {
           </div>
         </div>
 
-        <div className="mt-4 -mb-px flex gap-1 border-b">
+        <div
+          className="mt-4 -mb-px flex gap-1 border-b"
+          {...tabListProps("Overlay sections")}
+        >
           {TABS.map(([key, label]) => (
             <button
               key={key}
               type="button"
+              {...tabButtonProps(tab === key)}
               onClick={() => setTab(key)}
               className={`-mb-px border-b-2 px-3 py-1.5 text-sm ${
                 tab === key
@@ -1661,7 +1667,8 @@ function SimulateTab({ overlayId }: { overlayId: string }) {
         {downCircuits.size > 0 && (
           <button
             type="button"
-            onClick={() => {
+            onClick={(e) => {
+              handOffFocusOnRemove(e.currentTarget);
               setDownCircuits(new Set());
               setResult(null);
             }}

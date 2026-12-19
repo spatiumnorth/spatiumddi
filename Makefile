@@ -1,10 +1,10 @@
-.PHONY: charts-lint perf-test versions-check versions-upstream nginx-fixed-check docs-drift workflow-shell-check image-upgrade-check changelog changelog-check help up down dev build build-supervisor migrate lint test lint-backend lint-frontend test-backend test-cov test-durations \
+.PHONY: charts-lint perf-test versions-check versions-upstream nginx-fixed-check docs-drift workflow-shell-check action-pins-check image-upgrade-check changelog changelog-check help up down dev build build-supervisor migrate lint test lint-backend lint-frontend test-backend test-cov test-durations \
         openapi \
         lint-untyped-routes \
         lint-untyped-routes-baseline \
         ci ci-backend-lint ci-frontend-lint ci-frontend-build screenshots \
         docs docs-down docs-verify \
-        trivy \
+        trivy kea-config-check \
         appliance appliance-builder appliance-iso appliance-clean \
         appliance-bake-images appliance-clean-baked-images appliance-dev-iso \
         appliance-baked-iso appliance-baked-iso-cross appliance-verify-arch \
@@ -86,6 +86,7 @@ help:
 	@echo "  make versions-upstream  Current-vs-latest table for every pinned component"
 	@echo "  make nginx-fixed-check  Is the pinned nginx in a range nginx.org lists as affected? (needs network)"
 	@echo "  make workflow-shell-check  Refuse \$$? captured after a bare command under set -e"
+	@echo "  make action-pins-check     Refuse a third-party action referenced by tag, not commit"
 	@echo "  make image-upgrade-check   Refuse a shipped image that never upgrades its packages"
 	@echo "  make changelog-check    Validate the changelog.d/ fragments (part of make ci)"
 	@echo "  make changelog          Release prep: fold changelog.d/ into CHANGELOG.md, delete them"
@@ -313,6 +314,22 @@ TRIVY_IMAGES ?= \
 trivy:
 	@IMAGE="$(IMAGE)" TRIVY_CACHE="$(TRIVY_CACHE)" bash scripts/trivy-scan.sh $(TRIVY_IMAGES)
 
+# ── Kea config check (#54) ──────────────────────────────────────────────────
+# Load the golden rendered Kea config into the Kea image with `kea-dhcp4 -t`,
+# the same step build-dhcp-images.yml runs on a PR. Builds the image from the
+# working tree; KEA_IMAGE=<ref> checks an existing image instead (for example
+# ghcr.io/spatiumnorth/dhcp-kea:<version>). Regenerate the golden after an
+# intended render change: see agent/dhcp/tests/test_render_kea_relay_retention.py.
+KEA_IMAGE ?=
+
+kea-config-check:
+	@image="$(KEA_IMAGE)"; \
+	if [ -z "$$image" ]; then \
+	  image=spatiumddi-dhcp-kea:config-check; \
+	  docker build -q -f agent/dhcp/images/kea/Dockerfile -t "$$image" . >/dev/null || exit 2; \
+	fi; \
+	bash scripts/kea-config-check.sh "$$image"
+
 # ── OpenAPI contract export (#903) ──────────────────────────────────────────
 #
 # Produces the same openapi.json the release workflow attaches to every release
@@ -404,7 +421,7 @@ lint-untyped-routes-baseline: $(UNTYPED_LIST)
 
 FORCE:
 
-ci: ci-backend-lint ci-frontend-lint ci-frontend-build charts-lint perf-test versions-check workflow-shell-check image-upgrade-check changelog-check
+ci: ci-backend-lint ci-frontend-lint ci-frontend-build charts-lint perf-test versions-check workflow-shell-check action-pins-check image-upgrade-check changelog-check
 	@echo ""
 	@echo "✓ All CI checks passed — safe to push."
 
@@ -486,6 +503,12 @@ docs-drift:
 workflow-shell-check:
 	@echo "→ Workflow shell-status linter (matches .github/workflows/ci.yml)"
 	@python3 scripts/lint_workflow_shell.py
+
+# Action pin guard (#1334): every third-party `uses:` is a commit sha, so a moved
+# tag cannot change what CI runs. Same check CI's Backend Lint job runs.
+action-pins-check:
+	@echo "→ Action pin linter (matches .github/workflows/ci.yml)"
+	@python3 scripts/lint_action_pins.py
 
 # Changelog fragments (merge queue). A PR adds one file under changelog.d/
 # instead of editing CHANGELOG.md, so no two PRs conflict on the same
