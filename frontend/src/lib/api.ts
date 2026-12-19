@@ -23805,7 +23805,9 @@ export const tenantsApi = {
   remove: (id: string) => api.delete(`/tenants/${id}`),
   spaces: (id: string) =>
     api
-      .get<{ id: string; name: string }[]>(`/tenants/${id}/spaces`)
+      .get<
+        { id: string; name: string; in_trash?: boolean }[]
+      >(`/tenants/${id}/spaces`)
       .then((r) => r.data),
   assignSpaces: (id: string, spaceIds: string[]) =>
     api

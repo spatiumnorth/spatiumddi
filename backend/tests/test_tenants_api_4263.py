@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
@@ -337,3 +339,30 @@ async def test_unknown_tenant_on_token_create_is_422(client: AsyncClient, db_ses
         json={"name": "pin", "tenant_id": "00000000-0000-0000-0000-000000000009"},
     )
     assert r.status_code in (422, 403), r.text
+
+
+async def test_trashed_space_is_listed_named_and_removable(client: AsyncClient, db_session, admin):
+    """#5816: a space in the Trash still counts for its tenant, so the space
+    list shows it, the delete refusal names it, and Remove works on it."""
+    a = await make_side(db_session, "Acme")
+    reset_scope(db_session)
+    sp = (
+        await db_session.execute(
+            select(IPSpace).where(IPSpace.id == a.space.id).execution_options(include_deleted=True)
+        )
+    ).scalar_one()
+    sp.deleted_at = datetime.now(UTC)
+    await db_session.commit()
+    r = await get(client, db_session, f"/api/v1/tenants/{a.tenant.id}", admin)
+    assert r.json()["space_count"] == 1
+    r = await get(client, db_session, f"/api/v1/tenants/{a.tenant.id}/spaces", admin)
+    assert r.json() == [{"id": str(a.space.id), "name": a.space.name, "in_trash": True}]
+    r = await send(client, db_session, "DELETE", f"/api/v1/tenants/{a.tenant.id}", admin)
+    assert r.status_code == 409
+    assert "in the Trash" in r.text and a.space.name in r.text
+    r = await send(
+        client, db_session, "DELETE", f"/api/v1/tenants/{a.tenant.id}/spaces/{a.space.id}", admin
+    )
+    assert r.status_code == 204, r.text
+    r = await get(client, db_session, f"/api/v1/tenants/{a.tenant.id}", admin)
+    assert r.json()["space_count"] == 0
