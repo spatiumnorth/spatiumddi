@@ -5481,15 +5481,20 @@ async def _assign_role_catalog_problem(
     if group is None:
         return None
     if "dns-powerdns" in args.roles:
-        # #4681 — an engine change to PowerDNS keeps the group; same refusal
-        # as the REST route (and as adding a PowerDNS server to the group).
-        from app.services.dns.server_move import group_powerdns_refusal  # noqa: PLC0415
+        # #4681 / #5799 — an engine change to PowerDNS keeps the group; same
+        # refusals as the REST route (and as adding a PowerDNS server to the group).
+        from app.services.dns.server_move import (  # noqa: PLC0415
+            group_powerdns_refusal,
+            group_views_refusal,
+        )
 
         if (
             "dns-powerdns" not in (row.assigned_roles or [])
             or group_id != row.assigned_dns_group_id
         ):
-            return await group_powerdns_refusal(db, group)
+            return await group_powerdns_refusal(db, group) or await group_views_refusal(
+                db, group, "powerdns"
+            )
         return None
     if "dns-technitium" in (row.assigned_roles or []) and group_id == row.assigned_dns_group_id:
         return None
