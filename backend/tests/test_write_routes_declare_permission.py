@@ -118,6 +118,7 @@ NO_PERMISSION_DEPENDENCY: dict[str, str] = {
     "POST /api/v1/api-tokens": f"{_SELF}; a token never exceeds its owner's grants; step-up for sensitive scopes",
     "PATCH /api/v1/api-tokens/{token_id}": f"{_SELF} (_require_owned)",
     "DELETE /api/v1/api-tokens/{token_id}": f"{_SELF} (_require_owned)",
+    "POST /api/v1/api-tokens/revoke-all": f"{_SELF}; the path takes no user id, so it revokes only the caller's own tokens",
     "POST /api/v1/saved-views": _SELF,
     "PATCH /api/v1/saved-views/{view_id}": f"{_SELF} (_owned)",
     "DELETE /api/v1/saved-views/{view_id}": f"{_SELF} (_owned)",

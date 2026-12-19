@@ -315,7 +315,7 @@ probe-safety fix (#722) is not a vertical at all.
 
 #### Reporting & analytics
 
-- ⬜ [**Capacity forecasting**](https://github.com/spatiumnorth/spatiumddi/issues/43)
+- ✅ [**Capacity forecasting**](https://github.com/spatiumnorth/spatiumddi/issues/43) (#43) — shipped `1.1.0`: per-subnet projection of when it fills, from the utilization history (#44); `subnet_capacity_forecast` alert rule.
 - ✅ [**Per-subnet utilization history**](docs/SHIPPED.md#issue-44) (#44) — shipped `2026.06.11-1`: daily beat task snapshots each subnet's allocated / total IP counts (pruned › 90 d); Trend tab on…
 - ✅ [**Stale-IP report**](docs/SHIPPED.md#issue-45) (#45) — shipped `2026.06.04-1`: over the #23 discovery last_seen_at signal — which allocated IPs has nothing answered for in N days.
 - ✅ [**Decom-date awareness**](docs/SHIPPED.md#issue-46) (#46) — shipped `2026.06.11-1`: first-class decom_date on subnet + IP, a decom_expiring alert rule (severity escalation reused from…

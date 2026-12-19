@@ -370,3 +370,22 @@ def test_drain_returns_only_after_the_done_line_is_written() -> None:
         release.set()
     assert keeper.drain(5.0)
     assert len(log.said("housekeeping_done")) == 1
+
+
+def test_the_frrk8s_hold_from_the_control_plane_reaches_the_metallb_write_5702(
+    seed, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # #5702 — the answer's metallb_hold_frrk8s_external must reach
+    # apply_metallb_overrides, or the supervisor keeps writing external: true
+    # over a switch to a release whose chart refuses it.
+    seen: list[dict] = []
+
+    def record(*a: object, **k: object) -> tuple[bool, None]:
+        seen.append(k)
+        return False, None
+
+    monkeypatch.setattr(k8s_api, "apply_metallb_overrides", record)
+    assert seed.tick() is True
+    seed.answer["metallb_hold_frrk8s_external"] = True
+    assert seed.tick() is True
+    assert [k["hold_frrk8s_external"] for k in seen] == [False, True]

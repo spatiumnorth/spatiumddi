@@ -5448,6 +5448,17 @@ def read_cluster_cidrs() -> tuple[str | None, str | None, str | None]:
     return pod_cidr, service_cidr, backend
 
 
+def _strip_nft_comment(line: str) -> str:
+    """Drop everything from the first unquoted ``#`` to end of line."""
+    quoted = False
+    for i, ch in enumerate(line):
+        if ch == '"':
+            quoted = not quoted
+        elif ch == "#" and not quoted:
+            return line[:i]
+    return line
+
+
 def read_base_conf_marker() -> tuple[str | None, bool | None]:
     """Hash the live base ``/etc/nftables.conf`` + detect the legacy
     LAN-wide k3s accept (#285 Phase 1).
@@ -5480,7 +5491,14 @@ def read_base_conf_marker() -> tuple[str | None, bool | None]:
     # The legacy LAN-wide accept carries the literal ``comment "k3s-ha"``
     # tag (see appliance/mkosi.extra/etc/nftables.conf). Its presence ⇒
     # etcd/kubelet are still LAN-wide; its absence ⇒ a hardened base.
-    lanwide = 'comment "k3s-ha"' in raw.decode("utf-8", errors="replace")
+    # Only a LIVE rule counts: the hardened base keeps the removed rule's
+    # text in a ``#`` comment (#5645), so strip comments before matching.
+    # A ``#`` inside a quoted string is not a comment.
+    live = "\n".join(
+        _strip_nft_comment(line)
+        for line in raw.decode("utf-8", errors="replace").splitlines()
+    )
+    lanwide = 'comment "k3s-ha"' in live
     return marker, lanwide
 
 

@@ -1054,15 +1054,25 @@ fields to change.
 - **Conflicts**: an update or delete remembers the record's fields when it was
   scheduled; if the record was edited since, the change fails instead of
   overwriting that edit. Re-saving the change's content re-bases it.
+- **Several changes for one record** (#5680): they run in their scheduled
+  order, and an earlier scheduled change is not an edit. When one runs, the
+  record's other pending changes that were scheduled against the same old
+  values move onto the new ones (one `scheduled_rebase` audit row each), so
+  "TTL down, new address, TTL back up" runs as planned. A change scheduled
+  against some other state, or made stale by a person's edit (no scheduled
+  change ran, so the values still differ), is not moved and fails at its time.
+  A scheduled deactivation (a delete) moves the record to the Trash, which
+  cancels the changes queued behind it. A change whose earlier one is still
+  running waits for the next sweep.
 - **Trash**: moving a zone, or a record, to the Trash cancels its pending changes
   (the reason is on the row), and a restore does **not** re-arm them; schedule
   again. A trashed zone's changes are hidden from the API and the Copilot with
   the zone.
 - **Copilot**: `find_scheduled_dns_changes` (read, default-on). Scheduling and
   cancelling stay REST-only for now; there is no `propose_*` twin.
-- **Not covered**: the zone and record views in the UI do not show scheduled
-  changes yet, and a scheduled change does not go through the approvals
-  workflow (#62).
+- **Not covered**: a scheduled change does not go through the approvals
+  workflow (#62). The zone page lists scheduled changes in its Scheduled
+  changes panel, and a record's menu has Schedule change.
 
 ### Record icons (#5022)
 
