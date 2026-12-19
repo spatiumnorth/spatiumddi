@@ -49,10 +49,17 @@ function PopulateFromDnsModal({
     queryKey: ["populate-dns-zones"],
     queryFn: async () => {
       const groups = await dnsApi.listGroups();
-      const lists = await Promise.all(
-        groups.map((g) => dnsApi.listZones(g.id).catch(() => [])),
+      // A group the person cannot read is left out (the legend says "you can
+      // read"), but every group failing is a failed read, not "no zones" (#5654).
+      const settled = await Promise.allSettled(
+        groups.map((g) => dnsApi.listZones(g.id)),
       );
-      return lists.flat().filter((z) => z.kind === "forward");
+      const failed = settled.find((r) => r.status === "rejected");
+      if (failed && settled.every((r) => r.status === "rejected"))
+        throw (failed as PromiseRejectedResult).reason;
+      return settled
+        .flatMap((r) => (r.status === "fulfilled" ? r.value : []))
+        .filter((z) => z.kind === "forward");
     },
   });
 

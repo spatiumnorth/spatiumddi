@@ -166,4 +166,59 @@ describe("Populate from DNS dialog, a failed zone read (#5654)", () => {
       .click(screen.getByRole("button", { name: /Populate from DNS/ }));
     expect(await screen.findByText(/Couldn't load the zones/)).toBeTruthy();
   });
+
+  it("says so when every group's zone read failed", async () => {
+    vi.mocked(dnsApi.listGroups).mockResolvedValueOnce([
+      { id: "g1" },
+      { id: "g2" },
+    ] as never);
+    vi.mocked(dnsApi.listZones)
+      .mockRejectedValueOnce(new Error("Network Error"))
+      .mockRejectedValueOnce(new Error("Network Error"));
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <PopulateFromDnsButton
+          scope={{ subnet_id: "s1" }}
+          label="10.0.0.0/24"
+          canWrite
+          onCommitted={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    await userEvent
+      .setup()
+      .click(screen.getByRole("button", { name: /Populate from DNS/ }));
+    expect(await screen.findByText(/Couldn't load the zones/)).toBeTruthy();
+  });
+
+  it("still lists the zones of the groups that answered when one failed", async () => {
+    vi.mocked(dnsApi.listGroups).mockResolvedValueOnce([
+      { id: "g1" },
+      { id: "g2" },
+    ] as never);
+    vi.mocked(dnsApi.listZones).mockRejectedValueOnce(new Error("Forbidden"));
+    render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <PopulateFromDnsButton
+          scope={{ subnet_id: "s1" }}
+          label="10.0.0.0/24"
+          canWrite
+          onCommitted={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    await userEvent
+      .setup()
+      .click(screen.getByRole("button", { name: /Populate from DNS/ }));
+    expect(await screen.findByText("corp.test.")).toBeTruthy();
+    expect(screen.queryByText(/Couldn't load the zones/)).toBeNull();
+  });
 });
