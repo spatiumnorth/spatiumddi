@@ -553,6 +553,14 @@ export function BlockDomainDialog({
   );
   const [error, setError] = useState<string | null>(null);
 
+  // An exception on any list of the group wins over a block entry, for its
+  // own name and everything under it (#5684), so it covers the name to
+  // block when it is that name or one of its parents.
+  const covering = (triage.match?.exceptions ?? []).filter(
+    (x) =>
+      x.applies_here && (name === x.domain || name.endsWith(`.${x.domain}`)),
+  );
+
   const add = useMutation({
     mutationFn: () =>
       dnsBlocklistApi.addEntry(list!.id, {
@@ -575,7 +583,11 @@ export function BlockDomainDialog({
       const status = (e as { response?: { status?: number } }).response?.status;
       setError(
         status === 409
-          ? `Already in ${list!.name}. Pick another list.`
+          ? `Already in ${list!.name}.${
+              covering.length > 0
+                ? ` An exception on ${covering.map((x) => x.list_name).join(", ")} keeps the name resolving, on every list; delete it to block the name.`
+                : " Pick another list."
+            }`
           : formatApiError(e, "Could not add the entry"),
       );
     },
@@ -681,6 +693,25 @@ export function BlockDomainDialog({
             the servers within a few seconds; clients and resolvers that already
             hold an answer keep it until its TTL expires. To undo, remove the
             entry from {list.name}.
+          </p>
+        )}
+        {covering.length > 0 && (
+          <p
+            data-testid="block-exception-warning"
+            role="note"
+            className="rounded border border-amber-500/50 bg-amber-500/10 p-2 text-xs text-amber-700 dark:text-amber-400"
+          >
+            Blocking will not take effect yet:{" "}
+            {covering.map((x, i) => (
+              <span key={x.exception_id}>
+                {i > 0 && ", "}
+                <span className="font-mono">{x.domain}</span> has an exception
+                on <strong>{x.list_name}</strong>
+              </span>
+            ))}
+            . An exception applies to every blocking list in the same group or
+            view and wins over a block entry, so clients keep resolving the name
+            until the exception is deleted (DNS → the group → Blocklists).
           </p>
         )}
         <ErrorLine message={error} />
@@ -863,7 +894,7 @@ export function AllowDomainDialog({
           ) : (
             <>
               This lets <span className="font-mono">{qname}</span> and
-              everything under it resolve normally.{" "}
+              everything under it that is not listed itself resolve normally.{" "}
               {first && first.entry_domain !== qname ? (
                 <>
                   The entry for{" "}

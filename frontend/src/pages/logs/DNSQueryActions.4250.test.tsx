@@ -286,6 +286,49 @@ describe("Block domain", () => {
     expect((await screen.findByRole("status")).textContent).toContain("Undone");
   });
 
+  it("warns, before the click, that an exception keeps the name resolving (#5684)", async () => {
+    api.match.mockResolvedValue({
+      ...none,
+      effective: "allowed",
+      exceptions: [
+        {
+          list_id: "l-other",
+          list_name: "Other list",
+          exception_id: "x-1",
+          domain: "tracker.example.com",
+          source: "manual",
+          applies_here: true,
+        },
+      ],
+    });
+    api.addEntry.mockRejectedValue({ response: { status: 409, data: {} } });
+    show();
+    fireEvent.click(await enabledBlock());
+    await screen.findByText("Block domain");
+    const warn = await screen.findByTestId("block-exception-warning");
+    expect(warn.textContent).toContain("tracker.example.com");
+    expect(warn.textContent).toContain("Other list");
+    // A parent the exception does not cover carries no warning.
+    fireEvent.click(screen.getByLabelText("example.com"));
+    expect(screen.queryByTestId("block-exception-warning")).toBeNull();
+    fireEvent.click(screen.getByLabelText("ads.tracker.example.com"));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Block ads.tracker.example.com and subdomains",
+      }),
+    );
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "An exception on Other list",
+    );
+  });
+
+  it("says nothing about exceptions when none covers the name", async () => {
+    show();
+    fireEvent.click(await enabledBlock());
+    await screen.findByText("Block domain");
+    expect(screen.queryByTestId("block-exception-warning")).toBeNull();
+  });
+
   it("blocks a parent as an exact name, with a shared-suffix warning", async () => {
     show();
     fireEvent.click(await enabledBlock());
