@@ -480,13 +480,20 @@ async def _open_keeper(scratch_db: str, *, live_db_url: str) -> tuple[Any, Any]:
         raise
 
 
-async def _close_keeper(engine: Any, conn: Any) -> None:
-    """Release the connection that marks a scratch database as live."""
+async def _close_keeper(engine: Any, conn: Any, *, dropped: bool = False) -> None:
+    """Release the connection that marks a scratch database as live.
+
+    ``dropped``: the database was already force-dropped, which terminated
+    the connection, so a failing close is expected and not worth a warning.
+    """
     try:
         if conn is not None:
             await conn.close()
     except Exception as exc:  # noqa: BLE001
-        logger.warning("restore_drill_keeper_close_failed", error=str(exc))
+        if dropped:
+            logger.debug("restore_drill_keeper_close_after_drop", error=str(exc))
+        else:
+            logger.warning("restore_drill_keeper_close_failed", error=str(exc))
     finally:
         if engine is not None:
             await engine.dispose()
@@ -1226,7 +1233,7 @@ async def _execute(target: BackupTarget, *, live_db_url: str) -> DrillOutcome:
     # (#2272). ``reap_orphaned_scratch_dbs`` treats "no backend" as
     # "orphaned", and until pg_restore connects there is none: writing the
     # dump to a temp file takes minutes at the size cap. Closed in the
-    # ``finally`` below, before the DROP, which would otherwise be refused.
+    # ``finally`` below, after the DROP (whose FORCE ends it).
     try:
         keeper_engine, keeper_conn = await _open_keeper(scratch_db, live_db_url=live_db_url)
     except Exception as exc:  # noqa: BLE001
@@ -1282,8 +1289,11 @@ async def _execute(target: BackupTarget, *, live_db_url: str) -> DrillOutcome:
                 error=f"post-replay assertions could not run: {exc}",
             )
     finally:
-        await _close_keeper(keeper_engine, keeper_conn)
+        # Drop while the keeper is still attached: ``WITH (FORCE)`` ends
+        # it, so the database never sits with no backend for the reaper
+        # to mistake for an orphan (#5637). The close is then quiet.
         await _drop_scratch_db(scratch_db, live_db_url=live_db_url)
+        await _close_keeper(keeper_engine, keeper_conn, dropped=True)
 
     base.state = "failed" if any(a.status == FAIL for a in assertions) else "passed"
     return base

@@ -1207,6 +1207,38 @@ async def test_reaper_still_drops_an_old_timestamped_orphan() -> None:
         await _REAL_DROP(fresh, live_db_url=live_url)
 
 
+@pytest.mark.asyncio
+async def test_drill_drops_its_scratch_db_while_the_keeper_is_attached(monkeypatch) -> None:
+    """The drill's own DROP must go out while its keeper still holds a
+    backend, so the database is never backend-less for a reaper tick to
+    drop and report as a killed drill (#5637)."""
+    from app.config import settings
+    from app.services.backup import drill as drill_mod
+    from app.services.backup.drill import _execute, _query_scalar
+
+    live_url = str(settings.database_url)
+    _wire_drill(monkeypatch, assertions=[Assertion("audit_chain_intact", PASS, "ok")])
+    monkeypatch.setattr(drill_mod, "_create_scratch_db", _REAL_CREATE)
+    monkeypatch.setattr(drill_mod, "_open_keeper", _REAL_KEEPER)
+
+    seen: dict[str, Any] = {}
+
+    async def _drop_and_look(name: str, *, live_db_url: str) -> None:
+        seen["backends"] = await _query_scalar(
+            f"SELECT count(*) FROM pg_stat_activity WHERE datname = '{name}'",
+            live_db_url=live_db_url,
+            timeout=30,
+        )
+        await _REAL_DROP(name, live_db_url=live_db_url)
+
+    monkeypatch.setattr(drill_mod, "_drop_scratch_db", _drop_and_look)
+    target = BackupTarget(name="t", kind="local_volume", config={}, passphrase_encrypted=b"x")
+    outcome = await _execute(target, live_db_url=live_url)
+
+    assert outcome.state == "passed", outcome.error
+    assert int(seen["backends"]) >= 1
+
+
 def test_scratch_db_name_carries_its_creation_time() -> None:
     import time
 
