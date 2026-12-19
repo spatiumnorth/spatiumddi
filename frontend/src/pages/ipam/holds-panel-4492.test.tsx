@@ -89,6 +89,50 @@ describe("HoldsPanel", () => {
     expect(screen.getByText("Expired")).toBeTruthy();
   });
 
+  it("lists a hold made on another block that overlaps this one (#5695)", async () => {
+    api.list.mockResolvedValue([
+      hold({ id: "h3", block_id: "parent", network: "10.0.8.0/22" }),
+      hold({ id: "h4", block_id: null, network: "10.0.0.0/8" }),
+      hold({ id: "h5", block_id: "other", network: "10.1.0.0/24" }),
+    ]);
+    mount();
+    expect(await screen.findByText("10.0.8.0/22")).toBeTruthy();
+    expect(screen.getByText("10.0.0.0/8")).toBeTruthy();
+    expect(screen.queryByText("10.1.0.0/24")).toBeNull();
+    expect(screen.queryByText(/No CIDR in this block/)).toBeNull();
+  });
+
+  it("refuses a CIDR outside the block instead of closing as saved (#5695)", async () => {
+    api.list.mockResolvedValue([]);
+    mount();
+    fireEvent.click(await screen.findByText("+ Hold a CIDR"));
+    fireEvent.change(screen.getByPlaceholderText("10.0.8.0/22"), {
+      target: { value: "10.9.0.0/22" },
+    });
+    fireEvent.change(screen.getByLabelText(/Reason/), {
+      target: { value: "x" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Hold" }));
+    expect(await screen.findByText(/not inside 10\.0\.0\.0\/16/)).toBeTruthy();
+    expect(api.create).not.toHaveBeenCalled();
+  });
+
+  it("pages through a space with more holds than one page (#5695)", async () => {
+    const first = Array.from({ length: 1000 }, (_, i) =>
+      hold({
+        id: `p${i}`,
+        network: `10.1.${Math.floor(i / 256)}.${i % 256}/32`,
+      }),
+    );
+    api.list
+      .mockResolvedValueOnce(first)
+      .mockResolvedValueOnce([hold({ id: "late", network: "10.0.8.0/22" })]);
+    mount();
+    expect(await screen.findByText("10.0.8.0/22")).toBeTruthy();
+    expect(api.list).toHaveBeenCalledTimes(2);
+    expect(api.list.mock.calls[1][0]).toMatchObject({ offset: 1000 });
+  });
+
   it("creates a hold", async () => {
     api.list.mockResolvedValue([]);
     api.create.mockResolvedValue(hold());

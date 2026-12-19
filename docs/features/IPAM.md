@@ -51,8 +51,8 @@ zone or DHCP scope.
 - **Convert.** `POST /api/v1/ipam/holds/{id}/convert` ends the hold and runs
   the normal subnet create, so templates, gateway, placeholders and
   inheritance apply. If create refuses, the hold stays active.
-- **UI.** The block detail view has a **Holds** panel listing the block's
-  active holds with Edit, Convert to subnet and Release (confirmed) actions.
+- **UI.** The block detail view has a **Holds** panel listing every active hold that
+  overlaps the block (including ones made on another block) with Edit, Convert to subnet and Release (confirmed) actions.
 - **API.** `GET/POST /api/v1/ipam/holds`, `GET/PUT /{id}`, `POST /{id}/release`,
   `POST /{id}/convert`. Permissions are `read` / `write` on `subnet`; every
   mutation is audited. The copilot has `find_subnet_holds`,
