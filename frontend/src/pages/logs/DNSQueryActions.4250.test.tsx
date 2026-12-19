@@ -305,21 +305,56 @@ describe("Block domain", () => {
     show();
     fireEvent.click(await enabledBlock());
     await screen.findByText("Block domain");
+    // The queried name is below the exception: the more specific entry wins
+    // on the server, so there is nothing to warn about.
+    expect(screen.queryByTestId("block-exception-warning")).toBeNull();
+    // The parent the exception names is the one it defeats.
+    fireEvent.click(screen.getByLabelText("tracker.example.com"));
     const warn = await screen.findByTestId("block-exception-warning");
     expect(warn.textContent).toContain("tracker.example.com");
     expect(warn.textContent).toContain("Other list");
-    // A parent the exception does not cover carries no warning.
+    // A parent above the exception is not covered by it.
     fireEvent.click(screen.getByLabelText("example.com"));
     expect(screen.queryByTestId("block-exception-warning")).toBeNull();
-    fireEvent.click(screen.getByLabelText("ads.tracker.example.com"));
+    fireEvent.click(screen.getByLabelText("tracker.example.com"));
     fireEvent.click(
       screen.getByRole("button", {
-        name: "Block ads.tracker.example.com and subdomains",
+        name: "Block tracker.example.com and subdomains",
       }),
     );
     expect((await screen.findByRole("alert")).textContent).toContain(
       "An exception on Other list",
     );
+  });
+
+  it("does not claim a block the exception defeats, on the page (#5684)", async () => {
+    api.match.mockResolvedValue({
+      ...none,
+      effective: "allowed",
+      exceptions: [
+        {
+          list_id: "l-other",
+          list_name: "Other list",
+          exception_id: "x-1",
+          domain: "ads.tracker.example.com",
+          source: "manual",
+          applies_here: true,
+        },
+      ],
+    });
+    show();
+    fireEvent.click(await enabledBlock());
+    await screen.findByText("Block domain");
+    expect(screen.getByTestId("block-exception-warning")).toBeTruthy();
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: "Block ads.tracker.example.com and subdomains",
+      }),
+    );
+    const banner = (await screen.findByRole("status")).textContent!;
+    expect(banner).toContain("not blocked");
+    expect(banner).toContain("an exception on Other list");
+    expect(banner).not.toMatch(/^Blocked /);
   });
 
   it("says nothing about exceptions when none covers the name", async () => {
