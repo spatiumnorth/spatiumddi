@@ -125,3 +125,24 @@ async def test_copilot_assign_refuses_powerdns_for_group_zone(db_session: AsyncS
         db_session, u, AssignApplianceRoleArgs(appliance_id=str(a.id), roles=["dns-bind9"])
     )
     assert ok.ok, ok.detail
+
+
+@pytest.mark.asyncio
+async def test_roles_save_to_powerdns_refused_for_group_views(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#5799 — a group with a view is refused too."""
+    from app.models.dns import DNSView
+
+    _u, h = await _superadmin(db_session)
+    a, g = await _setup(db_session, None)
+    db_session.add(DNSView(group_id=g.id, name="internal", match_clients=["10.0.0.0/8"]))
+    await db_session.commit()
+    r = await client.put(
+        f"/api/v1/appliance/appliances/{a.id}/roles",
+        json={"roles": ["dns-powerdns"]},
+        headers=h,
+    )
+    assert r.status_code == 422, r.text
+    detail = r.json()["detail"]
+    assert "Views are not supported on a powerdns server" in detail and "internal" in detail
