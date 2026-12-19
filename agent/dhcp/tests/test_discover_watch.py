@@ -173,3 +173,22 @@ def test_load_layers_registers_ethernet_for_a_fresh_interpreter() -> None:
         [sys.executable, "-c", code], capture_output=True, text=True, check=True
     ).stdout.split()
     assert out == ["False", "True"]
+
+
+@pytest.mark.parametrize("sport", [68, 67, 40000])
+def test_a_relay_may_forward_from_any_source_port(sport: int) -> None:
+    """RFC 8357: a relay's source port is not 67/68 (#5707).
+
+    Dissected from the wire bytes, as the sniffer does after ``_load_layers``.
+    """
+    from scapy.layers.inet import IP, UDP
+    from scapy.layers.l2 import Ether
+
+    dw._load_layers()
+    wire = bytes(
+        Ether()
+        / IP(src="10.0.5.1", dst="10.0.5.2")
+        / UDP(sport=sport, dport=67)
+        / _pkt(1, "10.0.5.1")
+    )
+    assert parse_discover(Ether(wire)) == ("52:54:00:ab:cd:ef", "10.0.5.1")
