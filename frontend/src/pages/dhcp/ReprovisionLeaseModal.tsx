@@ -189,24 +189,36 @@ export function ReprovisionAddressModal({
   leaseId?: string | null;
   onClose: () => void;
 }) {
+  // Never guess: the same address can hold an active lease in another IP
+  // space, and re-provisioning that device would be the wrong move. Without
+  // the row's lease id or MAC there is nothing to tell them apart.
+  const identifiable = !!(leaseId || mac);
   const q = useQuery({
     queryKey: ["dhcp-lease-by-ip", ip, mac ?? null],
     queryFn: () => dhcpApi.findLeasesByIp(ip, mac),
     retry: false,
+    enabled: identifiable,
   });
   const active = q.data?.items.filter((l) => l.state === "active") ?? [];
-  const lease =
-    (leaseId ? active.find((l) => l.id === leaseId) : undefined) ??
-    active[0] ??
-    null;
+  const lease = leaseId
+    ? (active.find((l) => l.id === leaseId) ?? null)
+    : active.length === 1
+      ? active[0]
+      : null;
   if (lease) return <ReprovisionLeaseModal lease={lease} onClose={onClose} />;
+  let message: string;
+  if (!identifiable) {
+    message = `This address row carries no lease id or MAC, so its lease at ${ip} cannot be told apart from another IP space's. Open it from the DHCP leases page instead.`;
+  } else if (q.isLoading) {
+    message = "Looking up the lease…";
+  } else if (!leaseId && active.length > 1) {
+    message = `More than one active lease matches ${ip}; open the right one from the DHCP leases page.`;
+  } else {
+    message = `No active DHCP lease found for ${ip}.`;
+  }
   return (
     <Modal title="Re-provision to static address" onClose={onClose}>
-      <p className="text-sm text-muted-foreground">
-        {q.isLoading
-          ? "Looking up the lease…"
-          : `No active DHCP lease found for ${ip}.`}
-      </p>
+      <p className="text-sm text-muted-foreground">{message}</p>
     </Modal>
   );
 }
