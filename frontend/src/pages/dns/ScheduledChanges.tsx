@@ -237,11 +237,25 @@ export function ScheduledChangesPanel({
   // history of finished changes cannot push a pending one off the panel (#5699).
   const pendingQ = useQuery({
     queryKey: ["dns-scheduled-changes", zoneId, "pending"],
-    queryFn: () =>
-      dnsApi.listScheduledChanges(groupId, zoneId, {
+    // Every pending change is what the operator must act on, so page through
+    // all of them rather than stop at the API's page-size cap.
+    queryFn: async () => {
+      const first = await dnsApi.listScheduledChanges(groupId, zoneId, {
         state: "pending",
         page_size: 1000,
-      }),
+      });
+      const items = [...first.items];
+      for (let page = 2; items.length < first.total && page <= 100; page++) {
+        const next = await dnsApi.listScheduledChanges(groupId, zoneId, {
+          state: "pending",
+          page_size: 1000,
+          page,
+        });
+        if (next.items.length === 0) break;
+        items.push(...next.items);
+      }
+      return { ...first, items };
+    },
     refetchInterval: 30_000,
   });
   // The rest, latest first; the pending rows in it are dropped below.
@@ -250,7 +264,7 @@ export function ScheduledChangesPanel({
     queryFn: () =>
       dnsApi.listScheduledChanges(groupId, zoneId, {
         newest_first: true,
-        page_size: limit,
+        page_size: Math.min(limit, 1000),
       }),
     refetchInterval: 30_000,
   });

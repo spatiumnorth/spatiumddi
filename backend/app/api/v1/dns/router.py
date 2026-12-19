@@ -12409,8 +12409,15 @@ async def list_scheduled_changes(
         stmt = stmt.where(DNSScheduledChange.action == action)
     if record_id:
         stmt = stmt.where(DNSScheduledChange.record_id == record_id)
+    # id breaks ties on the time, so a page boundary never repeats or skips a row.
     order = DNSScheduledChange.scheduled_at
-    stmt = stmt.order_by(order.desc() if newest_first else order)
+    stmt = stmt.order_by(
+        *(
+            (order.desc(), DNSScheduledChange.id.desc())
+            if newest_first
+            else (order, DNSScheduledChange.id)
+        )
+    )
     rows, total = await paginate(db, stmt, page=page, page_size=page_size)
     return Page[ScheduledChangeResponse](
         items=[ScheduledChangeResponse.model_validate(r) for r in rows],

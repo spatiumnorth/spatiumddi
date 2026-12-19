@@ -249,6 +249,33 @@ describe("scheduled changes list", () => {
     expect(screen.getByRole("button", { name: "Show more" })).toBeTruthy();
   });
 
+  it("pages through every pending change past the page-size cap (#5699)", async () => {
+    const mk = (a: number, b: number) =>
+      Array.from({ length: b - a }, (_, i) =>
+        change({ id: `p${a + i}`, record_label: `p${a + i}.example. A` }),
+      );
+    list.mockImplementation(
+      async (_g: string, _z: string, p: { state?: string; page?: number }) =>
+        p.state === "pending"
+          ? p.page === 2
+            ? { items: mk(1000, 1005), total: 1005, page: 2, page_size: 1000 }
+            : { items: mk(0, 1000), total: 1005, page: 1, page_size: 1000 }
+          : { items: [], total: 1005, page: 1, page_size: 100 },
+    );
+    render(
+      wrap(
+        <ScheduledChangesPanel
+          groupId="g"
+          zoneId="z"
+          canWrite
+          onSchedule={() => {}}
+        />,
+      ),
+    );
+    expect(await screen.findByText("p1004.example. A")).toBeTruthy();
+    expect(screen.getByText("1005 pending changes")).toBeTruthy();
+  });
+
   it("hides the actions from a reader", async () => {
     list.mockResolvedValue({
       items: [change({})],
