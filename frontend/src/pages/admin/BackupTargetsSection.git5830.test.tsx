@@ -101,6 +101,9 @@ describe("git secret unused by the URL kind (#5830)", () => {
     fireEvent.change(input(c, "Repository URL"), {
       target: { value: "git@192.0.2.10:r.git" },
     });
+    // Not held for the token, but held for the deploy key SSH needs.
+    expect(save()).toHaveProperty("disabled", true);
+    fireEvent.change(input(c, "Deploy key"), { target: { value: "KEY" } });
     expect(save()).toHaveProperty("disabled", false);
   });
 
@@ -111,7 +114,18 @@ describe("git secret unused by the URL kind (#5830)", () => {
     fireEvent.change(input(c, "Repository URL"), {
       target: { value: "https://192.0.2.10/r.git" },
     });
+    // Not held for the deploy key, but held for the token HTTPS needs.
+    expect(save()).toHaveProperty("disabled", true);
+    fireEvent.change(input(c, "Access token"), { target: { value: "T" } });
     expect(save()).toHaveProperty("disabled", false);
+  });
+
+  it("an unrecognised URL asks as before", async () => {
+    const c = await openEdit("https://192.0.2.10/r.git", { token: "<set>" });
+    fireEvent.change(input(c, "Repository URL"), {
+      target: { value: "http://192.0.2.10/r.git" },
+    });
+    expect(save()).toHaveProperty("disabled", true);
   });
 
   it("a moved HTTPS URL still asks for the token", async () => {
