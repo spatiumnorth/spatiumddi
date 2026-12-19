@@ -41,7 +41,10 @@ zone or DHCP scope.
 - **What a hold blocks.** Every path that gives a subnet a CIDR refuses an
   overlap with an *active* hold with `409`: create, trash restore,
   allocate-next-subnet, resize (preview lists it as a `subnet_hold`
-  conflict), split and merge. Allocate-next-subnet without a `network` skips
+  conflict), split and merge. The Subnet planner lists a subnet inside a hold as a
+  `subnet_hold` conflict (Apply stays disabled), Import subnets marks the row
+  as an error and leaves it out of the commit, and a template's child carve
+  refuses the child; the DHCP, NetBox and phpIPAM imports refuse a held scope / subnet too. Allocate-next-subnet without a `network` skips
   held CIDRs and carves the next free one. Split and merge cannot normally
   reach a hold (their CIDRs are inside or exactly the union of existing
   subnets, which a hold cannot overlap); the check covers a hold that predates
