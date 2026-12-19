@@ -44,7 +44,7 @@ zone or DHCP scope.
   conflict), split and merge. The Subnet planner lists a subnet inside a hold as a
   `subnet_hold` conflict (Apply stays disabled), Import subnets marks the row
   as an error and leaves it out of the commit, and a template's child carve
-  refuses the child. Allocate-next-subnet without a `network` skips
+  refuses the child; the DHCP, NetBox and phpIPAM imports refuse a held scope / subnet too. Allocate-next-subnet without a `network` skips
   held CIDRs and carves the next free one. Split and merge cannot normally
   reach a hold (their CIDRs are inside or exactly the union of existing
   subnets, which a hold cannot overlap); the check covers a hold that predates
