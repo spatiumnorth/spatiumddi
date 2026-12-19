@@ -134,3 +134,51 @@ async def test_account_url_not_written_back_after_repoint_5612(db_session: Async
     assert row is not None
     assert row.directory_url == _STAGING
     assert row.account_url is None
+
+
+class _RegistersOnly(_RepointedMidRegistration):
+    """Registers at the CA; nothing re-points the account."""
+
+    async def ensure_account(self, email: str | None = None) -> str:
+        return "https://test-ca.example.test/acct/1"
+
+
+@pytest.mark.asyncio
+async def test_account_url_written_back_when_not_repointed_5612(db_session: AsyncSession) -> None:
+    order = await _seed(db_session, order_dir=_TEST_CA, account_dir=_TEST_CA)
+    aid = order.account_id
+    with patch.object(orchestrator, "ACMEClient", _RegistersOnly):
+        try:
+            await orchestrator.run_order(db_session, order.id)
+        except httpx.HTTPError:
+            pass  # the stub stops the run after registration
+    await db_session.rollback()
+    db_session.expire_all()
+    row = await db_session.get(ACMEClientAccount, aid)
+    assert row is not None and row.account_url == "https://test-ca.example.test/acct/1"
+
+
+class _AccountUnknown(_RegistersOnly):
+    async def new_order(self, *a: object, **kw: object) -> dict:
+        raise orchestrator.ACMEProtocolError(
+            "unknown account",
+            problem={"type": "urn:ietf:params:acme:error:accountDoesNotExist"},
+        )
+
+
+@pytest.mark.asyncio
+async def test_account_url_cleared_when_ca_does_not_know_it_5612(db_session: AsyncSession) -> None:
+    order = await _seed(db_session, order_dir=_TEST_CA, account_dir=_TEST_CA)
+    aid, oid = order.account_id, order.id
+    await db_session.execute(
+        update(ACMEClientAccount)
+        .where(ACMEClientAccount.id == aid)
+        .values(account_url="https://other-ca.example.test/acct/9")
+    )
+    await db_session.commit()
+    with patch.object(orchestrator, "ACMEClient", _AccountUnknown):
+        status = await orchestrator.run_order(db_session, oid)
+    assert status == ACME_ORDER_INVALID
+    db_session.expire_all()
+    row = await db_session.get(ACMEClientAccount, aid)
+    assert row is not None and row.account_url is None

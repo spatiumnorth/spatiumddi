@@ -140,6 +140,8 @@ async def run_order(
         account.account_url = None
     await db.commit()
 
+    account_id = account.id
+    account_directory = account.directory_url
     handles: list[dns01.DNS01Handle] = []
     try:
         account_key_pem = decrypt_str(account.account_key_encrypted)
@@ -322,7 +324,14 @@ async def run_order(
         return ACME_ORDER_VALID
 
     except ACMEProtocolError as exc:
-        return await _fail(db, oid, str(exc))
+        status = await _fail(db, oid, str(exc))
+        if str(exc.problem.get("type", "")).endswith("accountDoesNotExist"):
+            # #5612 — the CA does not know the account URL we signed with
+            # (a row that carries another CA's URL, or one deleted at the
+            # CA). Forget it: the next order registers again with the same
+            # key, which returns the existing account if there is one.
+            await _forget_account_url(db, account_id, account_directory)
+        return status
     except dns01.DNS01SolveError as exc:
         return await _fail(db, oid, str(exc))
     except httpx.TransportError as exc:
@@ -391,6 +400,23 @@ async def _record_issuance_shape(db: AsyncSession, order: ACMEOrder) -> None:
     settings.acme_challenge_type = order.challenge_type
     settings.acme_dns_provider = order.dns_provider
     settings.acme_domains = list(order.domains)
+
+
+async def _forget_account_url(db: AsyncSession, account_id: uuid.UUID, directory_url: str) -> None:
+    """Clear the cached account URL, only while the row still names ``directory_url``."""
+    try:
+        await db.execute(
+            update(ACMEClientAccount)
+            .where(
+                ACMEClientAccount.id == account_id,
+                ACMEClientAccount.directory_url == directory_url,
+            )
+            .values(account_url=None)
+            .execution_options(synchronize_session=False)
+        )
+        await db.commit()
+    except Exception as exc:  # noqa: BLE001 — best-effort; the order is already failed
+        logger.warning("acme_client_forget_account_url_failed", error=str(exc))
 
 
 async def _fail(db: AsyncSession, order_id: uuid.UUID, message: str) -> str:
