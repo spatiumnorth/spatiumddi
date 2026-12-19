@@ -2263,10 +2263,24 @@ class AppLogTail(threading.Thread):
 
     def stop(self) -> None:
         self._stop.set()
-        if self._proc and self._proc.poll() is None:
+        proc = self._proc  # run() may clear the attribute under us
+        if proc and proc.poll() is None:
             try:
-                self._proc.terminate()
+                proc.terminate()
             except (ProcessLookupError, OSError):
+                pass
+        # Reap it: the caller may exec agetty next (F1), which never waits
+        # on children it did not start, leaving kubectl a zombie (#5622).
+        if proc:
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except (ProcessLookupError, OSError, subprocess.TimeoutExpired):
+                    pass
+            except OSError:
                 pass
 
     def run(self) -> None:

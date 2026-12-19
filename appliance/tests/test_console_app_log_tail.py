@@ -147,3 +147,35 @@ def test_back_off_restarts_after_a_stable_stream_not_just_flat(monkeypatch):
 def test_stop_during_the_wait_launches_nothing_more(monkeypatch):
     argvs, waits, _ = _run(monkeypatch, 1, REFUSED)
     assert len(argvs) == 1 and waits == [2]
+
+
+def test_stop_reaps_the_child_so_no_zombie_survives_f1_5622():
+    ns = _console()
+    tail = ns["AppLogTail"](deque(maxlen=5))
+    # Stand-in for ``kubectl logs -f``: a real child that exits on SIGTERM.
+    child = subprocess.Popen(["sleep", "60"])
+    tail._proc = child
+    tail.stop()
+    # Reaped: wait() already collected the status, so the pid is gone.
+    assert child.returncode is not None
+    try:
+        os.waitpid(child.pid, os.WNOHANG)
+    except ChildProcessError:
+        pass  # nothing left to reap: no zombie
+    else:
+        raise AssertionError("child was still waitable (zombie)")
+
+
+def test_stop_kills_a_child_that_ignores_sigterm_5622():
+    ns = _console()
+    tail = ns["AppLogTail"](deque(maxlen=5))
+    child = subprocess.Popen(
+        ["sh", "-c", "trap '' TERM; echo ready; while :; do sleep 1; done"],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert child.stdout is not None and child.stdout.readline().strip() == "ready"
+    tail._proc = child
+    tail.stop()
+    assert child.returncode is not None
+    child.stdout.close()
