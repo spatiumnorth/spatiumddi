@@ -29,7 +29,7 @@ from app.models.dhcp import (
     DHCPServerGroup,
     DHCPStaticAssignment,
 )
-from app.models.ipam import IPBlock, IPSpace, Subnet
+from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
 from app.services.dhcp_import import (
     IscImportError,
     KeaImportError,
@@ -484,8 +484,23 @@ async def test_kea_commit_soft_deleted_scope_overwrite_refused(
         deleted_at=datetime.now(UTC),
     )
     db_session.add(trashed)
+    await db_session.flush()
+    # a reservation whose IPAM address the scope's delete kept
+    kept = IPAddress(subnet_id=subnet.id, address="192.0.2.10", status="static_dhcp")
+    db_session.add(kept)
+    await db_session.flush()
+    db_session.add(
+        DHCPStaticAssignment(
+            scope_id=trashed.id,
+            ip_address="192.0.2.10",
+            mac_address="aa:bb:cc:00:00:10",
+            ip_address_id=kept.id,
+            deleted_at=datetime.now(UTC),
+        )
+    )
     await db_session.commit()
     trashed_id = trashed.id
+    kept_id = kept.id
 
     preview = (await _kea_preview(client, token, str(group.id))).json()
     conflict = preview["conflicts"][0]
@@ -516,6 +531,8 @@ async def test_kea_commit_soft_deleted_scope_overwrite_refused(
     ).scalar_one_or_none()
     assert still is not None
     assert still.deleted_at is not None
+    # and so is the address its reservation kept
+    assert (await db_session.get(IPAddress, kept_id)) is not None
 
 
 @pytest.mark.asyncio
