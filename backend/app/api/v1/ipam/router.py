@@ -6511,6 +6511,13 @@ async def get_available_subnets(
         select(IPBlock.network).where(IPBlock.parent_block_id == block.id)
     )
     existing += [ipaddress.ip_network(str(n), strict=False) for (n,) in child_blocks.all()]
+    # A CIDR held for a future project (#4492) is not offered either (#5824).
+    from app.services.ipam.holds import active_hold_networks  # noqa: PLC0415
+
+    existing += [
+        ipaddress.ip_network(n, strict=False)
+        for n in await active_hold_networks(db, block.space_id, str(block.network))
+    ]
 
     # Walk the block's FREE ranges (maximal CIDRs, few) rather than every
     # candidate of this size, which for an IPv6 /48 at /64 is 65,536 and for a

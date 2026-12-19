@@ -2521,6 +2521,11 @@ async def _preview_allocate_subnet(
         await db.execute(select(Subnet.network).where(Subnet.block_id == block.id))
     ).all()
     occupied = [str(n) for (n,) in child_blocks] + [str(n) for (n,) in child_subnets]
+    # A CIDR held for a future project (#4492) is not free: the apply's carve
+    # skips it, so the preview must not name it (#5824).
+    from app.services.ipam.holds import active_hold_networks  # noqa: PLC0415
+
+    occupied += await active_hold_networks(db, block.space_id, str(block.network))
     chosen = _carve_candidate(block, args.prefix_len, occupied)
     if chosen is None:
         return PreviewResult(
