@@ -301,6 +301,7 @@ from app.services.dns.tsig import (
     normalize_tsig_name,
     rotate_group_tsig_key,
     tsig_secret_problem,
+    zone_master_key_names,
 )
 from app.services.dns.tsig_algorithms import key_refusal as tsig_key_refusal
 from app.services.dns.view_collisions import RenderGuard
@@ -6222,7 +6223,8 @@ async def _assert_tsig_key_is_unreferenced(
 
     ``key <name>`` appears in ACL entries, view match lists, the group's
     address-match options / ``also_notify`` and zone ``allow_*`` /
-    ``also_notify``. Removing the name leaves an undefined symbol:
+    ``also_notify``; a secondary zone's per-primary ``master_options`` names
+    one too (#5685). Removing the name leaves an undefined symbol:
     ``named-checkconf`` fails and the agent declines the whole bundle, so the
     group stops converging. Dynamic-update grants are not listed here — they
     hold a foreign key, not a name, and a delete reports them separately.
@@ -6274,6 +6276,11 @@ async def _assert_tsig_key_is_unreferenced(
                 in_trash = z.deleted_at is not None
                 trashed_zone = trashed_zone or in_trash
                 cited.append(f"zone '{z.name}' {f}" + (" in the Trash" if in_trash else ""))
+        # A secondary / stub zone's per-primary TSIG key is held by name (#5685).
+        if any(normalize_tsig_name(n) == norm for n in zone_master_key_names(z.master_options)):
+            in_trash = z.deleted_at is not None
+            trashed_zone = trashed_zone or in_trash
+            cited.append(f"zone '{z.name}' master_options" + (" in the Trash" if in_trash else ""))
     if not cited:
         return
     raise HTTPException(

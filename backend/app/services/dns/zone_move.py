@@ -75,7 +75,12 @@ from app.services.dns.server_move import (
 )
 from app.services.dns.sync_check import bound_dns_groups
 from app.services.dns.technitium_options import allow_query_problem, allow_transfer_problem
-from app.services.dns.tsig import ensure_group_tsig_key, group_key_names
+from app.services.dns.tsig import (
+    ensure_group_tsig_key,
+    group_key_names,
+    normalize_tsig_name,
+    zone_master_key_names,
+)
 from app.services.dns.tsig_algorithms import key_refusal
 from app.services.dns.view_collisions import ExtraZone, zone_render_collisions
 from app.services.dns.zone_forward_transport import zone_forward_transport_refusal
@@ -771,6 +776,7 @@ async def assemble_move_plan(
             )
         ).scalars()
         used_key_names |= set(granted)
+    used_key_names |= set(zone_master_key_names(zone.master_options))
     if used_key_names and plan.target_drivers:
         target_algos = (
             await db.execute(
@@ -985,9 +991,18 @@ def _scan_key_references(
         for element in values or []
         if (name := key_reference(str(element)))
     }
+    # A secondary / stub zone's per-primary TSIG key (#5685); BIND compares
+    # key names case-insensitively, so a stored ``Foo.`` is the key ``foo``.
+    cited |= set(zone_master_key_names(zone.master_options))
     # As with ACL names, only a key the SOURCE defines is something the
     # move breaks; an undefined one is already broken.
-    plan.key_names_lost = sorted(n for n in cited if n in source_keys and n not in target_keys)
+    source = {normalize_tsig_name(n) for n in source_keys}
+    target = {normalize_tsig_name(n) for n in target_keys}
+    plan.key_names_lost = sorted(
+        n
+        for n in cited
+        if normalize_tsig_name(n) in source and normalize_tsig_name(n) not in target
+    )
 
 
 async def _bound_subnets(db: AsyncSession, zone: DNSZone) -> list[str]:
@@ -1106,7 +1121,7 @@ def _fill_warnings(plan: ZoneMovePlan) -> None:
 
     if plan.key_names_lost:
         plan.warnings.append(
-            f"The zone's address-match lists name TSIG key(s) that do not exist in the target "
+            f"The zone's address-match lists or per-primary options name TSIG key(s) that do not exist in the target "
             f"group ({', '.join(plan.key_names_lost)}). A key is defined per group, so the "
             f"target's named.conf would carry an undefined symbol — BIND rejects the file "
             f"whole, which stops the WHOLE target group converging, not just this zone. "
