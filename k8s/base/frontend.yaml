@@ -86,12 +86,16 @@ spec:
             initialDelaySeconds: 3
             periodSeconds: 10
             timeoutSeconds: 5
+          # #5807: no CPU limit, as in the chart (charts/spatiumddi/values.yaml,
+          # frontend.resources). A CPU limit is a CFS quota shared by all of
+          # nginx's workers; at 200m a burst of TLS handshakes used it up
+          # period after period and held every request through the frontend
+          # for 1 to 2.5 s. The request still sets its share of a busy node.
           resources:
             requests:
               cpu: 50m
               memory: 64Mi
             limits:
-              cpu: 200m
               memory: 128Mi
 ---
 apiVersion: v1
