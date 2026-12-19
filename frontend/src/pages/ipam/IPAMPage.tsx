@@ -5652,25 +5652,6 @@ export function SubnetDetail({
   const ipInWritableSet = (address: string): boolean =>
     addressInSetRanges(writableRanges, address);
 
-  // #5207 — the set list answers 403 to a delegate holding ``write`` (not
-  // ``admin``) on its set: the list route asks ``read`` on address sets. Its
-  // sets cannot be found then, but the allocation routes still admit it
-  // (``_ADDRESS_SET_ROUTES``) and check each address against its set, so the
-  // grant itself opens the control and the server refuses an IP outside it.
-  // Nothing readable maps the grant's set to its subnet, so this opens the
-  // control in every subnet; the dialog then says which addresses it may take.
-  // The same holds for editing and deleting an existing address (#5641): the
-  // per-row gates below open every row for such a delegate and the server
-  // refuses a row outside its set.
-  const setDelegateUnlisted =
-    addressSetsOn &&
-    isRefused(addressSetsError) &&
-    perms.hasAnyGrantFor("write", "address_set");
-  const setDeleteDelegateUnlisted =
-    addressSetsOn &&
-    isRefused(addressSetsError) &&
-    perms.hasAnyGrantFor("delete", "address_set");
-
   // The full per-IP write decision used by gray-out + checkbox + menu.
   // Editing an existing address and bulk edit are routes the server admits to
   // a grant scoped to this one subnet (#5338): its handlers check the grant
@@ -5679,7 +5660,7 @@ export function SubnetDetail({
   // ``subnetTypeWritable`` still gates those.
   const subnetTypeWritable = perms.can("write", "subnet");
   const permitsWriteIp = (address: string): boolean =>
-    subnetWritable || ipInWritableSet(address) || setDelegateUnlisted;
+    subnetWritable || ipInWritableSet(address);
 
   // The Edit dialog starts with a read of the address by id, which the server
   // answers to a type-level ``ip_address`` read, or to a read scoped to this
@@ -5714,9 +5695,7 @@ export function SubnetDetail({
     [deletableSetsKey],
   );
   const permitsDeleteIp = (address: string): boolean =>
-    subnetDeletable ||
-    addressInSetRanges(deletableRanges, address) ||
-    setDeleteDelegateUnlisted;
+    subnetDeletable || addressInSetRanges(deletableRanges, address);
 
   // #1155 — the header's write actions, each on the check the server makes
   // for it, so a read-only operator is not handed a form that ends in
@@ -5733,6 +5712,17 @@ export function SubnetDetail({
   // scoped to this one subnet (#2438, #2569). The reshaping tools below keep
   // the type-level ask: the server still refuses them to a scoped holder.
   const canEditSubnet = perms.can("write", "subnet", subnet.id);
+  // #5207 — the set list answers 403 to a delegate holding ``write`` (not
+  // ``admin``) on its set: the list route asks ``read`` on address sets. Its
+  // sets cannot be found then, but the allocation routes still admit it
+  // (``_ADDRESS_SET_ROUTES``) and check each address against its set, so the
+  // grant itself opens the control and the server refuses an IP outside it.
+  // Nothing readable maps the grant's set to its subnet, so this opens the
+  // control in every subnet; the dialog then says which addresses it may take.
+  const setDelegateUnlisted =
+    addressSetsOn &&
+    isRefused(addressSetsError) &&
+    perms.hasAnyGrantFor("write", "address_set");
   const canAllocate =
     subnetWritable || writableSets.length > 0 || setDelegateUnlisted;
   // Next available, Bulk allocate and Import: not on a scoped grant's list.

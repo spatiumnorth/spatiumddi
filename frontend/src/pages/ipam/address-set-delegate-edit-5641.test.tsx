@@ -1,10 +1,9 @@
 /**
  * @vitest-environment jsdom
  *
- * A delegate holding `write` (not `admin`) on an address set is refused the
- * set list (403), yet the server takes its edit of an address inside the set
- * (#5641). The subnet page must offer the row's Edit, and still offer none to
- * a reader.
+ * A delegate holding `write` (not `admin`) on an address set is now answered
+ * that set by the list route (#5641), so the subnet page offers the row
+ * controls on the addresses inside it and on no other, and none to a reader.
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -57,13 +56,17 @@ afterEach(() => {
   for (const name of Object.keys(answers)) delete answers[name];
 });
 
-const refused = () =>
-  Promise.reject(
-    Object.assign(new Error("forbidden"), {
-      isAxiosError: true,
-      response: { status: 403, data: { detail: "Permission denied" } },
-    }),
-  );
+const sets = [
+  {
+    id: "set-1",
+    name: "mine",
+    subnet_id: "sub-1",
+    range_kind: "contiguous",
+    start_address: "10.1.0.1",
+    end_address: "10.1.0.9",
+    explicit_addresses: [],
+  },
+];
 
 async function openAs(grants: [string, string, string | null][]) {
   answers.authApi = {
@@ -77,10 +80,20 @@ async function openAs(grants: [string, string, string | null][]) {
         })),
       }),
   };
-  answers.addressSetsApi = { list: refused };
+  answers.addressSetsApi = { list: () => Promise.resolve(sets) };
   answers.ipamApi = {
     listAddresses: () =>
       Promise.resolve([
+        {
+          id: "ip-2",
+          subnet_id: "sub-1",
+          address: "10.1.0.50",
+          status: "allocated",
+          hostname: "db",
+          description: "",
+          custom_fields: {},
+          tags: {},
+        },
         {
           id: "ip-1",
           subnet_id: "sub-1",
@@ -119,13 +132,15 @@ async function openAs(grants: [string, string, string | null][]) {
 }
 
 describe("row edit for an address-set write delegate (#5641)", () => {
-  it("offers the row checkbox when the set list is refused", async () => {
+  it("offers the row checkbox inside its set only", async () => {
     await openAs([
       ["read", "subnet", "sub-1"],
       ["write", "address_set", "set-1"],
     ]);
     expect(screen.getByText("10.1.0.5")).toBeTruthy();
     expect(screen.queryByLabelText("Select 10.1.0.5")).not.toBeNull();
+    expect(screen.getByText("10.1.0.50")).toBeTruthy();
+    expect(screen.queryByLabelText("Select 10.1.0.50")).toBeNull();
   });
 
   it("offers none to a reader", async () => {
