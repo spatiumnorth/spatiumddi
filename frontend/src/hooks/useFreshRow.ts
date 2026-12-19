@@ -119,7 +119,8 @@ export async function refetchRow<T extends { id: string }>(
 }
 
 /**
- * Refuse a Save that would put back another client's change to a list (#5179).
+ * Refuse a Save that would put back another client's change to a list or map
+ * (#5179, #5686).
  *
  * `changedFields` sends a changed list whole, and the API stores it as sent, so
  * when another client changed a different entry of the same list after the
@@ -142,7 +143,14 @@ export async function listsMovedMessage(
   labels: Record<string, string>,
   reopen = "Close this dialog and open it again to see the current list, then make your change.",
 ): Promise<string | null> {
-  const keys = Object.keys(diff).filter((k) => Array.isArray(was[k]));
+  // A list, a map (master_options, #5686), or a field named in `labels` that
+  // was empty (null) at open: another client may have filled it since.
+  const keys = Object.keys(diff).filter(
+    (k) =>
+      Array.isArray(was[k]) ||
+      (typeof was[k] === "object" && was[k] !== null) ||
+      (was[k] == null && k in labels),
+  );
   if (keys.length === 0) return null;
   let current: Record<string, unknown> | undefined;
   try {
