@@ -119,6 +119,11 @@ scripts/changelog_assemble.py
 # number must not be taken for a heading.
 scripts/format_release_notes.py
 
+# test_release_screenshots.py (#5623) loads the marker parser / PR check and
+# reads the route ids out of routes.mjs (an id a fragment cites must exist).
+scripts/release_screenshots.py
+scripts/screenshots/routes.mjs
+
 # test_trivy_scan_script.py (#1272) runs the `make trivy` loop against a
 # stubbed docker and pins that a scan which never ran reads as SCAN FAILED,
 # never as FINDINGS — and reads the Makefile to pin that the target still

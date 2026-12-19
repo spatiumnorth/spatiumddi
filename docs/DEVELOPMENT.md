@@ -1048,6 +1048,31 @@ job validates the directory (`make changelog-check`, also part of
 `make ci`), and the `changes` job warns on a PR that edits `CHANGELOG.md`
 directly.
 
+**Screenshots for the release notes (#5623).** Every new UI feature in the
+notes carries a screenshot. Each `### Added` bullet that shows up in the UI
+gets an indented `Screenshot: <route-id>` line (`<route-id>` is a `name` in
+`scripts/screenshots/routes.mjs`, which you extend when the page has no
+route; a route can click through tabs and dialogs with `steps`, and shows
+only the feature with `crop` or a red `highlight`), or `Screenshot: none —
+<why>` for an API, a metric, or something only a live system can fill. `changelog_assemble.py --check` validates the id.
+CI's "Changelog — Release-note screenshots" job
+(`scripts/release_screenshots.py check-pr`) fails a PR that changes
+`frontend/src/pages/` (or adds a component), adds or edits a fragment, and
+leaves an `### Added` bullet without the line; it names the fragment and the
+fix; only the bullets the PR itself adds count (not ones a fragment already
+had), and a `release/*` head is skipped. The fold turns the line into an HTML comment in CHANGELOG.md. At
+release prep, after `make changelog` (or before it: the ids are read from
+the fragments or from the `## X` section), bring up a stack, seed it with
+`scripts/seed_demo.py` (plus `scripts/seed_demo_history.sql` for the capacity
+forecast) and run `make release-screenshots VERSION=X`, which
+captures only the cited routes into
+`docs/assets/screenshots/releases/X/<id>.png`; commit the PNGs in the
+release-prep PR. `release.yml` replaces each marker with an image served
+from the tag, and drops it (with a `::warning::`) when the PNG is missing.
+The capture switches feature modules on and logs in as admin: run it only
+against a throwaway demo stack. Steps and caveats are in
+`scripts/screenshots/README.md`.
+
 **Release prep folds them.** `make changelog` (`scripts/changelog_assemble.py`)
 puts each fragment's entries at the **top** of the matching section of
 `## Unreleased`, newest issue first, matching the newest-first order the
