@@ -118,7 +118,13 @@ async def test_split_16_to_17s_delete_one_keeps_the_others_ptrs(
     client: AsyncClient, db_session: AsyncSession, delete_index: int
 ) -> None:
     _, before, after = await _run(
-        client, db_session, "10.80.0.0/16", "10.80.0.0/16", 17, "10.80.5.10", "10.80.200.10",
+        client,
+        db_session,
+        "10.80.0.0/16",
+        "10.80.0.0/16",
+        17,
+        "10.80.5.10",
+        "10.80.200.10",
         delete_index,
     )
     keep = "10.200" if delete_index == 0 else "10.5"
@@ -131,7 +137,13 @@ async def test_split_22_to_23s_delete_one_keeps_the_others_ptrs(
     client: AsyncClient, db_session: AsyncSession, delete_index: int
 ) -> None:
     _, before, after = await _run(
-        client, db_session, "10.81.0.0/16", "10.81.40.0/22", 23, "10.81.40.10", "10.81.43.10",
+        client,
+        db_session,
+        "10.81.0.0/16",
+        "10.81.40.0/22",
+        23,
+        "10.81.40.10",
+        "10.81.43.10",
         delete_index,
     )
     keep = "43.81.10.in-addr.arpa.|10" if delete_index == 0 else "40.81.10.in-addr.arpa.|10"
