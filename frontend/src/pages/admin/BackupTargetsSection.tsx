@@ -77,6 +77,18 @@ const BACKUP_DESTINATION_KEYS = [
   "account_name",
 ];
 
+// Mirrors the git driver's URL kind: https://, or ssh:// / user@host:path.
+function urlKindOf(url: string): string {
+  const u = url.trim();
+  if (/^https:\/\//i.test(u)) return "https";
+  if (
+    /^ssh:\/\//i.test(u) ||
+    /^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:(?!\/\/)\S+$/.test(u)
+  )
+    return "ssh";
+  return "";
+}
+
 const TRANSPORT_REASK_HINT =
   "Re-enter the credential: the connection settings changed to a less protected transport.";
 const TRANSPORT_REASK_PLACEHOLDER = "re-enter for the changed transport";
@@ -1085,6 +1097,7 @@ function TargetFormModal({
   );
   // Likewise a secret the kind's current field value leaves unused (HTTPS
   // PUT's credential under auth "none", #5434).
+  const urlKind = urlKindOf(String(config.url ?? ""));
   const unusedByField = (name: string) =>
     (kindMeta?.unused_secrets_when ?? []).some(
       (r) =>
@@ -1092,6 +1105,10 @@ function TargetFormModal({
         (String(config[r.field] ?? "")
           .trim()
           .toLowerCase() || r.default) === r.value,
+    ) ||
+    // ...and a git URL's kind leaves the other kind's secret unused (#5830).
+    (kindMeta?.unused_secrets_by_url_kind ?? []).some(
+      (r) => r.url_kind === urlKind && r.secrets.includes(name),
     );
   const droppedByMode = (name: string) =>
     unusedByField(name) ||
