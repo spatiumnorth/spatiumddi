@@ -14,6 +14,12 @@ ConditionKernelCommandLine=|spatium-mode=live
 # /etc/issue.d/ updates are visible on other VT login prompts).
 Before=ssh.service spatium-install.service spatium-live-banner.service
 After=local-fs.target
+# Ordered before ssh.service, and spatium-ssh-hostkeys (which is Before=
+# ssh.socket) is After= this unit. A service keeping the default
+# dependencies is After=basic.target, and basic.target is After=
+# sockets.target, which is After=ssh.socket: a cycle systemd breaks at
+# every boot by deleting a job (#5718). So opt out of basic.target.
+DefaultDependencies=no
 
 [Service]
 Type=oneshot
