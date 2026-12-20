@@ -155,6 +155,9 @@ def slot_image_url_problem(url: str) -> str | None:
         # The node's runner reads ``file:///absolute/path`` only (#5724): a
         # ``file://host/x`` or ``file://x`` has no path it could open.
         return "slot image file URL must be file:///absolute/path (no host part)"
+    if lowered.startswith("file://") and "%" in fetch_url:
+        # The runner does not decode percent-encoding (#5724).
+        return "slot image file URL must not contain percent-encoding (%)"
     if lowered.startswith("https://"):
         from urllib.parse import urlsplit  # noqa: PLC0415
 

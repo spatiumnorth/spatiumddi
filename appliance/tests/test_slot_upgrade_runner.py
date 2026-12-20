@@ -399,3 +399,38 @@ def test_rollback_refusal_is_reported_failed(tmp_path: Path) -> None:
     )
     state = tmp_path / "slot-rollback-pending.state"
     assert state.read_text(encoding="utf-8").startswith("failed ")
+
+
+# The same rows are asserted against the API (backend/tests/
+# test_slot_image_url_scheme_1752.py) and the supervisor
+# (agent/supervisor/tests/test_file_url_forms_5724.py): the three must agree.
+FILE_URL_FORMS = [
+    ("file:///var/lib/img.raw.xz", "/var/lib/img.raw.xz"),
+    ("FILE:///var/lib/img.raw.xz", "/var/lib/img.raw.xz"),
+    ("file:///var/lib/my img.raw.xz", "/var/lib/my img.raw.xz"),
+    ("file://host/var/lib/img.raw.xz", None),
+    ("file://img.raw.xz", None),
+    ("file:/var/lib/img.raw.xz", None),
+    ("file:///var/lib/my%20img.raw.xz", None),
+]
+
+
+@pytest.mark.parametrize(("src", "path"), FILE_URL_FORMS)
+def test_file_url_forms_runner(tmp_path: Path, src: str, path: str | None) -> None:
+    argv = tmp_path / "argv"
+    _run_with_trigger(tmp_path, src + "\n", f'echo "$@" >> {argv}; exit 0')
+    if path is None:
+        assert _state(tmp_path).startswith("failed ")
+    else:
+        assert _state(tmp_path).startswith("done ")
+        assert argv.read_text(encoding="utf-8").splitlines()[0] == f"apply {path}"
+
+
+def test_uppercase_file_checksum_line_is_not_dropped(tmp_path: Path) -> None:
+    argv = tmp_path / "argv"
+    _run_with_trigger(
+        tmp_path,
+        "https://h/i.raw.xz\nFILE:///var/lib/x.sha256\n",
+        f'echo "$@" >> {argv}; exit 0',
+    )
+    assert "--checksum /var/lib/x.sha256" in argv.read_text(encoding="utf-8")

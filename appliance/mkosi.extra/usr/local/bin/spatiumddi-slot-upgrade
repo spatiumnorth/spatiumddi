@@ -243,7 +243,7 @@ while IFS= read -r line; do
         sha256=*)              EXPECTED_SHA256=${line#sha256=} ;;
         insecure-tls)          INSECURE=1 ;;
         checksum=*)            CHECKSUM_SRC=${line#checksum=} ;;
-        https://*|http://*|/*|file:///*) CHECKSUM_SRC=$line ;;   # legacy bare line 2
+        https://*|http://*|/*|[Ff][Ii][Ll][Ee]:///*) CHECKSUM_SRC=$line ;;   # legacy bare line 2
         *) echo "  WARN: ignoring unrecognised trigger line: $line" ;;
     esac
 done < <(tail -n +2 "$TRIGGER")
@@ -268,6 +268,13 @@ file_url_to_path() {  # $1 = src; prints the path for file:///abs, else $1 uncha
         *) printf '%s' "$1" ;;
     esac
 }
+# Percent-encoding is not decoded (the API and the supervisor refuse it too),
+# so a ``%20`` can never silently name a different file than the operator meant.
+for _u in "$IMAGE_SRC" "$CHECKSUM_SRC"; do
+    case "$_u" in
+        [Ff][Ii][Ll][Ee]://*%*) fail "file:// addresses may not contain percent-encoding (%): $_u" ;;
+    esac
+done
 IMAGE_SRC=$(file_url_to_path "$IMAGE_SRC")
 [ -z "$CHECKSUM_SRC" ] || CHECKSUM_SRC=$(file_url_to_path "$CHECKSUM_SRC")
 
