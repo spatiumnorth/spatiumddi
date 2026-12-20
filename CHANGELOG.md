@@ -71,6 +71,15 @@ database migrations.
   fix, do not apply Sync DNS's missing records for addresses Populate
   linked to view-scoped records. Fix planned for 1.1.1.
 
+- **Three paths can create a subnet inside a range held for a future
+  project (#5831).** New Subnet refuses a CIDR that overlaps an active
+  hold, but the Subnet planner's Apply, Import subnets and a block
+  template's child subnets do not check holds, so they can create a
+  subnet inside a held range without a warning; the hold then fails
+  only when it is converted. Until the fix, check a block's Holds
+  panel before applying a plan, importing subnets or carving a
+  template into it. Fix planned for 1.1.1.
+
 ### Added
 
 - IP addresses and DNS records can carry an optional built-in icon (Material Design Icons), picked in the edit forms and in bulk edit, drawn first in the address table, the DNS record list and the IP detail header, with a per-user column toggle. With no explicit icon the server resolves one from the device class or IP role (addresses) or from the linked address (records); the shipped mapping is editable in Settings -> Icons. The API takes `icon` on the existing create, update and bulk-edit calls, returns `effective_icon` and `icon_source`, serves the names at `GET /api/v1/icons/catalog` and the mappings at `/api/v1/icons/defaults`, and the explicit icon round-trips through IPAM export and import. Copilot gains `find_icons` and `propose_set_icon`. (#5022)
@@ -253,6 +262,18 @@ database migrations.
 
 - Capacity forecasting: each subnet's utilization history now projects when it will be full. A "full in N d" caption sits beside the utilization bar in the subnet tables, the Trend tab states the projected date, `GET /api/v1/ipam/subnets/capacity-forecast` returns the forecasts, a new `subnet_capacity_forecast` alert rule fires when a subnet will fill within a set number of days, and the Copilot gets a `find_subnet_forecasts` tool. No forecast is shown for a flat or falling trend, under 14 days of history, or a prefix excluded from utilization. (#43)
   <!-- screenshot: ipam-capacity-forecast -->
+
+- **Release notes carry a screenshot for each new UI feature
+  (#5623).** A changelog bullet cites a route from
+  `scripts/screenshots/routes.mjs` with an indented `Screenshot: <id>`
+  line (or `Screenshot: none — <why>`); `make release-screenshots
+  VERSION=X` captures the routes a release names from a seeded demo
+  stack into `docs/assets/screenshots/releases/X/`, the release body
+  shows each as an image, and CI asks for the line on any PR that
+  changes the UI and adds an `### Added` entry. A route can click
+  through tabs and dialogs and shows only the feature, cropped or
+  boxed in red; 1.1.0's set is captured from a seeded demo stack.
+  Screenshot: none — tooling
 
 ### Changed
 
@@ -619,6 +640,8 @@ database migrations.
 - A DHCP client that leased from a pool restricted to a client class testing option 82 (`relay4[...]`) was refused (DHCPNAK) at every renewal, because the renewal goes straight to the server without the relay and so carries no option 82. A Kea group with such a class now renders `stash-agent-options` and `store-extended-info`, so Kea keeps each client's relay agent information on its lease and renewals keep matching the class, on an HA standby as well. Groups without such a class render exactly as before. After the upgrade, a client already holding a lease in such a pool gets one DHCPNAK at its next renewal, because its lease holds no relay information yet; it gets the same address back through the relay, and its renewals are acknowledged from then on. A CI step now loads a golden rendered Kea config with `kea-dhcp4 -t` in the built Kea image (`make kea-config-check` locally). (#54)
 
 - The IPAM confirm warning for a private address published into a public-facing DNS server group (#25), on address create, edit and Allocate next IP, now names the zone only to a user who can read that zone and the server group only to a user who can read that group; otherwise it says the address's DNS zone is served by a public-facing server group, and the `zone` / `group` fields are left out of the warning.
+
+- **Docs: six more passages now match what 1.0.3 does.** APPLIANCE.md and the 1.0.3 release notes name the real places (BGP peers are under Network & Host → MetalLB; Features & Integrations is the sidebar page, not a Settings section), API.md and AUTH.md give each way in as it is (appliance: the installer's web UI password, no forced change; Compose and Helm: `admin` / `admin` with a forced change), and TOPOLOGIES.md, DEVELOPMENT.md and GETTING_STARTED.md say to set `DNS_AGENT_KEY` and `DHCP_AGENT_KEY` before turning on the DNS and DHCP Compose profiles (#5674).
 
 ### Security
 
