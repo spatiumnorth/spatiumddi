@@ -1,0 +1,89 @@
+#!/bin/bash
+# spatiumddi-degraded-boot — bring a mirrored appliance that is missing a
+# disk up far enough for its slot tooling to work (#5713).
+#
+# Two things go wrong on a RAID1 install (#999) that starts from ONE disk,
+# and both stay hidden until someone asks for a rollback:
+#
+#   1. An md array is started at once only when every member it expects is
+#      there. The arrays in use (state, var, the running slot's root) have
+#      been written since the disk was lost and know they have one member.
+#      The OTHER slot's array is never written, so it still expects two: it
+#      stays assembled but inactive. The initrd starts it on the first boot
+#      without the disk (it waits for the root filesystem and then runs every
+#      array as it is) but not on the later ones, where the root filesystem
+#      is there at once. ``spatium-upgrade-slot`` then sees one slot and
+#      refuses to do anything. Run it, so the slot is a slot again.
+#
+#   2. When the missing disk is the first one, nothing is mounted at
+#      /boot/efi: the second disk's ESP carries the label ESP2 (two FAT
+#      filesystems both labelled ESP would make LABEL=ESP resolve to either
+#      one). grubenv lives on the ESP, so a set-default writes nowhere.
+#      Mount ESP2 there when no ESP is.
+#
+# Only the appliance's own arrays are started (state, var, root_a, root_b by
+# array name): a foreign inactive array is somebody else's to run. A no-op on
+# a healthy install and on a single-disk one. Never fatal: it exits 0 whatever
+# it could not do, because nothing here is worth holding the boot for.
+#
+# Run by spatiumddi-degraded-boot.service, after local-fs.target.
+#
+# Test seams (never set in production): SPATIUM_MDSTAT, SPATIUM_ESP_DIR,
+# SPATIUM_LOG_DIR.
+
+set -uo pipefail
+
+MDSTAT="${SPATIUM_MDSTAT:-/proc/mdstat}"
+ESP_DIR="${SPATIUM_ESP_DIR:-/boot/efi}"
+LOG_DIR="${SPATIUM_LOG_DIR:-/var/log/spatiumddi}"
+LOG="$LOG_DIR/degraded-boot.log"
+
+log() {
+    mkdir -p "$LOG_DIR" 2>/dev/null || true
+    printf '%s %s\n' "$(date -Is 2>/dev/null || echo -)" "$*" >> "$LOG" 2>/dev/null || true
+    echo "spatiumddi-degraded-boot: $*"
+}
+
+# --- 1. start the appliance's own inactive arrays ---------------------------
+if [ -r "$MDSTAT" ]; then
+    # "md126 : inactive vda4[1](S)" -> md126
+    while read -r md; do
+        [ -n "$md" ] || continue
+        dev="/dev/$md"
+        name=$(mdadm --detail --export "$dev" 2>/dev/null \
+            | sed -n 's/^MD_NAME=//p' | head -n1)
+        name="${name##*:}"          # drop the "host:" prefix
+        name="${name,,}"
+        case "$name" in
+            state|var|root_a|root_b) ;;
+            *)
+                log "leaving inactive $dev alone (array name '${name:-unknown}' is not the appliance's)"
+                continue
+                ;;
+        esac
+        if mdadm --run "$dev" >/dev/null 2>&1; then
+            log "started degraded array $dev ($name)"
+        else
+            log "could not start $dev ($name)"
+        fi
+    done < <(awk '$2 == ":" && $3 == "inactive" { print $1 }' "$MDSTAT" 2>/dev/null)
+fi
+
+# --- 2. a missing first disk leaves /boot/efi unmounted ---------------------
+if ! mountpoint -q "$ESP_DIR" 2>/dev/null; then
+    if blkid -L ESP >/dev/null 2>&1; then
+        # The primary ESP is there and fstab has it (nofail): not ours to mount.
+        log "$ESP_DIR is not mounted although an ESP exists; leaving it to fstab"
+    else
+        esp2=$(blkid -L ESP2 2>/dev/null || true)
+        if [ -n "$esp2" ]; then
+            mkdir -p "$ESP_DIR" 2>/dev/null || true
+            if mount -t vfat -o fmask=0133,dmask=0022,shortname=winnt "$esp2" "$ESP_DIR" 2>/dev/null; then
+                log "no ESP on this boot: mounted ESP2 ($esp2) at $ESP_DIR"
+            else
+                log "could not mount ESP2 ($esp2) at $ESP_DIR"
+            fi
+        fi
+    fi
+fi
+exit 0

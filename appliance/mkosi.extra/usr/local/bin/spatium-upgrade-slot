@@ -1905,6 +1905,61 @@ def _read_grubenv_default() -> str:
     return "slot_a"
 
 
+def _grubenv_value(key: str) -> str | None:
+    """``key`` from grubenv, or None when the file cannot be read or does not
+    carry it. Unlike ``_read_grubenv_default`` there is no default answer: a
+    caller that checks what a write did must not be told what it hoped for.
+    """
+    try:
+        proc = subprocess.run(
+            ["grub-editenv", str(GRUBENV), "list"],
+            capture_output=True, text=True, check=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    for line in proc.stdout.splitlines():
+        if line.startswith(key + "="):
+            return line.split("=", 1)[1].strip()
+    return None
+
+
+def _esp_mounted() -> bool:
+    """True when the ESP (grub.cfg + grubenv) is mounted at /boot/efi."""
+    return os.path.ismount(GRUB_BOOT_DIR)
+
+
+def _refuse_without_esp() -> int | None:
+    """An error exit code when /boot/efi is not a mount point, else None.
+
+    grubenv lives on the ESP. With it unmounted (a mirrored install that lost
+    its first disk, #5713) grub-editenv fails to create its temp file yet
+    exits 0, and the write lands nowhere: "done" on a machine whose next boot
+    takes the same slot again.
+    """
+    if _esp_mounted():
+        return None
+    print(
+        f"ERROR: {GRUB_BOOT_DIR} is not mounted, so grubenv cannot be written. "
+        f"On a mirrored install that lost its first disk, mount the second "
+        f"disk's ESP first: mount LABEL=ESP2 {GRUB_BOOT_DIR}",
+        file=sys.stderr,
+    )
+    return 3
+
+
+def _verify_grubenv(key: str, want: str) -> int | None:
+    """An error exit code unless grubenv now carries ``key=want``, else None."""
+    got = _grubenv_value(key)
+    if got == want:
+        return None
+    print(
+        f"ERROR: grubenv {key} is {got or 'unreadable'} after the write, "
+        f"expected {want} — nothing was changed",
+        file=sys.stderr,
+    )
+    return 3
+
+
 def _slot_entry(partlabel: str) -> str:
     """The GRUB menu entry (``slot_a`` / ``slot_b``) for a root partlabel."""
     return "slot_a" if partlabel == "root_a" else "slot_b"
@@ -1952,6 +2007,9 @@ def cmd_set_next_boot(args) -> int:
     else:
         target = "slot_a"
 
+    refused = _refuse_without_esp()
+    if refused is not None:
+        return refused
     # #3169 — booting the other slot: give k3s that slot's tarballs first.
     # Right after an apply (the upgrade runner's set-next-boot) they are
     # already there and this copies nothing.
@@ -1967,6 +2025,10 @@ def cmd_set_next_boot(args) -> int:
     except (FileNotFoundError, subprocess.CalledProcessError) as exc:
         print(f"ERROR: grub-reboot failed: {exc}", file=sys.stderr)
         return 3
+    # grub-reboot writes next_entry (saved_entry keeps the durable default).
+    failed = _verify_grubenv("next_entry", target)
+    if failed is not None:
+        return failed
     current = _read_grubenv_default()
     # #999 Part C2 — grubenv lives on the ESP, which is NOT mirrored.
     # Without this the mirror member would boot the previously-armed slot.
@@ -2002,6 +2064,9 @@ def cmd_rollback(_args) -> int:
         return 2
     active, inactive = pair
     target = "slot_a" if inactive["partlabel"] == "root_a" else "slot_b"
+    refused = _refuse_without_esp()
+    if refused is not None:
+        return refused
     _recopy_slot_images_for_switch(inactive)
     print(f"Committing rollback: default boot → {target} ({inactive['device']})")
     try:
@@ -2012,6 +2077,9 @@ def cmd_rollback(_args) -> int:
     except (FileNotFoundError, subprocess.CalledProcessError) as exc:
         print(f"ERROR: grub-set-default failed: {exc}", file=sys.stderr)
         return 3
+    failed = _verify_grubenv("saved_entry", target)
+    if failed is not None:
+        return failed
     print(f"  grubenv saved_entry = {_read_grubenv_default()}")
     # #999 / #3172 — grubenv lives on the ESP, which is NOT mirrored: without
     # this the mirror member's ESP keeps booting the slot rolled back from.
@@ -2057,6 +2125,9 @@ def cmd_set_default(args) -> int:
         )
         return 2
 
+    refused = _refuse_without_esp()
+    if refused is not None:
+        return refused
     # #3169 — a durable switch to the OTHER slot re-copies its tarballs.
     # Committing the running slot (a trial boot) copies nothing.
     pair = detect_active_inactive()
@@ -2078,6 +2149,9 @@ def cmd_set_default(args) -> int:
     except (FileNotFoundError, subprocess.CalledProcessError) as exc:
         print(f"ERROR: grub-set-default failed: {exc}", file=sys.stderr)
         return 3
+    failed = _verify_grubenv("saved_entry", target)
+    if failed is not None:
+        return failed
     _sync_mirror_esp()
     print(f"  grubenv saved_entry = {_read_grubenv_default()}")
     return 0
