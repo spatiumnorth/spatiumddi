@@ -10822,10 +10822,16 @@ export const dhcpApi = {
       .then((r) => r.data),
   deletePhoneProfile: (profileId: string) =>
     api.delete(`/dhcp/phone-profiles/${profileId}`),
-  setPhoneProfileScopes: (profileId: string, scope_ids: string[]) =>
+  setPhoneProfileScopes: (
+    profileId: string,
+    scope_ids: string[],
+    expected_scope_ids?: string[],
+  ) =>
     api
       .put<PhoneProfile>(`/dhcp/phone-profiles/${profileId}/scopes`, {
         scope_ids,
+        // Server answers 409 if the live list differs (#5798).
+        expected_scope_ids,
       })
       .then((r) => r.data),
   seedPhoneProfileStarterPack: (groupId: string) =>
