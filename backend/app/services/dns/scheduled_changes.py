@@ -34,7 +34,7 @@ from typing import Any
 
 import structlog
 from fastapi import HTTPException
-from sqlalchemy import exists, or_, select, tuple_, update
+from sqlalchemy import case, exists, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, selectinload
 
@@ -316,6 +316,25 @@ async def fail_stuck(db: AsyncSession) -> int:
     return len(rows)
 
 
+def run_order() -> tuple[Any, ...]:
+    """The order changes run in: by time, then — among changes due at the same
+    instant — removals first (delete, then update, then create), then by
+    creation (#5921). "Activate the new A, deactivate the old CNAME" made in
+    that order then swaps cleanly instead of failing on the name clash. The
+    zone's list uses the same order, so it shows what runs first."""
+    rank = case(
+        (DNSScheduledChange.action == "delete", 0),
+        (DNSScheduledChange.action == "update", 1),
+        else_=2,
+    )
+    return (
+        DNSScheduledChange.scheduled_at,
+        rank,
+        DNSScheduledChange.created_at,
+        DNSScheduledChange.id,
+    )
+
+
 async def run_due(db: AsyncSession) -> dict[str, int]:
     """One sweep: run every pending change whose time has come."""
     counts = {"executed": 0, "failed": 0, "cancelled": 0, "skipped": 0, "stuck": 0}
@@ -328,7 +347,7 @@ async def run_due(db: AsyncSession) -> dict[str, int]:
                     DNSScheduledChange.state == "pending",
                     DNSScheduledChange.scheduled_at <= datetime.now(UTC),
                 )
-                .order_by(DNSScheduledChange.scheduled_at, DNSScheduledChange.created_at)
+                .order_by(*run_order())
                 .limit(SWEEP_BATCH)
             )
         )

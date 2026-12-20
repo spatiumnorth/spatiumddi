@@ -250,6 +250,7 @@ from app.services.dns.reverse_zone import (
 )
 from app.services.dns.scheduled_changes import record_fingerprint
 from app.services.dns.scheduled_changes import record_label as scheduled_record_label
+from app.services.dns.scheduled_changes import run_order as scheduled_run_order
 from app.services.dns.serial import bump_zone_serial
 from app.services.dns.server_move import (
     CATALOG_UNSUPPORTED_DRIVERS,
@@ -12427,7 +12428,8 @@ async def list_scheduled_changes(
     page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
 ) -> Page[ScheduledChangeResponse]:
     """A zone's scheduled changes, soonest first: pending, running and finished
-    alike; filter by ``state``."""
+    alike; filter by ``state``. Changes due at the same instant are listed in
+    the order they run: removals before updates before creations (#5921)."""
     await _require_zone(group_id, zone_id, db, current_user)
     if state is not None and state not in SCHEDULED_CHANGE_STATES:
         raise HTTPException(
@@ -12444,7 +12446,7 @@ async def list_scheduled_changes(
         stmt = stmt.where(DNSScheduledChange.action == action)
     if record_id:
         stmt = stmt.where(DNSScheduledChange.record_id == record_id)
-    stmt = stmt.order_by(DNSScheduledChange.scheduled_at)
+    stmt = stmt.order_by(*scheduled_run_order())
     rows, total = await paginate(db, stmt, page=page, page_size=page_size)
     return Page[ScheduledChangeResponse](
         items=[ScheduledChangeResponse.model_validate(r) for r in rows],
