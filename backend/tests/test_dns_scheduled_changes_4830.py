@@ -236,6 +236,180 @@ async def test_bad_input_is_a_422_and_unknown_ids_a_404(
     assert (await _audit_actions(db_session, "dns_scheduled_change")) == []
 
 
+async def test_a_scheduled_edit_of_priority_weight_port_is_checked_now(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#5762 — the per-type rules of an immediate edit apply at schedule time."""
+    user = await _user(db_session)
+    zone = await _zone(db_session)
+    a_rec = await _rec(db_session, zone)
+    srv = DNSRecord(
+        zone_id=zone.id,
+        name="_sip._tcp",
+        fqdn=f"_sip._tcp.{zone.name}",
+        record_type="SRV",
+        value="sip.example.com.",
+        ttl=300,
+        priority=10,
+        weight=5,
+        port=5060,
+    )
+    mx = DNSRecord(
+        zone_id=zone.id,
+        name="@",
+        fqdn=zone.name,
+        record_type="MX",
+        value="mail.example.com.",
+        ttl=300,
+        priority=10,
+    )
+    db_session.add_all([srv, mx])
+    await db_session.commit()
+
+    for rec, changes in (
+        (mx, {"priority": 70000}),
+        (mx, {"priority": -1}),
+        (mx, {"port": 25}),
+        (srv, {"port": 70000}),
+        (srv, {"priority": -1}),
+        (srv, {"weight": None}),
+        (a_rec, {"priority": 5}),
+    ):
+        resp = await _schedule(
+            client, zone, user, action="update", record_id=str(rec.id), changes=changes
+        )
+        assert resp.status_code == 422, (changes, resp.text)
+    resp = await _schedule(
+        client, zone, user, action="update", record_id=str(srv.id), changes={"port": 5061}
+    )
+    assert resp.status_code == 201, resp.text
+    # Changing a pending edit goes through the same check.
+    url = f"{_base(zone)}/{resp.json()['id']}"
+    bad = await client.put(url, headers=_hdr(user), json={"changes": {"port": 70000}})
+    assert bad.status_code == 422, bad.text
+    ok = await client.put(url, headers=_hdr(user), json={"changes": {"port": 5062}})
+    assert ok.status_code == 200 and ok.json()["payload"] == {"port": 5062}, ok.text
+
+
+async def test_a_scheduled_edit_is_checked_against_bind_check_names(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#5762 — a scheduled edit gets BIND's check-names an immediate edit gets (#1378)."""
+    user = await _user(db_session)
+    zone = await _zone(db_session)
+    a_rec = await _rec(db_session, zone)
+    mx = DNSRecord(
+        zone_id=zone.id,
+        name="@",
+        fqdn=zone.name,
+        record_type="MX",
+        value=f"mail.{zone.name}",
+        ttl=300,
+        priority=10,
+    )
+    txt = DNSRecord(
+        zone_id=zone.id,
+        name="t",
+        fqdn=f"t.{zone.name}",
+        record_type="TXT",
+        value="hello",
+        ttl=300,
+    )
+    db_session.add_all([mx, txt])
+    await db_session.commit()
+
+    bad_target = {"value": f"mail_x.{zone.name}"}
+    resp = await _schedule(
+        client, zone, user, action="update", record_id=str(mx.id), changes=bad_target
+    )
+    assert resp.status_code == 422, resp.text
+    mx_detail = resp.json()["detail"]
+    resp = await _schedule(
+        client, zone, user, action="update", record_id=str(a_rec.id), changes={"name": "web_1"}
+    )
+    assert resp.status_code == 422 and "not a host name" in resp.text, resp.text
+    # Same words as the immediate edit (run last: it mutates the shared session's row).
+    live = await client.put(
+        f"/api/v1/dns/groups/{zone.group_id}/zones/{zone.id}/records/{mx.id}",
+        headers=_hdr(user),
+        json=bad_target,
+    )
+    assert live.status_code == 422 and "not a host name" in live.text
+    assert live.json()["detail"] == mx_detail
+    await db_session.refresh(mx)
+
+    # Controls: a host name, and an underscore on a record type that allows one.
+    resp = await _schedule(
+        client,
+        zone,
+        user,
+        action="update",
+        record_id=str(mx.id),
+        changes={"value": f"mail2.{zone.name}"},
+    )
+    assert resp.status_code == 201, resp.text
+    resp = await _schedule(
+        client, zone, user, action="update", record_id=str(txt.id), changes={"name": "_dmarc"}
+    )
+    assert resp.status_code == 201, resp.text
+    # A TTL-only edit does not re-judge a row whose own name predates the rule.
+    legacy = await _rec(db_session, zone, name="old_1")
+    resp = await _schedule(
+        client, zone, user, action="update", record_id=str(legacy.id), changes={"ttl": 600}
+    )
+    assert resp.status_code == 201, resp.text
+
+    # Changing a pending edit goes through the same check.
+    url = f"{_base(zone)}/{resp.json()['id']}"
+    ok = await client.put(url, headers=_hdr(user), json={"changes": {"ttl": 900}})
+    assert ok.status_code == 200, ok.text
+    pending = await _schedule(
+        client,
+        zone,
+        user,
+        action="update",
+        record_id=str(mx.id),
+        changes={"value": f"mail3.{zone.name}"},
+    )
+    url = f"{_base(zone)}/{pending.json()['id']}"
+    bad = await client.put(url, headers=_hdr(user), json={"changes": bad_target})
+    assert bad.status_code == 422, bad.text
+
+
+async def test_a_scheduled_srv_target_underscore_is_refused_and_owner_is_free(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    user = await _user(db_session)
+    zone = await _zone(db_session)
+    srv = DNSRecord(
+        zone_id=zone.id,
+        name="_sip._tcp",
+        fqdn=f"_sip._tcp.{zone.name}",
+        record_type="SRV",
+        value=f"sip.{zone.name}",
+        ttl=300,
+        priority=10,
+        weight=5,
+        port=5060,
+    )
+    db_session.add(srv)
+    await db_session.commit()
+    # The underscore owner of an SRV is fine; only its target is a host name.
+    resp = await _schedule(
+        client, zone, user, action="update", record_id=str(srv.id), changes={"port": 5061}
+    )
+    assert resp.status_code == 201, resp.text
+    resp = await _schedule(
+        client,
+        zone,
+        user,
+        action="update",
+        record_id=str(srv.id),
+        changes={"value": f"s_ip.{zone.name}"},
+    )
+    assert resp.status_code == 422, resp.text
+
+
 async def test_permissions_are_refused_not_500(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
