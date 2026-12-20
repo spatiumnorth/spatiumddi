@@ -109,7 +109,7 @@ Subnet
   forward_zone_id (FK → DNSZone, nullable)    -- primary A records zone
   reverse_zone_id (FK → DNSZone, nullable)    -- PTR records zone
   dns_servers: inet[] (nullable)              -- override IPs to push to DHCP clients
-  domain_name: str (nullable)                 -- primary domain suffix (DHCP option 15)
+  domain_name: str (nullable)                 -- primary domain suffix: DHCPv4 option 15 and DHCPv6 domain-search, for a scope that sets none itself; also the RA DNSSL
   -- Multiple domains: see SubnetDomain junction table (section 11)
   
   -- DHCP
