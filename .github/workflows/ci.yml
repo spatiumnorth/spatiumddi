@@ -413,6 +413,29 @@ jobs:
         working-directory: ${{ github.workspace }}
         run: python3 scripts/changelog_assemble.py --check
 
+  # #5623 — every new UI feature in the release notes gets a screenshot. A PR
+  # that changes frontend/src/pages/ (or adds a component) and adds or changes
+  # a changelog.d/ fragment with ``### Added`` bullets must say which route
+  # shows each one (``Screenshot: <id>``) or why none does (``Screenshot:
+  # none — <why>``). A PR with no fragment, or no UI change, is out of scope.
+  # Pull requests only: the diff is the PR's own, and a queue run has none.
+  # stdlib-only; the diff needs the base's history, hence fetch-depth 0.
+  changelog-screenshots:
+    name: Changelog — Release-note screenshots
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Added bullets of a UI change cite a screenshot
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          # A release/* head (a release carried into main) is skipped.
+          PR_HEAD_REF: ${{ github.head_ref }}
+        run: python3 scripts/release_screenshots.py check-pr "$BASE_SHA" "$HEAD_SHA"
+
   # The ~4,200-test suite is DB-bound (conftest TRUNCATEs every table per
   # test), so we fan it out across 12 parallel jobs via pytest-split; each
   # job still runs ``-n auto`` (4 xdist workers on a 4-vCPU runner).
