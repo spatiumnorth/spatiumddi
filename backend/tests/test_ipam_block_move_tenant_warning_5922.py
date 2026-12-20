@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.ipam import IPSpace
 from app.models.tenant import Tenant
+from tests._tenancy_helpers import bearer, make_user
 from tests.test_ipam_alias_cname_exclusive_2080 import _headers
 
 
@@ -89,3 +90,17 @@ async def test_preview_quiet_when_neither_has_a_tenant(
     h = await _headers(db_session)
     src, dst = await _setup(db_session, None, None)
     assert not any("tenant" in w for w in await _preview(client, h, src, dst))
+
+
+async def test_preview_does_not_name_tenants_to_a_non_superadmin(
+    client: AsyncClient, db_session: AsyncSession
+):
+    """Tenant names are superadmin-only (GET /tenants refuses everyone else), so
+    the warning for an ordinary IPAM admin says a different tenant, unnamed."""
+    src, dst = await _setup(db_session, "acme", "globex")
+    user = await make_user(db_session)
+    await db_session.commit()
+    warnings = await _preview(client, bearer(user), src, dst)
+    joined = " ".join(warnings)
+    assert "different tenant" in joined
+    assert "acme-" not in joined and "globex-" not in joined

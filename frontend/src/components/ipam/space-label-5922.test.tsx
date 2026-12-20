@@ -56,6 +56,31 @@ describe("spaceOptionLabel", () => {
   });
 });
 
+describe("spaceOptionLabel without tenant names", () => {
+  const twins = [
+    { id: "a", name: "Corporate" },
+    { id: "b", name: "Corporate" },
+  ];
+  it("marks an ambiguous tenant space without naming the tenant", () => {
+    expect(
+      spaceOptionLabel(
+        { name: "Corporate", tenant_id: "12345678-aaaa" },
+        new Map(),
+        twins,
+      ),
+    ).toBe("Corporate — tenant 12345678");
+  });
+  it("leaves an unambiguous one bare", () => {
+    expect(
+      spaceOptionLabel(
+        { name: "Corporate", tenant_id: "12345678-aaaa" },
+        new Map(),
+        [twins[0]],
+      ),
+    ).toBe("Corporate");
+  });
+});
+
 describe("IPSpacePicker", () => {
   it("tells two same-named spaces apart by tenant", async () => {
     render(

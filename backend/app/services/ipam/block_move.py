@@ -432,6 +432,8 @@ async def assemble_move_plan(
     moved_block: IPBlock,
     target_space_id: uuid.UUID,
     target_parent_id: uuid.UUID | None,
+    *,
+    name_tenants: bool = False,
 ) -> MovePlan:
     """Pure read — gather everything the operator needs to see in
     preview, plus everything the commit path needs to verify before
@@ -491,19 +493,30 @@ async def assemble_move_plan(
         # The tenant boundary (#4263): a move across it changes who can see
         # the block, and two spaces can share a name across tenants, so the
         # preview names both sides (#5922).
+        # Tenant names are superadmin-only (the tenants router refuses
+        # everyone else), so any other caller gets the warning unnamed.
         async def _tenant_label(tenant_id: uuid.UUID | None) -> str:
             if tenant_id is None:
                 return "no tenant (install-wide)"
+            if not name_tenants:
+                return "a tenant"
             tenant = await db.get(Tenant, tenant_id)
             return f"tenant {tenant.name!r}" if tenant else "a tenant"
 
-        warnings.append(
-            f"Target space {target_space.name!r} belongs to "
-            f"{await _tenant_label(target_space.tenant_id)}, but the block's "
-            f"current space {src_space.name!r} belongs to "
-            f"{await _tenant_label(src_space.tenant_id)}. Moving it changes "
-            "which tenant owns the block and everything under it."
-        )
+        if name_tenants:
+            warnings.append(
+                f"Target space {target_space.name!r} belongs to "
+                f"{await _tenant_label(target_space.tenant_id)}, but the block's "
+                f"current space {src_space.name!r} belongs to "
+                f"{await _tenant_label(src_space.tenant_id)}. Moving it changes "
+                "which tenant owns the block and everything under it."
+            )
+        else:
+            warnings.append(
+                f"Target space {target_space.name!r} belongs to a different tenant "
+                f"than the block's current space {src_space.name!r}. Moving it "
+                "changes which tenant owns the block and everything under it."
+            )
     if owning_integration(moved_block) is not None:
         # Caught by integration-blocker collection above too; this
         # warning is the heads-up version surfaced even when the
@@ -537,8 +550,12 @@ async def preview_move(
     moved_block: IPBlock,
     target_space_id: uuid.UUID,
     target_parent_id: uuid.UUID | None,
+    *,
+    name_tenants: bool = False,
 ) -> MovePlan:
-    return await assemble_move_plan(db, moved_block, target_space_id, target_parent_id)
+    return await assemble_move_plan(
+        db, moved_block, target_space_id, target_parent_id, name_tenants=name_tenants
+    )
 
 
 async def commit_move(

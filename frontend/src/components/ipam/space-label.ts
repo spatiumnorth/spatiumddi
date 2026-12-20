@@ -10,9 +10,17 @@ import { tenantsApi, type IPSpace } from "@/lib/api";
 export function spaceOptionLabel(
   space: Pick<IPSpace, "name" | "tenant_id">,
   tenantNames: Map<string, string>,
+  allSpaces: Pick<IPSpace, "id" | "name">[] = [],
 ): string {
-  const tenant = space.tenant_id ? tenantNames.get(space.tenant_id) : undefined;
-  return tenant ? `${space.name} — tenant: ${tenant}` : space.name;
+  if (!space.tenant_id) return space.name;
+  const tenant = tenantNames.get(space.tenant_id);
+  if (tenant) return `${space.name} — tenant: ${tenant}`;
+  // A caller who cannot read tenant names still gets a tell-apart marker when
+  // the name alone is ambiguous: the tenant id is on the space row already.
+  const twins = allSpaces.filter((s) => s.name === space.name).length > 1;
+  return twins
+    ? `${space.name} — tenant ${space.tenant_id.slice(0, 8)}`
+    : space.name;
 }
 
 /** Tenant id -> name, for labelling spaces. Same gate as TenantChip: only a

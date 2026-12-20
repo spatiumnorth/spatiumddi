@@ -176,7 +176,7 @@ export function MoveBlockModal({
               <option value="">—</option>
               {eligibleSpaces.map((s: IPSpace) => (
                 <option key={s.id} value={s.id}>
-                  {spaceOptionLabel(s, tenantNames)}
+                  {spaceOptionLabel(s, tenantNames, spaces)}
                 </option>
               ))}
             </select>

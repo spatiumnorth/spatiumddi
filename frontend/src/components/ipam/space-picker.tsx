@@ -53,7 +53,7 @@ export function IPSpacePicker({
           {isPending && value && <option value={value}>Loading…</option>}
           {spaces.map((s) => (
             <option key={s.id} value={s.id}>
-              {spaceOptionLabel(s, tenantNames)}
+              {spaceOptionLabel(s, tenantNames, spaces)}
             </option>
           ))}
         </select>
