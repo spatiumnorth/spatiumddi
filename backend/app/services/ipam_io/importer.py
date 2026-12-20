@@ -52,6 +52,7 @@ from app.services.ipam.address_create_rules import (
     assert_subnet_takes_addresses,
     boundary_address_refusal,
 )
+from app.services.ipam.holds import hold_overlap_detail
 from app.services.ipam.resize import _total_ips
 from app.services.ipam.subnet_placeholders import (
     add_gateway_row,
@@ -499,6 +500,18 @@ async def preview_import(
                     )
                 )
                 continue
+            hold_detail = await hold_overlap_detail(db, space.id, canonical)
+            if hold_detail is not None:
+                preview.errors.append(
+                    DiffRow(
+                        kind="subnet",
+                        action="error",
+                        network=canonical,
+                        reason=hold_detail,
+                        details=row,
+                    )
+                )
+                continue
             planned_subnet_nets.append(subnet_net)
             preview.creates.append(
                 DiffRow(
@@ -781,6 +794,12 @@ async def commit_import(
         )
         if clash is not None:
             result_obj.errors.append(f"{canonical}: overlaps existing subnet {clash}")
+            continue
+
+        # An active hold keeps its CIDR for a future project (#5831).
+        hold_detail = await hold_overlap_detail(db, space.id, canonical)
+        if hold_detail is not None:
+            result_obj.errors.append(f"{canonical}: {hold_detail}")
             continue
 
         # Find or auto-create the parent block

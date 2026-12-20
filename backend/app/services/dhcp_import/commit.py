@@ -54,6 +54,7 @@ from app.services.dhcp.option_validation import (
 )
 from app.services.dhcp.static_ipam import remove_ipam_for_scope_statics
 from app.services.import_savepoint import entity_savepoint
+from app.services.ipam.holds import hold_overlap_detail
 from app.services.ipam.resize import _total_ips
 from app.services.ipam.utilization import recount_subnets_and_blocks
 
@@ -445,6 +446,11 @@ async def _create_subnet(
                 f"scope {cidr} overlaps existing subnet {other.network} in the chosen space — "
                 "link to it or resolve the overlap first"
             )
+
+    # An active hold keeps its CIDR for a future project (#5831).
+    hold_detail = await hold_overlap_detail(db, space_id, cidr)
+    if hold_detail is not None:
+        raise ValueError(f"scope {cidr}: {hold_detail}")
 
     if isinstance(net, ipaddress.IPv6Network):
         is_multicast = net.subnet_of(ipaddress.IPv6Network("ff00::/8"))
