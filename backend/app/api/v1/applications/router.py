@@ -20,6 +20,7 @@ from sqlalchemy import func, select
 from app.api.deps import DB, CurrentUser
 from app.api.v1.ownership._audit import write_audit
 from app.core.permissions import require_resource_permission
+from app.core.update_nulls import resolve_update_changes
 from app.models.overlay import APPLICATION_CATEGORIES, ApplicationCategory
 
 router = APIRouter(
@@ -161,7 +162,9 @@ async def update_application(
                 "to customise."
             ),
         )
-    changes = body.model_dump(exclude_unset=True)
+    changes = resolve_update_changes(
+        body, clearable={"default_dscp"}, non_nullable={"description", "category"}
+    )
     if "category" in changes and changes["category"] not in APPLICATION_CATEGORIES:
         raise HTTPException(
             status_code=422,
