@@ -51,7 +51,7 @@ from app.models.appliance import (
 )
 from app.models.audit import AuditLog
 from app.services.acme_client import dns01, http01
-from app.services.acme_client.directory import same_directory
+from app.services.acme_client.directory import account_url_issued_by, same_directory
 from app.services.acme_client.engine import (
     ACMEClient,
     ACMEProtocolError,
@@ -137,6 +137,14 @@ async def run_order(
         # a new account key and register it afresh, since the CA-side
         # account belongs to the key that is gone.
         account.account_key_encrypted = encrypt_str(generate_account_key_pem())
+        account.account_url = None
+    if account.account_url is not None and not account_url_issued_by(
+        account.directory_url, account.account_url
+    ):
+        # #5612 — the URL came from another CA (the account was re-pointed,
+        # or a backup restored it onto a different directory). Signing with
+        # it as the ``kid`` is answered ``malformed``, so never send it:
+        # register again with the same key.
         account.account_url = None
     await db.commit()
 
