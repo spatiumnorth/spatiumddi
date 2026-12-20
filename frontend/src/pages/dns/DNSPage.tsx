@@ -4591,6 +4591,7 @@ export function MoveZoneModal({
       !!preview.powerdns_refusal ||
       !!preview.dnssec_policy_refusal ||
       !!preview.views_refusal ||
+      !!preview.record_type_refusal ||
       !!preview.bound_subnets_refusal);
   const canSubmit =
     !!targetGroupId &&
@@ -4715,6 +4716,14 @@ export function MoveZoneModal({
                 className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300"
               >
                 {preview.views_refusal}
+              </div>
+            )}
+            {preview.record_type_refusal && (
+              <div
+                role="alert"
+                className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-700 dark:text-rose-300"
+              >
+                {preview.record_type_refusal}
               </div>
             )}
             {preview.bound_subnets_refusal && (

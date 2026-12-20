@@ -8744,7 +8744,9 @@ async def update_subnet(
     # Handle add/remove of auto-created network/broadcast/gateway records.
     # Kubernetes-semantics subnets (pod / service CIDRs) are routed
     # overlays without LAN broadcasts — skip the add path so the
-    # operator can't accidentally stamp placeholder rows on them.
+    # operator can't accidentally stamp placeholder rows on them. A multicast
+    # subnet holds stream identities, not endpoints, so it takes none either
+    # (``has_boundary_rows``, #5833); removing stray ones is still allowed.
     if body.manage_auto_addresses is not None and not subnet.kubernetes_semantics:
         net = _parse_network(str(subnet.network))
         # Version-aware threshold (see create_subnet, #506): v4 /31+/32 and v6
@@ -8762,6 +8764,11 @@ async def update_subnet(
 
             if body.manage_auto_addresses is False:
                 # Add: create records that are missing
+                if not has_boundary_rows(net, subnet.kind):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="A multicast subnet has no network / broadcast records.",
+                    )
                 existing_addrs = {str(a.address) for a in existing_auto}
                 if str(net.network_address) not in existing_addrs:
                     db.add(
