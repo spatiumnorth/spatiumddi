@@ -9904,6 +9904,9 @@ class DnsSyncPreviewResponse(BaseModel):
     # #1932 — why the subnet has no reverse zone when its DNS group runs a
     # cloud driver that has not opted in: its PTRs are skipped. Else null.
     reverse_zone_skipped_reason: str | None = None
+    # #5661 — a reverse zone pinned to one view holds the PTRs of addresses
+    # whose forward zone is served in every view: the other views get none.
+    reverse_view_gap: str | None = None
     missing: list[_DnsSyncMissingResp]
     mismatched: list[_DnsSyncMismatchResp]
     stale: list[_DnsSyncStaleResp]
@@ -10005,6 +10008,7 @@ async def dns_sync_preview(
         reverse_zone_name=report.reverse_zone_name,
         reverse_zone_names=report.reverse_zone_names,
         reverse_zone_skipped_reason=report.reverse_zone_skipped_reason,
+        reverse_view_gap=report.reverse_view_gap,
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
