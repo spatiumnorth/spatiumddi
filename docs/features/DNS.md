@@ -1772,6 +1772,7 @@ carry a startup probe on the same :53 check with a 60-minute budget (10 s x
 listens is still restarted, after the budget. Raise it for a larger group:
 `dns.startupProbe.failureThreshold` on the appliance role chart,
 `dnsAgents.startupProbe` (or `servers[].startupProbe`) on the umbrella chart.
+The probe script (`spatium-dns-ready`) prints one line saying why it failed (marker missing, the status a query got, or no reply), so the `Startup probe failed:` event on a starting pod carries a reason (#5944); the startup probe also waits 5 s (`initialDelaySeconds`) before its first try.
 
 **Resolver cache.** BIND's `max-cache-size` sizes one cache, every view with
 recursion has its own, and the default is 90 % of physical memory for each:

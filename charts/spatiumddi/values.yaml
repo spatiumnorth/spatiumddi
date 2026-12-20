@@ -1433,6 +1433,7 @@ dnsAgents:
   # failureThreshold / timeoutSeconds here, and per server under
   # servers[].<probe> (deep-merged over these).
   startupProbe:
+    initialDelaySeconds: 5   # the agent cannot be ready before its first apply
     periodSeconds: 10
     failureThreshold: 360
     timeoutSeconds: 5
