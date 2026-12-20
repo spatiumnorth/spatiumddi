@@ -389,6 +389,31 @@ def _check_domain(domain: str) -> None:
         )
 
 
+def _check_redirect_target(entry_type: str | None, target: str | None) -> str | None:
+    """A ``redirect`` entry needs a target the renderer can serve (#5828).
+
+    Without one the agent answers the entry as the list's block mode; with
+    one that cannot be a name (whitespace, an empty label) it drops the
+    entry, so the domain is listed and not blocked at all. Same test as the
+    agent's ``_redirect_rdata``: an IP literal, or a name with no
+    whitespace and no empty label. Other entry types ignore the target.
+    """
+    if entry_type != "redirect":
+        return target
+    text = (target or "").strip()
+    if not text:
+        raise ValueError("a redirect entry needs a target (an IP address or a host name)")
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        name = text.rstrip(".")
+        if not name or any(c.isspace() for c in name) or ".." in name or name.startswith("."):
+            raise ValueError(
+                f"redirect target {target!r} is not an IP address or a valid host name"
+            ) from None
+    return text
+
+
 class EntryCreate(BaseModel):
     domain: str
     entry_type: str = "block"
@@ -406,6 +431,11 @@ class EntryCreate(BaseModel):
             raise ValueError(f"entry_type must be one of {sorted(VALID_ENTRY_TYPES)}")
         return v
 
+    @model_validator(mode="after")
+    def _v_redirect_target(self) -> Self:
+        self.target = _check_redirect_target(self.entry_type, self.target)
+        return self
+
 
 class EntryUpdate(BaseModel):
     domain: str | None = None
@@ -420,6 +450,14 @@ class EntryUpdate(BaseModel):
         if v is not None and v not in VALID_ENTRY_TYPES:
             raise ValueError(f"entry_type must be one of {sorted(VALID_ENTRY_TYPES)}")
         return v
+
+    @model_validator(mode="after")
+    def _v_redirect_target(self) -> Self:
+        # Only checkable here when the body names both; a partial update is
+        # checked against the stored row in update_entry.
+        if self.entry_type == "redirect" and "target" in self.model_fields_set:
+            self.target = _check_redirect_target("redirect", self.target)
+        return self
 
 
 class EntryResponse(BaseModel):
@@ -453,6 +491,11 @@ class BulkAddRequest(BaseModel):
         if v not in VALID_ENTRY_TYPES:
             raise ValueError(f"entry_type must be one of {sorted(VALID_ENTRY_TYPES)}")
         return v
+
+    @model_validator(mode="after")
+    def _v_redirect_target(self) -> Self:
+        self.target = _check_redirect_target(self.entry_type, self.target)
+        return self
 
 
 class BulkAddResponse(BaseModel):
@@ -1961,6 +2004,16 @@ async def update_entry(
             if dup.scalar_one_or_none():
                 raise HTTPException(status_code=409, detail="Domain already in this blocklist")
         changes["domain"] = domain
+    if "entry_type" in changes or "target" in changes:
+        try:
+            checked = _check_redirect_target(
+                changes.get("entry_type", entry.entry_type),
+                changes["target"] if "target" in changes else entry.target,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if "target" in changes and changes["target"] is not None:
+            changes["target"] = checked
     for k, v in changes.items():
         setattr(entry, k, v)
     db.add(
