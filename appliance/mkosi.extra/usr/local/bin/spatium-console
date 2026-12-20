@@ -1863,7 +1863,10 @@ def detect_slot_info() -> tuple[str, str] | None:
     """Return (current_slot, durable_default) — both "slot_a"/"slot_b" or
     None if we can't determine. Phase 8c A/B boot detection:
       * current = which slot we booted from, derived from /proc/cmdline's
-        root=UUID= → lsblk PARTLABEL.
+        root=UUID= → lsblk PARTLABEL. NAME must be one of the columns:
+        lsblk only nests its JSON (``children``) when it is, and on a
+        mirror the slot name comes from the member above the md array
+        (#5715).
       * durable = grubenv's saved_entry (the committed default that
         future boots will land on; differs from current during a
         TRIAL boot before spatiumddi-firstboot commits via
@@ -1885,7 +1888,7 @@ def detect_slot_info() -> tuple[str, str] | None:
     current = ""
     try:
         out = subprocess.run(
-            ["lsblk", "-J", "-o", "PARTLABEL,UUID"],
+            ["lsblk", "-J", "-o", "NAME,PARTLABEL,UUID"],
             capture_output=True, text=True, check=True, timeout=2,
         ).stdout
         current = _slot_holding_uuid(json.loads(out).get("blockdevices") or [], root_uuid)
