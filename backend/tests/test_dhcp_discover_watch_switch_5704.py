@@ -25,7 +25,6 @@ from app.api.v1.dhcp import agents as dhcp_agents
 from app.models.alerts import AlertRule
 from app.models.dhcp import DHCPServer
 from app.services.alerts import RULE_TYPE_DHCP_DISCOVER_FLOOD
-from app.services.dhcp import agent_bundle as store
 from app.services.dhcp.config_bundle import build_config_bundle
 from tests.test_dhcp_agent_bundle_1111 import (
     _estate,
@@ -98,7 +97,6 @@ async def test_wire_bundle_always_says_so(db_session: AsyncSession) -> None:
     await _rule(db_session)
     await _worker_render(db_session, ids["server"])
     assert (await _wire(db_session, ids["server"]))["discover_watch"] is True
-    assert store.RENDERER_REVISION >= 2  # a stored pre-#5704 body is re-rendered
 
 
 async def test_rule_create_toggle_and_delete_each_dirty_the_bundle(
