@@ -3285,6 +3285,7 @@ def apply_metallb_overrides(
     bgp_enabled: bool = False,
     bgp_peers: list[dict] | None = None,
     bgp_advertisements: list[dict] | None = None,
+    hold_frrk8s_external: bool = False,
 ) -> tuple[bool, str | None]:
     """Durably set the MetalLB overrides (L2 pool + BGP mode) on the
     spatium-metallb HelmChartConfig (#272 / #566).
@@ -3311,6 +3312,15 @@ def apply_metallb_overrides(
     ``speaker.frr.enabled`` is NEVER written here — it stays the chart's
     baked ``false`` (mutually exclusive with frrk8s.external; the metallb
     chart's own template hard-``fail``s if both are true).
+
+    ``hold_frrk8s_external`` (#5702): a switch to a release older than the
+    ``external`` key was accepted and the node has not rebooted yet. That
+    release's supervisor only writes ``frrk8s.enabled`` and cannot delete a
+    key, and its MetalLB chart refuses ``external: true`` in every
+    combination, so ``external`` is written ``false`` whatever ``bgp_enabled``
+    says. The VIP stops being announced from here until the reboot (the older
+    release's own supervisor turns BGP back on); the alternative is a
+    MetalLB that never installs on the old slot.
 
     Every key is written explicitly in both states (``enabled: false``,
     empty lists) because the write MERGES into the live document (#2024)
@@ -3344,7 +3354,10 @@ def apply_metallb_overrides(
         "metallb": {
             "enabled": bool(metallb_enabled),
             "ipPool": {"addresses": pool},
-            "frrk8s": {"enabled": False, "external": bool(bgp_enabled)},
+            "frrk8s": {
+                "enabled": False,
+                "external": bool(bgp_enabled) and not hold_frrk8s_external,
+            },
             "bgp": {
                 "enabled": bool(bgp_enabled),
                 "peers": [_peer(p) for p in (bgp_peers or [])],
@@ -4323,6 +4336,78 @@ def lower_cnpg_synchronous_with_retry(
         sleep(delay)
         changed, err = lower_cnpg_synchronous(target, **kwargs)
     return changed, err
+
+
+#: The label the read-write Service finds the primary's pod by, and its older
+#: name. CloudNativePG's operator writes both.
+_CNPG_INSTANCE_ROLE_LABELS = ("cnpg.io/instanceRole", "role")
+
+
+def cnpg_primary_must_move(
+    node_name: str,
+    *,
+    cluster_name: str = _CNPG_DEFAULT_CLUSTER,
+    namespace: str = "spatium",
+) -> str:
+    """Why ``node_name``, a member told to leave, must not stop its k3s yet: the
+    Postgres primary does not run on a node that stays (#5582). ``""`` when it
+    does, and when nothing has to move (no Cluster, one instance, or one that
+    never had a primary).
+
+    A node stays when it is neither this one nor cordoned: a demote cordons the
+    nodes it takes out before it tells any of them. The move is over when the
+    Cluster names one primary (``currentPrimary`` is ``targetPrimary``) and that
+    pod carries the primary's role label. The label is the operator's last step
+    and the ``-rw`` Service follows it, so an operator lost or held up before it
+    leaves a promoted primary that no client reaches. The other instances' health
+    is not asked.
+
+    Reads only (#1005). What cannot be read is a reason to wait too: the caller
+    bounds the wait (``heartbeat._LeavePrimaryGate``)."""
+    cluster_path = (
+        f"/apis/postgresql.cnpg.io/v1/namespaces/{quote(namespace)}"
+        f"/clusters/{quote(cluster_name)}"
+    )
+    pods = f"/api/v1/namespaces/{quote(namespace)}/pods"
+    try:
+        status, resp = _request("GET", cluster_path)
+        if status == 404:
+            return ""
+        if status != 200:
+            return f"the Cluster reads kubeapi status {status}"
+        cluster = json.loads(resp)
+        instances = (cluster.get("spec") or {}).get("instances")
+        cr_status = cluster.get("status") or {}
+        primary = str(cr_status.get("currentPrimary") or "")
+        target = str(cr_status.get("targetPrimary") or "")
+        if not isinstance(instances, int) or instances < 2 or not primary:
+            return ""
+        if primary != target:
+            return f"the primary is moving from {primary} to {target or 'no one yet'}"
+
+        status, resp = _request("GET", f"{pods}/{quote(primary)}")
+        if status != 200:
+            return f"the primary's pod {primary} reads kubeapi status {status}"
+        pod = json.loads(resp)
+        host = str((pod.get("spec") or {}).get("nodeName") or "")
+        if not host:
+            return f"the primary's pod {primary} has no node"
+        if host == node_name:
+            return f"the primary {primary} runs on this node"
+
+        status, resp = _request("GET", f"/api/v1/nodes/{quote(host)}")
+        if status != 200:
+            return f"the primary's node {host} reads kubeapi status {status}"
+        if (json.loads(resp).get("spec") or {}).get("unschedulable"):
+            return f"the primary {primary} runs on {host}, which is cordoned"
+    except (RuntimeError, OSError) as exc:
+        return f"the kubeapi does not answer: {exc}"
+    except (ValueError, AttributeError, TypeError):
+        return "the kubeapi gave an answer that cannot be read"
+    labels = (pod.get("metadata") or {}).get("labels") or {}
+    if "primary" not in (labels.get(name) for name in _CNPG_INSTANCE_ROLE_LABELS):
+        return f"{primary} does not carry the primary's role label yet"
+    return ""
 
 
 @dataclass

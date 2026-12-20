@@ -7210,12 +7210,33 @@ async def export_all_zones(
     result = await db.execute(stmt.order_by(DNSZone.name, DNSZone.view_id, DNSZone.id))
     zones = list(result.scalars().all())
 
+    # #5663 — a split-horizon zone lives once per view under the same name, so
+    # the entry name carries the view ("<view>/<zone>.zone") or the copies
+    # collide in the archive. Zones with no view keep the bare name.
+    view_ids = {z.view_id for z in zones if z.view_id is not None}
+    view_names: dict[uuid.UUID, str] = {}
+    if view_ids:
+        vres = await db.execute(select(DNSView.id, DNSView.name).where(DNSView.id.in_(view_ids)))
+        raw = {vid: vname for vid, vname in vres.all()}
+        # A view name is free text: keep it a single, non-traversing path
+        # segment, and keep two names that sanitize alike apart by id.
+        seen: set[str] = set()
+        for vid, vname in sorted(raw.items(), key=lambda kv: str(kv[0])):
+            seg = vname.replace("/", "_").replace("\\", "_").strip()
+            if seg in ("", ".", "..") or seg in seen:
+                seg = f"{seg or 'view'}-{vid}"
+            seen.add(seg)
+            view_names[vid] = seg
+
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for zone in zones:
             records = await _load_zone_records(zone.id, db)
             text = await write_zone_file_served(db, zone, records)
-            zf.writestr(zone.name.rstrip(".") + ".zone", text)
+            entry = zone.name.rstrip(".") + ".zone"
+            if zone.view_id is not None and zone.view_id in view_names:
+                entry = view_names[zone.view_id] + "/" + entry
+            zf.writestr(entry, text)
     buf.seek(0)
 
     # UTC timestamp so repeated exports on the same day don't overwrite

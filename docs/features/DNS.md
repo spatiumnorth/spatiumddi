@@ -658,7 +658,7 @@ DNSServerOptions.forward_policy: enum(
 )
 ```
 
-- **BIND9:** `forwarders { 1.1.1.1; 8.8.8.8; }; forward first|only;` in `options {}` (group-level; per-view forwarders are not implemented, see #3523)
+- **BIND9:** `forwarders { 1.1.1.1; 8.8.8.8; }; forward first|only;` in `options {}` (group-level; a view can override them with its own forwarders, BIND9 only, see #3523)
 - Per-zone forward overrides (stub/forward zone type) take precedence over global forwarders
 
 ### 3.2 Recursion
@@ -720,8 +720,11 @@ stores only the *public* state it reports back (DS rrset + per-key status),
 so there is no private-key custody.
 
 - **Policies** are managed at **DNS → DNSSEC Policies** (`/dns/dnssec-policies`).
-  A built-in `default` policy (ECDSAP256SHA256, NSEC, unlimited KSK +
-  90-day auto-rolled ZSK) is seeded and read-only.
+  A built-in `default` policy is seeded and read-only. It is BIND's own
+  `default`: ECDSAP256SHA256, NSEC, one combined signing key (CSK) with an
+  unlimited lifetime — no separate KSK / ZSK and no rollover. (The stored
+  0 / 90-day lifetime columns on that row are never sent to BIND; the page
+  draws it as "CSK, unlimited".)
 - **Sign a zone** from its DNSSEC card (`POST .../dnssec/sign` with an
   optional `policy_id` — null ⇒ `default`). Signing is **config-driven**:
   flipping `dnssec_enabled` (+ policy) reshapes the agent ConfigBundle, the
@@ -930,7 +933,7 @@ View override  (per-view recursion, allow-query, allow-query-cache)
 Server default (DNSServerOptions — applies to all views/zones on that server)
 ```
 
-Forwarders are **group-level only**: a view has no forwarder fields and the only view-level options the agent renders are `match-clients`, `match-destinations`, recursion, `allow-query` and `allow-query-cache`, so every view inherits the group's `forwarders`. Per-view forwarders are tracked in [#3523](https://github.com/spatiumnorth/spatiumddi/issues/3523).
+Forwarders are set on the group and, optionally, per view: a view takes its own `forwarders`, `forward_policy`, `forward_transport` and `forward_tls_hostname`, and the BIND9 agent renders them inside that view's `view {}` block. A view that sets none inherits the group's `forwarders`. See "A view can have its own default forwarders" ([#3523](https://github.com/spatiumnorth/spatiumddi/issues/3523)).
 
 The driver is responsible for generating the correct BIND9 config that reflects this layered precedence. Service-layer code must not hard-code driver specifics.
 
@@ -1057,15 +1060,25 @@ fields to change.
 - **Conflicts**: an update or delete remembers the record's fields when it was
   scheduled; if the record was edited since, the change fails instead of
   overwriting that edit. Re-saving the change's content re-bases it.
+- **Several changes for one record** (#5680): they run in their scheduled
+  order, and an earlier scheduled change is not an edit. When one runs, the
+  record's other pending changes that were scheduled against the same old
+  values move onto the new ones (one `scheduled_rebase` audit row each), so
+  "TTL down, new address, TTL back up" runs as planned. A change scheduled
+  against some other state, or made stale by a person's edit (no scheduled
+  change ran, so the values still differ), is not moved and fails at its time.
+  A scheduled deactivation (a delete) moves the record to the Trash, which
+  cancels the changes queued behind it. A change whose earlier one is still
+  running waits for the next sweep.
 - **Trash**: moving a zone, or a record, to the Trash cancels its pending changes
   (the reason is on the row), and a restore does **not** re-arm them; schedule
   again. A trashed zone's changes are hidden from the API and the Copilot with
   the zone.
 - **Copilot**: `find_scheduled_dns_changes` (read, default-on). Scheduling and
   cancelling stay REST-only for now; there is no `propose_*` twin.
-- **Not covered**: the zone and record views in the UI do not show scheduled
-  changes yet, and a scheduled change does not go through the approvals
-  workflow (#62).
+- **Not covered**: a scheduled change does not go through the approvals
+  workflow (#62). The zone page lists scheduled changes in its Scheduled
+  changes panel, and a record's menu has Schedule change.
 
 ### Record icons (#5022)
 
@@ -3566,7 +3579,7 @@ falls back to plain transfers rather than to none. **Read before enabling:**
 BIND applies the list to the TLS transport only, so transfers over plain TCP
 stop matching it, including the control plane's own drift and ingest reads.
 Enable it when every consumer of the group's zones speaks XoT. Default off;
-Settings → DNS → group options → Encrypted transports.
+On the DNS page, in the server group's Options tab, in the Encrypted transports (DoT / DoH) card (shown while DNS over TLS is on).
 
 ### 20.5 Verifying
 

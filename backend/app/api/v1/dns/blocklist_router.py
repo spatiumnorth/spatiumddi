@@ -1452,7 +1452,8 @@ class MatchedEntryResponse(BaseModel):
     entry_type: str
     target: str | None
     reason: str
-    # The list is enabled and assigned to the queried group or view.
+    # The list is enabled and assigned to the queried view, or to the queried
+    # group when a server of it renders blocking lists (#5778).
     applies_here: bool
     # An exception takes this entry out for the queried name.
     excepted: bool

@@ -51,14 +51,15 @@ zone or DHCP scope.
 - **Convert.** `POST /api/v1/ipam/holds/{id}/convert` ends the hold and runs
   the normal subnet create, so templates, gateway, placeholders and
   inheritance apply. If create refuses, the hold stays active.
-- **UI.** The block detail view has a **Holds** panel listing the block's
-  active holds with Edit, Convert to subnet and Release (confirmed) actions.
+- **UI.** The block detail view has a **Holds** panel listing every active hold that
+  overlaps the block (including ones made on another block) with Edit, Convert to subnet and Release (confirmed) actions.
 - **API.** `GET/POST /api/v1/ipam/holds`, `GET/PUT /{id}`, `POST /{id}/release`,
   `POST /{id}/convert`. Permissions are `read` / `write` on `subnet`; every
   mutation is audited. The copilot has `find_subnet_holds`,
   `count_subnet_holds` and `propose_subnet_hold`.
-- **Alert.** The `subnet_hold_expiring` rule (Settings → Alerts, threshold in
-  days, default 30) fires per active hold whose `expires_at` is inside the
+- **Alert.** The `subnet_hold_expiring` rule (a rule you add under Administration →
+  Notifications → Alerts, threshold in days, default 30; none exists until you
+  add one) fires per active hold whose `expires_at` is inside the
   window, escalating as it nears; a hold already past its expiry is critical.
   It resolves when the hold is released, converted or extended.
 
@@ -902,7 +903,7 @@ Import behavior:
 
 - Export a block, subnet, or entire space
 - Formats: CSV, JSON, Excel (`.xlsx`)
-- Includes: all subnet metadata + utilization + tags + custom fields + IP address list (optional). Tags are JSON objects in JSON, and a compact JSON text cell in a `tags` column in CSV and XLSX; the import decodes it, so a round trip keeps them (#5381). A file without a `tags` column still imports. Block tags are exported (JSON, XLSX `blocks` sheet) but the import creates blocks implicitly, so it does not read them
+- Includes: all subnet metadata + utilization + tags + custom fields + IP address list (optional). Tags are JSON objects in JSON, and a compact JSON text cell in a `tags` column in CSV and XLSX; the import decodes it, so a round trip keeps them (#5381). A file without a `tags` column still imports. A custom field whose name is also a built-in column (`tags`, `status`, …) is written as `cf:<name>` in CSV and XLSX so both survive, and the import reads `cf:` columns as custom fields; a header that names a column twice is shown as an error in the preview and refused at commit (#5617). A subnets file whose tags cell is not a JSON object is reported in the preview (#5616). Block tags are exported (JSON, XLSX `blocks` sheet) but the import creates blocks implicitly, so it does not read them
 - **What each format holds with "Include IP addresses" ticked (#2420):** JSON and XLSX carry the subnet metadata *and* the address list (XLSX as separate sheets); PDF keeps its subnet table and appends the addresses. **CSV is the address list only** (`subnet,address,status,hostname,fqdn,mac_address,duid,description,icon,tags,last_seen_at` + custom fields), the shape the address importer reads, so it round-trips. For subnet metadata in CSV, download it with the box unticked. The CSV follows the box, not whether the scope happens to hold addresses
 
 ### DNS Zone Import / Export

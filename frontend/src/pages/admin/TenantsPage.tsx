@@ -15,6 +15,11 @@ import {
   type Tenant,
 } from "@/lib/api";
 import { countNoun } from "@/lib/count-noun";
+import {
+  NEEDS_SUPERADMIN,
+  permissionGate,
+  usePermissions,
+} from "@/hooks/usePermissions";
 import { apiErrorStatus } from "@/lib/refusal";
 import { zebraBodyCls } from "@/lib/utils";
 
@@ -238,6 +243,10 @@ function DeleteModal({
 }
 
 export function TenantsPage() {
+  const superadminGate = permissionGate(
+    usePermissions().isSuperadmin,
+    NEEDS_SUPERADMIN,
+  );
   const [showCreate, setShowCreate] = useState(false);
   const [edit, setEdit] = useState<Tenant | null>(null);
   const [spacesFor, setSpacesFor] = useState<Tenant | null>(null);
@@ -259,7 +268,8 @@ export function TenantsPage() {
           </div>
           <button
             onClick={() => setShowCreate(true)}
-            className="flex shrink-0 items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90"
+            className="flex shrink-0 items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+            {...superadminGate}
           >
             <Plus className="h-3.5 w-3.5" />
             New Tenant

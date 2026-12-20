@@ -1,4 +1,5 @@
 import { DualServedBanner } from "./DualServedBanner";
+import { displayHost } from "@/lib/host-display";
 import { countNoun, pluralize } from "@/lib/count-noun";
 import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { useOwnershipModules } from "@/hooks/useOwnershipModules";
@@ -3805,7 +3806,10 @@ function CollisionWarningBanner({
   warnings: CollisionWarning[];
 }) {
   return (
-    <div className="rounded-md border border-amber-500/60 bg-amber-500/10 p-2 text-xs">
+    <div
+      role="alert"
+      className="rounded-md border border-amber-500/60 bg-amber-500/10 p-2 text-xs"
+    >
       <p className="mb-1 font-medium text-amber-700 dark:text-amber-400">
         Heads up — this assignment conflicts with existing IPs:
       </p>
@@ -5090,6 +5094,8 @@ function ReconciliationModal({
 const NEEDS_SPACE_WRITE = "Requires write permission on IP spaces";
 const NEEDS_BLOCK_WRITE = "Requires write permission on IP blocks";
 const NEEDS_SUBNET_WRITE = "Requires write permission on subnets";
+const NEEDS_ADDRESS_READ_TO_EDIT =
+  "Opening an address's edit form needs read permission on IP addresses";
 const NEEDS_ADDRESS_WRITE =
   "Requires write permission on this subnet or on an address set in it";
 // A scan is started with write and watched with read: a role holding only
@@ -5664,6 +5670,19 @@ export function SubnetDetail({
   const permitsWriteIp = (address: string): boolean =>
     subnetWritable || ipInWritableSet(address);
 
+  // The Edit dialog starts with a read of the address by id, which the server
+  // answers to a type-level ``ip_address`` read, or to a read scoped to this
+  // one subnet when the caller has no type-level subnet read (#5206, #3058).
+  // A type-level subnet read alone lists the rows but cannot open one (#5700),
+  // so the controls that open the dialog say which grant is missing instead.
+  const canReadAddressById =
+    perms.can("read", "ip_address") ||
+    (!perms.can("read", "subnet") && perms.can("read", "subnet", subnet.id));
+  const editFormGate = permissionGate(
+    canReadAddressById,
+    NEEDS_ADDRESS_READ_TO_EDIT,
+  );
+
   // The same for removing the row: delete on this subnet (type-level or
   // scoped to it, #5338), or a delete grant on an address set that contains
   // the address (the server asks the same).
@@ -5738,7 +5757,9 @@ export function SubnetDetail({
   const [editingAddress, setEditingAddress] = useState<IPAddress | null>(null);
   const [viewingAddress, setViewingAddress] = useState<IPAddress | null>(null);
   // #1287 — re-provision a lease-mirror row onto a static address.
-  const [reprovisionIp, setReprovisionIp] = useState<string | null>(null);
+  const [reprovisionAddr, setReprovisionAddr] = useState<IPAddress | null>(
+    null,
+  );
   const [scanFromDetail, setScanFromDetail] = useState<IPAddress | null>(null);
   const [showFilters, setShowFilters] = useState(false);
   // Per-user sticky toggle to hide the protocol-padding rows (network /
@@ -7022,7 +7043,7 @@ export function SubnetDetail({
                   {visibleRows.map((row) => {
                     if (row.kind !== "ip") return null;
                     const addr = row.addr;
-                    const host = addr.fqdn || addr.hostname || "";
+                    const host = displayHost(addr.hostname, addr.fqdn);
                     return (
                       <button
                         key={`m-${addr.id}`}
@@ -7550,7 +7571,10 @@ export function SubnetDetail({
                                     display={
                                       addr.fqdn ? (
                                         <span className="font-mono text-xs">
-                                          {addr.fqdn}
+                                          {displayHost(
+                                            addr.hostname,
+                                            addr.fqdn,
+                                          )}
                                         </span>
                                       ) : addr.hostname ? (
                                         <span className="text-muted-foreground">
@@ -7854,6 +7878,7 @@ export function SubnetDetail({
                                         className="rounded p-1 text-muted-foreground hover:text-foreground"
                                         title={`Edit ${addr.address}`}
                                         aria-label={`Edit ${addr.address}`}
+                                        {...editFormGate}
                                       >
                                         <Pencil className="h-3.5 w-3.5" />
                                       </button>
@@ -7908,6 +7933,7 @@ export function SubnetDetail({
                                 <ContextMenuSeparator />
                                 <ContextMenuItem
                                   onSelect={() => setEditingAddress(addr)}
+                                  {...editFormGate}
                                 >
                                   Edit…
                                 </ContextMenuItem>
@@ -7956,9 +7982,7 @@ export function SubnetDetail({
                                 </ContextMenuItem>
                                 {perms.isSuperadmin && (
                                   <ContextMenuItem
-                                    onSelect={() =>
-                                      setReprovisionIp(addr.address)
-                                    }
+                                    onSelect={() => setReprovisionAddr(addr)}
                                   >
                                     Re-provision to static…
                                   </ContextMenuItem>
@@ -8112,10 +8136,12 @@ export function SubnetDetail({
           onClose={() => setEditingAddress(null)}
         />
       )}
-      {reprovisionIp && (
+      {reprovisionAddr && (
         <ReprovisionAddressModal
-          ip={reprovisionIp}
-          onClose={() => setReprovisionIp(null)}
+          ip={reprovisionAddr.address}
+          mac={reprovisionAddr.mac_address}
+          leaseId={reprovisionAddr.dhcp_lease_id}
+          onClose={() => setReprovisionAddr(null)}
         />
       )}
       {viewingAddress && (
@@ -8133,6 +8159,7 @@ export function SubnetDetail({
               isReadOnly(viewingAddress.status)
             ) && permitsWriteIp(viewingAddress.address)
           }
+          editFormGate={editFormGate}
           onClose={() => setViewingAddress(null)}
           onEdit={() => {
             const a = viewingAddress;
@@ -8461,7 +8488,10 @@ export function DnsSyncModal({
 
         <div className="flex-1 overflow-auto px-5 py-4 space-y-5">
           {backfillResult && backfillResult.created.length > 0 && (
-            <div className="rounded-md border border-blue-500/40 bg-blue-500/10 px-3 py-2 text-xs">
+            <div
+              role="status"
+              className="rounded-md border border-blue-500/40 bg-blue-500/10 px-3 py-2 text-xs"
+            >
               Backfill created {backfillResult.created.length} reverse zone
               {backfillResult.created.length === 1 ? "" : "s"}:{" "}
               <span className="font-mono">
@@ -8811,6 +8841,7 @@ export function OrphansModal({
             <div className="flex items-center gap-3 border-b px-3 py-2 bg-muted/30 text-xs">
               <input
                 type="checkbox"
+                aria-label="Select all orphans"
                 checked={selected.size === orphans.length}
                 onChange={toggleAll}
               />
@@ -8833,7 +8864,7 @@ export function OrphansModal({
                     {o.address}
                   </span>
                   <span className="flex-1 truncate text-xs text-muted-foreground">
-                    {o.fqdn || o.hostname || "—"}
+                    {displayHost(o.hostname, o.fqdn) || "—"}
                   </span>
                   {o.mac_address && (
                     <span className="font-mono text-xs text-muted-foreground">
@@ -12905,7 +12936,7 @@ function rowHost(a: {
   hostname?: string | null;
   fqdn?: string | null;
 }): string {
-  return a.hostname ? a.fqdn || a.hostname : "";
+  return a.hostname ? displayHost(a.hostname, a.fqdn) : "";
 }
 
 /** "192.168.0.22 (printer-3.corp.example.com)", or the bare IP when the row
@@ -18694,7 +18725,7 @@ function GlobalIpSearchModal({ onClose }: { onClose: () => void }) {
                           {it.address}
                         </span>
                         <span className="w-40 truncate text-muted-foreground">
-                          {it.fqdn || it.hostname || "—"}
+                          {displayHost(it.hostname, it.fqdn) || "—"}
                         </span>
                         <span className="w-32 truncate font-mono text-xs text-muted-foreground">
                           {it.mac_address || "—"}
