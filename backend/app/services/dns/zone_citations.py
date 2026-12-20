@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dns import DNSAcl, DNSZone
 from app.services.dns.named_conf_validation import is_name_reference, key_reference
-from app.services.dns.tsig import group_key_names
+from app.services.dns.tsig import group_key_names, zone_master_key_names
 
 #: The zone fields rendered as address-match lists / ``also-notify``.
 ZONE_CITING_FIELDS = ("allow_query", "allow_transfer", "also_notify")
@@ -44,4 +44,10 @@ async def undefined_zone_citations(db: AsyncSession, zone: DNSZone) -> list[str]
                 label = f"TSIG key '{key}'"
                 if label not in missing:
                     missing.append(label)
+    # A secondary / stub zone's per-primary TSIG key (#5685).
+    for key in zone_master_key_names(zone.master_options):
+        if key.rstrip(".").lower() not in key_names:
+            label = f"TSIG key '{key}'"
+            if label not in missing:
+                missing.append(label)
     return missing
