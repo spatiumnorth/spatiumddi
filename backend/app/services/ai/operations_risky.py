@@ -1021,6 +1021,52 @@ async def _space_not_empty_detail(db: AsyncSession, space_id: UUID, name: str) -
     )
 
 
+# Rows outside the space's subtree that hold it through a RESTRICT foreign key and are
+# not a kind the Trash takes (#5817): (module, class, space column, label).
+_SPACE_HOLDERS: tuple[tuple[str, str, str, str], ...] = (
+    ("multicast", "MulticastGroup", "space_id", "multicast group"),
+    ("network", "NetworkDevice", "ip_space_id", "network device"),
+    ("vsphere", "VSphereTarget", "ipam_space_id", "vSphere endpoint"),
+    ("cloud", "CloudEndpoint", "ipam_space_id", "cloud endpoint"),
+    ("docker", "DockerHost", "ipam_space_id", "Docker host"),
+    ("fortinet", "FortinetFirewall", "ipam_space_id", "FortiGate firewall"),
+    ("kubernetes", "KubernetesCluster", "ipam_space_id", "Kubernetes cluster"),
+    ("meraki", "MerakiOrg", "ipam_space_id", "Meraki organization"),
+    ("netbird", "NetbirdInstance", "ipam_space_id", "NetBird instance"),
+    ("opnsense", "OPNsenseRouter", "ipam_space_id", "OPNsense router"),
+    ("panos", "PANOSFirewall", "ipam_space_id", "PAN-OS firewall"),
+    ("proxmox", "ProxmoxNode", "ipam_space_id", "Proxmox node"),
+    ("tailscale", "TailscaleTenant", "ipam_space_id", "Tailscale tenant"),
+    ("unifi", "UnifiController", "ipam_space_id", "UniFi controller"),
+)
+
+
+async def _space_holders_detail(db: AsyncSession, space_id: UUID, name: str) -> str | None:
+    """Refusal text when something the Trash does not take still holds the space (#5817).
+
+    The space's soft-delete batch leaves these rows live, and their RESTRICT foreign key
+    then blocks the purge for good while the delete promised one. Refuse the delete instead.
+    """
+    import importlib
+
+    parts: list[str] = []
+    for module, cls, column, label in _SPACE_HOLDERS:
+        model = getattr(importlib.import_module(f"app.models.{module}"), cls)
+        count = (
+            await db.execute(
+                select(func.count()).select_from(model).where(getattr(model, column) == space_id)
+            )
+        ).scalar_one()
+        if count:
+            parts.append(f"{count} {label}{'' if count == 1 else 's'}")
+    if not parts:
+        return None
+    return (
+        f"IP space {name!r} is still used by {', '.join(parts)}. "
+        "Delete them or move them to another IP space before deleting the space."
+    )
+
+
 async def _preview_delete_space(
     db: AsyncSession, user: User, args: DeleteSpaceArgs
 ) -> PreviewResult:
@@ -1032,6 +1078,8 @@ async def _preview_delete_space(
 
     if args.permanent:
         detail = await _space_not_empty_detail(db, args.space_id, space.name)
+        if detail is None:
+            detail = await _space_holders_detail(db, args.space_id, space.name)  # #5817
         if detail is not None:
             return PreviewResult(ok=False, detail=detail)
         return PreviewResult(
@@ -1039,6 +1087,10 @@ async def _preview_delete_space(
             detail="ready",
             preview_text=f"Permanently delete empty IP space `{space.name}`",
         )
+
+    held = await _space_holders_detail(db, args.space_id, space.name)  # #5817
+    if held is not None:
+        return PreviewResult(ok=False, detail=held)
 
     # #3a: embed the current cascade counts so the approve-time drift check
     # catches new blocks / subnets / scopes added since the request.
@@ -1068,6 +1120,9 @@ async def _apply_delete_space(
     if args.permanent:
         ensure_superadmin_step(user, "A permanent space delete")
         detail = await _space_not_empty_detail(db, args.space_id, space.name)
+        if detail is None:
+            # The RESTRICT foreign key would otherwise surface as a 500 (#5817).
+            detail = await _space_holders_detail(db, args.space_id, space.name)
         if detail is not None:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=detail)
 
@@ -1084,6 +1139,10 @@ async def _apply_delete_space(
         await db.delete(space)
         await db.commit()
         return {"space_id": str(args.space_id), "mode": "delete"}
+
+    held = await _space_holders_detail(db, args.space_id, space.name)  # #5817
+    if held is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=held)
 
     from app.core.agent_wake import collect_wake  # noqa: PLC0415
 

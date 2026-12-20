@@ -258,6 +258,7 @@ from app.services.dns.scheduled_changes import record_label as scheduled_record_
 from app.services.dns.serial import bump_zone_serial
 from app.services.dns.server_move import (
     CATALOG_UNSUPPORTED_DRIVERS,
+    DRIVER_GATED_RECORD_TYPES,
     ServerMoveError,
     ServerMoveResult,
     catalog_unsupported_message,
@@ -267,6 +268,7 @@ from app.services.dns.server_move import (
     ensure_group_classless_compatible,
     ensure_group_dnssec_policy_compatible,
     ensure_group_powerdns_compatible,
+    ensure_group_record_types_compatible,
     ensure_group_single_driver,
     ensure_group_views_compatible,
     lock_server_row,
@@ -570,33 +572,11 @@ VALID_RECORD_TYPES = {
     "DNAME",
 }
 
-# Record types only some drivers support. Used to gate at the create /
-# update boundary so operators get a clear 422 from the API instead
-# of a confusing apply failure later. Map: type → frozenset of drivers
-# whose backend can serve it.
-_DRIVER_GATED_RECORD_TYPES: dict[str, frozenset[str]] = {
-    "ALIAS": frozenset({"powerdns"}),
-    "LUA": frozenset({"powerdns"}),
-    # SVCB / HTTPS (RFC 9460) + DNAME (RFC 6672) are served natively only by
-    # our self-hosted authoritative backends. The hosted-DNS providers vary
-    # (and would fail at apply rather than create), so gate to bind9 + pdns
-    # + Technitium and let a follow-up widen the set once a provider's apply
-    # path is verified. issue #338.
-    #
-    # Both Technitium drivers qualify — same daemon, so the same wire
-    # capability; the difference between them is who runs it (#810). The
-    # agentless one translates all three in both directions via
-    # ``app.services.technitium.rdata``.
-    "SVCB": frozenset({"bind9", "powerdns", "technitium", "technitium_api"}),
-    # LOC is rendered only by the zone-file / pdns writers. Technitium has no
-    # structured LOC parameters (only raw ``rdata`` hex, which neither driver
-    # sends), the Windows driver formats no LOC for RFC 2136, and the hosted
-    # providers advertise none, so on any of them the create returned 201 and
-    # the op then failed for good (#1778).
-    "LOC": frozenset({"bind9", "powerdns"}),
-    "HTTPS": frozenset({"bind9", "powerdns", "technitium", "technitium_api"}),
-    "DNAME": frozenset({"bind9", "powerdns", "technitium", "technitium_api"}),
-}
+# Record types only some drivers support: the table lives in
+# ``server_move`` (the zone move and server joins read it too, #5827); this
+# gates at the create / update boundary so operators get a clear 422 from the
+# API instead of a confusing apply failure later.
+_DRIVER_GATED_RECORD_TYPES = DRIVER_GATED_RECORD_TYPES
 
 # Zone-level operations only some drivers support. Same shape as
 # ``_DRIVER_GATED_RECORD_TYPES`` but keyed by op name; used by the
@@ -3207,6 +3187,7 @@ async def create_server(
         await ensure_group_powerdns_compatible(db, group, body.driver)  # #4570
         await ensure_group_dnssec_policy_compatible(db, group, body.driver)
         await ensure_group_views_compatible(db, group, body.driver)
+        await ensure_group_record_types_compatible(db, group, body.driver)  # #5827
     except ServerMoveError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     await _refuse_second_signer(db, group, driver=body.driver)
@@ -3383,6 +3364,7 @@ async def update_server(
             await ensure_group_powerdns_compatible(db, group, body.driver)  # #4570
             await ensure_group_dnssec_policy_compatible(db, group, body.driver)
             await ensure_group_views_compatible(db, group, body.driver)
+            await ensure_group_record_types_compatible(db, group, body.driver)  # #5827
         except ServerMoveError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     # #5336 — an agent-managed server's roles are what its agent registered
@@ -9844,6 +9826,9 @@ class ZoneMovePreviewResponse(BaseModel):
     #: #4565 — a view the zone or its records would keep in a target group
     #: that cannot serve views; non-null means the commit refuses.
     views_refusal: str | None = None
+    #: #5827 — records of a type the target's driver cannot serve; non-null
+    #: means the commit refuses.
+    record_type_refusal: str | None = None
     #: #5427 — IPAM subnets bound to the zone; non-null means the commit refuses.
     bound_subnets_refusal: str | None = None
     warnings: list[str]
@@ -9892,6 +9877,7 @@ class ZoneMovePreviewResponse(BaseModel):
             dnssec_policy_refusal=plan.dnssec_policy_refusal,
             powerdns_refusal=plan.powerdns_refusal,
             views_refusal=plan.views_refusal,
+            record_type_refusal=plan.record_type_refusal,
             bound_subnets_refusal=plan.bound_subnets_refusal,
             warnings=plan.warnings,
             required_acknowledgements=plan.required_acknowledgements,
