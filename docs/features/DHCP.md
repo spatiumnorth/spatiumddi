@@ -366,6 +366,13 @@ DNSSL uses (`radvd.resolve_dnssl`): the scope's `domain-name`, then the
 subnet's `domain_name`. The two can no longer disagree. A scope's own
 `domain-search` always wins.
 
+**Domain name (option 15, #5895).** An IPv4 scope that sets no `domain-name`
+is sent its subnet's `domain_name` as option 15 (the v4 counterpart of the
+rule above; a value that fails the FQDN check is not sent). A scope's own
+`domain-name` always wins. This applies to Kea (the config bundle). The
+agentless write-through (Windows DHCP, FortiGate) pushes only the scope's own
+options, so on those members set `domain-name` on the scope itself.
+
 ### DHCPPool Model (Dynamic Ranges)
 
 Each scope can have **multiple pools**, each with its own range and optional class restrictions.
@@ -1534,7 +1541,10 @@ posture as the fingerprint sniffer; optional `DHCP_DISCOVER_WATCH_IFACE`,
 `DHCP_DISCOVER_WATCH_CLIENT_FLOOR` default 5, `DHCP_DISCOVER_WATCH_RELAY_FLOOR`
 default 10). Each 60 s window it counts DISCOVERs per client MAC and distinct
 MACs per relay (`giaddr`), and posts only the sources above a floor to
-`POST /api/v1/dhcp/agents/discover-rates`. The stream is new and optional:
+`POST /api/v1/dhcp/agents/discover-rates`. A DISCOVER is counted whatever UDP
+source port it came from, so a relay that forwards from a port other than 67 or
+68 (RFC 8357) is counted too; clients are keyed on the packet's `chaddr`, never
+on the relay's Ethernet address. The stream is new and optional:
 an older agent never sends it, the table stays empty and the rule has nothing to
 fire on; an older control plane answers 404 and the batch waits in the
 `discover_rates` spool (entries older than 15 minutes are dropped, a window that

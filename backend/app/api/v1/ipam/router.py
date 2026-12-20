@@ -1728,8 +1728,19 @@ async def _linked_statics_by_ip(
     conds: list[Any] = [DHCPStaticAssignment.ip_address_id.in_([ip.id for ip in rows])]
     if back_ids:
         conds.append(DHCPStaticAssignment.id.in_(list(back_ids.values())))
+    # A reservation in the Trash counts (#5651): a scope's delete keeps an
+    # address something hangs off, and the scope's Restore would otherwise
+    # re-create the address the operator deleted.
     statics = list(
-        (await db.execute(select(DHCPStaticAssignment).where(or_(*conds)))).scalars().all()
+        (
+            await db.execute(
+                select(DHCPStaticAssignment)
+                .where(or_(*conds))
+                .execution_options(include_deleted=True)
+            )
+        )
+        .scalars()
+        .all()
     )
     out: dict[uuid.UUID, list[DHCPStaticAssignment]] = {}
     for ip in rows:
@@ -1746,7 +1757,9 @@ async def _remove_linked_statics(
     """Remove reservations an IPAM delete takes with it: push the removal to
     the servers first (batched per server; a refusal raises 502 before
     anything commits), then audit and delete the rows."""
-    await push_statics_bulk_delete(db, statics)
+    # A reservation in the Trash (#5651) is not rendered or pushed anywhere:
+    # its scope's delete already retracted it.
+    await push_statics_bulk_delete(db, [st for st in statics if st.deleted_at is None])
     for static in statics:
         audit_static_removed(db, user, static)
         await db.delete(static)
@@ -4799,8 +4812,9 @@ class SubnetCreate(BaseModel):
     @field_validator("domain_name")
     @classmethod
     def _domain_name(cls, v: str | None) -> str | None:
-        # Feeds radvd's DNSSL (GHSA-6235-5gh6-4hr2) and Kea's domain-name; a
-        # delegated subnet writer must not be able to smuggle config syntax.
+        # Feeds radvd's DNSSL (GHSA-6235-5gh6-4hr2), the DHCPv6 domain search
+        # and DHCPv4 option 15; a delegated subnet writer must not be able to
+        # smuggle config syntax.
         if v is None or not v.strip():
             return v
         return validate_fqdn(v, field="domain_name")
@@ -4948,8 +4962,9 @@ class SubnetUpdate(BaseModel):
     @field_validator("domain_name")
     @classmethod
     def _domain_name(cls, v: str | None) -> str | None:
-        # Feeds radvd's DNSSL (GHSA-6235-5gh6-4hr2) and Kea's domain-name; a
-        # delegated subnet writer must not be able to smuggle config syntax.
+        # Feeds radvd's DNSSL (GHSA-6235-5gh6-4hr2), the DHCPv6 domain search
+        # and DHCPv4 option 15; a delegated subnet writer must not be able to
+        # smuggle config syntax.
         if v is None or not v.strip():
             return v
         return validate_fqdn(v, field="domain_name")
@@ -6511,6 +6526,13 @@ async def get_available_subnets(
         select(IPBlock.network).where(IPBlock.parent_block_id == block.id)
     )
     existing += [ipaddress.ip_network(str(n), strict=False) for (n,) in child_blocks.all()]
+    # A CIDR held for a future project (#4492) is not offered either (#5824).
+    from app.services.ipam.holds import active_hold_networks  # noqa: PLC0415
+
+    existing += [
+        ipaddress.ip_network(n, strict=False)
+        for n in await active_hold_networks(db, block.space_id, str(block.network))
+    ]
 
     # Walk the block's FREE ranges (maximal CIDRs, few) rather than every
     # candidate of this size, which for an IPv6 /48 at /64 is 65,536 and for a
@@ -6557,8 +6579,8 @@ async def get_block_free_space(
 ) -> list[FreeCidrRange]:
     """Return free CIDR ranges inside this block.
 
-    Free space is computed by subtracting all direct-child blocks and direct-child
-    subnets from the block's CIDR. (Nested blocks' own children are accounted for
+    Free space is computed by subtracting all direct-child blocks, direct-child
+    subnets and the space's active holds (#4492) from the block's CIDR. (Nested blocks' own children are accounted for
     inside those nested blocks, not here.)
     """
     _refuse_container_scan_for_bound_token(current_user)
@@ -6571,6 +6593,11 @@ async def get_block_free_space(
     )
     child_subnets = await db.execute(select(Subnet.network).where(Subnet.block_id == block.id))
     occupied = [str(n) for (n,) in child_blocks.all()] + [str(n) for (n,) in child_subnets.all()]
+    # A held CIDR is not free: the band turns a free range into a pre-filled
+    # Create Subnet, which create_subnet would refuse (#5696).
+    from app.services.ipam.holds import active_hold_networks  # noqa: PLC0415
+
+    occupied += await active_hold_networks(db, block.space_id, str(block.network))
     all_free = _free_networks(str(block.network), occupied)
     out = [
         FreeCidrRange(
@@ -6669,6 +6696,10 @@ async def plan_block_allocation(
     occupied_strs = [str(n) for (n,) in child_blocks.all()] + [
         str(n) for (n,) in child_subnets.all()
     ]
+    # A CIDR held for a future project (#4492) is not free (#5696).
+    from app.services.ipam.holds import active_hold_networks  # noqa: PLC0415
+
+    occupied_strs += await active_hold_networks(db, block.space_id, str(block.network))
 
     # Working free list as live ipaddress networks.
     working: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = [block_net]
@@ -8818,7 +8849,7 @@ async def update_subnet(
         await _update_block_utilization(db, subnet.block_id)
 
     # #2040 — the DHCP bundle reads this row (DNS servers + domain name for
-    # RA and the DHCPv6 domain search, VLAN + site for the E911 options), so
+    # RA, the DHCPv6 domain search and DHCPv4 option 15, VLAN + site for the E911 options), so
     # wake every group serving a scope here. Stashed now, published by the
     # router's ``wake_publishing`` after the commit below.
     collect_wake(*await dhcp_group_channels_for_subnets(db, [subnet.id]))

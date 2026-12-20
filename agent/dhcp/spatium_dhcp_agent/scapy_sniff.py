@@ -27,6 +27,32 @@ def load_layers() -> None:
     import scapy.layers.inet6  # noqa: F401, PLC0415
     import scapy.layers.l2  # noqa: F401, PLC0415
 
+    bind_relay_source_ports()
+
+
+_relay_ports_bound = False
+
+
+def bind_relay_source_ports() -> None:
+    """Decode a UDP payload to port 67 as BOOTP whatever the source port is (#5707).
+
+    scapy picks BOOTP from the *pair* of ports (67/68 either way round), so a
+    relay forwarding from another source port (RFC 8357) leaves the payload
+    ``Raw``: the DISCOVER watch and the fingerprint sniffer both read nothing.
+    Both capture filters already admit destination port 67. Dissection only
+    (``bind_bottom_up``): building a BOOTP packet is unchanged. Idempotent,
+    and called from :func:`load_layers` so it holds before any socket opens.
+    """
+    global _relay_ports_bound
+    if _relay_ports_bound:
+        return
+    from scapy.layers.dhcp import BOOTP  # noqa: PLC0415
+    from scapy.layers.inet import UDP  # noqa: PLC0415
+    from scapy.packet import bind_bottom_up  # noqa: PLC0415
+
+    bind_bottom_up(UDP, BOOTP, dport=67)
+    _relay_ports_bound = True
+
 
 def sniff_interfaces(iface: str) -> list[str] | str | None:
     """What to hand ``AsyncSniffer(iface=...)`` for the configured ``iface``.

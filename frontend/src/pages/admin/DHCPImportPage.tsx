@@ -711,7 +711,14 @@ export function PreviewPanel({
                     </td>
                     <td className="px-3 py-2">
                       {hasScopeConflict ? (
-                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400">
+                        <span
+                          className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-400"
+                          title={
+                            conflict?.soft_deleted
+                              ? "Overwrite is refused for a scope in the Trash: restore it (or empty it) from the Trash first, or skip."
+                              : undefined
+                          }
+                        >
                           <AlertTriangle className="h-3 w-3" />
                           {conflict?.soft_deleted
                             ? "scope in Trash"
@@ -742,7 +749,14 @@ export function PreviewPanel({
                           className="rounded-md border bg-background px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-ring"
                         >
                           <option value="skip">Skip</option>
-                          <option value="overwrite">Overwrite</option>
+                          <option
+                            value="overwrite"
+                            disabled={conflict?.soft_deleted}
+                          >
+                            {conflict?.soft_deleted
+                              ? "Overwrite (not for Trash)"
+                              : "Overwrite"}
+                          </option>
                         </select>
                       ) : (
                         <span className="text-xs text-muted-foreground">—</span>
