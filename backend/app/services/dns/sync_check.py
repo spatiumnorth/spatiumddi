@@ -174,6 +174,28 @@ async def bound_dns_groups(
     return groups, forward_zone
 
 
+async def _reverse_zone_groups_elsewhere(
+    db: AsyncSession, subnet: Subnet, bound_groups: set[uuid.UUID]
+) -> list[str]:
+    """Names of the DNS groups NOT bound to ``subnet`` that hold a zone named as
+    one of its reverse zones (#5692)."""
+    # Local import: reverse_zone imports this module.
+    from app.services.dns.reverse_zone import compute_reverse_zone_names
+
+    try:
+        names = compute_reverse_zone_names(str(subnet.network))
+    except ValueError:
+        return []
+    rows = await db.execute(
+        select(DNSServerGroup.name)
+        .join(DNSZone, DNSZone.group_id == DNSServerGroup.id)
+        .where(DNSZone.name.in_(names), DNSZone.group_id.notin_(bound_groups))
+        .distinct()
+        .order_by(DNSServerGroup.name)
+    )
+    return list(rows.scalars().all())
+
+
 async def _effective_forward_zone_id(db: AsyncSession, subnet: Subnet) -> uuid.UUID | None:
     """Return the effective forward DNS zone UUID for a subnet, whatever the
     zone's type: it names the subnet's hosts. IPAM writes their A/AAAA records
@@ -905,6 +927,16 @@ async def compute_subnet_dns_drift(
                 "No reverse zone covers this subnet in the DNS groups it is bound to, "
                 "so its PTR records are not written."
             )
+            # #5692 — a subnet re-bound to another group leaves its PTRs in the
+            # reverse zone of the group it came from; say where they are.
+            elsewhere = await _reverse_zone_groups_elsewhere(db, subnet, bound_groups)
+            if elsewhere:
+                report.reverse_zone_skipped_reason += (
+                    " A reverse zone for it exists in DNS group "
+                    + ", ".join(repr(n) for n in elsewhere)
+                    + ", where its existing PTR records stay until they are moved with "
+                    "Move on that reverse zone."
+                )
 
     # All live IPs in the subnet (batched by the caller, else loaded here).
     if preloaded_ips is not None:
