@@ -11,8 +11,8 @@
 
 PyYAML>=6.0            # manifest parsing
 httpx>=0.27            # seeder + war-room native API polling (verify=False to self-signed)
-dnspython>=2.6         # orchestrator per-device DNS streams + propagation dig-probe
-Jinja2>=3.1            # report rendering
+dnspython>=2.9.2       # orchestrator per-device DNS streams + propagation dig-probe
+Jinja2>=3.1.6        # report rendering
 redis>=5.0             # war-room: Celery queue depth (LLEN) + wake-bus
 psycopg[binary]>=3.2   # war-room: direct psql probe (pg_locks / deadlocks / pg_stat_*)
 hdrhistogram>=0.10     # full-fidelity latency percentiles (DHCP ACK / DNS resolve)
