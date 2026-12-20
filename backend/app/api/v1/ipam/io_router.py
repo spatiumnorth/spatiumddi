@@ -246,11 +246,17 @@ async def import_preview_json(
         subnets=list(raw.get("subnets") or []),
         addresses=list(raw.get("addresses") or []),
     )
-    space_id = body.get("space_id")
+    raw_space_id = body.get("space_id")
+    space_id: uuid.UUID | None = None
+    if raw_space_id:
+        try:
+            space_id = uuid.UUID(raw_space_id)
+        except (ValueError, TypeError, AttributeError):
+            raise HTTPException(status_code=422, detail="'space_id' must be a UUID") from None
     preview = await preview_import(
         db,
         parsed,
-        space_id=uuid.UUID(space_id) if space_id else None,
+        space_id=space_id,
         space_name=body.get("space_name"),
         strategy=body.get("strategy", "fail"),
     )

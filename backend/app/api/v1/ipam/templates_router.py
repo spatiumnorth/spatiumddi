@@ -13,15 +13,16 @@ from __future__ import annotations
 import re
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from app.api.deps import DB, CurrentUser
 from app.api.v1.dhcp._audit import write_audit
+from app.core.dns_names import validate_fqdn
 from app.core.permissions import require_resource_permission, user_has_permission
 from app.models.dns import DNS_TTL_MAX
 from app.models.ipam import IPAMTemplate, IPBlock, Subnet
@@ -98,6 +99,18 @@ def _validate_child_layout(layout: dict[str, Any] | None) -> dict[str, Any] | No
     return {"children": cleaned_children}
 
 
+def _validate_ddns_domain(v: Any) -> Any:
+    """Same rule the subnet / block / space schemas apply (#597): the
+    template stamps this onto them, so refuse here what their own update
+    would refuse. ``None`` / empty pass through (the field is clearable)."""
+    if v is None or (isinstance(v, str) and v.strip() == ""):
+        return v
+    return validate_fqdn(str(v), field="ddns_domain_override")
+
+
+TemplateDDNSDomain = Annotated[str | None, BeforeValidator(_validate_ddns_domain)]
+
+
 class IPAMTemplateBase(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     description: str = ""
@@ -110,7 +123,7 @@ class IPAMTemplateBase(BaseModel):
     dhcp_group_id: uuid.UUID | None = None
     ddns_enabled: bool = False
     ddns_hostname_policy: str = "client_or_generated"
-    ddns_domain_override: str | None = None
+    ddns_domain_override: TemplateDDNSDomain = None
     ddns_ttl: int | None = Field(None, ge=0, le=DNS_TTL_MAX)  # #2073
     child_layout: dict[str, Any] | None = None
 
@@ -171,7 +184,7 @@ class IPAMTemplateUpdate(BaseModel):
     dhcp_group_id: uuid.UUID | None = None
     ddns_enabled: bool | None = None
     ddns_hostname_policy: str | None = None
-    ddns_domain_override: str | None = None
+    ddns_domain_override: TemplateDDNSDomain = None
     ddns_ttl: int | None = Field(None, ge=0, le=DNS_TTL_MAX)  # #2073
     child_layout: dict[str, Any] | None = None
     # Disambiguates "set to null" (clear_*=True) from "field not

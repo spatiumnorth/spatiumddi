@@ -1149,6 +1149,34 @@ register(_OP_DELETE_SPACE)
 # ── delete_zone ────────────────────────────────────────────────────────────
 
 
+async def _zone_owned_rows_text(db: AsyncSession, zone_id: UUID) -> str:
+    """What a zone's permanent delete removes besides its records (#5652).
+
+    The update ACL entries, DNS pools, DNSSEC keys and ACME DNS-01 accounts
+    all go through ON DELETE CASCADE and none of them can be trashed, so the
+    approver is told how many, as the Trash dialog names them.
+    """
+    from app.models.acme import ACMEAccount  # noqa: PLC0415
+    from app.models.dns import DNSKey, DNSPool, DNSZoneUpdateAcl  # noqa: PLC0415
+
+    counts: list[int] = []
+    for model in (DNSZoneUpdateAcl, DNSPool, DNSKey, ACMEAccount):
+        counts.append(
+            (
+                await db.execute(
+                    select(func.count(model.id))
+                    .where(model.zone_id == zone_id)
+                    .execution_options(include_deleted=True)
+                )
+            ).scalar_one()
+        )
+    acl, pools, keys, acme = counts
+    return (
+        f"; also removes {acl} dynamic update ACL entr{'y' if acl == 1 else 'ies'},"
+        f" {pools} DNS pool(s), {keys} DNSSEC key(s) and {acme} ACME DNS-01 account(s)"
+    )
+
+
 class DeleteZoneArgs(BaseModel):
     group_id: UUID
     zone_id: UUID
@@ -1201,6 +1229,7 @@ async def _preview_delete_zone(db: AsyncSession, user: User, args: DeleteZoneArg
         in_trash = f" ({trashed_count} of them in the Trash)" if trashed_count else ""
         suffix = (
             f" — cascades {rec_count} DNS record(s){in_trash}"
+            f"{await _zone_owned_rows_text(db, args.zone_id)}"
             " (pushes a remove-zone write-through to agentless servers first)"
         )
     else:
@@ -2212,7 +2241,13 @@ def _purge_trashed_preview(trash_type: str) -> Any:
                     .execution_options(include_deleted=True)
                 )
             ).scalar_one()
-            text += f"; cascades {pool_count} DHCP pool(s) + {static_count} reservation(s)"
+            text += (
+                f"; cascades {pool_count} DHCP pool(s) + {static_count} reservation(s)"
+                "; also deletes the addresses those reservations kept through the Trash, with"
+                " their DNS aliases and published DNS records, OT devices, BACnet/IP devices"
+                " and multicast memberships (DICOM AEs are unlinked), and is refused while an"
+                " E911 location binding names one"
+            )
         elif trash_type == "dns_zone":
             # A zone's purge takes its records, the trashed ones included.
             from app.models.dns import DNSRecord  # noqa: PLC0415
@@ -2225,6 +2260,7 @@ def _purge_trashed_preview(trash_type: str) -> Any:
                 )
             ).scalar_one()
             text += f"; cascades {record_count} DNS record(s)"
+            text += await _zone_owned_rows_text(db, target.id)
         return PreviewResult(ok=True, detail="ready", preview_text=text + "; it cannot be restored")
 
     return _preview

@@ -878,6 +878,7 @@ async def _static_dhcp_scope_error(
         address=args.address,
         status=args.status,
         mac_address=args.mac_address,
+        duid=args.duid,
     )
     return await new_reservation_refusal(db, probe, user=user)
 
@@ -4172,7 +4173,7 @@ async def _preview_create_dhcp_static(
     ).first()
     suffix = ""
     if existing is not None:
-        suffix = " — note: a static for this IP or MAC already exists; apply will fail"
+        suffix = " — note: a static for this IP or MAC/DUID already exists; apply will fail"
 
     scope_label = subnet.network if shows_network else scope.id
     parts = [

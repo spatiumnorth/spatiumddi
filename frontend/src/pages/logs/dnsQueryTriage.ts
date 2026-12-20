@@ -61,6 +61,8 @@ export type TriageDone =
       listId: string;
       listName: string;
       entry: DNSBlockListEntry;
+      // Lists whose exception keeps the name resolving (#5684).
+      exceptedBy?: string[];
     }
   | {
       kind: "excepted";
@@ -81,6 +83,7 @@ export function useDnsQueryTriage(
   const groupId = source?.group_id ?? null;
   const canReadBl = perms.can("read", "dns_blocklist");
   const canReadGroup = perms.can("read", "dns_group");
+  const rendersLists = !!source && BLOCKLIST_DRIVERS.has(source.driver);
 
   // The row names its view; the match needs the view's id. Without read on
   // the group the view cannot be resolved, and the dialog says so.
@@ -143,7 +146,11 @@ export function useDnsQueryTriage(
     applicable,
     groupNames: new Map((groupsQ.data ?? []).map((g) => [g.id, g.name])),
     viewUnresolved: !!row.view && !canReadGroup,
-    blocked: matchQ.data?.effective === "blocked",
+    // The match counts a list as applied when it is enabled and assigned; it
+    // does not know whether the group's servers render lists (#5778). A name
+    // a powerdns server answered is not blocked by any list.
+    rendersLists,
+    blocked: rendersLists && matchQ.data?.effective === "blocked",
   };
 }
 

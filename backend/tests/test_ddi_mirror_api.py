@@ -138,6 +138,32 @@ async def test_create_get_list_update_delete_with_audit(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "field",
+    [
+        "name",
+        "vendor",
+        "base_url",
+        "api_version",
+        "username",
+        "enabled",
+        "verify_tls",
+        "sync_interval_seconds",
+        "page_size",
+    ],
+)
+async def test_update_with_null_required_field_is_422_5803(
+    client: AsyncClient, db_session: AsyncSession, field: str
+) -> None:
+    h = await _user(db_session, superadmin=True)
+    await db_session.commit()
+    t = await _create(client, h, name="Keep")
+    r = await client.put(f"{BASE}/targets/{t['id']}", json={field: None}, headers=h)
+    assert r.status_code == 422, r.text
+    assert (await client.get(f"{BASE}/targets/{t['id']}", headers=h)).json()["name"] == "Keep"
+
+
+@pytest.mark.asyncio
 async def test_validation_conflicts_and_unknown_ids(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:

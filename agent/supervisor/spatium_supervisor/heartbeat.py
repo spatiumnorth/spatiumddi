@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import threading
 import time
 import uuid
@@ -141,7 +142,8 @@ def _is_control_plane_member() -> bool:
         was installed as a control-plane seed.
       * ``read_cluster_join_state()[0] == "ready"`` — an appliance
         that was promoted into the control plane and whose host
-        runner has reported the join completed.
+        runner has reported the join completed (or has refused its
+        leave since, #5632: such a node is still a member).
     """
     return appliance_state.is_control_plane_member()
 
@@ -864,6 +866,74 @@ class _LeaveSyncGate:
 
 
 _leave_sync_gate = _LeaveSyncGate()
+
+
+class _LeavePrimaryGate:
+    """#5582: a demoted member does not start leaving until the Postgres primary
+    runs on a node that stays (``k8s_api.cnpg_primary_must_move``).
+
+    A demote cordons its nodes, and CloudNativePG's operator then moves the
+    primary off them: a switchover of seconds. The demote also wakes the leaving
+    members (#4539), and a leave stops its node's k3s within a second, which broke
+    the switchover off half way. Seen on a demote to one node: the operator ran on
+    a leaving node and went with it, so the old primary had stopped, nothing
+    promoted another, and nobody could sign in for 110 s; and the operator ran on
+    the node that stays, but spent a minute asking the instances that had gone
+    before it labelled the new primary for the ``-rw`` Service (85 s). Every
+    leaving member waits for that reason, not only the one with the primary.
+
+    It looks once a second, for up to ``TICK_WAIT_S`` within one tick (the next
+    heartbeat may be held for its whole interval), and goes on with the next.
+    Bounded: ``MAX_HOLD_S`` after this leave was first held, by the synchronous
+    gate or by this one, it goes ahead regardless, so a primary that cannot move
+    and an apiserver that does not answer cannot wedge a demote. Nothing is
+    written (#1005). Module state, like the gate above."""
+
+    MAX_HOLD_S = 90.0
+    TICK_WAIT_S = 20.0
+    POLL_S = 1.0
+
+    def __init__(
+        self,
+        clock: Callable[[], float] = time.monotonic,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> None:
+        self._clock, self._sleep = clock, sleep
+        self.clear()
+
+    def clear(self) -> None:
+        self.since: float | None = None
+        self.given_up = False
+
+    def hold(self, log: Any, since: float | None = None) -> bool:
+        """True when the leave must wait this tick. ``since`` is when the
+        synchronous gate first saw this leave, if it did."""
+        from . import k8s_api  # noqa: PLC0415
+
+        if self.given_up:
+            return False
+        node_name = os.environ.get("NODE_NAME") or os.environ.get("APPLIANCE_HOSTNAME") or ""
+        tick_ends = self._clock() + self.TICK_WAIT_S
+        while reason := k8s_api.cnpg_primary_must_move(node_name):
+            now = self._clock()
+            if self.since is None:
+                self.since = now if since is None else since
+                log.info("supervisor.heartbeat.primary_leave_held", reason=reason)
+            if now - self.since >= self.MAX_HOLD_S:
+                self.given_up = True
+                log.warning(
+                    "supervisor.heartbeat.primary_leave_unheld",
+                    reason=reason,
+                    waited_s=round(now - self.since),
+                )
+                return False
+            if now >= tick_ends:
+                return True
+            self._sleep(self.POLL_S)
+        return False
+
+
+_leave_primary_gate = _LeavePrimaryGate()
 
 
 def _release_size(cp_size: int, hold: str, cnpg_instances: int) -> int:
@@ -2182,12 +2252,17 @@ def heartbeat_once(
         # #1261 — lower the synchronous block before this node's k3s goes
         # (CNPG moves the primary off it then), not after. Only while the
         # leave has not started: once k3s is down there is no apiserver here.
-        if appliance_state.cluster_leave_pending() and _leave_sync_gate.hold(body_out, log):
+        # #5582: then wait until the primary runs on a node that stays.
+        if appliance_state.cluster_leave_pending() and (
+            _leave_sync_gate.hold(body_out, log)
+            or _leave_primary_gate.hold(log, since=_leave_sync_gate.since)
+        ):
             pass
         elif appliance_state.maybe_fire_cluster_leave(desired_cluster_role):
             log.info("supervisor.heartbeat.cluster_leave_trigger_fired")
     else:
         _leave_sync_gate.clear()
+        _leave_primary_gate.clear()
         # #590 — no desired cluster role: the control plane settled this
         # episode (or gave up on it after a reported ``failed``). Two
         # cleanups, both of which make the NEXT promote work:
@@ -2396,6 +2471,7 @@ def heartbeat_once(
             bgp_enabled=ml_bgp_enabled,
             bgp_peers=list(ml_bgp_peers),
             bgp_advertisements=list(ml_bgp_advertisements),
+            hold_frrk8s_external=bool(body_out.get("metallb_hold_frrk8s_external")),
         )
         if bs_changed:
             log.info(

@@ -143,6 +143,15 @@ def _selector_subnet_ids(sch: WolSchedule) -> list[str]:
     return [str(x) for x in raw] if isinstance(raw, list) else []
 
 
+def _wol_names(dep: Dependents, limit: int = 10) -> str:
+    """Quoted schedule names for the preview warnings (#5615), capped."""
+    names = sorted(f'"{sch.name}"' for sch in dep.wol_schedules)
+    shown = ", ".join(names[:limit])
+    if len(names) > limit:
+        shown += f", and {len(names) - limit} more"
+    return shown
+
+
 def _retarget_wol(dep: Dependents, mapping: dict[str, list[str]]) -> None:
     """Swap each old subnet id in the schedules' selectors for its new ids."""
     for sch in dep.wol_schedules:
@@ -313,7 +322,8 @@ def split_warnings(dep: Dependents, child_nets: list[Any]) -> list[str]:
         )
     if dep.wol_schedules:
         out.append(
-            f"{len(dep.wol_schedules)} Wake-on-LAN schedule(s) target the parent subnet; "
+            f"{len(dep.wol_schedules)} Wake-on-LAN schedule(s) ({_wol_names(dep)}) target "
+            "the parent subnet; "
             "they are re-pointed to every child so they keep waking the same hosts."
         )
     if dep.subnet_grants:
@@ -488,7 +498,8 @@ def merge_warnings(dep: Dependents) -> list[str]:
         )
     if dep.wol_schedules:
         out.append(
-            f"{len(dep.wol_schedules)} Wake-on-LAN schedule(s) target a source subnet; "
+            f"{len(dep.wol_schedules)} Wake-on-LAN schedule(s) ({_wol_names(dep)}) target "
+            "a source subnet; "
             "they are re-pointed to the merged subnet."
         )
     if dep.subnet_grants:

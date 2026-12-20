@@ -60,7 +60,7 @@ export function BlockedByLine({ triage }: { triage: Triage }) {
       </span>
     );
   }
-  if (!match) return null;
+  if (!match || !triage.rendersLists) return null;
   const live = match.matches.filter((m) => m.applies_here);
   const hit = live.find((m) => !m.excepted);
   if (match.effective === "blocked" && hit) {
@@ -553,6 +553,18 @@ export function BlockDomainDialog({
   );
   const [error, setError] = useState<string | null>(null);
 
+  // An exception for exactly the name to block defeats the entry (#5684),
+  // on every list of the group when a person added it, on its own list when a
+  // feed did. One for a parent does not: the more specific entry still wins,
+  // and one for a child only carves that child out. Mirrors
+  // services/dns_blocklist_match.py (rank: exact owner, then longer suffix).
+  const covering = (triage.match?.exceptions ?? []).filter(
+    (x) =>
+      x.applies_here &&
+      x.domain.toLowerCase() === name.toLowerCase() &&
+      (x.source !== "feed" || x.list_id === list?.id),
+  );
+
   const add = useMutation({
     mutationFn: () =>
       dnsBlocklistApi.addEntry(list!.id, {
@@ -569,13 +581,18 @@ export function BlockDomainDialog({
         listId: list!.id,
         listName: list!.name,
         entry,
+        exceptedBy: covering.map((x) => x.list_name),
       });
     },
     onError: (e: unknown) => {
       const status = (e as { response?: { status?: number } }).response?.status;
       setError(
         status === 409
-          ? `Already in ${list!.name}. Pick another list.`
+          ? `Already in ${list!.name}.${
+              covering.length > 0
+                ? ` An exception on ${covering.map((x) => x.list_name).join(", ")} keeps the name resolving, on every list; delete the exception to make the existing entry apply.`
+                : " Pick another list."
+            }`
           : formatApiError(e, "Could not add the entry"),
       );
     },
@@ -681,6 +698,25 @@ export function BlockDomainDialog({
             the servers within a few seconds; clients and resolvers that already
             hold an answer keep it until its TTL expires. To undo, remove the
             entry from {list.name}.
+          </p>
+        )}
+        {covering.length > 0 && (
+          <p
+            data-testid="block-exception-warning"
+            role="note"
+            className="rounded border border-amber-500/50 bg-amber-500/10 p-2 text-xs text-amber-700 dark:text-amber-400"
+          >
+            Blocking will not take effect yet:{" "}
+            {covering.map((x, i) => (
+              <span key={x.exception_id}>
+                {i > 0 && ", "}
+                <span className="font-mono">{x.domain}</span> has an exception
+                on <strong>{x.list_name}</strong>
+              </span>
+            ))}
+            . An exception applies to every blocking list in the same group or
+            view and wins over a block entry, so clients keep resolving the name
+            until the exception is deleted (DNS → the group → Blocklists).
           </p>
         )}
         <ErrorLine message={error} />
@@ -863,7 +899,7 @@ export function AllowDomainDialog({
           ) : (
             <>
               This lets <span className="font-mono">{qname}</span> and
-              everything under it resolve normally.{" "}
+              everything under it that is not listed itself resolve normally.{" "}
               {first && first.entry_domain !== qname ? (
                 <>
                   The entry for{" "}
@@ -948,7 +984,9 @@ export function UndoBanner({
   }
   const text =
     done.kind === "blocked"
-      ? `Blocked ${done.entry.domain}${done.entry.is_wildcard ? " and subdomains" : ""} on ${done.listName}.`
+      ? done.exceptedBy && done.exceptedBy.length > 0
+        ? `Added ${done.entry.domain}${done.entry.is_wildcard ? " and subdomains" : ""} to ${done.listName}, but it is not blocked: an exception on ${done.exceptedBy.join(", ")} keeps the name resolving. Delete the exception to block it.`
+        : `Blocked ${done.entry.domain}${done.entry.is_wildcard ? " and subdomains" : ""} on ${done.listName}.`
       : done.kind === "excepted"
         ? `Allowed ${done.domain} on ${done.listName}.`
         : `Removed the block entry for ${done.domain}.`;

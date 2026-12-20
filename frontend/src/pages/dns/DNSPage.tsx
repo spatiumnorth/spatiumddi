@@ -2880,8 +2880,9 @@ function DnssecCard({
             ) : (
               <>
                 Zone is <span className="font-medium">unsigned</span>. Sign to
-                generate KSK + ZSK and publish DS records to the parent
-                registrar. BIND9 (inline-signing) + PowerDNS.
+                generate the signing keys (a single CSK on BIND&rsquo;s default
+                policy, a KSK + ZSK pair on a custom one) and publish DS records
+                to the parent registrar. BIND9 (inline-signing) + PowerDNS.
               </>
             )}
           </div>
@@ -3455,7 +3456,11 @@ function ZoneModalForm({
           const r = zones.find((x) => x.id === zone.id);
           return r && zoneWas(r);
         }),
-      { forwarders: "Forwarders", masters: "Masters" },
+      {
+        forwarders: "Forwarders",
+        masters: "Masters",
+        master_options: "Primary TSIG keys and TLS hostnames",
+      },
     ).then((msg) => (msg ? setError(msg) : mut.mutate(diff)));
   }
 
@@ -3892,8 +3897,13 @@ type RecordModalProps = {
 
 /** A record a DNS pool's health-check pipeline renders: the record API
  * refuses to edit or delete it (422), so no list offers either (#4391, #4798). */
-const POOL_MANAGED_REASON =
-  "Managed by a DNS pool — edit the pool or its members on the Pools tab";
+function poolManagedReason(isSuperadmin: boolean): string {
+  // Every pool write takes a superadmin (dns/pool_router.py), so only one
+  // is told to edit the pool; anyone else is told who may (#5610).
+  return isSuperadmin
+    ? "Managed by a DNS pool — edit the pool or its members on the Pools tab"
+    : "Managed by a DNS pool — a superadmin manages the pool on the Pools tab";
+}
 function isPoolManagedRecord(r: { pool_member_id?: string | null }): boolean {
   return !!r.pool_member_id;
 }
@@ -8188,6 +8198,7 @@ function ViewModalForm({ groupId, view, onClose }: ViewModalProps) {
           return r && viewWas(r);
         }),
       {
+        forwarders: "Forwarders",
         match_clients: "Match clients",
         match_destinations: "Match destinations",
       },
@@ -10364,12 +10375,14 @@ export function OptionsTab({ groupId }: { groupId: string }) {
         {dnssecYesLocked && (
           <p className="text-xs text-muted-foreground">
             &quot;yes&quot; needs a trust anchor first: BIND 9.20 will not load
-            it without one. Add an anchor below, or use &quot;auto&quot;
-            (BIND&apos;s built-in root key). A root (&quot;.&quot;) anchor must
-            be initial-key (is_initial_key: true, the default): a static root
-            anchor is refused, because BIND will not load it beside
-            &quot;auto&quot; and it stops validating at the next root key
-            rollover.
+            it without one.{" "}
+            {isSuperadmin
+              ? 'Add an anchor below, or use "auto" (BIND\'s built-in root key).'
+              : 'Adding one, or switching to "auto" (BIND\'s built-in root key), needs a superadmin.'}{" "}
+            A root (&quot;.&quot;) anchor must be initial-key (is_initial_key:
+            true, the default): a static root anchor is refused, because BIND
+            will not load it beside &quot;auto&quot; and it stops validating at
+            the next root key rollover.
           </p>
         )}
         <TrustAnchorEditor
@@ -10686,12 +10699,18 @@ export function OptionsTab({ groupId }: { groupId: string }) {
         )}
         {certs && certs.length === 0 && (
           <p className="text-xs text-muted-foreground">
-            The certificate store is empty. Add a certificate on the
-            Certificates page: upload one
-            {acmeOn
-              ? ", generate a CSR, or issue one from Let's Encrypt"
-              : " or generate a CSR"}
-            .
+            The certificate store is empty.{" "}
+            {canManageCerts ? (
+              <>
+                Add a certificate on the Certificates page: upload one
+                {acmeOn
+                  ? ", generate a CSR, or issue one from Let's Encrypt"
+                  : " or generate a CSR"}
+                .
+              </>
+            ) : (
+              "A user with write permission on the TLS certificate store can add one."
+            )}
           </p>
         )}
         <p className="text-xs text-muted-foreground">
@@ -11247,9 +11266,10 @@ export function OptionsTab({ groupId }: { groupId: string }) {
             placeholder="localhost, localnets"
           />
           <p className="text-xs text-muted-foreground">
-            Who may read answers out of the resolver cache (BIND9). The default
-            is localhost and localnets; allow-recursion above is what decides
-            who may ask for recursion.
+            Who may read answers out of the resolver cache (BIND9). Left at the
+            default (localhost, localnets) nothing is written and BIND applies
+            the allow-recursion list above to the cache; only a different list
+            here is written and replaces it.
           </p>
         </Field>
         <Field label="blackhole (comma-separated CIDRs / ACL names)">
@@ -11837,14 +11857,14 @@ export function RecordsTab({
                           const editTitle =
                             editGate.title ??
                             (isPoolManagedRecord(rec)
-                              ? POOL_MANAGED_REASON
+                              ? poolManagedReason(isSuperadmin)
                               : rec.auto_generated
                                 ? "Auto-managed — edit the source IP/lease"
                                 : "Edit");
                           const delTitle =
                             delGate.title ??
                             (isPoolManagedRecord(rec)
-                              ? POOL_MANAGED_REASON
+                              ? poolManagedReason(isSuperadmin)
                               : rec.auto_generated
                                 ? "Auto-managed — delete the source IP/lease"
                                 : "Delete");
@@ -16183,6 +16203,9 @@ export function DNSPage() {
         )}
         {selection?.type === "zone" && (
           <ZoneDetailView
+            // #5814 — per-zone state (the record tick-boxes above all) must
+            // not follow the operator to another zone's records.
+            key={selection.zone.id}
             group={liveGroup ?? selection.group}
             zone={liveZone ?? selection.zone}
             highlightRecordId={pendingHighlightRecord}

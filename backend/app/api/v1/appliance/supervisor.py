@@ -183,6 +183,11 @@ from app.services.appliance.removable import (
     report as removable_report,
 )
 from app.services.appliance.resolver import resolver_bundle
+from app.services.appliance.slot import (
+    frrk8s_hold_active,
+    release_lacks_frrk8s_external,
+    set_frrk8s_hold,
+)
 from app.services.appliance.slot_image_target import (
     SlotImageResolutionError,
     new_refire_nonce,
@@ -2321,6 +2326,11 @@ class SupervisorHeartbeatResponse(BaseModel):
     desired_metallb_bgp_enabled: bool = False
     desired_metallb_bgp_peers: list[dict] = Field(default_factory=list)
     desired_metallb_bgp_advertisements: list[dict] = Field(default_factory=list)
+    # #5702 — a switch to a release that predates ``frrk8s.external`` has
+    # been accepted and the node has not rebooted yet. The seed then writes
+    # ``metallb.frrk8s.external: false`` whatever BGP mode says, because the
+    # older release can neither remove the key nor accept ``true``.
+    metallb_hold_frrk8s_external: bool = False
     # #1261 — opt-in synchronous Postgres replication. Acted on only by the
     # seed: it renders ``postgresql.cnpg.synchronous`` on the spatium-control
     # HelmChartConfig. ``{}`` / ``enabled: false`` = asynchronous. A
@@ -3605,7 +3615,24 @@ async def _supervisor_heartbeat(
     # Auto-clear desired_default_slot once the supervisor reports the
     # requested slot as ``durable_default`` — grub-set-default landed
     # and survives subsequent reboots.
+    # #5702 — the reboot has not happened yet. If the slot just made default
+    # predates MetalLB's ``frrk8s.external``, remember the boot so the
+    # supervisor keeps writing ``external: false`` until that boot ends.
+    if row.frrk8s_hold_boot_id is not None and (
+        row.durable_default == row.current_slot
+        or (body.boot_id is not None and body.boot_id != row.frrk8s_hold_boot_id)
+    ):
+        row.frrk8s_hold_boot_id = None
     if row.desired_default_slot is not None and row.durable_default == row.desired_default_slot:
+        landed = row.desired_default_slot
+        if (
+            body.boot_id
+            and landed != row.current_slot
+            and release_lacks_frrk8s_external(
+                row.slot_a_version if landed == "slot_a" else row.slot_b_version
+            )
+        ):
+            row.frrk8s_hold_boot_id = body.boot_id
         row.desired_default_slot = None
 
     # #1446 — retire reboot_requested on PROOF it landed, not on a clock.
@@ -4193,6 +4220,7 @@ async def _supervisor_heartbeat(
         desired_metallb_bgp_enabled=metallb_bgp_enabled,
         desired_metallb_bgp_peers=metallb_bgp_peers,
         desired_metallb_bgp_advertisements=metallb_bgp_advertisements,
+        metallb_hold_frrk8s_external=_frrk8s_external_hold(row),
         desired_postgres_synchronous=(dict(cfg_row.postgres_synchronous or {}) if cfg_row else {}),
         evict_node_names=evict_names,
         replace_node_names=replace_names,
@@ -8540,6 +8568,22 @@ async def schedule_appliance_set_next_boot(
     return _row_to_schema(row)
 
 
+def _frrk8s_external_hold(row: Appliance) -> bool:
+    """#5702 — has a switch to a release without ``frrk8s.external`` been
+    accepted for this node and not yet rebooted into? Covers the single-node
+    rollback (marker the route left), the per-appliance Boot once /
+    set-default intents still pending, and a set-default that already landed
+    in grub but not yet rebooted (``frrk8s_hold_boot_id``)."""
+    if frrk8s_hold_active() or row.frrk8s_hold_boot_id:
+        return True
+    for slot in (row.desired_default_slot, row.desired_next_boot_slot):
+        if slot and slot != row.current_slot:
+            version = row.slot_a_version if slot == "slot_a" else row.slot_b_version
+            if release_lacks_frrk8s_external(version):
+                return True
+    return False
+
+
 @router.post(
     "/appliances/{appliance_id}/set-default-slot",
     response_model=ApplianceRow,
@@ -8579,6 +8623,12 @@ async def schedule_appliance_set_default_slot(
     _check_appliance_slot_action_allowed(row)
     schema_check = await _schema_check_for_slot(db, row, body)
     row.desired_default_slot = body.slot
+    # #5702 — pointing the default somewhere else retires a hold left by an
+    # earlier, unrebooted switch, whether the column one left by a set-default
+    # or the marker file left by ``slot-upgrade/rollback``; the heartbeat
+    # re-arms the column if this one needs it.
+    row.frrk8s_hold_boot_id = None
+    set_frrk8s_hold(False)
     db.add(
         AuditLog(
             user_id=current_user.id,

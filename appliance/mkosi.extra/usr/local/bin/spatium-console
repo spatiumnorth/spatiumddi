@@ -365,18 +365,23 @@ def role_label(role: str) -> str:
 
 
 _CLUSTER_JOIN_STATE_FILE = Path("/var/lib/spatiumddi/release-state/cluster-join.state")
+# How the runner's reason starts when it refused a leave: nothing was reset
+# and the node is still a member (#5632). Mirrors
+# ``appliance_state._CLUSTER_LEAVE_REFUSED_PREFIX`` — keep in sync.
+_LEAVE_REFUSED_DASH = "leave refused: "
 
 
-def cluster_join_state() -> str | None:
+def cluster_join_state() -> tuple[str | None, str]:
     """Read the host cluster-join runner's ``.state`` sidecar
     (``state<TAB>reason``). Returns the state — joining / ready /
     leaving / left / failed — or None when the node has never
-    joined/left a control-plane cluster (#272)."""
+    joined/left a control-plane cluster (#272), and the reason."""
     try:
         raw = _CLUSTER_JOIN_STATE_FILE.read_text(encoding="utf-8").strip()
     except OSError:
-        return None
-    return raw.split("\t", 1)[0] or None if raw else None
+        return None, ""
+    state, _, reason = raw.partition("\t")
+    return state or None, reason
 
 
 def effective_role_label(role: str) -> str:
@@ -386,8 +391,8 @@ def effective_role_label(role: str) -> str:
     "Appliance — supervisor" — its install role-config still says
     appliance, but operationally it's now a control-plane/etcd node."""
     if role in ("appliance", "application"):
-        st = cluster_join_state()
-        if st == "ready":
+        st, reason = cluster_join_state()
+        if st == "ready" or (st == "failed" and reason.startswith(_LEAVE_REFUSED_DASH)):
             return "Control-plane member (promoted appliance)"
         if st == "joining":
             return "Appliance — joining control-plane cluster…"

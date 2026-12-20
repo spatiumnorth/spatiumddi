@@ -550,17 +550,18 @@ def shared_chart_write_refusal(member: bool | None = None) -> str | None:
     A formed cluster has ONE role chart, and every node's supervisor applies it
     whole. Only a control-plane member renders the values the cluster needs:
     the in-cluster api URL, and the agents other nodes serve kept on (#1439).
-    Membership on a promoted appliance is its join state reading ``ready``
+    Membership on a promoted appliance is the host runner's last word
     (:func:`appliance_state.is_control_plane_member`), so a node whose join or
-    leave is in flight (``joining`` / ``leaving``), whose leave was refused
-    (``failed``, still a member) or whose verdict was consumed reads as a
-    non-member while its kubeapi is still the cluster's. Its render then turns
-    every agent off and points them at the external URL, and the helm upgrade
-    deleted dns-bind9 and dhcp-kea on every node: a 3 -> 1 demote lost DNS for
-    about four minutes, until the seed's watchdog wrote the chart again.
+    leave is in flight (``joining`` / ``leaving``), or whose join failed after
+    it reached the cluster's etcd (#1052), reads as a non-member while its
+    kubeapi is the cluster's. Its render then turns every agent off and points
+    them at the external URL, and the helm upgrade deleted dns-bind9 and
+    dhcp-kea on every node: a 3 -> 1 demote lost DNS for about four minutes,
+    until the seed's watchdog wrote the chart again.
 
-    So a member (the seed, or any promoted member reading ``ready``, which keeps
-    the chart applied if the seed is gone) always may. A non-member may only
+    So a member (the seed, or any promoted member, which keeps the chart
+    applied if the seed is gone) always may. One whose leave was refused is
+    still a member, and renders a member's chart (#5632). A non-member may only
     when it is alone in its k3s, because then the chart is its own: an
     appliance never promoted, one whose leave finished (its fresh standalone
     cluster), or one a failed join rolled back. Not knowing whether another
@@ -890,7 +891,11 @@ def desired_role_set(profiles: list[str]) -> set[str]:
       * the fixed per-variant set (#272 Phase 7b) — full-stack and
         frontend-core always assert ``control-plane``;
       * ``control-plane`` for an ``appliance``-variant node promoted into the
-        control-plane cluster (#277), keyed off the join-state sidecar.
+        control-plane cluster (#277), by the one definition of membership
+        (:func:`appliance_state.is_control_plane_member`). This read the join
+        state on its own, for ``ready`` alone, so a member whose leave was
+        refused lost the label for good, and a Postgres instance whose volume
+        is on that node could never be placed again (#5632).
 
     This used to exist twice, and only one copy had the last two terms.
     ``reconcile_node_labels`` unioned all three; ``apply_role_assignment``
@@ -913,8 +918,7 @@ def desired_role_set(profiles: list[str]) -> set[str]:
     variant = appliance_state.detect_appliance_variant()
     if variant is not None:
         roles |= set(_VARIANT_FIXED_ROLES.get(variant, frozenset()))
-    join_state, _ = appliance_state.read_cluster_join_state()
-    if join_state == "ready":
+    if appliance_state.is_control_plane_member():
         roles.add("control-plane")
     return roles
 

@@ -2788,6 +2788,14 @@ export interface AppUser {
   /** #1355 — the flag OR a wildcard role; resetting such an account's
    *  password needs the caller's step-up. */
   is_effective_superadmin?: boolean;
+  /** Live API tokens the account holds (#1359); absent when unknown. */
+  api_token_count?: number | null;
+}
+
+/** What a password change / reset / revoke did to API tokens (#1359). */
+export interface ApiTokenOutcome {
+  api_tokens_revoked: number;
+  api_token_count: number;
 }
 
 /** #1355 — the caller's own step-up on actions that mint a credential:
@@ -2826,20 +2834,34 @@ export const usersApi = {
     > &
       StepUp,
   ) => api.put<AppUser>(`/users/${id}`, data).then((r) => r.data),
-  resetPassword: (id: string, newPassword: string, stepUp: StepUp = {}) =>
-    api.post(`/users/${id}/reset-password`, {
-      new_password: newPassword,
-      ...stepUp,
-    }),
+  resetPassword: (
+    id: string,
+    newPassword: string,
+    stepUp: StepUp = {},
+    revokeApiTokens = false,
+  ) =>
+    api
+      .post<ApiTokenOutcome>(`/users/${id}/reset-password`, {
+        new_password: newPassword,
+        ...stepUp,
+        revoke_api_tokens: revokeApiTokens,
+      })
+      .then((r) => r.data),
+  /** Revoke every API token the user holds (#1359). Superadmin. */
+  revokeApiTokens: (id: string) =>
+    api
+      .post<ApiTokenOutcome>(`/users/${id}/revoke-api-tokens`)
+      .then((r) => r.data),
   /** Clear lockout state on a user account (issue #71). */
   unlock: (id: string) => api.post(`/users/${id}/unlock`),
   /** Link an external account to its provider (#1235). Clears the stored
    *  external id; the next sign-in through that provider with the
    *  account's username claims it. */
-  linkProvider: (id: string, authProviderId: string) =>
+  linkProvider: (id: string, authProviderId: string, revokeApiTokens = false) =>
     api
       .post<AppUser>(`/users/${id}/link-provider`, {
         auth_provider_id: authProviderId,
+        revoke_api_tokens: revokeApiTokens,
       })
       .then((r) => r.data),
   delete: (id: string) => api.delete(`/users/${id}`),
@@ -6983,8 +7005,17 @@ export interface DNSScheduledChangeCreate {
     record_type: string;
     value: string;
     ttl?: number | null;
+    priority?: number;
+    weight?: number;
+    port?: number;
   };
-  changes?: { value?: string; ttl?: number | null };
+  changes?: {
+    value?: string;
+    ttl?: number | null;
+    priority?: number;
+    weight?: number;
+    port?: number;
+  };
 }
 
 export interface DNSRecord {
@@ -10671,9 +10702,13 @@ export const dhcpApi = {
   deleteLease: (serverId: string, leaseId: string) =>
     api.delete(`/dhcp/servers/${serverId}/leases/${leaseId}`),
   // Fleet-wide exact-IP lease lookup (the IPAM row → lease hop, #1287).
-  findLeasesByIp: (ip: string) =>
+  // ``mac`` narrows it to the row's own device: two IP spaces can hold one
+  // range with an active lease at the same address in each (#5688).
+  findLeasesByIp: (ip: string, mac?: string | null) =>
     api
-      .get<Page<DHCPLease>>("/dhcp/leases", { params: { ip, page_size: 20 } })
+      .get<Page<DHCPLease>>("/dhcp/leases", {
+        params: { ip, page_size: 20, ...(mac ? { mac } : {}) },
+      })
       .then((r) => r.data),
   // Re-provision a dynamic lease onto a static address (#1287). Preview is
   // read-only; commit re-validates everything and is SuperAdmin-only.
@@ -11640,11 +11675,18 @@ export const authApi = {
         { withCredentials: true, signal },
       )
       .then((r) => r.data),
-  changePassword: (currentPassword: string, newPassword: string) =>
-    api.post("/auth/change-password", {
-      current_password: currentPassword,
-      new_password: newPassword,
-    }),
+  changePassword: (
+    currentPassword: string,
+    newPassword: string,
+    revokeApiTokens = false,
+  ) =>
+    api
+      .post<ApiTokenOutcome>("/auth/change-password", {
+        current_password: currentPassword,
+        new_password: newPassword,
+        revoke_api_tokens: revokeApiTokens,
+      })
+      .then((r) => r.data),
   me: () =>
     api
       .get<{
@@ -12393,6 +12435,11 @@ export const apiTokensApi = {
   update: (id: string, body: ApiTokenUpdate) =>
     api.patch<ApiToken>(`/api-tokens/${id}`, body).then((r) => r.data),
   delete: (id: string) => api.delete(`/api-tokens/${id}`),
+  /** Revoke every token the caller owns (#1359). */
+  revokeAll: () =>
+    api
+      .post<{ api_tokens_revoked: number }>("/api-tokens/revoke-all")
+      .then((r) => r.data),
 };
 
 // ── Alerts ─────────────────────────────────────────────────────────────────────
@@ -24388,6 +24435,8 @@ export const subnetHoldsApi = {
     status?: string;
     expired?: boolean;
     expiring_within_days?: number;
+    limit?: number;
+    offset?: number;
   }) => api.get<SubnetHold[]>("/ipam/holds", { params }).then((r) => r.data),
   create: (data: SubnetHoldCreate) =>
     api.post<SubnetHold>("/ipam/holds", data).then((r) => r.data),
