@@ -243,44 +243,49 @@ while IFS= read -r line; do
         sha256=*)              EXPECTED_SHA256=${line#sha256=} ;;
         insecure-tls)          INSECURE=1 ;;
         checksum=*)            CHECKSUM_SRC=${line#checksum=} ;;
-        https://*|http://*|/*) CHECKSUM_SRC=$line ;;   # legacy bare line 2
+        https://*|http://*|/*|file:///*) CHECKSUM_SRC=$line ;;   # legacy bare line 2
         *) echo "  WARN: ignoring unrecognised trigger line: $line" ;;
     esac
 done < <(tail -n +2 "$TRIGGER")
 
+# Every refusal below goes through fail(): it writes the ``failed`` state and
+# the reason the supervisor ships on its heartbeat. They used to rename the
+# trigger and exit with no state written, so Fleet kept showing ``ready`` with
+# the wanted version set and nothing ever followed (the supervisor fires a
+# given URL once) (#5724).
 if [ -z "$IMAGE_SRC" ]; then
-    echo "  ERROR: trigger file empty, aborting"
-    mv -T "$TRIGGER" "${TRIGGER}.invalid.$(date +%s)"
-    exit 1
+    fail "trigger file empty, nothing to upgrade to"
 fi
+
+# ``file:///abs/path`` is the documented form for an image already on the node
+# (docs/deployment/APPLIANCE.md); the runner works with the absolute path. Only
+# the empty-authority form is accepted: ``file://host/x`` names a host this
+# runner cannot read from, and ``file:/x`` / ``file://x`` are not file URLs.
+# The API applies the same rule (slot_image_target.slot_image_url_problem).
+file_url_to_path() {  # $1 = src; prints the path for file:///abs, else $1 unchanged
+    case "$1" in
+        [Ff][Ii][Ll][Ee]:///*) printf '%s' "${1#???????}" ;;
+        *) printf '%s' "$1" ;;
+    esac
+}
+IMAGE_SRC=$(file_url_to_path "$IMAGE_SRC")
+[ -z "$CHECKSUM_SRC" ] || CHECKSUM_SRC=$(file_url_to_path "$CHECKSUM_SRC")
 
 # Reject anything that doesn't look like a URL or absolute path — basic
 # guard against shell metachars.
 case "$IMAGE_SRC" in
     https://*|http://*|/*)  ;;
-    *)
-        echo "  ERROR: image src must be http(s):// or absolute path: $IMAGE_SRC"
-        mv -T "$TRIGGER" "${TRIGGER}.invalid.$(date +%s)"
-        exit 1
-        ;;
+    *)  fail "image src must be https://, http://, file:///absolute/path or an absolute path: $IMAGE_SRC" ;;
 esac
 if [ -n "$CHECKSUM_SRC" ]; then
     case "$CHECKSUM_SRC" in
         https://*|http://*|/*)  ;;
-        *)
-            echo "  ERROR: checksum src must be http(s):// or absolute path: $CHECKSUM_SRC"
-            mv -T "$TRIGGER" "${TRIGGER}.invalid.$(date +%s)"
-            exit 1
-            ;;
+        *)  fail "checksum src must be https://, http://, file:///absolute/path or an absolute path: $CHECKSUM_SRC" ;;
     esac
 fi
 if [ -n "$EXPECTED_SHA256" ]; then
     case "$EXPECTED_SHA256" in
-        *[!0-9a-fA-F]*)
-            echo "  ERROR: sha256 directive is not hex: $EXPECTED_SHA256"
-            mv -T "$TRIGGER" "${TRIGGER}.invalid.$(date +%s)"
-            exit 1
-            ;;
+        *[!0-9a-fA-F]*)  fail "sha256 directive is not hex: $EXPECTED_SHA256" ;;
     esac
 fi
 
@@ -296,11 +301,7 @@ echo
 # slot now rejects ``--insecure`` without ``--expected-sha256`` (exit 2);
 # catch it here with a clear message instead of a cryptic argparse abort.
 if [ -n "$INSECURE" ] && [ -z "$EXPECTED_SHA256" ]; then
-    echo "  ERROR: insecure-tls requires an out-of-band 'sha256=<hex>'"
-    echo "         directive — a 'checksum=' sidecar over the same"
-    echo "         unverified channel provides no real protection."
-    mv -T "$TRIGGER" "${TRIGGER}.invalid.$(date +%s)"
-    exit 1
+    fail "insecure-tls requires an out-of-band 'sha256=<hex>' directive — a 'checksum=' sidecar over the same unverified channel provides no real protection"
 fi
 
 # Mark trigger as in-flight so the UI can show "applying" state. We

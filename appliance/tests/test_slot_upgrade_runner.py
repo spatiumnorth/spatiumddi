@@ -22,10 +22,13 @@ No database, no Docker, no appliance ISO required.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import time
 from pathlib import Path
+
+import pytest
 
 RUNNER = (
     Path(__file__).parent.parent
@@ -322,3 +325,77 @@ def test_exit_trap_is_armed_before_the_in_flight_stamp() -> None:
     text = RUNNER.read_text(encoding="utf-8")
     body = text[text.index('if [ ! -f "$TRIGGER" ]; then') :]
     assert body.index("trap on_exit EXIT") < body.index("\nmark_inflight")
+
+
+# --- #5724: the documented file:// form, and refusals that say so -----------
+
+ROLLBACK_RUNNER = RUNNER.with_name("spatiumddi-slot-rollback")
+
+
+def _run_with_trigger(tmp_path: Path, trigger_text: str, stub_body: str = "exit 0") -> None:
+    stub = _write_stub(tmp_path, stub_body)
+    (tmp_path / "slot-upgrade-pending").write_text(trigger_text, encoding="utf-8")
+    subprocess.run(
+        ["bash", str(RUNNER)], env=_env(tmp_path, stub), capture_output=True, timeout=30
+    )
+
+
+def test_file_url_is_handed_to_apply_as_an_absolute_path(tmp_path: Path) -> None:
+    argv = tmp_path / "argv"
+    _run_with_trigger(
+        tmp_path,
+        "file:///var/lib/spatiumddi/img.raw.xz\nchecksum=file:///var/lib/x.sha256\n",
+        f'echo "$@" >> {argv}; exit 0',
+    )
+    assert _state(tmp_path).startswith("done ")
+    first = argv.read_text(encoding="utf-8").splitlines()[0]
+    assert first.startswith("apply /var/lib/spatiumddi/img.raw.xz ")
+    assert "--checksum /var/lib/x.sha256" in first
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        "file://host/var/lib/img.raw.xz",
+        "file://img.raw.xz",
+        "file:/var/lib/img.raw.xz",
+        "relative/img.raw.xz",
+        "ftp://h/img.raw.xz",
+    ],
+)
+def test_refused_image_source_is_reported_failed_with_the_reason(
+    tmp_path: Path, src: str
+) -> None:
+    """An early refusal used to leave no state at all, so Fleet kept saying
+    ``ready`` and nothing followed (#5724)."""
+    _run_with_trigger(tmp_path, src + "\n")
+    assert _state(tmp_path).startswith("failed ")
+    prog = json.loads((tmp_path / "slot-upgrade.progress").read_text(encoding="utf-8"))
+    assert prog["step"] == "failed"
+    assert "image src must be" in prog["detail"]
+    assert not (tmp_path / "slot-upgrade-pending").exists()
+
+
+def test_other_early_refusals_are_reported_failed(tmp_path: Path) -> None:
+    _run_with_trigger(tmp_path, "https://h/i.raw.xz\nsha256=nothex\n")
+    assert _state(tmp_path).startswith("failed ")
+    (tmp_path / "slot-upgrade-pending.state").unlink()
+    _run_with_trigger(tmp_path, "https://h/i.raw.xz\ninsecure-tls\n")
+    assert _state(tmp_path).startswith("failed ")
+
+
+def test_rollback_refusal_is_reported_failed(tmp_path: Path) -> None:
+    trig = tmp_path / "slot-rollback-pending"
+    trig.write_text("slot_z\n", encoding="utf-8")
+    subprocess.run(
+        ["bash", str(ROLLBACK_RUNNER)],
+        env={
+            **os.environ,
+            "SPATIUM_SLOT_ROLLBACK_TRIGGER": str(trig),
+            "SPATIUM_SLOT_LOG_DIR": str(tmp_path / "log"),
+        },
+        capture_output=True,
+        timeout=30,
+    )
+    state = tmp_path / "slot-rollback-pending.state"
+    assert state.read_text(encoding="utf-8").startswith("failed ")

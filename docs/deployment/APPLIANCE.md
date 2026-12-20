@@ -4302,8 +4302,9 @@ ran without swap.
 2. **URL** (connected install). Operator pastes the GitHub release
    asset URL — same `https://github.com/.../spatiumddi-appliance-
    slot-amd64.raw.xz` shape the per-box flow uses. Each node fetches
-   independently. The URL must start with `https://` (or `file://`, for an
-   image already placed on every node): the supervisor refuses any other
+   independently. The URL must start with `https://` (or `file:///absolute/path`,
+   for an image already placed on every node; a `file://` address with a host
+   part is refused): the supervisor refuses any other
    scheme, cleartext `http://` included, so Plan — and the per-box
    schedule — answer 422 for one rather than letting each node's stage step
    wait out its timeout for a download that never starts (#1752).

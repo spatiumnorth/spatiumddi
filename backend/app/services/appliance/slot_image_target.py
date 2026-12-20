@@ -136,7 +136,8 @@ def slot_image_url_problem(url: str) -> str | None:
     """Why the supervisor would refuse ``url``, or None when it would accept it.
 
     Mirrors the supervisor's own test exactly: the stripped, fragment-less URL
-    must START with ``https://`` or ``file://`` (case-insensitive). A parse of
+    must START with ``https://`` or ``file://`` (case-insensitive), and a
+    ``file://`` URL must be ``file:///absolute/path``. A parse of
     the scheme is not the same test — ``file:/x`` parses as scheme ``file``
     and the supervisor still refuses it.
     """
@@ -150,6 +151,10 @@ def slot_image_url_problem(url: str) -> str | None:
             "appliances refuse any other OS-image fetch, including cleartext http://, "
             "so the upgrade would wait for a download that never starts"
         )
+    if lowered.startswith("file://") and not fetch_url[len("file://") :].startswith("/"):
+        # The node's runner reads ``file:///absolute/path`` only (#5724): a
+        # ``file://host/x`` or ``file://x`` has no path it could open.
+        return "slot image file URL must be file:///absolute/path (no host part)"
     if lowered.startswith("https://"):
         from urllib.parse import urlsplit  # noqa: PLC0415
 
