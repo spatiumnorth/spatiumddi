@@ -20,6 +20,9 @@ After=local-fs.target
 # sockets.target, which is After=ssh.socket: a cycle systemd breaks at
 # every boot by deleting a job (#5718). So opt out of basic.target.
 DefaultDependencies=no
+# Without the defaults, stop with the rest of the system by hand:
+Conflicts=shutdown.target
+Before=shutdown.target
 
 [Service]
 Type=oneshot

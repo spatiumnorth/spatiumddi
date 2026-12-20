@@ -12,11 +12,11 @@ the host keys.
 
 from __future__ import annotations
 
-import configparser
-import io
 from pathlib import Path
 
-UNIT_DIR = Path(__file__).resolve().parents[1] / "mkosi.extra" / "etc" / "systemd" / "system"
+UNIT_DIR = (
+    Path(__file__).resolve().parents[1] / "mkosi.extra" / "etc" / "systemd" / "system"
+)
 
 # Distro-provided edges (a -> b means "a starts before b").
 FIXED = {
@@ -27,16 +27,23 @@ FIXED = {
 
 
 def _parse(path: Path) -> dict[str, list[str]]:
-    cp = configparser.RawConfigParser(strict=False)
-    cp.optionxform = str
-    text = "\n".join(
-        ln for ln in path.read_text().splitlines() if not ln.lstrip().startswith("#")
-    )
-    cp.read_file(io.StringIO(text))
+    """[Unit] keys -> every value, repeated keys accumulated.
+
+    Not configparser: it keeps only the LAST of a repeated key, and these
+    units repeat After=/Before= lines.
+    """
     out: dict[str, list[str]] = {}
-    if cp.has_section("Unit"):
-        for k, v in cp.items("Unit"):
-            out.setdefault(k, []).extend(v.split())
+    in_unit = False
+    for raw in path.read_text().splitlines():
+        ln = raw.strip()
+        if not ln or ln.startswith(("#", ";")):
+            continue
+        if ln.startswith("["):
+            in_unit = ln == "[Unit]"
+            continue
+        if in_unit and "=" in ln:
+            k, v = ln.split("=", 1)
+            out.setdefault(k.strip(), []).extend(v.split())
     return out
 
 
@@ -97,3 +104,12 @@ def test_hostkeys_still_ordered_before_sshd() -> None:
     u = _parse(UNIT_DIR / "spatium-ssh-hostkeys.service")
     assert "ssh.socket" in u["Before"] and "ssh.service" in u["Before"]
     assert "spatium-live-bootstrap.service" in u["After"]
+
+
+def test_hostkey_units_stop_at_shutdown() -> None:
+    # DefaultDependencies=no also drops the implicit shutdown ordering;
+    # without these a oneshot RemainAfterExit unit is never stopped cleanly.
+    for name in ("spatium-ssh-hostkeys.service", "spatium-live-bootstrap.service"):
+        u = _parse(UNIT_DIR / name)
+        assert "shutdown.target" in u.get("Conflicts", []), name
+        assert "shutdown.target" in u.get("Before", []), name

@@ -11,6 +11,9 @@ Description=Generate SSH host keys if none exist (GHSA-vvh9-6gfw-wphp)
 # DefaultDependencies=no: ordered Before=ssh.socket, so it must not be
 # After=basic.target (basic.target <- sockets.target <- ssh.socket) (#5718).
 DefaultDependencies=no
+# Without the defaults, stop with the rest of the system by hand:
+Conflicts=shutdown.target
+Before=shutdown.target
 After=local-fs.target spatium-etc-render.service spatium-live-bootstrap.service
 Before=ssh.service sshd.service ssh.socket spatium-install.service
 ConditionPathExistsGlob=!/etc/ssh/ssh_host_*_key
