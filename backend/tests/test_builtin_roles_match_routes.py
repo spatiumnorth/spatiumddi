@@ -186,6 +186,13 @@ OPEN_DNS_DHCP_WRITES: frozenset[tuple[str, str]] = frozenset(
     }
     | {
         ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/records/bulk-delete"),
+        # #4830 — record changes held until a set time.
+        ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/scheduled-changes"),
+        ("PUT", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/scheduled-changes/{{change_id}}"),
+        (
+            "POST",
+            f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/scheduled-changes/{{change_id}}/cancel",
+        ),
         ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/apply-template"),
         ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/apply-template/preview"),
         ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/delegate-from-parent"),
@@ -193,6 +200,10 @@ OPEN_DNS_DHCP_WRITES: frozenset[tuple[str, str]] = frozenset(
         ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/import/spreadsheet/preview"),
         ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/sync-with-server"),
         ("POST", f"{_DNS}/tools/propagation-check"),
+        # #4736: an on-demand delegation check of one zone, like
+        # sync-with-server; it reaches the public DNS only when the
+        # superadmin-only dns_delegation_public_lookup_enabled is on.
+        ("POST", f"{_DNS}/groups/{{group_id}}/zones/{{zone_id}}/delegation-health/check"),
     }
 )
 

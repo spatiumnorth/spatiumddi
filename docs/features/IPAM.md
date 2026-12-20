@@ -31,6 +31,42 @@ The IPAM module is the core of SpatiumDDI. It manages the hierarchy of IP space 
 - Subnets cannot overlap within the same IP Space
 - Subnets in *different* IP Spaces **may** overlap (VRF semantics) — but overlapping spaces must use **disjoint DHCP and DNS server groups**: one Kea server cannot serve two same-prefix subnets, and one DNS group cannot hold two same-name reverse zones. Enforced per #844 (scope create/activate `409`; reverse-zone attach refused)
 
+### Subnet Holds (#4492)
+
+A **hold** sets a CIDR aside for a future project, with a reason, an optional
+owner (user, group, customer) and an optional expiry. It is its own row, not a
+`reserved` subnet, so it creates no gateway, placeholder addresses, reverse
+zone or DHCP scope.
+
+- **What a hold blocks.** Every path that gives a subnet a CIDR refuses an
+  overlap with an *active* hold with `409`: create, trash restore,
+  allocate-next-subnet, resize (preview lists it as a `subnet_hold`
+  conflict), split and merge. Allocate-next-subnet without a `network` skips
+  held CIDRs and carves the next free one. Split and merge cannot normally
+  reach a hold (their CIDRs are inside or exactly the union of existing
+  subnets, which a hold cannot overlap); the check covers a hold that predates
+  the guard.
+- **Expiry.** An expired hold keeps holding and is flagged `expired`. Nothing
+  frees it automatically: release it, convert it, or extend `expires_at`.
+- **Convert.** `POST /api/v1/ipam/holds/{id}/convert` ends the hold and runs
+  the normal subnet create, so templates, gateway, placeholders and
+  inheritance apply. If create refuses, the hold stays active.
+- **UI.** The block detail view has a **Holds** panel listing every active hold that
+  overlaps the block (including ones made on another block) with Edit, Convert to subnet and Release (confirmed) actions.
+- **API.** `GET/POST /api/v1/ipam/holds`, `GET/PUT /{id}`, `POST /{id}/release`,
+  `POST /{id}/convert`. Permissions are `read` / `write` on `subnet`; every
+  mutation is audited. The copilot has `find_subnet_holds`,
+  `count_subnet_holds` and `propose_subnet_hold`.
+- **Alert.** The `subnet_hold_expiring` rule (a rule you add under Administration →
+  Notifications → Alerts, threshold in days, default 30; none exists until you
+  add one) fires per active hold whose `expires_at` is inside the
+  window, escalating as it nears; a hold already past its expiry is critical.
+  It resolves when the hold is released, converted or extended.
+
+Not yet: self-service requests for a hold through the request portal, an
+option to free expired holds automatically, and showing held CIDRs in the
+free-space band and treemap.
+
 ---
 
 ## 2. IP Block & Subnet Tree UI
@@ -163,6 +199,10 @@ IPAddress
   tags: JSONB
   created_at, modified_at, created_by_user_id
 ```
+
+### Hostname case (#5335)
+
+An address's `hostname` (and a DHCP reservation's) keeps the case it was typed in: `Web-01` stays `Web-01` in the UI, the API, exports, the Kea reservation and a reservation pushed to Windows DHCP (a Windows poll that reports the name back in another case does not rewrite it). DNS names stay lowercase: DNS compares names without regard to case, so IPAM writes every name it derives from the hostname in lowercase, which covers the A / AAAA owner, the address's FQDN, the PTR target and a CNAME alias's target. Duplicate-name checks, the FQDN collision warning, DDNS name matching and the drift check all compare without regard to case, so `WEB-01` and `web-01` are one name, and renaming `web-01` to `WEB-01` changes the IPAM row only, with no DNS update. A record already published in another case (an integration mirror's name, which keeps its case when it is a legal host name) is left as it is. Hostnames learned from a DHCP client and from bulk-allocate templates are still folded to lowercase. The forward-record skip for the default gateway name matches the stored name exactly: `gateway` is skipped, `Gateway` is a name of its own and is published.
 
 ### Next Available IP Allocation
 
@@ -863,8 +903,8 @@ Import behavior:
 
 - Export a block, subnet, or entire space
 - Formats: CSV, JSON, Excel (`.xlsx`)
-- Includes: all subnet metadata + utilization + custom fields + IP address list (optional)
-- **What each format holds with "Include IP addresses" ticked (#2420):** JSON and XLSX carry the subnet metadata *and* the address list (XLSX as separate sheets); PDF keeps its subnet table and appends the addresses. **CSV is the address list only** (`subnet,address,status,hostname,fqdn,mac_address,duid,description,last_seen_at` + custom fields), the shape the address importer reads, so it round-trips. For subnet metadata in CSV, download it with the box unticked. The CSV follows the box, not whether the scope happens to hold addresses
+- Includes: all subnet metadata + utilization + tags + custom fields + IP address list (optional). Tags are JSON objects in JSON, and a compact JSON text cell in a `tags` column in CSV and XLSX; the import decodes it, so a round trip keeps them (#5381). A file without a `tags` column still imports. A custom field whose name is also a built-in column (`tags`, `status`, …) is written as `cf:<name>` in CSV and XLSX so both survive, and the import reads `cf:` columns as custom fields; a header that names a column twice is shown as an error in the preview and refused at commit (#5617). A subnets file whose tags cell is not a JSON object is reported in the preview (#5616). Block tags are exported (JSON, XLSX `blocks` sheet) but the import creates blocks implicitly, so it does not read them
+- **What each format holds with "Include IP addresses" ticked (#2420):** JSON and XLSX carry the subnet metadata *and* the address list (XLSX as separate sheets); PDF keeps its subnet table and appends the addresses. **CSV is the address list only** (`subnet,address,status,hostname,fqdn,mac_address,duid,description,icon,tags,last_seen_at` + custom fields), the shape the address importer reads, so it round-trips. For subnet metadata in CSV, download it with the box unticked. The CSV follows the box, not whether the scope happens to hold addresses
 
 ### DNS Zone Import / Export
 
@@ -1137,6 +1177,17 @@ enabled-gate + interval. Each sweep writes one summary audit row.
 - `IPBlock.utilization_percent` is the share of the block's **whole CIDR** in use (#2982). `total_ips` is the CIDR size (clamped to 2^63 - 1 for huge IPv6 blocks). `allocated_ips` rolls up every descendant subnet's `allocated_ips` **plus that subnet's non-usable addresses** — network and broadcast for IPv4 below /31, the network address for IPv6 below /127, nothing for /31, /32, /127 and /128 — each counted once even when a row already sits on it. So a /30 block holding one full /30 subnet reads 4 / 4, 100%, while the subnet itself reads 2 / 2. A block is clamped to its CIDR size and never reads over 100%. Both counters are rewritten on every write under the block and by the hourly `recount_ipam_utilization` sweep.
 - Alerts are configured in the notification system when utilization exceeds thresholds (default: warn at 80%, critical at 95%)
 
+### Capacity forecasting (issue #43)
+
+A subnet that is 60% full and growing is not the same as one that is 60% full and flat. The forecast fits a least-squares line through the last 30 days of the daily utilization snapshots (the Trend tab's data, #44) and extends it from the subnet's current utilization to 100%.
+
+- **Where it shows.** A "full in N d" caption beside the utilization bar in the block and space subnet tables, and a "Trends to 100% on YYYY-MM-DD at the current rate" line on the subnet's **Trend** tab. A subnet already at 100% and still growing reads "full now".
+- **When there is no forecast.** Snapshots on fewer than 14 days in the window (a new subnet, or the history has not built up; several snapshots on one day count once), a flat or falling trend, a projected date more than ten years out, or a prefix excluded from utilization (`utilization_max_prefix_ipv4` / `_ipv6`, so point-to-point and loopback subnets stay quiet). The subnet simply has no row; nothing is shown.
+- **History depth.** Snapshots are kept 90 days and the fit uses the latest 30, so a rule threshold above 90 days is an extrapolation from a short window. Treat a far-out date as a direction, not a promise.
+- **API.** `GET /api/v1/ipam/subnets/capacity-forecast` returns one row per subnet that has a forecast (`subnet_id`, `network`, `name`, `utilization_percent`, `slope_percent_per_day`, `sample_count`, `days_to_full`, `forecast_full_date`), soonest first. `subnet_id` (repeatable) narrows it and `max_days` keeps only subnets full within that many days. A user whose read grants name individual subnets gets the forecasts for those subnets only. It is a separate endpoint rather than a field on the subnet list so the regression runs once for the whole estate, in a single grouped query, instead of being attached to every subnet response.
+- **Alert rule.** `subnet_capacity_forecast` fires per subnet when the projected full date is within `threshold_days` (default 90). The severity is the rule's own, so a two-tier setup is two rules (for example 180 days as a warning and 90 days as critical). No rules are created for you.
+- **Copilot.** The `find_subnet_forecasts` tool lists the subnets projected to fill within N days.
+
 ---
 
 ## 10. Global search
@@ -1195,6 +1246,24 @@ milliseconds. Indexing it would mean creating an expression index when an
 operator flags a field searchable — worth doing, not yet done.
 
 ---
+
+## 13. Multi-tenancy (#4263)
+
+IP spaces may belong to a **tenant** (`ip_space.tenant_id`; blocks, subnets and
+addresses belong to the tenant of their space). For a tenant user every page and route in
+this document answers for the tenant's rows only: the IPAM tree, subnet and address
+lists and detail, address search, free space, the planner, import and export, utilization
+history, the stale-IP and hygiene reports and global search. Another tenant's rows are not
+hidden but absent, so counts and totals cover the tenant alone and an id outside it reads
+`404`. Two tenants may use the same CIDRs and the same space name.
+
+What a tenant user cannot do in phase 1: assign DNS or DHCP server groups to IPAM rows,
+use the NAT and IPAM template catalogues, the DNS-sync and reverse-zone routes, the
+effective DNS / DHCP views, discovery and WoL, or the vendor rollups (they join install-wide
+leases). Those routes answer `403`. Spaces and tenants are managed under Administration →
+Tenants (superadmin); the tenant is shown as a badge beside the space in the tree. See
+[AUTH.md](AUTH.md#tenants-and-tenant-users-4263) and
+[PERMISSIONS.md](../PERMISSIONS.md#tenant-users-4263).
 
 ## 11. UI Conventions
 

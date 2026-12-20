@@ -8,6 +8,8 @@ returns.
 
 * **Fortinet FortiGate** — *External Threat Feed* (External Connector) points
   at ``GET /api/v1/firewall-feeds/{id}/blocklist.txt?token=…``.
+* **F5 BIG-IP** — AFM IP Intelligence feed list (``?format=f5-afm``) or external
+  data group (``?format=f5-datagroup``), #5154.
 * **Cisco FTD/FMC** — *Security Intelligence* network feed (Phase 2).
 * **Check Point** — IOC / custom-intelligence feed (Phase 2).
 

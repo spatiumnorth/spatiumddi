@@ -18,7 +18,7 @@ import httpx
 import structlog
 from joserfc import jwt
 from joserfc._keys import KeySetSerialization
-from joserfc.errors import JoseError
+from joserfc.errors import ExpiredTokenError, InvalidClaimError, JoseError
 from joserfc.jwk import KeySet
 from joserfc.jwt import JWTClaimsRegistry
 
@@ -33,10 +33,30 @@ class OIDCServiceError(Exception):
     """Raised on discovery / token / verification failures."""
 
 
+class OIDCClockSkewError(OIDCServiceError):
+    """The ID token's ``exp`` / ``nbf`` / ``iat`` window does not contain this
+    host's clock. The token is still refused.
+
+    The token comes straight from the token endpoint, so a stale one is far
+    more likely to mean the two clocks disagree than a replay; it gets its own
+    login-error code so the operator is pointed at NTP rather than at the
+    provider configuration (#5539). The wording says the window does not match
+    this host's clock, not that the clock is certainly wrong.
+    """
+
+
+#: Time claims whose rejection means the two clocks disagree (#5539).
+_TIME_CLAIMS = frozenset({"exp", "nbf", "iat"})
+
 #: How far before a step-up flow started an ``auth_time`` may fall, for clock
 #: skew between this server and the IdP. A compliant IdP re-authenticates
 #: AFTER the flow starts, so this only has to cover skew.
 AUTH_TIME_LEEWAY_SECONDS = 30
+
+#: Clock skew tolerated on the ID token's ``iat`` / ``nbf`` / ``exp`` (#5519).
+#: Without it a token minted a moment "in the future" of an appliance whose
+#: clock trails the IdP's is refused. Kept small: ``exp`` is still enforced.
+ID_TOKEN_CLOCK_SKEW_SECONDS = 60
 
 
 def _require_fresh_auth_time(raw: Any, fresh_since: int, *, now: float | None = None) -> None:
@@ -231,11 +251,21 @@ async def exchange_code(
     try:
         token = jwt.decode(id_token, key_set)
         registry = JWTClaimsRegistry(
+            leeway=ID_TOKEN_CLOCK_SKEW_SECONDS,
             iss={"essential": True, "value": issuer},
             aud={"essential": True, "value": cfg.client_id},
         )
         registry.validate(token.claims)
     except JoseError as exc:
+        if isinstance(exc, ExpiredTokenError) or (
+            isinstance(exc, InvalidClaimError)
+            and exc.claim in _TIME_CLAIMS
+            # Not "must be a NumericDate": a malformed claim is not skew.
+            and ("future" in str(exc) or "not yet valid" in str(exc))
+        ):
+            raise OIDCClockSkewError(
+                f"ID token invalid (its time window does not match this host's clock): {exc}"
+            ) from exc
         raise OIDCServiceError(f"ID token invalid: {exc}") from exc
 
     claims = token.claims

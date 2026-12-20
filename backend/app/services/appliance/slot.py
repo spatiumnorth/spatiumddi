@@ -29,6 +29,7 @@ from typing import Literal
 import structlog
 
 from app.config import settings
+from app.core.versions import includes_release
 
 logger = structlog.get_logger(__name__)
 
@@ -45,6 +46,16 @@ _STATE_FILE = Path("/var/lib/spatiumddi-host/release-state/slot-upgrade-pending.
 _ROLLBACK_TRIGGER_FILE = Path("/var/lib/spatiumddi-host/release-state/slot-rollback-pending")
 _ROLLBACK_STATE_FILE = Path("/var/lib/spatiumddi-host/release-state/slot-rollback-pending.state")
 _UPDATE_LOG = Path("/var/log/spatiumddi-host/slot-upgrade.log")
+# #5702 — "a switch to a release older than the MetalLB ``frrk8s.external``
+# value was accepted during boot <id>". Written by the rollback route,
+# consumed (as a heartbeat flag) while that boot lasts; a reboot retires it
+# because the boot id changes.
+_FRRK8S_HOLD_FILE = Path("/var/lib/spatiumddi-host/release-state/slot-rollback-frrk8s-hold")
+_BOOT_ID_FILE = Path("/proc/sys/kernel/random/boot_id")
+# First build whose supervisor writes ``metallb.frrk8s.external`` (#4516).
+# ``-0`` sorts before every pre-release of 1.1.0 (``soak.N``, ``rc.N``), so
+# all of them count as carrying it.
+FRRK8S_EXTERNAL_SINCE = "1.1.0-0"
 
 # grubenv inside the api container — the host's /boot/efi/grub/grubenv
 # is bind-mounted at /boot/efi-host so we can read it without docker
@@ -473,6 +484,47 @@ def schedule_rollback(target_slot: SlotName | None = None) -> None:
     tmp.write_text(body, encoding="utf-8")
     tmp.replace(_ROLLBACK_TRIGGER_FILE)
     logger.info("appliance_slot_rollback_scheduled", target_slot=target_slot)
+
+
+def release_lacks_frrk8s_external(version: str | None) -> bool:
+    """True when ``version`` is KNOWN to predate ``metallb.frrk8s.external``.
+
+    A release whose supervisor never writes the key cannot overwrite the
+    ``external: true`` this release left in the HelmChartConfig, and its
+    MetalLB chart refuses that value (#5702). Unknown / unparseable versions
+    answer False: no hold on a guess."""
+    return includes_release(version, FRRK8S_EXTERNAL_SINCE) is False
+
+
+def _boot_id() -> str | None:
+    try:
+        return _BOOT_ID_FILE.read_text(encoding="utf-8").strip() or None
+    except OSError:
+        return None
+
+
+def set_frrk8s_hold(active: bool) -> None:
+    """Record (or clear) that a switch to a release without
+    ``frrk8s.external`` is pending on this boot (#5702). Idempotent; best
+    effort, because the rollback itself must not fail on it."""
+    try:
+        if not active:
+            _FRRK8S_HOLD_FILE.unlink(missing_ok=True)
+            return
+        boot = _boot_id()
+        if boot:
+            _FRRK8S_HOLD_FILE.write_text(boot + "\n", encoding="utf-8")
+    except OSError as exc:
+        logger.warning("appliance_slot_frrk8s_hold_write_failed", error=str(exc))
+
+
+def frrk8s_hold_active() -> bool:
+    """True while the boot that accepted such a switch is still running."""
+    try:
+        recorded = _FRRK8S_HOLD_FILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+    return bool(recorded) and recorded == _boot_id()
 
 
 def can_rollback() -> bool:

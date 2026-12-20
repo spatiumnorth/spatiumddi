@@ -174,3 +174,57 @@ def test_v6_deletion_marker_is_not_an_active_lease() -> None:
     ]
     row += ["h", "", "0", "", "", "", "0"]
     assert _parse_row_v6(row)["state"] == "expired"
+
+
+class _PollResp:
+    status_code = 200
+    headers: dict[str, str] = {}
+
+    def __init__(self, body: dict[str, Any]) -> None:
+        self._body = body
+
+    def json(self) -> dict[str, Any]:
+        return self._body
+
+
+class _PollClient(_FakeClient):
+    def __init__(self, body: dict[str, Any], posts: list[tuple[str, dict[str, Any]]]):
+        super().__init__(200, posts)
+        self._body = body
+
+    def get(self, url: str, headers: dict[str, str]) -> _PollResp:
+        return _PollResp(self._body)
+
+
+def test_bundle_op_is_acked_directly_after_apply_5627(
+    loop: SyncLoop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An ``apply_config`` op that rode in on a bundle is acked at once, not
+    left for the heartbeat: the long-poll answers immediately while an op is
+    pending, so a slow ack made the agent re-apply the same bundle every
+    second (#5627)."""
+    posts: list[tuple[str, dict[str, Any]]] = []
+    body = {
+        "etag": "e1",
+        "bundle": {},
+        "pending_ops": [
+            {"op_id": "d", "op_type": "apply_config", "payload": {"etag": "e1"}}
+        ],
+    }
+    monkeypatch.setattr(loop, "_client", lambda: _PollClient(body, posts))
+    monkeypatch.setattr(loop, "_apply_with_revert", lambda bundle, etag: True)
+    monkeypatch.setattr(sync_mod, "save_config", lambda *a, **k: None)
+
+    loop._poll_once()
+
+    assert posts == [("/api/v1/dhcp/agents/ops/d/ack", {"op_id": "d", "result": "ok"})]
+    assert loop.heartbeat.pending_acks == []
+
+
+def test_failed_direct_ack_falls_back_to_the_heartbeat_5627(
+    loop: SyncLoop, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    posts: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(loop, "_client", lambda: _FakeClient(503, posts))
+    loop._ack_op({"op_id": "e", "result": "ok"})
+    assert loop.heartbeat.pending_acks == [{"op_id": "e", "result": "ok"}]

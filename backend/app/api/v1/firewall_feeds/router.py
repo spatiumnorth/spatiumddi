@@ -31,6 +31,9 @@ from app.core.request_meta import get_trusted_client_ip
 from app.models.audit import AuditLog
 from app.models.firewall_feed import FIREWALL_FEED_KINDS, FirewallFeed
 from app.services.firewall_feeds.service import (
+    F5_CATEGORY_RE,
+    FEED_CONTENT_TYPES,
+    FeedFormat,
     feed_token,
     generate_feed_token,
     record_poll,
@@ -252,9 +255,15 @@ async def poll_blocklist(
     request: Request,
     db: DB,
     token: str | None = Query(default=None),
+    format: FeedFormat = Query(default="txt"),
+    category: str | None = Query(default=None),
 ) -> PlainTextResponse:
     """Serve the feed body to a polling firewall. Token via ``?token=`` or an
-    ``Authorization: Bearer`` header. No session — the token is the auth."""
+    ``Authorization: Bearer`` header. No session — the token is the auth.
+
+    ``?format=`` picks the file shape (#5154): ``txt`` (default — FortiGate /
+    Cisco SI), ``f5-afm`` (BIG-IP AFM IP-intelligence feed list, optional
+    ``?category=``) or ``f5-datagroup`` (BIG-IP external data group, type ip)."""
     f = await db.get(FirewallFeed, feed_id)
     if f is None or not f.enabled:
         # Uniform 404 whether the feed is missing or disabled — don't leak state.
@@ -268,13 +277,15 @@ async def poll_blocklist(
     if not verify_feed_token(f, presented):
         raise HTTPException(status_code=401, detail="invalid or missing token")
 
-    body = await render_blocklist(db, f)
+    if category is not None and not F5_CATEGORY_RE.fullmatch(category):
+        raise HTTPException(status_code=422, detail="category must be 1-64 of A-Z a-z 0-9 _ -")
+    body = await render_blocklist(db, f, format, category)
     # Provenance IP the operator sees for "who polled this feed" — use the
     # unspoofable X-Real-IP so a client can't forge last_polled_ip (#626).
     source_ip = get_trusted_client_ip(request)
     await record_poll(db, f, source_ip)
     await db.commit()
-    return PlainTextResponse(content=body, media_type="text/plain")
+    return PlainTextResponse(content=body, media_type=FEED_CONTENT_TYPES[format])
 
 
 __all__ = ["public_router", "router"]

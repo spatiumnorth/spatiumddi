@@ -8,6 +8,7 @@ pending_record_ops through the active driver. On 304 it just loops back.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import threading
 import time
@@ -70,24 +71,61 @@ log = structlog.get_logger(__name__)
 # (imported from ``instance``, shared with registration since #2219).
 
 
-def _touch_ready_marker(state_dir: Path) -> None:
-    """Stamp ``<state_dir>/.ready`` after the first successful sync (#296 A2).
+#: #5596 — how long the first stamp of a boot waits for the daemon to serve
+#: (BIND loading a large RPZ set). Past it the marker stays unstamped and the
+#: next successful sync tries again; the pod simply stays not-Ready meanwhile.
+READY_WAIT_SECONDS = float(os.environ.get("DNS_READY_WAIT_SECONDS", "300"))
 
-    The K8s DaemonSet readinessProbe execs a marker-file check + a light
-    daemon ping; the marker representing "I have synced at least once" plus
-    the hostPath bundle cache lets a pod that restarts into warm state be
-    Ready immediately. Idempotent — ``touch`` on an existing file is fine
-    and a no-op once stamped. Caller MUST only invoke after a successful
-    fetch + persist + driver-apply; a failed sync must not flip readiness
-    true. Best-effort: a marker write that races a filesystem error never
-    blocks the daemon — we just log and move on, and the next successful
-    apply retries.
-    """
+
+def clear_ready_marker(state_dir: Path) -> None:
+    """Remove ``<state_dir>/.ready`` at agent start (#5596).
+
+    The marker is this boot's claim, not the previous run's: on a hostPath
+    state dir a restarted pod used to inherit it and be Ready on any reply at
+    all, before this boot had applied anything. Mirrors the DHCP agent's."""
+    marker = state_dir / ".ready"
     try:
-        marker = state_dir / ".ready"
+        marker.unlink()
+    except FileNotFoundError:
+        pass  # never stamped, or already gone: nothing to take back
+    except OSError:
+        log.exception("ready_marker_clear_failed", path=str(marker))
+
+
+def _touch_ready_marker(
+    state_dir: Path,
+    driver: DriverBase | None = None,
+    wait_s: float | None = None,
+) -> bool:
+    """Stamp ``<state_dir>/.ready`` after this boot's first successful apply.
+
+    Returns True once the marker exists. The K8s readiness / startup probes
+    exec ``spatium-dns-ready``, which needs the marker AND a correct answer
+    from the daemon. Caller MUST only invoke after a successful
+    fetch + persist + driver-apply; a failed sync must not flip readiness
+    true. With a ``driver`` the stamp also waits (bounded, ``wait_s`` or
+    ``READY_WAIT_SECONDS``) for ``driver.wait_until_serving`` — for BIND that
+    is named having loaded its zones, RPZ policy zones included (#5596). When
+    that times out the marker is withheld and False is returned; the caller
+    keeps retrying (``SyncLoop.retry_ready_marker``), because a control plane
+    that is down sends no further apply to retry on. Once stamped this is a
+    no-op. A marker write that races a filesystem error is logged and reads
+    as not stamped.
+    """
+    marker = state_dir / ".ready"
+    if marker.exists():
+        return True
+    if driver is not None and not driver.wait_until_serving(
+        READY_WAIT_SECONDS if wait_s is None else wait_s
+    ):
+        log.warning("ready_marker_withheld_daemon_not_serving")
+        return False
+    try:
         marker.touch(exist_ok=True)
     except OSError:
-        log.exception("ready_marker_touch_failed", path=str(state_dir / ".ready"))
+        log.exception("ready_marker_touch_failed", path=str(marker))
+        return False
+    return True
 
 
 # #1854 — how often the DNSSEC state of signed zones is re-read between
@@ -270,6 +308,9 @@ class SyncLoop:
         self.cfg = cfg
         self.token_ref = token_ref
         self.driver = driver
+        self._ready_pending = False
+        self._fetch_lock = threading.Lock()
+        self._fetching = False
         self.heartbeat = heartbeat
         self._stop = threading.Event()
         self._current_etag: str | None = None
@@ -441,7 +482,7 @@ class SyncLoop:
             # the bundle we just successfully re-applied; the marker tells
             # the K8s readinessProbe this pod is ready to serve without
             # waiting for the next control-plane long-poll round-trip.
-            _touch_ready_marker(self.cfg.state_dir)
+            self._stamp_ready()
             self._dnssec_bundle = bundle
             self._arm_boot_report(bundle)
             log.info("dns_agent_bootstrap_from_cache", etag=etag)
@@ -915,7 +956,7 @@ class SyncLoop:
             error=truncate_error(str(exc)),
         )
         self.heartbeat.config_apply = self.apply_status
-        _touch_ready_marker(self.cfg.state_dir)
+        self._stamp_ready()
         log.warning(
             "bootstrap_from_last_known_good",
             failed_etag=failed_etag,
@@ -1006,6 +1047,37 @@ class SyncLoop:
 
     def stop(self) -> None:
         self._stop.set()
+
+    def _begin_fetch(self) -> bool:
+        """Mark the control-plane long-poll as started. False once a stop was
+        requested: no new fetch begins, so nothing new starts after the stop."""
+        with self._fetch_lock:
+            if self._stop.is_set():
+                return False
+            self._fetching = True
+            return True
+
+    def _end_fetch(self) -> None:
+        with self._fetch_lock:
+            self._fetching = False
+
+    def wait_quiescent(self, thread: threading.Thread, timeout_s: float) -> bool:
+        """Wait for the sync thread to be idle: parked in the long-poll (it holds
+        nothing), or gone. True when it is; False if ``timeout_s`` ran out while
+        it was still working (an apply that overran). Used by the supervisor's
+        exit so a SIGTERM never cuts a render, the directory swap or a cache
+        write in half (#5596)."""
+        deadline = time.monotonic() + timeout_s
+        while True:
+            with self._fetch_lock:
+                if self._fetching:
+                    return True
+            if not thread.is_alive():
+                return True
+            if time.monotonic() >= deadline:
+                log.warning("sync_still_applying_at_exit", waited_s=timeout_s)
+                return False
+            time.sleep(0.05)
 
     def _arm_boot_report(self, bundle: dict[str, Any]) -> None:
         """Queue the served-serial report for a bundle applied at startup.
@@ -1157,31 +1229,51 @@ class SyncLoop:
         if hold_etag:
             headers[OPS_ONLY_HEADER] = "1"
             fetch_kw["hold_etag"] = hold_etag
+        if not self._begin_fetch():
+            return  # a stop was requested: start nothing new
         try:
-            if self._boot_hold is not None and not self._current_etag:
-                # #2019 — nothing is serving while the cache is held, and with
-                # no If-None-Match the control plane answers at once rather
-                # than holding the long-poll, so a short timeout decides
-                # "unreachable" quickly and the fallback below can serve.
-                with self._client(timeout=BOOT_FETCH_TIMEOUT) as c:
-                    resp = get_config(c, headers, self.cfg.state_dir, **fetch_kw)
-            else:
-                with self._client() as c:
-                    resp = get_config(c, headers, self.cfg.state_dir, **fetch_kw)
-        # #2029 — OSError: the body is spooled to the state dir, and a full
-        # disk there fails this fetch exactly as an unreachable control plane
-        # does (the partial spool is already removed, the cache untouched)
-        # rather than ending the sync thread.
-        except (httpx.HTTPError, OSError) as e:
-            log.warning("sync_http_error", error=str(e))
-            self._boot_hold_fallback()
-            time.sleep(5.0)
+            try:
+                if self._boot_hold is not None and not self._current_etag:
+                    # #2019 — nothing is serving while the cache is held, and with
+                    # no If-None-Match the control plane answers at once rather
+                    # than holding the long-poll, so a short timeout decides
+                    # "unreachable" quickly and the fallback below can serve.
+                    with self._client(timeout=BOOT_FETCH_TIMEOUT) as c:
+                        resp = get_config(c, headers, self.cfg.state_dir, **fetch_kw)
+                else:
+                    with self._client() as c:
+                        resp = get_config(c, headers, self.cfg.state_dir, **fetch_kw)
+            # #2029 — OSError: the body is spooled to the state dir, and a full
+            # disk there fails this fetch exactly as an unreachable control plane
+            # does (the partial spool is already removed, the cache untouched)
+            # rather than ending the sync thread.
+            except (httpx.HTTPError, OSError) as e:
+                log.warning("sync_http_error", error=str(e))
+                # No longer in the long-poll: the fallback below applies a
+                # cached bundle, which the exit must wait for.
+                self._end_fetch()
+                self._boot_hold_fallback()
+                # Backing off holds nothing, like the long-poll: the exit need
+                # not wait for it.
+                with self._fetch_lock:
+                    self._fetching = True
+                time.sleep(5.0)
+                return
+        finally:
+            self._end_fetch()
+        if self._stop.is_set():
+            # Stopped while the long-poll was out: apply nothing new on the way
+            # out (the exit does not wait for it); drop a spooled body.
+            spool = getattr(resp, "_spool", None)
+            if spool is not None:
+                spool.unlink(missing_ok=True)
             return
 
         if resp.status_code == 304:
             self._draining = False
             if self._live_etag is not None and self._live_etag == self._current_etag:
                 self._confirm_live_bundle()
+            self._retry_released_zones()
             return
         if resp.status_code in (401, 404):
             # 401 = token expired/invalid. 404 = the server row was deleted
@@ -1371,7 +1463,7 @@ class SyncLoop:
                 note = getattr(self.driver, "note_record_op_applied", None)
                 if callable(note):
                     note(op)
-                self.heartbeat.pending_acks.append(_ack(op, "ok"))
+                self.heartbeat.queue_ack(_ack(op, "ok"))
                 log.info(
                     "record_op_applied",
                     op_id=op["op_id"],
@@ -1399,7 +1491,7 @@ class SyncLoop:
                     dnssec_states.append(result["dnssec_state"])
             except Exception as e:
                 log.exception("op_apply_failed", op_id=op.get("op_id"))
-                self.heartbeat.pending_acks.append(_ack(op, "error", str(e)))
+                self.heartbeat.queue_ack(_ack(op, "error", str(e)))
                 self.heartbeat.failed_ops_count += 1
                 failed_zones.add(_zone_key(op.get("zone_name")))
         self._draining = bool(pending_ops) or int(bundle.get("pending_ops_remaining") or 0) > 0
@@ -1485,7 +1577,23 @@ class SyncLoop:
         # both — or neither if the bundle had no work, which is still a
         # confirmed-in-sync state). A failed apply returns early above
         # so we never reach this point on error.
-        _touch_ready_marker(self.cfg.state_dir)
+        self._stamp_ready()
+
+    def _stamp_ready(self) -> None:
+        """Called after a successful apply: stamp, or remember to keep trying."""
+        self._ready_pending = not _touch_ready_marker(self.cfg.state_dir, self.driver)
+
+    def retry_ready_marker(self, wait_s: float = 1.0) -> None:
+        """Re-run the serving check while an applied boot is still unstamped (#5596).
+
+        Called from the supervisor's tick. The stamp used to be retried only by
+        the next successful apply, which never comes while the control plane is
+        down: a pod serving from its cache stayed NotReady for ever. Cheap when
+        there is nothing pending."""
+        if not self._ready_pending:
+            return
+        if _touch_ready_marker(self.cfg.state_dir, self.driver, wait_s):
+            self._ready_pending = False
 
     def _holds_live_body(self) -> bool:
         """True when ``current.json`` is the bundle this agent is serving, whole
@@ -1632,6 +1740,26 @@ class SyncLoop:
             # stayed up (``oom_watch.STABLE_SECONDS``).
             self.heartbeat.daemon_status = {"status": "ok"}
 
+    def _retry_released_zones(self) -> None:
+        """Re-apply once a zone the driver refused is gone from the daemon (#5460).
+
+        Technitium refuses a zone an operator made by hand and says to delete
+        it; that delete moves nothing in the bundle, so no 200 would follow.
+        Forgetting both etags makes the next poll fetch and apply it again.
+        """
+        hook = getattr(getattr(self, "driver", None), "released_foreign_zones", None)
+        if not callable(hook):
+            return
+        try:
+            released = hook()
+        except Exception as exc:  # a failed probe must not end the poll loop
+            log.warning("sync_released_zone_probe_failed", error=str(exc))
+            return
+        if released:
+            log.info("sync_refused_zone_released", zones=list(released)[:10])
+            self._current_etag = None
+            self._current_structural_etag = None
+
     def _applied_fingerprint(self, bundle: dict[str, Any]) -> str | None:
         """The structural etag to record for a bundle the driver just applied.
 
@@ -1715,7 +1843,7 @@ class SyncLoop:
         """
         ops = [op for op in bundle.get("pending_record_ops") or [] if op.get("op_id")]
         for op in ops:
-            self.heartbeat.pending_acks.append(_ack(op, "error", f"not applied: {reason}"))
+            self.heartbeat.queue_ack(_ack(op, "error", f"not applied: {reason}"))
         if ops:
             log.warning("record_ops_returned_unapplied", count=len(ops), reason=reason)
 

@@ -40,7 +40,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from sqlalchemy import func, or_, select, text, update
+from sqlalchemy import and_, func, or_, select, text, update
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -69,6 +69,7 @@ from app.models.network_service import NetworkService, NetworkServiceResource
 from app.models.overlay import OverlayNetwork
 from app.models.ownership import Site
 from app.models.settings import PlatformSettings
+from app.models.subnet_hold import SubnetHold
 from app.models.tls_cert import (
     STATE_MISMATCH,
     STATE_UNREACHABLE,
@@ -515,6 +516,20 @@ _POSTGRES_INSTANCE_RULE_NAME = "PostgreSQL instance not Ready or not streaming"
 # segment for retirement and forgot" failure mode.
 RULE_TYPE_DECOM_EXPIRING = "decom_expiring"
 
+# Issue #43 — capacity forecasting. Subject = subnet. Fires when the
+# least-squares trend of a subnet's daily utilisation history projects it to
+# reach 100 % within ``threshold_days`` (default 90). Severity is the rule's
+# own, so the two-tier "180 d warning / 90 d critical" setup is two rules.
+RULE_TYPE_SUBNET_CAPACITY_FORECAST = "subnet_capacity_forecast"
+_CAPACITY_FORECAST_DEFAULT_DAYS = 90
+# Issue #4492 — a CIDR held for a future project. Subject = subnet_hold. Fires
+# when an *active* hold's ``expires_at`` falls within ``threshold_days``
+# (default 30), with the same escalation as the other ``*_expiring`` rules; a
+# hold already past its expiry (it keeps holding until an operator releases or
+# converts it) is critical. Resolves when the hold is released, converted or
+# extended.
+RULE_TYPE_SUBNET_HOLD_EXPIRING = "subnet_hold_expiring"
+
 # DNS query-behaviour anomalies — issue #371. Subject = dns_server. Evaluated
 # on the 60 s tick against the per-server ``dns_metric_sample`` rcode deltas
 # the agents already report (no new collection). Both reuse the generic
@@ -602,7 +617,7 @@ RULE_TYPE_DHCP_RELAY_VIP_DIRECT_SOCKET = "dhcp_relay_vip_direct_socket"
 
 # Issue #2313 — a blocklist feed whose refresh has not SUCCEEDED within three
 # of its own update intervals. A family filter that stopped refreshing keeps
-# enforcing the list it last had, and nothing else says so.
+# enforcing the list it last had (where a server renders it), and nothing else says so.
 RULE_TYPE_DNS_BLOCKLIST_FEED_STALE = "dns_blocklist_feed_stale"
 
 # Issue #2312 — a DNS pool whose members' health verdicts have not been
@@ -618,6 +633,10 @@ RULE_TYPE_DNS_POOL_HEALTH_STALE = "dns_pool_health_stale"
 # the SOA refresh, or the copy expires within the window. Both ship disabled.
 RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED = "dns_secondary_transfer_failed"
 RULE_TYPE_DNS_SECONDARY_ZONE_STALE = "dns_secondary_zone_stale"
+# Issue #4736 — the delegation a zone's parent publishes (NS, glue, DS) no
+# longer matches what the zone serves, or a parent nameserver is lame. One
+# event per zone, from the stored scheduled-check result.
+RULE_TYPE_DNS_DELEGATION_UNHEALTHY = "dns_delegation_unhealthy"
 
 # Issue #4545 — a syslog forward target that opted into the DNS query log or
 # the DHCP activity log dropped entries because its collector could not keep up
@@ -746,6 +765,14 @@ RULE_TYPE_RESTORE_DRILL_FAILED = "restore_drill_failed"
 RULE_TYPE_BACKUP_FAILED = "backup_failed"
 RULE_TYPE_BACKUP_STALE = "backup_stale"
 
+# Two-person approval (#717). A change request waiting for a second person was
+# only visible to an approver who happened to open the Change Requests page.
+# Subject is the **request**: one event opens when it is filed and resolves when
+# it is approved, rejected, cancelled or expires, so the rule's own channels
+# (syslog / webhook / SMTP) carry the "someone needs to look at this" signal.
+# Silent while the ``governance.approvals`` module is off.
+RULE_TYPE_CHANGE_REQUEST_PENDING = "change_request_pending"
+
 # ``dns_tunneling_suspected`` (issue #699) — a client's DNS behaviour
 # scored above the tunneling threshold in a recent hourly window.
 # Subject is the **client IP**, so a host tunnelling for six hours holds
@@ -840,6 +867,7 @@ RULE_TYPES = frozenset(
         RULE_TYPE_DNS_POOL_HEALTH_STALE,
         RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED,
         RULE_TYPE_DNS_SECONDARY_ZONE_STALE,
+        RULE_TYPE_DNS_DELEGATION_UNHEALTHY,
         RULE_TYPE_LOG_FORWARD_DROPPING,
         RULE_TYPE_DNSSEC_MULTI_SIGNER,
         RULE_TYPE_NODE_PRESSURE,
@@ -851,6 +879,8 @@ RULE_TYPES = frozenset(
         RULE_TYPE_APPLIANCE_HEARTBEAT_STALE,
         RULE_TYPE_POSTGRES_INSTANCE_UNHEALTHY,
         RULE_TYPE_DECOM_EXPIRING,
+        RULE_TYPE_SUBNET_CAPACITY_FORECAST,
+        RULE_TYPE_SUBNET_HOLD_EXPIRING,
         RULE_TYPE_DNS_NXDOMAIN_SPIKE,
         RULE_TYPE_DNS_QUERY_RATE_SPIKE,
         RULE_TYPE_DNS_RATE_LIMIT_DROPPING,
@@ -870,6 +900,7 @@ RULE_TYPES = frozenset(
         RULE_TYPE_RESTORE_DRILL_FAILED,
         RULE_TYPE_BACKUP_FAILED,
         RULE_TYPE_BACKUP_STALE,
+        RULE_TYPE_CHANGE_REQUEST_PENDING,
         RULE_TYPE_DNS_TUNNELING,
         RULE_TYPE_DNS_BEACONING,
         RULE_TYPE_DNS_DGA,
@@ -1704,6 +1735,49 @@ async def _matching_backup_failed_subjects(
         elif h.last_run_status == "in_progress" and subject_id in held:
             matches.append((subject_id, h.name, "", held[subject_id]))
     return matches
+
+
+async def _matching_change_request_pending_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+) -> list[tuple[str, str, str]]:
+    """Change requests still waiting for an approver (#717).
+
+    Empty while ``governance.approvals`` is off, so installs that never turned
+    the workflow on pay one cached module lookup per tick and nothing else.
+    The message names the operation, the requester and the policy that matched,
+    not the request's preview text: the preview can carry object names, and an
+    alert payload leaves the install by syslog / webhook / SMTP.
+    """
+    from app.models.change_request import ChangeRequest  # noqa: PLC0415
+
+    if not await feature_modules.is_module_enabled(db, "governance.approvals"):
+        return []
+    rows = (
+        (
+            await db.execute(
+                select(ChangeRequest)
+                .where(ChangeRequest.state == "pending")
+                .order_by(ChangeRequest.created_at)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    out: list[tuple[str, str, str]] = []
+    for cr in rows:
+        who = cr.requested_by_display or "a user"
+        out.append(
+            (
+                str(cr.id),
+                f"{cr.operation} requested by {who}",
+                f"Change request awaiting approval: {cr.operation} on {cr.resource_type}, "
+                f"requested by {who} ({cr.risk_reason}). A user holding the approve "
+                "permission on change requests can approve or reject it on the "
+                "Change Requests page.",
+            )
+        )
+    return out
 
 
 async def _matching_backup_stale_subjects(
@@ -2986,10 +3060,12 @@ _NUM_RE = re.compile(r"\d+(?:\.\d+)?%?")
 # instead. Severity escalation and delivery are unaffected. #4934 — the same
 # holds for every expiry countdown ("expires in N day(s)", a date): a closer
 # date has no peak worth keeping, and "[now: 3 / 11 / 29]" is unreadable.
+# #43's capacity forecast is a countdown too, re-projected every day.
 _MESSAGE_FOLLOWS_READING_RULES = frozenset(
     {
         RULE_TYPE_LOG_FORWARD_DROPPING,
         RULE_TYPE_DECOM_EXPIRING,
+        RULE_TYPE_SUBNET_CAPACITY_FORECAST,
         RULE_TYPE_DOMAIN_EXPIRING,
         RULE_TYPE_TLS_CERT_EXPIRING,
         RULE_TYPE_CIRCUIT_TERM_EXPIRING,
@@ -3668,6 +3744,19 @@ async def _matching_circuit_term_expiring_subjects(
 # ── Appliance k3s cert evaluator (#183 Phase 6) ────────────────────
 
 
+def _k3s_rotation_detail(a: Any) -> str:
+    """What the node's last renewal attempt reported, for the alert message."""
+    if a.k3s_cert_rotate_last_error:
+        return f" Last renewal attempt failed: {a.k3s_cert_rotate_last_error}."
+    if a.k3s_cert_rotate_requested_at is not None:
+        return " A renewal is in progress."
+    return (
+        " No renewal has been attempted yet: check the supervisor is heartbeating, and"
+        " that no reboot, OS upgrade or cluster change is holding the node (or, on a"
+        " control plane, another member that is down)."
+    )
+
+
 async def _matching_k3s_api_cert_expiring_subjects(
     db: AsyncSession,
     rule: AlertRule,
@@ -3685,6 +3774,9 @@ async def _matching_k3s_api_cert_expiring_subjects(
     operator-actionable but not via this alert.
     """
     from app.models.appliance import Appliance  # noqa: PLC0415
+    from app.services.appliance.k3s_cert_rotation import (  # noqa: PLC0415
+        K3S_CERT_ROTATE_WINDOW_DAYS,
+    )
 
     threshold_days = rule.threshold_days or _DEFAULT_EXPIRING_THRESHOLD_DAYS
     cutoff = now + timedelta(days=threshold_days)
@@ -3722,8 +3814,9 @@ async def _matching_k3s_api_cert_expiring_subjects(
         message = (
             f"k3s API server cert on {a.hostname} {descriptor} "
             f"({a.k3s_api_cert_expires_at.isoformat()}, threshold "
-            f"{_thr(threshold_days)} d). k3s rotates this automatically; "
-            f"a restart of k3s.service should pick up a refreshed cert."
+            f"{_thr(threshold_days)} d). The supervisor renews it automatically "
+            f"once it is within {K3S_CERT_ROTATE_WINDOW_DAYS} days, one node at a time, "
+            f"so this alert means that did not happen.{_k3s_rotation_detail(a)}"
         )
         matches.append((str(a.id), a.hostname, message, sev))
     return matches
@@ -3745,6 +3838,8 @@ async def _matching_secret_expiring_subjects(
       ``k3s_api_cert_expiring`` rule and is intentionally NOT duplicated.)
     * **API tokens** (``api_token.expires_at``) — active tokens with an
       expiry.
+    * **Rotated webhook signing secrets** (#4738) whose new value is still
+      uncollected as the overlap with the old one runs out.
     * **Tailscale API access tokens** (``tailscale_tenant.api_key_expires_at``,
       #2138) — plus any tenant whose last sync got HTTP 401, which fires
       critical regardless of the recorded date.
@@ -3809,6 +3904,15 @@ async def _matching_secret_expiring_subjects(
                 .where(APIToken.is_active.is_(True))
                 .where(APIToken.expires_at.is_not(None))
                 .where(APIToken.expires_at <= cutoff)
+                # A token the rotation sweep already replaced (#4738) expires on
+                # purpose at the end of its overlap: not an alert, unless its
+                # successor is still waiting to be collected.
+                .where(
+                    or_(
+                        APIToken.successor_token_id.is_(None),
+                        APIToken.successor_secret_encrypted.is_not(None),
+                    )
+                )
             )
         )
         .scalars()
@@ -3827,6 +3931,38 @@ async def _matching_secret_expiring_subjects(
             f"Rotate it from Administration → API Tokens."
         )
         matches.append((f"api_token:{t.id}", f"{t.name} API token", message, sev))
+
+    # 2b. Webhook signing secrets rotated on schedule (#4738) whose new value
+    #     nobody has collected: when the overlap ends the old secret stops
+    #     signing and a receiver still on it starts rejecting deliveries.
+    from app.models.event_subscription import EventSubscription  # noqa: PLC0415
+
+    pending_subs = (
+        (
+            await db.execute(
+                select(EventSubscription)
+                .where(EventSubscription.secret_reveal_pending.is_(True))
+                .where(EventSubscription.previous_secret_expires_at.is_not(None))
+                .where(EventSubscription.previous_secret_expires_at <= cutoff)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for sub in pending_subs:
+        if sub.previous_secret_expires_at is None:
+            continue
+        days = (sub.previous_secret_expires_at - now).days
+        sev = _escalate_severity_for_expiring(
+            rule.severity, threshold_days=threshold_days, days_to_expiry=days
+        )
+        message = (
+            f"Webhook '{sub.name}' had its signing secret rotated and the new "
+            f"secret has not been collected. The previous secret stops signing "
+            f"{sub.previous_secret_expires_at.isoformat()}; collect the new one from "
+            f"Administration → Webhooks."
+        )
+        matches.append((f"webhook_secret:{sub.id}", f"{sub.name} webhook secret", message, sev))
 
     # 3. ACME-issued Web UI TLS certs (#438) — active letsencrypt certs
     #    nearing expiry. Distinct subject prefix from the supervisor cert
@@ -4497,31 +4633,70 @@ async def _matching_dns_record_op_failed_subjects(
     from app.models.dns import DNSRecordOp, DNSServer  # noqa: PLC0415
 
     now = now or datetime.now(UTC)
-    rows = (
+    # Aggregate in SQL (#5369): a flood of failed ops (hundreds of thousands)
+    # must cost the same as a handful, so nothing here loads per-op rows.
+    # Everything below is bounded by the number of servers (x5 zone names).
+    since = now - _DNS_OP_FAILED_WINDOW
+    failed = and_(DNSRecordOp.state == "failed", DNSRecordOp.updated_at >= since)
+    # Zone names are stored as FQDNs; drop the root dot so the sentence
+    # does not end "example.com.." (#1298 review).
+    zone = func.rtrim(DNSRecordOp.zone_name, ".")
+    totals = (
         await db.execute(
-            select(DNSRecordOp, DNSServer.name)
-            .join(DNSServer, DNSServer.id == DNSRecordOp.server_id)
-            .where(
-                DNSRecordOp.state == "failed",
-                DNSRecordOp.updated_at >= now - _DNS_OP_FAILED_WINDOW,
+            select(
+                DNSRecordOp.server_id,
+                DNSServer.name,
+                func.count(),
+                func.count(zone.distinct()),
             )
-            .order_by(DNSRecordOp.updated_at.desc())
+            .join(DNSServer, DNSServer.id == DNSRecordOp.server_id)
+            .where(failed)
+            .group_by(DNSRecordOp.server_id, DNSServer.name)
         )
     ).all()
-    by_server: dict[Any, list[tuple[Any, str]]] = {}
-    for op, server_name in rows:
-        by_server.setdefault(op.server_id, []).append((op, server_name))
+    if not totals:
+        return []
+    ranked = (
+        select(
+            DNSRecordOp.server_id.label("server_id"),
+            zone.label("zone"),
+            func.row_number().over(partition_by=DNSRecordOp.server_id, order_by=zone).label("rn"),
+        )
+        .where(failed)
+        .group_by(DNSRecordOp.server_id, zone)
+        .subquery()
+    )
+    zone_rows = (
+        await db.execute(
+            select(ranked.c.server_id, ranked.c.zone)
+            .where(ranked.c.rn <= 5)
+            .order_by(ranked.c.server_id, ranked.c.rn)
+        )
+    ).all()
+    zones_by_server: dict[Any, list[str]] = {}
+    for sid, z in zone_rows:
+        zones_by_server.setdefault(sid, []).append(z)
+    latest_rows = (
+        (
+            await db.execute(
+                select(DNSRecordOp)
+                .where(failed)
+                .distinct(DNSRecordOp.server_id)
+                .order_by(DNSRecordOp.server_id, DNSRecordOp.updated_at.desc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    latest_by_server = {op.server_id: op for op in latest_rows}
     matches: list[tuple[str, str, str, str | None]] = []
-    for server_id, ops in by_server.items():
-        server_name = ops[0][1]
-        latest = ops[0][0]
+    for server_id, server_name, op_count, zone_count in totals:
+        latest = latest_by_server[server_id]
         record = latest.record or {}
-        # Zone names are stored as FQDNs; drop the root dot so the sentence
-        # does not end "example.com.." (#1298 review).
-        zones = sorted({op.zone_name.rstrip(".") for op, _ in ops})
-        zone_list = ", ".join(zones[:5]) + (f" and {len(zones) - 5} more" if len(zones) > 5 else "")
+        zones = zones_by_server.get(server_id, [])
+        zone_list = ", ".join(zones) + (f" and {zone_count - 5} more" if zone_count > 5 else "")
         message = (
-            f"DNS server '{server_name}' could not apply {len(ops)} record change(s) in the "
+            f"DNS server '{server_name}' could not apply {op_count} record change(s) in the "
             f"last 24 h after every retry, in zone(s) {zone_list}. The records are in "
             "SpatiumDDI but not on this server, which keeps answering with the old data. "
             "A full config render or an agent restart sends them again, but a change the "
@@ -4835,6 +5010,11 @@ async def _matching_dns_blocklist_feed_stale_subjects(
         )
         # Fixed text only: the stored fetch error can quote the feed URL, which
         # may carry credentials, and alert events are widely readable/forwarded.
+        keep = (
+            " A server that renders this list keeps enforcing the entries it last had."
+            if bl.last_success_at
+            else ""
+        )
         err = " The last refresh attempt failed." if bl.last_sync_status == "error" else ""
         matches.append(
             (
@@ -4842,8 +5022,7 @@ async def _matching_dns_blocklist_feed_stale_subjects(
                 bl.name,
                 f"Blocklist feed '{bl.name}' {how}; it refreshes every "
                 f"{bl.update_interval_hours} h and is now past "
-                f"{STALE_AFTER_INTERVALS} intervals. Servers keep enforcing the entries "
-                f"it last had.{err}",
+                f"{STALE_AFTER_INTERVALS} intervals.{keep}{err}",
                 "warning",
             )
         )
@@ -4981,6 +5160,41 @@ async def _matching_dns_secondary_zone_stale_subjects(
                 f"{h.zone_name} on {h.server_name}",
                 f"Secondary '{h.server_name}': zone '{h.zone_name}' is out of date: {h.detail}.",
                 sev,
+            )
+        )
+    return matches
+
+
+async def _matching_dns_delegation_unhealthy_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+    now: datetime | None = None,
+) -> list[tuple[str, str, str, str | None]]:
+    """``dns_delegation_unhealthy`` — one event per zone whose latest delegation
+    check found a problem (#4736). Delegation errors (a lame nameserver, an NS
+    or glue mismatch, a DS the zone does not sign with) are critical; a lone
+    warning (a single-NS delegation, a DS not yet published) is a warning.
+    ``skipped`` and ``error`` results never fire: they say nothing was compared.
+    """
+    from app.models.dns import DNSDelegationCheck, DNSZone  # noqa: PLC0415
+
+    rows = (
+        await db.execute(
+            select(DNSDelegationCheck, DNSZone)
+            .join(DNSZone, DNSZone.id == DNSDelegationCheck.zone_id)
+            .where(DNSDelegationCheck.status.in_(("unhealthy", "warning")))
+        )
+    ).all()
+    matches: list[tuple[str, str, str, str | None]] = []
+    for chk, zone in rows:
+        bad = [f for f in chk.findings or [] if f.get("severity") in ("error", "warning")]
+        detail = " ".join(str(f.get("message", "")) for f in bad[:3])
+        matches.append(
+            (
+                str(zone.id),
+                zone.name,
+                f"Delegation of '{zone.name.rstrip('.')}' is unhealthy: {detail}".strip(),
+                "critical" if chk.status == "unhealthy" else "warning",
             )
         )
     return matches
@@ -6066,6 +6280,88 @@ async def _matching_decom_expiring_subjects(
             f"(decom_date {s.decom_date.isoformat()}, threshold {_thr(threshold_days)} d)"
         )
         matches.append((str(s.id), display, message, sev))
+    return matches
+
+
+async def _matching_subnet_capacity_forecast_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+) -> list[tuple[str, str, str]]:
+    """``[(subject_id, display, message)]`` for ``subnet_capacity_forecast``
+    (issue #43): subnets whose utilisation trend reaches 100 % within
+    ``rule.threshold_days``. One batched regression for every subnet."""
+    from app.services.ipam.capacity_forecast import compute_capacity_forecasts
+
+    threshold_days = (
+        int(rule.threshold_days)
+        if rule.threshold_days is not None
+        else _CAPACITY_FORECAST_DEFAULT_DAYS
+    )
+    matches: list[tuple[str, str, str]] = []
+    for f in await compute_capacity_forecasts(db):
+        if f.days_to_full > threshold_days:
+            continue
+        display = f.network + (f" — {f.name}" if f.name else "")
+        message = (
+            f"Subnet {display} is projected to be full in {f.days_to_full} day(s) "
+            f"({f.forecast_full_date.isoformat()}; now {f.utilization_percent:.1f}%, "
+            f"+{f.slope_percent_per_day:.2f} points/day, threshold {_thr(threshold_days)} d)"
+        )
+        matches.append((str(f.subnet_id), display, message))
+    return matches
+
+
+async def _matching_subnet_hold_expiring_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+    now: datetime,
+) -> list[tuple[str, str, str, str]]:
+    """Return ``[(subject_id, display, message, severity)]`` for the
+    ``subnet_hold_expiring`` rule type (#4492). Only ``active`` holds with an
+    ``expires_at`` count; a hold past its expiry is still holding, so it is
+    reported as overdue at critical severity."""
+    threshold_days = rule.threshold_days or _DEFAULT_EXPIRING_THRESHOLD_DAYS
+    cutoff = now + timedelta(days=threshold_days)
+
+    rows = (
+        (
+            await db.execute(
+                select(SubnetHold)
+                .where(SubnetHold.status == "active")
+                .where(SubnetHold.expires_at.is_not(None))
+                .where(SubnetHold.expires_at <= cutoff)
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    matches: list[tuple[str, str, str, str]] = []
+    for h in rows:
+        if h.expires_at is None:
+            continue
+        expires = h.expires_at if h.expires_at.tzinfo else h.expires_at.replace(tzinfo=UTC)
+        days_to_expiry = (expires.date() - now.date()).days
+        sev = _escalate_severity_for_expiring(
+            rule.severity,
+            threshold_days=threshold_days,
+            days_to_expiry=days_to_expiry,
+        )
+        network = str(h.network)
+        if expires <= now:
+            descriptor = "expired and is still holding the CIDR"
+        elif days_to_expiry == 0:
+            descriptor = "expires today"
+        elif days_to_expiry == 1:
+            descriptor = "expires tomorrow"
+        else:
+            descriptor = f"expires in {days_to_expiry} day(s)"
+        reason = f" ({h.reason})" if h.reason else ""
+        message = (
+            f"Hold on {network}{reason} {descriptor} "
+            f"(expires_at {expires.date().isoformat()}, threshold {_thr(threshold_days)} d)"
+        )
+        matches.append((str(h.id), network, message, sev))
     return matches
 
 
@@ -7220,8 +7516,8 @@ async def seed_dns_blocklist_feed_stale_alert_rule() -> None:
                 description=(
                     "Fires for each enabled blocklist feed whose refresh has not "
                     "succeeded within three of its own update intervals (a feed that "
-                    "never succeeded is measured from its creation). The servers keep "
-                    "enforcing the entries the list last had. Lists set to manual "
+                    "never succeeded is measured from its creation). A server that renders "
+                    "the list keeps enforcing the entries it last had. Lists set to manual "
                     "refresh are ignored. Resolves on the next successful refresh."
                 ),
                 rule_type=RULE_TYPE_DNS_BLOCKLIST_FEED_STALE,
@@ -7328,6 +7624,40 @@ async def seed_dns_secondary_alert_rules() -> None:
                 )
             )
         await session.commit()
+
+
+async def seed_dns_delegation_alert_rule() -> None:
+    """Seed the #4736 rule, DISABLED by default.
+
+    It reads the stored result of the scheduled delegation check, which is
+    itself off until the operator turns it on, so the rule has nothing to say
+    on a fresh install. Keyed on ``name``; one the operator renamed or
+    enabled is never overridden.
+    """
+    from app.db import AsyncSessionLocal  # noqa: PLC0415
+    from app.models.alerts import AlertRule  # noqa: PLC0415
+
+    name = "DNS delegation unhealthy"
+    async with AsyncSessionLocal() as session:
+        if await session.scalar(select(AlertRule).where(AlertRule.name == name)) is None:
+            session.add(
+                AlertRule(
+                    name=name,
+                    description=(
+                        "Fires for each zone whose parent's delegation no longer matches what "
+                        "the zone serves: a lame nameserver, parent and zone NS sets that "
+                        "differ, missing or stale glue, or a DS the zone does not sign with. "
+                        "Resolves when the next scheduled check passes."
+                    ),
+                    rule_type=RULE_TYPE_DNS_DELEGATION_UNHEALTHY,
+                    severity="warning",
+                    enabled=False,
+                    notify_syslog=True,
+                    notify_webhook=True,
+                    notify_smtp=False,
+                )
+            )
+            await session.commit()
 
 
 async def seed_agent_daemon_degraded_alert_rule() -> None:
@@ -8704,6 +9034,43 @@ async def seed_backup_alert_rules() -> None:
             await session.commit()
 
 
+async def seed_change_request_pending_alert_rule() -> None:
+    """Seed ``change_request_pending`` (#717), ENABLED.
+
+    Enabled because it can only match while ``governance.approvals`` is on and
+    a request is actually waiting; on every other install it matches nothing.
+    Keyed on ``rule_type``; an operator who disables or renames it is never
+    overridden.
+    """
+    from app.db import AsyncSessionLocal  # noqa: PLC0415
+    from app.models.alerts import AlertRule  # noqa: PLC0415
+
+    async with AsyncSessionLocal() as session:
+        existing = await session.scalar(
+            select(AlertRule).where(AlertRule.rule_type == RULE_TYPE_CHANGE_REQUEST_PENDING)
+        )
+        if existing is not None:
+            return
+        session.add(
+            AlertRule(
+                name="Change request awaiting approval",
+                description=(
+                    "Fires when a change request is waiting for a second person "
+                    "to approve it (two-person approval, governance.approvals). "
+                    "Subject is the request; auto-resolves when it is approved, "
+                    "rejected, cancelled or expires."
+                ),
+                rule_type=RULE_TYPE_CHANGE_REQUEST_PENDING,
+                severity="info",
+                enabled=True,
+                notify_syslog=True,
+                notify_webhook=True,
+                notify_smtp=True,
+            )
+        )
+        await session.commit()
+
+
 async def seed_dns_tunneling_alert_rule() -> None:
     """Seed the ``dns_tunneling_suspected`` rule (#699), ENABLED.
 
@@ -8859,14 +9226,12 @@ async def seed_dns_dga_alert_rule() -> None:
 # silence. Revisit if the responders surface is ever lifted out of the
 # gated router.
 #
-# Deliberately NOT listed: ``cluster_dns_degraded`` (CoreDNS inside k3s,
-# nothing to do with the DNS subsystem SpatiumDDI serves),
-# ``server_unreachable`` (one rule spanning dns_server, dhcp_server AND
-# looking_glass_collector, so no single module owns it), and the
-# ``domain_*`` registrar rules (a Domain is a registrar/RDAP record that
-# outlives any zone we serve). The three ``dns_*_suspected`` rules and
-# ``rogue_ra`` are keyed to their own modules, which in turn require the
-# core module — so they resolve off either way.
+# Rule types that are deliberately NOT keyed to a feature module are listed in
+# ``_MODULE_EXEMPT_RULE_TYPES`` below, each group with its reason, and
+# ``test_alert_rule_type_modules_5360`` fails when a rule type is in neither
+# place (#5360). The three ``dns_*_suspected`` rules and ``rogue_ra`` are keyed
+# to their own modules, which in turn require the core module — so they
+# resolve off either way.
 _RULE_TYPE_MODULE: dict[str, str] = {
     RULE_TYPE_DHCP_POOL_EXHAUSTION: "core.dhcp",
     RULE_TYPE_DHCP_PACKETS_DROPPED: "core.dhcp",
@@ -8878,6 +9243,7 @@ _RULE_TYPE_MODULE: dict[str, str] = {
     RULE_TYPE_DNS_POOL_HEALTH_STALE: "core.dns",
     RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED: "core.dns",
     RULE_TYPE_DNS_SECONDARY_ZONE_STALE: "core.dns",
+    RULE_TYPE_DNS_DELEGATION_UNHEALTHY: "core.dns",
     RULE_TYPE_VOICE_LEASE_COUNT_BELOW: "core.dhcp",
     RULE_TYPE_STALE_RESERVATION: "core.dhcp",
     RULE_TYPE_UNKNOWN_MAC_IN_STATIC_RANGE: "core.dhcp",
@@ -8888,7 +9254,93 @@ _RULE_TYPE_MODULE: dict[str, str] = {
     RULE_TYPE_DNS_TUNNELING: "security.dns_threat",
     RULE_TYPE_DNS_BEACONING: "security.dns_threat",
     RULE_TYPE_DNS_DGA: "security.dns_threat",
+    # #5360 — the rest of the feature-owned rule types. Each is the rule type
+    # of a module whose scheduled jobs the same toggle already stops, so its
+    # stored rows would otherwise keep ageing into the rule's threshold.
+    RULE_TYPE_TLS_CERT_EXPIRING: "security.tls_certs",
+    RULE_TYPE_TLS_CERT_CHAIN_INVALID: "security.tls_certs",
+    RULE_TYPE_TLS_CERT_UNREACHABLE: "security.tls_certs",
+    RULE_TYPE_TLS_CERT_CHANGED: "security.tls_certs",
+    RULE_TYPE_TLS_CERT_ISSUER_CHANGED: "security.tls_certs",
+    # #717 — raised only by the change-request lifecycle the approvals module owns.
+    RULE_TYPE_CHANGE_REQUEST_PENDING: "governance.approvals",
+    RULE_TYPE_CIRCUIT_TERM_EXPIRING: "network.circuit",
+    RULE_TYPE_CIRCUIT_STATUS_CHANGED: "network.circuit",
+    RULE_TYPE_SERVICE_TERM_EXPIRING: "network.service",
+    RULE_TYPE_SERVICE_RESOURCE_ORPHANED: "network.service",
+    RULE_TYPE_ASN_HOLDER_DRIFT: "network.asn",
+    RULE_TYPE_ASN_WHOIS_UNREACHABLE: "network.asn",
+    RULE_TYPE_RPKI_ROA_EXPIRING: "network.asn",
+    RULE_TYPE_RPKI_ROA_EXPIRED: "network.asn",
+    RULE_TYPE_BGP_PREFIX_HIJACK: "network.asn",
+    RULE_TYPE_BGP_MORE_SPECIFIC: "network.asn",
+    RULE_TYPE_BGP_LG_SESSION_DOWN: "network.looking_glass",
+    RULE_TYPE_BGP_LG_RPKI_INVALID_ROUTE: "network.looking_glass",
+    RULE_TYPE_BGP_LG_UNEXPECTED_ORIGIN: "network.looking_glass",
+    RULE_TYPE_BGP_LG_MORE_SPECIFIC: "network.looking_glass",
+    RULE_TYPE_BGP_LG_ROUTE_FLAP: "network.looking_glass",
+    RULE_TYPE_BGP_LG_MISSING_ADVERTISEMENT: "network.looking_glass",
+    RULE_TYPE_DOMAIN_EXPIRING: "network.domains",
+    RULE_TYPE_DOMAIN_NS_DRIFT: "network.domains",
+    RULE_TYPE_DOMAIN_REGISTRAR_CHANGED: "network.domains",
+    RULE_TYPE_DOMAIN_DNSSEC_CHANGED: "network.domains",
+    RULE_TYPE_WOL_WAKE_FAILED: "tools.wake_scheduler",
+    RULE_TYPE_NEW_MAC_SEEN: "security.new_device_watch",
+    RULE_TYPE_IP_BLOCKLISTED: "security.dnsbl",
 }
+
+# Rule types with no feature module of their own, so a module toggle never
+# stops them. Every ``RULE_TYPES`` member is in ``_RULE_TYPE_MODULE`` or here
+# (guard test, #5360); a new rule type has to make that choice.
+_MODULE_EXEMPT_RULE_TYPES: frozenset[str] = frozenset(
+    {
+        # ``rogue_dhcp`` matters MOST to an install that does not run DHCP:
+        # its rows arrive on the ungated agent router, and any server
+        # answering DHCP there is unauthorised. Alerting beats silence even
+        # though the drill-down page 404s with the module off.
+        RULE_TYPE_ROGUE_DHCP,
+        # One rule spanning dns_server, dhcp_server AND looking_glass_collector,
+        # so no single module owns it.
+        RULE_TYPE_SERVER_UNREACHABLE,
+        # CoreDNS inside k3s, nothing to do with the DNS subsystem we serve.
+        RULE_TYPE_CLUSTER_DNS_DEGRADED,
+        # Core IPAM / platform rules: no togglable module owns them.
+        RULE_TYPE_SUBNET_UTILIZATION,
+        RULE_TYPE_SUBNET_CAPACITY_FORECAST,
+        RULE_TYPE_SUBNET_HOLD_EXPIRING,
+        RULE_TYPE_STALE_IP_COUNT,
+        RULE_TYPE_IP_FREE_BUT_RESPONDING,
+        RULE_TYPE_DECOM_EXPIRING,
+        RULE_TYPE_COMPLIANCE_CHANGE,
+        # Platform health: control plane, appliance, backups, agents, secrets.
+        RULE_TYPE_AUDIT_CHAIN_BROKEN,
+        RULE_TYPE_SCHEMA_BEHIND_HEAD,
+        RULE_TYPE_ACME_MANUAL_RENEWAL,
+        RULE_TYPE_K3S_API_CERT_EXPIRING,
+        RULE_TYPE_SECRET_EXPIRING,  # filters Tailscale tokens itself
+        # Reads the separate enforcement switch, not the module.
+        RULE_TYPE_FIREWALL_APPLY_STALLED,
+        RULE_TYPE_AGENT_CONFIG_REJECTED,
+        RULE_TYPE_AGENT_SPOOL_TRIMMED,
+        RULE_TYPE_DNS_MEMORY_PRESSURE,
+        RULE_TYPE_AGENT_DAEMON_DEGRADED,
+        RULE_TYPE_AGENT_BUNDLE_RENDER_FAILED,
+        RULE_TYPE_DNS_RECORD_OP_FAILED,
+        RULE_TYPE_DNS_AGENT_DUPLICATE_INSTANCE,
+        RULE_TYPE_DHCP_AGENT_DUPLICATE_INSTANCE,
+        RULE_TYPE_LOG_FORWARD_DROPPING,
+        RULE_TYPE_NODE_PRESSURE,
+        RULE_TYPE_APPLIANCE_STORAGE_DEGRADED,
+        RULE_TYPE_APPLIANCE_DISK_USAGE,
+        RULE_TYPE_APPLIANCE_DISK_SMART_FAILING,
+        RULE_TYPE_APPLIANCE_DISK_WEAR_HIGH,
+        RULE_TYPE_APPLIANCE_HEARTBEAT_STALE,
+        RULE_TYPE_POSTGRES_INSTANCE_UNHEALTHY,
+        RULE_TYPE_RESTORE_DRILL_FAILED,
+        RULE_TYPE_BACKUP_FAILED,
+        RULE_TYPE_BACKUP_STALE,
+    }
+)
 
 
 # #2261 — ``pg_try_advisory_xact_lock`` key serialising evaluator passes
@@ -9089,6 +9541,10 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
             elif rule.rule_type == RULE_TYPE_BACKUP_STALE:
                 matches = await _matching_backup_stale_subjects(db, rule, now)
                 subject_type = "backup_target"
+            elif rule.rule_type == RULE_TYPE_CHANGE_REQUEST_PENDING:
+                base = await _matching_change_request_pending_subjects(db, rule)
+                matches = [(sid, disp, msg, None) for sid, disp, msg in base]
+                subject_type = "change_request"
             elif rule.rule_type == RULE_TYPE_DNS_TUNNELING:
                 base = await _matching_dns_tunneling_subjects(db, rule)
                 matches = [(sid, disp, msg, None) for sid, disp, msg in base]
@@ -9212,6 +9668,10 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                 zone_stale = await _matching_dns_secondary_zone_stale_subjects(db, rule, now)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in zone_stale]
                 subject_type = "dns_secondary_zone"
+            elif rule.rule_type == RULE_TYPE_DNS_DELEGATION_UNHEALTHY:
+                deleg = await _matching_dns_delegation_unhealthy_subjects(db, rule, now)
+                matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in deleg]
+                subject_type = "dns_zone"
             elif rule.rule_type == RULE_TYPE_AGENT_CONFIG_REJECTED:
                 rejected = await _matching_agent_config_rejected_subjects(db, rule)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in rejected]
@@ -9303,6 +9763,14 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                 expiring = await _matching_decom_expiring_subjects(db, rule, now)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in expiring]
                 subject_type = "subnet"
+            elif rule.rule_type == RULE_TYPE_SUBNET_CAPACITY_FORECAST:
+                base = await _matching_subnet_capacity_forecast_subjects(db, rule)
+                matches = [(sid, disp, msg, None) for sid, disp, msg in base]
+                subject_type = "subnet"
+            elif rule.rule_type == RULE_TYPE_SUBNET_HOLD_EXPIRING:
+                expiring = await _matching_subnet_hold_expiring_subjects(db, rule, now)
+                matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in expiring]
+                subject_type = "subnet_hold"
             elif rule.rule_type == RULE_TYPE_TLS_CERT_EXPIRING:
                 expiring = await _matching_tls_cert_expiring_subjects(db, rule, now)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in expiring]

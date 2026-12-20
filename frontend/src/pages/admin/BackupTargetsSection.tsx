@@ -34,6 +34,8 @@ import {
 import { useModalDialog } from "@/components/ui/use-draggable-modal";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { BackupSectionsPicker } from "./BackupSectionsPicker";
+import { SecretsExcludedNotice } from "./SecretsExcludedNotice";
+import { isSecretsExcluded } from "./secretsExcluded";
 import { FormError } from "@/components/ui/form-error";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, refetchRow, useFreshRow } from "@/hooks/useFreshRow";
@@ -332,6 +334,7 @@ function TargetRow({
         <div className="flex items-center gap-1">
           <IconButton
             title="Run now"
+            description="Starts a backup of this target now, outside its schedule."
             icon={
               runMut.isPending ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -349,6 +352,7 @@ function TargetRow({
           />
           <IconButton
             title="Test connection"
+            description="Writes and removes a tiny test file at the destination to check it is reachable. No backup is made."
             icon={
               testMut.isPending ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -366,6 +370,7 @@ function TargetRow({
           />
           <IconButton
             title="Delete"
+            description="Removes this target after you confirm. Archives already stored at the destination are kept."
             icon={<Trash2 className="h-3.5 w-3.5 text-destructive" />}
             onClick={() => {
               if (
@@ -614,7 +619,8 @@ function ArchiveList({
                   <button
                     type="button"
                     onClick={() => setRestoring(a.filename)}
-                    title="Restore from this archive"
+                    title="Restore from this archive. A full restore replaces the data on this install with its contents; you confirm first."
+                    aria-label="Restore from this archive"
                     className="rounded p-1 hover:bg-primary/10"
                   >
                     <RefreshCw className="h-3 w-3 text-primary" />
@@ -627,7 +633,8 @@ function ArchiveList({
                         deleteMut.mutate(a.filename);
                       }
                     }}
-                    title="Delete"
+                    title="Delete this archive from the destination after you confirm. It cannot be undone."
+                    aria-label="Delete archive"
                     className="rounded p-1 hover:bg-destructive/10"
                   >
                     <Trash2 className="h-3 w-3 text-destructive" />
@@ -728,7 +735,10 @@ function RestoreFromArchiveModal({
   // may meet the same failure. Apply stays available (a preview-only error,
   // e.g. a timeout, must not strand a disaster restore) but the modal says so.
   const previewFailed = previewQ.isError;
+  const [lockoutAck, setLockoutAck] = useState(false);
+  const secretsExcluded = isSecretsExcluded(previewQ.data);
   const canSubmit =
+    (!secretsExcluded || lockoutAck) &&
     passphrase.length >= 8 &&
     confirm === "RESTORE-FROM-BACKUP" &&
     !restoreMut.isPending &&
@@ -784,6 +794,11 @@ function RestoreFromArchiveModal({
           >
             This archive cannot be restored:{" "}
             {previewQ.data?.restore_refusal ?? "the restore refuses it"}
+          </div>
+        )}
+        {secretsExcluded && (
+          <div className="mb-3">
+            <SecretsExcludedNotice ack={lockoutAck} onAck={setLockoutAck} />
           </div>
         )}
         {previewFailed && (
@@ -1238,11 +1253,12 @@ function TargetFormModal({
             <Field label="Destination kind" required>
               <select
                 value={kind}
+                disabled={kindsQ.isError}
                 onChange={(e) => {
                   setKind(e.target.value);
                   setConfig({});
                 }}
-                className="w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
+                className="w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50"
               >
                 {(kindsQ.data ?? []).map((k) => (
                   <option key={k.kind} value={k.kind}>
@@ -1251,6 +1267,15 @@ function TargetFormModal({
                 ))}
               </select>
             </Field>
+          )}
+          {kindsQ.isError && (
+            <p role="alert" className="text-xs text-destructive">
+              Could not load the destination kinds:{" "}
+              {formatApiError(kindsQ.error, "request failed")}
+              {mode === "edit"
+                ? " The destination settings cannot be shown."
+                : ""}
+            </p>
           )}
 
           {kindMeta?.config_fields.map((f) => {
@@ -1509,7 +1534,11 @@ function TargetFormModal({
             </button>
             <button
               type="submit"
-              disabled={saveMut.isPending || missingSecret}
+              disabled={
+                saveMut.isPending ||
+                missingSecret ||
+                (mode === "create" && kindsQ.isError)
+              }
               className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
             >
               {saveMut.isPending
@@ -1560,12 +1589,16 @@ function StatusBadge({ status }: { status: string }) {
 
 function IconButton({
   title,
+  description,
   icon,
   onClick,
   disabled,
   disabledReason,
 }: {
+  /** The control's name (also its accessible name). */
   title: string;
+  /** Longer hover text (#4211); the name stays the accessible name. */
+  description?: string;
   icon: React.ReactNode;
   onClick: () => void;
   disabled?: boolean;
@@ -1577,7 +1610,8 @@ function IconButton({
       type="button"
       onClick={onClick}
       disabled={disabled}
-      title={title}
+      title={description ?? title}
+      aria-label={title}
       className="rounded p-1 hover:bg-accent disabled:opacity-50"
       {...disabledBecause(!!disabledReason, disabledReason ?? "")}
     >

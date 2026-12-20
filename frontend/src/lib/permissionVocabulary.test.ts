@@ -16,6 +16,7 @@ const BUILTIN_ROLE_TYPES = [
   "dnsbl",
   "e911_location",
   "icon",
+  "lorawan_gateway",
   "manage_asns",
   "manage_domains",
   "manage_block_sync",

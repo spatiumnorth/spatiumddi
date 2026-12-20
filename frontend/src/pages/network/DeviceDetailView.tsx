@@ -46,6 +46,7 @@ import {
 } from "./_shared";
 import { DeviceFormModal } from "./DeviceFormModal";
 import { FormError } from "@/components/ui/form-error";
+import { nextRunLabel } from "@/lib/tls-cert-state";
 
 type Tab = "overview" | "interfaces" | "arp" | "fdb" | "neighbours";
 
@@ -397,7 +398,11 @@ function OverviewTab({
         />
         <Detail
           label="Next poll"
-          value={device.next_poll_at ? humanTime(device.next_poll_at) : "—"}
+          value={nextRunLabel(
+            device.is_active,
+            (iso) => (iso ? humanTime(iso) : "—"),
+            device.next_poll_at,
+          )}
         />
         <Detail
           label="Counts (last poll)"
@@ -1134,7 +1139,10 @@ function Pager({
 function TestResultBanner({ result }: { result: NetworkTestConnectionResult }) {
   if (result.success) {
     return (
-      <div className="flex items-start gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+      <div
+        role="status"
+        className="flex items-start gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+      >
         <CheckCircle2 className="mt-0.5 h-4 w-4 flex-shrink-0" />
         <div className="space-y-0.5">
           <div className="font-medium">Reachable in {result.elapsed_ms} ms</div>

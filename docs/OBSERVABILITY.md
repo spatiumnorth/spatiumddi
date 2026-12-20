@@ -14,8 +14,8 @@ container streams.
 > **What is *not* bundled.** Several pieces below are **design intent,
 > not shipped code** and are flagged inline as planned: a centralized
 > log store + collector (Loki / Grafana / Vector / Promtail — § 2), a
-> generic control-plane log-explorer API (§ 3), the IPAM / DHCP / DNS /
-> Celery / Database Prometheus metric families (§ 6). The Grafana dashboard
+> generic control-plane log-explorer API (§ 3), and the metric families § 6
+> still lists as planned (zone, record, address and subnet counts, sync times). The Grafana dashboard
 > bundle (§ 8) ships, limited to the metrics that exist. No Loki / Grafana /
 > Vector / Promtail service ships in any `docker-compose*.yml` or in `charts/`.
 
@@ -389,7 +389,7 @@ through the same resolution (`app/services/logs/agent_logs.py`).
 
 Two narrow tables (`dns_query_log_entry`, `dhcp_log_entry`) with composite indexes on `(server_id, ts)`. Migration `d8c5f12a47b9_query_log_entries`. FK cascade drops a server's rows when the server is removed.
 
-Retention is an hourly (:05 UTC) Celery task (`app.tasks.prune_logs.prune_log_entries`; a fixed `crontab`, because beat keeps no state and a 24 h interval restarted with every beat restart, #4174) that deletes rows older than `log_retention_hours` (default 24 h, 1–168 h, Settings → Data Retention; the cap stays until #2185 replaces the single `DELETE` with partition drops). This is *operator triage*, not analytics — for longer history, ship to Loki / a SIEM.
+Retention is an hourly (:05 UTC) Celery task (`app.tasks.prune_logs.prune_log_entries`; a fixed `crontab`, because beat keeps no state and a 24 h interval restarted with every beat restart, #4174) that deletes rows older than `log_retention_hours` (default 24 h, 1–168 h, Settings → Data Retention), in committed 10 000-row chunks within a 4-minute budget per table (#1254), so no single transaction is large and a backlog drains over successive ticks. The same task ages out terminal queue rows: delivered / applied / acked rows after 7 days, dead / failed ones after 30 days (`event_outbox`, `dns_record_op`, `dhcp_config_op`). `audit_log` is never pruned. This is *operator triage*, not analytics — for longer history, ship to Loki / a SIEM.
 
 **Outage backlog (#1077).** Agents spool the batches the control plane could not accept and replay them on reconnect, with the lines' original timestamps — so a maintenance window fills in rather than leaving a hole. The ingest endpoints skip lines already older than the `log_retention_hours` window (reported as `expired` in the response) instead of inserting rows the next prune deletes, and the agents drop spooled log batches older than `AGENT_SPOOL_LOG_MAX_AGE_HOURS` themselves. Replays are deduplicated per batch (`batch_id` → `agent_ingest_receipt`, 35-day retention, pruned by the same hourly task). While an agent is draining a backlog the DNS / DHCP server row shows an amber **Replaying … backlog** chip; if its spool hit the cap, a red **Spool trimmed** chip and the `agent_spool_trimmed` alert (§9.1). See [`DNS_AGENT.md` §3](deployment/DNS_AGENT.md).
 
@@ -700,6 +700,10 @@ operator review.
   `X-SpatiumDDI-Delivery: <outbox_id>`,
   `X-SpatiumDDI-Timestamp: <unix-seconds>`,
   `X-SpatiumDDI-Signature: sha256=<hex>`.
+- During a signing-secret rotation overlap (#4738) a delivery also carries
+  `X-SpatiumDDI-Signature-Next`: `X-SpatiumDDI-Signature` is still signed with
+  the old secret and `-Next` with the new one; accept either. See
+  [AUTH.md](features/AUTH.md#scheduled-rotation-of-tokens-and-webhook-secrets-issue-4738).
 - Receivers verify by recomputing the HMAC over `<ts>.<body>` and
   rejecting requests whose timestamp is outside their tolerance
   window (default 5 minutes is sensible).
@@ -718,7 +722,7 @@ is `alert.resolved` (including a rule being disabled, which closes its
 open events). They use the same outbox, retry, dead-letter and
 HMAC + timestamp signing as every other type, and are subscribed to by
 name like any other type. The existing alert-forwarding targets
-(Alerts → Forwarding: syslog / webhook / SMTP) are unchanged. There is no
+(Settings → Audit Event Forwarding: syslog / webhook / SMTP) are unchanged. There is no
 new outbound host: deliveries go only to the subscription URLs an
 operator configured.
 
@@ -736,7 +740,7 @@ re-typing one does):
 | `subject_type`, `subject_id`, `subject_display` | What fired |
 | `message` | The alert message |
 | `fired_at`, `resolved_at` | `resolved_at` is `null` on `alert.fired` |
-| `url` | Link to the Alerts page: the External URL (Settings → Platform) plus `/admin/alerts`, or just `/admin/alerts` when no External URL is set |
+| `url` | Link to the Alerts page: the External URL (Settings → Application → Branding & URL) plus `/admin/alerts`, or just `/admin/alerts` when no External URL is set |
 
 Subscriptions filter by event type only; filter on `severity` /
 `rule_type` in the receiver. Some one-shot "something changed" rules open
@@ -840,6 +844,10 @@ are not reported.
 | `spatiumddi_dns_server_config_apply_ok` | same | as for DHCP | `dns_group` |
 | `spatiumddi_dns_queries_per_second` | `server_id, server, group, rcode` | 5-min average; `rcode` is `all`, `nxdomain` or `servfail` | `dns_group` |
 | `spatiumddi_dns_rpz_blocked_24h` | `group` | RPZ rewrites in the last 24 h, PASSTHRU excluded | `dns_group` + `server` |
+| `spatiumddi_appliance_disk_smart_available` | `appliance_id, appliance, disk` | 1 when the disk answers SMART, 0 when it hides it (VM disk, RAID volume) (#4731) | `appliance` |
+| `spatiumddi_appliance_disk_smart_passed` | same | 1 SMART PASSED, 0 FAILED; absent when the disk gives no verdict | `appliance` |
+| `spatiumddi_appliance_disk_percentage_used` / `_temperature_celsius` / `_power_on_seconds` | same | the stored reading (power-on time converted from hours to seconds); absent when the disk does not report it | `appliance` |
+| `spatiumddi_appliance_disk_reallocated_sectors` / `_pending_sectors` / `_media_errors` / `_available_spare_percent` | same | SATA sector counters, NVMe media errors and spare; absent when not reported | `appliance` |
 | `spatiumddi_alerts_open` | `severity` | unresolved alert events | `alert` |
 | `spatiumddi_business_metrics_truncated` | | 1 when a family in this scrape hit the cap | |
 
@@ -849,8 +857,8 @@ are not reported.
 pruned and resets on every api restart. Graph the series directly; `rate()`
 on them is wrong.
 
-**Cardinality:** one series per live subnet, scope, dynamic pool or server
-per family (three per DNS server for the query rate), capped at 10,000
+**Cardinality:** one series per live subnet, scope, dynamic pool, server or
+appliance disk per family (three per DNS server for the query rate), capped at 10,000
 series per family. There are never per-IP, per-lease or per-client labels.
 
 **Who sees what.** The labels carry subnet CIDRs and space, group, scope,
@@ -865,6 +873,14 @@ pool and server names, so:
   sections. A role scoped to one subnet or one DNS group is not type-wide.
   The process metrics stay readable by any valid token. A token bound to
   specific resources is refused at `/metrics`, as before.
+
+The disk series (#4731) come from the readings supervisors already report
+(`cluster_health["disk_health"]`, the source of the Fleet chip and the
+`appliance_disk_*` alerts). Only approved, un-revoked appliances with a
+reading under about 3 hours old are emitted, so a node that stops reporting
+or a disk that disappears leaves the scrape rather than holding its last
+value. Labels are the appliance hostname and device name; serial numbers and
+models are never labels. The InfluxDB push does not export them.
 
 Set `PROMETHEUS_BUSINESS_METRICS_ENABLED=false` to drop the business series
 altogether.
@@ -1217,12 +1233,12 @@ them): `spatiumddi_api_requests_total`,
 > **What the dashboards do not show yet.** Login and API-token use:
 > `spatiumddi_auth_login_total` and `spatiumddi_auth_token_usage_total` are
 > registered but nothing increments them, so no panel is built on them. Subnet utilisation, DHCP pool
-> utilisation, lease counts, zone and record counts and per-server
-> status need the IPAM / DHCP / DNS metric families listed in § 6 as
-> planned ([#2146](https://github.com/spatiumnorth/spatiumddi/issues/2146)).
-> Until `/metrics` emits them the dashboards stay on API, agent-delivery
-> and log-forwarding signals, and there are no server / group / scope
-> variables because no emitted metric carries those labels.
+> utilisation, lease counts and per-server up state are emitted on
+> `/metrics` (§ 6, [#2146](https://github.com/spatiumnorth/spatiumddi/issues/2146))
+> with `subnet`, `space`, `server`, `group` and `scope` labels, but none of
+> the four bundled dashboards uses them yet, so they stay on API,
+> agent-delivery and log-forwarding signals and have no server / group /
+> scope variables. Zone and record counts are not emitted at all (§ 6, planned).
 > `backend/tests/test_grafana_dashboards.py` fails if a dashboard queries
 > a metric `backend/app` does not register, so a panel cannot be added
 > ahead of its metric. The in-product Dashboard tabs (see the Overview)
@@ -1322,11 +1338,12 @@ threat-analytics rules.
 | `dns_memory_pressure` | A BIND9 server group's estimated named memory has reached 80 % of the smallest memory limit its agents report (#3551) — or of the shipped 2 GiB DNS pod limit when none has reported one. Each DNS view that applies a blocklist loads its own copy of it (BIND cannot share a response-policy zone between views), so adding a view to a group subscribed to a large list can OOM-kill every agent in it. Subject is the `dns_server_group`. The estimate is the one the group, view and blocking-list responses carry ([`DNS.md` §2](features/DNS.md#what-a-view-costs-in-memory-3551)), so the alert and the banner agree. **Warning** from 80 %, **critical** from 100 %. Seeded **enabled**. |
 | `dns_agent_duplicate_instance` | Two live DNS agent processes share one server identity (#2044) — usually a cloned VM or a copied agent state directory that kept the same `agent_id`. The control plane serves only the most recent process and answers the other's config polls with `409`; the refused agent keeps serving a configuration that no longer changes while heartbeating normally. Subject is `agent` with a `dns_server:<id>` subject id. Reads the duplicate-episode columns the config long-poll writes when it refuses a poll; no probing. Fires once refusals have gone on for 2 minutes (so an overlapping rollout's old pod, refused once before it exits, does not) and auto-resolves 10 minutes after the last one. A replacement agent, whose predecessor never polls again, is never refused. Warning. Seeded **enabled**, once, by migration `f4c2a8e61b93` (not at startup), so deleting it is final. |
 | `dhcp_agent_duplicate_instance` | Two live DHCP agent processes share one server identity (#3143) — usually a cloned Kea VM or a copied agent state directory that kept the same `agent_id`. Same rules as `dns_agent_duplicate_instance`: the control plane serves only the most recent process and answers the other's config polls and registrations with `409`, mints it no token and never rotates one for it, so the owner's token stays valid; the refused agent keeps Kea on a configuration that no longer changes while heartbeating normally. Subject is `agent` with a `dhcp_server:<id>` subject id. Reads the duplicate-episode columns the long-poll and registration write when they refuse; no probing. Fires once refusals have gone on for 2 minutes and auto-resolves 10 minutes after the last one. Kea HA peers have their own identities and are never refused. Warning. Seeded **enabled**, once, by migration `833ee80c8c6b` (not at startup), so deleting it is final. |
-| `dns_blocklist_feed_stale` | An enabled feed-sourced blocklist whose refresh has not **succeeded** within 3 x its `update_interval_hours` (#2313). Judged from `last_success_at` (`last_synced_at` also moves on failure); a feed that never succeeded is measured from its creation. Servers keep enforcing the entries the list last had. Subject is `dns_blocklist`. **Warning**. Skips manual-only (interval 0) and disabled lists; assignment to a group is not a condition. The message carries a fixed reason, never the stored fetch error or any URL. Auto-resolves on the next good refresh. Seeded **enabled**. |
+| `dns_blocklist_feed_stale` | An enabled feed-sourced blocklist whose refresh has not **succeeded** within 3 x its `update_interval_hours` (#2313). Judged from `last_success_at` (`last_synced_at` also moves on failure); a feed that never succeeded is measured from its creation. A server that renders the list keeps enforcing the entries it last had (a feed that never succeeded has none to keep). Subject is `dns_blocklist`. **Warning**. Skips manual-only (interval 0) and disabled lists; assignment to a group is not a condition. The message carries a fixed reason, never the stored fetch error or any URL. Auto-resolves on the next good refresh. Seeded **enabled**. |
 | `log_forward_dropping` | A syslog forward target that opted into the DNS query log or DHCP activity log (§5.1, #4545) dropped entries in the last 15 minutes, either because its queue (10,000 events) was full (the collector was too slow) or because a batch of sends failed three times in a row (the collector was unreachable; the queue can be nearly empty). Subject is the `audit_forward_target`, one event per target; while it stays open its message follows the current dropped count and latest drop time, without notifying again. Reads the counter the api flushed onto the target row (`log_stream_dropped_total`, `log_stream_last_drop_at`); no probing. **Warning**. Auto-resolves 15 minutes after the last drop. Silent on an install with no stream enabled. Seeded **enabled**, once, by migration `e5a2c8d4f7b1` (not at startup), so deleting it is final. |
 | `dns_pool_health_stale` | An enabled DNS pool with at least one enabled member whose health verdict (`last_check_at`) is older than 3 x the pool's check interval (floor 30 s, the health-check task's own cadence) (#2312). Pools **fail open**: a member last seen healthy is still rendered, so a stopped dispatcher leaves a member that died since in the answer set. Subject is `dns_pool`, one event per pool. **Warning**. Auto-resolves when the pool is checked again. Every alert rule is evaluated by the Celery worker, so a stopped worker stops the health checks AND this alert; a stopped worker is reported by the platform health components `celery-workers` / `celery-beat` instead. Seeded **enabled**. |
 | `dns_secondary_transfer_failed` | A secondary server's own agent reports a zone it receives by transfer whose refresh attempts have been missed `threshold_percent` times in a row (default 3), estimated from its SOA refresh / retry timers, or whose copy has expired (#4732). rndc names no failure reason, so none is shown. Subject is `dns_secondary_zone`, one event per server and zone (`<server id>:<zone id>`). **Warning**; **critical** once expired. Not evaluated for a trashed zone, a paused / maintenance / removing server, or a report older than 30 minutes. Seeded **disabled** ([`DNS.md` §24](features/DNS.md#24-secondary-zone-health-issue-4732)). |
 | `dns_secondary_zone_stale` | A secondary zone with no successful refresh within `threshold_percent` x the SOA refresh (default 3), or whose copy expires within `threshold_days` (default 1) (#4732). Same subject, scope and reporting path as `dns_secondary_transfer_failed`. **Warning**; **critical** when expiring or expired. Seeded **disabled**. |
+| `dns_delegation_unhealthy` | A zone whose parent's delegation (NS set, glue, DS) no longer matches what the zone serves, or a parent nameserver is lame (#4736), from the stored result of the scheduled delegation check (off until `dns_delegation_check_enabled`). One event per zone. **Critical** for an error finding, **warning** for a lone warning (a single-NS delegation, a DS not yet published). Seeded **disabled**. |
 | `dnssec_multi_signer` | A DNSSEC-signed zone whose server group has more than one agent DNS server (BIND9 / PowerDNS / Technitium — **disabled servers count**, since a disabled agent still receives and serves the bundle) (#1762). Each server signs with keys it generated, so the zone is served with several DNSKEY sets against the one DS published at the parent, and validating resolvers SERVFAIL on whichever server it does not match. Signing and every operator server-add are refused on such a group; this rule covers what cannot be refused — zones signed before the rule, and an agent that auto-registered (`AGENT_GROUP`) into a signed group. Subject is `dns_zone`. **Critical**. Auto-resolves when the zone is unsigned or the group is back to one server. Seeded **enabled**. |
 | `backup_failed` | The last finished run of an enabled backup target with a schedule failed (#1262). Subject is the **backup target**. Auto-resolves when its next run succeeds. A run in progress neither opens nor resolves it, so a target failing every night holds one event. The message leaves out the run's error text, because driver errors can name hosts, paths or buckets and alert payloads leave the install; the error is on the Backup page and in the audit log. Manual-only and disabled targets are not watched. Severity **warning**. Seeded **enabled**. |
 | `backup_stale` | An enabled backup target with a schedule has had no successful run within N scheduled runs plus one hour (#1262). N is `threshold_percent`, used as a count, default 2. Counted from the last success (`last_run_at` when the last run succeeded, otherwise the newest `backup_target_run_success` audit row), but never from before the schedule was set or changed, so a new schedule gets its first run first. Catches backups that stopped running at all: worker or beat down, or a run left `in_progress` by a dead process, which the sweep then skips for good. A run in progress for less than two hours holds the event; an older one counts as no run. Severity **critical**. Seeded **enabled**. Same decision as the `get_backup_health` copilot tool. |
@@ -1473,8 +1490,11 @@ See [`docs/deployment/DNS_AGENT.md`](deployment/DNS_AGENT.md) §4 for the full p
 
 ### Metrics
 
-The control plane emits no per-agent Prometheus series yet (no agent-up,
-config-lag, zone-serial, failed-op or token-rotation metric). The same facts
+The control plane emits a per-server up series
+(`spatiumddi_dns_server_up`, `spatiumddi_dhcp_server_up`) and a config-apply
+series (`spatiumddi_*_server_config_apply_ok`), both labelled
+`server_id, server, group` (§ 6), but no config-lag, zone-serial, failed-op
+or token-rotation metric. The same facts
 are on the server row in the console and in the API: heartbeat age and
 status, the applied config etag and apply status, per-server zone serials
 (`DNSServerZoneState`) and queued record ops. Agents are egress-only and do

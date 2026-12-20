@@ -427,7 +427,7 @@ describe("DHCP: a refused server action", () => {
     dhcpAnswers({ pauseServer });
     show(<DHCPPage />, "/dhcp?group=dgrp-1");
 
-    fireEvent.click(await screen.findByTitle(/^Pause — enter maintenance/));
+    fireEvent.click(await screen.findByRole("button", { name: "Pause" }));
     const dialog = topDialog();
     fireEvent.change(within(dialog).getByRole("textbox"), {
       target: { value: "patching" },

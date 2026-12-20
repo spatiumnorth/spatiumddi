@@ -7,7 +7,7 @@ worker pods before helm re-creates them. An ``optional`` ref starts the
 container with an empty key in that window and never restarts it. So, on the
 RENDERED manifest:
 
-* a DNS_AGENT_KEY / DHCP_AGENT_KEY ref whose Secret the render carries must
+* a DNS_AGENT_KEY / DHCP_AGENT_KEY / LG_AGENT_KEY ref whose Secret the render carries must
   NOT be optional (the kubelet then holds the container until the Secret
   exists), and that Secret must carry ``helm.sh/resource-policy: keep``;
 * a ref whose Secret is not in the render (an operator's existingSecret, or a
@@ -25,7 +25,7 @@ from pathlib import Path
 
 import yaml
 
-NAMES = ("DNS_AGENT_KEY", "DHCP_AGENT_KEY")
+NAMES = ("DNS_AGENT_KEY", "DHCP_AGENT_KEY", "LG_AGENT_KEY")
 
 
 def main(argv: list[str]) -> int:

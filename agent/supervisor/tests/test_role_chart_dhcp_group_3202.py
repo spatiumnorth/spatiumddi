@@ -163,8 +163,11 @@ def test_a_standalone_and_a_hot_standby_group_render_the_same_kea_pods(
     and a hot-standby pair in bridged mode with its HA listener: the chart's
     values then differ only in what a group's network mode writes, and no
     template reads that, so helm renders the very same dhcp-kea DaemonSet (and
-    the very same release). No template hashes values into an annotation
-    either, which would roll every pod on any change of values."""
+    the very same release. No template hashes values into an annotation
+    either, which would roll every pod on any change of values; the one
+    exception is the agent key's own checksum, which rolls a pod only when
+    its key changes (what a literal env value did before the key moved into
+    a Secret)."""
     cluster = Cluster()
     _seed(monkeypatch, cluster)
     standalone = {**_roles("site-a", dns=True), "dhcp_network_mode": "host"}
@@ -190,4 +193,16 @@ def test_a_standalone_and_a_hot_standby_group_render_the_same_kea_pods(
     )
     for key in sorted(differ):
         assert not re.search(rf"dhcpKea\.{key}\b", templates), f"a template renders dhcpKea.{key}"
-    assert not re.search(r"\b(sha256sum|sha1sum|adler32sum)\b", templates)
+    # The agent-key checksum is the single allowed hash, and it takes only the
+    # key: strip its definition, then nothing else may hash anything.
+    helper = re.search(
+        r'\{\{-? define "spatiumddi-appliance\.agentKey\.checksum" -?\}\}.*?\{\{-? end -?\}\}',
+        templates,
+        re.S,
+    )
+    assert helper and "{{ .key | sha256sum" in helper.group(0)
+    assert not re.search(
+        r"\b(sha256sum|sha1sum|adler32sum)\b", templates.replace(helper.group(0), "")
+    )
+    for use in re.findall(r'agentKey\.checksum" \(dict[^)]*\)', templates):
+        assert re.fullmatch(r'agentKey\.checksum" \(dict "key" \.Values\.\w+\.agentKey\)', use), use

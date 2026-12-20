@@ -22,6 +22,7 @@ import {
   KeyRound,
   Pencil,
   Plus,
+  RefreshCw,
   RotateCw,
   Send,
   Trash2,
@@ -47,6 +48,7 @@ import {
   usePermissions,
 } from "@/hooks/usePermissions";
 import { FormError } from "@/components/ui/form-error";
+import { SecretRotationModal } from "@/components/SecretRotationModal";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, refetchRow, useFreshRow } from "@/hooks/useFreshRow";
 import { countNoun } from "@/lib/count-noun";
@@ -497,6 +499,71 @@ export function SubscriptionEditor({
 // Edit reads the subscription when it opens (#4236): the row the list holds
 // can be 30 s old and the form is seeded once. The Save then sends only what
 // the operator changed against what was read.
+/** The new signing secret from a rotation, shown once (#4738). */
+function RotatedSecretModal({
+  name,
+  secret,
+  onClose,
+}: {
+  name: string;
+  secret: string;
+  onClose: () => void;
+}) {
+  const values = useMemo(() => [secret], [secret]);
+  const guard = useSecretCloseGuard({
+    onClose,
+    secrets: values,
+    noun: "secret",
+  });
+  return (
+    <>
+      <Modal
+        onClose={guard.requestClose}
+        title={`New secret for "${name}" — copy now`}
+        wide
+      >
+        <div className="space-y-3" {...guard.copyProps}>
+          <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-900/20 dark:text-amber-200">
+            Shown once. During the overlap, deliveries carry{" "}
+            <span className="font-mono">X-SpatiumDDI-Signature</span> signed
+            with the OLD secret and{" "}
+            <span className="font-mono">X-SpatiumDDI-Signature-Next</span>{" "}
+            signed with this one. Accept either; switch your receiver to this
+            secret before the overlap ends.
+          </div>
+          <div className="rounded-md border bg-muted/30 p-3">
+            <div className="mb-1 flex items-center justify-between">
+              <span className="text-xs font-medium text-muted-foreground">
+                Secret
+              </span>
+              <button
+                type="button"
+                onClick={async () => {
+                  if (await copyToClipboard(secret)) guard.markTaken();
+                }}
+                className="inline-flex items-center gap-1 rounded border px-2 py-0.5 text-xs hover:bg-accent"
+              >
+                <Copy className="h-3 w-3" /> Copy
+              </button>
+            </div>
+            <code className="block break-all font-mono text-sm">{secret}</code>
+          </div>
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={guard.requestClose}
+              className="rounded-md bg-primary px-3 py-1.5 text-sm text-primary-foreground hover:opacity-90"
+            >
+              Done — I've stored the secret
+            </button>
+          </div>
+        </div>
+      </Modal>
+      {guard.confirm}
+    </>
+  );
+}
+
 function EditSubscription({
   row,
   eventTypeVocab,
@@ -674,6 +741,12 @@ export function WebhooksPage() {
   const qc = useQueryClient();
   const [editing, setEditing] = useState<WebhookSubscription | null>(null);
   const [showCreate, setShowCreate] = useState(false);
+  const [rotating, setRotating] = useState<WebhookSubscription | null>(null);
+  // The new secret from a rotation, shown once (#4738).
+  const [rotatedSecret, setRotatedSecret] = useState<{
+    name: string;
+    secret: string;
+  } | null>(null);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [testFlash, setTestFlash] = useState<
     Record<string, WebhookTestResult | undefined>
@@ -823,6 +896,17 @@ export function WebhooksPage() {
                     >
                       <Send className="h-3 w-3" /> Test
                     </button>
+                    {s.secret_set && (
+                      <button
+                        type="button"
+                        onClick={() => setRotating(s)}
+                        className="inline-flex items-center gap-1 rounded border px-2 py-1 text-xs hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+                        title="Secret rotation policy and rotate now"
+                        {...superadminGate}
+                      >
+                        <RefreshCw className="h-3 w-3" /> Rotation
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => setEditing(s)}
@@ -877,6 +961,20 @@ export function WebhooksPage() {
                   <span>
                     <strong>Max attempts:</strong> {s.max_attempts}
                   </span>
+                  {s.secret_reveal_pending ? (
+                    <span className="ml-3 text-amber-600 dark:text-amber-400">
+                      Secret rotated: new secret waiting to be collected
+                    </span>
+                  ) : s.overlap_ends_at ? (
+                    <span className="ml-3">
+                      Rotated: old secret also signs until{" "}
+                      {new Date(s.overlap_ends_at).toLocaleString()}
+                    </span>
+                  ) : s.secret_rotation_days ? (
+                    <span className="ml-3">
+                      Secret rotates every {s.secret_rotation_days} d
+                    </span>
+                  ) : null}
                 </div>
 
                 {expanded[s.id] && (
@@ -912,6 +1010,58 @@ export function WebhooksPage() {
           row={editing}
           eventTypeVocab={vocab}
           onClose={() => setEditing(null)}
+        />
+      )}
+      {rotating && (
+        <SecretRotationModal
+          title="Signing secret rotation"
+          subject={rotating.name}
+          noun="signing secret"
+          initialDays={rotating.secret_rotation_days ?? null}
+          initialOverlap={rotating.secret_rotation_overlap_days ?? 7}
+          nextRotationAt={rotating.next_rotation_at ?? null}
+          overlapEndsAt={rotating.overlap_ends_at ?? null}
+          pickupPending={!!rotating.secret_reveal_pending}
+          needsStepup={false}
+          onSavePolicy={async (days, overlap) => {
+            const updated = await webhooksApi.setRotationPolicy(rotating.id, {
+              rotation_days: days,
+              overlap_days: overlap,
+            });
+            setRotating(updated);
+            qc.invalidateQueries({ queryKey: ["webhooks"] });
+          }}
+          onRotate={async (overlap) => {
+            const updated = await webhooksApi.rotateSecret(
+              rotating.id,
+              overlap,
+            );
+            qc.invalidateQueries({ queryKey: ["webhooks"] });
+            if (updated.secret_plaintext) {
+              setRotatedSecret({
+                name: updated.name,
+                secret: updated.secret_plaintext,
+              });
+            }
+          }}
+          onCollect={async () => {
+            const updated = await webhooksApi.revealSecret(rotating.id);
+            qc.invalidateQueries({ queryKey: ["webhooks"] });
+            if (updated.secret_plaintext) {
+              setRotatedSecret({
+                name: updated.name,
+                secret: updated.secret_plaintext,
+              });
+            }
+          }}
+          onClose={() => setRotating(null)}
+        />
+      )}
+      {rotatedSecret && (
+        <RotatedSecretModal
+          name={rotatedSecret.name}
+          secret={rotatedSecret.secret}
+          onClose={() => setRotatedSecret(null)}
         />
       )}
       <ConfirmModal
