@@ -37,6 +37,24 @@ async def _env(db: AsyncSession) -> dict:
     block6 = IPBlock(space_id=space.id, network="2001:db8::/32", name="b6")
     db.add_all([block, block6])
     await db.commit()
+    rev4 = DNSZone(
+        group_id=grp.id,
+        name="0.0.10.in-addr.arpa.",
+        zone_type="primary",
+        kind="reverse",
+        primary_ns="ns1.example.test.",
+        admin_email="admin.example.test.",
+    )
+    rev6 = DNSZone(
+        group_id=grp.id,
+        name="1.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa.",
+        zone_type="primary",
+        kind="reverse",
+        primary_ns="ns1.example.test.",
+        admin_email="admin.example.test.",
+    )
+    db.add_all([rev4, rev6])
+    await db.commit()
     return dict(g=grp.id, va=va.id, vb=vb.id, z=zone.id, s=space.id, k=block.id, k6=block6.id)
 
 
@@ -174,3 +192,128 @@ async def test_trashed_linked_record_does_not_count(
 
     missing = await _missing_fwd(client, h, sid)
     assert [m["expected_name"] for m in missing] == ["pv5"]
+
+
+async def _ptrs(db: AsyncSession, host: str) -> list[DNSRecord]:
+    db.expire_all()
+    res = await db.execute(
+        select(DNSRecord)
+        .join(DNSZone, DNSZone.id == DNSRecord.zone_id)
+        .where(
+            DNSZone.kind == "reverse",
+            DNSRecord.record_type == "PTR",
+            DNSRecord.value.like(f"{host}.%"),
+        )
+    )
+    return list(res.scalars().all())
+
+
+async def _link(db: AsyncSession, addr: str, sid: str) -> uuid.UUID | None:
+    db.expire_all()
+    res = await db.execute(
+        select(IPAddress.dns_record_id).where(
+            IPAddress.subnet_id == uuid.UUID(sid), IPAddress.address == addr
+        )
+    )
+    return res.scalar_one()
+
+
+async def _apply_all(client: AsyncClient, h: dict, sid: str) -> None:
+    """What the dialog's Apply sends: every row the preview listed."""
+    resp = await client.get(f"/api/v1/ipam/subnets/{sid}/dns-sync/preview", headers=h)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    resp = await client.post(
+        f"/api/v1/ipam/subnets/{sid}/dns-sync/commit",
+        headers=h,
+        json={"create_for_ip_ids": sorted({m["ip_id"] for m in body["missing"]})},
+    )
+    assert resp.status_code == 200, resp.text
+
+
+@pytest.mark.asyncio
+async def test_apply_of_the_ptr_keeps_a_view_scoped_linked_record(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _admin_headers(db_session)
+    e = await _env(db_session)
+    sid = await _subnet(client, h, e, e["k"], "10.0.0.0/24")
+    rec_id = (
+        await _linked(db_session, e, sid, "10.0.0.10", "pv1", "A", "10.0.0.10", view_id=e["va"])
+    ).id
+
+    await _apply_all(client, h, sid)
+
+    rows = await _forward_records(db_session, e, "pv1")
+    assert [(r.id, r.view_id, r.auto_generated) for r in rows] == [(rec_id, e["va"], False)]
+    assert await _link(db_session, "10.0.0.10", sid) == rec_id
+    assert len(await _ptrs(db_session, "pv1")) == 1
+
+
+@pytest.mark.asyncio
+async def test_apply_of_the_ptr_keeps_an_aaaa_spelled_another_way(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _admin_headers(db_session)
+    e = await _env(db_session)
+    sid = await _subnet(client, h, e, e["k6"], "2001:db8:0:1::/64")
+    rec_id = (
+        await _linked(
+            db_session, e, sid, "2001:db8:0:1::10", "pv2", "AAAA", "2001:DB8:0:1:0:0:0:10"
+        )
+    ).id
+
+    await _apply_all(client, h, sid)
+
+    rows = await _forward_records(db_session, e, "pv2")
+    assert [(r.id, r.value) for r in rows] == [(rec_id, "2001:DB8:0:1:0:0:0:10")]
+    assert await _link(db_session, "2001:db8:0:1::10", sid) == rec_id
+    assert len(await _ptrs(db_session, "pv2")) == 1
+
+
+@pytest.mark.asyncio
+async def test_apply_still_creates_the_a_and_ptr_of_an_unlinked_address(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    h = await _admin_headers(db_session)
+    e = await _env(db_session)
+    sid = await _subnet(client, h, e, e["k"], "10.0.0.0/24")
+    db_session.add(
+        IPAddress(
+            subnet_id=uuid.UUID(sid),
+            address="10.0.0.13",
+            status="allocated",
+            hostname="pv3",
+            forward_zone_id=e["z"],
+        )
+    )
+    await db_session.commit()
+
+    await _apply_all(client, h, sid)
+
+    rows = await _forward_records(db_session, e, "pv3")
+    assert [(r.value, r.view_id, r.auto_generated) for r in rows] == [("10.0.0.13", None, True)]
+    fwd_id = rows[0].id
+    assert await _link(db_session, "10.0.0.13", sid) == fwd_id
+    assert len(await _ptrs(db_session, "pv3")) == 1
+
+
+@pytest.mark.asyncio
+async def test_apply_fixes_a_linked_record_the_address_has_left(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    # Renumbered after Populate: the stale operator record is not adopted.
+    h = await _admin_headers(db_session)
+    e = await _env(db_session)
+    sid = await _subnet(client, h, e, e["k"], "10.0.0.0/24")
+    old_id = (
+        await _linked(db_session, e, sid, "10.0.0.14", "pv6", "A", "10.0.0.99", view_id=e["va"])
+    ).id
+
+    await _apply_all(client, h, sid)
+
+    rows = await _forward_records(db_session, e, "pv6")
+    new = [r for r in rows if r.id != old_id]
+    assert [(r.value, r.auto_generated) for r in new] == [("10.0.0.14", True)]
+    new_id = new[0].id
+    assert await _link(db_session, "10.0.0.14", sid) == new_id

@@ -38,7 +38,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.dns_names import host_in_zone_error, publishable_host_owner_error
 from app.models.dns import DNSRecord, DNSServerGroup, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
-from app.services.dns.record_identity import ptr_target_key, zone_target_readings
+from app.services.dns.record_identity import (
+    address_value_key,
+    ptr_target_key,
+    zone_target_readings,
+)
 from app.services.integration_ownership import dns_record_owned_elsewhere
 from app.services.ipam.zone_binding import stored_uuid_list, stored_zone_uuid
 
@@ -1456,13 +1460,7 @@ def _rr_identity(
     there."""
     v = value.strip()
     if rtype.upper() in ("A", "AAAA"):
-        # An address is one value however it is spelled (#5826): Populate from
-        # DNS links ``2001:DB8:0:1:0:0:0:10``, which IPAM expects as
-        # ``2001:db8:0:1::10``.
-        try:
-            v = str(ipaddress.ip_address(v))
-        except ValueError:
-            pass  # not an address: compare it as trimmed text
+        v = address_value_key(v)  # one address however it is spelled (#5826)
     if rtype.upper() == "PTR" and zone_id in readings:
         zone_name, relative = readings[zone_id]
         v = ptr_target_key(v, zone_name, relative=relative)
