@@ -9590,6 +9590,7 @@ class ZoneMovePreviewResponse(BaseModel):
     pools_repointed: int
     zone_state_rows: int
     pending_ops: int
+    scheduled_changes: int = 0
     dnssec_signed: bool
     dnssec_key_count: int
     acme_accounts: int
@@ -9655,6 +9656,7 @@ class ZoneMovePreviewResponse(BaseModel):
             pools_repointed=plan.pools_repointed,
             zone_state_rows=plan.zone_state_rows,
             pending_ops=plan.pending_ops,
+            scheduled_changes=plan.scheduled_changes,
             dnssec_signed=plan.dnssec_signed,
             dnssec_key_count=plan.dnssec_key_count,
             acme_accounts=plan.acme_accounts,

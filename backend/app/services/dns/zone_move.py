@@ -49,6 +49,7 @@ from app.models.dns import (
     DNSKey,
     DNSPool,
     DNSRecord,
+    DNSScheduledChange,
     DNSSecondaryZoneState,
     DNSServer,
     DNSServerGroup,
@@ -68,6 +69,7 @@ from app.services.dns.record_ops import (
     count_queued_zone_ops,
     sweep_zone_ops,
 )
+from app.services.dns.scheduled_changes import record_fingerprint
 from app.services.dns.server_move import (
     classless_zone_refusal,
     powerdns_zone_type_refusal,
@@ -177,6 +179,8 @@ class ZoneMovePlan:
     # Purged: both refer to the OLD group's servers.
     zone_state_rows: int = 0
     pending_ops: int = 0
+    # Pending scheduled record changes (#4830) of the zone: they carry over.
+    scheduled_changes: int = 0
 
     # DNSSEC. The private keys live on the old group's servers and do not
     # travel; the target re-signs from scratch under its own policy.
@@ -798,6 +802,12 @@ async def assemble_move_plan(
         db, DNSServerZoneState, DNSServerZoneState.zone_id == zone.id
     )
     plan.pending_ops = await _count_pending_ops(db, zone)
+    plan.scheduled_changes = await _count(
+        db,
+        DNSScheduledChange,
+        DNSScheduledChange.zone_id == zone.id,
+        DNSScheduledChange.state == "pending",
+    )
     plan.dnssec_key_count = await _count(db, DNSKey, DNSKey.zone_id == zone.id)
     plan.dnssec_signed = bool(zone.dnssec_enabled) or plan.dnssec_key_count > 0
     plan.acme_accounts = await _count(db, ACMEAccount, ACMEAccount.zone_id == zone.id)
@@ -1143,6 +1153,12 @@ def _fill_warnings(plan: ZoneMovePlan) -> None:
             f"anything until one is added."
         )
 
+    if plan.scheduled_changes:
+        plan.warnings.append(
+            f"{plan.scheduled_changes} scheduled record change(s) for this zone carry over to "
+            f"the new group and still run at their time."
+        )
+
     if plan.pending_ops:
         plan.warnings.append(
             f"{plan.pending_ops} queued record update(s) for this zone target the current "
@@ -1318,7 +1334,27 @@ async def commit_move(
         .all()
     )
     for r in records:
+        old_fp = record_fingerprint(r)
         r.view_id = _new_view_id(r.view_id)
+        new_fp = record_fingerprint(r)
+        if new_fp != old_fp:
+            # The move is the system's remap, not an edit (#5923): a pending
+            # scheduled change keeps its place on the record instead of failing
+            # at its time as "changed after scheduled".
+            for change in (
+                (
+                    await db.execute(
+                        select(DNSScheduledChange).where(
+                            DNSScheduledChange.record_id == r.id,
+                            DNSScheduledChange.state == "pending",
+                            DNSScheduledChange.base_fingerprint == old_fp,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            ):
+                change.base_fingerprint = new_fp
 
     # ── Dynamic-update grants ─────────────────────────────────────────
     # Remap by key name where possible; delete what cannot be expressed.
