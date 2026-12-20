@@ -38,7 +38,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.dns_names import host_in_zone_error, publishable_host_owner_error
 from app.models.dns import DNSRecord, DNSServerGroup, DNSView, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
-from app.services.dns.record_identity import ptr_target_key, zone_target_readings
+from app.services.dns.record_identity import (
+    address_value_key,
+    ptr_target_key,
+    zone_target_readings,
+)
 from app.services.integration_ownership import dns_record_owned_elsewhere
 from app.services.ipam.zone_binding import stored_uuid_list, stored_zone_uuid
 
@@ -1517,6 +1521,8 @@ def _rr_identity(
     BIND9 / Technitium / Windows Path A, so it does not hide a missing PTR
     there."""
     v = value.strip()
+    if rtype.upper() in ("A", "AAAA"):
+        v = address_value_key(v)  # one address however it is spelled (#5826)
     if rtype.upper() == "PTR" and zone_id in readings:
         zone_name, relative = readings[zone_id]
         v = ptr_target_key(v, zone_name, relative=relative)
@@ -1531,6 +1537,11 @@ async def _drop_operator_held(db: AsyncSession, missing: list[MissingItem]) -> l
     linked by ``ip_address_id``, so the classifier above cannot see it. Without
     this, an adopted address reads as missing on every check, and applying the
     sync changes nothing.
+
+    A record the address is linked to (``dns_record_id``, which Populate from
+    DNS sets, #2251) counts whatever view it is scoped to: applying the sync
+    would write a record of no view beside it, which every view of the zone
+    renders (#5826).
     """
     if not missing:
         return missing
@@ -1556,9 +1567,28 @@ async def _drop_operator_held(db: AsyncSession, missing: list[MissingItem]) -> l
         db, {m.zone_id for m in missing if m.record_type.upper() == "PTR"}
     )
     held = {_rr_identity(z, n, t, v, readings) for z, n, t, v in rows}
+    linked_rows = (
+        await db.execute(
+            select(
+                IPAddress.id,
+                DNSRecord.zone_id,
+                DNSRecord.name,
+                DNSRecord.record_type,
+                DNSRecord.value,
+            )
+            .join(DNSRecord, DNSRecord.id == IPAddress.dns_record_id)
+            .where(
+                IPAddress.id.in_({m.ip_id for m in missing}),
+                DNSRecord.auto_generated.is_(False),
+                func.upper(DNSRecord.record_type).in_(["A", "AAAA"]),
+            )
+        )
+    ).all()
+    linked = {(i, _rr_identity(z, n, t, v, readings)) for i, z, n, t, v in linked_rows}
+
+    def _identity(m: MissingItem) -> tuple[str, ...]:
+        return _rr_identity(m.zone_id, m.expected_name, m.record_type, m.expected_value, readings)
+
     return [
-        m
-        for m in missing
-        if _rr_identity(m.zone_id, m.expected_name, m.record_type, m.expected_value, readings)
-        not in held
+        m for m in missing if _identity(m) not in held and (m.ip_id, _identity(m)) not in linked
     ]

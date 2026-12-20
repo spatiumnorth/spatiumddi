@@ -3018,6 +3018,29 @@ async def _operator_record_twin(
     return None
 
 
+async def _linked_operator_record(
+    db: AsyncSession, ip: IPAddress, zone_id: uuid.UUID, *, name: str, rtype: str
+) -> DNSRecord | None:
+    """The operator record ``ip`` is already linked to, when it is the one IPAM
+    would write (#5826). Populate from DNS links an address to a record that may
+    be scoped to a DNS view or spell its AAAA another way, which the exact,
+    view-less match of ``_operator_record_twin`` misses; the sync would then
+    write a record of no view beside it and move the link. A record in the Trash
+    does not count (the lookup skips it)."""
+    from app.services.dns.record_identity import linked_record_represents  # noqa: PLC0415
+
+    if ip.dns_record_id is None:
+        return None
+    rec = (
+        await db.execute(select(DNSRecord).where(DNSRecord.id == ip.dns_record_id))
+    ).scalar_one_or_none()
+    if rec is not None and linked_record_represents(
+        rec, zone_id=zone_id, name=name, rtype=rtype, value=str(ip.address)
+    ):
+        return rec
+    return None
+
+
 async def _operator_ptr_twin(
     db: AsyncSession, zone_id: uuid.UUID, *, name: str, value: str
 ) -> DNSRecord | None:
@@ -3680,7 +3703,9 @@ async def _sync_dns_record(
                 if await _cname_at(db, target_zone, ip, forward_rtype):
                     primary_cname_skip = primary_cname_skip or is_primary_zone
                     continue
-                twin = await _operator_record_twin(
+                twin = await _linked_operator_record(
+                    db, ip, desired_zone_id, name=owner, rtype=forward_rtype
+                ) or await _operator_record_twin(
                     db,
                     desired_zone_id,
                     name=owner,
@@ -3689,7 +3714,9 @@ async def _sync_dns_record(
                 )
                 if twin is not None:
                     # #1867 — the operator already wrote this record: link
-                    # it, write no twin.
+                    # it, write no twin. #5826 — and when the address is
+                    # already linked to it (Populate from DNS), whatever view
+                    # it is scoped to or however its address is spelled.
                     if is_primary_zone:
                         ip.dns_record_id = twin.id
                         ip.forward_zone_id = effective_zone_id
