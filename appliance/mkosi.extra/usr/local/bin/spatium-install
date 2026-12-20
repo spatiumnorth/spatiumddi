@@ -6801,12 +6801,6 @@ EOF
                 # Unmount BEFORE syncing: spatiumddi-esp-sync mounts ESP2
                 # itself (it has to — on the running appliance nothing
                 # else ever mounts it), and a second mount of the same
-                # device would either fail or give it a view it does not
-                # own.
-                umount "$MOUNT/boot/efi2" >> "$INSTALL_LOG" 2>&1 || true
-                # Unmount BEFORE syncing: spatiumddi-esp-sync mounts ESP2
-                # itself (it has to — on the running appliance nothing
-                # else ever mounts it), and a second mount of the same
                 # device would either fail or hand it a view it does not
                 # own.
                 umount "$MOUNT/boot/efi2" >> "$INSTALL_LOG" 2>&1 || \
@@ -6909,6 +6903,27 @@ EOF
             test -f "$MOUNT/boot/efi/grub/grub.cfg"
         _verify "grub.cfg parses" \
             chroot "$MOUNT" /usr/bin/grub-script-check /boot/efi/grub/grub.cfg
+        # #5716 — on a mirrored install the survivor boots from ESP2, which
+        # the initial sync above fills. That sync only WARNs on failure, so
+        # without this the Done screen said "all checks passed" over a second
+        # ESP with no grub.cfg. Check the result, not the attempt: ESP2 holds
+        # grub.cfg, and the two ESPs agree (spatiumddi-esp-sync --check mounts
+        # ESP2 itself, so it must run with nothing else holding it).
+        if [ "$MIRROR_MODE" = "yes" ]; then
+            # shellcheck disable=SC2329  # invoked indirectly, via _verify "$@"
+            _esp2_has_grub_cfg() {
+                local rc=0
+                mkdir -p /mnt/spatium-verify-esp2
+                mount -o ro "$ESP2" /mnt/spatium-verify-esp2 || return 1
+                [ -s /mnt/spatium-verify-esp2/grub/grub.cfg ] || rc=1
+                umount /mnt/spatium-verify-esp2 || umount -l /mnt/spatium-verify-esp2 || true
+                rmdir /mnt/spatium-verify-esp2 2>/dev/null || true
+                return "$rc"
+            }
+            _verify "the mirror member's ESP ($ESP2) carries grub.cfg" _esp2_has_grub_cfg
+            _verify "the mirror member's ESP is in step with the primary's" \
+                chroot "$MOUNT" /usr/local/bin/spatiumddi-esp-sync --install-root / --check
+        fi
         _verify "grubenv points at slot_a" _grubenv_points_at_slot_a
         _verify "the machine config on STATE is present" \
             test -s "$MOUNT/var/lib/spatium-state/spatium-config.yaml"
