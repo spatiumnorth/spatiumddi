@@ -54,6 +54,8 @@ WINDOW_SECONDS = 60
 DEFAULT_CLIENT_FLOOR = 5
 #: Ship a relay only when it forwarded this many distinct MACs in the window.
 DEFAULT_RELAY_FLOOR = 10
+#: How long ``start()`` waits for the sniffer's thread to fail on its socket open.
+SNIFFER_SETTLE_SECONDS = 1.0
 MAX_MACS = 50_000
 MAX_RELAY_MACS = 20_000
 #: Server-side caps on one POST (``DiscoverRateBatch``).
@@ -268,9 +270,50 @@ class DiscoverWatchShipper:
             )
             self._sniffer = None
             return False
+        # ``start()`` does not raise when the socket cannot open: scapy opens it
+        # in the sniffer's own thread, which dies with the ``PermissionError``
+        # (``running`` still reads True). Give that thread a moment to fail.
+        if not self._sniffer_alive(settle=SNIFFER_SETTLE_SECONDS):
+            self._report_sniffer_died("discover_watch_sniffer_start_failed")
+            self._sniffer = None
+            return False
         log.info("discover_watch_sniffer_started", iface=self.iface)
         self.sniffing = True
         return True
+
+    def _sniffer_alive(self, settle: float = 0.0) -> bool:
+        """Is the sniffer's thread alive (so its packet socket is open)?
+
+        With ``settle``, waits that long for a thread that is about to die on
+        the socket open (no ``CAP_NET_RAW``); a thread that outlives it holds
+        its socket.
+        """
+        sniffer = self._sniffer
+        if sniffer is None:
+            return False
+        deadline = time.monotonic() + settle
+        while True:
+            thread = getattr(sniffer, "thread", None)
+            if thread is None or not thread.is_alive():
+                return False
+            if time.monotonic() >= deadline:
+                return True
+            time.sleep(0.05)
+
+    def _report_sniffer_died(self, event: str) -> None:
+        exc = getattr(self._sniffer, "exception", None)
+        denied = isinstance(exc, PermissionError)
+        log.warning(
+            event,
+            iface=self.iface,
+            error=repr(exc) if exc is not None else "sniffer thread exited",
+            missing_capability="CAP_NET_RAW" if denied else None,
+            hint=(
+                "the agent needs CAP_NET_RAW to open its packet socket"
+                if denied
+                else None
+            ),
+        )
 
     def _cp_client(self) -> httpx.Client:
         return httpx.Client(
@@ -300,6 +343,17 @@ class DiscoverWatchShipper:
                 self._stop.wait(timeout=30.0)
             return
         while not self._stop.is_set():
+            if not self._sniffer_alive():
+                # The sniffer thread died after it started: nothing is being
+                # counted. Report it; the controller restarts the watch on the
+                # next bundle.
+                self.sniffing = False
+                self.sniffer_failed = True
+                self._report_sniffer_died("discover_watch_sniffer_died")
+                self._sniffer = None
+                while not self._stop.is_set():
+                    self._stop.wait(timeout=30.0)
+                return
             if time.monotonic() - self._window_started >= WINDOW_SECONDS:
                 self._close_window()
             elif len(self._shipper.spool):

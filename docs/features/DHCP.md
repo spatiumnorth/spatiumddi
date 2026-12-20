@@ -1559,8 +1559,10 @@ bundle. An agent too old to know the flag behaves as before: off unless the
 variable is `1`.
 
 Each agent reports whether the watch is actually counting (`running`, `off`, or
-`failed` when the sniffer could not open, for instance without `CAP_NET_RAW`),
-shown as `discover_watch_state` on the DHCP server. When the rule is enabled and
+`failed` when the sniffer could not open, for instance without `CAP_NET_RAW`,
+or its thread died later; the agent logs which capability is missing),
+shown as `discover_watch_state` on the DHCP server. A heartbeat that carries no
+`discover_watch` (an agent from before the field) clears it to unknown. When the rule is enabled and
 no Kea agent reports `running`, the rule's row on **Admin → Alerts**, its Edit
 dialog, `GET /api/v1/alerts/rules` (`discover_watch.warning`) and the
 `list_alert_rules` MCP tool all say so, instead of an enabled rule that

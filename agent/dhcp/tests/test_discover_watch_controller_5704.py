@@ -20,6 +20,8 @@ from spatium_dhcp_agent.config_apply import ApplyStatus
 from spatium_dhcp_agent.heartbeat import HeartbeatClient
 from spatium_dhcp_agent.sync import SyncLoop
 
+_RealShipper = dw.DiscoverWatchShipper
+
 
 class _FakeShipper:
     """Stands in for the scapy-backed shipper: no sniffer, no CAP_NET_RAW."""
@@ -200,3 +202,69 @@ def test_heartbeat_reports_the_state_and_drops_it_for_an_old_control_plane(
     sent.clear()
     hb.send_once()
     assert "discover_watch" not in sent[0]
+
+
+class _DyingSniffer:
+    """scapy's ``AsyncSniffer`` without ``CAP_NET_RAW``: ``start()`` returns, the
+    thread dies with the ``PermissionError``, ``running`` still reads True."""
+
+    die_after = 0.0
+
+    def __init__(self, **_kw: Any) -> None:
+        self.running = False
+        self.exception: BaseException | None = None
+        self.thread: threading.Thread | None = None
+
+    def _run(self) -> None:
+        import time as _t
+
+        _t.sleep(type(self).die_after)
+        self.exception = PermissionError(1, "Operation not permitted")
+
+    def start(self) -> None:
+        self.running = True
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        pass
+
+
+def _real_shipper(
+    monkeypatch: pytest.MonkeyPatch, agent_cfg: AgentConfig, die_after: float
+) -> dw.DiscoverWatchShipper:
+    import scapy.sendrecv
+
+    _DyingSniffer.die_after = die_after
+    monkeypatch.setattr(scapy.sendrecv, "AsyncSniffer", _DyingSniffer)
+    monkeypatch.setattr(dw, "SNIFFER_SETTLE_SECONDS", 0.5)
+    return _RealShipper(agent_cfg, [""])
+
+
+def test_a_sniffer_thread_that_dies_on_the_socket_open_is_failed(
+    agent_cfg: AgentConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = _real_shipper(monkeypatch, agent_cfg, die_after=0.0)
+    assert s._start_sniffer() is False
+    assert s.sniffing is False
+
+
+def test_a_sniffer_thread_that_dies_later_flips_the_state(
+    agent_cfg: AgentConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dw, "WINDOW_SECONDS", 3600)
+    s = _real_shipper(monkeypatch, agent_cfg, die_after=0.8)
+    t = threading.Thread(target=s.run, daemon=True)
+    t.start()
+    for _ in range(100):
+        if s.sniffing:
+            break
+        t.join(0.01)
+    assert s.sniffing is True
+    for _ in range(300):
+        if s.sniffer_failed:
+            break
+        t.join(0.02)
+    assert s.sniffer_failed is True and s.sniffing is False
+    s.stop()
+    t.join(35)

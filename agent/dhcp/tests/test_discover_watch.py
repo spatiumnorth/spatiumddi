@@ -6,6 +6,7 @@ parser are the logic worth pinning.
 
 from __future__ import annotations
 
+import threading
 from datetime import UTC, datetime
 
 import pytest
@@ -138,8 +139,12 @@ def test_sniffer_loads_the_layers_before_it_opens_its_socket(monkeypatch) -> Non
             seen.update(kw)
 
         def start(self) -> None:
-            pass
+            # A real sniffer's thread outlives start() once its socket is open.
+            self.thread = threading.Thread(target=release.wait, daemon=True)
+            self.thread.start()
 
+    release = threading.Event()
+    monkeypatch.setattr(dw, "SNIFFER_SETTLE_SECONDS", 0.1)
     mod = types.ModuleType("scapy.sendrecv")
     mod.AsyncSniffer = FakeSniffer  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "scapy", types.ModuleType("scapy"))
@@ -153,6 +158,7 @@ def test_sniffer_loads_the_layers_before_it_opens_its_socket(monkeypatch) -> Non
     assert order == ["layers", "sniffer"]
     assert seen["iface"] == ["eth0"]
     assert seen["filter"] == "udp and dst port 67"
+    release.set()
 
 
 def test_load_layers_registers_ethernet_for_a_fresh_interpreter() -> None:

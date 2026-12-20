@@ -161,11 +161,17 @@ async def test_heartbeat_stores_the_reported_state(
         db_session.expire_all()
         srv = await db_session.get(DHCPServer, ids["server"])
         assert srv is not None and srv.discover_watch_state == state
-    # A heartbeat that says nothing (an older agent) leaves it alone.
-    await client.post("/api/v1/dhcp/agents/heartbeat", headers=ids["agent"], json={})
+    # A heartbeat that says nothing is an older agent (a rollback to 1.1.0):
+    # the last value a newer agent wrote is cleared, so the rule warns as for
+    # "no watch running" instead of trusting a stale "running".
+    await client.post(
+        "/api/v1/dhcp/agents/heartbeat", headers=ids["agent"], json={"discover_watch": "running"}
+    )
+    r = await client.post("/api/v1/dhcp/agents/heartbeat", headers=ids["agent"], json={})
+    assert r.status_code == 200, r.text
     db_session.expire_all()
     srv = await db_session.get(DHCPServer, ids["server"])
-    assert srv is not None and srv.discover_watch_state == "off"
+    assert srv is not None and srv.discover_watch_state is None
     bad = await client.post(
         "/api/v1/dhcp/agents/heartbeat", headers=ids["agent"], json={"discover_watch": "maybe"}
     )
