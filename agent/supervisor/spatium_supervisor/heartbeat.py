@@ -1094,6 +1094,7 @@ def _maybe_apply_firewall(
     vip_configured: bool = False,
     web_ui_allowed_cidrs: list[Any] | None = None,
     ssh_scope_cidrs: list[Any] | None = None,
+    keep_refusal: bool = False,
 ) -> None:
     """Render the firewall drop-in + write a trigger file the host
     runner picks up.
@@ -1119,6 +1120,11 @@ def _maybe_apply_firewall(
     matches the last-applied hash. Operator's manual nft edits
     out-of-band → hash mismatches on next render → trigger fires →
     canonical state restored.
+
+    ``keep_refusal`` (#5481): the caller is rendering in-pod BECAUSE the
+    server's body was refused. The in-pod body being safe says nothing about
+    the server's, so the control-plane refusal marker must outlive this call;
+    only the server body being accepted clears it.
     """
     if appliance_state.detect_deployment_kind() != "appliance":
         return
@@ -1235,7 +1241,8 @@ def _maybe_apply_firewall(
         applied_hash = ""
 
     if applied_hash == body_hash:
-        appliance_state.clear_firewall_refusal()
+        if not keep_refusal:
+            appliance_state.clear_firewall_refusal()
         # #5533 — already applied, but the runner's last verdict may be a stale
         # error from a since-removed bad line; re-fire once to clear it.
         if appliance_state.refire_firewall_if_status_stale(
@@ -1259,8 +1266,10 @@ def _maybe_apply_firewall(
         tmp.replace(_NFT_TRIGGER_PATH)
         # #593 — a body we were willing to write is, by construction, one that
         # doesn't partition us. Drop any refusal marker so a healed node stops
-        # reporting a divergence it no longer has.
-        appliance_state.clear_firewall_refusal()
+        # reporting a divergence it no longer has, unless the server's body is
+        # what was refused (#5481): that marker clears when the server body does.
+        if not keep_refusal:
+            appliance_state.clear_firewall_refusal()
         log.info(
             "supervisor.firewall.trigger_written",
             profile=profile.name,
@@ -1300,6 +1309,11 @@ def _dispatch_firewall(
                 "supervisor.heartbeat.firewall_trigger_fired", source="control-plane"
             )
     else:
+        # #5481 — a server body that was refused (as opposed to none offered)
+        # must stay recorded while the in-pod fallback applies, or the Fleet
+        # banner never sees it. ``_server_firewall_body_is_usable`` has already
+        # cleared or recorded the marker for this tick.
+        server_refused = isinstance(fw_settings, dict) and bool(fw_settings.get("config_hash"))
         # #5 fallback — control plane too old to render, firewall_enabled
         # still off, or its body refused by the #593 guard; render in-pod from
         # the same derived inputs. The in-pod render carries NO fleet-policy
@@ -1329,6 +1343,7 @@ def _dispatch_firewall(
             vip_configured=vip_configured,
             web_ui_allowed_cidrs=web_ui_allowed_cidrs,
             ssh_scope_cidrs=ssh_scope_cidrs,
+            keep_refusal=server_refused,
         )
 
 

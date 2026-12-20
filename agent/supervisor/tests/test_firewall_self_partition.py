@@ -1013,3 +1013,51 @@ def test_a_single_node_body_with_no_row_peers_never_probes(monkeypatch, tmp_path
         )
         is True
     )
+
+
+# ── #5481 — the in-pod fallback must not clear the server body's refusal ─────
+#
+# A refused server body falls through to the in-pod render, and a safe in-pod
+# body used to clear the marker the refusal had just recorded, so the next
+# heartbeat body carried no ``firewall_state`` and the Fleet banner never showed.
+_LIVE = ["192.168.0.199", "192.168.0.133", "192.168.0.125"]
+
+
+def test_a_refused_server_body_stays_recorded_while_the_in_pod_body_applies(monkeypatch, tmp_path) -> None:
+    heartbeat, appliance_state, trigger = _wire_bundle(
+        monkeypatch, tmp_path, is_member=True, live_members=_LIVE
+    )
+    # Branch 1: the in-pod body is new, so a trigger is written.
+    _dispatch(heartbeat, NO_PEER_RULE_BODY, ROW_PEERS)
+    text = trigger.read_text()
+    assert not text.startswith("fleet-hash-1\n"), "the refused body was used"
+    state = appliance_state.read_firewall_state()  # what the heartbeat body reads
+    assert state and state["source"] == "control-plane"
+
+    # Branch 2: the host has applied that in-pod body, so nothing is rewritten.
+    (tmp_path / "applied-hash").write_text(text.split("\n", 1)[0] + "\n")
+    trigger.unlink()
+    _dispatch(heartbeat, NO_PEER_RULE_BODY, ROW_PEERS)
+    assert not trigger.exists(), "re-wrote an already-applied body"
+    state = appliance_state.read_firewall_state()
+    assert state and state["source"] == "control-plane"
+
+
+def test_the_refusal_clears_once_the_server_body_is_usable_again(monkeypatch, tmp_path) -> None:
+    from spatium_supervisor.firewall_renderer import render_drop_in
+
+    heartbeat, appliance_state, _t = _wire_bundle(
+        monkeypatch, tmp_path, is_member=True, live_members=_LIVE
+    )
+    _dispatch(heartbeat, NO_PEER_RULE_BODY, ROW_PEERS)
+    assert appliance_state.read_firewall_state() is not None
+
+    healthy = render_drop_in(
+        {"roles": ["dns_bind9"]},
+        ROW_PEERS,
+        pod_cidrs=["10.42.0.0/16"],
+        service_cidrs=["10.43.0.0/16"],
+        cp_member_count=3,
+    ).body
+    _dispatch(heartbeat, healthy, ROW_PEERS)
+    assert appliance_state.read_firewall_state() is None
