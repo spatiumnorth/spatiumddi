@@ -797,6 +797,29 @@ def cmd_apply(args) -> int:
         )
         return 2
 
+    # #5721 — put grub's durable default back on the running slot before
+    # anything is downloaded or written. After a "Set as default" / rollback
+    # onto the inactive slot that has not been rebooted, saved_entry names the
+    # very slot this apply overwrites: a crash during the write would boot the
+    # half-written slot, a failed fetch would leave the node set to reboot
+    # into the old release, and the new release would get no trial boot
+    # (next_entry == saved_entry, so firstboot sees a steady-state boot).
+    if _read_grubenv_default() == _slot_entry(inactive["partlabel"]):
+        running = _slot_entry(active["partlabel"])
+        print(f"  grub's default is {_slot_entry(inactive['partlabel'])}, the slot about to "
+              f"be overwritten: setting it back to the running slot {running} (#5721)")
+        try:
+            subprocess.run(
+                ["grub-set-default", "--boot-directory=" + GRUB_BOOT_DIR, running],
+                check=True,
+            )
+        except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+            msg = f"grub-set-default {running} failed: {exc}; nothing written"
+            print(f"ERROR: {msg}", file=sys.stderr)
+            _write_progress("failed", None, msg)
+            return 3
+        _sync_mirror_esp()
+
     workdir = _STAGING_DIR
     workdir.mkdir(parents=True, exist_ok=True)
     staged = workdir / "slot.raw.xz"
