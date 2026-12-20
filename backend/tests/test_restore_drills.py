@@ -1080,6 +1080,22 @@ _REAL_KEEPER = _drill_real._open_keeper
 _REAL_LOCK = _drill_real._acquire_scratch_lock
 
 
+async def _db_exists(name: str, *, live_db_url: str) -> bool:
+    out = await _drill_real._query_scalar(
+        f"SELECT count(*) FROM pg_database WHERE datname = '{name}'",
+        live_db_url=live_db_url,
+        timeout=30,
+    )
+    return out.strip() == "1"
+
+
+# The reaper is server-global and xdist workers share one Postgres, so under
+# ``-n`` another worker's sweep can collect a database these tests create (and
+# this worker's sweep can collect theirs). Where a test needs "the reaper
+# collected X", it therefore asserts X is gone from pg_database, never that X
+# appears in this call's return value, and it inspects only its own names.
+
+
 @pytest.mark.asyncio
 async def test_reaper_does_not_drop_a_live_drills_scratch_db(monkeypatch) -> None:
     """A sweep tick on another worker slot runs the reaper while this drill
@@ -1139,7 +1155,7 @@ async def test_reaper_still_drops_a_scratch_db_nobody_holds() -> None:
     live_url = str(settings.database_url)
     name = f"spatiumddi_drill_orphan{uuid.uuid4().hex[:8]}"
     await _create_scratch_db(name, live_db_url=live_url)
-    assert name in await reap_orphaned_scratch_dbs(live_db_url=live_url)
+    await reap_orphaned_scratch_dbs(live_db_url=live_url)
     gone = await _query_scalar(
         f"SELECT count(*) FROM pg_database WHERE datname = '{name}'",
         live_db_url=live_url,
@@ -1203,8 +1219,9 @@ async def test_reaper_still_drops_an_old_timestamped_orphan() -> None:
     await _create_scratch_db(fresh, live_db_url=live_url)
     try:
         reaped = await reap_orphaned_scratch_dbs(live_db_url=live_url)
-        assert old in reaped
+        assert not await _db_exists(old, live_db_url=live_url)
         assert fresh not in reaped
+        assert await _db_exists(fresh, live_db_url=live_url)
     finally:
         await _REAL_DROP(fresh, live_db_url=live_url)
 
@@ -1265,14 +1282,20 @@ async def test_reaper_skips_a_backendless_scratch_db_a_drill_holds_the_lock_on(
         f"spatiumddi_drill_{int(time.time()) - drill_mod._REAP_GRACE_SECONDS - 60}"
         f"_{uuid.uuid4().hex[:8]}"
     )
-    warnings: list[str] = []
-    monkeypatch.setattr(drill_mod.logger, "warning", lambda event, **kw: warnings.append(event))
+    # Databases named in a reaper warning; another worker's orphan may be
+    # reaped by this sweep, so only this test's own name is inspected.
+    reported: list[str] = []
+    monkeypatch.setattr(
+        drill_mod.logger,
+        "warning",
+        lambda event, **kw: reported.extend(kw.get("databases", [])),
+    )
     lock_engine, lock_conn = await _REAL_LOCK(old, live_db_url=live_url)
     held = True
     try:
         await _create_scratch_db(old, live_db_url=live_url)
         assert old not in await reap_orphaned_scratch_dbs(live_db_url=live_url)
-        assert "restore_drill_reaped_orphans" not in warnings
+        assert old not in reported
         still = await _query_scalar(
             f"SELECT count(*) FROM pg_database WHERE datname = '{old}'",
             live_db_url=live_url,
@@ -1282,8 +1305,8 @@ async def test_reaper_skips_a_backendless_scratch_db_a_drill_holds_the_lock_on(
 
         await _close_maintenance(lock_engine, lock_conn)  # the drill ends / is killed
         held = False
-        assert old in await reap_orphaned_scratch_dbs(live_db_url=live_url)
-        assert "restore_drill_reaped_orphans" in warnings
+        await reap_orphaned_scratch_dbs(live_db_url=live_url)
+        assert not await _db_exists(old, live_db_url=live_url)
     finally:
         if held:
             await _close_maintenance(lock_engine, lock_conn)
