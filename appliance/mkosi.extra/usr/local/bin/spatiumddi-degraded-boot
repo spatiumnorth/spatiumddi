@@ -44,7 +44,33 @@ log() {
     echo "spatiumddi-degraded-boot: $*"
 }
 
+# True when a partition that carries a member superblock of array ``$1``
+# (its MD_UUID) is present on the machine but not part of the assembled array
+# ``$2``: the second disk is here and udev has not got to it yet, so the array
+# is waiting, not degraded. Running it now would start a one-member mirror and
+# leave the other member to be re-added (a resync, or worse a diverged pair).
+late_member_present() {
+    local uuid="$1" md="$2" part pu base
+    [ -n "$uuid" ] || return 1
+    while read -r part; do
+        [ -n "$part" ] || continue
+        pu=$(mdadm --examine --export "$part" 2>/dev/null | sed -n 's/^MD_UUID=//p' | head -n1)
+        [ "$pu" = "$uuid" ] || continue
+        base="${part##*/}"
+        # Already a member of this array: not a late one.
+        [ -e "/sys/block/$md/md/dev-$base" ] && continue
+        return 0
+    done < <(blkid -t TYPE=linux_raid_member -o device 2>/dev/null)
+    return 1
+}
+
 # --- 1. start the appliance's own inactive arrays ---------------------------
+# Let udev finish first: an array is inactive for a moment on every boot while
+# its members are still being announced, and only an array that is STILL
+# waiting with the other disk really absent is degraded.
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm settle --timeout=30 >/dev/null 2>&1 || true
+fi
 if [ -r "$MDSTAT" ]; then
     # "md126 : inactive vda4[1](S)" -> md126
     while read -r md; do
@@ -61,6 +87,11 @@ if [ -r "$MDSTAT" ]; then
                 continue
                 ;;
         esac
+        uuid=$(mdadm --detail --export "$dev" 2>/dev/null | sed -n 's/^MD_UUID=//p' | head -n1)
+        if late_member_present "$uuid" "$md"; then
+            log "leaving inactive $dev ($name) alone: another member of it is present but not yet assembled"
+            continue
+        fi
         if mdadm --run "$dev" >/dev/null 2>&1; then
             log "started degraded array $dev ($name)"
         else

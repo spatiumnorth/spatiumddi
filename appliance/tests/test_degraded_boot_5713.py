@@ -40,7 +40,7 @@ def _stub(path: Path, body: str) -> None:
 
 
 def _run(tmp_path: Path, *, mdstat: str, names: dict[str, str], mounted: bool,
-         esp: str = "", esp2: str = "", mount_ok: bool = True):
+         esp: str = "", esp2: str = "", mount_ok: bool = True, late: bool = False):
     bindir = tmp_path / "bin"
     bindir.mkdir()
     calls = tmp_path / "calls"
@@ -52,12 +52,14 @@ def _run(tmp_path: Path, *, mdstat: str, names: dict[str, str], mounted: bool,
     _stub(bindir / "mdadm", f'''
 if [ "$1" = "--detail" ]; then case "$3" in
 {cases}
-esac; exit 0; fi
+esac; echo "MD_UUID=aaaa:bbbb"; exit 0; fi
+if [ "$1" = "--examine" ]; then echo "MD_UUID=aaaa:bbbb"; exit 0; fi
 echo "mdadm $*" >> "{calls}"
 ''')
     _stub(bindir / "mountpoint", f'exit {0 if mounted else 1}')
     _stub(bindir / "blkid", f'''
 case "$2" in
+  TYPE=linux_raid_member) {"echo /dev/sdb4" if late else "exit 0"};;
   ESP)  [ -n "{esp}" ] && echo "{esp}" || exit 2;;
   ESP2) [ -n "{esp2}" ] && echo "{esp2}" || exit 2;;
 esac
@@ -77,6 +79,13 @@ def test_the_other_slots_idle_array_is_started(tmp_path: Path) -> None:
     proc, calls = _run(tmp_path, mdstat=MDSTAT, names={"md126": "root_A"}, mounted=True)
     assert proc.returncode == 0
     assert calls == ["mdadm --run /dev/md126"]
+
+
+def test_an_array_whose_other_member_is_just_slow_is_not_run_degraded(tmp_path: Path) -> None:
+    # Both disks are present; udev has not assembled the second member yet.
+    proc, calls = _run(tmp_path, mdstat=MDSTAT, names={"md126": "root_A"}, mounted=True, late=True)
+    assert proc.returncode == 0
+    assert calls == []
 
 
 def test_active_arrays_are_left_alone(tmp_path: Path) -> None:
