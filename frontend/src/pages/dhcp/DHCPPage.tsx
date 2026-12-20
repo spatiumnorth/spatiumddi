@@ -640,7 +640,7 @@ function GroupDetailView({
 
       {isKea && (
         <div className="border-b px-6 bg-card">
-          <div className="flex gap-1" {...tabListProps("Server sections")}>
+          <div className="flex gap-1" {...tabListProps("Group sections")}>
             <TabButton
               active={tab === "servers"}
               onClick={() => setTab("servers")}
@@ -3416,7 +3416,10 @@ function ServerDetailView({
           </div>
         )}
         {adoptConflict && (
-          <div className="mt-3 flex items-center justify-between gap-2 rounded border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+          <div
+            role="alert"
+            className="mt-3 flex items-center justify-between gap-2 rounded border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+          >
             <span>{adoptConflict}</span>
             <div className="flex flex-shrink-0 gap-1.5">
               <button
@@ -3441,7 +3444,10 @@ function ServerDetailView({
           </div>
         )}
         {syncBanner && (
-          <div className="mt-3 flex items-center justify-between gap-2 rounded border bg-muted/40 px-3 py-1.5 text-xs">
+          <div
+            role="status"
+            className="mt-3 flex items-center justify-between gap-2 rounded border bg-muted/40 px-3 py-1.5 text-xs"
+          >
             <span className="truncate">{syncBanner}</span>
             <button
               type="button"
@@ -3458,7 +3464,7 @@ function ServerDetailView({
       </div>
 
       <div className="border-b px-6 bg-card">
-        <div className="flex gap-1" {...tabListProps("Group sections")}>
+        <div className="flex gap-1" {...tabListProps("Server sections")}>
           {!groupOwnsConfig && (
             <>
               <TabButton
@@ -3572,7 +3578,7 @@ function deleteGroupDescription(
     held.length > 0
       ? ` The group's own configuration is deleted with it, none of it into Trash: ${held.join(", ")}.`
       : "";
-  return `Permanently delete group "${name}"? Scopes of this group already in Trash are deleted with it, with their pools and reservations, and can no longer be restored.${config} Its rogue-DHCP responder and router-advertisement records and allowlists go too. None of this can be restored.`;
+  return `Permanently delete group "${name}"? Scopes of this group already in Trash are deleted with it, with their pools and static assignments, and so are the addresses their reservations kept through the Trash, with their DNS aliases and the DNS records published for them, their OT devices, BACnet/IP devices and multicast memberships (their DICOM AEs are unlinked); they can no longer be restored. A scope cannot be purged while an E911 location binding names one of those addresses: remove the binding first.${config} Its rogue-DHCP responder and router-advertisement records and allowlists go too. None of this can be restored.`;
 }
 
 /** Delete Server Group (#1399). The server refuses a group that still holds

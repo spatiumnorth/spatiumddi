@@ -46,6 +46,7 @@ import {
 } from "./_shared";
 import { DeviceFormModal } from "./DeviceFormModal";
 import { FormError } from "@/components/ui/form-error";
+import { ListEmpty } from "@/components/ui/list-read-error";
 import { nextRunLabel } from "@/lib/tls-cert-state";
 
 type Tab = "overview" | "interfaces" | "arp" | "fdb" | "neighbours";
@@ -474,7 +475,7 @@ function Detail({
 function InterfacesTab({ deviceId }: { deviceId: string }) {
   const [page, setPage] = useState(1);
   const pageSize = 50;
-  const { data, isFetching } = useQuery({
+  const { data, isFetching, error } = useQuery({
     queryKey: ["network-interfaces", deviceId, page],
     queryFn: () =>
       networkApi.listInterfaces(deviceId, { page, page_size: pageSize }),
@@ -489,7 +490,8 @@ function InterfacesTab({ deviceId }: { deviceId: string }) {
     <div className="space-y-3">
       <p className="text-xs text-muted-foreground">
         From IF-MIB <span className="font-mono">ifTable</span> +{" "}
-        <span className="font-mono">ifXTable</span>. {data?.total ?? 0} total.
+        <span className="font-mono">ifXTable</span>.{" "}
+        {data ? `${data.total} total.` : null}
         {isFetching && <Loader2 className="ml-1 inline h-3 w-3 animate-spin" />}
       </p>
       <div className="overflow-x-auto rounded-lg border">
@@ -512,7 +514,9 @@ function InterfacesTab({ deviceId }: { deviceId: string }) {
                   colSpan={7}
                   className="px-3 py-6 text-center text-muted-foreground"
                 >
-                  No interfaces yet — wait for the first poll.
+                  <ListEmpty error={error} what="the interfaces">
+                    No interfaces yet — wait for the first poll.
+                  </ListEmpty>
                 </td>
               </tr>
             ) : (
@@ -574,7 +578,7 @@ function ArpTab({ deviceId }: { deviceId: string }) {
     return p;
   }, [page, ipFilter, macFilter, vrfFilter, stateFilter]);
 
-  const { data, isFetching } = useQuery({
+  const { data, isFetching, error } = useQuery({
     queryKey: ["network-arp", deviceId, params],
     queryFn: () => networkApi.listArp(deviceId, params),
   });
@@ -584,7 +588,7 @@ function ArpTab({ deviceId }: { deviceId: string }) {
     <div className="space-y-3">
       <p className="text-xs text-muted-foreground">
         From IP-MIB <span className="font-mono">ipNetToPhysicalTable</span>.{" "}
-        {data?.total ?? 0} total.
+        {data ? `${data.total} total.` : null}
         {isFetching && <Loader2 className="ml-1 inline h-3 w-3 animate-spin" />}
       </p>
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
@@ -660,7 +664,9 @@ function ArpTab({ deviceId }: { deviceId: string }) {
                   colSpan={7}
                   className="px-3 py-6 text-center text-muted-foreground"
                 >
-                  No ARP entries.
+                  <ListEmpty error={error} what="the ARP entries">
+                    No ARP entries.
+                  </ListEmpty>
                 </td>
               </tr>
             ) : (
@@ -733,7 +739,7 @@ function FdbTab({ deviceId }: { deviceId: string }) {
     return p;
   }, [page, macFilter, vlanFilter, ifaceFilter]);
 
-  const { data, isFetching } = useQuery({
+  const { data, isFetching, error } = useQuery({
     queryKey: ["network-fdb", deviceId, params],
     queryFn: () => networkApi.listFdb(deviceId, params),
   });
@@ -770,7 +776,7 @@ function FdbTab({ deviceId }: { deviceId: string }) {
       <p className="text-xs text-muted-foreground">
         From BRIDGE-MIB <span className="font-mono">dot1dTpFdbTable</span> +
         Q-BRIDGE-MIB <span className="font-mono">dot1qTpFdbTable</span>.{" "}
-        {data?.total ?? 0} total.
+        {data ? `${data.total} total.` : null}
         {isFetching && <Loader2 className="ml-1 inline h-3 w-3 animate-spin" />}
       </p>
       <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
@@ -822,7 +828,9 @@ function FdbTab({ deviceId }: { deviceId: string }) {
                   colSpan={6}
                   className="px-3 py-6 text-center text-muted-foreground"
                 >
-                  No FDB entries.
+                  <ListEmpty error={error} what="the FDB entries">
+                    No FDB entries.
+                  </ListEmpty>
                 </td>
               </tr>
             ) : (
@@ -951,7 +959,7 @@ function NeighboursTab({
     return p;
   }, [page, sysNameFilter, chassisFilter]);
 
-  const { data, isFetching } = useQuery({
+  const { data, isFetching, error } = useQuery({
     queryKey: ["network-neighbours", deviceId, params],
     queryFn: () => networkApi.listNeighbours(deviceId, params),
   });
@@ -962,11 +970,11 @@ function NeighboursTab({
     <div className="space-y-3">
       <p className="text-xs text-muted-foreground">
         From LLDP-MIB <span className="font-mono">lldpRemTable</span>{" "}
-        (IEEE&nbsp;802.1AB). {data?.total ?? 0} neighbour
-        {(data?.total ?? 0) === 1 ? "" : "s"}.
+        (IEEE&nbsp;802.1AB).{" "}
+        {data ? `${data.total} neighbour${data.total === 1 ? "" : "s"}.` : null}
         {isFetching && <Loader2 className="ml-1 inline h-3 w-3 animate-spin" />}
       </p>
-      {items.length === 0 && !isFetching && (
+      {items.length === 0 && !isFetching && !error && (
         <div className="rounded-md border border-amber-500/30 bg-amber-500/5 p-3 text-xs text-amber-800 dark:text-amber-300">
           <strong>No neighbours seen.</strong> LLDP is often disabled by default
           or only on uplink ports. Check that LLDP is enabled on the device and
@@ -1022,7 +1030,13 @@ function NeighboursTab({
                   colSpan={6}
                   className="px-3 py-6 text-center text-muted-foreground"
                 >
-                  {isFetching ? "Loading…" : "No neighbours."}
+                  {isFetching ? (
+                    "Loading…"
+                  ) : (
+                    <ListEmpty error={error} what="the neighbours">
+                      No neighbours.
+                    </ListEmpty>
+                  )}
                 </td>
               </tr>
             ) : (
@@ -1139,7 +1153,10 @@ function Pager({
 function TestResultBanner({ result }: { result: NetworkTestConnectionResult }) {
   if (result.success) {
     return (
-      <div className="flex items-start gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+      <div
+        role="status"
+        className="flex items-start gap-2 rounded-md border border-emerald-500/40 bg-emerald-500/5 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300"
+      >
         <CheckCircle2 className="mt-0.5 h-4 w-4 flex-shrink-0" />
         <div className="space-y-0.5">
           <div className="font-medium">Reachable in {result.elapsed_ms} ms</div>
