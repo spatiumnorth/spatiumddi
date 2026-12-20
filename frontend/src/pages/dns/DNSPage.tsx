@@ -4879,7 +4879,13 @@ export function MoveZoneModal({
 
 // Sub-tabs on the zone detail surface. Mirrored in the ``subtab`` URL param
 // (``records`` is the default and is left out of the URL entirely).
-type ZoneSubtab = "records" | "pools" | "certs" | "drift" | "delegation";
+type ZoneSubtab =
+  | "records"
+  | "pools"
+  | "certs"
+  | "drift"
+  | "delegation"
+  | "scheduled";
 
 // Matches BULK_DELETE_RECORDS_MAX server-side. A selection larger than this
 // is split, and each call is its own trash batch — the confirm copy says so.
@@ -5281,7 +5287,9 @@ export function ZoneDetailView({
           ? "drift"
           : subtabParam === "delegation"
             ? "delegation"
-            : "records";
+            : subtabParam === "scheduled"
+              ? "scheduled"
+              : "records";
   const [zoneView, _setZoneView] = useState<ZoneSubtab>(initialSubtab);
   const zoneTabsId = useId();
   const setZoneView = (v: ZoneSubtab) => {
@@ -5307,6 +5315,19 @@ export function ZoneDetailView({
     queryFn: () => dnsApi.listPools(group.id, zone.id),
     enabled: !isForward && !zone.tailscale_tenant_id,
   });
+
+  // #5954 — the Scheduled tab's pending count. Same query key and fetch as the
+  // panel's own, so the two share one cache entry and one request.
+  const { data: scheduledForCount } = useQuery({
+    queryKey: ["dns-scheduled-changes", zone.id],
+    queryFn: () =>
+      dnsApi.listScheduledChanges(group.id, zone.id, { page_size: 100 }),
+    refetchInterval: 30_000,
+  });
+  const scheduledPending =
+    scheduledForCount?.items.filter((c) => c.state === "pending").length ?? 0;
+  // Forward and Tailscale zones have no tab strip, so the panel stays inline.
+  const hasZoneTabs = !isForward && !zone.tailscale_tenant_id;
 
   const recordTypes = [...new Set(records.map((r) => r.record_type))].sort();
   const hasRecFilter = Object.values(recFilter).some(Boolean);
@@ -5868,6 +5889,21 @@ export function ZoneDetailView({
             }
           >
             Delegation
+          </button>
+          <button
+            type="button"
+            {...tabProps(zoneTabsId, "scheduled", zoneView === "scheduled")}
+            onClick={() => setZoneView("scheduled")}
+            title="Record changes queued to apply at a set time"
+            className={
+              "border-b-2 px-3 py-2 text-xs font-medium transition-colors " +
+              (zoneView === "scheduled"
+                ? "border-primary text-foreground"
+                : "border-transparent text-muted-foreground hover:text-foreground")
+            }
+          >
+            Scheduled
+            {scheduledPending > 0 && ` (${scheduledPending})`}
           </button>
         </div>
       )}
@@ -6508,12 +6544,16 @@ export function ZoneDetailView({
         </div>
       )}
 
-      <ScheduledChangesPanel
-        groupId={group.id}
-        zoneId={zone.id}
-        canWrite={canWriteRecords}
-        onSchedule={() => setScheduleFor({ record: null })}
-      />
+      {(!hasZoneTabs || zoneView === "scheduled") && (
+        <div className={hasZoneTabs ? "flex-1 overflow-auto p-5" : undefined}>
+          <ScheduledChangesPanel
+            groupId={group.id}
+            zoneId={zone.id}
+            canWrite={canWriteRecords}
+            onSchedule={() => setScheduleFor({ record: null })}
+          />
+        </div>
+      )}
       {scheduleFor && (
         <ScheduleChangeModal
           groupId={group.id}
