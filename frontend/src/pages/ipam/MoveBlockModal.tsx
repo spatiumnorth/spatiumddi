@@ -32,6 +32,10 @@ import {
   type IPSpace,
 } from "@/lib/api";
 import { FormError } from "@/components/ui/form-error";
+import {
+  spaceOptionLabel,
+  useTenantNames,
+} from "@/components/ipam/space-label";
 
 const INPUT_CLS =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-60";
@@ -55,6 +59,7 @@ export function MoveBlockModal({
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [commitError, setCommitError] = useState<string | null>(null);
 
+  const tenantNames = useTenantNames();
   const { data: spaces = [] } = useQuery({
     queryKey: ["spaces"],
     queryFn: ipamApi.listSpaces,
@@ -171,7 +176,7 @@ export function MoveBlockModal({
               <option value="">—</option>
               {eligibleSpaces.map((s: IPSpace) => (
                 <option key={s.id} value={s.id}>
-                  {s.name}
+                  {spaceOptionLabel(s, tenantNames)}
                 </option>
               ))}
             </select>
