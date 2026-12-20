@@ -68,10 +68,13 @@ from app.services.dns.record_ops import (
     count_queued_zone_ops,
     sweep_zone_ops,
 )
+from app.services.dns.reverse_zone import compute_reverse_zone_names
 from app.services.dns.server_move import (
     classless_zone_refusal,
     powerdns_zone_type_refusal,
+    record_type_refusal,
     views_refusal,
+    zone_record_types,
 )
 from app.services.dns.sync_check import bound_dns_groups
 from app.services.dns.technitium_options import allow_query_problem, allow_transfer_problem
@@ -248,6 +251,9 @@ class ZoneMovePlan:
     #: servers cannot serve views (one that held views before they were
     #: refused there). Refused, never waived.
     views_refusal: str | None = None
+    #: #5827 — the zone holds records (ALIAS, LUA, LOC, …) the target's driver
+    #: cannot serve. Refused, never waived.
+    record_type_refusal: str | None = None
     #: #5427 — live subnets bound to this zone (it is their effective or stored
     #: forward zone): their reverse zones and PTRs would stay in the old group
     #: and the next address would make a second reverse zone in the new one.
@@ -877,6 +883,11 @@ async def assemble_move_plan(
                 f"zone would stay scoped to it there. {unservable}"
             )
 
+    # ── Records the target's driver cannot serve (#5827, a refusal) ──
+    msg = record_type_refusal(plan.target_drivers, await zone_record_types(db, zone.id))
+    if msg:
+        plan.record_type_refusal = f"Group {target_group.name!r}: {msg}"
+
     # ── Subnets bound to the zone (#5427, a refusal) ──
     bound = await _bound_subnets(db, zone)
     if bound:
@@ -886,8 +897,23 @@ async def assemble_move_plan(
             f"{len(bound)} IPAM subnet(s) are bound to this zone ({shown}). Their reverse "
             f"zones and PTRs live in group '{plan.source_group_name}' and would be left "
             f"behind, and the next address would make a second reverse zone in "
-            f"'{target_group.name}'. Re-bind those subnets to another zone first."
+            f"'{target_group.name}'. Re-bind those subnets to another zone first, "
+            f"move their reverse zones with Move as well, and only then bind them to "
+            f"this zone again: binding a subnet to a zone of another group does not "
+            f"take its PTRs along."
         )
+    else:
+        # A reverse zone moved alone leaves its subnet's forward zone behind (#5692).
+        stranded = await _reverse_zone_subnets_left_behind(db, zone, target_group.id)
+        if stranded:
+            shown = ", ".join(stranded[:20]) + (" …" if len(stranded) > 20 else "")
+            plan.warnings.append(
+                f"This is the reverse zone of IPAM subnet(s) {shown}, whose forward zone "
+                f"is not in group '{target_group.name}'. Their PTRs would be served from "
+                f"'{target_group.name}' only once the subnets are bound to a zone there; "
+                f"until then the next address makes a second reverse zone in "
+                f"'{plan.source_group_name}'."
+            )
 
     _fill_warnings(plan)
     shared = await shared_provider_sources(db, zone.group_id, target_group.id)
@@ -1012,6 +1038,26 @@ async def _bound_subnets(db: AsyncSession, zone: DNSZone) -> list[str]:
         _, forward = await bound_dns_groups(db, subnet)
         stored = stored_zone_uuid(subnet.dns_zone_id)
         if (forward is not None and forward.id == zone.id) or stored == zone.id:
+            out.append(str(subnet.network))
+    return out
+
+
+async def _reverse_zone_subnets_left_behind(
+    db: AsyncSession, zone: DNSZone, target_group_id: uuid.UUID
+) -> list[str]:
+    """Networks of the live subnets that ``zone`` is a reverse zone of and whose
+    DNS groups do not include ``target_group_id`` (#5692)."""
+    if not zone.name.lower().rstrip(".").endswith((".in-addr.arpa", ".ip6.arpa")):
+        return []
+    out: list[str] = []
+    for subnet in (await db.execute(select(Subnet).order_by(Subnet.network))).scalars().all():
+        if zone.name.rstrip(".").lower() + "." not in {
+            n.lower() if n.endswith(".") else n.lower() + "."
+            for n in compute_reverse_zone_names(str(subnet.network))
+        }:
+            continue
+        groups, _ = await bound_dns_groups(db, subnet)
+        if target_group_id not in groups:
             out.append(str(subnet.network))
     return out
 
@@ -1220,6 +1266,8 @@ async def commit_move(
         # a server that ignores the config. Derived in the plan so the
         # preview shows the same refusal.
         raise ZoneMoveError(plan.technitium_api_refusal, status_code=422)
+    if plan.record_type_refusal:
+        raise ZoneMoveError(plan.record_type_refusal, status_code=422)
     if plan.bound_subnets_refusal:
         raise ZoneMoveError(plan.bound_subnets_refusal, status_code=422)
     if plan.dnssec_signed and plan.dnssec_target_signers > 1:

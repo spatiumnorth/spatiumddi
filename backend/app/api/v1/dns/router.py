@@ -253,6 +253,7 @@ from app.services.dns.scheduled_changes import record_label as scheduled_record_
 from app.services.dns.serial import bump_zone_serial
 from app.services.dns.server_move import (
     CATALOG_UNSUPPORTED_DRIVERS,
+    DRIVER_GATED_RECORD_TYPES,
     ServerMoveError,
     ServerMoveResult,
     catalog_unsupported_message,
@@ -262,6 +263,7 @@ from app.services.dns.server_move import (
     ensure_group_classless_compatible,
     ensure_group_dnssec_policy_compatible,
     ensure_group_powerdns_compatible,
+    ensure_group_record_types_compatible,
     ensure_group_single_driver,
     ensure_group_views_compatible,
     lock_server_row,
@@ -562,33 +564,11 @@ VALID_RECORD_TYPES = {
     "DNAME",
 }
 
-# Record types only some drivers support. Used to gate at the create /
-# update boundary so operators get a clear 422 from the API instead
-# of a confusing apply failure later. Map: type → frozenset of drivers
-# whose backend can serve it.
-_DRIVER_GATED_RECORD_TYPES: dict[str, frozenset[str]] = {
-    "ALIAS": frozenset({"powerdns"}),
-    "LUA": frozenset({"powerdns"}),
-    # SVCB / HTTPS (RFC 9460) + DNAME (RFC 6672) are served natively only by
-    # our self-hosted authoritative backends. The hosted-DNS providers vary
-    # (and would fail at apply rather than create), so gate to bind9 + pdns
-    # + Technitium and let a follow-up widen the set once a provider's apply
-    # path is verified. issue #338.
-    #
-    # Both Technitium drivers qualify — same daemon, so the same wire
-    # capability; the difference between them is who runs it (#810). The
-    # agentless one translates all three in both directions via
-    # ``app.services.technitium.rdata``.
-    "SVCB": frozenset({"bind9", "powerdns", "technitium", "technitium_api"}),
-    # LOC is rendered only by the zone-file / pdns writers. Technitium has no
-    # structured LOC parameters (only raw ``rdata`` hex, which neither driver
-    # sends), the Windows driver formats no LOC for RFC 2136, and the hosted
-    # providers advertise none, so on any of them the create returned 201 and
-    # the op then failed for good (#1778).
-    "LOC": frozenset({"bind9", "powerdns"}),
-    "HTTPS": frozenset({"bind9", "powerdns", "technitium", "technitium_api"}),
-    "DNAME": frozenset({"bind9", "powerdns", "technitium", "technitium_api"}),
-}
+# Record types only some drivers support: the table lives in
+# ``server_move`` (the zone move and server joins read it too, #5827); this
+# gates at the create / update boundary so operators get a clear 422 from the
+# API instead of a confusing apply failure later.
+_DRIVER_GATED_RECORD_TYPES = DRIVER_GATED_RECORD_TYPES
 
 # Zone-level operations only some drivers support. Same shape as
 # ``_DRIVER_GATED_RECORD_TYPES`` but keyed by op name; used by the
@@ -2711,6 +2691,37 @@ def _enforce_bind_check_names(
         raise HTTPException(status_code=422, detail=err)
 
 
+def _enforce_bind_check_names_on_edit(
+    record_type: str,
+    zone_name: str,
+    *,
+    before_name: str | None,
+    after_name: str | None,
+    before_value: str | None,
+    after_value: str | None,
+) -> None:
+    """Apply check-names to an edit, judging only what the edit changes (#1378).
+
+    Shared by the immediate edit and the scheduled edit (#5762) so the two
+    cannot drift: the owner is checked when the name changes, the target when
+    the value changes, and an unrelated edit (a TTL) re-judges neither.
+    """
+    name_changed = (after_name or "").lower() != (before_name or "").lower()
+    value_changed = (after_value or "").strip() != (before_value or "").strip()
+    if not (name_changed or value_changed):
+        return
+    name = after_name or ""
+    fqdn = f"{name}.{zone_name}" if name != "@" else zone_name
+    _enforce_bind_check_names(
+        record_type,
+        fqdn,
+        after_value or "",
+        zone_name,
+        check_owner=name_changed,
+        check_target=value_changed,
+    )
+
+
 # ── Server Group endpoints ──────────────────────────────────────────────────
 
 
@@ -3181,6 +3192,7 @@ async def create_server(
         await ensure_group_powerdns_compatible(db, group, body.driver)  # #4570
         await ensure_group_dnssec_policy_compatible(db, group, body.driver)
         await ensure_group_views_compatible(db, group, body.driver)
+        await ensure_group_record_types_compatible(db, group, body.driver)  # #5827
     except ServerMoveError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     await _refuse_second_signer(db, group, driver=body.driver)
@@ -3333,6 +3345,7 @@ async def update_server(
             await ensure_group_powerdns_compatible(db, group, body.driver)  # #4570
             await ensure_group_dnssec_policy_compatible(db, group, body.driver)
             await ensure_group_views_compatible(db, group, body.driver)
+            await ensure_group_record_types_compatible(db, group, body.driver)  # #5827
         except ServerMoveError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     # #5336 — an agent-managed server's roles are what its agent registered
@@ -9609,6 +9622,9 @@ class ZoneMovePreviewResponse(BaseModel):
     #: #4565 — a view the zone or its records would keep in a target group
     #: that cannot serve views; non-null means the commit refuses.
     views_refusal: str | None = None
+    #: #5827 — records of a type the target's driver cannot serve; non-null
+    #: means the commit refuses.
+    record_type_refusal: str | None = None
     #: #5427 — IPAM subnets bound to the zone; non-null means the commit refuses.
     bound_subnets_refusal: str | None = None
     warnings: list[str]
@@ -9657,6 +9673,7 @@ class ZoneMovePreviewResponse(BaseModel):
             dnssec_policy_refusal=plan.dnssec_policy_refusal,
             powerdns_refusal=plan.powerdns_refusal,
             views_refusal=plan.views_refusal,
+            record_type_refusal=plan.record_type_refusal,
             bound_subnets_refusal=plan.bound_subnets_refusal,
             warnings=plan.warnings,
             required_acknowledgements=plan.required_acknowledgements,
@@ -11895,15 +11912,14 @@ async def update_record(
     # check-names (validate-on-write, as above), so resubmitting a row's own
     # name or value with a TTL edit does not re-judge a row that predates it.
     name_changed = (record.name or "").lower() != (before_name or "").lower()
-    value_changed = (record.value or "").strip() != (before_value or "").strip()
-    if zone is not None and (name_changed or value_changed):
-        _enforce_bind_check_names(
+    if zone is not None:
+        _enforce_bind_check_names_on_edit(
             record.record_type,
-            record.fqdn,
-            record.value,
             zone.name,
-            check_owner=name_changed,
-            check_target=value_changed,
+            before_name=before_name,
+            after_name=record.name,
+            before_value=before_value,
+            after_value=record.value,
         )
     # #1230 — an edit must not turn this row into a twin of another. Only
     # checked when a field that makes up the record's identity changed, so a
@@ -12250,6 +12266,16 @@ async def _validate_scheduled_update(
         await _check_driver_refusals(
             [(record.record_type, payload.get("value"), payload.get("ttl"))], group_id, db
         )
+    if {"priority", "weight", "port"} & set(payload):
+        # #5762 — the same per-type check the immediate edit runs, on the
+        # merged fields. Only when one is named, so an unrelated change does
+        # not re-judge a row that predates the rule. The payload stays as sent.
+        _normalize_record_struct_fields(
+            record.record_type,
+            payload.get("priority", record.priority),
+            payload.get("weight", record.weight),
+            payload.get("port", record.port),
+        )
     if "value" in payload:
         _validate_address_record_value(
             record.record_type,
@@ -12259,6 +12285,16 @@ async def _validate_scheduled_update(
             port=payload.get("port", record.port),
             origin=zone.name,
         )
+    # #1378 — BIND's check-names, as the immediate edit and a scheduled create
+    # apply it, on the record's name and value with the payload's over them.
+    _enforce_bind_check_names_on_edit(
+        record.record_type,
+        zone.name,
+        before_name=record.name,
+        after_name=payload.get("name", record.name),
+        before_value=record.value,
+        after_value=payload.get("value", record.value),
+    )
     return payload
 
 

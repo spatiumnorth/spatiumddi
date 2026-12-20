@@ -105,7 +105,7 @@ async def _setup(db: AsyncSession) -> tuple[dict[str, str], str, dict[str, objec
         ]
     )
     await db.commit()
-    return u, tid, {"zone": zone, "s3": s3}
+    return u, tid, {"zone": zone, "s1": s1, "s3": s3}
 
 
 async def _admin(db: AsyncSession) -> dict[str, str]:
@@ -209,3 +209,16 @@ async def test_rehearsal_changes_nothing(client: AsyncClient, db_session: AsyncS
     before = await snapshot()
     await client.get(f"{BASE}/targets/{tid}/rehearsal", headers=h)
     assert await snapshot() == before
+
+
+@pytest.mark.asyncio
+async def test_reservation_in_a_trashed_subnet_reads_create(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """ip_address has no deleted_at; its subnet in Trash must hide it (#5802)."""
+    h, tid, live = await _setup(db_session)
+    live["s1"].deleted_at = datetime.now(UTC)  # type: ignore[attr-defined]
+    await db_session.commit()
+    body = (await client.get(f"{BASE}/targets/{tid}/rehearsal", headers=h)).json()
+    assert body["kinds"]["reservation"]["create"] == 1
+    assert body["kinds"]["reservation"]["differs"] == 0

@@ -419,6 +419,7 @@ function PhoneProfileEditorForm({
             updated = await dhcpApi.setPhoneProfileScopes(
               profile.id,
               mergedIds,
+              storedIds,
             );
         }
         return updated;
@@ -429,7 +430,20 @@ function PhoneProfileEditorForm({
       qc.invalidateQueries({ queryKey: [PROFILE_KEY_BASE, groupId] });
       onClose();
     },
-    onError: (e) => setError(errMsg(e, "Save failed")),
+    onError: (e) => {
+      setError(errMsg(e, "Save failed"));
+      // The scopes changed under the dialog (#5798): reload the list so the
+      // next Save merges against what is stored now.
+      const d = (
+        e as { response?: { status?: number; data?: { detail?: unknown } } }
+      )?.response;
+      if (
+        d?.status === 409 &&
+        (d.data?.detail as { code?: string } | undefined)?.code ===
+          "SCOPE_ATTACHMENTS_CONFLICT"
+      )
+        qc.invalidateQueries({ queryKey: [PROFILE_KEY_BASE, groupId] });
+    },
   });
 
   function handleSubmit(e: React.FormEvent) {

@@ -16,6 +16,11 @@ release exists — the operator already knows they're on an untagged build.
 A nightly has every CalVer release tagged before the day it was built, so
 it is offered only the ones tagged later; a SemVer tag carries no date, so
 a nightly is always offered one.
+
+The stored ``update_available`` is only what THIS worker's version computed
+(#5719). After a slot upgrade or rollback an old-version worker can take the
+task, so readers compare the stored ``latest_version`` against the version
+they run themselves and never trust the column.
 """
 
 from __future__ import annotations
@@ -31,7 +36,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from app.celery_app import celery_app
 from app.config import settings
 from app.core.exc_text import describe_http_exc
-from app.core.versions import canonical_version, includes_release, parse_release
+from app.core.versions import canonical_version, update_offered
 from app.db import task_connect_args
 from app.models.settings import PlatformSettings
 
@@ -41,32 +46,9 @@ _SINGLETON_ID = 1
 _HTTP_TIMEOUT_SECONDS = 10
 
 
-def _normalize(v: str | None) -> str:
-    """Strip whitespace and a leading ``v``: a tag may be published as
-    ``v2026.09.04-1`` or ``v1.0.0``."""
-    if not v:
-        return ""
-    return v.strip().lstrip("v")
-
-
-def _is_newer(latest: str, running: str) -> bool:
-    """Return True when ``latest`` is strictly newer than ``running``.
-
-    ``latest`` must name a release, or there is nothing to offer. A
-    ``running`` build that is not a release is treated as outdated unless
-    it is a nightly known to include ``latest``: the local-build fallback
-    should surface the update pill so the operator knows a tagged release
-    is out.
-    """
-    lat = _normalize(latest)
-    latest_release = parse_release(lat)
-    if latest_release is None:
-        return False
-    run = _normalize(running)
-    running_release = parse_release(run)
-    if running_release is not None:
-        return latest_release > running_release
-    return includes_release(run, lat) is not True
+# The comparison lives in app.core.versions so ``GET /version`` and the platform
+# summary can redo it at read time (#5719); this alias keeps the task's own name.
+_is_newer = update_offered
 
 
 def running_version() -> str:

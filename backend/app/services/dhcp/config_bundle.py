@@ -61,13 +61,19 @@ from app.services.dhcp.ha_members import kea_ha_members
 from app.services.dhcp.ha_peer_auth import current_peer_credential
 from app.services.dhcp.option_validation import (
     canonical_domain_options,
+    option_key_code,
     options_for_family,
     phone_options_loadable,
     relay_info_retention,
     vendor_class_match_renderable,
     vendor_class_match_test,
 )
-from app.services.dhcp.radvd import build_ra_config, render_radvd_conf, resolve_dnssl
+from app.services.dhcp.radvd import (
+    build_ra_config,
+    render_radvd_conf,
+    resolve_dnssl,
+    validate_dnssl_name,
+)
 from app.services.e911 import effective_subnet_erls
 from app.services.e911.dhcp_options import kea_option_data
 from app.services.feature_modules import is_module_enabled
@@ -368,16 +374,20 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
                 lease_time=sc.lease_time,
                 min_lease_time=sc.min_lease_time,
                 max_lease_time=sc.max_lease_time,
-                options=_with_v6_domain_search(
-                    _with_location_options(
-                        location_erls,
+                options=_with_v4_domain_name(
+                    _with_v6_domain_search(
+                        _with_location_options(
+                            location_erls,
+                            subnet,
+                            canonical_domain_options(sc.options),
+                            address_family=getattr(sc, "address_family", "ipv4") or "ipv4",
+                        ),
                         subnet,
-                        canonical_domain_options(sc.options),
                         address_family=getattr(sc, "address_family", "ipv4") or "ipv4",
+                        v6_address_mode=getattr(sc, "v6_address_mode", "stateful") or "stateful",
                     ),
                     subnet,
                     address_family=getattr(sc, "address_family", "ipv4") or "ipv4",
-                    v6_address_mode=getattr(sc, "v6_address_mode", "stateful") or "stateful",
                 ),
                 pools=pools,
                 statics=statics,
@@ -851,6 +861,61 @@ def _with_v6_domain_search(
     if not search:
         return options
     return {**options, "domain-search": search}
+
+
+def _scope_sets_option_15(options: dict[str, Any]) -> bool:
+    """True when a scope already carries a non-empty option 15, in any
+    spelling the renderers accept: ``domain-name`` / ``domain_name``, a raw
+    ``code:15`` / ``opt-15`` key, or a ``{"code": 15}`` / ``{"name":
+    "domain-name"}`` entry in the raw ``option_data`` list. Injecting a second
+    copy next to one of these would hand Kea a duplicate option-data entry.
+    """
+    for key, val in options.items():
+        if key == "option_data":
+            continue
+        if val in (None, "", []):
+            continue
+        if key in ("domain-name", "domain_name") or option_key_code(key) == 15:
+            return True
+    raw = options.get("option_data")
+    if isinstance(raw, list):
+        for entry in raw:
+            if isinstance(entry, dict) and (
+                entry.get("code") == 15 or entry.get("name") == "domain-name"
+            ):
+                return True
+    return False
+
+
+def _with_v4_domain_name(
+    options: dict[str, Any],
+    subnet: Subnet,
+    *,
+    address_family: str,
+) -> dict[str, Any]:
+    """Default a DHCPv4 scope's ``domain-name`` (option 15) to its subnet's
+    domain name (#5895), the v4 counterpart of ``_with_v6_domain_search``.
+
+    The docs said the subnet's ``domain_name`` was served as option 15, but
+    only the v6 path read it, so a v4 client got a DNS suffix only when the
+    scope set ``domain-name`` itself. A scope that sets ``domain-name`` (any
+    spelling the renderers accept) keeps it untouched. The subnet value is
+    validated again here, since it is written by non-superadmins and ends up
+    in Kea's config; one that fails is not served.
+    """
+    if address_family == "ipv6":
+        return options
+    if _scope_sets_option_15(options):
+        return options
+    domain = (getattr(subnet, "domain_name", None) or "").strip()
+    if not domain:
+        return options
+    try:
+        domain = validate_dnssl_name(domain)
+    except ValueError:
+        log.warning("dhcp_subnet_domain_name_dropped", subnet_id=str(subnet.id))
+        return options
+    return {**options, "domain-name": domain}
 
 
 def _client_class_def(c: DHCPClientClass) -> ClientClassDef:

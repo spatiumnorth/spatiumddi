@@ -24,6 +24,7 @@ from app.api.deps import DB, CurrentUser
 from app.api.v1.dhcp._audit import write_audit
 from app.core.dns_names import validate_fqdn
 from app.core.permissions import require_resource_permission, user_has_permission
+from app.core.update_nulls import resolve_update_changes
 from app.models.dns import DNS_TTL_MAX
 from app.models.ipam import IPAMTemplate, IPBlock, Subnet
 from app.services.ipam.templates import (
@@ -402,7 +403,28 @@ async def update_template(
     row = await db.get(IPAMTemplate, template_id)
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Template not found")
-    changes = body.model_dump(exclude_unset=True)
+    changes = resolve_update_changes(
+        body,
+        # Nullable columns keep the old behaviour (a null on one clears it);
+        # the ``clear_*`` flags are the documented way and are bools.
+        clearable={
+            "dns_group_id",
+            "dns_zone_id",
+            "dns_additional_zone_ids",
+            "dhcp_group_id",
+            "ddns_domain_override",
+            "ddns_ttl",
+            "child_layout",
+        },
+        non_nullable={
+            "name",
+            "description",
+            "tags",
+            "custom_fields",
+            "ddns_enabled",
+            "ddns_hostname_policy",
+        },
+    )
     clear_flags = {k: v for k, v in changes.items() if k.startswith("clear_") and v}
     direct_changes = {k: v for k, v in changes.items() if not k.startswith("clear_")}
     await assert_zones_exist(
@@ -448,6 +470,10 @@ async def update_template(
         await db.flush()
     except IntegrityError as exc:
         await db.rollback()
+        if str(getattr(exc.orig, "sqlstate", "") or "") != "23505":
+            # Only a unique violation is a name conflict; anything else is a
+            # bug and keeps the 500 main.py logs for it.
+            raise
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Template name conflict.",

@@ -90,6 +90,44 @@ describe("ReprovisionLeaseModal", () => {
     await screen.findByRole("status");
   });
 
+  it("offers commit only for a preview of what the fields show (#5687)", async () => {
+    wrap(<ReprovisionLeaseModal lease={lease} onClose={() => {}} />);
+    await screen.findByText("10.0.0.5");
+    const btn = screen.getByRole("button", {
+      name: "Re-provision",
+    }) as HTMLButtonElement;
+    expect(btn.disabled).toBe(false);
+    fireEvent.change(screen.getByPlaceholderText("auto-pick"), {
+      target: { value: "10.0.0.9" },
+    });
+    fireEvent.change(screen.getByDisplayValue("ups-default"), {
+      target: { value: "lobby" },
+    });
+    expect(btn.disabled).toBe(true);
+    expect(screen.getByRole("note")).toBeTruthy();
+    fireEvent.click(btn);
+    expect(commitReprovision).not.toHaveBeenCalled();
+    previewReprovision.mockResolvedValueOnce({
+      ...plan,
+      target_ip: "10.0.0.9",
+      hostname: "lobby",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    await screen.findByText("10.0.0.9");
+    expect(previewReprovision).toHaveBeenLastCalledWith("l1", {
+      target_ip: "10.0.0.9",
+      hostname: "lobby",
+    });
+    await waitFor(() => expect(btn.disabled).toBe(false));
+    fireEvent.click(btn);
+    await waitFor(() =>
+      expect(commitReprovision).toHaveBeenCalledWith("l1", {
+        target_ip: "10.0.0.9",
+        hostname: "lobby",
+      }),
+    );
+  });
+
   it("shows the server's refusal and offers no commit", async () => {
     previewReprovision.mockRejectedValueOnce({
       response: { data: { detail: "target is inside a dynamic pool" } },

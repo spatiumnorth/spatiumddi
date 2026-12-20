@@ -43,6 +43,7 @@ import structlog
 from .config import AgentConfig
 from .dhcp_fingerprint import DHCP_DISCOVER, _format_mac
 from .push import CPPoster, disabled_spool, late_bound
+from .scapy_sniff import bind_relay_source_ports
 from .spool import Shipper, Spool
 
 log = structlog.get_logger(__name__)
@@ -162,6 +163,8 @@ def _load_layers() -> None:
     """
     import scapy.layers.dhcp  # noqa: F401
     import scapy.layers.l2  # noqa: F401
+
+    bind_relay_source_ports()
 
 
 def sniff_interfaces(iface: str) -> list[str] | str | None:

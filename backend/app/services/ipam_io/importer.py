@@ -33,8 +33,10 @@ from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.dns_names import validate_hostname
+from app.core.agent_wake import collect_wake
+from app.core.dns_names import validate_fqdn, validate_hostname
 from app.models.audit import AuditLog
+from app.models.dns import DNSZone
 from app.models.ipam import (
     IP_STATUSES,
     CustomFieldDefinition,
@@ -43,12 +45,14 @@ from app.models.ipam import (
     IPSpace,
     Subnet,
 )
+from app.services.dhcp.agent_wake_targets import dhcp_group_channels_for_subnets
 from app.services.dhcp.normalize import canonical_duid
 from app.services.icons import validate_icon
 from app.services.ipam.address_create_rules import (
     assert_subnet_takes_addresses,
     boundary_address_refusal,
 )
+from app.services.ipam.holds import hold_overlap_detail
 from app.services.ipam.resize import _total_ips
 from app.services.ipam.subnet_placeholders import (
     add_gateway_row,
@@ -153,6 +157,32 @@ def _subnet_tags(row: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
     if not isinstance(tags, dict):
         return {}, "tags must be a JSON object"
     return tags, None
+
+
+# The statuses Subnet create / edit accept over REST (#5832).
+_VALID_SUBNET_STATUSES = frozenset({"active", "deprecated", "reserved", "quarantine"})
+
+
+def _subnet_status_domain(row: dict[str, Any]) -> tuple[str | None, str | None, str | None]:
+    """A subnet row's ``(status, domain_name, error)``. A blank or missing cell is
+    ``None`` (keep the default / current value); both are validated as the API
+    does. The one check the preview and the commit share (#5832)."""
+    raw_status = row.get("status")
+    status_val = str(raw_status).strip().lower() if raw_status not in (None, "") else None
+    if status_val is not None and status_val not in _VALID_SUBNET_STATUSES:
+        return (
+            None,
+            None,
+            f"status must be one of: {', '.join(sorted(_VALID_SUBNET_STATUSES))}",
+        )
+    raw_domain = row.get("domain_name")
+    domain = str(raw_domain).strip() if raw_domain not in (None, "") else None
+    if domain:
+        try:
+            domain = validate_fqdn(domain, field="domain_name")
+        except ValueError as exc:
+            return None, None, str(exc)
+    return status_val, domain or None, None
 
 
 def _canon_network(value: str) -> str:
@@ -420,6 +450,19 @@ async def preview_import(
             )
             continue
 
+        _status, _domain, sd_error = _subnet_status_domain(row)
+        if sd_error is not None:
+            preview.errors.append(
+                DiffRow(
+                    kind="subnet",
+                    action="error",
+                    network=canonical,
+                    reason=sd_error,
+                    details=row,
+                )
+            )
+            continue
+
         # Parent block detection
         parent = _find_parent_block(subnet_net, existing_blocks)
         parent_network = str(parent.network) if parent else None
@@ -457,6 +500,18 @@ async def preview_import(
                     )
                 )
                 continue
+            hold_detail = await hold_overlap_detail(db, space.id, canonical)
+            if hold_detail is not None:
+                preview.errors.append(
+                    DiffRow(
+                        kind="subnet",
+                        action="error",
+                        network=canonical,
+                        reason=hold_detail,
+                        details=row,
+                    )
+                )
+                continue
             planned_subnet_nets.append(subnet_net)
             preview.creates.append(
                 DiffRow(
@@ -476,6 +531,8 @@ async def preview_import(
             "vlan_id": existing.vlan_id,
             "vxlan_id": existing.vxlan_id,
             "gateway": str(existing.gateway) if existing.gateway else None,
+            "status": existing.status,
+            "domain_name": existing.domain_name,
         }
         diff_details = {"old": old_snapshot, "new": {**row, "network": canonical}}
         if strategy == "overwrite":
@@ -633,6 +690,11 @@ async def commit_import(
             result_obj.errors.append(f"{raw_network}: {tags_error}")
             continue
 
+        subnet_status, domain_name, sd_error = _subnet_status_domain(row)
+        if sd_error is not None:
+            result_obj.errors.append(f"{raw_network}: {sd_error}")
+            continue
+
         existing = existing_subnets.get(canonical)
         if existing is not None:
             if strategy == "skip":
@@ -657,8 +719,18 @@ async def commit_import(
                     "vlan_id": existing.vlan_id,
                     "vxlan_id": existing.vxlan_id,
                     "gateway": str(existing.gateway) if existing.gateway else None,
+                    "status": existing.status,
+                    "domain_name": existing.domain_name,
                 }
                 existing.name = name or existing.name
+                if subnet_status is not None:
+                    existing.status = subnet_status
+                if domain_name is not None:
+                    if domain_name != existing.domain_name:
+                        # The DHCP bundle reads the domain name (DNSSL / option 15);
+                        # Edit Subnet wakes the serving groups, so the import does.
+                        collect_wake(*await dhcp_group_channels_for_subnets(db, [existing.id]))
+                    existing.domain_name = domain_name
                 existing.description = description or existing.description
                 if vlan_id is not None:
                     existing.vlan_id = vlan_id
@@ -698,6 +770,8 @@ async def commit_import(
                             "vlan_id": existing.vlan_id,
                             "vxlan_id": existing.vxlan_id,
                             "gateway": gateway,
+                            "status": existing.status,
+                            "domain_name": existing.domain_name,
                             "import": True,
                         },
                         result="success",
@@ -720,6 +794,12 @@ async def commit_import(
         )
         if clash is not None:
             result_obj.errors.append(f"{canonical}: overlaps existing subnet {clash}")
+            continue
+
+        # An active hold keeps its CIDR for a future project (#5831).
+        hold_detail = await hold_overlap_detail(db, space.id, canonical)
+        if hold_detail is not None:
+            result_obj.errors.append(f"{canonical}: {hold_detail}")
             continue
 
         # Find or auto-create the parent block
@@ -775,7 +855,8 @@ async def commit_import(
             vlan_id=vlan_id,
             vxlan_id=vxlan_id,
             gateway=gateway,
-            status="active",
+            status=subnet_status or "active",
+            domain_name=domain_name,
             kind=subnet_kind,
             total_ips=total,
             allocated_ips=0,
@@ -811,6 +892,8 @@ async def commit_import(
                     "description": description,
                     "vlan_id": vlan_id,
                     "gateway": gateway,
+                    "status": subnet.status,
+                    "domain_name": domain_name,
                     "import": True,
                 },
             )
@@ -987,6 +1070,60 @@ def _row_address_fields(
     return canonical, fields, None
 
 
+async def _subnet_zone_names(db: AsyncSession, subnet: Subnet) -> dict[str, uuid.UUID]:
+    """Lower-cased name -> id of every forward zone the subnet may publish into.
+
+    The effective primary zone and the additional zones (#5671): the zones an
+    address allocated by hand on this subnet can be named in.
+    """
+    from app.api.v1.ipam.router import _resolve_effective_dns
+
+    _, zone_id, extra = await _resolve_effective_dns(db, subnet)
+    ids: list[uuid.UUID] = []
+    for raw in [zone_id, *extra]:
+        if raw:
+            try:
+                ids.append(uuid.UUID(str(raw)))
+            except ValueError:
+                continue
+    out: dict[str, uuid.UUID] = {}
+    if ids:
+        result = await db.execute(
+            select(DNSZone).where(DNSZone.id.in_(ids), DNSZone.deleted_at.is_(None))
+        )
+        for z in result.scalars().all():
+            out[z.name.rstrip(".").lower()] = z.id
+    return out
+
+
+def _fqdn_zone(
+    row: dict[str, Any], hostname: str | None, zones: dict[str, uuid.UUID]
+) -> tuple[uuid.UUID | None, str | None]:
+    """Zone the row's ``fqdn`` column names, as ``(zone_id, refusal)`` (#5671).
+
+    The export writes ``fqdn``; reading it back lets a row the import creates
+    return to the additional zone it lived in instead of the subnet's primary.
+    A file without the column, a blank cell, or an fqdn that is not
+    ``<hostname>.<zone>`` leaves the zone to the subnet. A zone the subnet does
+    not offer refuses the row.
+    """
+    fqdn = row.get("fqdn")
+    if not hostname or not isinstance(fqdn, str) or not fqdn.strip():
+        return None, None
+    prefix = hostname.strip().lower() + "."
+    name = fqdn.strip().rstrip(".").lower()
+    if not name.startswith(prefix) or len(name) == len(prefix):
+        return None, None
+    zone_name = name[len(prefix) :]
+    zone_id = zones.get(zone_name)
+    if zone_id is None:
+        return None, (
+            f"fqdn {fqdn.strip()!r} is in zone {zone_name!r}, which is not a DNS zone "
+            "this subnet publishes into (its primary or an additional zone)"
+        )
+    return zone_id, None
+
+
 async def preview_address_import(
     db: AsyncSession,
     payload: ParsedPayload,
@@ -1096,6 +1233,7 @@ async def preview_address_import(
             )
         }
 
+    zone_names = await _subnet_zone_names(db, subnet)
     seen: set[str] = set()
     for row in payload.addresses:
         canonical, fields, err = _row_address_fields(row)
@@ -1161,6 +1299,12 @@ async def preview_address_import(
             if boundary is not None:
                 preview.errors.append(
                     DiffRow(kind="address", action="error", network=canonical, reason=boundary)
+                )
+                continue
+            _, zone_err = _fqdn_zone(row, fields.get("hostname"), zone_names)
+            if zone_err is not None:
+                preview.errors.append(
+                    DiffRow(kind="address", action="error", network=canonical, reason=zone_err)
                 )
                 continue
             create_details: dict[str, Any] = {"fields": fields}
@@ -1311,6 +1455,7 @@ async def commit_address_import(
 
     subnet_net = ipaddress.ip_network(str(subnet.network), strict=False)
     existing = await _load_existing_addresses(db, subnet.id)
+    zone_names = await _subnet_zone_names(db, subnet)
 
     # Pre-flight: fail-strategy bails out before mutating anything. A
     # permission-blocked row (#103 delegation gate) is skipped from the
@@ -1456,6 +1601,10 @@ async def commit_address_import(
         if boundary is not None:
             result_obj.errors.append(boundary)
             continue
+        row_zone_id, zone_err = _fqdn_zone(row, fields.get("hostname"), zone_names)
+        if zone_err is not None:
+            result_obj.errors.append(f"{canonical}: {zone_err}")
+            continue
         ip_status = fields.get("status") or "allocated"
         new_ip = IPAddress(
             subnet_id=subnet.id,
@@ -1492,7 +1641,12 @@ async def commit_address_import(
                     canonical,
                     new_ip,
                     await _sync_dns_record(
-                        db, new_ip, subnet, action="create", refusal_user=current_user
+                        db,
+                        new_ip,
+                        subnet,
+                        zone_id=row_zone_id,
+                        action="create",
+                        refusal_user=current_user,
                     ),
                 )
             except Exception as exc:  # noqa: BLE001

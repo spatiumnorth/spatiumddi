@@ -871,6 +871,7 @@ async def _static_dhcp_scope_error(
         address=args.address,
         status=args.status,
         mac_address=args.mac_address,
+        duid=args.duid,
     )
     return await new_reservation_refusal(db, probe, user=user)
 
@@ -2521,6 +2522,11 @@ async def _preview_allocate_subnet(
         await db.execute(select(Subnet.network).where(Subnet.block_id == block.id))
     ).all()
     occupied = [str(n) for (n,) in child_blocks] + [str(n) for (n,) in child_subnets]
+    # A CIDR held for a future project (#4492) is not free: the apply's carve
+    # skips it, so the preview must not name it (#5824).
+    from app.services.ipam.holds import active_hold_networks  # noqa: PLC0415
+
+    occupied += await active_hold_networks(db, block.space_id, str(block.network))
     chosen = _carve_candidate(block, args.prefix_len, occupied)
     if chosen is None:
         return PreviewResult(
@@ -4165,7 +4171,7 @@ async def _preview_create_dhcp_static(
     ).first()
     suffix = ""
     if existing is not None:
-        suffix = " — note: a static for this IP or MAC already exists; apply will fail"
+        suffix = " — note: a static for this IP or MAC/DUID already exists; apply will fail"
 
     scope_label = subnet.network if shows_network else scope.id
     parts = [
@@ -5481,15 +5487,20 @@ async def _assign_role_catalog_problem(
     if group is None:
         return None
     if "dns-powerdns" in args.roles:
-        # #4681 — an engine change to PowerDNS keeps the group; same refusal
-        # as the REST route (and as adding a PowerDNS server to the group).
-        from app.services.dns.server_move import group_powerdns_refusal  # noqa: PLC0415
+        # #4681 / #5799 — an engine change to PowerDNS keeps the group; same
+        # refusals as the REST route (and as adding a PowerDNS server to the group).
+        from app.services.dns.server_move import (  # noqa: PLC0415
+            group_powerdns_refusal,
+            group_views_refusal,
+        )
 
         if (
             "dns-powerdns" not in (row.assigned_roles or [])
             or group_id != row.assigned_dns_group_id
         ):
-            return await group_powerdns_refusal(db, group)
+            return await group_powerdns_refusal(db, group) or await group_views_refusal(
+                db, group, "powerdns"
+            )
         return None
     if "dns-technitium" in (row.assigned_roles or []) and group_id == row.assigned_dns_group_id:
         return None

@@ -41,8 +41,8 @@ dependencies = [
     "pyrad>=2.6.0",
     "tacacs_plus>=2.6",
     "openpyxl>=3.1.5",
-    "dnspython>=2.7.0",
-    "jinja2>=3.1.4",
+    "dnspython>=2.9.2",
+    "jinja2>=3.1.6",
     "pywinrm>=0.4.3",
     # CredSSP transport for WinRM (#1110). pywinrm imports it lazily and the
     # server form has offered "CredSSP" for years, so without it that choice
