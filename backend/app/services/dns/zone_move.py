@@ -1333,28 +1333,46 @@ async def commit_move(
         .scalars()
         .all()
     )
+    # Pending scheduled changes of the zone (#5923), locked so the sweep cannot
+    # claim one against the half-moved zone. They keep their place on the
+    # record: the base fingerprint follows the remap, and a ``view_id`` in the
+    # payload (a scheduled create, or an update that moves the record to a view)
+    # points at the target group's view, or at none where it has no such view,
+    # as the records themselves do.
+    pending = (
+        (
+            await db.execute(
+                select(DNSScheduledChange)
+                .where(
+                    DNSScheduledChange.zone_id == zone.id,
+                    DNSScheduledChange.state == "pending",
+                )
+                .with_for_update()
+            )
+        )
+        .scalars()
+        .all()
+    )
     for r in records:
         old_fp = record_fingerprint(r)
         r.view_id = _new_view_id(r.view_id)
         new_fp = record_fingerprint(r)
         if new_fp != old_fp:
-            # The move is the system's remap, not an edit (#5923): a pending
-            # scheduled change keeps its place on the record instead of failing
-            # at its time as "changed after scheduled".
-            for change in (
-                (
-                    await db.execute(
-                        select(DNSScheduledChange).where(
-                            DNSScheduledChange.record_id == r.id,
-                            DNSScheduledChange.state == "pending",
-                            DNSScheduledChange.base_fingerprint == old_fp,
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            ):
-                change.base_fingerprint = new_fp
+            # The move is the system's remap, not an edit: a pending change
+            # is not failed at its time as "changed after scheduled".
+            for change in pending:
+                if change.record_id == r.id and change.base_fingerprint == old_fp:
+                    change.base_fingerprint = new_fp
+    for change in pending:
+        payload = change.payload or {}
+        if payload.get("view_id"):
+            try:
+                old_view = uuid.UUID(str(payload["view_id"]))
+            except ValueError:
+                continue
+            new_view = _new_view_id(old_view)
+            # Reassigned whole: the JSON column does not track in-place edits.
+            change.payload = {**payload, "view_id": str(new_view) if new_view else None}
 
     # ── Dynamic-update grants ─────────────────────────────────────────
     # Remap by key name where possible; delete what cannot be expressed.

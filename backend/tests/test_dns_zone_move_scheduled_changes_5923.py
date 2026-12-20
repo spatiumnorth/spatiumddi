@@ -114,3 +114,42 @@ async def test_record_without_a_view_is_unaffected(
     await db_session.refresh(change)
     assert change.base_fingerprint == before
     assert await scheduled_changes.run_change(db_session, change.id) == "executed"
+
+
+@pytest.mark.asyncio
+async def test_scheduled_create_follows_the_target_view(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A pending create names a view of the OLD group: after the move it would
+    be refused ("not in the zone's group") unless the payload is remapped."""
+    user, zone, dst, rec, change = await _setup(db_session, scoped=True)
+    token = await _superadmin(db_session, f"tok{uuid.uuid4().hex[:6]}")
+    old_view = str(rec.view_id)
+    create = DNSScheduledChange(
+        zone_id=zone.id,
+        action="create",
+        payload={
+            "name": "new",
+            "record_type": "A",
+            "value": "10.0.0.7",
+            "ttl": 300,
+            "view_id": old_view,
+        },
+        record_label="new A",
+        scheduled_at=datetime.now(UTC) - timedelta(seconds=5),
+        state="pending",
+        created_by_user_id=user.id,
+        created_by_display="t",
+    )
+    db_session.add(create)
+    await db_session.flush()
+
+    assert (await _commit(client, token, zone, dst)).status_code == 200
+    await db_session.refresh(create)
+    assert create.payload["view_id"] != old_view
+    assert await scheduled_changes.run_change(db_session, create.id) == "executed"
+    await db_session.refresh(create)
+    made = await db_session.get(DNSRecord, create.record_id)
+    await db_session.refresh(rec)
+    assert made is not None and made.view_id == rec.view_id
+    assert str(made.view_id) != old_view
