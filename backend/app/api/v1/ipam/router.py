@@ -1728,8 +1728,19 @@ async def _linked_statics_by_ip(
     conds: list[Any] = [DHCPStaticAssignment.ip_address_id.in_([ip.id for ip in rows])]
     if back_ids:
         conds.append(DHCPStaticAssignment.id.in_(list(back_ids.values())))
+    # A reservation in the Trash counts (#5651): a scope's delete keeps an
+    # address something hangs off, and the scope's Restore would otherwise
+    # re-create the address the operator deleted.
     statics = list(
-        (await db.execute(select(DHCPStaticAssignment).where(or_(*conds)))).scalars().all()
+        (
+            await db.execute(
+                select(DHCPStaticAssignment)
+                .where(or_(*conds))
+                .execution_options(include_deleted=True)
+            )
+        )
+        .scalars()
+        .all()
     )
     out: dict[uuid.UUID, list[DHCPStaticAssignment]] = {}
     for ip in rows:
@@ -1746,7 +1757,9 @@ async def _remove_linked_statics(
     """Remove reservations an IPAM delete takes with it: push the removal to
     the servers first (batched per server; a refusal raises 502 before
     anything commits), then audit and delete the rows."""
-    await push_statics_bulk_delete(db, statics)
+    # A reservation in the Trash (#5651) is not rendered or pushed anywhere:
+    # its scope's delete already retracted it.
+    await push_statics_bulk_delete(db, [st for st in statics if st.deleted_at is None])
     for static in statics:
         audit_static_removed(db, user, static)
         await db.delete(static)
