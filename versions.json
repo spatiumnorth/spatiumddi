@@ -72,8 +72,8 @@
 
   "components": {
     "k3s": {
-      "version": "v1.36.5+k3s1",
-      "hold": "1.0 feature freeze (2026-09-28 until 1.0.0 ships): v1.37 is a Kubernetes MINOR, which is not slot-revertible (see note) and lands on the clustering/upgrade path the freeze holds. Bump with a 1.1.0 slot-image cut, together with kind-node and kubeconform-k8s-target.",
+      "version": "v1.36.7+k3s1",
+      "hold": "v1.37 is a Kubernetes MINOR, which is not slot-revertible (see note); it is tracked separately for 1.2.0 (#5751), together with kind-node and kubeconform-k8s-target. This pin follows the v1.36 patch line only.",
       "pinned_in": [
         { "path": "Makefile", "match": "K3S_VERSION ?= {version}", "count": 1 },
         { "path": "appliance/scripts/fetch-k3s.sh", "match": "K3S_VERSION:-{version}", "count": 1 },
