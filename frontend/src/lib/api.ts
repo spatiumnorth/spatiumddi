@@ -3447,6 +3447,11 @@ export interface BackupTargetKind {
     value: string;
     secrets: string[];
   }[];
+  /**
+   * Secrets the save drops for a URL of a given kind (git: the token under an
+   * SSH URL, the deploy key under HTTPS), so the form does not ask (#5830).
+   */
+  unused_secrets_by_url_kind?: { url_kind: string; secrets: string[] }[];
 }
 
 export interface BackupTarget {
