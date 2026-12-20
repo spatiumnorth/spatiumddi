@@ -1023,7 +1023,9 @@ def test_a_single_node_body_with_no_row_peers_never_probes(monkeypatch, tmp_path
 _LIVE = ["192.168.0.199", "192.168.0.133", "192.168.0.125"]
 
 
-def test_a_refused_server_body_stays_recorded_while_the_in_pod_body_applies(monkeypatch, tmp_path) -> None:
+def test_a_refused_server_body_stays_recorded_while_the_in_pod_body_applies(
+    monkeypatch, tmp_path
+) -> None:
     heartbeat, appliance_state, trigger = _wire_bundle(
         monkeypatch, tmp_path, is_member=True, live_members=_LIVE
     )
@@ -1060,4 +1062,23 @@ def test_the_refusal_clears_once_the_server_body_is_usable_again(monkeypatch, tm
         cp_member_count=3,
     ).body
     _dispatch(heartbeat, healthy, ROW_PEERS)
+    assert appliance_state.read_firewall_state() is None
+
+
+def test_the_refusal_clears_when_the_control_plane_stops_sending_a_body(
+    monkeypatch, tmp_path
+) -> None:
+    import structlog
+
+    heartbeat, appliance_state, _t = _wire_bundle(
+        monkeypatch, tmp_path, is_member=True, live_members=_LIVE
+    )
+    _dispatch(heartbeat, NO_PEER_RULE_BODY, ROW_PEERS)
+    assert appliance_state.read_firewall_state() is not None
+
+    # Enforcement turned off: no config_hash, so the in-pod render is the only
+    # writer and nothing is left to hold the old server refusal in place.
+    heartbeat._dispatch_firewall(
+        {}, {"roles": ["dns_bind9"]}, structlog.get_logger("t"), ROW_PEERS
+    )
     assert appliance_state.read_firewall_state() is None
