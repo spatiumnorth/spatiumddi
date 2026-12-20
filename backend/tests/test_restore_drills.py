@@ -1089,6 +1089,23 @@ async def _db_exists(name: str, *, live_db_url: str) -> bool:
     return out.strip() == "1"
 
 
+async def _reaped(name: str, *, live_db_url: str, attempts: int = 20) -> bool:
+    """True once ``name`` is gone from pg_database, sweeping again while it is
+    still there. Under xdist another worker's sweep may hold the scratch lock
+    on ``name`` while it drops it, so this worker's sweep rightly skips it and
+    the DROP lands a moment later; a sweep that never collects it fails."""
+    import asyncio
+
+    from app.services.backup.drill import reap_orphaned_scratch_dbs
+
+    for _ in range(attempts):
+        if not await _db_exists(name, live_db_url=live_db_url):
+            return True
+        await asyncio.sleep(0.5)
+        await reap_orphaned_scratch_dbs(live_db_url=live_db_url)
+    return not await _db_exists(name, live_db_url=live_db_url)
+
+
 # The reaper is server-global and xdist workers share one Postgres, so under
 # ``-n`` another worker's sweep can collect a database these tests create (and
 # this worker's sweep can collect theirs). Where a test needs "the reaper
@@ -1219,7 +1236,7 @@ async def test_reaper_still_drops_an_old_timestamped_orphan() -> None:
     await _create_scratch_db(fresh, live_db_url=live_url)
     try:
         reaped = await reap_orphaned_scratch_dbs(live_db_url=live_url)
-        assert not await _db_exists(old, live_db_url=live_url)
+        assert await _reaped(old, live_db_url=live_url)
         assert fresh not in reaped
         assert await _db_exists(fresh, live_db_url=live_url)
     finally:
@@ -1306,7 +1323,7 @@ async def test_reaper_skips_a_backendless_scratch_db_a_drill_holds_the_lock_on(
         await _close_maintenance(lock_engine, lock_conn)  # the drill ends / is killed
         held = False
         await reap_orphaned_scratch_dbs(live_db_url=live_url)
-        assert not await _db_exists(old, live_db_url=live_url)
+        assert await _reaped(old, live_db_url=live_url)
     finally:
         if held:
             await _close_maintenance(lock_engine, lock_conn)
