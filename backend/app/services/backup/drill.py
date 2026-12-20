@@ -379,8 +379,8 @@ async def _create_scratch_db(name: str, *, live_db_url: str) -> None:
     )
 
 
-async def _drop_scratch_db(name: str, *, live_db_url: str) -> None:
-    """Drop the scratch database, best-effort.
+async def _drop_scratch_db(name: str, *, live_db_url: str) -> bool:
+    """Drop the scratch database, best-effort. Returns whether it was dropped.
 
     Runs in a ``finally`` — a failure to clean up must not mask the
     drill's actual verdict, so this logs and returns rather than
@@ -390,7 +390,7 @@ async def _drop_scratch_db(name: str, *, live_db_url: str) -> None:
     """
     if not name.startswith(SCRATCH_DB_PREFIX):
         logger.error("restore_drill_refusing_drop", dbname=name)
-        return
+        return False
     try:
         await _run_maintenance_sql(
             f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)',
@@ -401,6 +401,8 @@ async def _drop_scratch_db(name: str, *, live_db_url: str) -> None:
         # Leaves a stray database behind. Surfaced loudly because it
         # needs manual cleanup, but never fatal to the drill result.
         logger.error("restore_drill_scratch_drop_failed", dbname=name, error=str(exc))
+        return False
+    return True
 
 
 # A scratch database younger than this is never reaped. It covers the gap
@@ -543,8 +545,10 @@ async def reap_orphaned_scratch_dbs(*, live_db_url: str) -> list[str]:
             ).scalar()
             if not orphan:
                 continue
-            await _drop_scratch_db(name, live_db_url=live_db_url)
-            reaped.append(name)
+            # A failed drop is already logged; leave it for the next sweep
+            # rather than reporting it as reaped.
+            if await _drop_scratch_db(name, live_db_url=live_db_url):
+                reaped.append(name)
         finally:
             await _close_maintenance(engine, conn)
     if reaped:
