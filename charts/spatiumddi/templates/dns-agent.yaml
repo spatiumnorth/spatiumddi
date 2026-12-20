@@ -30,6 +30,7 @@
 {{- fail (printf "dnsAgents server %q: flavor %s does not yet run under OpenShift's restricted SCC (only bind9 does, #3852) — use flavor: bind9, or set global.platform=kubernetes if you have granted a permissive SCC yourself" $server.name $flavor) }}
 {{- end }}
 {{- $instance := include "spatiumddi.agentObjectName" (dict "root" $root "instance" (printf "dns-%s-%s" $flavor $server.name) "prefix" $root.Values.dnsAgents.prefixWithFullname) -}}
+{{- $replicas := include "spatiumddi.agentReplicas" (dict "kind" "dns" "server" $server) | int -}}
 {{- $storageClass := $server.storageClass | default $root.Values.dnsAgents.storageClass -}}
 {{- /* Per-flavor image lookup (issue #127). dnsAgents.flavors.<flavor>
        optionally overrides repository + tag; missing keys (or the default
@@ -53,6 +54,14 @@
        persisted here — it's daemon-internal logging, not zone state, and
        lives fine on the pod's ephemeral writable layer). The volume claim
        itself ("dns-state") is the same; only the mount path changes. */ -}}
+{{- /* #5596 — shutdown / rollout pacing: the chart default, then
+       dnsAgents.<key>, then servers[].<key>. hasKey, not ``default``, so an
+       explicit 0 (no preStop sleep) is honoured. */ -}}
+{{- $pacing := dict "preStopSleepSeconds" 25 "terminationGracePeriodSeconds" 60 "minReadySeconds" 15 -}}
+{{- range $k, $_ := $pacing -}}
+  {{- if hasKey $root.Values.dnsAgents $k -}}{{- $_ := set $pacing $k (get $root.Values.dnsAgents $k) -}}{{- end -}}
+  {{- if hasKey $server $k -}}{{- $_ := set $pacing $k (get $server $k) -}}{{- end -}}
+{{- end -}}
 {{- $dnsStatePath := "/var/cache/bind" -}}
 {{- if eq $flavor "powerdns" -}}
   {{- $dnsStatePath = "/var/lib/powerdns" -}}
@@ -71,7 +80,11 @@ metadata:
     spatiumddi.org/dns-role: {{ $server.role | default "primary" }}
 spec:
   serviceName: {{ $instance }}-headless
-  replicas: 1
+  replicas: {{ $replicas }}
+  {{- /* #5596 — a replaced pod must stay Ready this long before the next one
+         is taken, so a rolling update never lands on a pod that answered one
+         probe and then SERVFAILed. */}}
+  minReadySeconds: {{ $pacing.minReadySeconds | int }}
   selector:
     matchLabels:
       {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" "dns-agent") $root) | nindent 6 }}
@@ -82,7 +95,11 @@ spec:
         {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" "dns-agent") $root) | nindent 8 }}
         app.kubernetes.io/instance-name: {{ $server.name | quote }}
         spatiumddi.org/dns-flavor: {{ $flavor }}
+        {{- with (include "spatiumddi.agentGroupLabel" (dict "server" $server)) }}
+        {{ . }}
+        {{- end }}
     spec:
+      terminationGracePeriodSeconds: {{ $pacing.terminationGracePeriodSeconds | int }}
       {{- with (include "spatiumddi.priorityClassName" (dict "component" $root.Values.dnsAgents.priorityClassName "fallback" ($root.Values.global).servicePriorityClassName)) }}
       priorityClassName: {{ . | quote }}
       {{- end }}
@@ -94,12 +111,16 @@ spec:
       {{- if include "spatiumddi.isOpenShift" $root }}
       serviceAccountName: {{ include "spatiumddi.fullname" $root }}-dns-agent
       {{- end }}
-      {{- include "spatiumddi.agentAffinity" (dict "root" $root "component" "dns-agent" "override" $server.affinity) | nindent 6 }}
+      {{- include "spatiumddi.agentAffinity" (dict "root" $root "component" "dns-agent" "override" $server.affinity "required" $server.requiredAntiAffinity "entry" $server.name) | nindent 6 }}
+      {{- with (include "spatiumddi.agentSpread" (dict "root" $root "component" "dns-agent" "entry" $server.name "constraints" $server.topologySpreadConstraints)) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       {{- /* Per-server placement. The spread above is only preferred, so
              after a node drain an agent moves and stays co-located; pin a
              server to a node (kubernetes.io/hostname) to keep one per node,
-             or give the server its own ``affinity`` (#3206, merged with
-             the spread). */}}
+             set requiredAntiAffinity: true for a hard one-per-node rule
+             across this entry's replicas (#4175), or give the server its
+             own ``affinity`` (#3206, merged with the spread). */}}
       {{- with $server.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -185,10 +206,24 @@ spec:
             {{- with $server.doqPort }}
             - { name: dns-doq, containerPort: {{ . }}, protocol: UDP }
             {{- end }}
+          {{- /* #5596 — two modes of the same script. ``startup`` is strict
+                 (the first time the pod becomes Ready); ``ready`` is lenient
+                 (any non-SERVFAIL / non-REFUSED reply, +time=2 +tries=2) so a
+                 runtime RPZ reload does not flip a Ready pod, while a named
+                 restarted inside the container still does.
+                 Readiness is the agent's .ready marker (stamped once
+                 this boot's zones + blocklists have applied and, for BIND9,
+                 named serves its RPZ policy zones) plus a correct answer
+                 from the daemon; a bare tcp :53 check passed while named was
+                 still SERVFAILing everything. spatium-dns-ready ships in
+                 every agent image. */}}
+          {{- $ready := mergeOverwrite (dict "periodSeconds" 10 "failureThreshold" 3 "timeoutSeconds" 5) (deepCopy ($root.Values.dnsAgents.readinessProbe | default dict)) (deepCopy ($server.readinessProbe | default dict)) }}
           readinessProbe:
-            tcpSocket: { port: 53 }
-            initialDelaySeconds: 5
-            periodSeconds: 10
+            exec:
+              command: ["sh", "-c", "if [ -x /usr/local/bin/spatium-dns-ready ]; then exec /usr/local/bin/spatium-dns-ready ready; fi; test -f /var/lib/spatium-dns-agent/.ready && dig +time=2 +tries=1 @127.0.0.1 -p 53 . NS >/dev/null"]
+            periodSeconds: {{ $ready.periodSeconds }}
+            failureThreshold: {{ $ready.failureThreshold }}
+            timeoutSeconds: {{ $ready.timeoutSeconds }}
           {{- /* #1056 — the agent now WAITS for its first bundle instead of
                  exiting 2 one second after "startup deferred". A readiness
                  probe never restarts a pod, so without a liveness probe a
@@ -206,16 +241,34 @@ spec:
                  time, and never came back. Same check as liveness, so a
                  daemon that never listens is still restarted once the budget
                  (10 s x 360 = 60 min by default) is spent. */}}
-          {{- $startup := mergeOverwrite (dict "periodSeconds" 10 "failureThreshold" 360 "timeoutSeconds" 1) (deepCopy ($root.Values.dnsAgents.startupProbe | default dict)) (deepCopy ($server.startupProbe | default dict)) }}
+          {{- /* #5596 — the startup probe is now the readiness check too
+                 (spatium-dns-ready), so a slow cold start is still bounded by
+                 the same generous budget, and liveness stays the plain tcp
+                 :53 check that restarts a daemon that never listens. */}}
+          {{- $startup := mergeOverwrite (dict "periodSeconds" 10 "failureThreshold" 360 "timeoutSeconds" 5) (deepCopy ($root.Values.dnsAgents.startupProbe | default dict)) (deepCopy ($server.startupProbe | default dict)) }}
           startupProbe:
-            tcpSocket: { port: 53 }
+            exec:
+              command: ["sh", "-c", "if [ -x /usr/local/bin/spatium-dns-ready ]; then exec /usr/local/bin/spatium-dns-ready startup; fi; test -f /var/lib/spatium-dns-agent/.ready && dig +time=2 +tries=1 @127.0.0.1 -p 53 . NS >/dev/null"]
             periodSeconds: {{ $startup.periodSeconds }}
             failureThreshold: {{ $startup.failureThreshold }}
             timeoutSeconds: {{ $startup.timeoutSeconds }}
+          {{- $live := mergeOverwrite (dict "initialDelaySeconds" 30 "periodSeconds" 30 "failureThreshold" 3 "timeoutSeconds" 1) (deepCopy ($root.Values.dnsAgents.livenessProbe | default dict)) (deepCopy ($server.livenessProbe | default dict)) }}
           livenessProbe:
             tcpSocket: { port: 53 }
-            initialDelaySeconds: 30
-            periodSeconds: 30
+            initialDelaySeconds: {{ $live.initialDelaySeconds }}
+            periodSeconds: {{ $live.periodSeconds }}
+            failureThreshold: {{ $live.failureThreshold }}
+            timeoutSeconds: {{ $live.timeoutSeconds }}
+          {{- /* #5596 — keep answering while the Service endpoint removal
+                 propagates, then SIGTERM drains the daemon (the agent stops
+                 it on SIGTERM). 0 disables the sleep. */}}
+          {{- $preStop := $pacing.preStopSleepSeconds | int }}
+          {{- if gt $preStop 0 }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", {{ $preStop | quote }}]
+          {{- end }}
           resources:
             {{- toYaml ($server.resources | default (dict "requests" (dict "cpu" "100m" "memory" "256Mi") "limits" (dict "cpu" "500m" "memory" "2Gi"))) | nindent 12 }}
           volumeMounts:
@@ -268,11 +321,12 @@ spec:
          kube-proxy SNATs every query to the node / CNI address, so
          per-client rate limits throttle the whole network at once and
          query logs, RPZ hits and ACLs all key on the wrong address.
-         Local is safe here because each server is its own StatefulSet
-         (replicas: 1): MetalLB announces the address only from the
-         node running that server's pod, which is where the traffic
-         has to land anyway. Set service.externalTrafficPolicy: Cluster
-         to opt back out. */}}
+         Local is safe here because traffic is only delivered to nodes
+         that run a ready pod of this server. At replicas: 1 MetalLB
+         announces the address from that pod's node; at replicas > 1
+         (#4175) BGP announces it from every node with a ready pod and
+         L2 mode from one of them. Set
+         service.externalTrafficPolicy: Cluster to opt back out. */}}
   externalTrafficPolicy: {{ (get $svc "externalTrafficPolicy") | default "Local" }}
   {{- with (get $svc "loadBalancerIP") }}
   loadBalancerIP: {{ . | quote }}
@@ -333,5 +387,29 @@ spec:
     - { name: dns-doq, port: {{ . }}, protocol: UDP }
     {{- end }}
 {{- "\n---\n" }}
+{{- if and (gt $replicas 1) (($server.podDisruptionBudget | default dict).enabled) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $instance }}
+  namespace: {{ $root.Release.Namespace }}
+  labels:
+    {{- include "spatiumddi.componentLabels" (merge (dict "component" "dns-agent") $root) | nindent 4 }}
+    app.kubernetes.io/instance-name: {{ $server.name | quote }}
+spec:
+  {{- /* #4175 — scoped to this entry's pods only (component + instance-name),
+         so entries' budgets never overlap and a drain is never blocked by a
+         budget that counts another entry's pods. */}}
+  {{- with ($server.podDisruptionBudget).minAvailable }}
+  minAvailable: {{ . }}
+  {{- else }}
+  maxUnavailable: {{ ($server.podDisruptionBudget).maxUnavailable | default 1 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "spatiumddi.componentSelectorLabels" (merge (dict "component" "dns-agent") $root) | nindent 6 }}
+      app.kubernetes.io/instance-name: {{ $server.name | quote }}
+{{- "\n---\n" }}
+{{- end }}
 {{- end }}
 {{- end }}

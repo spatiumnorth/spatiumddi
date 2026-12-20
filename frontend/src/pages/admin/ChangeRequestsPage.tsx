@@ -21,6 +21,7 @@
  * + backend ``require_module`` both gate it).
  */
 
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { useState } from "react";
 import {
   useInfiniteQuery,
@@ -1153,13 +1154,17 @@ export function ChangeRequestsPage() {
           </div>
         </div>
 
-        <div className="flex gap-1 border-b">
+        <div
+          className="flex gap-1 border-b"
+          {...tabListProps("Change request sections")}
+        >
           {(["queue", "history", isSuperadmin ? "policies" : null] as const)
             .filter((t): t is "queue" | "history" | "policies" => t !== null)
             .map((t) => (
               <button
                 key={t}
                 type="button"
+                {...tabButtonProps(tab === t)}
                 onClick={() => setTab(t)}
                 className={cn(
                   "border-b-2 px-3 py-1.5 text-sm capitalize",

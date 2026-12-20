@@ -90,9 +90,9 @@ class ASNUpdate(BaseModel):
     refresh job — surfaced read-only here.
     """
 
-    name: str | None = None
+    name: str | None = Field(default=None, max_length=255)
     description: str | None = None
-    holder_org: str | None = None
+    holder_org: str | None = Field(default=None, max_length=512)
     customer_id: uuid.UUID | None = None
     provider_id: uuid.UUID | None = None
     tags: dict[str, Any] | None = None

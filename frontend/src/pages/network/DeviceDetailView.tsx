@@ -1,4 +1,5 @@
 import { countNoun } from "@/lib/count-noun";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "react-router-dom";
@@ -279,7 +280,10 @@ export function DeviceDetailView() {
         )}
 
         {/* Tabs */}
-        <div className="mt-4 -mb-px flex gap-1 border-b">
+        <div
+          className="mt-4 -mb-px flex gap-1 border-b"
+          {...tabListProps("Device sections")}
+        >
           {(
             [
               ["overview", "Overview"],
@@ -292,6 +296,7 @@ export function DeviceDetailView() {
             <button
               key={key}
               type="button"
+              {...tabButtonProps(tab === key)}
               onClick={() => setTab(key)}
               className={`-mb-px border-b-2 px-3 py-1.5 text-sm ${
                 tab === key

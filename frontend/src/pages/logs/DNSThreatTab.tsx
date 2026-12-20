@@ -1,3 +1,4 @@
+import { handOffFocusOnRemove } from "@/components/ui/focus-return";
 import { countNoun } from "@/lib/count-noun";
 import { useState } from "react";
 import { Link } from "react-router-dom";
@@ -1400,7 +1401,10 @@ function RPZPanel({
             {focusClient && (
               <button
                 type="button"
-                onClick={() => setFocusClient(null)}
+                onClick={(e) => {
+                  handOffFocusOnRemove(e.currentTarget);
+                  setFocusClient(null);
+                }}
                 className="rounded-md border px-2 py-0.5 text-[11px] hover:bg-accent"
               >
                 {focusClient} &times;

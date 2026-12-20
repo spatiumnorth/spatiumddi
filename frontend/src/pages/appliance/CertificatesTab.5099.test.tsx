@@ -10,6 +10,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 const certs = vi.hoisted(() => [] as Array<Record<string, unknown>>);
@@ -52,8 +53,13 @@ vi.mock("@/hooks/usePermissions", async (importOriginal) => ({
     isLoading: false,
   }),
 }));
+const modules = vi.hoisted(() => ({ acme: true }));
 vi.mock("@/hooks/useFeatureModules", () => ({
-  useFeatureModules: () => ({ enabled: () => true }),
+  useFeatureModules: () => ({
+    ready: true,
+    enabled: (id: string) =>
+      id === "security.certificates" ? modules.acme : true,
+  }),
 }));
 
 import { CertificatesTab } from "./CertificatesTab";
@@ -80,6 +86,7 @@ afterEach(() => {
   cleanup();
   vi.clearAllMocks();
   grants.current = new Set(["*"]);
+  modules.acme = true;
   certs.length = 0;
 });
 
@@ -90,7 +97,9 @@ async function renderTab(isApplianceHost: boolean, rows: typeof certs) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={qc}>
-      <CertificatesTab />
+      <MemoryRouter>
+        <CertificatesTab />
+      </MemoryRouter>
     </QueryClientProvider>,
   );
   await waitFor(() =>
@@ -168,13 +177,46 @@ describe("certificate section copy follows the store write gate (#5099)", () => 
   });
 });
 
+describe("stored note and the Certificates module (#5372)", () => {
+  it("names Let's Encrypt with the module on, drops it with the module off", async () => {
+    await renderTab(true, [ADOPTED]);
+    expect(document.body.textContent).toContain("Let's Encrypt cert");
+    cleanup();
+    modules.acme = false;
+    await renderTab(true, [ADOPTED]);
+    const note = Array.from(document.querySelectorAll("p")).find((p) =>
+      (p.textContent ?? "").startsWith("Adopted from"),
+    )!;
+    expect(note.textContent).not.toContain("Let's Encrypt");
+    expect(note.textContent).toContain(
+      "Replace it with an uploaded cert or a CSR-signed cert via",
+    );
+  });
+
+  it("drops it for a reader too, and leaves other notes alone", () => {
+    const r = certNoteForReader(SELF_SIGNED_NOTE, false, false);
+    expect(r).not.toContain("Let's Encrypt");
+    expect(r).toContain(
+      "replace it with an uploaded cert or a CSR-signed cert",
+    );
+    expect(certNoteForReader("an operator's own note", true, false)).toBe(
+      "an operator's own note",
+    );
+  });
+});
+
 describe("certNoteForReader (#5099)", () => {
   it("rewords every note bootstrap.py writes, and nothing else", () => {
     const generated =
       "Auto-generated on first boot. Replace with an uploaded cert, a CSR-signed cert, or a Let's Encrypt cert via Appliance → Fleet → Web UI Certificate.";
     const ca =
       "Adopted from the appliance TLS Secret, which held a CA-issued cert (issuer: R11) with no matching database row — most likely a factory reset or a restore into an empty schema. Recorded as operator-owned so nothing auto-replaces it. It will NOT auto-renew: re-issue or re-upload it via Appliance → Fleet → Web UI Certificate before it expires.";
-    for (const n of [SELF_SIGNED_NOTE, generated, ca]) {
+    // #5373: the wording #5319 gave the adopted self-signed note's tail.
+    const adoptedNow =
+      "Adopted from the appliance TLS Secret on first api start — this is the cert the OS wrote at first boot, kept so the appliance presents one cert identity across the whole boot. Replace it with an uploaded cert, a CSR-signed cert, or a Let's Encrypt cert on the Administration → Certificates page.";
+    const caNow =
+      "It will NOT auto-renew: re-issue or re-upload it on the Administration → Certificates page before it expires.";
+    for (const n of [SELF_SIGNED_NOTE, generated, ca, adoptedNow, caNow]) {
       expect(certNoteForReader(n, true)).toBe(n);
       const r = certNoteForReader(n, false);
       expect(r).not.toMatch(INSTRUCTION);

@@ -28,12 +28,12 @@ and group ids are distinct UUIDs, so the two readings never collide.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import Select, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.auth import User
@@ -242,6 +242,94 @@ def _rcode_clause(rcode: str) -> Any:
     return DNSQueryLogEntry.rcode == wanted
 
 
+def _answer_source_clause(answer_source: str) -> Any:
+    wanted = answer_source.strip().lower()
+    if wanted == "unknown":
+        return DNSQueryLogEntry.answer_source.is_(None)
+    return DNSQueryLogEntry.answer_source == wanted
+
+
+def _dns_query_filters(
+    *,
+    since: datetime | None,
+    until: datetime | None,
+    q: str | None = None,
+    qname_contains: str | None = None,
+    qtype: str | None = None,
+    client_ip: str | None = None,
+    view: str | None = None,
+    rcode: str | None = None,
+    answer_source: str | None = None,
+) -> list[Any]:
+    """WHERE clauses shared by the grid and the analytics rollups (#4072), so
+    "analytics follow filters" can never disagree with the rows it summarises.
+
+    ``q`` matches the qname or the raw line (the UI search box);
+    ``qname_contains`` matches the qname only (the copilot's argument).
+    Both are substring matches with LIKE metacharacters neutralised.
+    """
+    out: list[Any] = []
+    if since is not None:
+        out.append(DNSQueryLogEntry.ts >= since)
+    if until is not None:
+        out.append(DNSQueryLogEntry.ts <= until)
+    if qtype:
+        out.append(DNSQueryLogEntry.qtype == qtype.strip().upper())
+    if client_ip:
+        out.append(ip_filter_clause(DNSQueryLogEntry.client_ip, client_ip, field="client_ip"))
+    if view:
+        out.append(DNSQueryLogEntry.view == view)
+    if rcode:
+        out.append(_rcode_clause(rcode))
+    if answer_source:
+        out.append(_answer_source_clause(answer_source))
+    if qname_contains:
+        out.append(DNSQueryLogEntry.qname.ilike(like_pattern(qname_contains.strip()), escape="\\"))
+    if q:
+        like = like_pattern(q.strip())
+        # qname is the common search; raw catches a fragment the operator
+        # remembers from the daemon's own output that did not parse.
+        out.append(
+            DNSQueryLogEntry.qname.ilike(like, escape="\\")
+            | DNSQueryLogEntry.raw.ilike(like, escape="\\")
+        )
+    return out
+
+
+def _dns_queries_stmt(
+    server_ids: Sequence[uuid.UUID],
+    *,
+    since: datetime | None = None,
+    until: datetime | None = None,
+    q: str | None = None,
+    qname_contains: str | None = None,
+    qtype: str | None = None,
+    client_ip: str | None = None,
+    view: str | None = None,
+    rcode: str | None = None,
+    answer_source: str | None = None,
+    include_orphans: bool = False,
+) -> Select[tuple[DNSQueryLogEntry]]:
+    """The filtered, newest-first query-log SELECT shared by the paged read
+    (:func:`search_dns_queries`) and the export stream (:func:`stream_dns_queries`),
+    so an export selects exactly the rows the page shows (#4171)."""
+    stmt = select(DNSQueryLogEntry).where(
+        _server_scope(DNSQueryLogEntry.server_id, server_ids, include_orphans),
+        *_dns_query_filters(
+            since=since,
+            until=until,
+            q=q,
+            qname_contains=qname_contains,
+            qtype=qtype,
+            client_ip=client_ip,
+            view=view,
+            rcode=rcode,
+            answer_source=answer_source,
+        ),
+    )
+    return stmt.order_by(DNSQueryLogEntry.ts.desc(), DNSQueryLogEntry.id.desc())
+
+
 async def search_dns_queries(
     db: AsyncSession,
     server_ids: Sequence[uuid.UUID],
@@ -254,6 +342,7 @@ async def search_dns_queries(
     client_ip: str | None = None,
     view: str | None = None,
     rcode: str | None = None,
+    answer_source: str | None = None,
     limit: int = 200,
     include_orphans: bool = False,
 ) -> list[DNSQueryLogEntry]:
@@ -265,37 +354,60 @@ async def search_dns_queries(
     """
     if not server_ids and not include_orphans:
         return []
-    stmt = select(DNSQueryLogEntry).where(
-        _server_scope(DNSQueryLogEntry.server_id, server_ids, include_orphans)
-    )
-    if since is not None:
-        stmt = stmt.where(DNSQueryLogEntry.ts >= since)
-    if until is not None:
-        stmt = stmt.where(DNSQueryLogEntry.ts <= until)
-    if qtype:
-        stmt = stmt.where(DNSQueryLogEntry.qtype == qtype.strip().upper())
-    if client_ip:
-        stmt = stmt.where(
-            ip_filter_clause(DNSQueryLogEntry.client_ip, client_ip, field="client_ip")
-        )
-    if view:
-        stmt = stmt.where(DNSQueryLogEntry.view == view)
-    if rcode:
-        stmt = stmt.where(_rcode_clause(rcode))
-    if qname_contains:
-        stmt = stmt.where(
-            DNSQueryLogEntry.qname.ilike(like_pattern(qname_contains.strip()), escape="\\")
-        )
-    if q:
-        like = like_pattern(q.strip())
-        # qname is the common search; raw catches a fragment the operator
-        # remembers from the daemon's own output that did not parse.
-        stmt = stmt.where(
-            DNSQueryLogEntry.qname.ilike(like, escape="\\")
-            | DNSQueryLogEntry.raw.ilike(like, escape="\\")
-        )
-    stmt = stmt.order_by(DNSQueryLogEntry.ts.desc(), DNSQueryLogEntry.id.desc()).limit(limit)
+    stmt = _dns_queries_stmt(
+        server_ids,
+        include_orphans=include_orphans,
+        since=since,
+        until=until,
+        q=q,
+        qname_contains=qname_contains,
+        qtype=qtype,
+        client_ip=client_ip,
+        view=view,
+        rcode=rcode,
+        answer_source=answer_source,
+    ).limit(limit)
     return list((await db.execute(stmt)).scalars().all())
+
+
+async def count_dns_queries_capped(
+    db: AsyncSession,
+    server_ids: Sequence[uuid.UUID],
+    *,
+    cap: int,
+    include_orphans: bool = False,
+    **filters: Any,
+) -> int:
+    """Rows the filter selects, counted only up to ``cap + 1`` — enough to say
+    "more than the cap" without scanning a whole busy day of queries."""
+    if not server_ids and not include_orphans:
+        return 0
+    inner = (
+        _dns_queries_stmt(server_ids, include_orphans=include_orphans, **filters)
+        .order_by(None)
+        .limit(cap + 1)
+        .subquery()
+    )
+    return int((await db.execute(select(func.count()).select_from(inner))).scalar_one())
+
+
+async def stream_dns_queries(
+    db: AsyncSession,
+    server_ids: Sequence[uuid.UUID],
+    *,
+    limit: int,
+    batch_size: int = 1000,
+    include_orphans: bool = False,
+    **filters: Any,
+) -> AsyncIterator[DNSQueryLogEntry]:
+    """Yield matching rows newest first, at most ``limit``, fetched in batches
+    through a server-side cursor so an export never holds the result in memory."""
+    if not server_ids and not include_orphans:
+        return
+    stmt = _dns_queries_stmt(server_ids, include_orphans=include_orphans, **filters).limit(limit)
+    result = await db.stream_scalars(stmt.execution_options(yield_per=batch_size))
+    async for row in result:
+        yield row
 
 
 @dataclass
@@ -314,19 +426,32 @@ async def dns_query_analytics(
     *,
     since: datetime | None = None,
     until: datetime | None = None,
+    q: str | None = None,
+    qtype: str | None = None,
+    client_ip: str | None = None,
+    view: str | None = None,
+    rcode: str | None = None,
+    answer_source: str | None = None,
     limit: int = 10,
     include_orphans: bool = False,
 ) -> DNSQueryAnalytics:
-    """Top-N rollups over every row the selected servers logged."""
+    """Top-N rollups over every row the selected servers logged that also
+    match the optional filters (#4072; none given = the whole window)."""
     if not server_ids and not include_orphans:
         return DNSQueryAnalytics(0, [], [], [], [], [])
     base_filter: list[Any] = [
-        _server_scope(DNSQueryLogEntry.server_id, server_ids, include_orphans)
+        _server_scope(DNSQueryLogEntry.server_id, server_ids, include_orphans),
+        *_dns_query_filters(
+            since=since,
+            until=until,
+            q=q,
+            qtype=qtype,
+            client_ip=client_ip,
+            view=view,
+            rcode=rcode,
+            answer_source=answer_source,
+        ),
     ]
-    if since is not None:
-        base_filter.append(DNSQueryLogEntry.ts >= since)
-    if until is not None:
-        base_filter.append(DNSQueryLogEntry.ts <= until)
 
     total = (
         await db.execute(select(func.count()).select_from(DNSQueryLogEntry).where(*base_filter))

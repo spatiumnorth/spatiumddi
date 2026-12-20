@@ -92,21 +92,19 @@ describe("Logs server pick (#4234)", () => {
     expect((await picker()).value).toBe("all");
     fireEvent.change(await picker(), { target: { value: "server:a2" } });
     expect((await picker()).value).toBe("server:a2");
-    fireEvent.click(screen.getByRole("button", { name: /Event Log/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /Event Log/ }));
     expect(screen.queryByLabelText("Server")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: /DNS Queries/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /DNS Queries/ }));
     expect((await picker()).value).toBe("server:a2");
   });
 
   it("keeps the DHCP Activity pick across a tab switch", async () => {
     renderPage();
-    fireEvent.click(
-      await screen.findByRole("button", { name: /DHCP Activity/ }),
-    );
+    fireEvent.click(await screen.findByRole("tab", { name: /DHCP Activity/ }));
     expect((await picker()).value).toBe("all");
     fireEvent.change(await picker(), { target: { value: "server:d2" } });
-    fireEvent.click(screen.getByRole("button", { name: /Event Log/ }));
-    fireEvent.click(screen.getByRole("button", { name: /DHCP Activity/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /Event Log/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /DHCP Activity/ }));
     expect((await picker()).value).toBe("server:d2");
   });
 
@@ -182,9 +180,7 @@ describe("Logs server pick (#4234)", () => {
         : new Promise(() => {}),
     );
     renderPage();
-    fireEvent.click(
-      await screen.findByRole("button", { name: /DHCP Activity/ }),
-    );
+    fireEvent.click(await screen.findByRole("tab", { name: /DHCP Activity/ }));
     await waitFor(() =>
       expect((screen.getByLabelText("Server") as HTMLSelectElement).value).toBe(
         "all",
@@ -201,10 +197,10 @@ describe("Logs server pick (#4234)", () => {
         expect.objectContaining({ server_id: "a2" }),
       ),
     );
-    fireEvent.click(screen.getByRole("button", { name: /Event Log/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /Event Log/ }));
     h.agentSources = ALL().filter((x) => x.server_id !== "a2");
     h.dnsQueries.mockClear();
-    fireEvent.click(screen.getByRole("button", { name: /DNS Queries/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /DNS Queries/ }));
     await waitFor(() =>
       expect(h.dnsQueries).toHaveBeenCalledWith(
         expect.objectContaining({ server_id: "a1" }),
@@ -218,19 +214,17 @@ describe("Logs server pick (#4234)", () => {
 
   it("DHCP: does not query a server deleted while another tab was open", async () => {
     renderPage();
-    fireEvent.click(
-      await screen.findByRole("button", { name: /DHCP Activity/ }),
-    );
+    fireEvent.click(await screen.findByRole("tab", { name: /DHCP Activity/ }));
     fireEvent.change(await picker(), { target: { value: "server:d2" } });
     await waitFor(() =>
       expect(h.dhcpActivity).toHaveBeenCalledWith(
         expect.objectContaining({ server_id: "d2" }),
       ),
     );
-    fireEvent.click(screen.getByRole("button", { name: /Event Log/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /Event Log/ }));
     h.agentSources = ALL().filter((x) => x.server_id !== "d2");
     h.dhcpActivity.mockClear();
-    fireEvent.click(screen.getByRole("button", { name: /DHCP Activity/ }));
+    fireEvent.click(screen.getByRole("tab", { name: /DHCP Activity/ }));
     await waitFor(() =>
       expect(h.dhcpActivity).toHaveBeenCalledWith(
         expect.objectContaining({ server_id: "d1" }),

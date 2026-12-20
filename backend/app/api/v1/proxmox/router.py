@@ -135,6 +135,15 @@ class NodeUpdate(BaseModel):
     infer_vnet_subnets: bool | None = None
     sync_interval_seconds: int | None = None
 
+    @field_validator("sync_interval_seconds")
+    @classmethod
+    def _floor_interval(cls, v: int | None) -> int | None:
+        # Same floor as Create (#5384): an edit must not store an interval
+        # the create would refuse.
+        if v is not None and v < 30:
+            raise ValueError("sync_interval_seconds must be ≥ 30")
+        return v
+
     _check_token_id = field_validator("token_id")(header_secret)
     _check_token_secret = field_validator("token_secret")(header_secret)
 

@@ -32,7 +32,9 @@ from app.core.agent_wake import (
     WAKE_TICK_SECONDS,
     WakeResult,
     collecting_wakes,
+    dns_server_channel,
     dns_wake_channels,
+    publish_wake,
     wake_subscription,
 )
 from app.core.dns_names import validate_hostname
@@ -41,6 +43,7 @@ from app.core.jwt_compat import JWTError
 from app.core.redis_client import make_async_redis
 from app.core.versions import is_installed_target
 from app.drivers.dns import get_driver as get_dns_driver
+from app.drivers.dns import is_agentless
 from app.metrics import (
     AGENT_BUNDLE_INLINE_FAILURES,
     AGENT_BUNDLE_INLINE_RENDERS,
@@ -51,6 +54,7 @@ from app.models.dns import (
     DNSAgentBundle,
     DNSKey,
     DNSRecordOp,
+    DNSSecondaryZoneState,
     DNSServer,
     DNSServerGroup,
     DNSServerRuntimeState,
@@ -108,12 +112,14 @@ from app.services.dns.record_ops import (
     reassert_after_retried_deletes,
     reset_unacknowledged_ops,
     return_ops_dispatched_elsewhere,
+    stale_in_flight_ids,
 )
 from app.services.dns.row_locks import (
     lock_op_ids,
     lock_server_key_share,
     lock_zone_state_rows,
 )
+from app.services.dns.secondary_health import SECONDARY_ZONE_TYPES
 from app.services.dns.server_move import (
     CATALOG_UNSUPPORTED_DRIVERS,
     group_view_names,
@@ -128,6 +134,7 @@ from app.services.dns.soa_timers import (
 from app.services.dns.tsig import ensure_group_tsig_key, transfer_view_name, zone_holding_views
 from app.services.dns.tsig_algorithms import UNSUPPORTED_TSIG_ALGORITHMS, group_key_refusal
 from app.services.feature_modules import is_module_enabled
+from app.services.lock_order import lock_zone_rows
 from app.tasks.prune_logs import log_retention_hours
 
 logger = structlog.get_logger(__name__)
@@ -1371,7 +1378,10 @@ async def agent_heartbeat(
     # #1929 — the ops this heartbeat writes are locked before the server row
     # (``row_locks``): its first write to the server row is flushed by the
     # next statement, so the lock has to come before any of them.
-    await lock_heartbeat_ops(db, server.id, body.ops_ack, now)
+    # #5367 — the stale set is bounded, so a backlog cannot stretch this one
+    # transaction past the agent's HTTP timeout.
+    stale_ids = await stale_in_flight_ids(db, server.id, now=now)
+    await lock_heartbeat_ops(db, server.id, body.ops_ack, now, stale_ids)
     server.last_seen_at = now
     server.last_health_check_at = now
     # #2853 — a disabled server stays ``disabled`` (the health task's verdict):
@@ -1512,7 +1522,7 @@ async def agent_heartbeat(
     # (it restarted, or the long-poll response was lost) to the retry path.
     # After the acks, so an ack arriving now is not reset under it; here and
     # not in the long-poll, because this transaction always commits.
-    await reset_unacknowledged_ops(db, server.id, now=now)
+    await reset_unacknowledged_ops(db, server.id, now=now, only_ids=stale_ids)
 
     rotated_token = None
     rotated_exp = None
@@ -1536,6 +1546,10 @@ async def agent_heartbeat(
         rotated_expires_at=rotated_exp,
     )
     group_id = server.group_id
+    if body.ops_ack:
+        # #5366 — acks free room under the in-flight cap; wake this server's
+        # long-poll so it ships the next page now, not at the next tick.
+        await publish_wake(dns_server_channel(server.id))
     await _reassert_after_commit(db, server.id, retried_deletes)
     # #1171 — the heartbeat that finishes a roll (the group's last BIND9 agent
     # now renders the zones' own SOA timers), or brings an older agent back,
@@ -1606,6 +1620,85 @@ async def _reassert_after_commit(
         logger.warning("dns_ptr_reassert_after_ack_failed", server_id=str(server_id), exc_info=True)
 
 
+def _serial_ahead(serial: int, ours: int) -> bool:
+    """Whether ``serial`` is later than ``ours`` in RFC 1982 serial arithmetic."""
+    return 0 < (serial - ours) % 2**32 < 2**31
+
+
+async def _bind9_group_floor(
+    db: AsyncSession,
+    server_id: uuid.UUID,
+    group_id: uuid.UUID,
+    zones: dict[uuid.UUID, DNSZone],
+    reported: dict[uuid.UUID, int],
+) -> dict[uuid.UUID, int]:
+    """The serial a BIND9 group's zones may take from what its servers serve
+    (#5297): per zone, the LOWEST serial among this report and every other
+    server the zone's ops go to, and only when all of them serve one ahead of
+    ours. ``reported`` is this server's report for zones already ahead of ours;
+    ``zones`` holds the rows, locked and read again by the caller.
+
+    A zone is left out (not adopted) when any other server:
+
+    * runs an agent that does not report the serial named serves
+      (``served-serials``, #2835), or is not BIND9: its number cannot be read
+      as named's, so the floor is unknown;
+    * has not reported the zone since the zone last changed
+      (``reported_at`` after ``modified_at``, both database time): it has not
+      been seen with that change, so it may be about to serve a lower serial
+      than another server, or be down;
+    * serves the zone at or below ours: it is behind, legitimately (the
+      change has not reached it yet) or not, and the zone does not move past
+      it.
+
+    The other servers are those the record ops go to: enabled, not being
+    removed, with an agent. A paused server (maintenance) still gets them, so
+    it counts, and a group with one paused holds its serial until it reports.
+    """
+    peers = (
+        await db.execute(
+            select(DNSServer.id, DNSServer.driver, DNSServer.agent_reports_served_serials).where(
+                DNSServer.group_id == group_id,
+                DNSServer.id != server_id,
+                DNSServer.is_enabled.is_(True),
+                DNSServer.removing_at.is_(None),
+            )
+        )
+    ).all()
+    peers = [p for p in peers if not is_agentless(p.driver)]
+    if not peers:
+        return reported
+    if any(p.driver != "bind9" or not p.agent_reports_served_serials for p in peers):
+        return {}
+    states = {
+        (st.server_id, st.zone_id): st
+        for st in (
+            await db.execute(
+                select(DNSServerZoneState).where(
+                    DNSServerZoneState.server_id.in_([p.id for p in peers]),
+                    DNSServerZoneState.zone_id.in_(list(reported)),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    }
+    out: dict[uuid.UUID, int] = {}
+    for zone_id, serial in reported.items():
+        zone = zones[zone_id]
+        ours = int(zone.last_serial or 0)
+        served = [serial]
+        for p in peers:
+            st = states.get((p.id, zone_id))
+            if st is None or zone.modified_at is None or st.reported_at <= zone.modified_at:
+                break
+            served.append(int(st.current_serial))
+        else:
+            if all(_serial_ahead(s, ours) for s in served):
+                out[zone_id] = (ours + min((s - ours) % 2**32 for s in served)) % 2**32
+    return out
+
+
 class ZoneStateEntry(BaseModel):
     zone_name: str
     # SOA serial: unsigned 32-bit (RFC 1035 §3.3.13), so 0..2^32-1, not int32.
@@ -1641,9 +1734,11 @@ async def agent_zone_state(
     for a name held more than once are dropped (#4133).
     """
     server, _ = auth
-    now = datetime.now(UTC)
     if not body.zones:
         return {"updated": 0, "skipped": 0}
+    # Database time, as ``DNSZone.modified_at`` is: ``_bind9_group_floor``
+    # compares the two, and the API's clock may not be the database's.
+    now = await db.scalar(select(func.now()))
 
     # #1408 — zone names are stored with the trailing dot, and the lookup
     # stripped it from the reported names only, so it matched nothing: every
@@ -1709,22 +1804,51 @@ async def agent_zone_state(
     # small step from the lower number) is below what the server holds and the
     # agent floors it again, so the zone never reads in sync and every change
     # costs a floor. Move ours up to the one it serves: forward only (RFC 1982),
-    # primary zones only, and only for PowerDNS. A BIND9 agent reports the
-    # serial named serves too (#2835), and carries ours into named with every
-    # record op whenever ours is later, so the two agree; a BIND9 zone served
-    # AHEAD of ours (a third-party RFC 2136 client updated it) is reported as
-    # it is and reads out of sync, rather than moving ours.
-    if server.driver == "powerdns":
+    # primary zones only.
+    #
+    # #5297 — BIND9 too, in the one place it cannot be avoided: named numbers
+    # every RFC 2136 update that carries no later SOA itself, so a change that
+    # still reaches it in several updates (one over ~60 KB, a failed batch
+    # replayed op by op) is served past the target, and no serial is free
+    # between them to set explicitly. Every agent server of a BIND9 group is
+    # sent the same ops, so the zone takes the LOWEST serial the group serves
+    # (``_bind9_group_floor``): no server is then below it, and a server above
+    # it has every change already. An inline-signed zone serves the signed
+    # copy's serial, which signing moves on its own: never adopted. Only an
+    # agent that reports the serial named serves (#2835) is read this way.
+    adopts_served_serial = server.driver == "powerdns" or (
+        server.driver == "bind9" and server.agent_reports_served_serials
+    )
+    zone_by_id = {z.id: z for zs in zones_by_key.values() for z in zs}
+    candidates = sorted(
+        zid
+        for zid, serial in serial_by_zone.items()
+        if adopts_served_serial
+        and zid in zone_by_id
+        and (zone_by_id[zid].zone_type or "primary") == "primary"
+        and not (server.driver == "bind9" and zone_by_id[zid].dnssec_enabled)
+        and _serial_ahead(serial, int(zone_by_id[zid].last_serial or 0))
+    )
+    if candidates:
+        # Locked and read again: a record write bumping the serial, or another
+        # server's report adopting one, may have committed since the read
+        # above. Two reports of one zone then adopt once, and neither writes a
+        # serial below what the other (or the bump) left.
+        await lock_zone_rows(db, candidates)
+        await db.execute(
+            select(DNSZone)
+            .where(DNSZone.id.in_(candidates))
+            .execution_options(populate_existing=True)
+        )
+        to_adopt = {zid: serial_by_zone[zid] for zid in candidates}
+        if server.driver == "bind9":
+            to_adopt = await _bind9_group_floor(db, server.id, group_id, zone_by_id, to_adopt)
         adopted: list[dict[str, Any]] = []
         today_base = int(datetime.now(UTC).strftime("%Y%m%d")) * 100
-        for zone_id, serial in serial_by_zone.items():
-            zone_row = next(
-                (z for zs in zones_by_key.values() for z in zs if z.id == zone_id), None
-            )
-            if zone_row is None or (zone_row.zone_type or "primary") != "primary":
-                continue
+        for zone_id, serial in to_adopt.items():
+            zone_row = zone_by_id[zone_id]
             ours = int(zone_row.last_serial or 0)
-            if not (0 < (serial - ours) % 2**32 < 2**31):
+            if not _serial_ahead(serial, ours):
                 continue
             # Bounded, because the number comes from an agent: one that is
             # wrong (or compromised) could otherwise push the zone to the top
@@ -1769,7 +1893,12 @@ async def agent_zone_state(
                         "server_id": str(server.id),
                         "previous_serial": a["from"],
                         "serial": a["to"],
-                        "reason": "the PowerDNS server serves a later serial than the control plane",
+                        "reason": (
+                            "the PowerDNS server serves a later serial than the control plane"
+                            if server.driver == "powerdns"
+                            else "every BIND9 server of the group serves this serial or a "
+                            "later one, ahead of the control plane"
+                        ),
                     },
                     result="success",
                 )
@@ -1805,6 +1934,127 @@ async def agent_zone_state(
         )
     await db.commit()
     return {"updated": len(serial_by_zone), "skipped": len(unknown) + len(ambiguous)}
+
+
+class SecondaryStateEntry(BaseModel):
+    """One secondary / stub zone's receiving-side state (#4732). Every field
+    but the name is optional: a zone that has not transferred has no serial
+    and no expiry, and that is reported as ``null``, not as a made-up value."""
+
+    zone_name: str = Field(min_length=1, max_length=512)
+    # False: named has dropped its copy (expired, or never transferred) and
+    # answers SERVFAIL; nothing else is then reported.
+    loaded: bool = True
+    serial: int | None = Field(default=None, ge=0, le=2**32 - 1)
+    expires_at: datetime | None = None
+    next_refresh_at: datetime | None = None
+    last_loaded_at: datetime | None = None
+    soa_refresh: int | None = Field(default=None, ge=0, le=2**31 - 1)
+    soa_retry: int | None = Field(default=None, ge=0, le=2**31 - 1)
+    soa_expire: int | None = Field(default=None, ge=0, le=2**31 - 1)
+
+
+class SecondaryStateReport(BaseModel):
+    zones: list[SecondaryStateEntry] = Field(max_length=20000)
+
+
+class SecondaryStateAck(BaseModel):
+    """How many of a secondary-state report's zones were stored (#4732)."""
+
+    updated: int
+    skipped: int
+
+
+@router.post("/secondary-state", response_model=SecondaryStateAck)
+async def agent_secondary_state(
+    body: SecondaryStateReport,
+    db: DB,
+    auth: tuple[DNSServer, dict[str, Any]] = Depends(_auth_agent),
+) -> dict[str, int]:
+    """Agents POST, per secondary / stub zone they hold, when the copy
+    expires and is next due a refresh and the SOA timers it runs on (#4732).
+
+    A full snapshot each time; upserted by ``(server_id, zone_id)`` into
+    ``dns_secondary_zone_state``. Names are matched among the live zones of
+    the reporting server's group, as zone-state does; a name the group does
+    not hold, holds more than once (one zone per view), or holds as a zone
+    the server does not receive by transfer is skipped and counted.
+    """
+    server, _ = auth
+    now = datetime.now(UTC)
+    if not body.zones:
+        return {"updated": 0, "skipped": 0}
+
+    def _key(name: str) -> str:
+        return name.rstrip(".").lower()
+
+    # Waits only for a group move in progress, and returns the group as it is
+    # now (row_locks, step 3): a report must not land for the group the
+    # server has just left.
+    group_id = await lock_server_key_share(db, server.id)
+    if group_id is None:
+        raise HTTPException(status_code=404, detail="Server not found")
+
+    res = await db.execute(
+        select(DNSZone).where(
+            DNSZone.group_id == group_id,
+            DNSZone.deleted_at.is_(None),
+            func.lower(func.rtrim(DNSZone.name, ".")).in_({_key(e.zone_name) for e in body.zones}),
+        )
+    )
+    zones_by_key: dict[str, list[DNSZone]] = {}
+    for z in res.scalars().all():
+        zones_by_key.setdefault(_key(z.name), []).append(z)
+
+    entries: dict[uuid.UUID, SecondaryStateEntry] = {}
+    skipped = 0
+    for entry in body.zones:
+        matches = zones_by_key.get(_key(entry.zone_name), [])
+        if len(matches) != 1 or (matches[0].zone_type or "primary") not in SECONDARY_ZONE_TYPES:
+            skipped += 1
+            continue
+        entries[matches[0].id] = entry
+
+    existing = {
+        r.zone_id: r
+        for r in (
+            await db.execute(
+                select(DNSSecondaryZoneState)
+                .where(
+                    DNSSecondaryZoneState.server_id == server.id,
+                    DNSSecondaryZoneState.zone_id.in_(list(entries)),
+                )
+                .order_by(DNSSecondaryZoneState.id)
+                .with_for_update()
+            )
+        )
+        .scalars()
+        .all()
+    }
+    for zone_id, e in entries.items():
+        row = existing.get(zone_id)
+        if row is None:
+            row = DNSSecondaryZoneState(server_id=server.id, zone_id=zone_id)
+            db.add(row)
+        if not e.loaded:
+            # Keep what the last good report said (serial, timers) and close
+            # the clock: a dropped copy is expired as of now, whatever its
+            # expiry said. A zone that never had one stays "never transferred".
+            if row.expires_at is not None:
+                row.expires_at = min(row.expires_at, now)
+            row.next_refresh_at = None
+            row.reported_at = now
+            continue
+        row.serial = e.serial
+        row.expires_at = e.expires_at
+        row.next_refresh_at = e.next_refresh_at
+        row.last_loaded_at = e.last_loaded_at
+        row.soa_refresh = e.soa_refresh
+        row.soa_retry = e.soa_retry
+        row.soa_expire = e.soa_expire
+        row.reported_at = now
+    await db.commit()
+    return {"updated": len(entries), "skipped": skipped}
 
 
 class DNSKeyReport(BaseModel):
@@ -2489,6 +2739,8 @@ async def agent_query_log_entries(
             flags=parsed.flags,
             view=parsed.view,
             raw=parsed.raw,
+            answer_source=getattr(parsed, "answer_source", None),
+            answer_upstream=getattr(parsed, "answer_upstream", None),
         )
         db.add(entry)
         new_entries.append(entry)

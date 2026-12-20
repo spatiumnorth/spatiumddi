@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.api.deps import DB, CurrentUser
+from app.api.token_path_scope import owner_may_know_address
 from app.api.v1.ipam.io_router import router as io_router
 from app.core.agent_wake import collect_wake
 from app.core.dns_names import (
@@ -40,6 +41,7 @@ from app.core.dns_names import (
     validate_record_owner,
 )
 from app.core.permissions import (
+    InstanceRoutes,
     effective_grants,
     is_effective_superadmin,
     require_any_resource_or_scoped,
@@ -49,6 +51,7 @@ from app.core.permissions import (
     type_level_allows,
     user_has_permission,
 )
+from app.core.update_nulls import apply_clear_list
 from app.models.address_set import AddressSet
 from app.models.audit import AuditLog
 from app.models.auth import User
@@ -69,6 +72,7 @@ from app.models.ipam import (
     SubnetUtilizationHistory,
 )
 from app.models.settings import PlatformSettings
+from app.models.tenant import Tenant
 from app.models.vlans import VLAN
 from app.services.ai.operations import get_operation
 from app.services.ai.operations_risky import (
@@ -80,6 +84,7 @@ from app.services.api_token_scopes import read_only_post
 from app.services.approvals.gate import gate_or_execute
 from app.services.audit_chain import lock_audit_chain
 from app.services.dhcp.agent_wake_targets import dhcp_group_channels_for_subnets
+from app.services.dhcp.normalize import canonical_duid
 from app.services.dhcp.static_ipam import audit_static_removed, sync_static_for_ipam_row
 from app.services.dhcp.windows_writethrough import (
     push_statics_bulk_delete,
@@ -102,6 +107,7 @@ from app.services.e911.delete_guard import (
     refuse_if_e911_bound,
 )
 from app.services.feature_modules import is_module_enabled, require_module
+from app.services.icons import resolve_ip_icon, validate_icon
 from app.services.ipam.address_create_rules import (
     assert_address_unallocated,
     assert_not_boundary_address,
@@ -165,6 +171,7 @@ from app.services.search.providers import IP_MAC_NORMALIZED_SQL
 from app.services.search.ranking import escape_like, like_pattern
 from app.services.search.schemas import shape_of
 from app.services.tags import apply_tag_filter
+from app.services.tenancy import session_scope
 
 logger = structlog.get_logger(__name__)
 
@@ -203,9 +210,10 @@ _IPAM_GATE_TYPES = (
     "manage_ipam_templates",
 )
 
-_SUBNET_INSTANCE_ROUTES = (
+_SUBNET_INSTANCE_ROUTES: InstanceRoutes = (
     "subnet",
-    "GET /subnets",
+    # Collections: each handler narrows its rows to the granted subnets.
+    frozenset({"GET /subnets", "GET /subnets/capacity-forecast"}),
     frozenset(
         {
             "GET /subnets/{subnet_id}",
@@ -266,6 +274,25 @@ _ADDRESS_SET_ROUTES = frozenset(
         "POST /reports/stale-ips/deprecate",
         "POST /import/addresses/preview",
         "POST /import/addresses/commit",
+    }
+)
+
+# The address routes a grant scoped to ONE subnet may reach (#5338). They name
+# the address by its own id (or a list of them), so the subnet is not in the
+# path and ``instance_routes`` cannot match it. Each handler checks every
+# address it touches against the caller's ``write`` / ``delete`` on that
+# address's subnet (``_user_can_write_ip`` / ``_require_ip_deletable``), which
+# is the real boundary; the coarse gate only lets a holder of ANY such grant
+# reach it. ``POST /addresses/{id}/profile`` and ``/wake`` are left off: they
+# act on a host and have no per-subnet check of their own.
+_SUBNET_ADDRESS_ROUTES = frozenset(
+    {
+        "PUT /addresses/{address_id}",
+        "DELETE /addresses/{address_id}",
+        "POST /addresses/{address_id}/aliases",
+        "DELETE /addresses/{address_id}/aliases/{record_id}",
+        "POST /addresses/bulk-edit",
+        "POST /addresses/bulk-delete",
     }
 )
 
@@ -336,6 +363,7 @@ _IPAM_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "PUT /subnets/{subnet_id}": _SUBNET,
     "DELETE /subnets/{subnet_id}": _SUBNET,
     "GET /subnets/{subnet_id}/utilization-history": _SUBNET,
+    "GET /subnets/capacity-forecast": _SUBNET,
     "GET /subnets/{subnet_id}/probe-policy": _SUBNET,
     "GET /subnets/{subnet_id}/effective-dns": _SUBNET,
     "GET /subnets/{subnet_id}/writable-zones": _SUBNET,
@@ -403,6 +431,9 @@ _IPAM_ROUTE_TYPES: dict[str, tuple[str, ...]] = {
     "POST /import/commit": _BLOCK_OCCUPANCY,
     "POST /import/addresses/preview": _SUBNET,
     "POST /import/addresses/commit": _SUBNET,
+    # #2251 — Populate from DNS: IPAM rows only, so the subnet owns the write.
+    "POST /import/dns/preview": _SUBNET,
+    "POST /import/dns/commit": _SUBNET,
     # An export or report carries the space, its blocks, subnets and addresses.
     "GET /export": ("ip_space", "ip_block", "subnet", "ip_address"),
     "GET /export.pdf": ("ip_space", "ip_block", "subnet", "ip_address"),
@@ -447,7 +478,10 @@ _IPAM_GATE = require_any_resource_or_scoped(
     # per-IP gate (``_user_can_write_ip``), which enforces the real range
     # boundary (#103). require_any_resource_permission's unscoped check would
     # 403 such a delegate before delegation ever runs.
-    {"address_set": _ADDRESS_SET_ROUTES},
+    # A write/delete grant scoped to ONE subnet (#5338) reaches the address
+    # routes that name the address by its own id, where the subnet is not in
+    # the path: the handler re-checks the grant against the address's subnet.
+    {"address_set": _ADDRESS_SET_ROUTES, "subnet": _SUBNET_ADDRESS_ROUTES},
     # A grant scoped to ONE subnet (#2438) reaches that subnet's own routes,
     # named here one by one: a route added later stays closed to it until it
     # is listed. Left off on purpose: the DNS drift report (lists orphan
@@ -657,6 +691,10 @@ async def _assert_no_overlap(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Network {network} overlaps with existing subnet {row[0]}",
         )
+    # A CIDR held for a future project (#4492) is not allocatable either.
+    from app.services.ipam.holds import assert_not_held  # noqa: PLC0415
+
+    await assert_not_held(db, space_id, network)
 
 
 async def _assert_no_block_overlap(
@@ -1204,6 +1242,7 @@ async def _check_public_facing_warnings(
     address: str,
     forward_zone_id: uuid.UUID | None,
     extra_zone_ids: list[str] | None,
+    user: Any | None = None,
 ) -> list[dict[str, Any]]:
     """Issue #25 safety guard. Return warnings when a private IP is
     being published into a zone whose group is flagged
@@ -1214,6 +1253,14 @@ async def _check_public_facing_warnings(
     as MAC / FQDN collisions so the frontend's existing
     ``requires_confirmation`` path lights up automatically — operator
     types the CIDR to confirm and re-submits with ``force=True``.
+
+    The warning names only what ``user`` can read: the zone needs ``read`` on
+    that ``dns_zone``, the server group ``read`` on that ``dns_group``. For
+    anything unreadable the wording is generic and the ``zone`` / ``group``
+    key is left out, as ``_redact_foreign_collisions`` leaves out what a
+    caller may not see. ``user=None`` is for a caller that never returns the
+    warning as-is but words it for its own reader (the request portal's
+    ``_describe_address_warnings``): it gets both names.
     """
     from app.services.ipam.classify import is_private_ip
 
@@ -1240,22 +1287,34 @@ async def _check_public_facing_warnings(
     ).all()
 
     warnings: list[dict[str, Any]] = []
-    for _, zone_name, _, group_name in rows:
-        warnings.append(
-            {
-                "type": "public_facing_private_ip",
-                "field": "extra_zone_ids",
-                "message": (
-                    f"{address} is a private (RFC 1918 / CGNAT / ULA / "
-                    f"link-local) address; publishing it into zone "
-                    f"'{zone_name}' in group '{group_name}' (marked "
-                    f"public-facing) would expose internal IPs through a "
-                    f"publicly reachable resolver."
-                ),
-                "zone": zone_name,
-                "group": group_name,
-            }
-        )
+    for zone_id, zone_name, group_id, group_name in rows:
+        zone_shown = user is None or user_has_permission(user, "read", "dns_zone", str(zone_id))
+        group_shown = user is None or user_has_permission(user, "read", "dns_group", str(group_id))
+        if zone_shown and group_shown:
+            message = (
+                f"{address} is a private (RFC 1918 / CGNAT / ULA / "
+                f"link-local) address; publishing it into zone "
+                f"'{zone_name}' in group '{group_name}' (marked "
+                f"public-facing) would expose internal IPs through a "
+                f"publicly reachable resolver."
+            )
+        else:
+            where = f"its DNS zone '{zone_name}'" if zone_shown else "its DNS zone"
+            message = (
+                f"{address} is a private (RFC 1918 / CGNAT / ULA / "
+                f"link-local) address but {where} is served by a "
+                f"public-facing server group."
+            )
+        warning: dict[str, Any] = {
+            "type": "public_facing_private_ip",
+            "field": "extra_zone_ids",
+            "message": message,
+        }
+        if zone_shown:
+            warning["zone"] = zone_name
+        if group_shown:
+            warning["group"] = group_name
+        warnings.append(warning)
     return warnings
 
 
@@ -1546,8 +1605,13 @@ async def _assert_scoped_zones(
     this a grant on one subnet or set would publish into any zone whose id the
     holder knew. A scoped grant must not reach a zone it never named. A zone in
     ``already`` (a row's current binding) passes, so a re-save is not refused.
-    A caller holding the type-level subnet write is not checked."""
-    if not _subnet_write_is_scoped(user):
+    A caller holding the type-level subnet write is not checked.
+
+    A tenant user (#4263) is always checked, and no grant lets them past: DNS
+    zones stay install-wide in multi-tenancy phase 1, so a tenant publishes
+    only into the zones its subnet was given by a global operator."""
+    tenant_user = session_scope(db) is not None
+    if not tenant_user and not _subnet_write_is_scoped(user):
         return
     wanted = {str(z) for z in zone_ids if z}
     if not wanted:
@@ -1558,6 +1622,14 @@ async def _assert_scoped_zones(
     if primary is not None:
         allowed.add(str(primary))
     for zid in sorted(wanted - allowed):
+        if tenant_user:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=(
+                    "A tenant user can publish only into the DNS zones the subnet already "
+                    "uses (DNS zones are shared across tenants)"
+                ),
+            )
         if not user_has_permission(user, "write", "dns_zone", zid):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
@@ -1739,9 +1811,48 @@ async def _load_writable_set_ranges(
     return await load_writable_set_ranges(db, user, subnet_id, action)
 
 
+async def _caller_sees_ip(
+    db: AsyncSession,
+    user: Any,
+    ip: IPAddress,
+    cache: dict[tuple[uuid.UUID, str], WritableSetRanges] | None = None,
+) -> bool:
+    """True when ``user`` may know this address exists: it can read it (type-level
+    ``ip_address`` read, ``read`` on its subnet, or a ``read`` grant on an
+    address set covering it) or it can write it (``write`` on its subnet or a
+    covering set — a write grant scoped to the subnet reaches the address
+    routes without a read grant, #5338).
+
+    A write route answers a caller for whom this is False exactly as it
+    answers an unknown id (404), so a one-subnet writer cannot probe another
+    subnet's ids, nor read an address out of a refusal. ``cache`` memoises the
+    per-subnet set ranges across a bulk request."""
+    sid = ip.subnet_id
+    # The owner's grants, not narrowed by a resource-scoped token: a token
+    # bound to another subnet whose owner can see this row keeps its own
+    # refusal (403 on a single route, ``skipped`` in a bulk one), as before.
+    if owner_may_know_address(user, ip):
+        return True
+    ip_int = int(ipaddress.ip_address(str(ip.address)))
+    for action in ("read", "write"):
+        key = (sid, action)
+        if cache is None or key not in cache:
+            ranges = await _load_writable_set_ranges(db, user, sid, action)
+            if cache is not None:
+                cache[key] = ranges
+        else:
+            ranges = cache[key]
+        if ranges.contains(ip_int):
+            return True
+    return False
+
+
 async def _require_ip_writable(db: AsyncSession, user: Any, ip: IPAddress) -> None:
-    """403 unless ``user`` may write this one address: subnet-wide ``write``,
-    or an address set on its subnet whose range covers it (#103)."""
+    """404 when ``user`` cannot see this address at all, else 403 unless it may
+    write it: subnet-wide ``write``, or an address set on its subnet whose
+    range covers it (#103)."""
+    if not await _caller_sees_ip(db, user, ip):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP address not found")
     subnet_writable = user_has_permission(user, "write", "subnet", ip.subnet_id)
     set_ranges = await _load_writable_set_ranges(db, user, ip.subnet_id)
     ip_int = int(ipaddress.ip_address(str(ip.address)))
@@ -2551,7 +2662,8 @@ async def _create_alias_records(
         # names, so IPAM writes no alias into it.
         return
     zone_domain = zone.name.rstrip(".")
-    primary_fqdn = f"{ip.hostname}.{zone_domain}."
+    # Lower-cased like every DNS name derived from the hostname (#5335).
+    primary_fqdn = f"{ip.hostname.strip().lower()}.{zone_domain}."
     # Pick the correct default for secondary-A aliases based on the IP family.
     try:
         addr_obj = ipaddress.ip_address(str(ip.address))
@@ -2721,7 +2833,7 @@ async def _restore_aliases_after_orphan(
         zone_domain = zone.name.rstrip(".")
         for rec in recs:
             if rec.record_type == "CNAME":
-                rec.value = f"{ip.hostname}.{zone_domain}."
+                rec.value = f"{(ip.hostname or '').strip().lower()}.{zone_domain}."
             else:
                 rec.value = str(ip.address)
             rec.deleted_at = None
@@ -3293,7 +3405,12 @@ async def _sync_dns_record(
     if effective_zone_id is None and not ip.extra_zone_ids:
         # Nothing to publish to — no primary zone, no extras.
         return False
-    # The hostname becomes the record owner verbatim. The request models
+    # IPAM keeps the hostname's case as typed (#5335); DNS names are
+    # case-insensitive, so every record owner, FQDN and PTR target derived
+    # from it is the lower-cased form. That keeps the served zone, the drift
+    # check and DDNS matching on one spelling.
+    owner = ip.hostname.strip().lower()
+    # The hostname becomes the record owner (in ``owner`` form). The request models
     # validate it, but a row reaches this sync by other paths too (DHCP
     # reservations, importers, rows stored before a validator existed). A
     # whitespace-bearing or control-character owner renders a zone line BIND
@@ -3338,7 +3455,7 @@ async def _sync_dns_record(
         )
     )
     fqdn = (
-        f"{ip.hostname}.{zone_domain}"
+        f"{owner}.{zone_domain}"
         if zone_domain and not primary_too_long and not primary_unpublishable
         else None
     )
@@ -3361,6 +3478,9 @@ async def _sync_dns_record(
     # When a user renames the gateway IP to something specific (e.g.
     # "core-rtr1"), normal A-record sync resumes. Reverse PTR is still
     # created below since reverse lookups for the gateway IP are useful.
+    # Exact match on the stored name, as before #5335: only the placeholder
+    # IPAM writes is skipped. A row an integration (or, since #5335, an
+    # operator) stored as "Gateway" is a real name and keeps its A record.
     is_default_gateway_name = ip.hostname == "gateway"
 
     # Desired set of forward zones: primary + extras, deduped, with
@@ -3434,7 +3554,7 @@ async def _sync_dns_record(
                 logger.warning(
                     "ipam_dns_record_skipped_own_alias",
                     address=str(ip.address),
-                    hostname=ip.hostname,
+                    hostname=owner,
                     zones=[str(z) for z in dup_zones],
                 )
                 desired_zone_ids = [z for z in desired_zone_ids if z not in dup_zones]
@@ -3534,7 +3654,7 @@ async def _sync_dns_record(
             if target_zone is None:
                 continue
             target_zone_domain = target_zone.name.rstrip(".")
-            target_fqdn = f"{ip.hostname}.{target_zone_domain}"
+            target_fqdn = f"{owner}.{target_zone_domain}"
 
             existing = existing_by_zone.get(desired_zone_id)
             if existing is not None and existing.id in skip_existing:
@@ -3550,7 +3670,7 @@ async def _sync_dns_record(
                 twin = await _operator_record_twin(
                     db,
                     desired_zone_id,
-                    name=ip.hostname,
+                    name=owner,
                     rtype=forward_rtype,
                     value=str(ip.address),
                 )
@@ -3566,7 +3686,7 @@ async def _sync_dns_record(
                     continue  # #2471 — the operator unticked this record
                 new_rec = DNSRecord(
                     zone_id=desired_zone_id,
-                    name=ip.hostname,
+                    name=owner,
                     fqdn=target_fqdn,
                     record_type=forward_rtype,
                     value=str(ip.address),
@@ -3585,7 +3705,7 @@ async def _sync_dns_record(
                     db,
                     target_zone,
                     "create",
-                    ip.hostname,
+                    owner,
                     forward_rtype,
                     str(ip.address),
                     ttl,
@@ -3620,7 +3740,7 @@ async def _sync_dns_record(
                 twin = await _operator_record_twin(
                     db,
                     desired_zone_id,
-                    name=ip.hostname,
+                    name=owner,
                     rtype=forward_rtype,
                     value=str(ip.address),
                 )
@@ -3632,7 +3752,7 @@ async def _sync_dns_record(
                     continue
                 new_rec = DNSRecord(
                     zone_id=desired_zone_id,
-                    name=ip.hostname,
+                    name=owner,
                     fqdn=target_fqdn,
                     record_type=forward_rtype,
                     value=str(ip.address),
@@ -3650,7 +3770,7 @@ async def _sync_dns_record(
                     db,
                     target_zone,
                     "create",
-                    ip.hostname,
+                    owner,
                     forward_rtype,
                     str(ip.address),
                     ttl,
@@ -3660,7 +3780,10 @@ async def _sync_dns_record(
             else:
                 old_name = existing.name
                 old_value = existing.value
-                name_changed = old_name != ip.hostname
+                # Case-insensitive, like DNS (#5335): a record published in
+                # another case (an integration name stored before #5335, or a
+                # case-only rename) is the same name, and is left as it is.
+                name_changed = old_name.lower() != owner
                 value_changed = old_value != str(ip.address)
                 if name_changed and await _cname_at(
                     db, target_zone, ip, forward_rtype, exclude_id=existing.id
@@ -3687,7 +3810,7 @@ async def _sync_dns_record(
                     twin = await _operator_record_twin(
                         db,
                         desired_zone_id,
-                        name=ip.hostname,
+                        name=owner,
                         rtype=forward_rtype,
                         value=str(ip.address),
                     )
@@ -3735,8 +3858,9 @@ async def _sync_dns_record(
                 ttl_changed = enforce_ttl and existing.ttl != ttl
                 if ttl_changed:
                     existing.ttl = ttl
-                existing.name = ip.hostname
-                existing.fqdn = target_fqdn
+                if name_changed:
+                    existing.name = owner
+                    existing.fqdn = target_fqdn
                 existing.value = str(ip.address)
                 if desired_zone_id == effective_zone_id:
                     ip.dns_record_id = existing.id
@@ -3746,7 +3870,7 @@ async def _sync_dns_record(
                         db,
                         target_zone,
                         "create",
-                        ip.hostname,
+                        owner,
                         forward_rtype,
                         str(ip.address),
                         existing.ttl,
@@ -3758,7 +3882,7 @@ async def _sync_dns_record(
                         db,
                         target_zone,
                         "update",
-                        ip.hostname,
+                        existing.name,
                         forward_rtype,
                         str(ip.address),
                         existing.ttl,
@@ -3991,7 +4115,10 @@ async def _sync_dns_record(
             else:
                 old_ptr_name, old_ptr_value = record.name, record.value
                 name_changed = old_ptr_name != ptr_name
-                changed = record.value != ptr_value or name_changed
+                # The target compares as DNS does (#5335), so a PTR published
+                # with a target in another case is not rewritten.
+                value_changed = record.value.lower() != ptr_value.lower()
+                changed = value_changed or name_changed
                 if changed and await _operator_record_twin(
                     db, rev_zone.id, name=ptr_name, rtype="PTR", value=ptr_value
                 ):
@@ -4014,7 +4141,8 @@ async def _sync_dns_record(
                     record.ttl = ttl
                 record.name = ptr_name
                 record.fqdn = rev_pointer_full
-                record.value = ptr_value
+                if value_changed:
+                    record.value = ptr_value
                 if name_changed:
                     # #1822 — the address moved inside the same reverse zone:
                     # the PTR's owner name changed. An "update" replaces the
@@ -4043,11 +4171,11 @@ async def _sync_dns_record(
                             record_id=record.id,
                         )
                         await _enqueue_dns_op(
-                            db, rev_zone, "create", ptr_name, "PTR", ptr_value, record.ttl
+                            db, rev_zone, "create", ptr_name, "PTR", record.value, record.ttl
                         )
                 elif changed or ttl_changed:
                     await _enqueue_dns_op(
-                        db, rev_zone, "update", ptr_name, "PTR", ptr_value, record.ttl
+                        db, rev_zone, "update", ptr_name, "PTR", record.value, record.ttl
                     )
     return True
 
@@ -4175,6 +4303,10 @@ def _validate_ddns_policy_optional(v: str | None) -> str | None:
 
 class IPSpaceCreate(BaseModel):
     name: str
+    # Tenant that owns the space (#4263). A tenant user's spaces always belong
+    # to their tenant: it is filled in for them (a user of several tenants must
+    # name one), and naming a tenant outside their scope reads as not found.
+    tenant_id: uuid.UUID | None = None
     description: str = ""
     is_default: bool = False
     tags: dict[str, Any] = {}
@@ -4294,6 +4426,7 @@ class IPSpaceUpdate(BaseModel):
 class IPSpaceResponse(BaseModel):
     id: uuid.UUID
     name: str
+    tenant_id: uuid.UUID | None = None
     description: str
     is_default: bool
     tags: dict[str, Any]
@@ -4730,6 +4863,14 @@ class SubnetUpdate(BaseModel):
     subnet_role: str | None = None
     customer_id: uuid.UUID | None = None
     site_id: uuid.UUID | None = None
+    # #1211 — a generated client cannot send an explicit null, so a nullable
+    # field is cleared by naming it here (same effect as ``"gateway": null``).
+    clear: list[Literal["gateway"]] = Field(default_factory=list, exclude=True)
+
+    @model_validator(mode="after")
+    def _apply_clear(self) -> "SubnetUpdate":
+        apply_clear_list(self, self.clear)
+        return self
 
     @field_validator("discovery_interval_minutes")
     @classmethod
@@ -5105,11 +5246,21 @@ def _validate_role(v: Any) -> Any:
     return v
 
 
+def _validate_duid(v: str | None) -> str | None:
+    """Canonical colon-hex DUID, or ``None`` when blank (#3900)."""
+    if v is None or not v.strip():
+        return None
+    return canonical_duid(v)
+
+
 class IPAddressCreate(BaseModel):
     address: str
     status: str = "allocated"
     hostname: str
     mac_address: str | None = None
+    # DHCPv6 DUID (#3900) — identifies a ``static_dhcp`` IPv6 address that has
+    # no MAC. Canonicalised; IPv6 addresses only.
+    duid: str | None = None
     description: str = ""
     owner_user_id: uuid.UUID | None = None
     custom_fields: dict[str, Any] = {}
@@ -5129,6 +5280,8 @@ class IPAddressCreate(BaseModel):
     # ``IP_ROLES_SHARED`` (anycast / vip / vrrp) bypass the
     # MAC-collision warning.
     role: str | None = None
+    # #5022 — explicit built-in icon (``mdi:<name>``). Null / omitted = automatic.
+    icon: str | None = None
     # Reservation TTL — only honoured when ``status='reserved'``.
     # When set, the ``sweep_expired_reservations`` Celery beat task
     # flips the row back to ``available`` after the timestamp passes.
@@ -5140,13 +5293,15 @@ class IPAddressCreate(BaseModel):
     # after the user confirms the warning.
     force: bool = False
 
+    _duid = field_validator("duid")(_validate_duid)
+
     @field_validator("hostname")
     @classmethod
     def hostname_valid(cls, v: str) -> str:
         # Required + must be a valid RFC 1123 host name. ``validate_hostname``
         # normalizes to lowercase A-labels and raises on empty (issue #597),
         # so the old "required" check is subsumed.
-        return validate_hostname(v)
+        return validate_hostname(v, preserve_case=True)
 
     @field_validator("status")
     @classmethod
@@ -5170,6 +5325,11 @@ class IPAddressCreate(BaseModel):
     def validate_role(cls, v: Any) -> Any:
         return _validate_role(v)
 
+    @field_validator("icon", mode="before")
+    @classmethod
+    def validate_icon(cls, v: Any) -> Any:
+        return validate_icon(v)
+
     @field_validator("dns_zone_id")
     @classmethod
     def _validate_dns_zone_id(cls, v: str | None) -> str | None:
@@ -5185,21 +5345,34 @@ class IPAddressUpdate(BaseModel):
     status: str | None = None
     hostname: str | None = None
     mac_address: str | None = None
+    duid: str | None = None  # DHCPv6 DUID (#3900); explicit null clears it
     description: str | None = None
     owner_user_id: uuid.UUID | None = None
     custom_fields: dict[str, Any] | None = None
     tags: dict[str, Any] | None = None
+    _duid = field_validator("duid")(_validate_duid)
     dns_zone_id: str | None = None  # explicit zone override for DNS record
     # See IPAddressCreate. Pass ``[]`` to explicitly clear; omit
     # the field to leave the existing list untouched.
     extra_zone_ids: list[str] | None = None
     role: str | None = None
+    # #5022 — explicit icon; null (or "") clears it back to automatic. Never
+    # stamps ``user_modified_at``.
+    icon: str | None = None
     reserved_until: datetime | None = None
     # Planned decommission date (issue #46). Explicit null clears it —
     # the update path uses exclude_unset so null-clear works directly.
     decom_date: date | None = None
     # See IPAddressCreate.force.
     force: bool = False
+    # #1211 — a generated client cannot send an explicit null, so a nullable
+    # field is cleared by naming it here (same effect as ``"mac_address": null``).
+    clear: list[Literal["mac_address"]] = Field(default_factory=list, exclude=True)
+
+    @model_validator(mode="after")
+    def _apply_clear(self) -> "IPAddressUpdate":
+        apply_clear_list(self, self.clear)
+        return self
 
     @field_validator("hostname")
     @classmethod
@@ -5212,7 +5385,7 @@ class IPAddressUpdate(BaseModel):
             return v
         if v.strip() == "":
             return ""
-        return validate_hostname(v)
+        return validate_hostname(v, preserve_case=True)
 
     @field_validator("status")
     @classmethod
@@ -5234,6 +5407,11 @@ class IPAddressUpdate(BaseModel):
     @classmethod
     def validate_role(cls, v: Any) -> Any:
         return _validate_role(v)
+
+    @field_validator("icon", mode="before")
+    @classmethod
+    def validate_icon(cls, v: Any) -> Any:
+        return validate_icon(v)
 
     @field_validator("dns_zone_id")
     @classmethod
@@ -5257,6 +5435,7 @@ class IPAddressResponse(BaseModel):
     hostname: str | None
     fqdn: str | None
     mac_address: str | None
+    duid: str | None = None
     description: str
     owner_user_id: uuid.UUID | None
     last_seen_at: datetime | None
@@ -5310,10 +5489,38 @@ class IPAddressResponse(BaseModel):
     device_type: str | None = None
     device_class: str | None = None
     device_manufacturer: str | None = None
+    # #5022 — ``icon`` is the explicit choice; ``effective_icon`` is what to
+    # draw (explicit, else the device-class default, else the IP-role default)
+    # and ``icon_source`` says which one it was.
+    icon: str | None = None
+    effective_icon: str | None = None
+    icon_source: str = "none"
+    # What the row would draw with no explicit icon, so an edit form can say
+    # "Automatic (currently: ...)" while an explicit icon is set or being cleared.
+    automatic_icon: str | None = None
+    automatic_icon_source: str = "none"
     created_at: datetime
     modified_at: datetime
 
     model_config = {"from_attributes": True}
+
+    @model_validator(mode="after")
+    def _resolve_icon(self) -> "IPAddressResponse":
+        auto = resolve_ip_icon(
+            icon=None,
+            device_class=self.device_class,
+            device_type=self.device_type,
+            role=self.role,
+        )
+        self.automatic_icon, self.automatic_icon_source = auto.icon, auto.source
+        resolved = resolve_ip_icon(
+            icon=self.icon,
+            device_class=self.device_class,
+            device_type=self.device_type,
+            role=self.role,
+        )
+        self.effective_icon, self.icon_source = resolved.icon, resolved.source
+        return self
 
     @field_validator("address", "mac_address", mode="before")
     @classmethod
@@ -5375,6 +5582,7 @@ class NextIPRequest(BaseModel):
     status: str = "allocated"
     hostname: str
     mac_address: str | None = None
+    duid: str | None = None  # DHCPv6 DUID (#3900), see IPAddressCreate
     description: str = ""
     custom_fields: dict[str, Any] = {}
     tags: dict[str, Any] = {}
@@ -5388,6 +5596,8 @@ class NextIPRequest(BaseModel):
     extra_zone_ids: list[str] = []
     aliases: list[AliasInput] = []
     role: str | None = None
+    # #5022 — see ``IPAddressCreate.icon``.
+    icon: str | None = None
     reserved_until: datetime | None = None
     # Planned decommission date (issue #46). Null = no scheduled decom.
     # Mirrors ``IPAddressCreate.decom_date`` (#523).
@@ -5395,13 +5605,15 @@ class NextIPRequest(BaseModel):
     # See IPAddressCreate.force.
     force: bool = False
 
+    _duid = field_validator("duid")(_validate_duid)
+
     @field_validator("hostname")
     @classmethod
     def hostname_valid(cls, v: str) -> str:
         # Required + must be a valid RFC 1123 host name. ``validate_hostname``
         # normalizes to lowercase A-labels and raises on empty (issue #597),
         # so the old "required" check is subsumed.
-        return validate_hostname(v)
+        return validate_hostname(v, preserve_case=True)
 
     @field_validator("strategy")
     @classmethod
@@ -5425,6 +5637,11 @@ class NextIPRequest(BaseModel):
     @classmethod
     def validate_role(cls, v: Any) -> Any:
         return _validate_role(v)
+
+    @field_validator("icon", mode="before")
+    @classmethod
+    def validate_icon(cls, v: Any) -> Any:
+        return validate_icon(v)
 
     @field_validator("dns_zone_id")
     @classmethod
@@ -5479,7 +5696,20 @@ async def create_space(body: IPSpaceCreate, current_user: CurrentUser, db: DB) -
     await _assert_dns_groups_exist(db, body.dns_group_ids)
     # Pre-check the unique-name constraint so we can return a clean 409
     # instead of letting the DB raise an IntegrityError (→ 500).
-    existing = await db.execute(select(IPSpace).where(IPSpace.name == body.name))
+    if body.tenant_id is not None and await db.get(Tenant, body.tenant_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Tenant not found")
+    # Names are unique per tenant (#4263); a tenant user's own spaces are all a
+    # tenant session can see, and an untenanted name is only compared to other
+    # untenanted ones.
+    scope = session_scope(db)
+    clash_tenant = body.tenant_id
+    if clash_tenant is None and scope is not None and len(scope) == 1:
+        clash_tenant = next(iter(scope))
+    existing = await db.execute(
+        select(IPSpace).where(
+            IPSpace.name == body.name, IPSpace.tenant_id.is_not_distinct_from(clash_tenant)
+        )
+    )
     if existing.scalar_one_or_none():
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -5495,7 +5725,7 @@ async def create_space(body: IPSpaceCreate, current_user: CurrentUser, db: DB) -
         await db.flush()
     except IntegrityError as exc:
         await db.rollback()
-        if "ix_ip_space_name" not in str(exc.orig):
+        if not any(n in str(exc.orig) for n in ("ix_ip_space_name", "ix_ip_space_tenant_name")):
             raise
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -5562,7 +5792,11 @@ async def update_space(
     # would otherwise raise a raw IntegrityError → 500 on a colliding rename.
     if body.name is not None and body.name != space.name:
         clash = await db.execute(
-            select(IPSpace.id).where(IPSpace.name == body.name, IPSpace.id != space_id)
+            select(IPSpace.id).where(
+                IPSpace.name == body.name,
+                IPSpace.id != space_id,
+                IPSpace.tenant_id.is_not_distinct_from(space.tenant_id),
+            )
         )
         if clash.scalar_one_or_none():
             raise HTTPException(
@@ -7253,6 +7487,16 @@ async def allocate_subnet(
     )
     child_subnets = await db.execute(select(Subnet.network).where(Subnet.block_id == block.id))
     occupied = [str(n) for (n,) in child_blocks.all()] + [str(n) for (n,) in child_subnets.all()]
+    # A CIDR held for a future project (#4492) is not free either: the carve
+    # skips it instead of picking it and then failing create_subnet's 409.
+    held = await db.execute(
+        text(
+            "SELECT network FROM subnet_hold WHERE space_id = CAST(:space_id AS uuid) "
+            "AND status = 'active' AND network && CAST(:block AS cidr)"
+        ),
+        {"space_id": str(block.space_id), "block": str(block.network)},
+    )
+    occupied += [str(n) for (n,) in held.all()]
     occupied_nets = [ipaddress.ip_network(o, strict=False) for o in occupied]
 
     chosen: ipaddress.IPv4Network | ipaddress.IPv6Network | None = None
@@ -7281,7 +7525,7 @@ async def allocate_subnet(
         if any(picked.overlaps(o) for o in occupied_nets):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
-                detail=f"{picked} is already allocated or overlaps an existing block/subnet",
+                detail=f"{picked} is already allocated or overlaps an existing block, subnet or hold",
             )
         chosen = picked
     else:
@@ -7315,6 +7559,53 @@ async def allocate_subnet(
         }
     )
     return await create_subnet(create_body, current_user, db)
+
+
+class CapacityForecastEntry(BaseModel):
+    subnet_id: uuid.UUID
+    network: str
+    name: str
+    utilization_percent: float
+    slope_percent_per_day: float
+    sample_count: int
+    days_to_full: int
+    forecast_full_date: date
+
+
+# Registered before ``/subnets/{subnet_id}`` so the literal path wins.
+@router.get("/subnets/capacity-forecast", response_model=list[CapacityForecastEntry])
+async def get_subnet_capacity_forecast(
+    current_user: CurrentUser,
+    db: DB,
+    subnet_id: list[uuid.UUID] = Query(default_factory=list),
+    max_days: int | None = Query(default=None, ge=0, le=3650),
+) -> list[CapacityForecastEntry]:
+    """Projected full date per subnet (#43), soonest first.
+
+    A least-squares fit over the last 30 days of the #44 utilisation history,
+    computed for every subnet in one query. Only subnets with a projectable
+    trend appear: no row means too little history (snapshots on < 14 days), a flat or
+    falling trend, or a prefix excluded from utilisation. ``subnet_id``
+    (repeatable) narrows to specific subnets; ``max_days`` keeps those full
+    within that many days.
+    """
+    from app.services.ipam.capacity_forecast import compute_capacity_forecasts
+
+    scoped = _token_subnet_scope_uuids(current_user)
+    ids: list[uuid.UUID] | None = list(subnet_id) if subnet_id else None
+    if scoped is not None:
+        ids = [i for i in ids if i in scoped] if ids is not None else list(scoped)
+    if ids is not None and not ids:
+        return []
+    rows = await compute_capacity_forecasts(db, subnet_ids=ids)
+    # A caller admitted only by grants scoped to individual subnets (#2438;
+    # the gate lists this route as a subnet collection) sees those and no
+    # others, as on ``GET /subnets``.
+    if not type_level_allows(current_user, "read", "subnet"):
+        rows = [r for r in rows if user_has_permission(current_user, "read", "subnet", r.subnet_id)]
+    if max_days is not None:
+        rows = [r for r in rows if r.days_to_full <= max_days]
+    return [CapacityForecastEntry(**vars(r)) for r in rows]
 
 
 @router.get("/subnets/{subnet_id}", response_model=SubnetResponse)
@@ -10684,6 +10975,14 @@ async def _readable_subnet_ids(
     return [sid for sid in candidate_ids if user_has_permission(user, "read", "subnet", sid)]
 
 
+# Most rows ``GET /subnets/{id}/addresses`` returns in one response (#1256).
+# It is both the ceiling on an explicit ``limit`` and the implicit window of a
+# call that sends none, so "fetch everything" can no longer be one request on a
+# subnet with hundreds of thousands of materialised rows. Page with
+# ``limit`` / ``offset`` (``X-Total-Count`` says when to stop).
+_ADDRESS_LIST_CAP = 10_000
+
+
 @router.get("/subnets/{subnet_id}/addresses", response_model=list[IPAddressResponse])
 async def list_addresses(
     subnet_id: uuid.UUID,
@@ -10697,17 +10996,22 @@ async def list_addresses(
     mac: str | None = None,
     sort: str | None = None,
     order: str = "asc",
-    limit: int | None = Query(default=None, ge=1),
+    limit: int | None = Query(default=None, ge=1, le=_ADDRESS_LIST_CAP),
     offset: int = Query(default=0, ge=0),
 ) -> list[IPAddress]:
     """List a subnet's IPs.
 
-    Backward compatible: with no filter / sort / paging params this returns
-    the full inet-sorted ``list[IPAddressResponse]`` as before. New optional
-    params (#517) add substring search (``q``), targeted ``hostname`` / ``mac``
-    filters, column ``sort`` + ``order``, and ``limit`` / ``offset`` windowing.
+    Still a bare inet-sorted ``list[IPAddressResponse]`` (#517), with optional
+    substring search (``q``), targeted ``hostname`` / ``mac`` filters, column
+    ``sort`` + ``order`` and ``limit`` / ``offset`` windowing.
     ``X-Total-Count`` always carries the total matching rows *before* the
     limit/offset window (exposed to the browser via CORS ``expose_headers``).
+
+    A call with no ``limit`` is capped at ``_ADDRESS_LIST_CAP`` rows (#1256)
+    rather than returning every row. When that cap cuts the list short the
+    response says so: ``X-Result-Truncated: true`` and a ``Warning`` header,
+    with ``X-Total-Count`` still the full match count. An explicit ``limit`` is
+    bounded by the same cap.
     """
     if await db.get(Subnet, subnet_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subnet not found")
@@ -10724,18 +11028,24 @@ async def list_addresses(
     query = base.order_by(*_address_order_by(sort, order))
     if offset:
         query = query.offset(offset)
-    if limit is not None:
-        query = query.limit(limit)
+    window = limit if limit is not None else _ADDRESS_LIST_CAP
+    query = query.limit(window)
     rows = list((await db.execute(query)).scalars().all())
 
-    # X-Total-Count carries the match total *before* the window. When no window
-    # is applied (the default, backward-compatible per-subnet call) the returned
-    # rows ARE the full match set, so skip the extra COUNT(*) on that hot path.
-    if limit is None and not offset:
+    # X-Total-Count carries the match total *before* the window. When the
+    # returned rows are provably the whole match set (no offset, and fewer
+    # rows than the window) skip the extra COUNT(*) on that hot path.
+    if not offset and len(rows) < window:
         total = len(rows)
     else:
         total = await db.scalar(select(func.count()).select_from(base.subquery())) or 0
     response.headers["X-Total-Count"] = str(total)
+    if limit is None and offset + len(rows) < total:
+        response.headers["X-Result-Truncated"] = "true"
+        response.headers["Warning"] = (
+            f'299 - "Address list truncated to {_ADDRESS_LIST_CAP} of {total} rows; '
+            'page with limit and offset"'
+        )
 
     await _enrich_addresses(db, rows)
     return rows
@@ -10751,6 +11061,7 @@ async def address_create_warnings(
     role: str | None,
     forward_zone_id: uuid.UUID | None,
     extra_zone_ids: list[str] | None = None,
+    user: Any | None = None,
 ) -> list[dict[str, Any]]:
     """The confirm-or-force warnings the address create refuses with a 409.
 
@@ -10786,6 +11097,7 @@ async def address_create_warnings(
             address=address,
             forward_zone_id=forward_zone_id,
             extra_zone_ids=extra_zone_ids,
+            user=user,
         )
     )
     # Allocating inside a dynamic DHCP pool is allowed but flagged (#631):
@@ -10849,7 +11161,7 @@ async def create_address(
     )
 
     # MAC address required for static_dhcp
-    assert_static_dhcp_has_mac(body.status, body.mac_address)
+    assert_static_dhcp_has_mac(body.status, body.mac_address, body.duid, body.address)
 
     # Check address not already in use
     assert_not_boundary_address(subnet, body.address)
@@ -10883,6 +11195,7 @@ async def create_address(
             role=body.role,
             forward_zone_id=effective_zone,
             extra_zone_ids=body.extra_zone_ids,
+            user=current_user,
         )
         if warnings:
             if scoped_writer:
@@ -11226,6 +11539,9 @@ async def update_address(
     ip = await get_live_address(db, address_id)
     if ip is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP address not found")
+    # Address-set write delegation (#103). Checked before anything else is
+    # said about the row, so a caller without access learns nothing of it.
+    await _require_ip_writable(db, current_user, ip)
     _enforce_subnet_token_scope(current_user, ip.subnet_id)
 
     # Dynamic-lease mirrors are owned by the DHCP server, not IPAM. Any edit
@@ -11241,16 +11557,6 @@ async def update_address(
             ),
         )
 
-    # Address-set write delegation (#103).
-    subnet_writable = user_has_permission(current_user, "write", "subnet", ip.subnet_id)
-    set_ranges = await _load_writable_set_ranges(db, current_user, ip.subnet_id)
-    ip_int = int(ipaddress.ip_address(str(ip.address)))
-    if not _user_can_write_ip(current_user, ip_int, subnet_writable, set_ranges):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=(f"No write permission on subnet or any address set covering {ip.address}"),
-        )
-
     # MAC required if transitioning to static_dhcp. An explicit
     # ``mac_address: null`` is a *clear*, not "unchanged" (#1629 walk):
     # the Edit dialog sends null for a blanked MAC, and treating it as
@@ -11261,16 +11567,16 @@ async def update_address(
         new_mac = body.mac_address
     else:
         new_mac = ip.mac_address
-    if new_status == "static_dhcp" and not new_mac:
-        raise HTTPException(
-            status_code=422,
-            detail="mac_address is required when status is 'static_dhcp'",
-        )
+    new_duid = body.duid if "duid" in body.model_fields_set else ip.duid
+    assert_static_dhcp_has_mac(
+        new_status, str(new_mac) if new_mac else None, new_duid, str(ip.address)
+    )
 
     old = {
         "status": ip.status,
         "hostname": ip.hostname,
         "mac_address": str(ip.mac_address) if ip.mac_address else None,
+        "duid": ip.duid,
     }
     old_status = ip.status
 
@@ -11365,9 +11671,17 @@ async def update_address(
                 address=str(ip.address),
                 forward_zone_id=new_zone_id,
                 extra_zone_ids=new_extras,
+                user=current_user,
             )
         )
         if warnings:
+            # A holder admitted by a grant scoped to one subnet (#5338) or an
+            # address set learns that a name or MAC is taken, not where, as
+            # on the create (#2438).
+            if _subnet_write_is_scoped(current_user):
+                warnings = await _redact_foreign_collisions(
+                    db, current_user, ip.subnet_id, warnings
+                )
             raise _collision_http_exc(warnings)
 
     # ``exclude_unset`` lets the client legitimately clear ``role`` /
@@ -11383,8 +11697,10 @@ async def update_address(
     # Track whether any integration-relevant soft field is genuinely
     # changing — used to decide if we stamp ``user_modified_at`` so
     # the reconcilers know to skip overwrites of those fields.
-    soft_fields = {"hostname", "description", "status", "mac_address"}
+    soft_fields = {"hostname", "description", "status", "mac_address", "duid"}
     soft_field_actually_changed = False
+    if "icon" in changes:
+        old["icon"] = ip.icon
     for field, value in changes.items():
         if field in soft_fields and getattr(ip, field) != value:
             soft_field_actually_changed = True
@@ -11899,6 +12215,11 @@ async def delete_address(
     ip = await get_live_address(db, address_id)
     if ip is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="IP address not found")
+    # Address-set write delegation (#103), then a delete grant that covers THIS
+    # address (delete on its subnet, or on an address set containing it). Both
+    # come before anything else is said about the row.
+    await _require_ip_writable(db, current_user, ip)
+    await _require_ip_deletable(db, current_user, ip)
     _enforce_subnet_token_scope(current_user, ip.subnet_id)
 
     # Dynamic-lease mirrors are owned by the DHCP server. Deleting one here
@@ -11914,20 +12235,6 @@ async def delete_address(
                 "automatically on the next pull cycle."
             ),
         )
-
-    # Address-set write delegation (#103).
-    subnet_writable = user_has_permission(current_user, "write", "subnet", ip.subnet_id)
-    set_ranges = await _load_writable_set_ranges(db, current_user, ip.subnet_id)
-    if not _user_can_write_ip(
-        current_user, int(ipaddress.ip_address(str(ip.address))), subnet_writable, set_ranges
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=(f"No write permission on subnet or any address set covering {ip.address}"),
-        )
-    # Removing the row takes a delete grant that covers THIS address: delete
-    # on its subnet, or on an address set containing it.
-    await _require_ip_deletable(db, current_user, ip)
 
     subnet = await db.get(Subnet, ip.subnet_id)
 
@@ -12861,11 +13168,13 @@ async def allocate_next_ip(
             ),
         )
 
-    if body.status == "static_dhcp" and not body.mac_address:
-        raise HTTPException(
-            status_code=422,
-            detail="mac_address is required when status is 'static_dhcp'",
-        )
+    assert_static_dhcp_has_mac(
+        body.status,
+        body.mac_address,
+        body.duid,
+        # The address is picked below; its family is the subnet's.
+        "::" if ":" in str(subnet.network) else None,
+    )
 
     # A zone named in the body must be one the caller may publish into: the
     # subnet's own zones or one it holds write on (#2438), as create_address.
@@ -12941,6 +13250,7 @@ async def allocate_next_ip(
             address=str(chosen),
             forward_zone_id=effective_zone,
             extra_zone_ids=body.extra_zone_ids,
+            user=current_user,
         )
         if public_warnings:
             raise _collision_http_exc(public_warnings)
@@ -12961,10 +13271,12 @@ async def allocate_next_ip(
         status=body.status,
         hostname=body.hostname,
         mac_address=body.mac_address,
+        duid=body.duid,
         description=body.description,
         custom_fields=body.custom_fields,
         tags=body.tags,
         role=body.role,
+        icon=body.icon,
         reserved_until=body.reserved_until,
         extra_zone_ids=[] if no_dns else body.extra_zone_ids,
         decom_date=body.decom_date,
@@ -13600,9 +13912,14 @@ async def bulk_delete_addresses(
         .scalars()
         .all()
     )
+    # A row the caller can neither read nor write is reported as not found,
+    # as an unknown id is, rather than skipped with a reason about the row.
+    see_cache: dict[tuple[uuid.UUID, str], WritableSetRanges] = {}
+    rows = [ip for ip in rows if await _caller_sees_ip(db, current_user, ip, see_cache)]
     found_ids = {ip.id for ip in rows}
     not_found = [i for i in body.ip_ids if i not in found_ids]
     deleted = 0
+
     skipped: list[uuid.UUID] = []
     skipped_reasons: dict[str, str] = {}
     subnets_touched: set[uuid.UUID] = set()
@@ -13805,7 +14122,14 @@ class IPAddressBulkChanges(BaseModel):
     # Field presence (model_dump exclude_none) is the opt-in signal,
     # so the client should omit fields it doesn't intend to change.
     role: str | None = None
+    # #5022 — "" clears the icon back to automatic, like ``role``.
+    icon: str | None = None
     reserved_until: datetime | None = None
+
+    @field_validator("icon", mode="before")
+    @classmethod
+    def _validate_icon(cls, v: Any) -> Any:
+        return validate_icon(v)
 
     @field_validator("status")
     @classmethod
@@ -13880,9 +14204,14 @@ async def bulk_edit_addresses(
         .scalars()
         .all()
     )
+    # A row the caller can neither read nor write is reported as not found,
+    # as an unknown id is, rather than skipped with a reason about the row.
+    see_cache: dict[tuple[uuid.UUID, str], WritableSetRanges] = {}
+    rows = [ip for ip in rows if await _caller_sees_ip(db, current_user, ip, see_cache)]
     found_ids = {ip.id for ip in rows}
     not_found = [i for i in body.ip_ids if i not in found_ids]
     updated = 0
+
     skipped_reasons: dict[str, str] = {}
     skipped: list[uuid.UUID] = []
     # Subnets whose utilization must be recomputed after the batch (#509).
@@ -13900,7 +14229,7 @@ async def bulk_edit_addresses(
     # Per-field opt-in: the change set carries ONLY the fields the
     # client explicitly set. ``role`` and ``reserved_until`` flow
     # through as scalars; an empty string on ``role`` clears.
-    scalar_field_names = ("status", "description", "role", "reserved_until")
+    scalar_field_names = ("status", "description", "role", "icon", "reserved_until")
     scalar_changes: dict[str, Any] = {}
     for k in scalar_field_names:
         if k not in changes:

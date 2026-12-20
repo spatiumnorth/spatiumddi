@@ -69,7 +69,7 @@ jobs:
       count: ${{ steps.plan.outputs.count }}
     steps:
       # The chain and the scripts always come from the default branch.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
@@ -129,18 +129,18 @@ jobs:
       - name: App token
         id: app
         if: env.HAS_APP == 'true'
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.FORWARD_MERGE_APP_ID }}
           private-key: ${{ secrets.FORWARD_MERGE_APP_KEY }}
       - name: Tools from the default branch
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
           path: ops
           persist-credentials: false
       - name: Target branch
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ matrix.hop.target }}
           path: work
@@ -260,14 +260,14 @@ jobs:
       - name: App token
         id: app
         if: env.HAS_APP == 'true'
-        uses: actions/create-github-app-token@v2
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2.2.2
         with:
           app-id: ${{ secrets.FORWARD_MERGE_APP_ID }}
           private-key: ${{ secrets.FORWARD_MERGE_APP_KEY }}
       - name: Merge
         id: merge
         if: steps.app.outputs.token != ''
-        uses: actions/github-script@v9
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           github-token: ${{ steps.app.outputs.token }}
           script: |

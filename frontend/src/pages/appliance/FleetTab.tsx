@@ -50,7 +50,10 @@ import {
   type SchemaRollbackCheck,
   formatApiError,
 } from "@/lib/api";
-import { schemaRollbackRefusal } from "@/lib/schema-rollback";
+import {
+  schemaRollbackAckLabel,
+  schemaRollbackRefusal,
+} from "@/lib/schema-rollback";
 import {
   hostUpgradeActivity,
   upgradeAlreadyStartedRefusal,
@@ -73,11 +76,13 @@ import {
   storageChipClass,
   storageSeverityClass,
 } from "@/lib/storage-health";
+import { diskChip, fmtPowerOn } from "@/lib/disk-health";
 import { heldByEviction, hostnamesBeingEvicted } from "@/lib/cluster-eviction";
 import { fmtDiskBytes } from "./clusterShared";
 import { LLDPTab } from "./LLDPTab";
 import { VarDiskWarning } from "./VarDiskWarning";
 import { AptTab } from "./AptTab";
+import { ApplianceNetworkInterfacesSection } from "./NetworkInterfacesSection";
 import { NTPTab } from "./NTPTab";
 import { PairingTab } from "./PairingTab";
 import { ResolverTab } from "./ResolverTab";
@@ -2535,6 +2540,7 @@ export function ApplianceTableRow({
             </span>
           )}
           <ClusterStatusChip row={row} />
+          <DiskHealthChip row={row} />
         </div>
         {row.supervisor_version && (
           <div className="text-xs text-muted-foreground">
@@ -2603,6 +2609,7 @@ export function ApplianceTableRow({
         ) : (
           <span className="text-muted-foreground">—</span>
         )}
+        {row.state === "approved" && <K3sCertCell row={row} />}
       </td>
       <td className="px-4 py-3 text-xs text-muted-foreground">
         {relativeTime(row.last_seen_at)}
@@ -2947,7 +2954,13 @@ export function ApplianceDrilldownModal({
 
         {row.state === "approved" && <ApplianceStorageSection row={row} />}
 
+        {row.state === "approved" && <ApplianceDiskHealthSection row={row} />}
+
         {row.state === "approved" && <ApplianceRemovableSection row={row} />}
+
+        {row.state === "approved" && (
+          <ApplianceNetworkInterfacesSection applianceId={row.id} />
+        )}
 
         {row.state === "approved" &&
           Object.keys(row.host_config_health ?? {}).length > 0 && (
@@ -2995,6 +3008,7 @@ export function ApplianceDrilldownModal({
                   "—"
                 )}
               </dd>
+              <K3sCertDetailRows row={row} />
             </dl>
           </div>
         )}
@@ -3950,6 +3964,135 @@ function ApplianceRemovableSection({ row }: { row: ApplianceRow }) {
   );
 }
 
+// #4731 — per-node disk-health chip. Nothing for a node that never reported;
+// "n/a" (neutral, never green) for one whose disks hide SMART.
+function DiskHealthChip({ row }: { row: ApplianceRow }) {
+  if (row.state !== "approved") return null;
+  const chip = diskChip(row);
+  if (!chip) return null;
+  return (
+    <span
+      className={cn(_CLUSTER_CHIP_BASE, chip.className)}
+      title="SMART health and wear, read hourly on the node"
+    >
+      {chip.label}
+    </span>
+  );
+}
+
+function ApplianceDiskHealthSection({ row }: { row: ApplianceRow }) {
+  const reading = row.cluster_health?.disk_health;
+  if (!row.disk_reported || !reading) return null;
+  const disks = reading.disks ?? [];
+  const findings = row.disk_findings ?? [];
+  return (
+    <div className="border-t pt-4">
+      <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+        Disk health
+      </h3>
+      <p className="mt-1 text-xs text-muted-foreground">
+        SMART data read hourly on the node. A disk that hides SMART (a virtual
+        disk, a RAID controller volume) shows &quot;not available&quot; — that
+        is not the same as healthy.
+      </p>
+      {findings.length > 0 && (
+        <ul className="mt-2 space-y-1">
+          {findings.map((f, i) => (
+            <li
+              key={`${f.kind}-${f.disk}-${i}`}
+              className={cn(
+                "rounded-md border px-2 py-1.5 text-[11px]",
+                storageSeverityClass(f.severity),
+              )}
+            >
+              {f.detail}
+            </li>
+          ))}
+        </ul>
+      )}
+      {!reading.smartctl_available ? (
+        <p className="mt-2 text-xs text-muted-foreground">
+          Not available: smartmontools is not installed on this node.
+        </p>
+      ) : disks.length === 0 ? (
+        <p className="mt-2 text-xs text-muted-foreground">
+          Not available: no physical disks were found.
+        </p>
+      ) : (
+        <div className="mt-2 overflow-x-auto rounded-md border">
+          <table className="w-full text-xs">
+            <thead className="bg-muted/40 text-[10px] uppercase tracking-wide text-muted-foreground">
+              <tr>
+                <th className="px-3 py-1.5 text-left font-medium">Disk</th>
+                <th className="px-3 py-1.5 text-left font-medium">Health</th>
+                <th className="px-3 py-1.5 text-left font-medium">Temp</th>
+                <th className="px-3 py-1.5 text-left font-medium">Wear</th>
+                <th className="px-3 py-1.5 text-left font-medium">
+                  Realloc / pending
+                </th>
+                <th className="px-3 py-1.5 text-left font-medium">Media err</th>
+                <th className="px-3 py-1.5 text-left font-medium">Power-on</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y">
+              {disks.map((d) => {
+                const sev =
+                  findings.find((f) => f.disk === d.name)?.severity ?? null;
+                return (
+                  <tr key={d.name}>
+                    <td className="px-3 py-1.5">
+                      <div className="font-mono">{d.name}</div>
+                      <div className="text-[10px] text-muted-foreground">
+                        {[d.model, d.serial].filter(Boolean).join(" · ")}
+                      </div>
+                    </td>
+                    <td className="px-3 py-1.5">
+                      {d.smart_available ? (
+                        <span
+                          className={cn(
+                            "inline-flex rounded-full border px-1.5 py-0.5 text-[10px] font-medium",
+                            storageSeverityClass(
+                              d.smart_passed === false ? "critical" : sev,
+                            ),
+                          )}
+                        >
+                          {d.smart_passed === false ? "FAILED" : "passed"}
+                        </span>
+                      ) : (
+                        <span className="text-muted-foreground">
+                          not available
+                        </span>
+                      )}
+                    </td>
+                    <td className="px-3 py-1.5">
+                      {d.temperature_c == null ? "—" : `${d.temperature_c} °C`}
+                    </td>
+                    <td className="px-3 py-1.5">
+                      {d.percentage_used == null
+                        ? "—"
+                        : `${d.percentage_used}% used`}
+                    </td>
+                    <td className="px-3 py-1.5">
+                      {d.reallocated_sectors == null &&
+                      d.pending_sectors == null
+                        ? "—"
+                        : `${d.reallocated_sectors ?? "?"} / ${d.pending_sectors ?? "?"}`}
+                    </td>
+                    <td className="px-3 py-1.5">{d.media_errors ?? "—"}</td>
+                    <td className="px-3 py-1.5">
+                      {fmtPowerOn(d.power_on_hours)}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ApplianceStorageSection({ row }: { row: ApplianceRow }) {
   const qc = useQueryClient();
   const [pending, setPending] = useState<{
@@ -4226,6 +4369,7 @@ const HOSTCFG_PLANE_LABELS: Record<string, string> = {
   firewall: "Firewall",
   timezone: "Timezone",
   removable: "Removable disks",
+  netif: "Network interfaces",
   apt: "APT",
   console_mode: "Console mode",
 };
@@ -4243,6 +4387,7 @@ const HOSTCFG_PLANE_LOGS: Record<string, string> = {
   resolver: "resolved-reload.log",
   timezone: "tz-reload.log",
   removable: "removable-reload.log",
+  netif: "netif-reload.log",
   apt: "apt-reload.log",
   console_mode: "verbose-boot-reload.log",
 };
@@ -4780,12 +4925,53 @@ export function PodLogsModal({
   );
 }
 
-// Issue #183 Phase 6 — cert-expiry chip. Colour scales with
+// #5368 — the k3s certificate expiry next to the supervisor one, in the Fleet
+// table's Cert column and in the drawer's Certificate block.
+export function K3sCertCell({ row }: { row: ApplianceRow }) {
+  if (!row.k3s_api_cert_expires_at) return null;
+  return (
+    <div className="mt-1 flex items-center gap-1">
+      <span className="text-[10px] text-muted-foreground">k3s</span>
+      <CertExpiryChip iso={row.k3s_api_cert_expires_at} />
+    </div>
+  );
+}
+
+export function K3sCertDetailRows({ row }: { row: ApplianceRow }) {
+  if (!row.k3s_api_cert_expires_at) return null;
+  return (
+    <>
+      <dt className="text-muted-foreground">k3s API cert</dt>
+      <dd>
+        {new Date(row.k3s_api_cert_expires_at).toLocaleString()}{" "}
+        <CertExpiryChip iso={row.k3s_api_cert_expires_at} />
+        {row.k3s_cert_rotate_requested_at && (
+          <span className="ml-2 text-[11px] text-muted-foreground">
+            renewal in progress
+          </span>
+        )}
+        {row.k3s_cert_rotate_last_error && (
+          <div
+            role="alert"
+            className="mt-1 text-[11px] text-rose-700 dark:text-rose-300"
+          >
+            Last renewal attempt failed:{" "}
+            <span className="font-mono">{row.k3s_cert_rotate_last_error}</span>.
+            It is retried automatically.
+          </div>
+        )}
+      </dd>
+    </>
+  );
+}
+
+// Issue #183 Phase 6 — k3s cert-expiry chip. Colour scales with
 // days-remaining: emerald > 30 d, amber 7-30 d, rose < 7 d, red on
-// already-expired. k3s rotates the cert automatically on
-// k3s.service restart so the red state is rarely reachable in
-// practice.
-function CertExpiryChip({ iso }: { iso: string }) {
+// already-expired. k3s only renews its one-year certificates when it
+// starts, so since #5368 the control plane has the supervisor renew them
+// automatically from 60 days out: amber / rose here mean that did not
+// happen (the node's last failure is shown beside it in the drawer).
+export function CertExpiryChip({ iso }: { iso: string }) {
   const expiresAt = new Date(iso);
   const now = new Date();
   const days = Math.floor(
@@ -4809,7 +4995,7 @@ function CertExpiryChip({ iso }: { iso: string }) {
   return (
     <span
       className={cn("rounded-full px-1.5 py-0.5 font-mono text-[10px]", cls)}
-      title={`k3s API server cert expires ${expiresAt.toLocaleString()}`}
+      title={`k3s API server certificate expires ${expiresAt.toLocaleString()}. Renewed automatically once it is within 60 days.`}
     >
       {label}
     </span>
@@ -6593,12 +6779,10 @@ function ApplianceOsUpgradeSection({
                   {schemaRefusal.check.target_head ?? "unknown"}
                 </dd>
               </dl>
-              <p className="mt-2 text-xs text-muted-foreground">
-                The database stays on <code>/var</code> when the slot changes.
-                Proceed only if you will restore a copy of the database taken
-                before the upgrade; otherwise the control plane on{" "}
-                <strong>{row.hostname}</strong> will not start.
-              </p>
+              <SchemaRollbackWayBack
+                check={schemaRefusal.check}
+                hostname={row.hostname}
+              />
             </>
           }
           confirmLabel="Proceed anyway"
@@ -6609,10 +6793,50 @@ function ApplianceOsUpgradeSection({
             proceed();
           }}
           onClose={() => setSchemaRefusal(null)}
-          requireCheckboxLabel="I will restore a pre-upgrade copy of the database"
+          requireCheckboxLabel={schemaRollbackAckLabel(schemaRefusal.check)}
         />
       )}
     </div>
+  );
+}
+
+// #5357 — what the schema-rollback confirmation tells the operator about the
+// way back (the checkbox wording lives in lib/schema-rollback.ts).
+export function SchemaRollbackWayBack({
+  check,
+  hostname,
+}: {
+  check: SchemaRollbackCheck;
+  hostname: string;
+}) {
+  return (
+    <>
+      <p className="mt-2 text-xs text-muted-foreground">
+        The database stays on <code>/var</code> when the slot changes, and a
+        restore of a backup is refused while the host and the console run
+        different releases.
+      </p>
+      {check.pre_upgrade_snapshot ? (
+        <p className="mt-2 text-xs text-muted-foreground">
+          The way back is the pre-upgrade snapshot&apos;s put-back (
+          <code>POST /api/v1/backup/pre-upgrade-snapshot/put-back</code>
+          ), confirmed with the filename{" "}
+          <code className="break-all">
+            {check.pre_upgrade_snapshot.filename}
+          </code>
+          . Everything changed after{" "}
+          {check.pre_upgrade_snapshot.created_at ?? "the snapshot was taken"} is
+          lost.
+        </p>
+      ) : (
+        <p className="mt-2 text-xs text-muted-foreground">
+          No pre-upgrade snapshot goes back to this release. Boot the newer
+          release again and restore there, or reinstall the older release and
+          restore its own backup; otherwise the control plane on{" "}
+          <strong>{hostname}</strong> will not start.
+        </p>
+      )}
+    </>
   );
 }
 

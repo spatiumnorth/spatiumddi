@@ -52,6 +52,7 @@ from app.drivers.dns.base import RecordChange, RecordData, RRsetData, RRsetMembe
 from app.models.audit import AuditLog
 from app.models.dns import DNSKey, DNSRecord, DNSRecordOp, DNSServer, DNSZone, servable_ttl
 from app.models.ipam import IPAddress, Subnet
+from app.services.dns import technitium_api_apex
 from app.services.dns.bundle_dirty import mark_bundles_dirty
 from app.services.dns.row_locks import ids_in, lock_op_ids, lock_ops
 from app.services.dns.rrset import rrset_key as record_rrset_key
@@ -83,6 +84,12 @@ OP_RETRY_MAX_SECONDS = 15 * 60
 # next heartbeat (~30 s) and keeps an unsent ack across failed heartbeats, so
 # five minutes is several missed heartbeats, not a slow one.
 IN_FLIGHT_ACK_TIMEOUT = timedelta(minutes=5)
+# #5367 — the most stale ``in_flight`` ops one heartbeat locks and resets.
+# Unbounded, a backlog of tens of thousands made the heartbeat's one
+# transaction run past the agent's HTTP timeout; the agent then sent the same
+# acks again while the server committed the first send anyway. The rest are
+# reset by the following heartbeats.
+RESET_BATCH = 2000
 # Keys per statement when matching RRsets in SQL (``candidates_with_keys``). The
 # keys ride as three array parameters (#2289), so this no longer bounds a
 # bind-parameter count; it only bounds what one statement carries.
@@ -366,8 +373,37 @@ async def fail_attempts(
             op.next_attempt_at = now + retry_delay(op.attempts)
 
 
+async def stale_in_flight_ids(
+    db: AsyncSession,
+    server_id: uuid.UUID,
+    *,
+    now: datetime | None = None,
+    limit: int | None = None,
+) -> list[uuid.UUID]:
+    """Ids of the oldest ``in_flight`` ops of ``server_id`` past
+    ``IN_FLIGHT_ACK_TIMEOUT``, at most ``limit`` (default ``RESET_BATCH``, #5367). The heartbeat takes
+    them once, locks them, and hands the same list to
+    :func:`reset_unacknowledged_ops`."""
+    now = now or datetime.now(UTC)
+    rows = await db.execute(
+        select(DNSRecordOp.id)
+        .where(
+            DNSRecordOp.server_id == server_id,
+            DNSRecordOp.state == "in_flight",
+            DNSRecordOp.updated_at < now - IN_FLIGHT_ACK_TIMEOUT,
+        )
+        .order_by(DNSRecordOp.updated_at, DNSRecordOp.id)
+        .limit(limit or RESET_BATCH)
+    )
+    return list(rows.scalars().all())
+
+
 async def reset_unacknowledged_ops(
-    db: AsyncSession, server_id: uuid.UUID, *, now: datetime | None = None
+    db: AsyncSession,
+    server_id: uuid.UUID,
+    *,
+    now: datetime | None = None,
+    only_ids: Collection[uuid.UUID] | None = None,
 ) -> int:
     """Return ops shipped and never acknowledged to the retry path (#1232).
 
@@ -382,14 +418,22 @@ async def reset_unacknowledged_ops(
     (The long-poll does not — a 304 rolls its transaction back — which is why
     this is not done there.)
 
-    ``now`` is the heartbeat's own, so the rows it locked up front
-    (``lock_heartbeat_ops``) are exactly the ones selected here.
+    At most ``RESET_BATCH`` ops per call (#5367). ``only_ids`` is the list the
+    heartbeat locked up front (``stale_in_flight_ids`` +
+    ``lock_heartbeat_ops``), so the rows written are exactly the rows locked;
+    without it the oldest ``RESET_BATCH`` are selected here. ``now`` is the
+    heartbeat's own.
     """
     now = now or datetime.now(UTC)
+    if only_ids is None:
+        only_ids = await stale_in_flight_ids(db, server_id, now=now)
+    if not only_ids:
+        return 0
     stale = (
         (
             await db.execute(
                 select(DNSRecordOp).where(
+                    DNSRecordOp.id.in_(list(only_ids)),
                     DNSRecordOp.server_id == server_id,
                     DNSRecordOp.state == "in_flight",
                     DNSRecordOp.updated_at < now - IN_FLIGHT_ACK_TIMEOUT,
@@ -1116,7 +1160,65 @@ async def _dispatch_claimed(
             applied=applied,
             failed=len(failures),
         )
+    # Queue order, so the last applied op of a zone carries its latest serial.
+    applied_zones = {
+        row.zone_id: (row.zone_name, row.target_serial)
+        for row in current
+        if row.state == "applied" and row.zone_id is not None
+    }
+    await _report_served_serials(bind, server, applied_zones)
     return {r.id: r for r in current}
+
+
+async def _report_served_serials(
+    bind: Any, server: DNSServer, zones: dict[uuid.UUID, tuple[str, int | None]]
+) -> None:
+    """Store the serial ``server`` serves for each zone a dispatch wrote to (#1779).
+
+    Only for a driver whose server numbers the zone itself and can be asked
+    what it serves (``reconcile_zone_serial``: ``technitium_api``). Every
+    record write there moves the server's own serial, so the one read when
+    the zone was created goes stale on the first write and the sync status
+    would compare it with ours; a server behind ours (our serial moved to a
+    new day's ``YYYYMMDD00``) is raised to it first. What is stored is what
+    the server answered, never ours. Best effort, after the outcome commit: a
+    failure leaves the previous state, and never the op's outcome, changed.
+    """
+    if not zones:
+        return
+    try:
+        hook = getattr(get_driver(server.driver), "reconcile_zone_serial", None)
+    except Exception:  # noqa: BLE001 — an unknown driver has nothing to report
+        return
+    if not callable(hook):
+        return
+    served: dict[uuid.UUID, int] = {}
+    for zone_id, (zone_name, target) in zones.items():
+        try:
+            serial = await hook(server, zone_name, target)
+        except Exception as exc:  # noqa: BLE001 — reporting is best effort
+            logger.warning(
+                "dns.zone.served_serial_unread",
+                server=str(server.id),
+                zone=zone_name,
+                error=str(exc)[:500],
+            )
+            continue
+        if serial is not None:
+            served[zone_id] = serial
+    if not served:
+        return
+    try:
+        async with AsyncSession(bind, expire_on_commit=False) as s:
+            for zone_id, serial in served.items():
+                if await s.get(DNSZone, zone_id) is None:
+                    continue  # deleted while the dispatch ran
+                await technitium_api_apex.record_served_serial(s, server.id, zone_id, serial)
+            await s.commit()
+    except Exception as exc:  # noqa: BLE001 — reporting is best effort
+        logger.warning(
+            "dns.zone.served_serial_store_failed", server=str(server.id), error=str(exc)[:500]
+        )
 
 
 async def _retract_zone_removed_mid_dispatch(
@@ -1341,6 +1443,9 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
             return {}
         group_id = zone.group_id
         servers = await _agentless_zone_targets(s, group_id)
+        apex: dict[str, Any] | None = None
+        if any(srv.driver == technitium_api_apex.DRIVER for srv in servers):
+            apex = await technitium_api_apex.zone_apex_for(s, zone)
     outcomes: dict[uuid.UUID, str | None] = {}
     created: list[str] = []
     for server in servers:
@@ -1348,6 +1453,27 @@ async def _ensure_zone_at_provider(bind: Any, zone_id: uuid.UUID) -> dict[uuid.U
             outcomes[server.id], made = await _create_zone_at_provider(server, zone)
             if made:
                 created.append(str(server.id))
+            write_apex = (
+                getattr(get_driver(server.driver), "apply_zone_apex", None)
+                if server.driver == technitium_api_apex.DRIVER
+                else None
+            )
+            if outcomes[server.id] is None and callable(write_apex):
+                # #1774: the create gave the zone Technitium's own SOA and NS,
+                # as on the zone-create route. A failure leaves the create due,
+                # so the next sweep writes the apex again.
+                try:
+                    await write_apex(
+                        server, zone.name, apex, serial=int(zone.last_serial or 0) or None
+                    )
+                except Exception as exc:  # noqa: BLE001 — post-commit; retried
+                    logger.warning(
+                        "dns.zone.provision_agentless_apex_failed",
+                        server=str(server.id),
+                        zone=zone.name,
+                        error=str(exc)[:500],
+                    )
+                    outcomes[server.id] = str(exc)[:500] or exc.__class__.__name__
     done = len(outcomes) == len(servers) and all(e is None for e in outcomes.values())
     async with AsyncSession(bind) as s:
         await s.execute(
@@ -2756,7 +2882,11 @@ async def apply_pending_agentless_ops(
 
 
 async def lock_heartbeat_ops(
-    db: AsyncSession, server_id: uuid.UUID, acks: Collection[dict[str, Any]], now: datetime
+    db: AsyncSession,
+    server_id: uuid.UUID,
+    acks: Collection[dict[str, Any]],
+    now: datetime,
+    stale_ids: Collection[uuid.UUID] | None = None,
 ) -> None:
     """Lock every op a heartbeat writes — the ones it acks and the ones
     ``reset_unacknowledged_ops`` returns to the retry path — in one ascending
@@ -2764,7 +2894,13 @@ async def lock_heartbeat_ops(
     ``row_locks``). The server row used to be written first, by the autoflush
     of the heartbeat's own ``last_seen_at``, which is the reverse of the order
     a group move and the config poll take; and an op a move deleted between
-    the heartbeat's read and its flush made the flush match nothing."""
+    the heartbeat's read and its flush made the flush match nothing.
+
+    ``stale_ids`` (#5367) is the bounded stale set ``stale_in_flight_ids``
+    chose; the reset then writes exactly those rows. Left out, it is chosen
+    here."""
+    if stale_ids is None:
+        stale_ids = await stale_in_flight_ids(db, server_id, now=now)
     ids: list[uuid.UUID] = []
     for ack in acks:
         try:
@@ -2774,13 +2910,7 @@ async def lock_heartbeat_ops(
     await lock_op_ids(
         db,
         DNSRecordOp.server_id == server_id,
-        or_(
-            ids_in(ids),
-            and_(
-                DNSRecordOp.state == "in_flight",
-                DNSRecordOp.updated_at < now - IN_FLIGHT_ACK_TIMEOUT,
-            ),
-        ),
+        ids_in([*ids, *stale_ids]),
     )
 
 

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { Link, useParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { ArrowLeft, Loader2, Pencil, Route as RouteIcon } from "lucide-react";
@@ -276,7 +277,10 @@ export function VRFDetailPage() {
           </div>
         </div>
 
-        <div className="mt-4 -mb-px flex gap-1">
+        <div
+          className="mt-4 -mb-px flex gap-1"
+          {...tabListProps("VRF sections")}
+        >
           {(
             [
               [
@@ -299,6 +303,7 @@ export function VRFDetailPage() {
             <button
               key={key}
               type="button"
+              {...tabButtonProps(tab === key)}
               onClick={() => setTab(key)}
               className={`-mb-px border-b-2 px-3 py-1.5 text-sm ${
                 tab === key

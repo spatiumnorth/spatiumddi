@@ -1,10 +1,10 @@
-.PHONY: charts-lint perf-test versions-check versions-upstream nginx-fixed-check docs-drift workflow-shell-check image-upgrade-check changelog changelog-check help up down dev build build-supervisor migrate lint test lint-backend lint-frontend test-backend test-cov test-durations \
+.PHONY: charts-lint perf-test versions-check versions-upstream nginx-fixed-check docs-drift workflow-shell-check action-pins-check image-upgrade-check changelog changelog-check help up down dev build build-supervisor migrate lint test lint-backend lint-frontend test-backend test-cov test-durations \
         openapi \
         lint-untyped-routes \
         lint-untyped-routes-baseline \
-        ci ci-backend-lint ci-frontend-lint ci-frontend-build screenshots \
+        ci ci-backend-lint ci-frontend-lint ci-frontend-build screenshots release-screenshots \
         docs docs-down docs-verify \
-        trivy \
+        trivy kea-config-check \
         appliance appliance-builder appliance-iso appliance-clean \
         appliance-bake-images appliance-clean-baked-images appliance-dev-iso \
         appliance-baked-iso appliance-baked-iso-cross appliance-verify-arch \
@@ -78,6 +78,7 @@ help:
 	@echo "  make test        Run backend tests against a live DB"
 	@echo "  make ci          Run the exact same lint + typecheck + build jobs CI runs"
 	@echo "  make screenshots Re-capture docs/assets/screenshots/ via headless chromium"
+	@echo "  make release-screenshots VERSION=X  Capture the routes release X's notes cite (demo stack only)"
 	@echo "  make docs        Serve the documentation site locally on :4000 (Jekyll)"
 	@echo "  make docs-down   Stop the local documentation site"
 	@echo "  make docs-verify Check every docs SVG diagram for overflow / clipping"
@@ -86,6 +87,7 @@ help:
 	@echo "  make versions-upstream  Current-vs-latest table for every pinned component"
 	@echo "  make nginx-fixed-check  Is the pinned nginx in a range nginx.org lists as affected? (needs network)"
 	@echo "  make workflow-shell-check  Refuse \$$? captured after a bare command under set -e"
+	@echo "  make action-pins-check     Refuse a third-party action referenced by tag, not commit"
 	@echo "  make image-upgrade-check   Refuse a shipped image that never upgrades its packages"
 	@echo "  make changelog-check    Validate the changelog.d/ fragments (part of make ci)"
 	@echo "  make changelog          Release prep: fold changelog.d/ into CHANGELOG.md, delete them"
@@ -313,6 +315,22 @@ TRIVY_IMAGES ?= \
 trivy:
 	@IMAGE="$(IMAGE)" TRIVY_CACHE="$(TRIVY_CACHE)" bash scripts/trivy-scan.sh $(TRIVY_IMAGES)
 
+# ── Kea config check (#54) ──────────────────────────────────────────────────
+# Load the golden rendered Kea config into the Kea image with `kea-dhcp4 -t`,
+# the same step build-dhcp-images.yml runs on a PR. Builds the image from the
+# working tree; KEA_IMAGE=<ref> checks an existing image instead (for example
+# ghcr.io/spatiumnorth/dhcp-kea:<version>). Regenerate the golden after an
+# intended render change: see agent/dhcp/tests/test_render_kea_relay_retention.py.
+KEA_IMAGE ?=
+
+kea-config-check:
+	@image="$(KEA_IMAGE)"; \
+	if [ -z "$$image" ]; then \
+	  image=spatiumddi-dhcp-kea:config-check; \
+	  docker build -q -f agent/dhcp/images/kea/Dockerfile -t "$$image" . >/dev/null || exit 2; \
+	fi; \
+	bash scripts/kea-config-check.sh "$$image"
+
 # ── OpenAPI contract export (#903) ──────────────────────────────────────────
 #
 # Produces the same openapi.json the release workflow attaches to every release
@@ -404,7 +422,7 @@ lint-untyped-routes-baseline: $(UNTYPED_LIST)
 
 FORCE:
 
-ci: ci-backend-lint ci-frontend-lint ci-frontend-build charts-lint perf-test versions-check workflow-shell-check image-upgrade-check changelog-check
+ci: ci-backend-lint ci-frontend-lint ci-frontend-build charts-lint perf-test versions-check workflow-shell-check action-pins-check image-upgrade-check changelog-check
 	@echo ""
 	@echo "✓ All CI checks passed — safe to push."
 
@@ -487,6 +505,12 @@ workflow-shell-check:
 	@echo "→ Workflow shell-status linter (matches .github/workflows/ci.yml)"
 	@python3 scripts/lint_workflow_shell.py
 
+# Action pin guard (#1334): every third-party `uses:` is a commit sha, so a moved
+# tag cannot change what CI runs. Same check CI's Backend Lint job runs.
+action-pins-check:
+	@echo "→ Action pin linter (matches .github/workflows/ci.yml)"
+	@python3 scripts/lint_action_pins.py
+
 # Changelog fragments (merge queue). A PR adds one file under changelog.d/
 # instead of editing CHANGELOG.md, so no two PRs conflict on the same
 # ``## Unreleased`` spot — a merge queue removes any entry that conflicts.
@@ -540,6 +564,24 @@ screenshots:
 	@test -d scripts/screenshots/node_modules || \
 	  (cd scripts/screenshots && npm install --no-audit --no-fund)
 	node scripts/screenshots/capture.mjs $(SCREENSHOT_ARGS)
+
+# Release-note screenshots (#5623). Captures only the routes the release's
+# changelog bullets cite with ``Screenshot: <id>`` (fragments in changelog.d/,
+# or the ``## X`` section of CHANGELOG.md once folded) into
+# docs/assets/screenshots/releases/X/. It switches feature modules ON and logs
+# in as admin, so point it ONLY at a throwaway demo stack seeded with
+# scripts/seed_demo.py, never a real install. Seed data is dated now, so the
+# frozen clock is off; SCREENSHOT_ARGS="--freeze-clock ISO" pins it again.
+#   make release-screenshots VERSION=1.1.0 SCREENSHOT_ARGS="--base-url http://localhost:8077"
+release-screenshots:
+	@test -n "$(VERSION)" || { echo "usage: make release-screenshots VERSION=1.1.0"; exit 2; }
+	@ids="$$(python3 scripts/release_screenshots.py ids "$(VERSION)")" || exit 1; \
+	  if [ -z "$$ids" ]; then echo "no screenshots cited for $(VERSION)"; exit 0; fi; \
+	  echo "→ $$ids"; \
+	  test -d scripts/screenshots/node_modules || \
+	    (cd scripts/screenshots && npm install --no-audit --no-fund); \
+	  node scripts/screenshots/capture.mjs --no-freeze-clock --only "$$ids" \
+	    --out-dir "docs/assets/screenshots/releases/$(VERSION)" $(SCREENSHOT_ARGS)
 
 # ── Docs site ──────────────────────────────────────────────────────────────────
 # Renders docs/ with the same Jekyll plugin set GitHub Pages uses, so a page can

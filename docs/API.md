@@ -46,7 +46,7 @@ infrastructure rather than application surface:
 | `/health/startup` | Same logic as `/health/ready`, for slow-start k8s containers | none |
 | `/health/platform` | Per-component rollup (db / redis / celery workers / beat) for the dashboard. Anonymous callers get the rollup `status` only; the component list needs a signed-in caller (#2935) | optional |
 | `/.well-known/acme-challenge/{token}` | HTTP-01 ACME challenge (issue #438) | none |
-| `/metrics` | Prometheus exposition (when `PROMETHEUS_METRICS_ENABLED`) | bearer: the scrape token (`PROMETHEUS_METRICS_TOKEN`) or any API token (#1159) |
+| `/metrics` | Prometheus exposition (when `PROMETHEUS_METRICS_ENABLED`); the DNS / DHCP / IPAM business families (#2146) are served to an API token only where its owner may read them | bearer: the scrape token (`PROMETHEUS_METRICS_TOKEN`) or any API token (#1159) |
 
 `/api/v1` is the only API version, and from 1.0.0 it is stable. Within
 1.x it only grows: a release may add routes, optional parameters and
@@ -212,6 +212,16 @@ deliberate — the alternative (dropping nulls from responses) changes the
 wire for every existing client, and a validator complaint is loud where
 the generated-code failure is silent. Decoding loses nothing: an absent
 key and an explicit null both land as `nil` / `undefined`.
+
+**Clearing a field: the `clear` list (#1211).** Because the schema says
+nothing about `null` and generators encode a `nil` optional by omitting the
+key (which an update reads as "unchanged"), a generated client has no way to
+send an explicit null. The update bodies for the fields that matter therefore
+take `"clear": [...]`, a plain string array published with its allowed
+members: `IPAddressUpdate` (`mac_address`), `SubnetUpdate` (`gateway`) and
+`RecordUpdate` (`ttl` back to the zone default, `priority`, `weight`,
+`port`). It has the same effect as sending the field as `null`, which still
+works. Listing a field and giving it a value in the same request is a 422.
 
 **Timestamps are RFC 3339 with exactly three fractional digits.**
 
@@ -622,12 +632,39 @@ in the browser or via query params on the specific endpoint.
 `GET /api/v1/ipam/subnets/{id}/addresses` stays backward-compatible
 (still a bare `list[IPAddressResponse]`) but now accepts optional
 `q` / `hostname` / `mac` / `sort` / `order` / `limit` / `offset`, and
-sets an `X-Total-Count` response header (CORS-exposed) when the result
-is windowed. For **cross-subnet** address queries use the envelope
+always sets an `X-Total-Count` response header (CORS-exposed) with the
+number of matching rows before the window. **Capped (#1256):** a call
+with no `limit` returns at most 10,000 rows, and `limit` itself may not
+exceed 10,000 (422). When the cap cuts a list short the response carries
+`X-Result-Truncated: true` and a `Warning: 299` header; page with
+`limit` / `offset` until `offset + len(rows) >= X-Total-Count`. Clients
+that read the whole list with no parameters must page. For **cross-subnet** address queries use the envelope
 endpoints `GET /api/v1/ipam/addresses/search` (paginated, joined
 subnet/space context) and `GET /api/v1/ipam/addresses/search/ids`
 (a capped id list for select-all-matches). Both are permission-scoped
 in SQL.
+
+### 6.3 Filtering by tag
+
+Most resources that carry `tags` (the `tags JSONB` column on IPAM, network
+modeling, DNS and DHCP rows; see
+[IPAM.md §15.3a](features/IPAM.md)) accept a `?tag=`
+filter on their list endpoint: IPAM, DNS zones and records, DHCP scopes and
+static assignments, and ASNs, VRFs, circuits, services and overlays among them.
+The customers, sites and providers lists take no `tag` parameter, so a `?tag=`
+there is ignored and every row you may read comes back; DHCP pools have no tags
+column at all.
+
+- `?tag=env` matches rows that have the key `env`; `?tag=env:prod` matches
+  rows where `env` is `prod`. The first `:` is the separator, so a value may
+  itself contain colons (`rfc1918:10.0.0.0/8`).
+- Repeat the parameter to require several tags at once (each `tag=` is
+  ANDed with the others).
+
+For typeahead, `GET /api/v1/tags/keys?prefix=` returns the distinct tag keys
+and `GET /api/v1/tags/values?key=env&prefix=` the distinct values of one
+key. Both only offer tags on rows the caller may read, and only from the tables the
+tag filter covers; tags on customers, sites and providers are never offered.
 
 ### 6.3 Filtering by tag
 
@@ -766,7 +803,69 @@ A signed-in caller (a session or an API token) gets the full answer:
 }
 ```
 
+### 7.3 One-call status snapshot for pollers
+
+`GET /api/v1/summary` returns the state of the whole install in one read-only
+call, so a poller (Home Assistant, a status page, Uptime Kuma, a Grafana JSON
+source) makes one request a minute instead of about twenty. It works with a
+`read`-scoped API token, makes no outbound call, and costs a constant number of
+queries however large the estate is. The result is cached in-process for about
+5 seconds, so `generated_at` can lag that much.
+
+```json
+{
+  "generated_at": "2026-11-04T17:51:06.123Z",
+  "platform": {"version": "1.0.0", "health": "ok", "maintenance_mode": false,
+               "update_available": false, "latest_version": null,
+               "release_check_enabled": true},
+  "ipam": {"spaces": 2, "subnets": 41,
+           "tracked_subnets": [{"id": "…", "network": "10.9.0.0/24", "name": "iot",
+                                "utilization_percent": 50.0,
+                                "allocated_ips": 127, "total_ips": 254}]},
+  "new_devices": {"new": 3, "new_randomized": 1, "new_last_24h": 2,
+                  "acknowledged": 0, "known": 55, "allowlist": 4},
+  "dns": {"window_minutes": 5,
+          "groups": [{"id": "…", "name": "internal", "servers_total": 2,
+                      "servers_online": 2, "servers_config_failing": 0,
+                      "queries_total": 300, "queries_per_second": 1.0,
+                      "nxdomain_rate": 0.0667, "servfail_rate": 0.0333}],
+          "blocklists": [{"id": "…", "name": "OISD", "enabled": true, "group_ids": ["…"]}],
+          "rpz_blocked_24h": 1204},
+  "dhcp": {"groups": [{"id": "…", "name": "lan", "servers_total": 1,
+                       "servers_online": 1, "servers_config_failing": 0,
+                       "active_leases": 87}],
+           "fullest_pools": [{"pool_id": "…", "name": "dyn", "scope_id": "…",
+                              "scope_name": "10.0.0.0/24", "group_id": "…",
+                              "assigned": 90, "total": 100, "occupancy_percent": 90.0}]},
+  "alerts": {"open_total": 3, "open_by_severity": {"critical": 1, "warning": 2},
+             "newest": []},
+  "withheld": {}
+}
+```
+
+**Each section is gated on the permission its own list route needs**, and one the
+caller may not read is `null` with the reason in `withheld`; the call itself is
+never refused for it. The gates: `ipam` needs read on `ip_space` and `subnet`;
+`new_devices` read on `ip_address` (and the `security.new_device_watch` module); `dns`
+read on `dns_group` (and `core.dns`), with `dns.blocklists` needing
+`dns_blocklist` and `dns.rpz` needing `server` plus the DNS-threat module;
+`dhcp` read on `dhcp_server` (and `core.dhcp`), with `dhcp.pools` needing
+`dhcp_pool`; `alerts` read on `alert`. `platform` is for any signed-in caller.
+Reasons are `permission`, `module_disabled` and `token_scoped`. A sub-field
+withheld inside a shown section appears as `section.field`
+(`dns.blocklists`, `dns.rpz`, `dhcp.pools`).
+
+An API token bound to specific subnets or zones (`resource_grants`, #374) cannot
+be narrowed to them by a whole-estate count, so a section is shown to it only
+when it holds a type-wide grant (no `resource_id`) for every type that section
+reads; otherwise it is `token_scoped`.
+
+Subnets are pinned for the `ipam.tracked_subnets` list by tagging them
+`ha: track` (or the single key `ha:track`), at most 100. The same snapshot is
+the `get_platform_summary` Copilot tool.
+
 ---
+
 
 ## 8. Errors
 

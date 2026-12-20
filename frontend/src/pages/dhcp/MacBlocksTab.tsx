@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { ListReadError } from "@/components/ui/list-read-error";
 import { fromLocalInputValue, toLocalInputValue } from "@/lib/localTime";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Pencil, Plus, RefreshCw, Trash2 } from "lucide-react";
@@ -110,7 +111,11 @@ export function MacBlocksTab({ groupId }: { groupId: string }) {
     "Requires delete permission on DHCP MAC blocks",
   );
   const qc = useQueryClient();
-  const { data: blocks = [], isFetching } = useQuery({
+  const {
+    data: blocks = [],
+    isFetching,
+    error: blocksError,
+  } = useQuery({
     queryKey: ["dhcp-mac-blocks", groupId],
     queryFn: () =>
       groupId ? dhcpApi.listMacBlocks(groupId) : Promise.resolve([]),
@@ -187,9 +192,13 @@ export function MacBlocksTab({ groupId }: { groupId: string }) {
       <div className="rounded-lg border">
         {filtered.length === 0 ? (
           <p className="p-6 text-center text-sm text-muted-foreground">
-            {blocks.length === 0
-              ? `No blocked MACs.${writeGate.disabled ? "" : " Click 'Block MAC' to add one."}`
-              : "No blocks match the filter."}
+            {blocksError ? (
+              <ListReadError error={blocksError} what="the blocked MACs" />
+            ) : blocks.length === 0 ? (
+              `No blocked MACs.${writeGate.disabled ? "" : " Click 'Block MAC' to add one."}`
+            ) : (
+              "No blocks match the filter."
+            )}
           </p>
         ) : (
           <div className="overflow-x-auto">

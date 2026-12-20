@@ -1,4 +1,5 @@
 import { armRemovalFocus } from "@/components/ui/focus-return";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -7,7 +8,6 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Github,
   Loader2,
   RefreshCw,
   Trash2,
@@ -19,6 +19,7 @@ import {
   type InternalErrorListItem,
   formatApiError,
 } from "@/lib/api";
+import { GithubMark } from "@/components/ui/github-mark";
 import { copyToClipboard } from "@/lib/clipboard";
 import { SupportBundleSection } from "./SupportBundleSection";
 
@@ -196,7 +197,10 @@ export function DiagnosticsErrorsPage() {
       </div>
 
       <div className="border-b bg-card px-6">
-        <div className="-mb-px flex gap-1">
+        <div
+          className="-mb-px flex gap-1"
+          {...tabListProps("Diagnostics sections")}
+        >
           {(
             [
               ["errors", "Errors"],
@@ -206,6 +210,7 @@ export function DiagnosticsErrorsPage() {
             <button
               key={key}
               type="button"
+              {...tabButtonProps(tab === key)}
               onClick={() => setTab(key)}
               className={`-mb-px border-b-2 px-3 py-1.5 text-sm ${
                 tab === key
@@ -555,7 +560,7 @@ ${JSON.stringify(detail.context_json, null, 2)}
           onClick={onSubmitBug}
           className="inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs hover:bg-accent"
         >
-          <Github className="h-3.5 w-3.5" />
+          <GithubMark className="h-3.5 w-3.5" />
           Submit bug
         </button>
         <button

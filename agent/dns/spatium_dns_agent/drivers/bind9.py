@@ -37,6 +37,7 @@ try:
     import dns.rdata
     import dns.rdataclass
     import dns.rdatatype
+    import dns.tsig
     import dns.tsigkeyring
     import dns.update
     import dns.zone
@@ -46,8 +47,11 @@ except ImportError:  # pragma: no cover - runtime-optional
 from ..blocklist_entries import entry_count, iter_entries
 from ..ingest import read_seen_keys as _read_seen_keys
 from ..oom_watch import cgroup_memory_limit_bytes as _cgroup_memory_limit_bytes
+from ._forwarders import bind_zone_forwarder as _bind_zone_forwarder
 from ._forwarders import bind_zone_forwarders as _bind_zone_forwarders
 from ._forwarders import bind_zone_tls_statement as _bind_zone_tls_statement
+from ._forwarders import safe_tls_hostname as _safe_tls_hostname
+from ._forwarders import zone_tls_statement_name as _zone_tls_statement_name
 from ._process import (
     find_running_daemon,
     is_zombie,
@@ -396,7 +400,9 @@ def _view_transfer_keys(views: list[dict[str, Any]]) -> dict[str, dict[str, Any]
 
 
 def _render_match_clients(
-    view: dict[str, Any], view_keys: dict[str, dict[str, Any]]
+    view: dict[str, Any],
+    view_keys: dict[str, dict[str, Any]],
+    health: tuple[str, list[str]] | None = None,
 ) -> str:
     """The body of one view's ``match-clients { … }`` (#920).
 
@@ -411,6 +417,11 @@ def _render_match_clients(
     """
     vname = view.get("name") or ""
     items: list[str] = []
+    if health is not None:
+        # #5596 — the view's own health key selects it; every other view's is
+        # refused. First, so no operator list can capture a probe.
+        items.append(f'key "{health[0]}"')
+        items += [f'!key "{o}"' for o in health[1]]
     own = view_keys.get(vname)
     if own is not None:
         items.append(f'key "{own["name"]}"')
@@ -505,8 +516,13 @@ def _zone_notify_clauses(zone: dict[str, Any]) -> str:
 def _render_allow_transfer(
     acl: list[Any] | None,
     key_grants: list[str],
+    tls_only: bool = False,
+    clause: str = "allow-transfer",
 ) -> str:
     """Build an ``allow-transfer { ... };`` clause (issue #734).
+
+    ``clause`` renames the statement: the catalog zone's ``allow-query`` is
+    the same address-match list as its transfer grant (#3578).
 
     ``acl`` is the operator's own list in BIND's vocabulary (``["any"]``,
     ``["10.0.0.0/8", "192.0.2.1"]``, ``["none"]``, …) from
@@ -532,14 +548,21 @@ def _render_allow_transfer(
 
     Entries that could break out of the statement (``;``, braces, newlines)
     are dropped, as for the other address-match lists.
+
+    ``tls_only`` (#3568, XFR-over-TLS) renders ``allow-transfer transport tls
+    { … };``: BIND then applies the list to transfers over TLS, served by the
+    DoT listener, and no longer to the plain TCP ones. The caller passes it
+    only while that listener is rendered. It applies to ``allow-transfer``
+    only: BIND's ``allow-query`` takes no ``transport`` keyword.
     """
+    transport = "transport tls " if tls_only and clause == "allow-transfer" else ""
     items = list(key_grants)
     tokens = _safe_conf_entries(acl)
     if any(t.lower() != "none" for t in tokens):
         items += [f"{t};" for t in tokens]
     if not items:
-        return "allow-transfer { none; }; "
-    return f'allow-transfer {{ {" ".join(items)} }}; '
+        return f"{clause} {transport}{{ none; }}; "
+    return f'{clause} {transport}{{ {" ".join(items)} }}; '
 
 
 _UPDATE_POLICY_NAMED_SCOPES = frozenset({"subdomain", "name", "wildcard", "self"})
@@ -764,6 +787,8 @@ def _resolver_cache_count(bundle: dict[str, Any]) -> int:
     views = [v for v in (bundle.get("views") or []) if v.get("name")]
     if not views:
         return 1
+    if not (bundle.get("options") or {}).get("recursion_enabled", True):
+        return 1
     return max(sum(1 for v in views if v.get("recursion", True)), 1)
 
 
@@ -773,8 +798,9 @@ def _render_rate_limit_block(opts: dict[str, Any]) -> str:
     options{} block is byte-identical for groups that haven't opted in.
 
     Emitted inside ``options {}``: ``minimal-responses``, ``tcp-clients``,
-    ``clients-per-query``, ``max-clients-per-query`` (each only when set), and
-    the ``rate-limit { … }`` stanza (only when ``rrl_enabled``)."""
+    ``clients-per-query``, ``max-clients-per-query``, ``recursive-clients``
+    (each only when set), ``stale-answer-enable`` with its TTLs (#3567, only
+    when ``serve_stale_enabled``), and the ``rate-limit { … }`` stanza (only when ``rrl_enabled``)."""
     lines: list[str] = []
     if opts.get("minimal_responses"):
         lines.append("    minimal-responses yes;")
@@ -782,10 +808,17 @@ def _render_rate_limit_block(opts: dict[str, Any]) -> str:
         ("tcp_clients", "tcp-clients"),
         ("clients_per_query", "clients-per-query"),
         ("max_clients_per_query", "max-clients-per-query"),
+        ("recursive_clients", "recursive-clients"),
     ):
         val = opts.get(key)
         if val is not None:
             lines.append(f"    {directive} {int(val)};")
+    if opts.get("serve_stale_enabled"):
+        lines.append("    stale-answer-enable yes;")
+        if opts.get("stale_answer_ttl") is not None:
+            lines.append(f"    stale-answer-ttl {int(opts['stale_answer_ttl'])};")
+        if opts.get("max_stale_ttl") is not None:
+            lines.append(f"    max-stale-ttl {int(opts['max_stale_ttl'])};")
     if opts.get("rrl_enabled"):
         rrl = [
             "    rate-limit {",
@@ -937,9 +970,52 @@ def _render_tls_statements(
     return ("\n".join(blocks) + "\n") if blocks else ""
 
 
-def _render_zone_tls_statements(zones: list[dict[str, Any]] | None) -> str:
+def _view_forwarders(
+    view: dict[str, Any], opts: dict[str, Any]
+) -> tuple[str, str | None]:
+    """``(text, tls_hostname)`` for a view's own default forwarders (#3523).
+
+    ``text`` is the ``forwarders { … }; forward …;`` lines for inside the view
+    block, ``""`` when the view sets none, so it inherits the group's from
+    ``options {}`` exactly as before. ``tls_hostname`` is the upstream
+    certificate name whose top-level ``tls`` statement the lines name.
+
+    A view's transport is its own, like a forward zone's (#2121): it does not
+    inherit the group's ``forward_transport``. The policy falls back to the
+    group's, and is always written out for a view that forwards: a group set
+    to ``forward only`` would otherwise leave a view that asked for ``first``
+    forwarding ``only``, because the view block inherits ``options``.
+
+    One BIND refuses to render faithfully (TLS without a usable name, an
+    unknown transport) is logged and dropped, leaving the view on the
+    group's forwarders, never silently on plain DNS.
+    """
+    if not view.get("forwarders"):
+        return "", None
+    tokens, hostname, refusal = _bind_zone_forwarders(view)
+    if refusal or not tokens:
+        log.warning(
+            "bind9_view_forwarders_skipped",
+            view=view.get("name"),
+            reason=refusal or "no usable forwarder",
+        )
+        return "", None
+    policy = str(view.get("forward_policy") or opts.get("forward_policy") or "first").lower()
+    policy = "only" if policy == "only" else "first"
+    return (
+        f"forwarders {{ {'; '.join(tokens)}; }};\nforward {policy};\n",
+        hostname,
+    )
+
+
+def _render_zone_tls_statements(
+    zones: list[dict[str, Any]] | None,
+    views: list[dict[str, Any]] | None = None,
+    opts: dict[str, Any] | None = None,
+) -> str:
     """One ``tls`` statement per distinct upstream hostname that a TLS forward
-    zone forwards to (#2121), sorted so the file is stable.
+    zone forwards to (#2121) or a secondary zone transfers from over TLS
+    (#3568), sorted so the file is stable.
 
     Rendered with the other top-level tls statements, above ``options`` and
     so above every zone that names one: BIND resolves a tls name where it is
@@ -948,9 +1024,22 @@ def _render_zone_tls_statements(zones: list[dict[str, Any]] | None) -> str:
     """
     hostnames: set[str] = set()
     for zone in zones or []:
+        if zone.get("type") in {"secondary", "slave", "stub"}:
+            # Transfer-over-TLS primaries (#3568) name the same kind of
+            # statement; one per hostname whichever zone asks for it.
+            for opts in (zone.get("master_options") or {}).values():
+                host = _safe_tls_hostname((opts or {}).get("tls_hostname"))
+                if host:
+                    hostnames.add(host)
+            continue
         if zone.get("type") != "forward":
             continue
         _tokens, hostname, _refusal = _bind_zone_forwarders(zone)
+        if hostname:
+            hostnames.add(hostname)
+    # A view's own TLS forwarders (#3523) name the same kind of statement.
+    for view in views or []:
+        hostname = _view_forwarders(view, opts or {})[1]
         if hostname:
             hostnames.add(hostname)
     return "".join(_bind_zone_tls_statement(h) for h in sorted(hostnames))
@@ -1037,23 +1126,51 @@ def _lifetime(days: int, *, key: str, policy: str | None = None) -> str:
     return "unlimited" if not held else f"{held}d"
 
 
-def _format_master(entry: str) -> str:
-    """Render one secondary/stub master entry as a BIND9 ``masters`` token.
+def _format_master(
+    entry: str,
+    options: dict[str, Any] | None = None,
+    key_names: dict[str, str] | None = None,
+) -> str:
+    """Render one secondary/stub master entry as a BIND9 ``primaries`` token.
 
     Accepts ``ip`` or ``ip@port`` (the control-plane wire shape, matching
     the forwarders convention) and emits ``<ip>`` or ``<ip> port <n>``.
     A non-numeric / malformed port suffix is dropped — better to AXFR
     from the default port 53 than to render an un-loadable stanza.
+
+    ``options`` is the master's ``master_options`` entry (#3568): a
+    ``tsig_key`` adds ``key "<name>"`` and a ``tls_hostname`` adds
+    ``tls <statement>`` (port 853 unless the entry pins one; an explicit
+    ``@53`` stays plain DNS). ``key_names`` maps a normalised key name to
+    the name the bundle's key file defines: a key it does not hold is left
+    off, because ``key`` naming an undefined key makes named refuse the
+    whole file.
     """
     entry = entry.strip()
-    if "@" in entry:
-        ip, _, port = entry.partition("@")
-        ip = ip.strip()
-        port = port.strip()
-        if port.isdigit():
-            return f"{ip} port {port}"
-        return ip
-    return entry
+    ip, _, port = entry.partition("@")
+    ip = ip.strip()
+    port = port.strip()
+    options = options or {}
+    host = _safe_tls_hostname(options.get("tls_hostname"))
+    if not host and not options.get("tsig_key"):
+        return f"{ip} port {port}" if port.isdigit() else ip
+    out = _bind_zone_forwarder(
+        f"{ip}@{port}" if port.isdigit() else ip,
+        _zone_tls_statement_name(host) if host else None,
+    )
+    # BIND's order is ``ip [port n] [key k] [tls t]``.
+    out, _sep, tls_part = out.partition(" tls ")
+    wanted = str(options.get("tsig_key") or "").strip()
+    if wanted:
+        name = (key_names or {}).get(wanted.rstrip(".").lower())
+        if name and _KEY_NAME_SAFE.match(name):
+            out += f' key "{name}"'
+        else:
+            log.warning("bind9_master_tsig_key_unknown_skipped", master=ip, key=wanted)
+    return f"{out} tls {tls_part}" if tls_part else out
+
+
+_KEY_NAME_SAFE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def _parses_as_rdata(rtype: str, wire: str, origin: str | None = None) -> bool:
@@ -1157,6 +1274,36 @@ _PLACEHOLDER_NS_LABEL = "ns1"
 _PLACEHOLDER_NS_ADDRESS = "127.0.0.1"
 # Sidecar in the rendered tree naming the zones given the placeholder glue.
 PLACEHOLDER_GLUE_FILE = "placeholder-glue.json"
+
+#: #5596 — the zone the readiness probe asks. ``.invalid`` is reserved
+#: (RFC 6761), so it can never be a real name. Rendered into every view (or the
+#: flat config) so that an RD=1 query from loopback is answered only once named
+#: serves, which with ``response-policy { ... } servfail-until-ready`` is after
+#: every policy zone has loaded. Its file lives under ``health/``, outside
+#: ``zones/``, so nothing that walks the zone tree (freeze / reload / serial
+#: reads / ingest) ever sees it; it is not in the bundle, never transferred,
+#: never notified, and is in no RPZ list.
+HEALTH_ZONE = "health.spatium.invalid."
+HEALTH_DIR_NAME = "health"
+HEALTH_FILE_NAME = "health.db"
+#: Per-view health keys (#5596). With split-horizon a query for the health
+#: name from loopback is answered by whichever view matches 127.0.0.1, and
+#: one the operator's match-clients exclude would REFUSE it for ever. So the
+#: agent mints one TSIG key per view (``spatium-health-<n>``, files under
+#: ``<state>/health-keys/``, stable across renders) that selects exactly that
+#: view, and the probe asks every view, so a pod is Ready only once every
+#: view's RPZ has loaded. ``HEALTH_INDEX_NAME`` (in the rendered tree, so it
+#: swaps with the config it describes) lists the key files, one path a line.
+HEALTH_KEYS_DIR_NAME = "health-keys"
+HEALTH_INDEX_NAME = "health-keys.index"
+_HEALTH_KEY_NAME = "spatium-health-{n}"
+_HEALTH_KEY_SECRET = re.compile(r'secret\s+"([^"]+)"')
+_HEALTH_ZONE_TEXT = (
+    "$TTL 60\n"
+    "@ IN SOA localhost. hostmaster.invalid. 1 3600 600 86400 60\n"
+    "@ IN NS localhost.\n"
+    '@ IN TXT "ok"\n'
+)
 _PLACEHOLDER_RNAME_LABEL = "admin"
 # The placeholder of a zone whose own name holds a label that is not a host name,
 # such as Active Directory's ``_msdcs.<forest root>`` (#3003). Every name inside
@@ -3196,6 +3343,31 @@ def _zonestatus_signed_serial(out: str) -> int | None:
     return None
 
 
+def _zonestatus_time(out: str, key: str) -> str | None:
+    """A timestamp line from ``rndc zonestatus`` as ISO-8601 UTC, or None.
+
+    named prints ``next refresh:`` / ``expires:`` / ``last loaded:`` as an
+    RFC 1123 date (``Thu, 12 Oct 2023 11:46:35 GMT``); a zone that has not
+    transferred yet has no ``expires:`` line at all, which stays None rather
+    than a made-up time (#4732).
+    """
+    from datetime import UTC  # noqa: PLC0415
+    from email.utils import parsedate_to_datetime  # noqa: PLC0415
+
+    for line in out.splitlines():
+        k, _, value = line.strip().partition(":")
+        if k != key or not value.strip():
+            continue
+        try:
+            parsed = parsedate_to_datetime(value.strip())
+        except (TypeError, ValueError):
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=UTC)
+        return parsed.astimezone(UTC).isoformat()
+    return None
+
+
 def _first_line(*texts: str | None, skip_warnings: bool = False) -> str:
     """The first non-blank line across ``texts``.
 
@@ -3397,6 +3569,29 @@ def _render_trust_anchors(anchors: Any) -> str:
     return "trust-anchors {\n" + "".join(lines) + "};\n"
 
 
+def _ensure_health_key(path: Path, name: str) -> None:
+    """Create the TSIG key file ``path`` unless a valid one for ``name`` is there.
+
+    Stable across renders (the probe signs with it and named reads it), 0600,
+    written atomically so it is never visible half-written or world-readable."""
+    try:
+        text = path.read_text()
+        if f'key "{name}"' in text and _HEALTH_KEY_SECRET.search(text):
+            return
+    except OSError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    secret = base64.b64encode(os.urandom(32)).decode()
+    payload = f'key "{name}" {{ algorithm hmac-sha256; secret "{secret}"; }};\n'
+    tmp = path.with_name(path.name + ".new")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, payload.encode())
+    finally:
+        os.close(fd)
+    tmp.replace(path)
+
+
 class Bind9Driver(DriverBase):
     rendered_dir_name = "rendered"
     #: Records the current render left out because their rdata does not parse
@@ -3521,6 +3716,11 @@ class Bind9Driver(DriverBase):
 
         tsig_keys = _dedupe_key_names(_renderable_tsig_keys(bundle.get("tsig_keys") or []))
         tsig_key_name = tsig_keys[0]["name"] if tsig_keys else None
+        # #3568 — a secondary's ``primaries`` entry may sign with any key of
+        # the bundle; look it up the way BIND compares names.
+        tsig_key_names = {
+            str(k["name"]).rstrip(".").lower(): str(k["name"]) for k in tsig_keys
+        }
         # #2835 — the control plane marks its own group key; only that one
         # may write the SOA under ``update-policy``.
         loopback_owned = bool(tsig_keys and tsig_keys[0].get("loopback"))
@@ -3564,6 +3764,18 @@ class Bind9Driver(DriverBase):
         )
         if view_keys:
             tsig_include += f'include "{self.state_dir / self.rendered_dir_name / "tsig" / "view-transfer.key"}";\n'
+        # #5596 — one health key per named view, defined at global scope above
+        # the views that name them.
+        health_keys: dict[str, str] = {}
+        health_files: list[Path] = []
+        if has_views:
+            for n, view in enumerate(v for v in views if v.get("name")):
+                kname = _HEALTH_KEY_NAME.format(n=n + 1)
+                kfile = self.state_dir / HEALTH_KEYS_DIR_NAME / f"{n + 1}.key"
+                _ensure_health_key(kfile, kname)
+                health_keys[view["name"]] = kname
+                health_files.append(kfile)
+                tsig_include += f'include "{kfile}";\n'
         # Server-wide transfer policy (issue #734). Rendered once here so it
         # covers every zone type — primary, secondary, stub, RPZ — and so the
         # control plane can read any zone this server serves. A zone with its
@@ -3571,8 +3783,14 @@ class Bind9Driver(DriverBase):
         # BIND lets shadow this one entirely. The view keys are granted with
         # the rest: selecting a view is only half a transfer.
         key_grants = _transfer_key_grants([*tsig_keys, *view_keys.values()])
+        # #3568 — XFR-over-TLS only while the DoT listener it rides on is
+        # rendered; without a certificate the group falls back to plain
+        # transfers rather than to none.
+        xfer_tls_only = bool(opts.get("allow_transfer_tls_only")) and _dot_listener_active(
+            opts, has_cert
+        )
         allow_transfer_opt = _render_allow_transfer(
-            opts.get("allow_transfer"), key_grants
+            opts.get("allow_transfer"), key_grants, xfer_tls_only
         )
 
         def _rpz_key(view: str | None) -> dict[str, Any] | None:
@@ -3644,7 +3862,7 @@ class Bind9Driver(DriverBase):
             acl_statements=_render_acl_statements(bundle.get("acls")),
             tls_statements=(
                 _render_tls_statements(opts, self.state_dir, has_cert)
-                + _render_zone_tls_statements(bundle.get("zones"))
+                + _render_zone_tls_statements(bundle.get("zones"), bundle.get("views"), opts)
             ),
             encrypted_listeners=_render_encrypted_listeners(opts, has_cert),
         )
@@ -3720,7 +3938,7 @@ class Bind9Driver(DriverBase):
             # Secondary / stub zones (issue #336): the daemon AXFRs the zone
             # from the configured masters, so we emit no zone file (BIND
             # writes it on first transfer) and a ``masters { <ip> [port
-            # <n>]; … };`` clause. Without masters, ``named-checkconf``
+            # <n>] [key <k>] [tls <t>]; … };`` clause. Without masters, ``named-checkconf``
             # rejects the stanza, so a misconfigured zone (no masters) is
             # simply skipped rather than poisoning the whole config.
             if zone_type in {"secondary", "slave", "stub"}:
@@ -3731,7 +3949,10 @@ class Bind9Driver(DriverBase):
                 rel_zfile = f"zones/{file_prefix}{_zone_fname(zname.rstrip('.'))}.db"
                 abs_zfile = self.state_dir / self.rendered_dir_name / rel_zfile
                 bind_type = "stub" if zone_type == "stub" else "slave"
-                masters_clause = "; ".join(_format_master(m) for m in masters)
+                master_opts = zone.get("master_options") or {}
+                masters_clause = "; ".join(
+                    _format_master(m, master_opts.get(m), tsig_key_names) for m in masters
+                )
                 return (
                     f'zone "{zname}" {{ type {bind_type}; file "{abs_zfile}"; '
                     f"masters {{ {masters_clause}; }}; "
@@ -3765,7 +3986,7 @@ class Bind9Driver(DriverBase):
             # the bug this replaced.
             zone_xfer_acl = zone.get("allow_transfer")
             allow_transfer = (
-                _render_allow_transfer(zone_xfer_acl, key_grants)
+                _render_allow_transfer(zone_xfer_acl, key_grants, xfer_tls_only)
                 if zone_xfer_acl is not None
                 else ""
             )
@@ -3837,6 +4058,26 @@ class Bind9Driver(DriverBase):
                 f"{update_clause}allow-query {{ localhost; }}; }};\n"
             )
 
+        def _health_stanza(view_zone_names: Collection[str]) -> str:
+            """The #5596 readiness zone, or nothing where an operator zone of
+            the same name already sits in this scope (it is then theirs)."""
+            if HEALTH_ZONE.rstrip(".") in {
+                str(n).rstrip(".").lower() for n in view_zone_names
+            }:
+                log.warning("bind9_health_zone_name_taken", zone=HEALTH_ZONE)
+                return ""
+            hdir = new_dir / HEALTH_DIR_NAME
+            hdir.mkdir(exist_ok=True)
+            (hdir / HEALTH_FILE_NAME).write_text(_HEALTH_ZONE_TEXT)
+            hfile = (
+                self.state_dir / self.rendered_dir_name / HEALTH_DIR_NAME / HEALTH_FILE_NAME
+            )
+            return (
+                f'zone "{HEALTH_ZONE}" {{ type master; file "{hfile}"; '
+                "allow-query { localhost; }; allow-transfer { none; }; "
+                "notify no; };\n"
+            )
+
         def _indent(text: str, spaces: int = 4) -> str:
             pad = " " * spaces
             return "".join(
@@ -3879,8 +4120,24 @@ class Bind9Driver(DriverBase):
                 vname = view.get("name") or ""
                 if not vname:
                     continue
-                match_clients = _render_match_clients(view, view_keys)
-                recursion_v = "yes" if view.get("recursion", True) else "no"
+                own_health = health_keys.get(vname)
+                match_clients = _render_match_clients(
+                    view,
+                    view_keys,
+                    (own_health, [k for v, k in health_keys.items() if v != vname])
+                    if own_health
+                    else None,
+                )
+                # Defence in depth: ``allow-recursion`` is rendered in
+                # ``options {}`` only, and not at all when recursion is off, so
+                # a view left on there would fall back to ``allow-query``
+                # (open). A bundle from an older control plane may still carry
+                # ``recursion: true`` per view; the options-level switch wins.
+                recursion_v = (
+                    "yes"
+                    if view.get("recursion", True) and opts.get("recursion_enabled", True)
+                    else "no"
+                )
                 own_bls = [bl for bl in blocklists if bl.get("view_name") == vname]
                 # #1706 — a view's own zone already folds in the group's
                 # lists, so the group zone behind it would load the same
@@ -3937,6 +4194,9 @@ class Bind9Driver(DriverBase):
                         ):
                             _unrendered_marker(new_dir / rel).touch()
                     body += stanza
+                body += _health_stanza(
+                    [z.get("name") or "" for z in bundle.get("zones", []) if z.get("view_name") == vname]
+                )
                 for bl in view_bls:
                     body += _rpz_stanza(bl, f"{vname}/")
                 md = [str(m) for m in (view.get("match_destinations") or [])]
@@ -3947,6 +4207,8 @@ class Bind9Driver(DriverBase):
                 # the server row names) is refused by the destination half.
                 if md and vname in view_keys:
                     md = [f'key "{view_keys[vname]["name"]}"', *md]
+                if md and own_health:
+                    md = [f'key "{own_health}"', *md]
                 md_line = (
                     f"    match-destinations {{ {'; '.join(md)}; }};\n" if md else ""
                 )
@@ -3965,6 +4227,10 @@ class Bind9Driver(DriverBase):
                     if aqc
                     else ""
                 )
+                # #3523 — the view's own default forwarders; none inherits the
+                # group's from ``options {}``.
+                fwd_text, _fwd_host = _view_forwarders(view, opts)
+                fwd_lines = _indent(fwd_text) if fwd_text else ""
                 conf += (
                     f'view "{vname}" {{\n'
                     f"    match-clients {{ {match_clients}; }};\n"
@@ -3972,22 +4238,27 @@ class Bind9Driver(DriverBase):
                     f"    recursion {recursion_v};\n"
                     f"{aq_line}"
                     f"{aqc_line}"
+                    f"{fwd_lines}"
                     f"{_indent(body)}"
                     f"}};\n"
                 )
         else:
             for zone in bundle.get("zones", []):
                 conf += _zone_stanza(zone, "")
+            conf += _health_stanza([z.get("name") or "" for z in bundle.get("zones", [])])
 
             # BIND9 catalog zone (RFC 9432) — flat path only, producer only.
-            # Catalog + views is an unsupported combo in this cut (views
-            # render their own per-view zones); the producer assumes
-            # top-level zones, which BIND9 forbids alongside views. The
-            # catalog is published for secondaries outside the group: it is
-            # transferable by any client (``allow-transfer { any; }``, signed
-            # or not), while its member zones keep the options-level grant,
-            # so an external secondary signs member transfers with a key the
-            # group grants (#734).
+            # Catalog + views is an unsupported combo (views render their own
+            # per-view zones; BIND9 forbids top-level zones alongside views),
+            # so a group with views gets no catalog; the control plane warns
+            # on the group (#3578). The catalog is the group's whole zone
+            # inventory, so it is NOT world-readable: it carries the same
+            # grant as the member zones, the group's TSIG keys plus the
+            # operator's ``allow_transfer``, for transfers and for queries
+            # (a secondary's SOA refresh check is a query, so
+            # ``allow-query { none; }`` would stall it). Its own clause
+            # overrides the options one, so it takes the TLS-only flag too,
+            # or a key holder could fetch the inventory over plain TCP (#3568).
             catalog = bundle.get("catalog") or None
             if catalog and catalog.get("mode") == "producer":
                 cname = catalog["zone_name"]
@@ -3995,7 +4266,9 @@ class Bind9Driver(DriverBase):
                 abs_zfile = self.state_dir / self.rendered_dir_name / rel
                 conf += (
                     f'zone "{cname}" {{ type master; file "{abs_zfile}"; '
-                    f"allow-transfer {{ any; }}; notify yes; }};\n"
+                    f"{_render_allow_transfer(opts.get('allow_transfer'), key_grants, xfer_tls_only)}"
+                    f"{_render_allow_transfer(opts.get('allow_transfer'), key_grants, clause='allow-query')}"
+                    "notify yes; };\n"
                 )
                 self._write_catalog_zone_file(new_dir / rel, catalog)
             elif catalog and catalog.get("mode") == "consumer":
@@ -4024,6 +4297,10 @@ class Bind9Driver(DriverBase):
             json.dumps(sorted({z for z, k, _ in apex_notes if k == "placeholder"}))
         )
         (new_dir / "named.conf").write_text(conf)
+        if health_files:
+            (new_dir / HEALTH_INDEX_NAME).write_text(
+                "".join(f"{f}\n" for f in health_files)
+            )
 
         # TSIG keys — written to tsig/ddns.key (stable path). ALL keys in
         # the bundle are rendered as ``key {}`` blocks, not just the group
@@ -6833,6 +7110,51 @@ class Bind9Driver(DriverBase):
         served = _parallel_map(lambda k: self._served_soa(k + ".")[2], keys)
         return {k: v for k, v in zip(keys, served) if v is not None}
 
+    def periodic_secondary_state(self) -> list[dict[str, Any]]:
+        """One entry per secondary / stub zone named holds a copy of (#4732):
+        the serial it serves, when its next refresh and its expiry are due
+        (``rndc zonestatus``), and the SOA timers it is running on (read off
+        the SOA it serves, since a secondary runs on the primary's, not the
+        control plane's).
+
+        ``expires`` is the last successful refresh plus the SOA expire, so the
+        control plane derives the time of the last transfer that worked from
+        it; a zone that never transferred has no ``expires`` and reports
+        ``null`` for it, never a guess. rndc names no failure reason, so
+        none is reported. A zone named has dropped (``zone not loaded``:
+        expired, or never transferred) is reported ``loaded: false``; one
+        ``rndc`` cannot answer for any other way is left out. The reads run
+        on the bounded apply pool.
+        """
+        if not shutil.which("rndc"):
+            return []
+        keys = list(getattr(self, "_rendered_secondaries", []))
+
+        def read(key: str) -> dict[str, Any] | None:
+            scopes = self._zone_rndc_scopes(key + ".")
+            rc, out, err = _rndc_run(self._rndc_base(), "zonestatus", *scopes[0])
+            if rc != 0:
+                # named drops a secondary copy that expired (and one that has
+                # not transferred yet) and then answers ``zone not loaded``:
+                # that is the state to report, not silence, or the control
+                # plane keeps judging the last snapshot taken before it expired.
+                if "not loaded" in f"{out}\n{err}":
+                    return {"zone_name": key, "loaded": False}
+                return None
+            soa = self._served_soa(key + ".")[0]
+            return {
+                "zone_name": key,
+                "serial": _zonestatus_serial(out),
+                "expires_at": _zonestatus_time(out, "expires"),
+                "next_refresh_at": _zonestatus_time(out, "next refresh"),
+                "last_loaded_at": _zonestatus_time(out, "last loaded"),
+                "soa_refresh": int(soa.refresh) if soa is not None else None,
+                "soa_retry": int(soa.retry) if soa is not None else None,
+                "soa_expire": int(soa.expire) if soa is not None else None,
+            }
+
+        return [r for r in _parallel_map(read, keys) if r is not None]
+
     def _apex_state(self, key: str) -> dict[str, Any] | None:
         """The apex inputs noted for zone ``key``: as the last op left them,
         else as the last render noted them, else None."""
@@ -7387,6 +7709,110 @@ class Bind9Driver(DriverBase):
             log.error("named_exited_during_startup", pid=self.daemon_pid)
             return
         log.info("named_started", pid=self.daemon_pid)
+
+    def _health_probes(self) -> list[tuple[str, str] | None]:
+        """What to ask: one signed ``(key name, secret)`` per view named in the
+        rendered index, or a single unsigned ``None`` without views."""
+        index = self.state_dir / self.rendered_dir_name / HEALTH_INDEX_NAME
+        try:
+            paths = [ln.strip() for ln in index.read_text().splitlines() if ln.strip()]
+        except OSError:
+            return [None]
+        out: list[tuple[str, str] | None] = []
+        for path in paths:
+            try:
+                text = Path(path).read_text()
+            except OSError:
+                continue
+            m_name = re.search(r'key\s+"([^"]+)"', text)
+            m_secret = _HEALTH_KEY_SECRET.search(text)
+            if m_name and m_secret:
+                out.append((m_name.group(1), m_secret.group(1)))
+        return out or [None]
+
+    def wait_until_serving(self, timeout_s: float) -> bool:
+        """Wait until every view answers the health zone to an RD=1 query (#5596).
+
+        Ready means the answer a client would get: with ``servfail-until-ready``
+        an RD=1 query SERVFAILs until every response-policy zone of that view
+        has loaded, and the health zone is the one name that never depends on
+        operator data. With views each is asked with its own health key, so
+        match-clients that exclude loopback cannot hide a view. Bounded; logs
+        how long it took, or that it gave up."""
+        if dns is None:  # pragma: no cover - runtime-optional
+            return True
+        if not self.daemon_running():
+            # Nothing launched (or it just died): nothing to wait for. The
+            # next successful sync asks again.
+            log.warning("named_not_serving_not_running")
+            return False
+        started = time.monotonic()
+        deadline = started + timeout_s
+        pending = self._health_probes()
+        while True:
+            still: list[tuple[str, str] | None] = []
+            for probe in pending:
+                q = dns.message.make_query(HEALTH_ZONE, "TXT")
+                if probe is not None:
+                    q.use_tsig(
+                        dns.tsigkeyring.from_text({probe[0]: probe[1]}),
+                        keyname=probe[0],
+                        algorithm=dns.tsig.HMAC_SHA256,
+                    )
+                try:
+                    r = dns.query.udp(q, "127.0.0.1", timeout=1.0)
+                    # NOERROR, or NXDOMAIN when an operator RPZ entry
+                    # (``*.invalid``) rewrites the probe: either proves the
+                    # policy zones loaded. SERVFAIL (servfail-until-ready) and
+                    # REFUSED are not serving.
+                    if r.rcode() in (0, 3):
+                        continue
+                except Exception:  # noqa: BLE001 - not up yet / timeout: keep polling
+                    pass
+                still.append(probe)
+            pending = still
+            if not pending:
+                log.info("named_serving", waited_s=round(time.monotonic() - started, 1))
+                return True
+            if time.monotonic() >= deadline:
+                log.warning("named_not_serving_in_time", waited_s=round(timeout_s, 1))
+                return False
+            time.sleep(0.5)
+
+    def stop_daemon(self, timeout_s: float = 30.0) -> bool:
+        """``rndc halt`` (immediate exit), SIGTERM if rndc fails.
+
+        ``halt``, not ``stop``, on purpose (#5596): ``stop`` also writes every
+        dynamic zone back to its file and frees all memory, which with a large
+        RPZ took 1.3-6 s on the rig, and that is a window where named no longer
+        answers but the pod is not yet gone (MetalLB moves the address only
+        once it is, and EndpointSlices keep a terminating pod serving until
+        then), so clients lose queries. ``halt`` exits at once and loses
+        nothing: journals are kept and replayed on the next start, so DDNS
+        changes survive (the render path already copes with a journal that is
+        newer than the zone file, as after a SIGKILL). Nothing else relies on
+        the dump at shutdown: ``rndc sync`` is called explicitly where a file
+        must be current, and rendered zone files are rewritten on every apply."""
+        if not self.daemon_running():
+            return True
+        # One budget for the whole stop: the pod's grace period is fixed, and a
+        # wedged named makes ``rndc halt`` itself take its own 10 s timeout.
+        started = time.monotonic()
+        base = self._rndc_base()
+        key = self.state_dir / "rndc.key"
+        if len(base) == 1 and key.exists():
+            # No rndc.conf: name the key and control channel explicitly.
+            base = [*base, "-k", str(key), "-s", "127.0.0.1", "-p", "953"]
+        rc, _out, err = _rndc_run(base, "halt")
+        if rc != 0:
+            log.warning("rndc_halt_failed", stderr=err.strip())
+            return super().stop_daemon(max(1.0, timeout_s - (time.monotonic() - started)))
+        deadline = started + timeout_s
+        while time.monotonic() < deadline:
+            if not self.daemon_running():
+                return True
+            time.sleep(0.2)
+        return super().stop_daemon(1.0)
 
     def daemon_running(self) -> bool:
         # Falls back to a system-wide look-up when this object has no

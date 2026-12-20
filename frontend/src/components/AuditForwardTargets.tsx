@@ -379,13 +379,19 @@ export function AuditForwardTargets({
                         </span>
                       )}
                       {ts && ts.status === "ok" && (
-                        <span className="ml-2 inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[11px] text-emerald-600">
+                        <span
+                          role="status"
+                          className="ml-2 inline-flex items-center gap-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[11px] text-emerald-600"
+                        >
                           <Check className="h-3 w-3" />
                           {ts.msg}
                         </span>
                       )}
                       {ts && ts.status === "sent" && (
-                        <span className="ml-2 inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                        <span
+                          role="status"
+                          className="ml-2 inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground"
+                        >
                           <Send className="h-3 w-3" />
                           {ts.msg}
                         </span>

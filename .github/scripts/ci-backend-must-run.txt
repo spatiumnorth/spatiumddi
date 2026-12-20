@@ -78,6 +78,11 @@ scripts/lint_versions.py
 # real diagrams, which are known to carry drift while #3413 fixes them.
 scripts/lint_docs_drift.py
 
+# test_migration_safety_1253.py (#1253) loads the migration-shape linter and
+# pins its safe-DDL rule (blocking CREATE INDEX / validating ADD CONSTRAINT on
+# the large-table list) over synthetic migration text.
+scripts/lint_migrations.py
+
 # test_check_blocklist_catalog.py (#3522) loads the monthly blocklist-catalog
 # feed check (and, through it, backend/app/services/dns_blocklist_parse.py)
 # and pins one finding per failure shape -- dead URL, HTML page, shrunken,
@@ -113,6 +118,11 @@ scripts/changelog_assemble.py
 # out condensed under it; and a bullet's wrapped line starting with an issue
 # number must not be taken for a heading.
 scripts/format_release_notes.py
+
+# test_release_screenshots.py (#5623) loads the marker parser / PR check and
+# reads the route ids out of routes.mjs (an id a fragment cites must exist).
+scripts/release_screenshots.py
+scripts/screenshots/routes.mjs
 
 # test_trivy_scan_script.py (#1272) runs the `make trivy` loop against a
 # stubbed docker and pins that a scan which never ran reads as SCAN FAILED,
@@ -246,3 +256,7 @@ frontend/src/lib/hostTimezones.ts
 # head check (release-forward-merge.yml), which decides whether a merge of one
 # release branch into the next left two migration heads.
 .github/scripts/alembic_heads.py
+
+# test_grafana_dashboards.py (#4739) validates the shipped Grafana dashboard
+# JSON against the metric names backend/app registers, so editing one must run it.
+charts/spatiumddi/dashboards/

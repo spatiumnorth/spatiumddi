@@ -83,6 +83,7 @@ from app.core.session_rotation import (
     request_session_jti,
     resolve_live_session_id,
     revoke_live_sessions,
+    revoke_session_chain,
     rotation_successor,
 )
 from app.models.audit import AuditLog
@@ -100,6 +101,7 @@ from app.services.account_lockout import (
     register_mfa_failure,
     register_success,
 )
+from app.services.api_token_revocation import count_live_api_tokens, revoke_user_api_tokens
 from app.services.mfa import (
     PENDING_ENROLMENT_TTL,
     clear_pending_enrolment,
@@ -133,6 +135,7 @@ from app.services.reauth import (
     sign_in_is_recent,
     uses_local_password,
 )
+from app.services.tenancy import is_tenant_user
 
 logger = structlog.get_logger(__name__)
 router = APIRouter()
@@ -203,6 +206,9 @@ class UserResponse(BaseModel):
     is_superadmin: bool
     force_password_change: bool
     auth_source: str
+    # True for a tenant user (#4263): the console narrows its navigation to the
+    # IPAM surface. Informational only; the API enforces the boundary itself.
+    is_tenant_user: bool = False
 
     model_config = {"from_attributes": True}
 
@@ -227,6 +233,10 @@ class ChangePasswordRequest(BaseModel):
 
     current_password: str
     new_password: str
+    # #1359 — opt in to revoking the caller's API tokens with the change. Off
+    # by default: tokens are not sessions, and revoking them silently would
+    # break the automation that runs on them.
+    revoke_api_tokens: bool = False
 
     @field_validator("new_password")
     @classmethod
@@ -247,6 +257,13 @@ class ChangePasswordRequest(BaseModel):
         if not v:
             raise ValueError("Password cannot be empty")
         return v
+
+
+class ChangePasswordResponse(BaseModel):
+    """The password change's effect on the caller's API tokens (#1359)."""
+
+    api_tokens_revoked: int = 0
+    api_token_count: int = 0
 
 
 class PasswordPolicyResponse(BaseModel):
@@ -304,6 +321,24 @@ def _clear_refresh_cookie(response: Response) -> None:
     response.delete_cookie(_REFRESH_COOKIE, path=_REFRESH_COOKIE_PATH)
 
 
+def _past_absolute_lifetime(session: UserSession, now: datetime) -> bool:
+    """True once ``settings.session_absolute_max_days`` have passed since the
+    sign-in (#1252). ``created_at`` is the sign-in time, carried across
+    rotations, so refreshing never extends this. ``0`` disables it."""
+    max_days = settings.session_absolute_max_days
+    return max_days > 0 and now >= session.created_at + timedelta(days=max_days)
+
+
+def _next_expiry(created_at: datetime, now: datetime) -> datetime:
+    """``expires_at`` for a session rotated at ``now``: the sliding window,
+    clamped to the absolute lifetime (#1252)."""
+    expires = now + timedelta(days=settings.refresh_token_expire_days)
+    max_days = settings.session_absolute_max_days
+    if max_days > 0:
+        expires = min(expires, created_at + timedelta(days=max_days))
+    return expires
+
+
 async def _refresh_session_is_live(db: AsyncSession, session: UserSession, now: datetime) -> bool:
     """Not revoked, not past ``expires_at``, and not idle past the configured
     Session Timeout. ``session`` is already resolved through the rotation
@@ -312,6 +347,7 @@ async def _refresh_session_is_live(db: AsyncSession, session: UserSession, now: 
     return (
         not session.revoked
         and session.expires_at > now
+        and not _past_absolute_lifetime(session, now)
         and not is_idle_expired(session, await get_session_timeout_minutes(db), now)
     )
 
@@ -362,7 +398,7 @@ async def _issue_tokens(db: DB, request: Request, user: User, auth_source: str) 
         auth_source=auth_source,
         created_at=now,
         last_seen_at=now,
-        expires_at=now + timedelta(days=settings.refresh_token_expire_days),
+        expires_at=_next_expiry(now, now),
     )
     db.add(session_row)
     await db.flush()  # populate session_row.id before we sign the JWT
@@ -940,6 +976,38 @@ async def login_mfa(
     )
 
 
+async def _revoke_reused_family(db: AsyncSession, request: Request, presented: UserSession) -> None:
+    """Refresh-token reuse detected (#1252): revoke the live end of the
+    rotation chain ``presented`` belongs to and audit it. Commits, because the
+    caller answers 401 and the revocation must not roll back with it."""
+    revoked = await revoke_session_chain(db, presented.id)
+    user = await db.get(User, presented.user_id)
+    db.add(
+        AuditLog(
+            user_id=presented.user_id,
+            user_display_name=user.display_name if user else "",
+            auth_source=presented.auth_source,
+            source_ip=_client_ip(request),
+            user_agent=clean_user_agent(request.headers.get("user-agent")),
+            action="session.refresh_reuse_detected",
+            resource_type="user_session",
+            resource_id=str(presented.id),
+            resource_display=user.username if user else None,
+            result="denied",
+            new_value={
+                "family_revoked": revoked is not None,
+                "revoked_session_id": str(revoked.id) if revoked is not None else None,
+            },
+        )
+    )
+    await db.commit()
+    logger.warning(
+        "refresh_token_reuse_detected",
+        user_id=str(presented.user_id),
+        family_revoked=revoked is not None,
+    )
+
+
 @router.post("/refresh", response_model=RefreshResponse)
 async def refresh_token_endpoint(request: Request, response: Response, db: DB) -> RefreshResponse:
     """Exchange the HttpOnly refresh cookie for a new access token (with
@@ -970,6 +1038,16 @@ async def refresh_token_endpoint(request: Request, response: Response, db: DB) -
     # this refresh renews.
     session = await rotation_successor(db, presented, now) if presented is not None else None
     in_grace = session is not None and session is not presented
+    if session is None and presented is not None and presented.rotated_at is not None:
+        # A cookie that was rotated away, presented again after the grace
+        # window: the client that rotated it holds the successor, so this is
+        # a second holder of the cookie, i.e. a copy (RFC 9700 §4.14). Revoke
+        # the live end of the family so neither holder keeps a session, and
+        # leave an audit row; then refuse.
+        await _revoke_reused_family(db, request, presented)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired refresh token"
+        )
     # Expiry and the idle timeout, by the same rule the docs spec route
     # applies (``live_refresh_session``).
     if session is None or not await _refresh_session_is_live(db, session, now):
@@ -1020,7 +1098,7 @@ async def refresh_token_endpoint(request: Request, response: Response, db: DB) -
         # refresh says nothing about whether anyone is at the keyboard.
         # Restamping here would reset the idle timeout every 15 minutes.
         last_seen_at=last_activity(session),
-        expires_at=now + timedelta(days=settings.refresh_token_expire_days),
+        expires_at=_next_expiry(session.created_at, now),
     )
     db.add(new_session)
     await db.flush()
@@ -1068,13 +1146,13 @@ def _current_session_jti(request: Request) -> str | None:
     return request_session_jti(request)
 
 
-@router.post("/change-password", status_code=status.HTTP_204_NO_CONTENT)
+@router.post("/change-password", response_model=ChangePasswordResponse)
 async def change_password(
     body: ChangePasswordRequest,
     current_user: CurrentUser,
     request: Request,
     db: DB,
-) -> None:
+) -> ChangePasswordResponse:
     forbid_in_demo_mode("Password change is disabled")
     if not current_user.hashed_password or not verify_password(
         body.current_password, current_user.hashed_password
@@ -1130,6 +1208,11 @@ async def change_password(
     if current_jti is not None:
         revoke_where.append(UserSession.id != current_jti)
     await revoke_live_sessions(db, *revoke_where)
+    tokens_revoked = 0
+    if body.revoke_api_tokens:
+        tokens_revoked = await revoke_user_api_tokens(
+            db, current_user, current_user.id, "password_change"
+        )
 
     audit = AuditLog(
         user_id=current_user.id,
@@ -1141,11 +1224,16 @@ async def change_password(
         resource_display=current_user.username,
         changed_fields=["hashed_password", "force_password_change", "password_changed_at"]
         + (["totp_secret_encrypted", "recovery_codes_encrypted"] if enrolment_dropped else []),
+        new_value={"api_tokens_revoked": tokens_revoked} if body.revoke_api_tokens else None,
         result="success",
     )
     db.add(audit)
     await db.commit()
     logger.info("password_changed", user_id=str(current_user.id))
+    return ChangePasswordResponse(
+        api_tokens_revoked=tokens_revoked,
+        api_token_count=await count_live_api_tokens(db, current_user.id),
+    )
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
@@ -1192,6 +1280,7 @@ async def get_me(current_user: CurrentUser) -> UserResponse:
         is_superadmin=is_effective_superadmin(current_user),
         force_password_change=current_user.password_change_required,
         auth_source=current_user.auth_source,
+        is_tenant_user=is_tenant_user(current_user),
     )
 
 

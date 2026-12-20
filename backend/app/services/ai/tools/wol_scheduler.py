@@ -79,7 +79,7 @@ def _schedule_summary(row: WolSchedule) -> dict[str, Any]:
         "schedule_cron": row.schedule_cron,
         "timezone": row.timezone,
         "manual_only": not row.schedule_cron,
-        "next_run_at": row.next_run_at.isoformat() if row.next_run_at else None,
+        "next_run_at": (row.next_run_at.isoformat() if row.enabled and row.next_run_at else None),
         "last_run_at": row.last_run_at.isoformat() if row.last_run_at else None,
         "last_run_status": row.last_run_status,
         "last_run_skip_reason": row.last_run_skip_reason,
@@ -424,9 +424,11 @@ async def preview_wol_schedule_targets(
         # stagger_ms (if > 0) overrides.
         "suggested_stagger_ms": auto_stagger_ms(len(resolved.wakes), 0),
         "sample_scoped_to_caller": True,
-        "next_run_at": row.next_run_at.isoformat() if row.next_run_at else None,
+        # A disabled schedule is never swept: no next fire, and it would not
+        # fire whatever the gate says (#5395).
+        "next_run_at": (row.next_run_at.isoformat() if row.enabled and row.next_run_at else None),
         "gate_verdict": verdict,
-        "would_fire": verdict is None,
+        "would_fire": row.enabled and verdict is None,
         "sample": [
             {
                 "address": w.address,

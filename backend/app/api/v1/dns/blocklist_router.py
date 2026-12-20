@@ -27,7 +27,7 @@ from typing import Any, Self
 
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import func, select
 from sqlalchemy import update as sa_update
 from sqlalchemy.orm import selectinload
@@ -72,6 +72,7 @@ from app.services.dns_blocklist import (
     build_effective_for_view,
     dedupe_domains,
 )
+from app.services.dns_blocklist_match import match_domain
 from app.services.dns_blocklist_parse import MAX_STORED_DOMAIN
 
 logger = structlog.get_logger(__name__)
@@ -597,7 +598,16 @@ async def _refuse_blocklist_inert_groups(db: DB, group_ids: set[uuid.UUID]) -> N
         )
 
 
-async def _inert_group_names(db: DB, group_ids: set[uuid.UUID]) -> dict[uuid.UUID, str]:
+async def _inert_group_names(
+    db: DB,
+    group_ids: set[uuid.UUID],
+    *,
+    include_empty: bool = False,
+    empty_out: set[uuid.UUID] | None = None,
+) -> dict[uuid.UUID, str]:
+    """Groups among ``group_ids`` that render no blocklist. A group with no
+    server renders nothing too, but assigning to one stays allowed (the server
+    may come later), so only the warning passes ``include_empty`` (#5394)."""
     if not group_ids:
         return {}
     rows = (
@@ -608,7 +618,11 @@ async def _inert_group_names(db: DB, group_ids: set[uuid.UUID]) -> dict[uuid.UUI
     capable: dict[uuid.UUID, bool] = {}
     for gid, driver in rows:
         capable[gid] = capable.get(gid, False) or blocklist_capable(driver)
-    inert = {gid for gid, ok in capable.items() if not ok}
+    inert = {
+        gid for gid in (group_ids if include_empty else capable) if not capable.get(gid, False)
+    }
+    if empty_out is not None:
+        empty_out.update(inert - capable.keys())
     if not inert:
         return {}
     rows = (
@@ -626,8 +640,12 @@ async def _with_memory_warnings(db: DB, lists: list[DNSBlockList]) -> list[Block
     warns = await memory_warnings_by_group(
         db, [gid for bl in lists for gid in sorted(_blocklist_group_ids(bl))]
     )
+    empty_ids: set[uuid.UUID] = set()
     inert_by_id = await _inert_group_names(
-        db, {gid for bl in lists for gid in _blocklist_group_ids(bl)}
+        db,
+        {gid for bl in lists for gid in _blocklist_group_ids(bl)},
+        include_empty=True,
+        empty_out=empty_ids,
     )
     for resp, bl in zip(out, lists, strict=True):
         hit = next((warns[g] for g in sorted(_blocklist_group_ids(bl)) if g in warns), None)
@@ -640,6 +658,10 @@ async def _with_memory_warnings(db: DB, lists: list[DNSBlockList]) -> list[Block
                 + ", ".join(sorted(inert))
                 + "."
             )
+            if any(g in empty_ids and g in _blocklist_group_ids(bl) for g in inert_by_id):
+                resp.unapplied_warning += (
+                    " A group with no server renders nothing until a server joins it."
+                )
     return out
 
 
@@ -1261,6 +1283,69 @@ async def apply_profile(
 # ── Blocklist CRUD ──────────────────────────────────────────────────────────
 
 
+class MatchedEntryResponse(BaseModel):
+    list_id: uuid.UUID
+    list_name: str
+    source_type: str
+    block_mode: str
+    sinkhole_ip: str | None
+    enabled: bool
+    entry_id: uuid.UUID
+    entry_domain: str
+    is_wildcard: bool
+    entry_source: str
+    entry_type: str
+    target: str | None
+    reason: str
+    # The list is enabled and assigned to the queried group or view.
+    applies_here: bool
+    # An exception takes this entry out for the queried name.
+    excepted: bool
+
+
+class MatchedExceptionResponse(BaseModel):
+    list_id: uuid.UUID
+    list_name: str
+    exception_id: uuid.UUID
+    domain: str
+    source: str
+    applies_here: bool
+
+
+class BlocklistMatchResponse(BaseModel):
+    domain: str
+    # blocked | allowed | none, over the lists that apply to the group / view.
+    effective: str
+    matches: list[MatchedEntryResponse]
+    exceptions: list[MatchedExceptionResponse]
+
+
+@router.get("/blocklists/match", response_model=BlocklistMatchResponse)
+async def match_blocklists(
+    db: DB,
+    _: CurrentUser,
+    domain: str,
+    group_id: uuid.UUID | None = None,
+    view_id: uuid.UUID | None = None,
+) -> BlocklistMatchResponse:
+    """Which blocking lists hold an entry or exception covering ``domain``,
+    and whether the name is blocked for ``group_id`` / ``view_id`` (#4250).
+
+    Looks up the name and its parent suffixes only; it never reads a whole
+    list. Declared before ``/blocklists/{list_id}`` so ``match`` is not
+    parsed as a list id."""
+    try:
+        res = await match_domain(db, domain, group_id=group_id, view_id=view_id)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid domain") from None
+    return BlocklistMatchResponse(
+        domain=res.domain,
+        effective=res.effective,
+        matches=[MatchedEntryResponse(**vars(m)) for m in res.matches],
+        exceptions=[MatchedExceptionResponse(**vars(e)) for e in res.exceptions],
+    )
+
+
 @router.get("/blocklists", response_model=list[BlockListResponse])
 async def list_blocklists(db: DB, _: CurrentUser) -> list[BlockListResponse]:
     result = await db.execute(
@@ -1313,10 +1398,14 @@ async def get_blocklist(list_id: uuid.UUID, db: DB, _: CurrentUser) -> BlockList
     return await _respond(db, bl)
 
 
-@router.put("/blocklists/{list_id}", response_model=BlockListResponse)
-async def update_blocklist(
-    list_id: uuid.UUID, body: BlockListUpdate, db: DB, current_user: SuperAdmin
-) -> BlockListResponse:
+async def _apply_list_update(
+    db: DB, list_id: uuid.UUID, body: BlockListUpdate
+) -> tuple[DNSBlockList, bool, list[str]]:
+    """Set the changed list fields; no audit row, no commit.
+
+    Returns ``(list, resync_for_syntax, changed_fields)``. Shared by
+    ``update_blocklist`` and the all-or-nothing edit (#5430).
+    """
     bl = await _require_list(list_id, db)
     # #1563 — explicit null clears feed_url / sinkhole_ip; null for a
     # NOT NULL column is a 422.
@@ -1398,7 +1487,14 @@ async def update_blocklist(
             )
             .values(is_wildcard=bl.feed_wildcard_mode == "always")
         )
+    return bl, resync_for_syntax, changed_keys(before, changes)
 
+
+@router.put("/blocklists/{list_id}", response_model=BlockListResponse)
+async def update_blocklist(
+    list_id: uuid.UUID, body: BlockListUpdate, db: DB, current_user: SuperAdmin
+) -> BlockListResponse:
+    bl, resync_for_syntax, changed_fields = await _apply_list_update(db, list_id, body)
     db.add(
         _audit(
             current_user,
@@ -1406,7 +1502,7 @@ async def update_blocklist(
             "dns_blocklist",
             str(bl.id),
             bl.name,
-            changed_fields=changed_keys(before, changes),
+            changed_fields=changed_fields,
         )
     )
     await db.commit()
@@ -1431,13 +1527,15 @@ async def delete_blocklist(list_id: uuid.UUID, db: DB, current_user: SuperAdmin)
 # ── Assignments ─────────────────────────────────────────────────────────────
 
 
-@router.put("/blocklists/{list_id}/assignments", response_model=BlockListResponse)
-async def update_assignments(
-    list_id: uuid.UUID,
-    body: AssignmentUpdate,
-    db: DB,
-    current_user: SuperAdmin,
-) -> BlockListResponse:
+async def _apply_assignments(
+    db: DB, list_id: uuid.UUID, body: AssignmentUpdate
+) -> tuple[DNSBlockList | None, list[str], set[uuid.UUID]]:
+    """Validate and apply the scope change; no audit row, no commit.
+
+    Returns ``(list, changed, old_group_ids)``; ``list`` is None when the
+    request asked for nothing. Shared by ``update_assignments`` and the
+    all-or-nothing edit (#5430).
+    """
     for dim, full, add, remove in (
         (
             "server_group_ids",
@@ -1476,7 +1574,7 @@ async def update_assignments(
     ):
         # Nothing asked for: no audit row, no agent wake (an untouched Save
         # scope sends ``{}``).
-        return await _respond(db, await _require_list(list_id, db))
+        return None, [], set()
 
     # Serialise writers of this list's assignments: the relationships are
     # read below and rewritten, so without the lock two requests could each
@@ -1577,6 +1675,19 @@ async def update_assignments(
             changed.append("view_ids")
         bl.views = new_views
 
+    return bl, changed, old_group_ids
+
+
+@router.put("/blocklists/{list_id}/assignments", response_model=BlockListResponse)
+async def update_assignments(
+    list_id: uuid.UUID,
+    body: AssignmentUpdate,
+    db: DB,
+    current_user: SuperAdmin,
+) -> BlockListResponse:
+    bl, changed, old_group_ids = await _apply_assignments(db, list_id, body)
+    if bl is None:
+        return await _respond(db, await _require_list(list_id, db))
     if not changed:
         # #3738 — nothing stored changed: no audit row, no wake.
         return await _respond(db, bl)
@@ -1596,6 +1707,63 @@ async def update_assignments(
     # Wake BOTH the old and new group sets so de-assigned groups re-render too.
     for gid in old_group_ids | _blocklist_group_ids(reloaded):
         collect_wake(dns_group_channel(gid))
+    return await _respond(db, reloaded)
+
+
+class BlockListEdit(BaseModel):
+    """One edit of a list and its Applies-to scope, applied all or nothing (#5430)."""
+
+    blocklist: BlockListUpdate = Field(default_factory=BlockListUpdate)
+    assignments: AssignmentUpdate = Field(default_factory=AssignmentUpdate)
+
+
+@router.put("/blocklists/{list_id}/edit", response_model=BlockListResponse)
+async def edit_blocklist(
+    list_id: uuid.UUID, body: BlockListEdit, db: DB, current_user: SuperAdmin
+) -> BlockListResponse:
+    """Update a list and its scope in ONE transaction (#5430).
+
+    The dialog used to send the list, then its scope; a refused scope (a view
+    another client deleted) left the list's changes stored. Any refusal here
+    rolls the whole edit back, and no audit row is written for it.
+    """
+    try:
+        bl, resync_for_syntax, changed_fields = await _apply_list_update(
+            db, list_id, body.blocklist
+        )
+        _, changed, old_group_ids = await _apply_assignments(db, list_id, body.assignments)
+    except HTTPException:
+        await db.rollback()
+        raise
+    if changed_fields:
+        db.add(
+            _audit(
+                current_user,
+                "update",
+                "dns_blocklist",
+                str(bl.id),
+                bl.name,
+                changed_fields=changed_fields,
+            )
+        )
+    if changed:
+        db.add(
+            _audit(
+                current_user,
+                "update",
+                "dns_blocklist_assignment",
+                str(bl.id),
+                bl.name,
+                changed_fields=changed,
+            )
+        )
+    await db.commit()
+    reloaded = await _require_list(list_id, db)
+    for gid in old_group_ids | _blocklist_group_ids(reloaded):
+        collect_wake(dns_group_channel(gid))
+    _wake_blocklist_groups(reloaded)
+    if resync_for_syntax:
+        _enqueue_initial_refresh(reloaded)
     return await _respond(db, reloaded)
 
 

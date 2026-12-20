@@ -457,6 +457,9 @@ class PlatformSettings(Base):
         Boolean, nullable=False, default=False
     )
     integration_meraki_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    integration_vsphere_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
 
     # Trash retention — high-blast-radius IPAM/DNS/DHCP rows are soft-
     # deleted (``deleted_at`` set) and the nightly purge sweep hard-
@@ -1106,6 +1109,16 @@ class PlatformSettings(Base):
     )
     control_plane_vip: Mapped[str] = mapped_column(
         String(64), nullable=False, default="", server_default=sa_text("''")
+    )
+
+    # ── Postgres synchronous replication (issue #1261) ──────────────
+    # Opt-in, cluster-wide. ``{}`` = unset = asynchronous replication (RPO > 0,
+    # the shipped behaviour). Otherwise ``{"enabled": bool, "method": "any" |
+    # "first", "number": int, "data_durability": "required" | "preferred"}``;
+    # the seed supervisor renders it into ``postgresql.cnpg.synchronous`` on
+    # the spatium-control HelmChartConfig, clamped to the live instance count.
+    postgres_synchronous: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb")
     )
 
     # ── Data-plane resolver VIPs (issue #272 Phase 10) ──────────────

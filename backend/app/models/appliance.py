@@ -654,6 +654,12 @@ class Appliance(Base):
     # reported state matches what was requested.
     desired_next_boot_slot: Mapped[str | None] = mapped_column(String(16), nullable=True)
     desired_default_slot: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # #5702 — the boot (``/proc/sys/kernel/random/boot_id``) during which a
+    # durable switch to a release without MetalLB ``frrk8s.external`` was
+    # accepted. ``desired_default_slot`` clears as soon as grub is updated,
+    # which is BEFORE the reboot, so this keeps the supervisor's
+    # ``external: false`` hold until the reported boot id changes.
+    frrk8s_hold_boot_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     # Role assignment — #170 Wave C2. Operator picks a subset of
     # ``dns-bind9`` / ``dns-powerdns`` / ``dns-technitium`` / ``dhcp`` /
@@ -720,6 +726,30 @@ class Appliance(Base):
     # normal case whenever a disk is unplugged, and a single column
     # could not say so.
     desired_removable_mounts: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=list,
+        server_default=sa.text("'[]'::jsonb"),
+    )
+
+    # #4428 — additional (non-primary) network interfaces this node should
+    # carry: static addresses, 802.1Q VLAN sub-interfaces, static routes,
+    # MTU and up/down. Shape: a list of
+    # ``{"name", "kind": "ethernet"|"vlan", "parent", "vlan_id",
+    # "addresses": ["10.9.0.2/24"], "mtu", "up",
+    # "routes": [{"destination", "gateway", "metric"}], "description"}``;
+    # ``[]`` means nothing is managed, which is also how a removal reaches
+    # the host.
+    #
+    # PER-APPLIANCE, like ``desired_removable_mounts``: a NIC, its VLANs and
+    # the route back to a DHCP relay exist on one box, so a fleet-wide
+    # setting would ask every other node to configure hardware it does not
+    # have. The PRIMARY connection is NOT in this list and cannot be added
+    # to it — it stays owned by the installer / STATE / ``spatium-etc-render``.
+    #
+    # The DESIRED set only. What the node actually runs, and how the last
+    # apply went, ride inside ``cluster_health["netif"]`` (#402 pattern).
+    desired_network_interfaces: Mapped[list[dict[str, Any]]] = mapped_column(
         JSONB,
         nullable=False,
         default=list,
@@ -840,9 +870,12 @@ class Appliance(Base):
     # Issue #183 Phase 6 — k3s server-cert expiry + direct-kubeapi
     # firewall allowlist.
     #
-    # ``k3s_api_cert_expires_at`` is the supervisor-reported ``Not
-    # After`` of the local k3s serving cert. Drives the
-    # ``k3s_api_cert_expiring`` alert rule (30 / 7 day thresholds).
+    # ``k3s_api_cert_expires_at`` is the supervisor-reported EARLIEST ``Not
+    # After`` among THIS node's own k3s leaf certificates, the ones only a k3s
+    # start renews (#5368; the name is historical). It is not the certificate on
+    # port 6443, which is one shared, self-renewing certificate for the whole
+    # cluster. Drives the renewal grant and the ``k3s_api_cert_expiring`` alert
+    # rule (30 / 7 day thresholds).
     #
     # ``kubeapi_expose_cidrs`` is the operator-controlled list of
     # CIDRs allowed to reach the appliance's kubeapi on tcp/6443.
@@ -861,6 +894,23 @@ class Appliance(Base):
         default=list,
         server_default=sa.text("'[]'::jsonb"),
     )
+
+    # #5368 — automatic k3s certificate renewal. k3s issues one-year
+    # certificates and only renews them when it starts, so the control plane
+    # hands a node a grant once its reported expiry is inside the renewal
+    # window, one node at a time (``services/appliance/k3s_cert_rotation``).
+    # ``k3s_cert_rotate_requested_at`` is the open grant (NULL = none); it is
+    # closed by the node reporting a renewed certificate, by a reported
+    # failure, or by its timeout. ``k3s_cert_rotate_last_attempt_at`` drives
+    # the back-off after a failure; ``k3s_cert_rotate_last_error`` is what the
+    # last failed attempt reported (NULL once one succeeds).
+    k3s_cert_rotate_requested_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    k3s_cert_rotate_last_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    k3s_cert_rotate_last_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
 
     # ── #272 Phase 7 — control-plane cluster membership ──────────────
     # ``cluster_role`` is the appliance's settled role in the k3s
