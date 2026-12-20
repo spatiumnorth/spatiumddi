@@ -5885,6 +5885,28 @@ async def update_appliance_roles(
                     or await group_views_refusal(db, pdns_group, "powerdns")
                 ):
                     raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, pdns_problem)
+    # #5904 — the same for ALIAS / LUA (#5827): an engine change to BIND9 or
+    # Technitium keeps the group, so no server-add / move check ran. Refused
+    # here, not at agent registration, for the reason above.
+    if row.assigned_dns_group_id is not None:
+        new_engines = [
+            r
+            for r in sorted(_DNS_ROLES.intersection(row.assigned_roles or []))
+            if r not in prev_dns_roles or row.assigned_dns_group_id != prev_dns_group_id
+        ]
+        if new_engines:
+            from app.models.dns import DNSServerGroup
+            from app.services.appliance.ownership import DNS_ROLE_DRIVER
+            from app.services.dns.server_move import group_record_types_refusal
+
+            rt_group = await db.get(DNSServerGroup, row.assigned_dns_group_id)
+            for engine in new_engines:
+                if rt_group is not None and (
+                    rt_problem := await group_record_types_refusal(
+                        db, rt_group, DNS_ROLE_DRIVER[engine]
+                    )
+                ):
+                    raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, rt_problem)
     if signer_check is not None:
         from app.services.dns.dnssec_signers import second_signer_refusal
 

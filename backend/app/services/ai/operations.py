@@ -5472,7 +5472,7 @@ async def _assign_role_catalog_problem(
     pre-existing assignment can still be re-saved."""
     from app.models.dns import DNSServerGroup  # noqa: PLC0415
 
-    if "dns-technitium" not in args.roles and "dns-powerdns" not in args.roles:
+    if not any(r in args.roles for r in ("dns-technitium", "dns-powerdns", "dns-bind9")):
         return None
     if "dns_group_id" in args.model_fields_set:
         try:
@@ -5486,6 +5486,16 @@ async def _assign_role_catalog_problem(
     group = await db.get(DNSServerGroup, group_id)
     if group is None:
         return None
+    # #5904 — ALIAS / LUA records (#5827) against each engine newly assigned
+    # or newly pointed at this group; same refusal as the REST route.
+    from app.services.appliance.ownership import DNS_ROLE_DRIVER  # noqa: PLC0415
+    from app.services.dns.server_move import group_record_types_refusal  # noqa: PLC0415
+
+    for engine in sorted(r for r in args.roles if r in DNS_ROLE_DRIVER):
+        if engine in (row.assigned_roles or []) and group_id == row.assigned_dns_group_id:
+            continue
+        if rt_problem := await group_record_types_refusal(db, group, DNS_ROLE_DRIVER[engine]):
+            return rt_problem
     if "dns-powerdns" in args.roles:
         # #4681 / #5799 — an engine change to PowerDNS keeps the group; same
         # refusals as the REST route (and as adding a PowerDNS server to the group).
