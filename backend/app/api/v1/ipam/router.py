@@ -6566,8 +6566,8 @@ async def get_block_free_space(
 ) -> list[FreeCidrRange]:
     """Return free CIDR ranges inside this block.
 
-    Free space is computed by subtracting all direct-child blocks and direct-child
-    subnets from the block's CIDR. (Nested blocks' own children are accounted for
+    Free space is computed by subtracting all direct-child blocks, direct-child
+    subnets and the space's active holds (#4492) from the block's CIDR. (Nested blocks' own children are accounted for
     inside those nested blocks, not here.)
     """
     _refuse_container_scan_for_bound_token(current_user)
@@ -6580,6 +6580,11 @@ async def get_block_free_space(
     )
     child_subnets = await db.execute(select(Subnet.network).where(Subnet.block_id == block.id))
     occupied = [str(n) for (n,) in child_blocks.all()] + [str(n) for (n,) in child_subnets.all()]
+    # A held CIDR is not free: the band turns a free range into a pre-filled
+    # Create Subnet, which create_subnet would refuse (#5696).
+    from app.services.ipam.holds import active_hold_networks  # noqa: PLC0415
+
+    occupied += await active_hold_networks(db, block.space_id, str(block.network))
     all_free = _free_networks(str(block.network), occupied)
     out = [
         FreeCidrRange(
@@ -6678,6 +6683,10 @@ async def plan_block_allocation(
     occupied_strs = [str(n) for (n,) in child_blocks.all()] + [
         str(n) for (n,) in child_subnets.all()
     ]
+    # A CIDR held for a future project (#4492) is not free (#5696).
+    from app.services.ipam.holds import active_hold_networks  # noqa: PLC0415
+
+    occupied_strs += await active_hold_networks(db, block.space_id, str(block.network))
 
     # Working free list as live ipaddress networks.
     working: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = [block_net]
