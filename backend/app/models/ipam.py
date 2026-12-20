@@ -1123,7 +1123,14 @@ class IPAddress(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     # Linked DNS record (A/AAAA).
     dns_record_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("dns_record.id", ondelete="SET NULL"), nullable=True
+        UUID(as_uuid=True),
+        ForeignKey(
+            "dns_record.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="fk_ip_address_dns_record",
+        ),
+        nullable=True,
     )
     # DHCP linkage: stored as a string (the DHCP models didn't exist yet when
     # this column landed).
@@ -1269,7 +1276,12 @@ class IPAddress(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
     last_profile_scan_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("nmap_scan.id", ondelete="SET NULL"),
+        ForeignKey(
+            "nmap_scan.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="fk_ip_address_last_profile_scan",
+        ),
         nullable=True,
     )
 
