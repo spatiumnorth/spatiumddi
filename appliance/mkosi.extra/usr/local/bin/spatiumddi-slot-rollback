@@ -87,8 +87,10 @@ case "$TARGET_SLOT" in
     ""|slot_a|slot_b|root_a|root_b|a|b|A|B)  ;;
     *)
         echo "  ERROR: target slot must be empty or one of slot_a/slot_b: $TARGET_SLOT"
-        # Write the failed state before leaving: a refusal that wrote none
-        # left the console and Fleet at "ready" with no word of it (#5724).
+        # Write the failed state before leaving, so the node's own record
+        # says the rollback was refused (#5724). Nothing reports this file to
+        # Fleet yet: the API only ever writes slot_a / slot_b here, so only a
+        # hand-written trigger can reach this branch.
         atomic_write "${TRIGGER}.state" "failed $(date -Iseconds)" || true
         mv -T "$TRIGGER" "${TRIGGER}.failed.$(date +%s)"
         exit 1
