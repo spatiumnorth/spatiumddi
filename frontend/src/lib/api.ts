@@ -7717,7 +7717,12 @@ export const dnsApi = {
   listScheduledChanges: (
     groupId: string,
     zoneId: string,
-    params?: { state?: string; page?: number; page_size?: number },
+    params?: {
+      state?: string;
+      newest_first?: boolean;
+      page?: number;
+      page_size?: number;
+    },
   ) =>
     api
       .get<DNSScheduledChangePage>(

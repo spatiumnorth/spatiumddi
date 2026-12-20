@@ -528,6 +528,62 @@ async def test_list_paginates_and_filters(client: AsyncClient, db_session: Async
     ).status_code == 422
 
 
+async def test_list_newest_first(client: AsyncClient, db_session: AsyncSession) -> None:
+    """``newest_first`` reverses the order, so a panel can read the latest finished ones (#5699)."""
+    user = await _user(db_session)
+    zone = await _zone(db_session)
+    await db_session.commit()
+    for i in range(3):
+        r = await _schedule(
+            client,
+            zone,
+            user,
+            action="create",
+            record={**CREATE, "name": f"n{i}"},
+            scheduled_at=_when(10 + i),
+        )
+        assert r.status_code == 201
+    asc = (await client.get(_base(zone), headers=_hdr(user))).json()["items"]
+    desc = (
+        await client.get(_base(zone), headers=_hdr(user), params={"newest_first": "true"})
+    ).json()["items"]
+    assert [c["id"] for c in desc] == [c["id"] for c in reversed(asc)]
+
+
+async def test_list_orders_ties_by_id(client: AsyncClient, db_session: AsyncSession) -> None:
+    """Changes at the same instant keep a stable order, so paging never repeats a row (#5699)."""
+    user = await _user(db_session)
+    zone = await _zone(db_session)
+    await db_session.commit()
+    when = _when(10)
+    for i in range(4):
+        r = await _schedule(
+            client,
+            zone,
+            user,
+            action="create",
+            record={**CREATE, "name": f"t{i}"},
+            scheduled_at=when,
+        )
+        assert r.status_code == 201
+    orders: dict[str, list[str]] = {}
+    for flag in ("false", "true"):
+        seen: list[str] = []
+        for page in range(1, 5):
+            body = (
+                await client.get(
+                    _base(zone),
+                    headers=_hdr(user),
+                    params={"newest_first": flag, "page_size": 1, "page": page},
+                )
+            ).json()
+            seen += [c["id"] for c in body["items"]]
+        assert len(set(seen)) == 4
+        orders[flag] = seen
+    # Ties follow the run order (#5921), and newest-first is its exact reverse.
+    assert orders["true"] == list(reversed(orders["false"]))
+
+
 # ── execution ───────────────────────────────────────────────────────────────
 
 
