@@ -8582,7 +8582,7 @@ def _frrk8s_external_hold(row: Appliance) -> bool:
     # committed reboots into the durable default: keep the values that slot
     # wrote until the trial is committed, so it finds ones it accepts.
     durable = row.durable_default
-    if durable and row.current_slot and durable != row.current_slot:
+    if durable in ("slot_a", "slot_b") and row.current_slot and durable != row.current_slot:
         if release_lacks_frrk8s_external(
             row.slot_a_version if durable == "slot_a" else row.slot_b_version
         ):

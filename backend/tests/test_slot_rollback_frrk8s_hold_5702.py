@@ -248,6 +248,11 @@ def test_the_heartbeat_holds_for_a_scheduled_older_image_and_a_trial() -> None:
     assert _frrk8s_external_hold(_row(durable_default="slot_a")) is True
     # Trial whose fallback knows the key: nothing to hold.
     assert _frrk8s_external_hold(_row(durable_default="slot_a", slot_a_version="1.1.0")) is False
+    # Committed: grub's default is the running slot. Unknown state never holds.
+    assert _frrk8s_external_hold(_row(durable_default="slot_b")) is False
+    assert _frrk8s_external_hold(_row(durable_default=None)) is False
+    assert _frrk8s_external_hold(_row(durable_default="slot_a", slot_a_version=None)) is False
+    assert _frrk8s_external_hold(_row(durable_default="bogus")) is False
 
 
 @pytest.mark.asyncio

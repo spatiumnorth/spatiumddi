@@ -3765,7 +3765,9 @@ Two other ways back to 1.0.3 are held the same way (#5708): Fleet's
 scheduled, so the VIP rides on MetalLB's own speaker through the download
 too), and an upgrade trial that is not committed and reverts on the next
 reboot (held until the slot is committed). The same IPv4 / IPv6 caveat
-applies. If a trial keeps failing to commit, the next reboot goes back to
+applies: while the trial runs, an IPv4 VIP rides MetalLB's own speaker and an
+IPv6 VIP is not announced, until the slot is committed and `external: true`
+is written. If a trial keeps failing to commit, the next reboot goes back to
 1.0.3 and 1.1.0 is a trial boot again: once it is up and healthy,
 **Approve trial** in Fleet keeps the slot and lets BGP mode take over.
 
