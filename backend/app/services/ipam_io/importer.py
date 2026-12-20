@@ -36,6 +36,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.agent_wake import collect_wake
 from app.core.dns_names import validate_fqdn, validate_hostname
 from app.models.audit import AuditLog
+from app.models.dns import DNSZone
 from app.models.ipam import (
     IP_STATUSES,
     CustomFieldDefinition,
@@ -1050,6 +1051,60 @@ def _row_address_fields(
     return canonical, fields, None
 
 
+async def _subnet_zone_names(db: AsyncSession, subnet: Subnet) -> dict[str, uuid.UUID]:
+    """Lower-cased name -> id of every forward zone the subnet may publish into.
+
+    The effective primary zone and the additional zones (#5671): the zones an
+    address allocated by hand on this subnet can be named in.
+    """
+    from app.api.v1.ipam.router import _resolve_effective_dns
+
+    _, zone_id, extra = await _resolve_effective_dns(db, subnet)
+    ids: list[uuid.UUID] = []
+    for raw in [zone_id, *extra]:
+        if raw:
+            try:
+                ids.append(uuid.UUID(str(raw)))
+            except ValueError:
+                continue
+    out: dict[str, uuid.UUID] = {}
+    if ids:
+        result = await db.execute(
+            select(DNSZone).where(DNSZone.id.in_(ids), DNSZone.deleted_at.is_(None))
+        )
+        for z in result.scalars().all():
+            out[z.name.rstrip(".").lower()] = z.id
+    return out
+
+
+def _fqdn_zone(
+    row: dict[str, Any], hostname: str | None, zones: dict[str, uuid.UUID]
+) -> tuple[uuid.UUID | None, str | None]:
+    """Zone the row's ``fqdn`` column names, as ``(zone_id, refusal)`` (#5671).
+
+    The export writes ``fqdn``; reading it back lets a row the import creates
+    return to the additional zone it lived in instead of the subnet's primary.
+    A file without the column, a blank cell, or an fqdn that is not
+    ``<hostname>.<zone>`` leaves the zone to the subnet. A zone the subnet does
+    not offer refuses the row.
+    """
+    fqdn = row.get("fqdn")
+    if not hostname or not isinstance(fqdn, str) or not fqdn.strip():
+        return None, None
+    prefix = hostname.strip().lower() + "."
+    name = fqdn.strip().rstrip(".").lower()
+    if not name.startswith(prefix) or len(name) == len(prefix):
+        return None, None
+    zone_name = name[len(prefix) :]
+    zone_id = zones.get(zone_name)
+    if zone_id is None:
+        return None, (
+            f"fqdn {fqdn.strip()!r} is in zone {zone_name!r}, which is not a DNS zone "
+            "this subnet publishes into (its primary or an additional zone)"
+        )
+    return zone_id, None
+
+
 async def preview_address_import(
     db: AsyncSession,
     payload: ParsedPayload,
@@ -1159,6 +1214,7 @@ async def preview_address_import(
             )
         }
 
+    zone_names = await _subnet_zone_names(db, subnet)
     seen: set[str] = set()
     for row in payload.addresses:
         canonical, fields, err = _row_address_fields(row)
@@ -1224,6 +1280,12 @@ async def preview_address_import(
             if boundary is not None:
                 preview.errors.append(
                     DiffRow(kind="address", action="error", network=canonical, reason=boundary)
+                )
+                continue
+            _, zone_err = _fqdn_zone(row, fields.get("hostname"), zone_names)
+            if zone_err is not None:
+                preview.errors.append(
+                    DiffRow(kind="address", action="error", network=canonical, reason=zone_err)
                 )
                 continue
             create_details: dict[str, Any] = {"fields": fields}
@@ -1374,6 +1436,7 @@ async def commit_address_import(
 
     subnet_net = ipaddress.ip_network(str(subnet.network), strict=False)
     existing = await _load_existing_addresses(db, subnet.id)
+    zone_names = await _subnet_zone_names(db, subnet)
 
     # Pre-flight: fail-strategy bails out before mutating anything. A
     # permission-blocked row (#103 delegation gate) is skipped from the
@@ -1519,6 +1582,10 @@ async def commit_address_import(
         if boundary is not None:
             result_obj.errors.append(boundary)
             continue
+        row_zone_id, zone_err = _fqdn_zone(row, fields.get("hostname"), zone_names)
+        if zone_err is not None:
+            result_obj.errors.append(f"{canonical}: {zone_err}")
+            continue
         ip_status = fields.get("status") or "allocated"
         new_ip = IPAddress(
             subnet_id=subnet.id,
@@ -1555,7 +1622,12 @@ async def commit_address_import(
                     canonical,
                     new_ip,
                     await _sync_dns_record(
-                        db, new_ip, subnet, action="create", refusal_user=current_user
+                        db,
+                        new_ip,
+                        subnet,
+                        zone_id=row_zone_id,
+                        action="create",
+                        refusal_user=current_user,
                     ),
                 )
             except Exception as exc:  # noqa: BLE001

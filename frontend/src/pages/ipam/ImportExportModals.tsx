@@ -586,7 +586,9 @@ export function AddressImportModal({
                   <strong>address</strong> (or <strong>ip</strong>) is required;{" "}
                   <strong>tags</strong> is a JSON object such as{" "}
                   {'{"role":"printer"}'}; anything else is optional.
-                  Unrecognised columns become custom fields. All rows must fall
+                  Unrecognised columns become custom fields. An{" "}
+                  <strong>fqdn</strong> column picks the DNS zone of a new
+                  address (one of the subnet&apos;s zones). All rows must fall
                   within {subnet.network}.
                 </p>
               </div>
