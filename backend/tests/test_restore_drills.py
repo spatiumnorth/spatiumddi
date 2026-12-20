@@ -1244,6 +1244,38 @@ async def test_reaper_still_drops_an_old_timestamped_orphan() -> None:
 
 
 @pytest.mark.asyncio
+async def test_reaper_does_not_report_a_database_whose_drop_failed(monkeypatch) -> None:
+    """A DROP the server refuses leaves the database in place; the sweep
+    must not list it as reaped (#5920), and a later sweep collects it."""
+    import time
+
+    from app.config import settings
+    from app.services.backup import drill as drill_mod
+    from app.services.backup.drill import DrillError, _create_scratch_db, reap_orphaned_scratch_dbs
+
+    live_url = str(settings.database_url)
+    stamp = int(time.time()) - drill_mod._REAP_GRACE_SECONDS - 60
+    old = f"spatiumddi_drill_{stamp}_{uuid.uuid4().hex[:8]}"
+    await _create_scratch_db(old, live_db_url=live_url)
+    real_sql = drill_mod._run_maintenance_sql
+
+    async def _refuse_drop(sql: str, **kw: Any) -> Any:
+        if sql.startswith("DROP DATABASE") and old in sql:
+            raise DrillError("permission denied")
+        return await real_sql(sql, **kw)
+
+    try:
+        monkeypatch.setattr(drill_mod, "_run_maintenance_sql", _refuse_drop)
+        reaped = await reap_orphaned_scratch_dbs(live_db_url=live_url)
+        assert old not in reaped
+        assert await _db_exists(old, live_db_url=live_url)
+        monkeypatch.undo()
+        assert await _reaped(old, live_db_url=live_url)
+    finally:
+        await _REAL_DROP(old, live_db_url=live_url)
+
+
+@pytest.mark.asyncio
 async def test_drill_drops_its_scratch_db_while_the_keeper_is_attached(monkeypatch) -> None:
     """The drill's own DROP must go out while its keeper still holds a
     backend, so the database is never backend-less for a reaper tick to
