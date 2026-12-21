@@ -130,6 +130,13 @@
 #                      ``dnsBind9.memory`` (sized from node RAM by the
 #                      supervisor, #2223) and an explicit memory in
 #                      ``dnsBind9.resources`` wins over it.
+#   api-drain        - every render, plus --require passes over the appliance
+#                      renders at one replica and at three, and negative
+#                      controls: the api Deployment's tls-proxy and api
+#                      containers sleep in preStop until the pod's endpoint
+#                      has left every node, the proxy first, and the grace
+#                      counts the api's sleep (#5763). Each api pod stop
+#                      failed page loads (the boot gate's 503) for 2 to 7 s.
 #
 # Runs anywhere helm + kubeconform + python3 (with PyYAML) are on PATH; the
 # CI job and ``make charts-lint`` both call it. Rendered manifests are left
@@ -247,6 +254,9 @@ render() { # name chart [helm --set args...]
     # #2317 / #2132 — CNPG WAL bounded at half its volume; the supervisor may
     # re-clone a stuck instance.
     python3 "$ROOT/.github/scripts/chart-cnpg-recovery.py" "$file" \
+        || failures=$((failures + 1))
+    # #5763: an api pod keeps answering until its endpoint has left every node.
+    python3 "$ROOT/.github/scripts/chart-api-drain.py" "$file" \
         || failures=$((failures + 1))
     # #590 / #1541 — required anti-affinity with a surge-first rollout
     # wedges once replicas == nodes.
@@ -2281,6 +2291,26 @@ for neg in "s/^\( *\)key: SPATIUM_AGENT_KEY$/&\n\1optional: true/" \
     sed "$neg" "$OUT/umbrella-shared-env.yaml" > "$OUT/neg-agent-keys.yaml"
     if python3 "$ROOT/.github/scripts/chart-agent-keys.py" "$OUT/neg-agent-keys.yaml" >/dev/null 2>&1; then
         echo "   FAIL: chart-agent-keys.py accepted a render altered by: $neg" >&2
+        failures=$((failures + 1))
+    else
+        echo "   ok: refused a render altered by: $neg"
+    fi
+done
+
+# #5763: dedicated passes. The appliance's api renders at one replica and at
+# three must both drain (the pod template does not change with the node count),
+# and a render whose api has no preStop, whose tls-proxy sleeps as long as the
+# api, or whose grace does not count the api's sleep must be refused.
+echo "── api drain at 1 and 3 replicas (umbrella, #5763)"
+python3 "$ROOT/.github/scripts/chart-api-drain.py" --require \
+    "$OUT/umbrella-appliance-cp-1.yaml" "$OUT/umbrella-appliance-cp-3.yaml" \
+    || failures=$((failures + 1))
+for neg in 's/command: \["sleep", "7"\]/command: ["true"]/' \
+           's/command: \["sleep", "5"\]/command: ["sleep", "7"]/' \
+           's/terminationGracePeriodSeconds: 35$/terminationGracePeriodSeconds: 30/'; do
+    sed "$neg" "$OUT/umbrella-appliance-cp-3.yaml" > "$OUT/neg-api-drain.yaml"
+    if python3 "$ROOT/.github/scripts/chart-api-drain.py" "$OUT/neg-api-drain.yaml" >/dev/null 2>&1; then
+        echo "   FAIL: chart-api-drain.py accepted a render altered by: $neg" >&2
         failures=$((failures + 1))
     else
         echo "   ok: refused a render altered by: $neg"

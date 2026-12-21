@@ -53,7 +53,9 @@ spec:
       {{- end }}
       # #2944 — the image's uvicorn runs --timeout-graceful-shutdown 20, below
       # this, so lifespan shutdown (engine dispose) runs before the SIGKILL.
-      terminationGracePeriodSeconds: 30
+      # #5763: the grace counts the api's 7 s preStop sleep (below) too:
+      # 7 + 20 leaves 8 s for lifespan shutdown (chart-api-drain.py).
+      terminationGracePeriodSeconds: 35
       {{- if .Values.api.serviceAccount.enabled }}
       # Phase 11 wave 4 (#183) — the api uses kubeapi for two things
       # on the appliance: (1) Updating the spatium-appliance-tls
@@ -183,6 +185,18 @@ spec:
             timeoutSeconds: {{ .timeoutSeconds }}
             failureThreshold: {{ .failureThreshold }}
           {{- end }}
+          # #5763: keep answering while the pod's endpoint leaves every node.
+          # On SIGTERM uvicorn closes its listener at once, but the Service
+          # sends new connections here until the endpoint's removal reaches
+          # each node's rules: the web UI's boot gate (auth_request to
+          # /health/live) turned each refusal into the 503 "starting" page.
+          # 7 s, after the tls-proxy's 5 s, so a request the proxy took before
+          # it stopped still finds the api listening. At every replica count,
+          # so the pod template never changes with the node count.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "7"]
           resources:
             {{- toYaml .Values.api.resources | nindent 12 }}
           {{- if or .Values.api.applianceHostMounts.enabled $kubeletCA.enabled }}
@@ -295,6 +309,14 @@ spec:
               port: https
             periodSeconds: 5
             timeoutSeconds: 3
+          # #5763: nginx closes its listener the moment it is told to stop;
+          # sleep until the endpoint has left every node, then stop (the
+          # image's SIGQUIT: in-flight requests finish). 5 s, before the api
+          # container's 7 s, which answers what this proxy has taken.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "5"]
           resources:
             {{- toYaml $tlsListener.resources | nindent 12 }}
         {{- end }}
