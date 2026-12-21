@@ -24,7 +24,10 @@ release-body-friendly version on stdout that:
    ``### 🚀 Highlights`` heading so it's visually distinct from the
    detail bullets below. A ``#`` / ``##`` banner above the summary
    (a "don't roll back" warning) does not stop that.
-5. Condenses the result when it is over ``--max-chars`` (default
+5. Replaces a bullet's ``Screenshot: <id>`` marker (or its folded
+   ``<!-- screenshot: <id> -->`` form, #5623) with an image, when ``--screenshots-tag``
+   is given and the PNG exists in the tree; otherwise the marker is dropped.
+6. Condenses the result when it is over ``--max-chars`` (default
    100,000; GitHub refuses a release body over 125,000): each entry
    is cut to its bold headline, Migrations and Breaking stay whole,
    and a note links ``--full-notes-url`` for the full text.
@@ -41,8 +44,15 @@ Usage::
 
 from __future__ import annotations
 
+import argparse
+import pathlib
 import re
 import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import release_screenshots as shots  # noqa: E402
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 # ── Section heading rewrites ─────────────────────────────────────────
 # Mirror Keep-a-Changelog's vocabulary (Added / Changed / Fixed /
@@ -71,6 +81,16 @@ def _is_list_item(line: str) -> bool:
     if stripped.startswith(("- ", "* ")):
         return True
     return bool(re.match(r"\d+\.\s", stripped))
+
+
+def _marker(line: str):
+    """The screenshot marker on an indented LINE, else None (malformed counts as none)."""
+    if not line.startswith((" ", "\t")):
+        return None
+    try:
+        return shots.parse_marker(line)
+    except ValueError:
+        return None
 
 
 def _is_blockquote(line: str) -> bool:
@@ -116,14 +136,51 @@ def _rewrite_heading(line: str) -> str:
     return f"{hashes} {emoji} {title}"
 
 
-def transform(text: str) -> str:
-    """Apply the full transform to a CHANGELOG section body."""
+def _bullet_title(bullet: str) -> str:
+    """Alt text for a bullet's screenshot: its bold lead, else its first words."""
+    m = _HEADLINE.match(bullet)
+    title = m.group(1).strip("*") if m else bullet[2:62]
+    return re.sub(r"[\[\]]", "", title).strip().rstrip(".")
+
+
+def screenshot_images(tag: str, repo: str, root: pathlib.Path = _REPO_ROOT):
+    """A ``transform`` image callback for the release TAG (#5623).
+
+    ``image(id, title)`` returns markdown for ``docs/assets/screenshots/releases/
+    <version>/<id>.png`` when that file is in ROOT (the tree at the tag), else None
+    after a ``::warning::``. ``<version>`` is TAG, or TAG without its pre-release
+    suffix, so ``1.1.0-rc.2`` finds the ``1.1.0`` directory.
+    """
+    dirs = [tag, re.split(r"-(?=rc|beta|alpha|soak)", tag)[0]]
+
+    def image(sid: str, title: str) -> str | None:
+        for d in dict.fromkeys(dirs):
+            rel = f"docs/assets/screenshots/releases/{d}/{sid}.png"
+            if (root / rel).is_file():
+                url = f"https://raw.githubusercontent.com/{repo}/{tag}/{rel}"
+                return f"![{title}]({url})"
+        print(
+            f"::warning::release-note screenshot '{sid}' has no PNG under "
+            f"docs/assets/screenshots/releases/{dirs[-1]}/; the note ships without it",
+            file=sys.stderr,
+        )
+        return None
+
+    return image
+
+
+def transform(text: str, image=None) -> str:
+    """Apply the full transform to a CHANGELOG section body.
+
+    IMAGE, if given, is ``image(id, title) -> markdown | None``; it renders a
+    bullet's screenshot marker. Without it markers are dropped."""
     lines = text.splitlines()
     out: list[str] = []
     para: list[str] = []
     in_fence = False
     in_list_item = False  # last non-blank line was a bullet or its continuation
     current_list_buf: list[str] = []
+    shot_ids: list[str] = []
     summary_emitted = False
     saw_section_heading = False
 
@@ -176,8 +233,14 @@ def transform(text: str) -> str:
     def flush_list_item() -> None:
         nonlocal in_list_item
         if current_list_buf:
-            out.append(_join(current_list_buf))
+            bullet = _join(current_list_buf)
+            out.append(bullet)
+            for sid in shot_ids:
+                md = image(sid, _bullet_title(bullet)) if image else None
+                if md:
+                    out.extend(["", f"  {md}"])
             current_list_buf.clear()
+        shot_ids.clear()
         in_list_item = False
 
     for raw in lines:
@@ -211,6 +274,15 @@ def transform(text: str) -> str:
             if _heading_level(line) >= 3:
                 saw_section_heading = True
             continue
+
+        if in_list_item and not _is_list_item(line):
+            marker = _marker(line)
+            if marker is not None:
+                # Consumed here, whether or not it becomes an image: it is
+                # an instruction to this script, never text for the reader.
+                if marker.id != shots.NONE:
+                    shot_ids.append(marker.id)
+                continue
 
         if _is_list_item(line):
             flush_para()
@@ -329,8 +401,6 @@ def condense(text: str, max_chars: int, full_notes_url: str | None = None) -> st
 
 
 def main(argv: list[str] | None = None) -> None:
-    import argparse
-
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
         "--max-chars",
@@ -343,8 +413,23 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         help="where the full notes are, linked from condensed notes",
     )
+    parser.add_argument(
+        "--screenshots-tag",
+        default=None,
+        help="render screenshot markers as images from docs/assets/screenshots/releases/ "
+        "at this release tag (#5623); without it markers are dropped",
+    )
+    parser.add_argument(
+        "--repo", default="spatiumnorth/spatiumddi", help="owner/name for image URLs"
+    )
+    parser.add_argument("--root", type=pathlib.Path, default=_REPO_ROOT, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    notes = transform(sys.stdin.read())
+    image = (
+        screenshot_images(args.screenshots_tag, args.repo, args.root)
+        if args.screenshots_tag
+        else None
+    )
+    notes = transform(sys.stdin.read(), image)
     if args.max_chars and len(notes) > args.max_chars:
         condensed = condense(notes, args.max_chars, args.full_notes_url)
         print(

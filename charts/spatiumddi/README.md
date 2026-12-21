@@ -386,6 +386,11 @@ subcharts verbatim — any option those charts accept works here. See:
 | `dnsAgents.enabled` | `false` |  |
 | `dnsAgents.image.repository` | `ghcr.io/spatiumnorth/dns-bind9` | Default image (BIND9 flavor) |
 | `dnsAgents.flavors.powerdns.repository` | `ghcr.io/spatiumnorth/dns-powerdns` | Per-flavor image override (issue #127) |
+| `dnsAgents.readinessProbe` / `livenessProbe` / `startupProbe` | exec `spatium-dns-ready ready` / tcp :53 / exec `spatium-dns-ready startup` | #5596: startup (strict) and readiness (lenient: any reply but SERVFAIL / REFUSED, so a runtime RPZ reload does not flip it) need the agent's `.ready` marker (this boot's first apply; BIND9 also waits for the RPZ policy zones) AND a correct reply from the daemon. Each takes `periodSeconds` / `failureThreshold` / `timeoutSeconds` (liveness also `initialDelaySeconds`), per server under `servers[].<probe>` |
+| `dnsAgents.preStopSleepSeconds` | `25` | #5596: sleep before SIGTERM while Service endpoint removal propagates; `0` disables. Sized for MetalLB BGP (route withdrawal measured at about 20 s): slower BGP convergence needs more, L2 mode far less. Per server: `servers[].preStopSleepSeconds` |
+| `dnsAgents.terminationGracePeriodSeconds` | `60` | #5596: hard cap on shutdown. On SIGTERM the agent exits at once without stopping the daemon, which keeps answering until the container is torn down. Per server too |
+| `dnsAgents.minReadySeconds` | `15` | #5596: a rolling update holds on each new pod this long before replacing the next. Per server too |
+| `dnsAgents.servers[].resources` (CPU) | requests 100m, limit 500m | #5596: with a large RPZ a low CPU limit stalls named during RPZ updates (300m: freezes of 4-27 s; 1 CPU: none). Give DNS agents at least 1 CPU, or no CPU limit |
 | `dnsAgents.flavors.technitium.repository` | `ghcr.io/spatiumnorth/dns-technitium` | Per-flavor image override |
 | `dnsAgents.agentKey.existingSecret` | `""` | Carries `DNS_AGENT_KEY` (shared between flavors). Unset (and no `value`) = the chart generates `<fullname>-agent-keys` once and keeps it across upgrades (#4648); the api and worker always get the key, so appliance agent nodes can join with no in-cluster agents |
 | `dnsAgents.prefixWithFullname` | `false` | #3209 — name the StatefulSet and Services `<fullname>-dns-<flavor>-<name>` instead of `dns-<flavor>-<name>`. Flipping it on a live install recreates the StatefulSet with new PVCs; see [upgrade note](#agent-object-names-3209) |
@@ -394,6 +399,7 @@ subcharts verbatim — any option those charts accept works here. See:
 | `dhcpAgents.enabled` | `false` |  |
 | `dhcpAgents.image.repository` | `ghcr.io/spatiumnorth/dhcp-kea` |  |
 | `dhcpAgents.agentKey.existingSecret` | `""` | Carries `SPATIUM_AGENT_KEY`; unset = chart-generated, as for `dnsAgents.agentKey.existingSecret` (#4648) |
+| `lookingGlass.agentKey.existingSecret` / `.value` | `""` | The looking-glass collector key (`LG_AGENT_KEY`), read by the api from a Secret: an operator Secret carrying key `LG_AGENT_KEY`, or the `<fullname>-lg-agent-key` Secret the chart renders from `value`. Unset renders nothing; an `LG_AGENT_KEY` already in `api.env` still works |
 | `dhcpAgents.prefixWithFullname` | `false` | #3209 — as `dnsAgents.prefixWithFullname`, for the DHCP StatefulSet and Services |
 | `dhcpAgents.upgradeUnstickPods` | `true` | #3907 — a `pre-upgrade` hook deletes a DHCP agent StatefulSet (PVCs kept) holding a pod that is Running but not Ready for 2+ minutes, so Helm recreates it from the new template (needed coming from `2026.10.02-1` or older). Ready pods are never touched; `false` turns the hook off |
 | `dhcpAgents.storageClass` | `""` | #3206 — StorageClass of both claims; per server: `servers[].storageClass`. Setting it on an existing install needs a one-off step: [see below](#adopting-storageclass-on-an-existing-install) |

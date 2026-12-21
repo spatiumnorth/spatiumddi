@@ -515,3 +515,40 @@ describe("a platform-driven rule type (#2748)", () => {
     ).toBeNull();
   });
 });
+
+describe("DISCOVER-flood rule with no watch behind it (#5704)", () => {
+  afterEach(cleanup);
+
+  const watch = (warning: string | null) => ({
+    running_servers: [],
+    failed_servers: [],
+    kea_servers: 1,
+    agentless_servers: 0,
+    warning,
+  });
+
+  it("says so in the dialog when the rule is enabled and nothing watches", async () => {
+    mount(
+      rule({
+        enabled: true,
+        rule_type: "subnet_utilization",
+        discover_watch: watch(
+          "No Kea DHCP agent reports its DISCOVER watch running.",
+        ),
+      }),
+    );
+    expect(
+      await screen.findByText(/No Kea DHCP agent reports its DISCOVER watch/),
+    ).toBeTruthy();
+  });
+
+  it("stays quiet when a watch is running or the rule is off", async () => {
+    mount(rule({ enabled: true, discover_watch: watch(null) }));
+    await screen.findByText(/Name/i);
+    expect(screen.queryByRole("alert")).toBeNull();
+    cleanup();
+    mount(rule({ enabled: false, discover_watch: watch("nothing watches") }));
+    await screen.findByText(/Name/i);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+});

@@ -54,6 +54,10 @@ import { copyToClipboard } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import { DNSThreatTab } from "./logs/DNSThreatTab";
 import {
+  analyticsFilterParams,
+  describeAnalyticsFilters,
+} from "./logs/analyticsFilters";
+import {
   ActionFooter,
   BlockedByLine,
   ClientPanel,
@@ -1303,6 +1307,11 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
   );
   const [view, setView] = useState<string>("");
   const [rcode, setRcode] = useState<string>("");
+  // Off = the strip covers the whole window, as it always did (#4072).
+  const [followFilters, setFollowFilters] = useSessionState<boolean>(
+    "logs-dns-analytics-follow-filters",
+    false,
+  );
   const [answerSource, setAnswerSource] = useState<string>("");
 
   const scope = selection ? selectionToScope(selection) : {};
@@ -1344,14 +1353,31 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
     retry: false,
   });
 
-  // Analytics rollups — keyed off (server_id, since) only so per-keystroke
-  // filter changes (qtype / client_ip / q) don't refetch the entire summary.
+  // Analytics rollups. With "follow filters" off the key is (scope, since)
+  // only, so filter changes don't refetch the whole summary; with it on the
+  // filters join the key, and the free-text ones are debounced because each
+  // change re-runs five aggregations (#4072).
+  const debouncedQ = useDebouncedValue(q);
+  const analyticsFilters = analyticsFilterParams(followFilters, {
+    q: debouncedQ,
+    qtype,
+    client_ip: debouncedClientIp,
+    view,
+    rcode,
+    answer_source: answerSource,
+  });
   const analyticsQuery = useQuery({
-    queryKey: ["logs-dns-queries-analytics", selection, sinceIso],
+    queryKey: [
+      "logs-dns-queries-analytics",
+      selection,
+      sinceIso,
+      analyticsFilters,
+    ],
     queryFn: () =>
       logsApi.dnsQueryAnalytics({
         ...scope,
         since: sinceIso,
+        ...analyticsFilters,
         limit: 10,
       }),
     enabled,
@@ -1378,10 +1404,7 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
   );
   const events = dnsQueriesQuery.data?.events ?? [];
   const showServer = coversManyServers(dnsQueriesQuery.data);
-  const selectedHost = useMemo(
-    () => selectionHost(selection, sources),
-    [selection, sources],
-  );
+  const selectedHost = selectionHost(selection, sources);
 
   if (sources.length === 0) {
     return <EmptyAgentTab kind="DNS" drivers="bind9 / powerdns" />;
@@ -1473,7 +1496,8 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
                 handOffFocusOnRemove(e.currentTarget);
                 setSince("");
               }}
-              title="Clear"
+              title="Clear the Since time so the log is no longer cut off at that point."
+              aria-label="Clear"
               className="rounded p-0.5 text-muted-foreground hover:text-foreground"
             >
               <XCircle className="h-3.5 w-3.5" />
@@ -1537,6 +1561,9 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
       <DNSQueryAnalyticsStrip
         analytics={analyticsQuery.data ?? null}
         loading={analyticsQuery.isFetching}
+        followFilters={followFilters}
+        onToggleFollow={setFollowFilters}
+        filterLabel={describeAnalyticsFilters(analyticsFilters)}
         onPickQname={(name) => setQ(name)}
         onPickClient={(ip) => setClientIp(ip)}
         onPickQtype={(t) => setQtype(t)}
@@ -1560,8 +1587,10 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
             <div className="border-b bg-amber-500/10 px-6 py-1 text-[11px] text-amber-600">
               Sampled: this log keeps one query in{" "}
               {Math.max(...events.map((e) => e.sample_rate ?? 1))}. Rows are a
-              sample, not every query. Total, query types and response codes are
-              exact counts; top names and clients are approximate.
+              sample, not every query.{" "}
+              {describeAnalyticsFilters(analyticsFilters)
+                ? "Filtered analytics figures are estimates."
+                : "Total, query types and response codes are exact counts; top names and clients are approximate."}
             </div>
           )}
           <div
@@ -1607,9 +1636,12 @@ export function DNSQueriesTab({ sources }: { sources: AgentLogSource[] }) {
   );
 }
 
-function DNSQueryAnalyticsStrip({
+export function DNSQueryAnalyticsStrip({
   analytics,
   loading,
+  followFilters,
+  onToggleFollow,
+  filterLabel,
   onPickQname,
   onPickClient,
   onPickQtype,
@@ -1618,6 +1650,9 @@ function DNSQueryAnalyticsStrip({
 }: {
   analytics: import("@/lib/api").DNSQueryAnalyticsResponse | null;
   loading: boolean;
+  followFilters: boolean;
+  onToggleFollow: (on: boolean) => void;
+  filterLabel: string;
   onPickQname: (name: string) => void;
   onPickClient: (ip: string) => void;
   onPickQtype: (t: string) => void;
@@ -1650,17 +1685,31 @@ function DNSQueryAnalyticsStrip({
         <span className="text-muted-foreground/70">
           {loading
             ? "computing…"
-            : `${total.toLocaleString()} ${total === 1 ? "query" : "queries"} in window`}
+            : `${filterLabel ? `${filterLabel} · ` : ""}${total.toLocaleString()} ${total === 1 ? "query" : "queries"}${filterLabel ? "" : " in window"}`}
         </span>
         {analytics?.sampled && (
           <span
             className="rounded bg-amber-500/15 px-1.5 py-0.5 normal-case tracking-normal text-amber-600"
-            title="The log keeps one query in N. Total, query-type and response-code panels are the agent's exact counters; top names and clients are approximate (each agent batch reports its heaviest keys); individual rows are a sample."
+            title={
+              filterLabel
+                ? "The log keeps one query in N. The agent's exact counters cannot be filtered, so these figures are estimated from the matching logged rows, each weighted by the queries it stands for."
+                : "The log keeps one query in N. Total, query-type and response-code panels are the agent's exact counters; top names and clients are approximate (each agent batch reports its heaviest keys); individual rows are a sample."
+            }
           >
-            sampled 1 in {analytics.sample_rate ?? 1} · totals exact, top-N
-            approximate
+            sampled 1 in {analytics.sample_rate ?? 1} ·{" "}
+            {filterLabel
+              ? "filtered figures are estimates"
+              : "totals exact, top-N approximate"}
           </span>
         )}
+        <label className="ml-auto flex cursor-pointer items-center gap-1.5 font-normal normal-case tracking-normal">
+          <input
+            type="checkbox"
+            checked={followFilters}
+            onChange={(e) => onToggleFollow(e.target.checked)}
+          />
+          Analytics follow filters
+        </label>
       </div>
       <div className={cn("grid grid-cols-1 gap-3", cols)}>
         <AnalyticsCard
@@ -1952,10 +2001,7 @@ function DHCPActivityTab({ sources }: { sources: AgentLogSource[] }) {
   );
   const events = activityQuery.data?.events ?? [];
   const showServer = coversManyServers(activityQuery.data);
-  const selectedHost = useMemo(
-    () => selectionHost(selection, sources),
-    [selection, sources],
-  );
+  const selectedHost = selectionHost(selection, sources);
 
   if (sources.length === 0) {
     return <EmptyAgentTab kind="DHCP" drivers="kea" />;
@@ -2029,7 +2075,8 @@ function DHCPActivityTab({ sources }: { sources: AgentLogSource[] }) {
                 handOffFocusOnRemove(e.currentTarget);
                 setSince("");
               }}
-              title="Clear"
+              title="Clear the Since time so the log is no longer cut off at that point."
+              aria-label="Clear"
               className="rounded p-0.5 text-muted-foreground hover:text-foreground"
             >
               <XCircle className="h-3.5 w-3.5" />

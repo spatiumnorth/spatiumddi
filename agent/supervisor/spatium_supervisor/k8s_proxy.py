@@ -397,12 +397,27 @@ def _call_local_kubeapi(
         # control plane sets Content-Type + Accept; we add Authorization
         # from the in-cluster service-account token.
         req_headers = dict(headers)
-        if cfg.token and "Authorization" not in req_headers:
-            req_headers["Authorization"] = f"Bearer {cfg.token}"
+        token = k8s_api.current_token()
+        own_auth = "Authorization" not in req_headers
+        if token and own_auth:
+            req_headers["Authorization"] = f"Bearer {token}"
         req_headers.setdefault("Host", cfg.host)
         conn.request(method.upper(), path, body=body, headers=req_headers)
         resp = conn.getresponse()
-        return resp.status, resp.read()
+        status, data = resp.status, resp.read()
+        if status == 401 and own_auth and cfg.in_cluster:
+            # #5587 — rotated projected token: retry once on a new connection.
+            new = k8s_api.rotated_token_after_401(token)
+            if new:
+                req_headers["Authorization"] = f"Bearer {new}"
+                conn.close()
+                conn = http.client.HTTPSConnection(
+                    cfg.host, cfg.port, timeout=15.0, context=ctx
+                )
+                conn.request(method.upper(), path, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                status, data = resp.status, resp.read()
+        return status, data
     except (OSError, socket.timeout, ssl.SSLError) as exc:
         return 502, json.dumps(
             {"error": f"supervisor: kubeapi {method} {path}: {exc}"}

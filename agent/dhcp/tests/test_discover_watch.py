@@ -6,6 +6,7 @@ parser are the logic worth pinning.
 
 from __future__ import annotations
 
+import threading
 from datetime import UTC, datetime
 
 import pytest
@@ -138,8 +139,12 @@ def test_sniffer_loads_the_layers_before_it_opens_its_socket(monkeypatch) -> Non
             seen.update(kw)
 
         def start(self) -> None:
-            pass
+            # A real sniffer's thread outlives start() once its socket is open.
+            self.thread = threading.Thread(target=release.wait, daemon=True)
+            self.thread.start()
 
+    release = threading.Event()
+    monkeypatch.setattr(dw, "SNIFFER_SETTLE_SECONDS", 0.1)
     mod = types.ModuleType("scapy.sendrecv")
     mod.AsyncSniffer = FakeSniffer  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "scapy", types.ModuleType("scapy"))
@@ -153,6 +158,7 @@ def test_sniffer_loads_the_layers_before_it_opens_its_socket(monkeypatch) -> Non
     assert order == ["layers", "sniffer"]
     assert seen["iface"] == ["eth0"]
     assert seen["filter"] == "udp and dst port 67"
+    release.set()
 
 
 def test_load_layers_registers_ethernet_for_a_fresh_interpreter() -> None:
@@ -173,3 +179,82 @@ def test_load_layers_registers_ethernet_for_a_fresh_interpreter() -> None:
         [sys.executable, "-c", code], capture_output=True, text=True, check=True
     ).stdout.split()
     assert out == ["False", "True"]
+
+
+@pytest.mark.parametrize("sport", [68, 67, 40000])
+def test_a_relay_may_forward_from_any_source_port(sport: int) -> None:
+    """RFC 8357: a relay's source port is not 67/68 (#5707).
+
+    Dissected from the wire bytes, as the sniffer does after ``_load_layers``.
+    """
+    from scapy.layers.inet import IP, UDP
+    from scapy.layers.l2 import Ether
+
+    dw._load_layers()
+    wire = bytes(
+        Ether()
+        / IP(src="10.0.5.1", dst="10.0.5.2")
+        / UDP(sport=sport, dport=67)
+        / _pkt(1, "10.0.5.1")
+    )
+    assert parse_discover(Ether(wire)) == ("52:54:00:ab:cd:ef", "10.0.5.1")
+
+
+def _wire(sport: int, payload: bytes, *, v6: bool = False) -> bytes:
+    from scapy.layers.inet import IP, UDP
+    from scapy.layers.inet6 import IPv6
+    from scapy.layers.l2 import Ether
+
+    ip = (
+        IPv6(src="fe80::1", dst="ff02::1:2")
+        if v6
+        else IP(src="10.0.5.1", dst="10.0.5.2")
+    )
+    return bytes(Ether() / ip / UDP(sport=sport, dport=547 if v6 else 67) / payload)
+
+
+def test_non_bootp_garbage_to_port_67_is_ignored() -> None:
+    from scapy.layers.l2 import Ether
+
+    dw._load_layers()
+    for junk in (b"", b"\x00", b"not dhcp at all" * 40, bytes(range(256)) * 2):
+        assert parse_discover(Ether(_wire(40000, junk))) is None
+
+
+def test_dhcpv6_is_not_decoded_as_bootp() -> None:
+    from scapy.layers.dhcp import BOOTP
+    from scapy.layers.l2 import Ether
+
+    dw._load_layers()
+    pkt = Ether(_wire(40000, bytes(_pkt(1, "10.0.5.1")), v6=True))
+    assert not pkt.haslayer(BOOTP)
+    assert parse_discover(pkt) is None
+
+
+def test_binding_is_idempotent_and_shared_with_the_fingerprint_sniffer() -> None:
+    """The fingerprint sniffer opens via scapy_sniff.load_layers, not discover_watch's.
+
+    The relayed DISCOVER is attributed to ``chaddr``, not the relay's Ethernet source.
+    """
+    from scapy.layers.inet import IP, UDP
+    from scapy.layers.l2 import Ether
+
+    from spatium_dhcp_agent.dhcp_fingerprint import parse_dhcp_packet
+    from spatium_dhcp_agent.scapy_sniff import load_layers
+
+    load_layers()
+    load_layers()
+    wire = bytes(
+        Ether(src="02:00:00:00:00:99")
+        / IP(src="10.0.5.1", dst="10.0.5.2")
+        / UDP(sport=40000, dport=67)
+        / _pkt(1, "10.0.5.1")
+    )
+    pkt = Ether(wire)
+    assert pkt[UDP].payload.name == "BOOTP"
+    assert parse_discover(pkt) == ("52:54:00:ab:cd:ef", "10.0.5.1")
+    obs = parse_dhcp_packet(pkt)
+    # _pkt carries no option 55/60, so the fingerprint parser drops it; what
+    # matters is that it is dissected as BOOTP and keyed on chaddr, never on
+    # the relay's source MAC.
+    assert obs is None or obs.mac_address == "52:54:00:ab:cd:ef"

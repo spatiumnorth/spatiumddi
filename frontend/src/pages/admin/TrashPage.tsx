@@ -333,7 +333,7 @@ function purgeScope(entry: TrashEntry): string {
     case "dns_zone":
       return ` All of its DNS records, its DNS pools, its dynamic update ACLs, its DNSSEC keys and its ACME DNS-01 accounts are removed with it. An auto-created reverse zone that still holds another trashed subnet's records cannot be purged on its own: purge those subnets first, or purge or restore the subnet the zone was deleted with.`;
     case "dhcp_scope":
-      return ` Its pools and static assignments are removed with it.`;
+      return ` Its pools and static assignments are removed with it, and so are the addresses its reservations kept through the Trash, with their DNS aliases and the DNS records published for them, their OT devices, BACnet/IP devices and multicast memberships (their DICOM AEs are unlinked). It cannot be purged while an E911 location binding names one of those addresses: remove the binding first.`;
     case "customer":
       return ` Subnets, zones, overlays and other rows that name it are left with no customer. A customer that a service still names cannot be purged until that service is gone.`;
     default:

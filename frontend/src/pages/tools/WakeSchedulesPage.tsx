@@ -796,7 +796,12 @@ function ScheduleRow({
       </td>
       <td className="px-3 py-2">
         <div className="flex shrink-0 items-center justify-end gap-1">
-          <IconBtn label="Run now" onClick={onRunNow} {...writeGate}>
+          <IconBtn
+            label="Run now"
+            title="Sends magic packets to every matching host now, ignoring the holiday gate. Asks you to confirm."
+            onClick={onRunNow}
+            {...writeGate}
+          >
             <Play className="h-4 w-4" />
           </IconBtn>
           <IconBtn label="Edit" onClick={onEdit} {...writeGate}>

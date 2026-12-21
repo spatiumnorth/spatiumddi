@@ -272,6 +272,33 @@ async def test_analytics_read_exact_counters_not_the_sample(
     assert {e["sample_weight"] for e in rows.json()["events"]} == {100}
 
 
+async def test_filtered_analytics_on_a_sampled_log_sum_weights(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#4072 filters cannot narrow the counters, so they are not mixed in."""
+    server = await _server(db_session)
+    await _ingest(
+        db_session,
+        server,
+        lines=[_q(1, "a.example.test"), _q(2, "b.example.test")],
+        sample_rate=100,
+        counters={"total": 10_000, "name": {"a.example.test": 7000, "b.example.test": 3000}},
+    )
+    await db_session.commit()
+    h = await _token(db_session, None)
+    r = await client.post(
+        "/api/v1/logs/dns-queries/analytics",
+        json={"server_id": str(server.id), "q": "a.example"},
+        headers=h,
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["sampled"] is True and body["sample_rate"] == 100
+    assert body["total_queries"] == 100
+    assert body["top_qnames"] == [{"key": "a.example.test", "count": 100}]
+    assert body["rcode_distribution"] == [{"key": "UNKNOWN", "count": 100}]
+
+
 async def test_unsampled_analytics_are_unchanged(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:

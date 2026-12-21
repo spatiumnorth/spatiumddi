@@ -1,0 +1,3 @@
+### Fixed
+
+- A read that fails is now said instead of drawn as an empty or loading state in seven more places: an IP block's Holds panel (no longer "No CIDR in this block is held"), Populate from DNS's zone list, a network device's Interfaces, ARP, FDB and Neighbours tabs (no more LLDP advice for a read that never answered), the webhook dialog's Event types (no more "0 of 0 selected", and Create is held rather than subscribing to every event), the Appliance Fleet SNMP, NTP, Syslog, SSH, APT, LLDP and DNS Resolver sections (no more endless "Loading…"), and an audit-forward target's DNS / DHCP server group and server filter lists (#5654).

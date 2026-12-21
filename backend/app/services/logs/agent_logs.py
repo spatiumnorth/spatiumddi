@@ -252,6 +252,53 @@ def _answer_source_clause(answer_source: str) -> Any:
     return DNSQueryLogEntry.answer_source == wanted
 
 
+def _dns_query_filters(
+    *,
+    since: datetime | None,
+    until: datetime | None,
+    q: str | None = None,
+    qname_contains: str | None = None,
+    qtype: str | None = None,
+    client_ip: str | None = None,
+    view: str | None = None,
+    rcode: str | None = None,
+    answer_source: str | None = None,
+) -> list[Any]:
+    """WHERE clauses shared by the grid and the analytics rollups (#4072), so
+    "analytics follow filters" can never disagree with the rows it summarises.
+
+    ``q`` matches the qname or the raw line (the UI search box);
+    ``qname_contains`` matches the qname only (the copilot's argument).
+    Both are substring matches with LIKE metacharacters neutralised.
+    """
+    out: list[Any] = []
+    if since is not None:
+        out.append(DNSQueryLogEntry.ts >= since)
+    if until is not None:
+        out.append(DNSQueryLogEntry.ts <= until)
+    if qtype:
+        out.append(DNSQueryLogEntry.qtype == qtype.strip().upper())
+    if client_ip:
+        out.append(ip_filter_clause(DNSQueryLogEntry.client_ip, client_ip, field="client_ip"))
+    if view:
+        out.append(DNSQueryLogEntry.view == view)
+    if rcode:
+        out.append(_rcode_clause(rcode))
+    if answer_source:
+        out.append(_answer_source_clause(answer_source))
+    if qname_contains:
+        out.append(DNSQueryLogEntry.qname.ilike(like_pattern(qname_contains.strip()), escape="\\"))
+    if q:
+        like = like_pattern(q.strip())
+        # qname is the common search; raw catches a fragment the operator
+        # remembers from the daemon's own output that did not parse.
+        out.append(
+            DNSQueryLogEntry.qname.ilike(like, escape="\\")
+            | DNSQueryLogEntry.raw.ilike(like, escape="\\")
+        )
+    return out
+
+
 def _dns_queries_stmt(
     server_ids: Sequence[uuid.UUID],
     *,
@@ -270,36 +317,19 @@ def _dns_queries_stmt(
     (:func:`search_dns_queries`) and the export stream (:func:`stream_dns_queries`),
     so an export selects exactly the rows the page shows (#4171)."""
     stmt = select(DNSQueryLogEntry).where(
-        _server_scope(DNSQueryLogEntry.server_id, server_ids, include_orphans)
+        _server_scope(DNSQueryLogEntry.server_id, server_ids, include_orphans),
+        *_dns_query_filters(
+            since=since,
+            until=until,
+            q=q,
+            qname_contains=qname_contains,
+            qtype=qtype,
+            client_ip=client_ip,
+            view=view,
+            rcode=rcode,
+            answer_source=answer_source,
+        ),
     )
-    if since is not None:
-        stmt = stmt.where(DNSQueryLogEntry.ts >= since)
-    if until is not None:
-        stmt = stmt.where(DNSQueryLogEntry.ts <= until)
-    if qtype:
-        stmt = stmt.where(DNSQueryLogEntry.qtype == qtype.strip().upper())
-    if client_ip:
-        stmt = stmt.where(
-            ip_filter_clause(DNSQueryLogEntry.client_ip, client_ip, field="client_ip")
-        )
-    if view:
-        stmt = stmt.where(DNSQueryLogEntry.view == view)
-    if rcode:
-        stmt = stmt.where(_rcode_clause(rcode))
-    if answer_source:
-        stmt = stmt.where(_answer_source_clause(answer_source))
-    if qname_contains:
-        stmt = stmt.where(
-            DNSQueryLogEntry.qname.ilike(like_pattern(qname_contains.strip()), escape="\\")
-        )
-    if q:
-        like = like_pattern(q.strip())
-        # qname is the common search; raw catches a fragment the operator
-        # remembers from the daemon's own output that did not parse.
-        stmt = stmt.where(
-            DNSQueryLogEntry.qname.ilike(like, escape="\\")
-            | DNSQueryLogEntry.raw.ilike(like, escape="\\")
-        )
     return stmt.order_by(DNSQueryLogEntry.ts.desc(), DNSQueryLogEntry.id.desc())
 
 
@@ -395,6 +425,7 @@ class DNSQueryAnalytics:
     #: (#4730). Then ``total_queries``, the qtype / rcode split and the top
     #: names / clients are the agent's exact counters, ``top_views`` is a
     #: sample-weighted estimate, and ``sample_rate`` is the largest 1-in-N seen.
+    #: With a narrowing filter every figure is a sample-weighted estimate.
     sampled: bool = False
     sample_rate: int = 1
 
@@ -494,50 +525,72 @@ async def dns_query_analytics(
     *,
     since: datetime | None = None,
     until: datetime | None = None,
+    q: str | None = None,
+    qtype: str | None = None,
+    client_ip: str | None = None,
+    view: str | None = None,
+    rcode: str | None = None,
+    answer_source: str | None = None,
     limit: int = 10,
     include_orphans: bool = False,
 ) -> DNSQueryAnalytics:
-    """Top-N rollups over every row the selected servers logged."""
+    """Top-N rollups over every row the selected servers logged that also
+    match the optional filters (#4072; none given = the whole window)."""
     if not server_ids and not include_orphans:
         return DNSQueryAnalytics(0, [], [], [], [], [])
     base_filter: list[Any] = [
-        _server_scope(DNSQueryLogEntry.server_id, server_ids, include_orphans)
+        _server_scope(DNSQueryLogEntry.server_id, server_ids, include_orphans),
+        *_dns_query_filters(
+            since=since,
+            until=until,
+            q=q,
+            qtype=qtype,
+            client_ip=client_ip,
+            view=view,
+            rcode=rcode,
+            answer_source=answer_source,
+        ),
     ]
-    if since is not None:
-        base_filter.append(DNSQueryLogEntry.ts >= since)
-    if until is not None:
-        base_filter.append(DNSQueryLogEntry.ts <= until)
 
     # #4730: a window that holds sampled rows or counters is answered from the
     # exact counters; a window that does not (every unsampled install, always)
-    # takes the original path untouched.
+    # takes the original path untouched. The counters have one dimension each,
+    # so they cannot be narrowed by the #4072 filters: a filtered sampled
+    # window sums the matching rows' weights instead (an estimate).
     cfilter: list[Any] = [DNSQueryLogCounter.server_id.in_(list(server_ids))]
     if since is not None:
         cfilter.append(DNSQueryLogCounter.bucket_at >= since.replace(second=0, microsecond=0))
     if until is not None:
         cfilter.append(DNSQueryLogCounter.bucket_at <= until)
+    window = [
+        _server_scope(DNSQueryLogEntry.server_id, server_ids, include_orphans),
+        *_dns_query_filters(since=since, until=until),
+    ]
     max_rate = (
-        await db.execute(select(func.max(DNSQueryLogEntry.sample_rate)).where(*base_filter))
+        await db.execute(select(func.max(DNSQueryLogEntry.sample_rate)).where(*window))
     ).scalar_one() or 1
     has_counters = (
         await db.execute(select(func.count()).select_from(DNSQueryLogCounter).where(*cfilter))
     ).scalar_one()
-    if max_rate > 1 or has_counters:
+    sampled = max_rate > 1 or bool(has_counters)
+    narrowed = any((q, qtype, client_ip, view, rcode, answer_source))
+    if sampled and not narrowed:
         return await _sampled_analytics(
             db, base_filter, server_ids, since, until, limit, int(max_rate)
         )
 
+    measure: Any = func.sum(DNSQueryLogEntry.sample_weight) if sampled else func.count()
     total = (
-        await db.execute(select(func.count()).select_from(DNSQueryLogEntry).where(*base_filter))
+        await db.execute(select(measure).select_from(DNSQueryLogEntry).where(*base_filter))
     ).scalar_one() or 0
 
     async def _topn(column: Any, n: int) -> list[tuple[str, int]]:
         # Aliased to ``n`` (not ``count``): ``Row.count`` is a method.
         stmt = (
-            select(column.label("key"), func.count().label("n"))
+            select(column.label("key"), measure.label("n"))
             .where(*base_filter, column.is_not(None))
             .group_by(column)
-            .order_by(func.count().desc())
+            .order_by(measure.desc())
             .limit(n)
         )
         return [(str(r.key), int(r.n)) for r in (await db.execute(stmt)).all()]
@@ -547,7 +600,7 @@ async def dns_query_analytics(
     # the NULLs answer "is response logging on at all" (#914).
     unknown = (
         await db.execute(
-            select(func.count())
+            select(measure)
             .select_from(DNSQueryLogEntry)
             .where(*base_filter, DNSQueryLogEntry.rcode.is_(None))
         )
@@ -565,6 +618,8 @@ async def dns_query_analytics(
         qtype_distribution=await _topn(DNSQueryLogEntry.qtype, 25),
         top_views=await _topn(DNSQueryLogEntry.view, 25),
         rcode_distribution=rcode_distribution,
+        sampled=sampled,
+        sample_rate=int(max_rate),
     )
 
 

@@ -69,6 +69,7 @@ from app.api.deps import DB, CurrentUser
 from app.core.agent_wake import collect_wake, looking_glass_collector_channel
 from app.core.crypto import encrypt_str
 from app.core.permissions import require_resource_permission
+from app.core.update_nulls import resolve_update_changes
 from app.models.alerts import AlertEvent, AlertRule
 from app.models.asn import ASN
 from app.models.audit import AuditLog
@@ -181,7 +182,7 @@ async def update_collector(
     if c is None:
         raise HTTPException(status_code=404, detail="Collector not found")
 
-    changes = body.model_dump(exclude_unset=True)
+    changes = resolve_update_changes(body, non_nullable={"name", "description", "enabled"})
     for k, v in changes.items():
         setattr(c, k, v)
 

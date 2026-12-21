@@ -36,6 +36,7 @@ Resilience:
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from datetime import UTC, datetime
@@ -71,6 +72,45 @@ FILE_WAIT_INTERVAL = 5.0
 MAX_FLUSHES_PER_TICK = MAX_BUFFER_LINES // MAX_BATCH
 # How often the sampling rate is re-read from the cached bundle (#4730).
 RATE_REFRESH_INTERVAL = 30.0
+
+
+# #5596 — the readiness probe asks this name from loopback every few seconds.
+# BIND cannot filter its query log by name or client, so the shipper drops the
+# probe's own lines: the health name AND a loopback client, never either alone.
+# ``drivers.bind9.HEALTH_ZONE`` is the zone it is rendered as.
+HEALTH_QNAME = "health.spatium.invalid"
+_LOOPBACK_CLIENTS = {"127.0.0.1", "::1"}
+# BIND: ``client @0x7f.. 127.0.0.1#43210 (health.spatium.invalid): ...``
+# With views the probe is TSIG-signed, and named then writes
+# ``127.0.0.1#36448/key spatium-health-1 (health.spatium.invalid)``; only a
+# health key is accepted there, so a loopback query signed with any other key
+# is still shipped.
+_BIND_CLIENT = re.compile(r"\bclient\s+(?:@\S+\s+)?(\S+?)#\d+(/key\s+\S+)?\s+\(([^)]*)\)")
+# PowerDNS: ``Remote 127.0.0.1:43210 wants 'health.spatium.invalid|TXT', ...``
+_PDNS_CLIENT = re.compile(r"Remote\s+(\S+?)(?::\d+)?\s+(?:\S+\s+)*?wants\s+'([^|']*)\|")
+
+
+def is_health_probe_line(line: str) -> bool:
+    """True for a query-log line that is the readiness probe's own query."""
+    if HEALTH_QNAME not in line.lower():
+        return False
+    m = _BIND_CLIENT.search(line)
+    if m:
+        key = m.group(2)
+        if key is not None and not key.split()[-1].startswith("spatium-health-"):
+            return False
+        return _is_loopback_probe(m.group(1), m.group(3))
+    m = _PDNS_CLIENT.search(line)
+    if m:
+        return _is_loopback_probe(m.group(1), m.group(2))
+    return False
+
+
+def _is_loopback_probe(client: str, qname: str) -> bool:
+    return (
+        client.strip("[]").lower() in _LOOPBACK_CLIENTS
+        and qname.rstrip(".").lower() == HEALTH_QNAME
+    )
 
 
 class QueryLogShipper:
@@ -199,6 +239,8 @@ class QueryLogShipper:
                 return
             if not line:
                 break
+            if is_health_probe_line(line):
+                continue
             for text, exact in self.sampler.process(line.rstrip("\n")):
                 # Trim runaway buffers (control plane unreachable).
                 if len(self._buffer) >= MAX_BUFFER_LINES:

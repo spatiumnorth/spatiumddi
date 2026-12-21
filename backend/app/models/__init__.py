@@ -56,7 +56,7 @@ from app.models.dhcp import (
 )
 from app.models.dhcp_device_policy import DHCPDevicePolicy
 from app.models.dhcp_fingerprint import DHCPFingerprint
-from app.models.diagnostics import InternalError
+from app.models.diagnostics import InternalError, InternalErrorOccurrence
 from app.models.dicom import DICOMApplicationEntity, DICOMPeer
 from app.models.dns import (
     DNSAcl,
@@ -65,6 +65,7 @@ from app.models.dns import (
     DNSBlockList,
     DNSBlockListEntry,
     DNSBlockListException,
+    DNSDelegationCheck,
     DNSIngestSnapshot,
     DNSRecord,
     DNSSecondaryZoneState,
@@ -119,6 +120,7 @@ from app.models.ipam import (
 )
 from app.models.kubernetes import KubernetesCluster
 from app.models.logs import DHCPLogEntry, DNSQueryLogCounter, DNSQueryLogEntry
+from app.models.lorawan import LoRaWANDevAddrBlock, LoRaWANGateway, LoRaWANNetID
 from app.models.meraki import MerakiOrg
 from app.models.metrics import DHCPMetricSample, DNSMetricSample
 from app.models.multicast import (
@@ -151,6 +153,7 @@ from app.models.panos import FirewallObject, PANOSFirewall
 from app.models.pcap import PacketCapture
 from app.models.proxmox import ProxmoxNode
 from app.models.release_schema import ReleaseSchemaHead
+from app.models.report_schedule import ReportSchedule
 from app.models.saved_view import SavedView
 from app.models.settings import BrandingAsset, PlatformSettings
 from app.models.subnet_hold import SubnetHold  # noqa: F401
@@ -245,6 +248,7 @@ __all__ = [
     "BrandingAsset",
     "DNSServerGroup",
     "DNSServer",
+    "DNSDelegationCheck",
     "DNSSecondaryZoneState",
     "DNSServerZoneState",
     "DNSIngestSnapshot",
@@ -297,6 +301,9 @@ __all__ = [
     "FirewallObject",
     "FirewallFeed",
     "FortinetFirewall",
+    "LoRaWANDevAddrBlock",
+    "LoRaWANGateway",
+    "LoRaWANNetID",
     "MerakiOrg",
     "NetbirdInstance",
     "OPNsenseRouter",
@@ -321,6 +328,7 @@ __all__ = [
     "NmapScan",
     "PacketCapture",
     "IconDefault",
+    "ReportSchedule",
     "SavedView",
     "TLSCertTarget",
     "TLSCertProbe",
@@ -346,6 +354,7 @@ __all__ = [
     "FirewallRule",
     "InfluxDBTarget",
     "InternalError",
+    "InternalErrorOccurrence",
     "BackupTarget",
     "RestoreDrill",
     "TimeBoundGrant",

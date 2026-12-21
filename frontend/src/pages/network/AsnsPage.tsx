@@ -293,7 +293,7 @@ function AsnRow({
             title={
               a.kind === "private"
                 ? "Private ASN — no public WHOIS"
-                : "Refresh WHOIS"
+                : "Looks up this ASN now at its public RDAP registry, which learns what you asked about."
             }
             aria-label="Refresh WHOIS"
             className="inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground disabled:pointer-events-none disabled:opacity-40"

@@ -171,7 +171,7 @@ spec:
             timeoutSeconds: 5
             failureThreshold: 4
           # Readiness — "can actually serve traffic". /health/ready
-          # checks DB + Redis connectivity, so an api pod that can't
+          # checks DB + schema (Redis is reported, not gated, #5634), so an api pod that can't
           # reach its dependencies is taken out of the LB rotation
           # instead of returning 5xx to clients.
           readinessProbe:

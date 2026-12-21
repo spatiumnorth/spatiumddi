@@ -39,8 +39,60 @@ import { FormError } from "@/components/ui/form-error";
 // Full poll URL for a feed — prefix the server-relative poll_path with
 // the current origin so operators can paste it straight into a
 // FortiGate External Threat Feed / Cisco SI feed.
-function fullPollUrl(pollPath: string): string {
-  return `${window.location.origin}${pollPath}`;
+function fullPollUrl(pollPath: string, format = "txt"): string {
+  const url = `${window.location.origin}${pollPath}`;
+  return format === "txt"
+    ? url
+    : `${url}${url.includes("?") ? "&" : "?"}format=${format}`;
+}
+
+// File shapes the poll endpoint serves (#5154), each with where to paste
+// the URL on the device.
+const FEED_FORMATS: { value: string; label: string; hint: string }[] = [
+  {
+    value: "txt",
+    label: "Plain list (FortiGate / Cisco SI)",
+    hint: "Point your FortiGate External Threat Feed (or Cisco SI feed) at this URL.",
+  },
+  {
+    value: "f5-afm",
+    label: "F5 BIG-IP AFM IP Intelligence feed list",
+    hint: "BIG-IP: Security > Network Firewall > IP Intelligence > Feed Lists, set the URL. Create the blacklist category first (add &category=NAME to set one; otherwise the feed's default category applies).",
+  },
+  {
+    value: "f5-datagroup",
+    label: "F5 BIG-IP external data group (type ip)",
+    hint: "BIG-IP: import as a data group file (tmsh create sys file data-group ... type ip source-path <URL>), then Local Traffic > iRules > Data Group Lists > External.",
+  },
+];
+
+// Poll URL with a format picker + a one-line "where to paste it" hint.
+function PollUrlField({ pollPath }: { pollPath: string }) {
+  const [format, setFormat] = useState("txt");
+  const fmt = FEED_FORMATS.find((f) => f.value === format) ?? FEED_FORMATS[0];
+  return (
+    <div className="space-y-1">
+      <div className="flex items-center justify-between gap-2">
+        <span className="block text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+          Poll URL
+        </span>
+        <select
+          aria-label="Feed format"
+          value={format}
+          onChange={(e) => setFormat(e.target.value)}
+          className="rounded-md border bg-background px-2 py-0.5 text-xs"
+        >
+          {FEED_FORMATS.map((f) => (
+            <option key={f.value} value={f.value}>
+              {f.label}
+            </option>
+          ))}
+        </select>
+      </div>
+      <CopyableValue value={fullPollUrl(pollPath, format)} />
+      <p className="text-[11px] text-muted-foreground">{fmt.hint}</p>
+    </div>
+  );
 }
 
 // ── Page ─────────────────────────────────────────────────────────────
@@ -215,7 +267,7 @@ export function FirewallFeedsPage() {
                         <button
                           onClick={() => setReveal(f)}
                           className="rounded p-1 text-muted-foreground hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
-                          title="Reveal poll URL"
+                          title="Show this feed's poll URL, which carries its secret token, after you confirm your identity."
                           aria-label="Reveal poll URL"
                           {...superadminGate}
                         >
@@ -224,7 +276,7 @@ export function FirewallFeedsPage() {
                         <button
                           onClick={() => setRotate(f)}
                           className="rounded p-1 text-muted-foreground hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
-                          title="Rotate token"
+                          title="Issue a new poll URL after you confirm. The current one stops working at once; update every firewall that polls it."
                           aria-label="Rotate token"
                           {...superadminGate}
                         >
@@ -270,7 +322,7 @@ export function FirewallFeedsPage() {
       {created && (
         <TokenModal
           title="Feed created — copy the poll URL now"
-          subtitle="This is the only time the token is shown in full. You can re-reveal it later with a password confirmation."
+          subtitle="The poll URL and token are shown in full here. A superadmin can reveal them again later with Reveal poll URL, after a password or code check; every reveal is audited."
           result={created}
           onClose={() => setCreated(null)}
         />
@@ -337,7 +389,7 @@ export function FirewallFeedsPage() {
   );
 }
 
-// ── Token reveal modal (shown once on create + on rotate) ────────────
+// ── Token reveal modal (shown on create + on rotate) ────────────
 
 function TokenModal({
   title,
@@ -350,21 +402,11 @@ function TokenModal({
   result: FirewallFeedTokenResult;
   onClose: () => void;
 }) {
-  const url = fullPollUrl(result.poll_path);
   return (
     <Modal title={title} onClose={onClose} wide>
       <div className="space-y-4">
         <p className="text-sm text-muted-foreground">{subtitle}</p>
-        <div className="space-y-1">
-          <span className="block text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-            Poll URL
-          </span>
-          <CopyableValue value={url} />
-          <p className="text-[11px] text-muted-foreground">
-            Point your FortiGate External Threat Feed (or Cisco SI feed) at this
-            URL.
-          </p>
-        </div>
+        <PollUrlField pollPath={result.poll_path} />
         <div className="space-y-1">
           <span className="block text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
             Token
@@ -475,12 +517,7 @@ function RevealModal({
           </form>
         ) : (
           <div className="space-y-3">
-            <div className="space-y-1">
-              <span className="block text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-                Poll URL
-              </span>
-              <CopyableValue value={fullPollUrl(revealed.poll_path)} />
-            </div>
+            <PollUrlField pollPath={revealed.poll_path} />
             <div className="space-y-1">
               <span className="block text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
                 Token
@@ -578,7 +615,9 @@ function CreateFeedModal({
         </label>
         <p className="text-[11px] text-muted-foreground">
           The feed serves the current SpatiumDDI-owned IP blocks as a plaintext
-          list. The poll URL + token are shown once after create.
+          list. The poll URL + token are shown in full after create; a
+          superadmin can reveal them again later (password or code check,
+          audited).
         </p>
 
         {error && (
