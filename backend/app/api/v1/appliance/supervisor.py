@@ -8222,6 +8222,13 @@ async def schedule_appliance_upgrade(
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
 
     resolved_url = row.desired_slot_image_url or target.url
+    # #5971 — a switch to the other slot that the host has not taken yet is
+    # superseded: this upgrade overwrites that slot. Left on the row, it would
+    # be fired again once the host put the default back.
+    if row.desired_default_slot != row.current_slot:
+        row.desired_default_slot = None
+    if row.desired_next_boot_slot != row.current_slot:
+        row.desired_next_boot_slot = None
     # #5708 — an older image (this is also the manual rollback path) is held
     # by ``_frrk8s_external_hold`` through ``desired_appliance_version``. A
     # newer one retires a hold an earlier, unrebooted switch left, as
@@ -8550,6 +8557,7 @@ async def schedule_appliance_set_next_boot(
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Appliance not found.")
     _check_appliance_slot_action_allowed(row)
+    _refuse_switch_to_slot_being_written(row, body.slot)
     schema_check = await _schema_check_for_slot(db, row, body)
     row.desired_next_boot_slot = body.slot
     db.add(
@@ -8581,6 +8589,19 @@ async def schedule_appliance_set_next_boot(
     # is picked up in ~0 s instead of waiting for the next heartbeat.
     await publish_wake(appliance_channel(row.id))
     return _row_to_schema(row)
+
+
+def _refuse_switch_to_slot_being_written(row: Appliance, slot: str) -> None:
+    """#5971 — while the host's apply runs, the other slot is being written.
+
+    Making it the default, or the next boot, would start a half-written root
+    after a power loss, and the new release with no trial boot.
+    """
+    if slot != row.current_slot and host_upgrade_activity(row) == "applying":
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"An OS upgrade is writing {slot} on this node. Wait for it to finish.",
+        )
 
 
 def _frrk8s_external_hold(row: Appliance) -> bool:
@@ -8649,6 +8670,7 @@ async def schedule_appliance_set_default_slot(
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Appliance not found.")
     _check_appliance_slot_action_allowed(row)
+    _refuse_switch_to_slot_being_written(row, body.slot)
     schema_check = await _schema_check_for_slot(db, row, body)
     row.desired_default_slot = body.slot
     # #5702 — pointing the default somewhere else retires a hold left by an
