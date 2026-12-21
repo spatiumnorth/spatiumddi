@@ -1728,8 +1728,19 @@ async def _linked_statics_by_ip(
     conds: list[Any] = [DHCPStaticAssignment.ip_address_id.in_([ip.id for ip in rows])]
     if back_ids:
         conds.append(DHCPStaticAssignment.id.in_(list(back_ids.values())))
+    # A reservation in the Trash counts (#5651): a scope's delete keeps an
+    # address something hangs off, and the scope's Restore would otherwise
+    # re-create the address the operator deleted.
     statics = list(
-        (await db.execute(select(DHCPStaticAssignment).where(or_(*conds)))).scalars().all()
+        (
+            await db.execute(
+                select(DHCPStaticAssignment)
+                .where(or_(*conds))
+                .execution_options(include_deleted=True)
+            )
+        )
+        .scalars()
+        .all()
     )
     out: dict[uuid.UUID, list[DHCPStaticAssignment]] = {}
     for ip in rows:
@@ -1746,7 +1757,9 @@ async def _remove_linked_statics(
     """Remove reservations an IPAM delete takes with it: push the removal to
     the servers first (batched per server; a refusal raises 502 before
     anything commits), then audit and delete the rows."""
-    await push_statics_bulk_delete(db, statics)
+    # A reservation in the Trash (#5651) is not rendered or pushed anywhere:
+    # its scope's delete already retracted it.
+    await push_statics_bulk_delete(db, [st for st in statics if st.deleted_at is None])
     for static in statics:
         audit_static_removed(db, user, static)
         await db.delete(static)
@@ -3005,6 +3018,29 @@ async def _operator_record_twin(
     return None
 
 
+async def _linked_operator_record(
+    db: AsyncSession, ip: IPAddress, zone_id: uuid.UUID, *, name: str, rtype: str
+) -> DNSRecord | None:
+    """The operator record ``ip`` is already linked to, when it is the one IPAM
+    would write (#5826). Populate from DNS links an address to a record that may
+    be scoped to a DNS view or spell its AAAA another way, which the exact,
+    view-less match of ``_operator_record_twin`` misses; the sync would then
+    write a record of no view beside it and move the link. A record in the Trash
+    does not count (the lookup skips it)."""
+    from app.services.dns.record_identity import linked_record_represents  # noqa: PLC0415
+
+    if ip.dns_record_id is None:
+        return None
+    rec = (
+        await db.execute(select(DNSRecord).where(DNSRecord.id == ip.dns_record_id))
+    ).scalar_one_or_none()
+    if rec is not None and linked_record_represents(
+        rec, zone_id=zone_id, name=name, rtype=rtype, value=str(ip.address)
+    ):
+        return rec
+    return None
+
+
 async def _operator_ptr_twin(
     db: AsyncSession, zone_id: uuid.UUID, *, name: str, value: str
 ) -> DNSRecord | None:
@@ -3667,7 +3703,9 @@ async def _sync_dns_record(
                 if await _cname_at(db, target_zone, ip, forward_rtype):
                     primary_cname_skip = primary_cname_skip or is_primary_zone
                     continue
-                twin = await _operator_record_twin(
+                twin = await _linked_operator_record(
+                    db, ip, desired_zone_id, name=owner, rtype=forward_rtype
+                ) or await _operator_record_twin(
                     db,
                     desired_zone_id,
                     name=owner,
@@ -3676,7 +3714,9 @@ async def _sync_dns_record(
                 )
                 if twin is not None:
                     # #1867 — the operator already wrote this record: link
-                    # it, write no twin.
+                    # it, write no twin. #5826 — and when the address is
+                    # already linked to it (Populate from DNS), whatever view
+                    # it is scoped to or however its address is spelled.
                     if is_primary_zone:
                         ip.dns_record_id = twin.id
                         ip.forward_zone_id = effective_zone_id
@@ -4799,8 +4839,9 @@ class SubnetCreate(BaseModel):
     @field_validator("domain_name")
     @classmethod
     def _domain_name(cls, v: str | None) -> str | None:
-        # Feeds radvd's DNSSL (GHSA-6235-5gh6-4hr2) and Kea's domain-name; a
-        # delegated subnet writer must not be able to smuggle config syntax.
+        # Feeds radvd's DNSSL (GHSA-6235-5gh6-4hr2), the DHCPv6 domain search
+        # and DHCPv4 option 15; a delegated subnet writer must not be able to
+        # smuggle config syntax.
         if v is None or not v.strip():
             return v
         return validate_fqdn(v, field="domain_name")
@@ -4948,8 +4989,9 @@ class SubnetUpdate(BaseModel):
     @field_validator("domain_name")
     @classmethod
     def _domain_name(cls, v: str | None) -> str | None:
-        # Feeds radvd's DNSSL (GHSA-6235-5gh6-4hr2) and Kea's domain-name; a
-        # delegated subnet writer must not be able to smuggle config syntax.
+        # Feeds radvd's DNSSL (GHSA-6235-5gh6-4hr2), the DHCPv6 domain search
+        # and DHCPv4 option 15; a delegated subnet writer must not be able to
+        # smuggle config syntax.
         if v is None or not v.strip():
             return v
         return validate_fqdn(v, field="domain_name")
@@ -6511,6 +6553,13 @@ async def get_available_subnets(
         select(IPBlock.network).where(IPBlock.parent_block_id == block.id)
     )
     existing += [ipaddress.ip_network(str(n), strict=False) for (n,) in child_blocks.all()]
+    # A CIDR held for a future project (#4492) is not offered either (#5824).
+    from app.services.ipam.holds import active_hold_networks  # noqa: PLC0415
+
+    existing += [
+        ipaddress.ip_network(n, strict=False)
+        for n in await active_hold_networks(db, block.space_id, str(block.network))
+    ]
 
     # Walk the block's FREE ranges (maximal CIDRs, few) rather than every
     # candidate of this size, which for an IPv6 /48 at /64 is 65,536 and for a
@@ -6557,8 +6606,8 @@ async def get_block_free_space(
 ) -> list[FreeCidrRange]:
     """Return free CIDR ranges inside this block.
 
-    Free space is computed by subtracting all direct-child blocks and direct-child
-    subnets from the block's CIDR. (Nested blocks' own children are accounted for
+    Free space is computed by subtracting all direct-child blocks, direct-child
+    subnets and the space's active holds (#4492) from the block's CIDR. (Nested blocks' own children are accounted for
     inside those nested blocks, not here.)
     """
     _refuse_container_scan_for_bound_token(current_user)
@@ -6571,6 +6620,11 @@ async def get_block_free_space(
     )
     child_subnets = await db.execute(select(Subnet.network).where(Subnet.block_id == block.id))
     occupied = [str(n) for (n,) in child_blocks.all()] + [str(n) for (n,) in child_subnets.all()]
+    # A held CIDR is not free: the band turns a free range into a pre-filled
+    # Create Subnet, which create_subnet would refuse (#5696).
+    from app.services.ipam.holds import active_hold_networks  # noqa: PLC0415
+
+    occupied += await active_hold_networks(db, block.space_id, str(block.network))
     all_free = _free_networks(str(block.network), occupied)
     out = [
         FreeCidrRange(
@@ -6669,6 +6723,10 @@ async def plan_block_allocation(
     occupied_strs = [str(n) for (n,) in child_blocks.all()] + [
         str(n) for (n,) in child_subnets.all()
     ]
+    # A CIDR held for a future project (#4492) is not free (#5696).
+    from app.services.ipam.holds import active_hold_networks  # noqa: PLC0415
+
+    occupied_strs += await active_hold_networks(db, block.space_id, str(block.network))
 
     # Working free list as live ipaddress networks.
     working: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = [block_net]
@@ -8818,7 +8876,7 @@ async def update_subnet(
         await _update_block_utilization(db, subnet.block_id)
 
     # #2040 — the DHCP bundle reads this row (DNS servers + domain name for
-    # RA and the DHCPv6 domain search, VLAN + site for the E911 options), so
+    # RA, the DHCPv6 domain search and DHCPv4 option 15, VLAN + site for the E911 options), so
     # wake every group serving a scope here. Stashed now, published by the
     # router's ``wake_publishing`` after the commit below.
     collect_wake(*await dhcp_group_channels_for_subnets(db, [subnet.id]))
@@ -9873,6 +9931,9 @@ class DnsSyncPreviewResponse(BaseModel):
     # #1932 — why the subnet has no reverse zone when its DNS group runs a
     # cloud driver that has not opted in: its PTRs are skipped. Else null.
     reverse_zone_skipped_reason: str | None = None
+    # #5661 — a reverse zone pinned to one view holds the PTRs of addresses
+    # whose forward zone is served in every view: the other views get none.
+    reverse_view_gap: str | None = None
     missing: list[_DnsSyncMissingResp]
     mismatched: list[_DnsSyncMismatchResp]
     stale: list[_DnsSyncStaleResp]
@@ -9974,6 +10035,7 @@ async def dns_sync_preview(
         reverse_zone_name=report.reverse_zone_name,
         reverse_zone_names=report.reverse_zone_names,
         reverse_zone_skipped_reason=report.reverse_zone_skipped_reason,
+        reverse_view_gap=report.reverse_view_gap,
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],

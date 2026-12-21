@@ -199,7 +199,12 @@ class Provider(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
     default_asn_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("asn.id", ondelete="SET NULL"),
+        ForeignKey(
+            "asn.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="provider_default_asn_id_fkey",
+        ),
         nullable=True,
         index=True,
     )

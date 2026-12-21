@@ -1863,7 +1863,10 @@ def detect_slot_info() -> tuple[str, str] | None:
     """Return (current_slot, durable_default) — both "slot_a"/"slot_b" or
     None if we can't determine. Phase 8c A/B boot detection:
       * current = which slot we booted from, derived from /proc/cmdline's
-        root=UUID= → lsblk PARTLABEL.
+        root=UUID= → lsblk PARTLABEL. NAME must be one of the columns:
+        lsblk only nests its JSON (``children``) when it is, and on a
+        mirror the slot name comes from the member above the md array
+        (#5715).
       * durable = grubenv's saved_entry (the committed default that
         future boots will land on; differs from current during a
         TRIAL boot before spatiumddi-firstboot commits via
@@ -1885,7 +1888,7 @@ def detect_slot_info() -> tuple[str, str] | None:
     current = ""
     try:
         out = subprocess.run(
-            ["lsblk", "-J", "-o", "PARTLABEL,UUID"],
+            ["lsblk", "-J", "-o", "NAME,PARTLABEL,UUID"],
             capture_output=True, text=True, check=True, timeout=2,
         ).stdout
         current = _slot_holding_uuid(json.loads(out).get("blockdevices") or [], root_uuid)
@@ -2100,6 +2103,29 @@ def _compact_journal_line(line: str) -> str:
     return f"{date} {ts}  {unit}  {rest}"
 
 
+def _terminate_and_reap(proc: "subprocess.Popen | None") -> None:
+    """SIGTERM a tail child and wait for it (kill after 2 s). A child nobody
+    waits on is a zombie for as long as this process lives, and F1 execs
+    agetty in place, which never reaps children it did not start (#5622)."""
+    if proc is None:
+        return
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except (ProcessLookupError, OSError):
+            pass  # exited between poll() and terminate()
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except (ProcessLookupError, OSError, subprocess.TimeoutExpired):
+            pass  # unkillable (D state): nothing more we can do
+    except OSError:
+        pass
+
+
 class AppLogTail(threading.Thread):
     """Tail the SpatiumDDI app pods (api / worker / beat / frontend) into
     the SAME deque as JournalTail, so the live-log pane shows real platform
@@ -2263,11 +2289,9 @@ class AppLogTail(threading.Thread):
 
     def stop(self) -> None:
         self._stop.set()
-        if self._proc and self._proc.poll() is None:
-            try:
-                self._proc.terminate()
-            except (ProcessLookupError, OSError):
-                pass
+        # Reap it: the caller may exec agetty next (F1), which never waits
+        # on children it did not start, leaving kubectl a zombie (#5622).
+        _terminate_and_reap(self._proc)  # run() may clear it under us
 
     def run(self) -> None:
         env = {**os.environ, "KUBECONFIG": "/etc/rancher/k3s/k3s.yaml"}
@@ -2410,14 +2434,8 @@ class JournalTail(threading.Thread):
 
     def stop(self) -> None:
         self._stop.set()
-        if self._proc and self._proc.poll() is None:
-            try:
-                self._proc.terminate()
-            except (ProcessLookupError, OSError):
-                # Race with natural exit — journalctl already terminated
-                # between our poll() check and the terminate() call.
-                # Nothing to clean up.
-                pass
+        # Same zombie shape as AppLogTail (#5622): reap journalctl too.
+        _terminate_and_reap(self._proc)
 
     def run(self) -> None:
         while not self._stop.is_set():
@@ -2857,7 +2875,7 @@ def overall_verdict(
     # fetch failed → skip, don't false-DEGRADED). Distinct from the auth-gated
     # /health/platform (celery) which the console can't read.
     if state.api_ready and state.api_ready.get("status") != "ok":
-        return ("DEGRADED", "api: db/redis down")
+        return ("DEGRADED", "api: redis down")
     # INC 9 — MetalLB speaker down with a VIP assigned → the VIP may be
     # unreachable (multi-node only; single-node has no VIP / no MetalLB).
     if state.vip:
@@ -6717,6 +6735,7 @@ def main() -> int:
                                     # login prompt doesn't render behind the
                                     # frozen dashboard frame (serial/IPMI SoL).
                                     app_tail.stop()
+                                    tail.stop()  # journalctl: same zombie shape (#5622)
                                     _prepare_tty_for_subprocess(args.tty)
                                     do_login(args.tty)  # noreturn
                                 elif action == "reboot":

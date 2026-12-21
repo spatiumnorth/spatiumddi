@@ -81,9 +81,14 @@ export function validateSchedule(
       ...(usesPriority ? (["priority"] as const) : []),
       ...(isSrv ? (["weight", "port"] as const) : []),
     ];
-    for (const k of used)
+    for (const k of used) {
+      const label = `${k[0].toUpperCase()}${k.slice(1)}`;
       if (f[k].trim() !== "" && !/^\d+$/.test(f[k].trim()))
-        return `${k[0].toUpperCase()}${k.slice(1)} must be a whole number.`;
+        return `${label} must be a whole number.`;
+      // #5762 — the limits Add Record's boxes carry.
+      if (f[k].trim() !== "" && Number(f[k].trim()) > 65535)
+        return `${label} must be between 0 and 65535.`;
+    }
     if (f.kind === "create" && isSrv && used.some((k) => f[k].trim() === ""))
       return "SRV records require priority, weight, and port.";
   }

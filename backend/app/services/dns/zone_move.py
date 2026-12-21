@@ -68,6 +68,7 @@ from app.services.dns.record_ops import (
     count_queued_zone_ops,
     sweep_zone_ops,
 )
+from app.services.dns.reverse_zone import compute_reverse_zone_names
 from app.services.dns.server_move import (
     classless_zone_refusal,
     powerdns_zone_type_refusal,
@@ -77,7 +78,12 @@ from app.services.dns.server_move import (
 )
 from app.services.dns.sync_check import bound_dns_groups
 from app.services.dns.technitium_options import allow_query_problem, allow_transfer_problem
-from app.services.dns.tsig import ensure_group_tsig_key, group_key_names
+from app.services.dns.tsig import (
+    ensure_group_tsig_key,
+    group_key_names,
+    normalize_tsig_name,
+    zone_master_key_names,
+)
 from app.services.dns.tsig_algorithms import key_refusal
 from app.services.dns.view_collisions import ExtraZone, zone_render_collisions
 from app.services.dns.zone_forward_transport import zone_forward_transport_refusal
@@ -776,6 +782,7 @@ async def assemble_move_plan(
             )
         ).scalars()
         used_key_names |= set(granted)
+    used_key_names |= set(zone_master_key_names(zone.master_options))
     if used_key_names and plan.target_drivers:
         target_algos = (
             await db.execute(
@@ -896,8 +903,23 @@ async def assemble_move_plan(
             f"{len(bound)} IPAM subnet(s) are bound to this zone ({shown}). Their reverse "
             f"zones and PTRs live in group '{plan.source_group_name}' and would be left "
             f"behind, and the next address would make a second reverse zone in "
-            f"'{target_group.name}'. Re-bind those subnets to another zone first."
+            f"'{target_group.name}'. Re-bind those subnets to another zone first, "
+            f"move their reverse zones with Move as well, and only then bind them to "
+            f"this zone again: binding a subnet to a zone of another group does not "
+            f"take its PTRs along."
         )
+    else:
+        # A reverse zone moved alone leaves its subnet's forward zone behind (#5692).
+        stranded = await _reverse_zone_subnets_left_behind(db, zone, target_group.id)
+        if stranded:
+            shown = ", ".join(stranded[:20]) + (" …" if len(stranded) > 20 else "")
+            plan.warnings.append(
+                f"This is the reverse zone of IPAM subnet(s) {shown}, whose forward zone "
+                f"is not in group '{target_group.name}'. Their PTRs would be served from "
+                f"'{target_group.name}' only once the subnets are bound to a zone there; "
+                f"until then the next address makes a second reverse zone in "
+                f"'{plan.source_group_name}'."
+            )
 
     _fill_warnings(plan)
     shared = await shared_provider_sources(db, zone.group_id, target_group.id)
@@ -995,9 +1017,18 @@ def _scan_key_references(
         for element in values or []
         if (name := key_reference(str(element)))
     }
+    # A secondary / stub zone's per-primary TSIG key (#5685); BIND compares
+    # key names case-insensitively, so a stored ``Foo.`` is the key ``foo``.
+    cited |= set(zone_master_key_names(zone.master_options))
     # As with ACL names, only a key the SOURCE defines is something the
     # move breaks; an undefined one is already broken.
-    plan.key_names_lost = sorted(n for n in cited if n in source_keys and n not in target_keys)
+    source = {normalize_tsig_name(n) for n in source_keys}
+    target = {normalize_tsig_name(n) for n in target_keys}
+    plan.key_names_lost = sorted(
+        n
+        for n in cited
+        if normalize_tsig_name(n) in source and normalize_tsig_name(n) not in target
+    )
 
 
 async def _bound_subnets(db: AsyncSession, zone: DNSZone) -> list[str]:
@@ -1022,6 +1053,26 @@ async def _bound_subnets(db: AsyncSession, zone: DNSZone) -> list[str]:
         _, forward = await bound_dns_groups(db, subnet)
         stored = stored_zone_uuid(subnet.dns_zone_id)
         if (forward is not None and forward.id == zone.id) or stored == zone.id:
+            out.append(str(subnet.network))
+    return out
+
+
+async def _reverse_zone_subnets_left_behind(
+    db: AsyncSession, zone: DNSZone, target_group_id: uuid.UUID
+) -> list[str]:
+    """Networks of the live subnets that ``zone`` is a reverse zone of and whose
+    DNS groups do not include ``target_group_id`` (#5692)."""
+    if not zone.name.lower().rstrip(".").endswith((".in-addr.arpa", ".ip6.arpa")):
+        return []
+    out: list[str] = []
+    for subnet in (await db.execute(select(Subnet).order_by(Subnet.network))).scalars().all():
+        if zone.name.rstrip(".").lower() + "." not in {
+            n.lower() if n.endswith(".") else n.lower() + "."
+            for n in compute_reverse_zone_names(str(subnet.network))
+        }:
+            continue
+        groups, _ = await bound_dns_groups(db, subnet)
+        if target_group_id not in groups:
             out.append(str(subnet.network))
     return out
 
@@ -1116,8 +1167,8 @@ def _fill_warnings(plan: ZoneMovePlan) -> None:
 
     if plan.key_names_lost:
         plan.warnings.append(
-            f"The zone's address-match lists name TSIG key(s) that do not exist in the target "
-            f"group ({', '.join(plan.key_names_lost)}). A key is defined per group, so the "
+            f"The zone's address-match lists or per-primary options name TSIG key(s) that do "
+            f"not exist in the target group ({', '.join(plan.key_names_lost)}). A key is defined per group, so the "
             f"target's named.conf would carry an undefined symbol — BIND rejects the file "
             f"whole, which stops the WHOLE target group converging, not just this zone. "
             f"Create keys with the same names in the target first."

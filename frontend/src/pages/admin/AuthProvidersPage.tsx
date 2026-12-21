@@ -2266,11 +2266,15 @@ export function AuthProvidersPage() {
       setMutateError(formatApiError(err));
     },
   });
+  const [revokeTokensOnDelete, setRevokeTokensOnDelete] = useState(false);
   const deleteMut = useMutation({
-    mutationFn: authProvidersApi.delete,
+    mutationFn: (id: string) =>
+      authProvidersApi.delete(id, revokeTokensOnDelete),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["auth-providers"] });
+      qc.invalidateQueries({ queryKey: ["users"] });
       setConfirmDelete(null);
+      setRevokeTokensOnDelete(false);
     },
   });
 
@@ -2571,7 +2575,29 @@ export function AuthProvidersPage() {
       <ConfirmModal
         open={confirmDelete !== null}
         title="Delete auth provider"
-        message={`Delete auth provider "${confirmDelete?.name ?? ""}"? Mappings will be deleted too; already-provisioned users remain.`}
+        message={
+          <div className="space-y-3">
+            <p>
+              {`Delete auth provider "${confirmDelete?.name ?? ""}"? Mappings will be deleted too; already-provisioned users remain.`}
+            </p>
+            <p>
+              It ends the sessions of the accounts that sign in through it;
+              their API tokens keep working unless you revoke them
+              {confirmDelete?.api_token_count != null
+                ? ` (${confirmDelete.api_token_count} active).`
+                : "."}
+            </p>
+            <label className="flex items-start gap-2 text-sm">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={revokeTokensOnDelete}
+                onChange={(e) => setRevokeTokensOnDelete(e.target.checked)}
+              />
+              <span>Also revoke these accounts' API tokens</span>
+            </label>
+          </div>
+        }
         confirmLabel="Delete"
         tone="destructive"
         loading={deleteMut.isPending}
@@ -2585,6 +2611,7 @@ export function AuthProvidersPage() {
         }}
         onClose={() => {
           setConfirmDelete(null);
+          setRevokeTokensOnDelete(false);
           deleteMut.reset();
         }}
       />

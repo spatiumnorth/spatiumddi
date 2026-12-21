@@ -26,6 +26,7 @@ from app.core.stored_secret_guard import (
     require_secret_for_changed_connection,
     require_secret_with_destination_change,
 )
+from app.core.update_null_guard import no_null_required
 from app.models.audit import AuditLog
 from app.models.ipam import IPSpace
 from app.models.vsphere import VSphereTarget
@@ -55,6 +56,13 @@ def _clean_host(v: str) -> str:
 def _check_port(v: int) -> int:
     if v < 1 or v > 65535:
         raise ValueError("port must be in 1..65535")
+    return v
+
+
+def _check_username(v: str) -> str:
+    v = v.strip()
+    if not v:
+        raise ValueError("username is required (e.g. svc-spatium@vsphere.local)")
     return v
 
 
@@ -91,10 +99,7 @@ class TargetBase(BaseModel):
     @field_validator("username")
     @classmethod
     def _valid_username(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("username is required (e.g. svc-spatium@vsphere.local)")
-        return v
+        return _check_username(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod
@@ -129,6 +134,8 @@ class TargetUpdate(BaseModel):
     mirror_hosts: bool | None = None
     sync_interval_seconds: int | None = None
 
+    _no_null = no_null_required(VSphereTarget)
+
     @field_validator("host")
     @classmethod
     def _strip_host(cls, v: str | None) -> str | None:
@@ -138,6 +145,11 @@ class TargetUpdate(BaseModel):
     @classmethod
     def _valid_port(cls, v: int | None) -> int | None:
         return None if v is None else _check_port(v)
+
+    @field_validator("username")
+    @classmethod
+    def _valid_username(cls, v: str | None) -> str | None:
+        return None if v is None else _check_username(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod

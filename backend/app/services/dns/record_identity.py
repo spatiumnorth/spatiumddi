@@ -13,6 +13,7 @@ create, and the Copilot).
 
 from __future__ import annotations
 
+import ipaddress
 import uuid
 from collections.abc import Iterable
 from types import SimpleNamespace
@@ -21,6 +22,37 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dns import DNSRecord, DNSServer, DNSZone
+
+
+def address_value_key(value: str) -> str:
+    """An A / AAAA value as the address it names (#5826): ``2001:DB8:0:1:0:0:0:10``
+    and ``2001:db8:0:1::10`` are one value, so they compare as parsed addresses.
+    Text that is not an address compares trimmed."""
+    v = value.strip()
+    try:
+        return str(ipaddress.ip_address(v))
+    except ValueError:
+        return v
+
+
+def linked_record_represents(
+    rec: DNSRecord, *, zone_id: uuid.UUID, name: str, rtype: str, value: str
+) -> bool:
+    """Whether ``rec``, the operator record an address is linked to (Populate
+    from DNS sets ``ip.dns_record_id``, #2251), already is the A / AAAA IPAM
+    would write for it (#5826): same zone, owner name case-insensitive, same
+    type, and the same address however it is spelled. Whatever DNS view the
+    record is scoped to does not matter: writing another record of no view
+    beside it would be served in every view of the zone. Shared by the Sync DNS
+    preview (``sync_check``) and the apply path (``_sync_dns_record``), so both
+    read one record the same way."""
+    return (
+        not rec.auto_generated
+        and rec.zone_id == zone_id
+        and rec.name.lower() == name.lower()
+        and rec.record_type.upper() == rtype.upper()
+        and address_value_key(rec.value) == address_value_key(value)
+    )
 
 
 async def find_identical_record(

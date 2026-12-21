@@ -368,6 +368,12 @@ class ConfigBundle:
     # rule (the standby carries desired + what the primary has, the primary
     # carries desired limited to what the standby has).
     incremental: dict[str, Any] | None = None
+    # #5704 — run the agent's DISCOVER watch. True while an enabled
+    # ``dhcp_discover_flood`` alert rule exists and this is a Kea agent server.
+    # Hashed into the ETag only when True (so every other bundle keeps its
+    # etag); the wire bundle carries it either way, so an agent told to stop
+    # hears it rather than inferring it from a missing key.
+    discover_watch: bool = False
 
     def compute_etag(self) -> str:
         """Compute a stable SHA-256 of the bundle contents (excluding etag/timestamp)."""
@@ -399,6 +405,8 @@ class ConfigBundle:
         # Only when set, so every bundle that does not use it keeps its etag.
         if self.incremental is not None:
             payload["incremental"] = self.incremental
+        if self.discover_watch:
+            payload["discover_watch"] = True
         blob = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
         return "sha256:" + hashlib.sha256(blob).hexdigest()
 
