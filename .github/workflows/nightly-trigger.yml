@@ -49,8 +49,6 @@ on:
         default: false
 
 permissions:
-  # Dispatch nightly.yml, and this workflow when handing over.
-  actions: write
   contents: read
 
 env:
@@ -69,6 +67,10 @@ jobs:
     runs-on: ubuntu-latest
     # MAX_HOP plus a generous margin; never the 6 h ceiling.
     timeout-minutes: 340
+    permissions:
+      # Dispatch nightly.yml, and this workflow when handing over.
+      actions: write
+      contents: read
     steps:
       - name: Wait, then dispatch
         env:

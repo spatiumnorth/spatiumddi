@@ -26,7 +26,7 @@ from app.api.v1.dhcp.phone_profiles import refuse_scope_removal_orphaning_classe
 from app.api.v1.dhcp.pxe_profiles import refuse_if_pxe_pools_lose_class
 from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.permissions import require_resource_permission
-from app.core.update_nulls import changed_keys, snapshot
+from app.core.update_nulls import audit_diff, snapshot
 from app.models.dhcp import DHCPPXEProfile, DHCPScope, DHCPServer, DHCPServerGroup
 from app.models.ipam import Subnet
 from app.services.ai.operations import get_operation
@@ -1081,12 +1081,11 @@ async def update_scope(
         resource_type="dhcp_scope",
         resource_id=str(scope.id),
         resource_display=str(scope.id),
-        changed_fields=changed_keys(
+        **audit_diff(
             before,
             {**changes, "pxe_profile_id": scope.pxe_profile_id},
             unordered={"relay_addresses"},
         ),
-        new_value=body.model_dump(mode="json", exclude_none=True),
     )
     await db.commit()
     await db.refresh(scope)

@@ -29,7 +29,7 @@ from app.api.deps import DB, CurrentUser
 from app.api.v1.dhcp._audit import write_audit
 from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.permissions import require_resource_permission
-from app.core.update_nulls import changed_keys, resolve_update_changes, snapshot
+from app.core.update_nulls import audit_diff, resolve_update_changes, snapshot
 from app.models.dhcp import (
     DHCPPhoneProfile,
     DHCPPhoneProfileScope,
@@ -125,6 +125,10 @@ class PhoneProfileResponse(BaseModel):
 
 class PhoneProfileScopeAttach(BaseModel):
     scope_ids: list[uuid.UUID]
+    # Optimistic-concurrency marker (#5798): the ``scope_ids`` the caller read.
+    # When the live attachments differ the PUT answers 409 and changes nothing.
+    # Omitted = replace unconditionally.
+    expected_scope_ids: list[uuid.UUID] | None = None
 
 
 def _check_options(
@@ -440,8 +444,7 @@ async def update_profile(
         resource_type="dhcp_phone_profile",
         resource_id=str(prof.id),
         resource_display=prof.name,
-        changed_fields=changed_keys(before, payload),
-        new_value=body.model_dump(mode="json", exclude_unset=True),
+        **audit_diff(before, payload),
     )
     collect_wake(dhcp_group_channel(prof.group_id))
     await db.commit()
@@ -487,8 +490,13 @@ async def replace_scope_attachments(
     the same group as the profile, then detaches the live scopes left out
     and attaches the new ones in one transaction. A scope in the Trash is
     neither listed nor accepted, so its attachment is left as it is (#3448).
+
+    ``expected_scope_ids`` (#5798), when sent, must equal the live attachments
+    or the write is refused with 409; a client sending none replaces as before.
     """
-    prof = await db.get(DHCPPhoneProfile, profile_id)
+    # Row lock (#5798): two PUTs carrying the same expected list serialize
+    # here, so the second one reads the first one's commit and is refused.
+    prof = await db.get(DHCPPhoneProfile, profile_id, with_for_update=True)
     if prof is None:
         raise HTTPException(status_code=404, detail="Phone profile not found")
 
@@ -497,6 +505,21 @@ async def replace_scope_attachments(
     # #3367 — an untouched Save re-sends the same list. Nothing to rewrite,
     # audit or wake agents for.
     current = set(await _scope_ids_for(db, profile_id))
+    if body.expected_scope_ids is not None and current != set(body.expected_scope_ids):
+        expected = set(body.expected_scope_ids)
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "SCOPE_ATTACHMENTS_CONFLICT",
+                "message": (
+                    "Another client changed this profile's scopes since you read them. "
+                    "Reload to see the current list."
+                ),
+                "attached_meanwhile": sorted(str(s) for s in current - expected),
+                "detached_meanwhile": sorted(str(s) for s in expected - current),
+                "current_scope_ids": sorted(str(s) for s in current),
+            },
+        )
     if current == set(body.scope_ids):
         return await _to_response(db, prof)
     await refuse_if_phone_class_stops_rendering(

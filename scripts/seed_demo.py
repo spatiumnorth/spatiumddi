@@ -35,6 +35,10 @@ dynamic context block has real numbers to summarise. Sections:
   grant, scoped API token, custom conformity policy, webhook subscription
 * Alert rules — utilization, server-unreachable, domain-expiring
 * AI prompts — three shared triage prompts (issue #90 Phase 2)
+* Release-note showcase — a tenant + its space, a CIDR hold, a scheduled DNS
+  change, record / address icons, a nearly-full DHCP pool, an E911 ERL with a
+  binding, a git backup destination, and agentless DNS / DHCP server rows
+  (#5623; what ``make release-screenshots`` photographs)
 
 Several of those sections sit behind feature modules that do not ship
 enabled (#1069), so the run starts by turning them on — see
@@ -1824,7 +1828,210 @@ DEMO_MODULES = (
     "compliance.conformity",
     "network.domains",
     "ipam.nat",
+    "network.e911",
+    "ipam.tenants",
 )
+
+
+# ── Section: release-note showcase (#5623) ────────────────────────────────
+
+
+def seed_release_showcase(
+    a: Api,
+    *,
+    dns_group_id: str | None,
+    dhcp_group_id: str | None,
+    dns_zone_id: str | None,
+    space_id: str | None,
+    subnets: list[dict],
+):
+    """Rows the release-note screenshots (``make release-screenshots``) need
+    to show a feature with something in it rather than an empty state.
+
+    Everything is demo data: RFC 5737 / RFC 3849 addresses, example.com names,
+    and a placeholder git token that is not a credential. No live external
+    system is involved, so no section here makes the control plane reach out.
+    A hand-added DNS / DHCP server row has no agent behind it; it exists so
+    the server-scoped tabs (zones, scopes, pools) render.
+    """
+    print("Creating release-note showcase rows…")
+
+    # Servers without an agent: they make the server detail + the DHCP scope
+    # tree render. Documentation addresses (RFC 5737), never reachable.
+    if dns_group_id:
+        a.call(
+            "POST",
+            f"/api/v1/dns/groups/{dns_group_id}/servers",
+            json={"name": "ns1.example.com", "host": "192.0.2.53", "driver": "bind9"},
+        )
+    if dhcp_group_id:
+        a.call(
+            "POST",
+            "/api/v1/dhcp/servers",
+            json={
+                "name": "kea1.example.com",
+                "host": "192.0.2.67",
+                "driver": "kea",
+                "server_group_id": dhcp_group_id,
+            },
+        )
+
+    # A tenant that owns its own IP space (#4263).
+    tenant = a.call(
+        "POST",
+        "/api/v1/tenants",
+        json={"name": "Example Retail Co.", "description": "A tenant that owns its own space"},
+    )
+    if tenant is None:
+        tenant = find(a.call("GET", "/api/v1/tenants") or [], "name", "Example Retail Co.")
+    tenant_space = a.call(
+        "POST",
+        "/api/v1/ipam/spaces",
+        json={"name": "Example Retail", "description": "Tenant-owned space"},
+    )
+    if tenant_space is None:
+        tenant_space = find(a.call("GET", "/api/v1/ipam/spaces") or [], "name", "Example Retail")
+    if tenant and tenant_space:
+        a.call(
+            "POST",
+            f"/api/v1/tenants/{tenant['id']}/spaces",
+            json={"space_ids": [tenant_space["id"]]},
+        )
+
+    # A CIDR held for a future project (#4492).
+    if space_id:
+        a.call(
+            "POST",
+            "/api/v1/ipam/holds",
+            json={
+                "space_id": space_id,
+                "network": "10.50.0.0/22",
+                "reason": "Reserved for the Building C fit-out",
+                "expires_at": "2027-06-30T00:00:00Z",
+            },
+        )
+
+    # A scheduled DNS change (#4830) and record icons (#5022).
+    if dns_group_id and dns_zone_id:
+        base = f"/api/v1/dns/groups/{dns_group_id}/zones/{dns_zone_id}"
+        pending = a.call("GET", f"{base}/scheduled-changes") or []
+        pending = pending.get("items", pending) if isinstance(pending, dict) else pending
+        if not pending:  # no uniqueness constraint: list-then-skip keeps a re-run clean
+            a.call(
+                "POST",
+                f"{base}/scheduled-changes",
+                json={
+                    "action": "create",
+                    "scheduled_at": "2027-01-15T02:00:00Z",
+                    "record": {
+                        "name": "launch",
+                        "record_type": "A",
+                        "value": "198.51.100.25",
+                        "ttl": 300,
+                    },
+                },
+            )
+        records = a.call("GET", f"{base}/records") or []
+        records = records.get("items", records) if isinstance(records, dict) else records
+        icons = {
+            "mail": "mdi:email-outline",
+            "git": "mdi:source-branch",
+            "grafana": "mdi:chart-line",
+            "vault": "mdi:shield-key-outline",
+        }
+        for rec in records:
+            for prefix, icon in icons.items():
+                if rec.get("record_type") == "A" and str(rec.get("name", "")).startswith(prefix):
+                    a.call("PUT", f"{base}/records/{rec['id']}", json={"icon": icon})
+
+    # Address icons (#5022): a few allocated addresses carry an explicit icon.
+    servers = find(subnets, "name", "Servers")
+    if servers:
+        addrs = a.call("GET", f"/api/v1/ipam/subnets/{servers['id']}/addresses") or []
+        addrs = addrs.get("items", addrs) if isinstance(addrs, dict) else addrs
+        for addr, icon in zip(addrs[:4], ["mdi:server", "mdi:database", "mdi:printer", "mdi:lan"]):
+            a.call("PUT", f"/api/v1/ipam/addresses/{addr['id']}", json={"icon": icon})
+
+    # A nearly-full dynamic pool (#4489): ten addresses, nine of them taken
+    # by static reservations inside the range (occupancy counts those).
+    if dhcp_group_id and servers:
+        scopes = a.call("GET", f"/api/v1/dhcp/server-groups/{dhcp_group_id}/scopes") or []
+        scope = find(scopes, "name", "Servers DHCP")
+        if scope:
+            a.call(
+                "POST",
+                f"/api/v1/dhcp/scopes/{scope['id']}/pools",
+                json={
+                    "name": "Lab overflow",
+                    "start_ip": "10.10.10.200",
+                    "end_ip": "10.10.10.209",
+                    "pool_type": "dynamic",
+                },
+            )
+            for n in range(200, 209):
+                a.call(
+                    "POST",
+                    f"/api/v1/dhcp/scopes/{scope['id']}/statics",
+                    json={
+                        "ip_address": f"10.10.10.{n}",
+                        "mac_address": f"02:00:5e:10:0a:{n - 200:02x}",
+                        "hostname": f"lab-{n}",
+                    },
+                )
+
+    # E911 (#3598): one ERL bound to a subnet.
+    erl = a.call(
+        "POST",
+        "/api/v1/e911/erls",
+        json={
+            "name": "HQ - Floor 2 East",
+            "country": "US",
+            "a1": "NY",
+            "a3": "Example City",
+            "rd": "Main",
+            "sts": "Street",
+            "hno": "100",
+            "bld": "HQ",
+            "flr": "2",
+            "pc": "10001",
+        },
+    )
+    if erl is None:
+        listed = a.call("GET", "/api/v1/e911/erls") or {}
+        erl = find(listed.get("items", []), "name", "HQ - Floor 2 East")
+    wifi = find(subnets, "name", "Servers")
+    if erl and wifi:
+        a.call(
+            "POST",
+            "/api/v1/e911/bindings",
+            json={"erl_id": erl["id"], "rule_kind": "subnet", "subnet_id": wifi["id"]},
+        )
+
+    # Two lookups so the E911 Trail tab has rows (#3598): the lookup is itself
+    # what the trail records. One answers from the binding above, one finds none.
+    if erl and wifi:
+        a.call("GET", "/api/v1/e911/location", params={"ip": "10.10.10.3"})
+        a.call("GET", "/api/v1/e911/location", params={"ip": "192.0.2.99"})
+
+    # A git backup destination (#3211). The token is a placeholder, and the
+    # target is disabled so nothing ever pushes anywhere.
+    a.call(
+        "POST",
+        "/api/v1/backup/targets",
+        json={
+            "name": "Git archive (demo)",
+            "kind": "git",
+            "enabled": False,
+            "passphrase": "demo-passphrase-not-a-secret",
+            "passphrase_hint": "demo",
+            "config": {
+                "url": "https://git.example.com/ops/spatiumddi-backups.git",
+                "branch": "main",
+                "username": "backup-bot",
+                "token": "demo-placeholder-not-a-token",
+            },
+        },
+    )
 
 
 def enable_demo_modules(a: "Api") -> None:
@@ -1911,6 +2118,14 @@ def main(base: str, user: str, pw: str, verify: bool = True):
 
     seed_alert_rules(a)
     seed_ai_prompts(a)
+    seed_release_showcase(
+        a,
+        dns_group_id=dns_group_id,
+        dhcp_group_id=dhcp_group_id,
+        dns_zone_id=dns_fwd_zone_id,
+        space_id=space_id,
+        subnets=subnets,
+    )
 
     if a.failures:
         print(f"\n✗ Seed finished with {len(a.failures)} failed request(s):")

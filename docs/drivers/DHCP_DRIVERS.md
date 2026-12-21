@@ -128,7 +128,8 @@ The HTTP envelope returned by `GET /api/v1/dhcp/agents/config` is:
     "driver": "kea",
     "roles": [...],
     "server": { "interfaces": ["*"], "dhcp_socket_type": "raw",
-                "kea_thread_pool_size": 1, "kea_packet_logging": true },
+                "kea_thread_pool_size": 1, "kea_packet_logging": true,
+                "relay_info_retention": true },
     "scopes": [
       {
         "subnet_cidr": "10.0.0.0/24",
@@ -202,6 +203,69 @@ and `kea_packet_logging` renders as the `kea-dhcpN.packets` severity
 override alone (nothing when it is on). Full measurements:
 [`DHCP.md` §4c](../features/DHCP.md).
 
+**Relay agent information retention (#54).** When any Dhcp4 client class of
+the group tests the relay agent information option (option 82), the bundle
+sets `ConfigBundle.relay_info_retention`, the wire carries
+`server.relay_info_retention: true`, and `render_kea.py` emits
+`"stash-agent-options": true` and `"store-extended-info": true` at the
+`Dhcp4` top level. Never in `Dhcp6`: `stash-agent-options` is a DHCPv4 key.
+
+A class "tests option 82" when its `match_expression`, with Kea string
+literals blanked, contains `relay4`, `option[82]` or
+`option[dhcp-agent-options]` (`option_validation.relay_info_retention`).
+Hand-written classes count, so a group that already restricted a pool to a
+`relay4` test gets the keys on its first bundle after upgrade: one config
+reload, after which its renewals stop being NAKed. A class built from a
+structured match counts too, because it is stored compiled to
+`match_expression`. `'relay4'` inside a string literal does not count, and
+neither does an IPv6-only class.
+
+Why both keys. A unicast renewal goes straight from the client to the
+server, so the relay never sees it and it carries no option 82. The client
+then no longer matches a `relay4[...]` class, and Kea NAKs a lease from a pool
+restricted to that class. `stash-agent-options` makes Kea act as if the relay
+information from the client's last relayed request were in the renewal, and
+Kea only has that information if `store-extended-info` saved it on the lease.
+Measured on kea-dhcp4 3.0.3, a relayed DORA with circuit-id `eth0/1:100` into
+a pool restricted to `relay4[1].hex == 0x657468302F313A313030`, then a
+unicast DHCPREQUEST without option 82:
+
+| `stash-agent-options` | `store-extended-info` | Unicast renewal |
+|---|---|---|
+| off | off | DHCPNAK |
+| on | off | DHCPNAK |
+| off | on | DHCPNAK |
+| on | on | DHCPACK |
+
+With `store-extended-info` the memfile row's `user_context` column holds
+`{ "ISC": { "relay-agent-info": { "sub-options": "0x010A…" } } }`, and Kea
+keeps the values from the last request that carried option 82.
+
+HA. The hot-standby partner gets that `user_context` with each lease update,
+so it renews a lease the primary issued. Measured on a kea-dhcp4 3.0.3 pair
+rendered by the agent: relayed DORA on the primary, primary stopped, standby
+in `partner-down`, then a unicast renewal to the standby. The result was
+DHCPACK with both keys and DHCPNAK without them.
+
+ETag and upgrades. `relay_info_retention` is hashed into the ETag, and sent
+on the wire, **only when true**, so a group with no option-82 class keeps its
+ETag and its exact wire bundle across the upgrade. An agent older than #54
+ignores the key: classes still match, and unicast renewals from a restricted
+pool are NAKed as before. The Windows DHCP driver ignores it.
+
+**Golden config check.** `agent/dhcp/tests/fixtures/kea_golden_dhcp4.json`
+is what `render_kea` produces for `kea_golden_bundle.json`: relay4 classes,
+pools restricted to them, both retention keys and the HA hook. The agent test
+`test_render_kea_relay_retention.py` fails when the two disagree (regenerate
+with `SPATIUM_UPDATE_GOLDEN=1`). `scripts/kea-config-check.sh` loads it with
+`kea-dhcp4 -t` in a Kea image. `build-dhcp-images.yml` runs that against the
+image each PR builds, and `make kea-config-check` builds the image from the
+working tree and does the same (`KEA_IMAGE=<ref>` checks an existing image).
+`build-ubi-images.yml` runs it against the UBI Kea image too (Kea 3.0.5
+built from source), on image changes and on its weekly schedule. The golden
+covers the agent's render only; the backend preview render
+(`KeaDriver.render_config`) is checked by the backend tests, not by Kea.
+
 ### HA coordination
 
 Kea's built-in `libdhcp_ha.so` hook handles pool coordination between paired servers. Under the group-centric data model (shipped 2026.04.21-2), SpatiumDDI treats a `DHCPServerGroup` with two or more Kea members as an implicit HA pair (a third or later member renders as a `backup` peer, #332) — HA tuning lives on the group, per-peer URLs live on each `DHCPServer.ha_peer_url`. There is no separate "failover channel" object any more.
@@ -218,6 +282,9 @@ Kea's built-in `libdhcp_ha.so` hook handles pool coordination between paired ser
 - Agent-side `HAStatusPoller` (`agent/dhcp/spatium_dhcp_agent/ha_status.py`) calls `status-get` on the Kea unix socket every ~15 s and POSTs the state to the control plane — drives the live HA pill in the UI. Kea 2.6 moved HA state into the generic `status-get` response under `arguments.high-availability[]`; the poller also accepts pre-2.6 `ha-status-get` shapes for forward-compat.
 - **Bootstrap reload** — on agent startup the entrypoint launches `kea-dhcp4` in the background with the Dockerfile-baked config, then the agent re-renders the cached bundle and issues `config-reload` with up to 15 s of retry so Kea picks up HA even on cold starts where the control socket isn't live yet.
 - **Daemon supervision** — `kea-dhcp4` and `kea-dhcp6` (and `radvd` when `RADVD_MANAGED=1`) run under per-daemon supervise loops in the container entrypoint. Each loop scrubs stale `/run/kea/*.pid` files before every launch (Kea only removes its own PID on GRACEFUL shutdown, so SIGKILL / hard crash / mid-init SIGTERM leaves the file behind and `createPIDFile` refuses to start with `DHCP4_ALREADY_RUNNING`), restarts the daemon on transient crashes (e.g. the Docker bridge-attach race that intermittently fails HA-hook bind with "Address not available" right after a container restart), and trips a 5-in-30s crash-loop guard so a truly broken config surfaces instead of looping forever. SIGTERM handlers inside each loop forward to the live daemon AND flip a stopping flag so we don't restart during container shutdown.
+- **Incremental subnet apply (#3790)** — a scope create / delete / restore or a pool or reservation edit no longer reloads Kea. The image carries the `subnet_cmds` and `host_cmds` hooks (`libdhcp_subnet_cmds.so`, `libdhcp_host_cmds.so`); `render_kea` loads them when the files exist and the agent then advertises the `kea-incremental-subnets` capability. `agent/dhcp/spatium_dhcp_agent/incremental.py` diffs the Dhcp4 document the daemon last confirmed against the new one. When ONLY `subnet4` entries differ, `SyncLoop._try_incremental` runs, in this order, `subnet4-del`, `reservation-del`, `subnet4-update`, `subnet4-add`, `reservation-add` (`operation-target: memory`; Kea refuses reservations inside a subnet body, so hosts always go through `reservation-*`), verifies `subnet4-list` against the expected ids, and has already written the same document to disk so a restart loads what the daemon runs. Anything else (global options, classes, HA block, hooks, TLS files) reloads in full, as does any command failure, a daemon that does not list the commands, or a daemon whose subnets are not the ones the agent last applied; the reload reads the whole document, so nothing stays half-applied. Only the control plane's own bundles go incremental: a revert or a host re-render always reloads. Load-balancing groups, groups of more than two members and DHCPv6 keep the full reload.
+  - **Pair ordering.** A member only ever carries subnets its partner also has, or the partner rejects its lease updates and, after `max-rejected-lease-updates` (10), both members go to TERMINATED. Each agent reports `applied_subnet_ids` on its heartbeat (`DHCPServer.applied_subnet_ids`); the bundle's `incremental` block gives a hot-standby member its role and its partner's set, and the agent applies the rule to the rendered document (`incremental.apply_ordering`): the standby carries desired + what the primary has, the primary carries desired limited to what the standby has. An add reaches the standby first, a delete the primary first; the partner's report wakes the group, so each step follows the previous within a poll. The block is sent only when both members advertise the capability and the partner has heartbeated in the last two minutes; otherwise the bundle has no block and both reload in full (today's behaviour). `max-rejected-lease-updates` is left at Kea's default.
+  - **Upgrade.** The first apply after an agent upgrade adds the two hooks to the document, which is a non-subnet change and reloads in full: one HA disturbance per member, so upgrade the standby, then the primary.
 - The driver does **not** replicate leases itself — Kea's hook talks directly to the peer's HA listener. SpatiumDDI just renders the config.
 
 ### HA peer authentication

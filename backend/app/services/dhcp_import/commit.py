@@ -54,6 +54,7 @@ from app.services.dhcp.option_validation import (
 )
 from app.services.dhcp.static_ipam import remove_ipam_for_scope_statics
 from app.services.import_savepoint import entity_savepoint
+from app.services.ipam.holds import hold_overlap_detail
 from app.services.ipam.resize import _total_ips
 from app.services.ipam.utilization import recount_subnets_and_blocks
 
@@ -139,7 +140,7 @@ def drop_unservable_hostnames(scopes: list[ImportedScope]) -> list[str]:
             if not r.hostname:
                 continue
             try:
-                cleaned = validate_optional_hostname(r.hostname) or ""
+                cleaned = validate_optional_hostname(r.hostname, preserve_case=True) or ""
             except ValueError as exc:
                 # The warning carries the source name whole (the validator's
                 # message names only the offending label), so it is not lost.
@@ -327,8 +328,8 @@ async def _existing_scope(
     ``include_deleted=True`` bypasses the global soft-delete filter so
     the importer also catches a *soft-deleted* scope — it still occupies
     the ``uq_dhcp_scope_group_subnet`` unique slot, so a blind create
-    would raise IntegrityError. Surfacing it lets the operator overwrite
-    (which hard-deletes the trashed row + recreates)."""
+    would raise IntegrityError. Surfacing it lets the commit refuse an
+    overwrite of it (#5815) instead of purging the Trash entry."""
     stmt = select(DHCPScope).where(
         DHCPScope.group_id == group_id,
         DHCPScope.subnet_id == subnet_id,
@@ -446,6 +447,11 @@ async def _create_subnet(
                 "link to it or resolve the overlap first"
             )
 
+    # An active hold keeps its CIDR for a future project (#5831).
+    hold_detail = await hold_overlap_detail(db, space_id, cidr)
+    if hold_detail is not None:
+        raise ValueError(f"scope {cidr}: {hold_detail}")
+
     if isinstance(net, ipaddress.IPv6Network):
         is_multicast = net.subnet_of(ipaddress.IPv6Network("ff00::/8"))
     else:
@@ -542,9 +548,22 @@ async def _commit_one_scope(
                 subnet_id=str(subnet.id),
                 subnet_created=subnet_created,
             )
-        # overwrite — hard-delete the existing scope (cascades pools +
-        # statics, and purges it from Trash if it was soft-deleted),
-        # freeing the unique slot before the recreate flush.
+        if existing.deleted_at is not None:
+            # A trashed scope is still restorable, and its reservations kept
+            # their IPAM addresses; overwrite would purge both for good (#5815).
+            return CommitScopeResult(
+                subnet_cidr=cidr,
+                action_taken="failed",
+                subnet_id=str(subnet.id),
+                subnet_created=subnet_created,
+                error=(
+                    f"The scope for {cidr} is in the Trash. Overwrite would delete it, its "
+                    "pools, its reservations and their IP addresses for good. Restore it "
+                    "from Trash (or empty it there) and re-run, or choose skip."
+                ),
+            )
+        # overwrite — hard-delete the existing (live) scope (cascades pools +
+        # statics), freeing the unique slot before the recreate flush.
         #
         # The reservations go via FK CASCADE, which runs no Python, so their
         # IPAM mirrors have to be removed here or the addresses are stranded at

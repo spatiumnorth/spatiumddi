@@ -14,8 +14,8 @@ container streams.
 > **What is *not* bundled.** Several pieces below are **design intent,
 > not shipped code** and are flagged inline as planned: a centralized
 > log store + collector (Loki / Grafana / Vector / Promtail — § 2), a
-> generic control-plane log-explorer API (§ 3), the IPAM / DHCP / DNS /
-> Celery / Database Prometheus metric families (§ 6). The Grafana dashboard
+> generic control-plane log-explorer API (§ 3), and the metric families § 6
+> still lists as planned (zone, record, address and subnet counts, sync times). The Grafana dashboard
 > bundle (§ 8) ships, limited to the metrics that exist. No Loki / Grafana /
 > Vector / Promtail service ships in any `docker-compose*.yml` or in `charts/`.
 
@@ -700,6 +700,10 @@ operator review.
   `X-SpatiumDDI-Delivery: <outbox_id>`,
   `X-SpatiumDDI-Timestamp: <unix-seconds>`,
   `X-SpatiumDDI-Signature: sha256=<hex>`.
+- During a signing-secret rotation overlap (#4738) a delivery also carries
+  `X-SpatiumDDI-Signature-Next`: `X-SpatiumDDI-Signature` is still signed with
+  the old secret and `-Next` with the new one; accept either. See
+  [AUTH.md](features/AUTH.md#scheduled-rotation-of-tokens-and-webhook-secrets-issue-4738).
 - Receivers verify by recomputing the HMAC over `<ts>.<body>` and
   rejecting requests whose timestamp is outside their tolerance
   window (default 5 minutes is sensible).
@@ -718,7 +722,7 @@ is `alert.resolved` (including a rule being disabled, which closes its
 open events). They use the same outbox, retry, dead-letter and
 HMAC + timestamp signing as every other type, and are subscribed to by
 name like any other type. The existing alert-forwarding targets
-(Alerts → Forwarding: syslog / webhook / SMTP) are unchanged. There is no
+(Settings → Audit Event Forwarding: syslog / webhook / SMTP) are unchanged. There is no
 new outbound host: deliveries go only to the subscription URLs an
 operator configured.
 
@@ -736,7 +740,7 @@ re-typing one does):
 | `subject_type`, `subject_id`, `subject_display` | What fired |
 | `message` | The alert message |
 | `fired_at`, `resolved_at` | `resolved_at` is `null` on `alert.fired` |
-| `url` | Link to the Alerts page: the External URL (Settings → Platform) plus `/admin/alerts`, or just `/admin/alerts` when no External URL is set |
+| `url` | Link to the Alerts page: the External URL (Settings → Application → Branding & URL) plus `/admin/alerts`, or just `/admin/alerts` when no External URL is set |
 
 Subscriptions filter by event type only; filter on `severity` /
 `rule_type` in the receiver. Some one-shot "something changed" rules open
@@ -840,6 +844,10 @@ are not reported.
 | `spatiumddi_dns_server_config_apply_ok` | same | as for DHCP | `dns_group` |
 | `spatiumddi_dns_queries_per_second` | `server_id, server, group, rcode` | 5-min average; `rcode` is `all`, `nxdomain` or `servfail` | `dns_group` |
 | `spatiumddi_dns_rpz_blocked_24h` | `group` | RPZ rewrites in the last 24 h, PASSTHRU excluded | `dns_group` + `server` |
+| `spatiumddi_appliance_disk_smart_available` | `appliance_id, appliance, disk` | 1 when the disk answers SMART, 0 when it hides it (VM disk, RAID volume) (#4731) | `appliance` |
+| `spatiumddi_appliance_disk_smart_passed` | same | 1 SMART PASSED, 0 FAILED; absent when the disk gives no verdict | `appliance` |
+| `spatiumddi_appliance_disk_percentage_used` / `_temperature_celsius` / `_power_on_seconds` | same | the stored reading (power-on time converted from hours to seconds); absent when the disk does not report it | `appliance` |
+| `spatiumddi_appliance_disk_reallocated_sectors` / `_pending_sectors` / `_media_errors` / `_available_spare_percent` | same | SATA sector counters, NVMe media errors and spare; absent when not reported | `appliance` |
 | `spatiumddi_alerts_open` | `severity` | unresolved alert events | `alert` |
 | `spatiumddi_business_metrics_truncated` | | 1 when a family in this scrape hit the cap | |
 
@@ -849,8 +857,8 @@ are not reported.
 pruned and resets on every api restart. Graph the series directly; `rate()`
 on them is wrong.
 
-**Cardinality:** one series per live subnet, scope, dynamic pool or server
-per family (three per DNS server for the query rate), capped at 10,000
+**Cardinality:** one series per live subnet, scope, dynamic pool, server or
+appliance disk per family (three per DNS server for the query rate), capped at 10,000
 series per family. There are never per-IP, per-lease or per-client labels.
 
 **Who sees what.** The labels carry subnet CIDRs and space, group, scope,
@@ -865,6 +873,14 @@ pool and server names, so:
   sections. A role scoped to one subnet or one DNS group is not type-wide.
   The process metrics stay readable by any valid token. A token bound to
   specific resources is refused at `/metrics`, as before.
+
+The disk series (#4731) come from the readings supervisors already report
+(`cluster_health["disk_health"]`, the source of the Fleet chip and the
+`appliance_disk_*` alerts). Only approved, un-revoked appliances with a
+reading under about 3 hours old are emitted, so a node that stops reporting
+or a disk that disappears leaves the scrape rather than holding its last
+value. Labels are the appliance hostname and device name; serial numbers and
+models are never labels. The InfluxDB push does not export them.
 
 Set `PROMETHEUS_BUSINESS_METRICS_ENABLED=false` to drop the business series
 altogether.
@@ -1121,7 +1137,15 @@ All services expose:
 **`GET /health/ready`** — Readiness probe
 - Checks: DB connectivity, the schema at the head the image expects, Redis connectivity
 - Returns `200 {"status": "ok", "checks": {...}}` if ready to serve traffic
-- Returns `503` with failed check details if not ready
+- Returns `503` with failed check details if the database or the schema
+  check fails
+- **Redis is reported, not gated (#5634).** An unreachable Redis answers
+  `200 {"status": "degraded", "checks": {"redis": "error: …", …}}`: the api
+  serves without it (agent long-poll falls back to its 2 s database poll,
+  login throttles fail open), so a Redis outage no longer takes every api pod
+  out of the Service at once. Step-up, MFA enrolment proof and the E911
+  throttle fail closed and refuse until Redis returns. Anything that reads
+  `status` as readiness should read the HTTP code, not `status == "ok"`.
 - A schema a newer release migrated (the mixed-version window of a rolling
   upgrade) keeps a pod that has already been ready at its own head in service
   while every table and column its models map is present (read once per
@@ -1217,12 +1241,12 @@ them): `spatiumddi_api_requests_total`,
 > **What the dashboards do not show yet.** Login and API-token use:
 > `spatiumddi_auth_login_total` and `spatiumddi_auth_token_usage_total` are
 > registered but nothing increments them, so no panel is built on them. Subnet utilisation, DHCP pool
-> utilisation, lease counts, zone and record counts and per-server
-> status need the IPAM / DHCP / DNS metric families listed in § 6 as
-> planned ([#2146](https://github.com/spatiumnorth/spatiumddi/issues/2146)).
-> Until `/metrics` emits them the dashboards stay on API, agent-delivery
-> and log-forwarding signals, and there are no server / group / scope
-> variables because no emitted metric carries those labels.
+> utilisation, lease counts and per-server up state are emitted on
+> `/metrics` (§ 6, [#2146](https://github.com/spatiumnorth/spatiumddi/issues/2146))
+> with `subnet`, `space`, `server`, `group` and `scope` labels, but none of
+> the four bundled dashboards uses them yet, so they stay on API,
+> agent-delivery and log-forwarding signals and have no server / group /
+> scope variables. Zone and record counts are not emitted at all (§ 6, planned).
 > `backend/tests/test_grafana_dashboards.py` fails if a dashboard queries
 > a metric `backend/app` does not register, so a panel cannot be added
 > ahead of its metric. The in-product Dashboard tabs (see the Overview)
@@ -1301,7 +1325,7 @@ threat-analytics rules.
 | `asn_holder_drift` / `asn_whois_unreachable` / `rpki_roa_expiring` / `rpki_roa_expired` | ASN / RPKI signals from the WHOIS + ROA refresh tasks (#85). |
 | `bgp_prefix_hijack` / `bgp_more_specific_announced` | BGP prefix-hijack signals (#527) — an unexpected origin AS announcing a tracked prefix (exact) or a more-specific sub-prefix of it. Backed by the `bgp_hijack_detection` latch table (see §9.1a). Per-detection severity: `critical` when RPKI says the announcement is **invalid**, `warning` when RPKI coverage is **unknown**. Seeded disabled (external-signal rules are noisy). |
 | `bgp_lg_session_down` / `bgp_lg_rpki_invalid_route` / `bgp_lg_unexpected_origin` / `bgp_lg_more_specific` / `bgp_lg_route_flap` / `bgp_lg_missing_advertisement` | BGP Looking Glass internal-RIB signals (#566) — the companion to `bgp_prefix_hijack` above that reads the operator's OWN live table via the receive-only collector (`bgp_lg_peer` / `bgp_lg_route`) instead of the public table. `session_down` fires on an enabled peer that stays out of `established` past a 2 min grace window anchored on `BGPLGPeer.down_since` (watermark set on first non-established observation, cleared on re-establish), auto-resolving the moment the session recovers. `rpki_invalid_route` fires on any active learned route whose ingest-computed `rpki_status` is `invalid`, always at `critical` severity. `unexpected_origin` / `more_specific` reuse the same `bgp_tracked_prefix` owned-prefix list #527 curates, matching an owned prefix exactly (`==`) or strictly more-specific (`<<`) against a learned route whose origin ASN is outside the expected set. `route_flap` fires when a route's lifetime `flap_count` crosses `threshold_percent` (reused as a raw flap-count floor, default 5) AND its `last_flap_at` is within the trailing 10 min window, so it flags currently-unstable paths rather than permanent scars. `missing_advertisement` fires on a `Subnet` flagged `bgp_should_advertise` with no active learned route covering it (`>>=`) across any peer. Gated on the `network.looking_glass` module; all six seeded **disabled** (need an operator-configured peer, and the tracked-prefix rules need at least one enabled `bgp_tracked_prefix`). |
-| `dhcp_discover_flood` | One client MAC sending DHCPDISCOVERs at or above `threshold_percent` per minute (reused as a count, default 30), or — when `min_free_addresses` is set — one relay forwarding DISCOVERs for that many distinct MACs in a window (#4737). Reads the per-source counts the agent's opt-in DISCOVER watch ships (`DHCP_DISCOVER_WATCH_ENABLED`); a source resolving to a trashed scope or one with no live dynamic pool is ignored. Seeded **disabled**. |
+| `dhcp_discover_flood` | One client MAC sending DHCPDISCOVERs at or above `threshold_percent` per minute (reused as a count, default 30), or — when `min_free_addresses` is set — one relay forwarding DISCOVERs for that many distinct MACs in a window (#4737). Reads the per-source counts the Kea agents' DISCOVER watch ships; enabling the rule starts the watch on every Kea agent through the config bundle (#5704; `DHCP_DISCOVER_WATCH_ENABLED=1` / `=0` on an agent overrides), and the rule's row says when no agent is running it (Windows DHCP cannot be watched); a source resolving to a trashed scope or one with no live dynamic pool is ignored. Seeded **disabled**. |
 | `rogue_ra` | Unexpected IPv6 Router Advertisement on a monitored segment (#524) — the passive RA sniffer observed an RA whose `(group, source_ip, source_mac)` identity isn't an allowlisted router. Seeded **disabled** (needs `DHCP_RA_SNIFFER_ENABLED` + the `ipv6.router_advertisements` module). |
 | `ip_blocklisted` | An IP in scope for DNSBL monitoring appears on a curated RBL (#528) — a **latch** rule that auto-resolves when the IP is delisted or de-scoped. Gated on the `security.dnsbl` module + the `dnsbl_monitoring_enabled` sweep switch. |
 | `wol_wake_failed` | A Wake-on-LAN schedule's latest **finalised** run (`verify_state='done'`, started within `threshold_days`, default 1) left SENT hosts unconfirmed, **and** a fresh passive re-check still can't see them (#596). Subject is the **schedule**, not the run — a 15-minute schedule would otherwise open ~96 events a day; the one event carries the blast-radius rollup. The re-check is what makes it recovery-aware: as stragglers boot and any subsystem stamps `IPAddress.last_seen_at`, the matcher stops matching and the shared loop auto-resolves — no bespoke resolve path. A clean next run, or the failing run ageing out of the window, resolves it too. Ad-hoc single-host wakes (`wol_run.schedule_id IS NULL`) never match: they have no schedule subject, and surface through History + the `find_wol_wake_failures` copilot tool instead. Per-schedule mute via `wol_schedule.verify_alert_enabled`. Seeded **disabled** (needs post-wake verify armed on a schedule). |
@@ -1327,6 +1351,7 @@ threat-analytics rules.
 | `dns_pool_health_stale` | An enabled DNS pool with at least one enabled member whose health verdict (`last_check_at`) is older than 3 x the pool's check interval (floor 30 s, the health-check task's own cadence) (#2312). Pools **fail open**: a member last seen healthy is still rendered, so a stopped dispatcher leaves a member that died since in the answer set. Subject is `dns_pool`, one event per pool. **Warning**. Auto-resolves when the pool is checked again. Every alert rule is evaluated by the Celery worker, so a stopped worker stops the health checks AND this alert; a stopped worker is reported by the platform health components `celery-workers` / `celery-beat` instead. Seeded **enabled**. |
 | `dns_secondary_transfer_failed` | A secondary server's own agent reports a zone it receives by transfer whose refresh attempts have been missed `threshold_percent` times in a row (default 3), estimated from its SOA refresh / retry timers, or whose copy has expired (#4732). rndc names no failure reason, so none is shown. Subject is `dns_secondary_zone`, one event per server and zone (`<server id>:<zone id>`). **Warning**; **critical** once expired. Not evaluated for a trashed zone, a paused / maintenance / removing server, or a report older than 30 minutes. Seeded **disabled** ([`DNS.md` §24](features/DNS.md#24-secondary-zone-health-issue-4732)). |
 | `dns_secondary_zone_stale` | A secondary zone with no successful refresh within `threshold_percent` x the SOA refresh (default 3), or whose copy expires within `threshold_days` (default 1) (#4732). Same subject, scope and reporting path as `dns_secondary_transfer_failed`. **Warning**; **critical** when expiring or expired. Seeded **disabled**. |
+| `dns_delegation_unhealthy` | A zone whose parent's delegation (NS set, glue, DS) no longer matches what the zone serves, or a parent nameserver is lame (#4736), from the stored result of the scheduled delegation check (off until `dns_delegation_check_enabled`). One event per zone. **Critical** for an error finding, **warning** for a lone warning (a single-NS delegation, a DS not yet published). Seeded **disabled**. |
 | `dnssec_multi_signer` | A DNSSEC-signed zone whose server group has more than one agent DNS server (BIND9 / PowerDNS / Technitium — **disabled servers count**, since a disabled agent still receives and serves the bundle) (#1762). Each server signs with keys it generated, so the zone is served with several DNSKEY sets against the one DS published at the parent, and validating resolvers SERVFAIL on whichever server it does not match. Signing and every operator server-add are refused on such a group; this rule covers what cannot be refused — zones signed before the rule, and an agent that auto-registered (`AGENT_GROUP`) into a signed group. Subject is `dns_zone`. **Critical**. Auto-resolves when the zone is unsigned or the group is back to one server. Seeded **enabled**. |
 | `backup_failed` | The last finished run of an enabled backup target with a schedule failed (#1262). Subject is the **backup target**. Auto-resolves when its next run succeeds. A run in progress neither opens nor resolves it, so a target failing every night holds one event. The message leaves out the run's error text, because driver errors can name hosts, paths or buckets and alert payloads leave the install; the error is on the Backup page and in the audit log. Manual-only and disabled targets are not watched. Severity **warning**. Seeded **enabled**. |
 | `backup_stale` | An enabled backup target with a schedule has had no successful run within N scheduled runs plus one hour (#1262). N is `threshold_percent`, used as a count, default 2. Counted from the last success (`last_run_at` when the last run succeeded, otherwise the newest `backup_target_run_success` audit row), but never from before the schedule was set or changed, so a new schedule gets its first run first. Catches backups that stopped running at all: worker or beat down, or a run left `in_progress` by a dead process, which the sweep then skips for good. A run in progress for less than two hours holds the event; an older one counts as no run. Severity **critical**. Seeded **enabled**. Same decision as the `get_backup_health` copilot tool. |
@@ -1473,8 +1498,11 @@ See [`docs/deployment/DNS_AGENT.md`](deployment/DNS_AGENT.md) §4 for the full p
 
 ### Metrics
 
-The control plane emits no per-agent Prometheus series yet (no agent-up,
-config-lag, zone-serial, failed-op or token-rotation metric). The same facts
+The control plane emits a per-server up series
+(`spatiumddi_dns_server_up`, `spatiumddi_dhcp_server_up`) and a config-apply
+series (`spatiumddi_*_server_config_apply_ok`), both labelled
+`server_id, server, group` (§ 6), but no config-lag, zone-serial, failed-op
+or token-rotation metric. The same facts
 are on the server row in the console and in the API: heartbeat age and
 status, the applied config etag and apply status, per-server zone serials
 (`DNSServerZoneState`) and queued record ops. Agents are egress-only and do

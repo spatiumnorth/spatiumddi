@@ -6,7 +6,7 @@ renders no clause in the zone statement and validates with the same
 ``check-names fail`` / BIND default limit of 100 as before.
 
 Revision ID: d5b2c7e41a96
-Revises: d5b2f8a1c3e7
+Revises: b3f7a2c9e615
 Create Date: 2026-12-10
 """
 
@@ -17,7 +17,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "d5b2c7e41a96"
-down_revision = "d5b2f8a1c3e7"
+down_revision = "b3f7a2c9e615"
 branch_labels = None
 depends_on = None
 

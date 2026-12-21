@@ -433,7 +433,10 @@ function DynamicUpdateAclForm({
             )}
 
             {savedWarnings.length > 0 && (
-              <div className="space-y-1 rounded border border-amber-500/40 bg-amber-500/10 p-2 text-xs text-amber-700 dark:text-amber-300">
+              <div
+                role="status"
+                className="space-y-1 rounded border border-amber-500/40 bg-amber-500/10 p-2 text-xs text-amber-700 dark:text-amber-300"
+              >
                 {savedWarnings.map((w, i) => (
                   <div key={i} className="flex items-start gap-1.5">
                     <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
@@ -444,7 +447,10 @@ function DynamicUpdateAclForm({
             )}
 
             {conflict && (
-              <div className="flex items-center justify-between gap-2 rounded border border-amber-500/40 bg-amber-500/10 p-2 text-xs text-amber-700 dark:text-amber-300">
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-2 rounded border border-amber-500/40 bg-amber-500/10 p-2 text-xs text-amber-700 dark:text-amber-300"
+              >
                 <span>
                   Someone changed this ACL since you opened it. Reload to see
                   the current entries; your edits here will be discarded.

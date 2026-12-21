@@ -101,12 +101,11 @@ async def test_version_signed_in_gets_the_full_answer(
     assert body["update_available"] is True
 
 
-async def test_version_with_a_bad_token_is_anonymous_not_401(
-    client: AsyncClient, running: None
-) -> None:
+async def test_version_with_a_bad_token_is_401(client: AsyncClient, running: None) -> None:
+    """A Bearer the server rejects is a 401, not the anonymous answer (#5352),
+    so the console refreshes its token. No credential stays anonymous."""
     r = await client.get("/api/v1/version", headers={"Authorization": "Bearer nope"})
-    assert r.status_code == 200, r.text
-    assert r.json()["restricted"] is True
+    assert r.status_code == 401, r.text
     assert RUNNING not in r.text
 
 

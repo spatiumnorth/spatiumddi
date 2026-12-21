@@ -31,7 +31,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.permissions import is_effective_superadmin
 from app.models.auth import User
-from app.models.diagnostics import InternalError
+from app.models.diagnostics import InternalError, InternalErrorOccurrence
 from app.services.ai.tools.base import register_tool
 from app.services.dns_names_report import scan_name_conformance
 
@@ -241,6 +241,88 @@ async def get_internal_error(
     summary["acknowledged_by"] = str(row.acknowledged_by) if row.acknowledged_by else None
     summary["suppressed_until"] = row.suppressed_until.isoformat() if row.suppressed_until else None
     return summary
+
+
+# ── find_internal_error_occurrences ───────────────────────────────────
+
+
+class FindInternalErrorOccurrencesArgs(BaseModel):
+    id: str = Field(
+        ...,
+        description="UUID of the internal_error row (from ``find_internal_errors``).",
+    )
+    limit: int = Field(default=20, ge=1, le=200)
+    offset: int = Field(default=0, ge=0)
+
+
+@register_tool(
+    name="find_internal_error_occurrences",
+    permission="superadmin",
+    description=(
+        "List the individual occurrences of one uncaught exception, "
+        "newest first (superadmin only): time, request id, and route or "
+        "task. History is bounded to the newest 50 per error, so "
+        "``recorded`` can be below the error's ``occurrence_count`` "
+        "(the exact total). Use for 'when did this crash start and how "
+        "often does it recur?'."
+    ),
+    args_model=FindInternalErrorOccurrencesArgs,
+    category="ops",
+    default_enabled=False,
+)
+async def find_internal_error_occurrences(
+    db: AsyncSession,
+    user: User,
+    args: FindInternalErrorOccurrencesArgs,
+) -> dict[str, Any]:
+    gate = _superadmin_gate(user)
+    if gate:
+        return gate
+    try:
+        row_id = uuid.UUID(args.id)
+    except (ValueError, AttributeError):
+        return {"error": f"'{args.id}' is not a valid UUID"}
+    row = await db.get(InternalError, row_id)
+    if row is None:
+        return {"error": f"no internal_error with id {args.id}"}
+    recorded = (
+        await db.execute(
+            select(func.count())
+            .select_from(InternalErrorOccurrence)
+            .where(InternalErrorOccurrence.error_id == row_id)
+        )
+    ).scalar_one()
+    occ = (
+        (
+            await db.execute(
+                select(InternalErrorOccurrence)
+                .where(InternalErrorOccurrence.error_id == row_id)
+                .order_by(
+                    InternalErrorOccurrence.occurred_at.desc(),
+                    InternalErrorOccurrence.id.desc(),
+                )
+                .limit(args.limit)
+                .offset(args.offset)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    return {
+        "id": str(row.id),
+        "first_seen_at": row.timestamp.isoformat(),
+        "last_seen_at": row.last_seen_at.isoformat(),
+        "occurrence_count": row.occurrence_count,
+        "recorded": recorded,
+        "occurrences": [
+            {
+                "occurred_at": o.occurred_at.isoformat(),
+                "request_id": o.request_id,
+                "route_or_task": o.route_or_task,
+            }
+            for o in occ
+        ],
+    }
 
 
 # ── find_nonconforming_names ──────────────────────────────────────────

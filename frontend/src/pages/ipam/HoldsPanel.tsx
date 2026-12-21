@@ -11,14 +11,18 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Modal } from "@/components/ui/modal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
 import { FormError } from "@/components/ui/form-error";
+import { FreshEdit } from "@/components/FreshEdit";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import {
   formatApiError,
   subnetHoldsApi,
   type IPBlock,
   type SubnetHold,
+  type SubnetHoldUpdate,
 } from "@/lib/api";
+import { cidrContains } from "@/lib/cidr";
 import { fromLocalInputValue, toLocalInputValue } from "@/lib/localTime";
+import { ListReadError } from "@/components/ui/list-read-error";
 
 const INPUT_CLS =
   "w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-60";
@@ -40,13 +44,40 @@ export function HoldsPanel({ block }: { block: IPBlock }) {
   const perms = usePermissions();
   const canWrite = perms.can("write", "subnet");
   const [dialog, setDialog] = useState<Dialog | null>(null);
+  // A read that failed is not "no holds" (#5654): say so, never the empty state.
+  // Second observer of the holds read below, only to see its error.
+  const { data: readData, error: readError } = useQuery({
+    queryKey: ["subnet-holds", block.space_id],
+    enabled: false,
+  });
+  const unread = !!readError && readData === undefined;
 
   const { data: holds = [] } = useQuery({
     queryKey: ["subnet-holds", block.space_id],
-    queryFn: () =>
-      subnetHoldsApi.list({ space_id: block.space_id, status: "active" }),
+    // The API answers one page; the overlap filter below needs every active
+    // hold of the space, so page through (#5695).
+    queryFn: async () => {
+      const PAGE = 1000;
+      const all: SubnetHold[] = [];
+      for (let offset = 0; ; offset += PAGE) {
+        const page = await subnetHoldsApi.list({
+          space_id: block.space_id,
+          status: "active",
+          limit: PAGE,
+          offset,
+        });
+        all.push(...page);
+        if (page.length < PAGE) return all;
+      }
+    },
   });
-  const mine = holds.filter((h) => h.block_id === block.id);
+  // Every active hold that overlaps the block, whichever block it was made on
+  // (#5695): the create refusal goes by overlap, so the panel must too.
+  const mine = holds.filter(
+    (h) =>
+      cidrContains(block.network, h.network) ||
+      cidrContains(h.network, block.network),
+  );
   // Nothing to show and nothing the caller can add: stay out of the way.
   if (mine.length === 0 && !canWrite) return null;
 
@@ -54,7 +85,7 @@ export function HoldsPanel({ block }: { block: IPBlock }) {
     <div className="border-t px-6 py-3" data-testid="holds-panel">
       <div className="mb-2 flex items-center gap-3">
         <h3 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-          Holds ({mine.length})
+          Holds{unread ? "" : ` (${mine.length})`}
         </h3>
         <button
           type="button"
@@ -65,7 +96,11 @@ export function HoldsPanel({ block }: { block: IPBlock }) {
           + Hold a CIDR
         </button>
       </div>
-      {mine.length === 0 ? (
+      {unread ? (
+        <p role="alert" className="text-xs">
+          <ListReadError error={readError} what="the holds" />
+        </p>
+      ) : mine.length === 0 ? (
         <p className="text-xs text-muted-foreground">
           No CIDR in this block is held for a future project.
         </p>
@@ -82,7 +117,14 @@ export function HoldsPanel({ block }: { block: IPBlock }) {
           <tbody>
             {mine.map((h) => (
               <tr key={h.id} className="border-t">
-                <td className="py-1 pr-3 font-mono">{h.network}</td>
+                <td className="py-1 pr-3 font-mono">
+                  {h.network}
+                  {h.block_id !== block.id && (
+                    <span className="ml-2 font-sans text-[10px] text-muted-foreground">
+                      made on another block
+                    </span>
+                  )}
+                </td>
                 <td className="py-1 pr-3">{h.reason}</td>
                 <td className="py-1 pr-3">
                   {formatExpiry(h.expires_at)}
@@ -127,11 +169,21 @@ export function HoldsPanel({ block }: { block: IPBlock }) {
         <HoldFormModal block={block} onClose={() => setDialog(null)} />
       )}
       {dialog?.kind === "edit" && (
-        <HoldFormModal
-          block={block}
-          hold={dialog.hold}
+        // Read the hold when the dialog opens, not the panel's copy (#5697).
+        <FreshEdit
+          row={dialog.hold}
+          queryKeys={[["subnet-holds"]]}
+          title="Edit hold"
           onClose={() => setDialog(null)}
-        />
+        >
+          {(fresh) => (
+            <HoldFormModal
+              block={block}
+              hold={fresh}
+              onClose={() => setDialog(null)}
+            />
+          )}
+        </FreshEdit>
       )}
       {dialog?.kind === "convert" && (
         <ConvertHoldModal hold={dialog.hold} onClose={() => setDialog(null)} />
@@ -148,6 +200,7 @@ function useRefreshHolds() {
   return () => {
     qc.invalidateQueries({ queryKey: ["subnet-holds"] });
     qc.invalidateQueries({ queryKey: ["subnets"] });
+    qc.invalidateQueries({ queryKey: ["block-free-space"] });
   };
 }
 
@@ -170,11 +223,23 @@ function HoldFormModal({
     mutationFn: () => {
       const iso = fromLocalInputValue(expires);
       if (hold) {
-        return subnetHoldsApi.update(hold.id, {
-          reason,
-          ...(iso ? { expires_at: iso } : { clear_expiry: true }),
-        });
+        // Send only what the person changed (#5697): the other field may have
+        // been changed by another client since the dialog opened, and an
+        // expired hold's old expiry is refused as "in the past".
+        const body: SubnetHoldUpdate = {};
+        if (reason !== hold.reason) body.reason = reason;
+        if (expires !== toLocalInputValue(hold.expires_at))
+          Object.assign(
+            body,
+            iso ? { expires_at: iso } : { clear_expiry: true },
+          );
+        if (Object.keys(body).length === 0) return Promise.resolve(hold);
+        return subnetHoldsApi.update(hold.id, body);
       }
+      if (!cidrContains(block.network, network.trim()))
+        return Promise.reject(
+          new Error(`${network.trim()} is not inside ${block.network}`),
+        );
       return subnetHoldsApi.create({
         space_id: block.space_id,
         network: network.trim(),
@@ -186,7 +251,12 @@ function HoldFormModal({
       refresh();
       onClose();
     },
-    onError: (e) => setError(formatApiError(e, "Could not save the hold")),
+    onError: (e) =>
+      setError(
+        e instanceof Error && !("response" in e)
+          ? e.message
+          : formatApiError(e, "Could not save the hold"),
+      ),
   });
 
   return (

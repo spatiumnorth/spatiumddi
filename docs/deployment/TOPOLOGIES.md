@@ -359,7 +359,11 @@ recommended HA path for operators who installed from the ISO.
 **Failure behaviour:** lose one of three nodes → etcd keeps quorum (2/3),
 CNPG fails over to a replica, the MetalLB VIP re-homes to a surviving
 node, the UI stays up on the same address. CNPG replicates
-asynchronously, so a failover can lose the last few commits (RPO > 0). Bring the node back, or
+asynchronously by default, so a failover can lose the last few commits (RPO > 0). On a
+Kubernetes install of the umbrella chart, `postgresql.cnpg.synchronous` opts in to synchronous
+replication (RPO 0; with `dataDurability: required` writes block while no sync replica is
+available, see [Kubernetes](KUBERNETES.md#postgresql--cloudnativepg)); on the appliance it is
+**Appliance → Cluster → Database**, with the same trade-off. Bring the node back, or
 replace it — operator-driven dead-node replacement is the Phase 9
 follow-up tracked on [#272](https://github.com/spatiumnorth/spatiumddi/issues/272).
 
@@ -535,8 +539,13 @@ only if you understand a still-LAN-wide node won't actually apply the policy).
   demote ship today (Topology 7); evicting a permanently-dead etcd member
   and minting a pairing code for its replacement is the Phase 9 follow-up
   on [#272](https://github.com/spatiumnorth/spatiumddi/issues/272).
-- **Multi-tenant control plane.** Coming as Phase 5 per the
-  CLAUDE.md roadmap. Today, "tenants" = separate installs.
+- **Full multi-tenant control plane.** Tenants live in one install for
+  IP space (Phase 1, the `ipam.tenants` feature module: a tenant owns IP
+  spaces and groups bound to it are confined to them). DNS zones and
+  records, DHCP scopes and leases, and per-tenant alerts and reports are
+  still install-wide, so keeping customers' DNS and DHCP apart still takes
+  separate installs until more of
+  [#695](https://github.com/spatiumnorth/spatiumddi/issues/695) lands.
 - **Read replicas as query routes.** All reads currently go to the
   primary. The CNPG cluster's replicas exist for failover, not
   read scaling.

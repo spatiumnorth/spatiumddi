@@ -50,6 +50,27 @@ class EventSubscription(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     # without trusting TLS alone. ``smtp_password_set``-style boolean
     # gate on the API response keeps the cleartext off the wire.
     secret_encrypted: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    # Scheduled rotation (#4738). ``secret_rotation_days`` NULL = never rotated
+    # by schedule. A rotation moves the old secret into
+    # ``previous_secret_encrypted`` until ``previous_secret_expires_at``; while
+    # that window is open every delivery carries a signature for BOTH secrets
+    # (see ``app.services.event_delivery``), so a receiver switches at its own
+    # pace. ``secret_reveal_pending`` marks a scheduled rotation whose new
+    # secret no operator has seen yet.
+    secret_rotation_days: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    secret_rotation_overlap_days: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=7, server_default=sa_text("7")
+    )
+    secret_rotated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    previous_secret_encrypted: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    previous_secret_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    secret_reveal_pending: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa_text("false")
+    )
     # JSONB list of event types this subscription wants. Empty list (or
     # ``None``) = subscribe to every event type. Glob support is
     # deferred — operators wanting "all subnet events" today list
