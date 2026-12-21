@@ -4892,6 +4892,26 @@ def test_apply_blocking_does_not_log_applied_for_a_refused_change(
     assert (line["wanted_blocked"], line["wanted_allowed"]) == (2, 0)
 
 
+def test_apply_blocking_reports_an_unreadable_set_on_the_server_row(tmp_path: Path) -> None:
+    """With nothing to import and nothing readable, no call is refused but the
+    daemon may still hold names that were unassigned: the apply is partial."""
+    d = TechnitiumDriver(state_dir=tmp_path)
+
+    def responder(path, params, n):
+        if path.endswith("/export"):
+            return {"status": "error", "errorMessage": "Access was denied."}
+        return {"status": "ok"}
+
+    _install_fake_request(d, responder)
+    d._apply_failures = []
+    d._apply_blocking("t", {"enabled": True, "blocked": [], "allowed": []})
+
+    assert d._apply_failures == [
+        "blocking blocked export (no name was removed): Access was denied.",
+        "blocking allowed export (no name was removed): Access was denied.",
+    ]
+
+
 def test_apply_blocking_logs_applied_when_every_step_is_taken(tmp_path: Path) -> None:
     d = TechnitiumDriver(state_dir=tmp_path)
     _install_fake_request(d, _blocking_responder({"blocked": "gone.test\n"}))

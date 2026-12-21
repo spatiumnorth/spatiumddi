@@ -3831,7 +3831,14 @@ class TechnitiumDriver(DriverBase):
             # An unreadable live set (None) is treated as empty for the
             # diff: import is idempotent, and nothing is deleted blind.
             if live is None:
+                # Nothing can be removed from a set that cannot be read, so
+                # the server row must not read as applied either (#5924).
                 unread.append(kind)
+                if self._export_refusal is not None:
+                    self._note_apply_failure(
+                        f"blocking {kind} export (no name was removed): "
+                        f"{self._export_refusal}"
+                    )
             live_set = live or set()
             to_add = [d for d in desired if d not in live_set]
             to_remove = sorted(live_set - set(desired))
@@ -3940,6 +3947,9 @@ class TechnitiumDriver(DriverBase):
             finally:
                 self._shared_client = None
 
+    #: Why the daemon refused the last ``{kind}/export``, if it did (#5924).
+    _export_refusal: str | None = None
+
     def _export_domains(self, token: str, kind: str) -> set[str] | None:
         """The live blocked / allowed set as a flat set, or None if unreadable.
 
@@ -3947,14 +3957,19 @@ class TechnitiumDriver(DriverBase):
         JSON answer is an error (an invalid token, a permission refusal),
         so None: the caller then rewrites rather than trusts it.
         """
+        self._export_refusal = None
         resp = self._call(token, "GET", f"{kind}/export", {})
         try:
-            resp.json()
+            body = resp.json()
         except ValueError:
             pass
         else:
+            if isinstance(body, dict) and body.get("status") != "ok":
+                self._export_refusal = str(body.get("errorMessage"))
             return None
-        if getattr(resp, "status_code", 200) != 200:
+        status = getattr(resp, "status_code", 200)
+        if status != 200:
+            self._export_refusal = f"HTTP {status}"
             return None
         return {
             line.strip().rstrip(".").lower()
