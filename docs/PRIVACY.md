@@ -180,7 +180,8 @@ are for a root key rollover (RFC 8145, section 5). SpatiumDDI renders
 `trust-anchor-telemetry no;` for every BIND9 server group, existing ones
 included after an upgrade, unless you turn the option on for that group
 (helping that measurement is the reason to). Turn it off again in the
-same place.
+same place. The DNS agent writes the statement, so a BIND9 server keeps
+BIND's default until its agent image is upgraded too.
 
 BIND's other related default, `root-key-sentinel` (RFC 8509), is left at
 BIND's `yes`: it only changes how named answers a client that asks
