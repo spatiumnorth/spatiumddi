@@ -756,6 +756,32 @@ def _paced_copy(src, dst, *, clock=None, sleep=None) -> int:
             sleep(ahead)
 
 
+def _disarm_next_boot(inactive: dict[str, str]) -> bool:
+    """Clear grub's one-time boot if it names ``inactive`` (#5967).
+
+    A staged image leaves ``next_entry`` armed for its slot until the reboot.
+    An apply that replaces it overwrites that very slot, so a restart during
+    the download would boot the superseded image and one during the write a
+    half-written root. set-next-boot arms it again once the new image is in.
+
+    False when grubenv could not be cleared; the caller must not write then.
+    """
+    entry = _slot_entry(inactive["partlabel"])
+    if not GRUBENV.exists() or _grubenv_value("next_entry") != entry:
+        return True
+    print(f"  grub's next boot is armed for {entry}, the slot about to be "
+          "overwritten: clearing it (#5967)")
+    try:
+        subprocess.run(["grub-editenv", str(GRUBENV), "unset", "next_entry"], check=True)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(f"ERROR: grub-editenv unset next_entry failed: {exc}", file=sys.stderr)
+        return False
+    if _grubenv_value("next_entry") == entry:
+        return False
+    _sync_mirror_esp()
+    return True
+
+
 def cmd_apply(args) -> int:
     if os.geteuid() != 0:
         print("ERROR: must run as root (writes to a block device)", file=sys.stderr)
@@ -796,6 +822,12 @@ def cmd_apply(args) -> int:
             file=sys.stderr,
         )
         return 2
+
+    if not _disarm_next_boot(inactive):
+        msg = "could not clear grub's one-time boot of the slot to be written; nothing written"
+        print(f"ERROR: {msg}", file=sys.stderr)
+        _write_progress("failed", None, msg)
+        return 3
 
     # #5721 — put grub's durable default back on the running slot before
     # anything is downloaded or written. After a "Set as default" / rollback
