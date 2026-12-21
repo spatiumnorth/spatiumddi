@@ -654,6 +654,9 @@ export interface DnsSyncSummary {
   stale: number;
   total: number;
   has_drift: boolean;
+  /** Why the counts say nothing about some PTRs, as on the preview. */
+  reverse_zone_skipped_reason?: string | null;
+  reverse_view_gap?: string | null;
 }
 
 export interface SubnetVLANRef {
