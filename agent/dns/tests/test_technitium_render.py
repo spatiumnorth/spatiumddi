@@ -2090,21 +2090,51 @@ def _blocking_responder(live: dict[str, str] | None = None):
     return responder
 
 
-def test_apply_blocking_flushes_before_rewriting(tmp_path: Path) -> None:
-    """A set that differs is flushed, then imported."""
+def test_apply_blocking_never_flushes_a_changed_set(tmp_path: Path) -> None:
+    """A changed set is never emptied (#5597): no flush at all, and the
+    final live set equals the desired one."""
     d = TechnitiumDriver(state_dir=tmp_path)
-    calls = _install_fake_request(d, _blocking_responder())
+    live = {"blocked": {"old.test", "keep.test"}, "allowed": set()}
+
+    def responder(path, params, n):
+        kind, _, op = path.partition("/")
+        if op == "export":
+            return "".join(f"{x}\n" for x in sorted(live[kind]))
+        if op == "import":
+            live[kind] |= set(params[f"{kind}Zones"].split(","))
+        if op == "delete":
+            live[kind].discard(params["domain"])
+        if op == "flush":
+            live[kind].clear()
+        return {"status": "ok"}
+
+    calls = _install_fake_request(d, responder)
     d._apply_blocking(
         "t",
-        {"enabled": True, "blocked": ["a.test"], "allowed": ["b.test"],
+        {"enabled": True, "blocked": ["keep.test", "new.test"], "allowed": ["b.test"],
          "blocking_type": "NxDomain", "custom_addresses": []},
     )
     paths = [c[2] for c in calls]
-    assert paths[0] == "settings/set"
-    assert paths.index("blocked/flush") < paths.index("blocked/import")
-    assert paths.index("allowed/flush") < paths.index("allowed/import")
-    # #1425: never one call per domain.
-    assert "blocked/add" not in paths and "allowed/add" not in paths
+    assert not any(p.endswith("/flush") for p in paths)
+    assert live == {"blocked": {"keep.test", "new.test"}, "allowed": {"b.test"}}
+
+
+def test_apply_blocking_imports_additions_then_deletes_removals(tmp_path: Path) -> None:
+    d = TechnitiumDriver(state_dir=tmp_path)
+    calls = _install_fake_request(
+        d, _blocking_responder({"blocked": "keep.test\ngone.test\n"})
+    )
+    d._apply_blocking(
+        "t",
+        {"enabled": True, "blocked": ["keep.test", "new.test"],
+         "blocking_type": "NxDomain"},
+    )
+    imports = [c for c in calls if c[2] == "blocked/import"]
+    deletes = [c for c in calls if c[2] == "blocked/delete"]
+    assert [c[3]["blockedZones"] for c in imports] == ["new.test"]
+    assert [c[3]["domain"] for c in deletes] == ["gone.test"]
+    paths = [c[2] for c in calls]
+    assert paths.index("blocked/import") < paths.index("blocked/delete")
 
 
 def test_apply_blocking_imports_in_chunks_not_one_call_per_domain(tmp_path: Path) -> None:
@@ -2153,8 +2183,8 @@ def test_apply_blocking_rewrites_only_the_set_that_changed(tmp_path: Path) -> No
          "blocking_type": "NxDomain"},
     )
     paths = [c[2] for c in calls]
-    assert "blocked/flush" not in paths
-    assert paths.index("allowed/flush") < paths.index("allowed/import")
+    assert "blocked/import" not in paths and "blocked/delete" not in paths
+    assert paths.index("allowed/import") < paths.index("allowed/delete")
 
 
 def test_apply_blocking_rewrites_when_the_live_set_is_unreadable(tmp_path: Path) -> None:
@@ -2184,19 +2214,202 @@ def test_a_refused_blocklist_import_is_recorded_not_a_name_error(tmp_path: Path)
             return "stale.test\n"
         return {"status": "ok"}
 
-    _install_fake_request(d, responder)
+    calls = _install_fake_request(d, responder)
     d._apply_failures = []
     d._apply_blocking("t", {"enabled": True, "blocked": ["a.test"], "blocking_type": "NxDomain"})
     assert d._apply_failures == ["blocking blocked import (1 from a.test): Access was denied."]
+    # The previous names are still there: nothing flushed or deleted.
+    assert not any(c[2] in ("blocked/flush", "blocked/delete") for c in calls)
+
+
+def test_refused_deletes_are_one_failure_note_not_one_per_name(tmp_path: Path) -> None:
+    d = TechnitiumDriver(state_dir=tmp_path)
+    stale = [f"s{i}.test" for i in range(50)]
+
+    def responder(path, params, n):
+        if path.endswith("/export"):
+            return "".join(f"{x}\n" for x in stale) if path.startswith("blocked") else ""
+        if path == "blocked/delete":
+            return {"status": "error", "errorMessage": "Access was denied."}
+        return {"status": "ok"}
+
+    calls = _install_fake_request(d, responder)
+    d._apply_failures = []
+    d._apply_blocking("t", {"enabled": True, "blocked": [], "blocking_type": "NxDomain"})
+    assert sum(1 for c in calls if c[2] == "blocked/delete") == 50
+    assert d._apply_failures == [
+        "blocking blocked delete (50 of 50, first s0.test): Access was denied."
+    ]
+
+
+def test_removals_are_deleted_concurrently_but_bounded(tmp_path: Path) -> None:
+    """Technitium has no bulk delete, and serial deletes of a 230k feed took
+    hours (#5602): removals overlap, at most ``_BLOCKING_DELETE_WORKERS`` in
+    flight, after the additions, and every stale name is still deleted."""
+    import threading
+    import time
+
+    from spatium_dns_agent.drivers.technitium import _BLOCKING_DELETE_WORKERS
+
+    d = TechnitiumDriver(state_dir=tmp_path)
+    stale = [f"s{i:03d}.test" for i in range(100)]
+    lock = threading.Lock()
+    state = {"now": 0, "max": 0}
+    seen: list[str] = []
+    order: list[str] = []
+
+    def _fake(token, method, path, params):
+        if path.endswith("/export"):
+            body = "".join(f"{x}\n" for x in stale) if path.startswith("blocked") else ""
+            return _FakeResponse(body)
+        order.append(path)
+        if path == "blocked/delete":
+            with lock:
+                state["now"] += 1
+                state["max"] = max(state["max"], state["now"])
+            time.sleep(0.01)
+            with lock:
+                state["now"] -= 1
+                seen.append(params["domain"])
+        return _FakeResponse({"status": "ok"})
+
+    d._request = _fake  # type: ignore[method-assign]
+    d._apply_blocking(
+        "t", {"enabled": True, "blocked": ["new.test"], "blocking_type": "NxDomain"}
+    )
+    assert sorted(seen) == stale
+    assert 1 < state["max"] <= _BLOCKING_DELETE_WORKERS
+    assert order.index("blocked/import") < order.index("blocked/delete")
+    assert d._shared_client is None
+
+
+def test_removals_share_one_http_client(tmp_path: Path, monkeypatch) -> None:
+    """The deletes go over one ``httpx.Client`` (one connection pool), not a
+    new client per name (#5602)."""
+    import httpx
+
+    from spatium_dns_agent.drivers import technitium as mod
+
+    d = TechnitiumDriver(state_dir=tmp_path)
+    made: list[int] = []
+    deleted: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        deleted.append(request.content.decode())
+        return httpx.Response(200, json={"status": "ok"})
+
+    real = httpx.Client
+
+    def factory(*a, **kw):
+        made.append(1)
+        return real(*a, transport=httpx.MockTransport(handler), **kw)
+
+    monkeypatch.setattr(mod.httpx, "Client", factory)
+    out = d._delete_domains("t", "blocked", [f"s{i}.test" for i in range(30)])
+    assert len(made) == 1
+    assert len(deleted) == 30 and all(o[1]["status"] == "ok" for o in out)
+
+
+def test_concurrent_refused_deletes_name_the_first_in_order(tmp_path: Path) -> None:
+    d = TechnitiumDriver(state_dir=tmp_path)
+    stale = [f"s{i:02d}.test" for i in range(40)]
+
+    def responder(path, params, n):
+        if path.endswith("/export"):
+            return "".join(f"{x}\n" for x in stale) if path.startswith("blocked") else ""
+        if path == "blocked/delete":
+            return {"status": "error", "errorMessage": "Access was denied."}
+        return {"status": "ok"}
+
+    _install_fake_request(d, responder)
+    d._apply_failures = []
+    d._apply_blocking("t", {"enabled": True, "blocked": [], "blocking_type": "NxDomain"})
+    assert d._apply_failures == [
+        "blocking blocked delete (40 of 40, first s00.test): Access was denied."
+    ]
+
+
+def test_concurrent_invalid_token_mints_one_replacement(tmp_path: Path) -> None:
+    """Every delete worker holds the same stale token; when the daemon
+    rejects it they all hit re-provisioning at once, and only one may mint
+    (``createToken`` is not idempotent, #5602)."""
+    import threading
+    import time
+
+    d = TechnitiumDriver(state_dir=tmp_path)
+    d._api_token_path().write_text("stale\n")
+    minted: list[str] = []
+
+    def _create() -> str:
+        time.sleep(0.05)  # widen the window so an unlocked mint overlaps
+        tok = f"fresh{len(minted)}"
+        minted.append(tok)
+        d._api_token_path().write_text(tok + "\n")
+        return tok
+
+    d._create_api_token = _create  # type: ignore[method-assign]
+
+    def _fake(token, method, path, params):
+        if token == "stale":
+            return _FakeResponse({"status": "invalid-token"})
+        return _FakeResponse({"status": "ok"})
+
+    d._request = _fake  # type: ignore[method-assign]
+    results: list[object] = []
+    threads = [
+        threading.Thread(
+            target=lambda: results.append(
+                d._call("stale", "POST", "blocked/delete", {"domain": "x.test"}).json()
+            )
+        )
+        for _ in range(8)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(minted) == 1
+    assert results == [{"status": "ok"}] * 8
+
+
+def test_delete_error_closes_the_shared_client(tmp_path: Path, monkeypatch) -> None:
+    """A transport error mid-run raises and still closes the client."""
+    import httpx
+
+    from spatium_dns_agent.drivers import technitium as mod
+
+    d = TechnitiumDriver(state_dir=tmp_path)
+    clients: list[httpx.Client] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("boom")
+
+    real = httpx.Client
+
+    def factory(*a, **kw):
+        c = real(*a, transport=httpx.MockTransport(handler), **kw)
+        clients.append(c)
+        return c
+
+    monkeypatch.setattr(mod.httpx, "Client", factory)
+    try:
+        d._delete_domains("t", "blocked", [f"s{i}.test" for i in range(20)])
+    except httpx.ConnectError:
+        pass
+    else:
+        raise AssertionError("expected ConnectError")
+    assert len(clients) == 1 and clients[0].is_closed
+    assert d._shared_client is None
 
 
 def test_apply_blocking_empty_list_still_clears_the_daemon(tmp_path: Path) -> None:
-    """An emptied list has to actually clear on the daemon."""
+    """An emptied list has to actually clear on the daemon, name by name."""
     d = TechnitiumDriver(state_dir=tmp_path)
     calls = _install_fake_request(d, _blocking_responder({"blocked": "stale.test\n"}))
     d._apply_blocking("t", {"enabled": True, "blocked": [], "blocking_type": "NxDomain"})
     paths = [c[2] for c in calls]
-    assert "blocked/flush" in paths
+    assert "blocked/flush" not in paths
+    assert [c[3]["domain"] for c in calls if c[2] == "blocked/delete"] == ["stale.test"]
     assert "blocked/import" not in paths
 
 

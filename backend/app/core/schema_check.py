@@ -335,8 +335,10 @@ UNKNOWN_REVISION_HINT = (
     "The database was migrated by a NEWER SpatiumDDI release than this one "
     "(#1227). This release's migrations stop before that revision, so it "
     "cannot run on this database and its api, worker and beat will wait for "
-    "migrate forever. Re-apply the newer release, or restore a copy of the "
-    "database taken before the upgrade. See 'Rolling back' in "
+    "migrate forever. Re-apply the newer release, or put the pre-upgrade "
+    "snapshot back (POST /api/v1/backup/pre-upgrade-snapshot/put-back); a "
+    "restore of a backup is refused while the host and the console run "
+    "different releases. See 'Rolling back' in "
     "docs/deployment/APPLIANCE.md."
 )
 

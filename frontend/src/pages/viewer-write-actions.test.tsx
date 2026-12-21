@@ -834,7 +834,8 @@ describe("#1341 Administration, Tools and the IPAM side pages", () => {
     const row = (await screen.findByText("viewer-role")).closest("tr")!;
     expect(
       Array.from(row.querySelectorAll("button")).map((b) => [
-        b.title,
+        // Clone carries a longer hover text (#4211); its name is the label.
+        b.getAttribute("aria-label") ?? b.title,
         b.disabled,
       ]),
     ).toEqual([

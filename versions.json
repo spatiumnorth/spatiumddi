@@ -72,8 +72,8 @@
 
   "components": {
     "k3s": {
-      "version": "v1.36.5+k3s1",
-      "hold": "1.0 feature freeze (2026-09-28 until 1.0.0 ships): v1.37 is a Kubernetes MINOR, which is not slot-revertible (see note) and lands on the clustering/upgrade path the freeze holds. Bump with a 1.1.0 slot-image cut, together with kind-node and kubeconform-k8s-target.",
+      "version": "v1.36.7+k3s1",
+      "hold": "v1.37 is a Kubernetes MINOR, which is not slot-revertible (see note); it is tracked separately for 1.2.0 (#5751), together with kind-node and kubeconform-k8s-target. This pin follows the v1.36 patch line only.",
       "pinned_in": [
         { "path": "Makefile", "match": "K3S_VERSION ?= {version}", "count": 1 },
         { "path": "appliance/scripts/fetch-k3s.sh", "match": "K3S_VERSION:-{version}", "count": 1 },
@@ -146,6 +146,15 @@
       ],
       "upstream": { "kind": "github-release", "repo": "helm/helm", "track": "^v4\\." },
       "note": "Build-time tool only -- nothing ships it: this CLI lints, templates and PACKAGES the charts. On 4.x since #1098, which CLOSED a real divergence rather than creating one: bake-chart.sh packages the chart with THIS binary, then k3s's helm-controller spawns klipper-helm to install it -- and the pinned v0.13.3-build20260727 ships Helm 4.1.4 (verified: `helm version --short` in that image). So the appliance has been installing with 4 while CI validated with 3; the CLI major now matches what production runs. Keep it that way -- if the klipper-helm pin in appliance/mkosi.extra/usr/share/doc/k3s/k3s-images.txt moves to a different helm major, this pin should follow it. (3.x history: v3.22.0 was the terminal 3.x feature release, 2026-09-10; security-only to 2027-02-10.) Six copies, none of them Dependabot-visible -- the sixth is the CI-gate row in docs/DEVELOPMENT.md, pinned because it silently drifted to a stale major; this component is the reason the manifest exists."
+    },
+
+    "oras": {
+      "version": "1.3.0",
+      "pinned_in": [
+        { "path": ".github/workflows/release.yml", "match": "version: {version}", "count": 1 }
+      ],
+      "upstream": { "kind": "github-release", "repo": "oras-project/oras", "track": "^v1\\." },
+      "note": "Build-time tool only -- nothing ships it: release.yml uses it to push artifacthub-repo.yml as the `artifacthub.io` tag of the chart's OCI repository (#3858). Installed by oras-project/setup-oras."
     },
 
     "kubeconform": {
@@ -310,7 +319,7 @@
     },
 
     "nginx": {
-      "version": "1.31.10-alpine",
+      "version": "1.31.11-alpine",
       "pinned_in": [
         { "path": "frontend/Dockerfile", "match": "FROM nginx:{version}", "count": 1 },
         { "path": "charts/spatiumddi-appliance/values.yaml", "match": "tag: {version}", "count": 1 },
@@ -331,7 +340,7 @@
       "pinned_in": [
         { "path": "docker-compose.yml", "match": "image: redis:{version}", "count": 1 },
         { "path": "docker-compose.dev.yml", "match": "image: redis:{version}", "count": 1 },
-        { "path": ".github/workflows/ci.yml", "match": "image: redis:{version}", "count": 1 },
+        { "path": ".github/workflows/ci.yml", "match": "image: mirror.gcr.io/library/redis:{version}", "count": 1 },
         { "path": "charts/spatiumddi/templates/redis.yaml", "match": "redis:{version}", "count": 1 },
         { "path": "appliance/README.md", "match": "redis:{version}", "count": 1 },
         { "path": "docs/deployment/APPLIANCE.md", "match": "redis:{version}", "count": 1 },
@@ -354,7 +363,7 @@
       "pinned_in": [
         { "path": "docker-compose.yml", "match": "image: postgres:{version}", "count": 1 },
         { "path": "docker-compose.dev.yml", "match": "image: postgres:{version}", "count": 1 },
-        { "path": ".github/workflows/ci.yml", "match": "image: postgres:{version}", "count": 1 },
+        { "path": ".github/workflows/ci.yml", "match": "image: mirror.gcr.io/library/postgres:{version}", "count": 1 },
         { "path": "charts/spatiumddi/values.yaml", "match": "tag: \"{version}\"", "count": 1 },
         { "path": "charts/spatiumddi/values.yaml", "match": "postgres:{version}", "count": 2 },
         { "path": "charts/spatiumddi/templates/postgres.yaml", "match": "postgres:{version}", "count": 1 },
@@ -427,6 +436,20 @@
       ],
       "upstream": { "kind": "dockerhub", "repo": "technitium/dns-server" },
       "note": "The ONLY component here pinned by tag AND digest, and the two must move together: the Dockerfile pulls `technitium/dns-server:${TECHNITIUM_VERSION}@${TECHNITIUM_DIGEST}`, so bumping the tag alone builds the OLD image while every literal assertion still passes. The offline lint cannot catch that -- a digest does not derive from a version -- so `--check-upstream` resolves the tag on Docker Hub and reports a mismatch. Currently latest; listed so the next sweep is a lookup rather than a hunt."
+    },
+
+    "technitium-bcl-cryptography": {
+      "version": "10.0.16",
+      "pinned_in": [
+        {
+          "path": "agent/dns/images/technitium/Dockerfile",
+          "match": "ARG BCL_CRYPTO_VERSION={version}",
+          "count": 1
+        },
+        { "path": "docs/THIRD_PARTY.md", "match": "| {version} (nuget.org, sha512-pinned)", "count": 1 }
+      ],
+      "upstream": { "kind": "none" },
+      "note": "Microsoft.Bcl.Cryptography (MIT), fetched from nuget.org at build time and swapped over the 10.0.2 copy Technitium 15.6.2 bundles (CVE-2026-128145, fixed in 10.0.16; #5568). Not tracked by Dependabot or a lockfile. Bumping needs three coupled values in the Dockerfile that this lint cannot derive: BCL_CRYPTO_SHA512 (hex of the nupkg hash nuget.org publishes), BCL_CRYPTO_FILE_VERSION, and BCL_CRYPTO_REPLACES (what Technitium bundles). The step fails the build if Technitium bundles anything other than BCL_CRYPTO_REPLACES, so drop the whole override once Technitium ships >= 10.0.16 itself."
     },
 
     "haproxy": {
@@ -591,7 +614,7 @@
         { "path": "docs/THIRD_PARTY.md", "match": "[ISC Kea DHCP](https://www.isc.org/kea/) | `{version}` (Alpine v3.25 branch, pinned), v4 + v6", "count": 1 }
       ],
       "upstream": { "kind": "alpine-package", "repo": "main/kea" },
-      "note": "Alpine-packaged daemon (#1240), installed at EXACTLY this version from the pinned v3.25/main repository (#5054): alpine 3.24 ships only Kea 3.0.3, whose raw (LPF) socket also answers 802.1Q-tagged requests meant for a NIC's VLANs; ISC fixed that in 3.2.0. The Kea packages (kea, kea-dhcp4, kea-dhcp6, kea-admin, kea-hook-lease-cmds, kea-hook-ha) are installed by their own `apk add` with `--repository .../v3.25/main` (a package branch, not edge: edge keeps only its newest build, so an exact pin on it would stop resolving), separate from every other package so python3, libpcap and openssl stay on the stable branch; v3.25 supplies nothing else in the built image (libgcc and libstdc++ stay at the 3.24 build). The upstream check reads the stable `alpine` branch, an `ahead` pin is not reported as behind; drop the v3.25 repository and the `=` pins from the Dockerfile when the base moves to alpine:3.25."
+      "note": "Alpine-packaged daemon (#1240), installed at EXACTLY this version from the pinned v3.25/main repository (#5054): alpine 3.24 ships only Kea 3.0.3, whose raw (LPF) socket also answers 802.1Q-tagged requests meant for a NIC's VLANs; ISC fixed that in 3.2.0. The Kea packages (kea, kea-dhcp4, kea-dhcp6, kea-admin, kea-hook-lease-cmds, kea-hook-ha, and since #3790 kea-hook-subnet-cmds + kea-hook-host-cmds) are installed by their own `apk add` with `--repository .../v3.25/main` (a package branch, not edge: edge keeps only its newest build, so an exact pin on it would stop resolving), separate from every other package so python3, libpcap and openssl stay on the stable branch; v3.25 supplies nothing else in the built image (libgcc and libstdc++ stay at the 3.24 build). The upstream check reads the stable `alpine` branch, an `ahead` pin is not reported as behind; drop the v3.25 repository and the `=` pins from the Dockerfile when the base moves to alpine:3.25."
     },
     "swagger-ui": {
       "version": "5.34.0",

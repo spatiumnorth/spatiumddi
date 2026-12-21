@@ -17,6 +17,11 @@ retried task) exactly one runs it. A worker that dies mid-run leaves the row
 ``running``; :func:`fail_stuck` settles it as failed rather than replaying it,
 because whether the write landed is unknown and a replay of a create or delete
 would not be safe to guess at.
+
+Several changes of one record run in scheduled order (#5680): a change is not
+claimed while an earlier one of the same record is pending or running, and a
+successful update re-bases the record's other pending changes onto the record's
+new fingerprint, so an earlier scheduled change is not mistaken for an edit.
 """
 
 from __future__ import annotations
@@ -29,9 +34,9 @@ from typing import Any
 
 import structlog
 from fastapi import HTTPException
-from sqlalchemy import or_, select, update
+from sqlalchemy import exists, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import aliased, selectinload
 
 from app.core.agent_wake import collecting_wakes
 from app.core.permissions import user_has_permission
@@ -159,12 +164,29 @@ async def run_change(db: AsyncSession, change_id: uuid.UUID) -> str:
     """Claim and run one due change. Returns the state it ended in, or
     ``"skipped"`` when another worker holds it or it is not due."""
     now = datetime.now(UTC)
+    # Changes of one record run in scheduled order (#5680): a change is not
+    # claimed while an earlier one of the same record is still pending or
+    # running, so two workers never run two of them at once and the later one
+    # always sees the fingerprint the earlier one re-based it onto. It stays
+    # pending and the next sweep picks it up.
+    earlier = aliased(DNSScheduledChange)
     claimed = await db.execute(
         update(DNSScheduledChange)
         .where(
             DNSScheduledChange.id == change_id,
             DNSScheduledChange.state == "pending",
             DNSScheduledChange.scheduled_at <= now,
+            ~exists().where(
+                earlier.record_id == DNSScheduledChange.record_id,
+                earlier.state.in_(("pending", "running")),
+                earlier.id != DNSScheduledChange.id,
+                tuple_(earlier.scheduled_at, earlier.created_at, earlier.id)
+                < tuple_(
+                    DNSScheduledChange.scheduled_at,
+                    DNSScheduledChange.created_at,
+                    DNSScheduledChange.id,
+                ),
+            ),
         )
         .values(state="running", started_at=now)
         .returning(DNSScheduledChange.id)
@@ -178,6 +200,13 @@ async def run_change(db: AsyncSession, change_id: uuid.UUID) -> str:
     if change is None:  # purged with its zone between the claim and now
         return "skipped"
     # Everything below is read again after a rollback, so keep only scalars.
+    action = change.action
+    record_id = change.record_id
+    zone_id_ = change.zone_id
+    old_fp: str | None = None
+    if action == "update" and record_id is not None:
+        pre = await db.get(DNSRecord, record_id)
+        old_fp = record_fingerprint(pre) if pre is not None else None
     try:
         state, message = await _apply(db, change)
     except HTTPException as exc:
@@ -194,16 +223,70 @@ async def run_change(db: AsyncSession, change_id: uuid.UUID) -> str:
     change.state = state
     change.result_message = message[:2000]
     change.finished_at = datetime.now(UTC)
+    audit_new: dict[str, Any] = {"state": state, "message": message[:2000]}
+    rebased: list[DNSScheduledChange] = []
+    if state == "executed" and old_fp is not None and record_id is not None:
+        rebased = await _rebase_pending(db, record_id, zone_id_, old_fp)
+        if rebased:
+            audit_new["rebased"] = [str(c.id) for c in rebased]
     db.add(
         _audit(
             change,
             action="scheduled_execute",
             result="success" if state == "executed" else "error",
-            new_value={"state": state, "message": message[:2000]},
+            new_value=audit_new,
         )
     )
+    for other in rebased:
+        db.add(
+            _audit(
+                other,
+                action="scheduled_rebase",
+                result="success",
+                new_value={"after": str(change.id), "base_fingerprint": other.base_fingerprint},
+            )
+        )
     await db.commit()
     return state
+
+
+async def _rebase_pending(
+    db: AsyncSession, record_id: uuid.UUID, zone_id: uuid.UUID, old_fp: str
+) -> list[DNSScheduledChange]:
+    """Chain the record's other pending changes after one that just ran (#5680).
+
+    A pending update / delete holds the fingerprint of the record as it was when
+    it was scheduled, which is the state the change before it has just altered.
+    Those whose fingerprint equals ``old_fp`` (the record's value before the
+    change that ran) move onto the record's new fingerprint, so they run in
+    order. One scheduled against another state, or after a person edited the
+    record (so no scheduled change ran in between and the hashes differ), is left
+    alone and fails at its time as before. The caller commits.
+    """
+    record = await db.get(DNSRecord, record_id, populate_existing=True)
+    if record is None:
+        return []
+    new_fp = record_fingerprint(record)
+    if new_fp == old_fp:
+        return []
+    rows = (
+        (
+            await db.execute(
+                select(DNSScheduledChange).where(
+                    DNSScheduledChange.record_id == record_id,
+                    DNSScheduledChange.zone_id == zone_id,
+                    DNSScheduledChange.state == "pending",
+                    DNSScheduledChange.action.in_(("update", "delete")),
+                    DNSScheduledChange.base_fingerprint == old_fp,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for row in rows:
+        row.base_fingerprint = new_fp
+    return list(rows)
 
 
 async def fail_stuck(db: AsyncSession) -> int:
@@ -245,7 +328,7 @@ async def run_due(db: AsyncSession) -> dict[str, int]:
                     DNSScheduledChange.state == "pending",
                     DNSScheduledChange.scheduled_at <= datetime.now(UTC),
                 )
-                .order_by(DNSScheduledChange.scheduled_at)
+                .order_by(DNSScheduledChange.scheduled_at, DNSScheduledChange.created_at)
                 .limit(SWEEP_BATCH)
             )
         )

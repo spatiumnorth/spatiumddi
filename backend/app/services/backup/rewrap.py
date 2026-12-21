@@ -71,6 +71,7 @@ ENCRYPTED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("acme_client_account", "id", "account_key_encrypted"),
     ("acme_client_account", "id", "eab_hmac_encrypted"),
     ("ai_provider", "id", "api_key_encrypted"),
+    ("api_token", "id", "successor_secret_encrypted"),
     ("appliance", "id", "desired_k3s_join_token_encrypted"),
     ("appliance", "id", "k3s_join_token_encrypted"),
     ("appliance", "id", "kubeconfig_encrypted"),
@@ -92,6 +93,7 @@ ENCRYPTED_COLUMNS: tuple[tuple[str, str, str], ...] = (
     ("dns_tsig_key", "id", "secret_encrypted"),
     ("docker_host", "id", "client_key_encrypted"),
     ("event_subscription", "id", "headers_encrypted"),
+    ("event_subscription", "id", "previous_secret_encrypted"),
     ("event_subscription", "id", "secret_encrypted"),
     ("firewall_feed", "id", "token_encrypted"),
     ("fortinet_firewall", "id", "api_token_encrypted"),
@@ -340,6 +342,9 @@ SCRUB_NULLED_ENCRYPTED_COLUMNS: frozenset[tuple[str, str]] = frozenset(
         ("appliance", "desired_k3s_join_token_encrypted"),
         ("appliance", "kubeconfig_encrypted"),
         ("pairing_code", "code_encrypted"),
+        # #4738 — optional rotation state; readers test for None.
+        ("api_token", "successor_secret_encrypted"),
+        ("event_subscription", "previous_secret_encrypted"),
     }
 )
 

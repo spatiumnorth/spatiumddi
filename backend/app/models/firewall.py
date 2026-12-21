@@ -101,6 +101,7 @@ _POLICY_ROLES = (
     "dns-powerdns",
     "dns-technitium",
     "dhcp",
+    "looking-glass",
     "observer",
     "custom",
     "control-plane",

@@ -98,4 +98,15 @@ describe("Delete Server Group", () => {
     expect(said).not.toMatch(/own configuration/);
     expect(said).toMatch(/Scopes of this group already in Trash/);
   });
+
+  it("names the addresses a scope purge takes with it (#5797)", async () => {
+    open();
+    const said =
+      (await screen.findByText(/Permanently delete group/)).textContent ?? "";
+    expect(said).toMatch(/addresses their reservations kept/);
+    expect(said).toMatch(/DNS aliases/);
+    expect(said).toMatch(/OT devices, BACnet\/IP devices and multicast/);
+    expect(said).toMatch(/DICOM AEs are unlinked/);
+    expect(said).toMatch(/E911 location binding/);
+  });
 });

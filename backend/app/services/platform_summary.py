@@ -43,7 +43,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.core.permissions import token_scoped_resource_ids, user_has_permission
-from app.core.versions import canonical_version
+from app.core.versions import canonical_version, update_offered
 from app.models.alerts import AlertEvent
 from app.models.auth import User
 from app.models.dhcp import DHCPLease, DHCPPool, DHCPScope, DHCPServer, DHCPServerGroup
@@ -295,11 +295,13 @@ async def _health_verdict() -> str:
 
 async def _platform(db: AsyncSession) -> PlatformSection:
     ps = await db.get(PlatformSettings, 1)
+    running = canonical_version(settings.version, settings.app_version)
     return PlatformSection(
-        version=canonical_version(settings.version, settings.app_version),
+        version=running,
         health=await _health_verdict(),
         maintenance_mode=bool(ps and ps.maintenance_mode_enabled),
-        update_available=bool(ps and ps.update_available),
+        # Compared live, not read from the column (#5719).
+        update_available=bool(ps and update_offered(ps.latest_version, running)),
         latest_version=ps.latest_version if ps else None,
         release_check_enabled=ps.github_release_check_enabled if ps else True,
     )

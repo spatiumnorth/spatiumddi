@@ -29,7 +29,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
 import structlog
-from sqlalchemy import Boolean, Text, and_, cast, func, literal, not_, or_, select
+from sqlalchemy import Boolean, Text, and_, cast, func, literal, literal_column, not_, or_, select
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -117,6 +117,7 @@ from app.services.dns_blocklist import (
     effective_lists_for_view,
     exception_domains,
     has_entries,
+    rpz_zone_options,
     stream_entries,
 )
 
@@ -1279,6 +1280,16 @@ def _records_query(where: Any) -> Any:
     )
 
 
+def effective_recursion(opts: Any, grp: Any) -> bool:
+    """Whether a group's servers recurse: the options' ``recursion_enabled``
+    AND the group's ``is_recursive``, so the group flag only ever tightens.
+    Shared by the bundle builder and the resolution simulator (#4726), which
+    must agree on what the agent renders."""
+    group_is_recursive = bool(getattr(grp, "is_recursive", True)) if grp else True
+    opts_recursion_enabled = bool(getattr(opts, "recursion_enabled", True)) if opts else True
+    return opts_recursion_enabled and group_is_recursive
+
+
 async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _Assembled:
     """Build everything in the bundle except the ops page and the two
     ETags. ``stream``: leave each RPZ zone's entries out, for
@@ -1639,12 +1650,10 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
     # (default True) drove the render, so a group created with ``is_recursive=False``
     # silently stayed an open recursive resolver (perf #454). AND the two so the
     # group flag can only ever tighten, never loosen, recursion.
-    group_is_recursive = bool(getattr(grp, "is_recursive", True)) if grp else True
-    opts_recursion_enabled = getattr(opts, "recursion_enabled", True) if opts else True
     options_block: dict[str, Any] = {
         "forwarders": getattr(opts, "forwarders", []) if opts else [],
         "forward_policy": getattr(opts, "forward_policy", "first") if opts else "first",
-        "recursion_enabled": opts_recursion_enabled and group_is_recursive,
+        "recursion_enabled": effective_recursion(opts, grp),
         "dnssec_validation": (
             effective_dnssec_validation(
                 getattr(opts, "dnssec_validation", "auto"),
@@ -1717,6 +1726,9 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         ),
         "stale_answer_ttl": getattr(opts, "stale_answer_ttl", None) if opts else None,
         "max_stale_ttl": getattr(opts, "max_stale_ttl", None) if opts else None,
+        "ixfr_from_differences": getattr(opts, "ixfr_from_differences", None) if opts else None,
+        "max_journal_size": getattr(opts, "max_journal_size", None) if opts else None,
+        "notify_defer": getattr(opts, "notify_defer", None) if opts else None,
         # dnsdist front for PowerDNS (issue #146 Phase 2). The PowerDNS agent
         # renders dnsdist.conf from these; the sidecar watches + reloads it.
         "dnsdist_enabled": (bool(getattr(opts, "dnsdist_enabled", False)) if opts else False),
@@ -1822,7 +1834,12 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             "name": vd["name"],
             "match_clients": list(vd["match_clients"]) or ["any"],
             "match_destinations": list(vd["match_destinations"]),
-            "recursion": vd["recursion"],
+            # A view's own flag can only tighten the group's effective
+            # recursion, never loosen it. ``allow-recursion`` is rendered in
+            # ``options {}`` only, and not at all when recursion is off, so a
+            # view left on would answer recursive queries for whoever
+            # allow-query admits. Geo views carry True, so they need this too.
+            "recursion": bool(vd["recursion"]) and bool(options_block["recursion_enabled"]),
             "order": vd["order"],
             "allow_query": vd["allow_query"],
             "allow_query_cache": vd["allow_query_cache"],
@@ -2023,6 +2040,7 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             "exceptions": exceptions,
             "view_name": view_name,
         }
+        _with_rpz_options(zone_dict, lists)
         zone = (
             _StreamedEntries(
                 mark=mark,
@@ -2039,6 +2057,14 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
         streamed.append(zone)
         blocklists_payload.append(zone_dict)
         return True
+
+    def _with_rpz_options(zone_dict: dict[str, Any], lists: list[Any] | None) -> dict[str, Any]:
+        # #3575 — only when a list sets one, so an unconfigured zone's bundle
+        # (and ETag) is unchanged.
+        options = rpz_zone_options(lists)
+        if options:
+            zone_dict["rpz_options"] = options
+        return zone_dict
 
     def _hashed(zone_dict: dict[str, Any]) -> dict[str, Any]:
         """The materialised render's half of #2157: the same hash the streamed
@@ -2073,15 +2099,18 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
                 views_with_own_zone += 1
                 blocklists_payload.append(
                     _hashed(
-                        {
-                            "rpz_zone_name": f"spatium-blocklist-{v.name}.rpz.",
-                            "entries": _entries_payload(eff_v.entries),
-                            "exceptions": sorted(eff_v.exceptions),
-                            # Issue #24 — when views exist, RPZ zones + the
-                            # response-policy directive must live INSIDE the
-                            # owning view block, not at global options scope.
-                            "view_name": v.name,
-                        }
+                        _with_rpz_options(
+                            {
+                                "rpz_zone_name": f"spatium-blocklist-{v.name}.rpz.",
+                                "entries": _entries_payload(eff_v.entries),
+                                "exceptions": sorted(eff_v.exceptions),
+                                # Issue #24 — when views exist, RPZ zones + the
+                                # response-policy directive must live INSIDE the
+                                # owning view block, not at global options scope.
+                                "view_name": v.name,
+                            },
+                            await effective_lists_for_view(db, v.id),
+                        )
                     )
                 )
     # With views, only a view that got no zone of its own needs the group's
@@ -2099,16 +2128,19 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             if eff_g.entries:
                 blocklists_payload.append(
                     _hashed(
-                        {
-                            "rpz_zone_name": "spatium-blocklist.rpz.",
-                            "entries": _entries_payload(eff_g.entries),
-                            "exceptions": sorted(eff_g.exceptions),
-                            # Group-level blocklist. ``view_name=None`` marks
-                            # it global: the single RPZ with no views, or
-                            # (#1706) the fallback for a view with no zone of
-                            # its own.
-                            "view_name": None,
-                        }
+                        _with_rpz_options(
+                            {
+                                "rpz_zone_name": "spatium-blocklist.rpz.",
+                                "entries": _entries_payload(eff_g.entries),
+                                "exceptions": sorted(eff_g.exceptions),
+                                # Group-level blocklist. ``view_name=None`` marks
+                                # it global: the single RPZ with no views, or
+                                # (#1706) the fallback for a view with no zone of
+                                # its own.
+                                "view_name": None,
+                            },
+                            await effective_lists_for_group(db, server.group_id),
+                        )
                     )
                 )
 
@@ -2539,6 +2571,9 @@ async def page_pending_ops(
     (``record_ops.reset_unacknowledged_ops``), and an op backing off is
     retired (``superseded``) once a newer op for its RRset ships.
 
+    #5366 — and never more than ``dns_agent_max_in_flight`` unacknowledged
+    ops per server: nothing ships while that many are ``in_flight``.
+
     One PAGE of the queue, never the whole backlog: the agent applies a page
     and acks it on its next heartbeat; the page it was shipped is
     ``in_flight`` meanwhile, so the next long-poll (which returns
@@ -2577,9 +2612,29 @@ async def page_pending_ops(
         return [], 0
     now = datetime.now(UTC)
     batch = max(1, int(settings.dns_agent_ops_batch))
+    # #5366 — ship no more than the agent can acknowledge: ops already
+    # ``in_flight`` count against the cap, and a page only fills what is left.
+    # Acks free room (the heartbeat wakes this poll), so the queue still
+    # drains; it just cannot outrun the acks past the 5-minute reset.
+    in_flight = int(
+        (
+            await db.execute(
+                select(func.count()).where(
+                    DNSRecordOp.server_id == server.id, DNSRecordOp.state == "in_flight"
+                )
+            )
+        ).scalar_one()
+    )
+    room = max(1, int(settings.dns_agent_max_in_flight)) - in_flight
+    if room <= 0:
+        return [], 0
+    batch = min(batch, room)
     conds: list[Any] = [
         DNSRecordOp.server_id == server.id,
-        DNSRecordOp.state == "pending",
+        # #5317 — a literal, not a bind parameter: the planner only proves a
+        # partial index's predicate (``ix_dns_record_op_server_pending``)
+        # against a constant, and a generic plan over ``$n`` never would.
+        DNSRecordOp.state == literal_column("'pending'"),
         # #1232 — an op backing off after a failed attempt waits its turn.
         or_(DNSRecordOp.next_attempt_at.is_(None), DNSRecordOp.next_attempt_at <= now),
     ]
@@ -2601,7 +2656,23 @@ async def page_pending_ops(
         return [], 0
     full = len(ops_to_dispatch) == batch
     if full:
-        ops_to_dispatch.extend(await _page_tail_of_change(db, conds, ops_to_dispatch, batch))
+        tail = await _page_tail_of_change(db, conds, ops_to_dispatch, batch)
+        if len(ops_to_dispatch) + len(tail) > room:
+            # #5608 — the tail would carry the page past the in-flight cap.
+            # Hold back the whole transaction the page was cut in, so no
+            # change is split; it ships once acks free room.
+            last_at = ops_to_dispatch[-1].created_at
+            held = [op for op in ops_to_dispatch if op.created_at != last_at]
+            if held:
+                ops_to_dispatch, tail = held, []
+            elif in_flight:
+                # The page is one change, larger than the room. Wait for the
+                # acks (they wake this poll); nothing ships behind it, so
+                # in-flight only falls, and once it is empty the change
+                # ships whole — the only way one larger than the cap makes
+                # progress.
+                return [], 0
+        ops_to_dispatch.extend(tail)
     remaining = 0
     if full:
         remaining = int((await db.execute(select(func.count()).where(*conds))).scalar_one()) - len(

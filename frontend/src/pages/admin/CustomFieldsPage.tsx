@@ -67,28 +67,29 @@ const EMPTY_FORM: FieldForm = {
 };
 
 /**
- * An edited choice list applied onto the stored one (#5390): the operator's
- * added and removed choices (`mergeMemberList`, the stored order kept). A
- * reorder-only edit has no delta, so it is sent as arranged when the stored
- * list is still the one the dialog read, and refused when it is not.
+ * An edited choice list, as the stored list now allows (#5390, #5694). Nobody
+ * else changed the list since the dialog read it: it is sent as typed, so an
+ * order the operator chose (a renamed choice, one typed in front) is kept. It
+ * moved: the operator's added and removed choices are applied onto it
+ * (`mergeMemberList`, the stored order kept), and a reorder-only edit is
+ * refused, since it has no delta to apply.
  */
 function mergeChoices(
   was: readonly string[],
   mine: readonly string[],
   fresh: readonly string[],
 ): string[] {
+  // A choice typed twice is one choice.
+  const typed = mine.filter((x, i) => mine.indexOf(x) === i);
+  if (JSON.stringify(fresh) === JSON.stringify(was)) return typed;
   const w = new Set(was);
   const m = new Set(mine);
-  if (mine.every((x) => w.has(x)) && was.every((x) => m.has(x))) {
-    if (JSON.stringify(fresh) !== JSON.stringify(was))
-      throw new Error(
-        "The choices were changed by someone else since this dialog opened, " +
-          "and you reordered them. Nothing was saved. Close the dialog and " +
-          "open it again to see the stored choices, then make your change.",
-      );
-    // A choice typed twice is one choice.
-    return mine.filter((x, i) => mine.indexOf(x) === i);
-  }
+  if (mine.every((x) => w.has(x)) && was.every((x) => m.has(x)))
+    throw new Error(
+      "The choices were changed by someone else since this dialog opened, " +
+        "and you reordered them. Nothing was saved. Close the dialog and " +
+        "open it again to see the stored choices, then make your change.",
+    );
   return mergeMemberList(was, mine, fresh);
 }
 

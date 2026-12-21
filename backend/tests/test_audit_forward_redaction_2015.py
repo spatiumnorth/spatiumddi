@@ -243,6 +243,7 @@ def test_transports_are_reached_only_through_the_redacting_chokepoint() -> None:
                 "render_log_stream_lines",
                 "_deliver_log_stream_batch",
                 "_send_syslog",
+                "deliver_report_mail",  # scheduled-report mail (#4494): aggregate rows
             }
             for node in ast.walk(func):
                 if isinstance(node, ast.Call) and _called_name(node) in _SINKS and not allowed:

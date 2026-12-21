@@ -36,9 +36,13 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.dns_names import host_in_zone_error, publishable_host_owner_error
-from app.models.dns import DNSRecord, DNSServerGroup, DNSZone
+from app.models.dns import DNSRecord, DNSServerGroup, DNSView, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
-from app.services.dns.record_identity import ptr_target_key, zone_target_readings
+from app.services.dns.record_identity import (
+    address_value_key,
+    ptr_target_key,
+    zone_target_readings,
+)
 from app.services.integration_ownership import dns_record_owned_elsewhere
 from app.services.ipam.zone_binding import stored_uuid_list, stored_zone_uuid
 
@@ -111,6 +115,10 @@ class DriftReport:
     # runs a cloud driver that has not opted in to auto-created reverse
     # zones: its PTRs are skipped, and this says why. None otherwise.
     reverse_zone_skipped_reason: str | None = None
+    # #5661 — set when addresses sit in a forward zone served in every view
+    # while their reverse zone is pinned to one view: the PTR answers there
+    # only, and the other views get none. None otherwise.
+    reverse_view_gap: str | None = None
 
 
 # ── Effective DNS resolution (duplicated minimally to avoid a router import) ─
@@ -172,6 +180,28 @@ async def bound_dns_groups(
         if stored_group is not None:
             groups.add(stored_group)
     return groups, forward_zone
+
+
+async def _reverse_zone_groups_elsewhere(
+    db: AsyncSession, subnet: Subnet, bound_groups: set[uuid.UUID]
+) -> list[str]:
+    """Names of the DNS groups NOT bound to ``subnet`` that hold a zone named as
+    one of its reverse zones (#5692)."""
+    # Local import: reverse_zone imports this module.
+    from app.services.dns.reverse_zone import compute_reverse_zone_names
+
+    try:
+        names = compute_reverse_zone_names(str(subnet.network))
+    except ValueError:
+        return []
+    rows = await db.execute(
+        select(DNSServerGroup.name)
+        .join(DNSZone, DNSZone.group_id == DNSServerGroup.id)
+        .where(DNSZone.name.in_(names), DNSZone.group_id.notin_(bound_groups))
+        .distinct()
+        .order_by(DNSServerGroup.name)
+    )
+    return list(rows.scalars().all())
 
 
 async def _effective_forward_zone_id(db: AsyncSession, subnet: Subnet) -> uuid.UUID | None:
@@ -632,8 +662,12 @@ async def address_own_forward_zone_id(db: AsyncSession, ip: IPAddress) -> uuid.U
 
 
 def _expected_a(hostname: str, addr: str, zone_name: str) -> tuple[str, str]:
-    """Returns (record_name, record_value) for the A record IPAM would create."""
-    return hostname, addr
+    """Returns (record_name, record_value) for the A record IPAM would create.
+
+    The owner is the lower-cased hostname: IPAM keeps the case as typed
+    (#5335) and ``_sync_dns_record`` folds it when it writes the record.
+    """
+    return hostname.lower(), addr
 
 
 def _own_alias_serves(recs: Sequence[DNSRecord], zone_id: uuid.UUID, name: str, rtype: str) -> bool:
@@ -663,7 +697,7 @@ def _expected_ptr(addr: str, hostname: str, zone_name: str) -> tuple[str, str]:
         label = "@"
     else:
         label = rev_full[: -(len(z) + 1)]
-    return label, hostname  # value rendered with trailing dot at apply time
+    return label, hostname.lower()  # value rendered with trailing dot at apply time
 
 
 async def compute_block_dns_drift(
@@ -901,6 +935,16 @@ async def compute_subnet_dns_drift(
                 "No reverse zone covers this subnet in the DNS groups it is bound to, "
                 "so its PTR records are not written."
             )
+            # #5692 — a subnet re-bound to another group leaves its PTRs in the
+            # reverse zone of the group it came from; say where they are.
+            elsewhere = await _reverse_zone_groups_elsewhere(db, subnet, bound_groups)
+            if elsewhere:
+                report.reverse_zone_skipped_reason += (
+                    " A reverse zone for it exists in DNS group "
+                    + ", ".join(repr(n) for n in elsewhere)
+                    + ", where its existing PTR records stay until they are moved with "
+                    "Move on that reverse zone."
+                )
 
     # All live IPs in the subnet (batched by the caller, else loaded here).
     if preloaded_ips is not None:
@@ -1103,6 +1147,10 @@ async def compute_subnet_dns_drift(
         ).all():
             ptr_zone_names[zid] = zname
 
+    # #5661 — reverse zones (name -> view id) holding the PTR of an address
+    # whose forward zone is served in every view; see ``reverse_view_gap``.
+    view_gap: dict[str, uuid.UUID] = {}
+
     # Walk each live IP and classify.
     for ip in ips:
         # #2104 — the address's own zone, else the subnet's (see above). A
@@ -1242,7 +1290,7 @@ async def compute_subnet_dns_drift(
                     if (
                         r.record_type != forward_rtype
                         or r.zone_id != ip_zone.id
-                        or r.name != exp_name
+                        or r.name.lower() != exp_name
                         or r.value != exp_value
                     ):
                         report.mismatched.append(
@@ -1320,7 +1368,11 @@ async def compute_subnet_dns_drift(
                         )
                     )
                 for r in x_recs:
-                    if r.record_type != forward_rtype or r.name != x_name or r.value != x_value:
+                    if (
+                        r.record_type != forward_rtype
+                        or r.name.lower() != x_name
+                        or r.value != x_value
+                    ):
                         report.mismatched.append(
                             MismatchItem(
                                 record_id=r.id,
@@ -1360,9 +1412,12 @@ async def compute_subnet_dns_drift(
         elif rz and ip_zone:
             try:
                 exp_label, _ = _expected_ptr(str(ip.address), ip.hostname, rz.name)
-                exp_value = (ip.hostname + "." + ip_zone.name.rstrip(".")).rstrip(".") + "."
+                exp_value = (ip.hostname.lower() + "." + ip_zone.name.rstrip(".")).rstrip(".") + "."
             except ValueError:
                 continue
+
+            if ip_zone.view_id is None and rz.view_id is not None:
+                view_gap.setdefault(rz.name, rz.view_id)
 
             if exp_label.lower() in await _cname_names(rz.id):
                 # #4796 — a CNAME at the label (RFC 2317) holds no PTR, and
@@ -1396,7 +1451,7 @@ async def compute_subnet_dns_drift(
                 )
             else:
                 for r in ip_ptr_records:
-                    if r.zone_id != rz.id or r.name != exp_label or r.value != exp_value:
+                    if r.zone_id != rz.id or r.name != exp_label or r.value.lower() != exp_value:
                         report.mismatched.append(
                             MismatchItem(
                                 record_id=r.id,
@@ -1429,6 +1484,25 @@ async def compute_subnet_dns_drift(
                     )
                 )
 
+    if view_gap:
+        view_names = {
+            vid: vname
+            for vid, vname in (
+                await db.execute(
+                    select(DNSView.id, DNSView.name).where(DNSView.id.in_(view_gap.values()))
+                )
+            ).all()
+        }
+        pinned = ", ".join(
+            f"{name} (view {view_names.get(vid, vid)})" for name, vid in sorted(view_gap.items())
+        )
+        report.reverse_view_gap = (
+            "Some addresses are in a forward zone served in every view, but their "
+            f"reverse zone is pinned to one view: {pinned}. Their PTR records answer "
+            "in that view only, so the other views serve the names with no reverse. "
+            "Set the reverse zone's view to none (Edit Zone) to serve it in every view."
+        )
+
     report.missing = await _drop_operator_held(db, report.missing)
     return report
 
@@ -1447,6 +1521,8 @@ def _rr_identity(
     BIND9 / Technitium / Windows Path A, so it does not hide a missing PTR
     there."""
     v = value.strip()
+    if rtype.upper() in ("A", "AAAA"):
+        v = address_value_key(v)  # one address however it is spelled (#5826)
     if rtype.upper() == "PTR" and zone_id in readings:
         zone_name, relative = readings[zone_id]
         v = ptr_target_key(v, zone_name, relative=relative)
@@ -1461,6 +1537,11 @@ async def _drop_operator_held(db: AsyncSession, missing: list[MissingItem]) -> l
     linked by ``ip_address_id``, so the classifier above cannot see it. Without
     this, an adopted address reads as missing on every check, and applying the
     sync changes nothing.
+
+    A record the address is linked to (``dns_record_id``, which Populate from
+    DNS sets, #2251) counts whatever view it is scoped to: applying the sync
+    would write a record of no view beside it, which every view of the zone
+    renders (#5826).
     """
     if not missing:
         return missing
@@ -1486,9 +1567,28 @@ async def _drop_operator_held(db: AsyncSession, missing: list[MissingItem]) -> l
         db, {m.zone_id for m in missing if m.record_type.upper() == "PTR"}
     )
     held = {_rr_identity(z, n, t, v, readings) for z, n, t, v in rows}
+    linked_rows = (
+        await db.execute(
+            select(
+                IPAddress.id,
+                DNSRecord.zone_id,
+                DNSRecord.name,
+                DNSRecord.record_type,
+                DNSRecord.value,
+            )
+            .join(DNSRecord, DNSRecord.id == IPAddress.dns_record_id)
+            .where(
+                IPAddress.id.in_({m.ip_id for m in missing}),
+                DNSRecord.auto_generated.is_(False),
+                func.upper(DNSRecord.record_type).in_(["A", "AAAA"]),
+            )
+        )
+    ).all()
+    linked = {(i, _rr_identity(z, n, t, v, readings)) for i, z, n, t, v in linked_rows}
+
+    def _identity(m: MissingItem) -> tuple[str, ...]:
+        return _rr_identity(m.zone_id, m.expected_name, m.record_type, m.expected_value, readings)
+
     return [
-        m
-        for m in missing
-        if _rr_identity(m.zone_id, m.expected_name, m.record_type, m.expected_value, readings)
-        not in held
+        m for m in missing if _identity(m) not in held and (m.ip_id, _identity(m)) not in linked
     ]

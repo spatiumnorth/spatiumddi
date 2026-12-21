@@ -170,6 +170,8 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "dns_scheduled_change",
             "dns_pool_member",
             "dns_pool",
+            "dns_content_filter_selection",
+            "dns_content_filter_catalog",
             "dns_blocklist_view_assoc",
             "dns_blocklist_group_assoc",
             "dns_blocklist_exception",
@@ -198,6 +200,7 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
         cascade_dependents=(
             "acme_account",
             "dns_agent_bundle",
+            "dns_delegation_check",
             "dns_secondary_zone_state",
             "dns_zone_update_acl",
             "dnssec_key",
@@ -344,6 +347,7 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "dns_pool",
             "dns_pool_member",
             "dns_record",
+            "dns_delegation_check",
             "dns_scheduled_change",
             "dns_secondary_zone_state",
             "dns_server_zone_state",
@@ -407,8 +411,9 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "ports, memberships) and the vertical descriptors layered "
             "on it — AV-over-IP flow profiles + reserved ranges, "
             "BACnet/IP devices + BBMD tables, industrial-OT devices + "
-            "Purdue zoning, and the DICOM AE Title registry + peer "
-            "map. The underlying IPAM addresses and subnets "
+            "Purdue zoning, the DICOM AE Title registry + peer "
+            "map, and the LoRaWAN gateway + NetID + DevAddr-block "
+            "registry. The underlying IPAM addresses and subnets "
             "are untouched; only the vertical metadata is destroyed."
         ),
         phrase="DESTROY-VERTICALS",
@@ -419,6 +424,9 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "bacnet_device",
             "dicom_peer",
             "dicom_ae",
+            "lorawan_devaddr_block",
+            "lorawan_netid",
+            "lorawan_gateway",
             "ot_device",
             "ot_zone",
             "multicast_membership",
@@ -466,6 +474,8 @@ FACTORY_SECTIONS: tuple[FactorySection, ...] = (
             "dns_rpz_hit",
             "dns_threat_mute",
             "dhcp_log_entry",
+            # The child first: it references ``internal_error`` (#5067).
+            "internal_error_occurrence",
             "internal_error",
         ),
     ),

@@ -10,6 +10,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
+from app.api.tenant_binding import route_is_tenant_aware
 from app.api.token_binding import route_honours_token_binding
 from app.core.denial_audit import remember_caller
 from app.core.jwt_compat import JWTError
@@ -223,8 +224,32 @@ async def _resolve_api_token(
                 "and this endpoint cannot be limited to them"
             ),
         )
+    user._api_token_tenant_id = token.tenant_id
+    _apply_tenant_scope(db, request, user)
     remember_caller(request, user)
     return user
+
+
+def _apply_tenant_scope(db: AsyncSession, request: Request, user: User) -> None:
+    """Confine a tenant user's request (#4263, ``app.services.tenancy``).
+
+    Stores the tenant ids on the request's session, which narrows every IPAM
+    read and guards every write, and refuses the request outright when the
+    matched route has not declared itself tenant-aware, so a route added later
+    starts closed for tenants. A non-tenant caller is untouched.
+    """
+    from app.services.tenancy import set_session_scope, tenant_scope_for
+
+    scope = tenant_scope_for(user)
+    set_session_scope(db, scope)
+    if scope is None:
+        return
+    request.state.tenant_scope = scope
+    if not route_is_tenant_aware(request):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This endpoint is not available to tenant users",
+        )
 
 
 async def get_current_user(
@@ -254,17 +279,29 @@ async def get_optional_user(
     """The signed-in user, or ``None`` for an anonymous caller.
 
     For the few routes that answer everyone but tell a signed-in caller more
-    (``/api/v1/version``, ``/health/platform``; #400 L6, #2935). It never
-    raises: an absent, invalid or expired credential, a disabled account and
-    one that must change its password all resolve to ``None``, so the caller
-    gets the anonymous answer rather than a 401 / 403 from an endpoint that
-    is public by design. Any failure falls the same way, towards less.
+    (``/api/v1/version``, ``/health/platform``; #400 L6, #2935). No
+    credential is the anonymous caller, and so are a disabled account and one
+    that must change its password (the 403s): those resolve to ``None`` and
+    get the anonymous answer from an endpoint that is public by design. Any
+    other failure falls the same way, towards less.
+
+    A credential the server cannot accept at all (an invalid or expired
+    token, a revoked session or API token: the 401s) is refused with that
+    401 (#5352). Answering it with the anonymous body hid the expiry from the
+    console, whose refresh-and-retry runs only on a 401: a background poll
+    after the access token lapsed got the anonymous body with a 200 and drew
+    it as if the operator were signed out. The SPA keeps its token in memory
+    and sends none once signed out, so an anonymous caller never sends one.
     """
     if credentials is None:
         return None
     try:
         return await authenticate_bearer(db, credentials.credentials, request)
-    except Exception:  # noqa: BLE001 — any auth failure = treat as anonymous
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_401_UNAUTHORIZED:
+            raise
+        return None
+    except Exception:  # noqa: BLE001 — any other failure = treat as anonymous
         return None
 
 
@@ -363,6 +400,7 @@ async def authenticate_bearer(
         )
 
     await _load_time_bound_grants(db, user)
+    _apply_tenant_scope(db, request, user)
     remember_caller(request, user)
     return user
 

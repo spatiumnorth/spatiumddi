@@ -17,7 +17,7 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import structlog
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
@@ -152,6 +152,22 @@ def _record_capabilities(server: DHCPServer, reported: list[str]) -> None:
     collect_wake(*dhcp_wake_channels(server))
 
 
+def _record_applied_subnet_ids(server: DHCPServer, reported: list[int] | None) -> None:
+    """Store the subnet ids the agent applied (#3790); wake the partner on change.
+
+    Only overwritten when the heartbeat carries the field. The partner's bundle
+    names this set (the HA ordering rule), so a change wakes the whole group
+    rather than leaving the partner to the safety tick.
+    """
+    if reported is None:
+        return
+    ids = sorted(set(reported))
+    if server.applied_subnet_ids == ids:
+        return
+    server.applied_subnet_ids = ids
+    collect_wake(*dhcp_wake_channels(server))
+
+
 class AgentRegisterRequest(BaseModel):
     # Bounds mirror the columns these land in (DHCPServer.name/host 255,
     # .driver 50, .agent_fingerprint 128, DHCPServerGroup.name 255) — an
@@ -216,6 +232,12 @@ class AgentHeartbeatRequest(BaseModel):
     capabilities: list[Annotated[str, Field(max_length=64)]] | None = Field(
         default=None, max_length=32
     )
+    # #3790 — Kea subnet ids the agent has applied (None = not reported).
+    applied_subnet_ids: list[int] | None = Field(default=None, max_length=100000)
+    # #5704 — whether the DISCOVER watch is counting: running | off | failed.
+    # Absent from an older agent: the heartbeat then clears the stored state
+    # (unknown, never "off" and never a stale "running").
+    discover_watch: Literal["running", "off", "failed"] | None = None
     daemon: dict[str, Any] = {}
     # #882 — the agent's last config-apply verdict:
     # ``{status, etag, failed_etag, phase, error}``. See the DNS agent's
@@ -1108,6 +1130,11 @@ async def _apply_heartbeat_reports(
     if body.kea_version:
         server.kea_version = body.kea_version
     _record_capabilities(server, body.capabilities or [])
+    _record_applied_subnet_ids(server, body.applied_subnet_ids)
+    # #5704 — assigned even when absent: a heartbeat without the field is an
+    # agent that predates it (a rollback to 1.1.0), and the last value a newer
+    # agent wrote must not outlive it. NULL reads as unknown, never "running".
+    server.discover_watch_state = body.discover_watch
 
     # Phase 8f-2 — persist whatever slot state the agent reported. Only
     # overwrite when the agent actually sent a value (older agents

@@ -248,6 +248,28 @@ def test_metallb_bgp_overrides_disabled_shape(monkeypatch) -> None:
     assert vals["ipPool"] == {"addresses": ["192.168.0.240/32"]}
 
 
+def test_metallb_frrk8s_external_is_held_false_for_an_older_slot_5702(monkeypatch) -> None:
+    # #5702 — after a switch to a release that predates frrk8s.external is
+    # accepted, ``external: true`` must not be (re)written: the older chart
+    # refuses it and the older supervisor cannot delete the key. BGP mode
+    # itself stays as the operator set it.
+    rec = _Recorder(404, "")
+    monkeypatch.setattr(k8s_api, "_request", rec)
+
+    changed, err = k8s_api.apply_metallb_overrides(
+        metallb_enabled=True,
+        pool_addresses=["192.168.0.240/32"],
+        bgp_enabled=True,
+        hold_frrk8s_external=True,
+    )
+
+    assert (changed, err) == (True, None)
+    body = next(json.loads(b) for m, _, b in rec.calls if m == "POST" and b)
+    vals = yaml.safe_load(body["spec"]["valuesContent"])["metallb"]
+    assert vals["frrk8s"] == {"enabled": False, "external": False}
+    assert vals["bgp"]["enabled"] is True
+
+
 # ---- #1059: a scale-down is never written blind -----------------------------------
 
 _HOLD = ("replacing ['ddipg-member-2']: the committed count 2 is short until the "
