@@ -96,8 +96,8 @@ REQUEST_KINDS: Final[tuple[RequestKind, ...]] = (
         label="DHCP reservation",
         operation="create_dhcp_static",
         description=(
-            "Pin a MAC to a fixed address in a DHCP scope. Approving writes the "
-            "reservation through the driver like any other static assignment."
+            "Pin a MAC (or, on an IPv6 scope, a DUID) to a fixed address in a DHCP "
+            "scope. Approving writes the reservation through the driver like any other static assignment."
         ),
         category="dhcp",
     ),

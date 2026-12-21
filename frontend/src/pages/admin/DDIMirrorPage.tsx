@@ -266,7 +266,7 @@ export function DDIMirrorPage() {
                           </button>
                           {tr && (
                             <div
-                              role={tr.ok ? undefined : "alert"}
+                              role={tr.ok ? "status" : "alert"}
                               className={`mt-1 max-w-xs truncate text-[11px] ${
                                 tr.ok
                                   ? "text-emerald-600 dark:text-emerald-400"
@@ -293,7 +293,7 @@ export function DDIMirrorPage() {
                               syncMut.isPending && syncMut.variables === t.id
                             }
                             className="rounded p-1 text-muted-foreground hover:text-foreground disabled:opacity-50"
-                            title="Sync Now"
+                            title="Queue a sync of this Infoblox estate now instead of waiting for its interval. It only reads from it and updates the rows mirrored from it."
                             aria-label="Sync Now"
                             {...superadminGate}
                           >
@@ -1058,7 +1058,7 @@ function TargetModal({
           </button>
           {testResult && (
             <span
-              role={testResult.ok ? undefined : "alert"}
+              role={testResult.ok ? "status" : "alert"}
               className={`text-xs ${
                 testResult.ok
                   ? "text-emerald-600 dark:text-emerald-400"

@@ -16,6 +16,10 @@ import type {
   DNSPoolWrite,
 } from "@/lib/api";
 
+function triState(v: string): boolean | null {
+  return v === "yes" ? true : v === "no" ? false : null;
+}
+
 /** Blocking list: `feed_url` is shown for URL lists, `sinkhole_ip` for sinkhole mode. */
 export function blocklistPayload(
   f: {
@@ -30,6 +34,13 @@ export function blocklistPayload(
     updateHours: number;
     feedWildcard: BlocklistWildcardMode;
     enabled: boolean;
+    /** Per-list RPZ options (#3575): "" = not set, "yes" / "no" for the
+     *  booleans, a number of seconds (as typed) for the TTL. */
+    rpzPolicy?: string;
+    rpzEde?: string;
+    rpzLog?: string;
+    rpzMaxTtl?: string;
+    rpzRecursiveOnly?: string;
   },
   editing: boolean,
 ): Partial<DNSBlockList> {
@@ -48,6 +59,15 @@ export function blocklistPayload(
   else if (!editing) body.feed_url = null;
   if (f.blockMode === "sinkhole") body.sinkhole_ip = f.sinkholeIp || null;
   else if (!editing) body.sinkhole_ip = null;
+  // The RPZ options are always visible, so an emptied one is a deliberate
+  // clear and goes out as null.
+  if (f.rpzPolicy !== undefined) body.rpz_policy = f.rpzPolicy || null;
+  if (f.rpzEde !== undefined) body.rpz_ede = f.rpzEde || null;
+  if (f.rpzLog !== undefined) body.rpz_log = triState(f.rpzLog);
+  if (f.rpzMaxTtl !== undefined)
+    body.rpz_max_policy_ttl = f.rpzMaxTtl.trim() ? Number(f.rpzMaxTtl) : null;
+  if (f.rpzRecursiveOnly !== undefined)
+    body.rpz_recursive_only = triState(f.rpzRecursiveOnly);
   return body;
 }
 

@@ -365,18 +365,23 @@ def role_label(role: str) -> str:
 
 
 _CLUSTER_JOIN_STATE_FILE = Path("/var/lib/spatiumddi/release-state/cluster-join.state")
+# How the runner's reason starts when it refused a leave: nothing was reset
+# and the node is still a member (#5632). Mirrors
+# ``appliance_state._CLUSTER_LEAVE_REFUSED_PREFIX`` — keep in sync.
+_LEAVE_REFUSED_DASH = "leave refused: "
 
 
-def cluster_join_state() -> str | None:
+def cluster_join_state() -> tuple[str | None, str]:
     """Read the host cluster-join runner's ``.state`` sidecar
     (``state<TAB>reason``). Returns the state — joining / ready /
     leaving / left / failed — or None when the node has never
-    joined/left a control-plane cluster (#272)."""
+    joined/left a control-plane cluster (#272), and the reason."""
     try:
         raw = _CLUSTER_JOIN_STATE_FILE.read_text(encoding="utf-8").strip()
     except OSError:
-        return None
-    return raw.split("\t", 1)[0] or None if raw else None
+        return None, ""
+    state, _, reason = raw.partition("\t")
+    return state or None, reason
 
 
 def effective_role_label(role: str) -> str:
@@ -386,8 +391,8 @@ def effective_role_label(role: str) -> str:
     "Appliance — supervisor" — its install role-config still says
     appliance, but operationally it's now a control-plane/etcd node."""
     if role in ("appliance", "application"):
-        st = cluster_join_state()
-        if st == "ready":
+        st, reason = cluster_join_state()
+        if st == "ready" or (st == "failed" and reason.startswith(_LEAVE_REFUSED_DASH)):
             return "Control-plane member (promoted appliance)"
         if st == "joining":
             return "Appliance — joining control-plane cluster…"
@@ -1858,7 +1863,10 @@ def detect_slot_info() -> tuple[str, str] | None:
     """Return (current_slot, durable_default) — both "slot_a"/"slot_b" or
     None if we can't determine. Phase 8c A/B boot detection:
       * current = which slot we booted from, derived from /proc/cmdline's
-        root=UUID= → lsblk PARTLABEL.
+        root=UUID= → lsblk PARTLABEL. NAME must be one of the columns:
+        lsblk only nests its JSON (``children``) when it is, and on a
+        mirror the slot name comes from the member above the md array
+        (#5715).
       * durable = grubenv's saved_entry (the committed default that
         future boots will land on; differs from current during a
         TRIAL boot before spatiumddi-firstboot commits via
@@ -1880,7 +1888,7 @@ def detect_slot_info() -> tuple[str, str] | None:
     current = ""
     try:
         out = subprocess.run(
-            ["lsblk", "-J", "-o", "PARTLABEL,UUID"],
+            ["lsblk", "-J", "-o", "NAME,PARTLABEL,UUID"],
             capture_output=True, text=True, check=True, timeout=2,
         ).stdout
         current = _slot_holding_uuid(json.loads(out).get("blockdevices") or [], root_uuid)
@@ -2095,6 +2103,29 @@ def _compact_journal_line(line: str) -> str:
     return f"{date} {ts}  {unit}  {rest}"
 
 
+def _terminate_and_reap(proc: "subprocess.Popen | None") -> None:
+    """SIGTERM a tail child and wait for it (kill after 2 s). A child nobody
+    waits on is a zombie for as long as this process lives, and F1 execs
+    agetty in place, which never reaps children it did not start (#5622)."""
+    if proc is None:
+        return
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except (ProcessLookupError, OSError):
+            pass  # exited between poll() and terminate()
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=2)
+        except (ProcessLookupError, OSError, subprocess.TimeoutExpired):
+            pass  # unkillable (D state): nothing more we can do
+    except OSError:
+        pass
+
+
 class AppLogTail(threading.Thread):
     """Tail the SpatiumDDI app pods (api / worker / beat / frontend) into
     the SAME deque as JournalTail, so the live-log pane shows real platform
@@ -2104,6 +2135,16 @@ class AppLogTail(threading.Thread):
     the bare component name."""
 
     _SELECTOR = "app.kubernetes.io/instance=spatium-control"
+    # ``--all-containers`` counts every container of every pod the selector
+    # matches, init containers and finished job pods included, and kubectl
+    # refuses at once when that exceeds --max-log-requests (#5364). 12 was
+    # crossed by a single finished migration pod; leave generous headroom.
+    _MAX_LOG_REQUESTS = 64
+    # Seconds to wait before restarting kubectl after it exits quickly (k3s
+    # down, selector refused). A stream that stayed up for _STABLE_AFTER
+    # seconds resets the ladder.
+    _RESTART_DELAYS = (2, 5, 10, 20, 60)
+    _STABLE_AFTER = 30.0
     _PROBE_RE = re.compile(r"/health/(ready|live)|/healthz|kube-probe")
     _PREFIX_RE = re.compile(r"^\[pod/\S*?spatiumddi-([a-z0-9]+)-\S*?\]\s*")
 
@@ -2248,27 +2289,34 @@ class AppLogTail(threading.Thread):
 
     def stop(self) -> None:
         self._stop.set()
-        if self._proc and self._proc.poll() is None:
-            try:
-                self._proc.terminate()
-            except (ProcessLookupError, OSError):
-                pass
+        # Reap it: the caller may exec agetty next (F1), which never waits
+        # on children it did not start, leaving kubectl a zombie (#5622).
+        _terminate_and_reap(self._proc)  # run() may clear it under us
 
     def run(self) -> None:
         env = {**os.environ, "KUBECONFIG": "/etc/rancher/k3s/k3s.yaml"}
+        attempt = 0
+        last_reason = ""
         while not self._stop.is_set():
             argv = [
                 "/usr/local/bin/k3s", "kubectl", "logs",
                 "-n", "spatium", "--all-containers", "--prefix",
                 "--since", "15s", "--tail", "4",
-                "--max-log-requests", "12", "-f", "-l", self._SELECTOR,
+                "--max-log-requests", str(self._MAX_LOG_REQUESTS),
+                "-f", "-l", self._SELECTOR,
             ]
+            # stderr goes to a file, not a pipe: nothing reads it while the
+            # stream runs, and a full pipe would block kubectl.
+            errf = tempfile.TemporaryFile(mode="w+", encoding="utf-8",
+                                          errors="replace")
+            started = time.monotonic()
             try:
                 self._proc = subprocess.Popen(
-                    argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    argv, stdout=subprocess.PIPE, stderr=errf,
                     text=True, bufsize=1, env=env,
                 )
             except (FileNotFoundError, OSError):
+                errf.close()
                 return  # no k3s / kubectl — app log simply absent
             assert self._proc.stdout is not None
             for line in self._proc.stdout:
@@ -2292,8 +2340,24 @@ class AppLogTail(threading.Thread):
                 self.lines.append("app  " + line[:240])
             self._proc = None
             if self._stop.is_set():
+                errf.close()
                 return
-            time.sleep(2)
+            # Show kubectl's reason once per distinct message, not per restart.
+            try:
+                errf.seek(0)
+                err_lines = errf.read().strip().splitlines()
+            except (OSError, ValueError):
+                err_lines = []  # unreadable stderr — keep the back-off only
+            errf.close()
+            reason = _sanitize_console_text(err_lines[-1])[:200] if err_lines else ""
+            if reason and reason != last_reason:
+                self.lines.append("app  kubectl logs: " + reason)
+            last_reason = reason
+            if time.monotonic() - started >= self._STABLE_AFTER:
+                attempt = 0
+            delay = self._RESTART_DELAYS[min(attempt, len(self._RESTART_DELAYS) - 1)]
+            attempt += 1
+            self._stop.wait(delay)
 
 
 class JournalTail(threading.Thread):
@@ -2370,14 +2434,8 @@ class JournalTail(threading.Thread):
 
     def stop(self) -> None:
         self._stop.set()
-        if self._proc and self._proc.poll() is None:
-            try:
-                self._proc.terminate()
-            except (ProcessLookupError, OSError):
-                # Race with natural exit — journalctl already terminated
-                # between our poll() check and the terminate() call.
-                # Nothing to clean up.
-                pass
+        # Same zombie shape as AppLogTail (#5622): reap journalctl too.
+        _terminate_and_reap(self._proc)
 
     def run(self) -> None:
         while not self._stop.is_set():
@@ -2817,7 +2875,7 @@ def overall_verdict(
     # fetch failed → skip, don't false-DEGRADED). Distinct from the auth-gated
     # /health/platform (celery) which the console can't read.
     if state.api_ready and state.api_ready.get("status") != "ok":
-        return ("DEGRADED", "api: db/redis down")
+        return ("DEGRADED", "api: redis down")
     # INC 9 — MetalLB speaker down with a VIP assigned → the VIP may be
     # unreachable (multi-node only; single-node has no VIP / no MetalLB).
     if state.vip:
@@ -6677,6 +6735,7 @@ def main() -> int:
                                     # login prompt doesn't render behind the
                                     # frozen dashboard frame (serial/IPMI SoL).
                                     app_tail.stop()
+                                    tail.stop()  # journalctl: same zombie shape (#5622)
                                     _prepare_tty_for_subprocess(args.tty)
                                     do_login(args.tty)  # noreturn
                                 elif action == "reboot":

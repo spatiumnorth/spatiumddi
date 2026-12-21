@@ -2304,7 +2304,7 @@ Mirrors CLAUDE.md's three mixed sections:
   disabled seed policies span PCI-DSS / HIPAA / SOC2.
   Built-in rows accept narrow updates only (enabled /
   interval / severity / fail_alert_rule_id / description)
-  — clone first to author a variant. `pass→fail`
+  — clone (`POST /conformity/policies/{id}/clone`, #5419) to author a variant. `pass→fail`
   transitions emit `AlertEvent` rows against the policy's
   wired alert rule (when set) so conformity drift surfaces
   in the existing alerts dashboard. Synchronous

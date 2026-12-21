@@ -63,13 +63,14 @@ from app.api.deps import DB, CurrentUser
 from app.api.token_binding import mark_router_token_scoped
 from app.core.permissions import (
     _token_grants_for,
+    _user_rbac_allows,
     token_scope_allows,
     token_scoped_resource_ids,
 )
 from app.models.dns import DNSServer, DNSZone
 from app.models.ipam import IPAddress, IPBlock, Subnet
 
-__all__ = ["enforce_path_token_scope", "include_token_scoped"]
+__all__ = ["enforce_path_token_scope", "include_token_scoped", "owner_may_know_address"]
 
 
 def _uuid(value: object) -> uuid.UUID | None:
@@ -148,6 +149,17 @@ async def _token_zone_groups(db: AsyncSession, user: object) -> set[uuid.UUID] |
     return set(rows.scalars())
 
 
+def owner_may_know_address(user: Any, address: IPAddress) -> bool:
+    """Whether the caller's owner, before a resource-scoped token narrows it,
+    may know this address exists: ``read`` on it, or ``read`` / ``write`` on
+    its subnet. For a session this is the caller's own RBAC."""
+    return (
+        _user_rbac_allows(user, "read", "ip_address", str(address.id))
+        or _user_rbac_allows(user, "read", "subnet", str(address.subnet_id))
+        or _user_rbac_allows(user, "write", "subnet", str(address.subnet_id))
+    )
+
+
 async def enforce_path_token_scope(request: Request, current_user: CurrentUser, db: DB) -> None:
     if not _token_grants_for(current_user):
         return  # session / unscoped token: nothing to narrow
@@ -161,6 +173,13 @@ async def enforce_path_token_scope(request: Request, current_user: CurrentUser, 
         if address is not None and not token_scope_allows(
             current_user, "subnet", address.subnet_id
         ):
+            if not owner_may_know_address(current_user, address):
+                # The owner holds no grant that shows this address (a grant
+                # scoped to one subnet reaches the address write routes,
+                # #5338), so it answers as the unknown id the handler 404s.
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND, detail="IP address not found"
+                )
             raise _deny("subnet")
 
     for zone_id in _ids(request, "zone_id"):

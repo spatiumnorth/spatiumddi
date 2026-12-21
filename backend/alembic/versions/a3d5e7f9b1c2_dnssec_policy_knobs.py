@@ -8,7 +8,7 @@ set it": the agent renders nothing for it and BIND keeps its own default, so
 an existing policy renders exactly as it did.
 
 Revision ID: a3d5e7f9b1c2
-Revises: d5b2f8a1c3e7
+Revises: b3f7a2c9e615
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from alembic import op
 from sqlalchemy.dialects import postgresql
 
 revision: str = "a3d5e7f9b1c2"
-down_revision: str | None = "d5b2f8a1c3e7"
+down_revision: str | None = "b3f7a2c9e615"
 branch_labels: str | None = None
 depends_on: str | None = None
 

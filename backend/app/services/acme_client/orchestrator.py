@@ -51,6 +51,7 @@ from app.models.appliance import (
 )
 from app.models.audit import AuditLog
 from app.services.acme_client import dns01, http01
+from app.services.acme_client.directory import account_url_issued_by, same_directory
 from app.services.acme_client.engine import (
     ACMEClient,
     ACMEProtocolError,
@@ -111,6 +112,20 @@ async def run_order(
     if account is None:
         return await _fail(db, oid, "ACME account row not found")
 
+    # #5361 — an order runs at the CA it was placed under. The account's
+    # directory is editable, so an account re-pointed since placement would
+    # otherwise register and order at the new CA.
+    if order.directory_url is None:
+        order.directory_url = account.directory_url  # predates the column
+    elif not same_directory(order.directory_url, account.directory_url):
+        return await _fail(
+            db,
+            oid,
+            f"the ACME account was re-pointed from {order.directory_url} to "
+            f"{account.directory_url} after this order was placed; request a new "
+            "certificate to order at the new CA",
+        )
+
     # A retry after a network error (below) finds the order already
     # ``processing`` with its "retrying: …" note. Keep the note until this
     # attempt settles the order, so the UI can say why it is still waiting.
@@ -123,8 +138,18 @@ async def run_order(
         # account belongs to the key that is gone.
         account.account_key_encrypted = encrypt_str(generate_account_key_pem())
         account.account_url = None
+    if account.account_url is not None and not account_url_issued_by(
+        account.directory_url, account.account_url
+    ):
+        # #5612 — the URL came from another CA (the account was re-pointed,
+        # or a backup restored it onto a different directory). Signing with
+        # it as the ``kid`` is answered ``malformed``, so never send it:
+        # register again with the same key.
+        account.account_url = None
     await db.commit()
 
+    account_id = account.id
+    account_directory = account.directory_url
     handles: list[dns01.DNS01Handle] = []
     try:
         account_key_pem = decrypt_str(account.account_key_encrypted)
@@ -142,7 +167,21 @@ async def run_order(
             # 1. account
             account_url = await client.ensure_account(email=account.email)
             if account_url != account.account_url:
-                account.account_url = account_url
+                # #5612 — compare-and-set on the directory this run registered
+                # at: a PUT that re-pointed the account while we talked to the
+                # CA cleared the URL, and writing the old CA's URL back would
+                # sign the new CA's orders with a foreign account. The row is
+                # not touched through the ORM object, whose stale state a later
+                # flush would otherwise write. A lost race discards the URL and
+                # the new CA registers its own account on the next order.
+                await db.execute(
+                    update(ACMEClientAccount)
+                    .where(
+                        ACMEClientAccount.id == account.id,
+                        ACMEClientAccount.directory_url == account.directory_url,
+                    )
+                    .values(account_url=account_url)
+                )
                 await db.commit()
 
             # 2. order — reuse a still-usable persisted order on a retry
@@ -293,7 +332,14 @@ async def run_order(
         return ACME_ORDER_VALID
 
     except ACMEProtocolError as exc:
-        return await _fail(db, oid, str(exc))
+        status = await _fail(db, oid, str(exc))
+        if str(exc.problem.get("type", "")).endswith("accountDoesNotExist"):
+            # #5612 — the CA does not know the account URL we signed with
+            # (a row that carries another CA's URL, or one deleted at the
+            # CA). Forget it: the next order registers again with the same
+            # key, which returns the existing account if there is one.
+            await _forget_account_url(db, account_id, account_directory)
+        return status
     except dns01.DNS01SolveError as exc:
         return await _fail(db, oid, str(exc))
     except httpx.TransportError as exc:
@@ -362,6 +408,23 @@ async def _record_issuance_shape(db: AsyncSession, order: ACMEOrder) -> None:
     settings.acme_challenge_type = order.challenge_type
     settings.acme_dns_provider = order.dns_provider
     settings.acme_domains = list(order.domains)
+
+
+async def _forget_account_url(db: AsyncSession, account_id: uuid.UUID, directory_url: str) -> None:
+    """Clear the cached account URL, only while the row still names ``directory_url``."""
+    try:
+        await db.execute(
+            update(ACMEClientAccount)
+            .where(
+                ACMEClientAccount.id == account_id,
+                ACMEClientAccount.directory_url == directory_url,
+            )
+            .values(account_url=None)
+            .execution_options(synchronize_session=False)
+        )
+        await db.commit()
+    except Exception as exc:  # noqa: BLE001 — best-effort; the order is already failed
+        logger.warning("acme_client_forget_account_url_failed", error=str(exc))
 
 
 async def _fail(db: AsyncSession, order_id: uuid.UUID, message: str) -> str:

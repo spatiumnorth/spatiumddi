@@ -23,6 +23,8 @@ vi.mock("@/lib/api", async () => {
         items: [cr("own", "me"), cr("other", "someone")],
         total: 2,
       }),
+      // The row's own scope check; a failed one holds Approve (#5642).
+      get: async (id: string) => cr(id, "someone"),
     },
   };
 });

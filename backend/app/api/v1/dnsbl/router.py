@@ -29,6 +29,7 @@ from sqlalchemy import String, cast, func, or_, select
 from app.api.deps import DB, CurrentUser
 from app.api.v1.ownership._audit import write_audit
 from app.core.permissions import require_resource_permission
+from app.core.update_nulls import resolve_update_changes
 from app.models.dnsbl import DNSBLList, DNSBLListing, DNSBLPinnedIP
 from app.models.settings import PlatformSettings
 from app.services.api_token_scopes import token_write
@@ -206,7 +207,19 @@ async def update_list(
     row = await db.get(DNSBLList, list_id)
     if row is None:
         raise HTTPException(status_code=404, detail="list not found")
-    data = body.model_dump(exclude_unset=True)
+    data = resolve_update_changes(
+        body,
+        clearable={"homepage_url"},
+        non_nullable={
+            "name",
+            "category",
+            "description",
+            "enabled",
+            "return_codes",
+            "requires_registration",
+            "qps_note",
+        },
+    )
     changed: list[str] = []
     for field_name, value in data.items():
         if getattr(row, field_name) != value:
@@ -510,7 +523,11 @@ async def update_settings(
     ps = await db.get(PlatformSettings, _SINGLETON_ID)
     if ps is None:
         raise HTTPException(status_code=404, detail="platform settings not initialised")
-    data = body.model_dump(exclude_unset=True)
+    data = resolve_update_changes(
+        body,
+        clearable={"dnsbl_query_resolvers"},
+        non_nullable={"dnsbl_monitoring_enabled", "dnsbl_check_interval_hours"},
+    )
     changed: list[str] = []
     for field_name, value in data.items():
         if getattr(ps, field_name) != value:

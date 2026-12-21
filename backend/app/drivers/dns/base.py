@@ -268,6 +268,9 @@ class ServerOptions:
     serve_stale_enabled: bool = False
     stale_answer_ttl: int | None = None
     max_stale_ttl: int | None = None
+    ixfr_from_differences: str | None = None
+    max_journal_size: int | None = None
+    notify_defer: int | None = None
     # dnsdist front for PowerDNS (issue #146 Phase 2). Default-off no-op.
     dnsdist_enabled: bool = False
     dnsdist_max_qps_per_client: int | None = None
@@ -299,7 +302,7 @@ class TsigKey:
 class BlocklistEntry:
     domain: str
     action: str  # block | redirect | nxdomain
-    block_mode: str  # nxdomain | sinkhole (``refused`` retired in #2124)
+    block_mode: str  # nxdomain | sinkhole | nodata | drop (``refused`` retired in #2124; the last two are a list's rpz_policy, #3575)
     sinkhole_ip: str | None
     target: str | None
     is_wildcard: bool

@@ -227,34 +227,35 @@ async def _fixture(db: AsyncSession, *, driver: str, views: bool) -> DNSServer:
 # fixture assigns one), so main's own render of the fixture moved. All four
 # re-pinned at RENDERER_REVISION 18 (#4594): every bundle's options gain
 # ``query_log_severity`` and the two ``query_log_print_*`` flags, and again at
-# 19 (#3567) for ``recursive_clients`` and the serve-stale keys.
+# 19 (#3567) for ``recursive_clients`` and the serve-stale keys, and at 20
+# (#3576) for ``ixfr_from_differences``, ``max_journal_size`` and ``notify_defer``.
 PINNED_ON_MAIN: dict[str, dict[str, str]] = {
     "bind9-plain": {
-        "body_sha256": "dd13bf54c3e98ce9397e70761a780c2e6cc2b0151e26f40d556f5b6e2a379ec2",
-        "etag": "sha256:bf583c1297883bae1464c14f99e320b70fbcd50cd1b3d43eb19448bd88ef79e9",
+        "body_sha256": "485276865a987696b429d5327f3cd4b61e4255c4004df748518931b970f8698e",
+        "etag": "sha256:265a0ca8d87aba1c1e93596a48494edf997dd4877b9193b176bc794c7759dd68",
         "structural_etag": (
-            "sha256:2e45fcc187f178ad0510d3f1deffc5a2658c0762fcc874f22c98c5283b1e5437"
+            "sha256:9b0c2c7c4c2448babc73d1700357b5bc73c634570ced4fbef3f5e5634e44f838"
         ),
     },
     "bind9-views": {
-        "body_sha256": "f8eebd75f2e1ad95312f627b63fb8aee8d9dfcb8de9e7b7ca599b265b74c8bc2",
-        "etag": "sha256:9f20424c7d0b9c9437ff28c07cb8e585b107a98c40c6828394b72cf23804158c",
+        "body_sha256": "4c88b9abd386f7fc63f34eb1541cb8317f480608cedab02b6c4358dcb532f391",
+        "etag": "sha256:caa55bb2cca7d37017adeee10f0432daacd794e18191be9bd2fd77ff120c96b6",
         "structural_etag": (
-            "sha256:b9390b568c7b6a736421c36dd1b4bff4de8fb3270ff2d4ffbbbc8b5d61bac62e"
+            "sha256:cb4c8619114481cbace9c80fe28b6cef6f5895057155c0ec303075c96c996db7"
         ),
     },
     "technitium-plain": {
-        "body_sha256": "bc66b25eed233bbdb2f888d23d8866a2a21f710b0298d14d1bb7fcc8a3290f41",
-        "etag": "sha256:edb298b37dc3c6957a2be9a0817b151a9877182edf5a549bdec259876440cbb6",
+        "body_sha256": "4238e31a6ef06e3bdb766820f91cf2dca06b1639f3aaa2e501fb50c820ccdf46",
+        "etag": "sha256:89083993b18f6785e475b269961aeebef7bf091657f655148e196dbb095829a7",
         "structural_etag": (
-            "sha256:e765a789cfe37c560cd9f535b786d7406e5294dcea4735459cdf01907824548e"
+            "sha256:2a5b37ec0a1d1d15fc84e4995f14ae286d2af6aff9a8f6384f6ebfb951e28e8b"
         ),
     },
     "technitium-views": {
-        "body_sha256": "78f6bb8187b9a9fd7baf89ade473759d2c53adad3d759d655711a4f57b624106",
-        "etag": "sha256:cfa5edc078c0bb1097d1030f040b820b4f495d70a485da263fe9a6eef7bae07a",
+        "body_sha256": "6da915099e10d6abf9711960fd40599df2719557e2b97643536e0e2ec2318121",
+        "etag": "sha256:5252eb923b2447da57e69704c5f001f69f3968a7d6de8756a596c72539d3fa62",
         "structural_etag": (
-            "sha256:c4aa7c5cf9cc29570ad3de52eb95d66feb159e8914d30e2941dbbbf60888dd4e"
+            "sha256:2413e770197a146919fe7e256e5e625a1b14f8c09c6ebc83e7bf071f6b4584f1"
         ),
     },
 }

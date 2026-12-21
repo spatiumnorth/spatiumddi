@@ -154,16 +154,31 @@ export function DNSSECPoliciesPage() {
                   <td className="px-3 py-2">
                     {p.nsec3 ? `iter ${p.nsec3_iterations}` : "—"}
                   </td>
-                  <td className="px-3 py-2 tabular-nums">
-                    {p.key_mode === "csk"
-                      ? `CSK ${lifetimeLabel(p.csk_lifetime_days)}`
-                      : lifetimeLabel(p.ksk_lifetime_days)}
-                  </td>
-                  <td className="px-3 py-2 tabular-nums">
-                    {p.key_mode === "csk"
-                      ? "—"
-                      : lifetimeLabel(p.zsk_lifetime_days)}
-                  </td>
+                  {p.is_builtin ? (
+                    // BIND's own default policy signs with one combined key
+                    // (CSK) that never rolls; the stored 0 / 90 are never sent
+                    // to BIND (#5636).
+                    <td
+                      colSpan={2}
+                      className="px-3 py-2 text-muted-foreground"
+                      title="BIND's built-in default policy signs with a single combined signing key (CSK) with an unlimited lifetime: no separate KSK / ZSK, nothing rolls."
+                    >
+                      CSK, unlimited
+                    </td>
+                  ) : (
+                    <>
+                      <td className="px-3 py-2 tabular-nums">
+                        {p.key_mode === "csk"
+                          ? `CSK ${lifetimeLabel(p.csk_lifetime_days)}`
+                          : lifetimeLabel(p.ksk_lifetime_days)}
+                      </td>
+                      <td className="px-3 py-2 tabular-nums">
+                        {p.key_mode === "csk"
+                          ? "—"
+                          : lifetimeLabel(p.zsk_lifetime_days)}
+                      </td>
+                    </>
+                  )}
                   <td className="px-3 py-2 text-right">
                     {!p.is_builtin && (
                       <span className="inline-flex gap-1">

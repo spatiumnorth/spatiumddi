@@ -49,6 +49,12 @@ export function errMsg(e: unknown, fallback = "Request failed"): string {
   const ae = e as ApiError;
   const d = ae?.response?.data?.detail;
   if (typeof d === "string") return d;
+  // A structured refusal ({code, message, ...}) such as the phone-profile
+  // scopes 409 (#5798) carries its own sentence.
+  if (d && typeof d === "object" && !Array.isArray(d)) {
+    const m = (d as { message?: unknown }).message;
+    if (typeof m === "string" && m) return m;
+  }
   if (Array.isArray(d)) {
     // Pydantic 422 — array of { type, loc, msg, input }.
     return (

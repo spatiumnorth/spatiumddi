@@ -23,7 +23,7 @@ import {
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
 import { FreshRowError } from "@/components/FreshRowError";
 import { changedFields, useFreshRow } from "@/hooks/useFreshRow";
-import { mergeList } from "./dhcpOptionKeys";
+import { mergeList, mergeStringList } from "./dhcpOptionKeys";
 import { FormError } from "@/components/ui/form-error";
 import { UngroupedServerNote } from "./UngroupedServerNote";
 import { VendorPresetPicker } from "./VendorPresetPicker";
@@ -403,8 +403,25 @@ function PhoneProfileEditorForm({
         if (Object.keys(diff).length > 0)
           updated = await dhcpApi.updatePhoneProfile(profile.id, diff);
         const sorted = (ids: string[]) => [...ids].sort().join(",");
-        if (sorted(scopeIds) !== sorted(profile.scope_ids ?? []))
-          updated = await dhcpApi.setPhoneProfileScopes(profile.id, scopeIds);
+        if (sorted(scopeIds) !== sorted(profile.scope_ids ?? [])) {
+          // The route replaces the whole attachment list, so apply only the
+          // scopes the operator ticked or unticked onto what is stored now
+          // (#5605): a scope another client attached or detached since the
+          // dialog opened stays as that client left it.
+          const storedNow = (await dhcpApi.listPhoneProfiles(groupId)).find(
+            (p) => p.id === profile.id,
+          );
+          const storedIds = storedNow?.scope_ids ?? profile.scope_ids ?? [];
+          const mergedIds = storedNow
+            ? mergeStringList(profile.scope_ids ?? [], scopeIds, storedIds)
+            : scopeIds;
+          if (sorted(mergedIds) !== sorted(storedIds))
+            updated = await dhcpApi.setPhoneProfileScopes(
+              profile.id,
+              mergedIds,
+              storedIds,
+            );
+        }
         return updated;
       }
       return dhcpApi.createPhoneProfile(groupId, body);
@@ -413,7 +430,20 @@ function PhoneProfileEditorForm({
       qc.invalidateQueries({ queryKey: [PROFILE_KEY_BASE, groupId] });
       onClose();
     },
-    onError: (e) => setError(errMsg(e, "Save failed")),
+    onError: (e) => {
+      setError(errMsg(e, "Save failed"));
+      // The scopes changed under the dialog (#5798): reload the list so the
+      // next Save merges against what is stored now.
+      const d = (
+        e as { response?: { status?: number; data?: { detail?: unknown } } }
+      )?.response;
+      if (
+        d?.status === 409 &&
+        (d.data?.detail as { code?: string } | undefined)?.code ===
+          "SCOPE_ATTACHMENTS_CONFLICT"
+      )
+        qc.invalidateQueries({ queryKey: [PROFILE_KEY_BASE, groupId] });
+    },
   });
 
   function handleSubmit(e: React.FormEvent) {

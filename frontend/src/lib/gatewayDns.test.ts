@@ -49,9 +49,19 @@ describe("classifyIpDnsState", () => {
     );
   });
   it("normalises typed input the way the API will store it", () => {
-    for (const h of ["gateway", " gateway ", "Gateway", "GATEWAY.", "gateway."])
+    for (const h of ["gateway", " gateway ", "gateway."])
       expect(isDefaultGatewayHostnameInput(h)).toBe(true);
-    for (const h of ["gateway2", "my-gateway", "gateway.lab", "gw", "", null])
+    // #5335 — the API keeps the case as typed, and "Gateway" is published.
+    for (const h of [
+      "Gateway",
+      "GATEWAY.",
+      "gateway2",
+      "my-gateway",
+      "gateway.lab",
+      "gw",
+      "",
+      null,
+    ])
       expect(isDefaultGatewayHostnameInput(h)).toBe(false);
   });
   it("counts a stale-pending row as out of sync", () => {

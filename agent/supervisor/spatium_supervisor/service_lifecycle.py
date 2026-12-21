@@ -43,6 +43,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import structlog
+import yaml
 
 from . import appliance_state, cp_tls, k8s_api
 
@@ -105,6 +106,13 @@ _BAKED_CHART_TARBALL = Path("/usr/lib/spatiumddi/charts/spatiumddi-appliance.tgz
 _HELMCHART_NAME = "spatiumddi-appliance"
 _CHART_NAMESPACE = "kube-system"
 _TARGET_NAMESPACE = "spatium"
+
+# The agents' pre-shared keys do not travel in the HelmChart CR: they are written
+# to this Secret (next to the CR, in ``_CHART_NAMESPACE``) and helm-controller
+# merges its values over ``spec.valuesContent`` (``spec.valuesSecrets``), so a
+# read of the CR shows no key. The chart still gets them as ``<role>.agentKey``.
+_AGENT_KEYS_SECRET = "spatiumddi-appliance-agent-keys"
+_AGENT_KEYS_SECRET_KEY = "values.yaml"
 
 # Profile → Helm chart key mapping. ``compose_profiles`` from the
 # rendered env file uses compose-style names; the chart's values.yaml
@@ -406,6 +414,41 @@ _HOLDER_VALUES = ("agentKey", "serverGroupName", "networkMode")
 _NEVER_KEPT: dict[str, tuple[str, ...]] = {"dhcpKea": ("serverGroupName",)}
 
 
+def split_agent_keys(
+    values: dict[str, object],
+) -> tuple[dict[str, object], dict[str, object]]:
+    """PURE: ``(values without any agent key, the keys as chart values)``.
+
+    The second half has the shape of ``values`` (``{block: {"agentKey": k}}``)
+    and is what goes in the Secret :data:`_AGENT_KEYS_SECRET`; helm merges it
+    back over the first, so the chart renders what :func:`_build_values` built.
+    Neither input is mutated."""
+    public: dict[str, object] = {}
+    secret: dict[str, object] = {}
+    for name, value in values.items():
+        if isinstance(value, dict) and "agentKey" in value:
+            public[name] = {k: v for k, v in value.items() if k != "agentKey"}
+            if value["agentKey"]:
+                secret[name] = {"agentKey": value["agentKey"]}
+        else:
+            public[name] = value
+    return public, secret
+
+
+def _live_chart_values() -> dict[str, object] | None:
+    """The values the live role chart renders from: the CR's ``valuesContent``
+    with the key Secret over it. A chart an older build wrote still holds its
+    keys in the CR and no Secret exists yet, which reads as ``{}`` and leaves
+    them as they are. ``None`` when either is unknown."""
+    live = k8s_api._helmchart_values(_HELMCHART_NAME, namespace=_CHART_NAMESPACE)
+    keys = k8s_api.read_values_secret(
+        _AGENT_KEYS_SECRET, _AGENT_KEYS_SECRET_KEY, namespace=_CHART_NAMESPACE
+    )
+    if live is None or keys is None:
+        return None
+    return k8s_api._deep_merge(live, keys)
+
+
 def _agent_block_on(values: dict[str, object], block: str) -> bool:
     """Whether ``values`` renders ``block``'s DaemonSet: enabled, with its key."""
     b = values.get(block)
@@ -486,7 +529,7 @@ def _keep_agents_other_nodes_serve(
         return values, [], f"the cluster's node role labels could not be read: {err}"
     if not any(other_roles & set(roles) for roles in off):
         return values, [], None
-    live = k8s_api._helmchart_values(_HELMCHART_NAME, namespace=_CHART_NAMESPACE)
+    live = _live_chart_values()
     if live is None:
         return values, [], "the live role chart could not be read; not writing it blind"
     out, kept = keep_other_nodes_agents(values, live, other_roles)
@@ -507,17 +550,18 @@ def shared_chart_write_refusal(member: bool | None = None) -> str | None:
     A formed cluster has ONE role chart, and every node's supervisor applies it
     whole. Only a control-plane member renders the values the cluster needs:
     the in-cluster api URL, and the agents other nodes serve kept on (#1439).
-    Membership on a promoted appliance is its join state reading ``ready``
+    Membership on a promoted appliance is the host runner's last word
     (:func:`appliance_state.is_control_plane_member`), so a node whose join or
-    leave is in flight (``joining`` / ``leaving``), whose leave was refused
-    (``failed``, still a member) or whose verdict was consumed reads as a
-    non-member while its kubeapi is still the cluster's. Its render then turns
-    every agent off and points them at the external URL, and the helm upgrade
-    deleted dns-bind9 and dhcp-kea on every node: a 3 -> 1 demote lost DNS for
-    about four minutes, until the seed's watchdog wrote the chart again.
+    leave is in flight (``joining`` / ``leaving``), or whose join failed after
+    it reached the cluster's etcd (#1052), reads as a non-member while its
+    kubeapi is the cluster's. Its render then turns every agent off and points
+    them at the external URL, and the helm upgrade deleted dns-bind9 and
+    dhcp-kea on every node: a 3 -> 1 demote lost DNS for about four minutes,
+    until the seed's watchdog wrote the chart again.
 
-    So a member (the seed, or any promoted member reading ``ready``, which keeps
-    the chart applied if the seed is gone) always may. A non-member may only
+    So a member (the seed, or any promoted member, which keeps the chart
+    applied if the seed is gone) always may. One whose leave was refused is
+    still a member, and renders a member's chart (#5632). A non-member may only
     when it is alone in its k3s, because then the chart is its own: an
     appliance never promoted, one whose leave finished (its fresh standalone
     cluster), or one a failed join rolled back. Not knowing whether another
@@ -847,7 +891,11 @@ def desired_role_set(profiles: list[str]) -> set[str]:
       * the fixed per-variant set (#272 Phase 7b) — full-stack and
         frontend-core always assert ``control-plane``;
       * ``control-plane`` for an ``appliance``-variant node promoted into the
-        control-plane cluster (#277), keyed off the join-state sidecar.
+        control-plane cluster (#277), by the one definition of membership
+        (:func:`appliance_state.is_control_plane_member`). This read the join
+        state on its own, for ``ready`` alone, so a member whose leave was
+        refused lost the label for good, and a Postgres instance whose volume
+        is on that node could never be placed again (#5632).
 
     This used to exist twice, and only one copy had the last two terms.
     ``reconcile_node_labels`` unioned all three; ``apply_role_assignment``
@@ -870,8 +918,7 @@ def desired_role_set(profiles: list[str]) -> set[str]:
     variant = appliance_state.detect_appliance_variant()
     if variant is not None:
         roles |= set(_VARIANT_FIXED_ROLES.get(variant, frozenset()))
-    join_state, _ = appliance_state.read_cluster_join_state()
-    if join_state == "ready":
+    if appliance_state.is_control_plane_member():
         roles.add("control-plane")
     return roles
 
@@ -982,12 +1029,27 @@ def apply_role_assignment(
         log.info("supervisor.k3s_lifecycle.shared_chart_write_deferred", reason=reason)
         return LifecycleResult(state="idle", reason=reason, deferred=True)
 
+    # The keys go in a Secret first, so the CR that references it never points
+    # at one that is not there; the CR carries every other value.
+    values, agent_keys = split_agent_keys(values)
+    ok, err = k8s_api.apply_secret(
+        _AGENT_KEYS_SECRET,
+        {
+            _AGENT_KEYS_SECRET_KEY: yaml.safe_dump(
+                agent_keys, default_flow_style=False, sort_keys=True
+            )
+        },
+        namespace=_CHART_NAMESPACE,
+    )
+    if not ok:
+        return LifecycleResult(state="failed", reason=err or "kubeapi secret apply failed")
     ok, err = k8s_api.apply_helmchart(
         _HELMCHART_NAME,
         chart_content_b64=chart_b64,
         values=values,
         target_namespace=_TARGET_NAMESPACE,
         chart_namespace=_CHART_NAMESPACE,
+        values_secret=(_AGENT_KEYS_SECRET, _AGENT_KEYS_SECRET_KEY),
     )
     if not ok:
         # Compose stderr first-line is usually enough for the Fleet
@@ -1131,6 +1193,7 @@ def tear_down_supervised_services() -> LifecycleResult:
         ok, err = k8s_api.delete_helmchart(_HELMCHART_NAME, chart_namespace=_CHART_NAMESPACE)
         if not ok:
             return LifecycleResult(state="failed", reason=err or "kubeapi delete failed")
+        k8s_api.delete_secret(_AGENT_KEYS_SECRET, namespace=_CHART_NAMESPACE)
 
     # Phase 10 (#183) — clear every per-role label so pods that
     # somehow survived the chart delete don't keep running on the
