@@ -3,6 +3,8 @@
  * status role, so a screen reader speaks it (#5834, #5811, #5812, #5813).
  * Source scan: for every line, the opening tag that holds its text must have
  * `role="status"` (or a `role={... ? "status" : "alert"}` expression).
+ * In the files of ANSWER_BLOCKS, every block drawn from an answer is read,
+ * so the next one added there is covered too (#5989).
  */
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -93,5 +95,58 @@ describe("result lines are announced", () => {
     expect(
       hasStatusAbove(src, "{committed.old_cidr} → {committed.new_cidr}", 1),
     ).toBe(true);
+  });
+});
+
+// [file under src/, the state that holds a press's answer]
+const ANSWER_BLOCKS: [string, string][] = [
+  ["components/ipam/PlanAllocationModal.tsx", "result"],
+  ["pages/network/MulticastGroupsPage.tsx", "preview"],
+  ["pages/tools/NetworkToolsPage.tsx", "res"],
+];
+
+/** Children that carry the status role on their own root. */
+const SPEAKING_CHILD = ["CommandOutput", "TlsCertCard"];
+
+/** Source after each `{name && ...}` that opens markup. */
+function answerBlocks(src: string, name: string): string[] {
+  const open = new RegExp(`\\{${name} && \\(?\\s*(?=<)`, "g");
+  return [...src.matchAll(open)].map((m) => src.slice(m.index + m[0].length));
+}
+
+function isSpoken(block: string): boolean {
+  // The first two elements: the wrapper, and a header or the child in it.
+  const head = [...block.slice(0, 600).matchAll(/<[A-Za-z][^<]*?>/gs)]
+    .slice(0, 3)
+    .map((t) => t[0]);
+  return head.some(
+    (tag) =>
+      /role=\{?[^}>]*"status"/.test(tag) ||
+      SPEAKING_CHILD.some((c) => tag.startsWith(`<${c} `)),
+  );
+}
+
+describe("every answer a press draws is announced (#5989)", () => {
+  for (const [file, name] of ANSWER_BLOCKS) {
+    it(file, () => {
+      const src = readFileSync(join(PAGES, "..", file), "utf8");
+      const blocks = answerBlocks(src, name);
+      expect(blocks.length).toBeGreaterThan(0);
+      expect(
+        blocks.filter((b) => !isSpoken(b)).map((b) => b.slice(0, 80)),
+      ).toEqual([]);
+    });
+  }
+
+  it("the children that speak for a block carry the role", () => {
+    const src = readFileSync(
+      join(PAGES, "tools/NetworkToolsPage.tsx"),
+      "utf8",
+    );
+    for (const child of SPEAKING_CHILD) {
+      const at = src.indexOf(`function ${child}(`);
+      const body = src.slice(at, src.indexOf("\n}\n", at));
+      expect(body, child).toMatch(/role=\{?[^}>]*"status"/);
+    }
   });
 });

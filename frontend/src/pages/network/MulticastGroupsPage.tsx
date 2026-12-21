@@ -978,7 +978,10 @@ function BulkAllocateModal({
 
         {preview && (
           <div className="rounded-md border">
-            <div className="flex items-center justify-between border-b bg-muted/30 px-3 py-1.5 text-xs">
+            <div
+              role="status"
+              className="flex items-center justify-between border-b bg-muted/30 px-3 py-1.5 text-xs"
+            >
               <span className="font-medium">
                 Preview — {preview.length} address(es)
                 {conflictCount > 0 && (
