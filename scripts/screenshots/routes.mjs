@@ -278,4 +278,12 @@ export const routes = [
     cropTo: { text: "Answered by", up: 2 },
     cropPad: 6,
   },
+  {
+    // Copilot Watch (#4405): status, Run now / Pause and the findings tab. The
+    // demo has no findings (they need an AI provider).
+    name: "ai-watch",
+    path: "/admin/ai/watch",
+    waitFor: "h1, h2",
+    modules: ["ai.watch"],
+  },
 ];

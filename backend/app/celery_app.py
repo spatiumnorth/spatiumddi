@@ -234,6 +234,7 @@ celery_app = SpatiumCelery(
         "app.tasks.bgp_hijack_poll",
         "app.tasks.domain_whois_refresh",
         "app.tasks.ai_digest",
+        "app.tasks.ai_watch",
         "app.tasks.report_schedules",
         "app.tasks.audit_chain_verify",
         "app.tasks.upgrade_orchestrator",
@@ -333,6 +334,7 @@ celery_app.conf.update(
         "app.tasks.bgp_hijack_poll.*": {"queue": "default"},
         "app.tasks.domain_whois_refresh.*": {"queue": "default"},
         "app.tasks.ai_digest.*": {"queue": "default"},
+        "app.tasks.ai_watch.*": {"queue": "default"},
         "app.tasks.report_schedules.*": {"queue": "default"},
         "app.tasks.audit_chain_verify.*": {"queue": "default"},
         "app.tasks.time_bound_grant_sweep.*": {"queue": "default"},
@@ -866,6 +868,14 @@ celery_app.conf.update(
         "ai-daily-digest": {
             "task": "app.tasks.ai_digest.send_daily_digest",
             "schedule": crontab(hour=8, minute=0),
+        },
+        # Copilot Watch (#4405). Every 60 s; the task decides for itself
+        # whether a run is due (Run now, a debounced alert change, or the
+        # sweep interval) and returns at once when Watch is off, paused or
+        # idle. Gated on the default-off ``ai.watch`` module.
+        "ai-watch-tick": {
+            "task": "app.tasks.ai_watch.tick",
+            "schedule": schedule(run_every=60.0),
         },
         # Every 15 min, mail any scheduled report that has come due
         # (#4494). Each schedule is claimed atomically before it sends, so
