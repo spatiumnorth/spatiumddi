@@ -7,13 +7,18 @@ the newer schema, so the operator has to see it on Fleet first. Runs the real
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from test_firstboot_slot_commit_readback_5962 import SHELL, _function, _stub
+from test_firstboot_slot_commit_readback_5962 import FIRSTBOOT, SHELL, _function, _stub
+
+UPGRADE_SLOT = FIRSTBOOT.with_name("spatium-upgrade-slot")
 
 
 @pytest.mark.parametrize(
@@ -28,6 +33,17 @@ from test_firstboot_slot_commit_readback_5962 import SHELL, _function, _stub
 def test_the_flag_follows_an_unstored_commit(
     tmp_path: Path, stores: bool, released: int, migrated: bool, flagged: bool
 ) -> None:
+    flag = _commit(tmp_path, stores=stores, released=released, migrated=migrated)
+    assert flag.exists() is flagged
+    if flagged:
+        record = json.loads(flag.read_text(encoding="utf-8"))
+        assert record["version"] == "1.1.1"
+        assert "Approve trial" in record["detail"]
+
+
+def _commit(
+    tmp_path: Path, *, stores: bool, released: int, migrated: bool, chart_record: bool = False
+) -> Path:
     efi = tmp_path / "efi"
     (efi / "grub").mkdir(parents=True)
     grubenv = efi / "grub" / "grubenv"
@@ -45,6 +61,8 @@ def test_the_flag_follows_an_unstored_commit(
         f'echo "saved_entry=$2" > "{grubenv}"' if stores else "exit 0",
     )
     flag = tmp_path / "control-plane-not-converged"
+    if chart_record:
+        flag.write_text("{}", encoding="utf-8")
     commit = (
         _function("commit_slot_if_healthy")
         .replace("/boot/efi", str(efi))
@@ -74,8 +92,46 @@ def test_the_flag_follows_an_unstored_commit(
         timeout=30,
     )
     assert proc.returncode == 0, proc.stderr
-    assert flag.exists() is flagged
-    if flagged:
-        record = json.loads(flag.read_text(encoding="utf-8"))
-        assert record["version"] == "1.1.1"
-        assert "Approve trial" in record["detail"]
+    return flag
+
+
+@pytest.mark.parametrize(
+    ("chart_record", "target", "esp_writable", "left"),
+    [
+        (False, "slot_b", True, False),  # Approve trial landed: the warning is over
+        (False, "slot_b", False, True),  # it did not land either
+        (False, "slot_a", True, True),  # the previous slot, not this trial
+        (True, "slot_b", True, True),  # the chart never applied: still true
+    ],
+)
+def test_approving_the_trial_clears_only_its_own_record(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    chart_record: bool,
+    target: str,
+    esp_writable: bool,
+    left: bool,
+) -> None:
+    flag = _commit(tmp_path, stores=False, released=1, migrated=True, chart_record=chart_record)
+    loader = SourceFileLoader("spatium_upgrade_slot_5973", str(UPGRADE_SLOT))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    env = {"saved_entry": "slot_a" if target == "slot_b" else "slot_b"}
+
+    def run(argv, **kw):
+        if argv[0] == "grub-set-default" and esp_writable:
+            env["saved_entry"] = argv[-1]
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    slots = ({"partlabel": "root_b"}, {"partlabel": "root_a"})
+    monkeypatch.setattr(mod, "_NOT_CONVERGED_FILE", flag, raising=False)
+    monkeypatch.setattr(mod.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(mod, "detect_active_inactive", lambda: slots)
+    monkeypatch.setattr(mod, "_esp_mounted", lambda: True)
+    monkeypatch.setattr(mod, "_recopy_slot_images_for_switch", lambda _s: None)
+    monkeypatch.setattr(mod, "_sync_mirror_esp", lambda: None)
+    monkeypatch.setattr(mod, "_grubenv_value", env.get)
+    monkeypatch.setattr(mod.subprocess, "run", run)
+    assert (mod.cmd_set_default(SimpleNamespace(slot=target)) == 0) is esp_writable
+    assert flag.exists() is left

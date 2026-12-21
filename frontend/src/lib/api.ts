@@ -14840,7 +14840,8 @@ export interface ApplianceRow {
     pods_total?: number;
     pods_by_phase?: Record<string, number>;
     // #4707 — present when a trial slot was committed although its control
-    // chart never applied (a revert was unsafe: the migrate Job had run).
+    // chart never applied (a revert was unsafe: the migrate Job had run), or
+    // when that commit could not be stored (#5973).
     control_plane_not_converged?: {
       version?: string;
       at?: string;

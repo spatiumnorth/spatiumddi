@@ -2621,12 +2621,14 @@ control_migrate_ran() {
 # The "control plane not converged" flag. The supervisor ships it in the
 # heartbeat's cluster_health (control_plane_not_converged) to the Fleet
 # drilldown; the next boot that finds the api converged removes it. Also
-# written when a trial slot's commit cannot be stored (#5973).
+# written when a trial slot's commit cannot be stored (#5973); ``$2`` then
+# names the reason, and spatium-upgrade-slot removes a record carrying
+# ``commit-not-stored`` once the operator's commit of that slot lands.
 record_control_not_converged() {
     local tmp
     tmp=$(mktemp "${CONTROL_NOT_CONVERGED_FILE}.XXXXXX" 2>/dev/null) || return 0
-    printf '{"version": "%s", "at": "%s", "detail": "%s"}\n' "$SPATIUMDDI_VERSION" \
-        "$(date -Iseconds)" "$1" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
+    printf '{"version": "%s", "at": "%s", "reason": "%s", "detail": "%s"}\n' "$SPATIUMDDI_VERSION" \
+        "$(date -Iseconds)" "${2:-chart-not-applied}" "$1" > "$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
     chmod 0660 "$tmp" 2>/dev/null || true
     chgrp "${SPATIUM_HOST_GID:-0}" "$tmp" 2>/dev/null || true
     mv -fT "$tmp" "$CONTROL_NOT_CONVERGED_FILE" 2>/dev/null || rm -f "$tmp"
@@ -2767,7 +2769,11 @@ commit_slot_if_healthy() {
         if [ "${CONTROL_CHART_RELEASED:-0}" = 1 ] \
                 && { [ "${CONTROL_MIGRATE_SEEN:-0}" = 1 ] || control_migrate_ran; }; then
             echo "  WARN: this slot's migrate Job has run: flagging the control plane as not converged (#5973)" >> "$LOG"
-            record_control_not_converged "The slot running ${SPATIUMDDI_VERSION} could not be committed (grubenv did not take the write) after its migrate Job ran. A reboot now returns to the previous release, which may not start on the newer database. Make /boot/efi writable and use Approve trial on this slot before rebooting."
+            # A record already here means the chart did not apply either:
+            # committing the slot does not settle that one.
+            local reason=commit-not-stored
+            [ ! -f "$CONTROL_NOT_CONVERGED_FILE" ] || reason=chart-not-applied
+            record_control_not_converged "The slot running ${SPATIUMDDI_VERSION} could not be committed (grubenv did not take the write) after its migrate Job ran. A reboot now returns to the previous release, which may not start on the newer database. Make /boot/efi writable and use Approve trial on this slot before rebooting." "$reason"
         fi
     fi
 }
