@@ -96,6 +96,12 @@ class SlotStatus:
     # (pre-this-release install) or unreadable.
     slot_a_version: str | None
     slot_b_version: str | None
+    # The host-side rollback runner's own verdict on its last run
+    # (``in-flight`` / ``done`` / ``failed``, #5713). ``schedule_rollback``
+    # answers 202 before the runner has done anything, so this is where a
+    # refusal (no ESP mounted, slots not detected) becomes visible.
+    rollback_state: str | None = None
+    rollback_state_at: str | None = None
 
 
 def _read_slot_versions() -> dict[str, str]:
@@ -356,6 +362,19 @@ def _upgrade_state_now() -> tuple[UpgradeState, str | None]:
     return "ready", None
 
 
+def _rollback_state_now() -> tuple[str | None, str | None]:
+    """The rollback runner's ``.state`` file as ``(state, stamp)``, or
+    ``(None, None)`` when no rollback has run (or the file is unreadable)."""
+    try:
+        text = _ROLLBACK_STATE_FILE.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None, None
+    parts = text.split(maxsplit=1)
+    if not parts or parts[0] not in ("in-flight", "done", "failed"):
+        return None, None
+    return parts[0], parts[1] if len(parts) > 1 else None
+
+
 def get_slot_status() -> SlotStatus:
     """Compose the full status surface the UI needs.
 
@@ -385,6 +404,7 @@ def get_slot_status() -> SlotStatus:
     is_trial = bool(current and durable and current != durable)
     state, stamp = _upgrade_state_now()
     versions = _read_slot_versions()
+    rollback_state, rollback_state_at = _rollback_state_now()
 
     return SlotStatus(
         appliance_mode=True,
@@ -396,6 +416,8 @@ def get_slot_status() -> SlotStatus:
         log_tail=get_update_log_tail(),
         slot_a_version=versions.get("slot_a"),
         slot_b_version=versions.get("slot_b"),
+        rollback_state=rollback_state,
+        rollback_state_at=rollback_state_at,
     )
 
 
@@ -530,17 +552,15 @@ def frrk8s_hold_active() -> bool:
 def can_rollback() -> bool:
     """True iff there's an inactive slot worth rolling back to.
 
-    Returns False on non-appliance deploys, when we can't read grubenv,
-    or when both slots resolve to the same value (shouldn't happen in
-    a real install but the UI shouldn't offer a rollback button in
-    obviously-broken states).
+    Returns False on non-appliance deploys, when the running slot cannot be
+    told, and when grubenv cannot be read (#5713): ``durable_default`` is None
+    then, which on a mirrored install that lost its first disk means the ESP
+    is not mounted and the host runner's write would land nowhere. Answering
+    202 to that tells the operator a rollback is scheduled when it cannot be.
     """
     if not settings.appliance_mode:
         return False
     current = _current_slot_from_cmdline()
     if current not in ("slot_a", "slot_b"):
         return False
-    # If durable_default is set to the other slot already, "rollback"
-    # would just flip it back — which is also fine, but mainly we want
-    # to confirm two distinct slots exist on this install.
-    return True
+    return _read_grubenv().get("saved_entry") in ("slot_a", "slot_b")

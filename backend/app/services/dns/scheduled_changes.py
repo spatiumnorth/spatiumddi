@@ -34,7 +34,7 @@ from typing import Any
 
 import structlog
 from fastapi import HTTPException
-from sqlalchemy import exists, or_, select, tuple_, update
+from sqlalchemy import case, exists, func, or_, select, tuple_, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, selectinload
 
@@ -316,6 +316,38 @@ async def fail_stuck(db: AsyncSession) -> int:
     return len(rows)
 
 
+def run_order(*, descending: bool = False) -> tuple[Any, ...]:
+    """The order changes run in: by time, then — among changes due at the same
+    instant — removals first, then by creation (#5921). "Activate the new A,
+    deactivate the old CNAME" made in that order then swaps cleanly instead of
+    failing on the name clash.
+
+    The rule ranks across records and keeps creation order within one record:
+    a record's changes at one instant form a group, the group takes the rank of
+    its most removing member (delete 0, update 1, create 2), and inside a group
+    they stay in creation order, which is the order the per-record claim guard
+    in ``run_change`` (and #5680's fingerprint chain) requires. So an update
+    made before a delete of the same record still runs first, and the zone's
+    list, which uses this same order, shows what runs first. ``descending``
+    reverses the whole order for a newest-first list.
+    """
+    rank = case(
+        (DNSScheduledChange.action == "delete", 0),
+        (DNSScheduledChange.action == "update", 1),
+        else_=2,
+    )
+    group = func.coalesce(DNSScheduledChange.record_id, DNSScheduledChange.id)
+    part = (DNSScheduledChange.scheduled_at, group)
+    keys = (
+        DNSScheduledChange.scheduled_at,
+        func.min(rank).over(partition_by=part),
+        func.min(DNSScheduledChange.created_at).over(partition_by=part),
+        DNSScheduledChange.created_at,
+        DNSScheduledChange.id,
+    )
+    return tuple(k.desc() for k in keys) if descending else keys
+
+
 async def run_due(db: AsyncSession) -> dict[str, int]:
     """One sweep: run every pending change whose time has come."""
     counts = {"executed": 0, "failed": 0, "cancelled": 0, "skipped": 0, "stuck": 0}
@@ -328,7 +360,7 @@ async def run_due(db: AsyncSession) -> dict[str, int]:
                     DNSScheduledChange.state == "pending",
                     DNSScheduledChange.scheduled_at <= datetime.now(UTC),
                 )
-                .order_by(DNSScheduledChange.scheduled_at, DNSScheduledChange.created_at)
+                .order_by(*run_order())
                 .limit(SWEEP_BATCH)
             )
         )

@@ -1152,6 +1152,13 @@ def maybe_fire_fleet_upgrade(
             url_prefix=fetch_url.split("://", 1)[0][:32],
         )
         return False
+    # Same rule as the API (slot_image_target.slot_image_url_problem) and the
+    # runner (#5724): ``file:///absolute/path`` only, no host, no %-encoding.
+    if fetch_url.lower().startswith("file://") and (
+        not fetch_url[len("file://") :].startswith("/") or "%" in fetch_url
+    ):
+        log.warning("supervisor.appliance_state.rejected_upgrade_file_url")
+        return False
     installed = read_installed_version()
     # Never fire a target the booted slot already is: the write goes to the
     # INACTIVE slot, i.e. the only rollback (#3026).
