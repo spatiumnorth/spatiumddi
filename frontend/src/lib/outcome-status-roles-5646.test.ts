@@ -80,3 +80,23 @@ describe("refusals and conflict notices are announced (#5646)", () => {
     });
   }
 });
+
+// Files whose every `{banner && (` bar holds what a press answered, a refusal
+// or a result, so the whole bar is read rather than one anchor (#5990).
+const BARS = ["tools/WakeSchedulesPage.tsx"];
+
+describe("every answer bar is announced (#5990)", () => {
+  for (const file of BARS) {
+    it(file, () => {
+      const src = readFileSync(join(PAGES, file), "utf8");
+      const bars = [...src.matchAll(/\{banner && \(\s*<div\b[^<]*?>/gs)].map(
+        (m) => m[0],
+      );
+      expect(bars.length).toBe(src.split("{banner &&").length - 1);
+      expect(bars.length).toBeGreaterThan(0);
+      for (const bar of bars) {
+        expect(bar).toMatch(/role=\{[^}]*"alert" : "status"\}/);
+      }
+    });
+  }
+});
