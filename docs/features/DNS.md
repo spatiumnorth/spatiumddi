@@ -1069,6 +1069,12 @@ fields to change.
   A scheduled deactivation (a delete) moves the record to the Trash, which
   cancels the changes queued behind it. A change whose earlier one is still
   running waits for the next sweep.
+- **Changes due at one instant** (#5921): the Apply at time takes whole minutes,
+  so a cutover's two changes usually share it. They run removals first (deactivate
+  before edit before activate), whichever was made first, so "activate the new A,
+  deactivate the old CNAME" swaps cleanly. The order ranks across records; one
+  record's changes at that instant stay in the order they were made. The panel
+  lists them in the order they run.
 - **Trash**: moving a zone, or a record, to the Trash cancels its pending changes
   (the reason is on the row), and a restore does **not** re-arm them; schedule
   again. A trashed zone's changes are hidden from the API and the Copilot with
