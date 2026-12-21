@@ -32,6 +32,7 @@ from app.models.ipam import Subnet
 from app.models.metrics import DHCPMetricSample
 from app.services.agents.instance_ownership import duplicate_active as duplicate_agent_active
 from app.services.agents.memory_status import fresh_memory_status
+from app.services.agents.version_skew import VersionSkew, dhcp_server_skew
 from app.services.ai.tools.base import register_tool
 from app.services.dhcp.device_policy import compile_device_policy
 from app.services.dhcp.normalize import canonical_duid
@@ -41,6 +42,14 @@ from app.services.oui import bulk_lookup_vendors, is_voip_phone_vendor, normaliz
 
 class ListDHCPServersArgs(BaseModel):
     group_id: str | None = Field(default=None, description="Filter by DHCP server group UUID.")
+    version_skew: list[VersionSkew] | None = Field(
+        default=None,
+        description=(
+            "Only servers whose agent has one of these verdicts against the "
+            "control plane's release. ['behind', 'ahead'] is every agent on "
+            "another release."
+        ),
+    )
 
 
 @register_tool(
@@ -48,7 +57,10 @@ class ListDHCPServersArgs(BaseModel):
     permission=("read", "dhcp_server"),
     description=(
         "List DHCP servers (Kea / Windows DHCP). Each summary "
-        "includes name, group, driver, operational status, HA state, and "
+        "includes name, group, driver, operational status, HA state, the "
+        "agent's version and how it stands to the control plane's release "
+        "(``version_skew``: same / behind / ahead / unknown, or not_applicable "
+        "without an agent), and "
         "whether two agent processes are polling as it at once "
         "(``duplicate_agent``, a cloned VM or copied agent state dir). "
         "Kea HA covers DHCPv4 only: ha_state is the DHCPv4 daemon's state, "
@@ -71,7 +83,9 @@ async def list_dhcp_servers(
         # group filter was supplied (#923).
         stmt = stmt.where(DHCPServer.server_group_id == args.group_id)
     stmt = stmt.order_by(DHCPServer.name.asc())
-    rows = (await db.execute(stmt)).scalars().all()
+    rows = list((await db.execute(stmt)).scalars().all())
+    if args.version_skew:
+        rows = [s for s in rows if dhcp_server_skew(s.driver, s.agent_version) in args.version_skew]
     return [
         {
             "id": str(s.id),
@@ -86,6 +100,8 @@ async def list_dhcp_servers(
             "driver": s.driver,
             "status": s.status,
             "ha_state": s.ha_state,
+            "agent_version": s.agent_version,
+            "version_skew": dhcp_server_skew(s.driver, s.agent_version),
             # #3143 — a second live agent process polls as this server and is
             # being refused (the one the row's alert and chip read).
             "duplicate_agent": duplicate_agent_active(s),

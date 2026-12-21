@@ -584,6 +584,20 @@ _SPECS: list[tuple[str, str, str, list[ParamSpec]]] = [
     (a.RULE_TYPE_FIREWALL_APPLY_STALLED, "Firewall apply stalled", "Infrastructure", []),
     (a.RULE_TYPE_AGENT_CONFIG_REJECTED, "Agent rejected its configuration", "Infrastructure", []),
     (a.RULE_TYPE_AGENT_SPOOL_TRIMMED, "Agent spool trimmed", "Infrastructure", []),
+    (
+        a.RULE_TYPE_AGENT_VERSION_SKEW,
+        "Agent on another release",
+        "Infrastructure",
+        [
+            _days(
+                "Different for longer than (days)",
+                a._AGENT_VERSION_SKEW_DAYS,
+                "Fires when a DNS or DHCP agent has run another release than the "
+                "control plane for this long. Dev and nightly builds, and agentless "
+                "servers, never match. Default 1.",
+            )
+        ],
+    ),
     (a.RULE_TYPE_DNS_MEMORY_PRESSURE, "DNS group near its memory limit", "Infrastructure", []),
     (a.RULE_TYPE_AGENT_DAEMON_DEGRADED, "Agent daemon degraded", "Infrastructure", []),
     (a.RULE_TYPE_AGENT_BUNDLE_RENDER_FAILED, "Agent bundle render failed", "Infrastructure", []),
