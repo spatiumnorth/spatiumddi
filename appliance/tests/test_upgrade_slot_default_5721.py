@@ -29,6 +29,8 @@ def slot(tmp_path, monkeypatch):
     loader.exec_module(mod)
     monkeypatch.setattr(mod, "_STAGING_DIR", tmp_path / "staging")
     monkeypatch.setattr(mod, "_PROGRESS_FILE", tmp_path / "progress.json")
+    # Not the host's: a CI runner has an ESP its test user cannot read.
+    monkeypatch.setattr(mod, "GRUBENV", tmp_path / "grubenv")
     monkeypatch.setattr(mod.os, "geteuid", lambda: 0)
     # The node runs slot_b; slot_a (root_a) is the one apply overwrites.
     monkeypatch.setattr(
