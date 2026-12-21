@@ -189,7 +189,7 @@ import { BgpAdvertisedChip } from "@/components/network/bgp-lg-chips";
 import { BgpRouteMiniTable } from "@/components/network/bgp-route-table";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useModuleOn } from "@/hooks/useModuleOn";
-import { NOT_FOR_TENANT_USERS, useTenantUser } from "@/hooks/useTenantUser";
+import { useTenantRefusal, useTenantUser } from "@/hooks/useTenantUser";
 import {
   MODAL_BACKDROP_CLS,
   useModalDialog,
@@ -4021,6 +4021,7 @@ export function AddAddressModal({
   });
   // The alias routes refuse every tenant user (#5977).
   const tenantUser = useTenantUser();
+  const tenantRefusal = useTenantRefusal();
   // Issue #25 — split-horizon mode flips the modal into multi-zone
   // picker rendering. Read straight off the subnet row.
   const { data: subnetDetailForSplit } = useQuery({
@@ -4630,7 +4631,7 @@ export function AddAddressModal({
             </p>
           </Field>
         )}
-        {dnsOn && !tenantUser && (
+        {dnsOn && !tenantRefusal && (
           <Field label="DNS Aliases">
             <div className="space-y-1.5">
               <p className="text-[11px] text-muted-foreground -mt-0.5">
@@ -4966,7 +4967,7 @@ function ReconciliationModal({
     queryKey: ["subnet-reconciliation", subnet.id],
     queryFn: () => ipamApi.getReconciliation(subnet.id),
   });
-  const tenantUser = useTenantUser();
+  const tenantRefusal = useTenantRefusal();
   const [note, setNote] = useState<string | null>(null);
   const discover = useMutation({
     mutationFn: () => ipamApi.triggerDiscovery(subnet.id),
@@ -5034,8 +5035,8 @@ function ReconciliationModal({
               onClick={() => discover.mutate()}
               disabled={discover.isPending}
               {...permissionGate(
-                !tenantUser && canDiscover,
-                tenantUser ? NOT_FOR_TENANT_USERS : NEEDS_SUBNET_WRITE,
+                !tenantRefusal && canDiscover,
+                tenantRefusal ?? NEEDS_SUBNET_WRITE,
               )}
             >
               {discover.isPending ? "Queuing…" : "Discover now"}
@@ -5266,6 +5267,8 @@ function ToolsMenu({
   // #3279 — every nmap route answers "Feature 'tools.nmap' is disabled."
   // with the module off, so the entry is not offered at all.
   const nmapOn = useModuleOn("tools.nmap");
+  // The nmap routes refuse every tenant user (#5977).
+  const tenantRefusal = useTenantRefusal();
   const reshape = permissionGate(can.reshape, NEEDS_SUBNET_WRITE);
   return (
     <HeaderMenu
@@ -5314,7 +5317,10 @@ function ToolsMenu({
                 label: "Scan with nmap",
                 icon: Radar,
                 onSelect: onScan,
-                ...permissionGate(can.scan, NEEDS_NMAP_WRITE),
+                ...permissionGate(
+                  !tenantRefusal && can.scan,
+                  tenantRefusal ?? NEEDS_NMAP_WRITE,
+                ),
               },
             ]
           : []),
@@ -5766,15 +5772,15 @@ export function SubnetDetail({
   // and the commit is write on subnets, all at the type level (a grant scoped
   // to one subnet reaches neither, #2497; #3058).
   // Tenant users are refused the sync and discovery routes (#5977).
-  const tenantUser = useTenantUser();
+  const tenantRefusal = useTenantRefusal();
   const canDnsSync =
-    !tenantUser &&
+    !tenantRefusal &&
     perms.can("read", "subnet") &&
     perms.can("read", "ip_address") &&
     canWriteSubnets;
   const dnsSyncGate = permissionGate(
     canDnsSync,
-    tenantUser ? NOT_FOR_TENANT_USERS : NEEDS_DNS_SYNC,
+    tenantRefusal ?? NEEDS_DNS_SYNC,
   );
   // #2699 — the lease sync behind Sync > DHCP / All takes a superadmin.
   const dhcpSyncGate = permissionGate(perms.isSuperadmin, NEEDS_SUPERADMIN);
@@ -10412,7 +10418,7 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
   });
 
   // The alias routes refuse every tenant user (#5977).
-  const tenantUser = useTenantUser();
+  const tenantRefusal = useTenantRefusal();
   // Aliases live in the DNS zone but are owned by this IP (auto-deleted on purge).
   const { data: existingAliases = [], error: existingAliasesError } = useQuery({
     queryKey: ["ip-aliases", address.id],
@@ -10761,7 +10767,10 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
             onClick={() => setNmapOpen(true)}
             className="ml-auto -mb-px inline-flex items-center gap-1 border-b-2 border-transparent px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
             title="Run an nmap scan against this IP"
-            {...permissionGate(canNmap, NEEDS_NMAP_WRITE)}
+            {...permissionGate(
+              !tenantRefusal && canNmap,
+              tenantRefusal ?? NEEDS_NMAP_WRITE,
+            )}
           >
             <Radar className="h-3.5 w-3.5" />
             Scan with Nmap
@@ -11055,7 +11064,7 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
               )}
               <div
                 className={cn("flex items-center gap-2 pt-1", {
-                  hidden: tenantUser,
+                  hidden: !!tenantRefusal,
                 })}
               >
                 <select
@@ -11622,8 +11631,8 @@ export function AddressSetsSubnetPanel({ subnet }: { subnet: Subnet }) {
   });
   // ``admin`` on the ``address_set`` type lets you create new sets; the
   // address-set routes refuse every tenant user (#5977).
-  const tenantUser = useTenantUser();
-  const canCreate = !tenantUser && perms.can("admin", "address_set");
+  const tenantRefusal = useTenantRefusal();
+  const canCreate = !tenantRefusal && perms.can("admin", "address_set");
   // The edit and delete handlers need ``admin`` on the set itself (a subnet
   // grant is refused, #4184), so the row controls follow that and only that.
   const canManageSet = (id: string) => perms.can("admin", "address_set", id);
@@ -15240,9 +15249,9 @@ export function BlockDetailView({
   // reads the block and its addresses, and Apply's reverse-zone backfill and
   // commit are write on IP blocks, all at the type level (a grant scoped to
   // this one block reaches none of them).
-  const tenantUser = useTenantUser();
+  const tenantRefusal = useTenantRefusal();
   const canDnsSync =
-    !tenantUser &&
+    !tenantRefusal &&
     perms.can("read", "ip_block") &&
     perms.can("read", "ip_address") &&
     canWriteBlocks;
@@ -15504,7 +15513,7 @@ export function BlockDetailView({
                     title="Reconcile IPAM-managed DNS records across every subnet under this block"
                     {...permissionGate(
                       canDnsSync,
-                      tenantUser ? NOT_FOR_TENANT_USERS : NEEDS_BLOCK_DNS_SYNC,
+                      tenantRefusal ?? NEEDS_BLOCK_DNS_SYNC,
                     )}
                   >
                     Sync DNS
@@ -16731,9 +16740,9 @@ export function SpaceTableView({
   const canWriteSubnets = perms.can("write", "subnet");
   // #3334: Sync DNS, as on a block: read on IP spaces and IP addresses for
   // the preview, write on IP spaces for Apply, all at the type level.
-  const tenantUser = useTenantUser();
+  const tenantRefusal = useTenantRefusal();
   const canDnsSync =
-    !tenantUser &&
+    !tenantRefusal &&
     perms.can("read", "ip_space") &&
     perms.can("read", "ip_address") &&
     canWriteSpaces;
@@ -17063,7 +17072,7 @@ export function SpaceTableView({
                 title="Reconcile IPAM-managed DNS records across every subnet in this space"
                 {...permissionGate(
                   canDnsSync,
-                  tenantUser ? NOT_FOR_TENANT_USERS : NEEDS_SPACE_DNS_SYNC,
+                  tenantRefusal ?? NEEDS_SPACE_DNS_SYNC,
                 )}
               >
                 Sync DNS

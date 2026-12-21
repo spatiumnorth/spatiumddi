@@ -22,3 +22,10 @@ export function useTenantUserState(): { tenantUser: boolean; ready: boolean } {
 export function useTenantUser(): boolean {
   return useTenantUserState().tenantUser;
 }
+
+/** For a control whose route refuses every tenant user: the reason it is
+ *  withheld, or null when it may be offered. The console waits for the answer
+ *  before it draws a page (``ProtectedRoute``), so none shows enabled first. */
+export function useTenantRefusal(): string | null {
+  return useTenantUser() ? NOT_FOR_TENANT_USERS : null;
+}

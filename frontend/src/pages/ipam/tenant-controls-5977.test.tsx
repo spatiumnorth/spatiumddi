@@ -60,6 +60,8 @@ const { AddAddressModal, AddressSetsSubnetPanel, EditAddressModal } =
   await import("./IPAMPage");
 const { DHCPSubnetPanel } = await import("@/pages/dhcp/DHCPSubnetPanel");
 const { CreateScopeModal } = await import("@/pages/dhcp/CreateScopeModal");
+const { HoldsPanel } = await import("./HoldsPanel");
+const { IPDetailModal } = await import("./IPDetailModal");
 
 afterEach(() => {
   cleanup();
@@ -143,6 +145,46 @@ describe("a tenant user inside IPAM (#5977)", () => {
     await vi.waitFor(() =>
       expect(input.parentElement?.classList.contains("hidden")).toBe(true),
     );
+  });
+});
+
+describe("the other controls the API refuses a tenant user (#5977)", () => {
+  const block = { id: "b-1", space_id: "sp-1", network: "10.0.0.0/16" };
+  const detail = () => (
+    <IPDetailModal
+      address={{ ...address, mac_address: "02:00:00:00:00:01" }}
+      canEdit
+      onClose={() => {}}
+      onEdit={() => {}}
+      onScan={() => {}}
+    />
+  );
+
+  it("is not offered Hold a CIDR", async () => {
+    signedIn(true);
+    (answers.subnetHoldsApi ??= {}).list = refused;
+    await open(<HoldsPanel block={block as never} />);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(screen.queryByText("+ Hold a CIDR")).toBeNull();
+  });
+
+  it("cannot Wake, Scan with Nmap or check blocklists from an address", async () => {
+    signedIn(true);
+    await open(detail());
+    for (const name of [/^Wake$/, /Scan with Nmap/, /Check now/]) {
+      await vi.waitFor(() => {
+        expect(button(name).disabled).toBe(true);
+        expect(button(name).title).toBe("Not available to tenant users.");
+      });
+    }
+  });
+
+  it("keeps them for a user outside every tenant", async () => {
+    signedIn(false);
+    await open(detail());
+    for (const name of [/^Wake$/, /Scan with Nmap/, /Check now/]) {
+      await vi.waitFor(() => expect(button(name).disabled).toBe(false));
+    }
   });
 });
 
