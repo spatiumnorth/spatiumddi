@@ -8591,6 +8591,10 @@ export interface DHCPImportScopeConflict {
   existing_reservation_count: number;
   soft_deleted: boolean;
   action: DHCPImportConflictAction;
+  /** What Overwrite does to the addresses of the scope's reservations. */
+  overwrite_removes?: string[];
+  overwrite_keeps?: string[];
+  overwrite_frees?: string[];
 }
 
 export interface DHCPImportPreview {
@@ -8618,6 +8622,8 @@ export interface DHCPImportCommitScope {
   pools_created: number;
   reservations_created: number;
   error: string | null;
+  addresses_kept?: string[];
+  addresses_freed?: string[];
 }
 
 export interface DHCPImportCommitResult {
