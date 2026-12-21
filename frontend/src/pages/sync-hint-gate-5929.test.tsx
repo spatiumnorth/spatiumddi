@@ -1,14 +1,15 @@
 /**
  * @vitest-environment jsdom
  *
- * Sync Now on a vCenter and on a DDI mirror source takes a superadmin, so only
- * one is told to run a sync before there is anything to read (#5929).
+ * Sync Now on a vCenter, a DDI mirror source and a UniFi controller takes a
+ * superadmin, so only one is told to run a sync before there is anything to
+ * read (#5929).
  */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import type { ComponentType } from "react";
 
 const h = vi.hoisted(() => ({ superadmin: false }));
@@ -34,6 +35,18 @@ vi.mock("@/lib/api", async () => {
       items: [],
     }),
   };
+  answers["unifiApi.getDashboard"] = () => ({
+    controller: {
+      id: "u1",
+      name: "uni-new",
+      enabled: true,
+      site_allowlist: [],
+    },
+    subnets: [],
+    vlans: [],
+    clients: [],
+    client_count_total: 0,
+  });
   const stubs = Object.fromEntries(
     Object.entries(actual)
       .filter(([name, v]) => name.endsWith("Api") && typeof v === "object")
@@ -58,6 +71,8 @@ vi.mock("@/lib/api", async () => {
 
 const { VspherePage } = await import("./vsphere/VspherePage");
 const { DDIMirrorPage } = await import("./admin/DDIMirrorPage");
+const { UnifiControllerDetailPage } =
+  await import("./unifi/UnifiControllerDetailPage");
 
 afterEach(cleanup);
 
@@ -100,5 +115,41 @@ describe.each([
     h.superadmin = true;
     await openView(Page, button);
     expect(await screen.findByText(mine)).toBeTruthy();
+  });
+});
+
+describe("a UniFi controller's Subnets tab before the first sync (#5929)", () => {
+  async function openSubnets() {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/unifi/u1"]}>
+          <Routes>
+            <Route path="/unifi/:id" element={<UnifiControllerDetailPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(await screen.findByText("Subnets (0)"));
+  }
+
+  it("names who may sync to a reader who may not", async () => {
+    h.superadmin = false;
+    await openSubnets();
+    expect(
+      await screen.findByText(
+        "No subnets mirrored yet. A superadmin can run a sync.",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("tells a superadmin to sync", async () => {
+    h.superadmin = true;
+    await openSubnets();
+    expect(
+      await screen.findByText("No subnets mirrored yet — try Sync Now."),
+    ).toBeTruthy();
   });
 });
