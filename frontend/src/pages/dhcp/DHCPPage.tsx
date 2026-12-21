@@ -293,6 +293,8 @@ function GroupSidebar({
                     e.stopPropagation();
                     toggle(g.id);
                   }}
+                  aria-expanded={isExpanded}
+                  aria-label={`${isExpanded ? "Collapse" : "Expand"} ${g.name}`}
                   title={isExpanded ? "Collapse" : "Expand"}
                 >
                   {isExpanded ? "−" : "+"}

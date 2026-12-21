@@ -18095,6 +18095,8 @@ export function SpaceSection({
             <button
               onClick={() => setExpanded((v) => !v)}
               className="flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-sm border border-border bg-background text-[10px] font-bold text-muted-foreground hover:border-primary hover:text-primary"
+              aria-expanded={expanded}
+              aria-label={`${expanded ? "Collapse" : "Expand"} ${space.name}`}
               title={expanded ? "Collapse" : "Expand"}
             >
               {expanded ? "−" : "+"}

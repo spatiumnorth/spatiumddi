@@ -129,6 +129,42 @@ describe("the shown entry says it is shown (#5991)", () => {
     expect(current(server)).toBeNull();
   });
 
+  it("DHCP group toggle names its group and state (#5993)", async () => {
+    answers.dhcpApi = { listGroups: ok(GROUPS), listServers: ok([]) };
+    show(<DHCPPage />);
+    const closed = await screen.findByRole("button", {
+      name: "Expand edge-group",
+    });
+    expect(closed.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(closed);
+    expect(
+      screen
+        .getByRole("button", { name: "Collapse edge-group" })
+        .getAttribute("aria-expanded"),
+    ).toBe("true");
+  });
+
+  it("IPAM space toggle names its space and state (#5993)", async () => {
+    answers.ipamApi = {
+      listSpaces: ok([
+        { id: "e1", name: "one-space" },
+        { id: "e2", name: "two-space" },
+      ]),
+    };
+    show(<IPAMPage />);
+    const toggle = await screen.findByRole("button", {
+      name: /^(Expand|Collapse) one-space$/,
+    });
+    const was = toggle.getAttribute("aria-expanded");
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe(
+      was === "true" ? "false" : "true",
+    );
+    expect(toggle.getAttribute("aria-label")).toBe(
+      `${was === "true" ? "Expand" : "Collapse"} one-space`,
+    );
+  });
+
   it("IPAM space", async () => {
     answers.ipamApi = {
       listSpaces: ok([
