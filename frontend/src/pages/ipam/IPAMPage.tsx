@@ -2529,6 +2529,7 @@ function AdditionalZonesPicker({
                   key={z.id}
                   type="button"
                   disabled={disabled}
+                  aria-pressed={on}
                   onDoubleClick={() => onDouble(z.id)}
                   onClick={() => {
                     const next = new Set(picks);
@@ -3347,6 +3348,7 @@ export function CreateSubnetModal({
                     <button
                       key={net}
                       type="button"
+                      aria-pressed={selectedNet === net}
                       onClick={() => setSelectedNet(net)}
                       className={cn(
                         "font-mono rounded border px-2 py-0.5 text-xs transition-colors",
@@ -4251,6 +4253,7 @@ export function AddAddressModal({
               {...(m === "next" && !nextAvailable
                 ? { disabled: true, title: NEEDS_NEXT_ADDRESS }
                 : {})}
+              aria-pressed={mode === m}
               onClick={() => {
                 // Carry the "next available" IP into the Specific-IP field so
                 // switching modes doesn't drop the operator on an empty input.
@@ -15844,6 +15847,7 @@ export function BlockDetailView({
               <button
                 key={r}
                 type="button"
+                aria-pressed={active}
                 onClick={() =>
                   setRoleFilters((prev) => {
                     const next = new Set(prev);
