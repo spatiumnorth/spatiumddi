@@ -3558,6 +3558,10 @@ installer excludes both paths from the live-root copy.
      then renamed into place, so the running k3s never imports a
      half-written tarball (#1630).
    - The active slot is never touched.
+   - Before the download, if `saved_entry` names the slot about to be
+     overwritten (an unrebooted "Set as default" / rollback onto it),
+     the runner sets the default back to the running slot, so step 5's
+     fallback is the release that works (#5721).
 4. `spatium-upgrade-slot set-next-boot` writes
    `next_entry=slot_b` (one-shot) via grub-reboot.
 5. Operator reboots. Grub honours `next_entry`, clears it,
