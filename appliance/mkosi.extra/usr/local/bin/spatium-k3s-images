@@ -29,7 +29,7 @@ and DHCP agents' among them, and nothing noticed:
   * k3s records only the tarballs that imported (``.cache.json``) and does
     not retry a failed one until the file changes again.
 
-Three subcommands:
+Four subcommands:
 
   clear-ingests   remove containerd's unfinished content writes. k3s.service
                   runs it as an ExecStartPre: no import can be in flight
@@ -58,6 +58,15 @@ Three subcommands:
                   kubelet finds them unpacked when it starts them.
                   spatiumddi-image-unpack.service runs it on every boot.
                   Best effort: whatever it leaves, the kubelet unpacks.
+
+  drop-leases     remove the temporary containerd leases an earlier k3s run
+                  left behind (#5948). k3s.service runs it as an ExecStartPre,
+                  which notes the time and starts the removal as a transient
+                  unit, since containerd is not up yet. An import or unpack
+                  cut off by k3s's exit leaves its lease, which holds the
+                  blobs and half-unpacked snapshots for 24 hours: a k3s crash
+                  loop during the first boot's import stacked one copy per
+                  start until /var was full.
 
 #2788: k3s's import writes an image into containerd's content store and no
 further. containerd unpacks its layers into the snapshotter when the kubelet
@@ -133,6 +142,15 @@ POLL_S = 5.0
 # (watcher.go ``AddAfter``), so this outlasts every gap between two imports.
 SETTLE_S = 15.0
 PREFIX = "spatium-k3s-images:"
+# #5948: the label that makes a lease temporary. containerd's client puts it
+# (24 h ahead) on the lease of each import, pull and unpack. A pod sandbox's
+# lease has none: it lives as long as the sandbox, across k3s restarts.
+LEASE_EXPIRY_LABEL = "containerd.io/gc.expire="
+# `ctr leases ls` prints creation times in whole seconds, and k3s.service
+# waits 5 s before it starts k3s again.
+LEASE_MARGIN_S = 2.0
+LEASE_UNIT = "spatium-k3s-leases"
+LEASE_POLL_S = 2.0
 # #2788: the snapshotter the kubelet's containers unpack into. It is k3s's
 # default, as the appliance's k3s config names none (test_k3s_images.py
 # holds it to that).
@@ -192,6 +210,45 @@ def clear_ingests(min_idle_s: float = 0.0, now: float | None = None) -> list[tup
         if not d.exists():
             cleared.append((ref, size))
     return cleared
+
+
+# ── leases of an earlier k3s run (#5948) ─────────────────────────────────────
+
+
+def leftover_leases(before: float) -> list[str] | None:
+    """The temporary leases created before ``before`` (epoch seconds), or
+    None when containerd does not answer. ``ctr leases ls`` prints ID,
+    CREATED AT (RFC 3339) and LABELS (``k=v,...``, or ``-``)."""
+    proc = _ctr("leases", "ls")
+    if proc is None or proc.returncode != 0:
+        return None
+    ids: list[str] = []
+    for line in proc.stdout.splitlines():
+        cols = line.split()
+        if len(cols) < 3 or not any(
+            label.startswith(LEASE_EXPIRY_LABEL) for label in cols[2].split(",")
+        ):
+            continue
+        created = _epoch(cols[1])
+        if created is not None and created < before - LEASE_MARGIN_S:
+            ids.append(cols[0])
+    return ids
+
+
+def start_lease_drop() -> None:
+    """The ExecStartPre half: note the time, while no containerd is running,
+    so every temporary lease older than it is a dead process's; then remove
+    them from a transient unit once the new containerd answers. A removal
+    still waiting from the previous start is stopped: its time is older."""
+    now, mono = time.time(), time.monotonic()
+    subprocess.run(["systemctl", "stop", f"{LEASE_UNIT}.service"],
+                   capture_output=True, timeout=60, check=False)
+    subprocess.run(
+        ["systemd-run", "--quiet", "--no-block", "--collect", f"--unit={LEASE_UNIT}",
+         os.path.abspath(__file__), "drop-leases",
+         "--before", repr(now), "--before-monotonic", repr(mono)],
+        timeout=60, check=False,
+    )
 
 
 # ── what k3s imported, and what containerd holds ─────────────────────────────
@@ -497,6 +554,37 @@ def cmd_clear_ingests(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_drop_leases(args: argparse.Namespace) -> int:
+    if args.before is None:
+        start_lease_drop()
+        return 0
+    deadline = time.monotonic() + args.max_wait
+    while True:
+        before = args.before
+        if args.before_monotonic is not None:
+            # A clock stepped back since (NTP on a first boot) would date the
+            # new containerd's leases before ``before``: move it back too.
+            step = (time.time() - args.before) - (time.monotonic() - args.before_monotonic)
+            before += min(step, 0.0)
+        ids = leftover_leases(before)
+        if ids is not None:
+            break
+        if time.monotonic() >= deadline:
+            say("containerd did not answer; left any earlier leases in place", err=True)
+            return 1
+        _sleep(LEASE_POLL_S)
+    dropped = 0
+    for i, lease in enumerate(ids):
+        # --sync on the last: collect what they all held before returning
+        sync = ("--sync",) if i == len(ids) - 1 else ()
+        proc = _ctr("leases", "rm", *sync, lease, timeout=300.0)
+        if proc is not None and proc.returncode == 0:
+            dropped += 1
+    if ids:
+        say(f"removed {dropped} of {len(ids)} containerd lease(s) left by an earlier k3s run")
+    return 0 if dropped == len(ids) else 1
+
+
 def _names(tarballs: set[Path] | list[Path]) -> str:
     return ", ".join(sorted(t.name for t in tarballs))
 
@@ -659,6 +747,16 @@ def main(argv: list[str] | None = None) -> int:
     clear.add_argument("--min-idle", type=float, default=0.0,
                        help="only those idle this many seconds (default: all; k3s is not running)")
     clear.set_defaults(fn=cmd_clear_ingests)
+    drop = sub.add_parser("drop-leases",
+                          help="remove the temporary leases an earlier k3s run left")
+    drop.add_argument("--before", type=float,
+                      help="leases created before this epoch time (default: note the time "
+                           "now and remove them from a transient unit)")
+    drop.add_argument("--before-monotonic", type=float,
+                      help="the monotonic clock at --before, to allow for a clock step")
+    drop.add_argument("--max-wait", type=float, default=600.0,
+                      help="seconds to wait for containerd to answer")
+    drop.set_defaults(fn=cmd_drop_leases)
     verify = sub.add_parser("verify", help="every baked tarball imported, every image present")
     verify.add_argument("--repair", action="store_true",
                         help="clear idle ingests and have k3s re-import what it missed")
