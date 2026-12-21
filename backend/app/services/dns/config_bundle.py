@@ -116,6 +116,7 @@ async def build_config_bundle(db: AsyncSession, server: DNSServer) -> ConfigBund
             dnssec_validation=effective_dnssec_validation(
                 opts_row.dnssec_validation, server.driver, len(opts_row.trust_anchors or ())
             ),
+            trust_anchor_telemetry=bool(opts_row.trust_anchor_telemetry),
             notify_enabled=opts_row.notify_enabled,
             also_notify=tuple(opts_row.also_notify or ()),
             allow_notify=tuple(opts_row.allow_notify or ()),

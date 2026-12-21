@@ -9567,6 +9567,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     "localhost, localnets, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7, fe80::/10",
   );
   const [dnssecValidation, setDnssecValidation] = useState("auto");
+  const [trustAnchorTelemetry, setTrustAnchorTelemetry] = useState(false);
   const [notifyEnabled, setNotifyEnabled] = useState("yes");
   const [allowQuery, setAllowQuery] = useState("any");
   const [allowTransfer, setAllowTransfer] = useState("none");
@@ -9643,6 +9644,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
     setRecursionEnabled(o.recursion_enabled);
     setAllowRecursion(o.allow_recursion.join(", "));
     setDnssecValidation(o.dnssec_validation);
+    setTrustAnchorTelemetry(o.trust_anchor_telemetry ?? false);
     setNotifyEnabled(o.notify_enabled);
     setAllowQuery(o.allow_query.join(", "));
     setAllowTransfer(o.allow_transfer.join(", "));
@@ -9852,6 +9854,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       recursion_enabled: recursionEnabled,
       allow_recursion: list(allowRecursion),
       dnssec_validation: dnssecValidation,
+      trust_anchor_telemetry: trustAnchorTelemetry,
       notify_enabled: notifyEnabled,
       allow_query: list(allowQuery),
       allow_transfer: list(allowTransfer),
@@ -9910,6 +9913,7 @@ export function OptionsTab({ groupId }: { groupId: string }) {
       recursion_enabled: o.recursion_enabled,
       allow_recursion: o.allow_recursion,
       dnssec_validation: o.dnssec_validation,
+      trust_anchor_telemetry: o.trust_anchor_telemetry ?? false,
       notify_enabled: o.notify_enabled,
       allow_query: o.allow_query,
       allow_transfer: o.allow_transfer,
@@ -10353,6 +10357,26 @@ export function OptionsTab({ groupId }: { groupId: string }) {
             the next root key rollover.
           </p>
         )}
+        {note("trust_anchor_telemetry")}
+        <label className="flex items-center gap-2 cursor-pointer text-sm">
+          <input
+            type="checkbox"
+            checked={trustAnchorTelemetry}
+            disabled={lock("trust_anchor_telemetry")}
+            title={lockTitle("trust_anchor_telemetry")}
+            onChange={(e) => {
+              setTrustAnchorTelemetry(e.target.checked);
+              setDirty(true);
+            }}
+            className="h-4 w-4"
+          />
+          Send trust-anchor telemetry to the root (BIND9, RFC 8145)
+        </label>
+        <p className="text-xs text-muted-foreground">
+          Off by default. When on, a validating resolver asks the root about
+          once a day for _ta-&lt;key tags&gt;, telling the root operators which
+          root keys it trusts, so they can measure readiness for a key rollover.
+        </p>
         <TrustAnchorEditor
           groupId={groupId}
           anchors={opts?.trust_anchors ?? []}

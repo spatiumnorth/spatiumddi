@@ -1654,6 +1654,14 @@ async def _assemble(db: AsyncSession, server: DNSServer, *, stream: bool) -> _As
             if opts
             else "auto"
         ),
+        # #5976 — present only when opted in; the BIND9 agent renders
+        # ``trust-anchor-telemetry no`` without it, so an upgrade leaves
+        # every group off and no other group's bundle changes.
+        **(
+            {"trust_anchor_telemetry": True}
+            if opts and getattr(opts, "trust_anchor_telemetry", False)
+            else {}
+        ),
         "allow_query": getattr(opts, "allow_query", ["any"]) if opts else ["any"],
         "allow_transfer": (getattr(opts, "allow_transfer", ["none"]) if opts else ["none"]),
         # #3568 — present only when on, so every other group's bundle is
