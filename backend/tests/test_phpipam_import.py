@@ -34,6 +34,7 @@ from app.models.audit import AuditLog
 from app.models.auth import User
 from app.models.feature_module import FeatureModule
 from app.models.ipam import CustomFieldDefinition, IPAddress, IPBlock, IPSpace, Subnet
+from app.models.tenant import Tenant
 from app.models.vlans import VLAN
 from app.models.vrf import VRF
 from app.services.netbox_import.canonical import ImportPreview
@@ -1193,3 +1194,64 @@ async def test_mcp_propose_does_not_write_and_apply_needs_a_superadmin(
 
     applied = await op.apply(db_session, admin, args)
     assert applied["subnets_created"] == 7 and applied["total_failed"] == 0
+
+
+# =========================================================================== #
+# A tenant's space is never picked by its name (#4263).
+# =========================================================================== #
+
+
+async def _tenant_space(db: AsyncSession, name: str) -> IPSpace:
+    tenant = Tenant(name="Customer North")
+    db.add(tenant)
+    await db.flush()
+    space = IPSpace(name=name, tenant_id=tenant.id)
+    db.add(space)
+    await db.flush()
+    return space
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_install_space", [False, True])
+async def test_import_by_name_leaves_a_tenant_space_alone(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, has_install_space: bool
+) -> None:
+    _patch_client(monkeypatch)
+    actor = await _make_admin(db_session)
+    theirs = await _tenant_space(db_session, "Corp")
+    ours: IPSpace | None = None
+    if has_install_space:
+        ours = IPSpace(name="Corp")
+        db_session.add(ours)
+    await db_session.commit()
+
+    preview = await _run_preview(db_session)
+    flagged = {c.existing_id for c in preview.conflicts if c.kind == "ip_space"}
+    assert flagged == ({str(ours.id)} if ours else set())
+
+    result = await _import(db_session, actor)
+    assert result.total_failed == 0, [e.error for e in result.entities if e.error]
+
+    spaces = (
+        (await db_session.execute(select(IPSpace).where(IPSpace.name == "Corp"))).scalars().all()
+    )
+    target = next(s for s in spaces if s.tenant_id is None)
+    assert len(spaces) == 2
+    assert ours is None or target.id == ours.id
+    for model in (Subnet, IPBlock):
+        rows = (await db_session.execute(select(model.space_id))).scalars().all()
+        assert theirs.id not in rows
+        assert target.id in rows
+
+
+@pytest.mark.asyncio
+async def test_preview_names_the_tenant_of_a_single_target_space(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _patch_client(monkeypatch)
+    theirs = await _tenant_space(db_session, "Corp")
+    await db_session.commit()
+
+    preview = await _run_preview(db_session, space_strategy="single", target_space_id=theirs.id)
+
+    assert any("'Customer North'" in w for w in preview.warnings)

@@ -121,7 +121,7 @@ async def preview_phpipam_import(
     on an unreachable / unauthorised phpIPAM, and when the pull would pass
     :data:`PULL_CEILING` prefix + address rows.
     """
-    from app.services.netbox_import.commit import detect_conflicts
+    from app.services.netbox_import.commit import detect_conflicts, tenant_target_warning
 
     filters = filters or {}
     section_filter: set[int] | None = (
@@ -317,6 +317,8 @@ async def preview_phpipam_import(
         warnings.append(
             "space_strategy='single' requires target_space_id; the commit will reject this plan."
         )
+    elif warning := await tenant_target_warning(db, target_space_id):
+        warnings.append(warning)
 
     # ── Block vs subnet, per space ───────────────────────────────────
     seen_cidr: set[tuple[str | None, str]] = set()
