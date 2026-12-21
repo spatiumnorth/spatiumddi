@@ -111,6 +111,19 @@ export const routes = [
     steps: [...OPEN_CORP_ZONE, { scroll: SCHEDULED }, { waitFor: { css: `${SCHEDULED} tbody tr` } }],
     crop: SCHEDULED,
   },
+  {
+    name: "dns-zone-check-names",
+    path: "/dns",
+    waitFor: "h1, h2",
+    viewportHeight: 1400,
+    steps: [
+      ...OPEN_CORP_ZONE,
+      { click: { role: "button", name: "Zone", exact: true } },
+      { click: { role: "menuitem", name: "Edit Zone" } },
+      { scroll: { text: "Max records per type" } },
+    ],
+    crop: DIALOG,
+  },
   // DNS group tabs / dialogs.
   // Group Options tab: one card each, so the picture is the new setting.
   {
