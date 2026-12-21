@@ -29,6 +29,8 @@ on arm64 (#1026), and the labels are the same on both.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import http.client
 import json
@@ -798,12 +800,13 @@ def _default_to_running_slot(active: dict[str, str], inactive: dict[str, str]) -
             ["grub-set-default", "--boot-directory=" + GRUB_BOOT_DIR, running],
             check=True,
         )
-    except (FileNotFoundError, subprocess.CalledProcessError) as exc:
+    except (OSError, subprocess.CalledProcessError) as exc:
         msg = f"grub-set-default {running} failed: {exc}"
         print(f"ERROR: {msg}", file=sys.stderr)
         _write_progress("failed", None, msg)
         return False
-    if _grubenv_value("saved_entry") == entry:
+    # Unreadable counts as not stored: grub's own fallback may be ``entry``.
+    if _grubenv_value("saved_entry") != running:
         msg = f"grub-set-default {running} did not store it"
         print(f"ERROR: {msg}", file=sys.stderr)
         _write_progress("failed", None, msg)
@@ -2243,6 +2246,67 @@ def cmd_set_default(args) -> int:
     return 0
 
 
+# An apply holds this for as long as it runs; the commands that move grub's
+# default or next boot share it. A switch that landed mid-write (a Fleet
+# request fired just before the api saw the apply, the console, a shell) would
+# have a power loss boot the half-written slot (#5971, #5967). flock dies with
+# its holder, so a killed apply leaves nothing to clean up.
+_OP_LOCK = Path("/run/spatium-upgrade-slot.lock")
+_OP_LOCK_WAIT_S = 900  # a switch copying the slot's image tarballs
+
+
+@contextlib.contextmanager
+def _slot_lock(*, exclusive: bool, wait_s: float = 0):
+    """Yield False when another operation holds the slots, else True. A lock
+    file that cannot be opened never blocks an upgrade or a rollback."""
+    try:
+        fh = open(_OP_LOCK, "a")
+    except OSError as exc:
+        print(f"WARN: cannot open {_OP_LOCK}: {exc}; continuing unlocked", file=sys.stderr)
+        yield True
+        return
+    with fh:
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        deadline = time.monotonic() + wait_s
+        while True:
+            try:
+                fcntl.flock(fh, mode | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    yield False
+                    return
+                time.sleep(1)
+        yield True
+
+
+def _run_apply(args) -> int:
+    """``apply``, alone on the slots and with the ESP mounted.
+
+    Without the ESP neither the one-time boot nor the default of the slot to
+    be written can be seen or cleared, and set-next-boot would refuse anyway.
+    """
+    refused = _refuse_without_esp()
+    if refused is not None:
+        return refused
+    with _slot_lock(exclusive=True, wait_s=_OP_LOCK_WAIT_S) as free:
+        if not free:
+            print("ERROR: another slot operation is still running; nothing written",
+                  file=sys.stderr)
+            return 3
+        return cmd_apply(args)
+
+
+def _run_switch(command, args) -> int:
+    """A command that changes what boots, refused while an apply is running."""
+    with _slot_lock(exclusive=False) as free:
+        if not free:
+            print("ERROR: a slot upgrade is running on this node; wait for it to finish. "
+                  "Nothing was changed.", file=sys.stderr)
+            return 3
+        return command(args)
+
+
 def main() -> int:
     # The log file is not a tty, so stdout is block-buffered there and the
     # upgrader's own lines landed after the unpack child's (#3919): keep the
@@ -2300,12 +2364,16 @@ def main() -> int:
                         "spatiumddi-firstboot at every boot + at the end of apply.")
 
     args = parser.parse_args()
-    return {
-        "status": cmd_status,
-        "apply": cmd_apply,
+    switch = {
         "set-next-boot": cmd_set_next_boot,
         "rollback": cmd_rollback,
         "set-default": cmd_set_default,
+    }.get(args.cmd)
+    if switch is not None:
+        return _run_switch(switch, args)
+    return {
+        "status": cmd_status,
+        "apply": _run_apply,
         "sync-versions": cmd_sync_versions,
     }[args.cmd](args)
 

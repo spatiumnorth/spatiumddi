@@ -191,3 +191,12 @@ def test_an_apply_whose_slot_stays_the_default_is_not_armed(slot, monkeypatch):
 
     monkeypatch.setattr(mod, "_refresh_baked_images", refresh)
     assert mod.cmd_apply(_args()) == 3
+
+
+def test_a_default_that_reads_back_unreadable_stops_the_apply(slot, monkeypatch):
+    # grub-set-default exits 0 whether or not it could write grubenv.
+    mod, calls, env = slot
+    env["saved_entry"] = "slot_a"
+    monkeypatch.setattr(mod, "_grubenv_value", lambda key: None)
+    assert mod.cmd_apply(_args()) == 3
+    assert "fetch" not in calls

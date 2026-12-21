@@ -3566,6 +3566,9 @@ installer excludes both paths from the live-root copy.
      the apply runs does not skip the trial boot (#5971). It also
      clears `next_entry` if that names this slot, as it does after an
      earlier image was staged and not booted (#5967).
+     While it runs, `set-default`, `set-next-boot` and `rollback` are
+     refused, from the console and a shell too, and without the ESP
+     mounted at `/boot/efi` it writes nothing.
 4. `spatium-upgrade-slot set-next-boot` writes
    `next_entry=slot_b` (one-shot) via grub-reboot.
 5. Operator reboots. Grub honours `next_entry`, clears it,
