@@ -931,7 +931,9 @@ neg3111 "an appliance api without its count" "$OUT/neg-hpa-replicas-dropped.yaml
 # holds its working set; the api and worker limits leave the sizing guide's
 # headroom. On the default render only: the appliance sizes the limits from
 # the node's RAM. --require so the pass cannot succeed on a render with no api.
-echo "── api and worker sizing hold their measured use (umbrella, #3110)"
+# #5807: the same pass refuses a CPU limit on the frontend, whose nginx a CFS
+# quota held for seconds at a time under a steady stream of new connections.
+echo "── api and worker sizing hold their measured use, the frontend has no CPU limit (umbrella, #3110, #5807)"
 python3 "$ROOT/.github/scripts/chart-control-plane-footprint.py" --require \
     --expect-metrics cpu "$OUT/umbrella-defaults.yaml" || failures=$((failures + 1))
 # The opt-in memory metric renders, and at the 512Mi request 80 % aims above
@@ -970,6 +972,9 @@ neg3110 "a 512Mi api memory limit" "the api's memory limit is 512Mi" \
     --set api.resources.limits.memory=512Mi
 neg3110 "a 1Gi worker memory limit" "the worker's memory limit is 1Gi" \
     --set worker.resources.limits.memory=1Gi
+# #5807: the frontend's CPU limit as the chart shipped it before #5807.
+neg3110 "a 200m frontend CPU limit (#5807)" "the frontend carries a CPU limit of 200m" \
+    --set frontend.resources.limits.cpu=200m
 
 # #3021 — the CNPG instance pods reach the API server on their own node, which
 # the appliance sets (firstboot's HelmChart and the supervisor's

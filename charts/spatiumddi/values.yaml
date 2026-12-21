@@ -682,9 +682,18 @@ frontend:
   # custom DNS topology (e.g. ``10.96.0.10`` for a pinned CoreDNS IP,
   # or ``"1.1.1.1 8.8.8.8"`` for upstream-only resolution).
   nginxLocalResolvers: ""
+  # #5807: no CPU limit. A CPU limit is a CFS quota: at 200m, nginx's
+  # workers (``worker_processes auto``, one per CPU of the node) shared
+  # 20 ms of CPU in each 100 ms period. On a three-node appliance under 10
+  # new HTTPS connections a second per node, nginx used 34 to 40m between
+  # bursts, yet a burst of TLS handshakes used up the quota in period
+  # after period, and every request through that node's web port (the web
+  # UI and /api/) was held 1 to 2.5 s about once a minute. The 50m request
+  # still sets the frontend's share of a busy node's CPU, as before; with
+  # no limit it can also use CPU the node has idle. The memory limit stays.
   resources:
     requests: { cpu: 50m, memory: 64Mi }
-    limits:   { cpu: 200m, memory: 128Mi }
+    limits:   { memory: 128Mi }
   nodeSelector: {}
   # See api.tolerations — fast eviction is an appliance-only override.
   tolerations: []
