@@ -131,6 +131,7 @@ liveness, so a daemon that never listens is still restarted, once the budget
 startupProbe:
   exec:
     command: ["sh", "-c", "if [ -x /usr/local/bin/spatium-dns-ready ]; then exec /usr/local/bin/spatium-dns-ready startup; fi; test -f /var/lib/spatium-dns-agent/.ready && dig +time=2 +tries=1 @127.0.0.1 -p 53 . NS >/dev/null"]
+  initialDelaySeconds: {{ $p.initialDelaySeconds | default 5 }}
   periodSeconds: {{ $p.periodSeconds | default 10 }}
   failureThreshold: {{ $p.failureThreshold | default 360 }}
   timeoutSeconds: {{ $p.timeoutSeconds | default 5 }}
