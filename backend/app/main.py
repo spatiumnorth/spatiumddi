@@ -334,6 +334,7 @@ _BUILTIN_ROLES: dict[str, tuple[str, list[dict[str, object]]]] = {
             {"action": "admin", "resource_type": "dicom_ae"},
             {"action": "admin", "resource_type": "e911_location"},
             {"action": "admin", "resource_type": "ot_device"},
+            {"action": "admin", "resource_type": "lorawan_gateway"},
             {"action": "admin", "resource_type": "network_service"},
             {"action": "admin", "resource_type": "overlay_network"},
             {"action": "admin", "resource_type": "routing_policy"},
@@ -491,7 +492,7 @@ def _log_backup_section_catalog_gap() -> None:
             assert_catalog_covers_models,
         )
 
-        missing = assert_catalog_covers_models({t.name for t in Base.metadata.sorted_tables})
+        missing = assert_catalog_covers_models({t.name for t in Base.metadata.tables.values()})
         if missing:
             logger.warning(
                 "backup_section_catalog_incomplete",
@@ -731,6 +732,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await seed_dns_transfer_alert_rules()
     except Exception as exc:  # noqa: BLE001
         logger.debug("dns_transfer_alert_rules_seed_skipped", reason=str(exc))
+    # Delegation health alert rule — DISABLED by default (issue #4736). Idempotent.
+    try:
+        from app.services.alerts import seed_dns_delegation_alert_rule  # noqa: PLC0415
+
+        await seed_dns_delegation_alert_rule()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("dns_delegation_alert_rule_seed_skipped", reason=str(exc))
     # The ``log_forward_dropping`` rule (#4545) is NOT seeded here either: it is
     # inserted once by migration e5a2c8d4f7b1, so deleting it is final.
     # The ``secret_expiring`` rule (#2138) is NOT seeded here: it is inserted
@@ -937,6 +945,14 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         await seed_backup_alert_rules()
     except Exception as exc:  # noqa: BLE001
         logger.debug("backup_alert_rules_seed_skipped", reason=str(exc))
+    try:
+        from app.services.alerts import (  # noqa: PLC0415
+            seed_change_request_pending_alert_rule,
+        )
+
+        await seed_change_request_pending_alert_rule()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("change_request_pending_alert_rule_seed_skipped", reason=str(exc))
     try:
         from app.services.alerts import seed_dns_tunneling_alert_rule  # noqa: PLC0415
 

@@ -392,6 +392,26 @@ dns:
   startupProbe:
     periodSeconds: 10
     failureThreshold: 360
+    timeoutSeconds: 5
+  # #5596 — startup and readiness exec ``spatium-dns-ready``: the agent's
+  # ``.ready`` marker (cleared at agent start, stamped only after this boot's
+  # first successful apply; BIND9 also waits for the RPZ policy zones to load)
+  # plus a correct reply from the daemon. Liveness stays tcp :53.
+  readinessProbe:
+    initialDelaySeconds: 5
+    periodSeconds: 10
+    failureThreshold: 3
+    timeoutSeconds: 5
+  # #5596 — shutdown / rollout pacing for the three DNS DaemonSets. The pod
+  # sleeps ``preStopSleepSeconds`` (0 disables) while endpoint removal
+  # propagates, then SIGTERM makes the agent exit at once WITHOUT stopping the daemon (it keeps answering until the container is torn down) within the rest of
+  # ``terminationGracePeriodSeconds``; ``minReadySeconds`` holds a rolling
+  # update on each new pod that long before the next node's pod is replaced.
+  # Sized for MetalLB BGP: route withdrawal converged in about 20 s when measured,
+  # so 25 s covers it. Slower BGP convergence needs more; L2 mode needs far less.
+  preStopSleepSeconds: 25
+  terminationGracePeriodSeconds: 60
+  minReadySeconds: 15
 
 # Observer — placeholder for future metrics / log shipper role. No
 # service container in Phase 2; this just lets the supervisor pre-
@@ -502,6 +522,8 @@ supervisor:
     # so the supervisor reports the base-conf marker (sha256 + whether the
     # legacy LAN-wide k3s-ha accept is still present) on the heartbeat.
     nftablesConf: /etc/nftables.conf
+    # #5534 — drop-in directory, mounted read-only to spot a deleted role drop-in.
+    nftablesDropIns: /etc/nftables.d
 
 # Always-on landing page served on :80 — "this is a SpatiumDDI
 # appliance" + hostname / control-plane URL / version. firstboot
@@ -517,7 +539,7 @@ agentLanding:
   priorityClassName: ""
   image:
     repository: nginx
-    tag: 1.31.10-alpine
+    tag: 1.31.11-alpine
   # #965 — token request so no pod in this chart is BestEffort (the CI
   # render check refuses one). A static nginx page needs nothing more.
   resources:

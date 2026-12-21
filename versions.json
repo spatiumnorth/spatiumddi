@@ -72,8 +72,8 @@
 
   "components": {
     "k3s": {
-      "version": "v1.36.5+k3s1",
-      "hold": "1.0 feature freeze (2026-09-28 until 1.0.0 ships): v1.37 is a Kubernetes MINOR, which is not slot-revertible (see note) and lands on the clustering/upgrade path the freeze holds. Bump with a 1.1.0 slot-image cut, together with kind-node and kubeconform-k8s-target.",
+      "version": "v1.36.7+k3s1",
+      "hold": "v1.37 is a Kubernetes MINOR, which is not slot-revertible (see note); it is tracked separately for 1.2.0 (#5751), together with kind-node and kubeconform-k8s-target. This pin follows the v1.36 patch line only.",
       "pinned_in": [
         { "path": "Makefile", "match": "K3S_VERSION ?= {version}", "count": 1 },
         { "path": "appliance/scripts/fetch-k3s.sh", "match": "K3S_VERSION:-{version}", "count": 1 },
@@ -146,6 +146,15 @@
       ],
       "upstream": { "kind": "github-release", "repo": "helm/helm", "track": "^v4\\." },
       "note": "Build-time tool only -- nothing ships it: this CLI lints, templates and PACKAGES the charts. On 4.x since #1098, which CLOSED a real divergence rather than creating one: bake-chart.sh packages the chart with THIS binary, then k3s's helm-controller spawns klipper-helm to install it -- and the pinned v0.13.3-build20260727 ships Helm 4.1.4 (verified: `helm version --short` in that image). So the appliance has been installing with 4 while CI validated with 3; the CLI major now matches what production runs. Keep it that way -- if the klipper-helm pin in appliance/mkosi.extra/usr/share/doc/k3s/k3s-images.txt moves to a different helm major, this pin should follow it. (3.x history: v3.22.0 was the terminal 3.x feature release, 2026-09-10; security-only to 2027-02-10.) Six copies, none of them Dependabot-visible -- the sixth is the CI-gate row in docs/DEVELOPMENT.md, pinned because it silently drifted to a stale major; this component is the reason the manifest exists."
+    },
+
+    "oras": {
+      "version": "1.3.0",
+      "pinned_in": [
+        { "path": ".github/workflows/release.yml", "match": "version: {version}", "count": 1 }
+      ],
+      "upstream": { "kind": "github-release", "repo": "oras-project/oras", "track": "^v1\\." },
+      "note": "Build-time tool only -- nothing ships it: release.yml uses it to push artifacthub-repo.yml as the `artifacthub.io` tag of the chart's OCI repository (#3858). Installed by oras-project/setup-oras."
     },
 
     "kubeconform": {
@@ -310,7 +319,7 @@
     },
 
     "nginx": {
-      "version": "1.31.10-alpine",
+      "version": "1.31.11-alpine",
       "pinned_in": [
         { "path": "frontend/Dockerfile", "match": "FROM nginx:{version}", "count": 1 },
         { "path": "charts/spatiumddi-appliance/values.yaml", "match": "tag: {version}", "count": 1 },
@@ -331,7 +340,7 @@
       "pinned_in": [
         { "path": "docker-compose.yml", "match": "image: redis:{version}", "count": 1 },
         { "path": "docker-compose.dev.yml", "match": "image: redis:{version}", "count": 1 },
-        { "path": ".github/workflows/ci.yml", "match": "image: redis:{version}", "count": 1 },
+        { "path": ".github/workflows/ci.yml", "match": "image: mirror.gcr.io/library/redis:{version}", "count": 1 },
         { "path": "charts/spatiumddi/templates/redis.yaml", "match": "redis:{version}", "count": 1 },
         { "path": "appliance/README.md", "match": "redis:{version}", "count": 1 },
         { "path": "docs/deployment/APPLIANCE.md", "match": "redis:{version}", "count": 1 },
@@ -354,7 +363,7 @@
       "pinned_in": [
         { "path": "docker-compose.yml", "match": "image: postgres:{version}", "count": 1 },
         { "path": "docker-compose.dev.yml", "match": "image: postgres:{version}", "count": 1 },
-        { "path": ".github/workflows/ci.yml", "match": "image: postgres:{version}", "count": 1 },
+        { "path": ".github/workflows/ci.yml", "match": "image: mirror.gcr.io/library/postgres:{version}", "count": 1 },
         { "path": "charts/spatiumddi/values.yaml", "match": "tag: \"{version}\"", "count": 1 },
         { "path": "charts/spatiumddi/values.yaml", "match": "postgres:{version}", "count": 2 },
         { "path": "charts/spatiumddi/templates/postgres.yaml", "match": "postgres:{version}", "count": 1 },

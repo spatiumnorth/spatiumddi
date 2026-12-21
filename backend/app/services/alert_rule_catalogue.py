@@ -330,8 +330,8 @@ _SPECS: list[tuple[str, str, str, list[ParamSpec]]] = [
                 a._DHCP_DISCOVER_PER_MIN_DEFAULT,
                 "Fires when one client MAC sends DHCPDISCOVERs at this rate or "
                 "faster. A real client sends a few while it waits for an OFFER, "
-                "then stops. Needs the DHCP agent's DISCOVER watch "
-                "(DHCP_DISCOVER_WATCH_ENABLED=1).",
+                "then stops. Enabling the rule starts the Kea agents' DISCOVER "
+                "watch; Windows DHCP servers cannot be watched.",
                 min_=1,
             ),
             _floor(
@@ -510,6 +510,7 @@ _SPECS: list[tuple[str, str, str, list[ParamSpec]]] = [
             ),
         ],
     ),
+    (a.RULE_TYPE_DNS_DELEGATION_UNHEALTHY, "DNS delegation unhealthy", "DNS", []),
     (
         a.RULE_TYPE_LOG_FORWARD_DROPPING,
         "Log stream forwarding dropping entries",
@@ -610,6 +611,12 @@ _SPECS: list[tuple[str, str, str, list[ParamSpec]]] = [
     (a.RULE_TYPE_AGENT_BUNDLE_RENDER_FAILED, "Agent bundle render failed", "Infrastructure", []),
     (a.RULE_TYPE_AUDIT_CHAIN_BROKEN, "Audit chain broken", "Infrastructure", []),
     (a.RULE_TYPE_SCHEMA_BEHIND_HEAD, "Database schema behind head", "Infrastructure", []),
+    (
+        a.RULE_TYPE_CHANGE_REQUEST_PENDING,
+        "Change request awaiting approval",
+        "Governance",
+        [],
+    ),
     # ── Backup ─────────────────────────────────────────────────────────
     (a.RULE_TYPE_BACKUP_FAILED, "Backup failed", "Backup", []),
     (

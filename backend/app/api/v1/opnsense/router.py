@@ -29,6 +29,7 @@ from app.core.stored_secret_guard import (
     require_secret_for_changed_connection,
     require_secret_with_destination_change,
 )
+from app.core.update_null_guard import no_null_required
 from app.models.audit import AuditLog
 from app.models.dns import DNSServerGroup
 from app.models.ipam import IPSpace
@@ -42,6 +43,30 @@ router = APIRouter(
 
 
 # ── Pydantic schemas ─────────────────────────────────────────────────
+
+
+def _clean_host(v: str) -> str:
+    v = v.strip()
+    if not v:
+        raise ValueError("host is required")
+    # Strip any scheme + trailing slash the operator may have pasted
+    # — we always use https and the fixed /api path.
+    if "://" in v:
+        v = v.split("://", 1)[1]
+    return v.rstrip("/")
+
+
+def _check_port(v: int) -> int:
+    if v < 1 or v > 65535:
+        raise ValueError("port must be in 1..65535")
+    return v
+
+
+def _clean_api_key(v: str) -> str:
+    v = v.strip()
+    if not v:
+        raise ValueError("api_key is required")
+    return v
 
 
 class RouterBase(BaseModel):
@@ -63,29 +88,17 @@ class RouterBase(BaseModel):
     @field_validator("host")
     @classmethod
     def _strip_host(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("host is required")
-        # Strip any scheme + trailing slash the operator may have pasted
-        # — we always use https and the fixed /api path.
-        if "://" in v:
-            v = v.split("://", 1)[1]
-        return v.rstrip("/")
+        return _clean_host(v)
 
     @field_validator("port")
     @classmethod
     def _valid_port(cls, v: int) -> int:
-        if v < 1 or v > 65535:
-            raise ValueError("port must be in 1..65535")
-        return v
+        return _check_port(v)
 
     @field_validator("api_key")
     @classmethod
     def _valid_api_key(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("api_key is required")
-        return v
+        return _clean_api_key(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod
@@ -126,6 +139,23 @@ class RouterUpdate(BaseModel):
     mirror_static_mappings: bool | None = None
     mirror_arp: bool | None = None
     sync_interval_seconds: int | None = None
+
+    _no_null = no_null_required(OPNsenseRouter)
+
+    @field_validator("host")
+    @classmethod
+    def _strip_host_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_host(v)
+
+    @field_validator("port")
+    @classmethod
+    def _valid_port_update(cls, v: int | None) -> int | None:
+        return None if v is None else _check_port(v)
+
+    @field_validator("api_key")
+    @classmethod
+    def _valid_api_key_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_api_key(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod

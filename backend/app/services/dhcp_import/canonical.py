@@ -143,8 +143,8 @@ class ScopeConflict:
     # True when the matched scope is soft-deleted (in Trash). It still
     # occupies the ``(group_id, subnet_id)`` unique slot, so a plain
     # create would hit an IntegrityError — surfacing it as a conflict
-    # lets the operator overwrite (hard-delete the trashed row + create
-    # fresh) instead of seeing a cryptic SQL error.
+    # lets the operator see why. Overwrite is refused on it (#5815): the
+    # operator restores or purges it from Trash first, or skips.
     soft_deleted: bool = False
     action: ConflictAction = "skip"
 

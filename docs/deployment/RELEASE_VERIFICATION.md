@@ -17,8 +17,8 @@ What is attached to each artifact:
 
 Signing happens after the Trivy gate and before `:latest` moves, and it signs
 the image **digest**, not the tag. Releases published before this feature have
-no signature. The appliance ISO and slot image are not covered yet and still
-only ship a `.sha256`, which proves integrity, not authenticity.
+no signature. The appliance ISO and slot image are not covered yet. The slot image ships a
+`.sha256` (integrity, not authenticity); the ISO ships no checksum file at all.
 
 You need [cosign](https://github.com/sigstore/cosign) 2.x or newer. The
 GitHub CLI is optional, for the provenance check.

@@ -25,6 +25,7 @@ import hashlib
 import json
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -158,8 +159,12 @@ class SyncLoop:
         heartbeat: Any,
         ha_poller: Any | None = None,
         peer_watcher: Any | None = None,
+        on_bundle: Callable[[dict[str, Any]], None] | None = None,
     ):
         self.cfg = cfg
+        # #5704 — told every bundle the agent loads (the cached one at boot
+        # included), so the DISCOVER watch follows the bundle's flag.
+        self.on_bundle = on_bundle
         self.token_ref = token_ref
         self.heartbeat = heartbeat
         self.ha_poller = ha_poller
@@ -265,6 +270,7 @@ class SyncLoop:
                 bundle, etag = prev_bundle, prev_etag
                 booting_from_previous = True
         if bundle is not None:
+            self._notify_bundle(bundle)
             self._current_etag = etag
             try:
                 self._apply_bundle(
@@ -330,6 +336,14 @@ class SyncLoop:
                     if etag:
                         self._quarantine.record(etag, truncate_error(str(e)))
                     self._bootstrap_fallback(etag, e)
+
+    def _notify_bundle(self, bundle: dict[str, Any]) -> None:
+        if self.on_bundle is None:
+            return
+        try:
+            self.on_bundle(bundle)
+        except Exception as exc:  # noqa: BLE001 -- a watch must never cost the apply
+            log.warning("sync_bundle_hook_failed", error=str(exc))
 
     def _set_status(self, status: ApplyStatus) -> None:
         self.apply_status = status
@@ -1071,6 +1085,9 @@ class SyncLoop:
             self._quarantine.clear()
 
         save_config(self.cfg.state_dir, bundle, etag)
+        # The watch is not part of Kea's config: follow the flag even for a
+        # bundle that is then refused or quarantined.
+        self._notify_bundle(bundle)
 
         # #170 Wave C1 — fleet-upgrade / reboot / SNMP / NTP trigger
         # writes moved to the supervisor's heartbeat loop. The
@@ -1109,11 +1126,15 @@ class SyncLoop:
         _touch_ready_marker(self.cfg.state_dir)
 
         # Ack any pending ops included in the bundle so the control plane
-        # stops re-delivering them on the next long-poll.
+        # stops re-delivering them on the next long-poll. Acked directly (#5627):
+        # the long-poll answers at once while an op is pending, and the
+        # heartbeat that used to carry the ack is up to 30 s away, so each
+        # unacked op made the loop fetch and re-apply this same bundle about
+        # once a second until then.
         for op in bundle.get("pending_ops") or []:
             op_id = op.get("op_id")
             if op_id and op_id not in handled_ops:
-                self.heartbeat.pending_acks.append({"op_id": op_id, "result": "ok"})
+                self._ack_op({"op_id": op_id, "result": "ok"})
 
     def _run_lease_ops(self, ops: list[dict[str, Any]]) -> set[str]:
         """Run ``lease4_del`` ops against Kea and queue their acks (#1287).
@@ -1140,21 +1161,25 @@ class SyncLoop:
             except (KeaCtrlError, OSError, ValueError) as e:
                 log.warning("kea_lease4_del_failed", ip=ip, error=str(e))
                 ack = {"op_id": op_id, "result": "error", "message": str(e)[:500]}
-            # Ack directly so the control plane stops re-serving the op on every
-            # long-poll; the heartbeat carries it if the POST does not land.
-            try:
-                with self._client() as c:
-                    resp = c.post(
-                        f"/api/v1/dhcp/agents/ops/{op_id}/ack",
-                        json=ack,
-                        headers={"Authorization": f"Bearer {self.token_ref[0]}"},
-                    )
-                if resp.status_code >= 400:
-                    self.heartbeat.pending_acks.append(ack)
-            except httpx.HTTPError:
-                self.heartbeat.pending_acks.append(ack)
+            self._ack_op(ack)
             handled.add(op_id)
         return handled
+
+    def _ack_op(self, ack: dict[str, Any]) -> None:
+        """Ack an op directly so the control plane stops re-serving it on every
+        long-poll; the heartbeat carries it if the POST does not land."""
+        op_id = ack["op_id"]
+        try:
+            with self._client() as c:
+                resp = c.post(
+                    f"/api/v1/dhcp/agents/ops/{op_id}/ack",
+                    json=ack,
+                    headers={"Authorization": f"Bearer {self.token_ref[0]}"},
+                )
+            if resp.status_code >= 400:
+                self.heartbeat.pending_acks.append(ack)
+        except httpx.HTTPError:
+            self.heartbeat.pending_acks.append(ack)
 
     def reapply_current_bundle(self, reason: str) -> bool | None:
         """Re-render the bundle Kea is running now, for a HOST change (#1247).

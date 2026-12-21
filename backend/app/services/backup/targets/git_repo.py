@@ -363,6 +363,11 @@ class GitRepoDestination(BackupDestination):
         ),
     )
 
+    unused_secrets_by_url_kind = (
+        ("https", ("ssh_private_key",)),
+        ("ssh", ("token",)),
+    )
+
     def unused_secret_fields(self, config: dict[str, Any]) -> frozenset[str]:
         kind = _url_kind(str(config.get("url") or "").strip())
         if kind == "https":

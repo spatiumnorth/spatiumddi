@@ -89,6 +89,45 @@ def is_security_noise(line: str) -> bool:
     return "transfer" not in line and _SECURITY_NOISE_RE.search(line) is not None
 
 
+# #5596 — the readiness probe asks this name from loopback every few seconds.
+# BIND cannot filter its query log by name or client, so the shipper drops the
+# probe's own lines: the health name AND a loopback client, never either alone.
+# ``drivers.bind9.HEALTH_ZONE`` is the zone it is rendered as.
+HEALTH_QNAME = "health.spatium.invalid"
+_LOOPBACK_CLIENTS = {"127.0.0.1", "::1"}
+# BIND: ``client @0x7f.. 127.0.0.1#43210 (health.spatium.invalid): ...``
+# With views the probe is TSIG-signed, and named then writes
+# ``127.0.0.1#36448/key spatium-health-1 (health.spatium.invalid)``; only a
+# health key is accepted there, so a loopback query signed with any other key
+# is still shipped.
+_BIND_CLIENT = re.compile(r"\bclient\s+(?:@\S+\s+)?(\S+?)#\d+(/key\s+\S+)?\s+\(([^)]*)\)")
+# PowerDNS: ``Remote 127.0.0.1:43210 wants 'health.spatium.invalid|TXT', ...``
+_PDNS_CLIENT = re.compile(r"Remote\s+(\S+?)(?::\d+)?\s+(?:\S+\s+)*?wants\s+'([^|']*)\|")
+
+
+def is_health_probe_line(line: str) -> bool:
+    """True for a query-log line that is the readiness probe's own query."""
+    if HEALTH_QNAME not in line.lower():
+        return False
+    m = _BIND_CLIENT.search(line)
+    if m:
+        key = m.group(2)
+        if key is not None and not key.split()[-1].startswith("spatium-health-"):
+            return False
+        return _is_loopback_probe(m.group(1), m.group(3))
+    m = _PDNS_CLIENT.search(line)
+    if m:
+        return _is_loopback_probe(m.group(1), m.group(2))
+    return False
+
+
+def _is_loopback_probe(client: str, qname: str) -> bool:
+    return (
+        client.strip("[]").lower() in _LOOPBACK_CLIENTS
+        and qname.rstrip(".").lower() == HEALTH_QNAME
+    )
+
+
 class QueryLogShipper:
     """Tail thread + batching POST loop, single-threaded.
 
@@ -191,7 +230,7 @@ class QueryLogShipper:
                 self._buffer = self._buffer[drop:]
                 log.warning("dns_query_log_buffer_trimmed", dropped=drop)
             line = line.rstrip("\n")
-            if is_security_noise(line):
+            if is_health_probe_line(line) or is_security_noise(line):
                 continue
             self._buffer.append(line)
 

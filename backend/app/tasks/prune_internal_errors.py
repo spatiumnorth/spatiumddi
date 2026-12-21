@@ -11,6 +11,10 @@ Two retention windows:
   three months gives the next operator a fair chance to triage
   before the row disappears.
 
+Occurrence rows (#5067) go with their error (FK cascade); the sweep also
+drops any older than the unacknowledged window, so a long-lived noisy error
+keeps no history past it.
+
 Runs once a day; the table is small enough that a daily DELETE is
 cheap. No platform-settings knob today; if operators care about
 volume we can add one later.
@@ -27,7 +31,7 @@ from sqlalchemy import delete
 from app.celery_app import celery_app
 from app.config import settings
 from app.db import task_session
-from app.models.diagnostics import InternalError
+from app.models.diagnostics import InternalError, InternalErrorOccurrence
 
 logger = structlog.get_logger(__name__)
 
@@ -51,6 +55,11 @@ async def _sweep() -> dict[str, int]:
             delete(InternalError).where(
                 InternalError.acknowledged_by.is_(None),
                 InternalError.last_seen_at < unacked_cutoff,
+            )
+        )
+        await db.execute(
+            delete(InternalErrorOccurrence).where(
+                InternalErrorOccurrence.occurred_at < unacked_cutoff
             )
         )
         await db.commit()

@@ -39,6 +39,7 @@ from app.core.stored_secret_guard import (
     require_secret_for_changed_connection,
     require_secret_with_destination_change,
 )
+from app.core.update_null_guard import no_null_required
 from app.models.audit import AuditLog
 from app.models.dns import DNSServerGroup
 from app.models.ipam import IPAddress, IPSpace, Subnet
@@ -57,6 +58,26 @@ router = APIRouter(
 
 _VALID_MODES = {"local", "cloud"}
 _VALID_AUTH = {"api_key", "user_password"}
+
+
+def _clean_mode(v: str) -> str:
+    v = v.strip().lower()
+    if v not in _VALID_MODES:
+        raise ValueError(f"mode must be one of {sorted(_VALID_MODES)}")
+    return v
+
+
+def _clean_auth_kind(v: str) -> str:
+    v = v.strip().lower()
+    if v not in _VALID_AUTH:
+        raise ValueError(f"auth_kind must be one of {sorted(_VALID_AUTH)}")
+    return v
+
+
+def _check_port(v: int) -> int:
+    if v < 1 or v > 65535:
+        raise ValueError("port must be in 1..65535")
+    return v
 
 
 class _ControllerBase(BaseModel):
@@ -90,25 +111,17 @@ class _ControllerBase(BaseModel):
     @field_validator("mode")
     @classmethod
     def _valid_mode(cls, v: str) -> str:
-        v = v.strip().lower()
-        if v not in _VALID_MODES:
-            raise ValueError(f"mode must be one of {sorted(_VALID_MODES)}")
-        return v
+        return _clean_mode(v)
 
     @field_validator("auth_kind")
     @classmethod
     def _valid_auth_kind(cls, v: str) -> str:
-        v = v.strip().lower()
-        if v not in _VALID_AUTH:
-            raise ValueError(f"auth_kind must be one of {sorted(_VALID_AUTH)}")
-        return v
+        return _clean_auth_kind(v)
 
     @field_validator("port")
     @classmethod
     def _valid_port(cls, v: int) -> int:
-        if v < 1 or v > 65535:
-            raise ValueError("port must be in 1..65535")
-        return v
+        return _check_port(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod
@@ -164,6 +177,23 @@ class ControllerUpdate(BaseModel):
     include_wireless: bool | None = None
     include_vpn: bool | None = None
     sync_interval_seconds: int | None = None
+
+    _no_null = no_null_required(UnifiController)
+
+    @field_validator("mode")
+    @classmethod
+    def _valid_mode_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_mode(v)
+
+    @field_validator("auth_kind")
+    @classmethod
+    def _valid_auth_kind_update(cls, v: str | None) -> str | None:
+        return None if v is None else _clean_auth_kind(v)
+
+    @field_validator("port")
+    @classmethod
+    def _valid_port_update(cls, v: int | None) -> int | None:
+        return None if v is None else _check_port(v)
 
     @field_validator("sync_interval_seconds")
     @classmethod

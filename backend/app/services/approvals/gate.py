@@ -80,7 +80,7 @@ def _assert_risky_ops_have_permission() -> None:
         if op is None or op.required_permission is None:
             missing.append(name)
             continue
-        action, resource_type = op.required_permission
+        action, resource_type = op.approval_key or op.required_permission
         if action not in GATEABLE_ACTIONS or resource_type not in GATEABLE_RESOURCE_TYPES:
             non_gateable.append(f"{name} ({action}:{resource_type})")
     if missing:  # pragma: no cover — import-time invariant
@@ -157,10 +157,10 @@ async def gate_or_execute(
 ) -> ChangeRequestPending | None:
     """Decide whether ``operation`` must be queued for second-person approval.
 
-    ``count`` is the number of rows the operation touches. Every covered op
-    is a single-target delete, so it defaults to 1 (#4909): a policy with
-    ``min_count`` 1 gates every such delete, while a higher threshold needs a
-    bulk op that passes a real count.
+    ``count`` is the number of rows the operation touches. A single-target
+    delete defaults to 1 (#4909): a policy with ``min_count`` 1 gates every
+    such delete, while a higher threshold needs a bulk op that passes a real
+    count (``bulk_delete_addresses``, #717).
 
     Returns ``None`` to tell the caller to execute inline (today's behaviour);
     a :class:`ChangeRequestPending` to tell the caller to return 202.
@@ -172,14 +172,15 @@ async def gate_or_execute(
         return None
 
     # 2. Derive the policy lookup keys directly from the operation's
-    #    declared permission — no hand-maintained name→action map (#2).
+    #    declared permission (or its ``approval_key``, when the policy action
+    #    differs from the RBAC one) — no hand-maintained name→action map (#2).
     #    ``required_permission`` is guaranteed present for every risky op by
     #    the import-time assertion above; the guard keeps mypy + a
     #    defensive run-inline fallthrough for any op dispatched here that
     #    didn't declare one.
     if operation.required_permission is None:
         return None
-    action, resource_type = operation.required_permission
+    action, resource_type = operation.approval_key or operation.required_permission
 
     # 3. Strongest enabled matching policy, or None.
     policy = await match_policy(db, resource_type, action, 1 if count is None else count)

@@ -47,8 +47,17 @@ LOG="$LOG_DIR/esp-sync.log"
 PRIMARY="${INSTALL_ROOT}/boot/efi"
 MNT="${INSTALL_ROOT}/run/spatiumddi-esp2"
 
+# #5716 — the installer's chroot has no /var/log/spatiumddi yet, and
+# ``2>>"$LOG"`` on a missing directory fails the redirection itself, so
+# the mount (and the whole sync) died on the log, not on the mount. Make
+# the directory, and if the log still cannot be written (read-only root,
+# no permission) fall back to /dev/null rather than let logging be fatal.
+mkdir -p "$LOG_DIR" 2>/dev/null || true
+if ! : >> "$LOG" 2>/dev/null; then
+    LOG=/dev/null
+fi
+
 log() {
-    mkdir -p "$LOG_DIR" 2>/dev/null || true
     printf '%s %s\n' "$(date -Is 2>/dev/null || echo -)" "$*" >> "$LOG" 2>/dev/null || true
 }
 

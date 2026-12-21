@@ -19,7 +19,7 @@ import structlog
 from .bootstrap import ensure_token
 from .config import AgentConfig
 from .dhcp_fingerprint import DhcpFingerprintShipper
-from .discover_watch import DiscoverWatchShipper
+from .discover_watch import DiscoverWatchController
 from .rogue_probe import RogueProbeShipper
 from .ha_status import HAStatusPoller
 from .iface_watch import InterfaceAddressWatcher
@@ -117,9 +117,27 @@ def run(cfg: AgentConfig) -> int:
     # construction; the explicit ``set_apply_fn`` setter rules that
     # footgun out at compile time.
     peer_watcher = PeerResolveWatcher()
+    # Per-MAC / per-relay DISCOVER rate watch (issue #4737) — opt-in for the
+    # same CAP_NET_RAW + scapy reasons as fingerprinting. Counts DISCOVERs per
+    # window and ships the sources above a floor; the control plane's
+    # ``dhcp_discover_flood`` alert decides what is a flood. #5704 — the
+    # config bundle starts and stops it (true while an enabled flood rule
+    # exists); DHCP_DISCOVER_WATCH_ENABLED=1 / =0 overrides, empty or unset
+    # follows the bundle. Built before the SyncLoop, whose boot from the
+    # cached bundle already applies the flag.
+    discover_watch = DiscoverWatchController(cfg, token_ref, spools=spools)
+    heartbeat.discover_watch_state = discover_watch.state
     syncer = SyncLoop(
-        cfg, token_ref, heartbeat, ha_poller=ha_poller, peer_watcher=peer_watcher
+        cfg,
+        token_ref,
+        heartbeat,
+        ha_poller=ha_poller,
+        peer_watcher=peer_watcher,
+        on_bundle=discover_watch.on_bundle,
     )
+    # No cached bundle and no poll yet: env override, else off.
+    if not discover_watch.seen_bundle:
+        discover_watch.apply(None)
     # #1247 — through the sync loop's lock and revert path, re-applying the
     # bundle that is live NOW rather than the watcher's snapshot: a peer-IP
     # re-render Kea refuses must be reverted and reported like any other,
@@ -187,18 +205,6 @@ def run(cfg: AgentConfig) -> int:
         )
         log.info("dhcp_ra_sniffer_enabled")
 
-    # Per-MAC / per-relay DISCOVER rate watch (issue #4737) — opt-in for the
-    # same CAP_NET_RAW + scapy reasons as fingerprinting. Counts DISCOVERs per
-    # window and ships the sources above a floor; the control plane's
-    # ``dhcp_discover_flood`` alert decides what is a flood.
-    discover_watch_enabled = os.environ.get("DHCP_DISCOVER_WATCH_ENABLED", "0") == "1"
-    discover_watch: DiscoverWatchShipper | None = None
-    if discover_watch_enabled:
-        discover_watch = DiscoverWatchShipper(
-            cfg, token_ref, spool=spools.get("discover_rates")
-        )
-        log.info("dhcp_discover_watch_enabled")
-
     threads = [
         threading.Thread(target=syncer.run, name="sync", daemon=True),
         threading.Thread(target=heartbeat.run, name="heartbeat", daemon=True),
@@ -237,12 +243,6 @@ def run(cfg: AgentConfig) -> int:
                 daemon=True,
             )
         )
-    if discover_watch is not None:
-        threads.append(
-            threading.Thread(
-                target=discover_watch.run, name="discover-watch", daemon=True
-            )
-        )
     for t in threads:
         t.start()
 
@@ -267,8 +267,7 @@ def run(cfg: AgentConfig) -> int:
             mac_sighting_shipper.stop()
         if ra_sniffer_shipper is not None:
             ra_sniffer_shipper.stop()
-        if discover_watch is not None:
-            discover_watch.stop()
+        discover_watch.stop()
 
     signal.signal(signal.SIGTERM, _sig)
     signal.signal(signal.SIGINT, _sig)
