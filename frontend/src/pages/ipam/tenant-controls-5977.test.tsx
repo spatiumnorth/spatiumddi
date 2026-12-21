@@ -164,8 +164,16 @@ describe("the other controls the API refuses a tenant user (#5977)", () => {
     signedIn(true);
     (answers.subnetHoldsApi ??= {}).list = refused;
     await open(<HoldsPanel block={block as never} />);
-    await new Promise((r) => setTimeout(r, 0));
+    // Long enough for the grants and the tenant answer to land.
+    await new Promise((r) => setTimeout(r, 50));
     expect(screen.queryByText("+ Hold a CIDR")).toBeNull();
+  });
+
+  it("is offered Hold a CIDR outside every tenant", async () => {
+    signedIn(false);
+    answer("subnetHoldsApi", "list", []);
+    await open(<HoldsPanel block={block as never} />);
+    expect(await screen.findByText("+ Hold a CIDR")).toBeTruthy();
   });
 
   it("cannot Wake, Scan with Nmap or check blocklists from an address", async () => {
