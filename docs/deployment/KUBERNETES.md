@@ -94,7 +94,7 @@ profile installs, are Red Hat certified:
 [dns-bind9](https://catalog.redhat.com/en/software/containers/spatiumnorth/dns-bind9/6afe3a562f24a256f824dc01)
 and
 [dhcp-kea](https://catalog.redhat.com/en/software/containers/spatiumnorth/dhcp-kea/6afe3a6f8bdde86e465f92ea).
-The images carry a `-ubi` tag suffix on GHCR (for example `1.0.1-ubi`). The
+The images carry a `-ubi` tag suffix on GHCR (for example `1.1.0-ubi`). The
 Helm chart is a Red Hat certified chart from 1.0.1, published in the OpenShift
 Helm chart repository, so it can be installed from the OpenShift console's
 Helm catalog or with Helm:
@@ -102,7 +102,7 @@ Helm catalog or with Helm:
 ```bash
 helm repo add openshift-helm-charts https://charts.openshift.io/
 helm install spatiumddi openshift-helm-charts/spatiumnorth-spatiumddi \
-  --version 1.0.1 -n spatiumddi --create-namespace \
+  --version 1.1.0 -n spatiumddi --create-namespace \
   -f values-openshift-certified.yaml
 ```
 
