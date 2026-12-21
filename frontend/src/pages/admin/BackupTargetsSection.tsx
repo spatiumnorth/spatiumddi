@@ -33,6 +33,7 @@ import {
 } from "@/lib/restoreInFlight";
 import { useModalDialog } from "@/components/ui/use-draggable-modal";
 import { ListReadError } from "@/components/ui/list-read-error";
+import { urlKindOf } from "./backupGitUrl";
 import { BackupSectionsPicker } from "./BackupSectionsPicker";
 import { SecretsExcludedNotice } from "./SecretsExcludedNotice";
 import { isSecretsExcluded } from "./secretsExcluded";
@@ -80,6 +81,9 @@ const BACKUP_DESTINATION_KEYS = [
 const TRANSPORT_REASK_HINT =
   "Re-enter the credential: the connection settings changed to a less protected transport.";
 const TRANSPORT_REASK_PLACEHOLDER = "re-enter for the changed transport";
+const HOSTKEYS_REASK_HINT =
+  "Re-enter the credential: the trusted host keys (known_hosts) changed.";
+const HOSTKEYS_REASK_PLACEHOLDER = "re-enter for the changed host keys";
 
 const cfgText = (
   c: Record<string, unknown> | undefined,
@@ -112,16 +116,33 @@ function transportLevel(
 
 // A weaker transport, or other trusted host keys, ask for the stored
 // credential again exactly as a new host does (the API refuses otherwise).
+function isWeaker(
+  kind: string,
+  edited: Record<string, unknown>,
+  stored: Record<string, unknown> | undefined,
+): boolean {
+  return transportLevel(kind, edited) < transportLevel(kind, stored);
+}
+
+function hostKeysChanged(
+  kind: string,
+  edited: Record<string, unknown>,
+  stored: Record<string, unknown> | undefined,
+): boolean {
+  return (
+    (kind === "scp" || kind === "git") &&
+    String(edited.known_hosts ?? "") !== String(stored?.known_hosts ?? "")
+  );
+}
+
 function transportReask(
   kind: string,
   edited: Record<string, unknown>,
   stored: Record<string, unknown> | undefined,
 ): string {
-  const weaker = transportLevel(kind, edited) < transportLevel(kind, stored);
-  const keys =
-    (kind === "scp" || kind === "git") &&
-    String(edited.known_hosts ?? "") !== String(stored?.known_hosts ?? "");
-  return weaker || keys ? "changed" : "";
+  return isWeaker(kind, edited, stored) || hostKeysChanged(kind, edited, stored)
+    ? "changed"
+    : "";
 }
 
 // Settings the API reads as numbers (#3946). The form holds every value as
@@ -1077,10 +1098,21 @@ function TargetFormModal({
     !destKeys.some(
       (k) => String(config[k] ?? "") !== String(existing?.config?.[k] ?? ""),
     );
-  const askHint = transportOnly ? TRANSPORT_REASK_HINT : reask.hint;
-  const askPlaceholder = transportOnly
-    ? TRANSPORT_REASK_PLACEHOLDER
-    : reask.placeholder;
+  // Only changed host keys (not a weaker transport) get their own reason.
+  const hostKeysOnly =
+    transportOnly &&
+    !isWeaker(kind, config, existing?.config) &&
+    hostKeysChanged(kind, config, existing?.config);
+  const askHint = hostKeysOnly
+    ? HOSTKEYS_REASK_HINT
+    : transportOnly
+      ? TRANSPORT_REASK_HINT
+      : reask.hint;
+  const askPlaceholder = hostKeysOnly
+    ? HOSTKEYS_REASK_PLACEHOLDER
+    : transportOnly
+      ? TRANSPORT_REASK_PLACEHOLDER
+      : reask.placeholder;
   // A stored secret of another auth mode than the one being entered is taken
   // away on save (#5151: an Azure connection string left for an account key),
   // so it is not asked for; the API drops it the same way.
@@ -1090,6 +1122,7 @@ function TargetFormModal({
   );
   // Likewise a secret the kind's current field value leaves unused (HTTPS
   // PUT's credential under auth "none", #5434).
+  const urlKind = urlKindOf(String(config.url ?? ""));
   const unusedByField = (name: string) =>
     (kindMeta?.unused_secrets_when ?? []).some(
       (r) =>
@@ -1097,6 +1130,10 @@ function TargetFormModal({
         (String(config[r.field] ?? "")
           .trim()
           .toLowerCase() || r.default) === r.value,
+    ) ||
+    // ...and a git URL's kind leaves the other kind's secret unused (#5830).
+    (kindMeta?.unused_secrets_by_url_kind ?? []).some(
+      (r) => r.url_kind === urlKind && r.secrets.includes(name),
     );
   const droppedByMode = (name: string) =>
     unusedByField(name) ||
@@ -1108,7 +1145,19 @@ function TargetFormModal({
     reask.asks(Boolean(existing?.config?.[name])) &&
     !droppedByMode(name) &&
     !(config[name] ?? "").trim();
-  const missingSecret = secretFieldNames.some(mustEnter);
+  // A git URL moved to the other kind needs that kind's secret, which was never
+  // stored; the API refuses the save without it (#5830).
+  const needsNewSecret = (name: string) =>
+    mode === "edit" &&
+    urlKind !== "" &&
+    (kindMeta?.unused_secrets_by_url_kind ?? []).some(
+      (r) => r.url_kind !== urlKind && r.secrets.includes(name),
+    ) &&
+    !existing?.config?.[name] &&
+    !(config[name] ?? "").trim();
+  const missingSecret = secretFieldNames.some(
+    (n) => mustEnter(n) || needsNewSecret(n),
+  );
   // A kind with no listing and no delete is write-only whatever the
   // operator picks — the server forces it, so the form shows the real
   // resulting state rather than a choice that gets silently overridden.
@@ -1302,11 +1351,14 @@ function TargetFormModal({
             const isSecretStored =
               isSecretInEdit && Boolean(existing?.config?.[f.name]);
             const askAgain = f.secret && mustEnter(f.name);
+            const needsNew = f.secret && needsNewSecret(f.name);
             return (
               <Field
                 key={f.name}
                 label={f.label}
-                required={(f.required && !isSecretInEdit) || askAgain}
+                required={
+                  (f.required && !isSecretInEdit) || askAgain || needsNew
+                }
                 help={askAgain ? askHint : f.description}
               >
                 {f.multiline ? (
@@ -1329,7 +1381,7 @@ function TargetFormModal({
                     onChange={(e) =>
                       setConfig({ ...config, [f.name]: e.target.value })
                     }
-                    required={askAgain}
+                    required={askAgain || needsNew}
                     placeholder={
                       askAgain
                         ? askPlaceholder

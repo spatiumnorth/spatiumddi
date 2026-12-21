@@ -17,8 +17,8 @@ Both share:
   ``password|secret|token|key`` (case-insensitive). Bodies > 4 KB are
   replaced with ``<truncated: N bytes>``. The whole ``context_json``
   blob is capped at 16 KB.
-* :func:`_compute_fingerprint` — sha256(exception_class + top-2
-  frames). Used to dedupe noisy crashes — repeated occurrences of
+* :func:`_compute_fingerprint` — sha256(exception_class + the two
+  innermost app frames). Used to dedupe noisy crashes — repeated occurrences of
   the same fingerprint within the suppression window bump
   ``occurrence_count`` instead of inserting a new row.
 """
@@ -161,24 +161,48 @@ def _sanitise_context(context: dict[str, Any] | None) -> dict[str, Any]:
     return cleaned
 
 
-def _compute_fingerprint(exception_class: str, traceback_str: str) -> str:
-    """Hash exception class + top-2 frames into a 64-char sha256 hex.
+_FRAME_RE = re.compile(r'^[|\s]*File "([^"]*)", line \d+, in (.+?)\s*$')
+_CHAIN_SEP_RE = re.compile(
+    r"^(?:During handling of the above exception, another exception occurred"
+    r"|The above exception was the direct cause of the following exception):\s*$",
+    re.MULTILINE,
+)
+_THIRD_PARTY_PATH_RE = re.compile(r"/(site-packages|dist-packages|lib/python3[^/]*)/")
 
-    Top frames are the most stable identifier of "same crash" across
-    runs — file/line numbers in the deepest frame change with code
-    edits, but the entry point + first hop usually holds steady. Two
-    frames is enough signal to disambiguate without making the
-    fingerprint too volatile to dedup against.
+
+def _compute_fingerprint(exception_class: str, traceback_str: str) -> str:
+    """Hash exception class + the two innermost app frames into a sha256 hex.
+
+    The outermost frames are the ASGI middleware (API) or Celery's tracer
+    (worker), identical for every crash, so hashing them folded every
+    exception of one class onto one row (#5649). The innermost frames
+    under the app's own code say where it was raised. Frames in
+    site-packages / the stdlib are skipped; when a traceback has none of
+    the app's own frames, the two innermost frames of any kind are used.
     """
-    frames = [
-        line.strip() for line in traceback_str.splitlines() if line.strip().startswith("File ")
-    ][:2]
-    payload = exception_class + "\n" + "\n".join(frames)
+    # A chained exception prints its cause(s) first; only the section of the
+    # exception that was finally raised says where it came from.
+    final = _CHAIN_SEP_RE.split(traceback_str)[-1]
+    frames: list[tuple[str, str]] = []
+    for line in final.splitlines():
+        m = _FRAME_RE.match(line)
+        if m:
+            # File + function only, no line number: a line shifts on any
+            # edit above it, which would split one crash across releases.
+            frames.append((f"{m.group(1)}:{m.group(2)}", m.group(1)))
+    own = [text for text, path in frames if not _THIRD_PARTY_PATH_RE.search(path)]
+    chosen = own[-2:] if own else [text for text, _ in frames[-2:]]
+    payload = exception_class + "\n" + "\n".join(chosen)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _format_traceback(exc: BaseException) -> str:
-    raw = "".join(tb_mod.format_exception(type(exc), exc, exc.__traceback__))
+def _raw_traceback(exc: BaseException) -> str:
+    return "".join(tb_mod.format_exception(type(exc), exc, exc.__traceback__))
+
+
+def _format_traceback(exc: BaseException, raw: str | None = None) -> str:
+    if raw is None:
+        raw = _raw_traceback(exc)
     if len(raw) > _TRACEBACK_CAP:
         return raw[:_TRACEBACK_CAP] + f"\n... <truncated, full was {len(raw)} bytes>"
     return raw
@@ -273,8 +297,11 @@ async def record_unhandled_exception_async(
     try:
         cls_name = _exception_class_name(exc)
         message = (str(exc) or cls_name)[:1000]
-        traceback_str = _format_traceback(exc)
-        fingerprint = _compute_fingerprint(cls_name, traceback_str)
+        # Fingerprint the untruncated text: the cap cuts the END, which is
+        # where the innermost frames are.
+        raw_tb = _raw_traceback(exc)
+        traceback_str = _format_traceback(exc, raw_tb)
+        fingerprint = _compute_fingerprint(cls_name, raw_tb)
         clean_context = _sanitise_context(context)
         now = datetime.now(UTC)
 

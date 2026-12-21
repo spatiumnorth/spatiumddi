@@ -306,8 +306,10 @@ async def import_addresses_preview(
     """Dry-run a subnet-scoped IP address import.
 
     Accepts CSV / JSON / XLSX with an ``address`` (or ``ip``) column plus
-    any of ``hostname``, ``mac_address``, ``description``, ``status``,
-    ``tags``, ``custom_fields``. Any unrecognised columns become
+    any of ``hostname``, ``fqdn``, ``mac_address``, ``description``,
+    ``status``, ``tags``, ``custom_fields``. On a new row ``fqdn`` picks the
+    DNS zone (``<hostname>.<zone>``, a zone the subnet offers; #5671). Any
+    unrecognised columns become
     ``custom_fields`` entries so migrations from other DDI tools don't
     need column renaming.
     """

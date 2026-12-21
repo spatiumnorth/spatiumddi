@@ -629,6 +629,9 @@ export interface DnsSyncPreview {
    * cloud driver that has not opted in to auto-created reverse zones (its
    * PTRs are skipped). Null otherwise. */
   reverse_zone_skipped_reason?: string | null;
+  /** #5661 — a reverse zone pinned to one view holds the PTRs of addresses
+   * whose forward zone is served in every view; the other views get none. */
+  reverse_view_gap?: string | null;
   missing: DnsSyncMissing[];
   mismatched: DnsSyncMismatch[];
   stale: DnsSyncStale[];
@@ -3448,6 +3451,11 @@ export interface BackupTargetKind {
     value: string;
     secrets: string[];
   }[];
+  /**
+   * Secrets the save drops for a URL of a given kind (git: the token under an
+   * SSH URL, the deploy key under HTTPS), so the form does not ask (#5830).
+   */
+  unused_secrets_by_url_kind?: { url_kind: string; secrets: string[] }[];
 }
 
 export interface BackupTarget {
@@ -4884,6 +4892,8 @@ export interface AuthProvider {
   auto_create_users: boolean;
   auto_update_users: boolean;
   mapping_count: number;
+  // Live API tokens of the provider's accounts (list only, #5809).
+  api_token_count?: number | null;
   created_at: string;
   modified_at: string;
 }
@@ -5091,7 +5101,10 @@ export const authProvidersApi = {
     api.post<AuthProvider>("/auth-providers", body).then((r) => r.data),
   update: (id: string, body: AuthProviderUpdate) =>
     api.put<AuthProvider>(`/auth-providers/${id}`, body).then((r) => r.data),
-  delete: (id: string) => api.delete(`/auth-providers/${id}`),
+  delete: (id: string, revokeApiTokens = false) =>
+    api.delete(`/auth-providers/${id}`, {
+      params: revokeApiTokens ? { revoke_api_tokens: true } : undefined,
+    }),
   // #1355 — a POST carrying the step-up, like every other secret reveal.
   revealSecrets: (id: string, password: string, totpCode: string) =>
     api
@@ -7835,7 +7848,12 @@ export const dnsApi = {
   listScheduledChanges: (
     groupId: string,
     zoneId: string,
-    params?: { state?: string; page?: number; page_size?: number },
+    params?: {
+      state?: string;
+      newest_first?: boolean;
+      page?: number;
+      page_size?: number;
+    },
   ) =>
     api
       .get<DNSScheduledChangePage>(
@@ -11047,10 +11065,16 @@ export const dhcpApi = {
       .then((r) => r.data),
   deletePhoneProfile: (profileId: string) =>
     api.delete(`/dhcp/phone-profiles/${profileId}`),
-  setPhoneProfileScopes: (profileId: string, scope_ids: string[]) =>
+  setPhoneProfileScopes: (
+    profileId: string,
+    scope_ids: string[],
+    expected_scope_ids?: string[],
+  ) =>
     api
       .put<PhoneProfile>(`/dhcp/phone-profiles/${profileId}/scopes`, {
         scope_ids,
+        // Server answers 409 if the live list differs (#5798).
+        expected_scope_ids,
       })
       .then((r) => r.data),
   seedPhoneProfileStarterPack: (groupId: string) =>
@@ -12511,6 +12535,17 @@ export interface AlertRule {
   notify_smtp: boolean;
   created_at: string;
   modified_at: string;
+  /** #5704 — only on a dhcp_discover_flood rule: is any Kea agent counting
+   * DISCOVERs? `warning` is set when none is. */
+  discover_watch?: AlertRuleDiscoverWatch | null;
+}
+
+export interface AlertRuleDiscoverWatch {
+  running_servers: string[];
+  failed_servers: string[];
+  kea_servers: number;
+  agentless_servers: number;
+  warning: string | null;
 }
 
 export interface AlertRuleCreate {
@@ -24386,7 +24421,9 @@ export const tenantsApi = {
   remove: (id: string) => api.delete(`/tenants/${id}`),
   spaces: (id: string) =>
     api
-      .get<{ id: string; name: string }[]>(`/tenants/${id}/spaces`)
+      .get<
+        { id: string; name: string; in_trash?: boolean }[]
+      >(`/tenants/${id}/spaces`)
       .then((r) => r.data),
   assignSpaces: (id: string, spaceIds: string[]) =>
     api

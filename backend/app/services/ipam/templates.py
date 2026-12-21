@@ -30,6 +30,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.ipam import IPAMTemplate, IPBlock, Subnet
+from app.services.ipam.holds import hold_overlap_detail
 
 
 class TemplateError(Exception):
@@ -480,6 +481,11 @@ async def carve_children(
                 f"child_layout child /{prefix} at {cidr} overlaps existing "
                 f"subnet {clash} under block {block.network}."
             )
+        # A hold keeps its range for a future project; carving a subnet into
+        # it would only fail later, at the hold's Convert (#5831).
+        hold_detail = await hold_overlap_detail(db, block.space_id, cidr)
+        if hold_detail is not None:
+            raise TemplateError(f"child_layout child /{prefix} at {cidr}: {hold_detail}.")
         # Carved subnets skip the network/broadcast auto-address rows
         # because we're not going through ``create_subnet``. Operator
         # can flesh them out via the IPAM UI afterward; the row exists
