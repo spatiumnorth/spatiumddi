@@ -7317,7 +7317,7 @@ async def create_subnet(body: SubnetCreate, current_user: CurrentUser, db: DB) -
         except TemplateError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
-    # GHSA-875w — a zone the new subnet is bound to (including one a template
+    # A zone the new subnet is bound to (including one a template
     # filled in) must be one the token may write (zones it inherits from its
     # block are not named here).
     await _enforce_zone_token_scope(
