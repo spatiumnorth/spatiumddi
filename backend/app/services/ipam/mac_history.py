@@ -10,6 +10,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.mac import canonicalize_mac
 from app.services.ipam.new_device import classify_mac, is_locally_administered
 
+# ``source`` values that mean the MAC was seen on the network, as opposed to
+# written to the address.
+OBSERVED_SOURCES = frozenset({"sweep", "snmp", "dhcp_lease", "l2_sniff"})
+
 
 async def record_mac_history(
     db: AsyncSession, ip_id: uuid.UUID, mac_address: str | None, *, source: str
@@ -25,9 +29,10 @@ async def record_mac_history(
     ``source`` names the caller's path: ``ipam`` (an address create or edit),
     ``dhcp_static`` (the reservation mirror), ``dhcp_lease`` (the lease pull),
     ``unifi`` or ``proxmox``. It is required, or the column's ``sweep`` default
-    says a sweep found a MAC nobody swept (#5966). Like
-    ``record_mac_observation``, a later write replaces it, so it always belongs
-    to ``last_seen``.
+    says a sweep found a MAC nobody swept (#5966). It never replaces the source
+    of a real sighting (``OBSERVED_SOURCES``) with a write's: every IPAM save
+    lands here, MAC changed or not, and the presence lookup would stop counting
+    the sighting. The lease pull is itself a sighting, so it does replace.
 
     A first-ever sighting is stamped with the new-device ``classification`` and
     ``is_randomized`` flag, the same as ``record_mac_observation`` (#5957);
@@ -55,7 +60,10 @@ async def record_mac_history(
             VALUES (gen_random_uuid(), :ip_id, CAST(:mac AS macaddr), now(), now(),
                     :classification, :source, :is_randomized)
             ON CONFLICT (ip_address_id, mac_address)
-            DO UPDATE SET last_seen = now(), source = EXCLUDED.source,
+            DO UPDATE SET last_seen = now(),
+                          source = CASE
+                              WHEN NOT :observed AND ip_mac_history.source = ANY(:sightings)
+                              THEN ip_mac_history.source ELSE EXCLUDED.source END,
                           is_randomized = EXCLUDED.is_randomized
             """),
         {
@@ -63,6 +71,8 @@ async def record_mac_history(
             "mac": mac_address,
             "classification": classification,
             "source": source,
+            "observed": source in OBSERVED_SOURCES,
+            "sightings": sorted(OBSERVED_SOURCES),
             "is_randomized": is_locally_administered(mac_address),
         },
     )

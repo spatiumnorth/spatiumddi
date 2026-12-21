@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+
 import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -55,14 +57,14 @@ async def test_reservation_mirror_reads_as_dhcp_static(db_session: AsyncSession)
     assert row is not None
     assert (await _hist(db_session, row)).source == "dhcp_static"
 
-    # A later observation takes the row over, and a later write takes it back.
+    # A later observation takes the row over, and a later write leaves it so.
     await record_mac_observation(db_session, row.id, str(st.mac_address), source="snmp")
     hist = await _hist(db_session, row)
     await db_session.refresh(hist)
     assert hist.source == "snmp"
     await upsert_ipam_for_static(db_session, scope, st, action="update")
     await db_session.refresh(hist)
-    assert hist.source == "dhcp_static"
+    assert hist.source == "snmp"
 
 
 @pytest.mark.asyncio
@@ -75,3 +77,38 @@ async def test_an_edit_is_not_a_presence_sighting(db_session: AsyncSession) -> N
 
     ((result, _, _),) = await lookup_presence(db_session, User(is_superadmin=True), [GLOBAL_MAC])
     assert result.last_seen_at is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source, method, signal",
+    [("sweep", "arp", "ping"), ("l2_sniff", "l2_sniff", "arp"), ("sweep", "nmap", "ping")],
+)
+async def test_a_save_does_not_hide_a_real_sighting(
+    client: AsyncClient, db_session: AsyncSession, source: str, method: str, signal: str
+) -> None:
+    """The address's own stamp says ``l2_sniff`` after a sniff and ``nmap`` after
+    a later scan; presence reads neither, so only the history row vouches."""
+    headers = {"Authorization": f"Bearer {await _superadmin_token(db_session)}"}
+    ip = await _ip(db_session)
+    ip.mac_address = GLOBAL_MAC
+    ip.last_seen_at = datetime.now(UTC)
+    ip.last_seen_method = method
+    await db_session.flush()
+    await record_mac_observation(db_session, ip.id, GLOBAL_MAC, source=source)
+    ip_id = ip.id
+    await db_session.commit()
+
+    # A save that does not touch the MAC.
+    r = await client.put(
+        f"/api/v1/ipam/addresses/{ip_id}", headers=headers, json={"description": "x"}
+    )
+    assert r.status_code == 200, r.text
+
+    ((result, _, _),) = await lookup_presence(db_session, User(is_superadmin=True), [GLOBAL_MAC])
+    assert result.last_seen_at is not None
+    assert result.source == signal
+    r = await client.get(
+        "/api/v1/new-devices/sightings", headers=headers, params={"classification": "known"}
+    )
+    assert [s["source"] for s in r.json()["items"]] == [source]

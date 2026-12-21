@@ -1384,7 +1384,7 @@ class IpMacHistory(UUIDPrimaryKeyMixin, Base):
     ``classification`` distinguishes a never-before-seen MAC (``new``) from one
     the operator has acknowledged (``acknowledged``) or that is part of the
     known fleet / allowlist (``known``). ``source`` records which path last
-    touched it; ``is_randomized`` flags a locally-administered
+    saw it, or wrote it if none has; ``is_randomized`` flags a locally-administered
     (privacy-randomised) MAC so the ``new_mac_seen`` alert can skip it by
     default and avoid a reconnection storm.
     """
@@ -1414,7 +1414,7 @@ class IpMacHistory(UUIDPrimaryKeyMixin, Base):
         String(16), nullable=False, server_default=sa_text("'new'")
     )
     # sweep | snmp | dhcp_lease | l2_sniff (observations), ipam | dhcp_static |
-    # unifi | proxmox (writes, #5966) — which path last touched it
+    # unifi | proxmox (writes, #5966) — a write never replaces an observation
     source: Mapped[str] = mapped_column(
         String(16), nullable=False, server_default=sa_text("'sweep'")
     )

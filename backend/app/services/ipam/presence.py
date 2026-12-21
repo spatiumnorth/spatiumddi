@@ -16,8 +16,8 @@ lifetime after the device leaves. ``present`` is true only when the MAC has an
   sightings (``l2_sniff`` -> ``arp``, ``sweep`` -> ``ping``).
 
 ``manual`` stamps are an operator's edit, not activity, and are ignored. So are
-``ip_mac_history`` rows last written by an ``ipam`` edit, a ``dhcp_static``
-reservation or the ``unifi`` / ``proxmox`` mirrors.
+``ip_mac_history`` rows no path has seen on the network, only written: an
+``ipam`` edit, a ``dhcp_static`` reservation or the ``unifi`` / ``proxmox`` mirrors.
 
 **Permission scoping (non-negotiable #3).** Every row is attributed to a
 subnet and only counted if the caller may ``read`` that subnet; a lease with
