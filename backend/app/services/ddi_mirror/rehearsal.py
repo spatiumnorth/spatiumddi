@@ -84,7 +84,15 @@ async def _ip_rows(db: AsyncSession, ips: list[str]) -> dict[str, list[IPAddress
     out: dict[str, list[IPAddress]] = {}
     for chunk in _chunks(sorted(set(ips))):
         rows = (
-            (await db.execute(select(IPAddress).where(func.host(IPAddress.address).in_(chunk))))
+            (
+                await db.execute(
+                    # ip_address has no deleted_at: join its subnet so the soft-delete
+                    # filter drops addresses whose subnet is in Trash (#5802).
+                    select(IPAddress)
+                    .join(Subnet, Subnet.id == IPAddress.subnet_id)
+                    .where(func.host(IPAddress.address).in_(chunk))
+                )
+            )
             .scalars()
             .all()
         )

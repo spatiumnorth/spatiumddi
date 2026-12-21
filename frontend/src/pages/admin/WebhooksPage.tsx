@@ -61,13 +61,17 @@ const inputCls =
 export function SubscriptionEditor({
   existing,
   eventTypeVocab,
+  eventTypeVocabError,
   onClose,
 }: {
   existing: WebhookSubscription | null;
   eventTypeVocab: string[];
+  /** The vocabulary read's error: a list never read is not "0 of 0" (#5654). */
+  eventTypeVocabError?: unknown;
   onClose: () => void;
 }) {
   const qc = useQueryClient();
+  const vocabUnread = eventTypeVocab.length === 0 && !!eventTypeVocabError;
   const [name, setName] = useState(existing?.name ?? "");
   const [description, setDescription] = useState(existing?.description ?? "");
   const [enabled, setEnabled] = useState(existing?.enabled ?? true);
@@ -353,8 +357,14 @@ export function SubscriptionEditor({
         <div className="rounded-md border p-3">
           <div className="mb-2 flex items-center justify-between">
             <span className="text-xs font-medium text-muted-foreground">
-              Event types ({eventTypes.length} of {eventTypeVocab.length}{" "}
-              selected · empty = all)
+              {vocabUnread ? (
+                "Event types"
+              ) : (
+                <>
+                  Event types ({eventTypes.length} of {eventTypeVocab.length}{" "}
+                  selected · empty = all)
+                </>
+              )}
             </span>
             <input
               className="rounded border bg-background px-2 py-0.5 text-xs"
@@ -363,6 +373,17 @@ export function SubscriptionEditor({
               placeholder="Filter…"
             />
           </div>
+          {vocabUnread && (
+            <p role="alert" className="text-xs">
+              <ListReadError
+                error={eventTypeVocabError}
+                what="the event types"
+              />
+              {!existing &&
+                eventTypes.length === 0 &&
+                " Saving now would subscribe to every event, so Create is held."}
+            </p>
+          )}
           <div className="grid grid-cols-2 gap-x-3 gap-y-1 max-h-60 overflow-y-auto sm:grid-cols-3">
             {filteredVocab.map((t) => {
               const checked = eventTypes.includes(t);
@@ -483,7 +504,11 @@ export function SubscriptionEditor({
           <button
             type="button"
             disabled={
-              !name.trim() || !url.trim() || mustEnterHeaders || mut.isPending
+              !name.trim() ||
+              !url.trim() ||
+              mustEnterHeaders ||
+              mut.isPending ||
+              (vocabUnread && !existing && eventTypes.length === 0)
             }
             onClick={() => mut.mutate()}
             className="rounded-md bg-primary px-3 py-1.5 text-sm font-medium text-primary-foreground hover:opacity-90 disabled:opacity-50"
@@ -567,10 +592,12 @@ function RotatedSecretModal({
 function EditSubscription({
   row,
   eventTypeVocab,
+  eventTypeVocabError,
   onClose,
 }: {
   row: WebhookSubscription;
   eventTypeVocab: string[];
+  eventTypeVocabError?: unknown;
   onClose: () => void;
 }) {
   const qc = useQueryClient();
@@ -591,6 +618,7 @@ function EditSubscription({
     <SubscriptionEditor
       existing={fresh.row}
       eventTypeVocab={eventTypeVocab}
+      eventTypeVocabError={eventTypeVocabError}
       onClose={onClose}
     />
   );
@@ -765,7 +793,7 @@ export function WebhooksPage() {
     queryKey: ["webhooks"],
     queryFn: webhooksApi.list,
   });
-  const { data: vocab = [] } = useQuery({
+  const { data: vocab = [], error: vocabError } = useQuery({
     queryKey: ["webhook-event-types"],
     queryFn: webhooksApi.listEventTypes,
     staleTime: 5 * 60_000,
@@ -1002,6 +1030,7 @@ export function WebhooksPage() {
         <SubscriptionEditor
           existing={null}
           eventTypeVocab={vocab}
+          eventTypeVocabError={vocabError}
           onClose={() => setShowCreate(false)}
         />
       )}
@@ -1009,6 +1038,7 @@ export function WebhooksPage() {
         <EditSubscription
           row={editing}
           eventTypeVocab={vocab}
+          eventTypeVocabError={vocabError}
           onClose={() => setEditing(null)}
         />
       )}

@@ -46,6 +46,7 @@ from app.core.agent_wake import HOSTCONFIG_ALL, publish_wake
 from app.core.config_text import has_control_chars
 from app.core.permissions import user_has_permission
 from app.core.request_meta import get_trusted_client_ip
+from app.core.update_nulls import resolve_update_changes
 from app.models.appliance import APPLIANCE_STATE_APPROVED, Appliance
 from app.models.audit import AuditLog
 from app.models.firewall import (
@@ -470,7 +471,9 @@ async def update_policy(
 ) -> FirewallPolicy:
     _require_admin(current_user)
     p = await _get_policy(db, policy_id)
-    payload = body.model_dump(exclude_unset=True)
+    payload = resolve_update_changes(
+        body, clearable={"description"}, non_nullable={"name", "enabled", "priority"}
+    )
     if p.is_builtin:
         offending = sorted(set(payload) - _BUILTIN_MUTABLE_FIELDS)
         if offending:
@@ -696,7 +699,11 @@ async def update_alias(
     a = await db.get(FirewallAlias, alias_id)
     if a is None:
         raise HTTPException(status_code=404, detail="Alias not found")
-    payload = body.model_dump(exclude_unset=True)
+    payload = resolve_update_changes(
+        body,
+        clearable={"description"},
+        non_nullable={"port_members", "v4_members", "v6_members"},
+    )
     # Re-validate CIDR family-split on member edits via AliasCreate's validator.
     if any(k in payload for k in ("v4_members", "v6_members", "port_members")):
         AliasCreate(

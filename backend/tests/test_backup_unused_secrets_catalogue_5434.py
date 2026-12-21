@@ -81,3 +81,23 @@ async def test_auth_none_edit_drops_credential_without_asking(
     await db_session.refresh(t)
     assert t.config["auth"] == "none"
     assert not t.config.get("credential")
+
+
+# #5830: git's unused secret follows the URL's kind, so the catalogue carries it.
+
+
+def test_git_catalogue_lists_secret_unused_per_url_kind() -> None:
+    kinds = {k["kind"]: k for k in list_destination_kinds()}
+    assert kinds["git"]["unused_secrets_by_url_kind"] == [
+        {"url_kind": "https", "secrets": ["ssh_private_key"]},
+        {"url_kind": "ssh", "secrets": ["token"]},
+    ]
+
+
+def test_catalogue_url_kind_rules_match_unused_secret_fields() -> None:
+    urls = {"https": "https://h/r.git", "ssh": "git@h:r.git"}
+    for meta in list_destination_kinds():
+        driver = DESTINATIONS[meta["kind"]]
+        for rule in meta["unused_secrets_by_url_kind"]:
+            got = driver.unused_secret_fields({"url": urls[rule["url_kind"]]})
+            assert set(rule["secrets"]) <= got

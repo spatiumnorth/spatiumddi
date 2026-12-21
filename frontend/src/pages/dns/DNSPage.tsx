@@ -9017,7 +9017,7 @@ export function TSIGKeysTab({ group }: { group: DNSServerGroup }) {
       {confirmDelete && (
         <ConfirmDestroyModal
           title="Delete TSIG Key"
-          description={`Permanently delete "${confirmDelete.name}"? A key that an ACL, a view, a server option or a zone (allow-query, allow-transfer, also-notify) still cites cannot be deleted: the server refuses, names what cites it, and the key stays until those references are removed. Dynamic-update grants for the key are removed with it.`}
+          description={`Permanently delete "${confirmDelete.name}"? A key that an ACL, a view, a server option or a zone (allow-query, allow-transfer, also-notify, or a secondary zone's per-primary key) still cites cannot be deleted: the server refuses, names what cites it, and the key stays until those references are removed. Dynamic-update grants for the key are removed with it.`}
           error={deleteError}
           checkLabel={`I understand "${confirmDelete.name}" will be deleted from every BIND9 server in this group on the next config push.`}
           onConfirm={() => {

@@ -25,7 +25,11 @@ from app.api.v1.dhcp._audit import write_audit
 from app.api.v1.dhcp._mac import canonicalize_mac
 from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.permissions import require_resource_permission
+<<<<<<< HEAD
 from app.core.update_nulls import audit_diff, snapshot
+=======
+from app.core.update_nulls import changed_keys, resolve_update_changes, snapshot
+>>>>>>> origin/release/1.1.2
 from app.models.dhcp import DHCPMACBlock, DHCPServerGroup
 from app.models.ipam import IPAddress, Subnet
 from app.services.oui import bulk_lookup_vendors, normalize_mac_key
@@ -258,10 +262,16 @@ async def update_mac_block(
     if block is None:
         raise HTTPException(status_code=404, detail="MAC block not found")
 
-    changes = body.model_dump(exclude_unset=True)
-    if changes.get("reason") is None:
-        changes.pop("reason", None)  # NOT NULL column: null means "leave it"
-    elif changes["reason"] not in _VALID_REASONS and changes["reason"] != block.reason:
+    # ``reason`` is NOT NULL but a null for it means "leave it" (kept since
+    # before #5741), so it is in neither set and the helper drops it.
+    changes = resolve_update_changes(
+        body, clearable={"expires_at"}, non_nullable={"description", "enabled"}
+    )
+    if (
+        "reason" in changes
+        and changes["reason"] not in _VALID_REASONS
+        and changes["reason"] != block.reason
+    ):
         raise HTTPException(
             status_code=422,
             detail="reason must be one of rogue, lost_stolen, quarantine, policy or other "
@@ -279,7 +289,13 @@ async def update_mac_block(
         resource_type="dhcp_mac_block",
         resource_id=str(block.id),
         resource_display=str(block.mac_address),
+<<<<<<< HEAD
         **audit_diff(before, changes),
+=======
+        changed_fields=changed_keys(before, changes),
+        # The resolved changes, not the raw body: a null ``reason`` is dropped.
+        new_value=body.model_dump(mode="json", exclude_unset=True, include=set(changes)),
+>>>>>>> origin/release/1.1.2
     )
     collect_wake(dhcp_group_channel(block.group_id))
     await db.commit()

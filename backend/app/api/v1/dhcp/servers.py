@@ -287,6 +287,9 @@ class ServerResponse(BaseModel):
     daemon_status: str | None = None
     daemon_reason: str | None = None
     daemon_status_since: datetime | None = None
+    # #5704 — the agent's DISCOVER watch: running | off | failed; NULL = never
+    # reported (older agent, or an agentless driver that cannot watch).
+    discover_watch_state: str | None = None
     # Derived, never stored: ``daemon_state.is_not_serving``, the one reading
     # of the three fields above that the ``agent_daemon_degraded`` rule, the
     # server chip, the detail banner and the dashboard all share. ``true`` —
@@ -388,6 +391,7 @@ class ServerResponse(BaseModel):
             daemon_status=s.daemon_status,
             daemon_reason=s.daemon_reason,
             daemon_status_since=s.daemon_status_since,
+            discover_watch_state=s.discover_watch_state,
             daemon_not_serving=is_not_serving(s.daemon_status, s.daemon_reason),
             daemon_reported_by=daemon_reported_by(s.daemon_status, s.daemon_reason),
             **_duplicate_agent_fields(s),

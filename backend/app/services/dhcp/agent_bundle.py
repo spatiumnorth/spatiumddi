@@ -320,6 +320,12 @@ def wire_bundle(bundle: ConfigBundle) -> dict[str, Any]:
         # #3790 — incremental subnet apply permission + the HA ordering input.
         # Absent = reload everything.
         **({"incremental": bundle.incremental} if bundle.incremental else {}),
+        # #5704 — always sent: False tells an agent whose watch the control
+        # plane started to stop it; an absent key (older control plane) leaves
+        # the agent on its environment default. No RENDERER_REVISION bump: a
+        # stored pre-#5704 body lacks the key, which reads as False, right
+        # until the rule is enabled, and that write re-renders every bundle.
+        "discover_watch": bundle.discover_watch,
     }
 
 

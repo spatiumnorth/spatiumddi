@@ -907,6 +907,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [meta, images, sign-images, build-appliance-iso, publish-chart, sign-chart, export-openapi]
     permissions:
+      # gh release create / upload for the GitHub Release.
       contents: write
     outputs:
       make_latest: ${{ steps.latest.outputs.make_latest }}
@@ -1380,6 +1381,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [meta, release]
     permissions:
+      # Deletes old release assets (gh api -X DELETE) via scripts/prune-release-assets.sh.
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

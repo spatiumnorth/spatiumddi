@@ -274,6 +274,7 @@ from app.services.dns.server_move import (
     lock_server_row,
     move_server_to_group,
     powerdns_zone_type_refusal,
+    record_type_refusal,
     views_refusal,
     views_unsupported_message,
 )
@@ -308,6 +309,7 @@ from app.services.dns.tsig import (
     normalize_tsig_name,
     rotate_group_tsig_key,
     tsig_secret_problem,
+    zone_master_key_names,
 )
 from app.services.dns.tsig_algorithms import key_refusal as tsig_key_refusal
 from app.services.dns.view_collisions import RenderGuard
@@ -942,6 +944,31 @@ async def _scope_warnings_by_group(
     One query for every group, like :func:`_drivers_by_group`.
     """
     out = await technitium_api_scope.scope_warnings_by_group(db, group_ids)
+    # #5904 — ALIAS / LUA records (#5827) held by a group whose agent-managed
+    # servers cannot serve them: refused at every door now, but an agent that
+    # registers with another engine lands here, and this is where it shows.
+    typed = [gid for gid in group_ids if drivers.get(gid)]
+    if typed:
+        rt_rows = (
+            await db.execute(
+                select(DNSZone.group_id, DNSRecord.record_type)
+                .join(DNSRecord, DNSRecord.zone_id == DNSZone.id)
+                .where(
+                    DNSZone.group_id.in_(typed),
+                    DNSZone.deleted_at.is_(None),
+                    DNSRecord.deleted_at.is_(None),
+                    DNSRecord.record_type.in_(sorted(DRIVER_GATED_RECORD_TYPES)),
+                )
+                .distinct()
+            )
+        ).all()
+        held: dict[uuid.UUID, list[str]] = {}
+        for gid, rtype in rt_rows:
+            held.setdefault(gid, []).append(rtype)
+        for gid, rtypes in held.items():
+            rt_msg = record_type_refusal(drivers.get(gid) or [], rtypes)
+            if rt_msg:
+                out.setdefault(gid, []).append(rt_msg[0].upper() + rt_msg[1:])
     unable = [gid for gid in group_ids if views_refusal(drivers.get(gid) or [])]
     if not unable:
         return out
@@ -2715,6 +2742,37 @@ def _enforce_bind_check_names(
     )
     if err is not None:
         raise HTTPException(status_code=422, detail=err)
+
+
+def _enforce_bind_check_names_on_edit(
+    record_type: str,
+    zone_name: str,
+    *,
+    before_name: str | None,
+    after_name: str | None,
+    before_value: str | None,
+    after_value: str | None,
+) -> None:
+    """Apply check-names to an edit, judging only what the edit changes (#1378).
+
+    Shared by the immediate edit and the scheduled edit (#5762) so the two
+    cannot drift: the owner is checked when the name changes, the target when
+    the value changes, and an unrelated edit (a TTL) re-judges neither.
+    """
+    name_changed = (after_name or "").lower() != (before_name or "").lower()
+    value_changed = (after_value or "").strip() != (before_value or "").strip()
+    if not (name_changed or value_changed):
+        return
+    name = after_name or ""
+    fqdn = f"{name}.{zone_name}" if name != "@" else zone_name
+    _enforce_bind_check_names(
+        record_type,
+        fqdn,
+        after_value or "",
+        zone_name,
+        check_owner=name_changed,
+        check_target=value_changed,
+    )
 
 
 # ── Server Group endpoints ──────────────────────────────────────────────────
@@ -6266,7 +6324,8 @@ async def _assert_tsig_key_is_unreferenced(
 
     ``key <name>`` appears in ACL entries, view match lists, the group's
     address-match options / ``also_notify`` and zone ``allow_*`` /
-    ``also_notify``. Removing the name leaves an undefined symbol:
+    ``also_notify``; a secondary zone's per-primary ``master_options`` names
+    one too (#5685). Removing the name leaves an undefined symbol:
     ``named-checkconf`` fails and the agent declines the whole bundle, so the
     group stops converging. Dynamic-update grants are not listed here — they
     hold a foreign key, not a name, and a delete reports them separately.
@@ -6318,6 +6377,11 @@ async def _assert_tsig_key_is_unreferenced(
                 in_trash = z.deleted_at is not None
                 trashed_zone = trashed_zone or in_trash
                 cited.append(f"zone '{z.name}' {f}" + (" in the Trash" if in_trash else ""))
+        # A secondary / stub zone's per-primary TSIG key is held by name (#5685).
+        if any(normalize_tsig_name(n) == norm for n in zone_master_key_names(z.master_options)):
+            in_trash = z.deleted_at is not None
+            trashed_zone = trashed_zone or in_trash
+            cited.append(f"zone '{z.name}' master_options" + (" in the Trash" if in_trash else ""))
     if not cited:
         return
     raise HTTPException(
@@ -12117,15 +12181,14 @@ async def update_record(
     # check-names (validate-on-write, as above), so resubmitting a row's own
     # name or value with a TTL edit does not re-judge a row that predates it.
     name_changed = (record.name or "").lower() != (before_name or "").lower()
-    value_changed = (record.value or "").strip() != (before_value or "").strip()
-    if zone is not None and (name_changed or value_changed):
-        _enforce_bind_check_names(
+    if zone is not None:
+        _enforce_bind_check_names_on_edit(
             record.record_type,
-            record.fqdn,
-            record.value,
             zone.name,
-            check_owner=name_changed,
-            check_target=value_changed,
+            before_name=before_name,
+            after_name=record.name,
+            before_value=before_value,
+            after_value=record.value,
         )
     # #1230 — an edit must not turn this row into a twin of another. Only
     # checked when a field that makes up the record's identity changed, so a
@@ -12472,6 +12535,16 @@ async def _validate_scheduled_update(
         await _check_driver_refusals(
             [(record.record_type, payload.get("value"), payload.get("ttl"))], group_id, db
         )
+    if {"priority", "weight", "port"} & set(payload):
+        # #5762 — the same per-type check the immediate edit runs, on the
+        # merged fields. Only when one is named, so an unrelated change does
+        # not re-judge a row that predates the rule. The payload stays as sent.
+        _normalize_record_struct_fields(
+            record.record_type,
+            payload.get("priority", record.priority),
+            payload.get("weight", record.weight),
+            payload.get("port", record.port),
+        )
     if "value" in payload:
         _validate_address_record_value(
             record.record_type,
@@ -12481,6 +12554,16 @@ async def _validate_scheduled_update(
             port=payload.get("port", record.port),
             origin=zone.name,
         )
+    # #1378 — BIND's check-names, as the immediate edit and a scheduled create
+    # apply it, on the record's name and value with the payload's over them.
+    _enforce_bind_check_names_on_edit(
+        record.record_type,
+        zone.name,
+        before_name=record.name,
+        after_name=payload.get("name", record.name),
+        before_value=record.value,
+        after_value=payload.get("value", record.value),
+    )
     return payload
 
 
@@ -12609,11 +12692,12 @@ async def list_scheduled_changes(
     ),
     action: str | None = Query(None, description="create | update | delete"),
     record_id: uuid.UUID | None = Query(None, description="changes aimed at one record"),
+    newest_first: bool = Query(False, description="latest scheduled time first (default: soonest)"),
     page: int = Query(1, ge=1, le=MAX_PAGE),
     page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
 ) -> Page[ScheduledChangeResponse]:
-    """A zone's scheduled changes, soonest first: pending, running and finished
-    alike; filter by ``state``."""
+    """A zone's scheduled changes, soonest first (``newest_first`` reverses it):
+    pending, running and finished alike; filter by ``state``."""
     await _require_zone(group_id, zone_id, db, current_user)
     if state is not None and state not in SCHEDULED_CHANGE_STATES:
         raise HTTPException(
@@ -12630,7 +12714,15 @@ async def list_scheduled_changes(
         stmt = stmt.where(DNSScheduledChange.action == action)
     if record_id:
         stmt = stmt.where(DNSScheduledChange.record_id == record_id)
-    stmt = stmt.order_by(DNSScheduledChange.scheduled_at)
+    # id breaks ties on the time, so a page boundary never repeats or skips a row.
+    order = DNSScheduledChange.scheduled_at
+    stmt = stmt.order_by(
+        *(
+            (order.desc(), DNSScheduledChange.id.desc())
+            if newest_first
+            else (order, DNSScheduledChange.id)
+        )
+    )
     rows, total = await paginate(db, stmt, page=page, page_size=page_size)
     return Page[ScheduledChangeResponse](
         items=[ScheduledChangeResponse.model_validate(r) for r in rows],

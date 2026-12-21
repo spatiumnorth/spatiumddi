@@ -492,7 +492,7 @@ def _log_backup_section_catalog_gap() -> None:
             assert_catalog_covers_models,
         )
 
-        missing = assert_catalog_covers_models({t.name for t in Base.metadata.sorted_tables})
+        missing = assert_catalog_covers_models({t.name for t in Base.metadata.tables.values()})
         if missing:
             logger.warning(
                 "backup_section_catalog_incomplete",
