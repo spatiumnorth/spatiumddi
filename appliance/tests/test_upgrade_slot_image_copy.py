@@ -255,6 +255,9 @@ def switch_rig(rig: Rig, monkeypatch) -> Rig:
     monkeypatch.setattr(rig.mod, "detect_active_inactive", lambda: (dict(ACTIVE), dict(INACTIVE)))
     monkeypatch.setattr(rig.mod, "_sync_mirror_esp", lambda: None)
     monkeypatch.setattr(rig.mod, "_read_grubenv_default", lambda: "slot_a")
+    # #5713: the ESP is "mounted" and the write is trusted; the guard has its own tests.
+    monkeypatch.setattr(rig.mod, "_esp_mounted", lambda: True)
+    monkeypatch.setattr(rig.mod, "_verify_grubenv", lambda key, want: None)
     # The target slot's release file (#1026 arch check): same arch as the host.
     monkeypatch.setattr(rig.mod, "host_architecture", lambda: "amd64")
     rig.target_release = {"APPLIANCE_VERSION": "2026.10.02-1", "APPLIANCE_ARCH": "amd64"}
