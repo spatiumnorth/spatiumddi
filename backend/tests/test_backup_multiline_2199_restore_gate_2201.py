@@ -102,6 +102,7 @@ def test_every_field_whose_value_is_lines_is_multiline() -> None:
         ("gcs", "service_account_json"),
         ("git", "ssh_private_key"),
         ("git", "known_hosts"),
+        ("git", "ca_bundle"),
     }
 
 
