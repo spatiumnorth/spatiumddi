@@ -24,12 +24,18 @@ def _role_rules() -> list[dict]:
     return role["rules"]
 
 
+# #5631: rollout-history objects, granted for the agent-key prune only.
+_HISTORY = {"replicasets", "controllerrevisions"}
+
+
 def _apps_workload_verbs() -> dict[str, set[str]]:
     out: dict[str, set[str]] = {}
     for r in _role_rules():
         if r.get("apiGroups") != ["apps"] or r.get("resourceNames"):
             continue
         for res in r["resources"]:
+            if res in _HISTORY:
+                continue
             out.setdefault(res, set()).update(r["verbs"])
     return out
 
@@ -45,5 +51,21 @@ def test_workloads_get_list_patch_and_nothing_more() -> None:
 def test_no_other_apps_group_grant_in_the_namespace_role() -> None:
     for r in _role_rules():
         if "apps" in r.get("apiGroups", []):
+            if set(r["resources"]) <= _HISTORY:
+                continue
             assert set(r["resources"]) <= {"deployments", "statefulsets", "daemonsets"}
             assert not set(r["verbs"]) & {"create", "update", "delete", "deletecollection", "*"}
+
+
+def test_history_prune_grant_is_list_and_delete_only() -> None:
+    """#5631: replicasets / controllerrevisions get exactly list + delete."""
+    verbs: dict[str, set[str]] = {}
+    for r in _role_rules():
+        if r.get("apiGroups") == ["apps"]:
+            for res in r["resources"]:
+                if res in _HISTORY:
+                    verbs.setdefault(res, set()).update(r["verbs"])
+    assert verbs == {
+        "replicasets": {"list", "delete"},
+        "controllerrevisions": {"list", "delete"},
+    }

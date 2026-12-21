@@ -89,6 +89,9 @@ spec:
               containerPort: 8000
           env:
             {{- include "spatiumddi.commonEnv" . | nindent 12 }}
+            {{- with (include "spatiumddi.lgAgentKeyEnv" .) }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- include "spatiumddi.sharedEnv" . | nindent 12 }}
             {{- include "spatiumddi.slotImageMirrorClientEnv" . | nindent 12 }}
             {{- if $kubeletCA.enabled }}
@@ -164,7 +167,7 @@ spec:
             failureThreshold: {{ .failureThreshold }}
           {{- end }}
           # Readiness — "can actually serve traffic". /health/ready
-          # checks DB + Redis connectivity, so an api pod that can't
+          # checks DB + schema (Redis is reported, not gated, #5634), so an api pod that can't
           # reach its dependencies is taken out of the LB rotation
           # instead of returning 5xx to clients. Its timeoutSeconds must
           # exceed the handler's own bounded worst case (4 s db + 4 s

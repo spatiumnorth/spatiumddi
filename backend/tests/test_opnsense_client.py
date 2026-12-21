@@ -637,6 +637,48 @@ async def test_vlans_parsed_from_nested_shape() -> None:
     assert vlans[0].description == "IoT"
 
 
+_VLAN_PATH = "/api/interfaces/vlan_settings/get"
+_VLAN_ROW = {"vlanif": "vlan0.20", "if": "igb1", "tag": "20", "descr": "IoT"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        ({"vlan": {"vlan": {}}}, 0),
+        # OPNsense 26.7 with no VLANs defined (#5575).
+        ({"vlan": {"vlan": []}}, 0),
+        ({"vlan": {"vlan": [_VLAN_ROW]}}, 1),
+        ({"vlan": {"vlan": {"u1": _VLAN_ROW}}}, 1),
+    ],
+)
+async def test_vlans_empty_and_list_shapes(body: Any, expected: int) -> None:
+    client = _client_with_handler(_routes({_VLAN_PATH: body}))
+    vlans = await _run(client, "list_vlans")
+    assert len(vlans) == expected
+    if expected:
+        assert (vlans[0].device, vlans[0].parent, vlans[0].tag) == ("vlan0.20", "igb1", 20)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"vlan": None},
+        {"vlan": {}},
+        {"vlan": {"vlan": None}},
+        {"vlan": {"vlan": "x"}},
+        {"vlan": {"vlan": 5}},
+        "x",
+    ],
+)
+async def test_vlans_degraded_envelope_still_raises(body: Any) -> None:
+    client = _client_with_handler(_routes({_VLAN_PATH: body}))
+    with pytest.raises(OPNsenseClientError):
+        await _run(client, "list_vlans")
+
+
 @pytest.mark.asyncio
 async def test_arp_parsed_from_bare_list() -> None:
     client = _client_with_handler(
@@ -803,3 +845,79 @@ async def test_kea_missing_state_is_unknown() -> None:
     )
     result = await _run(client, "list_leases")
     assert result.leases[0].state == "unknown"
+
+
+# ── #5678 — OPNsense 26.7 carries the prefix inside ipaddr ────────────
+
+# 26.7 overview/export: no subnetbits, ``ipaddr`` is "addr/prefix".
+_OVERVIEW_EXPORT_26_7 = [
+    {
+        "identifier": "lan",
+        "description": "LAN",
+        "device": "igc0",
+        "enabled": True,
+        "link_type": "static",
+        "ipv4": [{"ipaddr": "10.251.0.1/24"}],
+        "ipv6": [{"ipaddr": "2001:db8:1::1/64"}],
+    },
+]
+
+
+def test_overview_26_7_prefix_inside_ipaddr_5678() -> None:
+    ifaces = _interfaces_from_overview(_OVERVIEW_EXPORT_26_7)
+    got = {(i.cidr, i.address) for i in ifaces}
+    # The recorded address is the bare host, never "10.251.0.1/24".
+    assert got == {
+        ("10.251.0.0/24", "10.251.0.1"),
+        ("2001:db8:1::/64", "2001:db8:1::1"),
+    }
+
+
+def test_ifconfig_fallback_prefix_inside_ipaddr_5678() -> None:
+    ifaces = _interfaces_from_ifconfig(
+        {"igc0": {"device": "igc0", "ipv4": [{"ipaddr": "10.251.0.1/24"}]}}
+    )
+    assert [(i.cidr, i.address) for i in ifaces] == [("10.251.0.0/24", "10.251.0.1")]
+
+
+def test_subnetbits_wins_over_embedded_prefix_5678() -> None:
+    ifaces = _interfaces_from_overview(
+        [
+            {
+                "identifier": "lan",
+                "device": "igc0",
+                "ipv4": [{"ipaddr": "10.0.0.1/16", "subnetbits": 24}],
+            }
+        ]
+    )
+    assert [(i.cidr, i.address) for i in ifaces] == [("10.0.0.0/24", "10.0.0.1")]
+
+
+def test_empty_subnetbits_falls_back_to_embedded_prefix_5678() -> None:
+    ifaces = _interfaces_from_overview(
+        [
+            {
+                "identifier": "lan",
+                "device": "igc0",
+                "ipv4": [{"ipaddr": "10.0.0.1/24", "subnetbits": ""}],
+            }
+        ]
+    )
+    assert [(i.cidr, i.address) for i in ifaces] == [("10.0.0.0/24", "10.0.0.1")]
+
+
+@pytest.mark.parametrize("bad", ["10.0.0.1/", "10.0.0.1/abc", "10.0.0.1/33", "garbage/24", "/24"])
+def test_malformed_embedded_prefix_is_skipped_5678(bad: str) -> None:
+    rows = [
+        {"identifier": "lan", "device": "igc0", "ipv4": [{"ipaddr": bad}]},
+        {"identifier": "opt1", "device": "igc1", "ipv4": [{"ipaddr": "10.1.0.1/24"}]},
+    ]
+    ifaces = _interfaces_from_overview(rows)
+    # Bad entry skipped; the good interface still mirrors. The container
+    # was seen, so the #797 guard does not fire.
+    assert [i.cidr for i in ifaces] == ["10.1.0.0/24"]
+
+
+def test_797_guard_still_raises_without_address_container_5678() -> None:
+    with pytest.raises(OPNsenseClientError):
+        _interfaces_from_overview([{"identifier": "lan", "device": "igc0"}])

@@ -37,7 +37,10 @@ def _render(tmp_path: Path, views: list[dict], **opts: object) -> str:
             "pending_ops": [],
         }
     )
-    return (tmp_path / "rendered.new" / "named.conf").read_text()
+    conf = (tmp_path / "rendered.new" / "named.conf").read_text()
+    # #5596 — the health zone's file path carries the tmp dir (this test's
+    # name); it is not what these assertions are about.
+    return re.sub(r".*health\.spatium\.invalid.*\n", "", conf)
 
 
 def _block(conf: str, name: str) -> str:

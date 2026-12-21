@@ -371,6 +371,19 @@ re-sending the whole body. An agent of an older release never short-circuits
 on an unchanged ETag (it saves, compares `structural_etag`, drains the ops);
 one of this release does, as below.
 
+*Acknowledgements keep pace ([#5366](https://github.com/spatiumnorth/spatiumddi/issues/5366), [#5367](https://github.com/spatiumnorth/spatiumddi/issues/5367)).*
+Acks ride the heartbeat, so a fast agent can apply ops faster than it can
+acknowledge them. The control plane therefore ships no more than
+`DNS_AGENT_MAX_IN_FLIGHT` (20,000) unacknowledged ops per server and wakes the
+poll when a heartbeat's acks free room. A heartbeat resets at most 2,000
+ops that were never acknowledged for 5 minutes; the rest follow on the next
+one. The agent sends a heartbeat early once 1,000 acks are queued, queues an
+op's ack once, gives a heartbeat that carries acks 45 s, and halves its ack
+batch (down to 250) after a timeout, since the control plane commits a
+heartbeat the agent gave up on. A resent ack is a no-op. No wire format
+changed: an older agent only drains at its own ack rate, and an older control
+plane simply ships without the cap.
+
 *Draining a long queue ([#5025](https://github.com/spatiumnorth/spatiumddi/issues/5025)).*
 Re-sending, re-parsing and re-saving the body for every 5,000-op page was most
 of the time a bulk load took to drain (250 MB per page at 1M devices, and the
@@ -859,7 +872,7 @@ heartbeat body is strict and an agent can be upgraded before its control plane.
 - Control plane marks `DNSServer.status = unreachable` if no heartbeat for **3 × heartbeat_interval** (90 s default).
 - UI: the existing server-group view shows colored status dots; a new "Last seen" column uses `last_health_check_at`.
 - A Celery beat job `dns_agent_stale_sweep` runs every 60 s, flips statuses, emits an audit entry, and triggers notifications (Phase 4).
-- Metrics: no per-agent Prometheus series yet (planned in [#2146](https://github.com/spatiumnorth/spatiumddi/issues/2146)); the heartbeat age, config apply status and per-server zone serials are on the server row in the console and the API. The agent does not expose a scrape endpoint, which keeps it egress-only. See [OBSERVABILITY.md](../OBSERVABILITY.md#dns-agent-telemetry).
+- Metrics: the control plane emits a per-server up series and a config-apply series (`spatiumddi_dns_server_up`, `spatiumddi_dns_server_config_apply_ok`, labelled `server_id, server, group`; [#2146](https://github.com/spatiumnorth/spatiumddi/issues/2146)), but no config-lag, zone-serial or failed-op series; the heartbeat age, config apply status and per-server zone serials are on the server row in the console and the API. The agent does not expose a scrape endpoint, which keeps it egress-only. See [OBSERVABILITY.md](../OBSERVABILITY.md#dns-agent-telemetry).
 
 ---
 

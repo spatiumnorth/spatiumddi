@@ -33,3 +33,12 @@ def _reset_reauth_state() -> Iterator[None]:
     bootstrap._reset_reauth_state()
     yield
     bootstrap._reset_reauth_state()
+
+
+@pytest.fixture(autouse=True)
+def _short_ready_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#5596 — a test that applies through a real BIND9 driver has no named to
+    answer the health zone; do not make it wait out the production bound."""
+    from spatium_dns_agent import sync
+
+    monkeypatch.setattr(sync, "READY_WAIT_SECONDS", 0.2)

@@ -11,6 +11,11 @@
 > HA prototypes). Read those for the exhaustive option tables — this page
 > avoids duplicating them.
 
+> The chart is published as an OCI artifact at
+> `oci://ghcr.io/spatiumnorth/charts/spatiumddi` and listed on
+> [Artifact Hub](https://artifacthub.io/packages/search?repo=spatiumddi)
+> [![Artifact Hub](https://img.shields.io/endpoint?url=https://artifacthub.io/badge/repository/spatiumddi)](https://artifacthub.io/packages/search?repo=spatiumddi).
+
 > **Picking a deployment shape?** See
 > [`TOPOLOGIES.md`](TOPOLOGIES.md) for reference production topologies with
 > sizing notes (single VM through HA cloud + on-prem hybrid). For the
@@ -1230,12 +1235,38 @@ Set `postgresql.kind: cnpg` to render a CloudNativePG `Cluster` CR (a
 primary + streaming replicas with automatic failover) instead of the
 single-node StatefulSet.
 
-Replication is **asynchronous**: the `Cluster` sets no
+Replication is **asynchronous by default**: the `Cluster` sets no
 `postgresql.synchronous`, so a commit returns before a replica has it, and a
 failover can lose the last few commits (RPO > 0). That trades a small window
-of possible loss for write latency that does not depend on a replica. If you
-need zero data loss on failover, configure synchronous replication on the
-`Cluster` yourself and accept the latency.
+of possible loss for write latency that does not depend on a replica.
+
+For zero data loss on failover, opt in to synchronous replication with
+`postgresql.cnpg.synchronous.enabled: true` (it renders the `Cluster`'s
+`spec.postgresql.synchronous`; CNPG operator 1.25 or later, and the render
+fails with fewer than two instances). The trade-off is availability:
+
+- `dataDurability: required` (the default): every commit waits for `number`
+  replicas, and **writes block** while fewer than that many sync replicas are
+  available (for example a replica node is down and `number` equals the
+  replica count). Nothing is lost, but the API cannot write until a replica
+  returns or you turn the setting off.
+- `dataDurability: preferred`: the cluster drops to asynchronous replication
+  when no sync replica is available instead of blocking, so durability is not
+  guaranteed during that window.
+
+Every commit also pays a replica round-trip in either mode. `method` is `any`
+(quorum; default) or `first` (priority order); `number` is 1 to
+`instances - 1`.
+
+```yaml
+postgresql:
+  cnpg:
+    synchronous:
+      enabled: true
+      method: any
+      number: 1
+      dataDurability: required   # or preferred
+```
 
 ```yaml
 postgresql:
@@ -1265,7 +1296,7 @@ kubectl apply --server-side -f \
 
 > **Match the operator line to your cluster, not to this page.** CNPG
 > publishes a support matrix per minor: 1.30.x covers Kubernetes
-> 1.34-1.36, which is what the appliance ships (k3s v1.36.5+k3s1). On an
+> 1.34-1.36, which is what the appliance ships (k3s v1.36.7+k3s1). On an
 > older cluster, apply the CNPG line whose matrix includes your version
 > instead — a newer operator against an untested Kubernetes is the one
 > combination CNPG will not support.

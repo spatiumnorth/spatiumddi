@@ -526,7 +526,31 @@ def test_sync_versions_on_a_mirror_probes_the_inactive_array(
 # ══════════════════════════════════════════════════════════════════════
 
 
-def _console_detect(topology: dict, root_uuid: str):
+def _lsblk_json(topology: dict, columns: str) -> dict:
+    """What real lsblk -J prints for ``-o columns``: only the columns asked
+    for, and NO nesting unless NAME is one of them (util-linux 2.41.5: 0
+    entries with "children" without NAME, 5 with it — #5715)."""
+    cols = [c.lower() for c in columns.split(",")]
+
+    def walk(nodes: list, out: list) -> None:
+        for n in nodes:
+            row = {c: n.get(c) for c in cols}
+            kids = n.get("children") or []
+            if "name" in cols:
+                if kids:
+                    row["children"] = []
+                    walk(kids, row["children"])
+                out.append(row)
+            else:
+                out.append(row)
+                walk(kids, out)
+
+    flat: list = []
+    walk(topology["blockdevices"], flat)
+    return {"blockdevices": flat}
+
+
+def _console_detect(topology: dict, root_uuid: str, saved_entry: str = "slot_a"):
     console = BIN / "spatium-console"
     tree = ast.parse(console.read_text(encoding="utf-8"))
     names = {"detect_slot_info", "_slot_holding_uuid"}
@@ -534,8 +558,10 @@ def _console_detect(topology: dict, root_uuid: str):
 
     def fake_run(argv, **kw):
         if argv[0] == "lsblk":
-            return subprocess.CompletedProcess(argv, 0, json.dumps(topology), "")
-        return subprocess.CompletedProcess(argv, 0, "saved_entry=slot_a\n", "")
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps(_lsblk_json(topology, argv[argv.index("-o") + 1])), ""
+            )
+        return subprocess.CompletedProcess(argv, 0, f"saved_entry={saved_entry}\n", "")
 
     class FakePath:
         def __init__(self, p):
@@ -555,6 +581,22 @@ def _console_detect(topology: dict, root_uuid: str):
 
 def test_the_console_reads_the_booted_slot_on_a_mirror() -> None:
     assert _console_detect(MIRROR, ROOT_B_FS) == ("slot_b", "slot_a")
+
+
+def test_the_console_reads_slot_a_and_its_default_on_a_mirror() -> None:
+    assert _console_detect(MIRROR, ROOT_A_FS) == ("slot_a", "slot_a")
+    assert _console_detect(MIRROR, ROOT_A_FS, "slot_b") == ("slot_a", "slot_b")
+
+
+def test_the_console_reads_the_slot_with_var_on_a_second_disk() -> None:
+    topo = copy.deepcopy(SINGLE)
+    topo["blockdevices"].append({
+        "name": "sdb", "path": "/dev/sdb", "uuid": None, "partlabel": None,
+        "label": None, "parttype": None, "fstype": None,
+        "children": [{"name": "sdb1", "path": "/dev/sdb1", "uuid": "c0ffee00-0000-4000-8000-000000000000",
+                      "partlabel": "var", "label": "var", "parttype": None, "fstype": "ext4"}],
+    })
+    assert _console_detect(topo, SINGLE_B, "slot_b") == ("slot_b", "slot_b")
 
 
 def test_the_console_reads_the_booted_slot_on_a_single_disk() -> None:

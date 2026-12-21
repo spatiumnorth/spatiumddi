@@ -333,6 +333,8 @@ export type DdnsHostnamePolicy =
 export interface IPSpace {
   id: string;
   name: string;
+  /** Owning tenant (#4263); null for an install-wide space. */
+  tenant_id?: string | null;
   description: string;
   is_default: boolean;
   tags: Record<string, unknown>;
@@ -627,6 +629,9 @@ export interface DnsSyncPreview {
    * cloud driver that has not opted in to auto-created reverse zones (its
    * PTRs are skipped). Null otherwise. */
   reverse_zone_skipped_reason?: string | null;
+  /** #5661 — a reverse zone pinned to one view holds the PTRs of addresses
+   * whose forward zone is served in every view; the other views get none. */
+  reverse_view_gap?: string | null;
   missing: DnsSyncMissing[];
   mismatched: DnsSyncMismatch[];
   stale: DnsSyncStale[];
@@ -674,6 +679,18 @@ export const SUBNET_ROLE_LABELS: Record<SubnetRole, string> = {
   management: "Management",
   guest: "Guest",
 };
+
+// Capacity forecast (#43): only subnets with a projectable trend are returned.
+export interface SubnetCapacityForecast {
+  subnet_id: string;
+  network: string;
+  name: string;
+  utilization_percent: number;
+  slope_percent_per_day: number;
+  sample_count: number;
+  days_to_full: number;
+  forecast_full_date: string;
+}
 
 export interface SubnetUtilizationPoint {
   sampled_at: string;
@@ -1771,6 +1788,11 @@ export const ipamApi = {
         SubnetUtilizationPoint[]
       >(`/ipam/subnets/${id}/utilization-history`, { params: { days } })
       .then((r) => r.data),
+  // Projected full date per subnet, soonest first (#43).
+  getCapacityForecasts: () =>
+    api
+      .get<SubnetCapacityForecast[]>("/ipam/subnets/capacity-forecast")
+      .then((r) => r.data),
   // IP discovery reconciliation report (issue #23).
   getReconciliation: (id: string, staleMinutes?: number) =>
     api
@@ -2148,16 +2170,17 @@ export const ipamApi = {
     api
       .get<SubnetAlias[]>(`/ipam/subnets/${subnetId}/aliases`)
       .then((r) => r.data),
+  // #717: returns the FULL axios response (may be 202 queued-for-approval,
+  // a ``ChangeRequestQueued`` body instead of the counts). Do NOT add
+  // ``.then((r) => r.data)``; pass the response to ``handleApprovalQueued``.
   bulkDeleteAddresses: (data: { ip_ids: string[]; permanent?: boolean }) =>
-    api
-      .post<{
-        deleted_count: number;
-        not_found: string[];
-        skipped: string[];
-        /** Per-row reason for skips that are not system rows (#1714). */
-        skipped_reasons?: Record<string, string>;
-      }>(`/ipam/addresses/bulk-delete`, data)
-      .then((r) => r.data),
+    api.post<{
+      deleted_count: number;
+      not_found: string[];
+      skipped: string[];
+      /** Per-row reason for skips that are not system rows (#1714). */
+      skipped_reasons?: Record<string, string>;
+    }>(`/ipam/addresses/bulk-delete`, data),
   bulkEditAddresses: (data: {
     ip_ids: string[];
     changes: {
@@ -2668,7 +2691,7 @@ export const ipamIoApi = {
         } catch {
           // body wasn't JSON — fall back to the raw text
         }
-        throw new Error(detail);
+        throw Object.assign(new Error(detail), { cause: err });
       }
       throw err;
     }
@@ -2768,6 +2791,14 @@ export interface AppUser {
   /** #1355 — the flag OR a wildcard role; resetting such an account's
    *  password needs the caller's step-up. */
   is_effective_superadmin?: boolean;
+  /** Live API tokens the account holds (#1359); absent when unknown. */
+  api_token_count?: number | null;
+}
+
+/** What a password change / reset / revoke did to API tokens (#1359). */
+export interface ApiTokenOutcome {
+  api_tokens_revoked: number;
+  api_token_count: number;
 }
 
 /** #1355 — the caller's own step-up on actions that mint a credential:
@@ -2806,20 +2837,34 @@ export const usersApi = {
     > &
       StepUp,
   ) => api.put<AppUser>(`/users/${id}`, data).then((r) => r.data),
-  resetPassword: (id: string, newPassword: string, stepUp: StepUp = {}) =>
-    api.post(`/users/${id}/reset-password`, {
-      new_password: newPassword,
-      ...stepUp,
-    }),
+  resetPassword: (
+    id: string,
+    newPassword: string,
+    stepUp: StepUp = {},
+    revokeApiTokens = false,
+  ) =>
+    api
+      .post<ApiTokenOutcome>(`/users/${id}/reset-password`, {
+        new_password: newPassword,
+        ...stepUp,
+        revoke_api_tokens: revokeApiTokens,
+      })
+      .then((r) => r.data),
+  /** Revoke every API token the user holds (#1359). Superadmin. */
+  revokeApiTokens: (id: string) =>
+    api
+      .post<ApiTokenOutcome>(`/users/${id}/revoke-api-tokens`)
+      .then((r) => r.data),
   /** Clear lockout state on a user account (issue #71). */
   unlock: (id: string) => api.post(`/users/${id}/unlock`),
   /** Link an external account to its provider (#1235). Clears the stored
    *  external id; the next sign-in through that provider with the
    *  account's username claims it. */
-  linkProvider: (id: string, authProviderId: string) =>
+  linkProvider: (id: string, authProviderId: string, revokeApiTokens = false) =>
     api
       .post<AppUser>(`/users/${id}/link-provider`, {
         auth_provider_id: authProviderId,
+        revoke_api_tokens: revokeApiTokens,
       })
       .then((r) => r.data),
   delete: (id: string) => api.delete(`/users/${id}`),
@@ -3155,7 +3200,7 @@ export const auditApi = {
         } catch {
           // body wasn't JSON — fall back to the raw text
         }
-        throw new Error(detail);
+        throw Object.assign(new Error(detail), { cause: err });
       }
       throw err;
     }
@@ -3193,6 +3238,8 @@ export interface BackupManifest {
   created_at?: string;
   included_sections?: string[];
   secret_passphrase_hint?: string;
+  /** Written by an Exclude-secrets build (#5433). */
+  secrets_excluded?: boolean;
 }
 
 export interface BackupRestoreResponse {
@@ -3246,6 +3293,11 @@ export interface BackupManifestPreviewResponse {
    *  Absent from a server older than #2949. */
   restorable?: boolean;
   restore_refusal?: string | null;
+  /** True for an Exclude-secrets archive: restoring it clears every local
+   *  password, session and API token, so nobody can sign in afterwards
+   *  (#5433). Absent from an older server; the manifest carries the same
+   *  flag. */
+  secrets_excluded?: boolean;
 }
 
 export const backupApi = {
@@ -3399,6 +3451,11 @@ export interface BackupTargetKind {
     value: string;
     secrets: string[];
   }[];
+  /**
+   * Secrets the save drops for a URL of a given kind (git: the token under an
+   * SSH URL, the deploy key under HTTPS), so the form does not ask (#5830).
+   */
+  unused_secrets_by_url_kind?: { url_kind: string; secrets: string[] }[];
 }
 
 export interface BackupTarget {
@@ -3853,6 +3910,8 @@ export const bgpApi = {
 export interface InternalErrorListItem {
   id: string;
   timestamp: string;
+  /** First time this fingerprint was captured (alias of ``timestamp``). */
+  first_seen_at: string;
   service: string;
   kind: string;
   route_or_task: string | null;
@@ -3870,6 +3929,21 @@ export interface InternalErrorDetail extends InternalErrorListItem {
   request_id: string | null;
   traceback: string;
   context_json: Record<string, unknown>;
+}
+
+export interface InternalErrorOccurrence {
+  id: string;
+  occurred_at: string;
+  request_id: string | null;
+  route_or_task: string | null;
+}
+
+export interface InternalErrorOccurrencePage {
+  items: InternalErrorOccurrence[];
+  /** Rows kept; history is bounded, ``occurrence_count`` is the exact total. */
+  total: number;
+  limit: number;
+  offset: number;
 }
 
 export interface InternalErrorStats {
@@ -3892,6 +3966,13 @@ export const diagnosticsApi = {
   get: (id: string) =>
     api
       .get<InternalErrorDetail>(`/diagnostics/errors/${id}`)
+      .then((r) => r.data),
+  occurrences: (id: string, params?: { limit?: number; offset?: number }) =>
+    api
+      .get<InternalErrorOccurrencePage>(
+        `/diagnostics/errors/${id}/occurrences`,
+        { params },
+      )
       .then((r) => r.data),
   stats: () =>
     api
@@ -4098,6 +4179,9 @@ export interface PlatformSettings {
   dns_pull_from_server_enabled: boolean;
   dns_pull_from_server_interval_minutes: number;
   dns_pull_from_server_last_run_at: string | null;
+  // Delegation health (#4736).
+  dns_delegation_check_enabled: boolean;
+  dns_delegation_public_lookup_enabled: boolean;
   dhcp_pull_leases_enabled: boolean;
   dhcp_pull_leases_interval_seconds: number;
   dhcp_pull_leases_last_run_at: string | null;
@@ -4808,6 +4892,8 @@ export interface AuthProvider {
   auto_create_users: boolean;
   auto_update_users: boolean;
   mapping_count: number;
+  // Live API tokens of the provider's accounts (list only, #5809).
+  api_token_count?: number | null;
   created_at: string;
   modified_at: string;
 }
@@ -4867,6 +4953,8 @@ export interface AuthProviderTestResult {
 export interface InternalGroup {
   id: string;
   name: string;
+  /** Tenant the group is bound to (#4263); its members are tenant users. */
+  tenant_id?: string | null;
   description: string;
   auth_source: string;
   external_dn?: string | null;
@@ -4876,6 +4964,7 @@ export interface InternalGroup {
 
 export interface InternalGroupCreate extends StepUp {
   name: string;
+  tenant_id?: string | null;
   description?: string;
   auth_source?: string;
   external_dn?: string | null;
@@ -4885,6 +4974,7 @@ export interface InternalGroupCreate extends StepUp {
 
 export interface InternalGroupUpdate extends StepUp {
   name?: string;
+  tenant_id?: string | null;
   description?: string;
   external_dn?: string | null;
   role_ids?: string[];
@@ -5011,7 +5101,10 @@ export const authProvidersApi = {
     api.post<AuthProvider>("/auth-providers", body).then((r) => r.data),
   update: (id: string, body: AuthProviderUpdate) =>
     api.put<AuthProvider>(`/auth-providers/${id}`, body).then((r) => r.data),
-  delete: (id: string) => api.delete(`/auth-providers/${id}`),
+  delete: (id: string, revokeApiTokens = false) =>
+    api.delete(`/auth-providers/${id}`, {
+      params: revokeApiTokens ? { revoke_api_tokens: true } : undefined,
+    }),
   // #1355 — a POST carrying the step-up, like every other secret reveal.
   revealSecrets: (id: string, password: string, totpCode: string) =>
     api
@@ -5538,6 +5631,9 @@ export interface ZoneMovePreview {
   /** #4565 — the zone or a record of it would keep a view in a target group
    *  that cannot serve views. Non-null means the commit refuses. */
   views_refusal?: string | null;
+  record_type_refusal?: string | null;
+  /** #5427 — IPAM subnets are bound to the zone. Non-null means the commit refuses. */
+  bound_subnets_refusal?: string | null;
   warnings: string[];
   /** Keys the commit will demand: view_widening | dnssec_rollover |
    *  lost_update_grants. */
@@ -5746,6 +5842,105 @@ export interface DNSGroupSyncResult {
   items: DNSPerServerSyncItem[];
 }
 
+/** One server's counts in a finished sync job (#5337). `failed_items` lists
+ *  at most 100 zones that failed; the rest are only counted. */
+export interface DNSSyncJobServerSummary extends Omit<
+  DNSServerSyncResult,
+  "items" | "zones_on_server"
+> {
+  zones_on_server_count: number;
+  failed_items: DNSZoneSyncItem[];
+  failed_items_total: number;
+}
+
+export type DNSSyncJobStatus =
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "completed_with_errors"
+  | "failed";
+
+/** A server or group sync running in the worker (#5337). The two sync
+ *  endpoints answer 202 with this; poll `getSyncJob` until `status` is one of
+ *  the finished states. */
+export interface DNSSyncJob {
+  job_id: string;
+  kind: "server" | "group";
+  group_id: string;
+  server_id: string | null;
+  status: DNSSyncJobStatus;
+  requested_by: string;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  servers_total: number;
+  servers_done: number;
+  /** The server being walked; null between servers and after the end. */
+  current_server: string | null;
+  /** Zones of the server being walked (restarts at each server). */
+  zones_total: number;
+  zones_done: number;
+  zones_failed: number;
+  total_imported: number;
+  total_pushed: number;
+  total_queued: number;
+  total_push_errors: number;
+  error: string | null;
+  result: {
+    servers_succeeded: number;
+    servers: Array<{
+      server_id: string;
+      server_name: string;
+      driver?: string;
+      error?: string;
+      result?: DNSSyncJobServerSummary;
+    }>;
+  } | null;
+}
+
+export function isSyncJobFinished(job: DNSSyncJob): boolean {
+  return (
+    job.status === "succeeded" ||
+    job.status === "completed_with_errors" ||
+    job.status === "failed"
+  );
+}
+
+/** A finished job as the result dialog draws it. Zone rows are the failed
+ *  zones only: a 20,000-zone walk does not keep 20,000 rows. */
+export function syncJobToGroupResult(job: DNSSyncJob): DNSGroupSyncResult {
+  const servers = job.result?.servers ?? [];
+  return {
+    servers_attempted: job.servers_total,
+    servers_succeeded: job.result?.servers_succeeded ?? 0,
+    total_imported: job.total_imported,
+    total_pushed: job.total_pushed,
+    total_queued: job.total_queued,
+    total_push_errors: job.total_push_errors,
+    total_zones_imported: servers.reduce(
+      (n, s) => n + (s.result?.zones_imported.length ?? 0),
+      0,
+    ),
+    total_zones_pushed_to_server: servers.reduce(
+      (n, s) => n + (s.result?.zones_pushed_to_server.length ?? 0),
+      0,
+    ),
+    items: servers.map((s) => ({
+      server_id: s.server_id,
+      server_name: s.server_name,
+      driver: s.driver ?? "",
+      error: s.error ?? null,
+      result: s.result
+        ? {
+            ...s.result,
+            zones_on_server: [],
+            items: s.result.failed_items,
+          }
+        : null,
+    })),
+  };
+}
+
 export interface DNSPerServerZoneStateEntry {
   zone_id: string;
   zone_name: string;
@@ -5767,6 +5962,9 @@ export interface DNSPerServerZoneStateResponse {
     total: number;
     in_sync: number;
     drift: number;
+    /** Of ``drift``: zones served at a later serial than ours, nothing queued
+     * (#5297). Absent from an older control plane. */
+    ahead?: number;
     not_reported: number;
   };
 }
@@ -5848,6 +6046,10 @@ export interface DNSPoolMember {
    *  still served (fail-open) (#2312). */
   check_stale?: boolean;
   check_age_seconds?: number | null;
+  /** The address family does not match the pool's record type (an IPv6
+   *  address on an A pool, or IPv4 on AAAA): a row saved before #5333. It is
+   *  never served; fix the address or remove the member. */
+  family_mismatch?: boolean;
   consecutive_failures: number;
   consecutive_successes: number;
   created_at: string;
@@ -6053,6 +6255,7 @@ export interface DNSServer {
   host: string;
   port: number;
   api_port: number | null;
+  /** Reported by the server's agent (#5336): read-only unless `is_agentless`. */
   roles: string[];
   status: string;
   /** User-controlled pause. When false, health sweeps, the bi-directional
@@ -6158,6 +6361,10 @@ export interface DNSServerOptions {
   serve_stale_enabled: boolean;
   stale_answer_ttl: number | null;
   max_stale_ttl: number | null;
+  // Transfer efficiency + NOTIFY batching (#3576)
+  ixfr_from_differences: string | null;
+  max_journal_size: number | null;
+  notify_defer: number | null;
   // dnsdist front for PowerDNS (issue #146 Phase 2)
   dnsdist_enabled: boolean;
   dnsdist_max_qps_per_client: number | null;
@@ -6740,6 +6947,36 @@ export interface Page<T> {
   page_size: number;
 }
 
+export type DelegationStatus =
+  | "never_checked"
+  | "healthy"
+  | "warning"
+  | "unhealthy"
+  | "skipped"
+  | "error";
+
+export interface DelegationFinding {
+  code: string;
+  severity: "error" | "warning" | "info";
+  subject: string;
+  message: string;
+}
+
+// #4736 — the latest delegation health check of one zone.
+export interface DelegationHealth {
+  zone_id: string;
+  group_id: string;
+  zone_name: string;
+  status: DelegationStatus;
+  summary: string;
+  source: "group" | "public" | null;
+  parent_name: string | null;
+  findings: DelegationFinding[];
+  parent_ns: string[] | null;
+  child_ns: string[] | null;
+  checked_at: string | null;
+}
+
 // #4830 — a record create / update / delete held until ``scheduled_at`` (UTC).
 export type DNSScheduledChangeState =
   | "pending"
@@ -6782,8 +7019,17 @@ export interface DNSScheduledChangeCreate {
     record_type: string;
     value: string;
     ttl?: number | null;
+    priority?: number;
+    weight?: number;
+    port?: number;
   };
-  changes?: { value?: string; ttl?: number | null };
+  changes?: {
+    value?: string;
+    ttl?: number | null;
+    priority?: number;
+    weight?: number;
+    port?: number;
+  };
 }
 
 export interface DNSRecord {
@@ -6901,6 +7147,39 @@ export interface PropagationCheckResult {
   results: PropagationResolverResult[];
 }
 
+/** #4726 — the resolution simulator ("what does this client see?"). */
+export interface DNSSimulationStep {
+  stage: string;
+  outcome: string;
+  reason: string;
+}
+
+export interface DNSSimulation {
+  group_id: string;
+  group_name: string;
+  client_ip: string;
+  tsig_key: string | null;
+  qname: string;
+  qtype: string;
+  view: string | null;
+  disposition: string;
+  rcode: string;
+  answers: string[];
+  zone: string | null;
+  rpz: {
+    list_name: string | null;
+    rule: string;
+    action: string;
+    block_mode: string | null;
+    target: string | null;
+    exception: string | null;
+    overridden: string[];
+  } | null;
+  steps: DNSSimulationStep[];
+  view_trace: { view: string; matched: boolean; reason: string }[];
+  notes: string[];
+}
+
 /** One DNSSEC key's public state (issue #49). No private material. */
 export interface DNSKeyState {
   key_tag: number;
@@ -6984,6 +7263,18 @@ export const dnsApi = {
       .then((r) => r.data),
   defaultResolvers: () =>
     api.get<ResolverInfo[]>(`/dns/tools/default-resolvers`).then((r) => r.data),
+  // #4726 — computed from stored state; sends no query.
+  simulate: (params: {
+    group_id: string;
+    client_ip: string;
+    name: string;
+    record_type?: string;
+    tsig_key?: string;
+    destination_ip?: string;
+  }) =>
+    api
+      .get<DNSSimulation>(`/dns/tools/simulate`, { params })
+      .then((r) => r.data),
   createGroup: (data: Partial<DNSServerGroup>) =>
     api.post<DNSServerGroup>("/dns/groups", data).then((r) => r.data),
   updateGroup: (id: string, data: Partial<DNSServerGroup>) =>
@@ -7106,9 +7397,11 @@ export const dnsApi = {
       }>(`/dns/groups/${groupId}/servers/${serverId}/pull-zones-from-server`)
       .then((r) => r.data),
 
+  /** Starts the sync as a job (#5337): 202 with the job; 409 while a sync of
+   *  the group is already running. Follow it with `getSyncJob`. */
   syncFromServer: (groupId: string, serverId: string) =>
     api
-      .post<DNSServerSyncResult>(
+      .post<DNSSyncJob>(
         `/dns/groups/${groupId}/servers/${serverId}/sync-from-server`,
       )
       .then((r) => r.data),
@@ -7117,6 +7410,27 @@ export const dnsApi = {
   getServerZoneState: (serverId: string) =>
     api
       .get<DNSPerServerZoneStateResponse>(`/dns/servers/${serverId}/zone-state`)
+      .then((r) => r.data),
+  getZoneDelegationHealth: (groupId: string, zoneId: string) =>
+    api
+      .get<DelegationHealth>(
+        `/dns/groups/${groupId}/zones/${zoneId}/delegation-health`,
+      )
+      .then((r) => r.data),
+  checkZoneDelegationHealth: (groupId: string, zoneId: string) =>
+    api
+      .post<DelegationHealth>(
+        `/dns/groups/${groupId}/zones/${zoneId}/delegation-health/check`,
+      )
+      .then((r) => r.data),
+  listDelegationHealth: (params: {
+    status?: string;
+    search?: string;
+    page?: number;
+    page_size?: number;
+  }) =>
+    api
+      .get<Page<DelegationHealth>>("/dns/delegation-health", { params })
       .then((r) => r.data),
   getServerSecondaryHealth: (serverId: string) =>
     api
@@ -7204,7 +7518,16 @@ export const dnsApi = {
 
   syncGroupWithServers: (groupId: string) =>
     api
-      .post<DNSGroupSyncResult>(`/dns/groups/${groupId}/sync-with-servers`)
+      .post<DNSSyncJob>(`/dns/groups/${groupId}/sync-with-servers`)
+      .then((r) => r.data),
+  getSyncJob: (groupId: string, jobId: string) =>
+    api
+      .get<DNSSyncJob>(`/dns/groups/${groupId}/sync-jobs/${jobId}`)
+      .then((r) => r.data),
+  /** The group's running sync, or null. */
+  getActiveSyncJob: (groupId: string) =>
+    api
+      .get<DNSSyncJob | null>(`/dns/groups/${groupId}/sync-job`)
       .then((r) => r.data),
 
   // Server options
@@ -7525,7 +7848,12 @@ export const dnsApi = {
   listScheduledChanges: (
     groupId: string,
     zoneId: string,
-    params?: { state?: string; page?: number; page_size?: number },
+    params?: {
+      state?: string;
+      newest_first?: boolean;
+      page?: number;
+      page_size?: number;
+    },
   ) =>
     api
       .get<DNSScheduledChangePage>(
@@ -7860,6 +8188,19 @@ export interface DNSBlockList {
   update_interval_hours: number;
   block_mode: string;
   sinkhole_ip: string | null;
+  /** Per-list RPZ options (#3575), BIND9 only; null = not set. */
+  rpz_policy?: string | null; // nxdomain | nodata | drop
+  rpz_ede?: string | null;
+  rpz_log?: boolean | null;
+  rpz_max_policy_ttl?: number | null;
+  rpz_recursive_only?: boolean | null;
+  /** Options this list sets that another list of the same RPZ zone overrides. */
+  rpz_option_conflicts?: {
+    option: string;
+    winner: string;
+    winner_value: string | number | boolean;
+    zone: string;
+  }[];
   /**
    * How feed entries treat subdomains (#4190): `by_syntax` follows each
    * line's own syntax, `always` blocks subdomains of every entry, `never`
@@ -9153,6 +9494,67 @@ export const cutoverApi = {
       .then((r) => r.data),
 };
 
+// ── Content filtering (#3298) ───────────────────────────────────────────────
+
+export interface ContentFilterFeed {
+  enabled: boolean;
+  service_count: number;
+  fetched_at: string | null;
+  last_attempt_at: string | null;
+  last_status: string | null;
+  last_error: string | null;
+}
+
+export interface ContentFilterService {
+  id: string;
+  name: string;
+  group: string;
+  domain_count: number;
+  skipped_rules: number;
+}
+
+export interface ContentFilterCatalog {
+  feed: ContentFilterFeed;
+  services: ContentFilterService[];
+}
+
+export interface ContentFilterSelectionResult {
+  list_id: string;
+  service_ids: string[];
+  added: number;
+  removed: number;
+  updated: number;
+  conflicts: number;
+}
+
+export const dnsContentFilterApi = {
+  services: () =>
+    api
+      .get<ContentFilterCatalog>("/dns/content-filter/services")
+      .then((r) => r.data),
+  setFeed: (enabled: boolean) =>
+    api
+      .put<ContentFilterFeed>("/dns/content-filter/feed", { enabled })
+      .then((r) => r.data),
+  refresh: () =>
+    api
+      .post<ContentFilterFeed>("/dns/content-filter/refresh")
+      .then((r) => r.data),
+  getSelection: (listId: string) =>
+    api
+      .get<{
+        service_ids: string[];
+      }>(`/dns/content-filter/blocklists/${listId}`)
+      .then((r) => r.data.service_ids),
+  setSelection: (listId: string, serviceIds: string[]) =>
+    api
+      .put<ContentFilterSelectionResult>(
+        `/dns/content-filter/blocklists/${listId}`,
+        { service_ids: serviceIds },
+      )
+      .then((r) => r.data),
+};
+
 export const dnsBlocklistApi = {
   list: () => api.get<DNSBlockList[]>("/dns/blocklists").then((r) => r.data),
   catalog: () =>
@@ -9202,6 +9604,26 @@ export const dnsBlocklistApi = {
   ) =>
     api
       .put<DNSBlockList>(`/dns/blocklists/${id}/assignments`, data)
+      .then((r) => r.data),
+
+  // The list's fields and its scope in one all-or-nothing request (#5430).
+  edit: (
+    id: string,
+    blocklist: Partial<DNSBlockList>,
+    assignments: {
+      server_group_ids?: string[];
+      view_ids?: string[];
+      add_server_group_ids?: string[];
+      remove_server_group_ids?: string[];
+      add_view_ids?: string[];
+      remove_view_ids?: string[];
+    },
+  ) =>
+    api
+      .put<DNSBlockList>(`/dns/blocklists/${id}/edit`, {
+        blocklist,
+        assignments,
+      })
       .then((r) => r.data),
 
   refresh: (id: string) =>
@@ -9675,6 +10097,28 @@ export interface DHCPScopeServingServer {
   reconcile_owner: boolean;
 }
 
+/** One system serving a subnet in a #4724 dual-served finding. */
+export interface DHCPDualServedSide {
+  kind: "group_scope" | "windows_scope" | "firewall_leases";
+  system: string;
+  name: string;
+  id: string;
+  group_id: string | null;
+  ranges: { start: string; end: string }[] | null;
+  /** True for a firewall: the range is the span of its leased addresses. */
+  ranges_inferred: boolean;
+  failover_pair_with: string[];
+}
+
+export interface DHCPDualServedSubnet {
+  subnet_id: string;
+  network: string;
+  /** range_overlap: both can hand out the same address. */
+  severity: "range_overlap" | "prefix_overlap";
+  sides: DHCPDualServedSide[];
+  conflicts: { kind: string; a: string; b: string }[];
+}
+
 export interface DHCPScopeServing {
   scope_id: string | null;
   cidr: string;
@@ -10110,6 +10554,12 @@ export const dhcpApi = {
     api
       .get<DHCPGroupFailover>(`/dhcp/server-groups/${id}/failover`)
       .then((r) => r.data),
+  // #4724 — the subnet's dual-served finding, or null when one system
+  // serves it. Permissioned on subnet read.
+  getSubnetDualServed: (subnetId: string) =>
+    api
+      .get<DHCPDualServedSubnet | null>(`/dhcp/subnets/${subnetId}/dual-served`)
+      .then((r) => r.data),
   getScopeFailover: (scopeId: string) =>
     api
       .get<DHCPScopeServing>(`/dhcp/scopes/${scopeId}/failover`)
@@ -10271,9 +10721,13 @@ export const dhcpApi = {
   deleteLease: (serverId: string, leaseId: string) =>
     api.delete(`/dhcp/servers/${serverId}/leases/${leaseId}`),
   // Fleet-wide exact-IP lease lookup (the IPAM row → lease hop, #1287).
-  findLeasesByIp: (ip: string) =>
+  // ``mac`` narrows it to the row's own device: two IP spaces can hold one
+  // range with an active lease at the same address in each (#5688).
+  findLeasesByIp: (ip: string, mac?: string | null) =>
     api
-      .get<Page<DHCPLease>>("/dhcp/leases", { params: { ip, page_size: 20 } })
+      .get<Page<DHCPLease>>("/dhcp/leases", {
+        params: { ip, page_size: 20, ...(mac ? { mac } : {}) },
+      })
       .then((r) => r.data),
   // Re-provision a dynamic lease onto a static address (#1287). Preview is
   // read-only; commit re-validates everything and is SuperAdmin-only.
@@ -10611,10 +11065,16 @@ export const dhcpApi = {
       .then((r) => r.data),
   deletePhoneProfile: (profileId: string) =>
     api.delete(`/dhcp/phone-profiles/${profileId}`),
-  setPhoneProfileScopes: (profileId: string, scope_ids: string[]) =>
+  setPhoneProfileScopes: (
+    profileId: string,
+    scope_ids: string[],
+    expected_scope_ids?: string[],
+  ) =>
     api
       .put<PhoneProfile>(`/dhcp/phone-profiles/${profileId}/scopes`, {
         scope_ids,
+        // Server answers 409 if the live list differs (#5798).
+        expected_scope_ids,
       })
       .then((r) => r.data),
   seedPhoneProfileStarterPack: (groupId: string) =>
@@ -11240,11 +11700,18 @@ export const authApi = {
         { withCredentials: true, signal },
       )
       .then((r) => r.data),
-  changePassword: (currentPassword: string, newPassword: string) =>
-    api.post("/auth/change-password", {
-      current_password: currentPassword,
-      new_password: newPassword,
-    }),
+  changePassword: (
+    currentPassword: string,
+    newPassword: string,
+    revokeApiTokens = false,
+  ) =>
+    api
+      .post<ApiTokenOutcome>("/auth/change-password", {
+        current_password: currentPassword,
+        new_password: newPassword,
+        revoke_api_tokens: revokeApiTokens,
+      })
+      .then((r) => r.data),
   me: () =>
     api
       .get<{
@@ -11255,6 +11722,8 @@ export const authApi = {
         is_superadmin: boolean;
         force_password_change: boolean;
         auth_source: string;
+        /** True for a tenant user (#4263): the console shows the IPAM surface only. */
+        is_tenant_user?: boolean;
       }>("/auth/me")
       .then((r) => r.data),
 
@@ -11506,6 +11975,13 @@ export interface DNSQueryAnalyticsRow {
 export interface DNSQueryAnalyticsRequest extends AgentLogScope {
   since?: string | null;
   until?: string | null;
+  /** Optional narrowing, same meaning as on the grid request (#4072). */
+  q?: string | null;
+  qtype?: string | null;
+  client_ip?: string | null;
+  view?: string | null;
+  rcode?: string | null;
+  answer_source?: string | null;
   limit?: number;
 }
 
@@ -11896,6 +12372,17 @@ export interface ApiToken {
   last_used_at: string | null;
   is_active: boolean;
   created_at: string;
+  /** Scheduled rotation (#4738); null = not rotated by schedule. Older
+   *  servers omit all of these. */
+  rotation_days?: number | null;
+  rotation_overlap_days?: number;
+  rotated_at?: string | null;
+  next_rotation_at?: string | null;
+  /** Set once rotated: the token that replaced this one. This token keeps
+   *  working until ``expires_at``. */
+  successor_token_id?: string | null;
+  /** A scheduled rotation issued a successor its owner has not collected. */
+  successor_pickup_pending?: boolean;
 }
 
 export interface ApiTokenCreate {
@@ -11939,8 +12426,31 @@ export interface EnrolmentContext {
   fingerprint_unavailable_reason: string | null;
 }
 
+/** Step-up fields for the calls that mint or hand over a credential. */
+export interface RotationStepUp {
+  stepup_password?: string | null;
+  stepup_totp_code?: string | null;
+}
+
 export const apiTokensApi = {
   list: () => api.get<ApiToken[]>("/api-tokens").then((r) => r.data),
+  setRotationPolicy: (
+    id: string,
+    body: { rotation_days: number | null; overlap_days: number },
+  ) =>
+    api
+      .put<ApiToken>(`/api-tokens/${id}/rotation-policy`, body)
+      .then((r) => r.data),
+  /** Issue a successor now; its raw value is in the response, once. */
+  rotate: (id: string, body: RotationStepUp & { overlap_days?: number }) =>
+    api
+      .post<ApiTokenCreated>(`/api-tokens/${id}/rotate`, body)
+      .then((r) => r.data),
+  /** Collect the successor a scheduled rotation issued, once. */
+  revealSuccessor: (id: string, body: RotationStepUp) =>
+    api
+      .post<ApiTokenCreated>(`/api-tokens/${id}/successor/reveal`, body)
+      .then((r) => r.data),
   enrolmentContext: () =>
     api
       .get<EnrolmentContext>("/api-tokens/enrolment-context")
@@ -11950,6 +12460,11 @@ export const apiTokensApi = {
   update: (id: string, body: ApiTokenUpdate) =>
     api.patch<ApiToken>(`/api-tokens/${id}`, body).then((r) => r.data),
   delete: (id: string) => api.delete(`/api-tokens/${id}`),
+  /** Revoke every token the caller owns (#1359). */
+  revokeAll: () =>
+    api
+      .post<{ api_tokens_revoked: number }>("/api-tokens/revoke-all")
+      .then((r) => r.data),
 };
 
 // ── Alerts ─────────────────────────────────────────────────────────────────────
@@ -12020,6 +12535,17 @@ export interface AlertRule {
   notify_smtp: boolean;
   created_at: string;
   modified_at: string;
+  /** #5704 — only on a dhcp_discover_flood rule: is any Kea agent counting
+   * DISCOVERs? `warning` is set when none is. */
+  discover_watch?: AlertRuleDiscoverWatch | null;
+}
+
+export interface AlertRuleDiscoverWatch {
+  running_servers: string[];
+  failed_servers: string[];
+  kea_servers: number;
+  agentless_servers: number;
+  warning: string | null;
 }
 
 export interface AlertRuleCreate {
@@ -12235,6 +12761,10 @@ export const conformityApi = {
   updatePolicy: (id: string, body: ConformityPolicyUpdate) =>
     api
       .patch<ConformityPolicy>(`/conformity/policies/${id}`, body)
+      .then((r) => r.data),
+  clonePolicy: (id: string, name?: string) =>
+    api
+      .post<ConformityPolicy>(`/conformity/policies/${id}/clone`, { name })
       .then((r) => r.data),
   deletePolicy: (id: string) => api.delete(`/conformity/policies/${id}`),
   evaluatePolicyNow: (id: string) =>
@@ -12578,6 +13108,80 @@ export const reportsApi = {
       .then((r) => r.data),
 };
 
+// ── Scheduled report email (#4494) ─────────────────────────────────
+
+export interface ReportScheduleRead {
+  id: string;
+  name: string;
+  report_kind: string;
+  format: "csv" | "inline";
+  cadence: "weekly" | "monthly";
+  day_of_week: number | null;
+  day_of_month: number | null;
+  hour_utc: number;
+  recipients: string[];
+  smtp_target_id: string | null;
+  owner_user_id: string | null;
+  enabled: boolean;
+  next_run_at: string | null;
+  last_run_at: string | null;
+  last_status: "ok" | "failed" | "denied" | null;
+  last_error: string | null;
+  created_at: string;
+  modified_at: string;
+}
+
+export type ReportScheduleWrite = Pick<
+  ReportScheduleRead,
+  | "name"
+  | "report_kind"
+  | "format"
+  | "cadence"
+  | "day_of_week"
+  | "day_of_month"
+  | "hour_utc"
+  | "recipients"
+  | "enabled"
+> & { smtp_target_id: string };
+
+export const reportSchedulesApi = {
+  list: () =>
+    api
+      .get<{
+        total: number;
+        items: ReportScheduleRead[];
+      }>("/reports/schedules", { params: { limit: 200 } })
+      .then((r) => r.data),
+  kinds: () =>
+    api
+      .get<
+        { kind: string; label: string; permission: string }[]
+      >("/reports/schedules/kinds")
+      .then((r) => r.data),
+  smtpTargets: () =>
+    api
+      .get<
+        { id: string; name: string; enabled: boolean }[]
+      >("/reports/schedules/smtp-targets")
+      .then((r) => r.data),
+  create: (body: ReportScheduleWrite) =>
+    api
+      .post<ReportScheduleRead>("/reports/schedules", body)
+      .then((r) => r.data),
+  update: (id: string, body: Partial<ReportScheduleWrite>) =>
+    api
+      .patch<ReportScheduleRead>(`/reports/schedules/${id}`, body)
+      .then((r) => r.data),
+  remove: (id: string) => api.delete(`/reports/schedules/${id}`),
+  sendNow: (id: string) =>
+    api
+      .post<{
+        status: string;
+        error: string | null;
+      }>(`/reports/schedules/${id}/send-now`)
+      .then((r) => r.data),
+};
+
 // ── Domain registration (RDAP / WHOIS tracking) ─────────────────────────────
 
 export type DomainWhoisState =
@@ -12687,6 +13291,16 @@ export interface WebhookSubscription {
   max_attempts: number;
   created_at: string;
   modified_at: string;
+  // Secret rotation (#4738) — dates and flags only, never a value.
+  secret_rotation_days?: number | null;
+  secret_rotation_overlap_days?: number;
+  secret_rotated_at?: string | null;
+  next_rotation_at?: string | null;
+  // While open, deliveries carry X-SpatiumDDI-Signature (old secret) and
+  // X-SpatiumDDI-Signature-Next (new secret).
+  overlap_ends_at?: string | null;
+  // A scheduled rotation minted a secret nobody has read yet.
+  secret_reveal_pending?: boolean;
   // Populated only on the create response (and on update when the
   // operator supplied a new value). Surface to the operator once,
   // then drop.
@@ -12741,6 +13355,25 @@ export const webhooksApi = {
   update: (id: string, body: Partial<WebhookSubscriptionWrite>) =>
     api.put<WebhookSubscription>(`/webhooks/${id}`, body).then((r) => r.data),
   delete: (id: string) => api.delete(`/webhooks/${id}`),
+  setRotationPolicy: (
+    id: string,
+    body: { rotation_days: number | null; overlap_days: number },
+  ) =>
+    api
+      .put<WebhookSubscription>(`/webhooks/${id}/rotation-policy`, body)
+      .then((r) => r.data),
+  /** New secret in ``secret_plaintext``, once. */
+  rotateSecret: (id: string, overlap_days?: number) =>
+    api
+      .post<WebhookSubscription>(`/webhooks/${id}/rotate-secret`, {
+        overlap_days,
+      })
+      .then((r) => r.data),
+  /** The secret a scheduled rotation minted, once. */
+  revealSecret: (id: string) =>
+    api
+      .post<WebhookSubscription>(`/webhooks/${id}/secret/reveal`)
+      .then((r) => r.data),
   test: (id: string) =>
     api.post<WebhookTestResult>(`/webhooks/${id}/test`).then((r) => r.data),
   listDeliveries: (id: string, limit = 100) =>
@@ -13867,6 +14500,14 @@ export interface SchemaRollbackCheck {
   head_source: "recorded" | "bundled" | null;
   database_revision: string | null;
   message: string;
+  // #5357 — present on the 409 when a pre-upgrade snapshot goes back to the
+  // target release; its put-back is the way back that works.
+  pre_upgrade_snapshot?: {
+    filename: string;
+    created_at: string | null;
+    from_head: string;
+    to_head: string;
+  } | null;
 }
 
 // ── Appliance: fleet upgrade orchestration (Phase 8f, issue #138) ──
@@ -13915,6 +14556,16 @@ export interface MetalLBBgpAdvertisement {
   ip_address_pools: string[];
   communities?: string[];
   aggregation_length?: number | null;
+}
+
+// #1261 — opt-in synchronous Postgres replication. `instances` is the
+// settled control-plane member count (read-only; not sent on PUT).
+export interface PostgresSynchronousConfig {
+  enabled: boolean;
+  method: "any" | "first";
+  number: number;
+  data_durability: "required" | "preferred";
+  instances?: number;
 }
 
 // #272 Phase 7c — cluster-wide MetalLB / control-plane-VIP config.
@@ -14622,6 +15273,10 @@ export interface ApplianceRow {
   // (ISO-8601 UTC). Drives the cluster-health "expires in N days"
   // chip + the ``k3s_api_cert_expiring`` alert rule.
   k3s_api_cert_expires_at: string | null;
+  // #5368 — automatic renewal: when an open renewal grant was handed to
+  // this node (null = none), and what the last failed attempt reported.
+  k3s_cert_rotate_requested_at: string | null;
+  k3s_cert_rotate_last_error: string | null;
   // Issue #183 Phase 6 — operator-controlled CIDR allowlist for
   // direct kubeapi access on tcp/6443. Empty = proxy-only.
   kubeapi_expose_cidrs: string[];
@@ -14827,6 +15482,19 @@ export const applianceApprovalApi = {
   getMetalLBConfig: () =>
     api
       .get<MetalLBConfig>("/appliance/fleet/control-plane/metallb")
+      .then((r) => r.data),
+  getPostgresSynchronous: () =>
+    api
+      .get<PostgresSynchronousConfig>(
+        "/appliance/fleet/control-plane/postgres-synchronous",
+      )
+      .then((r) => r.data),
+  setPostgresSynchronous: (body: PostgresSynchronousConfig) =>
+    api
+      .put<PostgresSynchronousConfig>(
+        "/appliance/fleet/control-plane/postgres-synchronous",
+        body,
+      )
       .then((r) => r.data),
   setMetalLBConfig: (body: MetalLBConfig) =>
     api
@@ -22706,6 +23374,215 @@ export const bacnetApi = {
       .then((r) => r.data),
 };
 
+// ── LoRaWAN registry (#4747, part of #543) ────────────────────────────
+//
+// Gateways + address-planning only (NetID / DevAddr blocks). No device
+// rows (DevEUI/JoinEUI/activation) — that is its own deferred phase.
+// No root (AppKey/NwkKey) or session keys are ever accepted here.
+
+export type LoRaWANChannelPlan =
+  | "EU868"
+  | "US915"
+  | "CN470"
+  | "AU915"
+  | "AS923"
+  | "KR920"
+  | "IN865"
+  | "RU864"
+  | "EU433"
+  | "other";
+
+export type LoRaWANGatewaySource = "manual" | "import";
+
+export interface LoRaWANNetID {
+  id: string;
+  netid_value: number;
+  /** Top 3 bits of ``netid_value``; fixes the DevAddr prefix + NwkID
+   *  width per LoRa Alliance Backend Interfaces (TS002) Table 2. */
+  netid_type: number;
+  is_public: boolean;
+  /** The 32-bit DevAddr range this NetID owns, inclusive. */
+  prefix_start_devaddr: number;
+  prefix_end_devaddr: number;
+  name: string;
+  notes: string;
+  tags: Record<string, unknown>;
+  custom_fields: Record<string, unknown>;
+  created_at: string;
+  modified_at: string;
+}
+
+export interface LoRaWANNetIDCreate {
+  netid_value: number;
+  is_public?: boolean;
+  name?: string;
+  notes?: string;
+  tags?: Record<string, unknown>;
+  custom_fields?: Record<string, unknown>;
+}
+
+export interface LoRaWANNetIDUpdate {
+  is_public?: boolean;
+  name?: string;
+  notes?: string;
+  tags?: Record<string, unknown>;
+  custom_fields?: Record<string, unknown>;
+}
+
+export interface LoRaWANDevAddrBlock {
+  id: string;
+  netid_id: string;
+  start_devaddr: number;
+  end_devaddr: number;
+  name: string;
+  notes: string;
+  tags: Record<string, unknown>;
+  custom_fields: Record<string, unknown>;
+  created_at: string;
+  modified_at: string;
+}
+
+export interface LoRaWANDevAddrBlockCreate {
+  start_devaddr: number;
+  end_devaddr: number;
+  name?: string;
+  notes?: string;
+  tags?: Record<string, unknown>;
+  custom_fields?: Record<string, unknown>;
+}
+
+export interface LoRaWANDevAddrBlockUpdate {
+  start_devaddr?: number;
+  end_devaddr?: number;
+  name?: string;
+  notes?: string;
+  tags?: Record<string, unknown>;
+  custom_fields?: Record<string, unknown>;
+}
+
+export interface LoRaWANGateway {
+  id: string;
+  /** EUI-64, 16 lower-case hex characters. */
+  gateway_eui: string;
+  ip_address_id: string | null;
+  subnet_id: string | null;
+  address: string | null;
+  hostname: string | null;
+  name: string;
+  vendor: string;
+  model_name: string;
+  location: string;
+  channel_plan: LoRaWANChannelPlan | null;
+  port: number;
+  seen_via: LoRaWANGatewaySource;
+  last_seen_at: string | null;
+  notes: string;
+  tags: Record<string, unknown>;
+  custom_fields: Record<string, unknown>;
+  created_at: string;
+  modified_at: string;
+}
+
+export interface LoRaWANGatewayCreate {
+  gateway_eui: string;
+  ip_address_id?: string | null;
+  name?: string;
+  vendor?: string;
+  model_name?: string;
+  location?: string;
+  channel_plan?: LoRaWANChannelPlan | null;
+  port?: number;
+  seen_via?: LoRaWANGatewaySource;
+  notes?: string;
+  tags?: Record<string, unknown>;
+  custom_fields?: Record<string, unknown>;
+}
+
+export interface LoRaWANGatewayUpdate {
+  gateway_eui?: string;
+  ip_address_id?: string | null;
+  name?: string;
+  vendor?: string;
+  model_name?: string;
+  location?: string;
+  channel_plan?: LoRaWANChannelPlan | null;
+  port?: number;
+  seen_via?: LoRaWANGatewaySource;
+  notes?: string;
+  tags?: Record<string, unknown>;
+  custom_fields?: Record<string, unknown>;
+}
+
+export interface LoRaWANGatewayListQuery {
+  limit?: number;
+  offset?: number;
+  subnet_id?: string;
+  channel_plan?: LoRaWANChannelPlan;
+  tag?: string[];
+  q?: string;
+}
+
+export interface LoRaWANGatewayListResponse {
+  items: LoRaWANGateway[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface LoRaWANNetIDListResponse {
+  items: LoRaWANNetID[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export const lorawanApi = {
+  listNetIDs: (params?: { limit?: number; offset?: number; tag?: string[] }) =>
+    api
+      .get<LoRaWANNetIDListResponse>("/lorawan/netids", { params })
+      .then((r) => r.data),
+  createNetID: (data: LoRaWANNetIDCreate) =>
+    api.post<LoRaWANNetID>("/lorawan/netids", data).then((r) => r.data),
+  getNetID: (id: string) =>
+    api.get<LoRaWANNetID>(`/lorawan/netids/${id}`).then((r) => r.data),
+  updateNetID: (id: string, data: LoRaWANNetIDUpdate) =>
+    api.patch<LoRaWANNetID>(`/lorawan/netids/${id}`, data).then((r) => r.data),
+  removeNetID: (id: string) => api.delete(`/lorawan/netids/${id}`),
+
+  listBlocks: (netidId: string) =>
+    api
+      .get<LoRaWANDevAddrBlock[]>(`/lorawan/netids/${netidId}/blocks`)
+      .then((r) => r.data),
+  createBlock: (netidId: string, data: LoRaWANDevAddrBlockCreate) =>
+    api
+      .post<LoRaWANDevAddrBlock>(`/lorawan/netids/${netidId}/blocks`, data)
+      .then((r) => r.data),
+  updateBlock: (id: string, data: LoRaWANDevAddrBlockUpdate) =>
+    api
+      .patch<LoRaWANDevAddrBlock>(`/lorawan/blocks/${id}`, data)
+      .then((r) => r.data),
+  removeBlock: (id: string) => api.delete(`/lorawan/blocks/${id}`),
+
+  listGateways: (params?: LoRaWANGatewayListQuery) =>
+    api
+      .get<LoRaWANGatewayListResponse>("/lorawan/gateways", { params })
+      .then((r) => r.data),
+  createGateway: (data: LoRaWANGatewayCreate) =>
+    api.post<LoRaWANGateway>("/lorawan/gateways", data).then((r) => r.data),
+  getGateway: (id: string) =>
+    api.get<LoRaWANGateway>(`/lorawan/gateways/${id}`).then((r) => r.data),
+  updateGateway: (id: string, data: LoRaWANGatewayUpdate) =>
+    api
+      .patch<LoRaWANGateway>(`/lorawan/gateways/${id}`, data)
+      .then((r) => r.data),
+  removeGateway: (id: string) => api.delete(`/lorawan/gateways/${id}`),
+  // 404 = "no LoRaWAN gateway recorded for this IP" — a normal answer.
+  byAddress: (ipAddressId: string) =>
+    api
+      .get<LoRaWANGateway>(`/lorawan/gateways/by-address/${ipAddressId}`)
+      .then((r) => r.data),
+};
+
 // ── DICOM AE registry (#723) ─────────────────────────────────────────
 
 export type DICOMRole = "scp" | "scu" | "both";
@@ -23634,6 +24511,48 @@ export const otApi = {
       .then((r) => r.data),
 };
 
+// ── Tenants (#4263) ─────────────────────────────────────────────────────────
+
+export interface Tenant {
+  id: string;
+  name: string;
+  description: string;
+  customer_id: string | null;
+  space_count: number;
+  group_count: number;
+  token_count: number;
+  created_at: string;
+  modified_at: string;
+}
+
+export interface TenantWrite {
+  name?: string;
+  description?: string;
+  customer_id?: string | null;
+}
+
+export const tenantsApi = {
+  list: () => api.get<Tenant[]>("/tenants").then((r) => r.data),
+  get: (id: string) => api.get<Tenant>(`/tenants/${id}`).then((r) => r.data),
+  create: (body: TenantWrite & { name: string }) =>
+    api.post<Tenant>("/tenants", body).then((r) => r.data),
+  update: (id: string, body: TenantWrite) =>
+    api.put<Tenant>(`/tenants/${id}`, body).then((r) => r.data),
+  remove: (id: string) => api.delete(`/tenants/${id}`),
+  spaces: (id: string) =>
+    api
+      .get<
+        { id: string; name: string; in_trash?: boolean }[]
+      >(`/tenants/${id}/spaces`)
+      .then((r) => r.data),
+  assignSpaces: (id: string, spaceIds: string[]) =>
+    api
+      .post<Tenant>(`/tenants/${id}/spaces`, { space_ids: spaceIds })
+      .then((r) => r.data),
+  unassignSpace: (id: string, spaceId: string) =>
+    api.delete(`/tenants/${id}/spaces/${spaceId}`),
+};
+
 // ── Subnet holds (#4492) ───────────────────────────────────────────────────
 
 export interface SubnetHold {
@@ -23674,6 +24593,8 @@ export const subnetHoldsApi = {
     status?: string;
     expired?: boolean;
     expiring_within_days?: number;
+    limit?: number;
+    offset?: number;
   }) => api.get<SubnetHold[]>("/ipam/holds", { params }).then((r) => r.data),
   create: (data: SubnetHoldCreate) =>
     api.post<SubnetHold>("/ipam/holds", data).then((r) => r.data),

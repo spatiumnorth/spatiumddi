@@ -68,7 +68,7 @@ describe("AI provider test result dismiss (#5320)", () => {
       </main>,
     );
     const user = userEvent.setup();
-    await user.click(await screen.findByTitle("Test connection"));
+    await user.click(await screen.findByLabelText("Test connection"));
     await screen.findByText("Reached the provider");
     const dismiss = screen.getByRole("button", { name: "dismiss" });
     dismiss.focus();
