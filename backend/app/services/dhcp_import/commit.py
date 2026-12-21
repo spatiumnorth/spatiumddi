@@ -65,6 +65,7 @@ from app.services.ipam.utilization import recount_subnets_and_blocks
 from .canonical import (
     ConflictAction,
     ImportedClientClass,
+    ImportedReservation,
     ImportedScope,
     ImportPreview,
     ImportSource,
@@ -401,6 +402,22 @@ async def detect_conflicts(
     return out
 
 
+def _stored_reservations(scope: ImportedScope) -> list[ImportedReservation]:
+    """The reservations the commit stores: the first of each MAC and of each
+    address. The preview asks the same, so it never counts a dropped one as
+    reserving an address an Overwrite keeps (#6000)."""
+    seen_mac: set[str] = set()
+    seen_ip: set[str] = set()
+    out: list[ImportedReservation] = []
+    for r in scope.reservations:
+        if r.mac_address in seen_mac or r.ip_address in seen_ip:
+            continue
+        seen_mac.add(r.mac_address)
+        seen_ip.add(r.ip_address)
+        out.append(r)
+    return out
+
+
 async def describe_overwrites(db: AsyncSession, preview: ImportPreview) -> None:
     """Fill each live conflict with what an Overwrite of it would do to the
     addresses of the scope's reservations (#6000). The preview's account only:
@@ -414,7 +431,7 @@ async def describe_overwrites(db: AsyncSession, preview: ImportPreview) -> None:
             cidr = _canonical_cidr(scope.subnet_cidr)
         except ValueError:
             continue
-        reserved.setdefault(cidr, set()).update(r.ip_address for r in scope.reservations)
+        reserved.setdefault(cidr, set()).update(r.ip_address for r in _stored_reservations(scope))
     for c in preview.conflicts:
         if c.existing_scope_id is None or c.soft_deleted:
             continue
@@ -606,7 +623,7 @@ async def _commit_one_scope(
         # free gaps in the subnet view. A row something hangs off is kept, as
         # Delete Scope keeps it (#6000), and settled once the new scope exists.
         plan = await plan_scope_overwrite(
-            db, existing.id, {r.ip_address for r in parsed.reservations}
+            db, existing.id, {r.ip_address for r in _stored_reservations(parsed)}
         )
         await remove_ipam_for_scope_statics(
             db,
@@ -647,13 +664,7 @@ async def _commit_one_scope(
         pools_created += 1
 
     statics: list[DHCPStaticAssignment] = []
-    seen_mac: set[str] = set()
-    seen_ip: set[str] = set()
-    for r in parsed.reservations:
-        if r.mac_address in seen_mac or r.ip_address in seen_ip:
-            continue
-        seen_mac.add(r.mac_address)
-        seen_ip.add(r.ip_address)
+    for r in _stored_reservations(parsed):
         st = DHCPStaticAssignment(
             scope_id=scope.id,
             ip_address=r.ip_address,

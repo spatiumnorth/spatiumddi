@@ -41,7 +41,7 @@ import ipaddress
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
-from typing import Any
+from typing import Any, cast
 
 import structlog
 from fastapi import HTTPException
@@ -969,27 +969,37 @@ async def _row_kept_through_trash(db: AsyncSession, ip_id: uuid.UUID) -> bool:
 
 
 async def _row_has_dependants(db: AsyncSession, ip_id: uuid.UUID) -> bool:
-    """A DNS alias (``ip_alias`` records are deleted outright with the row) or an
-    OT descriptor (``ON DELETE CASCADE``) (#4870), a BACnet/IP device or multicast
-    membership (``CASCADE``) or a DICOM AE (``SET NULL``, which unlinks it)
-    (#5129)."""
+    """Whether ``ip_id`` is one of ``_rows_with_dependants``."""
+    return bool(await _rows_with_dependants(db, [ip_id]))
+
+
+async def _rows_with_dependants(db: AsyncSession, ip_ids: list[uuid.UUID]) -> set[uuid.UUID]:
+    """The addresses among ``ip_ids`` that carry a DNS alias (``ip_alias`` records
+    are deleted outright with the row) or an OT descriptor (``ON DELETE CASCADE``)
+    (#4870), a BACnet/IP device or multicast membership (``CASCADE``) or a DICOM AE
+    (``SET NULL``, which unlinks it) (#5129). One query per kind, not per address:
+    an import preview asks this of every reservation of a scope (#6000)."""
     from app.models.bacnet import BACnetDevice  # noqa: PLC0415
     from app.models.dicom import DICOMApplicationEntity  # noqa: PLC0415
     from app.models.multicast import MulticastMembership  # noqa: PLC0415
     from app.models.ot import OTDevice  # noqa: PLC0415
 
     alias = await db.execute(
-        select(DNSRecord.id)
-        .where(DNSRecord.ip_address_id == ip_id, DNSRecord.ip_alias.is_(True))
-        .limit(1)
+        select(DNSRecord.ip_address_id).where(
+            DNSRecord.ip_address_id.in_(ip_ids), DNSRecord.ip_alias.is_(True)
+        )
     )
-    if alias.first() is not None:
-        return True
-    for child in (OTDevice, BACnetDevice, MulticastMembership, DICOMApplicationEntity):
-        hit = await db.execute(select(child.id).where(child.ip_address_id == ip_id).limit(1))
-        if hit.first() is not None:
-            return True
-    return False
+    found = set(alias.scalars().all())
+    for child in (
+        OTDevice,
+        BACnetDevice,
+        MulticastMembership,
+        DICOMApplicationEntity,
+    ):
+        hit = await db.execute(select(child.ip_address_id).where(child.ip_address_id.in_(ip_ids)))
+        found.update(hit.scalars().all())
+    found.discard(None)  # the columns are nullable; an IN match never is
+    return cast("set[uuid.UUID]", found)
 
 
 async def _delete_mirror_row(
@@ -1271,30 +1281,37 @@ async def plan_scope_overwrite(
         .scalars()
         .all()
     )
+    # Asked of all the rows at once: per row this took seconds on a large scope.
+    ip_ids = [row.id for row in rows]
+    dependants = await _rows_with_dependants(db, ip_ids)
+    kept = dependants | await bound_ip_ids(db, ip_ids)
+    others: dict[tuple[uuid.UUID, str], tuple[DHCPScope, DHCPStaticAssignment]] = {}
+    unreserved = [
+        str(r.address) for r in rows if r.id in kept and str(r.address) not in reserved_ips
+    ]
+    if unreserved:
+        res = await db.execute(
+            select(DHCPScope, DHCPStaticAssignment)
+            .join(DHCPStaticAssignment, DHCPStaticAssignment.scope_id == DHCPScope.id)
+            .where(
+                DHCPScope.id != scope_id,
+                DHCPScope.subnet_id.in_({r.subnet_id for r in rows}),
+                DHCPStaticAssignment.ip_address.in_(unreserved),
+            )
+            .order_by(DHCPStaticAssignment.id)
+        )
+        for scope, st in res.all():
+            others.setdefault((scope.subnet_id, str(st.ip_address)), (scope, st))
     plan: list[OverwriteRow] = []
     for row in rows:
-        if not await _row_kept_through_trash(db, row.id):
+        address = str(row.address)
+        if row.id not in kept:
             plan.append(OverwriteRow(row, "remove"))
-            continue
-        if str(row.address) in reserved_ips:
+        elif address in reserved_ips:
             plan.append(OverwriteRow(row, "reserve"))
-            continue
-        other = (
-            await db.execute(
-                select(DHCPScope, DHCPStaticAssignment)
-                .join(DHCPStaticAssignment, DHCPStaticAssignment.scope_id == DHCPScope.id)
-                .where(
-                    DHCPScope.id != scope_id,
-                    DHCPScope.subnet_id == row.subnet_id,
-                    DHCPStaticAssignment.ip_address == str(row.address),
-                )
-                .order_by(DHCPStaticAssignment.id)
-                .limit(1)
-            )
-        ).first()
-        if other is not None:
-            plan.append(OverwriteRow(row, "hand_over", (other[0], other[1])))
-        elif await _row_has_dependants(db, row.id):
+        elif (other := others.get((row.subnet_id, address))) is not None:
+            plan.append(OverwriteRow(row, "hand_over", other))
+        elif row.id in dependants:
             plan.append(OverwriteRow(row, "keep"))
         else:
             plan.append(OverwriteRow(row, "free"))

@@ -333,3 +333,35 @@ async def test_commit_decides_on_the_state_at_commit_time(
 
     assert r.json()["scopes"][0]["addresses_kept"] == [OLD], r.text
     assert await _addr(db_session, ids) is not None
+
+
+@pytest.mark.asyncio
+async def test_a_reservation_the_commit_drops_reserves_nothing(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A second ``host`` with the same MAC is not stored, so its address is not
+    reserved again: the preview says the bound address is freed, and it is."""
+    ids = await _setup(db_session, bound=True)
+    conf = json.dumps(
+        {
+            "Dhcp4": {
+                "subnet4": [
+                    {
+                        "subnet": CIDR,
+                        "reservations": [
+                            {"hw-address": FILE_MAC, "ip-address": ELSEWHERE},
+                            {"hw-address": FILE_MAC, "ip-address": OLD},
+                        ],
+                    }
+                ]
+            }
+        }
+    ).encode()
+
+    preview, result = await _import(client, ids, conf)
+
+    assert preview["conflicts"][0]["overwrite_frees"] == [OLD]
+    assert preview["conflicts"][0]["overwrite_keeps"] == []
+    assert result["scopes"][0]["addresses_freed"] == [OLD]
+    row = await _addr(db_session, ids)
+    assert row is not None and row.status == "available"

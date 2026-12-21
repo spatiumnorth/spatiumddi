@@ -269,7 +269,9 @@ on the state it finds:
   membership, DICOM AE or E911 location binding is **kept**. If the file
   reserves the same address, the new reservation takes it over, and its
   hostname and MAC come from the file (the DNS records follow the
-  hostname; an alias keeps the target it was written with). If another
+  hostname; an alias keeps the target it was written with, so a file that
+  renames the host, or gives it no name, leaves a CNAME alias pointing at a
+  name that no longer resolves). If another
   scope reserves it, that reservation takes it. Otherwise it stays as an
   `allocated` address with no reservation.
 - The exception: an address only an **E911 binding** names, which nothing
