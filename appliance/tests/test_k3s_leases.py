@@ -173,6 +173,29 @@ def test_the_pre_start_half_only_notes_the_time_and_hands_over(tmp_path):
     assert node.read()["calls"] == []
 
 
+def test_a_failed_stop_does_not_skip_the_removal(tmp_path):
+    node = Node(tmp_path, {})
+    (node.bin / "systemctl").write_text("#!/nonexistent/interpreter\n")
+    out = node.drop()
+    assert out.returncode == 0, out.stderr
+    assert node.systemd_log.read_text().startswith("systemd-run ")
+    assert "Traceback" not in out.stderr
+
+
+@pytest.mark.parametrize(
+    "body",
+    ("#!/nonexistent/interpreter\n", "#!/bin/sh\necho no bus >&2\nexit 1\n"),
+    ids=("missing", "fails"),
+)
+def test_without_systemd_run_it_says_so(tmp_path, body):
+    node = Node(tmp_path, {})
+    (node.bin / "systemd-run").write_text(body)
+    out = node.drop()
+    assert out.returncode == 1
+    assert "left any earlier containerd leases in place" in out.stderr
+    assert "Traceback" not in out.stderr
+
+
 @pytest.mark.skipif(not UNIT.is_file(), reason="appliance tree not present")
 def test_the_unit_runs_it_before_every_start():
     lines = [ln.strip() for ln in UNIT.read_text().splitlines()]

@@ -235,20 +235,31 @@ def leftover_leases(before: float) -> list[str] | None:
     return ids
 
 
-def start_lease_drop() -> None:
+def start_lease_drop() -> bool:
     """The ExecStartPre half: note the time, while no containerd is running,
     so every temporary lease older than it is a dead process's; then remove
     them from a transient unit once the new containerd answers. A removal
-    still waiting from the previous start is stopped: its time is older."""
+    still waiting from the previous start is stopped: its time is older.
+    False when the unit did not start; the next k3s start tries again."""
     now, mono = time.time(), time.monotonic()
-    subprocess.run(["systemctl", "stop", f"{LEASE_UNIT}.service"],
-                   capture_output=True, timeout=60, check=False)
-    subprocess.run(
-        ["systemd-run", "--quiet", "--no-block", "--collect", f"--unit={LEASE_UNIT}",
-         os.path.abspath(__file__), "drop-leases",
-         "--before", repr(now), "--before-monotonic", repr(mono)],
-        timeout=60, check=False,
-    )
+    try:
+        subprocess.run(["systemctl", "stop", f"{LEASE_UNIT}.service"],
+                       capture_output=True, timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        say(f"could not stop {LEASE_UNIT}.service: {exc}", err=True)
+    try:
+        proc = subprocess.run(
+            ["systemd-run", "--quiet", "--no-block", "--collect", f"--unit={LEASE_UNIT}",
+             os.path.abspath(__file__), "drop-leases",
+             "--before", repr(now), "--before-monotonic", repr(mono)],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        why = proc.stderr.strip() or f"exit {proc.returncode}" if proc.returncode else ""
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        why = str(exc)
+    if why:
+        say(f"left any earlier containerd leases in place: systemd-run: {why}", err=True)
+    return not why
 
 
 # ── what k3s imported, and what containerd holds ─────────────────────────────
@@ -556,8 +567,7 @@ def cmd_clear_ingests(args: argparse.Namespace) -> int:
 
 def cmd_drop_leases(args: argparse.Namespace) -> int:
     if args.before is None:
-        start_lease_drop()
-        return 0
+        return 0 if start_lease_drop() else 1
     deadline = time.monotonic() + args.max_wait
     while True:
         before = args.before
