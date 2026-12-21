@@ -155,3 +155,30 @@ async def test_nothing_changed_goes_on_holding(
 
     assert r.status_code == 200, r.text
     assert waits == [1, 1]
+
+
+async def test_a_read_that_fails_during_the_hold_does_not_fail_the_heartbeat(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The demote moves the Postgres primary while heartbeats are held, so the
+    read after a lost wake can fail. The hold goes on."""
+    appliance_id, token = await _member(db_session)
+    broken: list[int] = []
+    real_get = AsyncSession.get
+
+    async def _get(self: AsyncSession, *args: Any, **kwargs: Any) -> Any:
+        if broken:
+            broken.clear()
+            raise ConnectionError("database is switching over")
+        return await real_get(self, *args, **kwargs)
+
+    async def _break_next_read() -> None:
+        broken.append(1)
+
+    monkeypatch.setattr(AsyncSession, "get", _get)
+    waits = _lossy_subscription(monkeypatch, WakeResult.UNAVAILABLE, _break_next_read)
+
+    r = await _held(client, appliance_id, token)
+
+    assert r.status_code == 200, r.text
+    assert waits == [1, 1]

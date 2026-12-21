@@ -3857,16 +3857,30 @@ async def _supervisor_heartbeat(
                     # is then closed. Read the row again and answer if it has
                     # something for the node. ``long_poll`` stays True, as for
                     # a wake: the supervisor re-arms at once.
-                    changed = await db.get(Appliance, held_appliance_id, populate_existing=True)
-                    missed_wake = (
-                        changed is None
-                        or _heartbeat_refusal(changed) is not None
-                        or _has_host_command(changed)
-                        or await _has_pending_desired_change(
-                            db, changed, body.cluster_join_state, heartbeat_answered_at
+                    # A read that fails here must not fail the heartbeat: a
+                    # demote also moves the Postgres primary, and the hold
+                    # outlives that. Go on holding and look again next pass.
+                    try:
+                        changed = await db.get(
+                            Appliance, held_appliance_id, populate_existing=True
                         )
-                    )
-                    await db.rollback()
+                        missed_wake = (
+                            changed is None
+                            or _heartbeat_refusal(changed) is not None
+                            or _has_host_command(changed)
+                            or await _has_pending_desired_change(
+                                db, changed, body.cluster_join_state, heartbeat_answered_at
+                            )
+                        )
+                        await db.rollback()
+                    except Exception as exc:  # noqa: BLE001 — a DB blip, not a refusal
+                        logger.warning(
+                            "supervisor_heartbeat_hold_read_failed",
+                            appliance_id=str(held_appliance_id),
+                            error=str(exc),
+                        )
+                        await db.rollback()
+                        continue
                     if missed_wake:
                         break
             # Pick up anything that committed during the hold (role /
