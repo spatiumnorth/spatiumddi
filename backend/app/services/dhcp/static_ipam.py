@@ -1227,7 +1227,11 @@ async def remirror_scope_statics(
     deletes its ``static_dhcp`` mirror rows, so a Trash restore has to put them
     back. ``upsert_ipam_for_static`` re-creates the row (status + back-link) and
     re-syncs DNS; its #564 savepoint self-heal reclaims the IP if it was taken
-    during the Trash window (the static is the source of truth). A reservation
+    during the Trash window (the static is the source of truth). The exception
+    is an address the delete kept and that no longer matches its reservation:
+    an edit that did not reach it (no ``dhcp_static`` permission, a MAC clash)
+    stays on the address, and the reservation is reported as out of step on
+    ``warnings`` (#5925). A reservation
     gets back the zones its address was published into; one that no longer
     applies is reported on ``warnings`` (#4754). Call AFTER the
     batch has been un-stamped so the statics are visible. Returns the count.
@@ -1237,8 +1241,75 @@ async def remirror_scope_statics(
     )
     statics = list(res.scalars().all())
     for st in statics:
+        if await _keep_edited_row(db, scope, st, warnings):
+            continue
         await upsert_ipam_for_static(db, scope, st, action="create", warnings=warnings)
     return len(statics)
+
+
+async def _keep_edited_row(
+    db: AsyncSession,
+    scope: DHCPScope,
+    st: DHCPStaticAssignment,
+    warnings: list[str] | None,
+) -> bool:
+    """Is ``st``'s address one kept through the Trash that has since moved on (#5925)?
+
+    A kept address (``_row_kept_through_trash``) is still linked to ``st``. Every
+    write of a reservation is copied onto its address, so one that now differs
+    was changed on the address alone, and its values are the newer ones: link
+    the two, leave the address as it is and say so, rather than copy the older
+    reservation over it. A lease's mirror (``auto_from_lease``) is no edit; the
+    reservation takes it over as usual (#1404).
+    """
+    row = (
+        await db.execute(
+            select(IPAddress).where(
+                IPAddress.subnet_id == scope.subnet_id,
+                IPAddress.address == str(st.ip_address),
+                IPAddress.static_assignment_id == str(st.id),
+            )
+        )
+    ).scalar_one_or_none()
+    if row is None or row.auto_from_lease:
+        return False
+    differs: list[str] = []
+    if row.status != "static_dhcp":
+        differs.append("status")
+    if _comparable_identity(row.mac_address, row.duid) != _comparable_identity(
+        st.mac_address, st.duid
+    ):
+        differs.append("MAC / DUID")
+    if (row.hostname or "").strip() != (st.hostname or "").strip():
+        differs.append("host name")
+    if not differs:
+        return False
+    st.ip_address_id = row.id
+    if warnings is not None:
+        identity = _identity_name(str(st.mac_address) if st.mac_address else None, st.duid)
+        name = f", host name {st.hostname}" if st.hostname else ""
+        warnings.append(
+            f"{row.address}: the address was changed without its DHCP reservation, so it "
+            f"keeps its own {', '.join(differs)}. The restored reservation still holds "
+            f"{identity}{name} and is out of step; edit the reservation or the address to "
+            "match them."
+        )
+    return True
+
+
+def _comparable_identity(mac: Any, duid: str | None) -> tuple[str | None, str | None]:
+    """``(mac, duid)`` in canonical form where they parse, as stored where not."""
+    mac_c = str(mac) if mac else None
+    try:
+        mac_c = canonicalize_mac(mac_c) if mac_c else None
+    except ValueError:
+        pass  # a stored value that predates validation is compared as it is
+    duid_c = duid or None
+    try:
+        duid_c = canonical_duid(duid_c) if duid_c else None
+    except ValueError:
+        pass  # likewise
+    return mac_c, duid_c
 
 
 # ── IPAM → DHCP direction (#1628) ─────────────────────────────────────────────
@@ -1536,9 +1607,10 @@ async def _sync_trashed_static(
 
     A scope's delete keeps an address something hangs off, so the row stays live
     and linked to a reservation that went to the Trash with the scope. The scope's
-    Restore copies the reservation back over the row, so an edit that did not reach
-    it was undone, unannounced. Nothing is rendered or pushed for a trashed
-    reservation: only its stored values (or its existence) change.
+    Restore copies the reservation back over the row, so an edit has to reach it
+    here; one that cannot (permission, clash) stays on the address and the Restore
+    says so (``_keep_edited_row``, #5925). Nothing is rendered or pushed for a
+    trashed reservation: only its stored values (or its existence) change.
     """
     scope = (
         await db.execute(
@@ -1581,7 +1653,7 @@ async def _sync_trashed_static(
             return IPAMStaticSync(
                 static=linked,
                 scope=scope,
-                warning=f"MAC {mac} is already reserved in this DHCP group (scope {clash.scope_id})",
+                warning=await _mac_clash_warning(db, mac, clash, acting_user),
             )
     hostname = (row.hostname or "").strip()
     description = row.description or linked.description or ""
@@ -1712,7 +1784,7 @@ async def sync_static_for_ipam_row(
             return IPAMStaticSync(
                 static=linked,
                 scope=scope,
-                warning=f"MAC {mac} is already reserved in this DHCP group (scope {clash.scope_id})",
+                warning=await _mac_clash_warning(db, mac, clash, acting_user),
             )
         prev_mac = str(linked.mac_address) if linked.mac_address else None
         prev_duid, prev_ip = linked.duid, str(linked.ip_address)
@@ -1853,7 +1925,7 @@ async def sync_static_for_ipam_row(
     if clash is not None:
         return IPAMStaticSync(
             scope=scope,
-            warning=f"MAC {mac} is already reserved in this DHCP group (scope {clash.scope_id})",
+            warning=await _mac_clash_warning(db, mac, clash, acting_user),
         )
 
     st = DHCPStaticAssignment(
@@ -1881,6 +1953,28 @@ async def sync_static_for_ipam_row(
         new_value=_static_audit_value(st, scope.id, row),
     )
     return IPAMStaticSync(static=st, scope=scope, action="create")
+
+
+async def _mac_clash_warning(
+    db: AsyncSession, mac: str | None, clash: DHCPStaticAssignment, user: User | None
+) -> str:
+    """The duplicate-MAC warning of an IPAM save, naming the scope that holds it.
+
+    By name (or its subnet's CIDR) only to a caller who may read that scope;
+    anyone else gets its id, as before (#5925).
+    """
+    label = str(clash.scope_id)
+    if user is None or user_has_permission(user, "read", "dhcp_scope", str(clash.scope_id)):
+        found = (
+            await db.execute(
+                select(DHCPScope.name, Subnet.network)
+                .join(Subnet, Subnet.id == DHCPScope.subnet_id)
+                .where(DHCPScope.id == clash.scope_id)
+            )
+        ).first()
+        if found is not None:
+            label = found.name or str(found.network)
+    return f"MAC {mac} is already reserved in this DHCP group (scope {label})"
 
 
 async def _static_mac_clash(
