@@ -1263,7 +1263,8 @@ hidden but absent, so counts and totals cover the tenant alone and an id outside
 Where an import made by a user who is not a tenant user finds a space by name (the CSV /
 JSON / XLSX import and the NetBox and phpIPAM imports), only an install-wide space
 matches; a tenant's space is picked by id, and the NetBox and phpIPAM previews name its
-tenant.
+tenant. With one space per VRF / section, those previews also warn when a tenant has a space
+of one of the names: the import does not write into it and does not match the rows in it.
 
 What a tenant user cannot do in phase 1: assign DNS or DHCP server groups to IPAM rows,
 use the NAT and IPAM template catalogues, the DNS-sync and reverse-zone routes, the

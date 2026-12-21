@@ -74,7 +74,7 @@ from app.models.vrf import VRF
 from app.services.import_savepoint import entity_savepoint as _entity_savepoint
 from app.services.ipam.holds import hold_overlap_detail
 from app.services.router_naming import pick_unique_router_name
-from app.services.tenancy import find_space_by_name
+from app.services.tenancy import find_space_by_name, session_scope
 
 from .canonical import (
     ConflictAction,
@@ -423,6 +423,28 @@ async def tenant_target_warning(db: AsyncSession, target_space_id: uuid.UUID) ->
         f"Target IP space {space.name!r} belongs to tenant {owner!r}: "
         "its users will see everything imported into it."
     )
+
+
+async def tenant_name_warnings(db: AsyncSession, names: list[str]) -> list[str]:
+    """The preview's warnings for space names (one per VRF / section) that a
+    tenant's space holds too. The import does not use that space, so rows it
+    already holds are imported again; the operator needs to hear that before
+    the commit."""
+    if session_scope(db) is not None:
+        return []  # a tenant user's name lookup does find the tenant's space
+    rows = await db.execute(
+        select(IPSpace.name, Tenant.name)
+        .join(Tenant, Tenant.id == IPSpace.tenant_id)
+        .where(IPSpace.name.in_(names), IPSpace.deleted_at.is_(None))
+        .order_by(IPSpace.name, Tenant.name)
+    )
+    return [
+        f"Tenant {owner!r} has an IP space named {name!r}. This import does not write "
+        "into it: it uses (or makes) the install-wide space of that name, so rows the tenant's "
+        "space already holds are imported again. To import into the tenant's space, pick "
+        "it as the single target space."
+        for name, owner in rows.all()
+    ]
 
 
 async def detect_conflicts(

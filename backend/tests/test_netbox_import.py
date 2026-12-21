@@ -791,6 +791,8 @@ async def test_import_by_name_leaves_a_tenant_space_alone(
     preview = await _run_preview(db_session, space_strategy="per_vrf")
     flagged = {c.existing_id for c in preview.conflicts if c.kind == "ip_space"}
     assert flagged == ({str(ours.id)} if ours else set())
+    # The preview says the tenant's space of that name is not the one used.
+    assert any("'Customer North'" in w and "'cust-a'" in w for w in preview.warnings)
 
     result = await _preview_then_commit(db_session, actor)
     assert result.total_failed == 0, [e.error for e in result.entities if e.error]
