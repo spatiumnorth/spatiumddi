@@ -1049,7 +1049,7 @@ classification layer:
 | Column | Meaning |
 |---|---|
 | `classification` | `new` (never seen — raises the alert) · `acknowledged` (operator dismissed this `(ip, mac)`) · `known` (allowlisted, or on an allocated/reserved/static IP) |
-| `source` | which path first/last saw it — `sweep` · `snmp` · `dhcp_lease` · `l2_sniff` |
+| `source` | which path last touched it. Seen on the network: `sweep` · `snmp` · `dhcp_lease` (lease events and the lease pull) · `l2_sniff`. Written to the address: `ipam` (create or edit) · `dhcp_static` (reservation) · `unifi` · `proxmox` |
 | `is_randomized` | the MAC's locally-administered (privacy-randomised) bit is set — flagged, and skipped by the default alert so reconnecting phones don't storm |
 
 **Detection sources** (all route through
