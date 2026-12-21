@@ -8222,6 +8222,13 @@ async def schedule_appliance_upgrade(
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
 
     resolved_url = row.desired_slot_image_url or target.url
+    # #5708 — an older image (this is also the manual rollback path) is held
+    # by ``_frrk8s_external_hold`` through ``desired_appliance_version``. A
+    # newer one retires a hold an earlier, unrebooted switch left, as
+    # ``slot-upgrade/apply`` does; the heartbeat re-arms it if still needed.
+    if not release_lacks_frrk8s_external(body.desired_appliance_version):
+        row.frrk8s_hold_boot_id = None
+        set_frrk8s_hold(False)
     # #1182 — which way this moves the node. The direction alone never
     # refuses: this is also the manual rollback path, and the label is
     # operator-typed. So a backward move is recorded and logged as a warning,
@@ -8577,18 +8584,31 @@ async def schedule_appliance_set_next_boot(
 
 
 def _frrk8s_external_hold(row: Appliance) -> bool:
-    """#5702 — has a switch to a release without ``frrk8s.external`` been
-    accepted for this node and not yet rebooted into? Covers the single-node
-    rollback (marker the route left), the per-appliance Boot once /
-    set-default intents still pending, and a set-default that already landed
-    in grub but not yet rebooted (``frrk8s_hold_boot_id``)."""
+    """#5702 / #5708 — is a switch to a release without ``frrk8s.external``
+    accepted or possible for this node, and not yet rebooted into? Covers the
+    single-node rollback (marker the route left), the per-appliance Boot once /
+    set-default intents still pending, a set-default that already landed in
+    grub but not yet rebooted (``frrk8s_hold_boot_id``), a Schedule OS upgrade
+    whose wanted image predates the key (``desired_appliance_version``), and
+    an uncommitted trial boot whose next reboot falls back to such a slot."""
     if frrk8s_hold_active() or row.frrk8s_hold_boot_id:
+        return True
+    if release_lacks_frrk8s_external(row.desired_appliance_version):
         return True
     for slot in (row.desired_default_slot, row.desired_next_boot_slot):
         if slot and slot != row.current_slot:
             version = row.slot_a_version if slot == "slot_a" else row.slot_b_version
             if release_lacks_frrk8s_external(version):
                 return True
+    # A trial boot (running slot is not the grub default) that is never
+    # committed reboots into the durable default: keep the values that slot
+    # wrote until the trial is committed, so it finds ones it accepts.
+    durable = row.durable_default
+    if durable in ("slot_a", "slot_b") and row.current_slot and durable != row.current_slot:
+        if release_lacks_frrk8s_external(
+            row.slot_a_version if durable == "slot_a" else row.slot_b_version
+        ):
+            return True
     return False
 
 

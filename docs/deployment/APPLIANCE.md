@@ -3762,15 +3762,16 @@ it is up. The manual way round, which also works on a build
 without this hold: turn BGP mode off in Settings while still on 1.1.0, let
 MetalLB settle, switch and reboot, then turn BGP mode on again.
 
-Two other ways back to 1.0.3 have no such hold in 1.1.0 (#5708): Fleet's
-"Schedule OS upgrade" with an older image, and an upgrade trial that is not
-committed and reverts on the next reboot. With BGP mode on, either can boot
-1.0.3 into the dead-VIP state above. Use the manual way round before
-scheduling an older image. After an unplanned revert, booting 1.1.0 again
-brings the VIP back. That boot is a trial boot too, so if whatever kept the
-first trial from committing is still there, the next reboot goes back to
-1.0.3 again: once 1.1.0 is up and healthy, **Approve trial** in Fleet keeps
-the slot.
+Two other ways back to 1.0.3 are held the same way (#5708): Fleet's
+"Schedule OS upgrade" with an older image (held from the moment it is
+scheduled, so the VIP rides on MetalLB's own speaker through the download
+too), and an upgrade trial that is not committed and reverts on the next
+reboot (held until the slot is committed). The same IPv4 / IPv6 caveat
+applies: while the trial runs, an IPv4 VIP rides MetalLB's own speaker and an
+IPv6 VIP is not announced, until the slot is committed and `external: true`
+is written. If a trial keeps failing to commit, the next reboot goes back to
+1.0.3 and 1.1.0 is a trial boot again: once it is up and healthy,
+**Approve trial** in Fleet keeps the slot and lets BGP mode take over.
 
 **Agent keys across a rollback (#5111).** A release before 1.0.2 does not
 render the DNS and DHCP agent-key Secrets. They now carry
