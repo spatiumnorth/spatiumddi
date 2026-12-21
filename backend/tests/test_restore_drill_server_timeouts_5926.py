@@ -118,3 +118,28 @@ async def test_verdict_is_saved_after_a_drill_longer_than_the_timeout(
         await engine.dispose()
         await db_session.execute(delete(BackupTarget).where(BackupTarget.name == name))
         await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_setup_closes_the_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``engine.dispose`` does not close a connection that is checked out."""
+    closed: list[str] = []
+
+    class _Conn:
+        async def execute(self, *_a: Any, **_k: Any) -> None:
+            raise RuntimeError("boom")
+
+        async def close(self) -> None:
+            closed.append("conn")
+
+    class _Engine:
+        async def connect(self) -> _Conn:
+            return _Conn()
+
+        async def dispose(self) -> None:
+            closed.append("engine")
+
+    monkeypatch.setattr(drill_mod, "create_async_engine", lambda *_a, **_k: _Engine())
+    with pytest.raises(drill_mod.DrillError, match="boom"):
+        await _connect_maintenance(str(settings.database_url))
+    assert closed == ["conn", "engine"]

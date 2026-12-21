@@ -455,7 +455,7 @@ async def _connect_maintenance(live_db_url: str) -> tuple[Any, Any]:
         )
         return engine, conn
     except Exception as exc:
-        await engine.dispose()
+        await _close_maintenance(engine, conn)
         raise DrillError(f"could not connect to the maintenance database: {exc}") from exc
 
 
