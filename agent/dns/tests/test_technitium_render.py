@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import structlog.testing
 
 from spatium_dns_agent.config_apply import ConfigApplyError
 from spatium_dns_agent.drivers.technitium import (
@@ -4845,3 +4846,58 @@ def test_blocking_payload_keeps_a_name_another_list_blocks_and_a_feed_excepts() 
     )
     assert "x.example.test" in out["blocked"]
     assert out["allowed"] == ["c.feed.test"]
+
+
+@pytest.mark.parametrize(
+    ("refuse", "expected"),
+    [
+        ("delete", {"not_added": {}, "not_removed": {"blocked": 2, "allowed": 1}, "unread": []}),
+        ("import", {"not_added": {"blocked": 1}, "not_removed": {"blocked": 2}, "unread": []}),
+        ("export", {"not_added": {}, "not_removed": {}, "unread": ["blocked", "allowed"]}),
+    ],
+)
+def test_apply_blocking_does_not_log_applied_for_a_refused_change(
+    tmp_path: Path, refuse: str, expected: dict
+) -> None:
+    """The bundle's counts are what was wanted, not what the daemon holds, so
+    they are not logged as applied when the daemon refused a step (#5924)."""
+    d = TechnitiumDriver(state_dir=tmp_path)
+    live = {"blocked": "keep.test\ngone1.test\ngone2.test\n", "allowed": "gone.test\n"}
+
+    def responder(path, params, n):
+        kind, _, op = path.partition("/")
+        if op == refuse:
+            return {"status": "error", "errorMessage": "Access was denied."}
+        if op == "export":
+            return live.get(kind, "")
+        return {"status": "ok"}
+
+    _install_fake_request(d, responder)
+    with structlog.testing.capture_logs() as logs:
+        d._apply_blocking(
+            "t",
+            {
+                "enabled": True,
+                "blocked": ["keep.test", "new.test"],
+                "allowed": [],
+                "blocking_type": "NxDomain",
+            },
+        )
+
+    events = [e["event"] for e in logs]
+    assert "technitium_blocking_applied" not in events
+    [line] = [e for e in logs if e["event"] == "technitium_blocking_partly_applied"]
+    assert line["log_level"] == "warning"
+    assert {k: line[k] for k in expected} == expected
+    assert (line["wanted_blocked"], line["wanted_allowed"]) == (2, 0)
+
+
+def test_apply_blocking_logs_applied_when_every_step_is_taken(tmp_path: Path) -> None:
+    d = TechnitiumDriver(state_dir=tmp_path)
+    _install_fake_request(d, _blocking_responder({"blocked": "gone.test\n"}))
+    with structlog.testing.capture_logs() as logs:
+        d._apply_blocking("t", {"enabled": True, "blocked": ["new.test"]})
+
+    events = [e["event"] for e in logs]
+    assert "technitium_blocking_partly_applied" not in events
+    assert "technitium_blocking_applied" in events
