@@ -433,10 +433,27 @@ async def _connect_maintenance(live_db_url: str) -> tuple[Any, Any]:
     reaper must both use it. It is a direct connection (``NullPool``), never
     a transaction-pooled one: a session lock belongs to the backend, and a
     pooler that hands the backend to another client would lose it.
+
+    The connection sits unused for as long as the lock is held, a whole drill,
+    so no server timeout may end it: it is in autocommit (never idle inside a
+    transaction, ``idle_in_transaction_session_timeout``) and turns off
+    ``idle_session_timeout`` for itself (#5926).
     """
-    engine = create_async_engine(_scratch_url(live_db_url, "postgres"), poolclass=NullPool)
+    engine = create_async_engine(
+        _scratch_url(live_db_url, "postgres"), poolclass=NullPool, isolation_level="AUTOCOMMIT"
+    )
+    conn = None
     try:
-        return engine, await engine.connect()
+        conn = await engine.connect()
+        # Read from ``pg_settings`` so a server without the setting (before
+        # PostgreSQL 14) is left alone rather than refused.
+        await conn.execute(
+            text(
+                "SELECT set_config(name, '0', false) FROM pg_settings "
+                "WHERE name = 'idle_session_timeout'"
+            )
+        )
+        return engine, conn
     except Exception as exc:
         await engine.dispose()
         raise DrillError(f"could not connect to the maintenance database: {exc}") from exc
@@ -1010,6 +1027,10 @@ async def run_drill_for_target(
     target.drill_last_at = started
     await db.commit()
     await db.refresh(row)
+    # The refresh opened a transaction, and nothing uses this session until
+    # the drill is over: left open, ``idle_in_transaction_session_timeout``
+    # would end the connection and the verdict could not be saved (#5926).
+    await db.commit()
 
     live_db_url = str(settings.database_url)
     outcome = await _execute(target, live_db_url=live_db_url)
