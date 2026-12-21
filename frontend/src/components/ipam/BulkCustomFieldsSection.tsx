@@ -91,6 +91,7 @@ export function BulkCustomFieldsSection({
                         <input
                           type="checkbox"
                           className="rounded"
+                          aria-label={`${def.label} value`}
                           checked={!!val}
                           onChange={(e) =>
                             onValuesChange((prev) => ({

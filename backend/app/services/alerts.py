@@ -633,6 +633,10 @@ RULE_TYPE_DNS_POOL_HEALTH_STALE = "dns_pool_health_stale"
 # the SOA refresh, or the copy expires within the window. Both ship disabled.
 RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED = "dns_secondary_transfer_failed"
 RULE_TYPE_DNS_SECONDARY_ZONE_STALE = "dns_secondary_zone_stale"
+# Issue #4736 — the delegation a zone's parent publishes (NS, glue, DS) no
+# longer matches what the zone serves, or a parent nameserver is lame. One
+# event per zone, from the stored scheduled-check result.
+RULE_TYPE_DNS_DELEGATION_UNHEALTHY = "dns_delegation_unhealthy"
 
 # Issue #4545 — a syslog forward target that opted into the DNS query log or
 # the DHCP activity log dropped entries because its collector could not keep up
@@ -761,6 +765,14 @@ RULE_TYPE_RESTORE_DRILL_FAILED = "restore_drill_failed"
 RULE_TYPE_BACKUP_FAILED = "backup_failed"
 RULE_TYPE_BACKUP_STALE = "backup_stale"
 
+# Two-person approval (#717). A change request waiting for a second person was
+# only visible to an approver who happened to open the Change Requests page.
+# Subject is the **request**: one event opens when it is filed and resolves when
+# it is approved, rejected, cancelled or expires, so the rule's own channels
+# (syslog / webhook / SMTP) carry the "someone needs to look at this" signal.
+# Silent while the ``governance.approvals`` module is off.
+RULE_TYPE_CHANGE_REQUEST_PENDING = "change_request_pending"
+
 # ``dns_tunneling_suspected`` (issue #699) — a client's DNS behaviour
 # scored above the tunneling threshold in a recent hourly window.
 # Subject is the **client IP**, so a host tunnelling for six hours holds
@@ -855,6 +867,7 @@ RULE_TYPES = frozenset(
         RULE_TYPE_DNS_POOL_HEALTH_STALE,
         RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED,
         RULE_TYPE_DNS_SECONDARY_ZONE_STALE,
+        RULE_TYPE_DNS_DELEGATION_UNHEALTHY,
         RULE_TYPE_LOG_FORWARD_DROPPING,
         RULE_TYPE_DNSSEC_MULTI_SIGNER,
         RULE_TYPE_NODE_PRESSURE,
@@ -887,6 +900,7 @@ RULE_TYPES = frozenset(
         RULE_TYPE_RESTORE_DRILL_FAILED,
         RULE_TYPE_BACKUP_FAILED,
         RULE_TYPE_BACKUP_STALE,
+        RULE_TYPE_CHANGE_REQUEST_PENDING,
         RULE_TYPE_DNS_TUNNELING,
         RULE_TYPE_DNS_BEACONING,
         RULE_TYPE_DNS_DGA,
@@ -1721,6 +1735,49 @@ async def _matching_backup_failed_subjects(
         elif h.last_run_status == "in_progress" and subject_id in held:
             matches.append((subject_id, h.name, "", held[subject_id]))
     return matches
+
+
+async def _matching_change_request_pending_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+) -> list[tuple[str, str, str]]:
+    """Change requests still waiting for an approver (#717).
+
+    Empty while ``governance.approvals`` is off, so installs that never turned
+    the workflow on pay one cached module lookup per tick and nothing else.
+    The message names the operation, the requester and the policy that matched,
+    not the request's preview text: the preview can carry object names, and an
+    alert payload leaves the install by syslog / webhook / SMTP.
+    """
+    from app.models.change_request import ChangeRequest  # noqa: PLC0415
+
+    if not await feature_modules.is_module_enabled(db, "governance.approvals"):
+        return []
+    rows = (
+        (
+            await db.execute(
+                select(ChangeRequest)
+                .where(ChangeRequest.state == "pending")
+                .order_by(ChangeRequest.created_at)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    out: list[tuple[str, str, str]] = []
+    for cr in rows:
+        who = cr.requested_by_display or "a user"
+        out.append(
+            (
+                str(cr.id),
+                f"{cr.operation} requested by {who}",
+                f"Change request awaiting approval: {cr.operation} on {cr.resource_type}, "
+                f"requested by {who} ({cr.risk_reason}). A user holding the approve "
+                "permission on change requests can approve or reject it on the "
+                "Change Requests page.",
+            )
+        )
+    return out
 
 
 async def _matching_backup_stale_subjects(
@@ -3781,6 +3838,8 @@ async def _matching_secret_expiring_subjects(
       ``k3s_api_cert_expiring`` rule and is intentionally NOT duplicated.)
     * **API tokens** (``api_token.expires_at``) — active tokens with an
       expiry.
+    * **Rotated webhook signing secrets** (#4738) whose new value is still
+      uncollected as the overlap with the old one runs out.
     * **Tailscale API access tokens** (``tailscale_tenant.api_key_expires_at``,
       #2138) — plus any tenant whose last sync got HTTP 401, which fires
       critical regardless of the recorded date.
@@ -3845,6 +3904,15 @@ async def _matching_secret_expiring_subjects(
                 .where(APIToken.is_active.is_(True))
                 .where(APIToken.expires_at.is_not(None))
                 .where(APIToken.expires_at <= cutoff)
+                # A token the rotation sweep already replaced (#4738) expires on
+                # purpose at the end of its overlap: not an alert, unless its
+                # successor is still waiting to be collected.
+                .where(
+                    or_(
+                        APIToken.successor_token_id.is_(None),
+                        APIToken.successor_secret_encrypted.is_not(None),
+                    )
+                )
             )
         )
         .scalars()
@@ -3863,6 +3931,38 @@ async def _matching_secret_expiring_subjects(
             f"Rotate it from Administration → API Tokens."
         )
         matches.append((f"api_token:{t.id}", f"{t.name} API token", message, sev))
+
+    # 2b. Webhook signing secrets rotated on schedule (#4738) whose new value
+    #     nobody has collected: when the overlap ends the old secret stops
+    #     signing and a receiver still on it starts rejecting deliveries.
+    from app.models.event_subscription import EventSubscription  # noqa: PLC0415
+
+    pending_subs = (
+        (
+            await db.execute(
+                select(EventSubscription)
+                .where(EventSubscription.secret_reveal_pending.is_(True))
+                .where(EventSubscription.previous_secret_expires_at.is_not(None))
+                .where(EventSubscription.previous_secret_expires_at <= cutoff)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for sub in pending_subs:
+        if sub.previous_secret_expires_at is None:
+            continue
+        days = (sub.previous_secret_expires_at - now).days
+        sev = _escalate_severity_for_expiring(
+            rule.severity, threshold_days=threshold_days, days_to_expiry=days
+        )
+        message = (
+            f"Webhook '{sub.name}' had its signing secret rotated and the new "
+            f"secret has not been collected. The previous secret stops signing "
+            f"{sub.previous_secret_expires_at.isoformat()}; collect the new one from "
+            f"Administration → Webhooks."
+        )
+        matches.append((f"webhook_secret:{sub.id}", f"{sub.name} webhook secret", message, sev))
 
     # 3. ACME-issued Web UI TLS certs (#438) — active letsencrypt certs
     #    nearing expiry. Distinct subject prefix from the supervisor cert
@@ -5060,6 +5160,41 @@ async def _matching_dns_secondary_zone_stale_subjects(
                 f"{h.zone_name} on {h.server_name}",
                 f"Secondary '{h.server_name}': zone '{h.zone_name}' is out of date: {h.detail}.",
                 sev,
+            )
+        )
+    return matches
+
+
+async def _matching_dns_delegation_unhealthy_subjects(
+    db: AsyncSession,
+    rule: AlertRule,
+    now: datetime | None = None,
+) -> list[tuple[str, str, str, str | None]]:
+    """``dns_delegation_unhealthy`` — one event per zone whose latest delegation
+    check found a problem (#4736). Delegation errors (a lame nameserver, an NS
+    or glue mismatch, a DS the zone does not sign with) are critical; a lone
+    warning (a single-NS delegation, a DS not yet published) is a warning.
+    ``skipped`` and ``error`` results never fire: they say nothing was compared.
+    """
+    from app.models.dns import DNSDelegationCheck, DNSZone  # noqa: PLC0415
+
+    rows = (
+        await db.execute(
+            select(DNSDelegationCheck, DNSZone)
+            .join(DNSZone, DNSZone.id == DNSDelegationCheck.zone_id)
+            .where(DNSDelegationCheck.status.in_(("unhealthy", "warning")))
+        )
+    ).all()
+    matches: list[tuple[str, str, str, str | None]] = []
+    for chk, zone in rows:
+        bad = [f for f in chk.findings or [] if f.get("severity") in ("error", "warning")]
+        detail = " ".join(str(f.get("message", "")) for f in bad[:3])
+        matches.append(
+            (
+                str(zone.id),
+                zone.name,
+                f"Delegation of '{zone.name.rstrip('.')}' is unhealthy: {detail}".strip(),
+                "critical" if chk.status == "unhealthy" else "warning",
             )
         )
     return matches
@@ -7491,6 +7626,40 @@ async def seed_dns_secondary_alert_rules() -> None:
         await session.commit()
 
 
+async def seed_dns_delegation_alert_rule() -> None:
+    """Seed the #4736 rule, DISABLED by default.
+
+    It reads the stored result of the scheduled delegation check, which is
+    itself off until the operator turns it on, so the rule has nothing to say
+    on a fresh install. Keyed on ``name``; one the operator renamed or
+    enabled is never overridden.
+    """
+    from app.db import AsyncSessionLocal  # noqa: PLC0415
+    from app.models.alerts import AlertRule  # noqa: PLC0415
+
+    name = "DNS delegation unhealthy"
+    async with AsyncSessionLocal() as session:
+        if await session.scalar(select(AlertRule).where(AlertRule.name == name)) is None:
+            session.add(
+                AlertRule(
+                    name=name,
+                    description=(
+                        "Fires for each zone whose parent's delegation no longer matches what "
+                        "the zone serves: a lame nameserver, parent and zone NS sets that "
+                        "differ, missing or stale glue, or a DS the zone does not sign with. "
+                        "Resolves when the next scheduled check passes."
+                    ),
+                    rule_type=RULE_TYPE_DNS_DELEGATION_UNHEALTHY,
+                    severity="warning",
+                    enabled=False,
+                    notify_syslog=True,
+                    notify_webhook=True,
+                    notify_smtp=False,
+                )
+            )
+            await session.commit()
+
+
 async def seed_agent_daemon_degraded_alert_rule() -> None:
     """Seed the #1067 rule, ENABLED by default.
 
@@ -7716,10 +7885,11 @@ async def seed_dhcp_discover_flood_alert_rule() -> None:
 
     Off for two reasons that are not the "optional subsystem" one. The threshold
     is a fact about the site, and a default that is right for an office is
-    noise on a conference network. And the rule reads nothing until the DHCP
-    agent runs the DISCOVER watch (``DHCP_DISCOVER_WATCH_ENABLED=1``, which
-    needs ``CAP_NET_RAW`` like the other sniffers), so enabling it on an
-    install that does not is silent rather than wrong.
+    noise on a conference network. And the rule reads nothing until a DHCP
+    agent runs the DISCOVER watch, which watching every DHCP transaction makes
+    an opt-in; enabling the rule is that opt-in (#5704: the bundle carries it
+    to the Kea agents), and the watch needs ``CAP_NET_RAW`` like the other
+    sniffers.
 
     Keyed on ``name``; an operator who enables, edits or renames it is never
     overridden.
@@ -7742,9 +7912,9 @@ async def seed_dhcp_discover_flood_alert_rule() -> None:
                     "DISCOVERs for many distinct MACs in a window -- the shapes of a "
                     "misbehaving device and of a MAC-rotating flood, both of which "
                     "drain a pool long before the pool-utilisation alerts fire. "
-                    "Needs the DHCP agent's DISCOVER watch "
-                    "(DHCP_DISCOVER_WATCH_ENABLED=1); a server whose agent does not "
-                    "run it has nothing to report and is never alarmed on. "
+                    "Enabling it starts the Kea agents' DISCOVER watch; a server "
+                    "whose agent does not run it (a Windows DHCP server cannot) has "
+                    "nothing to report and is never alarmed on. "
                     "Auto-resolves once the source stops."
                 ),
                 rule_type=RULE_TYPE_DHCP_DISCOVER_FLOOD,
@@ -8865,6 +9035,43 @@ async def seed_backup_alert_rules() -> None:
             await session.commit()
 
 
+async def seed_change_request_pending_alert_rule() -> None:
+    """Seed ``change_request_pending`` (#717), ENABLED.
+
+    Enabled because it can only match while ``governance.approvals`` is on and
+    a request is actually waiting; on every other install it matches nothing.
+    Keyed on ``rule_type``; an operator who disables or renames it is never
+    overridden.
+    """
+    from app.db import AsyncSessionLocal  # noqa: PLC0415
+    from app.models.alerts import AlertRule  # noqa: PLC0415
+
+    async with AsyncSessionLocal() as session:
+        existing = await session.scalar(
+            select(AlertRule).where(AlertRule.rule_type == RULE_TYPE_CHANGE_REQUEST_PENDING)
+        )
+        if existing is not None:
+            return
+        session.add(
+            AlertRule(
+                name="Change request awaiting approval",
+                description=(
+                    "Fires when a change request is waiting for a second person "
+                    "to approve it (two-person approval, governance.approvals). "
+                    "Subject is the request; auto-resolves when it is approved, "
+                    "rejected, cancelled or expires."
+                ),
+                rule_type=RULE_TYPE_CHANGE_REQUEST_PENDING,
+                severity="info",
+                enabled=True,
+                notify_syslog=True,
+                notify_webhook=True,
+                notify_smtp=True,
+            )
+        )
+        await session.commit()
+
+
 async def seed_dns_tunneling_alert_rule() -> None:
     """Seed the ``dns_tunneling_suspected`` rule (#699), ENABLED.
 
@@ -9037,6 +9244,7 @@ _RULE_TYPE_MODULE: dict[str, str] = {
     RULE_TYPE_DNS_POOL_HEALTH_STALE: "core.dns",
     RULE_TYPE_DNS_SECONDARY_TRANSFER_FAILED: "core.dns",
     RULE_TYPE_DNS_SECONDARY_ZONE_STALE: "core.dns",
+    RULE_TYPE_DNS_DELEGATION_UNHEALTHY: "core.dns",
     RULE_TYPE_VOICE_LEASE_COUNT_BELOW: "core.dhcp",
     RULE_TYPE_STALE_RESERVATION: "core.dhcp",
     RULE_TYPE_UNKNOWN_MAC_IN_STATIC_RANGE: "core.dhcp",
@@ -9055,6 +9263,8 @@ _RULE_TYPE_MODULE: dict[str, str] = {
     RULE_TYPE_TLS_CERT_UNREACHABLE: "security.tls_certs",
     RULE_TYPE_TLS_CERT_CHANGED: "security.tls_certs",
     RULE_TYPE_TLS_CERT_ISSUER_CHANGED: "security.tls_certs",
+    # #717 — raised only by the change-request lifecycle the approvals module owns.
+    RULE_TYPE_CHANGE_REQUEST_PENDING: "governance.approvals",
     RULE_TYPE_CIRCUIT_TERM_EXPIRING: "network.circuit",
     RULE_TYPE_CIRCUIT_STATUS_CHANGED: "network.circuit",
     RULE_TYPE_SERVICE_TERM_EXPIRING: "network.service",
@@ -9332,6 +9542,10 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
             elif rule.rule_type == RULE_TYPE_BACKUP_STALE:
                 matches = await _matching_backup_stale_subjects(db, rule, now)
                 subject_type = "backup_target"
+            elif rule.rule_type == RULE_TYPE_CHANGE_REQUEST_PENDING:
+                base = await _matching_change_request_pending_subjects(db, rule)
+                matches = [(sid, disp, msg, None) for sid, disp, msg in base]
+                subject_type = "change_request"
             elif rule.rule_type == RULE_TYPE_DNS_TUNNELING:
                 base = await _matching_dns_tunneling_subjects(db, rule)
                 matches = [(sid, disp, msg, None) for sid, disp, msg in base]
@@ -9455,6 +9669,10 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
                 zone_stale = await _matching_dns_secondary_zone_stale_subjects(db, rule, now)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in zone_stale]
                 subject_type = "dns_secondary_zone"
+            elif rule.rule_type == RULE_TYPE_DNS_DELEGATION_UNHEALTHY:
+                deleg = await _matching_dns_delegation_unhealthy_subjects(db, rule, now)
+                matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in deleg]
+                subject_type = "dns_zone"
             elif rule.rule_type == RULE_TYPE_AGENT_CONFIG_REJECTED:
                 rejected = await _matching_agent_config_rejected_subjects(db, rule)
                 matches = [(sid, disp, msg, sev) for sid, disp, msg, sev in rejected]

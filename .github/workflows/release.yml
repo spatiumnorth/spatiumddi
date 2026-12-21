@@ -907,6 +907,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [meta, images, sign-images, build-appliance-iso, publish-chart, sign-chart, export-openapi]
     permissions:
+      # gh release create / upload for the GitHub Release.
       contents: write
     outputs:
       make_latest: ${{ steps.latest.outputs.make_latest }}
@@ -1011,7 +1012,12 @@ jobs:
             # the release is created only after every image is built and
             # scanned. Notes over the formatter's limit come out condensed:
             # each entry cut to its headline, linking the full text.
+            #
+            # A bullet's "Screenshot: <id>" marker becomes an image from
+            # docs/assets/screenshots/releases/ in this tag's tree (#5623);
+            # a missing PNG is a ::warning::, never a failed release.
             NOTES=$(printf '%s\n' "$NOTES" | python3 scripts/format_release_notes.py \
+              --screenshots-tag "$VERSION" --repo "$GITHUB_REPOSITORY" \
               --full-notes-url "https://github.com/${GITHUB_REPOSITORY}/blob/${VERSION}/CHANGELOG.md")
           fi
 
@@ -1375,6 +1381,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [meta, release]
     permissions:
+      # Deletes old release assets (gh api -X DELETE) via scripts/prune-release-assets.sh.
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

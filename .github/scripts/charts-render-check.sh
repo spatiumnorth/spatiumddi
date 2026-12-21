@@ -186,6 +186,9 @@ render() { # name chart [helm --set args...]
     python3 "$ROOT/.github/scripts/chart-no-besteffort.py" "$file" || failures=$((failures + 1))
     # #4648 — a repeated env name renders fine and is refused at apply time.
     python3 "$ROOT/.github/scripts/chart-env-unique.py" "$file" || failures=$((failures + 1))
+    # An agent key is read from a Secret, never carried as a literal env value.
+    python3 "$ROOT/.github/scripts/chart-no-literal-agent-keys.py" "$file" \
+        || failures=$((failures + 1))
     # #1042 — a generated credential Secret must carry resource-policy: keep,
     # checked on the RENDER so a value typo or a false condition cannot hide it.
     python3 "$ROOT/.github/scripts/chart-credential-secrets-kept.py" "$file" \
@@ -1020,7 +1023,8 @@ render umbrella-shared-env "$UMBRELLA" \
     --set sharedEnv[3].name=INITIAL_NTP_SERVERS --set sharedEnv[3].value=ntp.example \
     --set-string applianceVersion=0.0.0-nightly-20261019+abcdef1 \
     --set-string dnsAgents.agentKey.value=appliance-dns-key \
-    --set-string dhcpAgents.agentKey.value=appliance-dhcp-key
+    --set-string dhcpAgents.agentKey.value=appliance-dhcp-key \
+    --set-string lookingGlass.agentKey.value=appliance-lg-key
 echo "── shared env (umbrella, #1826, #2176)"
 python3 "$ROOT/.github/scripts/chart-shared-env.py" \
     --expect VERSION --expect SECRET_KEY --expect DATABASE_URL --expect REDIS_URL \
@@ -1032,6 +1036,7 @@ python3 "$ROOT/.github/scripts/chart-shared-env.py" \
     --absent beat:SLOT_IMAGE_MIRROR_SECRET \
     --expect-on api:DNS_AGENT_KEY --expect-on api:DHCP_AGENT_KEY \
     --expect-on worker:DNS_AGENT_KEY --expect-on worker:DHCP_AGENT_KEY \
+    --expect-on api:LG_AGENT_KEY --absent worker:LG_AGENT_KEY \
     --absent slot-image-mirror:APPLIANCE_MODE \
     --absent slot-image-mirror:SLOT_IMAGE_MIRROR_URL \
     "$OUT/umbrella-shared-env.yaml" || failures=$((failures + 1))
@@ -1057,6 +1062,16 @@ for comp in ("api", "worker"):
             if len(ref) != 1 or secrets.get(ref[0]["name"], {}).get(key) != want:
                 print(f"FAIL: {comp} {name} does not read the appliance's value: {ref}", file=sys.stderr)
                 bad = 1
+# The looking-glass key: api only, a secretKeyRef to the Secret the value renders.
+for d in docs:
+    if d["kind"] != "Deployment" or d["metadata"]["labels"].get("app.kubernetes.io/component") != "api":
+        continue
+    c = next(c for c in d["spec"]["template"]["spec"]["containers"] if c["name"] == "api")
+    envs = [e for e in c["env"] if e["name"] == "LG_AGENT_KEY"]
+    ref = [e["valueFrom"]["secretKeyRef"] for e in envs if "valueFrom" in e]
+    if len(envs) != 1 or len(ref) != 1 or secrets.get(ref[0]["name"], {}).get("LG_AGENT_KEY") != "appliance-lg-key":
+        print(f"FAIL: api LG_AGENT_KEY is not a secretKeyRef to the rendered value: {envs}", file=sys.stderr)
+        bad = 1
 sys.exit(bad)
 PYEOF
 python3 "$ROOT/.github/scripts/chart-env-unique.py" "$OUT/umbrella-shared-env.yaml" \
@@ -1073,6 +1088,19 @@ if ! grep -q "env DNS_AGENT_KEY listed 2 times" <<<"$dup_out"; then
     failures=$((failures + 1))
 else
     echo "   ok: duplicated env name refused"
+fi
+# Negative control: an agent key as a literal env value must be refused (the
+# appliance chart's pod templates used to carry them that way).
+echo "── negative control: a literal agent key env value must fail"
+helm template lit-key "$UMBRELLA" --kube-version "$K8S_VERSION" \
+    --set api.env[0].name=DNS_AGENT_KEY --set-string api.env[0].value=x \
+    > "$OUT/umbrella-literal-key.yaml"
+if python3 "$ROOT/.github/scripts/chart-no-literal-agent-keys.py" "$OUT/umbrella-literal-key.yaml" \
+    2>/dev/null; then
+    echo "   FAIL: chart-no-literal-agent-keys.py did not refuse a literal DNS_AGENT_KEY" >&2
+    failures=$((failures + 1))
+else
+    echo "   ok: literal agent key refused"
 fi
 # Negative control: a worker without the variable must be refused, or the
 # guard above could be passing on a render it cannot read.
@@ -1238,6 +1266,36 @@ else
     echo "   FAIL: a one-instance Cluster did not render smartShutdownTimeout: 15" >&2
     failures=$((failures + 1))
 fi
+# #1261: opt-in synchronous replication. Off renders no ``synchronous`` block
+# (asynchronous, unchanged); on renders it; with one instance, or a number the
+# instances cannot satisfy, the render is refused.
+echo "── CNPG synchronous replication is off by default (#1261)"
+if helm template sync "$UMBRELLA" --kube-version "$K8S_VERSION" "${UMBRELLA_HA[@]}" \
+    | grep -q '^    synchronous:'; then
+    echo "   FAIL: the default render carries a synchronous block" >&2
+    failures=$((failures + 1))
+else
+    echo "   ok: default render is asynchronous"
+fi
+echo "── CNPG synchronous replication renders when enabled (#1261)"
+if helm template sync "$UMBRELLA" --kube-version "$K8S_VERSION" "${UMBRELLA_HA[@]}" \
+    --set postgresql.cnpg.synchronous.enabled=true --set postgresql.cnpg.synchronous.dataDurability=preferred \
+    | grep -A4 '^    synchronous:' | grep -q 'dataDurability: preferred'; then
+    echo "   ok: synchronous block rendered"
+else
+    echo "   FAIL: enabled synchronous replication did not render" >&2
+    failures=$((failures + 1))
+fi
+for bad in "postgresql.cnpg.instances=1" "postgresql.cnpg.synchronous.number=3" "postgresql.cnpg.synchronous.method=bogus"; do
+    echo "── negative control: synchronous with $bad must fail to render (#1261)"
+    if helm template neg "$UMBRELLA" --kube-version "$K8S_VERSION" "${UMBRELLA_HA[@]}" \
+        --set postgresql.cnpg.synchronous.enabled=true --set "$bad" >/dev/null 2>&1; then
+        echo "   FAIL: $bad rendered with synchronous replication on" >&2
+        failures=$((failures + 1))
+    else
+        echo "   ok: refused"
+    fi
+done
 POSTURE_ARGS=""
 coverage "$UMBRELLA" "${UMBRELLA_ALL_ON[@]}" "${UMBRELLA_HA[@]}" "${UMBRELLA_EXTERNAL[@]}" \
     "${UMBRELLA_APPLIANCE_CNPG[@]}"

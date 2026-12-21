@@ -831,6 +831,10 @@ _SSH_KEY_COUNT_SIDECAR = Path("/var/lib/spatiumddi-host/release-state/ssh-key-co
 # (the installer's, written before any control plane setting existed) the
 # moment before it replaced the file with the settings-rendered one.
 _SSH_INSTALL_KEYS_SIDECAR = Path("/var/lib/spatiumddi-host/release-state/ssh-install-keys")
+# The supervisor cannot unlink the (root-owned) sidecar from the sticky
+# release-state directory, so it acknowledges the import by writing the
+# sidecar's sha256 here; the root runner consumes both files.
+_SSH_INSTALL_KEYS_ACK = Path("/var/lib/spatiumddi-host/release-state/ssh-install-keys-ack")
 # Bound on what one heartbeat carries; a real install holds a handful.
 _SSH_INSTALL_KEYS_MAX = 32
 # Issue #158 — systemd-resolved equivalents. Same shape as SNMP / NTP /
@@ -867,6 +871,12 @@ _FIREWALL_BASE_MARKER_SIDECAR = Path(
 # in-pod fallback writes to; maybe_fire_firewall_reload writes the server-
 # rendered body here when the control plane has firewall authority.
 _FIREWALL_TRIGGER_FILE = Path("/var/lib/spatiumddi-host/release-state/firewall-pending")
+# #5534 — the host's /etc/nftables.d, mounted read-only (appliance chart
+# supervisor.hostMounts.nftablesDropIns) so a hand-deleted role drop-in is
+# visible. The directory is absent on a pod from an older chart, which reads as
+# "cannot tell", never as "missing".
+_HOST_NFTABLES_DROPIN_DIR = Path("/etc/nftables-host.d")
+_ROLE_DROPIN_NAME = "spatium-role.nft"
 # #593 — last self-partition refusal, surfaced to the operator on the heartbeat
 # (appliance.firewall_state → Fleet chip). Detecting a row/reality divergence
 # and only logging it would leave the node silently diverged forever: the
@@ -1009,6 +1019,16 @@ _CLUSTER_JOIN_TRANSITION = Path(
 # arriving with no desired-state set is already a no-op there. Only a stale
 # ``failed`` can clear the desired-state of the operator's NEXT promote.
 _CLUSTER_JOIN_CONSUMABLE_STATES = frozenset({"failed"})
+# #5632: how the host runner's reason starts when it REFUSES a leave
+# (spatium-cluster-join do_leave, the "not wiping" branch). Nothing was wiped
+# and k3s runs on with its join drop-in, so the node is still a server of the
+# shared cluster. It is the one ``failed`` that still means "member": a failed
+# join never made the node one, and "leave failed; k3s not Ready" is a node
+# that was wiped. Must stay the start of that runner's text, which
+# tests/test_refused_leave_stays_a_member_5632.py reads from the script. Every
+# build that refuses a leave (#1541) writes it, so a node refused before its
+# supervisor knew this is read right once it does.
+_CLUSTER_LEAVE_REFUSED_PREFIX = "leave refused: "
 _K3S_JOIN_TOKEN_SIDECAR = Path("/var/lib/spatiumddi-host/release-state/k3s-join-token")
 
 # #272 Phase 9b — guided etcd restore. Same trigger-file + confirm-marker
@@ -2902,6 +2922,17 @@ def maybe_fire_cluster_join(
     return True
 
 
+def cluster_leave_pending() -> bool:
+    """True while this node has been asked to leave but its leave has not
+    started: appliance, no trigger file waiting, host runner not ``leaving`` /
+    ``left``. The window in which the node's k3s (and so its apiserver) is
+    still up, and the one ``maybe_fire_cluster_leave`` may act in (#1261)."""
+    if detect_deployment_kind() != "appliance" or _CLUSTER_LEAVE_TRIGGER_FILE.exists():
+        return False
+    state, _target = read_cluster_join_state()
+    return state not in ("leaving", "left")
+
+
 def maybe_fire_cluster_leave(desired_cluster_role: str | None) -> bool:
     """Write the cluster-leave trigger when the control plane asks this
     node to leave the cluster (``desired_cluster_role == "none"``).
@@ -3045,8 +3076,11 @@ def read_cluster_join_state() -> tuple[str | None, str | None]:
     a fresh mtime and reports normally.
 
     NOTE: this is not a reporting-only accessor. ``ready`` is also the local
-    source of truth for control-plane membership (reconcile_node_labels +
-    _is_control_plane_member), which is why it is never retired.
+    source of truth for control-plane membership
+    (:func:`is_control_plane_member`), which is why it is never retired. The
+    other state that means "member", a refused leave's ``failed``, is retired
+    here like any ``failed``: :func:`cluster_leave_refused` reads it past this
+    filter.
     """
     if detect_deployment_kind() != "appliance":
         return None, None
@@ -3062,6 +3096,25 @@ def read_cluster_join_state() -> tuple[str | None, str | None]:
         if consumed == _consumed_identity(state, mtime_ns):
             return None, None
     return state, reason
+
+
+def cluster_leave_refused() -> bool:
+    """True while the host runner's last word is that it refused this node's
+    leave (#5632): nothing was wiped, k3s runs on as a server of the shared
+    cluster, and the node is still a control-plane member.
+
+    Reads the sidecar itself, not :func:`read_cluster_join_state`, which hides
+    a ``failed`` once the control plane has consumed it. That is the heartbeat
+    after the refusal, and the node stays a member long after it: until the
+    runner writes again, which it does at the top of the next leave or join.
+    """
+    if detect_deployment_kind() != "appliance":
+        return False
+    sidecar = _read_cluster_join_sidecar()
+    if sidecar is None:
+        return False
+    state, reason, _mtime_ns = sidecar
+    return state == "failed" and (reason or "").startswith(_CLUSTER_LEAVE_REFUSED_PREFIX)
 
 
 def maybe_fire_cluster_restore(desired_restore_snapshot: str | None) -> bool:
@@ -3445,7 +3498,16 @@ def _is_plain_public_key(line: str) -> bool:
     return 0 < n <= len(raw) - 4 and raw[4 : 4 + n].decode("ascii", "replace") == parts[0]
 
 
+def _install_keys_digest(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
 def read_ssh_install_keys() -> list[str] | None:
+    """The install-time keys to report, or ``None`` (see _install_keys_snapshot)."""
+    return _install_keys_snapshot()[0]
+
+
+def _install_keys_snapshot() -> tuple[list[str] | None, str | None]:
     """Install-time authorized_keys lines the host runner captured (#5486).
 
     The installer writes the admin's key to ``~admin/.ssh/authorized_keys``
@@ -3453,13 +3515,35 @@ def read_ssh_install_keys() -> list[str] | None:
     rendered apply used to drop it. The runner leaves those lines in a
     sidecar the moment before it replaces the file; this reports them so the
     control plane can merge them into its settings. ``None`` = nothing to
-    report (no sidecar, unreadable, or not an appliance)."""
-    if not _SSH_INSTALL_KEYS_SIDECAR.exists():
-        return None
+    report: no sidecar, an unreadable one (logged), a sidecar whose content
+    was already acknowledged (the root runner has yet to consume it), or not
+    an appliance.
+
+    Returns ``(keys, digest)``, the digest being that of the very bytes the keys
+    were parsed from: an acknowledgement has to cover what was checked, not
+    whatever the file holds a moment later."""
     try:
-        text = _SSH_INSTALL_KEYS_SIDECAR.read_text(encoding="utf-8")
+        raw = _SSH_INSTALL_KEYS_SIDECAR.read_bytes()
+    except FileNotFoundError:
+        return None, None
+    except OSError as exc:
+        # The sidecar is written by the root runner; a mode the supervisor's
+        # group cannot read used to make this silent, and the key was then
+        # never imported (and could never be removed from the settings).
+        log.warning(
+            "supervisor.ssh.install_keys_unreadable",
+            path=str(_SSH_INSTALL_KEYS_SIDECAR),
+            error=str(exc),
+        )
+        return None, None
+    try:
+        acked = _SSH_INSTALL_KEYS_ACK.read_text(encoding="ascii").strip()
     except (OSError, UnicodeDecodeError):
-        return None
+        acked = ""
+    digest = _install_keys_digest(raw)
+    if acked and acked == digest:
+        return None, digest
+    text = raw.decode("utf-8", errors="replace")
     keys: list[str] = []
     for line in text.splitlines():
         line = line.strip()
@@ -3468,29 +3552,41 @@ def read_ssh_install_keys() -> list[str] | None:
         # reported, or it would never be taken and the sidecar never removed.
         if _is_plain_public_key(line) and line not in keys:
             keys.append(line)
-    return keys[:_SSH_INSTALL_KEYS_MAX] or None
+    return (keys[:_SSH_INSTALL_KEYS_MAX] or None), digest
 
 
 def ack_ssh_install_keys(bundle_block: object) -> bool:
-    """Remove the install-keys sidecar once the control plane has taken the
-    keys (#5486): True when it was removed.
+    """Acknowledge the install-keys sidecar once the control plane has taken
+    the keys (#5486): True when the acknowledgement was written.
 
     "Taken" means the rendered bundle that came back on this heartbeat
     carries every reported key. Judged from the bundle rather than from a
     separate acknowledgement, so a control plane that predates the import
-    never matches and the sidecar stays for a later heartbeat. Removing it
-    is what keeps the import one-shot: a key the operator later deletes from
-    the settings is not reported, and so not merged, again."""
-    keys = read_ssh_install_keys()
-    if keys is None or not isinstance(bundle_block, dict):
+    never matches and the sidecar stays for a later heartbeat.
+
+    The supervisor cannot remove the sidecar: it is root-owned in a sticky
+    directory. It writes ``ssh-install-keys-ack`` (the sha256 of the sidecar
+    it saw) instead, which the root runner consumes along with the sidecar.
+    From then on ``read_ssh_install_keys`` reports nothing for that content,
+    so the import is one-shot: a key the operator later deletes from the
+    settings is not reported, and so not merged, again."""
+    keys, digest = _install_keys_snapshot()
+    if keys is None or digest is None or not isinstance(bundle_block, dict):
         return False
     rendered = str(bundle_block.get("authorized_keys") or "")
     blobs = {line.split()[1] for line in rendered.splitlines() if len(line.split()) >= 2}
     if not all(k.split()[1] in blobs for k in keys):
         return False
+    tmp = _SSH_INSTALL_KEYS_ACK.with_name(_SSH_INSTALL_KEYS_ACK.name + ".new")
     try:
-        _SSH_INSTALL_KEYS_SIDECAR.unlink()
-    except OSError:
+        tmp.write_text(digest + "\n", encoding="ascii")
+        os.replace(tmp, _SSH_INSTALL_KEYS_ACK)
+    except OSError as exc:
+        log.warning(
+            "supervisor.ssh.install_keys_ack_failed",
+            path=str(_SSH_INSTALL_KEYS_ACK),
+            error=str(exc),
+        )
         return False
     return True
 
@@ -3638,6 +3734,22 @@ def read_firewall_base_marker() -> str | None:
     return _read_release_state_line(_FIREWALL_BASE_MARKER_SIDECAR)
 
 
+def _role_dropin_missing() -> bool:
+    """#5534 — True only when the host's /etc/nftables.d is visible and holds
+    no spatium-role.nft. An unmounted directory, or one this uid cannot search
+    (``Path.exists`` raises PermissionError there rather than answering), is
+    "cannot tell", never "missing"."""
+    try:
+        if not _HOST_NFTABLES_DROPIN_DIR.is_dir():
+            return False
+        os.stat(_HOST_NFTABLES_DROPIN_DIR / _ROLE_DROPIN_NAME)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
 def refire_firewall_if_status_stale(
     trigger_file: Path,
     body_hash: str,
@@ -3660,18 +3772,23 @@ def refire_firewall_if_status_stale(
     fire). A different status, or a return to ``ok`` and a later failure,
     earns another single re-fire. Returns True iff a trigger was written.
 
-    Not covered: a hand-deleted ``spatium-role.nft``. /etc/nftables.d is not
-    mounted into the supervisor pod, so the missing file cannot be seen here.
+    #5534 — a hand-deleted ``spatium-role.nft`` is repaired the same way: the
+    hash and status are untouched by the deletion, so it counts as a stale
+    state of its own (``role-dropin-missing``) and shares the marker. Only
+    judged when the pod can see the host's /etc/nftables.d.
     """
     marker = trigger_file.with_name(trigger_file.name + ".repair-fired")
     status = read_firewall_applied_status()
     if not status or status == "ok":
-        try:
-            marker.unlink()
-        except OSError:
-            # No marker, or unremovable: either way nothing to repair now.
-            pass
-        return False
+        if _role_dropin_missing():
+            status = "role-dropin-missing"
+        else:
+            try:
+                marker.unlink()
+            except OSError:
+                # No marker, or unremovable: nothing to repair now.
+                pass
+            return False
     if trigger_file.exists():
         return False  # runner hasn't consumed the last trigger yet
     stamp = f"{body_hash} {status}"
@@ -5259,16 +5376,19 @@ def read_node_ip() -> str | None:
 def is_control_plane_member() -> bool:
     """True when this node is part of the control-plane k3s cluster: installed
     as a control-plane seed, or an appliance promoted into it whose join the
-    host runner has reported ready.
+    host runner has reported ready and which has not left since. A leave the
+    runner refused did not happen (#5632), so it ends nothing.
 
     The one definition, shared by the heartbeat (which switches to the
-    in-cluster api Service on a member) and the role chart values (whose agents
-    must switch with it, #1281), so the two cannot disagree about a node.
+    in-cluster api Service on a member), the role chart values (whose agents
+    must switch with it, #1281) and the node's ``control-plane`` role label
+    (``service_lifecycle.desired_role_set``), so they cannot disagree about a
+    node.
     """
     if detect_appliance_variant() == "control-plane":
         return True
     join_state, _ = read_cluster_join_state()
-    return join_state == "ready"
+    return join_state == "ready" or cluster_leave_refused()
 
 
 # ── Issue #285 Phase 1 — fleet-firewall prerequisites ────────────────
@@ -5390,6 +5510,17 @@ def read_cluster_cidrs() -> tuple[str | None, str | None, str | None]:
     return pod_cidr, service_cidr, backend
 
 
+def _strip_nft_comment(line: str) -> str:
+    """Drop everything from the first unquoted ``#`` to end of line."""
+    quoted = False
+    for i, ch in enumerate(line):
+        if ch == '"':
+            quoted = not quoted
+        elif ch == "#" and not quoted:
+            return line[:i]
+    return line
+
+
 def read_base_conf_marker() -> tuple[str | None, bool | None]:
     """Hash the live base ``/etc/nftables.conf`` + detect the legacy
     LAN-wide k3s accept (#285 Phase 1).
@@ -5422,7 +5553,14 @@ def read_base_conf_marker() -> tuple[str | None, bool | None]:
     # The legacy LAN-wide accept carries the literal ``comment "k3s-ha"``
     # tag (see appliance/mkosi.extra/etc/nftables.conf). Its presence ⇒
     # etcd/kubelet are still LAN-wide; its absence ⇒ a hardened base.
-    lanwide = 'comment "k3s-ha"' in raw.decode("utf-8", errors="replace")
+    # Only a LIVE rule counts: the hardened base keeps the removed rule's
+    # text in a ``#`` comment (#5645), so strip comments before matching.
+    # A ``#`` inside a quoted string is not a comment.
+    live = "\n".join(
+        _strip_nft_comment(line)
+        for line in raw.decode("utf-8", errors="replace").splitlines()
+    )
+    lanwide = 'comment "k3s-ha"' in live
     return marker, lanwide
 
 

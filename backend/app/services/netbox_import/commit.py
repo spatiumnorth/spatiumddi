@@ -71,6 +71,7 @@ from app.models.ownership import Customer, Site
 from app.models.vlans import VLAN, Router
 from app.models.vrf import VRF
 from app.services.import_savepoint import entity_savepoint as _entity_savepoint
+from app.services.ipam.holds import hold_overlap_detail
 from app.services.router_naming import pick_unique_router_name
 
 from .canonical import (
@@ -606,6 +607,10 @@ async def _assert_subnet_no_overlap(db: AsyncSession, *, space_id: uuid.UUID, ne
     row = (await db.execute(text(q), {"space_id": str(space_id), "network": network})).fetchone()
     if row is not None:
         raise ValueError(f"Subnet {network} overlaps existing subnet {row[0]} in the space")
+    # ...and an active hold, which New Subnet refuses too (#5831).
+    hold_detail = await hold_overlap_detail(db, space_id, network)
+    if hold_detail is not None:
+        raise ValueError(hold_detail)
 
 
 async def _block_overlap_reparent(

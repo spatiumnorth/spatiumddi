@@ -19,6 +19,7 @@ from app.models.dns import (
     DNSBlockList,
     DNSBlockListEntry,
     DNSBlockListException,
+    DNSServer,
     DNSServerGroup,
     DNSView,
 )
@@ -92,6 +93,9 @@ def _entry(
 async def grp(db_session: AsyncSession) -> DNSServerGroup:
     g = DNSServerGroup(name=f"grp-{uuid.uuid4().hex[:6]}")
     db_session.add(g)
+    await db_session.flush()
+    # A group renders blocking lists only through a capable server (#5778).
+    db_session.add(DNSServer(group_id=g.id, name=f"{g.name}-s", driver="bind9", host="10.45.8.1"))
     await db_session.flush()
     return g
 
@@ -267,3 +271,75 @@ async def test_effective_blocklist_hands_the_agent_the_pair_the_carve_out_needs(
     eff = await build_effective_for_group(db_session, grp.id)
     assert [(e.domain, e.is_wildcard) for e in eff.entries] == [("example.com", True)]
     assert eff.exceptions == {"a.example.com"}
+
+
+async def _group_with(db: AsyncSession, *drivers: str) -> DNSServerGroup:
+    g = DNSServerGroup(name=f"g5778-{uuid.uuid4().hex[:6]}")
+    db.add(g)
+    await db.flush()
+    for i, d in enumerate(drivers):
+        db.add(DNSServer(group_id=g.id, name=f"{g.name}-{i}", driver=d, host=f"10.45.9.{i + 1}"))
+    await db.flush()
+    return g
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("drivers", "effective", "applies"),
+    [
+        ((), "none", False),
+        (("powerdns",), "none", False),
+        (("powerdns", "bind9"), "blocked", True),
+        (("technitium",), "blocked", True),
+    ],
+)
+async def test_group_that_renders_no_blocklist_blocks_nothing_5778(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    drivers: tuple[str, ...],
+    effective: str,
+    applies: bool,
+) -> None:
+    h = await _su(db_session)
+    g = await _group_with(db_session, *drivers)
+    bl = await _list(db_session, "l5778", group=g)
+    db_session.add(_entry(bl, "blocked.example.test", wildcard=True))
+    await db_session.commit()
+
+    body = await _get(client, h, domain="www.blocked.example.test", group_id=str(g.id))
+    assert body["effective"] == effective
+    [m] = body["matches"]
+    assert m["applies_here"] is applies
+
+
+@pytest.mark.asyncio
+async def test_find_blocklist_matches_tool_agrees_5778(db_session: AsyncSession) -> None:
+    from app.services.ai.tools.dns import FindBlocklistMatchesArgs, find_blocklist_matches
+
+    g = await _group_with(db_session, "powerdns")
+    bl = await _list(db_session, "t5778", group=g)
+    db_session.add(_entry(bl, "blocked.example.test", wildcard=True))
+    await db_session.commit()
+    args = FindBlocklistMatchesArgs(domain="www.blocked.example.test", group_id=str(g.id))
+    out = await find_blocklist_matches(db_session, None, args)  # type: ignore[arg-type]
+    assert out["effective"] == "none"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("driver", "applies"), [("powerdns", False), ("bind9", True)])
+async def test_view_of_group_that_renders_no_blocklist_blocks_nothing_5778(
+    client: AsyncClient, db_session: AsyncSession, driver: str, applies: bool
+) -> None:
+    h = await _su(db_session)
+    g = await _group_with(db_session, driver)
+    view = DNSView(group_id=g.id, name="v5778")
+    db_session.add(view)
+    await db_session.flush()
+    bl = await _list(db_session, "v5778", view=view)
+    db_session.add(_entry(bl, "blocked.example.test", wildcard=True))
+    await db_session.commit()
+
+    body = await _get(client, h, domain="www.blocked.example.test", view_id=str(view.id))
+    assert body["effective"] == ("blocked" if applies else "none")
+    [m] = body["matches"]
+    assert m["applies_here"] is applies

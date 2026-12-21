@@ -366,6 +366,13 @@ DNSSL uses (`radvd.resolve_dnssl`): the scope's `domain-name`, then the
 subnet's `domain_name`. The two can no longer disagree. A scope's own
 `domain-search` always wins.
 
+**Domain name (option 15, #5895).** An IPv4 scope that sets no `domain-name`
+is sent its subnet's `domain_name` as option 15 (the v4 counterpart of the
+rule above; a value that fails the FQDN check is not sent). A scope's own
+`domain-name` always wins. This applies to Kea (the config bundle). The
+agentless write-through (Windows DHCP, FortiGate) pushes only the scope's own
+options, so on those members set `domain-name` on the scope itself.
+
 ### DHCPPool Model (Dynamic Ranges)
 
 Each scope can have **multiple pools**, each with its own range and optional class restrictions.
@@ -1528,18 +1535,49 @@ The **`dhcp_discover_flood`** alert rule names the source while there is still
 free space to act in.
 
 **Data source.** Kea keeps no per-client DISCOVER count (its `pkt4-discover-received`
-statistic is one number per server), so the agent counts them itself: an opt-in
-scapy sniffer, `DHCP_DISCOVER_WATCH_ENABLED=1` (same `CAP_NET_RAW` and scapy
-posture as the fingerprint sniffer; optional `DHCP_DISCOVER_WATCH_IFACE`,
-`DHCP_DISCOVER_WATCH_CLIENT_FLOOR` default 5, `DHCP_DISCOVER_WATCH_RELAY_FLOOR`
-default 10). Each 60 s window it counts DISCOVERs per client MAC and distinct
-MACs per relay (`giaddr`), and posts only the sources above a floor to
-`POST /api/v1/dhcp/agents/discover-rates`. The stream is new and optional:
-an older agent never sends it, the table stays empty and the rule has nothing to
-fire on; an older control plane answers 404 and the batch waits in the
-`discover_rates` spool (entries older than 15 minutes are dropped, a window that
-old is no longer evidence). Memory is bounded (50,000 MACs per window) so a
-MAC-rotating flood cannot grow the agent without limit.
+statistic is one number per server), so the agent counts them itself with a
+scapy sniffer (same `CAP_NET_RAW` and scapy posture as the fingerprint sniffer;
+optional `DHCP_DISCOVER_WATCH_IFACE`, `DHCP_DISCOVER_WATCH_CLIENT_FLOOR`
+default 5, `DHCP_DISCOVER_WATCH_RELAY_FLOOR` default 10). Each 60 s window it
+counts DISCOVERs per client MAC and distinct MACs per relay (`giaddr`), and
+posts only the sources above a floor to `POST /api/v1/dhcp/agents/discover-rates`. A DISCOVER is counted whatever UDP
+source port it came from, so a relay that forwards from a port other than 67 or
+68 (RFC 8357) is counted too; clients are keyed on the packet's `chaddr`, never
+on the relay's Ethernet address.
+The stream is new and optional: an older agent never sends it, the table stays
+empty and the rule has nothing to fire on; an older control plane answers 404
+and the batch waits in the `discover_rates` spool (entries older than 15
+minutes are dropped, a window that old is no longer evidence). Memory is
+bounded (50,000 MACs per window) so a MAC-rotating flood cannot grow the agent
+without limit.
+
+**What turns the watch on (#5704).** Enabling the rule does: the config bundle
+every Kea agent polls carries `discover_watch`, true while an enabled
+`dhcp_discover_flood` rule exists. The agents start (or stop) the sniffer at
+runtime, without restarting Kea, and a cached bundle restores the state after
+an agent restart with the control plane down. Enabling, disabling, editing or
+deleting the rule wakes the agents at once. The rule has no server or group
+scope, so every Kea agent watches. Nothing needs setting per deployment
+(appliance, Compose, Helm alike), provided the agent can open a raw socket
+(`CAP_NET_RAW`, which the shipped Compose files, charts and appliance pods
+grant).
+
+The agent's environment can override the bundle: `DHCP_DISCOVER_WATCH_ENABLED=1`
+forces the watch on whatever the rule says, `=0` forces it off, and unset or
+empty (what the Compose files pass when `.env` does not set it) follows the
+bundle. An agent too old to know the flag behaves as before: off unless the
+variable is `1`.
+
+Each agent reports whether the watch is actually counting (`running`, `off`, or
+`failed` when the sniffer could not open, for instance without `CAP_NET_RAW`,
+or its thread died later; the agent logs which capability is missing),
+shown as `discover_watch_state` on the DHCP server. A heartbeat that carries no
+`discover_watch` (an agent from before the field) clears it to unknown. When the rule is enabled and
+no Kea agent reports `running`, the rule's row on **Admin → Alerts**, its Edit
+dialog, `GET /api/v1/alerts/rules` (`discover_watch.warning`) and the
+`list_alert_rules` MCP tool all say so, instead of an enabled rule that
+silently watches nothing. **Windows DHCP servers cannot be watched** (there is
+no agent on them to count); they are named in that message.
 
 **The rule** (seeded **disabled** -- the right threshold is a fact about the
 site):
@@ -1551,8 +1589,9 @@ site):
   *distinct* MACs in a window, the shape of a MAC-rotating flood.
 
 The alert names the MAC or relay, the rate, and the subnet / scope the relay
-address falls in (a direct broadcast, or a relay outside every scope, is
-reported against the server). It auto-resolves when the source stops or falls
+address falls in, or the scope that lists it under Relay agents (giaddr) (a
+direct broadcast, or a relay no scope holds or lists, is reported against the
+server). It auto-resolves when the source stops or falls
 under the threshold. A reading that resolves to a scope in the **Trash**, or to
 one with no live dynamic pool, is ignored: there is nothing there to exhaust.
 Restoring the scope brings the alert back on the next window; deleting a server
@@ -1563,6 +1602,51 @@ MAC-to-port mapping is a later step.
 `find_dhcp_discover_sources` copilot tool list the readings the rule evaluates
 (empty for a server whose agent does not run the watch, which is not the same
 as "no flood").
+
+## 4f. A subnet answered by two DHCP systems (#4724)
+
+Two independent DHCP systems on one subnet both answer a DISCOVER, so a client
+gets two offers with different options and the fault looks intermittent. The
+pool-overlap guard (#844) only sees SpatiumDDI's own scopes and the Windows
+failover verdict (#1110) only sees one group's members; this compares every
+*system* known to serve a subnet:
+
+- a SpatiumDDI server group with an active scope on it (its dynamic pools are
+  the ranges);
+- a Windows group that reports the scope but holds no `DHCPScope` for it;
+- a firewall mirroring DHCP leases onto the subnet (OPNsense, FortiGate,
+  PAN-OS). The mirrors store leases, not pool ranges, so the firewall's range
+  is inferred from the leased addresses; Meraki (reservations only) and UniFi
+  (range kept only as description text) are not read. Only an enabled target
+  with lease mirroring on and a sync within the last 5 intervals (at least an
+  hour) counts, and expired / declined leases are ignored, so a paused or
+  decommissioned firewall's leftover rows never warn. A firewall that only
+  relays DHCP records no leases and is never a side. A single lease is a range
+  of one address: it warns (prefix overlap), and fails only if it sits inside
+  the other system's pool.
+
+A failover pair is one system: Kea HA (one group), Windows members of one group,
+or two Windows groups whose servers a failover relationship covering the scope
+names as partners. A Kea and a Windows member inside one group is #1110's
+`uncoordinated` verdict, not reported here.
+
+`range_overlap` means the systems can hand out the same address; `prefix_overlap`
+means disjoint or unknown ranges on one prefix. Disjoint pools still warn: they
+do not stop both systems answering, and only relay separation (which
+SpatiumDDI does not model) would. Nothing is probed: it reads stored scopes,
+Windows observations (fresh ones only) and mirrored leases. Expect it to flag a
+cutover (#756) while both systems run.
+
+Surfaces: a banner on the IPAM subnet view; `GET /dhcp/dual-served-subnets`
+(`severity`, `limit`, `offset`) and `GET /dhcp/subnets/{id}/dual-served`, both
+permissioned on `subnet` read and narrowed to the subnets the caller may read;
+the MCP read tool `find_dhcp_dual_served_subnets`; and the built-in conformity
+policy "Subnets are answered by one DHCP system" (check `dhcp_single_system`,
+off until enabled). It is a conformity check rather than an alert rule because
+the finding is a standing property of one subnet's configuration that needs a
+per-subnet pass/fail history and a PDF line, which is what that framework
+holds; a `fail` (range overlap) already raises through its conformity alert,
+a `warn` (prefix overlap) shows in the report only.
 
 ## 5. DHCP Lease Tracking
 

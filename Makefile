@@ -2,7 +2,7 @@
         openapi \
         lint-untyped-routes \
         lint-untyped-routes-baseline \
-        ci ci-backend-lint ci-frontend-lint ci-frontend-build screenshots \
+        ci ci-backend-lint ci-frontend-lint ci-frontend-build screenshots release-screenshots \
         docs docs-down docs-verify \
         trivy kea-config-check \
         appliance appliance-builder appliance-iso appliance-clean \
@@ -78,6 +78,7 @@ help:
 	@echo "  make test        Run backend tests against a live DB"
 	@echo "  make ci          Run the exact same lint + typecheck + build jobs CI runs"
 	@echo "  make screenshots Re-capture docs/assets/screenshots/ via headless chromium"
+	@echo "  make release-screenshots VERSION=X  Capture the routes release X's notes cite (demo stack only)"
 	@echo "  make docs        Serve the documentation site locally on :4000 (Jekyll)"
 	@echo "  make docs-down   Stop the local documentation site"
 	@echo "  make docs-verify Check every docs SVG diagram for overflow / clipping"
@@ -555,6 +556,24 @@ screenshots:
 	  (cd scripts/screenshots && npm install --no-audit --no-fund)
 	node scripts/screenshots/capture.mjs $(SCREENSHOT_ARGS)
 
+# Release-note screenshots (#5623). Captures only the routes the release's
+# changelog bullets cite with ``Screenshot: <id>`` (fragments in changelog.d/,
+# or the ``## X`` section of CHANGELOG.md once folded) into
+# docs/assets/screenshots/releases/X/. It switches feature modules ON and logs
+# in as admin, so point it ONLY at a throwaway demo stack seeded with
+# scripts/seed_demo.py, never a real install. Seed data is dated now, so the
+# frozen clock is off; SCREENSHOT_ARGS="--freeze-clock ISO" pins it again.
+#   make release-screenshots VERSION=1.1.0 SCREENSHOT_ARGS="--base-url http://localhost:8077"
+release-screenshots:
+	@test -n "$(VERSION)" || { echo "usage: make release-screenshots VERSION=1.1.0"; exit 2; }
+	@ids="$$(python3 scripts/release_screenshots.py ids "$(VERSION)")" || exit 1; \
+	  if [ -z "$$ids" ]; then echo "no screenshots cited for $(VERSION)"; exit 0; fi; \
+	  echo "→ $$ids"; \
+	  test -d scripts/screenshots/node_modules || \
+	    (cd scripts/screenshots && npm install --no-audit --no-fund); \
+	  node scripts/screenshots/capture.mjs --no-freeze-clock --only "$$ids" \
+	    --out-dir "docs/assets/screenshots/releases/$(VERSION)" $(SCREENSHOT_ARGS)
+
 # ── Docs site ──────────────────────────────────────────────────────────────────
 # Renders docs/ with the same Jekyll plugin set GitHub Pages uses, so a page can
 # be reviewed before it ships. Override the port with DOCS_PORT=8081.
@@ -701,7 +720,7 @@ appliance-clean:
 # Bump in PRs alongside the slot image cut; the fetch script caches
 # downloads under mkosi.extra/ keyed on this version so re-runs are
 # cheap when nothing's changed.
-K3S_VERSION ?= v1.36.5+k3s1
+K3S_VERSION ?= v1.36.7+k3s1
 
 # Issue #183 Phase 1 — air-gap-ready k3s baking. Downloads the pinned
 # k3s static binary + airgap images tarball + LICENSE into mkosi.extra/

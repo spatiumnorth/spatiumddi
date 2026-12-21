@@ -22,7 +22,7 @@ from app.api.token_binding import honours_token_binding
 from app.config import settings
 from app.core import jwt_compat
 from app.core.auth.ldap import LDAPServiceError, authenticate_ldap
-from app.core.auth.oidc import OIDCConfig, OIDCServiceError
+from app.core.auth.oidc import OIDCClockSkewError, OIDCConfig, OIDCServiceError
 from app.core.auth.oidc import build_authorize_url as oidc_authorize_url
 from app.core.auth.oidc import exchange_code as oidc_exchange_code
 from app.core.auth.radius import RADIUSServiceError, authenticate_radius
@@ -101,6 +101,7 @@ from app.services.account_lockout import (
     register_mfa_failure,
     register_success,
 )
+from app.services.api_token_revocation import count_live_api_tokens, revoke_user_api_tokens
 from app.services.mfa import (
     PENDING_ENROLMENT_TTL,
     clear_pending_enrolment,
@@ -232,6 +233,10 @@ class ChangePasswordRequest(BaseModel):
 
     current_password: str
     new_password: str
+    # #1359 — opt in to revoking the caller's API tokens with the change. Off
+    # by default: tokens are not sessions, and revoking them silently would
+    # break the automation that runs on them.
+    revoke_api_tokens: bool = False
 
     @field_validator("new_password")
     @classmethod
@@ -252,6 +257,13 @@ class ChangePasswordRequest(BaseModel):
         if not v:
             raise ValueError("Password cannot be empty")
         return v
+
+
+class ChangePasswordResponse(BaseModel):
+    """The password change's effect on the caller's API tokens (#1359)."""
+
+    api_tokens_revoked: int = 0
+    api_token_count: int = 0
 
 
 class PasswordPolicyResponse(BaseModel):
@@ -1134,13 +1146,13 @@ def _current_session_jti(request: Request) -> str | None:
     return request_session_jti(request)
 
 
-@router.post("/change-password", status_code=status.HTTP_204_NO_CONTENT)
+@router.post("/change-password", response_model=ChangePasswordResponse)
 async def change_password(
     body: ChangePasswordRequest,
     current_user: CurrentUser,
     request: Request,
     db: DB,
-) -> None:
+) -> ChangePasswordResponse:
     forbid_in_demo_mode("Password change is disabled")
     if not current_user.hashed_password or not verify_password(
         body.current_password, current_user.hashed_password
@@ -1196,6 +1208,11 @@ async def change_password(
     if current_jti is not None:
         revoke_where.append(UserSession.id != current_jti)
     await revoke_live_sessions(db, *revoke_where)
+    tokens_revoked = 0
+    if body.revoke_api_tokens:
+        tokens_revoked = await revoke_user_api_tokens(
+            db, current_user, current_user.id, "password_change"
+        )
 
     audit = AuditLog(
         user_id=current_user.id,
@@ -1207,11 +1224,16 @@ async def change_password(
         resource_display=current_user.username,
         changed_fields=["hashed_password", "force_password_change", "password_changed_at"]
         + (["totp_secret_encrypted", "recovery_codes_encrypted"] if enrolment_dropped else []),
+        new_value={"api_tokens_revoked": tokens_revoked} if body.revoke_api_tokens else None,
         result="success",
     )
     db.add(audit)
     await db.commit()
     logger.info("password_changed", user_id=str(current_user.id))
+    return ChangePasswordResponse(
+        api_tokens_revoked=tokens_revoked,
+        api_token_count=await count_live_api_tokens(db, current_user.id),
+    )
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
@@ -1833,6 +1855,7 @@ _LOGIN_ERROR_REASONS = frozenset(
         "oidc_state_mismatch",
         "oidc_no_code",
         "oidc_exchange_failed",
+        "oidc_clock_skew",
         "oidc_idp_error",
         "oidc_rejected",
         # SAML
@@ -2229,7 +2252,13 @@ async def oidc_callback(
         redirect_uri = _oidc_callback_url(base, provider.id)
         result = await oidc_exchange_code(cfg, str(provider.id), code, redirect_uri, flow["nonce"])
     except OIDCServiceError as exc:
-        logger.warning("oidc_exchange_failed", provider=provider.name, error=str(exc))
+        skewed = isinstance(exc, OIDCClockSkewError)
+        logger.warning(
+            "oidc_clock_skew" if skewed else "oidc_exchange_failed",
+            provider=provider.name,
+            error=str(exc),
+            **({"hint": "check NTP on this host and the identity provider"} if skewed else {}),
+        )
         db.add(
             AuditLog(
                 user_display_name="<unknown>",
@@ -2245,7 +2274,7 @@ async def oidc_callback(
             )
         )
         await db.commit()
-        return _login_error_redirect("oidc_exchange_failed")
+        return _login_error_redirect("oidc_clock_skew" if skewed else "oidc_exchange_failed")
 
     try:
         user = await sync_external_user(db, provider, result)

@@ -41,7 +41,10 @@ zone or DHCP scope.
 - **What a hold blocks.** Every path that gives a subnet a CIDR refuses an
   overlap with an *active* hold with `409`: create, trash restore,
   allocate-next-subnet, resize (preview lists it as a `subnet_hold`
-  conflict), split and merge. Allocate-next-subnet without a `network` skips
+  conflict), split and merge. The Subnet planner lists a subnet inside a hold as a
+  `subnet_hold` conflict (Apply stays disabled), Import subnets marks the row
+  as an error and leaves it out of the commit, and a template's child carve
+  refuses the child; the DHCP, NetBox and phpIPAM imports refuse a held scope / subnet too. Allocate-next-subnet without a `network` skips
   held CIDRs and carves the next free one. Split and merge cannot normally
   reach a hold (their CIDRs are inside or exactly the union of existing
   subnets, which a hold cannot overlap); the check covers a hold that predates
@@ -51,14 +54,15 @@ zone or DHCP scope.
 - **Convert.** `POST /api/v1/ipam/holds/{id}/convert` ends the hold and runs
   the normal subnet create, so templates, gateway, placeholders and
   inheritance apply. If create refuses, the hold stays active.
-- **UI.** The block detail view has a **Holds** panel listing the block's
-  active holds with Edit, Convert to subnet and Release (confirmed) actions.
+- **UI.** The block detail view has a **Holds** panel listing every active hold that
+  overlaps the block (including ones made on another block) with Edit, Convert to subnet and Release (confirmed) actions.
 - **API.** `GET/POST /api/v1/ipam/holds`, `GET/PUT /{id}`, `POST /{id}/release`,
   `POST /{id}/convert`. Permissions are `read` / `write` on `subnet`; every
   mutation is audited. The copilot has `find_subnet_holds`,
   `count_subnet_holds` and `propose_subnet_hold`.
-- **Alert.** The `subnet_hold_expiring` rule (Settings → Alerts, threshold in
-  days, default 30) fires per active hold whose `expires_at` is inside the
+- **Alert.** The `subnet_hold_expiring` rule (a rule you add under Administration →
+  Notifications → Alerts, threshold in days, default 30; none exists until you
+  add one) fires per active hold whose `expires_at` is inside the
   window, escalating as it nears; a hold already past its expiry is critical.
   It resolves when the hold is released, converted or extended.
 
@@ -105,7 +109,7 @@ Subnet
   forward_zone_id (FK → DNSZone, nullable)    -- primary A records zone
   reverse_zone_id (FK → DNSZone, nullable)    -- PTR records zone
   dns_servers: inet[] (nullable)              -- override IPs to push to DHCP clients
-  domain_name: str (nullable)                 -- primary domain suffix (DHCP option 15)
+  domain_name: str (nullable)                 -- primary domain suffix: DHCPv4 option 15 and DHCPv6 domain-search, for a scope that sets none itself; also the RA DNSSL
   -- Multiple domains: see SubnetDomain junction table (section 11)
   
   -- DHCP
@@ -902,8 +906,9 @@ Import behavior:
 
 - Export a block, subnet, or entire space
 - Formats: CSV, JSON, Excel (`.xlsx`)
-- Includes: all subnet metadata + utilization + tags + custom fields + IP address list (optional). Tags are JSON objects in JSON, and a compact JSON text cell in a `tags` column in CSV and XLSX; the import decodes it, so a round trip keeps them (#5381). A file without a `tags` column still imports. Block tags are exported (JSON, XLSX `blocks` sheet) but the import creates blocks implicitly, so it does not read them
+- Includes: all subnet metadata + utilization + tags + custom fields + IP address list (optional). Tags are JSON objects in JSON, and a compact JSON text cell in a `tags` column in CSV and XLSX; the import decodes it, so a round trip keeps them (#5381). A file without a `tags` column still imports. A custom field whose name is also a built-in column (`tags`, `status`, …) is written as `cf:<name>` in CSV and XLSX so both survive, and the import reads `cf:` columns as custom fields; a header that names a column twice is shown as an error in the preview and refused at commit (#5617). A subnets file whose tags cell is not a JSON object is reported in the preview (#5616). Block tags are exported (JSON, XLSX `blocks` sheet) but the import creates blocks implicitly, so it does not read them
 - **What each format holds with "Include IP addresses" ticked (#2420):** JSON and XLSX carry the subnet metadata *and* the address list (XLSX as separate sheets); PDF keeps its subnet table and appends the addresses. **CSV is the address list only** (`subnet,address,status,hostname,fqdn,mac_address,duid,description,icon,tags,last_seen_at` + custom fields), the shape the address importer reads, so it round-trips. For subnet metadata in CSV, download it with the box unticked. The CSV follows the box, not whether the scope happens to hold addresses
+- **The address importer reads `fqdn` (#5671).** On a row the import *creates*, an `fqdn` of `<hostname>.<zone>` puts the address in that zone when it is the subnet's primary or one of its additional zones (the longest-suffix question never arises: the zone is whatever follows the row's own hostname; case and a trailing dot are ignored), so an address exported from an additional zone returns to it. A zone the subnet does not offer is a per-row preview error and a commit refusal. A blank cell, a file without the column, or an `fqdn` that is not `<hostname>.<zone>` leaves the zone to the subnet. A row that already exists keeps its zone, including under the overwrite strategy; use Edit IP to move it. JSON and XLSX read the column the same way as CSV
 
 ### DNS Zone Import / Export
 

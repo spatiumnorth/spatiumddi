@@ -68,6 +68,57 @@ ADDRESS_COLUMNS = [
 ]
 
 
+# Prefix the CSV / XLSX exports put on a custom field column whose name would
+# otherwise read as a built-in column on import (a field called ``tags`` or
+# ``status``), so the file holds both and the importer tells them apart (#5617).
+CUSTOM_FIELD_PREFIX = "cf:"
+
+# What the importer reads as a built-in column besides the exported ones: the
+# header aliases it accepts. A custom field called any of these is prefixed.
+_COLUMN_ALIASES = frozenset(
+    {
+        "vlan",
+        "vlan_id",
+        "vxlan",
+        "vxlan_id",
+        "block_network",
+        "space_name",
+        "domain_name",
+        "ip",
+        "ip_address",
+        "mac",
+        "custom_fields",
+        "customfields",
+    }
+)
+
+
+# ``_csv_is_address_payload`` takes a CSV with a ``network`` column for subnets.
+_ADDRESS_RESERVED = frozenset({"network"})
+
+
+def _norm_column(name: str) -> str:
+    return name.strip().lower().replace(" ", "_")
+
+
+def _cf_header(key: str, builtin: list[str], reserved: frozenset[str] = frozenset()) -> str:
+    """The column header for custom field ``key``: bare, unless the importer
+    would read it as a built-in column or as an already prefixed one.
+    ``reserved`` names a column the file's reader keys on even though the sheet
+    does not carry it (``network``, which turns an address CSV into a subnet one)."""
+    norm = _norm_column(key)
+    if (
+        norm in builtin
+        or norm in reserved
+        or norm in _COLUMN_ALIASES
+        or norm in SUBNET_COMPUTED_COLUMNS
+        or norm in ADDRESS_COMPUTED_COLUMNS
+        or key.strip().lower().startswith(CUSTOM_FIELD_PREFIX)
+    ):
+        return CUSTOM_FIELD_PREFIX + key
+    return key
+
+
 @dataclass
 class ExportBundle:
     space: dict[str, Any] | None
@@ -325,13 +376,14 @@ def _addresses_to_csv(addresses: list[dict[str, Any]]) -> bytes:
             if k not in seen:
                 seen.add(k)
                 cf_keys.append(k)
-    headers = ADDRESS_COLUMNS + cf_keys
+    cf_headers = {k: _cf_header(k, ADDRESS_COLUMNS, _ADDRESS_RESERVED) for k in cf_keys}
+    headers = ADDRESS_COLUMNS + list(cf_headers.values())
     writer = csv.DictWriter(buf, fieldnames=headers, extrasaction="ignore")
     writer.writerow({h: _sanitize_cell(h) for h in headers})
     for row in addresses:
         out = {k: _col_cell(k, row.get(k)) for k in ADDRESS_COLUMNS}
         for k in cf_keys:
-            out[k] = _cf_cell((row.get("custom_fields") or {}).get(k))
+            out[cf_headers[k]] = _cf_cell((row.get("custom_fields") or {}).get(k))
         writer.writerow(out)
     return buf.getvalue().encode("utf-8")
 
@@ -356,13 +408,14 @@ def _to_csv(bundle: ExportBundle) -> bytes:
             if k not in seen:
                 seen.add(k)
                 cf_keys.append(k)
-    headers = SUBNET_COLUMNS + cf_keys
+    cf_headers = {k: _cf_header(k, SUBNET_COLUMNS) for k in cf_keys}
+    headers = SUBNET_COLUMNS + list(cf_headers.values())
     writer = csv.DictWriter(buf, fieldnames=headers, extrasaction="ignore")
     writer.writerow({h: _sanitize_cell(h) for h in headers})
     for row in bundle.subnets:
         out = {k: _col_cell(k, row.get(k)) for k in SUBNET_COLUMNS}
         for k in cf_keys:
-            out[k] = _cf_cell((row.get("custom_fields") or {}).get(k))
+            out[cf_headers[k]] = _cf_cell((row.get("custom_fields") or {}).get(k))
         writer.writerow(out)
     return buf.getvalue().encode("utf-8")
 
@@ -397,7 +450,7 @@ def _to_xlsx(bundle: ExportBundle) -> bytes:
             if k not in seen:
                 seen.add(k)
                 cf_keys.append(k)
-    headers = SUBNET_COLUMNS + cf_keys
+    headers = SUBNET_COLUMNS + [_cf_header(k, SUBNET_COLUMNS) for k in cf_keys]
     ws.append([_sanitize_cell(h) for h in headers])
     for row in bundle.subnets:
         base = [_xlsx_number(_col_cell(k, row.get(k))) for k in SUBNET_COLUMNS]
@@ -441,7 +494,13 @@ def _to_xlsx(bundle: ExportBundle) -> bytes:
                 if k not in addr_seen:
                     addr_seen.add(k)
                     addr_cf_keys.append(k)
-        addr_ws.append([_sanitize_cell(h) for h in ADDRESS_COLUMNS + addr_cf_keys])
+        addr_ws.append(
+            [
+                _sanitize_cell(h)
+                for h in ADDRESS_COLUMNS
+                + [_cf_header(k, ADDRESS_COLUMNS, _ADDRESS_RESERVED) for k in addr_cf_keys]
+            ]
+        )
         for a in bundle.addresses:
             base = [_col_cell(k, a.get(k)) for k in ADDRESS_COLUMNS]
             cf = a.get("custom_fields") or {}

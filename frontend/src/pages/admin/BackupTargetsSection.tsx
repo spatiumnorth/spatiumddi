@@ -33,6 +33,7 @@ import {
 } from "@/lib/restoreInFlight";
 import { useModalDialog } from "@/components/ui/use-draggable-modal";
 import { ListReadError } from "@/components/ui/list-read-error";
+import { urlKindOf } from "./backupGitUrl";
 import { BackupSectionsPicker } from "./BackupSectionsPicker";
 import { SecretsExcludedNotice } from "./SecretsExcludedNotice";
 import { isSecretsExcluded } from "./secretsExcluded";
@@ -80,6 +81,9 @@ const BACKUP_DESTINATION_KEYS = [
 const TRANSPORT_REASK_HINT =
   "Re-enter the credential: the connection settings changed to a less protected transport.";
 const TRANSPORT_REASK_PLACEHOLDER = "re-enter for the changed transport";
+const HOSTKEYS_REASK_HINT =
+  "Re-enter the credential: the trusted host keys (known_hosts) changed.";
+const HOSTKEYS_REASK_PLACEHOLDER = "re-enter for the changed host keys";
 
 const cfgText = (
   c: Record<string, unknown> | undefined,
@@ -112,16 +116,33 @@ function transportLevel(
 
 // A weaker transport, or other trusted host keys, ask for the stored
 // credential again exactly as a new host does (the API refuses otherwise).
+function isWeaker(
+  kind: string,
+  edited: Record<string, unknown>,
+  stored: Record<string, unknown> | undefined,
+): boolean {
+  return transportLevel(kind, edited) < transportLevel(kind, stored);
+}
+
+function hostKeysChanged(
+  kind: string,
+  edited: Record<string, unknown>,
+  stored: Record<string, unknown> | undefined,
+): boolean {
+  return (
+    (kind === "scp" || kind === "git") &&
+    String(edited.known_hosts ?? "") !== String(stored?.known_hosts ?? "")
+  );
+}
+
 function transportReask(
   kind: string,
   edited: Record<string, unknown>,
   stored: Record<string, unknown> | undefined,
 ): string {
-  const weaker = transportLevel(kind, edited) < transportLevel(kind, stored);
-  const keys =
-    (kind === "scp" || kind === "git") &&
-    String(edited.known_hosts ?? "") !== String(stored?.known_hosts ?? "");
-  return weaker || keys ? "changed" : "";
+  return isWeaker(kind, edited, stored) || hostKeysChanged(kind, edited, stored)
+    ? "changed"
+    : "";
 }
 
 // Settings the API reads as numbers (#3946). The form holds every value as
@@ -334,6 +355,7 @@ function TargetRow({
         <div className="flex items-center gap-1">
           <IconButton
             title="Run now"
+            description="Starts a backup of this target now, outside its schedule."
             icon={
               runMut.isPending ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -351,6 +373,7 @@ function TargetRow({
           />
           <IconButton
             title="Test connection"
+            description="Writes and removes a tiny test file at the destination to check it is reachable. No backup is made."
             icon={
               testMut.isPending ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -368,6 +391,7 @@ function TargetRow({
           />
           <IconButton
             title="Delete"
+            description="Removes this target after you confirm. Archives already stored at the destination are kept."
             icon={<Trash2 className="h-3.5 w-3.5 text-destructive" />}
             onClick={() => {
               if (
@@ -616,7 +640,8 @@ function ArchiveList({
                   <button
                     type="button"
                     onClick={() => setRestoring(a.filename)}
-                    title="Restore from this archive"
+                    title="Restore from this archive. A full restore replaces the data on this install with its contents; you confirm first."
+                    aria-label="Restore from this archive"
                     className="rounded p-1 hover:bg-primary/10"
                   >
                     <RefreshCw className="h-3 w-3 text-primary" />
@@ -629,7 +654,8 @@ function ArchiveList({
                         deleteMut.mutate(a.filename);
                       }
                     }}
-                    title="Delete"
+                    title="Delete this archive from the destination after you confirm. It cannot be undone."
+                    aria-label="Delete archive"
                     className="rounded p-1 hover:bg-destructive/10"
                   >
                     <Trash2 className="h-3 w-3 text-destructive" />
@@ -1072,10 +1098,21 @@ function TargetFormModal({
     !destKeys.some(
       (k) => String(config[k] ?? "") !== String(existing?.config?.[k] ?? ""),
     );
-  const askHint = transportOnly ? TRANSPORT_REASK_HINT : reask.hint;
-  const askPlaceholder = transportOnly
-    ? TRANSPORT_REASK_PLACEHOLDER
-    : reask.placeholder;
+  // Only changed host keys (not a weaker transport) get their own reason.
+  const hostKeysOnly =
+    transportOnly &&
+    !isWeaker(kind, config, existing?.config) &&
+    hostKeysChanged(kind, config, existing?.config);
+  const askHint = hostKeysOnly
+    ? HOSTKEYS_REASK_HINT
+    : transportOnly
+      ? TRANSPORT_REASK_HINT
+      : reask.hint;
+  const askPlaceholder = hostKeysOnly
+    ? HOSTKEYS_REASK_PLACEHOLDER
+    : transportOnly
+      ? TRANSPORT_REASK_PLACEHOLDER
+      : reask.placeholder;
   // A stored secret of another auth mode than the one being entered is taken
   // away on save (#5151: an Azure connection string left for an account key),
   // so it is not asked for; the API drops it the same way.
@@ -1085,6 +1122,7 @@ function TargetFormModal({
   );
   // Likewise a secret the kind's current field value leaves unused (HTTPS
   // PUT's credential under auth "none", #5434).
+  const urlKind = urlKindOf(String(config.url ?? ""));
   const unusedByField = (name: string) =>
     (kindMeta?.unused_secrets_when ?? []).some(
       (r) =>
@@ -1092,6 +1130,10 @@ function TargetFormModal({
         (String(config[r.field] ?? "")
           .trim()
           .toLowerCase() || r.default) === r.value,
+    ) ||
+    // ...and a git URL's kind leaves the other kind's secret unused (#5830).
+    (kindMeta?.unused_secrets_by_url_kind ?? []).some(
+      (r) => r.url_kind === urlKind && r.secrets.includes(name),
     );
   const droppedByMode = (name: string) =>
     unusedByField(name) ||
@@ -1103,7 +1145,19 @@ function TargetFormModal({
     reask.asks(Boolean(existing?.config?.[name])) &&
     !droppedByMode(name) &&
     !(config[name] ?? "").trim();
-  const missingSecret = secretFieldNames.some(mustEnter);
+  // A git URL moved to the other kind needs that kind's secret, which was never
+  // stored; the API refuses the save without it (#5830).
+  const needsNewSecret = (name: string) =>
+    mode === "edit" &&
+    urlKind !== "" &&
+    (kindMeta?.unused_secrets_by_url_kind ?? []).some(
+      (r) => r.url_kind !== urlKind && r.secrets.includes(name),
+    ) &&
+    !existing?.config?.[name] &&
+    !(config[name] ?? "").trim();
+  const missingSecret = secretFieldNames.some(
+    (n) => mustEnter(n) || needsNewSecret(n),
+  );
   // A kind with no listing and no delete is write-only whatever the
   // operator picks — the server forces it, so the form shows the real
   // resulting state rather than a choice that gets silently overridden.
@@ -1248,11 +1302,12 @@ function TargetFormModal({
             <Field label="Destination kind" required>
               <select
                 value={kind}
+                disabled={kindsQ.isError}
                 onChange={(e) => {
                   setKind(e.target.value);
                   setConfig({});
                 }}
-                className="w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring"
+                className="w-full rounded-md border bg-background px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50"
               >
                 {(kindsQ.data ?? []).map((k) => (
                   <option key={k.kind} value={k.kind}>
@@ -1261,6 +1316,15 @@ function TargetFormModal({
                 ))}
               </select>
             </Field>
+          )}
+          {kindsQ.isError && (
+            <p role="alert" className="text-xs text-destructive">
+              Could not load the destination kinds:{" "}
+              {formatApiError(kindsQ.error, "request failed")}
+              {mode === "edit"
+                ? " The destination settings cannot be shown."
+                : ""}
+            </p>
           )}
 
           {kindMeta?.config_fields.map((f) => {
@@ -1287,11 +1351,14 @@ function TargetFormModal({
             const isSecretStored =
               isSecretInEdit && Boolean(existing?.config?.[f.name]);
             const askAgain = f.secret && mustEnter(f.name);
+            const needsNew = f.secret && needsNewSecret(f.name);
             return (
               <Field
                 key={f.name}
                 label={f.label}
-                required={(f.required && !isSecretInEdit) || askAgain}
+                required={
+                  (f.required && !isSecretInEdit) || askAgain || needsNew
+                }
                 help={askAgain ? askHint : f.description}
               >
                 {f.multiline ? (
@@ -1314,7 +1381,7 @@ function TargetFormModal({
                     onChange={(e) =>
                       setConfig({ ...config, [f.name]: e.target.value })
                     }
-                    required={askAgain}
+                    required={askAgain || needsNew}
                     placeholder={
                       askAgain
                         ? askPlaceholder
@@ -1519,7 +1586,11 @@ function TargetFormModal({
             </button>
             <button
               type="submit"
-              disabled={saveMut.isPending || missingSecret}
+              disabled={
+                saveMut.isPending ||
+                missingSecret ||
+                (mode === "create" && kindsQ.isError)
+              }
               className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
             >
               {saveMut.isPending
@@ -1570,12 +1641,16 @@ function StatusBadge({ status }: { status: string }) {
 
 function IconButton({
   title,
+  description,
   icon,
   onClick,
   disabled,
   disabledReason,
 }: {
+  /** The control's name (also its accessible name). */
   title: string;
+  /** Longer hover text (#4211); the name stays the accessible name. */
+  description?: string;
   icon: React.ReactNode;
   onClick: () => void;
   disabled?: boolean;
@@ -1587,7 +1662,8 @@ function IconButton({
       type="button"
       onClick={onClick}
       disabled={disabled}
-      title={title}
+      title={description ?? title}
+      aria-label={title}
       className="rounded p-1 hover:bg-accent disabled:opacity-50"
       {...disabledBecause(!!disabledReason, disabledReason ?? "")}
     >

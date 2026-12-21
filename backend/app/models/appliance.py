@@ -654,6 +654,12 @@ class Appliance(Base):
     # reported state matches what was requested.
     desired_next_boot_slot: Mapped[str | None] = mapped_column(String(16), nullable=True)
     desired_default_slot: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    # #5702 — the boot (``/proc/sys/kernel/random/boot_id``) during which a
+    # durable switch to a release without MetalLB ``frrk8s.external`` was
+    # accepted. ``desired_default_slot`` clears as soon as grub is updated,
+    # which is BEFORE the reboot, so this keeps the supervisor's
+    # ``external: false`` hold until the reported boot id changes.
+    frrk8s_hold_boot_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     # Role assignment — #170 Wave C2. Operator picks a subset of
     # ``dns-bind9`` / ``dns-powerdns`` / ``dns-technitium`` / ``dhcp`` /

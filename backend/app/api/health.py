@@ -37,7 +37,7 @@ router = APIRouter(tags=["health"])
 # ``app.core.schema_check`` module (extracted in #565 so the Celery
 # worker/beat startup + periodic checks share one implementation);
 # this wrapper keeps the ``(verdict, detail)`` shape the readiness
-# verdict folds in alongside DB + Redis.
+# verdict folds in alongside the DB check.
 #
 # #2777 — a DB *ahead* of the image is the mixed-version window of a
 # rolling upgrade: the new release's migration commits while the old
@@ -196,9 +196,11 @@ async def liveness() -> dict:
 @router.get("/health/ready")
 async def readiness() -> JSONResponse:
     """
-    Readiness probe — checks DB connectivity, DB SCHEMA-at-head, and
-    Redis connectivity. Returns 200 if ready, 503 with failed-check
-    details if not.
+    Readiness probe — checks DB connectivity and DB SCHEMA-at-head;
+    returns 200 if ready, 503 with failed-check details if not. Redis is
+    checked too but only reported: an unreachable Redis answers 200 with
+    ``status: degraded`` and ``checks.redis: error: …`` (#5634), because
+    the api serves without it.
 
     Schema-at-head is the key check for the cold-boot + post-restore
     + mid-rolling-upgrade windows where Postgres is up + accepting
@@ -216,6 +218,7 @@ async def readiness() -> JSONResponse:
     """
     checks: dict[str, str] = {}
     healthy = True
+    redis_degraded = False
 
     # Database connectivity check. Same SELECT 1 as before — separate
     # from the schema check so an operator looking at a 503 response
@@ -288,15 +291,21 @@ async def readiness() -> JSONResponse:
         checks["redis"] = "ok"
     except Exception as exc:
         logger.warning("readiness_check_failed", check="redis", error=str(exc))
+        # #5634 — degraded, not unready. The api serves without Redis: the
+        # agent long-poll falls back to its 2 s DB poll, the login throttles
+        # fail open, and only the features that fail closed by design
+        # (step-up, MFA enrolment proof, E911 throttle) refuse for the
+        # duration. Failing readiness here emptied the Service on every pod
+        # at once for an outage the api survives.
         checks["redis"] = f"error: {exc}"
-        healthy = False
+        redis_degraded = True
 
     if healthy and checks.get("schema") == "ok":
         # #2777: the latch means "has been Ready at its own head", so only a
         # probe that answers 200 with the schema exactly at head sets it.
         _schema_readiness.seen_head = True
 
-    body = {"status": "ok" if healthy else "degraded", "checks": checks}
+    body = {"status": "ok" if healthy and not redis_degraded else "degraded", "checks": checks}
     code = status.HTTP_200_OK if healthy else status.HTTP_503_SERVICE_UNAVAILABLE
     return JSONResponse(status_code=code, content=body)
 

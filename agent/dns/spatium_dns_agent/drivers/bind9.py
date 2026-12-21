@@ -159,6 +159,32 @@ _RPZ_POLICY_OPTIONS = (
     "break-dnssec yes qname-wait-recurse no servfail-until-ready yes"
 )
 
+#: Per-zone ``response-policy`` options a list may set (#3575). The control
+#: plane validates them; the agent re-checks every one, because the token goes
+#: into ``named.conf`` and a bad one would stop named from loading.
+_RPZ_EDE_VALUES = frozenset({"none", "forged", "blocked", "censored", "filtered", "prohibited"})
+_RPZ_MAX_TTL = 2_147_483_647
+
+
+def _rpz_zone_option_tokens(options: Any) -> str:
+    """`` ede blocked log no ...`` for ``bl["rpz_options"]``, or ``""`` when
+    nothing valid is set, so an unconfigured zone renders as it always did."""
+    if not isinstance(options, dict):
+        return ""
+    out = ""
+    ede = options.get("ede")
+    if isinstance(ede, str) and ede in _RPZ_EDE_VALUES:
+        out += f" ede {ede}"
+    for key, word in (("log", "log"), ("recursive_only", "recursive-only")):
+        val = options.get(key)
+        if isinstance(val, bool):
+            out += f" {word} {'yes' if val else 'no'}"
+    ttl = options.get("max_policy_ttl")
+    if isinstance(ttl, int) and not isinstance(ttl, bool) and 0 <= ttl <= _RPZ_MAX_TTL:
+        out += f" max-policy-ttl {ttl}"
+    return out
+
+
 # RPZ policy hits (issue #699). named logs a rewrite to its OWN ``rpz``
 # category, never to ``queries`` — so without these two lines a blocked
 # lookup is invisible to the control plane and every per-client
@@ -432,6 +458,8 @@ def _render_match_clients(
 
 #: The ``notify`` statement's grammar (control-plane validator, #1316).
 _NOTIFY_CHOICES = frozenset({"yes", "no", "explicit", "master-only", "primary-only"})
+#: ``ixfr-from-differences`` values (#3576); anything else is not rendered.
+_IXFR_FROM_DIFFERENCES_CHOICES = frozenset({"yes", "no", "primary", "secondary"})
 
 #: Characters that would break out of a ``{ ... };`` statement in
 #: named.conf. The control plane validates these lists on write (#1316),
@@ -476,6 +504,8 @@ def _render_notify_block(opts: dict[str, Any]) -> str:
     also-notify targets were never notified. Entries are already in BIND
     grammar (``<ip> [port <n>] [key <name>]`` / address-match lists) from
     the #1316 validators; unsafe legacy entries are dropped, not rendered.
+    ``notify-defer``, ``ixfr-from-differences`` and ``max-journal-size``
+    (#3576) follow, each only when set, so an unset group is byte-identical.
     """
     lines: list[str] = []
     notify = str(opts.get("notify_enabled") or "").strip().lower()
@@ -487,6 +517,14 @@ def _render_notify_block(opts: dict[str, Any]) -> str:
     allow_notify = _safe_conf_entries(opts.get("allow_notify"))
     if allow_notify:
         lines.append(f"    allow-notify {{ {'; '.join(allow_notify)}; }};\n")
+    # Transfer efficiency + NOTIFY batching (#3576), each only when set.
+    if opts.get("notify_defer") is not None:
+        lines.append(f"    notify-defer {int(opts['notify_defer'])};\n")
+    ixfr = str(opts.get("ixfr_from_differences") or "").strip().lower()
+    if ixfr in _IXFR_FROM_DIFFERENCES_CHOICES:
+        lines.append(f"    ixfr-from-differences {ixfr};\n")
+    if opts.get("max_journal_size") is not None:
+        lines.append(f"    max-journal-size {int(opts['max_journal_size'])};\n")
     return "".join(lines)
 
 
@@ -786,6 +824,8 @@ def _resolver_cache_count(bundle: dict[str, Any]) -> int:
     approaches costs nothing."""
     views = [v for v in (bundle.get("views") or []) if v.get("name")]
     if not views:
+        return 1
+    if not (bundle.get("options") or {}).get("recursion_enabled", True):
         return 1
     return max(sum(1 for v in views if v.get("recursion", True)), 1)
 
@@ -3807,8 +3847,10 @@ class Bind9Driver(DriverBase):
             (measured on 9.20: a name added by update was not blocked for ~50
             s), where a reload applies the whole zone at once."""
             name = bl["rpz_zone_name"].rstrip(".")
-            return f'zone "{name}"' + (
-                " min-update-interval 0" if _rpz_key(view) else ""
+            return (
+                f'zone "{name}"'
+                + _rpz_zone_option_tokens(bl.get("rpz_options"))
+                + (" min-update-interval 0" if _rpz_key(view) else "")
             )
 
         # Response-policy block needs to list every RPZ zone we're about to
@@ -4126,7 +4168,16 @@ class Bind9Driver(DriverBase):
                     if own_health
                     else None,
                 )
-                recursion_v = "yes" if view.get("recursion", True) else "no"
+                # Defence in depth: ``allow-recursion`` is rendered in
+                # ``options {}`` only, and not at all when recursion is off, so
+                # a view left on there would fall back to ``allow-query``
+                # (open). A bundle from an older control plane may still carry
+                # ``recursion: true`` per view; the options-level switch wins.
+                recursion_v = (
+                    "yes"
+                    if view.get("recursion", True) and opts.get("recursion_enabled", True)
+                    else "no"
+                )
                 own_bls = [bl for bl in blocklists if bl.get("view_name") == vname]
                 # #1706 — a view's own zone already folds in the group's
                 # lists, so the group zone behind it would load the same
@@ -4799,6 +4850,11 @@ class Bind9Driver(DriverBase):
                 rdatas, usable = sinkhole_rdatas(e.get("sinkhole_ip"))
                 if not usable and bad_sinkholes is not None:
                     bad_sinkholes.add(str(e.get("sinkhole_ip")))
+            elif block_mode == "nodata":
+                # A list's ``rpz_policy`` override (#3575): NOERROR, no answer.
+                rdatas = ("CNAME *.",)
+            elif block_mode == "drop":
+                rdatas = ("CNAME rpz-drop.",)
             else:  # nxdomain, and a legacy ``refused`` (#2124)
                 rdatas = ("CNAME .",)
             if key in seen:

@@ -272,7 +272,9 @@ class PlatformSettings(Base):
     )
     # Result columns written by the task. Null until the first successful
     # check; retained through disabled periods so the UI can still show
-    # "last seen X" when the toggle is off.
+    # "last seen X" when the toggle is off. ``update_available`` is only a
+    # cache of what the writing worker's version computed: readers compare
+    # ``latest_version`` with their own version instead (#5719).
     latest_version: Mapped[str | None] = mapped_column(String(64), nullable=True)
     update_available: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     latest_release_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
@@ -589,6 +591,21 @@ class PlatformSettings(Base):
     # some DNSBLs (Spamhaus) return "query blocked" from big public
     # resolvers, so an operator may point at a local recursive resolver.
     dnsbl_query_resolvers: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
+
+    # Scheduled delegation health checks (#4736). ``enabled`` gates the beat
+    # sweep, default OFF. A zone whose parent is in the same server group is
+    # compared against that parent's own records and probed on its own
+    # nameservers: no off-prem traffic. ``public_lookup_enabled`` additionally
+    # lets the check ask the PUBLIC DNS (a recursive resolver, then the parent
+    # zone's nameservers) about a zone the name-scope classifier calls public;
+    # that sends the zone names out, so it is its own opt-in, default OFF, and
+    # a manual "check now" honours it the same way.
+    dns_delegation_check_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa_text("false")
+    )
+    dns_delegation_public_lookup_enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=sa_text("false")
+    )
 
     # VRF cross-cutting validation gate (Phase 2 of issue #86). When
     # False (default), an ``ASN:N`` route-distinguisher whose ASN
@@ -1108,6 +1125,16 @@ class PlatformSettings(Base):
     )
     control_plane_vip: Mapped[str] = mapped_column(
         String(64), nullable=False, default="", server_default=sa_text("''")
+    )
+
+    # ── Postgres synchronous replication (issue #1261) ──────────────
+    # Opt-in, cluster-wide. ``{}`` = unset = asynchronous replication (RPO > 0,
+    # the shipped behaviour). Otherwise ``{"enabled": bool, "method": "any" |
+    # "first", "number": int, "data_durability": "required" | "preferred"}``;
+    # the seed supervisor renders it into ``postgresql.cnpg.synchronous`` on
+    # the spatium-control HelmChartConfig, clamped to the live instance count.
+    postgres_synchronous: Mapped[dict] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=sa_text("'{}'::jsonb")
     )
 
     # ── Data-plane resolver VIPs (issue #272 Phase 10) ──────────────

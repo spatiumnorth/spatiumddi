@@ -22,7 +22,7 @@ from app.api.v1.dhcp._audit import write_audit
 from app.api.v1.dhcp.scopes import normalize_dhcp_options, validate_dhcp_options
 from app.core.agent_wake import collect_wake, dhcp_group_channel
 from app.core.permissions import require_permission, require_resource_permission
-from app.core.update_nulls import changed_keys, snapshot
+from app.core.update_nulls import audit_diff, snapshot
 from app.models.dhcp import (
     DHCPOptionTemplate,
     DHCPScope,
@@ -215,8 +215,7 @@ async def update_template(
         resource_type="dhcp_option_template",
         resource_id=str(tpl.id),
         resource_display=tpl.name,
-        changed_fields=changed_keys(before, payload),
-        new_value=payload,
+        **audit_diff(before, payload),
     )
     await db.commit()
     await db.refresh(tpl)

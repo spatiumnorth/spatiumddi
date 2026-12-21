@@ -476,7 +476,12 @@ Files: [`conformity.py`](https://github.com/spatiumnorth/spatiumddi/blob/main/ba
 A `ConformityPolicy` pass→fail transition can emit an `AlertEvent`
 against the policy's wired `AlertRule`. The two-person-rule governance
 flow (default-off `governance.approvals` module) gates the six delete
-handlers through `ChangeRequest` + `ApprovalPolicy`.
+handlers through `ChangeRequest` + `ApprovalPolicy`, and, since #717, the
+multi-row address delete (`POST /ipam/addresses/bulk-delete`) under a
+`bulk_delete:ip_address` policy whose `min_count` is compared with the number
+of ids sent. A request waiting for an approver opens a `change_request_pending`
+alert event (seeded rule, silent while the module is off), delivered by the
+rule's own syslog / webhook / SMTP channels.
 
 `change_request` carries **both** governance flows, split by `origin`:
 
@@ -565,6 +570,7 @@ Each row records *who* (`user_id`, `user_display_name`, `auth_source`,
 | `EventOutbox` | `event_outbox` | one delivery attempt: pending / in-flight / delivered / failed / dead; `subscription_id` (`CASCADE`) |
 | `AuditForwardTarget` | `audit_forward_target` | SIEM / syslog forward destination |
 | `InternalError` | `internal_error` | captured unhandled exceptions for the diagnostics surface |
+| `InternalErrorOccurrence` | `internal_error_occurrence` | one row per recorded occurrence of an `internal_error` (newest 50 per error; `occurrence_count` stays the exact total; FK cascade; #5067) |
 
 The log-entry and metric-sample tables are append-only operator-triage
 data (short retention) — longer history belongs in Loki / Prometheus per

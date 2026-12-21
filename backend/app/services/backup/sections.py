@@ -132,6 +132,8 @@ SECTIONS: tuple[Section, ...] = (
             # columns survive a cross-install restore but whose row does
             # not is the same silent failure from the other direction.
             "influxdb_target",
+            # #4494 — scheduled report email; operator config.
+            "report_schedule",
         ),
     ),
     Section(
@@ -197,17 +199,18 @@ SECTIONS: tuple[Section, ...] = (
     ),
     Section(
         key="verticals",
-        label="Vertical network awareness (multicast / AV / BACnet / OT / DICOM / E911)",
+        label="Vertical network awareness (multicast / AV / BACnet / OT / DICOM / E911 / LoRaWAN)",
         description=(
             "The multicast stream registry (groups + PIM domains + "
             "ports + memberships) and the vertical descriptors layered "
             "on it: AV-over-IP flow profiles + reserved ranges "
             "(Dante / AES67 / SMPTE 2110), BACnet/IP devices with "
             "their internetwork-unique device instance numbers and "
-            "BBMD tables, industrial-OT devices + Purdue zoning, and "
-            "the DICOM AE Title registry with its configured "
-            "peer-association map, and the E911 Emergency Response "
-            "Locations + their network bindings. "
+            "BBMD tables, industrial-OT devices + Purdue zoning, the "
+            "DICOM AE Title registry with its configured "
+            "peer-association map, the E911 Emergency Response "
+            "Locations + their network bindings, and the LoRaWAN "
+            "gateway + NetID + DevAddr-block registry. "
             "References IPAM (space / subnet / address) and VLANs. "
             "NOTE: E911 bindings reference network_interface / subnet / "
             "vlan / ip_address / site with ON DELETE CASCADE, so a "
@@ -224,6 +227,9 @@ SECTIONS: tuple[Section, ...] = (
             "av_flow_profile",
             "av_reserved_range",
             "bacnet_device",
+            "lorawan_gateway",
+            "lorawan_netid",
+            "lorawan_devaddr_block",
             "ot_device",
             "ot_zone",
             "dicom_ae",
@@ -259,6 +265,8 @@ SECTIONS: tuple[Section, ...] = (
             # #4732 — a secondary's own refresh / expiry state per zone;
             # FKs into dns_server + dns_zone, so it restores with them.
             "dns_secondary_zone_state",
+            # #4736 — the latest delegation health result per zone; FK into dns_zone.
+            "dns_delegation_check",
             # #2654 — each agent's last ingest report per dynamic zone; FKs
             # into dns_server + dns_zone, so it restores with them.
             "dns_ingest_snapshot",
@@ -276,6 +284,8 @@ SECTIONS: tuple[Section, ...] = (
             "dns_blocklist_exception",
             "dns_blocklist_group_assoc",
             "dns_blocklist_view_assoc",
+            "dns_content_filter_catalog",
+            "dns_content_filter_selection",
             "dns_pool",
             "dns_pool_member",
             "dns_tsig_key",
@@ -409,7 +419,7 @@ SECTIONS: tuple[Section, ...] = (
             "Self-managed via daily prune; safe to skip on a "
             "diagnostic-snapshot backup."
         ),
-        tables=("internal_error",),
+        tables=("internal_error", "internal_error_occurrence"),
         volatile=True,
     ),
     Section(

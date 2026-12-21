@@ -106,7 +106,7 @@ Notes worth carrying:
 
 | Component | Version | License | Where | Pinned in |
 |---|---|---|---|---|
-| [k3s](https://k3s.io/) | v1.36.5+k3s1 | Apache 2.0 | Appliance OS | `appliance/scripts/fetch-k3s.sh` |
+| [k3s](https://k3s.io/) | v1.36.7+k3s1 | Apache 2.0 | Appliance OS | `appliance/scripts/fetch-k3s.sh` |
 | [containerd](https://containerd.io/) + [runc](https://github.com/opencontainers/runc) | embedded in k3s | Apache 2.0 | Appliance OS | (k3s bundle) |
 | [CoreDNS](https://coredns.io/) | k3s airgap bundle | Apache 2.0 | Appliance OS | (k3s bundle) |
 | [Flannel](https://github.com/flannel-io/flannel) | embedded in k3s, `host-gw` backend | Apache 2.0 | Appliance OS | `appliance/mkosi.extra/etc/rancher/k3s/config.yaml` |
@@ -389,7 +389,7 @@ page's whois / traceroute report the missing binary). Dropped from the UBI `dhcp
 | [technitium/dns-server](https://hub.docker.com/r/technitium/dns-server) | 15.6.2 (digest-pinned; Ubuntu-based) | GPL v3 | Technitium agent image **runtime** — the one agent image that is not Alpine |
 | [python:3.12-slim](https://www.python.org/) | 3.12 | PSF + Debian | API image |
 | [node](https://nodejs.org/) | 24.22.2-alpine | MIT | Frontend build stage |
-| [nginx](https://nginx.org/) | 1.31.10-alpine | BSD 2-Clause | Frontend runtime |
+| [nginx](https://nginx.org/) | 1.31.11-alpine | BSD 2-Clause | Frontend runtime |
 | [ASP.NET Core runtime](https://dotnet.microsoft.com/) | 10.0 | MIT | Technitium agent image |
 | [tini](https://github.com/krallin/tini) | Alpine/Debian pkg | MIT | PID 1 in every agent image |
 | [jemalloc](https://jemalloc.net/) | Alpine pkg | BSD-2-Clause | Allocator linked into `named` in the BIND9 agent image (#4192) |
@@ -449,6 +449,16 @@ The practical consequences:
 - **Technitium is GPL v3** and, unlike the other engines, runs from upstream's
   own container image with a digest pin. SpatiumDDI adds the sync agent as a
   separate process in that image; it does not patch the server.
+
+- **Runtime data feeds are not components.** Blocklist feeds and the
+  per-service content-filter catalogue (#3298, AdGuard's HostlistsRegistry
+  `services.json`, GPL-3.0) are data an operator's own install downloads on
+  request and caches in its database. None of it is shipped in any image or
+  checked into this repository, so no GPL text is distributed with
+  SpatiumDDI; each feed keeps its publisher's license, recorded per source in
+  `backend/app/data/dns_blocklist_catalog.json` where a source is catalogued.
+  The services feed is fetched only after an operator turns it on, and is
+  listed in [PRIVACY.md](PRIVACY.md).
 
 If you are performing a license review and need something this page does not
 answer, [open an issue](https://github.com/spatiumnorth/spatiumddi/issues) — that

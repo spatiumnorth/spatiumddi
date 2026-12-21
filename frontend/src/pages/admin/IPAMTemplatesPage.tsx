@@ -1031,7 +1031,7 @@ export function IPAMTemplatesPage() {
                     <button
                       onClick={() => setReapplyTarget(t)}
                       className="mr-1 inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs text-muted-foreground hover:bg-accent disabled:opacity-40"
-                      title="Reapply across all instances"
+                      title="Re-stamp this template on every instance, overwriting local overrides. Asks you to type the name; 200 instances per run."
                       aria-label="Reapply across all instances"
                       {...disabledBecause(
                         t.applied_count === 0,

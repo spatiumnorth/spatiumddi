@@ -53,6 +53,7 @@ export function ImportModal({
     updated: number;
     skipped: number;
     blocks: number;
+    errors: string[];
   } | null>(null);
 
   const { dialogProps, titleProps, dialogStyle, dragHandleProps } =
@@ -90,6 +91,7 @@ export function ImportModal({
         updated: result.updated_subnets,
         skipped: result.skipped,
         blocks: result.auto_created_blocks,
+        errors: result.errors ?? [],
       });
       onCommitted();
     } catch (e) {
@@ -130,7 +132,10 @@ export function ImportModal({
 
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
           {committed ? (
-            <div className="rounded border border-green-300 bg-green-50 p-4 dark:border-green-900 dark:bg-green-900/20">
+            <div
+              role="status"
+              className="rounded border border-green-300 bg-green-50 p-4 dark:border-green-900 dark:bg-green-900/20"
+            >
               <div className="flex items-center gap-2 font-medium text-green-800 dark:text-green-300">
                 <CheckCircle2 className="h-4 w-4" /> Import complete
               </div>
@@ -139,6 +144,16 @@ export function ImportModal({
                 <li>Updated: {countNoun(committed.updated, "subnet")}</li>
                 <li>Skipped: {committed.skipped}</li>
                 <li>Auto-created parent blocks: {committed.blocks}</li>
+                {committed.errors.length > 0 && (
+                  <li
+                    role="alert"
+                    className="mt-1 text-amber-700 dark:text-amber-400"
+                  >
+                    {committed.errors.length} row
+                    {committed.errors.length === 1 ? "" : "s"} refused — first:{" "}
+                    {committed.errors[0]}
+                  </li>
+                )}
               </ul>
             </div>
           ) : (
@@ -528,7 +543,10 @@ export function AddressImportModal({
 
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
           {committed ? (
-            <div className="rounded border border-green-300 bg-green-50 p-4 dark:border-green-900 dark:bg-green-900/20">
+            <div
+              role="status"
+              className="rounded border border-green-300 bg-green-50 p-4 dark:border-green-900 dark:bg-green-900/20"
+            >
               <div className="flex items-center gap-2 font-medium text-green-800 dark:text-green-300">
                 <CheckCircle2 className="h-4 w-4" /> Import complete
               </div>
@@ -568,7 +586,9 @@ export function AddressImportModal({
                   <strong>address</strong> (or <strong>ip</strong>) is required;{" "}
                   <strong>tags</strong> is a JSON object such as{" "}
                   {'{"role":"printer"}'}; anything else is optional.
-                  Unrecognised columns become custom fields. All rows must fall
+                  Unrecognised columns become custom fields. An{" "}
+                  <strong>fqdn</strong> column picks the DNS zone of a new
+                  address (one of the subnet&apos;s zones). All rows must fall
                   within {subnet.network}.
                 </p>
               </div>
