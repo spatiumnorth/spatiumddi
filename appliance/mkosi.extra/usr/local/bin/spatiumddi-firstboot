@@ -2726,8 +2726,19 @@ commit_slot_if_healthy() {
     fi
     echo "  trial boot detected (booted=$current_slot, durable=${saved:-unset})."
     echo "  k3s is Ready and the control chart has applied (or its migrate Job has run) — committing $current_slot as the new default."
+    # #5962 — grub-set-default exits 0 even when grub-editenv cannot write
+    # grubenv (an ESP remounted read-only after a filesystem error): its
+    # status is not the commit. Read saved_entry back and count the commit
+    # only when it now names the booted slot; otherwise the old slot stays
+    # the durable default, the next reboot reverts to it, and nothing that
+    # assumes a durable upgrade (the ESP mirror sync, the image prune) runs.
+    local stored=""
     if grub-set-default --boot-directory="$grub_boot_dir" "$current_slot" \
         >> "$LOG" 2>&1; then
+        stored=$(grub-editenv "${grub_boot_dir}/grub/grubenv" list 2>/dev/null \
+                 | awk -F= '/^saved_entry=/{print $2}')
+    fi
+    if [ "$stored" = "$current_slot" ]; then
         # #3172 — grubenv lives on the ESP, which a mirrored install (#999)
         # does not mirror: without this the second disk's ESP keeps the OLD
         # default, and losing the primary disk boots the slot just upgraded
@@ -2746,7 +2757,7 @@ commit_slot_if_healthy() {
         systemctl start --no-block spatiumddi-image-prune.service \
             >> "$LOG" 2>&1 || true
     else
-        echo "  WARN: grub-set-default failed — slot NOT committed, skipping prune" >> "$LOG"
+        echo "  WARN: grub-set-default failed or did not store it (grubenv names ${stored:-nothing readable}, not $current_slot; is ${grub_boot_dir} writable?) — slot NOT committed, skipping prune" >> "$LOG"
     fi
 }
 

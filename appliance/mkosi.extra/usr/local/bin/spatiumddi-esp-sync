@@ -70,6 +70,13 @@ if [ -z "$ESP2" ] || [ ! -b "$ESP2" ]; then
     exit 0
 fi
 
+# #5713 — with the first disk gone, ESP2 is what is mounted at /boot/efi
+# (spatiumddi-degraded-boot). There is no other ESP to sync it with, and
+# syncing a filesystem onto itself through a second mount is pointless.
+if [ -z "$INSTALL_ROOT" ] && [ "$(findmnt -n -o SOURCE "$PRIMARY" 2>/dev/null || true)" = "$ESP2" ]; then
+    exit 0
+fi
+
 if [ ! -d "$PRIMARY/grub" ]; then
     log "primary ESP has no grub directory at $PRIMARY — refusing to sync"
     exit 1

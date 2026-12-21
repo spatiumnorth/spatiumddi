@@ -255,6 +255,7 @@ from app.services.dns.reverse_zone import (
 )
 from app.services.dns.scheduled_changes import record_fingerprint
 from app.services.dns.scheduled_changes import record_label as scheduled_record_label
+from app.services.dns.scheduled_changes import run_order as scheduled_run_order
 from app.services.dns.serial import bump_zone_serial
 from app.services.dns.server_move import (
     CATALOG_UNSUPPORTED_DRIVERS,
@@ -9858,6 +9859,7 @@ class ZoneMovePreviewResponse(BaseModel):
     pools_repointed: int
     zone_state_rows: int
     pending_ops: int
+    scheduled_changes: int = 0
     dnssec_signed: bool
     dnssec_key_count: int
     acme_accounts: int
@@ -9923,6 +9925,7 @@ class ZoneMovePreviewResponse(BaseModel):
             pools_repointed=plan.pools_repointed,
             zone_state_rows=plan.zone_state_rows,
             pending_ops=plan.pending_ops,
+            scheduled_changes=plan.scheduled_changes,
             dnssec_signed=plan.dnssec_signed,
             dnssec_key_count=plan.dnssec_key_count,
             acme_accounts=plan.acme_accounts,
@@ -12697,7 +12700,9 @@ async def list_scheduled_changes(
     page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1, le=MAX_PAGE_SIZE),
 ) -> Page[ScheduledChangeResponse]:
     """A zone's scheduled changes, soonest first (``newest_first`` reverses it):
-    pending, running and finished alike; filter by ``state``."""
+    pending, running and finished alike; filter by ``state``. Changes due at the
+    same instant are listed in the order they run: removals before updates
+    before creations (#5921)."""
     await _require_zone(group_id, zone_id, db, current_user)
     if state is not None and state not in SCHEDULED_CHANGE_STATES:
         raise HTTPException(
@@ -12714,15 +12719,7 @@ async def list_scheduled_changes(
         stmt = stmt.where(DNSScheduledChange.action == action)
     if record_id:
         stmt = stmt.where(DNSScheduledChange.record_id == record_id)
-    # id breaks ties on the time, so a page boundary never repeats or skips a row.
-    order = DNSScheduledChange.scheduled_at
-    stmt = stmt.order_by(
-        *(
-            (order.desc(), DNSScheduledChange.id.desc())
-            if newest_first
-            else (order, DNSScheduledChange.id)
-        )
-    )
+    stmt = stmt.order_by(*scheduled_run_order(descending=newest_first))
     rows, total = await paginate(db, stmt, page=page, page_size=page_size)
     return Page[ScheduledChangeResponse](
         items=[ScheduledChangeResponse.model_validate(r) for r in rows],
