@@ -27,7 +27,12 @@ from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select
 
 from app.api.deps import DB, CurrentUser
-from app.core.permissions import require_any_resource_permission, user_has_permission
+from app.core.permissions import (
+    _token_covers_type,
+    has_any_grant_for,
+    require_any_resource_permission,
+    user_has_permission,
+)
 from app.models.address_set import (
     EXPLICIT_ADDRESSES_MAX,
     AddressSet,
@@ -42,8 +47,18 @@ logger = structlog.get_logger(__name__)
 # ``admit_scoped`` (#4007): a grant scoped to one set must reach the handlers,
 # which hold the real per-row boundary (admin on the row's own id; reads are
 # narrowed to the parent subnet).
+#
+# ``also_on_get`` (#5641): ``write`` implies no ``read``, so a delegate holding
+# only ``write`` (or ``delete``) on its set was refused the list its own page
+# draws the row controls from. The GET handlers narrow what such a caller sees.
 router = APIRouter(
-    dependencies=[Depends(require_any_resource_permission("address_set", admit_scoped=True))]
+    dependencies=[
+        Depends(
+            require_any_resource_permission(
+                "address_set", admit_scoped=True, also_on_get=("write", "delete")
+            )
+        )
+    ]
 )
 
 
@@ -108,8 +123,23 @@ def _can_read_set(user: User, row: AddressSet) -> bool:
     """Read-model (#103 security): a set is visible only to a caller who can
     READ its parent subnet. The coarse router-level gate only proves the caller
     holds *some* address_set permission; this scopes each row to the subnet it
-    carves from so a delegate can't enumerate the whole fleet."""
-    return user_has_permission(user, "read", "subnet", row.subnet_id)
+    carves from so a delegate can't enumerate the whole fleet.
+
+    A caller admitted only by a ``write`` / ``delete`` grant (#5641: no ``read``
+    on address sets) sees just the sets it holds that grant on, by id."""
+    if not user_has_permission(user, "read", "subnet", row.subnet_id):
+        return False
+    if user_has_permission(user, "read", "address_set") or _holds_read_grant(user):
+        return True
+    return any(user_has_permission(user, a, "address_set", row.id) for a in ("write", "delete"))
+
+
+def _holds_read_grant(user: User) -> bool:
+    """A ``read`` grant on address sets, scoped to some other row or not, that
+    a resource-scoped token's own grants do not narrow away."""
+    return has_any_grant_for(user, "read", "address_set") and _token_covers_type(
+        user, ("read",), "address_set"
+    )
 
 
 def _validate_range_shape(

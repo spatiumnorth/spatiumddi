@@ -37,6 +37,7 @@ try:
     import dns.rdata
     import dns.rdataclass
     import dns.rdatatype
+    import dns.tsig
     import dns.tsigkeyring
     import dns.update
     import dns.zone
@@ -157,6 +158,32 @@ logging {{
 _RPZ_POLICY_OPTIONS = (
     "break-dnssec yes qname-wait-recurse no servfail-until-ready yes"
 )
+
+#: Per-zone ``response-policy`` options a list may set (#3575). The control
+#: plane validates them; the agent re-checks every one, because the token goes
+#: into ``named.conf`` and a bad one would stop named from loading.
+_RPZ_EDE_VALUES = frozenset({"none", "forged", "blocked", "censored", "filtered", "prohibited"})
+_RPZ_MAX_TTL = 2_147_483_647
+
+
+def _rpz_zone_option_tokens(options: Any) -> str:
+    """`` ede blocked log no ...`` for ``bl["rpz_options"]``, or ``""`` when
+    nothing valid is set, so an unconfigured zone renders as it always did."""
+    if not isinstance(options, dict):
+        return ""
+    out = ""
+    ede = options.get("ede")
+    if isinstance(ede, str) and ede in _RPZ_EDE_VALUES:
+        out += f" ede {ede}"
+    for key, word in (("log", "log"), ("recursive_only", "recursive-only")):
+        val = options.get(key)
+        if isinstance(val, bool):
+            out += f" {word} {'yes' if val else 'no'}"
+    ttl = options.get("max_policy_ttl")
+    if isinstance(ttl, int) and not isinstance(ttl, bool) and 0 <= ttl <= _RPZ_MAX_TTL:
+        out += f" max-policy-ttl {ttl}"
+    return out
+
 
 # RPZ policy hits (issue #699). named logs a rewrite to its OWN ``rpz``
 # category, never to ``queries`` — so without these two lines a blocked
@@ -399,7 +426,9 @@ def _view_transfer_keys(views: list[dict[str, Any]]) -> dict[str, dict[str, Any]
 
 
 def _render_match_clients(
-    view: dict[str, Any], view_keys: dict[str, dict[str, Any]]
+    view: dict[str, Any],
+    view_keys: dict[str, dict[str, Any]],
+    health: tuple[str, list[str]] | None = None,
 ) -> str:
     """The body of one view's ``match-clients { … }`` (#920).
 
@@ -414,6 +443,11 @@ def _render_match_clients(
     """
     vname = view.get("name") or ""
     items: list[str] = []
+    if health is not None:
+        # #5596 — the view's own health key selects it; every other view's is
+        # refused. First, so no operator list can capture a probe.
+        items.append(f'key "{health[0]}"')
+        items += [f'!key "{o}"' for o in health[1]]
     own = view_keys.get(vname)
     if own is not None:
         items.append(f'key "{own["name"]}"')
@@ -424,6 +458,8 @@ def _render_match_clients(
 
 #: The ``notify`` statement's grammar (control-plane validator, #1316).
 _NOTIFY_CHOICES = frozenset({"yes", "no", "explicit", "master-only", "primary-only"})
+#: ``ixfr-from-differences`` values (#3576); anything else is not rendered.
+_IXFR_FROM_DIFFERENCES_CHOICES = frozenset({"yes", "no", "primary", "secondary"})
 
 #: Characters that would break out of a ``{ ... };`` statement in
 #: named.conf. The control plane validates these lists on write (#1316),
@@ -497,6 +533,8 @@ def _render_notify_block(opts: dict[str, Any]) -> str:
     also-notify targets were never notified. Entries are already in BIND
     grammar (``<ip> [port <n>] [key <name>]`` / address-match lists) from
     the #1316 validators; unsafe legacy entries are dropped, not rendered.
+    ``notify-defer``, ``ixfr-from-differences`` and ``max-journal-size``
+    (#3576) follow, each only when set, so an unset group is byte-identical.
     """
     lines: list[str] = []
     notify = str(opts.get("notify_enabled") or "").strip().lower()
@@ -508,6 +546,14 @@ def _render_notify_block(opts: dict[str, Any]) -> str:
     allow_notify = _safe_conf_entries(opts.get("allow_notify"))
     if allow_notify:
         lines.append(f"    allow-notify {{ {'; '.join(allow_notify)}; }};\n")
+    # Transfer efficiency + NOTIFY batching (#3576), each only when set.
+    if opts.get("notify_defer") is not None:
+        lines.append(f"    notify-defer {int(opts['notify_defer'])};\n")
+    ixfr = str(opts.get("ixfr_from_differences") or "").strip().lower()
+    if ixfr in _IXFR_FROM_DIFFERENCES_CHOICES:
+        lines.append(f"    ixfr-from-differences {ixfr};\n")
+    if opts.get("max_journal_size") is not None:
+        lines.append(f"    max-journal-size {int(opts['max_journal_size'])};\n")
     return "".join(lines)
 
 
@@ -825,6 +871,8 @@ def _resolver_cache_count(bundle: dict[str, Any]) -> int:
     approaches costs nothing."""
     views = [v for v in (bundle.get("views") or []) if v.get("name")]
     if not views:
+        return 1
+    if not (bundle.get("options") or {}).get("recursion_enabled", True):
         return 1
     return max(sum(1 for v in views if v.get("recursion", True)), 1)
 
@@ -1321,6 +1369,36 @@ _PLACEHOLDER_NS_LABEL = "ns1"
 _PLACEHOLDER_NS_ADDRESS = "127.0.0.1"
 # Sidecar in the rendered tree naming the zones given the placeholder glue.
 PLACEHOLDER_GLUE_FILE = "placeholder-glue.json"
+
+#: #5596 — the zone the readiness probe asks. ``.invalid`` is reserved
+#: (RFC 6761), so it can never be a real name. Rendered into every view (or the
+#: flat config) so that an RD=1 query from loopback is answered only once named
+#: serves, which with ``response-policy { ... } servfail-until-ready`` is after
+#: every policy zone has loaded. Its file lives under ``health/``, outside
+#: ``zones/``, so nothing that walks the zone tree (freeze / reload / serial
+#: reads / ingest) ever sees it; it is not in the bundle, never transferred,
+#: never notified, and is in no RPZ list.
+HEALTH_ZONE = "health.spatium.invalid."
+HEALTH_DIR_NAME = "health"
+HEALTH_FILE_NAME = "health.db"
+#: Per-view health keys (#5596). With split-horizon a query for the health
+#: name from loopback is answered by whichever view matches 127.0.0.1, and
+#: one the operator's match-clients exclude would REFUSE it for ever. So the
+#: agent mints one TSIG key per view (``spatium-health-<n>``, files under
+#: ``<state>/health-keys/``, stable across renders) that selects exactly that
+#: view, and the probe asks every view, so a pod is Ready only once every
+#: view's RPZ has loaded. ``HEALTH_INDEX_NAME`` (in the rendered tree, so it
+#: swaps with the config it describes) lists the key files, one path a line.
+HEALTH_KEYS_DIR_NAME = "health-keys"
+HEALTH_INDEX_NAME = "health-keys.index"
+_HEALTH_KEY_NAME = "spatium-health-{n}"
+_HEALTH_KEY_SECRET = re.compile(r'secret\s+"([^"]+)"')
+_HEALTH_ZONE_TEXT = (
+    "$TTL 60\n"
+    "@ IN SOA localhost. hostmaster.invalid. 1 3600 600 86400 60\n"
+    "@ IN NS localhost.\n"
+    '@ IN TXT "ok"\n'
+)
 _PLACEHOLDER_RNAME_LABEL = "admin"
 # The placeholder of a zone whose own name holds a label that is not a host name,
 # such as Active Directory's ``_msdcs.<forest root>`` (#3003). Every name inside
@@ -3586,6 +3664,29 @@ def _render_trust_anchors(anchors: Any) -> str:
     return "trust-anchors {\n" + "".join(lines) + "};\n"
 
 
+def _ensure_health_key(path: Path, name: str) -> None:
+    """Create the TSIG key file ``path`` unless a valid one for ``name`` is there.
+
+    Stable across renders (the probe signs with it and named reads it), 0600,
+    written atomically so it is never visible half-written or world-readable."""
+    try:
+        text = path.read_text()
+        if f'key "{name}"' in text and _HEALTH_KEY_SECRET.search(text):
+            return
+    except OSError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    secret = base64.b64encode(os.urandom(32)).decode()
+    payload = f'key "{name}" {{ algorithm hmac-sha256; secret "{secret}"; }};\n'
+    tmp = path.with_name(path.name + ".new")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.write(fd, payload.encode())
+    finally:
+        os.close(fd)
+    tmp.replace(path)
+
+
 class Bind9Driver(DriverBase):
     rendered_dir_name = "rendered"
     #: Records the current render left out because their rdata does not parse
@@ -3758,6 +3859,18 @@ class Bind9Driver(DriverBase):
         )
         if view_keys:
             tsig_include += f'include "{self.state_dir / self.rendered_dir_name / "tsig" / "view-transfer.key"}";\n'
+        # #5596 — one health key per named view, defined at global scope above
+        # the views that name them.
+        health_keys: dict[str, str] = {}
+        health_files: list[Path] = []
+        if has_views:
+            for n, view in enumerate(v for v in views if v.get("name")):
+                kname = _HEALTH_KEY_NAME.format(n=n + 1)
+                kfile = self.state_dir / HEALTH_KEYS_DIR_NAME / f"{n + 1}.key"
+                _ensure_health_key(kfile, kname)
+                health_keys[view["name"]] = kname
+                health_files.append(kfile)
+                tsig_include += f'include "{kfile}";\n'
         # Server-wide transfer policy (issue #734). Rendered once here so it
         # covers every zone type — primary, secondary, stub, RPZ — and so the
         # control plane can read any zone this server serves. A zone with its
@@ -3791,8 +3904,10 @@ class Bind9Driver(DriverBase):
             (measured on 9.20: a name added by update was not blocked for ~50
             s), where a reload applies the whole zone at once."""
             name = bl["rpz_zone_name"].rstrip(".")
-            return f'zone "{name}"' + (
-                " min-update-interval 0" if _rpz_key(view) else ""
+            return (
+                f'zone "{name}"'
+                + _rpz_zone_option_tokens(bl.get("rpz_options"))
+                + (" min-update-interval 0" if _rpz_key(view) else "")
             )
 
         # Response-policy block needs to list every RPZ zone we're about to
@@ -4043,6 +4158,26 @@ class Bind9Driver(DriverBase):
                 f"{update_clause}allow-query {{ localhost; }}; }};\n"
             )
 
+        def _health_stanza(view_zone_names: Collection[str]) -> str:
+            """The #5596 readiness zone, or nothing where an operator zone of
+            the same name already sits in this scope (it is then theirs)."""
+            if HEALTH_ZONE.rstrip(".") in {
+                str(n).rstrip(".").lower() for n in view_zone_names
+            }:
+                log.warning("bind9_health_zone_name_taken", zone=HEALTH_ZONE)
+                return ""
+            hdir = new_dir / HEALTH_DIR_NAME
+            hdir.mkdir(exist_ok=True)
+            (hdir / HEALTH_FILE_NAME).write_text(_HEALTH_ZONE_TEXT)
+            hfile = (
+                self.state_dir / self.rendered_dir_name / HEALTH_DIR_NAME / HEALTH_FILE_NAME
+            )
+            return (
+                f'zone "{HEALTH_ZONE}" {{ type master; file "{hfile}"; '
+                "allow-query { localhost; }; allow-transfer { none; }; "
+                "notify no; };\n"
+            )
+
         def _indent(text: str, spaces: int = 4) -> str:
             pad = " " * spaces
             return "".join(
@@ -4085,8 +4220,24 @@ class Bind9Driver(DriverBase):
                 vname = view.get("name") or ""
                 if not vname:
                     continue
-                match_clients = _render_match_clients(view, view_keys)
-                recursion_v = "yes" if view.get("recursion", True) else "no"
+                own_health = health_keys.get(vname)
+                match_clients = _render_match_clients(
+                    view,
+                    view_keys,
+                    (own_health, [k for v, k in health_keys.items() if v != vname])
+                    if own_health
+                    else None,
+                )
+                # Defence in depth: ``allow-recursion`` is rendered in
+                # ``options {}`` only, and not at all when recursion is off, so
+                # a view left on there would fall back to ``allow-query``
+                # (open). A bundle from an older control plane may still carry
+                # ``recursion: true`` per view; the options-level switch wins.
+                recursion_v = (
+                    "yes"
+                    if view.get("recursion", True) and opts.get("recursion_enabled", True)
+                    else "no"
+                )
                 own_bls = [bl for bl in blocklists if bl.get("view_name") == vname]
                 # #1706 — a view's own zone already folds in the group's
                 # lists, so the group zone behind it would load the same
@@ -4143,6 +4294,9 @@ class Bind9Driver(DriverBase):
                         ):
                             _unrendered_marker(new_dir / rel).touch()
                     body += stanza
+                body += _health_stanza(
+                    [z.get("name") or "" for z in bundle.get("zones", []) if z.get("view_name") == vname]
+                )
                 for bl in view_bls:
                     body += _rpz_stanza(bl, f"{vname}/")
                 md = [str(m) for m in (view.get("match_destinations") or [])]
@@ -4153,6 +4307,8 @@ class Bind9Driver(DriverBase):
                 # the server row names) is refused by the destination half.
                 if md and vname in view_keys:
                     md = [f'key "{view_keys[vname]["name"]}"', *md]
+                if md and own_health:
+                    md = [f'key "{own_health}"', *md]
                 md_line = (
                     f"    match-destinations {{ {'; '.join(md)}; }};\n" if md else ""
                 )
@@ -4189,6 +4345,7 @@ class Bind9Driver(DriverBase):
         else:
             for zone in bundle.get("zones", []):
                 conf += _zone_stanza(zone, "")
+            conf += _health_stanza([z.get("name") or "" for z in bundle.get("zones", [])])
 
             # BIND9 catalog zone (RFC 9432) — flat path only, producer only.
             # Catalog + views is an unsupported combo (views render their own
@@ -4240,6 +4397,10 @@ class Bind9Driver(DriverBase):
             json.dumps(sorted({z for z, k, _ in apex_notes if k == "placeholder"}))
         )
         (new_dir / "named.conf").write_text(conf)
+        if health_files:
+            (new_dir / HEALTH_INDEX_NAME).write_text(
+                "".join(f"{f}\n" for f in health_files)
+            )
 
         # TSIG keys — written to tsig/ddns.key (stable path). ALL keys in
         # the bundle are rendered as ``key {}`` blocks, not just the group
@@ -4749,6 +4910,11 @@ class Bind9Driver(DriverBase):
                 rdatas, usable = sinkhole_rdatas(e.get("sinkhole_ip"))
                 if not usable and bad_sinkholes is not None:
                     bad_sinkholes.add(str(e.get("sinkhole_ip")))
+            elif block_mode == "nodata":
+                # A list's ``rpz_policy`` override (#3575): NOERROR, no answer.
+                rdatas = ("CNAME *.",)
+            elif block_mode == "drop":
+                rdatas = ("CNAME rpz-drop.",)
             else:  # nxdomain, and a legacy ``refused`` (#2124)
                 rdatas = ("CNAME .",)
             if key in seen:
@@ -7648,6 +7814,110 @@ class Bind9Driver(DriverBase):
             log.error("named_exited_during_startup", pid=self.daemon_pid)
             return
         log.info("named_started", pid=self.daemon_pid)
+
+    def _health_probes(self) -> list[tuple[str, str] | None]:
+        """What to ask: one signed ``(key name, secret)`` per view named in the
+        rendered index, or a single unsigned ``None`` without views."""
+        index = self.state_dir / self.rendered_dir_name / HEALTH_INDEX_NAME
+        try:
+            paths = [ln.strip() for ln in index.read_text().splitlines() if ln.strip()]
+        except OSError:
+            return [None]
+        out: list[tuple[str, str] | None] = []
+        for path in paths:
+            try:
+                text = Path(path).read_text()
+            except OSError:
+                continue
+            m_name = re.search(r'key\s+"([^"]+)"', text)
+            m_secret = _HEALTH_KEY_SECRET.search(text)
+            if m_name and m_secret:
+                out.append((m_name.group(1), m_secret.group(1)))
+        return out or [None]
+
+    def wait_until_serving(self, timeout_s: float) -> bool:
+        """Wait until every view answers the health zone to an RD=1 query (#5596).
+
+        Ready means the answer a client would get: with ``servfail-until-ready``
+        an RD=1 query SERVFAILs until every response-policy zone of that view
+        has loaded, and the health zone is the one name that never depends on
+        operator data. With views each is asked with its own health key, so
+        match-clients that exclude loopback cannot hide a view. Bounded; logs
+        how long it took, or that it gave up."""
+        if dns is None:  # pragma: no cover - runtime-optional
+            return True
+        if not self.daemon_running():
+            # Nothing launched (or it just died): nothing to wait for. The
+            # next successful sync asks again.
+            log.warning("named_not_serving_not_running")
+            return False
+        started = time.monotonic()
+        deadline = started + timeout_s
+        pending = self._health_probes()
+        while True:
+            still: list[tuple[str, str] | None] = []
+            for probe in pending:
+                q = dns.message.make_query(HEALTH_ZONE, "TXT")
+                if probe is not None:
+                    q.use_tsig(
+                        dns.tsigkeyring.from_text({probe[0]: probe[1]}),
+                        keyname=probe[0],
+                        algorithm=dns.tsig.HMAC_SHA256,
+                    )
+                try:
+                    r = dns.query.udp(q, "127.0.0.1", timeout=1.0)
+                    # NOERROR, or NXDOMAIN when an operator RPZ entry
+                    # (``*.invalid``) rewrites the probe: either proves the
+                    # policy zones loaded. SERVFAIL (servfail-until-ready) and
+                    # REFUSED are not serving.
+                    if r.rcode() in (0, 3):
+                        continue
+                except Exception:  # noqa: BLE001 - not up yet / timeout: keep polling
+                    pass
+                still.append(probe)
+            pending = still
+            if not pending:
+                log.info("named_serving", waited_s=round(time.monotonic() - started, 1))
+                return True
+            if time.monotonic() >= deadline:
+                log.warning("named_not_serving_in_time", waited_s=round(timeout_s, 1))
+                return False
+            time.sleep(0.5)
+
+    def stop_daemon(self, timeout_s: float = 30.0) -> bool:
+        """``rndc halt`` (immediate exit), SIGTERM if rndc fails.
+
+        ``halt``, not ``stop``, on purpose (#5596): ``stop`` also writes every
+        dynamic zone back to its file and frees all memory, which with a large
+        RPZ took 1.3-6 s on the rig, and that is a window where named no longer
+        answers but the pod is not yet gone (MetalLB moves the address only
+        once it is, and EndpointSlices keep a terminating pod serving until
+        then), so clients lose queries. ``halt`` exits at once and loses
+        nothing: journals are kept and replayed on the next start, so DDNS
+        changes survive (the render path already copes with a journal that is
+        newer than the zone file, as after a SIGKILL). Nothing else relies on
+        the dump at shutdown: ``rndc sync`` is called explicitly where a file
+        must be current, and rendered zone files are rewritten on every apply."""
+        if not self.daemon_running():
+            return True
+        # One budget for the whole stop: the pod's grace period is fixed, and a
+        # wedged named makes ``rndc halt`` itself take its own 10 s timeout.
+        started = time.monotonic()
+        base = self._rndc_base()
+        key = self.state_dir / "rndc.key"
+        if len(base) == 1 and key.exists():
+            # No rndc.conf: name the key and control channel explicitly.
+            base = [*base, "-k", str(key), "-s", "127.0.0.1", "-p", "953"]
+        rc, _out, err = _rndc_run(base, "halt")
+        if rc != 0:
+            log.warning("rndc_halt_failed", stderr=err.strip())
+            return super().stop_daemon(max(1.0, timeout_s - (time.monotonic() - started)))
+        deadline = started + timeout_s
+        while time.monotonic() < deadline:
+            if not self.daemon_running():
+                return True
+            time.sleep(0.2)
+        return super().stop_daemon(1.0)
 
     def daemon_running(self) -> bool:
         # Falls back to a system-wide look-up when this object has no

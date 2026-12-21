@@ -108,4 +108,26 @@ describe("Encrypted transports certificate pointer wording (#5391)", () => {
     expect(text).toContain("— upload one, or issue it from Let's Encrypt");
     expect(text).not.toContain("a user with write permission");
   });
+
+  it.each([
+    [
+      false,
+      "The certificate store is empty. A user with write permission on the TLS certificate store can add one.",
+    ],
+    [
+      true,
+      "The certificate store is empty. Add a certificate on the Certificates page: upload one, generate a CSR, or issue one from Let's Encrypt.",
+    ],
+  ])(
+    "words the empty-store line by the write gate (#5609), write=%s",
+    async (w, want) => {
+      await pointer(w);
+      await screen.findByText(/The certificate store is empty\./);
+      expect(document.body.textContent).toContain(want);
+      if (!w)
+        expect(document.body.textContent).not.toContain(
+          "Add a certificate on the",
+        );
+    },
+  );
 });

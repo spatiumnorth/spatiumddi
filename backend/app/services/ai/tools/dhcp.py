@@ -991,6 +991,53 @@ async def find_dhcp_failover_relationships(
     return out
 
 
+# ── find_dhcp_dual_served_subnets (issue #4724) ──────────────────────
+
+
+class FindDHCPDualServedSubnetsArgs(BaseModel):
+    severity: str | None = Field(
+        default=None,
+        description="range_overlap (can hand out the same address) or prefix_overlap.",
+    )
+    limit: int = Field(default=50, ge=1, le=200)
+
+
+@register_tool(
+    name="find_dhcp_dual_served_subnets",
+    permission=("read", "subnet"),
+    description=(
+        "Subnets that two independent DHCP systems both answer for — a Kea "
+        "group and a Windows DHCP group, or either and a firewall (OPNsense / "
+        "FortiGate / PAN-OS) mirroring DHCP leases onto the subnet. Clients "
+        "on such a subnet get two offers with different options. Each row "
+        "lists both sides with their pool ranges (a firewall's range is "
+        "inferred from its leases) and a severity: range_overlap (both can "
+        "hand out the same address) or prefix_overlap (disjoint or unknown "
+        "ranges). A failover pair (Kea HA, Windows failover) counts as one "
+        "system and is never listed. From stored scopes and mirrors; nothing "
+        "is probed. Use for 'is any subnet answered by two DHCP servers?' or "
+        "before a Windows DHCP cutover."
+    ),
+    args_model=FindDHCPDualServedSubnetsArgs,
+    category="dhcp",
+    module="core.dhcp",
+)
+async def find_dhcp_dual_served_subnets(
+    db: AsyncSession, user: User, args: FindDHCPDualServedSubnetsArgs
+) -> list[dict[str, Any]]:
+    from app.core.permissions import user_has_permission  # noqa: PLC0415
+    from app.services.dhcp.dual_served import dual_served_findings  # noqa: PLC0415
+
+    sev = (args.severity or "").lower() or None
+    out = [
+        f.public()
+        for f in await dual_served_findings(db)
+        if user_has_permission(user, "read", "subnet", f.subnet_id)
+        and (sev is None or f.severity == sev)
+    ]
+    return out[: args.limit]
+
+
 # ── find_dhcp_responders (issue #370) ─────────────────────────────────
 
 

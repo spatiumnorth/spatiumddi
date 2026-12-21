@@ -305,7 +305,7 @@ def _render_firstboot_control_values() -> dict:
     out = subprocess.run(
         ["bash", "-c", script], capture_output=True, text=True, check=True
     ).stdout
-    manifest = yaml.safe_load(out)
+    manifest = next(d for d in yaml.safe_load_all(out) if d["kind"] == "HelmChart")
     values = yaml.safe_load(manifest["spec"]["valuesContent"])
     assert isinstance(values, dict) and values, "firstboot rendered no values"
     return values

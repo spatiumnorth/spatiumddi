@@ -10,7 +10,9 @@ import {
   type PopulateFromDnsPreview,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { useZoneLabeler } from "@/hooks/useZoneLabeler";
 import { permissionGate } from "@/hooks/usePermissions";
+import { ListReadError } from "@/components/ui/list-read-error";
 import {
   MODAL_BACKDROP_CLS,
   useModalDialog,
@@ -48,12 +50,21 @@ function PopulateFromDnsModal({
     queryKey: ["populate-dns-zones"],
     queryFn: async () => {
       const groups = await dnsApi.listGroups();
-      const lists = await Promise.all(
-        groups.map((g) => dnsApi.listZones(g.id).catch(() => [])),
+      // A group the person cannot read is left out (the legend says "you can
+      // read"), but every group failing is a failed read, not "no zones" (#5654).
+      const settled = await Promise.allSettled(
+        groups.map((g) => dnsApi.listZones(g.id)),
       );
-      return lists.flat().filter((z) => z.kind === "forward");
+      const failed = settled.find((r) => r.status === "rejected");
+      if (failed && settled.every((r) => r.status === "rejected"))
+        throw (failed as PromiseRejectedResult).reason;
+      return settled
+        .flatMap((r) => (r.status === "fulfilled" ? r.value : []))
+        .filter((z) => z.kind === "forward");
     },
   });
+
+  const zoneLabel = useZoneLabeler(zonesQ.data ?? []);
 
   const body = (): PopulateFromDnsBody => ({
     ...scope,
@@ -108,7 +119,10 @@ function PopulateFromDnsModal({
         </div>
         <div className="flex-1 space-y-3 overflow-auto p-4 text-sm">
           {done ? (
-            <div className="flex items-start gap-2 text-green-700 dark:text-green-400">
+            <div
+              role="status"
+              className="flex items-start gap-2 text-green-700 dark:text-green-400"
+            >
               <CheckCircle2 className="mt-0.5 h-4 w-4" />
               <span>
                 Created {done.created}, linked {done.linked}, updated{" "}
@@ -129,6 +143,11 @@ function PopulateFromDnsModal({
                   Source zones (none ticked = every forward zone you can read)
                 </legend>
                 <div className="max-h-32 overflow-auto rounded border p-2">
+                  {zonesQ.isError && (
+                    <p role="alert" className="text-xs">
+                      <ListReadError error={zonesQ.error} what="the zones" />
+                    </p>
+                  )}
                   {(zonesQ.data ?? []).map((z) => (
                     <label
                       key={z.id}
@@ -146,7 +165,7 @@ function PopulateFromDnsModal({
                           );
                         }}
                       />
-                      <span className="font-mono">{z.name}</span>
+                      <span className="font-mono">{zoneLabel(z)}</span>
                     </label>
                   ))}
                 </div>

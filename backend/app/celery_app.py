@@ -174,6 +174,7 @@ celery_app = SpatiumCelery(
         "app.tasks.ipam_utilization_recount",
         "app.tasks.dns",
         "app.tasks.blocklist_refresh_sweep",
+        "app.tasks.content_filter_refresh",
         "app.tasks.dns_pull",
         "app.tasks.dns_scheduled_changes",
         "app.tasks.looking_glass",
@@ -190,6 +191,7 @@ celery_app = SpatiumCelery(
         "app.tasks.backup_drill",
         "app.tasks.dns_threat",
         "app.tasks.dns_server_removal",
+        "app.tasks.dns_sync_job",
         "app.tasks.prune_internal_errors",
         "app.tasks.prune_logs",
         "app.tasks.prune_metrics",
@@ -232,13 +234,16 @@ celery_app = SpatiumCelery(
         "app.tasks.bgp_hijack_poll",
         "app.tasks.domain_whois_refresh",
         "app.tasks.ai_digest",
+        "app.tasks.report_schedules",
         "app.tasks.audit_chain_verify",
         "app.tasks.upgrade_orchestrator",
         "app.tasks.time_bound_grant_sweep",
+        "app.tasks.secret_rotation",
         "app.tasks.change_request_expiry",
         "app.tasks.acme",
         "app.tasks.tls_certs",
         "app.tasks.dnsbl_sweep",
+        "app.tasks.dns_delegation_check",
         "app.tasks.schema_check",
         "app.tasks.wol_scheduler",
         "app.tasks.wol_calendar",
@@ -272,6 +277,7 @@ celery_app.conf.update(
         "app.tasks.ipam_utilization_recount.*": {"queue": "ipam"},
         "app.tasks.dns.*": {"queue": "dns"},
         "app.tasks.blocklist_refresh_sweep.*": {"queue": "dns"},
+        "app.tasks.content_filter_refresh.*": {"queue": "dns"},
         "app.tasks.dns_pull.*": {"queue": "dns"},
         "app.tasks.dns_scheduled_changes.*": {"queue": "dns"},
         "app.tasks.dhcp_health.*": {"queue": "dhcp"},
@@ -286,6 +292,7 @@ celery_app.conf.update(
         "app.tasks.backup_drill.*": {"queue": "default"},
         "app.tasks.dns_threat.*": {"queue": "default"},
         "app.tasks.dns_server_removal.*": {"queue": "default"},
+        "app.tasks.dns_sync_job.*": {"queue": "default"},
         "app.tasks.prune_internal_errors.*": {"queue": "default"},
         "app.tasks.prune_logs.*": {"queue": "default"},
         "app.tasks.prune_metrics.*": {"queue": "default"},
@@ -326,8 +333,10 @@ celery_app.conf.update(
         "app.tasks.bgp_hijack_poll.*": {"queue": "default"},
         "app.tasks.domain_whois_refresh.*": {"queue": "default"},
         "app.tasks.ai_digest.*": {"queue": "default"},
+        "app.tasks.report_schedules.*": {"queue": "default"},
         "app.tasks.audit_chain_verify.*": {"queue": "default"},
         "app.tasks.time_bound_grant_sweep.*": {"queue": "default"},
+        "app.tasks.secret_rotation.*": {"queue": "default"},
         "app.tasks.change_request_expiry.*": {"queue": "default"},
         "app.tasks.acme.*": {"queue": "default"},
         "app.tasks.tls_certs.*": {"queue": "default"},
@@ -346,6 +355,7 @@ celery_app.conf.update(
         "app.tasks.upgrade_image_reclaim.*": {"queue": "default"},
         "app.tasks.upgrade_orchestrator.*": {"queue": "default"},
         "app.tasks.dnsbl_sweep.*": {"queue": "default"},
+        "app.tasks.dns_delegation_check.*": {"queue": "default"},
         # #1111 — DNS agent bundle renders. Their own queue so a 30–60 s
         # render of a million-row group never sits in front of the
         # latency-bound ipam/dns/dhcp work, and so an operator can give
@@ -430,6 +440,13 @@ celery_app.conf.update(
         "dns-blocklist-refresh": {
             "task": "app.tasks.blocklist_refresh_sweep.dispatch_due_blocklists",
             "schedule": schedule(run_every=3600.0),
+        },
+        # Daily: re-fetch the content-filtering services catalog (#3298) and
+        # re-sync the blocklists that use it. No-op until the operator
+        # enables the feed.
+        "dns-content-filter-refresh": {
+            "task": "app.tasks.content_filter_refresh.refresh_content_filter_catalog",
+            "schedule": crontab(hour=3, minute=35),
         },
         # Every 60s, fan-out health checks to every registered DNS server.
         "dns-health-sweep": {
@@ -657,6 +674,14 @@ celery_app.conf.update(
             "task": "app.tasks.dnsbl_sweep.sweep_dnsbl",
             "schedule": crontab(hour=4, minute=30),
         },
+        # DNS delegation health (#4736): compare each zone's parent NS / glue /
+        # DS with what the zone serves. Gated inside the task on core.dns, the
+        # ``dns_delegation_check_enabled`` switch (default off) and maintenance
+        # mode; the public-DNS lookup has its own opt-in.
+        "dns-delegation-check": {
+            "task": "app.tasks.dns_delegation_check.sweep_delegation_checks",
+            "schedule": crontab(hour="*/6", minute=17),
+        },
         # Daily at 05:00 UTC (also once at beat start), check GitHub for the latest release tag. Gated
         # on ``PlatformSettings.github_release_check_enabled`` — so
         # operators can turn this off in air-gapped deployments
@@ -842,6 +867,14 @@ celery_app.conf.update(
             "task": "app.tasks.ai_digest.send_daily_digest",
             "schedule": crontab(hour=8, minute=0),
         },
+        # Every 15 min, mail any scheduled report that has come due
+        # (#4494). Each schedule is claimed atomically before it sends, so
+        # a second beat or a retry never mails twice. A no-op until an
+        # operator creates a schedule.
+        "report-schedules-sweep": {
+            "task": "app.tasks.report_schedules.send_due_reports",
+            "schedule": crontab(minute="*/15"),
+        },
         # Nightly at 02:00 UTC, walk the audit_log chain and verify
         # every row's hash. Issue #73. Read-only — never tries to
         # repair, opens an AlertEvent against the
@@ -947,6 +980,14 @@ celery_app.conf.update(
         "wol-calendar-sweep": {
             "task": "app.tasks.wol_calendar.sweep_wol_calendars",
             "schedule": schedule(run_every=60.0),
+        },
+        # Every 5 min, rotate API tokens / webhook signing secrets whose
+        # per-secret rotation policy (#4738) says they are due, and close
+        # finished overlap windows. Off for every secret until an operator
+        # sets a policy; skipped during maintenance mode.
+        "secret-rotation-sweep": {
+            "task": "app.tasks.secret_rotation.rotate_due_secrets",
+            "schedule": schedule(run_every=300.0),
         },
         # Every 60 s, soft-revoke time-bound RBAC grants whose
         # ``expires_at`` has passed (issue #65). Always-on — there is no

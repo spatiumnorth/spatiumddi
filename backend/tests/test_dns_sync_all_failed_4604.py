@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dns import DNSServer, DNSServerGroup, DNSZone
 from app.services.dns import pull_from_server as pfs
+from tests.dns_sync_job_helpers import sync_and_wait
 from tests.test_dns_sync_server_1697 import _admin_headers
 
 
@@ -52,12 +53,12 @@ async def test_group_sync_does_not_count_an_all_failed_server(
     await db_session.commit()
     monkeypatch.setattr(pfs, "get_driver", lambda name: _DeadDriver())
 
-    resp = await client.post(
+    job = await sync_and_wait(
+        client,
+        monkeypatch,
         f"/api/v1/dns/groups/{group.id}/sync-with-servers",
-        params={"import_new_zones": "false"},
-        headers=headers,
+        headers,
+        {"import_new_zones": "false"},
     )
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert body["servers_attempted"] == 2
-    assert body["servers_succeeded"] == 1
+    assert job["servers_total"] == 2
+    assert job["result"]["servers_succeeded"] == 1

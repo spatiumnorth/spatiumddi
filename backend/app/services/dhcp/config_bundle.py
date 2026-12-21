@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
@@ -51,6 +51,7 @@ from app.models.dhcp import (
 )
 from app.models.dhcp_device_policy import DHCPDevicePolicy
 from app.models.ipam import Subnet
+from app.services.dhcp import discover_rates
 from app.services.dhcp.class_refs import dangling_changed, dangling_restrictions
 from app.services.dhcp.device_policy import (
     compile_device_policy,
@@ -60,12 +61,19 @@ from app.services.dhcp.ha_members import kea_ha_members
 from app.services.dhcp.ha_peer_auth import current_peer_credential
 from app.services.dhcp.option_validation import (
     canonical_domain_options,
+    option_key_code,
     options_for_family,
     phone_options_loadable,
+    relay_info_retention,
     vendor_class_match_renderable,
     vendor_class_match_test,
 )
-from app.services.dhcp.radvd import build_ra_config, render_radvd_conf, resolve_dnssl
+from app.services.dhcp.radvd import (
+    build_ra_config,
+    render_radvd_conf,
+    resolve_dnssl,
+    validate_dnssl_name,
+)
 from app.services.e911 import effective_subnet_erls
 from app.services.e911.dhcp_options import kea_option_data
 from app.services.feature_modules import is_module_enabled
@@ -366,16 +374,20 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
                 lease_time=sc.lease_time,
                 min_lease_time=sc.min_lease_time,
                 max_lease_time=sc.max_lease_time,
-                options=_with_v6_domain_search(
-                    _with_location_options(
-                        location_erls,
+                options=_with_v4_domain_name(
+                    _with_v6_domain_search(
+                        _with_location_options(
+                            location_erls,
+                            subnet,
+                            canonical_domain_options(sc.options),
+                            address_family=getattr(sc, "address_family", "ipv4") or "ipv4",
+                        ),
                         subnet,
-                        canonical_domain_options(sc.options),
                         address_family=getattr(sc, "address_family", "ipv4") or "ipv4",
+                        v6_address_mode=getattr(sc, "v6_address_mode", "stateful") or "stateful",
                     ),
                     subnet,
                     address_family=getattr(sc, "address_family", "ipv4") or "ipv4",
-                    v6_address_mode=getattr(sc, "v6_address_mode", "stateful") or "stateful",
                 ),
                 pools=pools,
                 statics=statics,
@@ -481,6 +493,12 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
     _pktlog = getattr(group, "kea_packet_logging", None) if group else None
     kea_packet_logging = True if _pktlog is None else bool(_pktlog)
 
+    # #54 — a Dhcp4 class that tests option 82 needs Kea to keep the relay
+    # agent information on the lease, or every unicast renewal from a pool
+    # restricted to it is NAKed. PXE / phone / device-policy classes never
+    # test option 82, so only the operator's classes are inspected.
+    relay_info = relay_info_retention(client_classes)
+
     bundle = ConfigBundle(
         server_id=str(server.id),
         server_name=server.name,
@@ -500,11 +518,62 @@ async def build_config_bundle(db: AsyncSession, server: DHCPServer) -> ConfigBun
         lease_cache_max_age=lease_cache_max_age,
         kea_thread_pool_size=kea_thread_pool_size,
         kea_packet_logging=kea_packet_logging,
+        relay_info_retention=relay_info,
         ra_configs=tuple(ra_configs),
         radvd_conf=radvd_conf,
+        incremental=_incremental_block(server, group, failover),
+        # #5704 — the alert rule is the switch; agentless drivers cannot watch.
+        discover_watch=server.driver == "kea" and await discover_rates.watch_wanted(db),
     )
     bundle.etag = bundle.compute_etag()
     return bundle
+
+
+# #3790 — capability a Kea agent advertises when its image carries the
+# subnet_cmds + host_cmds hooks.
+INCREMENTAL_CAPABILITY = "kea-incremental-subnets"
+# A partner that has not heartbeated this recently is treated as unreachable:
+# with no partner there is nothing to protect, and waiting on a set that can
+# never change would hold a subnet change back forever.
+PARTNER_REPORT_MAX_AGE = timedelta(minutes=2)
+
+
+def _incremental_block(
+    server: DHCPServer, group: DHCPServerGroup | None, failover: FailoverConfig | None
+) -> dict | None:
+    """Whether this member may apply subnet-only changes in memory (#3790).
+
+    ``None`` keeps today's behaviour (full ``config-reload`` on every change).
+
+    * Standalone (no HA hook for this member): allowed once the agent advertises
+      the capability.
+    * ``hot-standby`` pair: allowed when both members advertise it and the
+      partner has reported its applied subnet ids recently. The ids ride in the
+      bundle so the agent applies the ordering rule: a member only carries
+      subnets its partner also has, or the partner rejects its lease updates
+      and both go to TERMINATED.
+    * Load-balancing, or an HA group of more than two: full reload.
+    """
+    if INCREMENTAL_CAPABILITY not in (server.agent_capabilities or []):
+        return None
+    if failover is None:
+        return {"ok": True, "role": "standalone", "partner_applied_subnet_ids": None}
+    if group is None or failover.mode != "hot-standby" or len(failover.peers) != 2:
+        return None
+    partner_name = next((p["name"] for p in failover.peers if p["name"] != server.name), None)
+    partner = next((s for s in group.servers if s.name == partner_name), None)
+    if partner is None or INCREMENTAL_CAPABILITY not in (partner.agent_capabilities or []):
+        return None
+    reported = partner.applied_subnet_ids
+    seen = partner.last_health_check_at
+    if reported is None or seen is None or datetime.now(UTC) - seen > PARTNER_REPORT_MAX_AGE:
+        return None
+    role = next(p["role"] for p in failover.peers if p["name"] == server.name)
+    return {
+        "ok": True,
+        "role": "primary" if role == "primary" else "standby",
+        "partner_applied_subnet_ids": sorted(reported),
+    }
 
 
 def _build_pxe_match_expression(
@@ -792,6 +861,61 @@ def _with_v6_domain_search(
     if not search:
         return options
     return {**options, "domain-search": search}
+
+
+def _scope_sets_option_15(options: dict[str, Any]) -> bool:
+    """True when a scope already carries a non-empty option 15, in any
+    spelling the renderers accept: ``domain-name`` / ``domain_name``, a raw
+    ``code:15`` / ``opt-15`` key, or a ``{"code": 15}`` / ``{"name":
+    "domain-name"}`` entry in the raw ``option_data`` list. Injecting a second
+    copy next to one of these would hand Kea a duplicate option-data entry.
+    """
+    for key, val in options.items():
+        if key == "option_data":
+            continue
+        if val in (None, "", []):
+            continue
+        if key in ("domain-name", "domain_name") or option_key_code(key) == 15:
+            return True
+    raw = options.get("option_data")
+    if isinstance(raw, list):
+        for entry in raw:
+            if isinstance(entry, dict) and (
+                entry.get("code") == 15 or entry.get("name") == "domain-name"
+            ):
+                return True
+    return False
+
+
+def _with_v4_domain_name(
+    options: dict[str, Any],
+    subnet: Subnet,
+    *,
+    address_family: str,
+) -> dict[str, Any]:
+    """Default a DHCPv4 scope's ``domain-name`` (option 15) to its subnet's
+    domain name (#5895), the v4 counterpart of ``_with_v6_domain_search``.
+
+    The docs said the subnet's ``domain_name`` was served as option 15, but
+    only the v6 path read it, so a v4 client got a DNS suffix only when the
+    scope set ``domain-name`` itself. A scope that sets ``domain-name`` (any
+    spelling the renderers accept) keeps it untouched. The subnet value is
+    validated again here, since it is written by non-superadmins and ends up
+    in Kea's config; one that fails is not served.
+    """
+    if address_family == "ipv6":
+        return options
+    if _scope_sets_option_15(options):
+        return options
+    domain = (getattr(subnet, "domain_name", None) or "").strip()
+    if not domain:
+        return options
+    try:
+        domain = validate_dnssl_name(domain)
+    except ValueError:
+        log.warning("dhcp_subnet_domain_name_dropped", subnet_id=str(subnet.id))
+        return options
+    return {**options, "domain-name": domain}
 
 
 def _client_class_def(c: DHCPClientClass) -> ClientClassDef:

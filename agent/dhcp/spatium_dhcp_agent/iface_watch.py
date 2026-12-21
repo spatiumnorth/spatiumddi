@@ -16,17 +16,22 @@ reload its configuration, which re-opens the sockets. The reload goes through
 the sync loop (``SyncLoop.reopen_sockets``) so it is serialised with config
 applies.
 
-Only the primary IPv4 address of each interface is compared (what
-``SIOCGIFADDR`` returns, the same value ``intake`` resolves): it is cheap, it
-needs no privileges and no ``ip`` binary, and a changed ifindex catches an
-interface that was removed and recreated.
+The watched state is exactly what Kea's sockets depend on: every IPv4 address
+of each served interface, keyed with the interface's name and ifindex.
+Interfaces with no IPv4 address (a pod veth) are ignored (#5585). Every
+address is compared, not only the primary one, because Kea opens one socket
+per address: a second address added to (or removed from) an interface it
+already serves would otherwise draw no event (#5072). They are read with ``getifaddrs(3)``, which needs no privileges and
+no ``ip`` binary, and a changed ifindex catches an interface that was removed
+and recreated.
 """
 
 from __future__ import annotations
 
-import fcntl
+import ctypes
+import ctypes.util
+import os
 import socket
-import struct
 import threading
 import time
 from collections.abc import Callable
@@ -38,8 +43,6 @@ from .intake import kea_intake_config
 
 log = structlog.get_logger(__name__)
 
-_SIOCGIFADDR = 0x8915
-
 #: How often the interface addresses are read.
 POLL_INTERVAL_SECONDS = 5.0
 #: A changed address set must be unchanged for this long before Kea is asked
@@ -49,24 +52,79 @@ DEBOUNCE_SECONDS = 10.0
 #: Longest wait between retries of a reload Kea keeps refusing.
 MAX_RETRY_SECONDS = 300.0
 
-Snapshot = frozenset[tuple[str, int, str | None]]
+#: ``(ifname, ifindex, IPv4 address)``: one entry per address Kea could bind.
+Snapshot = frozenset[tuple[str, int, str]]
 
 
-def _primary_ipv4(name: str) -> str | None:
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+class _SockAddrIn(ctypes.Structure):
+    _fields_ = [
+        ("sin_family", ctypes.c_ushort),
+        ("sin_port", ctypes.c_ushort),
+        ("sin_addr", ctypes.c_ubyte * 4),
+    ]
+
+
+class _IfAddrs(ctypes.Structure):
+    pass
+
+
+_IfAddrs._fields_ = [
+    ("ifa_next", ctypes.POINTER(_IfAddrs)),
+    ("ifa_name", ctypes.c_char_p),
+    ("ifa_flags", ctypes.c_uint),
+    ("ifa_addr", ctypes.POINTER(_SockAddrIn)),
+]
+
+
+def _getifaddrs_ipv4() -> list[tuple[str, str]]:
+    """``(name, address)`` for every IPv4 entry ``getifaddrs(3)`` returns."""
+    libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
+    libc.getifaddrs.argtypes = [ctypes.POINTER(ctypes.POINTER(_IfAddrs))]
+    libc.freeifaddrs.argtypes = [ctypes.POINTER(_IfAddrs)]
+    head = ctypes.POINTER(_IfAddrs)()
+    if libc.getifaddrs(ctypes.byref(head)) != 0:
+        # Raised, not read as "no addresses": an empty read would look like
+        # every address going away and queue a reload (``run`` logs it).
+        err = ctypes.get_errno()
+        raise OSError(err, f"getifaddrs: {os.strerror(err)}")
+    pairs: list[tuple[str, str]] = []
     try:
-        res = fcntl.ioctl(sock.fileno(), _SIOCGIFADDR, struct.pack("256s", name.encode()[:15]))
-    except OSError:
-        return None
+        node = head
+        while node:
+            ifa = node.contents
+            if ifa.ifa_addr and ifa.ifa_addr.contents.sin_family == socket.AF_INET:
+                addr = socket.inet_ntoa(bytes(ifa.ifa_addr.contents.sin_addr))
+                pairs.append((ifa.ifa_name.decode(), addr))
+            node = ifa.ifa_next
     finally:
-        sock.close()
-    return socket.inet_ntoa(res[20:24])
+        libc.freeifaddrs(head)
+    return pairs
+
+
+def _ipv4_addresses() -> dict[str, tuple[str, ...]]:
+    """Every IPv4 address of every interface, sorted.
+
+    An address added with a label (``ip addr add ... label eth0:1``, or an
+    ifupdown ``iface eth0:1`` stanza) is reported under its label, but it is
+    an address of ``eth0`` and Kea opens a socket on it there, so the label
+    suffix is dropped. A device name cannot contain ``:``.
+    """
+    found: dict[str, set[str]] = {}
+    for name, addr in _getifaddrs_ipv4():
+        found.setdefault(name.split(":", 1)[0], set()).add(addr)
+    return {n: tuple(sorted(a)) for n, a in found.items()}
 
 
 def interface_snapshot(config_path: Path) -> Snapshot | None:
-    """``{(ifname, ifindex, primary IPv4 or None)}`` for the interfaces the
-    kea-dhcp4 config at ``config_path`` serves; ``None`` when there is no such
-    config (a v6-only server) so there is nothing to watch."""
+    """``{(ifname, ifindex, IPv4 address)}``, one entry per address, for the
+    interfaces the kea-dhcp4 config at ``config_path`` serves; ``None`` when
+    there is no such config (a v6-only server) so there is nothing to watch.
+
+    An interface with no IPv4 address contributes nothing: Kea opens no socket
+    on it, so a pod veth appearing or disappearing under ``"*"`` must not look
+    like a change (#5585). ifindex stays in each entry so an interface removed
+    and recreated with the same name and address (its socket is bound to the
+    old ifindex) still does."""
     cfg = kea_intake_config(config_path)
     if cfg is None:
         return None
@@ -74,7 +132,8 @@ def interface_snapshot(config_path: Path) -> Snapshot | None:
     if "*" not in cfg.interfaces:
         wanted = set(cfg.interfaces)
         listed = [(idx, n) for idx, n in listed if n in wanted]
-    return frozenset((n, idx, _primary_ipv4(n)) for idx, n in listed)
+    addrs = _ipv4_addresses()
+    return frozenset((n, idx, a) for idx, n in listed for a in addrs.get(n, ()))
 
 
 class InterfaceAddressWatcher:
@@ -129,8 +188,8 @@ class InterfaceAddressWatcher:
             return False
         log.info(
             "dhcp_interface_addresses_changed",
-            before=sorted(f"{n}/{a}" for n, _i, a in self._baseline if a),
-            after=sorted(f"{n}/{a}" for n, _i, a in snap if a),
+            before=sorted(f"{n}/{a}" for n, _i, a in self._baseline),
+            after=sorted(f"{n}/{a}" for n, _i, a in snap),
         )
         ok = self._reopen("interface_addresses_changed") is True
         if ok:

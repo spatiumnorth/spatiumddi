@@ -255,7 +255,7 @@ export function SessionsTab({
                         </button>
                         <button
                           type="button"
-                          title="Delete peer"
+                          title="Delete this BGP session after you confirm. Its learned routes go too; your router is not affected."
                           aria-label="Delete peer"
                           className="rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                           onClick={() => setDeleteTarget(peer)}
