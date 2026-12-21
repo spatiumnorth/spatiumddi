@@ -25,6 +25,7 @@ import hashlib
 import json
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -158,8 +159,12 @@ class SyncLoop:
         heartbeat: Any,
         ha_poller: Any | None = None,
         peer_watcher: Any | None = None,
+        on_bundle: Callable[[dict[str, Any]], None] | None = None,
     ):
         self.cfg = cfg
+        # #5704 — told every bundle the agent loads (the cached one at boot
+        # included), so the DISCOVER watch follows the bundle's flag.
+        self.on_bundle = on_bundle
         self.token_ref = token_ref
         self.heartbeat = heartbeat
         self.ha_poller = ha_poller
@@ -265,6 +270,7 @@ class SyncLoop:
                 bundle, etag = prev_bundle, prev_etag
                 booting_from_previous = True
         if bundle is not None:
+            self._notify_bundle(bundle)
             self._current_etag = etag
             try:
                 self._apply_bundle(
@@ -330,6 +336,14 @@ class SyncLoop:
                     if etag:
                         self._quarantine.record(etag, truncate_error(str(e)))
                     self._bootstrap_fallback(etag, e)
+
+    def _notify_bundle(self, bundle: dict[str, Any]) -> None:
+        if self.on_bundle is None:
+            return
+        try:
+            self.on_bundle(bundle)
+        except Exception as exc:  # noqa: BLE001 -- a watch must never cost the apply
+            log.warning("sync_bundle_hook_failed", error=str(exc))
 
     def _set_status(self, status: ApplyStatus) -> None:
         self.apply_status = status
@@ -1071,6 +1085,9 @@ class SyncLoop:
             self._quarantine.clear()
 
         save_config(self.cfg.state_dir, bundle, etag)
+        # The watch is not part of Kea's config: follow the flag even for a
+        # bundle that is then refused or quarantined.
+        self._notify_bundle(bundle)
 
         # #170 Wave C1 — fleet-upgrade / reboot / SNMP / NTP trigger
         # writes moved to the supervisor's heartbeat loop. The
