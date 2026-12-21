@@ -15,9 +15,11 @@ A peer is expected when its address is
   and ``localhost`` are keywords, not peers, and a ``key`` clause is not an
   address;
 
-or the transfer was signed with the group's own TSIG key, which is how the
-control plane's own AXFRs (drift report, pull from server) identify
-themselves from an address no server entry carries.
+or the transfer was signed with a key SpatiumDDI generated for the group: its
+own TSIG key, or, on a group with views, the per-view transfer key derived from
+it (#920). That is how the control plane's own AXFRs (drift report, sync with
+servers) identify themselves from an address no server entry carries. A key the
+operator created is not one of these.
 """
 
 from __future__ import annotations
@@ -30,15 +32,19 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.models.dns import (
     DNSAcl,
     DNSServer,
     DNSServerGroup,
     DNSServerOptions,
+    DNSView,
     DNSZone,
 )
 from app.models.dns_zone_transfer import DNSZoneTransferEvent
+from app.services.dns.pool_geo import build_geo_steering, build_view_descriptors
+from app.services.dns.tsig import normalize_tsig_name, view_transfer_key_name
 
 IPNet = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -57,7 +63,8 @@ _KEYWORDS = {"any", "none", "localhost", "localnets"}
 class _GroupPeers:
     """Everything one group contributes to its zones' expected-peer sets."""
 
-    key_name: str | None
+    #: Normalised names of the keys SpatiumDDI generated for the group.
+    own_keys: set[str] = field(default_factory=set)
     servers: list[IPNet] = field(default_factory=list)
     group_allow: list[str] = field(default_factory=list)
     group_notify: list[str] = field(default_factory=list)
@@ -97,7 +104,24 @@ async def _load_peers(db: AsyncSession, group_ids: set[uuid.UUID]) -> dict[uuid.
     for g in (
         await db.execute(select(DNSServerGroup).where(DNSServerGroup.id.in_(group_ids)))
     ).scalars():
-        peers[g.id] = _GroupPeers(key_name=g.tsig_key_name)
+        gp = peers[g.id] = _GroupPeers()
+        if g.tsig_key_name:
+            gp.own_keys.add(normalize_tsig_name(g.tsig_key_name))
+    views: dict[uuid.UUID, list[DNSView]] = defaultdict(list)
+    for view in (
+        await db.execute(select(DNSView).where(DNSView.group_id.in_(group_ids)))
+    ).scalars():
+        views[view.group_id].append(view)
+    for gid, gp in peers.items():
+        # The same view list the agents' bundle renders, geo views included.
+        geo = await build_geo_steering(db, gid)
+        if not views[gid] and not geo.active:
+            continue
+        ordered = sorted(views[gid], key=lambda v: (v.order, v.name))
+        gp.own_keys.update(
+            normalize_tsig_name(view_transfer_key_name(vd["name"]))
+            for vd in build_view_descriptors(ordered, geo)
+        )
     for opts in (
         await db.execute(select(DNSServerOptions).where(DNSServerOptions.group_id.in_(group_ids)))
     ).scalars():
@@ -115,7 +139,8 @@ async def _load_peers(db: AsyncSession, group_ids: set[uuid.UUID]) -> dict[uuid.
             net = _parse_net(addr) if addr else None
             if net is not None:
                 gp.servers.append(net)
-    for acl in (await db.execute(select(DNSAcl).where(DNSAcl.group_id.in_(group_ids)))).scalars():
+    acls = select(DNSAcl).where(DNSAcl.group_id.in_(group_ids))
+    for acl in (await db.execute(acls.options(selectinload(DNSAcl.entries)))).scalars():
         gp = peers.get(acl.group_id) if acl.group_id else None
         if gp is not None:
             gp.acls[acl.name] = [
@@ -131,10 +156,6 @@ def _in_trash(ev: DNSZoneTransferEvent, zone: DNSZone | None) -> bool:
     if ev.zone_id is not None and zone is None:
         return True
     return zone is not None and zone.deleted_at is not None
-
-
-def _key(name: str | None) -> str:
-    return (name or "").strip().rstrip(".").lower()
 
 
 def _contained(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, nets: list[IPNet]) -> bool:
@@ -184,7 +205,7 @@ async def load_unexpected_transfers(
         except ValueError:
             continue
         # BIND writes a key name without its root dot, the group stores either.
-        if gp.key_name and _key(ev.tsig_key) == _key(gp.key_name):
+        if ev.tsig_key and normalize_tsig_name(ev.tsig_key) in gp.own_keys:
             continue
         # A dual-stack listener reports an IPv4 peer as ::ffff:a.b.c.d, which
         # no IPv4 entry would otherwise contain.

@@ -22,7 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.v1.dns.agents import QueryLogBatch, agent_query_log_entries
 from app.core.security import create_access_token, hash_password
 from app.main import _BUILTIN_ROLES
-from app.models.alerts import AlertRule
+from app.models.alerts import AlertEvent, AlertRule
 from app.models.auth import Group, Role, User
 from app.models.dns import DNSServer, DNSServerGroup, DNSServerOptions, DNSZone
 from app.models.dns_zone_transfer import DNSZoneTransferEvent
@@ -474,6 +474,80 @@ async def test_unexpected_client_rule_inherits_group_allow_transfer_and_acls(
     rule = await _rule(db_session, alerts_svc.RULE_TYPE_DNS_TRANSFER_UNEXPECTED_CLIENT)
     got = await alerts_svc._matching_dns_transfer_unexpected_client_subjects(db_session, rule)
     assert [sid for sid, *_ in got] == [f"{zone.id}:203.0.113.10"]
+
+
+@pytest.mark.asyncio
+async def test_unexpected_client_rule_evaluates_with_a_named_acl_and_resolves(
+    db_session: AsyncSession,
+) -> None:
+    """The ACL is read back from the database, not from the identity map the
+    test built it in; listing the host then closes the alert."""
+    from app.models.dns import DNSAcl, DNSAclEntry
+
+    grp, server, zone = await _setup(db_session, allow_transfer=["secondaries", "any"])
+    acl = DNSAcl(group_id=grp.id, name="secondaries")
+    acl.entries = [DNSAclEntry(value="198.51.100.0/24", negate=False, order=0)]
+    db_session.add(acl)
+    for ip in ("198.51.100.4", "203.0.113.10"):
+        await _event(db_session, server, zone, result="completed", ip=ip)
+    rule = await _rule(
+        db_session, alerts_svc.RULE_TYPE_DNS_TRANSFER_UNEXPECTED_CLIENT, enabled=True
+    )
+    zone_id, rule_id = zone.id, rule.id
+    await db_session.commit()
+    db_session.expunge_all()
+
+    async def events() -> list[AlertEvent]:
+        stmt = select(AlertEvent).where(AlertEvent.rule_id == rule_id)
+        return list((await db_session.execute(stmt)).scalars().all())
+
+    assert (await alerts_svc.evaluate_all(db_session))["opened"] == 1
+    assert [e.subject_id for e in await events()] == [f"{zone_id}:203.0.113.10"]
+
+    fresh = await db_session.get(DNSZone, zone_id)
+    assert fresh is not None
+    fresh.allow_transfer = ["secondaries", "any", "203.0.113.10"]
+    await db_session.commit()
+    db_session.expunge_all()
+    assert (await alerts_svc.evaluate_all(db_session))["resolved"] == 1
+    assert [e.resolved_at is not None for e in await events()] == [True]
+
+
+@pytest.mark.asyncio
+async def test_unexpected_client_rule_skips_the_keys_spatiumddi_generated(
+    db_session: AsyncSession,
+) -> None:
+    """The drift report signs with a view's derived key on a group with views;
+    an operator's own key stays subject to the rule."""
+    from app.models.dns import DNSView
+    from app.services.dns.tsig import (
+        ensure_group_tsig_key,
+        legacy_group_key,
+        view_transfer_key,
+    )
+
+    grp, server, zone = await _setup(db_session, allow_transfer=None)
+    ensure_group_tsig_key(grp)
+    group_key = legacy_group_key(grp)
+    assert group_key is not None
+    for order, name in enumerate(("internal", "external")):
+        db_session.add(DNSView(group_id=grp.id, name=name, order=order))
+    await db_session.flush()
+    signed = {
+        "203.0.113.1": view_transfer_key(group_key, "internal").name,
+        "203.0.113.2": view_transfer_key(group_key, "external").name + ".",
+        "203.0.113.3": group_key.name,
+        "203.0.113.4": "ops-key",
+        "203.0.113.5": view_transfer_key(group_key, "not-a-view-here").name,
+    }
+    for ip, key in signed.items():
+        await _event(db_session, server, zone, result="completed", ip=ip, tsig=key)
+    rule = await _rule(db_session, alerts_svc.RULE_TYPE_DNS_TRANSFER_UNEXPECTED_CLIENT)
+    got = await alerts_svc._matching_dns_transfer_unexpected_client_subjects(db_session, rule)
+    assert sorted(sid for sid, *_ in got) == [
+        f"{zone.id}:203.0.113.4",
+        f"{zone.id}:203.0.113.5",
+    ]
 
 
 @pytest.mark.asyncio

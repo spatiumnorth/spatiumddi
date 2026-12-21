@@ -7650,8 +7650,8 @@ _DNS_TRANSFER_RULES: tuple[tuple[str, str, str, str], ...] = (
         "warning",
         "Fires for each zone and client address that completed a transfer in "
         "the last day without being one of the group's servers or a listed "
-        "secondary (allow-transfer / also-notify), or signed with the group's "
-        "own TSIG key.",
+        "secondary (allow-transfer / also-notify) or signing with a key "
+        "SpatiumDDI generated for the group.",
     ),
 )
 

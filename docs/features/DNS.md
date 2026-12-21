@@ -4165,7 +4165,8 @@ wait for them). One event per zone and client address:
   address that is not one of the group's servers (host or last agent address),
   loopback, or an address or network in the zone's `allow_transfer` /
   `also_notify` (the group's where the zone leaves it unset; a named ACL is
-  expanded), and not signed with the group's own TSIG key (the control plane's
+  expanded), and not signed with a key SpatiumDDI generated for the group: its
+  own TSIG key or, with views, a view's transfer key (the control plane's
   own AXFRs, such as the drift report, identify themselves that way). `any` and
   `none` are keywords, not peers.
 
