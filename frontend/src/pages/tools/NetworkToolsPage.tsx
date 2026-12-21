@@ -694,6 +694,7 @@ function WhoisTool({ prefill }: { prefill?: string }) {
       return;
     }
     setErr(null);
+    setRes(null);
     setBusy(true);
     try {
       setRes(await networkToolsApi.whois(query.trim()));
@@ -1077,6 +1078,7 @@ function PropagationTool() {
       return;
     }
     setErr(null);
+    setRes(null);
     setBusy(true);
     try {
       setRes(
@@ -1199,6 +1201,7 @@ function MacVendorTool() {
       return;
     }
     setErr(null);
+    setRes(null);
     setBusy(true);
     try {
       setRes(await networkToolsApi.macVendor(macs));

@@ -115,7 +115,7 @@ function answerBlocks(src: string, name: string): string[] {
 }
 
 function isSpoken(block: string): boolean {
-  // The first two elements: the wrapper, and a header or the child in it.
+  // The first three tags: the wrapper, a chip or header, and the child.
   const head = [...block.slice(0, 600).matchAll(/<[A-Za-z][^<]*?>/gs)]
     .slice(0, 3)
     .map((t) => t[0]);
@@ -131,7 +131,11 @@ describe("every answer a press draws is announced (#5989)", () => {
     it(file, () => {
       const src = readFileSync(join(PAGES, "..", file), "utf8");
       const blocks = answerBlocks(src, name);
-      expect(blocks.length).toBeGreaterThan(0);
+      // Each state holding an answer has a block this scan can read, so one
+      // drawn under another condition fails here instead of being skipped.
+      const states = src.split(`const [${name}, set`).length - 1;
+      expect(states).toBeGreaterThan(0);
+      expect(blocks.length).toBe(states);
       expect(
         blocks.filter((b) => !isSpoken(b)).map((b) => b.slice(0, 80)),
       ).toEqual([]);

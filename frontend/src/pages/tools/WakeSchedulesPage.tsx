@@ -22,6 +22,7 @@ import {
   Trash2,
 } from "lucide-react";
 
+import { FormError } from "@/components/ui/form-error";
 import { Modal, ModalTabs } from "@/components/ui/modal";
 import { FreshEdit } from "@/components/FreshEdit";
 import { changedFields } from "@/hooks/useFreshRow";
@@ -446,16 +447,23 @@ function SchedulesTab() {
   const toggle = useMutation({
     mutationFn: (s: WolSchedule) =>
       wakeSchedulesApi.update(s.id, { enabled: !s.enabled }),
+    // Cleared on each press, so the same answer twice is drawn, and said, twice.
+    onMutate: () => {
+      setBanner(null);
+      setDetailRefusal(null);
+    },
     onSuccess: () => qc.invalidateQueries({ queryKey: ["wol-schedules"] }),
-    onError: (e) =>
-      setBanner({
-        text: formatApiError(e, "Failed to toggle schedule"),
-        refused: true,
-      }),
+    onError: (e, s) => {
+      const text = formatApiError(e, "Failed to toggle schedule");
+      // The bar is behind the schedule's own dialog while that is open.
+      if (detailSchedule?.id === s.id) setDetailRefusal(text);
+      else setBanner({ text, refused: true });
+    },
   });
 
   const runNow = useMutation({
     mutationFn: (id: string) => wakeSchedulesApi.runNow(id),
+    onMutate: () => setBanner(null),
     onSuccess: (run) => {
       setBanner({
         text: `Wake dispatched — ${run.sent_count} sent, ${run.skipped_count} skipped, ${run.failed_count} failed.`,
@@ -477,6 +485,7 @@ function SchedulesTab() {
   });
 
   const [detailId, setDetailId] = useState<string | null>(null);
+  const [detailRefusal, setDetailRefusal] = useState<string | null>(null);
 
   const askRunNow = (s: WolSchedule) =>
     setConfirm({
@@ -605,7 +614,10 @@ function SchedulesTab() {
                 key={s.id}
                 schedule={s}
                 busyToggle={toggle.isPending && toggle.variables?.id === s.id}
-                onOpen={() => setDetailId(s.id)}
+                onOpen={() => {
+                  setDetailRefusal(null);
+                  setDetailId(s.id);
+                }}
                 onToggle={() => toggle.mutate(s)}
                 onEdit={() => setEditing({ mode: "edit", schedule: s })}
                 onRunNow={() => askRunNow(s)}
@@ -653,6 +665,7 @@ function SchedulesTab() {
           busyToggle={
             toggle.isPending && toggle.variables?.id === detailSchedule.id
           }
+          refusal={detailRefusal}
           onClose={() => setDetailId(null)}
           onToggle={() => toggle.mutate(detailSchedule)}
           onEdit={() => {
@@ -898,6 +911,7 @@ function DSection({ title, children }: { title: string; children: ReactNode }) {
 function ScheduleDetailModal({
   schedule,
   busyToggle,
+  refusal,
   onClose,
   onEdit,
   onRunNow,
@@ -906,6 +920,8 @@ function ScheduleDetailModal({
 }: {
   schedule: WolSchedule;
   busyToggle: boolean;
+  /** Why the switch pressed in this dialog was refused. */
+  refusal: string | null;
   onClose: () => void;
   onEdit: () => void;
   onRunNow: () => void;
@@ -1009,6 +1025,7 @@ function ScheduleDetailModal({
             <Trash2 className="h-3.5 w-3.5" /> Delete
           </button>
         </div>
+        <FormError>{refusal}</FormError>
 
         <div className="grid gap-3 sm:grid-cols-2">
           <DSection title="Status & timing">
@@ -1399,6 +1416,7 @@ function CalendarsTab() {
 
   const syncNow = useMutation({
     mutationFn: (id: string) => wakeSchedulesApi.syncCalendarNow(id),
+    onMutate: () => setBanner(null),
     onSuccess: (res) => {
       setBanner(
         res.status === "success"
