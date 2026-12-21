@@ -179,7 +179,11 @@ jobs:
           echo "→ Stamped appliance-release:"
           cat appliance/mkosi.extra/etc/spatiumddi/appliance-release
       - name: Install zstd
-        run: sudo apt-get update && sudo apt-get install -y zstd
+        # The runner's packages.microsoft.com source can 403 (#5969), which
+        # fails apt-get update; nothing here installs from it.
+        run: |
+          for f in /etc/apt/sources.list.d/*; do if [ -f "$f" ] && grep -q packages.microsoft.com "$f"; then sudo rm -f "$f"; fi; done
+          sudo apt-get update && sudo apt-get install -y zstd
       - name: Install helm
         # Use the upstream-published azure/setup-helm action — it
         # downloads the helm static binary from get.helm.sh (which
