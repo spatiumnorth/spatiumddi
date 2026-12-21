@@ -1329,6 +1329,8 @@ export interface BlockMovePreviewResponse {
   descendant_blocks_trashed?: number;
   descendant_subnets_count: number;
   descendant_ip_addresses_total: number;
+  /** Active subnet holds that move with the block. */
+  active_holds_count?: number;
   reparent_chain_block_ids: string[];
   integration_blockers: BlockMoveIntegrationBlocker[];
   warnings: string[];
@@ -1349,6 +1351,7 @@ export interface BlockMoveCommitResponse {
   subnets_moved: number;
   addresses_in_moved_subtree: number;
   reparented_block_ids: string[];
+  holds_moved?: number;
 }
 
 // ── Free-space finder ──────────────────────────────────────────────────────

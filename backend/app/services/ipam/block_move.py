@@ -11,7 +11,8 @@ Mirrors the resize service's preview / commit shape:
   same block, re-runs the plan-assembly to catch races (overlap
   appeared, integration row appeared between preview and commit),
   then rewrites ``space_id`` on the moved block + all descendant
-  blocks + all descendant subnets in one go.
+  blocks + all descendant subnets + the active subnet holds inside the
+  moved block, in one go.
 
 Why a separate service module instead of folding into
 ``services.ipam.resize``? Resize and move share infra (advisory
@@ -33,6 +34,7 @@ from sqlalchemy import or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
+from app.models.subnet_hold import SubnetHold
 from app.models.tenant import Tenant
 from app.services.integration_ownership import INTEGRATION_OWNERSHIP, owning_integration
 
@@ -83,6 +85,8 @@ class MovePlan:
     # Subnets in the Trash under the moved subtree. They move with it (#3436),
     # but the counts and the integration blockers cover live subnets only.
     trashed_subnet_ids: list[str] = field(default_factory=list)
+    # Active holds that move with the block to another space (#5997).
+    hold_ids: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -95,6 +99,7 @@ class MoveResult:
     subnets_moved: int
     addresses_in_moved_subtree: int
     reparented_block_ids: list[str]
+    holds_moved: int = 0
 
 
 # ── Helpers ─────────────────────────────────────────────────────────────────
@@ -393,6 +398,87 @@ async def _check_subnet_overlap_in_target(
             )
 
 
+async def _collect_holds(
+    db: AsyncSession,
+    moved_block: IPBlock,
+    descendant_block_ids: list[str],
+) -> tuple[list[str], list[str]]:
+    """Return ``(moving_hold_ids, wider_hold_networks)`` for a cross-space move.
+
+    A hold claims a CIDR of a space, so every active hold inside the moved
+    block's network goes with it (#5997), whichever block its ``block_id``
+    names: it may still name the parent (the hold predates the moved child) or
+    nothing (its block was deleted). A hold naming a block of the moved
+    subtree goes too. A hold wider than the moved block cannot be split: it
+    stays, and is returned so the preview can say so. Released and converted
+    holds claim nothing and stay as history.
+    """
+    block_ids = [str(moved_block.id), *descendant_block_ids]
+    rows = (
+        await db.execute(
+            text(
+                "SELECT id, network::text, "
+                "network <<= CAST(:net AS cidr) "
+                "OR COALESCE(block_id = ANY(CAST(:ids AS uuid[])), false) "
+                "FROM subnet_hold "
+                "WHERE space_id = CAST(:space AS uuid) AND status = 'active' "
+                "AND network && CAST(:net AS cidr) ORDER BY network"
+            ),
+            {
+                "space": str(moved_block.space_id),
+                "net": str(moved_block.network),
+                "ids": block_ids,
+            },
+        )
+    ).fetchall()
+    return [str(r[0]) for r in rows if r[2]], [str(r[1]) for r in rows if not r[2]]
+
+
+async def _check_holds_in_target(
+    db: AsyncSession,
+    target_space_id: uuid.UUID,
+    descendant_subnet_ids: list[str],
+    hold_ids: list[str],
+) -> None:
+    """Refuse a cross-space move that would put a subnet and an active hold, or
+    two active holds, on the same addresses of the target space (#5997)."""
+    params = {"space": str(target_space_id), "subnets": descendant_subnet_ids, "holds": hold_ids}
+    checks = (
+        (
+            "SELECT m.network::text, h.network::text FROM subnet m "
+            "JOIN subnet_hold h ON h.network && m.network "
+            "WHERE m.id = ANY(CAST(:subnets AS uuid[])) "
+            "AND h.space_id = CAST(:space AS uuid) AND h.status = 'active' "
+            "ORDER BY m.network LIMIT 1",
+            "Subnet {0} in the moved block overlaps a hold on {1} in the target space; "
+            "release or convert the hold first.",
+        ),
+        (
+            "SELECT m.network::text, h.network::text FROM subnet_hold m "
+            "JOIN subnet_hold h ON h.network && m.network "
+            "WHERE m.id = ANY(CAST(:holds AS uuid[])) "
+            "AND h.space_id = CAST(:space AS uuid) AND h.status = 'active' "
+            "ORDER BY m.network LIMIT 1",
+            "The hold on {0} in the moved block overlaps a hold on {1} in the target "
+            "space; release one of them first.",
+        ),
+        (
+            "SELECT m.network::text, t.network::text FROM subnet_hold m "
+            "JOIN subnet t ON t.network && m.network "
+            "WHERE m.id = ANY(CAST(:holds AS uuid[])) "
+            "AND t.space_id = CAST(:space AS uuid) AND t.deleted_at IS NULL "
+            "AND NOT (t.id = ANY(CAST(:subnets AS uuid[]))) "
+            "ORDER BY m.network LIMIT 1",
+            "The hold on {0} in the moved block overlaps existing subnet {1} in the "
+            "target space; release the hold first.",
+        ),
+    )
+    for sql, message in checks:
+        row = (await db.execute(text(sql), params)).first()
+        if row:
+            raise BlockMoveError(message.format(row[0], row[1]), status_code=409)
+
+
 async def _validate_target_parent(
     db: AsyncSession,
     moved_block: IPBlock,
@@ -475,8 +561,19 @@ async def assemble_move_plan(
         reparent_chain,
     )
 
+    # Holds are keyed by space, so only a cross-space move touches them.
+    hold_ids: list[str] = []
+    wider_holds: list[str] = []
+    if moved_block.space_id != target_space_id:
+        hold_ids, wider_holds = await _collect_holds(db, moved_block, descendant_block_ids)
+        await _check_holds_in_target(db, target_space_id, descendant_subnet_ids, hold_ids)
+
     # Soft warnings — non-blocking, surfaced in preview.
-    warnings: list[str] = []
+    warnings: list[str] = [
+        f"The hold on {network} covers more than the moved block. It stays in the "
+        "source space, so the moved addresses are not held in the target space."
+        for network in wider_holds
+    ]
     src_space = await db.get(IPSpace, moved_block.space_id)
     if (
         src_space
@@ -539,6 +636,7 @@ async def assemble_move_plan(
         integration_blockers=blockers,
         warnings=warnings,
         trashed_subnet_ids=trashed_subnet_ids,
+        hold_ids=hold_ids,
     )
 
 
@@ -624,6 +722,27 @@ async def commit_move(
             .values(space_id=uuid.UUID(plan.target_space_id))
         )
 
+    # Holds have their own space_id too (#5997). One naming a block that stays
+    # behind, or none, takes the most specific moved block that contains it.
+    if plan.hold_ids:
+        hold_ids = [uuid.UUID(h) for h in plan.hold_ids]
+        await db.execute(
+            update(SubnetHold)
+            .where(SubnetHold.id.in_(hold_ids))
+            .values(space_id=uuid.UUID(plan.target_space_id))
+        )
+        await db.execute(
+            text(
+                "UPDATE subnet_hold h SET block_id = ("
+                "SELECT b.id FROM ip_block b WHERE b.id = ANY(CAST(:blocks AS uuid[])) "
+                "AND b.deleted_at IS NULL AND b.network >>= h.network "
+                "ORDER BY masklen(b.network) DESC LIMIT 1) "
+                "WHERE h.id = ANY(CAST(:holds AS uuid[])) "
+                "AND (h.block_id IS NULL OR NOT (h.block_id = ANY(CAST(:blocks AS uuid[]))))"
+            ),
+            {"holds": plan.hold_ids, "blocks": [plan.block_id, *plan.descendant_block_ids]},
+        )
+
     # 4. IPAddress rows live under Subnet (no space_id column) — nothing
     # to rewrite here. ``ip_count`` in the plan is a reporting field.
 
@@ -656,6 +775,7 @@ async def commit_move(
         subnets_moved=len(plan.descendant_subnet_ids),
         addresses_in_moved_subtree=plan.descendant_ip_count,
         reparented_block_ids=list(plan.reparent_chain_block_ids),
+        holds_moved=len(plan.hold_ids),
     )
 
 
