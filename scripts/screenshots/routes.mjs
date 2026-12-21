@@ -225,6 +225,12 @@ export const routes = [
     crop: { text: "Every location lookup", up: 1 },
   },
   {
+    name: "ct-watch",
+    path: "/network/ct-watch",
+    waitFor: "h1, h2",
+    modules: ["security.ct_watch"],
+  },
+  {
     name: "tenants",
     path: "/admin/tenants",
     waitFor: "h1, h2",
