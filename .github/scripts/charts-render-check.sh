@@ -65,6 +65,16 @@
 #                      ROLLBACK at one replica surges first, so the newer
 #                      release keeps serving (#3780; ``lookup`` decides it,
 #                      which ``helm template`` cannot answer).
+#   frontend-drain   - every render, plus a --require pass over the
+#                      appliance's three-node render: a frontend with more
+#                      than one replica drains before it stops (a preStop
+#                      mark that makes /nginx-health answer 503, then a
+#                      sleep), so its node leaves the VIP while nginx still
+#                      serves (#5722). The hook is in the pod template at
+#                      every replica count and reads its length from the
+#                      frontend-drain ConfigMap: 0 s with one replica, where
+#                      it does nothing, so the template never changes with
+#                      the replica count (#2450).
 #   hpa-replicas     — every render, plus --require passes, a control and
 #                      negative controls: a workload an autoscaler scales
 #                      renders no ``spec.replicas`` (#3111), while the
@@ -241,6 +251,10 @@ render() { # name chart [helm --set args...]
     # #590 / #1541 — required anti-affinity with a surge-first rollout
     # wedges once replicas == nodes.
     python3 "$ROOT/.github/scripts/chart-rollout-strategy.py" "$file" \
+        || failures=$((failures + 1))
+    # #5722: a frontend with more than one replica drains before it stops
+    # (its node leaves the VIP while nginx still serves); one replica does not.
+    python3 "$ROOT/.github/scripts/chart-frontend-drain.py" "$file" \
         || failures=$((failures + 1))
     # #3111 — an autoscaled workload must leave spec.replicas to the
     # autoscaler, or helm upgrade fails on it under server-side apply.
@@ -560,6 +574,12 @@ for n in 1 3; do
         --retire-first api --retire-first worker --retire-first frontend \
         "$OUT/umbrella-appliance-cp-$n.yaml" || failures=$((failures + 1))
 done
+# #5722: the appliance's three web pods each drain before they stop, so the
+# VIP leaves a node before its nginx does (the per-render check above also
+# holds the one-replica render to no drain at all).
+echo "── frontend drains before it stops at 3 replicas (umbrella, #5722)"
+python3 "$ROOT/.github/scripts/chart-frontend-drain.py" --require \
+    "$OUT/umbrella-appliance-cp-3.yaml" || failures=$((failures + 1))
 
 # #3780 — at one replica under ``hard`` a ROLLBACK surges first, so the
 # newer release's only api / worker pod keeps serving while the older
