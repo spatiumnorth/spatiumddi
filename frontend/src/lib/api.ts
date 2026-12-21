@@ -629,6 +629,9 @@ export interface DnsSyncPreview {
    * cloud driver that has not opted in to auto-created reverse zones (its
    * PTRs are skipped). Null otherwise. */
   reverse_zone_skipped_reason?: string | null;
+  /** #5661 — a reverse zone pinned to one view holds the PTRs of addresses
+   * whose forward zone is served in every view; the other views get none. */
+  reverse_view_gap?: string | null;
   missing: DnsSyncMissing[];
   mismatched: DnsSyncMismatch[];
   stale: DnsSyncStale[];
@@ -12268,6 +12271,17 @@ export interface AlertRule {
   notify_smtp: boolean;
   created_at: string;
   modified_at: string;
+  /** #5704 — only on a dhcp_discover_flood rule: is any Kea agent counting
+   * DISCOVERs? `warning` is set when none is. */
+  discover_watch?: AlertRuleDiscoverWatch | null;
+}
+
+export interface AlertRuleDiscoverWatch {
+  running_servers: string[];
+  failed_servers: string[];
+  kea_servers: number;
+  agentless_servers: number;
+  warning: string | null;
 }
 
 export interface AlertRuleCreate {

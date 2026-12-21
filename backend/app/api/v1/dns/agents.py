@@ -122,6 +122,7 @@ from app.services.dns.row_locks import (
 from app.services.dns.secondary_health import SECONDARY_ZONE_TYPES
 from app.services.dns.server_move import (
     CATALOG_UNSUPPORTED_DRIVERS,
+    group_record_types_refusal,
     group_view_names,
     views_unsupported_drivers,
 )
@@ -642,6 +643,7 @@ async def agent_register(
 
     pending_approval = False
     reported_host = _agent_reported_host(body)
+    prev_driver = server.driver if server is not None else None
     if server is None:
         agent_id = uuid.UUID(body.agent_id) if body.agent_id else uuid.uuid4()
         server = DNSServer(
@@ -750,6 +752,42 @@ async def agent_register(
                 driver=body.driver,
                 views=stranded_views[:5],
                 issue="#4565",
+            )
+
+    # #5904 — and for ALIAS / LUA (#5827): the engine an agent reports can
+    # differ from the one the row had (a Fleet engine switch, a re-imaged
+    # node), and registration must not refuse. Warn and leave an audit row so
+    # the operator sees records that are listed but never served.
+    record_type_problem = await group_record_types_refusal(db, group, body.driver)
+    if record_type_problem:
+        logger.warning(
+            "dns_agent_record_types_unsupported_driver",
+            server_id=str(server.id),
+            group=group.name,
+            driver=body.driver,
+            detail=record_type_problem,
+            issue="#5904",
+        )
+        # The log repeats on every re-register; the audit row only when the
+        # engine is new or changed, so an agent restart doesn't add one.
+        if prev_driver != body.driver:
+            db.add(
+                AuditLog(
+                    user_display_name="system:dns-agent",
+                    auth_source="system",
+                    action="dns.agent.register_unservable_records",
+                    resource_type="dns_server",
+                    resource_id=str(server.id),
+                    resource_display=body.hostname,
+                    new_value={
+                        "driver": body.driver,
+                        "group": group.name,
+                        "warning": record_type_problem,
+                    },
+                    # Not a new result value: the audit filter, UI and
+                    # forwarding severity know only the existing ones.
+                    result="success",
+                )
             )
 
     # #1858 — same posture for a key Technitium cannot use (hmac-sha224): the
