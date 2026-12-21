@@ -7,6 +7,9 @@ purge timings and CDS / CDNSKEY publication. NULL means "the operator never
 set it": the agent renders nothing for it and BIND keeps its own default, so
 an existing policy renders exactly as it did.
 
+The built-in ``default`` row alone becomes ``csk``: BIND's own default policy
+signs with one combined key (#5636), and nothing of that row is sent to BIND.
+
 Revision ID: a3d5e7f9b1c2
 Revises: b3f7a2c9e615
 """
@@ -33,6 +36,10 @@ _NULLABLE_INTS = (
     "purge_keys_days",
 )
 
+_BUILTIN_DEFAULT_IS_CSK = (
+    "UPDATE dnssec_policy SET key_mode = 'csk' WHERE name = 'default' AND is_builtin"
+)
+
 
 def upgrade() -> None:
     op.add_column(
@@ -50,6 +57,7 @@ def upgrade() -> None:
         "dnssec_policy",
         sa.Column("cds_digest_types", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
     )
+    op.execute(_BUILTIN_DEFAULT_IS_CSK)
 
 
 def downgrade() -> None:
