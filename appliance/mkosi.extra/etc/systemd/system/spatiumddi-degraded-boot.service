@@ -5,13 +5,17 @@ ConditionKernelCommandLine=!boot=live
 ConditionPathExists=/etc/spatiumddi/appliance-release
 # Ordering only. After local-fs.target so the initrd and fstab have had
 # their say; before firstboot, which commits the new slot's saved_entry to
-# grubenv on the ESP this may be the one to mount.
+# grubenv on the ESP this may be the one to mount. Before k3s (#5972), so the
+# pods that read the ESP start with it mounted; nothing here waits on k3s.
 After=local-fs.target
-Before=spatiumddi-firstboot.service
+Before=spatiumddi-firstboot.service k3s.service
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/spatiumddi-degraded-boot
+# A oneshot has no start timeout by default, and k3s now waits for this one:
+# a command stuck on a failing disk must not keep the node's pods down.
+TimeoutStartSec=2min
 
 [Install]
 WantedBy=multi-user.target
