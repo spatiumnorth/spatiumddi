@@ -295,6 +295,7 @@ export function NetworkToolsPage() {
               return (
                 <button
                   key={t.id}
+                  aria-current={active === t.id ? "page" : undefined}
                   onClick={() => {
                     // The link's values belong to the tool it named.
                     setPrefill({ name: "", type: "", server: "", query: "" });

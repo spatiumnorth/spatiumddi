@@ -35,6 +35,7 @@ import {
   formatApiError,
 } from "@/lib/api";
 import { cascadeList } from "@/lib/delete-cascade";
+import { tabButtonProps, tabListProps } from "@/components/ui/tabs";
 import { cn, zebraBodyCls } from "@/lib/utils";
 import { Modal, ModalTabs } from "@/components/ui/modal";
 import { ConfirmModal } from "@/components/ui/confirm-modal";
@@ -1238,7 +1239,10 @@ export function MulticastGroupsPage() {
         {/* Sub-tab bar — switches between the groups list (default)
             and the PIM-domain registry. URL param ``?tab=domains``
             keeps the choice deep-linkable. */}
-        <div className="flex gap-1 border-b">
+        <div
+          className="flex gap-1 border-b"
+          {...tabListProps("Multicast sections")}
+        >
           <TabPill
             active={tab === "groups"}
             onClick={() => selectTab("groups")}
@@ -1351,6 +1355,7 @@ function TabPill({
   return (
     <button
       type="button"
+      {...tabButtonProps(active)}
       onClick={onClick}
       className={cn(
         "border-b-2 px-3 py-2 text-sm font-medium transition-colors -mb-px",

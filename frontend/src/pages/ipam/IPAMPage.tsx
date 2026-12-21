@@ -18097,6 +18097,7 @@ export function SpaceSection({
             </button>
             <button
               ref={spaceButtonRef}
+              aria-current={isSpaceSelected ? "page" : undefined}
               onClick={onSelectSpace}
               className="flex flex-1 items-center gap-1 min-w-0"
             >
