@@ -15460,9 +15460,7 @@ export function ZoneTreeRows({
                 : "text-muted-foreground hover:bg-accent hover:text-foreground"
             }`}
             style={{ paddingLeft }}
-            aria-current={
-              selectedZoneId === node.zone.id ? "page" : undefined
-            }
+            aria-current={selectedZoneId === node.zone.id ? "page" : undefined}
             onClick={() => onSelectZone(node.zone!)}
           >
             {swatchCls(node.zone.color) ? (

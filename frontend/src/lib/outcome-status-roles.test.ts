@@ -139,10 +139,7 @@ describe("every answer a press draws is announced (#5989)", () => {
   }
 
   it("the children that speak for a block carry the role", () => {
-    const src = readFileSync(
-      join(PAGES, "tools/NetworkToolsPage.tsx"),
-      "utf8",
-    );
+    const src = readFileSync(join(PAGES, "tools/NetworkToolsPage.tsx"), "utf8");
     for (const child of SPEAKING_CHILD) {
       const at = src.indexOf(`function ${child}(`);
       const body = src.slice(at, src.indexOf("\n}\n", at));
