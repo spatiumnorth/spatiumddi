@@ -1,0 +1,17 @@
+[Unit]
+Description=Start a mirrored appliance's idle arrays and mount its surviving ESP (#5713)
+Documentation=https://github.com/spatiumnorth/spatiumddi/issues/5713
+ConditionKernelCommandLine=!boot=live
+ConditionPathExists=/etc/spatiumddi/appliance-release
+# Ordering only. After local-fs.target so the initrd and fstab have had
+# their say; before firstboot, which commits the new slot's saved_entry to
+# grubenv on the ESP this may be the one to mount.
+After=local-fs.target
+Before=spatiumddi-firstboot.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/spatiumddi-degraded-boot
+
+[Install]
+WantedBy=multi-user.target

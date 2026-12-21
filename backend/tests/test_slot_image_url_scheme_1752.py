@@ -84,3 +84,28 @@ def test_rule_mirrors_the_supervisors_prefix_test() -> None:
     assert PlanRequest(
         target_version="2026.10.13-1", slot_image_url="file:///var/lib/x.raw.xz"
     ).slot_image_url
+
+
+def test_file_url_needs_an_empty_host_part_5724() -> None:
+    # The node's runner reads file:///absolute/path only.
+    assert slot_image_url_problem("file:///var/lib/x.raw.xz") is None
+    assert slot_image_url_problem("FILE:///var/lib/x.raw.xz#a=1") is None
+    assert slot_image_url_problem("file://host/var/lib/x.raw.xz") is not None
+    assert slot_image_url_problem("file://x.raw.xz") is not None
+
+
+@pytest.mark.parametrize(
+    ("url", "ok"),
+    [
+        ("file:///var/lib/img.raw.xz", True),
+        ("FILE:///var/lib/img.raw.xz", True),
+        ("file:///var/lib/my img.raw.xz", True),
+        ("file://host/var/lib/img.raw.xz", False),
+        ("file://img.raw.xz", False),
+        ("file:/var/lib/img.raw.xz", False),
+        ("file:///var/lib/my%20img.raw.xz", False),
+    ],
+)
+def test_file_url_forms_agree_with_runner_and_supervisor_5724(url: str, ok: bool) -> None:
+    # Same rows as appliance/tests/test_slot_upgrade_runner.py::FILE_URL_FORMS.
+    assert (slot_image_url_problem(url) is None) is ok

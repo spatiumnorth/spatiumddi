@@ -39,6 +39,7 @@ mkdir -p "$BUILDROOT/etc/systemd/system/multi-user.target.wants"
 for unit in chrony.service ssh.service \
             NetworkManager.service \
             spatiumddi-firstboot.service \
+            spatiumddi-degraded-boot.service \
             spatiumddi-reboot.path \
             spatiumddi-slot-upgrade.path \
             spatiumddi-slot-rollback.path \
@@ -355,6 +356,11 @@ chmod 0755 "$BUILDROOT/usr/local/bin/spatium-recovery-login"
 # those callers silently skips it and the mirror member boots a stale
 # kernel from a stale menu after the first upgrade.
 chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-esp-sync"
+# #5713 — a mirrored install that starts from one disk: run the other slot's
+# idle array and mount the surviving ESP, so the slot tooling can see both
+# slots and write grubenv.
+chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-degraded-boot"
+chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-degraded-boot.service"
 # #999 Part B — md / multipath management runner + its .path trigger.
 chmod 0755 "$BUILDROOT/usr/local/bin/spatiumddi-storage-action"
 chmod 0644 "$BUILDROOT/etc/systemd/system/spatiumddi-removable-reload.path"

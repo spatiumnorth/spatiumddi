@@ -208,6 +208,9 @@ def host(slot_cli, monkeypatch):
         monkeypatch.setattr(slot_cli.subprocess, "run", h.run)
         monkeypatch.setattr(slot_cli.subprocess, "Popen", h.Popen)
         monkeypatch.setattr(slot_cli, "parse_cmdline_root_uuid", lambda: root_uuid)
+        # #5713: the ESP is "mounted" and the write trusted; the guard has its own tests.
+        monkeypatch.setattr(slot_cli, "_esp_mounted", lambda: True)
+        monkeypatch.setattr(slot_cli, "_verify_grubenv", lambda key, want: None)
         return h
     return install
 
