@@ -60,6 +60,10 @@ export function DanglingRecordsPage() {
   const qc = useQueryClient();
   const perms = usePermissions();
   const canDelete = perms.can("delete", "dns_record");
+  // The API blanks the IPAM evidence for a caller without these, and a blank
+  // field must not be worded as a fact ("never seen", "no IPAM row").
+  const canReadIpam =
+    perms.can("read", "ip_address") && perms.can("read", "subnet");
 
   const params = useMemo<DanglingRecordParams>(
     () => ({
@@ -285,7 +289,9 @@ export function DanglingRecordsPage() {
                   <td className="px-3 py-2 text-xs">
                     {REASONS.find((x) => x.id === r.reason)?.label}
                     <span className="block text-muted-foreground">
-                      {detail(r)}
+                      {r.reason === "no_subnet" || canReadIpam
+                        ? detail(r)
+                        : null}
                     </span>
                   </td>
                 </tr>

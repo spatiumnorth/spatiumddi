@@ -35,6 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dns import DNSRecord, DNSView, DNSZone
 from app.models.ipam import IPAddress, Subnet
+from app.services.ipam.probe_policy import effective_do_not_probe_clause
 from app.services.ipam.stale_ips import STALE_CANDIDATE_STATUSES, STALE_IP_DEFAULT_DAYS
 
 REASONS: tuple[str, ...] = ("no_subnet", "unallocated", "decommissioned", "dead")
@@ -125,7 +126,7 @@ async def build_dangling_record_report(
         and_(
             IPAddress.last_seen_at.is_(None),
             literal(include_never_seen),
-            Subnet.do_not_probe.is_(False),
+            ~effective_do_not_probe_clause(),
         ),
     )
     rank = case(
@@ -221,12 +222,16 @@ async def build_dangling_record_report(
         .cte("flagged")
     )
 
+    # ``include_deleted``: a trashed block or space still carries its
+    # do-not-probe flag (#722). Every other soft-deletable table read above
+    # filters ``deleted_at`` explicitly.
     counts = {r: 0 for r in REASONS}
     for name, n in (
         await db.execute(
             select(flagged.c.reason, func.count())
             .where(flagged.c.reason.is_not(None))
             .group_by(flagged.c.reason)
+            .execution_options(include_deleted=True)
         )
     ).all():
         counts[name] = n
@@ -237,6 +242,7 @@ async def build_dangling_record_report(
         .order_by(flagged.c.fqdn, flagged.c.record_type, flagged.c.id)
         .limit(page_size)
         .offset((page - 1) * page_size)
+        .execution_options(include_deleted=True)
     )
     if reason is not None:
         page_stmt = page_stmt.where(flagged.c.reason == reason)

@@ -4148,7 +4148,8 @@ reason. Records in a view carry `view_id` / `view_name`. Records mirrored from
 an integration (Kubernetes, Tailscale, NetBird) or managed by a DNS pool are
 left out, since the next sync would re-create them. A zone-bound API token sees
 only its own zones. A `dead` verdict skips `auto_from_lease` rows and, for
-never-seen rows, subnets marked `do_not_probe` (#722): discovery never probed
+never-seen rows, subnets under `do_not_probe` (#722), set on the subnet itself
+or inherited from a block above it or from its IP space: discovery never probed
 them. The IPAM evidence fields (`ip_address_id`, `subnet`, `ip_status`, dates)
 are returned only to a caller who can also read `ip_address` and `subnet`; the
 reason is always returned.

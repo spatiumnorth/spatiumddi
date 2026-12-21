@@ -378,6 +378,45 @@ async def test_lease_mirror_and_do_not_probe_are_not_dead(
 
 
 @pytest.mark.asyncio
+async def test_inherited_do_not_probe_is_not_dead(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The flag ORs down the chain: a block at any depth, or the IP space."""
+    headers = await _admin(db_session)
+    _grp, zone = await _dns(db_session)
+    by_block = await _subnet(db_session, "198.51.100.0/24")
+    by_space = await _subnet(db_session, "203.0.113.0/24")
+    plain = await _subnet(db_session, "192.0.2.0/24")
+
+    # Flag a grandparent of one subnet's block, and the other subnet's space.
+    parent = await db_session.get(IPBlock, by_block.block_id)
+    assert parent is not None
+    for network in ("198.51.0.0/16", "198.0.0.0/8"):
+        above = IPBlock(space_id=parent.space_id, network=network, name=network)
+        db_session.add(above)
+        await db_session.flush()
+        parent.parent_block_id = above.id
+        parent = above
+    parent.do_not_probe = True
+    parent.deleted_at = datetime.now(UTC)  # a trashed ancestor still counts
+    space = await db_session.get(IPSpace, by_space.space_id)
+    assert space is not None
+    space.do_not_probe = True
+
+    for subnet, address, name in (
+        (by_block, "198.51.100.5", "block"),
+        (by_space, "203.0.113.5", "space"),
+        (plain, "192.0.2.5", "plain"),
+    ):
+        db_session.add(IPAddress(subnet_id=subnet.id, address=address, status="allocated"))
+        db_session.add(_rec(zone, name, address))
+    await db_session.commit()
+    resp = await client.get(URL, params={"include_never_seen": "true"}, headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert _by_name(resp.json()) == {"plain": "dead"}
+
+
+@pytest.mark.asyncio
 async def test_ipam_evidence_needs_ipam_read(client: AsyncClient, db_session: AsyncSession) -> None:
     """A DNS-only reader sees the reason, not the IPAM row / subnet behind it."""
     _grp, zone = await _dns(db_session)
