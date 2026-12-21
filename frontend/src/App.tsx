@@ -23,6 +23,7 @@ import { StaleIPReportPage } from "@/pages/ipam/StaleIPReportPage";
 import { DNSSECPoliciesPage } from "@/pages/dns/DNSSECPoliciesPage";
 import { DNSPage } from "@/pages/dns/DNSPage";
 import { DNSPoolsPage } from "@/pages/dns/DNSPoolsPage";
+import { DelegationHealthPage } from "@/pages/dns/DelegationHealthPage";
 import { VLANsPage } from "@/pages/vlans/VLANsPage";
 import { VRFsPage } from "@/pages/vrfs/VRFsPage";
 import { VRFDetailPage } from "@/pages/vrfs/VRFDetailPage";
@@ -48,6 +49,7 @@ import { AsnsPage } from "@/pages/network/AsnsPage";
 import { AsnDetailPage } from "@/pages/network/AsnDetailPage";
 import { AVFlowsPage } from "@/pages/network/AVFlowsPage";
 import { BACnetDevicesPage } from "@/pages/network/BACnetDevicesPage";
+import { LoRaWANPage } from "@/pages/network/LoRaWANPage";
 import { DICOMPage } from "@/pages/network/DICOMPage";
 import { E911Page } from "@/pages/network/E911Page";
 import { OTDevicesPage } from "@/pages/network/OTDevicesPage";
@@ -92,6 +94,8 @@ import { AuthProvidersPage } from "@/pages/admin/AuthProvidersPage";
 import { DomainsPage } from "@/pages/admin/DomainsPage";
 import { DomainDetailPage } from "@/pages/admin/DomainDetailPage";
 import { GroupsPage } from "@/pages/admin/GroupsPage";
+import { useTenantUserState } from "@/hooks/useTenantUser";
+import { TenantsPage } from "@/pages/admin/TenantsPage";
 import { RolesPage } from "@/pages/admin/RolesPage";
 import { CompliancePage } from "@/pages/admin/CompliancePage";
 import { ConformityPage } from "@/pages/admin/ConformityPage";
@@ -143,6 +147,14 @@ function LegacyDeviceRoute() {
   return <Navigate to={`/network/devices/${id}${search}${hash}`} replace />;
 }
 
+// A tenant user (#4263) has no dashboard: its panels read install-wide data the
+// API refuses them, so they land on IPAM.
+function HomeRedirect() {
+  const { tenantUser, ready } = useTenantUserState();
+  if (!ready) return null;
+  return <Navigate to={tenantUser ? "/ipam" : "/dashboard"} replace />;
+}
+
 export default function App() {
   // Issue #888 — keep the browser tab on the operator's configured title.
   useBrandDocumentTitle();
@@ -160,7 +172,7 @@ export default function App() {
           </ProtectedRoute>
         }
       >
-        <Route index element={<Navigate to="/dashboard" replace />} />
+        <Route index element={<HomeRedirect />} />
         {/* #2895 — signed-in only: the version, the libraries and the
             third-party tools are not for someone probing from outside. */}
         <Route path="about" element={<AboutPage />} />
@@ -176,6 +188,10 @@ export default function App() {
         <Route path="dns" element={<DNSPage />} />
         <Route path="dns/dangling" element={<DanglingRecordsPage />} />
         <Route path="dns/pools" element={<DNSPoolsPage />} />
+        <Route
+          path="dns/delegation-health"
+          element={<DelegationHealthPage />}
+        />
         <Route path="dns/dnssec-policies" element={<DNSSECPoliciesPage />} />
         {/* Network section — Devices / VLANs / VRFs / ASNs. The old top-
             level /network and /vlans paths redirect here so existing
@@ -192,10 +208,11 @@ export default function App() {
         <Route path="network/asns" element={<AsnsPage />} />
         <Route path="network/asns/:id" element={<AsnDetailPage />} />
         {/* Vertical network-awareness surfaces (#543): AV over IP (#540),
-            BACnet/IP (#541), OT / industrial (#542). */}
+            BACnet/IP (#541), OT / industrial (#542), LoRaWAN (#4747). */}
         <Route path="network/av" element={<AVFlowsPage />} />
         <Route path="network/bacnet" element={<BACnetDevicesPage />} />
         <Route path="network/dicom" element={<DICOMPage />} />
+        <Route path="network/lorawan" element={<LoRaWANPage />} />
         <Route path="network/e911" element={<E911Page />} />
         <Route path="network/ot" element={<OTDevicesPage />} />
         <Route path="network/certificates" element={<CertificatesPage />} />
@@ -248,6 +265,7 @@ export default function App() {
         <Route path="unifi/:id" element={<UnifiControllerDetailPage />} />
         <Route path="admin/users" element={<UsersPage />} />
         <Route path="admin/groups" element={<GroupsPage />} />
+        <Route path="admin/tenants" element={<TenantsPage />} />
         <Route path="admin/roles" element={<RolesPage />} />
         <Route path="admin/audit" element={<AuditPage />} />
         {/* Configuration → Import hub (#36): one shell with a left sub-nav.

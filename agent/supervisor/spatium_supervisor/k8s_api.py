@@ -21,12 +21,15 @@ converts those to a ``failed`` state so heartbeats surface them.
 
 from __future__ import annotations
 
+import base64
 import http.client
 import json
 import os
 import re
 import socket
 import ssl
+import threading
+import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -225,9 +228,11 @@ def _parse_host_kubeconfig(path: Path) -> KubeConfig:
     )
 
 
-# Cache the resolved config for the supervisor's lifetime. A pod
-# restart re-resolves (which is what we want — picks up rotated
-# service-account tokens).
+# Cache the resolved config (host / port / CA) for the supervisor's
+# lifetime. The in-cluster service-account token is NOT part of that
+# cache: the kubelet rotates the projected token file in place and the
+# apiserver refuses the old one once its lifetime ends (#5587), so
+# ``current_token`` re-reads it.
 _config_cache: KubeConfig | None = None
 _config_resolved: bool = False
 
@@ -240,6 +245,50 @@ def get_config() -> KubeConfig | None:
         _config_cache = _resolve_config()
         _config_resolved = True
     return _config_cache
+
+
+# Re-read the projected token at most this often (client-go does the same).
+_TOKEN_REFRESH_SECONDS = 60.0
+_token_lock = threading.Lock()
+_token_value: str | None = None
+_token_read_at: float | None = None
+
+
+def current_token(*, force: bool = False) -> str | None:
+    """Bearer token for the kubeapi, re-read when the cached copy is older
+    than 60 s (or immediately with ``force``). Only the in-cluster
+    service-account token rotates; a kubeconfig token is returned as
+    resolved. A failed read keeps the last good token. Never logged."""
+    global _token_value, _token_read_at
+    cfg = get_config()
+    if cfg is None:
+        return None
+    if not cfg.in_cluster:
+        return cfg.token
+    with _token_lock:
+        now = time.monotonic()
+        if (
+            force
+            or _token_read_at is None
+            or now - _token_read_at >= _TOKEN_REFRESH_SECONDS
+        ):
+            try:
+                _token_value = _SA_TOKEN_PATH.read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                log.warning("supervisor.k8s_api.token_reread_failed", error=str(exc))
+                if _token_value is None:
+                    _token_value = cfg.token
+            _token_read_at = now
+        return _token_value
+
+
+def rotated_token_after_401(sent: str | None) -> str | None:
+    """After a 401: re-read the token now and return it only if it differs
+    from the one that was sent, i.e. a retry can help. ``None`` means do not
+    retry, so a caller retries at most once and a genuinely refused token
+    never loops."""
+    new = current_token(force=True)
+    return new if new and new != sent else None
 
 
 def _ssl_context(ca_path: str | None) -> ssl.SSLContext:
@@ -271,27 +320,56 @@ def _ssl_context(ca_path: str | None) -> ssl.SSLContext:
     )
 
 
-def _request(
+_HOST_IP_ENV = "HOST_IP"
+# A local-apiserver attempt that finds nothing listening fails in milliseconds;
+# the cap only bounds one that hangs, so the fallback still has its turn.
+_LOCAL_APISERVER_TIMEOUT_S = 3.0
+# k3s's apiserver port: the ``kubernetes`` Service exposes it as 443.
+_LOCAL_APISERVER_PORT = 6443
+# After a connection-level failure the local apiserver is not tried again for
+# this long: a port that DROPs costs the whole timeout on every call, a refused
+# one is instant but pointless to repeat. The fallback serves meanwhile.
+_LOCAL_APISERVER_RETRY_AFTER_S = 60.0
+_local_failed_at: float | None = None
+
+
+def _local_apiserver_host(cfg: KubeConfig) -> str | None:
+    """This node's own apiserver address (#1261): ``HOST_IP`` (the downward
+    API's ``status.hostIP``), when the supervisor is a pod. k3s serves it on
+    the same port as the ``kubernetes`` Service and its certificate carries
+    the node's IPs as SANs, signed by the cluster CA the pod already trusts.
+
+    The Service spreads requests over EVERY apiserver, a leaving member's
+    included, and a member that is tearing k3s down refuses the connection or
+    presents a certificate from a new CA. Node-local, the supervisor reaches
+    the one apiserver that is staying. ``None`` off-cluster or with no
+    ``HOST_IP``: the Service path, as before."""
+    if not cfg.in_cluster:
+        return None
+    ip = os.environ.get(_HOST_IP_ENV, "").strip()
+    return ip or None
+
+
+def _http_request(
+    host: str,
+    port: int,
+    cfg: KubeConfig,
     method: str,
     path: str,
     *,
-    body: bytes | None = None,
-    content_type: str | None = None,
-    timeout: float = 10.0,
+    body: bytes | None,
+    content_type: str | None,
+    timeout: float,
+    token: str | None,
 ) -> tuple[int, bytes]:
-    """Issue a request to the kubeapi server. Returns
-    ``(status_code, response_body)``. Raises ``RuntimeError`` on
-    transport-level failures (DNS, connect timeout, TLS handshake)."""
-    cfg = get_config()
-    if cfg is None:
-        raise RuntimeError("k3s kubeapi not reachable (no config resolved)")
     conn = http.client.HTTPSConnection(
-        cfg.host, cfg.port, timeout=timeout, context=_ssl_context(cfg.ca_path)
+        host, port, timeout=timeout, context=_ssl_context(cfg.ca_path)
     )
     try:
-        headers = {"Host": cfg.host, "Accept": "application/json"}
-        if cfg.token:
-            headers["Authorization"] = f"Bearer {cfg.token}"
+        host_header = f"[{host}]" if ":" in host else host
+        headers = {"Host": host_header, "Accept": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
         if content_type:
             headers["Content-Type"] = content_type
         conn.request(method, path, body=body, headers=headers)
@@ -301,6 +379,89 @@ def _request(
         raise RuntimeError(f"kubeapi {method} {path}: {exc}") from exc
     finally:
         conn.close()
+
+
+def _request(
+    method: str,
+    path: str,
+    *,
+    body: bytes | None = None,
+    content_type: str | None = None,
+    timeout: float = 10.0,
+    _retried: bool = False,
+) -> tuple[int, bytes]:
+    """Issue a request to the kubeapi server. Returns
+    ``(status_code, response_body)``. Raises ``RuntimeError`` on
+    transport-level failures (DNS, connect timeout, TLS handshake).
+
+    In a pod with ``HOST_IP`` set the request goes to THIS node's apiserver
+    first (#1261, ``_local_apiserver_host``), and falls back to the
+    ``kubernetes`` Service only when that attempt fails at connection level
+    (refused, timed out, TLS). An HTTP answer, error status included, is
+    returned as it came: a request the apiserver took is not sent twice,
+    with one exception (#5587): a 401 in a pod whose projected token has
+    rotated since it was read is retried once with the new token."""
+    cfg = get_config()
+    if cfg is None:
+        raise RuntimeError("k3s kubeapi not reachable (no config resolved)")
+    global _local_failed_at
+    token = current_token()
+    status: int | None = None
+    data = b""
+    local = _local_apiserver_host(cfg)
+    if (
+        local
+        and local != cfg.host
+        and (
+            _local_failed_at is None
+            or time.monotonic() - _local_failed_at >= _LOCAL_APISERVER_RETRY_AFTER_S
+        )
+    ):
+        try:
+            resp = _http_request(
+                local,
+                _LOCAL_APISERVER_PORT,
+                cfg,
+                method,
+                path,
+                body=body,
+                content_type=content_type,
+                timeout=min(timeout, _LOCAL_APISERVER_TIMEOUT_S),
+                token=token,
+            )
+            _local_failed_at = None
+            status, data = resp
+        except RuntimeError as exc:
+            _local_failed_at = time.monotonic()
+            log.info(
+                "supervisor.k8s_api.local_apiserver_failed",
+                error=str(exc),
+                skipped_for_s=_LOCAL_APISERVER_RETRY_AFTER_S,
+            )
+    if status is None:
+        status, data = _http_request(
+            cfg.host,
+            cfg.port,
+            cfg,
+            method,
+            path,
+            body=body,
+            content_type=content_type,
+            timeout=timeout,
+            token=token,
+        )
+    if status == 401 and not _retried and cfg.in_cluster:
+        # #5587 — the projected token rotated under us: retry once.
+        if rotated_token_after_401(token):
+            return _request(
+                method,
+                path,
+                body=body,
+                content_type=content_type,
+                timeout=timeout,
+                _retried=True,
+            )
+    return status, data
 
 
 def check_kubeapi_ready(timeout: float = 2.0) -> bool:
@@ -367,6 +528,87 @@ def list_pods(
     return out
 
 
+def apply_secret(
+    name: str,
+    string_data: dict[str, str],
+    *,
+    namespace: str = "kube-system",
+) -> tuple[bool, str | None]:
+    """Create or update an ``Opaque`` Secret from ``string_data``.
+
+    Server-side apply under the supervisor's field manager, so the keys the
+    caller leaves out are dropped on the next write. Used for the chart values
+    that must not sit in a ``HelmChart``'s ``spec.valuesContent``
+    (:func:`apply_helmchart`'s ``values_secret``)."""
+    body = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": name, "namespace": namespace},
+        "type": "Opaque",
+        "stringData": string_data,
+    }
+    path = (
+        f"/api/v1/namespaces/{quote(namespace)}/secrets/{quote(name)}"
+        "?fieldManager=spatium-supervisor&force=true"
+    )
+    try:
+        status, resp = _request(
+            "PATCH",
+            path,
+            body=json.dumps(body).encode("utf-8"),
+            content_type="application/apply-patch+yaml",
+        )
+    except RuntimeError as exc:
+        return False, str(exc)
+    if status in (200, 201):
+        return True, None
+    return False, f"kubeapi status {status}: {resp[:200]!r}"
+
+
+def delete_secret(name: str, namespace: str = "kube-system") -> tuple[bool, str | None]:
+    """Delete a Secret; an absent one counts as deleted."""
+    path = f"/api/v1/namespaces/{quote(namespace)}/secrets/{quote(name)}"
+    try:
+        status, resp = _request("DELETE", path)
+    except RuntimeError as exc:
+        return False, str(exc)
+    if status in (200, 202, 404):
+        return True, None
+    return False, f"kubeapi status {status}: {resp[:200]!r}"
+
+
+def read_values_secret(name: str, key: str, *, namespace: str = "kube-system") -> dict | None:
+    """The YAML mapping stored under ``key`` of Secret ``name``.
+
+    ``{}`` when the Secret or the key is absent or empty (nothing was ever
+    written there); ``None`` when the answer is unknown (kubeapi unreachable,
+    an unexpected status, an unparseable value). Same contract as
+    :func:`_helmchart_values`: an unknown read is never an empty one."""
+    path = f"/api/v1/namespaces/{quote(namespace)}/secrets/{quote(name)}"
+    try:
+        status, resp = _request("GET", path)
+    except (RuntimeError, OSError) as exc:
+        log.warning("supervisor.values_secret.read_failed", secret=name, error=str(exc))
+        return None
+    if status == 404:
+        return {}
+    if status != 200:
+        log.warning("supervisor.values_secret.read_failed", secret=name, status=status)
+        return None
+    try:
+        raw = ((json.loads(resp).get("data") or {}).get(key) or "").strip()
+        doc = yaml.safe_load(base64.b64decode(raw).decode("utf-8")) if raw else None
+    except (ValueError, AttributeError, yaml.YAMLError):
+        log.warning("supervisor.values_secret.unparseable", secret=name)
+        return None
+    if doc is None:
+        return {}
+    if not isinstance(doc, dict):
+        log.warning("supervisor.values_secret.not_a_mapping", secret=name)
+        return None
+    return doc
+
+
 def apply_helmchart(
     name: str,
     *,
@@ -374,6 +616,7 @@ def apply_helmchart(
     values: dict[str, Any],
     target_namespace: str = "spatium",
     chart_namespace: str = "kube-system",
+    values_secret: tuple[str, str] | None = None,
 ) -> tuple[bool, str | None]:
     """Create or update a ``HelmChart`` custom resource (k3s's
     built-in helm-controller picks it up + runs helm upgrade).
@@ -387,22 +630,30 @@ def apply_helmchart(
     chart sees the operator's per-role flags + the supervisor's
     derived control-plane URL.
 
+    ``values_secret`` is ``(secret name, key)`` of a Secret in
+    ``chart_namespace`` whose YAML values helm-controller merges over
+    ``valuesContent`` (``spec.valuesSecrets``): what must not be readable from
+    the CR itself goes there.
+
     Returns ``(success, error_string)``. Same idempotent shape as
     apply_role_assignment in the compose path: re-applying with the
     same content is a no-op for k3s's helm-controller (Helm tracks
     revision diffs internally).
     """
     values_yaml = yaml.safe_dump(values, default_flow_style=False, sort_keys=False)
+    spec: dict[str, Any] = {
+        "chartContent": chart_content_b64,
+        "targetNamespace": target_namespace,
+        "createNamespace": True,
+        "valuesContent": values_yaml,
+    }
+    if values_secret:
+        spec["valuesSecrets"] = [{"name": values_secret[0], "keys": [values_secret[1]]}]
     body = {
         "apiVersion": "helm.cattle.io/v1",
         "kind": "HelmChart",
         "metadata": {"name": name, "namespace": chart_namespace},
-        "spec": {
-            "chartContent": chart_content_b64,
-            "targetNamespace": target_namespace,
-            "createNamespace": True,
-            "valuesContent": values_yaml,
-        },
+        "spec": spec,
     }
     payload = json.dumps(body).encode("utf-8")
     # Server-side apply with field manager — k3s's helm-controller is
@@ -2776,6 +3027,65 @@ def dns_sizing_memory_mib(timeout: float = 5.0) -> tuple[int | None, str | None]
 _CONTROL_FAILURE_POLICY = "retry"
 
 
+def postgres_synchronous_values(cfg: Any, instances: int) -> dict[str, Any]:
+    """PURE (#1261): the chart's ``postgresql.cnpg.synchronous`` block for the
+    operator's setting ``cfg`` (the heartbeat's ``desired_postgres_synchronous``,
+    ``{enabled, method, number, data_durability}``) on a cluster of
+    ``instances``. Anything not a dict, or with ``enabled`` false, renders the
+    chart's own defaults (asynchronous), so a control plane that never sets it
+    changes nothing.
+
+    The chart refuses to render ``number >= instances`` or a single instance,
+    and the instance count moves with the control-plane size (a demote, a
+    dead-node replace). A failed render here would roll the release back, so the
+    saved setting is CLAMPED to the live count instead: ``number`` is held to
+    ``instances - 1``, and below two instances the block renders off. It
+    returns to the saved value by itself when the cluster grows back.
+
+    ``instances`` is the size the cluster is moving to — the smaller of the
+    control-plane size and the Cluster's current count — never the count a
+    refused shrink left behind: CloudNativePG's webhook refuses
+    ``instances`` <= ``number``, so keying on the stale count kept the block
+    on forever and, with ``required``, every commit waited on a standby that
+    was gone."""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    method = cfg.get("method") if cfg.get("method") in ("any", "first") else "any"
+    durability = (
+        cfg.get("data_durability")
+        if cfg.get("data_durability") in ("required", "preferred")
+        else "required"
+    )
+    try:
+        number = max(1, int(cfg.get("number") or 1))
+    except (TypeError, ValueError):
+        number = 1
+    enabled = bool(cfg.get("enabled")) and instances >= 2
+    if enabled:
+        number = min(number, instances - 1)
+    return {
+        "enabled": enabled,
+        "method": method,
+        "number": number,
+        "dataDurability": durability,
+    }
+
+
+def _synchronous_override(cfg: Any, instances: int, current_doc: dict) -> dict[str, Any]:
+    """The ``cnpg.synchronous`` key for the owned overrides (#1261). Off is
+    rendered as ``{"enabled": False}`` only to switch off a block this
+    supervisor wrote earlier; otherwise it is left out, so an install that
+    never opted in keeps the exact values firstboot rendered (#1005)."""
+    vals = postgres_synchronous_values(cfg, instances)
+    if vals["enabled"]:
+        return {"synchronous": vals}
+    was_on = bool(
+        (((current_doc.get("postgresql") or {}).get("cnpg") or {}).get("synchronous") or {}).get(
+            "enabled"
+        )
+    )
+    return {"synchronous": {"enabled": False}} if was_on else {}
+
+
 def apply_control_plane_overrides(
     cp_size: int,
     control_plane_vip: str,
@@ -2784,6 +3094,8 @@ def apply_control_plane_overrides(
     mem_total_mib: int | None = None,
     cpu_count: int | None = None,
     cnpg_instances: int | None = None,
+    postgres_synchronous: dict[str, Any] | None = None,
+    cp_target: int | None = None,
 ) -> tuple[bool, str | None]:
     """Durably set the spatium-control overrides: api / frontend / worker
     replicas + CNPG instances + redis sentinel replicas = ``cp_size``,
@@ -2818,6 +3130,16 @@ def apply_control_plane_overrides(
     re-applies the Cluster on every upgrade and may not force the field the
     supervisor's patch wrote, so rendering ``cp_size`` there failed the
     upgrade, and the helm-controller's recovery uninstalled the release.
+
+    #1261 — ``cp_target`` is the size an accepted demote is taking the
+    control plane to, while its leavers are still counted in ``cp_size``; the
+    synchronous block is rendered for it, matching what
+    ``lower_cnpg_synchronous`` already wrote to the Cluster.
+
+    #1261 — ``postgres_synchronous`` (the operator's opt-in, see
+    ``postgres_synchronous_values``) renders ``postgresql.cnpg.synchronous``,
+    clamped to the CNPG instance count; ``None`` (an older control plane that
+    does not send it) renders the chart defaults, i.e. asynchronous.
 
     #285 Phase 6 — ``web_ui_allowed_cidrs`` (empty = open) also lands on the
     frontend as ``loadBalancerSourceRanges``, so the MetalLB VIP path is
@@ -2874,7 +3196,10 @@ def apply_control_plane_overrides(
             # #2156 — the pool per api pod shrinks as pods are added, so the
             # connections Postgres' limit is sized for are all it can be sent.
             | {"databasePool": api_db_pool(cp_size)}
-            | {"service": {"trafficDistribution": _NODE_LOCAL_API, "nodeLocal": True}},
+            | {"service": {"trafficDistribution": _NODE_LOCAL_API, "nodeLocal": True}}
+            # #4430 — the TLS sidecar the supervisors' heartbeats use; written
+            # with ``service`` and rendered by firstboot too (#1005).
+            | {"tlsListener": {"enabled": True}},
             "frontend": dict(scaled)
             | {
                 "controlPlaneVIP": vip,
@@ -2898,6 +3223,19 @@ def apply_control_plane_overrides(
                         "instances": cnpg_instances if cnpg_instances else cp_size,
                         "nodeLocalApiServer": {"enabled": True},
                     }
+                    | _synchronous_override(
+                        postgres_synchronous,
+                        # The size the cluster is MOVING TO, not the count a
+                        # refused shrink left behind (#1261): the smaller of
+                        # the two, so the block is lowered or off in the
+                        # values whichever of patch and render runs first.
+                        min(
+                            cp_size,
+                            cnpg_instances or cp_size,
+                            cp_target or cp_size,
+                        ),
+                        current_doc,
+                    )
                 },
                 sized.get("postgresql", {}),
             ),
@@ -2947,6 +3285,7 @@ def apply_metallb_overrides(
     bgp_enabled: bool = False,
     bgp_peers: list[dict] | None = None,
     bgp_advertisements: list[dict] | None = None,
+    hold_frrk8s_external: bool = False,
 ) -> tuple[bool, str | None]:
     """Durably set the MetalLB overrides (L2 pool + BGP mode) on the
     spatium-metallb HelmChartConfig (#272 / #566).
@@ -2964,13 +3303,24 @@ def apply_metallb_overrides(
     ``aggregation_length``) — translated here to the chart's camelCase
     BGPPeer/BGPAdvertisement CR field names (myASN/peerASN/peerAddress/
     peerPort/holdTime, ipAddressPools/communities/aggregationLength).
-    ``frrk8s.enabled`` is driven by the SAME ``bgp_enabled`` flag as
-    ``bgp.enabled`` — the chart's speaker/controller only wire up to
-    frr-k8s when frrk8s.enabled is true, and BGP peers/advertisements
-    are inert without it. ``speaker.frr.enabled`` is NEVER written here
-    — it stays the chart's baked ``false`` (mutually exclusive with
-    frrk8s.enabled; the chart's own template hard-``fail``s if both are
-    true).
+    ``frrk8s.external`` is driven by the SAME ``bgp_enabled`` flag as
+    ``bgp.enabled`` — it points the speaker at the chart's own ``frr-k8s``
+    dependency (and is that dependency's ``condition``, #2245), and BGP
+    peers/advertisements are inert without it. ``frrk8s.enabled`` (the
+    frr-k8s 0.0.21 vendored inside metallb) is written ``false`` in every
+    state: it cannot run the pinned frr-k8s and the chart refuses it.
+    ``speaker.frr.enabled`` is NEVER written here — it stays the chart's
+    baked ``false`` (mutually exclusive with frrk8s.external; the metallb
+    chart's own template hard-``fail``s if both are true).
+
+    ``hold_frrk8s_external`` (#5702): a switch to a release older than the
+    ``external`` key was accepted and the node has not rebooted yet. That
+    release's supervisor only writes ``frrk8s.enabled`` and cannot delete a
+    key, and its MetalLB chart refuses ``external: true`` in every
+    combination, so ``external`` is written ``false`` whatever ``bgp_enabled``
+    says. The VIP stops being announced from here until the reboot (the older
+    release's own supervisor turns BGP back on); the alternative is a
+    MetalLB that never installs on the old slot.
 
     Every key is written explicitly in both states (``enabled: false``,
     empty lists) because the write MERGES into the live document (#2024)
@@ -3004,7 +3354,10 @@ def apply_metallb_overrides(
         "metallb": {
             "enabled": bool(metallb_enabled),
             "ipPool": {"addresses": pool},
-            "frrk8s": {"enabled": bool(bgp_enabled)},
+            "frrk8s": {
+                "enabled": False,
+                "external": bool(bgp_enabled) and not hold_frrk8s_external,
+            },
             "bgp": {
                 "enabled": bool(bgp_enabled),
                 "peers": [_peer(p) for p in (bgp_peers or [])],
@@ -3128,6 +3481,152 @@ def daemonset_template_env(
             if (env or {}).get("name") == env_name and "value" in env:
                 return True, str(env.get("value") or ""), None
     return True, None, None
+
+
+_AGENT_KEY_ENV_SUFFIX = "_AGENT_KEY"
+
+
+def _literal_agent_key_envs(pod_spec: dict) -> list[str]:
+    """Names of the ``*_AGENT_KEY`` env entries of ``pod_spec`` that carry a
+    literal ``value`` (no ``valueFrom``). Names only: the value is never read
+    out, logged or stored."""
+    found: list[str] = []
+    for group in ("containers", "initContainers"):
+        for container in pod_spec.get(group) or []:
+            for env in (container or {}).get("env") or []:
+                if not isinstance(env, dict):
+                    continue
+                name = str(env.get("name") or "")
+                if (
+                    name.endswith(_AGENT_KEY_ENV_SUFFIX)
+                    and env.get("value")
+                    and "valueFrom" not in env
+                ):
+                    found.append(name)
+    return sorted(set(found))
+
+
+def _list_items(path: str) -> tuple[list[dict] | None, str | None]:
+    try:
+        status, body = _request("GET", path)
+    except (RuntimeError, OSError) as exc:
+        return None, str(exc)
+    if status != 200:
+        return None, f"kubeapi status {status} on {path}"
+    try:
+        doc = json.loads(body)
+    except (json.JSONDecodeError, ValueError):
+        return None, f"unparseable list from {path}"
+    items = doc.get("items") if isinstance(doc, dict) else None
+    return [i for i in (items or []) if isinstance(i, dict)], None
+
+
+def _owner(meta: dict, kind: str) -> str:
+    for ref in meta.get("ownerReferences") or []:
+        if (ref or {}).get("kind") == kind:
+            return str(ref.get("name") or "")
+    return ""
+
+
+def prune_literal_agent_key_history(
+    namespace: str = "spatium",
+) -> tuple[list[tuple[str, str, list[str]]], str | None]:
+    """Delete the rollout history that still carries an agent key as a literal.
+
+    Before the agent keys moved into Secrets, the api Deployment and the agent
+    DaemonSets set ``*_AGENT_KEY`` as a plain env ``value``. After the upgrade
+    the live template reads a ``secretKeyRef``, but the superseded ReplicaSets
+    (scaled to 0, kept as rollout history) and the DaemonSets' older
+    ControllerRevisions keep the old template, for ``revisionHistoryLimit``
+    upgrades. This removes those, in ``namespace`` only.
+
+    Never the object a workload is using: a ReplicaSet with replicas, or the
+    Deployment's current revision; a DaemonSet's highest-revision
+    ControllerRevision, or a StatefulSet's current / update revision. If the
+    current one still carries a literal the rollout has not finished, so it is
+    skipped and the next call tries again.
+
+    Returns ``([(kind, name, env_names)] deleted, error)``. One list per kind,
+    filtered here, deleted by name; nothing deleted on a fresh install."""
+    ns = quote(namespace)
+    rss, err = _list_items(f"/apis/apps/v1/namespaces/{ns}/replicasets")
+    if rss is None:
+        return [], err
+    deployments, err = _list_items(f"/apis/apps/v1/namespaces/{ns}/deployments")
+    if deployments is None:
+        return [], err
+    revisions, err = _list_items(f"/apis/apps/v1/namespaces/{ns}/controllerrevisions")
+    if revisions is None:
+        return [], err
+
+    dep_rev = {
+        (d.get("metadata") or {}).get("name"): ((d.get("metadata") or {}).get("annotations") or {})
+        .get("deployment.kubernetes.io/revision")
+        for d in deployments
+    }
+    victims: list[tuple[str, str, list[str]]] = []
+    for rs in rss:
+        meta = rs.get("metadata") or {}
+        envs = _literal_agent_key_envs(
+            ((rs.get("spec") or {}).get("template") or {}).get("spec") or {}
+        )
+        if not envs:
+            continue
+        in_use = (
+            int((rs.get("spec") or {}).get("replicas") or 0) > 0
+            or int((rs.get("status") or {}).get("replicas") or 0) > 0
+        )
+        owner = _owner(meta, "Deployment")
+        current = dep_rev.get(owner)
+        rev = (meta.get("annotations") or {}).get("deployment.kubernetes.io/revision")
+        if in_use or (current is not None and current == rev):
+            continue
+        victims.append(("replicaset", str(meta.get("name") or ""), envs))
+
+    ds_top: dict[str, int] = {}
+    for cr in revisions:
+        owner = _owner(cr.get("metadata") or {}, "DaemonSet")
+        if owner:
+            ds_top[owner] = max(ds_top.get(owner, 0), int(cr.get("revision") or 0))
+    sts_current: dict[str, set[str]] = {}
+    sts, err = _list_items(f"/apis/apps/v1/namespaces/{ns}/statefulsets")
+    if sts is None:
+        return [], err
+    for s in sts:
+        st = s.get("status") or {}
+        sts_current[str((s.get("metadata") or {}).get("name") or "")] = {
+            str(st.get("updateRevision") or ""),
+            str(st.get("currentRevision") or ""),
+        }
+    for cr in revisions:
+        meta = cr.get("metadata") or {}
+        pod_spec = ((((cr.get("data") or {}).get("spec") or {}).get("template") or {}).get("spec")) or {}
+        envs = _literal_agent_key_envs(pod_spec)
+        if not envs:
+            continue
+        name = str(meta.get("name") or "")
+        ds = _owner(meta, "DaemonSet")
+        st_owner = _owner(meta, "StatefulSet")
+        if ds and int(cr.get("revision") or 0) >= ds_top.get(ds, 0):
+            continue
+        if st_owner and name in sts_current.get(st_owner, set()):
+            continue
+        if not ds and not st_owner:
+            continue
+        victims.append(("controllerrevision", name, envs))
+
+    deleted: list[tuple[str, str, list[str]]] = []
+    for kind, name, envs in victims:
+        path = f"/apis/apps/v1/namespaces/{ns}/{kind}s/{quote(name)}"
+        try:
+            status, resp = _request("DELETE", path)
+        except (RuntimeError, OSError) as exc:
+            return deleted, str(exc)
+        if status in (200, 202, 404):
+            deleted.append((kind, name, envs))
+        else:
+            return deleted, f"kubeapi status {status} deleting {kind} {name}"
+    return deleted, None
 
 
 def count_nodes(timeout: float = 5.0) -> tuple[int, int, str | None]:
@@ -3708,6 +4207,209 @@ def ensure_cnpg_operator_spread() -> tuple[bool, str | None]:
     return False, f"kubeapi status {status}: {resp[:200]!r}"
 
 
+_UNCHANGED: Any = object()
+
+
+def _shrunk_synchronous(current_sync: Any, instances: int) -> Any:
+    """PURE (#1261): the merge-patch value for ``spec.postgresql.synchronous``
+    when the Cluster shrinks to ``instances``. ``None`` removes the block
+    (below two instances), ``{"number": n}`` lowers it, ``_UNCHANGED`` leaves
+    it (no block, or one the webhook already accepts)."""
+    if not isinstance(current_sync, dict) or not current_sync:
+        return _UNCHANGED
+    if instances < 2:
+        return None
+    try:
+        number = int(current_sync.get("number") or 1)
+    except (TypeError, ValueError):
+        number = 1
+    if number >= instances:
+        return {"number": instances - 1}
+    return _UNCHANGED
+
+
+def lower_cnpg_synchronous(
+    target: int,
+    *,
+    cluster_name: str = _CNPG_DEFAULT_CLUSTER,
+    namespace: str = "spatium",
+) -> tuple[bool, str | None]:
+    """Lower the Cluster's synchronous block for a control plane that is
+    shrinking to ``target`` members, as its OWN merge-patch (#1261).
+
+    ``patch_cnpg_instances`` lowers the block only in the patch that writes
+    the smaller ``instances``, and that patch comes after the leaving members
+    have gone: a demote's count drops when the leaver reports ``left``. In the
+    minutes between, the leavers' standbys no longer stream but CloudNativePG
+    still counts their pods ready, so the primary keeps ``synchronous_standby_names``
+    naming them and every commit waits (sign-in hangs, the heartbeat 503s) —
+    with ``preferred`` as well, whose fallback to asynchronous only follows
+    CNPG's own view of the standbys. The heartbeat therefore calls this as
+    soon as the backend names the target, before anything is drained or scaled.
+
+    Only the block changes (``instances`` is left, so the webhook's
+    ``number < instances`` always holds); no-op when there is no Cluster, no
+    block, a target not below the Cluster's current count, or a block that
+    already fits — so a repeat call writes nothing. Returns
+    ``(changed, error)``."""
+    if target < 1:
+        return False, "target < 1"
+    path = (
+        f"/apis/postgresql.cnpg.io/v1/namespaces/{quote(namespace)}"
+        f"/clusters/{quote(cluster_name)}"
+    )
+    try:
+        status, resp = _request("GET", path)
+    except (RuntimeError, OSError) as exc:
+        return False, str(exc)
+    if status == 404:
+        return False, None
+    if status != 200:
+        return False, f"kubeapi GET status {status}: {resp[:200]!r}"
+    try:
+        spec = json.loads(resp).get("spec", {}) or {}
+        current = spec.get("instances")
+        current_sync = (spec.get("postgresql") or {}).get("synchronous")
+    except (ValueError, TypeError, AttributeError):
+        return False, None
+    if not isinstance(current, int) or target >= current:
+        return False, None
+    sync_patch = _shrunk_synchronous(current_sync, target)
+    if sync_patch is _UNCHANGED:
+        return False, None
+    payload = json.dumps({"spec": {"postgresql": {"synchronous": sync_patch}}}).encode("utf-8")
+    try:
+        status, resp = _request(
+            "PATCH", path, body=payload, content_type="application/merge-patch+json"
+        )
+    except (RuntimeError, OSError) as exc:
+        return False, str(exc)
+    if status in (200, 201):
+        log.info(
+            "supervisor.k8s_api.cnpg_synchronous_lowered",
+            target=target,
+            number=None if sync_patch is None else sync_patch["number"],
+        )
+        return True, None
+    return False, f"kubeapi PATCH status {status}: {resp[:200]!r}"
+
+
+# #1261 — the lowering's retry within one heartbeat: the heartbeat that names
+# the target is the one that has to land it (once commits block, the next ones
+# 503 and the target never arrives again), so a transient failure (refused,
+# TLS, 5xx, the CNPG webhook not answering) is tried again after a backoff.
+_SYNC_LOWER_BACKOFF_S: tuple[float, ...] = (2.0, 4.0, 8.0)
+
+
+def _is_permanent_error(err: str) -> bool:
+    """A 4xx answer (a webhook refusal, RBAC, a bad request) is the same on
+    every try; only connection-level errors, 5xx, 408 and 429 are worth one."""
+    m = re.search(r"status (\d{3})", err)
+    if not m:
+        return False
+    code = int(m.group(1))
+    return 400 <= code < 500 and code not in (408, 429)
+
+
+def lower_cnpg_synchronous_with_retry(
+    target: int,
+    *,
+    sleep: Callable[[float], None] | None = None,
+    **kwargs: Any,
+) -> tuple[bool, str | None]:
+    """``lower_cnpg_synchronous``, retried on an error: up to
+    ``len(_SYNC_LOWER_BACKOFF_S) + 1`` tries over about 14 s plus the calls'
+    own time, then it gives up until the next heartbeat. A 4xx answer is not retried. Each failure is
+    logged once with its reason. ``(changed, error)`` of the last try."""
+    sleep = sleep or time.sleep
+    changed, err = lower_cnpg_synchronous(target, **kwargs)
+    for attempt, delay in enumerate(_SYNC_LOWER_BACKOFF_S, start=1):
+        if not err or _is_permanent_error(err):
+            break
+        log.warning(
+            "supervisor.k8s_api.cnpg_synchronous_lower_retry",
+            target=target,
+            attempt=attempt,
+            error=err,
+            retry_in_s=delay,
+        )
+        sleep(delay)
+        changed, err = lower_cnpg_synchronous(target, **kwargs)
+    return changed, err
+
+
+#: The label the read-write Service finds the primary's pod by, and its older
+#: name. CloudNativePG's operator writes both.
+_CNPG_INSTANCE_ROLE_LABELS = ("cnpg.io/instanceRole", "role")
+
+
+def cnpg_primary_must_move(
+    node_name: str,
+    *,
+    cluster_name: str = _CNPG_DEFAULT_CLUSTER,
+    namespace: str = "spatium",
+) -> str:
+    """Why ``node_name``, a member told to leave, must not stop its k3s yet: the
+    Postgres primary does not run on a node that stays (#5582). ``""`` when it
+    does, and when nothing has to move (no Cluster, one instance, or one that
+    never had a primary).
+
+    A node stays when it is neither this one nor cordoned: a demote cordons the
+    nodes it takes out before it tells any of them. The move is over when the
+    Cluster names one primary (``currentPrimary`` is ``targetPrimary``) and that
+    pod carries the primary's role label. The label is the operator's last step
+    and the ``-rw`` Service follows it, so an operator lost or held up before it
+    leaves a promoted primary that no client reaches. The other instances' health
+    is not asked.
+
+    Reads only (#1005). What cannot be read is a reason to wait too: the caller
+    bounds the wait (``heartbeat._LeavePrimaryGate``)."""
+    cluster_path = (
+        f"/apis/postgresql.cnpg.io/v1/namespaces/{quote(namespace)}"
+        f"/clusters/{quote(cluster_name)}"
+    )
+    pods = f"/api/v1/namespaces/{quote(namespace)}/pods"
+    try:
+        status, resp = _request("GET", cluster_path)
+        if status == 404:
+            return ""
+        if status != 200:
+            return f"the Cluster reads kubeapi status {status}"
+        cluster = json.loads(resp)
+        instances = (cluster.get("spec") or {}).get("instances")
+        cr_status = cluster.get("status") or {}
+        primary = str(cr_status.get("currentPrimary") or "")
+        target = str(cr_status.get("targetPrimary") or "")
+        if not isinstance(instances, int) or instances < 2 or not primary:
+            return ""
+        if primary != target:
+            return f"the primary is moving from {primary} to {target or 'no one yet'}"
+
+        status, resp = _request("GET", f"{pods}/{quote(primary)}")
+        if status != 200:
+            return f"the primary's pod {primary} reads kubeapi status {status}"
+        pod = json.loads(resp)
+        host = str((pod.get("spec") or {}).get("nodeName") or "")
+        if not host:
+            return f"the primary's pod {primary} has no node"
+        if host == node_name:
+            return f"the primary {primary} runs on this node"
+
+        status, resp = _request("GET", f"/api/v1/nodes/{quote(host)}")
+        if status != 200:
+            return f"the primary's node {host} reads kubeapi status {status}"
+        if (json.loads(resp).get("spec") or {}).get("unschedulable"):
+            return f"the primary {primary} runs on {host}, which is cordoned"
+    except (RuntimeError, OSError) as exc:
+        return f"the kubeapi does not answer: {exc}"
+    except (ValueError, AttributeError, TypeError):
+        return "the kubeapi gave an answer that cannot be read"
+    labels = (pod.get("metadata") or {}).get("labels") or {}
+    if "primary" not in (labels.get(name) for name in _CNPG_INSTANCE_ROLE_LABELS):
+        return f"{primary} does not carry the primary's role label yet"
+    return ""
+
+
 @dataclass
 class CnpgScale:
     """What one ``patch_cnpg_instances`` call did. ``changed`` is any PATCH
@@ -3857,13 +4559,14 @@ def patch_cnpg_instances(
         current_affinity = spec.get("affinity", {}) or {}
         current_aa = current_affinity.get("podAntiAffinityType")
         current_enabled = current_affinity.get("enablePodAntiAffinity")
+        current_sync = (spec.get("postgresql") or {}).get("synchronous")
         cr_status = doc.get("status") or {}
         ready_raw = cr_status.get("readyInstances")
         reported_raw = cr_status.get("instances")
         ready = int(ready_raw) if ready_raw is not None else None
         reported = int(reported_raw) if reported_raw is not None else None
     except (ValueError, TypeError, AttributeError):
-        current = current_aa = current_enabled = None
+        current = current_aa = current_enabled = current_sync = None
     size_change = current != instances
     affinity_change = not (current_aa == pod_anti_affinity_type and current_enabled is True)
     deferred = ""
@@ -3889,6 +4592,17 @@ def patch_cnpg_instances(
     }
     if not deferred:
         spec_patch["instances"] = instances
+        if size_change and isinstance(current, int) and instances < current:
+            # #1261 — CloudNativePG's webhook refuses a Cluster whose
+            # ``synchronous.number`` is not below ``instances``, so a shrink
+            # that leaves the block as it was is refused for good (and with
+            # ``required`` every commit then waits on a standby that is gone).
+            # Lower it in the SAME patch: removed at one instance, held to
+            # ``instances - 1`` otherwise. The chart renders the same
+            # clamp (``postgres_synchronous_values``) afterwards.
+            sync_patch = _shrunk_synchronous(current_sync, instances)
+            if sync_patch is not _UNCHANGED:
+                spec_patch["postgresql"] = {"synchronous": sync_patch}
     payload = json.dumps({"spec": spec_patch}).encode("utf-8")
     try:
         status, resp = _request(
@@ -3920,6 +4634,10 @@ __all__ = [
     "delete_helmchart",
     "delete_node",
     "get_config",
+    "current_token",
+    "lower_cnpg_synchronous",
+    "lower_cnpg_synchronous_with_retry",
+    "rotated_token_after_401",
     "patch_cnpg_instances",
     "patch_node_labels",
     "list_pods",

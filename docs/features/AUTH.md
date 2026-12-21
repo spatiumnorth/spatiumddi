@@ -115,6 +115,26 @@ unknown name, whose time also includes the round trips to the providers.
     revoked with the rest) or waits and is refused. A force-logout from the
     session viewer follows a row that was rotated after the list was
     fetched to its live successor, and revokes that.
+- **A password change or an admin reset revokes sessions, not API tokens**
+  (#1359). API tokens are long-lived credentials separate from the password,
+  so a self-service change (`POST /auth/change-password`) and an admin reset
+  (`POST /users/{id}/reset-password`) leave them live: an operator cleaning
+  up after a compromise must revoke them too, or access is not cut off. Both
+  responses report `api_token_count`, the account's live tokens (active and
+  unexpired), which the UI shows after the action. Passing
+  `revoke_api_tokens: true` on either request revokes them in the same
+  transaction (`api_tokens_revoked` in the response and the audit row, and
+  one `api_token` audit row per token); it is off by default because
+  revoking silently would break automation that runs on them. To revoke
+  without changing a password, `POST /api-tokens/revoke-all` revokes the
+  caller's own tokens and a superadmin's `POST /users/{id}/revoke-api-tokens`
+  revokes a user's; the account stays active, and the Users page has a
+  "Revoke all API tokens" button. Linking an external account to its
+  provider (`POST /users/{id}/link-provider`) follows the same rule: it ends
+  the sessions, reports `api_token_count`, and takes the same opt-in
+  `revoke_api_tokens`. `GET /users` carries `api_token_count` per
+  user, as does the `list_users` copilot tool. No copilot tool revokes: that
+  is a broad-blast-radius credential write. `backend/app/services/api_token_revocation.py`.
 - `admin` / `admin` is seeded on first start with `force_password_change=True`.
   Reset the password from the CLI with the one-liner in the README.
 
@@ -414,7 +434,8 @@ it; the link also revokes every session the account holds. Deleting a
 provider clears its accounts' identifiers as well as their provider, so a
 new provider of the same type issuing the same `sub` / DN never adopts one
 — they wait for an administrator's link. Deleting a provider also revokes
-those accounts' sessions, and is refused (`409`) for the administrator whose
+those accounts' sessions, takes the same opt-in `revoke_api_tokens` (query
+parameter) for their API tokens, which otherwise keep working (the `204` carries `X-API-Tokens-Revoked` / `X-API-Tokens-Live` headers), and is refused (`409`) for the administrator whose
 own account signs in through it. A local account cannot be linked: it has a password, and linking it
 would hand it to whoever holds the same username at the provider. The
 upgrade attributes existing accounts where it can prove the provider (a
@@ -879,6 +900,57 @@ list without leaking entropy to an observer.
 The raw value is returned exactly once from `POST /api/v1/api-tokens`
 and never again — losing it means creating a new token.
 
+### Scheduled rotation of tokens and webhook secrets (issue #4738)
+
+Every API token and every webhook subscription can carry a **rotation
+policy**: rotate every *N* days (1-3650), with an **overlap window** of 1-90
+days (default 7). Rotation is **off** until you set one (Administration →
+API Tokens / Webhooks → Rotation). The rule throughout is that a rotation
+never strands a consumer: the old value keeps working through the overlap
+while the new one is handed over.
+
+**API tokens.** When a token's age reaches `rotation_days`, a Celery beat
+sweep (every 5 minutes, skipped during maintenance mode, idempotent, rows
+claimed `FOR UPDATE SKIP LOCKED`) issues a successor with the same owner,
+scopes, resource grants and policy, and moves the old token's `expires_at`
+to the end of the overlap. Both authenticate until then, then the old one
+lapses through the normal expiry check. A scheduled rotation has nobody to
+hand the new value to, so it is held Fernet-encrypted on the old token and
+the owner collects it **once** (`POST /api-tokens/{id}/successor/reveal`,
+needs the owner's step-up). An uncollected value is wiped when the old token
+expires. The token list shows `successor_pickup_pending`, and the
+`secret_expiring` alert keeps firing for a rotated token until its successor
+is collected. **Rotate now** (`POST /api-tokens/{id}/rotate`, step-up)
+returns the successor immediately. The policy is `PUT
+/api-tokens/{id}/rotation-policy`.
+
+**Webhook signing secrets.** A rotation moves the current secret to
+`previous_secret_encrypted` for the overlap. While it is open, every delivery
+carries `X-SpatiumDDI-Signature` signed with the **old** secret (so a receiver
+that has not switched keeps verifying) and `X-SpatiumDDI-Signature-Next`
+signed with the **new** one. A receiver accepts a delivery when either header
+verifies against a secret it holds. When the window closes the sweep drops the
+old secret, `X-SpatiumDDI-Signature` carries the new signature, and `-Next`
+disappears. A scheduled rotation flags `secret_reveal_pending`; the new secret
+is read once with `POST /webhooks/{id}/secret/reveal`, and a `secret_expiring`
+alert fires while it is uncollected as the overlap runs out. **Rotate now** is
+`POST /webhooks/{id}/rotate-secret`; the policy is `PUT
+/webhooks/{id}/rotation-policy`. A subscription with no secret, or a disabled
+one, is not rotated by schedule.
+
+Every step is audited (`rotate`, `reveal`, policy `update`; the sweep writes
+as the system actor) with prefixes, ids and dates only, never a secret value.
+The Copilot's `find_rotation_policies` tool lists the policies, with no
+secret material.
+
+**Agent pre-shared keys are not rotated yet.** An agent learns a PSK out of
+band (an env var or the appliance's key flow) and uses it only to bootstrap a
+JWT. There is no authenticated channel today through which the control plane
+could give a running agent a new PSK, so a rotation could only strand agents
+that restart before an operator redeploys the new key. Until that channel
+exists, rotate a PSK by hand: set the new key on the control plane and
+redeploy the agents.
+
 ### Device enrolment QR code (issue #906)
 
 The only way to get a token onto a phone used to be typing or pasting
@@ -981,6 +1053,34 @@ operators have to opt into long-lived bearers. The backend accepts
 both `expires_in_days` (UX-friendly) and `expires_at` (ISO timestamp,
 for automation). Expired tokens 401 with a distinct detail message
 so clients can detect "refresh me" vs "reconfigure me".
+
+## Tenants and tenant users (#4263)
+
+A managed-service provider runs one console for several customers. A **tenant** is the
+boundary: it owns IP spaces, and each customer's users sign in to the same console and
+work only in their own.
+
+1. **Features & Integrations → Features → Tenants** (sidebar footer) turns on the management page (it is also on
+   wherever a tenant already exists). Administration → Tenants then creates tenants and
+   puts IP spaces into them. A space belongs to at most one tenant and takes its blocks,
+   subnets and addresses with it, so moving a block between spaces moves its tenant too.
+2. **Bind a group.** In Administration → Groups, pick the group's tenant (superadmin
+   only). Its members become tenant users, and the roles the group carries apply *inside*
+   the tenant: an `IPAM Editor` edits that tenant's IPAM and sees nothing else. A group
+   with a `*` / `*` role cannot be bound.
+3. **Pin a token** (optional): an API token created with a `tenant_id` sees that tenant
+   only; for a tenant user it can only narrow, never widen.
+
+Group names, like IP space names, are unique per tenant, so two customers can both have
+an `Admins` group and a `Corporate` space. Names outside any tenant stay unique install
+wide.
+
+A tenant user sees the IPAM surface (and the console hides navigation they have no use
+for); every route that has not been made tenant-aware answers `403`. See
+[PERMISSIONS.md](../PERMISSIONS.md#tenant-users-4263) for how tenant and role combine and
+what is deliberately out of scope in phase 1: DNS zones and records, DHCP scopes and leases,
+audit history, alerts, dashboards and reports per tenant, a Tenant Admin role, per-tenant
+quotas and webhooks, and rules for server groups shared between tenants.
 
 ## Open items
 

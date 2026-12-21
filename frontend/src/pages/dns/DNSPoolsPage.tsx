@@ -297,7 +297,7 @@ function PoolRow({
             type="button"
             onClick={onCheckNow}
             className="rounded p-1 text-muted-foreground hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
-            title="Check now"
+            title="Queues a health check of this pool's members at the next dispatcher tick, instead of waiting for the interval."
             aria-label="Check now"
             {...gate}
           >

@@ -88,6 +88,14 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            # #1261 — this node's address: k8s_api sends its calls to this
+            # node's own apiserver (HOST_IP:6443), not through the
+            # ``kubernetes`` Service, which also balances onto control-plane
+            # members that are leaving and tearing k3s down.
+            - name: HOST_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
             # No SPATIUM_INSECURE_SKIP_TLS_VERIFY (#1219). This used to set
             # it unconditionally, calling the result trust-on-first-use; it
             # was no verification at all, and the heartbeat response carries
@@ -127,6 +135,12 @@ spec:
             # runner does, via the release-state trigger plane).
             - name: nftables-conf
               mountPath: /etc/nftables-host.conf
+              readOnly: true
+            # #5534 — the host's /etc/nftables.d, read-only, so the supervisor
+            # can see that spatium-role.nft was deleted by hand and re-fire
+            # the firewall trigger. Never written from here.
+            - name: nftables-dropins
+              mountPath: /etc/nftables-host.d
               readOnly: true
             # Issue #386 Part C — host slot-upgrade.log, read-only, so the
             # heartbeat can ship a tail to the Fleet drilldown for full
@@ -199,6 +213,10 @@ spec:
             # created there; the marker reader tolerates an empty/absent
             # file by reporting None.
             type: FileOrCreate
+        - name: nftables-dropins
+          hostPath:
+            path: {{ .Values.supervisor.hostMounts.nftablesDropIns }}
+            type: DirectoryOrCreate
         # Issue #402 — host root filesystem, read-only, for the disk panel's
         # root-slot usage. statvfs("/host-root") reports the active root
         # partition; /var + ESP come from the binds above.

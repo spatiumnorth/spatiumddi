@@ -67,8 +67,10 @@ import secrets
 import shlex
 import shutil
 import subprocess
+import threading
 import time
 from collections.abc import Collection
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -551,6 +553,14 @@ _BLOCKING_TYPES = frozenset({"NxDomain", "AnyAddress", "CustomAddress"})
 # EVERY call, which is what made a 16k-entry list take ~30 minutes.
 _BLOCKING_IMPORT_CHUNK = 5000
 
+# Concurrent ``{kind}/delete`` calls in flight while removing stale names
+# (#5602). The API takes one ``domain`` per delete (no bulk form). Measured on
+# Technitium 15.6.2: most of the serial cost was a new HTTP client per call
+# (10k names 91 s -> 10 s with one shared client alone). The daemon largely
+# serialises deletes itself, so more workers add little: 200k names took 172 s
+# with 4 workers and 257 s with 16. Four keeps most of the gain.
+_BLOCKING_DELETE_WORKERS = 4
+
 # Neutral block_mode → Technitium blocking type. ``sinkhole`` / ``redirect``
 # both answer with an operator-chosen address, which is CustomAddress;
 # ``passthru`` is not a blocking mode at all (it is an exception, handled
@@ -640,6 +650,12 @@ class _ZoneNotOwned(Exception):
 def _is_zone_exists(message: Any) -> bool:
     """True for ``Zone already exists: <zone>`` (zone create on an existing zone)."""
     return _norm_error(message).startswith("zone already exists:")
+
+
+def _is_no_such_zone(message: Any) -> bool:
+    """True for the daemon's answer to a zone it does not hold."""
+    text = _norm_error(message)
+    return "no such zone" in text or "does not exist" in text
 
 
 def _qualified_name(zone_name: str, name: str) -> str:
@@ -2838,6 +2854,41 @@ class TechnitiumDriver(DriverBase):
             served = self._read_served_serials([bare]).get(bare)
         return served
 
+    def released_foreign_zones(self) -> list[str]:
+        """Refused zones (#1775) whose hand-made copy is gone from the daemon (#5460).
+
+        The refusal tells the operator to delete the zone in the Technitium
+        console, and that changes nothing in the bundle, so no re-apply would
+        follow. The sync loop asks here between polls and re-applies when this
+        is non-empty. An unreadable daemon returns an empty list: nothing is
+        retried on a guess.
+        """
+        if not self._disowned_zones:
+            return []
+        token = self._get_api_token()
+        if token is None:
+            return []
+        gone: list[str] = []
+        for bare in sorted(self._disowned_zones):
+            try:
+                body = self._call(
+                    token, "GET", "zones/records/get", {"domain": bare, "zone": bare}
+                ).json()
+            except (httpx.HTTPError, ValueError, RuntimeError) as exc:
+                log.warning("technitium_foreign_zone_unreadable", zone=bare, error=str(exc))
+                continue
+            if body.get("status") == "ok":
+                # ``zone=`` resolves to the nearest enclosing zone when the
+                # one asked for is gone (see ``_read_served_serials``).
+                response = body.get("response") or {}
+                resolved = str((response.get("zone") or {}).get("name") or bare)
+                if resolved.strip(".").lower() == bare:
+                    continue
+            elif not _is_no_such_zone(body.get("errorMessage")):
+                continue
+            gone.append(bare)
+        return gone
+
     def _read_served_serials(self, names: list[str]) -> dict[str, int]:
         token = self._get_api_token()
         if token is None:
@@ -3692,11 +3743,17 @@ class TechnitiumDriver(DriverBase):
 
     # ── Blocklists (issue #744) ─────────────────────────────────────────
 
+    _shared_client: httpx.Client | None = None
+    # Serialises ``_reprovision_token``: with concurrent deletes (#5602) every
+    # worker can hit ``invalid-token`` at once, and the read-compare-mint
+    # sequence must run one at a time or each would mint its own token.
+    _token_lock = threading.Lock()
+
     def _apply_blocking(self, token: str, blocking: dict[str, Any]) -> None:
         """Converge Technitium's blocked / allowed domain sets.
 
-        Read with ``{kind}/export``, written with ``{kind}/flush`` +
-        ``{kind}/import`` (#1425).
+        Read with ``{kind}/export``, written with ``{kind}/import`` and
+        ``{kind}/delete`` (#1425, #5597).
 
         ``export`` returns the set as a flat list, one name per line. That
         is the read model ``blocked/list`` cannot be: ``list`` is a
@@ -3706,13 +3763,19 @@ class TechnitiumDriver(DriverBase):
         is left alone — no rewrite, no window without blocking — which is
         every structural apply that did not touch a blocklist.
 
-        A set that differs is flushed and re-imported rather than diffed
-        entry by entry: ``delete`` also rewrites the zone file per call,
-        so a large diff would cost what the old per-domain ``add`` did.
-        ``import`` takes a comma-separated list and saves once per call;
-        a 16k-entry list that took ~30 minutes through ``add`` now takes
-        a handful of calls. An unreadable live set (an error answer) is
-        treated as different, so it is rewritten rather than trusted.
+        A set that differs is diffed against the live one: the new names
+        go in first (``import`` takes a comma-separated list and saves once
+        per call, so a 16k-entry list is a handful of calls, not ~30
+        minutes of ``add``), then the stale ones are removed with
+        ``delete``, a few at a time over one HTTP client (#5602; Technitium has no
+        bulk delete). The set is never flushed: that emptied it for the whole
+        import, so blocked names resolved until the last chunk landed
+        (#5597). A removal is one call per name, which is the price of never
+        opening a window; serially a new client per call cost ~9 ms a name, so the
+        deletes share one client (#5602).
+        A failed import skips the removals, so a partial apply never leaves
+        the set smaller than before. An unreadable live set (an error
+        answer) is imported over, not trusted, and nothing is deleted.
         """
         if not blocking:
             return
@@ -3758,22 +3821,21 @@ class TechnitiumDriver(DriverBase):
             if live is not None and live == set(desired):
                 unchanged.append(kind)
                 continue
-            flushed = self._call(token, "POST", f"{kind}/flush", {}).json()
-            if flushed.get("status") != "ok":
-                log.error(
-                    f"technitium_{kind}_flush_failed",
-                    error=flushed.get("errorMessage"),
-                )
-                self._note_apply_failure(
-                    f"blocking {kind} flush: {flushed.get('errorMessage')}"
-                )
-                continue
-            for start in range(0, len(desired), _BLOCKING_IMPORT_CHUNK):
-                chunk = desired[start : start + _BLOCKING_IMPORT_CHUNK]
+            # Additions first, then removals: the live set is never emptied,
+            # so a name that stays blocked is blocked throughout (#5597).
+            # An unreadable live set (None) is treated as empty for the
+            # diff: import is idempotent, and nothing is deleted blind.
+            live_set = live or set()
+            to_add = [d for d in desired if d not in live_set]
+            to_remove = sorted(live_set - set(desired))
+            import_failed = False
+            for start in range(0, len(to_add), _BLOCKING_IMPORT_CHUNK):
+                chunk = to_add[start : start + _BLOCKING_IMPORT_CHUNK]
                 imported = self._call(
                     token, "POST", f"{kind}/import", {f"{kind}Zones": ",".join(chunk)}
                 ).json()
                 if imported.get("status") != "ok":
+                    import_failed = True
                     log.error(
                         f"technitium_{kind}_import_failed",
                         first=chunk[0],
@@ -3784,6 +3846,28 @@ class TechnitiumDriver(DriverBase):
                         f"blocking {kind} import ({len(chunk)} from {chunk[0]}): "
                         f"{imported.get('errorMessage')}"
                     )
+            if import_failed:
+                # Leave the stale names in place; the next apply re-diffs.
+                continue
+            failed_deletes: list[str] = []
+            first_delete_error = ""
+            for name, deleted in self._delete_domains(token, kind, to_remove):
+                if deleted.get("status") != "ok":
+                    log.error(
+                        f"technitium_{kind}_delete_failed",
+                        domain=name,
+                        error=deleted.get("errorMessage"),
+                    )
+                    if not failed_deletes:
+                        first_delete_error = str(deleted.get("errorMessage"))
+                    failed_deletes.append(name)
+            if failed_deletes:
+                # One entry however many names failed: a daemon refusing every
+                # delete of a 16k feed must not put 16k strings in the report.
+                self._note_apply_failure(
+                    f"blocking {kind} delete ({len(failed_deletes)} of "
+                    f"{len(to_remove)}, first {failed_deletes[0]}): {first_delete_error}"
+                )
         log.info(
             "technitium_blocking_applied",
             enabled=bool(blocking.get("enabled")),
@@ -3792,6 +3876,40 @@ class TechnitiumDriver(DriverBase):
             allowed=len(blocking.get("allowed") or []),
             unchanged=unchanged,
         )
+
+    def _delete_domains(
+        self, token: str, kind: str, names: list[str]
+    ) -> list[tuple[str, dict[str, Any]]]:
+        """``{kind}/delete`` every name, ``_BLOCKING_DELETE_WORKERS`` at a time.
+
+        Results come back in ``names`` order, so the failure note's "first"
+        name is deterministic. All calls share one HTTP client (a pool of
+        keep-alive connections instead of a new connection per name). A
+        transport error or an auth failure raises, as the serial loop did,
+        and abandons the names not yet started.
+        """
+        if not names:
+            return []
+        path = f"{kind}/delete"
+        with httpx.Client(
+            timeout=_API_TIMEOUT,
+            limits=httpx.Limits(max_connections=_BLOCKING_DELETE_WORKERS),
+        ) as client:
+            self._shared_client = client
+            try:
+                with ThreadPoolExecutor(max_workers=_BLOCKING_DELETE_WORKERS) as pool:
+                    futures = [
+                        pool.submit(self._call, token, "POST", path, {"domain": n})
+                        for n in names
+                    ]
+                    try:
+                        return [(n, f.result().json()) for n, f in zip(names, futures)]
+                    except Exception:
+                        for f in futures:
+                            f.cancel()
+                        raise
+            finally:
+                self._shared_client = None
 
     def _export_domains(self, token: str, kind: str) -> set[str] | None:
         """The live blocked / allowed set as a flat set, or None if unreadable.
@@ -5796,11 +5914,24 @@ class TechnitiumDriver(DriverBase):
     def _request(
         self, token: str, method: str, path: str, params: dict[str, Any]
     ) -> httpx.Response:
+        shared = self._shared_client
+        if shared is not None:
+            return self._send(shared, token, method, path, params)
         with httpx.Client(timeout=_API_TIMEOUT) as client:
-            headers = self._auth_header(token)
-            if method == "GET":
-                return client.get(f"{_API_BASE}/{path}", params=params, headers=headers)
-            return client.post(f"{_API_BASE}/{path}", data=params, headers=headers)
+            return self._send(client, token, method, path, params)
+
+    def _send(
+        self,
+        client: httpx.Client,
+        token: str,
+        method: str,
+        path: str,
+        params: dict[str, Any],
+    ) -> httpx.Response:
+        headers = self._auth_header(token)
+        if method == "GET":
+            return client.get(f"{_API_BASE}/{path}", params=params, headers=headers)
+        return client.post(f"{_API_BASE}/{path}", data=params, headers=headers)
 
     @staticmethod
     def _is_invalid_token(resp: httpx.Response) -> bool:
@@ -5818,15 +5949,16 @@ class TechnitiumDriver(DriverBase):
         its own replacement and orphan the rest server-side
         (``createToken`` is not idempotent on ``tokenName``).
         """
-        path = self._api_token_path()
-        try:
-            current = path.read_text().strip() if path.exists() else None
-        except OSError:
-            current = None
-        if current is not None and current != stale:
-            return current
-        path.unlink(missing_ok=True)
-        return self._create_api_token()
+        with self._token_lock:
+            path = self._api_token_path()
+            try:
+                current = path.read_text().strip() if path.exists() else None
+            except OSError:
+                current = None
+            if current is not None and current != stale:
+                return current
+            path.unlink(missing_ok=True)
+            return self._create_api_token()
 
     @staticmethod
     def _auth_header(token: str) -> dict[str, str]:

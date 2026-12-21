@@ -61,7 +61,13 @@ export default function IconPickerModal({
   // Index 0 is the Automatic choice; icons follow.
   const total = shown.length + 1;
 
-  useEffect(() => setActive(0), [query]);
+  // While searching, the highlight rests on the first match (not on
+  // Automatic) so Enter picks what is on screen (#5698).
+  useEffect(
+    () => setActive(searching && shown.length > 0 ? 1 : 0),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [query, shown.length],
+  );
   useEffect(() => {
     listRef.current
       ?.querySelector<HTMLElement>(`[id="${uid}-${active}"]`)
@@ -87,6 +93,12 @@ export default function IconPickerModal({
         return move(active <= COLUMNS ? 0 : active - COLUMNS);
       case "Enter":
         e.preventDefault();
+        if (searching && active === 0) {
+          // Never fall back to Automatic from a search: pick the first
+          // match, or do nothing when there is none (#5698).
+          if (shown.length > 0) choose(1);
+          return;
+        }
         return choose(active);
     }
   }

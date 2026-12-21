@@ -127,17 +127,20 @@ export async function mergeMapsIntoDiff(
     else diff[f] = merged;
   }
   for (const f of sets) {
-    const fresh = stored[f];
-    if (!Array.isArray(fresh)) {
-      // Another client switched the list back to inherited while this dialog
-      // was open: the zones picked here would land on a row that now takes
-      // them from its parent, so say so rather than write them.
+    // A row with DNS settings of its own can still store a null list (a
+    // subnet plan's apply, a PUT binding only a primary zone), which is an
+    // empty list. Only the inherit flag says another client switched the row
+    // back to inherited while this dialog was open (#5693).
+    if (stored.dns_inherit_settings === true) {
+      // The zones picked here would land on a row that now takes them from
+      // its parent, so say so rather than write them.
       throw new StaleInheritError(f);
     }
+    const fresh = Array.isArray(stored[f]) ? (stored[f] as string[]) : [];
     const merged = mergeMemberList(
       wasRow[f] as string[],
       mineRow[f] as string[],
-      fresh as string[],
+      fresh,
     );
     if (same(merged, fresh)) delete diff[f];
     else diff[f] = merged;

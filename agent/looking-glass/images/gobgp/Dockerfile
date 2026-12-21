@@ -48,7 +48,7 @@ RUN python3 -m pip install --prefix=/install --no-cache-dir --break-system-packa
 # Stated in the PAST tense on purpose: Dependabot bumps the ``FROM`` line but
 # cannot touch this comment, so any wording that names the CURRENT pin goes
 # stale on the very next bump — which is exactly what happened at 1.26.6.
-FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine AS gobgp-build
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS gobgp-build
 ARG GOBGP_VERSION
 ARG TARGETOS
 ARG TARGETARCH
@@ -90,12 +90,14 @@ RUN git clone --depth 1 --branch "v${GOBGP_VERSION}" https://github.com/osrg/gob
 # raised past upstream's pin below — a strict upgrade, per the rule above.
 # Raised again (#3680): x/net 0.60.0 carries CVE-2026-78661 (HIGH,
 # x/net/html DoS), fixed in 0.62.0.
+# Raised again (#5746): x/net 0.62.0 carries CVE-2026-97044 and
+# CVE-2026-97047 (HIGH), fixed in 0.64.0.
 # Drop the line once upstream's go.mod reaches it.
 #
 # Dependabot does not see these: they are `go get` arguments in a Dockerfile,
 # not a tracked manifest, which is why they live in versions.json's orbit and
 # why `make trivy IMAGE=looking-glass` is what surfaces the next one.
-RUN go get golang.org/x/net@v0.62.0 && go mod tidy
+RUN go get golang.org/x/net@v0.64.0 && go mod tidy
 ENV CGO_ENABLED=0
 RUN GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH}" \
       go build -trimpath -ldflags="-s -w" -o /out/gobgpd ./cmd/gobgpd \

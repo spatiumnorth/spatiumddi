@@ -99,3 +99,28 @@ describe("Settings controls have accessible names (#2952)", () => {
     expect(unnamed).toEqual([]);
   }, 120_000);
 });
+
+describe("Settings section list marks the shown section (#5655)", () => {
+  it("sets aria-current on exactly the active entry", async () => {
+    const { container } = render(
+      <QueryClientProvider
+        client={
+          new QueryClient({ defaultOptions: { queries: { retry: false } } })
+        }
+      >
+        <SettingsPage />
+      </QueryClientProvider>,
+    );
+    await screen.findByDisplayValue("SpatiumDDI");
+    const nav = container.querySelector("nav") as HTMLElement;
+    const cur = () => nav.querySelectorAll('[aria-current="page"]');
+    expect(cur()).toHaveLength(1);
+    const first = cur()[0];
+    const other = within(nav)
+      .getAllByRole("button")
+      .find((b) => b !== first)!;
+    fireEvent.click(other);
+    expect(cur()).toHaveLength(1);
+    expect(cur()[0]).toBe(other);
+  });
+});

@@ -10,8 +10,9 @@ type CreatePoolModalProps = {
   pool?: DHCPPool;
   scope: DHCPScope;
   /** #4489 — a suggested range to seed the form with. On an edit it replaces
-   *  the stored range, so saving resizes; nothing is applied until Save. */
-  prefill?: { start_ip: string; end_ip: string };
+   *  the stored end(s) it names, so saving resizes; an end it leaves out
+   *  stays the freshly read pool's. Nothing is applied until Save. */
+  prefill?: { start_ip?: string; end_ip?: string };
   onClose: () => void;
 };
 

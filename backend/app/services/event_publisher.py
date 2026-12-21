@@ -41,6 +41,7 @@ import structlog
 from sqlalchemy import event, select
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.util import identity_key as sa_identity_key
 
 from app.models.alerts import AlertEvent, AlertRule
 from app.models.audit import AuditLog
@@ -463,6 +464,23 @@ async def _publish_outbox_rows(snapshots: list[dict[str, Any]]) -> None:
 # ── Listener wiring ────────────────────────────────────────────────────────
 
 
+def _loaded_rule(session: Any, rule_id: uuid.UUID) -> AlertRule | None:
+    """The rule if this session already holds it (no IO).
+
+    A rule deleted in the same transaction as its alerts' resolve is gone by
+    the time :func:`_enrich_alert_payloads` looks it up (#5822).
+    """
+    rule = session.identity_map.get(sa_identity_key(AlertRule, rule_id))
+    return rule if isinstance(rule, AlertRule) else None
+
+
+def _name_rule(session: Any, payload: dict[str, Any]) -> None:
+    rule = _loaded_rule(session, uuid.UUID(payload["rule_id"]))
+    if rule is not None:
+        payload["rule_name"] = rule.name
+        payload["rule_type"] = rule.rule_type
+
+
 def _collect_alert_snapshots(session: Any, snapshots: list[dict[str, Any]]) -> None:
     """Queue ``alert.fired`` for inserted events, ``alert.resolved`` for
     events whose ``resolved_at`` just went from NULL to a timestamp."""
@@ -480,12 +498,9 @@ def _collect_alert_snapshots(session: Any, snapshots: list[dict[str, Any]]) -> N
         hist = sa_inspect(obj).attrs.resolved_at.history
         if not hist.added or any(old is not None for old in hist.deleted):
             continue
-        snapshots.append(
-            {
-                "event_type": ALERT_RESOLVED,
-                "payload": _serialize_alert(obj, ALERT_RESOLVED, resolved_at=obj.resolved_at),
-            }
-        )
+        payload = _serialize_alert(obj, ALERT_RESOLVED, resolved_at=obj.resolved_at)
+        _name_rule(session, payload)
+        snapshots.append({"event_type": ALERT_RESOLVED, "payload": payload})
 
 
 def _register_session_listener() -> None:

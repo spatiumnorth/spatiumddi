@@ -313,13 +313,66 @@ def policy_set_from_orm(policies: list[FirewallPolicy], aliases: list[FirewallAl
 # is cached — an unseeded DB renders from the in-code builtins UNcached so a
 # fresh seed (or a 3c edit after reset_policy_cache) is picked up at once.
 _CACHE_TTL = 5.0
-_shared_cache: dict[str, Any] = {"at": -1e9, "ps": None}
+_shared_cache: dict[str, Any] = {"at": -1e9, "ps": None, "gen": None}
+
+# Cross-replica invalidation (#5483): ``reset_policy_cache`` only clears the
+# replica that served the write, so a write also bumps this Redis counter and a
+# cache hit is honoured only while the counter still matches the one the
+# snapshot was built under. Best-effort — with Redis down the TTL alone governs.
+_GEN_KEY = "spatium:firewall:policy_gen"
+_GEN_TIMEOUT = 0.5
+
+
+async def _policy_generation() -> str | None:
+    """The current counter, ``""`` if never bumped, ``None`` if Redis can't say.
+
+    Read on every heartbeat render, so it rides the process's pooled client
+    (#3693: a fresh client per call pays a TCP connect + handshake each time)
+    under the same kwargs as the health probes, which keeps the single shared
+    slot from thrashing. ``wait_for`` is the hard bound: a dead Sentinel set
+    would otherwise cost one connect timeout per sentinel.
+    """
+    try:
+        import asyncio
+
+        from app.config import settings
+        from app.core.redis_client import shared_async_redis
+
+        client = shared_async_redis(settings.redis_url, socket_connect_timeout=2, socket_timeout=2)
+        val = await asyncio.wait_for(client.get(_GEN_KEY), timeout=_GEN_TIMEOUT)
+        return "" if val is None else str(val)
+    except Exception:  # noqa: BLE001 — advisory; fall back to the TTL
+        return None
+
+
+async def bump_policy_generation() -> None:
+    """Tell every API replica its cached snapshot is stale (best-effort)."""
+    client = None
+    try:
+        from app.config import settings
+        from app.core.redis_client import make_async_redis
+
+        client = make_async_redis(
+            settings.redis_url,
+            socket_connect_timeout=_GEN_TIMEOUT,
+            socket_timeout=_GEN_TIMEOUT,
+        )
+        await client.incr(_GEN_KEY)
+    except Exception:  # noqa: BLE001 — advisory; the 5 s TTL still bounds it
+        pass
+    finally:
+        if client is not None:
+            try:
+                await client.aclose()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def reset_policy_cache() -> None:
     """Drop the shared snapshot — called by the 3c CRUD path after any edit."""
     _shared_cache["at"] = -1e9
     _shared_cache["ps"] = None
+    _shared_cache["gen"] = None
 
 
 async def load_policy_set(db: Any) -> PolicySet:
@@ -328,7 +381,11 @@ async def load_policy_set(db: Any) -> PolicySet:
     now = time.monotonic()
     cached = _shared_cache["ps"]
     if cached is not None and (now - _shared_cache["at"]) < _CACHE_TTL:
-        return cached
+        gen = await _policy_generation()
+        if gen is None or gen == _shared_cache["gen"]:
+            return cached
+        reset_policy_cache()
+    gen = await _policy_generation()
 
     from sqlalchemy import select
     from sqlalchemy.orm import selectinload
@@ -352,6 +409,7 @@ async def load_policy_set(db: Any) -> PolicySet:
     ps = policy_set_from_orm(list(rows), list(aliases))
     _shared_cache["ps"] = ps
     _shared_cache["at"] = now
+    _shared_cache["gen"] = gen
     return ps
 
 
@@ -631,12 +689,26 @@ def compile_firewall_from_policies(
     # is per-node (the seeded role rules carry NULL comments by design).
     role_tcp: set[int] = set()
     role_udp: set[int] = set()
+    # #5479 — role rules that are NOT an unscoped tcp/udp accept with ports
+    # (a source-scoped accept, any drop, an icmp rule, a portless rule) used
+    # to be skipped here, so an edit to them was saved and never rendered.
+    # They are emitted below, drops first, in the overlay's nft shapes.
+    role_scoped: list[_Rule] = []
     for role in ctx.roles:
         pol = ps.roles.get(role)
         if pol is None or not pol.enabled:
             continue
         for r in pol.rules:
-            if not r.enabled or r.action != "accept" or r.source_kind != "any":
+            if not r.enabled:
+                continue
+            if (
+                r.action != "accept"
+                or r.source_kind != "any"
+                or r.protocol not in ("tcp", "udp")
+                or not r.ports
+            ):
+                if _guard_ok(r.render_guard, ctx):
+                    role_scoped.append(r)
                 continue
             if r.protocol == "udp":
                 role_udp.update(r.ports)
@@ -665,9 +737,23 @@ def compile_firewall_from_policies(
                 continue
             if 1 <= port <= 65535:
                 role_udp.add(port)
-    if role_udp or role_tcp:
+    if role_udp or role_tcp or role_scoped:
         lines.append("")
         lines.append("# ── Per-role service ports ─────────────────────────────")
+    # nft is first-match-wins: a role drop must precede the role accepts.
+    role_scoped.sort(key=lambda r: 0 if r.action == "drop" else 1)
+    for r in role_scoped:
+        portset = (
+            _portset(tuple(sorted(int(p) for p in r.ports)))
+            if r.ports and r.protocol in ("tcp", "udp")
+            else ""
+        )
+        suffix = f"{_l4_match(r.protocol, portset)} {r.action}"
+        if r.source_kind == "any":
+            lines.append(f'{suffix} comment "role:{ctx.profile}"')
+            continue
+        v4, v6 = ctx.resolve_source(r)
+        _emit_family_rule(lines, v4, v6, suffix, f"role:{ctx.profile}")
     for port in sorted(role_udp):
         lines.append(f'udp dport {port} accept comment "role:{ctx.profile}"')
     for port in sorted(role_tcp):
@@ -676,7 +762,7 @@ def compile_firewall_from_policies(
     ha = _dhcp_ha_rule(ra, list(ctx.roles))
     if ha is not None:
         ha_port, ha_v4, ha_v6 = ha
-        if not (role_udp or role_tcp):
+        if not (role_udp or role_tcp or role_scoped):
             lines.append("")
             lines.append("# ── Per-role service ports ─────────────────────────────")
         _emit_family_rule(lines, ha_v4, ha_v6, f"tcp dport {ha_port} accept", "role:dhcp-ha")
@@ -792,5 +878,6 @@ __all__ = [
     "load_appliance_policy",
     "load_policy_set",
     "policy_set_from_orm",
+    "bump_policy_generation",
     "reset_policy_cache",
 ]

@@ -80,8 +80,8 @@ describe("DNSBL page write gates (#2698)", () => {
       expect(off(screen.getByPlaceholderText("203.0.113.5"))).toBe(false),
     );
     expect(off(screen.getByPlaceholderText("203.0.113.5"))).toBe(false);
-    expect(off(screen.getByTitle("Unpin"))).toBe(false);
-    expect(off(screen.getByTitle("Disable"))).toBe(false);
+    expect(off(screen.getByLabelText("Unpin"))).toBe(false);
+    expect(off(screen.getByLabelText("Disable"))).toBe(false);
     expect(off(screen.getByTitle("Delete custom list"))).toBe(false);
     expect(off(screen.getByRole("switch", { name: /daily DNSBL sweep/ }))).toBe(
       false,
@@ -99,7 +99,7 @@ describe("DNSBL page write gates (#2698)", () => {
     const del = screen.getAllByTitle("Requires delete on DNSBL lists");
     expect(del).toHaveLength(2);
     expect(del.every(off)).toBe(true);
-    expect(screen.queryByTitle("Unpin")).toBeNull();
+    expect(screen.queryByTitle(/^Stop monitoring this IP/)).toBeNull();
     const sw = screen.getByRole("switch", { name: /daily DNSBL sweep/ });
     expect(off(sw)).toBe(true);
     expect(sw.getAttribute("title")).toBe("Requires write on DNSBL lists");

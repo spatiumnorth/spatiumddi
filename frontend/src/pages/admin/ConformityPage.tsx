@@ -13,6 +13,7 @@ import {
   Pencil,
   Play,
   Plus,
+  Copy,
   PowerOff,
   ShieldCheck,
   Trash2,
@@ -114,6 +115,18 @@ export function ConformityPage() {
       qc.invalidateQueries({ queryKey: ["conformity-policies"] });
       qc.invalidateQueries({ queryKey: ["conformity-summary"] });
       qc.invalidateQueries({ queryKey: ["conformity-results"] });
+    },
+  });
+
+  const cloneMut = useMutation({
+    mutationFn: (p: ConformityPolicy) => conformityApi.clonePolicy(p.id),
+    onSuccess: (copy) => {
+      qc.invalidateQueries({ queryKey: ["conformity-policies"] });
+      qc.invalidateQueries({ queryKey: ["conformity-summary"] });
+      setEditing(copy);
+    },
+    onError: (e: unknown) => {
+      alert(formatApiError(e, "Clone failed"));
     },
   });
 
@@ -278,7 +291,11 @@ export function ConformityPage() {
                       <div className="flex justify-end gap-1">
                         <button
                           type="button"
-                          title={p.enabled ? "Disable" : "Enable"}
+                          title={
+                            p.enabled
+                              ? "Stop evaluating this policy. Its open alerts are then closed."
+                              : "Start evaluating this policy on its schedule again."
+                          }
                           aria-label={p.enabled ? "Disable" : "Enable"}
                           onClick={() => togglePolicyMut.mutate(p)}
                           className="rounded p-1 hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
@@ -292,7 +309,7 @@ export function ConformityPage() {
                         </button>
                         <button
                           type="button"
-                          title="Re-evaluate now"
+                          title="Run this policy against current data now, outside its schedule, and update its results."
                           aria-label="Re-evaluate now"
                           onClick={() => evaluateMut.mutate(p.id)}
                           className="rounded p-1 hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
@@ -310,6 +327,17 @@ export function ConformityPage() {
                           {...adminGate}
                         >
                           <Pencil className="h-4 w-4" />
+                        </button>
+                        <button
+                          type="button"
+                          title="Clone"
+                          aria-label="Clone"
+                          onClick={() => cloneMut.mutate(p)}
+                          className="rounded p-1 hover:bg-accent disabled:cursor-not-allowed disabled:opacity-50"
+                          disabled={cloneMut.isPending}
+                          {...adminGate}
+                        >
+                          <Copy className="h-4 w-4" />
                         </button>
                         {!p.is_builtin && (
                           <button
@@ -864,7 +892,7 @@ function PolicyEditorModal({
         {isBuiltin && (
           <div className="rounded-md border border-amber-300/50 bg-amber-50 p-3 text-[11px] dark:bg-amber-900/20">
             Built-in policy. Identity (name / framework / target / check) is
-            locked — clone first to author a variant.
+            locked — use Clone on its row to make an editable copy.
           </div>
         )}
         <Field label="Name">

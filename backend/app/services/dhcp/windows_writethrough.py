@@ -896,6 +896,14 @@ async def push_pool_change(
             "Use individual reservations (static assignments) instead."
         )
 
+    if pool.pool_type not in ("dynamic", "excluded", "pd"):
+        # A legacy row with an unrecognised type (#5526) is not a range anyone
+        # chose: refuse rather than push it as an exclusion.
+        raise WindowsPushError(
+            f"Windows DHCP cannot push pool_type={pool.pool_type!r}; "
+            "set it to dynamic or excluded."
+        )
+
     net = await _scope_cidr(db, scope)
     scope_id = str(net.network_address)
 

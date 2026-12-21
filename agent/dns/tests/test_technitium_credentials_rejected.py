@@ -176,6 +176,9 @@ def test_refused_credentials_report_reverted_not_revert_failed(
     from spatium_dns_agent.sync import SyncLoop
 
     class _Heartbeat:
+        def queue_ack(self, ack: Any) -> None:
+            self.pending_acks.append(ack)
+
         def __init__(self) -> None:
             self.daemon_status: dict[str, Any] = {}
             self.pending_acks: list[dict[str, Any]] = []

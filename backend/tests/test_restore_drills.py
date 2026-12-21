@@ -157,7 +157,8 @@ def test_scratch_db_name_refuses_to_match_the_live_database(monkeypatch) -> None
     from app.services.backup import drill as drill_mod
 
     monkeypatch.setattr(drill_mod.secrets_mod, "token_hex", lambda _n: "deadbeef")
-    colliding_live_name = f"{SCRATCH_DB_PREFIX}deadbeef"
+    monkeypatch.setattr(drill_mod.time, "time", lambda: 1_700_000_000.0)
+    colliding_live_name = f"{SCRATCH_DB_PREFIX}1700000000_deadbeef"
     with pytest.raises(DrillError, match="collided with the live database"):
         _scratch_db_name(colliding_live_name)
     # Sanity: the same pinned token against a normal live name is fine.
@@ -278,6 +279,7 @@ def _wire_drill(
         return None, None
 
     monkeypatch.setattr(drill_mod, "_open_keeper", _no_keeper)
+    monkeypatch.setattr(drill_mod, "_acquire_scratch_lock", _no_keeper)
     monkeypatch.setattr(drill_mod, "_drop_scratch_db", _noop)
     monkeypatch.setattr(drill_mod, "_replay_into_scratch", _noop)
 
@@ -1075,6 +1077,40 @@ from app.services.backup import drill as _drill_real  # noqa: E402
 _REAL_CREATE = _drill_real._create_scratch_db
 _REAL_DROP = _drill_real._drop_scratch_db
 _REAL_KEEPER = _drill_real._open_keeper
+_REAL_LOCK = _drill_real._acquire_scratch_lock
+
+
+async def _db_exists(name: str, *, live_db_url: str) -> bool:
+    out = await _drill_real._query_scalar(
+        f"SELECT count(*) FROM pg_database WHERE datname = '{name}'",
+        live_db_url=live_db_url,
+        timeout=30,
+    )
+    return out.strip() == "1"
+
+
+async def _reaped(name: str, *, live_db_url: str, attempts: int = 20) -> bool:
+    """True once ``name`` is gone from pg_database, sweeping again while it is
+    still there. Under xdist another worker's sweep may hold the scratch lock
+    on ``name`` while it drops it, so this worker's sweep rightly skips it and
+    the DROP lands a moment later; a sweep that never collects it fails."""
+    import asyncio
+
+    from app.services.backup.drill import reap_orphaned_scratch_dbs
+
+    for _ in range(attempts):
+        if not await _db_exists(name, live_db_url=live_db_url):
+            return True
+        await asyncio.sleep(0.5)
+        await reap_orphaned_scratch_dbs(live_db_url=live_db_url)
+    return not await _db_exists(name, live_db_url=live_db_url)
+
+
+# The reaper is server-global and xdist workers share one Postgres, so under
+# ``-n`` another worker's sweep can collect a database these tests create (and
+# this worker's sweep can collect theirs). Where a test needs "the reaper
+# collected X", it therefore asserts X is gone from pg_database, never that X
+# appears in this call's return value, and it inspects only its own names.
 
 
 @pytest.mark.asyncio
@@ -1136,10 +1172,275 @@ async def test_reaper_still_drops_a_scratch_db_nobody_holds() -> None:
     live_url = str(settings.database_url)
     name = f"spatiumddi_drill_orphan{uuid.uuid4().hex[:8]}"
     await _create_scratch_db(name, live_db_url=live_url)
-    assert name in await reap_orphaned_scratch_dbs(live_db_url=live_url)
+    await reap_orphaned_scratch_dbs(live_db_url=live_url)
     gone = await _query_scalar(
         f"SELECT count(*) FROM pg_database WHERE datname = '{name}'",
         live_db_url=live_url,
         timeout=30,
     )
     assert gone.strip() == "0"
+
+
+# ── #5583: the reaper vs the create → keeper gap ─────────────────────
+
+
+@pytest.mark.asyncio
+async def test_reaper_in_the_create_to_keeper_gap_spares_the_scratch_db(monkeypatch) -> None:
+    """The scratch database exists with no backend between CREATE DATABASE
+    and the keeper connecting. A reaper sweep landing there must not drop
+    it, and the drill must still pass."""
+    from app.config import settings
+    from app.services.backup import drill as drill_mod
+    from app.services.backup.drill import _execute, _query_scalar, reap_orphaned_scratch_dbs
+
+    live_url = str(settings.database_url)
+    _wire_drill(monkeypatch, assertions=[Assertion("audit_chain_intact", PASS, "ok")])
+    monkeypatch.setattr(drill_mod, "_drop_scratch_db", _REAL_DROP)
+    monkeypatch.setattr(drill_mod, "_open_keeper", _REAL_KEEPER)
+
+    seen: dict[str, Any] = {}
+
+    async def _create_then_reap(name: str, *, live_db_url: str) -> None:
+        await _REAL_CREATE(name, live_db_url=live_db_url)
+        seen["reaped"] = await reap_orphaned_scratch_dbs(live_db_url=live_db_url)
+
+    monkeypatch.setattr(drill_mod, "_create_scratch_db", _create_then_reap)
+    target = BackupTarget(name="t", kind="local_volume", config={}, passphrase_encrypted=b"x")
+    outcome = await _execute(target, live_db_url=live_url)
+
+    assert outcome.state == "passed", outcome.error
+    assert outcome.scratch_db not in seen["reaped"]
+    left = await _query_scalar(
+        f"SELECT count(*) FROM pg_database WHERE datname = '{outcome.scratch_db}'",
+        live_db_url=live_url,
+        timeout=30,
+    )
+    assert left.strip() == "0"  # the drill itself dropped it at the end
+
+
+@pytest.mark.asyncio
+async def test_reaper_still_drops_an_old_timestamped_orphan() -> None:
+    """A crashed drill's database (timestamped name, past the grace period)
+    is still collected; a fresh one is not."""
+    import time
+
+    from app.config import settings
+    from app.services.backup import drill as drill_mod
+    from app.services.backup.drill import _create_scratch_db, reap_orphaned_scratch_dbs
+
+    live_url = str(settings.database_url)
+    now = int(time.time())
+    old = f"spatiumddi_drill_{now - drill_mod._REAP_GRACE_SECONDS - 60}_{uuid.uuid4().hex[:8]}"
+    fresh = f"spatiumddi_drill_{now}_{uuid.uuid4().hex[:8]}"
+    await _create_scratch_db(old, live_db_url=live_url)
+    await _create_scratch_db(fresh, live_db_url=live_url)
+    try:
+        reaped = await reap_orphaned_scratch_dbs(live_db_url=live_url)
+        assert await _reaped(old, live_db_url=live_url)
+        assert fresh not in reaped
+        assert await _db_exists(fresh, live_db_url=live_url)
+    finally:
+        await _REAL_DROP(fresh, live_db_url=live_url)
+
+
+@pytest.mark.asyncio
+async def test_reaper_does_not_report_a_database_whose_drop_failed(monkeypatch) -> None:
+    """A DROP the server refuses leaves the database in place; the sweep
+    must not list it as reaped (#5920), and a later sweep collects it."""
+    import time
+
+    from app.config import settings
+    from app.services.backup import drill as drill_mod
+    from app.services.backup.drill import DrillError, _create_scratch_db, reap_orphaned_scratch_dbs
+
+    live_url = str(settings.database_url)
+    stamp = int(time.time()) - drill_mod._REAP_GRACE_SECONDS - 60
+    old = f"spatiumddi_drill_{stamp}_{uuid.uuid4().hex[:8]}"
+    await _create_scratch_db(old, live_db_url=live_url)
+    real_sql = drill_mod._run_maintenance_sql
+
+    async def _refuse_drop(sql: str, **kw: Any) -> Any:
+        if sql.startswith("DROP DATABASE") and old in sql:
+            raise DrillError("permission denied")
+        return await real_sql(sql, **kw)
+
+    try:
+        monkeypatch.setattr(drill_mod, "_run_maintenance_sql", _refuse_drop)
+        reaped = await reap_orphaned_scratch_dbs(live_db_url=live_url)
+        assert old not in reaped
+        assert await _db_exists(old, live_db_url=live_url)
+        monkeypatch.undo()
+        assert await _reaped(old, live_db_url=live_url)
+    finally:
+        await _REAL_DROP(old, live_db_url=live_url)
+
+
+@pytest.mark.asyncio
+async def test_drill_drops_its_scratch_db_while_the_keeper_is_attached(monkeypatch) -> None:
+    """The drill's own DROP must go out while its keeper still holds a
+    backend, so the database is never backend-less for a reaper tick to
+    drop and report as a killed drill (#5637)."""
+    from app.config import settings
+    from app.services.backup import drill as drill_mod
+    from app.services.backup.drill import _execute, _query_scalar
+
+    live_url = str(settings.database_url)
+    _wire_drill(monkeypatch, assertions=[Assertion("audit_chain_intact", PASS, "ok")])
+    monkeypatch.setattr(drill_mod, "_create_scratch_db", _REAL_CREATE)
+    monkeypatch.setattr(drill_mod, "_open_keeper", _REAL_KEEPER)
+
+    seen: dict[str, Any] = {}
+
+    async def _drop_and_look(name: str, *, live_db_url: str) -> None:
+        seen["backends"] = await _query_scalar(
+            f"SELECT count(*) FROM pg_stat_activity WHERE datname = '{name}'",
+            live_db_url=live_db_url,
+            timeout=30,
+        )
+        await _REAL_DROP(name, live_db_url=live_db_url)
+
+    monkeypatch.setattr(drill_mod, "_drop_scratch_db", _drop_and_look)
+    target = BackupTarget(name="t", kind="local_volume", config={}, passphrase_encrypted=b"x")
+    outcome = await _execute(target, live_db_url=live_url)
+
+    assert outcome.state == "passed", outcome.error
+    assert int(seen["backends"]) >= 1
+
+
+@pytest.mark.asyncio
+async def test_reaper_skips_a_backendless_scratch_db_a_drill_holds_the_lock_on(
+    monkeypatch,
+) -> None:
+    """The window of #5637: the scratch database is listed with no backend
+    (the drill's DROP ... WITH (FORCE) just ended its keeper) while the drill
+    still owns its advisory lock. The reaper must skip it, with no warning
+    and no drop; once the lock is gone it is an orphan and is reaped."""
+    import time
+
+    from app.config import settings
+    from app.services.backup import drill as drill_mod
+    from app.services.backup.drill import (
+        _close_maintenance,
+        _create_scratch_db,
+        _query_scalar,
+        reap_orphaned_scratch_dbs,
+    )
+
+    live_url = str(settings.database_url)
+    old = (
+        f"spatiumddi_drill_{int(time.time()) - drill_mod._REAP_GRACE_SECONDS - 60}"
+        f"_{uuid.uuid4().hex[:8]}"
+    )
+    # Databases named in a reaper warning; another worker's orphan may be
+    # reaped by this sweep, so only this test's own name is inspected.
+    reported: list[str] = []
+    monkeypatch.setattr(
+        drill_mod.logger,
+        "warning",
+        lambda event, **kw: reported.extend(kw.get("databases", [])),
+    )
+    lock_engine, lock_conn = await _REAL_LOCK(old, live_db_url=live_url)
+    held = True
+    try:
+        await _create_scratch_db(old, live_db_url=live_url)
+        assert old not in await reap_orphaned_scratch_dbs(live_db_url=live_url)
+        assert old not in reported
+        still = await _query_scalar(
+            f"SELECT count(*) FROM pg_database WHERE datname = '{old}'",
+            live_db_url=live_url,
+            timeout=30,
+        )
+        assert still.strip() == "1"
+
+        await _close_maintenance(lock_engine, lock_conn)  # the drill ends / is killed
+        held = False
+        await reap_orphaned_scratch_dbs(live_db_url=live_url)
+        assert await _reaped(old, live_db_url=live_url)
+    finally:
+        if held:
+            await _close_maintenance(lock_engine, lock_conn)
+        await _REAL_DROP(old, live_db_url=live_url)
+
+
+@pytest.mark.asyncio
+async def test_reaper_ignores_a_candidate_dropped_since_the_listing(monkeypatch) -> None:
+    """A database the drill dropped between the reaper's listing and its
+    lock is not an orphan: no warning, nothing reported."""
+    import time
+
+    from app.config import settings
+    from app.services.backup import drill as drill_mod
+    from app.services.backup.drill import reap_orphaned_scratch_dbs
+
+    live_url = str(settings.database_url)
+    ghost = f"spatiumddi_drill_{int(time.time()) - 9999}_{uuid.uuid4().hex[:8]}"
+    real_query = drill_mod._query_scalar
+
+    async def _stale_listing(sql: str, **kw: Any) -> str:
+        if "string_agg" in sql:
+            return ghost
+        return await real_query(sql, **kw)
+
+    warnings: list[str] = []
+    monkeypatch.setattr(drill_mod, "_query_scalar", _stale_listing)
+    monkeypatch.setattr(drill_mod.logger, "warning", lambda event, **kw: warnings.append(event))
+    assert await reap_orphaned_scratch_dbs(live_db_url=live_url) == []
+    assert warnings == []
+
+
+@pytest.mark.asyncio
+async def test_drill_holds_the_scratch_lock_through_its_drop(monkeypatch) -> None:
+    """Run the real drill and sweep the reaper at the moment of the DROP:
+    the lock must still be held (a second session cannot take it), and the
+    reaper must report nothing."""
+    from sqlalchemy import text
+
+    from app.config import settings
+    from app.services.backup import drill as drill_mod
+    from app.services.backup.drill import (
+        _close_maintenance,
+        _connect_maintenance,
+        _execute,
+        _scratch_lock_key,
+        reap_orphaned_scratch_dbs,
+    )
+
+    live_url = str(settings.database_url)
+    _wire_drill(monkeypatch, assertions=[Assertion("audit_chain_intact", PASS, "ok")])
+    monkeypatch.setattr(drill_mod, "_create_scratch_db", _REAL_CREATE)
+    monkeypatch.setattr(drill_mod, "_open_keeper", _REAL_KEEPER)
+    monkeypatch.setattr(drill_mod, "_acquire_scratch_lock", _REAL_LOCK)
+    seen: dict[str, Any] = {}
+
+    async def _probe_then_drop(name: str, *, live_db_url: str) -> None:
+        engine, conn = await _connect_maintenance(live_db_url)
+        try:
+            got = (
+                await conn.execute(
+                    text("SELECT pg_try_advisory_lock(CAST(:k AS bigint))"),
+                    {"k": _scratch_lock_key(name)},
+                )
+            ).scalar()
+        finally:
+            await _close_maintenance(engine, conn)
+        seen["lock_free"] = got
+        seen["reaped"] = await reap_orphaned_scratch_dbs(live_db_url=live_db_url)
+        await _REAL_DROP(name, live_db_url=live_db_url)
+
+    monkeypatch.setattr(drill_mod, "_drop_scratch_db", _probe_then_drop)
+    target = BackupTarget(name="t", kind="local_volume", config={}, passphrase_encrypted=b"x")
+    outcome = await _execute(target, live_db_url=live_url)
+
+    assert outcome.state == "passed", outcome.error
+    assert seen["lock_free"] is False
+    assert outcome.scratch_db not in seen["reaped"]
+
+
+def test_scratch_db_name_carries_its_creation_time() -> None:
+    import time
+
+    from app.services.backup.drill import _scratch_db_age_seconds
+
+    age = _scratch_db_age_seconds(_scratch_db_name("spatiumddi"), now=time.time())
+    assert age is not None and 0 <= age < 5
+    assert _scratch_db_age_seconds("spatiumddi_drill_orphanabc", now=time.time()) is None
