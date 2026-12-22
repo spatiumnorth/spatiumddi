@@ -412,6 +412,12 @@ celery_app.conf.update(
             "task": "app.tasks.upgrade_orchestrator.release_lingering_shared_tag_hold",
             "schedule": schedule(run_every=60.0),
         },
+        # Every 60 s, take the MetalLB exclusion label off a node whose drain
+        # never took it off itself, once its expiry has passed (#5764).
+        "upgrade-lb-exclusion-release": {
+            "task": "app.tasks.upgrade_orchestrator.release_expired_lb_exclusions",
+            "schedule": schedule(run_every=60.0),
+        },
         # Every 60 s, re-drive a `running` rolling upgrade whose drive is
         # gone (#1713): nothing else resumes one that exited early.
         "upgrade-orphaned-run-resume": {
