@@ -97,8 +97,9 @@ from app.services.bgp.hijack_monitor import RPKI_INVALID
 from app.services.looking_glass.as_path_query import as_path_regexp_clause
 from app.services.looking_glass.bmp_firewall import collector_appliance_ids
 from app.services.looking_glass.bmp_ingest import (
-    mark_router_disconnected,
+    lock_router,
     router_peer_ids,
+    shut_router,
     withdraw_peer_routes,
 )
 from app.services.looking_glass.reverse_lookup import best_route_for_ip
@@ -207,8 +208,15 @@ async def update_collector(
         raise HTTPException(status_code=404, detail="Collector not found")
 
     changes = resolve_update_changes(body, non_nullable={"name", "description", "enabled"})
+    was_enabled = c.enabled
     for k, v in changes.items():
         setattr(c, k, v)
+    if was_enabled and not c.enabled:
+        # #4625 — a disabled collector drops its BMP routers and reports
+        # nothing more about them, so their tables would stay "active".
+        now = datetime.now(UTC)
+        for bmp_router in await _lock_collector_bmp_routers(db, c.id):
+            await shut_router(db, bmp_router, now)
 
     _write_audit(
         db,
@@ -247,6 +255,7 @@ async def delete_collector(collector_id: uuid.UUID, db: DB, user: CurrentUser) -
         resource_display=c.name,
     )
     await _wake_bmp_firewall(db, collector_id)
+    await _lock_collector_bmp_routers(db, collector_id)
     # FK CASCADE sweeps bgp_lg_peer rows (and, transitively, their
     # bgp_lg_route rows) — no manual cleanup needed.
     await db.delete(c)
@@ -647,6 +656,8 @@ async def delete_peer(peer_id: uuid.UUID, db: DB, user: CurrentUser) -> None:
         resource_display=p.name,
     )
     collector_id = p.collector_id
+    if p.bmp_router_id is not None:
+        await lock_router(db, p.bmp_router_id)
     # FK CASCADE sweeps this peer's bgp_lg_route rows.
     await db.delete(p)
     collect_wake(looking_glass_collector_channel(collector_id))
@@ -664,6 +675,24 @@ async def _wake_bmp_firewall(db: AsyncSession, collector_id: uuid.UUID) -> None:
     the node running this collector must re-render when they change."""
     for appliance_id in await collector_appliance_ids(db, collector_id):
         collect_wake(appliance_channel(appliance_id))
+
+
+async def _lock_collector_bmp_routers(
+    db: AsyncSession, collector_id: uuid.UUID
+) -> list[BGPLGBMPRouter]:
+    ids = (
+        (
+            await db.execute(
+                select(BGPLGBMPRouter.id)
+                .where(BGPLGBMPRouter.collector_id == collector_id)
+                .order_by(BGPLGBMPRouter.id)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    locked = [await lock_router(db, i) for i in ids]
+    return [row for row in locked if row is not None]
 
 
 async def _refuse_duplicate_source(
@@ -740,7 +769,7 @@ async def create_bmp_router(body: BMPRouterCreate, db: DB, user: CurrentUser) ->
 async def update_bmp_router(
     router_id: uuid.UUID, body: BMPRouterUpdate, db: DB, user: CurrentUser
 ) -> BGPLGBMPRouter:
-    row = await db.get(BGPLGBMPRouter, router_id)
+    row = await lock_router(db, router_id)
     if row is None:
         raise HTTPException(status_code=404, detail="BMP router not found")
     changes = resolve_update_changes(
@@ -759,10 +788,7 @@ async def update_bmp_router(
     # What the collector stops sending would otherwise stay "active" forever.
     now = datetime.now(UTC)
     if was_enabled and not row.enabled:
-        await mark_router_disconnected(db, row, now)
-        await withdraw_peer_routes(db, await router_peer_ids(db, row.id), now=now)
-        row.route_count = 0
-        row.disconnected_at = None
+        await shut_router(db, row, now)
     elif dropped_views:
         await withdraw_peer_routes(
             db, await router_peer_ids(db, row.id), views=dropped_views, now=now
@@ -789,7 +815,7 @@ async def update_bmp_router(
     "/bmp-routers/{router_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None
 )
 async def delete_bmp_router(router_id: uuid.UUID, db: DB, user: CurrentUser) -> None:
-    row = await db.get(BGPLGBMPRouter, router_id)
+    row = await lock_router(db, router_id)
     if row is None:
         raise HTTPException(status_code=404, detail="BMP router not found")
     _write_audit(

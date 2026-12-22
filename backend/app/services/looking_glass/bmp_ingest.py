@@ -105,6 +105,24 @@ async def withdraw_peer_routes(
     return res.rowcount or 0  # type: ignore[attr-defined]
 
 
+async def lock_router(
+    db: AsyncSession, router_id: uuid.UUID, *, share: bool = False
+) -> BGPLGBMPRouter | None:
+    """Take the router's row lock before touching its neighbours or routes.
+
+    A batch of routes holds it shared and a delete or disable exclusively.
+    Without that order, deleting a router whose batch is mid-flight deadlocks:
+    the cascade holds the neighbour row while the batch holds a route row and
+    needs the neighbour to insert the next one.
+    """
+    return await db.get(
+        BGPLGBMPRouter,
+        router_id,
+        with_for_update={"read": True} if share else True,
+        populate_existing=True,
+    )
+
+
 async def router_peer_ids(db: AsyncSession, router_id: uuid.UUID) -> list[uuid.UUID]:
     return list(
         (await db.execute(select(BGPLGPeer.id).where(BGPLGPeer.bmp_router_id == router_id)))
@@ -147,6 +165,20 @@ async def mark_router_disconnected(
     for peer in peers:
         if peer.session_state == _STATE_ESTABLISHED:
             mark_neighbour_state(peer, _STATE_UNKNOWN, now)
+
+
+async def shut_router(db: AsyncSession, router: BGPLGBMPRouter, now: datetime) -> None:
+    """Stop monitoring ``router`` (it or its collector was disabled): withdraw
+    everything now, with no hold, and forget what its neighbours were doing."""
+    await mark_router_disconnected(db, router, now)
+    ids = await router_peer_ids(db, router.id)
+    await withdraw_peer_routes(db, ids, now=now)
+    for peer in (await db.execute(select(BGPLGPeer).where(BGPLGPeer.id.in_(ids)))).scalars():
+        # "down" too: nothing watches it, so it is not an alert either.
+        mark_neighbour_state(peer, _STATE_UNKNOWN, now)
+        peer.prefixes_received = peer.prefixes_accepted = 0
+    router.route_count = 0
+    router.disconnected_at = None
 
 
 @dataclass
@@ -497,8 +529,10 @@ __all__ = [
     "apply_router_status",
     "expire_stale_bmp",
     "ingest_bmp_routes",
+    "lock_router",
     "mark_neighbour_state",
     "mark_router_disconnected",
     "router_peer_ids",
+    "shut_router",
     "withdraw_peer_routes",
 ]

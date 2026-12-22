@@ -8,6 +8,7 @@ no reachability question, and the firewall inputs.
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -15,8 +16,9 @@ from typing import Any
 import pytest
 from httpx import AsyncClient
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.api.v1.looking_glass.agents import BMPRoutesRequest, agent_bmp_routes
 from app.core.security import create_access_token, hash_password
 from app.models.appliance import APPLIANCE_STATE_APPROVED, Appliance
 from app.models.audit import AuditLog
@@ -31,7 +33,7 @@ from app.models.feature_module import FeatureModule
 from app.services import feature_modules
 from app.services.looking_glass import ipam_link
 from app.services.looking_glass.bmp_firewall import bmp_firewall_inputs
-from app.services.looking_glass.bmp_ingest import expire_stale_bmp
+from app.services.looking_glass.bmp_ingest import expire_stale_bmp, ingest_bmp_routes
 from app.services.looking_glass.config_bundle import build_lg_config_bundle
 from app.services.looking_glass.reachability import find_covering_routes
 
@@ -459,3 +461,111 @@ async def test_firewall_opens_bmp_only_to_configured_routers(
     appliance.assigned_roles = ["looking-glass"]
     await client.patch(f"{BASE}/bmp-routers/{router['id']}", headers=auth, json={"enabled": False})
     assert (await bmp_firewall_inputs(db_session, appliance))[1] == ["2001:db8::10/128"]
+
+
+async def test_disabling_the_collector_withdraws_and_refuses_late_reports(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The collector drops its routers when disabled and reports nothing more,
+    so the control plane has to close their tables itself."""
+    admin = await _user(db_session, admin=True)
+    cid, agent = await _collector(client, monkeypatch)
+    router = await _router(client, admin, cid)
+    ids = await _status(client, agent, router["id"], [_neighbour()])
+    peer_id = ids["neighbours"][0]["peer_id"]
+    await _push(client, agent, peer_id, "post_policy", routes=[_route("10.9.0.0/24")])
+
+    resp = await client.patch(f"{BASE}/collectors/{cid}", headers=admin, json={"enabled": False})
+    assert resp.status_code == 200, resp.text
+
+    async def _state() -> tuple[str, str, int]:
+        sessions = (await client.get(f"{BASE}/sessions", headers=admin)).json()
+        routes = (await client.get(f"{BASE}/routes?rib_view=all", headers=admin)).json()
+        return sessions[0]["session_state"], sessions[0]["bmp_router_state"], routes["total"]
+
+    assert await _state() == ("unknown", "disconnected", 0)
+    # A report already on its way must not bring it back.
+    assert (await _status(client, agent, router["id"], [_neighbour()]))["neighbours"] == []
+    pushed = await _push(client, agent, peer_id, "post_policy", routes=[_route("10.9.1.0/24")])
+    assert pushed["upserted"] == 0
+    assert await _state() == ("unknown", "disconnected", 0)
+
+
+async def test_api_refuses_bad_input_without_a_500(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admin = await _user(db_session, admin=True)
+    cid, _ = await _collector(client, monkeypatch)
+    row = await _router(client, admin, cid)
+    good = {"name": "x", "collector_id": cid, "source_address": "192.0.2.99"}
+    for bad in (
+        {"name": ""},
+        {"name": "n" * 256},
+        {"source_address": "192.0.2.0/24"},
+        {"source_address": "router.example"},
+        {"source_address": "0.0.0.0"},
+        {"source_address": "ff02::1"},
+        {"source_address": "fe80::1%eth0"},
+        {"max_routes": 0},
+        {"max_routes": 2**40},
+        {"views": []},
+        {"views": ["adj_rib_out"]},
+        {"collector_id": str(uuid.uuid4())},
+    ):
+        resp = await client.post(f"{BASE}/bmp-routers", headers=admin, json={**good, **bad})
+        assert resp.status_code == 422, (bad, resp.status_code, resp.text)
+        if "collector_id" not in bad:
+            resp = await client.patch(f"{BASE}/bmp-routers/{row['id']}", headers=admin, json=bad)
+            assert resp.status_code == 422, (bad, resp.status_code, resp.text)
+    # IPv4-mapped is the IPv4 router it is, so it collides with it.
+    resp = await client.post(
+        f"{BASE}/bmp-routers", headers=admin, json={**good, "source_address": "::ffff:192.0.2.10"}
+    )
+    assert resp.status_code == 409, resp.text
+
+
+async def test_deleting_a_router_while_a_batch_is_applied_does_not_deadlock(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The delete's cascade takes the neighbour row and then the routes; a batch
+    in flight holds a route and needs the neighbour for its next one."""
+    admin = await _user(db_session, admin=True)
+    cid, agent = await _collector(client, monkeypatch)
+    router = await _router(client, admin, cid)
+    ids = await _status(client, agent, router["id"], [_neighbour()])
+    peer_id = ids["neighbours"][0]["peer_id"]
+    await _push(client, agent, peer_id, "post_policy", routes=[_route("10.9.0.0/24")])
+    collector = await db_session.get(LookingGlassCollector, uuid.UUID(cid))
+
+    written, go = asyncio.Event(), asyncio.Event()
+    async with async_sessionmaker(db_session.bind, expire_on_commit=False)() as batch:
+        commit = batch.commit
+
+        async def paused_commit() -> None:
+            written.set()
+            await go.wait()
+            peer = await batch.get(BGPLGPeer, uuid.UUID(peer_id))
+            assert peer is not None
+            await ingest_bmp_routes(batch, peer, "post_policy", [_route("10.9.1.0/24")], [])
+            await commit()
+
+        batch.commit = paused_commit  # type: ignore[method-assign]
+        body = BMPRoutesRequest(
+            peer_id=peer_id,
+            rib_view="post_policy",
+            routes=[_route("10.9.0.0/24", "198.51.100.2")],
+        )
+        push = asyncio.create_task(agent_bmp_routes(body, batch, (collector, {})))
+        await asyncio.wait_for(written.wait(), 10)
+        delete = asyncio.create_task(
+            client.delete(f"{BASE}/bmp-routers/{router['id']}", headers=admin)
+        )
+        await asyncio.sleep(1.0)
+        assert not delete.done()
+        go.set()
+        await asyncio.wait_for(push, 20)
+        resp = await asyncio.wait_for(delete, 20)
+    assert resp.status_code == 204, resp.text
+    assert (
+        await db_session.execute(select(func.count()).select_from(BGPLGRoute))
+    ).scalar_one() == 0

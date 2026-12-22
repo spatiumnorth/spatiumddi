@@ -36,7 +36,6 @@ from app.core.jwt_compat import JWTError
 from app.models.bgp_looking_glass import (
     PEER_SOURCE_BGP,
     PEER_SOURCE_BMP,
-    BGPLGBMPRouter,
     BGPLGPeer,
     LookingGlassCollector,
 )
@@ -48,7 +47,11 @@ from app.services.looking_glass.agent_token import (
     needs_rotation,
     verify_agent_token,
 )
-from app.services.looking_glass.bmp_ingest import apply_router_status, ingest_bmp_routes
+from app.services.looking_glass.bmp_ingest import (
+    apply_router_status,
+    ingest_bmp_routes,
+    lock_router,
+)
 from app.services.looking_glass.config_bundle import build_lg_config_bundle
 from app.services.looking_glass.routes_ingest import ingest_routes
 
@@ -579,8 +582,12 @@ async def agent_bmp_status(
     server_time = datetime.now(UTC)
     neighbours: list[dict[str, Any]] = []
     for report in body.routers:
-        row = await db.get(BGPLGBMPRouter, report.router_id)
-        if row is None or row.collector_id != collector.id or not row.enabled:
+        row = await lock_router(db, report.router_id)
+        if (
+            row is None
+            or row.collector_id != collector.id
+            or not (row.enabled and collector.enabled)
+        ):
             continue
         result = await apply_router_status(db, collector, row, report.model_dump())
         neighbours.extend(result.neighbours)
@@ -597,10 +604,22 @@ async def agent_bmp_routes(
     """One batch of changes to a monitored neighbour's table."""
     collector, _ = auth
     peer = await db.get(BGPLGPeer, body.peer_id)
-    if peer is None or peer.collector_id != collector.id or peer.source != PEER_SOURCE_BMP:
+    if (
+        peer is None
+        or peer.collector_id != collector.id
+        or peer.source != PEER_SOURCE_BMP
+        or peer.bmp_router_id is None
+    ):
         raise HTTPException(status_code=404, detail="Peer not found")
-    bmp_router = await db.get(BGPLGBMPRouter, peer.bmp_router_id)
-    if bmp_router is None or not bmp_router.enabled or body.rib_view not in bmp_router.views:
+    bmp_router = await lock_router(db, peer.bmp_router_id, share=True)
+    # Deleted while this waited for the lock: the collector asks again.
+    if await db.get(BGPLGPeer, body.peer_id, populate_existing=True) is None:
+        raise HTTPException(status_code=404, detail="Peer not found")
+    if (
+        bmp_router is None
+        or not (bmp_router.enabled and collector.enabled)
+        or body.rib_view not in bmp_router.views
+    ):
         # The collector is a config behind; it drops the view on its next poll.
         return {"upserted": 0, "withdrawn": 0, "swept": 0, "active_count": 0, "errors": []}
     routes = [r.model_dump() for r in body.routes]
