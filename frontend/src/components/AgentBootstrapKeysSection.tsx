@@ -193,8 +193,9 @@ export function AgentBootstrapKeysSection() {
           </li>
           <li>
             <strong>Kubernetes (Helm umbrella chart)</strong> — set{" "}
-            <code>dnsAgents.agentKey</code> / <code>dhcpAgents.agentKey</code>{" "}
-            in your <code>values.yaml</code>.
+            <code>dnsAgents.agentKey.value</code> /{" "}
+            <code>dhcpAgents.agentKey.value</code> in your{" "}
+            <code>values.yaml</code>.
           </li>
           <li>
             The agent exchanges this key for a rotating JWT on first contact and

@@ -218,6 +218,8 @@ def _status_model(s: agent_psk.KindStatus) -> KindRotationStatus:
     dependencies=[Depends(require_superadmin)],
 )
 async def get_rotation_status(db: DB) -> RotationStatusResponse:
+    await agent_psk.note_configured_keys(db)
+    await db.commit()
     return RotationStatusResponse(
         kinds=[_status_model(await agent_psk.kind_status(db, k)) for k in agent_psk.KINDS]
     )

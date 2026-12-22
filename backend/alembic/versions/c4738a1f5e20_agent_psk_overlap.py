@@ -29,6 +29,7 @@ def upgrade() -> None:
         sa.Column("kind", sa.String(length=8), primary_key=True),
         sa.Column("previous_key_hash", sa.String(length=64), nullable=False),
         sa.Column("previous_key_id", sa.String(length=16), nullable=False),
+        sa.Column("new_key_id", sa.String(length=16), nullable=True),
         sa.Column(
             "opened_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
         ),

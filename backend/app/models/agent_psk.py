@@ -25,6 +25,10 @@ class AgentPskOverlap(Base):
     #: Short fingerprint of the same key, comparable with the servers'
     #: ``agent_key_id``.
     previous_key_id: Mapped[str] = mapped_column(String(16), nullable=False)
+    #: Fingerprint of a different key some api process has been started with
+    #: since. While the api restarts one replica at a time, a replica that
+    #: still has the previous key must not judge the change by its own.
+    new_key_id: Mapped[str | None] = mapped_column(String(16), nullable=True)
     opened_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

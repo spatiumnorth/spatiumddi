@@ -956,8 +956,9 @@ API token):
    touching the variable: the control plane stores a sha256 of the key it has
    now (never the key).
 2. **Change the key on the control plane** and restart the api:
-   docker-compose `.env`; Helm `dnsAgents.agentKey` / `dhcpAgents.agentKey` /
-   `lookingGlass.agentKey`; appliance `/etc/spatiumddi/.env` on the control
+   docker-compose `.env`; Helm `dnsAgents.agentKey.value` /
+   `dhcpAgents.agentKey.value` / `lookingGlass.agentKey.value` (or the Secret
+   named by `existingSecret`), then `kubectl rollout restart` the api; appliance `/etc/spatiumddi/.env` on the control
    plane, then reboot. Both the new and the previous key now register agents.
 3. **Give the agents the new key.** Appliance nodes get it from the control
    plane and roll their pods by themselves. Compose, Kubernetes and other
@@ -982,6 +983,10 @@ long outage).
 **An agent that was offline for the whole overlap** keeps serving its cached
 configuration. Set the current key in its environment (**Reveal keys** shows
 it) and restart it. An appliance node needs nothing.
+
+The api can be restarted one replica at a time: once any replica has started
+with the new key, the others judge the change by it too. So after a change is
+reverted to the previous key, ending it asks for **End anyway**.
 
 A restore closes every open overlap, so that an archive cannot bring a
 previous key back. The API is `GET /api/v1/admin/agent-keys/rotation`,

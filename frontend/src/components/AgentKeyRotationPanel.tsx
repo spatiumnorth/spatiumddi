@@ -42,7 +42,9 @@ export function AgentKeyRotationPanel() {
   });
 
   return (
-    <div className="space-y-3">
+    // A floor on the width: beside the Settings list on a phone the column is a
+    // few characters wide, and scrolling sideways reads better than that.
+    <div className="min-w-[15rem] space-y-3">
       <div>
         <h3 className="text-sm font-semibold">Changing a key</h3>
         <p className="mt-1 text-xs text-muted-foreground">
@@ -67,7 +69,10 @@ export function AgentKeyRotationPanel() {
       ))}
       {action && (
         <OverlapModal
-          kind={action.kind}
+          // The live row: agents move while the dialog is open.
+          kind={
+            status.data?.find((k) => k.kind === action.kind.kind) ?? action.kind
+          }
           end={action.end}
           onClose={() => setAction(null)}
         />

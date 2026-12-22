@@ -30,15 +30,19 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 
+import structlog
 from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.db import AsyncSessionLocal
 from app.models.agent_psk import AgentPskOverlap
 from app.models.bgp_looking_glass import LookingGlassCollector
 from app.models.dhcp import DHCPServer
 from app.models.dns import DNSServer
+
+logger = structlog.get_logger(__name__)
 
 AgentKind = Literal["dns", "dhcp", "lg"]
 KINDS: tuple[AgentKind, ...] = ("dns", "dhcp", "lg")
@@ -117,7 +121,8 @@ class KindStatus:
     kind: AgentKind
     configured: bool
     overlap_open: bool
-    #: While open: whether the configured key differs from the one stored.
+    #: While open: whether the key has been changed from the one stored, as
+    #: seen by this api process or by any other.
     key_changed: bool
     opened_at: datetime | None
     opened_by: str | None
@@ -149,8 +154,9 @@ async def _registered_agents(
 
 async def kind_status(db: AsyncSession, kind: AgentKind) -> KindStatus:
     expected = configured_key(kind)
-    current = key_id(expected) if expected else None
     overlap = await db.get(AgentPskOverlap, kind)
+    changed_to = overlap.new_key_id if overlap else None
+    current = changed_to or (key_id(expected) if expected else None)
     agents: list[AgentKeyStatus] = []
     for agent_id, name, reported, seen in await _registered_agents(db, kind):
         state: KeyState
@@ -167,11 +173,37 @@ async def kind_status(db: AsyncSession, kind: AgentKind) -> KindStatus:
         kind=kind,
         configured=bool(expected),
         overlap_open=overlap is not None,
-        key_changed=overlap is not None and overlap.previous_key_hash != key_hash(expected),
+        key_changed=overlap is not None
+        and (changed_to is not None or overlap.previous_key_hash != key_hash(expected)),
         opened_at=overlap.opened_at if overlap else None,
         opened_by=overlap.opened_by if overlap else None,
         agents=agents,
     )
+
+
+async def note_configured_keys(db: AsyncSession) -> None:
+    """Record on each open overlap that this process has a new key. Caller
+    commits.
+
+    A changed variable reaches a process only when it starts, and replicas
+    restart one at a time. Without this, a replica that still has the previous
+    key would take the change for not made, end it without looking at the
+    agents, and leave the ones on the previous key refused by every restarted
+    replica.
+    """
+    for overlap in (await db.execute(select(AgentPskOverlap))).scalars().all():
+        expected = configured_key(overlap.kind)
+        if expected and key_hash(expected) != overlap.previous_key_hash:
+            overlap.new_key_id = key_id(expected)
+
+
+async def note_configured_keys_at_startup() -> None:
+    try:
+        async with AsyncSessionLocal() as db:
+            await note_configured_keys(db)
+            await db.commit()
+    except Exception as exc:  # noqa: BLE001 — must not stop the api starting
+        logger.warning("agent_key_overlap_note_failed", error=str(exc))
 
 
 async def open_overlap(db: AsyncSession, kind: AgentKind, opened_by: str) -> None:
@@ -220,7 +252,8 @@ async def end_overlap(db: AsyncSession, kind: AgentKind, *, force: bool) -> list
         shown = ", ".join(behind[:10]) + (f" and {len(behind) - 10} more" if behind[10:] else "")
         raise OverlapRefused(
             f"{len(behind)} agent(s) have not reported the current {ENV_VARS[kind]}: {shown}. "
-            "Give them the new key and restart them, or force the end of the overlap."
+            "Give them the new key and restart them, or force the end of the overlap. "
+            "If the api is still restarting, wait for it to finish."
         )
     await db.delete(overlap)
     return behind

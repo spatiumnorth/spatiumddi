@@ -203,6 +203,35 @@ async def test_forced_end_leaves_the_named_agents_behind(
 
 
 @pytest.mark.asyncio
+async def test_a_replica_still_on_the_previous_key_does_not_end_the_change_blind(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mid-rollout: one api process has the new key, another does not yet."""
+    _, auth = await _user(db_session)
+    agent = _Agent(client, "dns", "behind")
+    assert await agent.register(_OLD) == 200
+    await client.post(f"{_ROTATION}/dns", json={"password": _PW}, headers=auth)
+
+    # A restarted replica starts up with the new key.
+    monkeypatch.setenv("DNS_AGENT_KEY", _NEW)
+    await agent_psk.note_configured_keys(db_session)
+    await db_session.commit()
+
+    # The request lands on a replica that still has the previous one.
+    monkeypatch.setenv("DNS_AGENT_KEY", _OLD)
+    status = await _status(client, auth, "dns")
+    assert status["key_changed"] is True
+    assert _states(status) == {"behind": "previous"}
+    resp = await client.post(f"{_ROTATION}/dns/end", json={"password": _PW}, headers=auth)
+    assert resp.status_code == 409, resp.text
+    assert "behind" in resp.json()["detail"]
+
+    await agent.heartbeat(_NEW)
+    resp = await client.post(f"{_ROTATION}/dns/end", json={"password": _PW}, headers=auth)
+    assert resp.status_code == 200, resp.text
+
+
+@pytest.mark.asyncio
 async def test_an_agent_that_never_reported_blocks_the_end(
     client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
