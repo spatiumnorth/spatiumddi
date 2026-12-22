@@ -55,6 +55,7 @@ import { SeenDot } from "./SeenDot";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useModuleOn } from "@/hooks/useModuleOn";
 import { permissionGate, usePermissions } from "@/hooks/usePermissions";
+import { useTenantRefusal } from "@/hooks/useTenantUser";
 import { ListReadError } from "@/components/ui/list-read-error";
 import { RpkiPill } from "@/components/network/bgp-route-table";
 import { FormError } from "@/components/ui/form-error";
@@ -186,7 +187,11 @@ export function IPDetailModal({
   // read; a role holding only write would start one it cannot see (#3279).
   const nmapPerms = usePermissions();
   const nmapOn = useModuleOn("tools.nmap");
+  // The nmap, wake, profile and blocklist-check routes refuse every tenant
+  // user (#5977).
+  const tenantRefusal = useTenantRefusal();
   const canNmap =
+    !tenantRefusal &&
     nmapPerms.can("write", "manage_nmap_scans") &&
     nmapPerms.can("read", "manage_nmap_scans");
 
@@ -196,6 +201,7 @@ export function IPDetailModal({
   // the route (it names the address, not the subnet), so ``can`` is asked
   // without an id, exactly as the server asks it.
   const canWake =
+    !tenantRefusal &&
     nmapPerms.can("read", "use_network_tools") &&
     nmapPerms.can("write", "subnet");
 
@@ -339,7 +345,8 @@ export function IPDetailModal({
                 title="Run an nmap scan against this IP"
                 {...permissionGate(
                   canNmap,
-                  "Requires write and read permission on nmap scans (read shows the result)",
+                  tenantRefusal ??
+                    "Requires write and read permission on nmap scans (read shows the result)",
                 )}
               >
                 <Radar className="h-3.5 w-3.5" /> Scan with Nmap
@@ -358,7 +365,8 @@ export function IPDetailModal({
                   title="Send a Wake-on-LAN magic packet to this MAC"
                   {...permissionGate(
                     canWake,
-                    "Requires read on network tools and write on subnets",
+                    tenantRefusal ??
+                      "Requires read on network tools and write on subnets",
                   )}
                 >
                   {wake.isPending ? (
@@ -698,9 +706,10 @@ export function ReputationSection({ address }: { address: string }) {
   // first, so gating on the address's canEdit offered a check the server
   // refused (#1879's sweep).
   const canWriteDnsbl = usePermissions().can("write", "dnsbl");
+  const tenantRefusal = useTenantRefusal();
   const checkGate = permissionGate(
-    canWriteDnsbl,
-    "Requires write permission on DNSBL",
+    !tenantRefusal && canWriteDnsbl,
+    tenantRefusal ?? "Requires write permission on DNSBL",
   );
   const { enabled } = useFeatureModules();
   const dnsblEnabled = enabled("security.dnsbl");
@@ -1244,6 +1253,7 @@ export function DeviceProfileSection({
   // 'tools.nmap' is disabled.", so it closes the same door (#3271).
   const nmapOn = useModuleOn("tools.nmap");
   const scanPerms = usePermissions();
+  const tenantRefusal = useTenantRefusal();
   const canReadScans = scanPerms.can("read", "manage_nmap_scans") && nmapOn;
   // The dialog withholds edit (and so Re-profile now) from a network,
   // broadcast, orphan or lease-mirrored address whoever reads it
@@ -1420,7 +1430,7 @@ export function DeviceProfileSection({
         <div className="flex items-center gap-1 text-[10px] font-medium uppercase tracking-wide text-muted-foreground">
           <Radar className="h-3 w-3" /> Device profile
         </div>
-        {canEdit && canReadScans && (
+        {canEdit && canReadScans && !tenantRefusal && (
           <button
             type="button"
             onClick={() => reprofile.mutate()}

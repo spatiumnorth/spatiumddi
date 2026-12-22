@@ -20,6 +20,30 @@ const sites: Array<[string, string, string, string]> = [
     "aria-pressed={subnetMode === m}",
   ],
   [
+    "Allocate IP mode",
+    "pages/ipam/IPAMPage.tsx",
+    "onClick={() => {\n                // Carry",
+    "aria-pressed={mode === m}",
+  ],
+  [
+    "New Subnet found network",
+    "pages/ipam/IPAMPage.tsx",
+    "onClick={() => setSelectedNet(net)}",
+    "aria-pressed={selectedNet === net}",
+  ],
+  [
+    "Subnet role filter",
+    "pages/ipam/IPAMPage.tsx",
+    "onClick={() =>\n                  setRoleFilters(",
+    "aria-pressed={active}",
+  ],
+  [
+    "Zone picker list entry",
+    "pages/ipam/IPAMPage.tsx",
+    "onDoubleClick={() => onDouble(z.id)}",
+    "aria-pressed={on}",
+  ],
+  [
     "Allocation map band",
     "pages/ipam/IPAMPage.tsx",
     'onClick={() => setAllocationView("band")}',

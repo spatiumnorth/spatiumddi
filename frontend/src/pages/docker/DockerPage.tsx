@@ -150,7 +150,7 @@ export function DockerPage() {
               <ContainerIcon className="h-5 w-5 text-muted-foreground" />
               <h1 className="text-lg font-semibold">Docker Hosts</h1>
               <span className="text-xs text-muted-foreground">
-                {hosts.length} configured
+                {listError ? "count unavailable" : `${hosts.length} configured`}
               </span>
             </div>
             <p className="mt-1 text-xs text-muted-foreground max-w-3xl">

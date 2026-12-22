@@ -131,7 +131,9 @@ export function OpnsensePage() {
               <Shield className="h-5 w-5 text-muted-foreground" />
               <h1 className="text-lg font-semibold">OPNsense Firewalls</h1>
               <span className="text-xs text-muted-foreground">
-                {routers.length} configured
+                {listError
+                  ? "count unavailable"
+                  : `${routers.length} configured`}
               </span>
             </div>
             <p className="mt-1 text-xs text-muted-foreground max-w-3xl">

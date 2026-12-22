@@ -15683,6 +15683,9 @@ export function ZoneTreeRows({
                     ? "bg-primary text-primary-foreground"
                     : "text-muted-foreground hover:bg-accent hover:text-foreground"
                 }`}
+                aria-current={
+                  selectedZoneId === node.zone.id ? "page" : undefined
+                }
                 onClick={() => onSelectZone(node.zone!)}
               >
                 {swatchCls(node.zone.color) ? (
@@ -15741,6 +15744,7 @@ export function ZoneTreeRows({
                 : "text-muted-foreground hover:bg-accent hover:text-foreground"
             }`}
             style={{ paddingLeft }}
+            aria-current={selectedZoneId === node.zone.id ? "page" : undefined}
             onClick={() => onSelectZone(node.zone!)}
           >
             {swatchCls(node.zone.color) ? (
@@ -15788,6 +15792,7 @@ export function ZoneTreeRows({
                 : "text-muted-foreground hover:bg-accent hover:text-foreground"
             }`}
             style={{ paddingLeft: paddingLeft + (hasChildren ? 20 : 0) }}
+            aria-current={selectedZoneId === t.id ? "page" : undefined}
             onClick={() => onSelectZone(t)}
           >
             <FileText className="h-3 w-3 flex-shrink-0" />
@@ -16171,6 +16176,7 @@ export function DNSPage() {
                       dedicated way to collapse. */}
                   <button
                     className="flex flex-1 items-center gap-2 py-1.5 pl-2 pr-1 min-w-0"
+                    aria-current={groupSelected ? "page" : undefined}
                     onClick={() => {
                       setSelection({ type: "group", group: g });
                       if (!expanded) toggleGroup(g.id);

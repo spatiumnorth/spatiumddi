@@ -172,7 +172,9 @@ export function CloudPage() {
               <Cloud className="h-5 w-5 text-muted-foreground" />
               <h1 className="text-lg font-semibold">Cloud</h1>
               <span className="text-xs text-muted-foreground">
-                {endpoints.length} configured
+                {listError
+                  ? "count unavailable"
+                  : `${endpoints.length} configured`}
               </span>
             </div>
             <p className="mt-1 text-xs text-muted-foreground max-w-3xl">

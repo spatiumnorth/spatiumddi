@@ -190,6 +190,7 @@ import { BgpAdvertisedChip } from "@/components/network/bgp-lg-chips";
 import { BgpRouteMiniTable } from "@/components/network/bgp-route-table";
 import { useFeatureModules } from "@/hooks/useFeatureModules";
 import { useModuleOn } from "@/hooks/useModuleOn";
+import { useTenantRefusal, useTenantUser } from "@/hooks/useTenantUser";
 import {
   MODAL_BACKDROP_CLS,
   useModalDialog,
@@ -2530,6 +2531,7 @@ function AdditionalZonesPicker({
                   key={z.id}
                   type="button"
                   disabled={disabled}
+                  aria-pressed={on}
                   onDoubleClick={() => onDouble(z.id)}
                   onClick={() => {
                     const next = new Set(picks);
@@ -3352,6 +3354,7 @@ export function CreateSubnetModal({
                     <button
                       key={net}
                       type="button"
+                      aria-pressed={selectedNet === net}
                       onClick={() => setSelectedNet(net)}
                       className={cn(
                         "font-mono rounded border px-2 py-0.5 text-xs transition-colors",
@@ -4013,12 +4016,19 @@ export function AddAddressModal({
   // Fetch effective DNS for this subnet to know which zones are available
   // Always re-read on open: Edit Subnet can have moved the primary zone since
   // the last read, and the dialog sends what it shows (#3078).
-  const { data: effectiveDns, isFetching: effectiveFetching } = useQuery({
+  const {
+    data: effectiveDns,
+    isFetching: effectiveFetching,
+    error: effectiveDnsError,
+  } = useQuery({
     queryKey: ["effective-dns-subnet", subnetId],
     queryFn: () => ipamApi.getEffectiveSubnetDns(subnetId),
     staleTime: 0,
     refetchOnMount: "always",
   });
+  // The alias routes refuse every tenant user (#5977).
+  const tenantUser = useTenantUser();
+  const tenantRefusal = useTenantRefusal();
   // Issue #25 — split-horizon mode flips the modal into multi-zone
   // picker rendering. Read straight off the subnet row.
   const { data: subnetDetailForSplit } = useQuery({
@@ -4256,6 +4266,7 @@ export function AddAddressModal({
               {...(m === "next" && !nextAvailable
                 ? { disabled: true, title: NEEDS_NEXT_ADDRESS }
                 : {})}
+              aria-pressed={mode === m}
               onClick={() => {
                 // Carry the "next available" IP into the Specific-IP field so
                 // switching modes doesn't drop the operator on an empty input.
@@ -4621,7 +4632,14 @@ export function AddAddressModal({
             placeholder="Optional"
           />
         </Field>
-        {dnsOn && (
+        {dnsOn && tenantUser && (
+          <Field label="DNS Aliases">
+            <p className="py-1 text-xs text-muted-foreground">
+              DNS aliases are not available to tenant users.
+            </p>
+          </Field>
+        )}
+        {dnsOn && !tenantRefusal && (
           <Field label="DNS Aliases">
             <div className="space-y-1.5">
               <p className="text-[11px] text-muted-foreground -mt-0.5">
@@ -4629,9 +4647,17 @@ export function AddAddressModal({
                 <span className="font-mono">{hostname || "<hostname>"}</span>; A
                 records point to the IP. Withdrawn while the IP is an orphan and
                 back when it is restored; deleted when the IP is purged.
-                {!publishZoneId && !zonesPending && (
+                {!publishZoneId && !zonesPending && !effectiveDnsError && (
                   <span className="ml-1 text-amber-600">
                     Requires a DNS zone on this subnet.
+                  </span>
+                )}
+                {effectiveDnsError && (
+                  <span className="ml-1 text-amber-600">
+                    <ListReadError
+                      error={effectiveDnsError}
+                      what="this subnet's DNS settings"
+                    />
                   </span>
                 )}
               </p>
@@ -4693,7 +4719,9 @@ export function AddAddressModal({
                   !hostname || !publishZoneId,
                   !hostname
                     ? "Enter a hostname first."
-                    : "Pick a DNS zone first; aliases are published there.",
+                    : effectiveDnsError
+                      ? "This subnet's DNS zone could not be read."
+                      : "Pick a DNS zone first; aliases are published there.",
                 )}
               >
                 <Plus className="h-3 w-3" /> Add alias
@@ -4930,12 +4958,15 @@ function SyncMenu({
 function ReconciliationModal({
   subnet,
   canDiscover,
+  canEdit,
   onClose,
 }: {
   subnet: Subnet;
   /** #4117 — the sweep route takes write on subnets (type level); the
    *  report itself is a read. */
   canDiscover: boolean;
+  /** Whether any address row of this subnet offers Edit (#5928). */
+  canEdit: boolean;
   onClose: () => void;
 }) {
   const {
@@ -4947,6 +4978,7 @@ function ReconciliationModal({
     queryKey: ["subnet-reconciliation", subnet.id],
     queryFn: () => ipamApi.getReconciliation(subnet.id),
   });
+  const tenantRefusal = useTenantRefusal();
   const [note, setNote] = useState<string | null>(null);
   const discover = useMutation({
     mutationFn: () => ipamApi.triggerDiscovery(subnet.id),
@@ -4977,7 +5009,9 @@ function ReconciliationModal({
         {
           key: "discovered_not_allocated",
           title: "Discovered, not allocated",
-          hint: "Live on the wire but never formally allocated. Promote via Edit, or leave as a heads-up.",
+          hint: canEdit
+            ? "Live on the wire but never formally allocated. Promote via Edit, or leave as a heads-up."
+            : "Live on the wire but never formally allocated.",
           rows: report.discovered_not_allocated,
           tone: "text-sky-600 dark:text-sky-400",
         },
@@ -5013,7 +5047,10 @@ function ReconciliationModal({
               variant="primary"
               onClick={() => discover.mutate()}
               disabled={discover.isPending}
-              {...permissionGate(canDiscover, NEEDS_SUBNET_WRITE)}
+              {...permissionGate(
+                !tenantRefusal && canDiscover,
+                tenantRefusal ?? NEEDS_SUBNET_WRITE,
+              )}
             >
               {discover.isPending ? "Queuing…" : "Discover now"}
             </HeaderButton>
@@ -5243,6 +5280,8 @@ function ToolsMenu({
   // #3279 — every nmap route answers "Feature 'tools.nmap' is disabled."
   // with the module off, so the entry is not offered at all.
   const nmapOn = useModuleOn("tools.nmap");
+  // The nmap routes refuse every tenant user (#5977).
+  const tenantRefusal = useTenantRefusal();
   const reshape = permissionGate(can.reshape, NEEDS_SUBNET_WRITE);
   return (
     <HeaderMenu
@@ -5291,7 +5330,10 @@ function ToolsMenu({
                 label: "Scan with nmap",
                 icon: Radar,
                 onSelect: onScan,
-                ...permissionGate(can.scan, NEEDS_NMAP_WRITE),
+                ...permissionGate(
+                  !tenantRefusal && can.scan,
+                  tenantRefusal ?? NEEDS_NMAP_WRITE,
+                ),
               },
             ]
           : []),
@@ -5742,11 +5784,17 @@ export function SubnetDetail({
   // #2571 — DNS sync: the drift preview reads the subnet and its addresses
   // and the commit is write on subnets, all at the type level (a grant scoped
   // to one subnet reaches neither, #2497; #3058).
+  // Tenant users are refused the sync and discovery routes (#5977).
+  const tenantRefusal = useTenantRefusal();
   const canDnsSync =
+    !tenantRefusal &&
     perms.can("read", "subnet") &&
     perms.can("read", "ip_address") &&
     canWriteSubnets;
-  const dnsSyncGate = permissionGate(canDnsSync, NEEDS_DNS_SYNC);
+  const dnsSyncGate = permissionGate(
+    canDnsSync,
+    tenantRefusal ?? NEEDS_DNS_SYNC,
+  );
   // #2699 — the lease sync behind Sync > DHCP / All takes a superadmin.
   const dhcpSyncGate = permissionGate(perms.isSuperadmin, NEEDS_SUPERADMIN);
   // A row's Delete, the orphan purge and Bulk delete are deletes: the router
@@ -8056,6 +8104,7 @@ export function SubnetDetail({
         <ReconciliationModal
           subnet={subnet}
           canDiscover={canWriteSubnets}
+          canEdit={subnetWritable || writableSets.length > 0}
           onClose={() => setShowReconcile(false)}
         />
       )}
@@ -10384,6 +10433,8 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
     refetchOnMount: "always",
   });
 
+  // The alias routes refuse every tenant user (#5977).
+  const tenantRefusal = useTenantRefusal();
   // Aliases live in the DNS zone but are owned by this IP (auto-deleted on purge).
   const { data: existingAliases = [], error: existingAliasesError } = useQuery({
     queryKey: ["ip-aliases", address.id],
@@ -10732,7 +10783,10 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
             onClick={() => setNmapOpen(true)}
             className="ml-auto -mb-px inline-flex items-center gap-1 border-b-2 border-transparent px-3 py-1.5 text-sm text-muted-foreground hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50"
             title="Run an nmap scan against this IP"
-            {...permissionGate(canNmap, NEEDS_NMAP_WRITE)}
+            {...permissionGate(
+              !tenantRefusal && canNmap,
+              tenantRefusal ?? NEEDS_NMAP_WRITE,
+            )}
           >
             <Radar className="h-3.5 w-3.5" />
             Scan with Nmap
@@ -11024,7 +11078,11 @@ function EditAddressModalForm({ address, onClose }: EditAddressModalProps) {
                   ))}
                 </div>
               )}
-              <div className="flex items-center gap-2 pt-1">
+              <div
+                className={cn("flex items-center gap-2 pt-1", {
+                  hidden: !!tenantRefusal,
+                })}
+              >
                 <select
                   className={cn(inputCls, "w-24")}
                   value={newAliasType}
@@ -11587,8 +11645,10 @@ export function AddressSetsSubnetPanel({ subnet }: { subnet: Subnet }) {
     queryKey: ["address-sets", subnet.id],
     queryFn: () => addressSetsApi.list({ subnet_id: subnet.id }),
   });
-  // ``admin`` on the ``address_set`` type lets you create new sets.
-  const canCreate = perms.can("admin", "address_set");
+  // ``admin`` on the ``address_set`` type lets you create new sets; the
+  // address-set routes refuse every tenant user (#5977).
+  const tenantRefusal = useTenantRefusal();
+  const canCreate = !tenantRefusal && perms.can("admin", "address_set");
   // The edit and delete handlers need ``admin`` on the set itself (a subnet
   // grant is refused, #4184), so the row controls follow that and only that.
   const canManageSet = (id: string) => perms.can("admin", "address_set", id);
@@ -15223,7 +15283,9 @@ export function BlockDetailView({
   // reads the block and its addresses, and Apply's reverse-zone backfill and
   // commit are write on IP blocks, all at the type level (a grant scoped to
   // this one block reaches none of them).
+  const tenantRefusal = useTenantRefusal();
   const canDnsSync =
+    !tenantRefusal &&
     perms.can("read", "ip_block") &&
     perms.can("read", "ip_address") &&
     canWriteBlocks;
@@ -15483,7 +15545,10 @@ export function BlockDetailView({
                     icon={Globe2}
                     onClick={() => setShowDnsSync(true)}
                     title="Reconcile IPAM-managed DNS records across every subnet under this block"
-                    {...permissionGate(canDnsSync, NEEDS_BLOCK_DNS_SYNC)}
+                    {...permissionGate(
+                      canDnsSync,
+                      tenantRefusal ?? NEEDS_BLOCK_DNS_SYNC,
+                    )}
                   >
                     Sync DNS
                   </HeaderButton>
@@ -15869,6 +15934,7 @@ export function BlockDetailView({
               <button
                 key={r}
                 type="button"
+                aria-pressed={active}
                 onClick={() =>
                   setRoleFilters((prev) => {
                     const next = new Set(prev);
@@ -16709,7 +16775,9 @@ export function SpaceTableView({
   const canWriteSubnets = perms.can("write", "subnet");
   // #3334: Sync DNS, as on a block: read on IP spaces and IP addresses for
   // the preview, write on IP spaces for Apply, all at the type level.
+  const tenantRefusal = useTenantRefusal();
   const canDnsSync =
+    !tenantRefusal &&
     perms.can("read", "ip_space") &&
     perms.can("read", "ip_address") &&
     canWriteSpaces;
@@ -17037,7 +17105,10 @@ export function SpaceTableView({
                 icon={Globe2}
                 onClick={() => setShowDnsSync(true)}
                 title="Reconcile IPAM-managed DNS records across every subnet in this space"
-                {...permissionGate(canDnsSync, NEEDS_SPACE_DNS_SYNC)}
+                {...permissionGate(
+                  canDnsSync,
+                  tenantRefusal ?? NEEDS_SPACE_DNS_SYNC,
+                )}
               >
                 Sync DNS
               </HeaderButton>
@@ -18116,12 +18187,15 @@ export function SpaceSection({
             <button
               onClick={() => setExpanded((v) => !v)}
               className="flex h-4 w-4 flex-shrink-0 items-center justify-center rounded-sm border border-border bg-background text-[10px] font-bold text-muted-foreground hover:border-primary hover:text-primary"
+              aria-expanded={expanded}
+              aria-label={`${expanded ? "Collapse" : "Expand"} ${space.name}`}
               title={expanded ? "Collapse" : "Expand"}
             >
               {expanded ? "−" : "+"}
             </button>
             <button
               ref={spaceButtonRef}
+              aria-current={isSpaceSelected ? "page" : undefined}
               onClick={onSelectSpace}
               className="flex flex-1 items-center gap-1 min-w-0"
             >
