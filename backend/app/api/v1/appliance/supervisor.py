@@ -3634,6 +3634,35 @@ async def _supervisor_heartbeat(
             row.frrk8s_hold_boot_id = body.boot_id
         row.desired_default_slot = None
 
+    # #5971 — a switch accepted after the upgrade was scheduled but before the
+    # host reported its apply. The apply undoes it, so it never reads as landed
+    # and would be fired again once the new image is in, skipping its trial.
+    if _slot_write_running(row):
+        dropped_switch = _drop_superseded_switch(row)
+        if dropped_switch:
+            logger.warning(
+                "appliance_slot_switch_superseded",
+                appliance_id=str(row.id),
+                hostname=row.hostname,
+                dropped=dropped_switch,
+            )
+            db.add(
+                AuditLog(
+                    user_id=None,
+                    user_display_name=row.hostname,
+                    auth_source="supervisor",
+                    action="appliance.slot_switch_superseded",
+                    resource_type="appliance",
+                    resource_id=str(row.id),
+                    resource_display=row.hostname,
+                    result="failed",
+                    new_value={
+                        "dropped_slot_switch": dropped_switch,
+                        "detail": "the node's OS upgrade is overwriting that slot",
+                    },
+                )
+            )
+
     # #1446 — retire reboot_requested on PROOF it landed, not on a clock.
     # It used to clear 15 s after the stamp. A node with an upgrade staged
     # keeps ``desired_appliance_version`` set, which suppresses the
@@ -8222,6 +8251,10 @@ async def schedule_appliance_upgrade(
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
 
     resolved_url = row.desired_slot_image_url or target.url
+    # #5971 — a switch to the other slot that the host has not taken yet is
+    # superseded: this upgrade overwrites that slot. Left on the row, it would
+    # be fired again once the host put the default back.
+    dropped_switch = _drop_superseded_switch(row)
     # #5708 — an older image (this is also the manual rollback path) is held
     # by ``_frrk8s_external_hold`` through ``desired_appliance_version``. A
     # newer one retires a hold an earlier, unrebooted switch left, as
@@ -8256,6 +8289,7 @@ async def schedule_appliance_upgrade(
                 "acknowledge_schema_rollback": body.acknowledge_schema_rollback,
                 "installed_appliance_version": row.installed_appliance_version,
                 "direction": direction,
+                **({"dropped_slot_switch": dropped_switch} if dropped_switch else {}),
             },
         )
     )
@@ -8550,6 +8584,7 @@ async def schedule_appliance_set_next_boot(
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Appliance not found.")
     _check_appliance_slot_action_allowed(row)
+    _refuse_switch_to_slot_being_written(row, body.slot)
     schema_check = await _schema_check_for_slot(db, row, body)
     row.desired_next_boot_slot = body.slot
     db.add(
@@ -8581,6 +8616,39 @@ async def schedule_appliance_set_next_boot(
     # is picked up in ~0 s instead of waiting for the next heartbeat.
     await publish_wake(appliance_channel(row.id))
     return _row_to_schema(row)
+
+
+def _slot_write_running(row: Appliance) -> bool:
+    """The host is applying an upgrade, by a report that can go stale. An
+    in-flight one with no stamp never does (neither side can age it), so
+    trusting it would bar the operator from switching slots for good."""
+    return row.last_upgrade_state_at is not None and host_upgrade_activity(row) == "applying"
+
+
+def _drop_superseded_switch(row: Appliance) -> dict[str, str]:
+    """#5971 — clear a pending switch to the slot an upgrade overwrites.
+    Returns what was dropped, for the audit row; one to the running slot (a
+    trial's commit) stays."""
+    dropped: dict[str, str] = {}
+    for column in ("desired_default_slot", "desired_next_boot_slot"):
+        slot = getattr(row, column)
+        if slot is not None and slot != row.current_slot:
+            dropped[column] = slot
+            setattr(row, column, None)
+    return dropped
+
+
+def _refuse_switch_to_slot_being_written(row: Appliance, slot: str) -> None:
+    """#5971 — while the host's apply runs, the other slot is being written.
+
+    Making it the default, or the next boot, would start a half-written root
+    after a power loss, and the new release with no trial boot.
+    """
+    if slot != row.current_slot and _slot_write_running(row):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"An OS upgrade is writing {slot} on this node. Wait for it to finish.",
+        )
 
 
 def _frrk8s_external_hold(row: Appliance) -> bool:
@@ -8649,6 +8717,7 @@ async def schedule_appliance_set_default_slot(
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Appliance not found.")
     _check_appliance_slot_action_allowed(row)
+    _refuse_switch_to_slot_being_written(row, body.slot)
     schema_check = await _schema_check_for_slot(db, row, body)
     row.desired_default_slot = body.slot
     # #5702 — pointing the default somewhere else retires a hold left by an

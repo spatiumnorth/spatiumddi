@@ -1024,8 +1024,10 @@ Group names, like IP space names, are unique per tenant, so two customers can bo
 an `Admins` group and a `Corporate` space. Names outside any tenant stay unique install
 wide.
 
-A tenant user sees the IPAM surface (and the console hides navigation they have no use
-for); every route that has not been made tenant-aware answers `403`. See
+A tenant user sees the IPAM surface (the console hides navigation they have no use for,
+and hides or disables the DHCP, address set, DNS alias, Sync DNS, hold, discovery, nmap,
+Wake and blocklist-check controls inside IPAM); every route that has not been made
+tenant-aware answers `403`. See
 [PERMISSIONS.md](../PERMISSIONS.md#tenant-users-4263) for how tenant and role combine and
 what is deliberately out of scope in phase 1: DNS zones and records, DHCP scopes and leases,
 audit history, alerts, dashboards and reports per tenant, a Tenant Admin role, per-tenant

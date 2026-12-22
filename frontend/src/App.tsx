@@ -122,6 +122,21 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
   // or a typed URL as on the login form, not a console whose every read the
   // server refuses (#2440). /change-password is not itself protected.
   if (mustChangePassword) return <Navigate to="/change-password" replace />;
+  return <TenantKnown>{children}</TenantKnown>;
+}
+
+// The pages withhold what the API refuses a tenant user (#5977), so none is
+// drawn until that is known: a control never shows enabled and then turns off.
+// A failed read lets the page through; the server enforces the boundary.
+function TenantKnown({ children }: { children: React.ReactNode }) {
+  const { ready } = useTenantUserState();
+  if (!ready) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-background">
+        <p className="text-sm text-muted-foreground">Loading…</p>
+      </div>
+    );
+  }
   return <>{children}</>;
 }
 

@@ -105,6 +105,7 @@ from app.services.dns.sync_check import (
     address_own_forward_zone_id,
     forward_zone_ids_in_order,
     ipam_authors_zone,
+    is_released_address,
     resolve_reverse_zone,
 )
 from app.services.e911.delete_guard import (
@@ -1327,7 +1328,7 @@ async def _check_public_facing_warnings(
 
 async def _record_mac_history(db: AsyncSession, ip_id: uuid.UUID, mac_address: str | None) -> None:
     """Thin alias of :func:`app.services.ipam.mac_history.record_mac_history`."""
-    await record_mac_history(db, ip_id, mac_address)
+    await record_mac_history(db, ip_id, mac_address, source="ipam")
 
 
 def _enforce_token_scope(user: Any, resource_type: str, resource_id: uuid.UUID) -> None:
@@ -2799,6 +2800,21 @@ async def _withdraw_aliases(
         )
     await db.flush()
     return len(rows)
+
+
+async def _has_host_records(db: AsyncSession, ip: IPAddress) -> bool:
+    """Does the address have a generated A / AAAA / PTR of its own published?"""
+    res = await db.execute(
+        select(DNSRecord.id)
+        .where(
+            DNSRecord.ip_address_id == ip.id,
+            DNSRecord.auto_generated.is_(True),
+            DNSRecord.ip_alias.is_(False),
+            DNSRecord.record_type.in_(("A", "AAAA", "PTR")),
+        )
+        .limit(1)
+    )
+    return res.first() is not None
 
 
 async def _aliases_to_restore(
@@ -10144,6 +10160,14 @@ class _DnsSyncStaleResp(BaseModel):
     ip_id: uuid.UUID | None = None
 
 
+class _DnsSyncHeldBackResp(BaseModel):
+    ip_id: uuid.UUID
+    ip_address: str
+    hostname: str
+    # The address's host records exist and keep answering; False: they are not there.
+    published: bool
+
+
 class DnsSyncPreviewResponse(BaseModel):
     subnet_id: uuid.UUID
     forward_zone_id: uuid.UUID | None
@@ -10163,6 +10187,9 @@ class DnsSyncPreviewResponse(BaseModel):
     missing: list[_DnsSyncMissingResp]
     mismatched: list[_DnsSyncMismatchResp]
     stale: list[_DnsSyncStaleResp]
+    # #6134 — free addresses still carrying a client's MAC or DUID. Not drift:
+    # the sync writes and deletes nothing for them.
+    held_back: list[_DnsSyncHeldBackResp] = []
 
 
 class DnsSyncRecordKey(BaseModel):
@@ -10209,6 +10236,8 @@ class DnsSyncSummaryResponse(BaseModel):
     stale: int
     total: int
     has_drift: bool
+    # #6134 — not part of ``total``: see ``DnsSyncPreviewResponse.held_back``.
+    held_back: int = 0
 
 
 @router.get(
@@ -10236,6 +10265,7 @@ async def dns_sync_summary(
         stale=stale,
         total=total,
         has_drift=total > 0,
+        held_back=len(report.held_back),
     )
 
 
@@ -10265,6 +10295,7 @@ async def dns_sync_preview(
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
+        held_back=[_DnsSyncHeldBackResp(**h.__dict__) for h in report.held_back],
     )
 
 
@@ -10765,6 +10796,7 @@ async def dns_sync_preview_block(
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
+        held_back=[_DnsSyncHeldBackResp(**h.__dict__) for h in report.held_back],
     )
 
 
@@ -10847,6 +10879,7 @@ async def dns_sync_preview_space(
         missing=[_DnsSyncMissingResp(**m.__dict__) for m in report.missing],
         mismatched=[_DnsSyncMismatchResp(**m.__dict__) for m in report.mismatched],
         stale=[_DnsSyncStaleResp(**s.__dict__) for s in report.stale],
+        held_back=[_DnsSyncHeldBackResp(**h.__dict__) for h in report.held_back],
     )
 
 
@@ -12073,6 +12106,17 @@ async def update_address(
             # the address again brings them back under the new name.
             await _withdraw_aliases(db, current_user, ip)
             await _sync_dns_record(db, ip, subnet, action="delete")
+    elif (
+        subnet
+        and old_status == "available"
+        and is_released_address(ip)
+        and not (hostname_changed or zone_changed or extra_zones_touched)
+        and not await _has_host_records(db, ip)
+    ):
+        # #6134 — a free address a released client's MAC or DUID is still on,
+        # with nothing published. Edit IP sends the old name back on every Save,
+        # so editing a description would publish the deleted host again.
+        pass
     elif (
         subnet
         and not dns_zone_explicit

@@ -107,7 +107,7 @@ export function MerakiPage() {
               <Network className="h-5 w-5 text-muted-foreground" />
               <h1 className="text-lg font-semibold">Cisco Meraki</h1>
               <span className="text-xs text-muted-foreground">
-                {orgs.length} configured
+                {listError ? "count unavailable" : `${orgs.length} configured`}
               </span>
             </div>
             <p className="mt-1 text-xs text-muted-foreground max-w-3xl">

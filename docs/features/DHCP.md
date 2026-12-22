@@ -638,11 +638,18 @@ and its aliases, until the Trash purge deletes them for good.
 count.
 
 Before this fix the freed address kept the name, so **Sync DNS** reported its
-withdrawn records as missing. It no longer reports records as missing for an
-`available` address that still carries a client's MAC or DUID. An `available`
-address with a name you typed, and no MAC or DUID, is still published. If an
-earlier sync already republished a deleted host, clear the hostname on the freed
-address to withdraw its records.
+withdrawn records as missing. An `available` address that still carries a
+client's MAC or DUID is now listed apart, under **Free addresses not published**
+(`held_back` in `dns-sync/preview` and the count in `dns-sync/summary`): the sync
+and auto-sync neither create nor delete its records, and saving it in Edit IP
+under the same name does not publish it. An `available` address with a name you
+typed, and no MAC or DUID, is published as before. To publish a held-back name,
+set the address to `allocated`.
+
+If an earlier sync already republished a deleted host, its records keep
+answering: the list marks it "Records still answer". They are not offered as
+stale, because nothing tells them from a name you want on a free address. Clear
+the hostname on the freed address to withdraw them.
 
 **Caveats / common "nothing happened" traps:**
 
@@ -835,6 +842,14 @@ uniqueness rules are **partial** unique indexes (`WHERE deleted_at IS NULL`), so
 a trashed reservation never holds the `(scope, mac)` / `(scope, ip)` slot against
 a live one.
 
+A reservation's address normally leaves IPAM with the scope and is re-created on
+Restore. One that something hangs off (a DNS alias, an E911 binding, a device
+descriptor) stays, and can be edited meanwhile. An edit by a user who may write
+reservations reaches the trashed reservation too (#5651). One that does not (no
+`write` / `delete` on `dhcp_static`, a MAC clash) stays on the address: Restore
+leaves the address as it is and warns that the restored reservation is out of
+step (#5925).
+
 ### Agentless write-through fires on the soft path (#616)
 
 Soft-delete means *stop serving*, and that has to hold on every backend. Kea
@@ -890,7 +905,7 @@ wholesale path:
 | Trash permanent-delete | `api/v1/admin/trash.py::permanent_delete_from_trash` |
 | Nightly purge sweep | `tasks/trash_purge.py::_release_ipam_mirrors` |
 | DHCP server-group delete | `services/ai/operations_risky.py::_apply_delete_group` |
-| DHCP importer `overwrite` mode | `services/dhcp_import/commit.py` |
+| DHCP importer `overwrite` mode | `services/dhcp_import/commit.py` (keeps the addresses something hangs off, as a scope going to the Trash does; see [MIGRATION.md](MIGRATION.md), #6000) |
 
 The row is released to `available` (not `allocated`): a leftover `allocated` row
 is skipped by the agent's lease-mirror refresh, so it would shadow a future

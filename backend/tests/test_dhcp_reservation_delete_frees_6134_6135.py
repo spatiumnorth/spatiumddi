@@ -24,6 +24,7 @@ from app.models.dns import DNSRecord, DNSZone
 from app.models.ipam import IPAddress
 from app.services.ai.operations import get_operation
 from app.services.ai.operations_risky import DeleteScopeArgs
+from app.services.ipam.orphan_aliases import orphan_alias_batch_id
 from tests.test_ipam_alias_cname_exclusive_2080 import _setup
 
 ADDR = "10.98.5.41"
@@ -225,17 +226,8 @@ async def test_an_address_handed_to_a_live_lease_is_the_leases_and_the_aliases_a
 async def test_a_row_freed_before_the_fix_is_not_reported_missing_but_a_named_one_is(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
-    headers, sid, _ = await _setup(client, db_session)
-    # What an earlier release left: free, the name and the client's MAC still on.
-    row = IPAddress(
-        subnet_id=uuid.UUID(sid),
-        address=ADDR,
-        status="available",
-        hostname="gone",
-        mac_address=MAC,
-    )
-    db_session.add(row)
-    await db_session.commit()
+    headers, sid, zone = await _setup(client, db_session)
+    row = await _released_row(db_session, sid, zone)
     assert await _missing(client, headers, sid) == []
 
     # A name an operator typed on a free address is still published.
@@ -297,3 +289,146 @@ async def test_the_scope_delete_previews_count_the_aliases(
             db_session, user, DeleteScopeArgs(scope_id=scope.id, permanent=permanent)
         )
         assert "2 DNS aliases" in preview.preview_text and words in preview.preview_text
+
+
+async def _released_row(db: AsyncSession, sid: str, zone: DNSZone) -> IPAddress:
+    """What an earlier release left: free, the name, zone and client's MAC still on."""
+    row = IPAddress(
+        subnet_id=uuid.UUID(sid),
+        address=ADDR,
+        status="available",
+        hostname="gone",
+        mac_address=MAC,
+        forward_zone_id=zone.id,
+    )
+    db.add(row)
+    await db.commit()
+    return row
+
+
+@pytest.mark.asyncio
+async def test_a_held_back_address_is_said_and_not_called_stale(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers, sid, zone = await _setup(client, db_session)
+    row = await _released_row(db_session, sid, zone)
+    base = f"/api/v1/ipam/subnets/{sid}/dns-sync"
+
+    def held(body: dict) -> list[tuple[str, str, bool]]:
+        return [(h["ip_address"], h["hostname"], h["published"]) for h in body["held_back"]]
+
+    body = (await client.get(f"{base}/preview", headers=headers)).json()
+    assert held(body) == [(ADDR, "gone", False)] and body["missing"] == []
+    summary = (await client.get(f"{base}/summary", headers=headers)).json()
+    assert (summary["held_back"], summary["total"], summary["has_drift"]) == (1, 0, False)
+    subnet = (await client.get(f"/api/v1/ipam/subnets/{sid}", headers=headers)).json()
+    for scope in (f"blocks/{subnet['block_id']}", f"spaces/{subnet['space_id']}"):
+        r = await client.get(f"/api/v1/ipam/{scope}/dns-sync/preview", headers=headers)
+        assert held(r.json()) == [(ADDR, "gone", False)], r.text
+
+    # An earlier sync had already published it: said, never offered for deletion.
+    db_session.add(
+        DNSRecord(
+            zone_id=zone.id,
+            name="gone",
+            fqdn=f"gone.{zone.name}",
+            record_type="A",
+            value=ADDR,
+            auto_generated=True,
+            ip_address_id=row.id,
+        )
+    )
+    await db_session.commit()
+    body = (await client.get(f"{base}/preview", headers=headers)).json()
+    assert [h["published"] for h in body["held_back"]] == [True]
+    assert body["stale"] == []
+
+
+@pytest.mark.asyncio
+async def test_saving_a_released_address_does_not_publish_its_old_name(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers, sid, zone = await _setup(client, db_session)
+    row = await _released_row(db_session, sid, zone)
+    url = f"/api/v1/ipam/addresses/{row.id}"
+
+    # What Edit IP sends for a description change: the name comes along.
+    r = await client.put(
+        url, headers=headers, json={"hostname": "gone", "description": "x", "status": "available"}
+    )
+    assert r.status_code == 200, r.text
+    assert await _records(db_session, zone) == []
+
+    # Putting the address back in use publishes it, as asked.
+    r = await client.put(url, headers=headers, json={"hostname": "gone", "status": "allocated"})
+    assert r.status_code == 200, r.text
+    assert [(rec.name, rec.value) for rec in await _records(db_session, zone)] == [("gone", ADDR)]
+
+
+@pytest.mark.asyncio
+async def test_an_orphan_alias_whose_address_is_gone_still_restores(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers, sid, zone, _, _ = await _reserved_with_aliases(client, db_session)
+    # A trashed alias of an orphan batch that lost its address row (SET NULL).
+    rec = next(r for r in await _records(db_session, zone) if r.name == "ftp")
+    rec.deleted_at = datetime.now(UTC)
+    rec.deletion_batch_id = orphan_alias_batch_id((await _row(db_session, sid)).id)
+    rec.ip_address_id = None
+    await db_session.commit()
+
+    r = await _restore(client, headers, rec.id)
+    assert r.status_code == 200, r.text
+
+
+@pytest.mark.asyncio
+async def test_aliases_in_two_zones_are_withdrawn_in_zone_order(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """#3617: the suite's zone lock guard fails this if a zone is taken out of order."""
+    headers, sid, zone = await _setup(client, db_session)
+    later = DNSZone(
+        group_id=zone.group_id,
+        name=f"later-{uuid.uuid4().hex[:6]}.test.",
+        zone_type="primary",
+        kind="forward",
+    )
+    db_session.add(later)
+    await db_session.commit()
+    scope = await _scope(db_session, sid)
+    static_id = await _reserve(client, headers, scope)
+    # The alias in the later-id zone is stored, so read, first.
+    db_session.add(
+        DNSRecord(
+            zone_id=later.id,
+            name="aaa",
+            fqdn=f"aaa.{later.name}",
+            record_type="A",
+            value=ADDR,
+            auto_generated=True,
+            ip_alias=True,
+            ip_address_id=(await _row(db_session, sid)).id,
+        )
+    )
+    await db_session.commit()
+    await _alias(client, headers, db_session, sid)
+
+    await _delete(client, headers, static_id)
+
+    assert [r.name for r in await _records(db_session, later, trashed=True)] == ["aaa"]
+
+
+@pytest.mark.asyncio
+async def test_a_scope_delete_and_restore_keeps_the_reservation_and_its_aliases(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    headers, sid, zone, scope, _ = await _reserved_with_aliases(client, db_session)
+
+    r = await client.delete(f"/api/v1/dhcp/scopes/{scope.id}", headers=headers)
+    assert r.status_code == 204, r.text
+    r = await client.post(f"/api/v1/admin/trash/dhcp_scope/{scope.id}/restore", headers=headers)
+    assert r.status_code == 200, r.text
+
+    row = await _row(db_session, sid)
+    assert (row.status, row.hostname, str(row.mac_address)) == ("static_dhcp", "prn", MAC)
+    assert [rec.name for rec in await _records(db_session, zone)] == ["ftp", "prn", "www"]

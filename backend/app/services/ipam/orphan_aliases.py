@@ -19,6 +19,7 @@ the retention sweep.
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from typing import Any
 
@@ -54,16 +55,26 @@ def freed_alias_batch_id(subnet_id: uuid.UUID, address: object, hostname: str | 
     reservation or allocation made again under the same name finds them.
     """
     name = (hostname or "").strip().lower()
-    return uuid.uuid5(_FREED_ALIAS_BATCH_NS, f"{subnet_id}|{address}|{name}")
+    key = f"{subnet_id}|{address}|{name}".encode()
+    digest = bytearray(hashlib.sha256(_FREED_ALIAS_BATCH_NS.bytes + key).digest()[:16])
+    # A version 8 (RFC 9562, custom) UUID: see ``was_withdrawn_alias``.
+    digest[6] = (digest[6] & 0x0F) | 0x80
+    digest[8] = (digest[8] & 0x3F) | 0x80
+    return uuid.UUID(bytes=bytes(digest))
 
 
 def was_withdrawn_alias(rec: DNSRecord) -> bool:
-    """A trashed alias with no address row left, in a derived (uuid5) batch."""
+    """An alias a deleted reservation sent to the Trash.
+
+    Told apart by the batch id's version. Random batches are version 4, and an
+    orphan's (:func:`orphan_alias_batch_id`) is version 5: one of those whose
+    address row is gone has no ``ip_address_id`` either, and restores as before.
+    """
     return (
         rec.ip_alias
         and rec.ip_address_id is None
         and rec.deletion_batch_id is not None
-        and rec.deletion_batch_id.version == 5
+        and rec.deletion_batch_id.version == 8
     )
 
 

@@ -1049,7 +1049,7 @@ classification layer:
 | Column | Meaning |
 |---|---|
 | `classification` | `new` (never seen — raises the alert) · `acknowledged` (operator dismissed this `(ip, mac)`) · `known` (allowlisted, or on an allocated/reserved/static IP) |
-| `source` | which path first/last saw it — `sweep` · `snmp` · `dhcp_lease` · `l2_sniff` |
+| `source` | which path last saw it, or wrote it if none has. Seen on the network: `sweep` · `snmp` · `dhcp_lease` (lease events and the lease pull) · `l2_sniff`. Written to the address: `ipam` (create or edit) · `dhcp_static` (reservation) · `unifi` · `proxmox`. A write never replaces a sighting |
 | `is_randomized` | the MAC's locally-administered (privacy-randomised) bit is set — flagged, and skipped by the default alert so reconnecting phones don't storm |
 
 **Detection sources** (all route through
@@ -1833,8 +1833,11 @@ treated like anyone else's CNAME: no record is written at that name.
 **Deleting a DHCP reservation** sends all of the address's aliases, A / AAAA
 ones too, to the Trash, and frees the address without its name. They do not come
 back by themselves; see [DHCP.md](DHCP.md) for when the Trash restores them
-(#6135). Sync DNS reports no record as missing for an `available` address that
-still carries a client's MAC or DUID (#6134).
+(#6135). An `available` address that still carries a client's MAC or DUID is not
+published by Sync DNS or auto-sync, however it got that way (a released
+reservation, an expired `reserved` hold, a MAC that discovery filled in on a free
+address you had named). Sync DNS lists it under **Free addresses not published**
+instead of **Missing** (#6134).
 
 **Sync DNS** lists a CNAME alias still on a former name as Mismatched, which
 covers aliases left behind before this behaviour. Ticking it (or auto-sync)

@@ -257,6 +257,28 @@ scope on the matched subnet**: **skip** (default) or **overwrite**
 recreate). Client classes are group-scoped and created once, skipping
 any that already exist by name.
 
+**Overwrite** of a live scope treats the IPAM addresses of the old
+scope's reservations the way Delete Scope does (#6000). The preview
+lists, per scope, what will happen to each, and the commit decides again
+on the state it finds:
+
+- An address nothing hangs off is **deleted**, with the DNS records
+  published for it. The imported reservations get no IPAM address row of
+  their own.
+- An address with a DNS alias, OT device, BACnet/IP device, multicast
+  membership, DICOM AE or E911 location binding is **kept**. If the file
+  reserves the same address, the new reservation takes it over, and its
+  hostname and MAC come from the file (the DNS records follow the
+  hostname; an alias keeps the target it was written with, so a file that
+  renames the host, or gives it no name, leaves a CNAME alias pointing at a
+  name that no longer resolves). If another
+  scope reserves it, that reservation takes it. Otherwise it stays as an
+  `allocated` address with no reservation.
+- The exception: an address only an **E911 binding** names, which nothing
+  reserves any more, is **freed** and the binding deactivated (#3964).
+
+A scope in the Trash cannot be overwritten (#5815).
+
 ### Not imported
 
 - **Live leases** — transient, unrelated to config, and would race with

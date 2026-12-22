@@ -635,6 +635,17 @@ export interface DnsSyncPreview {
   missing: DnsSyncMissing[];
   mismatched: DnsSyncMismatch[];
   stale: DnsSyncStale[];
+  /** #6134 — free addresses still carrying a client's MAC or DUID. Not drift:
+   * the sync writes and deletes nothing for them. */
+  held_back?: DnsSyncHeldBack[];
+}
+
+export interface DnsSyncHeldBack {
+  ip_id: string;
+  ip_address: string;
+  hostname: string;
+  /** Its host records exist and keep answering; false: they are not there. */
+  published: boolean;
 }
 
 export interface DnsSyncCommitResult {
@@ -654,6 +665,8 @@ export interface DnsSyncSummary {
   stale: number;
   total: number;
   has_drift: boolean;
+  /** #6134 — not part of ``total``; see ``DnsSyncPreview.held_back``. */
+  held_back?: number;
 }
 
 export interface SubnetVLANRef {
@@ -8591,6 +8604,10 @@ export interface DHCPImportScopeConflict {
   existing_reservation_count: number;
   soft_deleted: boolean;
   action: DHCPImportConflictAction;
+  /** What Overwrite does to the addresses of the scope's reservations. */
+  overwrite_removes?: string[];
+  overwrite_keeps?: string[];
+  overwrite_frees?: string[];
 }
 
 export interface DHCPImportPreview {
@@ -8618,6 +8635,8 @@ export interface DHCPImportCommitScope {
   pools_created: number;
   reservations_created: number;
   error: string | null;
+  addresses_kept?: string[];
+  addresses_freed?: string[];
 }
 
 export interface DHCPImportCommitResult {
@@ -10894,7 +10913,15 @@ export const dhcpApi = {
 // queries on ``useFeatureModules().enabled("security.new_device_watch")``.
 
 export type NewDeviceClassification = "new" | "acknowledged" | "known";
-export type NewDeviceSource = "dhcp_lease" | "snmp" | "sweep" | "l2_sniff";
+export type NewDeviceSource =
+  | "dhcp_lease"
+  | "snmp"
+  | "sweep"
+  | "l2_sniff"
+  | "ipam"
+  | "dhcp_static"
+  | "unifi"
+  | "proxmox";
 
 export interface NewDeviceSummary {
   new_count: number;
@@ -14852,7 +14879,8 @@ export interface ApplianceRow {
     pods_total?: number;
     pods_by_phase?: Record<string, number>;
     // #4707 — present when a trial slot was committed although its control
-    // chart never applied (a revert was unsafe: the migrate Job had run).
+    // chart never applied (a revert was unsafe: the migrate Job had run), or
+    // when that commit could not be stored (#5973).
     control_plane_not_converged?: {
       version?: string;
       at?: string;
