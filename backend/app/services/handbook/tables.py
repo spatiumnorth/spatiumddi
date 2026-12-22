@@ -27,12 +27,22 @@ def plural(count: int, noun: str, many: str | None = None) -> str:
     return f"{count:,} {noun if count == 1 else (many or noun + 's')}"
 
 
-def names(values: list[str], limit: int = 20) -> str:
-    """A comma list, cut off with "and N more"."""
-    shown = ", ".join(cut(v, 80) for v in values[:limit])
-    if len(values) > limit:
-        shown += ", " + strings.MORE_ROWS.format(count=f"{len(values) - limit:,}")
-    return shown
+def names(values: list[str], limit: int = 20, width: int | None = None) -> str:
+    """A comma list, cut off with "and N more" after ``limit`` names, or
+    sooner to stay within ``width`` characters."""
+    shown: list[str] = []
+    length = 0
+    for value in values[:limit]:
+        item = cut(value, 80)
+        length += len(item) + 2
+        # Room for the "and N more." that would follow.
+        if width is not None and shown and length > width - 20:
+            break
+        shown.append(item)
+    text = ", ".join(shown)
+    if len(values) > len(shown):
+        text += ", " + strings.MORE_ROWS.format(count=f"{len(values) - len(shown):,}")
+    return text
 
 
 def capped(

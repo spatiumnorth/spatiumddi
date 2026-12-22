@@ -486,7 +486,7 @@ async def test_hostile_names_print_as_written(db_session: AsyncSession) -> None:
     install.servers.name = "a|b\nsecond line"
     install.staff.name = "x" * 255
     install.scanners.name = "倉庫スキャナ Zürich é"
-    install.orphan.name = "Привет"
+    install.orphan.name = "אבגדהו"
     await db_session.commit()
     admin, _ = await make_user(db_session, superadmin=True)
     document, _ = await build(db_session, admin, Options(), generated=_WHEN)
@@ -498,7 +498,7 @@ async def test_hostile_names_print_as_written(db_session: AsyncSession) -> None:
     assert "\\# not a heading" in text and "\\- not a list" in text
     # A newline in a name does not break its table row.
     assert "| a\\|b second line |" in text
-    assert "倉庫スキャナ Zürich é" in text and "Привет" in text
+    assert "倉庫スキャナ Zürich é" in text and "אבגדהו" in text
     # A long name is cut, not left to push the page apart.
     assert "x" * 201 not in text
 
@@ -506,7 +506,8 @@ async def test_hostile_names_print_as_written(db_session: AsyncSession) -> None:
     drawn = _pdf_text(pdf)
     assert "<b>bold</b>" in drawn.replace("\n", "")
     assert b"HeiseiKakuGo-W5" in pdf
-    # Cyrillic has no glyph in the PDF fonts: counted and said, not dropped.
+    # Hebrew needs right-to-left layout, which the renderer does not do:
+    # counted and said, not dropped.
     assert "??????" in drawn
     assert "6 character(s) have no glyph" in drawn.replace("\n", " ")
 

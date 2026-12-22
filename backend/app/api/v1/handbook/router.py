@@ -32,6 +32,10 @@ logger = structlog.get_logger(__name__)
 
 router = APIRouter(dependencies=[Depends(require_resource_permission("handbook"))])
 
+# A large handbook is seconds of CPU and tens of MB. Exports beyond this many
+# wait their turn, so a row of clicks does not starve the other requests.
+_EXPORT_SLOTS = asyncio.Semaphore(2)
+
 ChapterKey = Literal["overview", "sites", "customers", "dns", "dhcp", "services"]
 
 
@@ -131,17 +135,18 @@ async def _export(
     extension: Literal["pdf", "md", "zip"],
     page_size: str = "letter",
 ) -> Response:
-    now = datetime.now(UTC)
-    document, slug = await build(db, user, options, generated=now)
-    if extension == "pdf":
-        data = await asyncio.to_thread(render_pdf, document, page_size)
-        media = "application/pdf"
-    elif extension == "zip":
-        data = await asyncio.to_thread(render_zip, document)
-        media = "application/zip"
-    else:
-        data = (await asyncio.to_thread(render_markdown, document)).encode()
-        media = "text/markdown; charset=utf-8"
+    async with _EXPORT_SLOTS:
+        now = datetime.now(UTC)
+        document, slug = await build(db, user, options, generated=now)
+        if extension == "pdf":
+            data = await asyncio.to_thread(render_pdf, document, page_size)
+            media = "application/pdf"
+        elif extension == "zip":
+            data = await asyncio.to_thread(render_zip, document)
+            media = "application/zip"
+        else:
+            data = (await asyncio.to_thread(render_markdown, document)).encode()
+            media = "text/markdown; charset=utf-8"
 
     included = [c.key for c in document.chapters if c.printed]
     db.add(

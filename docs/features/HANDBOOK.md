@@ -34,6 +34,10 @@ Things worth knowing:
   in the site whose subnet holds its address.
 - The zones of a site are the forward zones its subnets use (their own, or the
   ones inherited from block or space) and the reverse zones linked to them.
+- Where two IP spaces hold overlapping networks, each of those subnets is
+  followed by its space's name (or "space A", "space B" for a reader who may
+  not read spaces).
+- A disabled DHCP scope is marked "(off)".
 
 ## Scope, detail and format
 
@@ -47,11 +51,17 @@ Things worth knowing:
   file per chapter and per site. Two runs over the same data differ only in the
   generated time, so the Markdown can be kept in git.
 - **Customer notes** and **service costs** are left out unless you tick them.
+- A customer's handbook lists no devices. It does carry the notes and emergency
+  location of each site the customer is at, which other customers may share, so
+  read it before you hand it over.
+- Two exports are built at a time on each API process; a third waits.
 
-The PDF's built-in fonts cover Western European text; Japanese, Chinese and
-Korean are set in standard CID fonts that the PDF viewer supplies. Text in other
-scripts (Cyrillic, Greek, Arabic and so on) prints as `?` and the cover says how
-many characters; the Markdown formats keep it all.
+The PDF's built-in fonts cover Western European text. Japanese, Chinese and
+Korean are set in standard CID fonts that the PDF viewer supplies. Greek,
+Cyrillic and other left-to-right alphabets are set in DejaVu Sans, embedded in
+the file (the container images carry it). Scripts that need right-to-left or
+joining layout (Arabic, Hebrew, the Indic scripts) and emoji print as `?`, and
+the cover says how many characters; the Markdown formats keep it all.
 
 ## Permissions
 
@@ -66,22 +76,22 @@ Tenant users and API tokens bound to particular subnets or zones are refused.
 Each export writes an `audit_log` row (`export` on `handbook`) with the format,
 scope and chapters.
 
-## What can never be in it
+## Secrets
 
-Passwords and password hashes, API and agent keys, tokens, pairing codes, TSIG
-and DNSSEC private keys, SNMP communities, backup passphrases and destination
-secrets, webhook paths, kubeconfigs, user accounts. Three things enforce that:
+The handbook reads no stored credential: no password or password hash, API or
+agent key, token, pairing code, TSIG or DNSSEC private key, SNMP community,
+backup passphrase or destination secret, kubeconfig or user account. Each part
+reads a fixed list of columns, and tests refuse a secret column on that list and
+check that a marker put in every secret column reaches no export.
 
-1. Each part of the handbook reads a fixed list of columns, and a test refuses a
-   secret column on that list.
-2. All text, including notes and custom fields, passes the same redaction as the
-   support bundle. A password typed into a site note is removed, and the cover
-   says how many pieces of text were.
-3. A test puts a marker in every secret column of the database and checks that
-   none of them reaches any export.
-
-The handbook does hold internal addresses, names and contact details, so treat
-it as internal.
+Text people type is different: a note, a description or a custom field can hold
+a password somebody pasted there. Every value is screened as it is loaded, and
+what looks like a secret reads `[REDACTED]`: `password:`, `community:`, `PSK:`
+and similar, key blocks, token prefixes, credentials in a URL, webhook paths,
+and custom fields named like a credential. The cover says how many pieces were
+removed. It is a screen for shapes, not a proof: "the password is hunter2" in a
+sentence gets through, so **read a handbook before you share it outside**. It
+also holds internal addresses, names and contact details.
 
 ## API
 

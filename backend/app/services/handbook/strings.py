@@ -9,8 +9,10 @@ TITLE: Final = "Network handbook"
 DEFAULT_APP_TITLE: Final = "SpatiumDDI"
 INTERNAL_FOOTER: Final = "{title}. Internal."
 SENSITIVE_NOTE: Final = (
-    "This document contains no passwords, keys, tokens or community strings. "
-    "It does contain internal addresses and contact details, so treat it as internal."
+    "No password, key, token or community string stored in SpatiumDDI is read into this "
+    "document. Text typed into notes, descriptions and custom fields is screened, but check "
+    "it before you share it. It contains internal addresses and contact details, so treat "
+    "it as internal."
 )
 REDACTED_NOTE: Final = (
     "Text that looked like a secret was removed in {count} place(s) and reads [REDACTED]."
@@ -46,6 +48,8 @@ DETAIL_LABELS: Final[dict[str, str]] = {
 SCOPE_WHOLE: Final = "Whole install"
 UNASSIGNED: Final = "Not assigned to a site"
 NO_SITES: Final = "No sites defined; subnets are grouped by IP space."
+NOTHING_IN_SCOPE: Final = "Nothing of this kind in this scope."
+BY_SPACE: Final = "Subnets are grouped by IP space."
 EMPTY_OVERVIEW: Final = (
     "Nothing is recorded yet. Add IP spaces, subnets, DNS zones and DHCP scopes in the console."
 )

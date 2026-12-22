@@ -184,7 +184,8 @@ def _overview_chapter(data: Data, access: Access) -> Chapter:
 
     if not any(totals.values()):
         chapter.state = "empty"
-        chapter.blocks.append(Paragraph(strings.EMPTY_OVERVIEW))
+        text = strings.EMPTY_OVERVIEW if data.scope == "all" else strings.NOTHING_IN_SCOPE
+        chapter.blocks.append(Paragraph(text))
         return chapter
 
     parts = [
@@ -196,7 +197,7 @@ def _overview_chapter(data: Data, access: Access) -> Chapter:
         chapter.blocks.append(
             Paragraph(f"This handbook covers {', '.join(parts)} ({data.scope_label.lower()}).")
         )
-    if data.sites is not None and not data.sites and data.subnets:
+    if data.scope == "all" and data.sites is not None and not data.sites and data.subnets:
         chapter.blocks.append(Paragraph(strings.NO_SITES))
     rows = _who_serves_what(data)
     if rows:
@@ -300,7 +301,8 @@ def _assemble(
 
     title = strings.TITLE
     if data.app_title != strings.DEFAULT_APP_TITLE:
-        title = f"{data.app_title}: {strings.TITLE.lower()}"
+        # The title is also the page footer, which is one line.
+        title = f"{one_line(data.app_title, 60)}: {strings.TITLE.lower()}"
     title = redactor.text(title)
     document = Document(
         title=title,

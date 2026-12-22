@@ -21,7 +21,6 @@ from app.services.handbook.blocks import (
 )
 from app.services.handbook.data import Data, site_tree
 from app.services.handbook.tables import NOTE_CAP, capped, cut, names, one_line, plural
-from app.services.support_bundle.scrub import looks_secret_key
 
 #: Automatic detail prints every subnet up to these sizes, and the fullest
 #: :data:`FULLEST` per site above them.
@@ -38,6 +37,48 @@ class _Ctx:
     limit: int | None
     scopes_by_subnet: dict[uuid.UUID, list[Any]]
     zone_names: dict[uuid.UUID, str]
+    #: Printed after a subnet whose network overlaps one in another IP space.
+    space_marks: dict[uuid.UUID, str]
+
+
+def _net(subnet: Any, ctx: _Ctx) -> str:
+    mark = ctx.space_marks.get(subnet.id)
+    return f"{subnet.network} ({mark})" if mark else str(subnet.network)
+
+
+def _space_marks(data: Data, names_readable: bool) -> dict[uuid.UUID, str]:
+    """``{subnet id: space}`` for subnets whose network overlaps a subnet of
+    another space: without it two rows read as the same network."""
+    spans: dict[int, list[tuple[int, int, Any]]] = {}
+    for s in data.subnets or []:
+        try:
+            net = ipaddress.ip_network(str(s.network), strict=False)
+        except ValueError:
+            continue
+        first = int(net.network_address)
+        spans.setdefault(net.version, []).append((first, first + net.num_addresses - 1, s))
+    clashing: dict[uuid.UUID, Any] = {}
+    for rows in spans.values():
+        # Networks either nest or are disjoint, so the open ones form a stack.
+        open_: list[tuple[int, Any]] = []
+        for first, last, s in sorted(rows, key=lambda r: (r[0], -r[1])):
+            while open_ and open_[-1][0] < first:
+                open_.pop()
+            for _, outer in open_:
+                if outer.space_id != s.space_id:
+                    clashing[s.id] = s
+                    clashing[outer.id] = outer
+            open_.append((last, s))
+    ids = sorted({s.space_id for s in clashing.values()}, key=str)
+    letters = {i: f"space {chr(ord('A') + n % 26)}" for n, i in enumerate(ids)}
+    return {
+        key: (
+            cut(data.spaces[s.space_id].name, 40)
+            if names_readable and s.space_id in data.spaces
+            else letters[s.space_id]
+        )
+        for key, s in clashing.items()
+    }
 
 
 def _fill(subnet: Any) -> float:
@@ -74,19 +115,25 @@ def _dhcp_cell(subnet: Any, ctx: _Ctx) -> str:
     scopes = ctx.scopes_by_subnet.get(subnet.id)
     if not scopes:
         return "None"
-    if any(s.v6_address_mode == "slaac" for s in scopes if s.address_family == "ipv6"):
-        return "SLAAC"
+    # A disabled scope serves nothing, so it is never printed as if it did.
+    off = "" if any(s.is_active for s in scopes) else " (off)"
+    # Stateless is SLAAC addressing with DHCPv6 for options only.
+    if any(
+        s.address_family == "ipv6" and s.v6_address_mode in ("slaac", "stateless") for s in scopes
+    ):
+        return f"SLAAC{off}"
     if ctx.data.pools is None:
-        return "Scope"
+        return f"Scope{off}"
     ranges = [
         _range(p.start_ip, p.end_ip)
         for s in scopes
+        if s.is_active or off
         for p in sorted(ctx.data.pools.get(s.id, []), key=lambda p: (str(p.start_ip), str(p.id)))
         if p.pool_type == "dynamic"
     ]
     if not ranges:
-        return "Static only"
-    return names(sorted(set(ranges), key=ranges.index), 3)
+        return f"Static only{off}"
+    return names(sorted(set(ranges), key=ranges.index), 3) + off
 
 
 def _shown(subnets: list[Any], ctx: _Ctx) -> list[Any]:
@@ -106,7 +153,7 @@ def _subnet_table(subnets: list[Any], ctx: _Ctx) -> list[Block]:
         vlan = ctx.data.vlans.get(s.vlan_ref_id) if s.vlan_ref_id else None
         vlan = vlan if vlan is not None else s.vlan_id
         row = [
-            str(s.network),
+            _net(s, ctx),
             one_line(s.name),
             "" if vlan is None else str(vlan),
             str(s.gateway).split("/")[0] if s.gateway else "",
@@ -124,14 +171,13 @@ def _subnet_table(subnets: list[Any], ctx: _Ctx) -> list[Block]:
     return out
 
 
-def _custom_fields(subnets: list[Any]) -> list[Block]:
+def _custom_fields(subnets: list[Any], ctx: _Ctx) -> list[Block]:
     rows = []
     for s in subnets:
         for key, value in sorted((s.custom_fields or {}).items()):
             if value in (None, "", [], {}):
                 continue
-            text = "[REDACTED]" if looks_secret_key(key) else one_line(custom_field_text(value))
-            rows.append([str(s.network), one_line(key, 60), text])
+            rows.append([_net(s, ctx), one_line(key, 60), one_line(custom_field_text(value))])
     if not rows:
         return []
     return [
@@ -235,7 +281,7 @@ def _site_section(site: Any, subnets: list[Any], ctx: _Ctx) -> list[Block]:
         facts_list.append(("Contacts", contacts))
     if facts_list:
         blocks.append(KeyValues(facts_list))
-    blocks.extend(_custom_fields(_shown(subnets, ctx)))
+    blocks.extend(_custom_fields(_shown(subnets, ctx), ctx))
     return blocks
 
 
@@ -284,16 +330,20 @@ def sites_chapter(data: Data, access: Access, detail: str) -> Chapter:
         limit=limit,
         scopes_by_subnet=scopes_by_subnet,
         zone_names={z.id: z.name.rstrip(".") for z in data.zones or []},
+        space_marks=_space_marks(data, access.can("ip_space")),
     )
 
     chapter.count_label = plural(len(sites), "site") if sites else plural(len(subnets), "subnet")
     if not sites and not subnets:
         chapter.state = "empty"
-        chapter.blocks.append(Paragraph(strings.EMPTY_SITES))
+        text = strings.EMPTY_SITES if data.scope == "all" else strings.NOTHING_IN_SCOPE
+        chapter.blocks.append(Paragraph(text))
         return chapter
 
     if not sites:
-        chapter.blocks.append(Paragraph(strings.NO_SITES))
+        # "None defined" only where the whole list was read and is empty.
+        none_defined = data.scope == "all" and data.sites is not None
+        chapter.blocks.append(Paragraph(strings.NO_SITES if none_defined else strings.BY_SPACE))
         by_space: dict[uuid.UUID, list[Any]] = {}
         for s in subnets:
             by_space.setdefault(s.space_id, []).append(s)
@@ -354,7 +404,7 @@ def sites_chapter(data: Data, access: Access, detail: str) -> Chapter:
                 )
             )
     rest = by_site.get(None, [])
-    if rest and data.scope == "all":
+    if rest:
         blocks = [
             Heading(strings.UNASSIGNED, 3),
             Paragraph(

@@ -270,6 +270,12 @@ export function HandbookPage() {
                   );
                 })}
               </ul>
+              {chapters.some((c) => c.state === "module_off") && (
+                <p className="mt-3 text-xs text-muted-foreground">
+                  A chapter marked &quot;feature off&quot; can be turned on in
+                  Settings, under Features.
+                </p>
+              )}
             </div>
 
             <div className={CARD_CLS}>
@@ -358,8 +364,9 @@ export function HandbookPage() {
               </p>
             )}
             <div className="rounded-md border border-emerald-500/40 bg-emerald-500/10 p-3 text-sm text-emerald-800 dark:text-emerald-200">
-              <strong>Safe to print.</strong> Passwords, keys, tokens and
-              community strings are never included.
+              <strong>No stored secrets.</strong> Passwords, keys, tokens and
+              community strings kept by SpatiumDDI are not read. Check text you
+              typed yourself before you share it.
               {!!data?.redacted &&
                 ` ${data.redacted} piece(s) of typed text that looked like a secret are removed.`}
             </div>
@@ -369,7 +376,10 @@ export function HandbookPage() {
                 <ul className="mt-1 space-y-1">
                   {left.map((c) => (
                     <li key={c.key}>
-                      {c.title}: {c.reason}.
+                      {c.title}
+                      {c.state === "module_off"
+                        ? ", because that feature is off."
+                        : `: ${c.reason}.`}
                     </li>
                   ))}
                   {partial.map((c) => (

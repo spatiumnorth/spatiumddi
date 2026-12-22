@@ -110,7 +110,9 @@ describe("Network handbook page", () => {
     expect((off as HTMLInputElement).disabled).toBe(true);
     expect((off as HTMLInputElement).checked).toBe(false);
     expect(document.body.textContent).toContain("feature off");
-    expect(document.body.textContent).toContain("Services: Services is off.");
+    expect(document.body.textContent).toContain(
+      "Services, because that feature is off.",
+    );
     expect(document.body.textContent).toContain("About 6 pages");
   });
 

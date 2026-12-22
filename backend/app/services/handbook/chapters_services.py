@@ -18,8 +18,7 @@ from app.services.handbook.blocks import (
     Paragraph,
 )
 from app.services.handbook.data import Data
-from app.services.handbook.tables import NOTE_CAP, capped, cut, names, one_line, plural
-from app.services.support_bundle.scrub import looks_secret_key
+from app.services.handbook.tables import CELL_CAP, NOTE_CAP, capped, cut, names, one_line, plural
 
 #: Customers and services listed, then "and N more".
 LIST_CAP = 200
@@ -46,6 +45,12 @@ def _by_name(rows: Any) -> list[Any]:
 
 def _software(driver: str) -> str:
     return DRIVERS.get(driver, driver)
+
+
+def _empty(data: Data, otherwise: str) -> str:
+    """What an empty chapter says. A narrowed handbook must not say the install
+    holds nothing."""
+    return otherwise if data.scope == "all" else strings.NOTHING_IN_SCOPE
 
 
 def _unavailable(chapter: Chapter, state: str, reason: str) -> Chapter:
@@ -90,7 +95,7 @@ def customers_chapter(data: Data, access: Access, *, include_notes: bool) -> Cha
     chapter.count_label = plural(len(customers), "customer")
     if not customers and not providers:
         chapter.state = "empty"
-        chapter.blocks.append(Paragraph(strings.EMPTY_CUSTOMERS))
+        chapter.blocks.append(Paragraph(_empty(data, strings.EMPTY_CUSTOMERS)))
         return chapter
 
     if customers:
@@ -118,7 +123,7 @@ def customers_chapter(data: Data, access: Access, *, include_notes: bool) -> Cha
             for key, value in sorted((c.custom_fields or {}).items()):
                 if value in (None, "", [], {}):
                     continue
-                text = "[REDACTED]" if looks_secret_key(key) else one_line(custom_field_text(value))
+                text = one_line(custom_field_text(value))
                 fields.append([one_line(c.name), one_line(key, 60), text])
         if fields:
             chapter.blocks.append(Heading("Custom fields", 4))
@@ -219,10 +224,10 @@ def dns_chapter(data: Data, access: Access, detail: str) -> Chapter:
     chapter.count_label = plural(len(servers), "server")
     if not servers and not data.zones:
         chapter.state = "empty"
-        chapter.blocks.append(Paragraph(strings.EMPTY_DNS))
+        chapter.blocks.append(Paragraph(_empty(data, strings.EMPTY_DNS)))
         return chapter
     if not servers:
-        chapter.blocks.append(Paragraph(strings.EMPTY_DNS))
+        chapter.blocks.append(Paragraph(_empty(data, strings.EMPTY_DNS)))
 
     for group in _by_name(data.dns_groups.values()):
         members = [s for s in servers if s.group_id == group.id]
@@ -337,7 +342,7 @@ def _dhcp_group(group: Any, members: list[Any], roles: dict[uuid.UUID, str]) -> 
     standby = pair.get("standby") or pair.get("secondary")
     if "primary" in pair and standby is not None:
         first, other = pair["primary"], standby
-        text = f"{group.mode} high availability between {first.name} and {other.name}."
+        text = f"{group.mode.capitalize()} high availability between {first.name} and {other.name}."
         if group.mode == "hot-standby" and group.auto_failover:
             text += (
                 f" {other.name} ({other.host}) takes over by itself when "
@@ -389,16 +394,20 @@ def _scope_table(data: Data) -> list[Block]:
 
     def label(scope: Any) -> str:
         subnet = subnets.get(scope.subnet_id)
-        return (
+        text = (
             scope.name
             or (subnet.name if subnet else "")
             or (str(subnet.network) if subnet else "unnamed")
         )
+        return text if scope.is_active else f"{text} (off)"
 
     rows = []
     for site in sorted(by_site, key=lambda s: (s == strings.UNASSIGNED, s.lower())):
         own = by_site[site]
-        row = [site, names(sorted(label(s) for s in own), 30) if listed else f"{len(own):,}"]
+        row = [
+            site,
+            names(sorted(label(s) for s in own), 30, CELL_CAP) if listed else f"{len(own):,}",
+        ]
         if statics is not None:
             row.append(f"{sum(statics.get(s.id, 0) for s in own):,}")
         rows.append(row)
@@ -420,6 +429,9 @@ def dhcp_chapter(data: Data, access: Access) -> Chapter:
         return _unavailable(chapter, "module_off", "DHCP is off")
     if data.dhcp_groups is None:
         return _unavailable(chapter, "no_permission", "needs read on dhcp_server")
+    # A site or customer reaches a server only through its scopes.
+    if data.scope != "all" and data.scopes is None:
+        return _unavailable(chapter, "no_permission", "needs read on dhcp_scope")
     access.part(chapter.omitted, "scopes", "dhcp_scope")
     access.part(chapter.omitted, "reservation counts", "dhcp_static")
     access.part(chapter.omitted, "option templates", "dhcp_option_template")
@@ -428,10 +440,10 @@ def dhcp_chapter(data: Data, access: Access) -> Chapter:
     chapter.count_label = plural(len(servers), "server")
     if not servers and not data.scopes:
         chapter.state = "empty"
-        chapter.blocks.append(Paragraph(strings.EMPTY_DHCP))
+        chapter.blocks.append(Paragraph(_empty(data, strings.EMPTY_DHCP)))
         return chapter
     if not servers:
-        chapter.blocks.append(Paragraph(strings.EMPTY_DHCP))
+        chapter.blocks.append(Paragraph(_empty(data, strings.EMPTY_DHCP)))
 
     roles = dhcp_server_roles(data)
     for group in _by_name(data.dhcp_groups.values()):
@@ -489,7 +501,7 @@ def services_chapter(data: Data, access: Access, *, include_costs: bool) -> Chap
     chapter.count_label = plural(len(services), "service")
     if not services:
         chapter.state = "empty"
-        chapter.blocks.append(Paragraph(strings.EMPTY_SERVICES))
+        chapter.blocks.append(Paragraph(_empty(data, strings.EMPTY_SERVICES)))
         return chapter
     rows = []
     for s in services:

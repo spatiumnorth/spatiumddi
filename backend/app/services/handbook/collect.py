@@ -10,6 +10,8 @@ relationship brings another column in behind the list.
 
 from __future__ import annotations
 
+import asyncio
+from collections import namedtuple
 from typing import Any
 
 from sqlalchemy import func, select
@@ -43,6 +45,7 @@ from app.models.network_service import NetworkService, NetworkServiceResource
 from app.models.ownership import Customer, Provider, Site
 from app.models.settings import PlatformSettings
 from app.models.vlans import VLAN
+from app.services.handbook.redact import clean_value
 
 ALLOWED: dict[type, tuple[str, ...]] = {
     PlatformSettings: ("app_title",),
@@ -75,7 +78,15 @@ ALLOWED: dict[type, tuple[str, ...]] = {
         "dns_inherit_settings",
     ),
     VLAN: ("id", "vlan_id"),
-    DHCPScope: ("id", "group_id", "subnet_id", "name", "address_family", "v6_address_mode"),
+    DHCPScope: (
+        "id",
+        "group_id",
+        "subnet_id",
+        "name",
+        "address_family",
+        "v6_address_mode",
+        "is_active",
+    ),
     DHCPPool: ("id", "scope_id", "start_ip", "end_ip", "pool_type"),
     DHCPStaticAssignment: ("id", "scope_id"),
     DHCPServerGroup: ("id", "name", "mode", "auto_failover"),
@@ -180,8 +191,21 @@ def _cols(model: type) -> list[Any]:
     return [getattr(model, name) for name in ALLOWED[model]]
 
 
+_ROWS = {
+    model: namedtuple(f"{model.__name__}Row", names)  # type: ignore[misc]
+    for model, names in ALLOWED.items()
+}
+
+
+def _clean(model: type, rows: list[Any]) -> list[Any]:
+    """Every value scrubbed of typed secrets before anything reads or cuts it."""
+    make = _ROWS[model]._make
+    return [make(clean_value(value) for value in row) for row in rows]
+
+
 async def fetch(db: AsyncSession, model: type, *where: Any) -> list[Any]:
-    """The allow-listed columns of every ``model`` row matching ``where``.
+    """The allow-listed columns of every ``model`` row matching ``where``,
+    scrubbed (``redact``).
 
     Soft-deleted rows of the types in ``app.db``'s global filter are left out
     by that filter. Customer, Circuit and NetworkService are not in it, so
@@ -192,7 +216,8 @@ async def fetch(db: AsyncSession, model: type, *where: Any) -> list[Any]:
         stmt = stmt.where(model.deleted_at.is_(None))  # type: ignore[attr-defined]
     if where:
         stmt = stmt.where(*where)
-    return list((await db.execute(stmt)).all())
+    rows = list((await db.execute(stmt)).all())
+    return await asyncio.to_thread(_clean, model, rows)
 
 
 async def count_by(db: AsyncSession, model: type, column: str) -> dict[Any, int]:

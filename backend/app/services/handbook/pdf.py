@@ -4,8 +4,9 @@ Text comes from operators, so two things matter here. ``Paragraph`` parses
 markup, so every string is escaped before it gets there. And the built-in
 Helvetica covers Western European text only: Japanese, Chinese and Korean are
 set in reportlab's CID fonts (not embedded; the viewer supplies the glyphs),
-and anything no font here can draw prints as ``?`` and is counted on the cover
-instead of disappearing.
+Greek, Cyrillic and other left-to-right alphabets in an embedded DejaVu Sans
+where it is installed, and anything left prints as ``?`` and is counted on the
+cover instead of disappearing.
 
 Synchronous: the caller runs it on a worker thread.
 """
@@ -13,7 +14,9 @@ Synchronous: the caller runs it on a worker thread.
 from __future__ import annotations
 
 import io
+import unicodedata
 from functools import cache
+from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape
 
@@ -23,8 +26,10 @@ from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import inch
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import (
     CondPageBreak,
+    KeepTogether,
     PageBreak,
     Paragraph,
     SimpleDocTemplate,
@@ -77,6 +82,41 @@ def _cid(name: str) -> str:
     return name
 
 
+#: Where the distributions put DejaVu (the image installs fonts-dejavu-core).
+_DEJAVU_DIRS = ("/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/dejavu-sans-fonts")
+
+
+@cache
+def unicode_font() -> str | None:
+    """DejaVu Sans, registered and embedded as a subset, for Greek, Cyrillic
+    and the other left-to-right alphabets Helvetica lacks. ``None`` where the
+    font is not installed."""
+    for directory in _DEJAVU_DIRS:
+        path = Path(directory) / "DejaVuSans.ttf"
+        if path.is_file():
+            pdfmetrics.registerFont(TTFont("DejaVuSans", str(path)))
+            # One face for bold too: table headers are fixed Latin strings.
+            pdfmetrics.registerFontFamily("DejaVuSans", normal="DejaVuSans", bold="DejaVuSans")
+            return "DejaVuSans"
+    return None
+
+
+def _dejavu_draws(char: str) -> bool:
+    name = unicode_font()
+    if name is None:
+        return False
+    # Right-to-left and complex scripts need layout reportlab does not do:
+    # their glyphs would print in the wrong order or unjoined.
+    if unicodedata.bidirectional(char) in ("R", "AL", "AN") or unicodedata.combining(char):
+        return False
+    return ord(char) in pdfmetrics.getFont(name).face.charToGlyph
+
+
+def _registered(name: str) -> str:
+    """``name``, registered with reportlab (DejaVu already is)."""
+    return name if name == "DejaVuSans" else _cid(name)
+
+
 def _latin(char: str) -> bool:
     try:
         char.encode("cp1252")
@@ -101,7 +141,7 @@ def _font_for(char: str) -> str | None:
         except UnicodeEncodeError:
             return _CHINESE
         return _JAPANESE
-    return None
+    return unicode_font() if _dejavu_draws(char) else None
 
 
 class _Text:
@@ -132,7 +172,7 @@ class _Text:
         parts = []
         for font, text in self.runs(value):
             text = escape(text).replace("\n", "<br/>")
-            parts.append(f'<font name="{_cid(font)}">{text}</font>' if font else text)
+            parts.append(f'<font name="{_registered(font)}">{text}</font>' if font else text)
         return "".join(parts)
 
     def one_font(self, value: str) -> tuple[str, str]:
@@ -141,7 +181,7 @@ class _Text:
         too), Helvetica otherwise."""
         runs = self.runs(value)
         font = next((f for f, _ in runs if f), "")
-        return (_cid(font) if font else "Helvetica"), "".join(text for _, text in runs)
+        return (_registered(font) if font else "Helvetica"), "".join(text for _, text in runs)
 
     def para(self, value: str, style: str) -> Paragraph:
         return Paragraph(self.markup(value), _STYLES[style])
@@ -243,6 +283,19 @@ def _flowables(text: _Text, block: b.Block, width: float) -> list[Any]:
     raise TypeError(f"Unknown handbook block: {type(block).__name__}")
 
 
+#: A section (a site) with at most this many table rows is not split over two
+#: pages; a longer one starts where it is and runs on.
+_KEEP_ROWS = 30
+
+
+def _section(text: _Text, section: b.Section, width: float) -> list[Any]:
+    flowables = [f for block in section.blocks for f in _flowables(text, block, width)]
+    rows = sum(len(block.rows) for block in section.blocks if isinstance(block, b.Table))
+    if rows > _KEEP_ROWS:
+        return flowables
+    return [KeepTogether([f for f in flowables if not isinstance(f, CondPageBreak)])]
+
+
 def render_pdf(document: b.Document, page_size: str = "letter") -> bytes:
     size = PAGE_SIZES[page_size]
     width = size[0] - 2 * _MARGIN
@@ -266,8 +319,10 @@ def render_pdf(document: b.Document, page_size: str = "letter") -> bytes:
     for heading, chapter in numbered(document):
         story.append(PageBreak())
         story.append(text.para(heading, "h2"))
-        for block in chapter.all_blocks():
+        for block in chapter.blocks:
             story.extend(_flowables(text, block, width))
+        for section in chapter.sections:
+            story.extend(_section(text, section, width))
     footer_font, footer = text.one_font(document.footer)
     # Counted after the whole document is laid out, so it covers every chapter.
     if text.unprintable:

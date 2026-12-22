@@ -50,11 +50,12 @@ class NumberedCanvas(pdfcanvas.Canvas):
         super().save()
 
     def _draw_footer(self, total: int) -> None:
+        self.setFont(self._footer_font, 7.5)
         self.setFillColor(MUTED)
         width, _ = self._pagesize
-        self.setFont(self._footer_font, 7.5)
         self.drawString(0.75 * inch, 0.5 * inch, self._footer_left)
-        self.setFont("Helvetica", 7.5)
+        if self._footer_font != "Helvetica":
+            self.setFont("Helvetica", 7.5)
         self.drawRightString(
             width - 0.75 * inch,
             0.5 * inch,
