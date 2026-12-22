@@ -655,7 +655,9 @@ def _additive_import(
 
     for rec in on_wire:
         rtype = rec.record_type.upper()
-        if rtype not in importable_types:
+        # #6098: no write path stores an NS record at a wildcard name, so a
+        # server that serves one must not bring it in through a pull.
+        if rtype not in importable_types or (rtype == "NS" and rec.name.split(".")[0] == "*"):
             skipped_unsupported += 1
             continue
         key = _key(rec, zone_name, relative_targets=relative_targets)
