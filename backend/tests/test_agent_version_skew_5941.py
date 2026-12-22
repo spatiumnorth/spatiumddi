@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -300,10 +300,13 @@ async def test_the_clock_does_not_hold_a_server_row_locked_through_the_pass(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An agent's heartbeat updates its server row. The stamp is committed
-    before the rules run, so it does not wait for the whole pass."""
+    before the rules run, so it does not wait for the whole pass. That commit
+    comes before the evaluator lock is taken: it would release the lock, and a
+    second pass could then open and send every alert twice."""
     dns, _ = await _fleet(db_session)
     real = feature_modules.get_enabled_modules
     locked: list[int] = []
+    second_pass_gets_in: list[bool] = []
 
     async def _during_the_pass(db: AsyncSession) -> Any:
         async with _TestSessionLocal() as other:
@@ -313,6 +316,11 @@ async def test_the_clock_does_not_hold_a_server_row_locked_through_the_pass(
                 .with_for_update(nowait=True)
             )
             locked.append(len(rows.all()))
+            got = await other.execute(
+                text("SELECT pg_try_advisory_xact_lock(:k)"),
+                {"k": alerts._EVALUATE_LOCK_KEY},  # noqa: SLF001
+            )
+            second_pass_gets_in.append(bool(got.scalar()))
             await other.rollback()
         return await real(db)
 
@@ -321,3 +329,4 @@ async def test_the_clock_does_not_hold_a_server_row_locked_through_the_pass(
     await alerts.evaluate_all(db_session)
 
     assert locked == [5]
+    assert second_pass_gets_in == [False]

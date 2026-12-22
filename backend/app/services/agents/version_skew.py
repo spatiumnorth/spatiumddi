@@ -49,8 +49,9 @@ async def stamp_version_skew(db: AsyncSession, now: datetime) -> None:
     """Keep ``version_skew_since`` on each server row: set on the first pass
     that finds its agent on another release, cleared once it is not.
 
-    Run by every alert pass whether or not the rule is enabled, so that the
-    stamp is never left over from an earlier difference. The caller commits.
+    Run by every alert pass, overlapping ones too, whether or not the rule is
+    enabled, so that the stamp is never left over from an earlier difference.
+    The caller commits.
     ``modified_at`` is kept: nothing an operator set has changed.
     """
     for model, skew_of in ((DNSServer, dns_server_skew), (DHCPServer, dhcp_server_skew)):

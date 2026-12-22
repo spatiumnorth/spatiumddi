@@ -9455,6 +9455,18 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
       which is safe: by then the events are stored, so a pass starting during
       delivery sees them as already open.
     """
+    # #5941 — the clock of ``agent_version_skew``. Its own savepoint, as each
+    # rule has: a failure here must not stop the rules. Committed on its own,
+    # because the stamped rows are the ones agents' heartbeats update, and after
+    # an upgrade that is the whole fleet at once. Before the lock below, which a
+    # commit would release: two passes may stamp at once, but not evaluate.
+    try:
+        async with db.begin_nested():
+            await stamp_version_skew(db, datetime.now(UTC))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("alert_version_skew_stamp_failed", error=str(exc))
+    await db.commit()
+
     got_lock = (
         await db.execute(text("SELECT pg_try_advisory_xact_lock(:k)"), {"k": _EVALUATE_LOCK_KEY})
     ).scalar()
@@ -9482,17 +9494,6 @@ async def evaluate_all(db: AsyncSession) -> dict[str, int]:
     delivered_syslog = 0
     delivered_webhook = 0
     delivered_smtp = 0
-
-    # #5941 — the clock of ``agent_version_skew``. Its own savepoint, as each
-    # rule has: a failure here must not stop the rules.
-    try:
-        async with db.begin_nested():
-            await stamp_version_skew(db, now)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("alert_version_skew_stamp_failed", error=str(exc))
-    # Committed now, not with the pass: the stamped rows are the ones agents'
-    # heartbeats update, and after an upgrade that is the whole fleet at once.
-    await db.commit()
 
     res = await db.execute(select(AlertRule).where(AlertRule.enabled.is_(True)))
     rules = list(res.scalars().all())
