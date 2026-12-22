@@ -10016,6 +10016,9 @@ class DnsSyncSummaryResponse(BaseModel):
     stale: int
     total: int
     has_drift: bool
+    # As on the preview: why no drift does not mean the PTRs are all there.
+    reverse_zone_skipped_reason: str | None = None
+    reverse_view_gap: str | None = None
 
 
 @router.get(
@@ -10043,6 +10046,8 @@ async def dns_sync_summary(
         stale=stale,
         total=total,
         has_drift=total > 0,
+        reverse_zone_skipped_reason=report.reverse_zone_skipped_reason,
+        reverse_view_gap=report.reverse_view_gap,
     )
 
 
