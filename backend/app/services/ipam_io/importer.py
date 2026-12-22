@@ -965,7 +965,8 @@ class AddressImportResult:
     # updated, and the rows it could not mirror (no scope, several
     # candidate scopes, or a conflicting reservation). Mirrors the
     # router's per-row ``dhcp_static_warning`` so an import reports the
-    # same outcome a UI/API create would.
+    # same outcome a UI/API create would. The same list carries what a row's
+    # sync changed on a reservation beyond what the file asked for (#6120).
     dhcp_synced: int = 0
     dhcp_warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)

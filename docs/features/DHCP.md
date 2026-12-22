@@ -637,7 +637,8 @@ The console shows it before the dialog closes, and the audit log has a row for
 the other object. Nothing is said when the other side did not change, or
 changed only as asked (for example, moving a reserved address off
 `static_dhcp` removes its reservation). Values are named only to a caller who
-may read that object; anyone else is told which fields changed.
+may read that object; anyone else is told which fields changed. The result of
+an approved request names no values at all, because the requester reads it too.
 
 Either way, the Kea agent picks up the new `ConfigBundle` (a group wake fires +
 the ETag shifts) and renders the host reservation within seconds. The **Static

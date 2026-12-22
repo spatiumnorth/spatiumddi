@@ -33,6 +33,14 @@ from tests.test_dhcp_static_readdress_live_lease import (
     _superadmin_token,
 )
 from tests.test_ipam_static_dhcp_1628 import _IPAM_WRITE, _user_with_perms
+from tests.test_portal_dhcp_static_ipam_mirror_2901 import IP, _estate
+from tests.test_self_service_requests import (
+    MODULE,
+    REQUESTER_PERMS,
+    _auth,
+    _enable_module,
+    _user,
+)
 
 OTHER_MAC = "aa:bb:cc:dd:ee:99"
 
@@ -414,3 +422,47 @@ async def test_adopting_a_reservation_says_what_it_did(
 
     assert "linked to this address" in note, note
     assert "host name from 'nas' to 'printer-7'" in note
+
+
+async def test_the_requester_of_a_reservation_reads_no_address_values(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """The approver may read the address; the requester, who reads the result, may not."""
+    await _enable_module(db_session, MODULE)
+    scope, subnet, _ = await _estate(db_session)
+    db_session.add(
+        IPAddress(subnet_id=subnet.id, address=IP, status="allocated", hostname="payroll-db")
+    )
+    _, requester = await _user(db_session, name="req", permissions=REQUESTER_PERMS)
+    _, approver = await _user(
+        db_session,
+        name="appr",
+        permissions=[
+            {"action": "approve", "resource_type": "change_request"},
+            {"action": "read", "resource_type": "change_request"},
+            {"action": "admin", "resource_type": "dhcp_static"},
+            {"action": "read", "resource_type": "subnet"},
+        ],
+    )
+    await db_session.commit()
+    r = await client.post(
+        "/api/v1/requests",
+        headers=_auth(requester),
+        json={
+            "kind": "dhcp_reservation",
+            "args": {"scope_id": str(scope.id), "ip_address": IP, "mac_address": MAC},
+            "justification": "Printer needs a fixed address.",
+        },
+    )
+    assert r.status_code == 201, r.text
+    request_id = r.json()["id"]
+    r = await client.post(
+        f"/api/v1/requests/{request_id}/approve", headers=_auth(approver), json={}
+    )
+    assert r.json()["state"] == "executed", r.text
+
+    r = await client.get(f"/api/v1/requests/{request_id}", headers=_auth(requester))
+
+    (note,) = r.json()["result"]["warnings"]
+    assert "host name" in note, note
+    assert "payroll-db" not in r.text

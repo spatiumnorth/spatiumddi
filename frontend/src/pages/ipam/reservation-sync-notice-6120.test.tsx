@@ -46,6 +46,7 @@ vi.mock("@/hooks/useFeatureModules", () => ({
   useFeatureModules: () => ({ ready: true, enabled: () => true }),
 }));
 
+const { AddressImportModal } = await import("./ImportExportModals");
 const { BulkEditAddressesModal } = await import("./IPAMPage");
 const { CreateStaticAssignmentModal } =
   await import("../dhcp/CreateStaticAssignmentModal");
@@ -119,6 +120,48 @@ async function saveReservation(warnings: string[], onClose: () => void) {
 }
 
 describe("what a save changed on the other side (#6120)", () => {
+  it("lists every sentence after an address import", async () => {
+    answer("ipamIoApi", "previewAddresses", () =>
+      Promise.resolve({
+        summary: { creates: 0, updates: 2, conflicts: 0, errors: 0 },
+        creates: [],
+        updates: [],
+        conflicts: [],
+        errors: [],
+      }),
+    );
+    const other = "The DHCP reservation for 10.0.0.21 was removed.";
+    answer("ipamIoApi", "commitAddresses", () =>
+      Promise.resolve({
+        subnet_id: "s1",
+        created: 0,
+        updated: 2,
+        skipped: 0,
+        dns_synced: 0,
+        errors: [],
+        dhcp_warnings: [NOTE, other],
+      }),
+    );
+    show(
+      <AddressImportModal
+        subnet={{ id: "s1", network: "10.0.0.0/24" } as never}
+        onClose={() => {}}
+        onCommitted={() => {}}
+      />,
+    );
+    fireEvent.change(document.querySelector('input[type="file"]')!, {
+      target: { files: [new File(["address\n"], "a.csv")] },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    const commit = screen.getByRole("button", { name: "Commit import" });
+    await waitFor(() =>
+      expect((commit as HTMLButtonElement).disabled).toBe(false),
+    );
+    fireEvent.click(commit);
+    expect(await screen.findByText(NOTE)).toBeTruthy();
+    expect(screen.getByText(other)).toBeTruthy();
+  });
+
   it("is shown after a bulk edit, which closes on OK", async () => {
     const onDone = vi.fn();
     await bulkEdit([NOTE], onDone);

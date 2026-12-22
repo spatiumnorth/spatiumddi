@@ -2455,6 +2455,8 @@ export interface AddressImportCommitResponse {
   skipped: number;
   dns_synced: number;
   errors: string[];
+  /** Reservation sync refusals, and what it changed unasked (#6120). */
+  dhcp_warnings?: string[];
 }
 
 export type ImportStrategy = "skip" | "overwrite" | "fail";

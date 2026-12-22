@@ -7,12 +7,16 @@ into the save's answer whenever a value on the other side changed that the
 caller did not ask to change.
 
 Values (MAC, host name, ...) are named only to a caller who may read the other
-object; anyone else is told which fields changed, not what they held.
+object; anyone else is told which fields changed, not what they held. An
+approved request's result is also read by its requester, who is not the user
+the save ran as, so it names no values either (:func:`values_hidden`).
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,6 +25,18 @@ from app.models.auth import User
 from app.models.ipam import IPAddress
 from app.services.dhcp.normalize import norm_duid, norm_mac
 from app.services.tenancy import is_tenant_user
+
+_hide_values: ContextVar[bool] = ContextVar("dhcp_sync_note_hide_values", default=False)
+
+
+@contextmanager
+def values_hidden(hide: bool = True) -> Iterator[None]:
+    """Name no values in the notes written inside this block."""
+    token = _hide_values.set(hide)
+    try:
+        yield
+    finally:
+        _hide_values.reset(token)
 
 
 @dataclass(frozen=True)
@@ -105,12 +121,16 @@ def _spell(changes: list[tuple[str, str | None, str | None]]) -> str:
 
 def _may_read_reservation(user: User | None) -> bool:
     """``None`` is a system caller. A tenant user is refused every DHCP route."""
+    if _hide_values.get():
+        return False
     if user is None:
         return True
     return not is_tenant_user(user) and user_has_permission(user, "read", "dhcp_static")
 
 
 def _may_read_address(user: User | None, row: IPAddress) -> bool:
+    if _hide_values.get():
+        return False
     if user is None:
         return True
     return user_has_permission(user, "read", "subnet", str(row.subnet_id)) or user_has_permission(
