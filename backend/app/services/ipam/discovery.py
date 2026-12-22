@@ -453,7 +453,8 @@ async def record_mac_observation(
     ``seen_at`` is when the MAC was seen, for a caller reporting something older
     than now: a DHCP agent re-sends leases nobody has renewed (#6144).
     ``last_seen`` never moves back, and an older sighting leaves the ``source``
-    of the newer one. ``first_seen`` is when the row was made either way.
+    of the newer one. A new row's ``first_seen`` is that time too, so it is
+    never later than ``last_seen``.
 
     ``source`` is one of ``sweep`` / ``snmp`` / ``dhcp_lease`` / ``l2_sniff``.
     :func:`~app.services.ipam.mac_history.record_mac_history` writes the same
@@ -473,7 +474,8 @@ async def record_mac_observation(
                 INSERT INTO ip_mac_history
                     (id, ip_address_id, mac_address, first_seen, last_seen,
                      classification, source, is_randomized)
-                VALUES (gen_random_uuid(), :ip_id, CAST(:mac AS macaddr), now(),
+                VALUES (gen_random_uuid(), :ip_id, CAST(:mac AS macaddr),
+                        LEAST(now(), CAST(:seen_at AS timestamptz)),
                         COALESCE(CAST(:seen_at AS timestamptz), now()),
                         :classification, :source, :is_randomized)
                 ON CONFLICT (ip_address_id, mac_address)

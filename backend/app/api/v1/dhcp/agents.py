@@ -364,36 +364,72 @@ def _utc(value: datetime) -> datetime:
 
 
 #: #6144 — how far a Kea host's clock may be from this one before a lease's
-#: start time is read as old (a lease first reported) or as wrong (a stored
-#: start that lies in the future).
+#: start time is read as old (a lease first reported, no agent time sent) or as
+#: wrong (a stored start that lies in the future).
 _LEASE_CLOCK_SKEW = timedelta(minutes=5)
 
 
-def _lease_sighted(held_start: datetime | None, ev_start: datetime | None, now: datetime) -> bool:
+def _clock_offset(agent_time: str | None, now: datetime) -> timedelta | None:
+    """What to add to a time of the agent's host, which is Kea's, to get ours.
+
+    From the ``X-Agent-Time`` header, stamped as each request is sent, so a
+    batch replayed from the spool carries the clock of the replay. None for an
+    older agent, or a value that does not parse.
+    """
+    if not agent_time:
+        return None
+    try:
+        return now - _utc(datetime.fromisoformat(agent_time))
+    except (ValueError, OverflowError):
+        return None
+
+
+def _lease_sighted(
+    held_start: datetime | None,
+    ev_start: datetime | None,
+    now: datetime,
+    offset: timedelta | None,
+) -> bool:
     """Does this report of a known lease show the client since the last one? (#6144)
 
     The agent sends its whole lease table after a start and after an outage, so
     a report alone says nothing about the client. Kea's start time (``cltt``)
     moves on a grant and on a renewal, and stays otherwise. Both sides of the
     comparison come from Kea's clock. A report with no start time carries no
-    evidence either way and counts, and so does one for a lease whose stored
-    start is in the future: that clock has since been corrected.
+    evidence either way and counts. So does an earlier start when the stored
+    one is in the future: that clock has since been corrected.
     """
     if held_start is None or ev_start is None:
         return True
-    held = _utc(held_start)
-    return _utc(ev_start) > held or held > now + _LEASE_CLOCK_SKEW
+    held, ev = _utc(held_start), _utc(ev_start)
+    if ev > held:
+        return True
+    return ev < held and held + (offset or timedelta()) > now + _LEASE_CLOCK_SKEW
 
 
-def _first_sighting(starts_at: datetime | None, now: datetime) -> datetime:
+def _sighting_time(starts_at: datetime | None, now: datetime, offset: timedelta | None) -> datetime:
+    """When a grant or renewal reported now took place (#6144).
+
+    Its start time in our clock, so one replayed after an outage is not read as
+    happening at the replay. Without the agent's time the two clocks cannot be
+    told apart: now.
+    """
+    if starts_at is None or offset is None:
+        return now
+    return min(now, _utc(starts_at) + offset)
+
+
+def _first_sighting(
+    starts_at: datetime | None, now: datetime, offset: timedelta | None
+) -> datetime:
     """When the client of a lease not yet known here was last seen (#6144).
 
-    Its start time when that is clearly in the past (an untouched lease in a
-    snapshot: a new server row, a restored database), else now.
+    A new server row or a restored database meets old leases first. Without the
+    agent's time the start is taken only when it is clearly in the past.
     """
-    if starts_at is not None and _utc(starts_at) < now - _LEASE_CLOCK_SKEW:
+    if offset is None and starts_at is not None and _utc(starts_at) < now - _LEASE_CLOCK_SKEW:
         return _utc(starts_at)
-    return now
+    return _sighting_time(starts_at, now, offset)
 
 
 def _lease_identity(
@@ -1346,6 +1382,7 @@ async def agent_lease_events(
     body: LeaseEventBatch,
     db: DB,
     auth: tuple[DHCPServer, dict[str, Any]] = Depends(_auth_agent),
+    x_agent_time: Annotated[str | None, Header()] = None,
 ) -> dict[str, Any]:
     """Bulk lease ingestion from the agent.
 
@@ -1388,6 +1425,7 @@ async def agent_lease_events(
         await _replay_deferred_ddns(db, body.leases, server)
         return duplicate_response(upserted=0)
     now = datetime.now(UTC)
+    offset = _clock_offset(x_agent_time, now)
     events = body.leases
     if not events:
         return {"upserted": 0}
@@ -1633,7 +1671,7 @@ async def agent_lease_events(
                 starts_at=ev.starts_at,
                 ends_at=ev.ends_at,
                 expires_at=expires_at,
-                last_seen_at=_first_sighting(ev.starts_at, now),
+                last_seen_at=_first_sighting(ev.starts_at, now, offset),
                 # #844 — wire the scope FK at ingestion so downstream
                 # consumers (lease cleanup, mirror scoping) never have to
                 # fall back to the space-ambiguous CIDR match.
@@ -1660,9 +1698,11 @@ async def agent_lease_events(
             lease.ends_at = ev.ends_at
             lease.expires_at = expires_at
             # #6144 — only a grant or a renewal is a sighting.
-            sighted = _lease_sighted(held_start, ev.starts_at, now)
+            sighted = _lease_sighted(held_start, ev.starts_at, now, offset)
             if sighted:
-                lease.last_seen_at = now
+                at = _sighting_time(ev.starts_at, now, offset)
+                if lease.last_seen_at is None or at > lease.last_seen_at:
+                    lease.last_seen_at = at
             latest_start[key] = (ev.starts_at if sighted else None) or held_start
             if lease.scope_id is None or lease.scope_id in trashed_scope_ids:
                 # Backfill legacy rows created before scope stamping (#844).

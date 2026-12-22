@@ -16,7 +16,9 @@ from httpx import AsyncClient
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.api.v1.dhcp.agents import _auth_agent
 from app.core.security import create_access_token, hash_password
+from app.main import app
 from app.models.auth import User
 from app.models.dhcp import DHCPLease, DHCPServer
 from app.models.ipam import IPAddress, IpMacHistory
@@ -224,6 +226,81 @@ async def test_a_later_ping_on_the_address_is_kept(
     assert method == "ping"
 
 
+async def _send_at(
+    client: AsyncClient, server: DHCPServer, clock_off: int, *events: dict[str, Any]
+) -> None:
+    """Send from an agent whose clock (Kea's) is ``clock_off`` seconds off ours."""
+    agent_time = (datetime.now(UTC) + timedelta(seconds=clock_off)).isoformat()
+    app.dependency_overrides[_auth_agent] = lambda: (server, {})
+    try:
+        resp = await client.post(
+            "/api/v1/dhcp/agents/lease-events",
+            headers={"X-Agent-Time": agent_time},
+            json={"leases": list(events)},
+        )
+    finally:
+        app.dependency_overrides.pop(_auth_agent, None)
+    assert resp.status_code == 200, resp.text
+
+
+def _ago(stamp: datetime) -> float:
+    return (datetime.now(UTC) - stamp).total_seconds()
+
+
+@pytest.mark.parametrize("clock_off", [0, -3600, 3600])
+async def test_a_renewal_replayed_after_an_outage_is_dated_at_the_renewal(
+    client: AsyncClient, db_session: AsyncSession, clock_off: int
+) -> None:
+    server = await _server(db_session)
+    await _send_at(client, server, clock_off, _ev(7200 - clock_off))
+    await _age(db_session, 7200)
+
+    # Renewed 30 minutes ago, while the control plane was away.
+    await _send_at(client, server, clock_off, _ev(1800 - clock_off))
+
+    lease, row = await _seen(db_session)
+    assert 1790 < _ago(lease) < 1900 and row == lease
+    assert await _present(client, db_session) is False
+
+
+@pytest.mark.parametrize("clock_off", [-3600, 3600])
+async def test_a_new_lease_from_a_kea_clock_that_is_off(
+    client: AsyncClient, db_session: AsyncSession, clock_off: int
+) -> None:
+    server = await _server(db_session)
+    await _send_at(client, server, clock_off, _ev(1 - clock_off))
+
+    lease, row = await _seen(db_session)
+    assert _is_now(lease) and row == lease
+    assert await _present(client, db_session) is True
+
+
+async def test_a_start_in_the_future_sent_again_is_not_a_sighting(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    """A Kea clock that stays ahead: the unchanged lease carries no news."""
+    server = await _server(db_session)
+    grant = _ev(-86400)
+    await _send(client, server, grant)
+    then = await _age(db_session)
+
+    await _send(client, server, grant)
+
+    assert await _seen(db_session) == (then, then)
+
+
+async def test_a_history_row_of_an_old_lease_is_not_first_seen_after_last_seen(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    server = await _server(db_session)
+    await _send(client, server, _ev(3600))
+
+    first_seen, last_seen = (
+        await db_session.execute(select(IpMacHistory.first_seen, IpMacHistory.last_seen))
+    ).one()
+    assert first_seen <= last_seen
+
+
 async def test_the_watch_history_follows_the_same_rule(
     client: AsyncClient, db_session: AsyncSession
 ) -> None:
@@ -238,11 +315,11 @@ async def test_the_watch_history_follows_the_same_rule(
             )
         ).one()
 
-    # A lease first met an hour after its grant: recorded now, seen then.
+    # A lease first met an hour after its grant: both stamps are the grant's.
     old = _ev(3600)
     await _send(client, server, old)
     first_seen, last_seen, source = await history()
-    assert _is_now(first_seen) and not _is_now(last_seen) and source == "dhcp_lease"
+    assert first_seen == last_seen and not _is_now(last_seen) and source == "dhcp_lease"
     assert await _present(client, db_session) is False
 
     # Sent again after an L2 sighting: neither the time nor the source moves.
