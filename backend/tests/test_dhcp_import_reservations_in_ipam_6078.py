@@ -9,6 +9,7 @@ a row.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from typing import Any
@@ -20,10 +21,13 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import create_access_token, hash_password
+from app.db import get_db
+from app.main import app
 from app.models.auth import User
 from app.models.dhcp import DHCPScope, DHCPServerGroup, DHCPStaticAssignment
 from app.models.dns import DNSRecord, DNSServerGroup, DNSZone
 from app.models.ipam import IPAddress, IPBlock, IPSpace, Subnet
+from tests.conftest import _TestSessionLocal
 
 pytestmark = pytest.mark.asyncio
 
@@ -335,7 +339,11 @@ async def test_commit_takes_the_audit_lock_after_the_addresses(
         event.remove(Engine, "before_cursor_execute", _record)
 
     locked = next(i for i, q in enumerate(statements) if "pg_advisory_xact_lock" in q)
-    written = max(i for i, q in enumerate(statements) if q.startswith("INSERT INTO ip_address "))
+    written = max(
+        i
+        for i, q in enumerate(statements)
+        if q.startswith(("INSERT INTO ip_address ", "UPDATE ip_address "))
+    )
     assert written < locked
 
 
@@ -382,3 +390,112 @@ async def test_missing_reverse_zones_are_made_without_breaking_the_lock_order(
     )
     assert resp.status_code == 200, resp.text
     assert sorted(await _rows(client, env)) == ["10.71.6.1", "10.71.7.9"]
+
+
+async def test_overwrite_keeps_the_row_and_what_hangs_off_it(
+    db_session: AsyncSession, client: AsyncClient
+) -> None:
+    """A delete-and-recreate would take the address's aliases with it."""
+    env = await _estate(db_session, dns=True)
+    await _import(client, env, [_res("10.71.5.1", "02:00:00:00:05:01", "printer")])
+    row = (await _rows(client, env))["10.71.5.1"]
+    alias = await client.post(
+        f"/api/v1/ipam/addresses/{row['id']}/aliases",
+        headers=env["h"],
+        json={"name": "lp", "record_type": "CNAME"},
+    )
+    assert alias.status_code == 201, alias.text
+
+    # The same address and MAC, under a new name.
+    preview, result = await _import(
+        client, env, [_res("10.71.5.1", "02:00:00:00:05:01", "plotter")], action="overwrite"
+    )
+
+    assert any("0 new, 1 already there" in w for w in preview["warnings"]), preview["warnings"]
+    assert any("0 new, 1 already there" in w for w in result["warnings"]), result["warnings"]
+    after = (await _rows(client, env))["10.71.5.1"]
+    assert (after["id"], after["hostname"]) == (row["id"], "plotter")
+    st = (await db_session.execute(select(DHCPStaticAssignment))).scalar_one()
+    assert (after["static_assignment_id"], str(st.ip_address_id)) == (str(st.id), row["id"])
+    records = await db_session.scalars(
+        select(DNSRecord).where(
+            DNSRecord.zone_id == env["zone"], DNSRecord.record_type.in_(["A", "CNAME"])
+        )
+    )
+    assert sorted((r.name, r.record_type) for r in records) == [("lp", "CNAME"), ("plotter", "A")]
+
+
+async def test_a_host_recorded_during_the_commit_is_left_alone(
+    db_session: AsyncSession, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A large import runs for minutes after it has read the subnet's rows."""
+    from app.services.dhcp_import import commit as commit_module  # noqa: PLC0415
+
+    env = await _estate(db_session)
+    real = commit_module._rows_by_address
+    reads: list[uuid.UUID] = []
+
+    async def _read_then_someone_allocates(db: AsyncSession, subnet_id: uuid.UUID) -> Any:
+        rows = await real(db, subnet_id)
+        reads.append(subnet_id)
+        if len(reads) == 2:  # the preview's read, then the commit's
+            async with AsyncSession(db_session.bind) as elsewhere:
+                elsewhere.add(
+                    IPAddress(
+                        subnet_id=subnet_id,
+                        address="10.71.5.1",
+                        status="allocated",
+                        hostname="newhost",
+                        mac_address="02:00:00:00:05:99",
+                    )
+                )
+                await elsewhere.commit()
+        return rows
+
+    monkeypatch.setattr(commit_module, "_rows_by_address", _read_then_someone_allocates)
+
+    _, result = await _import(client, env, [_res("10.71.5.1", "02:00:00:00:05:01", "printer")])
+
+    row = (await _rows(client, env))["10.71.5.1"]
+    assert (row["status"], row["hostname"], row["mac_address"]) == (
+        "allocated",
+        "newhost",
+        "02:00:00:00:05:99",
+    )
+    assert any("10.71.5.1" in w and "left as it is" in w for w in result["warnings"])
+    assert any("0 reservation address(es) recorded" in w for w in result["warnings"])
+
+
+async def test_an_allocation_waiting_on_the_subnet_does_not_break_the_import(
+    db_session: AsyncSession, client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Allocate next in a subnet mid-import waits, then both succeed."""
+    from app.services.dhcp_import import commit as commit_module  # noqa: PLC0415
+
+    env = await _estate(db_session, dns=True)
+
+    async def _own_session() -> Any:
+        async with _TestSessionLocal() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = _own_session  # two real transactions
+    real = commit_module.upsert_ipam_for_static
+    waiting: list[asyncio.Task[Any]] = []
+
+    async def _upsert_then_someone_allocates(*args: Any, **kwargs: Any) -> str | None:
+        out = await real(*args, **kwargs)
+        if not waiting:
+            url = f"/api/v1/ipam/subnets/{env['subnet']}/next"
+            body = {"hostname": "n", "force": True}
+            waiting.append(asyncio.create_task(client.post(url, headers=env["h"], json=body)))
+            await asyncio.sleep(2)
+        return out
+
+    monkeypatch.setattr(commit_module, "upsert_ipam_for_static", _upsert_then_someone_allocates)
+
+    _, result = await _import(client, env, [_res("10.71.5.1", "02:00:00:00:05:01", "a")])
+    allocated = await asyncio.wait_for(waiting[0], 30)
+
+    assert result["total_scopes_failed"] == 0, result
+    assert allocated.status_code == 201, allocated.text
+    assert allocated.json()["address"] == "10.71.5.2"

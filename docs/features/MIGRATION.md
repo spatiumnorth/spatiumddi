@@ -281,6 +281,14 @@ row for it can still be made by hand with the reservation's MAC. The subnet
 page may still draw such an address as free, and the utilisation count does
 not include it.
 
+**Overwrite** keeps the IPAM address of a reservation the file makes again
+(same address and MAC): the row itself stays, with its aliases, custom fields
+and links, and takes the file's host name. The address of a reservation the
+file no longer has is deleted with its records and whatever hangs off it, as
+when a reservation made by hand goes with its scope. That includes an address
+you recorded by hand that an earlier import took over, so check those before
+overwriting with a trimmed file.
+
 **Imports made before this** stored the reservations without IPAM rows. No
 migration adds them. Editing a reservation and saving a change (its
 description is enough) creates its row and DNS records.

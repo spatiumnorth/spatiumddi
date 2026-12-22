@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import ipaddress
 import uuid
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
@@ -407,7 +408,8 @@ async def upsert_ipam_for_static(
     user: User | None = None,
     warnings: list[str] | None = None,
     audits: list[AuditLog] | None = None,
-) -> None:
+    guard: Callable[[IPAddress], str | None] | None = None,
+) -> str | None:
     """Create or update the IPAM row mirroring a static DHCP assignment.
 
     Audited as ``ip_address`` (create when the address row is new, update when
@@ -420,6 +422,10 @@ async def upsert_ipam_for_static(
     ``audits``, when given, collects the audit rows for the caller to add
     later: adding one takes the platform-wide audit-chain lock until commit,
     which a caller looping over many reservations must not hold meanwhile.
+
+    ``guard``, when given, is asked about a row that is already at the address,
+    on a fresh read: a reason from it leaves the row untouched and is returned
+    (#6078). Otherwise the return value is ``None``.
     """
     ip_str = str(st.ip_address)
     # Release any previous IPAM row this static was pointing at (its address
@@ -439,9 +445,13 @@ async def upsert_ipam_for_static(
     new_audits: list[AuditLog] = []
     # Find or create the IPAM row for this IP within the scope's subnet. First,
     # so a binding on a row left behind can be carried onto it (#3964).
-    res = await db.execute(
-        select(IPAddress).where(IPAddress.subnet_id == scope.subnet_id, IPAddress.address == ip_str)
+    stmt = select(IPAddress).where(
+        IPAddress.subnet_id == scope.subnet_id, IPAddress.address == ip_str
     )
+    if guard is not None:
+        # The guard judges what the row says now, not what this session read earlier.
+        stmt = stmt.execution_options(populate_existing=True)
+    res = await db.execute(stmt)
     row = res.scalar_one_or_none()
     if row is None:
         # #564 — a concurrent Kea agent lease-event / Sync-DHCP writer
@@ -454,6 +464,10 @@ async def upsert_ipam_for_static(
         row, created = await insert_ipam_mirror_row(db, candidate)
     else:
         created = False
+    if guard is not None and not created:
+        refusal = guard(row)
+        if refusal is not None:
+            return refusal
     audit_before = None if created else _mirror_audit_view(row)
 
     # Locked: a row released here asks the lease table whether a live lease
@@ -546,6 +560,7 @@ async def upsert_ipam_for_static(
         db.add_all(new_audits)
     else:
         audits.extend(new_audits)
+    return None
 
 
 async def lock_static_rows(db: AsyncSession, st: DHCPStaticAssignment) -> list[IPAddress]:
@@ -1200,6 +1215,7 @@ async def remove_ipam_for_scope_statics(
     keep_bound: bool = False,
     user: User | None = None,
     audits: list[AuditLog] | None = None,
+    keep: Collection[uuid.UUID] = (),
 ) -> int:
     """DELETE the IPAM mirror of every reservation under ``scope_id``.
 
@@ -1217,7 +1233,8 @@ async def remove_ipam_for_scope_statics(
     (see ``remove_ipam_for_static``): the soft delete keeps a bound address row.
     ``user`` attributes the ``ip_address`` delete audit rows (#4447); ``None`` is
     ``system``. ``audits`` collects them for the caller (see
-    ``upsert_ipam_for_static``).
+    ``upsert_ipam_for_static``). The rows of the reservations in ``keep`` are
+    left alone, for a caller that hands them to another reservation.
     """
     res = await db.execute(
         select(DHCPStaticAssignment)
@@ -1227,6 +1244,8 @@ async def remove_ipam_for_scope_statics(
     touched: set[uuid.UUID] = set() if touched_subnets is None else touched_subnets
     removed = 0
     for st in res.scalars().all():
+        if st.id in keep:
+            continue
         removed += await remove_ipam_for_static(
             db, st, touched_subnets=touched, keep_bound=keep_bound, user=user, audits=audits
         )
