@@ -5344,7 +5344,8 @@ async def _matching_postgres_instance_subjects(
     The duration clock lives in Redis (``postgres_instances``), per instance:
     a pod's own Ready transition time is used when it is earlier, and an
     instance with an open event keeps matching even if the clock was lost,
-    so a Redis restart cannot resolve and re-open an event.
+    so a Redis restart cannot resolve and re-open an event. It then counts
+    from no later than the event's ``fired_at``.
     """
     from app.services.appliance import postgres_instances as pgi  # noqa: PLC0415
 
@@ -5371,18 +5372,17 @@ async def _matching_postgres_instance_subjects(
     except Exception as exc:  # noqa: BLE001 - an unreadable clock is "unknown"
         raise AlertDataUnavailable(f"postgres instance clock unreadable: {exc}") from exc
 
-    open_ids = set(
-        (
+    open_since: dict[str, datetime] = {
+        subject_id: fired_at
+        for subject_id, fired_at in (
             await db.execute(
-                select(AlertEvent.subject_id).where(
+                select(AlertEvent.subject_id, AlertEvent.fired_at).where(
                     AlertEvent.rule_id == rule.id,
                     AlertEvent.resolved_at.is_(None),
                 )
             )
-        )
-        .scalars()
-        .all()
-    )
+        ).all()
+    }
 
     new_clocks: dict[str, datetime] = {}
     out: list[tuple[str, str, str, str]] = []
@@ -5394,9 +5394,14 @@ async def _matching_postgres_instance_subjects(
                 since = min(since, pgi.parse_ts(f["since"]))
             except (TypeError, ValueError):
                 pass  # an unparseable kube timestamp just leaves our own clock
+        # An open event is a floor on the age: without it a lost clock would
+        # rewrite the event's message as "for 0 min (since now)" (#6124).
+        fired_at = open_since.get(name[:128])
+        if fired_at is not None:
+            since = min(since, fired_at)
         new_clocks[name] = since
         held = now - since
-        if held < _POSTGRES_INSTANCE_WARN_AFTER and name not in open_ids:
+        if held < _POSTGRES_INSTANCE_WARN_AFTER and fired_at is None:
             continue
         sev = "critical" if held >= _POSTGRES_INSTANCE_CRITICAL_AFTER else "warning"
         node = f.get("node") or "an unknown node"
